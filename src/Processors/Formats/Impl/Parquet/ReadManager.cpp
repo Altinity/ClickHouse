@@ -772,7 +772,7 @@ void ReadManager::scheduleTask(Task task, bool is_first_in_group, MemoryUsageDif
                 /// Queue this subgroup's data-page reads; startPrefetch (below) issues them and charges
                 /// compressed bytes to the ColumnDataPrefetch budget, separate from the decode budget,
                 /// so many row groups prefetch ahead while only a few decode at once.
-                reader.determinePagesToPrefetch(column, row_subgroup.columns.at(task.column_idx), row_subgroup, row_group, prefetches);
+                reader.determinePagesToPrefetch(column, row_subgroup.columns.at(task.column_idx), reader.primitive_columns.at(task.column_idx), row_subgroup, row_group, prefetches);
 
                 /// Side note: would be nice to avoid reading the dictionary if all dictionary-encoded
                 /// pages were filtered out (e.g. if it's a 100 MB column chunk with unique long strings,
