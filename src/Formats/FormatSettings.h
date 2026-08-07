@@ -388,6 +388,7 @@ struct FormatSettings
         bool use_offset_index = true;
         bool use_constant_column_optimization = true;
         bool use_column_index_for_constant_columns = false;
+        bool fill_constant_pages = false;
 
         bool enable_json_parsing = true;
         bool preserve_order = false;
