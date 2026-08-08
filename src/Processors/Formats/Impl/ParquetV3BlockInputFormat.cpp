@@ -59,6 +59,10 @@ ParquetV3BlockInputFormat::ParquetV3BlockInputFormat(
     read_options.min_bytes_for_seek = min_bytes_for_seek;
     read_options.bytes_per_read_task = min_bytes_for_seek * 4;
 
+    /// Hedged reads (tail-latency mitigation).
+    read_options.hedged_read_threshold_ms = read_options.format.parquet.hedged_read_threshold_ms;
+    read_options.hedged_read_max_bytes = read_options.format.parquet.hedged_read_max_bytes;
+    read_options.hedged_read_max_inflight = read_options.format.parquet.hedged_read_max_inflight;
     if (!format_filter_info)
         format_filter_info = std::make_shared<FormatFilterInfo>();
 }

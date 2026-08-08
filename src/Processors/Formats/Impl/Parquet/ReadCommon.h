@@ -36,6 +36,14 @@ struct ReadOptions
     /// probability becomes very high. E.g. if bloom filter has 1% false positive probability,
     /// searching for 100 elements would have 63% false positive probability.
     size_t bloom_filter_max_set_size = 100;
+
+    /// Hedged reads (tail-latency mitigation): if a read a consumer is blocked on hasn't completed
+    /// within hedged_read_threshold_ms, issue a duplicate read and take whichever returns first.
+    /// 0 = off. Only reads no larger than hedged_read_max_bytes are hedged (latency, not throughput),
+    /// and at most hedged_read_max_inflight hedges run concurrently (cost cap). EXPERIMENTAL.
+    size_t hedged_read_threshold_ms = 0;
+    size_t hedged_read_max_bytes = 0;
+    size_t hedged_read_max_inflight = 0;
 };
 
 struct SharedResourcesExt
@@ -279,6 +287,8 @@ private:
 public:
     bool check() const;
     void wait();
+    /// Wait up to timeout_ms. Returns true if notified, false on timeout.
+    bool wait_for(UInt64 timeout_ms);
     void notify();
 };
 
@@ -294,6 +304,8 @@ private:
 public:
     bool check() const;
     void wait();
+    /// Wait up to timeout_ms. Returns true if notified, false on timeout.
+    bool wait_for(UInt64 timeout_ms);
     void notify();
 };
 
