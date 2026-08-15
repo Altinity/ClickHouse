@@ -42,6 +42,10 @@ struct VendedStorageCredentials
     std::shared_ptr<IStorageCredentials> credentials;
     std::string endpoint;
     std::optional<std::chrono::system_clock::time_point> expires_at;
+<<<<<<< HEAD
+=======
+    std::string table_uuid = {};
+>>>>>>> a335c4949520 (Merge pull request #2156 from Altinity/feature/antalya-26.6/ClickHouse-ClickHouse-pr-107960)
 };
 
 class RestCatalog : public ICatalog, public DB::WithContext
@@ -100,6 +104,8 @@ public:
     String getClientId() const { return client_id; }
     String getClientSecret() const { return client_secret; }
 
+    void setVendedCredentialsCacheTTL(std::chrono::seconds ttl) override { vended_credentials_cache_ttl.store(ttl, std::memory_order_relaxed); }
+
 protected:
     RestCatalog(
         const std::string & warehouse_,
@@ -147,6 +153,18 @@ protected:
 
     /// Sweep trigger threshold, not capacity!
     static constexpr size_t credentials_cache_cleanup_threshold = 1000;
+    mutable std::mutex credentials_cache_mutex;
+
+    mutable std::map<std::pair<std::string, std::string>, VendedStorageCredentials> credentials_cache
+        TSA_GUARDED_BY(credentials_cache_mutex);
+
+    /// TTL for caching vended credentials per table (0 means no caching).
+    std::atomic<std::chrono::seconds> vended_credentials_cache_ttl{std::chrono::seconds::zero()};
+
+    /// Sweep trigger threshold, not capacity!
+    static constexpr size_t credentials_cache_cleanup_threshold = 1000;
+
+    static constexpr std::chrono::seconds credentials_expiry_safety_window{60};
     mutable std::mutex credentials_cache_mutex;
 
     mutable std::map<std::pair<std::string, std::string>, VendedStorageCredentials> credentials_cache
@@ -202,7 +220,8 @@ protected:
         const std::string & namespace_name,
         const std::string & table_name,
         DB::ContextPtr context_,
-        TableMetadata & result) const;
+        TableMetadata & result,
+        bool allow_credentials_cache = true) const;
 
     Config loadConfig();
     virtual DB::HTTPHeaderEntries getAuthHeaders(
@@ -225,7 +244,13 @@ protected:
         const std::string & namespace_name, const std::string & table_name) const;
 
     void cacheCredentials(
+<<<<<<< HEAD
         const std::string & namespace_name, const std::string & table_name, const VendedStorageCredentials & parsed) const;
+=======
+        const std::string & namespace_name,
+        const std::string & table_name,
+        const VendedStorageCredentials & parsed) const;
+>>>>>>> a335c4949520 (Merge pull request #2156 from Altinity/feature/antalya-26.6/ClickHouse-ClickHouse-pr-107960)
 
     AccessToken retrieveAccessToken() const;
 };

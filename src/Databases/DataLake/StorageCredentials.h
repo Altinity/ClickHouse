@@ -68,6 +68,40 @@ private:
     std::string session_token;
 };
 
+<<<<<<< HEAD
+=======
+class GCSCredentials final : public IStorageCredentials
+{
+public:
+    explicit GCSCredentials(const std::string & oauth_token_)
+        : oauth_token(oauth_token_)
+    {}
+
+    void addCredentialsToEngineArgs(DB::ASTs & engine_args) const override
+    {
+        if (engine_args.size() != 1)
+            throw DB::Exception(DB::ErrorCodes::BAD_ARGUMENTS, "Storage credentials specified in AST already");
+
+        /// Disable AWS HMAC signing; GCS Bearer token auth is used instead.
+        engine_args.push_back(DB::make_intrusive<DB::ASTLiteral>("NOSIGN"));
+
+        /// Inject the Authorization header: headers('Authorization'='Bearer <token>')
+        engine_args.push_back(
+            DB::makeASTFunction("headers",
+                DB::makeASTFunction("equals",
+                    DB::make_intrusive<DB::ASTLiteral>("Authorization"),
+                    DB::make_intrusive<DB::ASTLiteral>("Bearer " + oauth_token))));
+    }
+
+    bool isEmpty() const override { return oauth_token.empty(); }
+
+    const std::string & getToken() const { return oauth_token; }
+
+private:
+    std::string oauth_token;
+};
+
+>>>>>>> a335c4949520 (Merge pull request #2156 from Altinity/feature/antalya-26.6/ClickHouse-ClickHouse-pr-107960)
 class AzureCredentials final : public IStorageCredentials
 {
 public:
@@ -86,6 +120,11 @@ public:
 
     bool isEmpty() const override { return sas_token.empty(); }
 
+<<<<<<< HEAD
+=======
+    const std::string & getToken() const { return sas_token; }
+
+>>>>>>> a335c4949520 (Merge pull request #2156 from Altinity/feature/antalya-26.6/ClickHouse-ClickHouse-pr-107960)
 private:
     std::string sas_token;
 };
