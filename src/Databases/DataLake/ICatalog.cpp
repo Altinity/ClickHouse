@@ -388,9 +388,32 @@ std::string TableMetadata::getMetadataLocation(const std::string & iceberg_metad
         std::string data_location = getLocation();
 
         // Use the actual storage type prefix (e.g., s3://, file://, etc.)
+<<<<<<< HEAD
         removeStorageScheme(metadata_location, storage_type_str);
         if (!removeStorageScheme(data_location, storage_type_str) && !endpoint.empty() && data_location.starts_with(endpoint))
             data_location = data_location.substr(endpoint.size());
+=======
+        if (metadata_location.starts_with(storage_type_str))
+            metadata_location = metadata_location.substr(storage_type_str.size());
+        if (data_location.starts_with(storage_type_str))
+            data_location = data_location.substr(storage_type_str.size());
+        else if (!endpoint.empty())
+        {
+            std::string normalized_endpoint = endpoint;
+            if (normalized_endpoint.ends_with('/'))
+                normalized_endpoint.pop_back();
+
+            if (data_location.starts_with(normalized_endpoint))
+            {
+                data_location = data_location.substr(normalized_endpoint.size());
+                /// `metadata_location` is relative to the bucket (the `s3://` prefix is stripped above),
+                /// while `data_location` still has the leading slash left over from the endpoint,
+                /// e.g. "/bucket/table-uuid/". Drop it so that the prefix comparison below works.
+                if (azure_account_with_suffix.empty() && data_location.starts_with('/'))
+                    data_location = data_location.substr(1);
+            }
+        }
+>>>>>>> 24db9b37ea4 (Merge pull request #2376 from Altinity/feature/antalya-26.8/auto-grp-pr-2184)
 
         if (metadata_location.starts_with(data_location))
         {
