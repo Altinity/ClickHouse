@@ -1604,7 +1604,11 @@ DataTypePtr IcebergSchemaProcessor::getSimpleType(const String & type_name_arg, 
     if (type_name == f_date)
         return make_intrusive<DataTypeDate32>();
     if (type_name == f_time)
+<<<<<<< HEAD
         return make_intrusive<DataTypeInt64>();
+=======
+        return std::make_shared<DataTypeTime64>(6);
+>>>>>>> 2e1280e22675 (Merge pull request #2369 from Altinity/feature/antalya-26.8/pr-2129)
     if (type_name == f_timestamp)
         return make_intrusive<DataTypeDateTime64>(6);
     if (type_name == f_timestamptz)

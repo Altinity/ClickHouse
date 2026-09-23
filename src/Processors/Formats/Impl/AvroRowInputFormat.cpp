@@ -192,6 +192,9 @@ static void insertNumber(IColumn & column, WhichDataType type, T value)
         case TypeIndex::DateTime64:
             convertAndInsert<T, Int64>(assert_cast<ColumnDecimal<DateTime64> &>(column), value, type.idx);
             break;
+        case TypeIndex::Time64:
+            assert_cast<ColumnDecimal<Time64> &>(column).insertValue(static_cast<Int64>(value));
+            break;
         case TypeIndex::IPv4:
             convertAndInsert<T, UInt32, ColumnIPv4, true>(assert_cast<ColumnIPv4 &>(column), value, type.idx);
             break;
@@ -379,6 +382,8 @@ AvroDeserializer::DeserializeFn AvroDeserializer::createDeserializeFn(const avro
                 return createDecimalDeserializeFn<DataTypeDecimal512>(root_node, target_type, false);
             if (target.isDateTime64())
                 return createDecimalDeserializeFn<DataTypeDateTime64>(root_node, target_type, false);
+            if (target.isTime64())
+                return createDecimalDeserializeFn<DataTypeTime64>(root_node, target_type, false);
             break;
         case avro::AVRO_INT:
             if (target.isDate32())
@@ -1744,8 +1749,16 @@ DataTypePtr AvroSchemaReader::avroNodeToDataTypeImpl(const avro::NodePtr & node,
     {
         case avro::Type::AVRO_INT:
         {
+<<<<<<< HEAD
             if (node->logicalType().type() == avro::LogicalType::DATE)
                 return {make_intrusive<DataTypeDate32>()};
+=======
+            auto logical_type = node->logicalType();
+            if (logical_type.type() == avro::LogicalType::DATE)
+                return {std::make_shared<DataTypeDate32>()};
+            if (logical_type.type() == avro::LogicalType::TIME_MILLIS)
+                return {std::make_shared<DataTypeTime64>(3)};
+>>>>>>> 2e1280e22675 (Merge pull request #2369 from Altinity/feature/antalya-26.8/pr-2129)
 
             return {make_intrusive<DataTypeInt32>()};
         }
@@ -1755,7 +1768,15 @@ DataTypePtr AvroSchemaReader::avroNodeToDataTypeImpl(const avro::NodePtr & node,
             if (logical_type.type() == avro::LogicalType::TIMESTAMP_MILLIS)
                 return {make_intrusive<DataTypeDateTime64>(3)};
             if (logical_type.type() == avro::LogicalType::TIMESTAMP_MICROS)
+<<<<<<< HEAD
                 return {make_intrusive<DataTypeDateTime64>(6)};
+=======
+                return {std::make_shared<DataTypeDateTime64>(6)};
+            if (logical_type.type() == avro::LogicalType::TIME_MILLIS)
+                return {std::make_shared<DataTypeTime64>(3)};
+            if (logical_type.type() == avro::LogicalType::TIME_MICROS)
+                return {std::make_shared<DataTypeTime64>(6)};
+>>>>>>> 2e1280e22675 (Merge pull request #2369 from Altinity/feature/antalya-26.8/pr-2129)
 
             return make_intrusive<DataTypeInt64>();
         }

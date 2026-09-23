@@ -194,8 +194,20 @@ std::pair<Poco::Dynamic::Var, bool> getIcebergType(DataTypePtr type, Int32 & ite
 bool isIcebergVariantType(const DataTypePtr & type);
 void checkIcebergTypeSupportedByFormatVersion(const Poco::Dynamic::Var & type, Int64 format_version, const String & column_name);
 Poco::Dynamic::Var getAvroType(DataTypePtr type, Int32 field_id);
+<<<<<<< HEAD
 /// Whether `getAvroType` supports the type, i.e. a manifest partition field of this type can be written.
 bool canGetAvroType(const DataTypePtr & type);
+=======
+Poco::Dynamic::Var getAvroLogicalType(DataTypePtr type);
+
+/// Converts a ClickHouse PARTITION BY AST into the corresponding Iceberg partition-spec JSON object.
+/// column_name_to_source_id maps each column name to the Iceberg field-id from the table schema.
+/// The returned Int32 is the last partition-field-id allocated (useful for tracking the id counter).
+/// Throws if the AST contains expressions that cannot be represented as Iceberg transforms.
+std::pair<Poco::JSON::Object::Ptr, Int32> getPartitionSpec(
+    ASTPtr partition_by,
+    const std::unordered_map<String, Int32> & column_name_to_source_id);
+>>>>>>> 2e1280e22675 (Merge pull request #2369 from Altinity/feature/antalya-26.8/pr-2129)
 
 /// Spec: https://iceberg.apache.org/spec/?h=metadata.json#table-metadata-fields
 std::pair<Poco::JSON::Object::Ptr, String> createEmptyMetadataFile(

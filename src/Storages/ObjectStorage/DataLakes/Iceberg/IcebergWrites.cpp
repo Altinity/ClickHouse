@@ -15,7 +15,11 @@
 #include <DataTypes/DataTypeMap.h>
 #include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/DataTypeString.h>
+<<<<<<< HEAD
 #include <DataTypes/DataTypeTuple.h>
+=======
+#include <DataTypes/DataTypeTime64.h>
+>>>>>>> 2e1280e22675 (Merge pull request #2369 from Altinity/feature/antalya-26.8/pr-2129)
 #include <DataTypes/DataTypesNumber.h>
 #include <DataTypes/IDataType.h>
 #include <Databases/DataLake/Common.h>
@@ -146,6 +150,265 @@ static constexpr auto MAX_TRANSACTION_RETRIES = 100;
 
 // NOLINTBEGIN(clang-analyzer-core.uninitialized.UndefReturn)
 // Clang analyzer wrongly thinks the avro GenericDatum value can be uninitialized.
+<<<<<<< HEAD
+=======
+namespace
+{
+
+bool canDumpIcebergStats(const Field & field, DataTypePtr type)
+{
+    switch (type->getTypeId())
+    {
+        case TypeIndex::Nullable:
+        {
+            if (field.isNull())
+                return false;
+            return canDumpIcebergStats(field, assert_cast<const DataTypeNullable *>(type.get())->getNestedType());
+        }
+        case TypeIndex::Int32:
+        case TypeIndex::Date:
+        case TypeIndex::Date32:
+        case TypeIndex::Int64:
+        case TypeIndex::DateTime64:
+        case TypeIndex::Time:
+        case TypeIndex::Time64:
+        case TypeIndex::String:
+        case TypeIndex::Decimal32:
+        case TypeIndex::Decimal64:
+        case TypeIndex::Decimal128:
+        case TypeIndex::Decimal256:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/// Whether a float/double partition value is NaN, which the manifest-list partition summary records via `contains_nan` rather than as ordered lower/upper bounds.
+bool isNaNPartitionValue(const Field & field, DataTypePtr type)
+{
+    switch (type->getTypeId())
+    {
+        case TypeIndex::Nullable:
+            return !field.isNull()
+                && isNaNPartitionValue(field, assert_cast<const DataTypeNullable *>(type.get())->getNestedType());
+        case TypeIndex::Float32:
+        case TypeIndex::Float64:
+            return !field.isNull() && std::isnan(field.safeGet<Float64>());
+        default:
+            return false;
+    }
+}
+
+template <typename T>
+std::vector<uint8_t> dumpValue(T value)
+{
+    std::vector<uint8_t> bytes(sizeof(T));
+    std::memcpy(bytes.data(), &value, sizeof(T));
+    return bytes;
+}
+
+template <typename DecimalType>
+std::vector<uint8_t> dumpDecimalValue(const Field & field)
+{
+    using NativeType = typename DecimalType::NativeType;
+
+    std::vector<uint8_t> bytes;
+    if (field.getType() == Field::Types::String)
+    {
+        /// A decimal read back from an existing manifest during a manifest rewrite: ClickHouse parses
+        /// the Avro `fixed` of a decimal as a `String`, so the value is already the unscaled value in
+        /// two's-complement big-endian form; it only needs re-trimming to the minimum number of bytes.
+        const auto & str = field.safeGet<String>();
+        if (str.empty() || str.size() > sizeof(NativeType))
+            throw Exception(
+                ErrorCodes::ICEBERG_SPECIFICATION_VIOLATION,
+                "Iceberg decimal value read back from a manifest is {} bytes long, which does not fit into {} bytes of the declared type",
+                str.size(),
+                sizeof(NativeType));
+        bytes.assign(str.begin(), str.end());
+    }
+    else
+    {
+        const NativeType unscaled_value = field.safeGet<DecimalField<DecimalType>>().getValue().value;
+
+        bytes.resize(sizeof(NativeType));
+        for (size_t i = 0; i < sizeof(NativeType); ++i)
+            bytes[sizeof(NativeType) - 1 - i] = static_cast<uint8_t>(static_cast<UInt64>((unscaled_value >> (8 * i)) & NativeType(0xFF)));
+    }
+
+    size_t first = 0;
+    while (first + 1 < bytes.size()
+           && ((bytes[first] == 0x00 && (bytes[first + 1] & 0x80) == 0) || (bytes[first] == 0xFF && (bytes[first + 1] & 0x80) != 0)))
+        ++first;
+
+    return std::vector<uint8_t>(bytes.begin() + first, bytes.end());
+}
+
+template <typename DecimalType>
+avro::GenericDatum makeDecimalFixedDatum(const Field & field, const avro::NodePtr & schema)
+{
+    using NativeType = typename DecimalType::NativeType;
+
+    if (schema->type() != avro::AVRO_FIXED)
+        throw Exception(
+            ErrorCodes::LOGICAL_ERROR,
+            "Iceberg decimal partition values are written as an Avro `fixed`, but the manifest schema declares {}",
+            avro::toString(schema->type()));
+
+    const size_t size = schema->fixedSize();
+    std::vector<uint8_t> bytes;
+    if (field.getType() == Field::Types::String)
+    {
+        /// A partition value read back from an existing manifest during a manifest rewrite:
+        /// ClickHouse parses an Avro `fixed` as a `String`, so the value is already the unscaled
+        /// value in two's-complement big-endian form; re-pad it to this schema's width.
+        const auto & str = field.safeGet<String>();
+        if (str.empty() || str.size() > size)
+            throw Exception(
+                ErrorCodes::ICEBERG_SPECIFICATION_VIOLATION,
+                "Iceberg decimal partition value read back from a manifest is {} bytes long, which does not fit into the {}-byte `fixed` of the manifest schema",
+                str.size(),
+                size);
+        bytes.assign(size, (str[0] & 0x80) ? 0xFF : 0x00);
+        std::copy(str.begin(), str.end(), bytes.end() - str.size());
+    }
+    else
+    {
+        const NativeType unscaled_value = field.safeGet<DecimalField<DecimalType>>().getValue().value;
+        bytes.assign(size, unscaled_value < 0 ? 0xFF : 0x00);
+        for (size_t i = 0; i < size && i < sizeof(NativeType); ++i)
+            bytes[size - 1 - i] = static_cast<uint8_t>(static_cast<UInt64>((unscaled_value >> (8 * i)) & NativeType(0xFF)));
+    }
+
+    avro::GenericDatum datum(schema);
+    datum.value<avro::GenericFixed>().value() = std::move(bytes);
+    return datum;
+}
+
+DataTypePtr getTimeTypeOrNull(DataTypePtr type)
+{
+    if (type->isNullable())
+        return getTimeTypeOrNull(assert_cast<const DataTypeNullable *>(type.get())->getNestedType());
+
+    const WhichDataType which(type);
+    if (which.isTime() || which.isTime64())
+        return type;
+
+    return nullptr;
+}
+
+Int64 getTimeValueInMicroseconds(const Field & field, DataTypePtr type)
+{
+    if (type->isNullable())
+        return getTimeValueInMicroseconds(field, assert_cast<const DataTypeNullable *>(type.get())->getNestedType());
+
+    const WhichDataType which(type);
+    if (which.isTime())
+    {
+        if (field.getType() == Field::Types::Int64)
+            return field.safeGet<Int64>() * 1'000'000;
+        if (field.getType() == Field::Types::UInt64)
+            return static_cast<Int64>(field.safeGet<UInt64>()) * 1'000'000;
+        return static_cast<Int64>(field.safeGet<Int32>()) * 1'000'000;
+    }
+
+    if (which.isTime64())
+    {
+        const auto scale = getDecimalScale(*type);
+        if (scale > 6)
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Unsupported type for iceberg {}", type->getName());
+
+        const auto value = field.safeGet<Decimal64>().getValue().value;
+        return value * DataTypeTime64::getScaleMultiplier(6 - scale).value;
+    }
+
+    throw Exception(ErrorCodes::LOGICAL_ERROR, "Expected Time or Time64, got {}", type->getName());
+}
+
+std::vector<uint8_t> dumpFieldToBytes(const Field & field, DataTypePtr type)
+{
+    switch (type->getTypeId())
+    {
+        case TypeIndex::Decimal32:
+            return dumpDecimalValue<Decimal32>(field);
+        case TypeIndex::Decimal64:
+            return dumpDecimalValue<Decimal64>(field);
+        case TypeIndex::Decimal128:
+            return dumpDecimalValue<Decimal128>(field);
+        case TypeIndex::Decimal256:
+            return dumpDecimalValue<Decimal256>(field);
+        case TypeIndex::Nullable:
+            return dumpFieldToBytes(field, assert_cast<const DataTypeNullable *>(type.get())->getNestedType());
+        case TypeIndex::Int32:
+        case TypeIndex::Date:
+        case TypeIndex::Date32:
+            /// Iceberg writes `int` and `date` as 4 bytes, while a `Field` keeps them in its 8-byte
+            /// slot; `dumpValue` takes the width from its argument type, so narrow before dumping.
+            return dumpValue(static_cast<Int32>(field.safeGet<Int32>()));
+        case TypeIndex::Time:
+            return dumpValue(getTimeValueInMicroseconds(field, type));
+        case TypeIndex::Int64:
+            return dumpValue(field.safeGet<Int64>());
+        case TypeIndex::UInt8:
+        case TypeIndex::Int8:
+        case TypeIndex::UInt16:
+        case TypeIndex::Int16:
+        case TypeIndex::UInt32:
+            return dumpValue(static_cast<Int32>(applyVisitor(FieldVisitorConvertToNumber<Int64>(), field)));
+        case TypeIndex::UInt64:
+            return dumpValue(applyVisitor(FieldVisitorConvertToNumber<Int64>(), field));
+        case TypeIndex::Time64:
+            return dumpValue(getTimeValueInMicroseconds(field, type));
+        case TypeIndex::DateTime64:
+            return dumpValue(field.safeGet<Decimal64>().getValue().value);
+        case TypeIndex::String:
+        {
+            auto value = field.safeGet<String>();
+            std::vector<uint8_t> bytes;
+            for (auto elem : value)
+                bytes.push_back(elem);
+            return bytes;
+        }
+        case TypeIndex::Float64:
+            return dumpValue(field.safeGet<Float64>());
+        case TypeIndex::Float32:
+            return dumpValue(field.safeGet<Float32>());
+        default:
+        {
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Can not dump such stats");
+        }
+    }
+}
+
+bool canWriteStatistics(
+    const std::vector<std::pair<size_t, Field>> & statistics,
+    const std::unordered_map<size_t, size_t> & field_id_to_column_index,
+    SharedHeader sample_block)
+{
+    if (statistics.empty())
+        return false;
+
+    for (const auto & [field_id, stat] : statistics)
+    {
+        auto type = sample_block->getDataTypes()[field_id_to_column_index.at(field_id)];
+        if (!canDumpIcebergStats(stat, type))
+            return false;
+    }
+    return true;
+}
+
+}
+
+String getIcebergExportPartSidecarStoragePath(const String & data_file_storage_path)
+{
+    static constexpr auto postfix = "_clickhouse_export_part_sidecar.avro";
+    auto dot_pos = data_file_storage_path.rfind('.');
+    auto slash_pos = data_file_storage_path.rfind('/');
+    if (dot_pos != String::npos && (slash_pos == String::npos || dot_pos > slash_pos))
+        return data_file_storage_path.substr(0, dot_pos) + postfix;
+    return data_file_storage_path + postfix;
+}
+>>>>>>> 2e1280e22675 (Merge pull request #2369 from Altinity/feature/antalya-26.8/pr-2129)
 
 String removeEscapedSlashes(const String & json_str)
 {
@@ -239,8 +502,80 @@ static void checkFieldIdsKept(
             checkFieldIdsKept(map.getValueType(), path + ".value", planned_field_ids, current_field_ids);
             break;
         }
+<<<<<<< HEAD
         default:
             break;
+=======
+    }
+
+    Poco::JSON::Array::Ptr partition_fields = new Poco::JSON::Array;
+
+    /// Types that need a `logicalType` annotation (Time/Time64 -> "time-micros") are
+    /// written as `{"type": T, "logicalType": ...}`. The annotation must decorate the
+    /// concrete Avro type, so for a Nullable partition column it goes inside the
+    /// `["null", T]` union branch, not on the union itself (an annotated union is not
+    /// a valid Avro schema and makes the manifest schema fail to compile).
+    auto make_annotated_type = [](DataTypePtr type, Int32 type_field_id) -> Poco::Dynamic::Var
+    {
+        auto logical_type = getAvroLogicalType(type);
+        if (logical_type.isEmpty())
+            return getAvroType(type, type_field_id);
+
+        Poco::JSON::Object::Ptr type_field = new Poco::JSON::Object;
+        type_field->set(Iceberg::f_type, getAvroType(type, type_field_id));
+        type_field->set(Iceberg::f_logicalType, logical_type);
+        return type_field;
+    };
+
+    for (size_t i = 0; i < partition_columns.size(); ++i)
+    {
+        Int32 field_id = spec_has_all_ids
+            ? partition_spec_fields->getObject(static_cast<UInt32>(i))->getValue<Int32>(Iceberg::f_field_id)
+            : static_cast<Int32>(1000 + i);
+
+        Poco::JSON::Object::Ptr field = new Poco::JSON::Object;
+        field->set(Iceberg::f_field_id, field_id);
+        field->set(Iceberg::f_name, partition_columns[i]);
+        if (partition_types[i]->isNullable())
+        {
+            Poco::JSON::Array::Ptr union_array = new Poco::JSON::Array;
+            union_array->add("null");
+            union_array->add(make_annotated_type(removeNullable(partition_types[i]), field_id));
+            field->set(Iceberg::f_type, union_array);
+        }
+        else
+            field->set(Iceberg::f_type, make_annotated_type(partition_types[i], field_id));
+        partition_fields->add(field);
+    }
+
+    std::string json_representation = stringifyJSON(partition_fields);
+
+    std::string from = "#";
+    size_t start_pos = schema.find(from);
+    if (start_pos != std::string::npos)
+    {
+        schema.replace(start_pos, from.size(), json_representation);
+    }
+}
+
+namespace
+{
+void setVersionedField(avro::GenericRecord & rec, const auto & value, const String & field_name)
+{
+    size_t field_index = rec.fieldIndex(field_name);
+    const avro::NodePtr & field_schema = rec.schema()->leafAt(static_cast<UInt32>(field_index));
+
+    if (field_schema->type() == avro::AVRO_UNION)
+    {
+        avro::GenericUnion field(field_schema);
+        field.selectBranch(1);
+        field.datum() = avro::GenericDatum(value);
+        rec.fieldAt(field_index) = avro::GenericDatum(field_schema, field);
+    }
+    else
+    {
+        rec.fieldAt(field_index) = avro::GenericDatum(value);
+>>>>>>> 2e1280e22675 (Merge pull request #2369 from Altinity/feature/antalya-26.8/pr-2129)
     }
 }
 
@@ -277,6 +612,7 @@ static void addInsertedFileEntries(
             byte_counts.size(),
             statistics.size());
 
+<<<<<<< HEAD
     for (size_t i = 0; i < files.size(); ++i)
         manifest.addEntry(Iceberg::ManifestEntry{
             .path = files[i],
@@ -285,6 +621,322 @@ static void addInsertedFileEntries(
             .partition_value = partition_value,
             .sort_order_id = sort_order_id,
             .statistics = statistics[i].get()});
+=======
+    chassert(
+        data_file_formats.empty() || data_file_formats.size() == data_file_names.size(),
+        "data_file_formats size does not match number of data files");
+    chassert(
+        per_file_statistics.empty() || per_file_statistics.size() == data_file_names.size(),
+        "per_file_statistics size does not match number of data files");
+    chassert(
+        data_file_sort_order_ids.empty() || data_file_sort_order_ids.size() == data_file_names.size(),
+        "data_file_sort_order_ids size does not match number of data files");
+    chassert(
+        per_file_entry_lineage.empty() || per_file_entry_lineage.size() == data_file_names.size(),
+        "per_file_entry_lineage size does not match number of data files");
+
+    /// The value and type tuples must have exactly one entry per partition column;
+    if (partition_values.size() != partition_columns.size() || partition_types.size() != partition_columns.size())
+        throw Exception(
+            ErrorCodes::LOGICAL_ERROR,
+            "Iceberg manifest partition arity mismatch: {} partition columns but {} values and {} types",
+            partition_columns.size(),
+            partition_values.size(),
+            partition_types.size());
+
+    Int32 version = metadata->getValue<Int32>(Iceberg::f_format_version);
+    String schema_representation;
+    if (version == 1)
+        schema_representation = manifest_entry_v1_schema;
+    else if (version == 2 || version == 3)
+        schema_representation = manifest_entry_v2_schema;
+    else
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Unsupported iceberg format-version {}", version);
+
+    extendSchemaForPartitions(schema_representation, partition_columns, partition_types, partition_spec->getArray(Iceberg::f_fields));
+    auto schema = avro::compileJsonSchemaFromString(schema_representation);
+
+    const avro::NodePtr & root_schema = schema.root(); // NOLINT
+
+    if (root_schema->type() != avro::AVRO_RECORD)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Iceberg manifest file schema must be record");
+
+    Poco::JSON::Object::Ptr schema_object_to_write = schema_to_serialize ? schema_to_serialize : getCurrentSchema(metadata);
+    std::string json_representation = stringifyJSON(schema_object_to_write, 4);
+
+    auto adapter = std::make_unique<OutputStreamWriteBufferAdapter>(buf);
+    avro::DataFileWriter<avro::GenericDatum> writer(std::move(adapter), schema);
+    /// avro-cpp's compiled schema loses the Iceberg field-id/element-id attributes; write the
+    /// original id-carrying JSON as the avro.schema header so external readers can plan a scan.
+    writer.setMetadata(Iceberg::f_avro_schema, schema_representation);
+    writer.setMetadata(Iceberg::f_schema, json_representation);
+    writer.setMetadata(Iceberg::f_format_version, std::to_string(version));
+
+    writer.setMetadata(Iceberg::f_partition_spec, stringifyJSON(partition_spec->getArray(Iceberg::f_fields)));
+    writer.setMetadata(Iceberg::f_partition_spec_id, std::to_string(partition_spec_id));
+    writer.setMetadata(Iceberg::f_format_version, std::to_string(version));
+    for (size_t file_idx = 0; file_idx < data_file_names.size(); ++file_idx)
+    {
+        const auto & data_file_name = data_file_names[file_idx];
+        avro::GenericDatum manifest_datum(root_schema);
+        avro::GenericRecord & manifest = manifest_datum.value<avro::GenericRecord>();
+
+        /// A metadata-only rewrite (non-empty per_file_entry_lineage) writes each entry as EXISTING, keeping the snapshot-id and sequence number that originally added the file rather than re-stamping it as ADDED.
+        const DataFileEntryLineage * entry_lineage
+            = per_file_entry_lineage.empty() ? nullptr : &per_file_entry_lineage[file_idx];
+
+        manifest.field(Iceberg::f_status)
+            = avro::GenericDatum(entry_lineage ? static_cast<Int32>(ManifestEntryStatus::EXISTING)
+                                               : static_cast<Int32>(ManifestEntryStatus::ADDED));
+        Int64 snapshot_id = (entry_lineage && entry_lineage->added_snapshot_id)
+            ? *entry_lineage->added_snapshot_id
+            : user_defined_snapshot_id.value_or(new_snapshot->getValue<Int64>(Iceberg::f_metadata_snapshot_id));
+
+        setVersionedField(manifest, snapshot_id, Iceberg::f_snapshot_id);
+
+        if (version > 1)
+        {
+            Int64 sequence_number = (entry_lineage && entry_lineage->sequence_number)
+                ? *entry_lineage->sequence_number
+                : user_defined_sequence_number.value_or(new_snapshot->getValue<Int64>(Iceberg::f_metadata_sequence_number));
+
+            /// A manifest-only rewrite preserves the source entry's `file_sequence_number`, which can differ from the data
+            /// `sequence_number`; for a genuinely new file there is no lineage and it equals the data sequence number.
+            Int64 file_sequence_number = (entry_lineage && entry_lineage->file_sequence_number)
+                ? *entry_lineage->file_sequence_number
+                : sequence_number;
+
+            setVersionedField(manifest, sequence_number, Iceberg::f_sequence_number);
+            setVersionedField(manifest, file_sequence_number, Iceberg::f_file_sequence_number);
+        }
+        avro::GenericRecord & data_file = manifest.field(Iceberg::f_data_file).value<avro::GenericRecord>();
+        if (version > 1)
+            data_file.field(Iceberg::f_content) = avro::GenericDatum(static_cast<Int32>(content_type));
+        data_file.field(Iceberg::f_file_path) = avro::GenericDatum(data_file_name.serialize());
+        data_file.field(Iceberg::f_file_format)
+            = avro::GenericDatum(data_file_formats.empty() ? format : data_file_formats[file_idx]);
+
+        /// When per-file statistics were supplied, this entry describes only its own data file; the shared
+        /// `data_file_statistics` accumulator covers every file of the manifest and is the fallback.
+        /// Independent of `per_file_statistics` below, which carries pre-serialized bytes over verbatim.
+        const DataFileStatistics * effective_statistics
+            = per_file_fresh_statistics ? (*per_file_fresh_statistics)[file_idx]
+                                        : (data_file_statistics ? &*data_file_statistics : nullptr);
+
+        /// Writes (field-id, value) pairs into the union-typed `field_name` array of the data_file record.
+        auto set_fields = [&]<typename K, typename T, typename U>(
+                              const std::vector<std::pair<K, T>> & statistics, const std::string & field_name, U && dump_function)
+        {
+            auto & data_file_record = data_file.field(field_name);
+            data_file_record.selectBranch(1);
+            auto & record_values = data_file_record.value<avro::GenericArray>();
+            auto schema_element = record_values.schema()->leafAt(0);
+            for (const auto & [field_id, value] : statistics)
+            {
+                avro::GenericDatum record_datum(schema_element);
+                auto & record = record_datum.value<avro::GenericRecord>();
+                record.field(Iceberg::f_key) = static_cast<Int32>(field_id);
+                record.field(Iceberg::f_value) = dump_function(field_id, value);
+                record_values.value().push_back(record_datum);
+            }
+        };
+
+        /// Export path: per-file serialized stats override everything (record count, file size,
+        /// and all column statistics).  Existing insert/mutation paths use the branches below.
+        if (!per_file_stats.empty() && file_idx < per_file_stats.size())
+        {
+            const auto & pf = per_file_stats[file_idx];
+
+            auto write_long_map = [&](const std::vector<std::pair<Int32, Int64>> & entries, const String & field_name)
+            {
+                if (entries.empty())
+                    return;
+                auto & field = data_file.field(field_name);
+                field.selectBranch(1);
+                auto & arr = field.value<avro::GenericArray>();
+                auto schema_element = arr.schema()->leafAt(0);
+                for (const auto & [k, v] : entries)
+                {
+                    avro::GenericDatum item(schema_element);
+                    auto & item_rec = item.value<avro::GenericRecord>();
+                    item_rec.field(Iceberg::f_key) = avro::GenericDatum(k);
+                    item_rec.field(Iceberg::f_value) = avro::GenericDatum(v);
+                    arr.value().push_back(item);
+                }
+            };
+
+            auto write_bytes_map = [&](const std::vector<std::pair<Int32, std::vector<uint8_t>>> & entries, const String & field_name)
+            {
+                if (entries.empty())
+                    return;
+                auto & field = data_file.field(field_name);
+                field.selectBranch(1);
+                auto & arr = field.value<avro::GenericArray>();
+                auto schema_element = arr.schema()->leafAt(0);
+                for (const auto & [k, v] : entries)
+                {
+                    avro::GenericDatum item(schema_element);
+                    auto & item_rec = item.value<avro::GenericRecord>();
+                    item_rec.field(Iceberg::f_key) = avro::GenericDatum(k);
+                    item_rec.field(Iceberg::f_value) = avro::GenericDatum(v);
+                    arr.value().push_back(item);
+                }
+            };
+
+            write_long_map(pf.column_sizes, Iceberg::f_column_sizes);
+            write_long_map(pf.null_value_counts, Iceberg::f_null_value_counts);
+            write_bytes_map(pf.lower_bounds, Iceberg::f_lower_bounds);
+            write_bytes_map(pf.upper_bounds, Iceberg::f_upper_bounds);
+
+            data_file.field(Iceberg::f_record_count) = avro::GenericDatum(pf.record_count);
+            data_file.field(Iceberg::f_file_size_in_bytes) = avro::GenericDatum(pf.file_size_in_bytes);
+        }
+        else
+        {
+            if (!per_file_statistics.empty())
+            {
+                /// Manifest-only rewrite: carry over the source file's column stats verbatim.
+                const auto & stats = per_file_statistics[file_idx];
+                /// Bounds are raw bytes; convert to std::vector<uint8_t> to produce an Avro `bytes` datum.
+                auto to_bytes = [](Int32, const String & value)
+                { return std::vector<uint8_t>(value.begin(), value.end()); };
+                set_fields(stats.column_sizes, Iceberg::f_column_sizes, [](Int32, Int64 value) { return value; });
+                set_fields(stats.value_counts, Iceberg::f_value_counts, [](Int32, Int64 value) { return value; });
+                set_fields(stats.null_value_counts, Iceberg::f_null_value_counts, [](Int32, Int64 value) { return value; });
+                set_fields(stats.lower_bounds, Iceberg::f_lower_bounds, to_bytes);
+                set_fields(stats.upper_bounds, Iceberg::f_upper_bounds, to_bytes);
+            }
+            else if (effective_statistics)
+            {
+                auto statistics = effective_statistics->getColumnSizes();
+                set_fields(statistics, Iceberg::f_column_sizes, [](size_t, size_t value) { return static_cast<Int64>(value); });
+
+                statistics = effective_statistics->getNullCounts();
+                set_fields(statistics, Iceberg::f_null_value_counts, [](size_t, size_t value) { return static_cast<Int64>(value); });
+
+                std::unordered_map<size_t, size_t> field_id_to_column_index;
+                auto field_ids = effective_statistics->getFieldIds();
+                for (size_t i = 0; i < field_ids.size(); ++i)
+                    field_id_to_column_index[field_ids[i]] = i;
+
+                auto dump_fields = [&](size_t field_id, Field value)
+                { return dumpFieldToBytes(value, sample_block->getDataTypes()[field_id_to_column_index.at(field_id)]); };
+
+                auto lower_statistics = effective_statistics->getLowerBounds();
+                if (canWriteStatistics(lower_statistics, field_id_to_column_index, sample_block))
+                {
+                    set_fields(lower_statistics, Iceberg::f_lower_bounds, dump_fields);
+                }
+                auto upper_statistics = effective_statistics->getUpperBounds();
+                if (canWriteStatistics(upper_statistics, field_id_to_column_index, sample_block))
+                {
+                    set_fields(upper_statistics, Iceberg::f_upper_bounds, dump_fields);
+                }
+            }
+
+            data_file.field(Iceberg::f_record_count) = avro::GenericDatum(static_cast<Int64>(data_file_row_counts[file_idx]));
+            data_file.field(Iceberg::f_file_size_in_bytes) = avro::GenericDatum(static_cast<Int64>(data_file_byte_counts[file_idx]));
+        }
+
+        /// Preserve the source file's sort_order_id.
+        if (!data_file_sort_order_ids.empty() && data_file_sort_order_ids[file_idx].has_value())
+        {
+            auto & sort_order_field = data_file.field(Iceberg::f_sort_order_id);
+            sort_order_field.selectBranch(1);
+            sort_order_field.value<Int32>() = *data_file_sort_order_ids[file_idx];
+        }
+
+        avro::GenericRecord & partition_record = data_file.field("partition").value<avro::GenericRecord>();
+        for (size_t i = 0; i < partition_columns.size(); ++i)
+        {
+            size_t field_index = 0;
+            if (!partition_record.schema()->nameIndex(partition_columns[i], field_index))
+                throw Exception(
+                    ErrorCodes::LOGICAL_ERROR,
+                    "Partition field {} not found in manifest schema",
+                    partition_columns[i]);
+
+            const avro::NodePtr & field_schema = partition_record.schema()->leafAt(static_cast<UInt32>(field_index));
+
+            /// Build the Avro datum holding the partition value; throws on an unsupported type.
+            auto make_value_datum = [&](const avro::NodePtr & value_schema) -> avro::GenericDatum
+            {
+                auto partition_time_type = getTimeTypeOrNull(partition_types[i]);
+                if (partition_time_type)
+                    return avro::GenericDatum(getTimeValueInMicroseconds(partition_values[i], partition_types[i]));
+
+                /// Decimals are dispatched on the column type rather than on the `Field` type, because
+                /// `DateTime64` also lives in a `DecimalField` while Iceberg writes it as a plain `long`.
+                switch (removeNullable(partition_types[i])->getTypeId())
+                {
+                    case TypeIndex::Decimal32:
+                        return makeDecimalFixedDatum<Decimal32>(partition_values[i], value_schema);
+                    case TypeIndex::Decimal64:
+                        return makeDecimalFixedDatum<Decimal64>(partition_values[i], value_schema);
+                    case TypeIndex::Decimal128:
+                        return makeDecimalFixedDatum<Decimal128>(partition_values[i], value_schema);
+                    case TypeIndex::Decimal256:
+                        return makeDecimalFixedDatum<Decimal256>(partition_values[i], value_schema);
+                    default:
+                        break;
+                }
+
+                switch (partition_values[i].getType())
+                {
+                    case Field::Types::Int64:
+                    case Field::Types::UInt64:
+                        return avro::GenericDatum(partition_values[i].safeGet<Int64>());
+                    case Field::Types::String:
+                        return avro::GenericDatum(partition_values[i].safeGet<String>());
+                    case Field::Types::Float64:
+                        return avro::GenericDatum(partition_values[i].safeGet<Float64>());
+                    case Field::Types::Decimal32:
+                        return avro::GenericDatum(partition_values[i].safeGet<Decimal32>().getValue());
+                    case Field::Types::Decimal64:
+                        return avro::GenericDatum(partition_values[i].safeGet<Decimal64>().getValue());
+                    default:
+                        throw Exception(
+                            ErrorCodes::BAD_ARGUMENTS,
+                            "Unsupported type to write into avro file {}",
+                            partition_values[i].getType());
+                }
+            };
+
+            const bool is_nullable_partition = partition_types[i]->isNullable();
+            const bool is_null_value = partition_values[i].getType() == Field::Types::Null;
+
+            if (is_nullable_partition)
+            {
+                /// Nullable partition columns are Avro `["null", T]` unions: NULL is branch 0, a value is branch 1.
+                const avro::NodePtr & union_schema = field_schema;
+
+                avro::GenericUnion union_field(union_schema);
+                if (is_null_value)
+                {
+                    union_field.selectBranch(0);
+                }
+                else
+                {
+                    union_field.selectBranch(1);
+                    union_field.datum() = make_value_datum(union_schema->leafAt(1));
+                }
+                partition_record.field(partition_columns[i]) = avro::GenericDatum(union_schema, union_field);
+            }
+            else
+            {
+                if (is_null_value)
+                    throw Exception(
+                        ErrorCodes::LOGICAL_ERROR,
+                        "Got NULL partition value for non-nullable partition column {}",
+                        partition_columns[i]);
+                partition_record.field(partition_columns[i]) = make_value_datum(field_schema);
+            }
+        }
+
+        writer.write(manifest_datum);
+    }
+    writer.close();
+>>>>>>> 2e1280e22675 (Merge pull request #2369 from Altinity/feature/antalya-26.8/pr-2129)
 }
 
 /// Drops the key columns `sortBlockByKeyDescription` appended after the first `num_columns`.
