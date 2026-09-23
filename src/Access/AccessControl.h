@@ -51,7 +51,11 @@ class SettingsProfilesCache;
 class SettingsProfileElements;
 class ClientInfo;
 class ExternalAuthenticators;
+<<<<<<< HEAD
 class OneTimePasswordUsageTracker;
+=======
+struct ConnectionTimeouts;
+>>>>>>> 481bb381f738 (Merge pull request #2377 from Altinity/feature/antalya-26.8/pr-2140)
 struct Settings;
 
 
@@ -94,6 +98,8 @@ public:
 
     /// Adds LDAPAccessStorage which allows querying remote LDAP server for user info.
     void addLDAPStorage(const String & storage_name_, const Poco::Util::AbstractConfiguration & config_, const String & prefix_);
+
+    void addTokenStorage(const String & storage_name_, const Poco::Util::AbstractConfiguration & config_, const String & prefix_);
 
     void addReplicatedStorage(const String & storage_name,
                               const String & zookeeper_path,
@@ -143,10 +149,14 @@ public:
     /// Makes a backup of access entities.
     void restoreFromBackup(RestorerFromBackup & restorer, const String & data_path_in_backup) override;
 
+<<<<<<< HEAD
     /// Returns the storage `restoreFromBackup` restores access entities into.
     StoragePtr getStorageForRestore();
 
     void setExternalAuthenticatorsConfig(const Poco::Util::AbstractConfiguration & config);
+=======
+    void setExternalAuthenticatorsConfig(const Poco::Util::AbstractConfiguration & config, const ConnectionTimeouts & token_http_timeouts);
+>>>>>>> 481bb381f738 (Merge pull request #2377 from Altinity/feature/antalya-26.8/pr-2140)
 
     /// Sets the default profile's name.
     /// The default profile's settings are always applied before any other profile's.
@@ -330,6 +340,10 @@ public:
     bool getAllowPrivatePreviewTierSettings() const;
     bool getAllowBetaTierSettings() const;
 
+    /// Controls whether token-based auth is enabled.
+    void setTokenAuthEnabled(bool enable);
+    bool isTokenAuthEnabled() const;
+
 private:
     class ContextAccessCache;
     class CustomSettingsPrefixes;
@@ -400,7 +414,11 @@ private:
     std::atomic_bool enable_user_name_access_type = true;
     std::atomic_bool enable_read_write_grants = false;
     std::atomic_bool allow_impersonate_user = false;
+<<<<<<< HEAD
     std::atomic_bool readonly_restricts_set_role = false;
+=======
+    std::atomic_bool enable_token_auth = true;
+>>>>>>> 481bb381f738 (Merge pull request #2377 from Altinity/feature/antalya-26.8/pr-2140)
 };
 
 }

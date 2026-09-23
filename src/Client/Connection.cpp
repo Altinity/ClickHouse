@@ -99,6 +99,9 @@ namespace ErrorCodes
     extern const int LOGICAL_ERROR;
     extern const int NOT_IMPLEMENTED;
     extern const int TOO_LARGE_ARRAY_SIZE;
+#if USE_JWT_CPP && USE_SSL
+    extern const int AUTHENTICATION_FAILED;
+#endif
 }
 
 Connection::~Connection()
@@ -328,8 +331,27 @@ void Connection::connect(const ConnectionTimeouts & timeouts)
             && message.contains(current_resolved_address->toString());
     };
 
+#if USE_JWT_CPP && USE_SSL
+    /// Skip fetch when current JWT is still usable; opaque tokens and JWTs without
+    /// a usable `exp` claim are refreshed reactively on rejection below.
+    if (jwt_provider && jwt.empty())
+    {
+        jwt = jwt_provider->getJWT();
+    }
+    else if (jwt_provider && JWTProvider::isJWT(jwt))
+    {
+        const Poco::Timestamp expiry = JWTProvider::getJwtExpiry(jwt);
+        const Poco::Timestamp refresh_threshold = Poco::Timestamp() + Poco::Timespan(30, 0);
+        if (expiry > Poco::Timestamp(0) && expiry < refresh_threshold)
+            jwt = jwt_provider->getJWT();
+    }
+
+    bool jwt_retried_on_rejection = false;
+#endif
+
     ProfileEvents::increment(ProfileEvents::DistributedConnectionConnectCount);
 
+<<<<<<< HEAD
     /// Remove the possibly stale entries from the DNS cache. The local `bind_host` too: a client
     /// program has no `DNSCacheUpdater`, so a cached source address that is no longer assigned to
     /// this host would otherwise fail every bind until the process is restarted.
@@ -340,6 +362,11 @@ void Connection::connect(const ConnectionTimeouts & timeouts)
             DNSResolver::instance().removeHostFromCache(bind_host);
     };
 
+=======
+#if USE_JWT_CPP && USE_SSL
+retry_handshake_with_fresh_jwt:
+#endif
+>>>>>>> 481bb381f738 (Merge pull request #2377 from Altinity/feature/antalya-26.8/pr-2140)
     try
     {
         LOG_TRACE(log_wrapper.get(), "Connecting. Database: {}. User: {}{}{}. Bind_Host: {}",
@@ -468,6 +495,23 @@ void Connection::connect(const ConnectionTimeouts & timeouts)
             e.addMessage("({})", getDescription(/*with_extra*/ true));
         throw;
     }
+#if USE_JWT_CPP && USE_SSL
+    catch (DB::Exception & e)
+    {
+        disconnect();
+
+        if (e.code() == ErrorCodes::AUTHENTICATION_FAILED && jwt_provider && !jwt_retried_on_rejection)
+        {
+            LOG_DEBUG(log_wrapper.get(),
+                "Server rejected JWT during handshake, fetching a fresh token and retrying once");
+            jwt_retried_on_rejection = true;
+            jwt = jwt_provider->getJWT();
+            goto retry_handshake_with_fresh_jwt;
+        }
+
+        throw;
+    }
+#endif
     catch (Poco::Net::NetException & e)
     {
         disconnect();
@@ -1050,6 +1094,7 @@ void Connection::reconnectIfNeeded(const ConnectionTimeouts & timeouts)
     reconnectIfNeededImpl(timeouts, /*reconnect_allowed=*/ true);
 }
 
+<<<<<<< HEAD
 void Connection::reconnectIfNeededImpl(const ConnectionTimeouts & timeouts, bool reconnect_allowed)
 {
 #if USE_JWT_CPP && USE_SSL
@@ -1127,6 +1172,10 @@ void Connection::sendQuery(
     }
 
     reconnectIfNeededImpl(timeouts, reconnect_in_send_query_allowed);
+=======
+    if (!connected)
+        connect(timeouts);
+>>>>>>> 481bb381f738 (Merge pull request #2377 from Altinity/feature/antalya-26.8/pr-2140)
 
     /// Query is not executed within sendQuery() function.
     ///

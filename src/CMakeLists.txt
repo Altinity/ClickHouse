@@ -796,9 +796,22 @@ target_link_libraries(
         clickhouse_common_io
 )
 
+<<<<<<< HEAD
 if (TARGET ch_contrib::jwt-cpp)
     target_link_libraries(clickhouse_common_io PUBLIC ch_contrib::jwt-cpp)
 endif()
+=======
+if (TARGET ch_contrib::mongocxx)
+    target_link_libraries(
+        dbms
+        PUBLIC
+            ch_contrib::libbson
+            ch_contrib::libmongoc
+            ch_contrib::bsoncxx
+            ch_contrib::mongocxx
+    )
+endif ()
+>>>>>>> 481bb381f738 (Merge pull request #2377 from Altinity/feature/antalya-26.8/pr-2140)
 
 if (TARGET ch::mysqlxx)
     target_link_libraries(dbms PUBLIC ch::mysqlxx)
@@ -1150,6 +1163,7 @@ if (ENABLE_TESTS)
     endif()
 endif ()
 
+<<<<<<< HEAD
 if (ENABLE_TESTS)
     get_property(wyrd_tests_sources GLOBAL PROPERTY CLICKHOUSE_WYRD_TESTS_SOURCES)
     clickhouse_add_executable(unit_tests_wyrd ${wyrd_tests_sources})
@@ -1165,3 +1179,5 @@ endif ()
 if (TARGET ch_contrib::jwt-cpp)
     add_object_library(clickhouse_client_jwt Client/jwt)
 endif()
+=======
+>>>>>>> 481bb381f738 (Merge pull request #2377 from Altinity/feature/antalya-26.8/pr-2140)

@@ -85,10 +85,18 @@ public:
     [[nodiscard]] time_t getValidUntil() const { return valid_until; }
     void setValidUntil(time_t valid_until_) { valid_until = valid_until_; }
 
+<<<<<<< HEAD
     /// If not empty, the access rights of a user authenticated with this method
     /// are limited to the intersection with these elements (the GRANTS clause).
     [[nodiscard]] const AccessRightsElements & getGrants() const { return grants; }
     void setGrants(AccessRightsElements grants_) { grants = std::move(grants_); }
+=======
+    const String & getJWTClaims() const { return jwt_claims; }
+    void setJWTClaims(const String & jwt_claims_) { jwt_claims = jwt_claims_; }
+
+    const String & getTokenProcessorName() const { return token_processor_name; }
+    void setTokenProcessorName(const String & token_processor_name_) { token_processor_name = token_processor_name_; }
+>>>>>>> 481bb381f738 (Merge pull request #2377 from Altinity/feature/antalya-26.8/pr-2140)
 
     friend bool operator ==(const AuthenticationData & lhs, const AuthenticationData & rhs);
     friend bool operator !=(const AuthenticationData & lhs, const AuthenticationData & rhs) { return !(lhs == rhs); }
@@ -140,7 +148,12 @@ private:
     String http_auth_server_name;
     HTTPAuthenticationScheme http_auth_scheme = HTTPAuthenticationScheme::BASIC;
     time_t valid_until = 0;
+<<<<<<< HEAD
     AccessRightsElements grants;
+=======
+    String jwt_claims;
+    String token_processor_name;
+>>>>>>> 481bb381f738 (Merge pull request #2377 from Altinity/feature/antalya-26.8/pr-2140)
 };
 
 }
