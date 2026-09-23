@@ -86,6 +86,7 @@ def started_cluster():
                 "configs/s3_retry.xml",
                 "configs/sync_insert.xml",
                 "configs/allow_server_credentials.xml",
+                "configs/lock_object_storage_task_distribution_ms.xml",
             ],
         )
         cluster.add_instance(
@@ -193,6 +194,7 @@ def started_cluster():
                 "configs/s3_retry.xml",
                 "configs/process_archives_as_whole_with_cluster.xml",
                 "configs/sync_insert.xml",
+                "configs/lock_object_storage_task_distribution_ms.xml",
             ],
         )
         cluster.add_instance(

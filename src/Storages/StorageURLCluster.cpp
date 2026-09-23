@@ -132,8 +132,12 @@ void StorageURLCluster::updateQueryToSendIfNeeded(
     ASTPtr & query,
     const StorageSnapshotPtr & storage_snapshot,
     const ContextPtr & context,
+<<<<<<< HEAD
     const String & target_cluster_name,
     bool add_structure_and_format)
+=======
+    bool /*make_cluster_function*/)
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 {
     auto * table_function = extractTableFunctionFromSelectQuery(query);
     if (!table_function)
@@ -172,9 +176,9 @@ void StorageURLCluster::updateQueryToSendIfNeeded(
     }
 }
 
-RemoteQueryExecutor::Extension StorageURLCluster::getTaskIteratorExtension(
-    const ActionsDAG::Node * predicate, const ActionsDAG * /* filter */, const ContextPtr & context, ClusterPtr, StorageMetadataPtr metadata) const
+class UrlTaskIterator : public TaskIterator
 {
+<<<<<<< HEAD
     checkWriteAccessIfErrorsAreRecorded(context);
     const size_t max_addresses = context->getSettingsRef()[Setting::glob_expansion_max_elements];
     const bool with_globs = urlWithGlobs(uri);
@@ -187,8 +191,22 @@ RemoteQueryExecutor::Extension StorageURLCluster::getTaskIteratorExtension(
     /// iterator counts the options of every task as it generates it, before the `_path` / `_file` filter:
     /// `{1,2}{1|2}` is four addresses, not two tasks of two addresses each.
     auto next_callback = [iter = std::move(iterator), context](size_t, const std::atomic_bool &) mutable -> ClusterFunctionReadTaskResponsePtr
+=======
+public:
+    UrlTaskIterator(const String & uri,
+        size_t max_addresses,
+        const ActionsDAG::Node * predicate,
+        const NamesAndTypesList & virtual_columns,
+        const NamesAndTypesList & hive_partition_columns_to_read_from_file_path,
+        const ContextPtr & context)
+        : iterator(uri, max_addresses, predicate, virtual_columns, hive_partition_columns_to_read_from_file_path, context) {}
+
+    ~UrlTaskIterator() override = default;
+
+    ClusterFunctionReadTaskResponsePtr operator()(size_t /* number_of_current_replica */) const override
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     {
-        auto url = iter->next();
+        auto url = iterator.next();
         if (url.empty())
             return std::make_shared<ClusterFunctionReadTaskResponse>();
 
@@ -201,8 +219,23 @@ RemoteQueryExecutor::Extension StorageURLCluster::getTaskIteratorExtension(
         }
 
         return std::make_shared<ClusterFunctionReadTaskResponse>(std::move(url));
-    };
-    auto callback = std::make_shared<TaskIterator>(std::move(next_callback));
+    }
+
+private:
+    mutable StorageURLSource::DisclosedGlobIterator iterator;
+};
+
+RemoteQueryExecutor::Extension StorageURLCluster::getTaskIteratorExtension(
+    const ActionsDAG::Node * predicate, const ActionsDAG * /* filter */, const ContextPtr & context, ClusterPtr, StorageMetadataPtr metadata) const
+{
+    auto callback = std::make_shared<UrlTaskIterator>(
+        uri,
+        context->getSettingsRef()[Setting::glob_expansion_max_elements],
+        predicate,
+        metadata->virtuals.getSampleBlock(VirtualsKind::All, VirtualsMaterializationPlace::Reader).getNamesAndTypesList(),
+        getHivePartitionColumnsWithoutVirtuals(metadata),
+        context
+    );
     return RemoteQueryExecutor::Extension{.task_iterator = std::move(callback)};
 }
 

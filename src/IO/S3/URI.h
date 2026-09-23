@@ -63,10 +63,16 @@ struct URI
     static void validateGCSBucket(const std::string & bucket, const Poco::URI & uri);
     static void validateKey(const std::string & key, const Poco::URI & uri);
 
+<<<<<<< HEAD
     /// The URL with its scheme replaced by the `url_scheme_mappers` of the server (or the built-in ones), the way
     /// the constructor resolves it, e.g. `gs://bucket/key` -> `https://storage.googleapis.com/bucket/key`.
     /// Everything after the authority is kept verbatim. A URL with a scheme that has no mapper is returned as is.
     static std::string applySchemeMapper(const std::string & url);
+=======
+    /// Returns true if 'region' string is an AWS S3 region
+    /// https://docs.aws.amazon.com/general/latest/gr/s3.html
+    static bool isAWSRegion(std::string_view region);
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
 private:
     bool tryInitPathStyle();

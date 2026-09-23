@@ -25,7 +25,11 @@
 #include <Storages/ObjectStorage/DataLakes/Iceberg/IcebergMetadata.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/ManifestFile.h>
 #include <Storages/ObjectStorage/StorageObjectStorage.h>
+<<<<<<< HEAD
 #include <Storages/StorageProxy.h>
+=======
+#include <Storages/ObjectStorage/StorageObjectStorageCluster.h>
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 #include <Storages/VirtualColumnUtils.h>
 #include <Databases/IDatabase.h>
 
@@ -230,13 +234,38 @@ protected:
             if (!lock)
                 return false;
 
+<<<<<<< HEAD
             auto object_storage_table = castStorage<StorageObjectStorage>(storage, DeferredTable::Skip);
             if (!object_storage_table || !object_storage_table->isIcebergStorage())
+=======
+            /// Object storage tables created by the storage factory are `StorageObjectStorageCluster`
+            /// (it falls back to plain object storage reads when no cluster is configured), while some
+            /// code paths still produce a plain `StorageObjectStorage`. Handle both.
+            auto * object_storage_table = dynamic_cast<StorageObjectStorage *>(storage.get());
+            auto * object_storage_cluster_table = dynamic_cast<StorageObjectStorageCluster *>(storage.get());
+
+            if (object_storage_table)
+            {
+                if (!object_storage_table->isIcebergStorage())
+                    return false;
+            }
+            else if (object_storage_cluster_table)
+            {
+                if (!object_storage_cluster_table->isIcebergStorage())
+                    return false;
+            }
+            else
+            {
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
                 return false;
+            }
 
             try
             {
-                auto iceberg_metadata = std::dynamic_pointer_cast<IcebergMetadata>(object_storage_table->getExternalMetadata(context_copy));
+                auto external_metadata = object_storage_table
+                    ? object_storage_table->getExternalMetadata(context_copy)
+                    : object_storage_cluster_table->getExternalMetadata(context_copy);
+                auto iceberg_metadata = std::dynamic_pointer_cast<IcebergMetadata>(external_metadata);
                 if (!iceberg_metadata)
                     return false;
 

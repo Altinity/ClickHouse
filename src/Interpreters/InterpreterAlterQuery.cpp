@@ -1449,6 +1449,20 @@ AccessRightsElements InterpreterAlterQuery::getRequiredAccessForCommand(
                 required_access.emplace_back(AccessType::INSERT, database, table);
             break;
         }
+        case ASTAlterCommand::EXPORT_PART:
+        {
+            required_access.emplace_back(AccessType::ALTER_EXPORT_PART, database, table);
+            /// For table functions, access control is handled by the table function itself
+            if (!command.to_table_function)
+                required_access.emplace_back(AccessType::INSERT, command.to_database, command.to_table);
+            break;
+        }
+        case ASTAlterCommand::EXPORT_PARTITION:
+        {
+            required_access.emplace_back(AccessType::ALTER_EXPORT_PARTITION, database, table);
+            required_access.emplace_back(AccessType::INSERT, command.to_database, command.to_table);
+            break;
+        }
         case ASTAlterCommand::FETCH_PARTITION:
         {
             /// The source is a ZooKeeper path, it is checked in `StorageReplicatedMergeTree::fetchPartition`.

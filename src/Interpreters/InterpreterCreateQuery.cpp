@@ -3596,6 +3596,7 @@ bool InterpreterCreateQuery::doCreateTable(ASTCreateQuery & create,
         auto table_function = TableFunctionFactory::instance().get(
             table_function_ast, getContext(), isReplayedTableDefinition(mode, create, getContext()), /* creates_table = */ true);
 
+<<<<<<< HEAD
         /// Already checked in `getTablePropertiesAndNormalizeCreateQuery` when the structure was inferred
         /// from the function; a definition with an explicit column list skips that inference and is
         /// checked here.
@@ -3606,6 +3607,9 @@ bool InterpreterCreateQuery::doCreateTable(ASTCreateQuery & create,
         /// against `url_base`), see `ITableFunction::hasUnreplicatedTableDataOnDisk`.
         if (only_replicated_engine_allowed && table_function->hasUnreplicatedTableDataOnDisk())
             throwUnreplicatedTableDataNotAllowed();
+=======
+        table_function->validateUseToCreateTable();
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
         /// In case of CREATE AS table_function() query we should use global context
         /// in storage creation because there will be no query context on server startup

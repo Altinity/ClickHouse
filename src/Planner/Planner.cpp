@@ -54,7 +54,11 @@
 #include <Processors/QueryPlan/WindowStep.h>
 #include <Processors/QueryPlan/ReadFromRecursiveCTEStep.h>
 #include <Processors/QueryPlan/ReadFromQueryResultCacheStep.h>
+<<<<<<< HEAD
 #include <Processors/QueryPlan/Streaming/hasUnboundedStream.h>
+=======
+#include <Processors/QueryPlan/ObjectFilterStep.h>
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 #include <QueryPipeline/QueryPipelineBuilder.h>
 
 #include <Interpreters/ClusterProxy/executeQuery.h>
@@ -76,6 +80,11 @@
 #include <Storages/StorageMerge.h>
 #include <Storages/StorageProxy.h>
 #include <Storages/StorageView.h>
+<<<<<<< HEAD
+=======
+#include <Storages/ObjectStorage/StorageObjectStorageCluster.h>
+#include <Storages/IStorageCluster.h>
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
 #include <AggregateFunctions/IAggregateFunction.h>
 
@@ -155,6 +164,7 @@ namespace Setting
     extern const SettingsBool rewrite_intersect_except_distinct_to_join;
     extern const SettingsBool make_distributed_plan;
     extern const SettingsUInt64 query_plan_max_limit_for_top_k_optimization;
+    extern const SettingsBool use_hive_partitioning;
 }
 
 namespace ServerSetting
@@ -203,10 +213,36 @@ void checkStoragesSupportTransactions(const PlannerContextPtr & planner_context)
     }
 }
 
+<<<<<<< HEAD
 /// A query inside a transaction does not use parallel replicas: only this server has the transaction, and other replicas
 /// would read without its snapshot (`Context::canUseTaskBasedParallelReplicasImpl`). When parallel replicas are forced and
 /// the query reads a MergeTree table, which they would read, say why instead of executing it without them.
 void checkParallelReplicasInsideTransaction(const PlannerContextPtr & planner_context)
+=======
+}
+
+namespace
+{
+
+/** Storages can rely that filters that for storage will be available for analysis before
+  * getQueryProcessingStage method will be called.
+  *
+  * StorageDistributed skip unused shards optimization relies on this.
+  * Parallel replicas estimation relies on this too.
+  * StorageMerge common header calculation relies on this too.
+  *
+  * To collect filters that will be applied to specific table in case we have JOINs requires
+  * to run query plan optimization pipeline.
+  *
+  * Algorithm:
+  * 1. Replace all table expressions in query tree with dummy tables.
+  * 2. Build query plan.
+  * 3. Optimize query plan.
+  * 4. Extract filters from ReadFromDummy query plan steps from query plan leaf nodes.
+  */
+
+FiltersForTableExpressionMap collectFiltersForAnalysis(const QueryTreeNodePtr & query_tree, const TableExpressionNodes & table_nodes, const ContextPtr & query_context, const ActionsDAG * post_filter)
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 {
     const auto & query_context = planner_context->getQueryContext();
     if (!query_context->getCurrentTransaction() || !query_context->canUseParallelReplicasOnInitiatorIgnoringTransaction())
@@ -225,8 +261,165 @@ void checkParallelReplicasInsideTransaction(const PlannerContextPtr & planner_co
         throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
             "Parallel replicas are not supported inside a transaction: other replicas cannot read its snapshot");
 
+<<<<<<< HEAD
     LOG_DEBUG(getLogger("Planner"), "Parallel replicas are not used inside a transaction. Query will be executed without using them.");
+=======
+    for (const auto & table_expression : table_nodes)
+    {
+        auto * table_node = table_expression->as<TableNode>();
+        auto * table_function_node = table_expression->as<TableFunctionNode>();
+        if (!table_node && !table_function_node)
+            continue;
+
+        const auto & storage = table_node ? table_node->getStorage() : table_function_node->getStorage();
+        if (storage_requires_filter_collection(storage))
+        {
+            collect_filters = true;
+            break;
+        }
+        /// `Merge` is itself agnostic to shard skipping, but if any of the underlying
+        /// tables would itself trigger filter collection at the top level
+        /// (`Distributed`, `View`, `ObjectStorageCluster`, ...), the predicate from
+        /// above the `Merge` must still reach those storages via `query_info`.
+        /// The dummy-plan trick captures the WHERE clause for the `Merge` table
+        /// expression, which `StorageMerge` then forwards to each child storage.
+        if (const auto * storage_merge = typeid_cast<const StorageMerge *>(storage.get()))
+        {
+            if (storage_merge->hasChildTable(storage_requires_filter_collection))
+            {
+                collect_filters = true;
+                break;
+            }
+        }
+    }
+
+    if (!collect_filters)
+        return {};
+
+    ResultReplacementMap replacement_map;
+
+    auto updated_query_tree = replaceTableExpressionsWithDummyTables(query_tree, table_nodes, query_context, &replacement_map);
+    /// disable parallel replicas to collect filters
+    {
+        if (auto * query_node = updated_query_tree->as<QueryNode>())
+        {
+            auto new_context = Context::createCopy(query_node->getMutableContext());
+            new_context->setSetting("enable_parallel_replicas", false);
+            query_node->getMutableContext() = new_context;
+        }
+        else if (auto * union_node = updated_query_tree->as<UnionNode>())
+        {
+            auto new_context = Context::createCopy(union_node->getMutableContext());
+            new_context->setSetting("enable_parallel_replicas", false);
+            union_node->getMutableContext() = new_context;
+        }
+    }
+
+    std::unordered_map<const IStorage *, QueryTreeNodePtr> dummy_storage_to_table;
+
+    for (auto & [from_table_expression, dummy_table_expression] : replacement_map)
+    {
+        auto * dummy_storage = dummy_table_expression->as<TableNode &>().getStorage().get();
+        dummy_storage_to_table.emplace(dummy_storage, from_table_expression);
+    }
+
+    SelectQueryOptions select_query_options;
+    Planner planner(updated_query_tree, select_query_options);
+    planner.buildQueryPlanIfNeeded();
+
+    auto & result_query_plan = planner.getQueryPlan();
+
+    /// This part is needed to support "skip unused shards" for the View over Distributed.
+    /// When reading through a View, the outer WHERE clause is not visible to the inner query.
+    /// Inject it as a FilterStep on top of the dummy plan so that predicate-push-down works.
+    if (post_filter)
+    {
+        const auto & header = *result_query_plan.getCurrentHeader();
+        bool all_inputs_present = true;
+        for (const auto & input : post_filter->getInputs())
+        {
+            if (!header.has(input->result_name))
+            {
+                all_inputs_present = false;
+                break;
+            }
+            if (!input->result_type->equals(*header.getByName(input->result_name).type))
+            {
+                all_inputs_present = false;
+                break;
+            }
+        }
+
+        if (all_inputs_present)
+        {
+            auto filter_dag = post_filter->clone();
+            // filter_dag.appendInputsForUnusedColumns(header);
+            String filter_column_name = filter_dag.getOutputs().at(0)->result_name;
+            auto filter_step = std::make_unique<FilterStep>(
+                result_query_plan.getCurrentHeader(),
+                std::move(filter_dag),
+                filter_column_name,
+                true /* remove_filter_column */);
+            result_query_plan.addStep(std::move(filter_step));
+        }
+    }
+
+    QueryPlanOptimizationSettings optimization_settings(query_context);
+    optimization_settings.build_sets = false; // no need to build sets to collect filters
+    optimization_settings.materialize_ctes = false; // no need to materialize CTEs to collect filters
+    result_query_plan.optimize(optimization_settings);
+
+    FiltersForTableExpressionMap res;
+
+    std::vector<QueryPlan::Node *> nodes_to_process;
+    nodes_to_process.push_back(result_query_plan.getRootNode());
+
+    while (!nodes_to_process.empty())
+    {
+        const auto * node_to_process = nodes_to_process.back();
+        nodes_to_process.pop_back();
+        nodes_to_process.insert(nodes_to_process.end(), node_to_process->children.begin(), node_to_process->children.end());
+
+        auto * read_from_dummy = typeid_cast<ReadFromDummy *>(node_to_process->step.get());
+        if (!read_from_dummy)
+            continue;
+
+        if (auto filter_actions = read_from_dummy->detachFilterActionsDAG())
+        {
+            const auto & table_node = dummy_storage_to_table.at(&read_from_dummy->getStorage());
+            res[table_node] = FiltersForTableExpression{filter_actions, read_from_dummy->getPrewhereInfo()};
+        }
+    }
+
+    return res;
 }
+
+}
+
+FiltersForTableExpressionMap collectFiltersForAnalysis(const QueryTreeNodePtr & query_tree_node, const SelectQueryOptions & select_query_options, const ActionsDAG * post_filter)
+{
+    if (select_query_options.only_analyze)
+        return {};
+
+    auto * query_node = query_tree_node->as<QueryNode>();
+    auto * union_node = query_tree_node->as<UnionNode>();
+
+    if (!query_node && !union_node)
+        throw Exception(ErrorCodes::UNSUPPORTED_METHOD,
+            "Expected QUERY or UNION node. Actual {}",
+            query_tree_node->formatASTForErrorMessage());
+
+    auto context = query_node ? query_node->getContext() : union_node->getContext();
+
+    auto table_expressions_nodes
+        = extractTableExpressions(static_pointer_cast<ITableExpressionNode>(query_tree_node), false /* add_array_join */, true /* recursive */);
+
+    return collectFiltersForAnalysis(query_tree_node, table_expressions_nodes, context, post_filter);
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
+}
+
+namespace
+{
 
 /// Extend lifetime of query context, storages, and table locks
 void extendQueryContextAndStoragesLifetime(QueryPlan & query_plan, const PlannerContextPtr & planner_context)
@@ -247,6 +440,7 @@ void extendQueryContextAndStoragesLifetime(QueryPlan & query_plan, const Planner
     }
 }
 
+<<<<<<< HEAD
 /// The `GROUP BY` top-K heap (`enable_group_by_top_k_optimization`) and the shared kept-keys
 /// cutoff target the same `GROUP BY ... LIMIT n` shape and exclude each other: both top-K entry
 /// points (`applyTopKPushdownToPartialAggregation` and `tryOptimizeGroupByTopK`) bail out on
@@ -257,6 +451,292 @@ void extendQueryContextAndStoragesLifetime(QueryPlan & query_plan, const Planner
 /// does not apply to.
 /// Returns true when the heap would apply to this query and should be left in charge.
 bool preferGroupByTopKOverKeptKeysCutoff(const Settings & settings, UInt64 limit)
+=======
+/// The LIMIT/OFFSET expression value can be either UInt64 or Float64, negative or positive.
+std::tuple<UInt64, Float64, bool> getLimitOffsetValue(const ConstantNode & node)
+{
+    const IColumn & value = *node.getColumn();
+    const DataTypePtr & type = node.getResultType();
+
+    // First check if it is nonnegative limit since they are more common
+    if (ColumnPtr converted = convertColumnToTypeOrNull(value, type, std::make_shared<DataTypeUInt64>()))
+        return {converted->getUInt(0), 0, false};
+
+    if (ColumnPtr converted = convertColumnToTypeOrNull(value, type, std::make_shared<DataTypeInt64>()))
+    {
+        Int64 int_value = converted->getInt(0);
+
+        chassert(int_value < 0 && "nonnegative limit/offset values should be handled with UInt64");
+
+        const UInt64 magnitude = -static_cast<UInt64>(int_value);
+        return {magnitude, 0, true};
+    }
+
+    if (ColumnPtr converted = convertColumnToTypeOrNull(value, type, std::make_shared<DataTypeFloat64>()))
+        return {0, converted->getFloat64(0), false};
+
+    throw Exception(
+        ErrorCodes::INVALID_LIMIT_EXPRESSION,
+        "The value {} of LIMIT/OFFSET expression is not representable as UInt64 or Int64 or Float64 in the range (0, 1)",
+        applyVisitor(FieldVisitorToString(), node.getValue()));
+}
+
+class QueryAnalysisResult
+{
+public:
+    QueryAnalysisResult(const QueryTreeNodePtr & query_tree,
+        const PlannerQueryProcessingInfo & query_processing_info,
+        const PlannerContextPtr & planner_context)
+    {
+        const auto & query_node = query_tree->as<QueryNode &>();
+        const auto & query_context = planner_context->getQueryContext();
+        const auto & settings = query_context->getSettingsRef();
+
+        aggregate_overflow_row = query_node.isGroupByWithTotals() && settings[Setting::max_rows_to_group_by]
+            && settings[Setting::group_by_overflow_mode] == OverflowMode::ANY && settings[Setting::totals_mode] != TotalsMode::AFTER_HAVING_EXCLUSIVE;
+        aggregate_final = query_processing_info.getToStage() > QueryProcessingStage::WithMergeableState
+            && !query_node.isGroupByWithTotals() && !query_node.isGroupByWithRollup() && !query_node.isGroupByWithCube();
+        aggregation_with_rollup_or_cube_or_grouping_sets = query_node.isGroupByWithRollup() || query_node.isGroupByWithCube() ||
+            query_node.isGroupByWithGroupingSets();
+        aggregation_should_produce_results_in_order_of_bucket_number
+            = query_processing_info.getToStage() == QueryProcessingStage::WithMergeableState
+            && (settings[Setting::distributed_aggregation_memory_efficient] || settings[Setting::enable_memory_bound_merging_of_aggregation_results]);
+
+        query_has_array_join_in_join_tree = queryHasArrayJoinInJoinTree(query_tree);
+        query_has_with_totals_in_any_subquery_in_join_tree = queryHasWithTotalsInAnySubqueryInJoinTree(query_tree);
+
+        sort_description = extractSortDescription(query_node.getOrderByNode(), *planner_context);
+
+        if (query_node.hasLimit())
+        {
+            /// Constness of limit is validated during query analysis stage
+            std::tie(limit_length, fractional_limit, is_limit_length_negative)
+                = getLimitOffsetValue(query_node.getLimit()->as<ConstantNode &>());
+
+            if (query_node.hasOffset() && (limit_length || fractional_limit > 0))
+            {
+                /// Constness of offset is validated during query analysis stage
+                std::tie(limit_offset, fractional_offset, is_limit_offset_negative)
+                    = getLimitOffsetValue(query_node.getOffset()->as<ConstantNode &>());
+            }
+        }
+        else if (query_node.hasOffset())
+        {
+            /// Constness of offset is validated during query analysis stage
+            std::tie(limit_offset, fractional_offset, is_limit_offset_negative)
+                = getLimitOffsetValue(query_node.getOffset()->as<ConstantNode &>());
+        }
+
+        /// Partial sort can be done if there is LIMIT, but no DISTINCT, LIMIT WITH TIES, LIMIT BY, ARRAY JOIN, NEGATIVE LIMIT, FRACTIONAL LIMIT/OFFSET
+        if (limit_length != 0 &&
+            !query_node.isDistinct() &&
+            !query_node.isLimitWithTies() &&
+            !query_node.hasLimitBy() &&
+            !query_has_array_join_in_join_tree &&
+            fractional_offset == 0 &&
+            fractional_limit == 0 &&
+            limit_length <= std::numeric_limits<UInt64>::max() - limit_offset &&
+            !is_limit_length_negative)
+        {
+            partial_sorting_limit = limit_length + limit_offset;
+        }
+
+        if (query_node.hasLimitBy())
+        {
+            Float64 fractional_limitby_limit = 0;
+            std::tie(limit_by_length, fractional_limitby_limit, is_limit_by_length_negative)
+                = getLimitOffsetValue(query_node.getLimitByLimit()->as<ConstantNode &>());
+
+            Float64 fractional_limitby_offset = 0;
+            if (query_node.hasLimitByOffset())
+                std::tie(limit_by_offset, fractional_limitby_offset, is_limit_by_offset_negative)
+                    = getLimitOffsetValue(query_node.getLimitByOffset()->as<ConstantNode &>());
+
+            if (fractional_limitby_limit > 0 || fractional_limitby_offset > 0)
+                throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Fractional LIMIT/OFFSET with LIMIT BY is not supported yet");
+        }
+    }
+
+    bool aggregate_overflow_row = false;
+    bool aggregate_final = false;
+    bool aggregation_with_rollup_or_cube_or_grouping_sets = false;
+    bool aggregation_should_produce_results_in_order_of_bucket_number = false;
+    bool query_has_array_join_in_join_tree = false;
+    bool query_has_with_totals_in_any_subquery_in_join_tree = false;
+    SortDescription sort_description;
+    UInt64 limit_length = 0;
+    UInt64 limit_offset = 0;
+    Float64 fractional_limit = 0;
+    Float64 fractional_offset = 0;
+    UInt64 partial_sorting_limit = 0;
+    bool is_limit_length_negative = false;
+    bool is_limit_offset_negative = false;
+
+    UInt64 limit_by_length = 0;
+    UInt64 limit_by_offset = 0;
+    bool is_limit_by_length_negative = false;
+    bool is_limit_by_offset_negative = false;
+};
+
+template <size_t size>
+ALWAYS_INLINE void addExpressionStep(
+    const PlannerContextPtr & planner_context,
+    QueryPlan & query_plan,
+    ActionsAndProjectInputsFlagPtr & expression_actions,
+    const CorrelatedSubtrees & correlated_subtrees,
+    const SelectQueryOptions & select_query_options,
+    const char (&step_description)[size],
+    UsefulSets & useful_sets)
+{
+    NameSet input_columns_set;
+    for (const auto & column : query_plan.getCurrentHeader()->getColumnsWithTypeAndName())
+        input_columns_set.insert(column.name);
+    for (const auto & correlated_subquery : correlated_subtrees.subqueries)
+    {
+        for (const auto & identifier : correlated_subquery.correlated_column_identifiers)
+        {
+            if (!input_columns_set.contains(identifier))
+                throw Exception(
+                    ErrorCodes::NOT_IMPLEMENTED,
+                    "Current query is not supported yet, because can't find correlated column '{}' in current header: {}",
+                    identifier,
+                    query_plan.getCurrentHeader()->dumpNames());
+        }
+        buildQueryPlanForCorrelatedSubquery(planner_context, query_plan, correlated_subquery, select_query_options);
+    }
+
+    auto actions = std::move(expression_actions->dag);
+    if (expression_actions->project_input)
+        actions.appendInputsForUnusedColumns(*query_plan.getCurrentHeader());
+
+    auto expression_step = std::make_unique<ExpressionStep>(query_plan.getCurrentHeader(), std::move(actions));
+    appendSetsFromActionsDAG(expression_step->getExpression(), useful_sets);
+    expression_step->setStepDescription(step_description);
+    query_plan.addStep(std::move(expression_step));
+}
+
+template <size_t size>
+ALWAYS_INLINE void addFilterStep(
+    const PlannerContextPtr & planner_context,
+    QueryPlan & query_plan,
+    FilterAnalysisResult & filter_analysis_result,
+    const SelectQueryOptions & select_query_options,
+    const char (&step_description)[size],
+    UsefulSets & useful_sets)
+{
+    for (const auto & correlated_subquery : filter_analysis_result.correlated_subtrees.subqueries)
+    {
+        buildQueryPlanForCorrelatedSubquery(planner_context, query_plan, correlated_subquery, select_query_options);
+    }
+
+    auto actions = std::move(filter_analysis_result.filter_actions->dag);
+    if (filter_analysis_result.filter_actions->project_input)
+        actions.appendInputsForUnusedColumns(*query_plan.getCurrentHeader());
+
+    auto where_step = std::make_unique<FilterStep>(query_plan.getCurrentHeader(),
+        std::move(actions),
+        filter_analysis_result.filter_column_name,
+        filter_analysis_result.remove_filter_column);
+    appendSetsFromActionsDAG(where_step->getExpression(), useful_sets);
+    where_step->setStepDescription(step_description);
+    query_plan.addStep(std::move(where_step));
+}
+
+template <size_t size>
+ALWAYS_INLINE void addObjectFilterStep(
+    QueryPlan & query_plan,
+    FilterAnalysisResult & filter_analysis_result,
+    const char (&step_description)[size])
+{
+    auto actions = std::move(filter_analysis_result.filter_actions->dag);
+
+    auto where_step = std::make_unique<ObjectFilterStep>(query_plan.getCurrentHeader(),
+        std::move(actions),
+        filter_analysis_result.filter_column_name);
+    where_step->setStepDescription(step_description);
+    query_plan.addStep(std::move(where_step));
+}
+
+Aggregator::Params getAggregatorParams(const PlannerContextPtr & planner_context,
+    const AggregationAnalysisResult & aggregation_analysis_result,
+    const QueryAnalysisResult & query_analysis_result,
+    bool aggregate_descriptions_remove_arguments = false)
+{
+    const auto & query_context = planner_context->getQueryContext();
+    const Settings & settings = query_context->getSettingsRef();
+
+    /// The cache key is computed later from the query plan in setAggregationHashTableCacheKeys
+    /// (key == 0 keeps preallocation disabled until the optimization pass stamps the real key).
+    /// max_size_to_preallocate is still carried here because it is consumed at runtime.
+    const auto stats_collecting_params = StatsCollectingParams(
+        /*key_=*/ 0,
+        settings[Setting::collect_hash_table_stats_during_aggregation],
+        query_context->getServerSettings()[ServerSetting::max_entries_for_hash_table_stats],
+        settings[Setting::max_size_to_preallocate_for_aggregation]);
+
+    auto aggregate_descriptions = aggregation_analysis_result.aggregate_descriptions;
+    if (aggregate_descriptions_remove_arguments)
+    {
+        for (auto & aggregate_description : aggregate_descriptions)
+            aggregate_description.argument_names.clear();
+    }
+
+    auto tmp_data_scope = query_context->getTempDataOnDisk();
+    if (tmp_data_scope)
+        tmp_data_scope = tmp_data_scope->childScope(/* metrics */{}, settings[Setting::temporary_files_buffer_size], settings[Setting::temporary_files_codec]);
+    Aggregator::Params aggregator_params = Aggregator::Params(
+        aggregation_analysis_result.aggregation_keys,
+        aggregate_descriptions,
+        query_analysis_result.aggregate_overflow_row,
+        settings[Setting::max_rows_to_group_by],
+        settings[Setting::group_by_overflow_mode],
+        settings[Setting::group_by_two_level_threshold],
+        settings[Setting::group_by_two_level_threshold_bytes],
+        Aggregator::Params::getMaxBytesBeforeExternalGroupBy(
+            settings[Setting::max_bytes_before_external_group_by], settings[Setting::max_bytes_ratio_before_external_group_by]),
+        settings[Setting::empty_result_for_aggregation_by_empty_set]
+            || (settings[Setting::empty_result_for_aggregation_by_constant_keys_on_empty_set]
+                && aggregation_analysis_result.aggregation_keys.empty() && aggregation_analysis_result.group_by_with_constant_keys),
+        tmp_data_scope,
+        getMaxThreadsForAvailableMemory(settings[Setting::max_threads], settings[Setting::max_threads_min_free_memory_per_thread]),
+        settings[Setting::min_free_disk_space_for_temporary_data],
+        settings[Setting::compile_aggregate_expressions],
+        settings[Setting::min_count_to_compile_aggregate_expression],
+        settings[Setting::max_block_size],
+        settings[Setting::enable_software_prefetch_in_aggregation],
+        /* only_merge */ false,
+        settings[Setting::optimize_group_by_constant_keys],
+        settings[Setting::min_hit_rate_to_use_consecutive_keys_optimization],
+        stats_collecting_params,
+        settings[Setting::enable_producing_buckets_out_of_order_in_aggregation],
+        settings[Setting::serialize_string_in_memory_with_zero_byte],
+        settings[Setting::enable_parallel_single_level_merge],
+        settings[Setting::enable_packed_string_keys_in_aggregation],
+        settings[Setting::enable_adaptive_aggregator],
+        settings[Setting::adaptive_aggregator_freeze_threshold],
+        settings[Setting::adaptive_aggregator_freeze_threshold_bytes]);
+
+    return aggregator_params;
+}
+
+SortDescription getSortDescriptionFromNames(const Names & names)
+{
+    SortDescription order_descr;
+    order_descr.reserve(names.size());
+
+    for (const auto & name : names)
+        order_descr.emplace_back(name, 1, 1);
+
+    return order_descr;
+}
+
+void applyTopKPushdownToPartialAggregation(
+    AggregatingStep & aggregating_step,
+    const QueryNode & query_node,
+    PlannerExpressionsAnalysisResult & expression_analysis_result,
+    const QueryAnalysisResult & query_analysis_result,
+    const Settings & settings)
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 {
     if (!settings[Setting::enable_group_by_top_k_optimization])
         return false;
@@ -1440,6 +1920,16 @@ void Planner::buildPlanForQueryNode()
 
     if (query_processing_info.isSecondStage() || query_processing_info.isFromAggregationState())
     {
+        if (settings[Setting::use_hive_partitioning]
+            && !query_processing_info.isFirstStage()
+            && expression_analysis_result.hasWhere())
+        {
+            if (typeid_cast<ReadFromCluster *>(query_plan.getRootNode()->step.get()))
+            {
+                addObjectFilterStep(query_plan, expression_analysis_result.getWhere(), "WHERE");
+            }
+        }
+
         if (query_processing_info.isFromAggregationState())
         {
             /// Aggregation was performed on remote shards

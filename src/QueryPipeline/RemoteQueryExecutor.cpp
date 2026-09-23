@@ -713,7 +713,16 @@ void RemoteQueryExecutor::sendQueryUnlocked(ClientInfo::QueryKind query_kind, As
 
     auto timeouts = ConnectionTimeouts::getTCPTimeoutsWithFailover(settings);
     ClientInfo modified_client_info = context->getClientInfo();
-    modified_client_info.query_kind = query_kind;
+
+    /// Doesn't support now "remote('1.1.1.{1,2}')""
+    if (is_remote_function && (shard_count == 1))
+    {
+        modified_client_info.setInitialQuery();
+        modified_client_info.client_name = "ClickHouse server";
+        modified_client_info.interface = ClientInfo::Interface::TCP;
+    }
+    else
+        modified_client_info.query_kind = query_kind;
 
     /// A distributed query must carry a known initiator version: the receiving server uses it for
     /// version-gated compatibility decisions.
@@ -1081,7 +1090,13 @@ RemoteQueryExecutor::ReadResult RemoteQueryExecutor::processPacket(Packet packet
                 }
 
                 got_data_from_replica = true;
+<<<<<<< HEAD
                 return ReadResult(adaptBlock(std::move(packet.block)));
+=======
+                if (extension && extension->replica_info)
+                    replica_has_processed_data.insert(extension->replica_info->number_of_current_replica);
+                return ReadResult(adaptBlockStructure(packet.block, *header));
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
             }
             break;  /// If the block is empty - we will receive other packets before EndOfStream.
 
@@ -1175,6 +1190,19 @@ RemoteQueryExecutor::ReadResult RemoteQueryExecutor::processPacket(Packet packet
             break;
 
         case Protocol::Server::TimezoneUpdate:
+            break;
+
+        case Protocol::Server::ConnectionLost:
+            if (extension && extension->task_iterator && extension->task_iterator->supportRerunTask() && extension->replica_info)
+            {
+                if (!replica_has_processed_data.contains(extension->replica_info->number_of_current_replica))
+                {
+                    finished = true;
+                    extension->task_iterator->rescheduleTasksFromReplica(extension->replica_info->number_of_current_replica);
+                    return ReadResult(Block{});
+                }
+            }
+            packet.exception->rethrow();
             break;
 
         default:
@@ -1698,6 +1726,7 @@ void RemoteQueryExecutor::setProfileInfoCallback(ProfileInfoCallback callback)
     profile_info_callback = std::move(callback);
 }
 
+<<<<<<< HEAD
 void RemoteQueryExecutor::setProfileEventsCallback(ProfileEventsCallback callback)
 {
     LockAndBlocker guard(was_cancelled_mutex);
@@ -1707,6 +1736,11 @@ void RemoteQueryExecutor::setProfileEventsCallback(ProfileEventsCallback callbac
 bool RemoteQueryExecutor::shouldSkipUnavailableShard() const
 {
     return context->getSettingsRef()[Setting::skip_unavailable_shards] && (0 == connections->size());
+=======
+bool RemoteQueryExecutor::skipUnavailableShards() const
+{
+    return context->getSettingsRef()[Setting::skip_unavailable_shards];
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 bool RemoteQueryExecutor::needToSkipUnavailableShard()

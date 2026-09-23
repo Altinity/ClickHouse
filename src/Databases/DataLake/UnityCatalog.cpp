@@ -20,11 +20,32 @@
 #include <Databases/DataLake/UnityCatalogUtils.h>
 #include <fmt/ranges.h>
 
+<<<<<<< HEAD
+=======
+#include <boost/algorithm/string/classification.hpp>
+#include <boost/algorithm/string/split.hpp>
+
+namespace ProfileEvents
+{
+    extern const Event DataLakeUnityCatalogGetTables;
+    extern const Event DataLakeUnityCatalogGetTablesMicroseconds;
+    extern const Event DataLakeUnityCatalogGetTable;
+    extern const Event DataLakeUnityCatalogGetTableMicroseconds;
+    extern const Event DataLakeUnityCatalogGetTableMetadata;
+    extern const Event DataLakeUnityCatalogGetTableMetadataMicroseconds;
+    extern const Event DataLakeUnityCatalogGetCredentials;
+    extern const Event DataLakeUnityCatalogGetCredentialsMicroseconds;
+    extern const Event DataLakeUnityCatalogGetSchemas;
+    extern const Event DataLakeUnityCatalogGetSchemasMicroseconds;
+}
+
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 namespace DB::ErrorCodes
 {
     extern const int DATALAKE_DATABASE_ERROR;
     extern const int LOGICAL_ERROR;
     extern const int BAD_ARGUMENTS;
+    extern const int CATALOG_NAMESPACE_DISABLED;
 }
 
 namespace DataLake
@@ -110,9 +131,10 @@ CatalogTables UnityCatalog::listTablesInNamespaceDirect(const std::string & name
 void UnityCatalog::getTableMetadata(
     const std::string & namespace_name,
     const std::string & table_name,
+    DB::ContextPtr context_,
     TableMetadata & result) const
 {
-    if (!tryGetTableMetadata(namespace_name, table_name, result))
+    if (!tryGetTableMetadata(namespace_name, table_name, context_, result))
         throw DB::Exception(DB::ErrorCodes::DATALAKE_DATABASE_ERROR, "No response from unity catalog");
 }
 
@@ -181,8 +203,12 @@ void UnityCatalog::getCredentials(const String & table_id, TableMetadata & metad
 bool UnityCatalog::tryGetTableMetadata(
     const std::string & schema_name,
     const std::string & table_name,
+    DB::ContextPtr /* context_ */,
     TableMetadata & result) const
 {
+    if (!isNamespaceAllowed(schema_name))
+        throw DB::Exception(DB::ErrorCodes::CATALOG_NAMESPACE_DISABLED, "Namespace {} is filtered by `namespaces` database parameter", schema_name);
+
     auto full_table_name = warehouse + "." + schema_name + "." + table_name;
     Poco::Dynamic::Var json;
     std::string json_str;
@@ -346,6 +372,9 @@ void UnityCatalog::createTable(
 
 bool UnityCatalog::existsTable(const std::string & schema_name, const std::string & table_name) const
 {
+    if (!isNamespaceAllowed(schema_name))
+        throw DB::Exception(DB::ErrorCodes::CATALOG_NAMESPACE_DISABLED, "Namespace {} is filtered by `namespaces` database parameter", schema_name);
+
     String json_str;
     Poco::Dynamic::Var json;
     try
@@ -545,12 +574,17 @@ DataLake::ICatalog::Namespaces UnityCatalog::getSchemas(const std::string & base
                 if (!schemas_object)
                     throw DB::Exception(DB::ErrorCodes::LOGICAL_ERROR, "Cannot parse result");
 
+<<<<<<< HEAD
                 for (size_t i = 0; i < schemas_object->size(); ++i)
                 {
                     auto schema_info = schemas_object->get(static_cast<int>(i)).extract<Poco::JSON::Object::Ptr>();
                     if (!isUnitySchemaOfCatalog(schema_info, warehouse))
                         continue;
                     UnityCatalogFullSchemaName schema_name = parseFullSchemaName(schema_info->get("full_name").extract<String>());
+=======
+                if (isNamespaceAllowed(schema_name.schema_name) && schema_name.schema_name.starts_with(base_prefix))
+                    schemas.push_back(schema_name.schema_name);
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
                     if (schema_name.schema_name.starts_with(base_prefix))
                         schemas.push_back(schema_name.schema_name);
@@ -596,7 +630,12 @@ DataLake::ICatalog::Namespaces UnityCatalog::getSchemas(const std::string & base
 UnityCatalog::UnityCatalog(
     const std::string & catalog_,
     const std::string & base_url_,
+<<<<<<< HEAD
     std::string_view catalog_credential_,
+=======
+    const std::string & catalog_credential_,
+    const std::string & namespaces_,
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     DB::ContextPtr context_)
     : ICatalog(catalog_)
     , DB::WithContext(context_)
@@ -604,6 +643,12 @@ UnityCatalog::UnityCatalog(
     , log(getLogger("UnityCatalog(" + catalog_ + ")"))
     , bearer_token(catalog_credential_)
 {
+    boost::split(allowed_namespaces, namespaces_, boost::is_any_of(", "), boost::token_compress_on);
+}
+
+bool UnityCatalog::isNamespaceAllowed(const std::string & namespace_) const
+{
+    return allowed_namespaces.contains("*") || allowed_namespaces.contains(namespace_);
 }
 
 /// getCredentialsConfigurationCallback method is supported only for S3 storage

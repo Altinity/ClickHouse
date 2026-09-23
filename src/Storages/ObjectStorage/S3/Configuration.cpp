@@ -123,9 +123,13 @@ namespace ErrorCodes
     "partition_columns_in_data_file",
     "storage_class_name",
     "storage_class", /// Interchangeable alias for `storage_class_name`, see issue #68551
+<<<<<<< HEAD
     "upload_checksum_algorithm",
     "delete_checksum_algorithm",
     "use_idempotency_id",
+=======
+    "storage_type",
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     /// Private configuration options
     "role_arn", /// for extra_credentials
     "role_session_name", /// for extra_credentials
@@ -927,6 +931,7 @@ void S3StorageParsedArguments::fromAST(ASTs & args, ContextPtr context, bool wit
         compression_method = compression_method_value.value();
     }
 
+
     if (auto partition_strategy_value = getFromPositionOrKeyValue<String>("partition_strategy", args, engine_args_to_idx, key_value_args);
         partition_strategy_value.has_value())
     {
@@ -1402,6 +1407,31 @@ void StorageS3Configuration::addStructureAndFormatToArgsIfNeeded(
         S3StorageParsedArguments::getMaxNumberOfArguments(with_structure),
         is_replayed_definition);
 }
+
+ASTPtr StorageS3Configuration::createArgsWithAccessData() const
+{
+    auto arguments = make_intrusive<ASTExpressionList>();
+
+    arguments->children.push_back(make_intrusive<ASTLiteral>(url.uri_str));
+    if (s3_settings->auth_settings[S3AuthSetting::no_sign_request])
+    {
+        arguments->children.push_back(make_intrusive<ASTLiteral>("NOSIGN"));
+    }
+    else
+    {
+        arguments->children.push_back(make_intrusive<ASTLiteral>(s3_settings->auth_settings[S3AuthSetting::access_key_id].value));
+        arguments->children.push_back(make_intrusive<ASTLiteral>(s3_settings->auth_settings[S3AuthSetting::secret_access_key].value));
+        if (!s3_settings->auth_settings[S3AuthSetting::session_token].value.empty())
+            arguments->children.push_back(make_intrusive<ASTLiteral>(s3_settings->auth_settings[S3AuthSetting::session_token].value));
+        if (getFormat() != "auto")
+            arguments->children.push_back(make_intrusive<ASTLiteral>(getFormat()));
+        if (!getCompressionMethod().empty())
+            arguments->children.push_back(make_intrusive<ASTLiteral>(getCompressionMethod()));
+    }
+
+    return arguments;
+}
+
 }
 
 #endif

@@ -22,6 +22,7 @@
 #include <IO/CompressedReadBufferWrapper.h>
 #include <IO/CompressionMethod.h>
 #include <Storages/ColumnsDescription.h>
+#include <unordered_map>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/ManifestFile.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/SchemaProcessor.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/Snapshot.h>
@@ -45,9 +46,13 @@ class ICatalog;
 namespace DB::Iceberg
 {
 
+<<<<<<< HEAD
 /// The Iceberg timestamps are UTC instants: the reference implementation reads and writes ORC with `useUTCTimestamp`,
 /// so the ORC time zones of the query do not apply.
 void useUTCForORCTimestamps(FormatSettings & settings);
+=======
+Iceberg::MetadataFileWithInfo getMetadataFileAndVersion(const std::string & path);
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
 void writeMessageToFile(
     const String & data,
@@ -142,9 +147,14 @@ struct TransformAndArgument
 {
     String transform_name;
     std::optional<size_t> argument;
+    /// When Iceberg table is partitioned by time, splitting by partitions can be made using different timezone
+    /// (UTC in most cases). This timezone can be set with setting `iceberg_partition_timezone`, value is in this member.
+    /// When Iceberg partition condition converted to ClickHouse function in `parseTransformAndArgument` method
+    /// `time_zone` added as second argument to functions like `toRelativeDayNum`, `toYearNumSinceEpoch`, etc.
+    std::optional<String> time_zone;
 };
 
-std::optional<TransformAndArgument> parseTransformAndArgument(const String & transform_name_src);
+std::optional<TransformAndArgument> parseTransformAndArgument(const String & transform_name_src, const String & time_zone);
 
 /// Maps a `PARTITION BY` alias of an Iceberg date transform (e.g. `toRelativeDayNum`) to its `iceberg*` function.
 String normalizeIcebergTransformFunctionName(const String & function_name);
@@ -196,6 +206,14 @@ void checkIcebergTypeSupportedByFormatVersion(const Poco::Dynamic::Var & type, I
 Poco::Dynamic::Var getAvroType(DataTypePtr type, Int32 field_id);
 /// Whether `getAvroType` supports the type, i.e. a manifest partition field of this type can be written.
 bool canGetAvroType(const DataTypePtr & type);
+
+/// Converts a ClickHouse PARTITION BY AST into the corresponding Iceberg partition-spec JSON object.
+/// column_name_to_source_id maps each column name to the Iceberg field-id from the table schema.
+/// The returned Int32 is the last partition-field-id allocated (useful for tracking the id counter).
+/// Throws if the AST contains expressions that cannot be represented as Iceberg transforms.
+std::pair<Poco::JSON::Object::Ptr, Int32> getPartitionSpec(
+    ASTPtr partition_by,
+    const std::unordered_map<String, Int32> & column_name_to_source_id);
 
 /// Spec: https://iceberg.apache.org/spec/?h=metadata.json#table-metadata-fields
 std::pair<Poco::JSON::Object::Ptr, String> createEmptyMetadataFile(
@@ -293,9 +311,19 @@ bool isDefaultSortOrderOrderedAsInIceberg(const Poco::JSON::Object::Ptr & metada
 
 /// If `sort_description` is set, it receives the order over the key columns `sortBlockByKeyDescription` appends, NULLs placed per `null-order`.
 KeyDescription getSortingKeyDescriptionFromMetadata(
+<<<<<<< HEAD
     Poco::JSON::Object::Ptr metadata_object, const NamesAndTypesList & ch_schema, ContextPtr local_context, SortDescription * sort_description = nullptr);
 /// Sorts the block by the key `sort_description`, appending computed key columns under names no block column has; `result_sort_description` is pointed at the sort columns.
 void sortBlockByKeyDescription(Block & block, const KeyDescription & sort_description, SortDescription & result_sort_description, ContextPtr context);
+=======
+    Poco::JSON::Object::Ptr metadata_object, const NamesAndTypesList & ch_schema, ContextPtr local_context);
+/// Returns Iceberg/Spark-style display string for sort order, e.g. "id desc, hour(ts) asc".
+std::optional<String> getSortingKeyDisplayStringFromMetadata(
+    Poco::JSON::Object::Ptr metadata_object, const NamesAndTypesList & ch_schema);
+std::optional<String> getPartitionKeyStringFromMetadata(
+    Poco::JSON::Object::Ptr metadata_object, const NamesAndTypesList & ch_schema, ContextPtr local_context);
+void sortBlockByKeyDescription(Block & block, const KeyDescription & sort_description, ContextPtr context);
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
 void forEachAvroEntry(
     const String & filename,

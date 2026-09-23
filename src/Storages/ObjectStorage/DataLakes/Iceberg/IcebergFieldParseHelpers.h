@@ -4,6 +4,8 @@
 
 #if USE_AVRO
 
+#include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -26,6 +28,7 @@ Int64 fieldToPeriodMs(const Field & value, std::string_view context, std::string
 /// Convert a Field containing an Array to vector<Int64>, validating each element.
 std::vector<Int64> fieldToInt64Array(const Field & value, std::string_view context, std::string_view arg_name);
 
+<<<<<<< HEAD
 /// Iceberg stores lower_bounds and upper_bounds serialized with some custom deserialization as bytes array
 /// https://iceberg.apache.org/spec/#appendix-d-single-value-serialization
 /// `compensate_rounding` widens a decimal bound, because Iceberg writes it rounded to the integral
@@ -45,6 +48,14 @@ std::optional<Field> deserializeUUIDFromBinaryRepr(const String & str);
 /// The value of a `uuid` bound pair that describes a single value, or nothing for any other pair:
 /// the pair is ordered by unsigned byte comparison, which is not the order of ClickHouse `UUID`.
 std::optional<Field> deserializeUUIDPointFromBinaryRepr(const String & lower, const String & upper);
+=======
+/// Deserialize a single lower/upper bound value from Iceberg's binary representation.
+/// See https://iceberg.apache.org/spec/#appendix-d-single-value-serialization
+/// `compensate_rounding` widens a decimal bound by one integral unit; pass false to read the value
+/// exactly as the manifest declares it.
+std::optional<Field>
+deserializeFieldFromBinaryRepr(const std::string & str, DataTypePtr expected_type, bool lower_bound, bool compensate_rounding = true);
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
 }
 

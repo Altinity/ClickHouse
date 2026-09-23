@@ -693,6 +693,11 @@ void ASTSystemQuery::formatImpl(WriteBuffer & ostr, const FormatSettings & setti
         case Type::CLEAR_PARQUET_METADATA_CACHE:
         case Type::CLEAR_POINT_IN_POLYGON_CACHE:
         case Type::CLEAR_AVRO_SCHEMA_CACHE:
+<<<<<<< HEAD
+=======
+        case Type::DROP_OBJECT_STORAGE_LIST_OBJECTS_CACHE:
+        case Type::CLEAR_PUFFIN_FILES_CACHE:
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
         case Type::RESET_COVERAGE:
         case Type::RESTART_REPLICAS:
         case Type::JEMALLOC_PURGE:
@@ -726,7 +731,12 @@ void ASTSystemQuery::formatImpl(WriteBuffer & ostr, const FormatSettings & setti
         case Type::RECONNECT_ZOOKEEPER:
         case Type::FREE_MEMORY:
         case Type::RESET_DDL_WORKER:
+<<<<<<< HEAD
         case Type::DISABLE_ALL_FAILPOINTS:
+=======
+        case Type::STOP_SWARM_MODE:
+        case Type::START_SWARM_MODE:
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
             break;
         case Type::SYNC_FILESYSTEM_CACHE:
         {

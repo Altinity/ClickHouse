@@ -26,6 +26,7 @@
 #include <Storages/MergeTree/MergeTreePartInfo.h>
 #include <Storages/MergeTree/MergeTreeMutationStatus.h>
 #include <Storages/MergeTree/MergeList.h>
+#include <Storages/MergeTree/ExportList.h>
 #include <Storages/MergeTree/IMergeTreeDataPart.h>
 #include <Storages/MergeTree/SharedPartColumns.h>
 #include <Storages/MergeTree/MergeTreeDataPartBuilder.h>
@@ -47,7 +48,12 @@
 #include <Common/ThreadPool_fwd.h>
 #include <Storages/MergeTree/PatchParts/PatchPartsUtils.h>
 #include <Storages/MergeTree/PatchParts/PatchPartIndex.h>
+<<<<<<< HEAD
 #include <Storages/MergeTree/UniqueKey/DeleteBitmapSnapshot.h>
+=======
+#include <Storages/MergeTree/MergeTreePartExportStatus.h>
+#include <Storages/MergeTree/MergeTreePartExportManifest.h>
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
 #include <boost/multi_index_container.hpp>
 #include <boost/multi_index/ordered_index.hpp>
@@ -1376,6 +1382,33 @@ public:
     /// Moves partition to specified Table
     void movePartitionToTable(const PartitionCommand & command, ContextPtr query_context);
 
+    void exportPartToTable(const PartitionCommand & command, ContextPtr query_context);
+
+    void exportPartToTable(
+        const std::string & part_name,
+        const StoragePtr & destination_storage,
+        const String & transaction_id,
+        ContextPtr query_context,
+        const std::optional<String> & iceberg_metadata_json = std::nullopt,
+        bool allow_outdated_parts = false,
+        std::function<void(MergeTreePartExportManifest::CompletionCallbackResult)> completion_callback = {});
+
+    void exportPartToTable(
+        const std::string & part_name,
+        const StorageID & destination_storage_id,
+        const String & transaction_id,
+        ContextPtr query_context,
+        const std::optional<String> & iceberg_metadata_json = std::nullopt,
+        bool allow_outdated_parts = false,
+        std::function<void(MergeTreePartExportManifest::CompletionCallbackResult)> completion_callback = {});
+
+    void killExportPart(const String & transaction_id);
+
+    virtual void exportPartitionToTable(const PartitionCommand &, ContextPtr)
+    {
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "EXPORT PARTITION is not implemented for engine {}", getName());
+    }
+
     /// Checks that Partition could be dropped right now
     /// Otherwise - throws an exception with detailed information.
     /// We do not use mutex because it is not very important that the size could change during the operation.
@@ -1514,6 +1547,7 @@ public:
         const WriteSettings & write_settings);
 
     virtual std::vector<MergeTreeMutationStatus> getMutationsStatus() const = 0;
+    std::vector<MergeTreeExportStatus> getExportsStatus() const;
 
     /// Returns true if table can create new parts with adaptive granularity
     /// Has additional constraint in replicated version
@@ -1776,6 +1810,10 @@ public:
     /// Used for streaming queries registration.
     mutable StreamSubscriptionManager subscription_manager;
 
+    mutable std::mutex export_manifests_mutex;
+
+    std::set<MergeTreePartExportManifest> export_manifests;
+
     PinnedPartUUIDsPtr getPinnedPartUUIDs() const;
 
     /// Last-resort guard for the post-vtable-demotion window of STID 3631-4165;
@@ -1915,7 +1953,11 @@ protected:
     friend class VersionMetadataOnKeeper; // for access to log
     friend class MutationsState; // for access to log
     friend class UniqueKeyDenseIndexOps; // for access to log + data_parts_by_info
+<<<<<<< HEAD
     friend class DeleteBitmapStore; // for access to outdated_data_parts_loading_finished
+=======
+    friend class ExportPartTask;
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     bool require_part_metadata;
 
@@ -1990,11 +2032,15 @@ public:
     size_t getColumnsDescriptionsCacheSize() const;
 
 protected:
+<<<<<<< HEAD
     /// The table's unique-key write surface: partition locks, the delete-bitmap store, and the
     /// commit protocol that uses them. Null on a table without a unique key, and constructed once
     /// in the constructor rather than on first use -- every caller already sits behind
     /// `hasUniqueKey()`, so there is nothing for a lazy path to protect.
     std::unique_ptr<UniqueKeyTxnManager> unique_key_txn_manager;
+=======
+    void startBackgroundMoves();
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     /// Engine-specific methods
     BrokenPartCallback broken_part_callback;
@@ -2306,7 +2352,8 @@ protected:
         const MergeListEntry * merge_entry,
         std::shared_ptr<ProfileEvents::Counters::Snapshot> profile_counters,
         const Strings & mutation_ids,
-        const std::map<String, UInt64> & projections_duration_ms);
+        const std::map<String, UInt64> & projections_duration_ms,
+        const ExportsListEntry * exports_entry = nullptr);
 
     /// Writes a RemovePart event to system.part_log for each of the parts. Best-effort: a failed
     /// write is logged, never thrown, so it cannot fail the removal or, in dropAllData(), replace
@@ -2594,6 +2641,7 @@ private:
 
     bool canUsePolymorphicParts(const MergeTreeSettings & settings, String & out_reason) const;
 
+<<<<<<< HEAD
     virtual void startBackgroundMovesIfNeeded() = 0;
 
     /// Whether the started background workers may modify the table. `StorageMergeTree` keeps it unset
@@ -2615,6 +2663,8 @@ private:
     /// Re-arm period of an asynchronous part loader that woke up while the workers are disabled.
     static constexpr size_t DISABLED_PARTS_LOADING_RETRY_MS = 1000;
 
+=======
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     bool allow_nullable_key = false;
 
     void addPartContributionToDataVolume(const DataPartPtr & part);

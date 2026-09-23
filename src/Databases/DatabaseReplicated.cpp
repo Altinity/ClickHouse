@@ -3293,7 +3293,11 @@ bool DatabaseReplicated::shouldReplicateQuery(const ContextPtr & query_context, 
     if (const auto * alter = query_ptr->as<const ASTAlterQuery>())
     {
         if (alter->isAttachAlter() || alter->isFetchAlter() || alter->isDropPartitionAlter() || alter->isFreezeAlter()
+<<<<<<< HEAD
             || alter->isUnlockSnapshot() || alter->isReplacePartitionAlter())
+=======
+            || alter->isUnlockSnapshot() || alter->isExportPartOrExportPartitionAlter())
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
             return false;
 
         /// A `KeeperMap` `ALTER` the storage applies rewrites the `CREATE` statement kept in Keeper and

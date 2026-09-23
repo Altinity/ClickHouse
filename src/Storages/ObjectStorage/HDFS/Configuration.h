@@ -81,12 +81,16 @@ public:
     void addStructureAndFormatToArgsIfNeeded(
         ASTs & args, const String & structure_, const String & format_, ContextPtr context, bool with_structure) override;
 
+<<<<<<< HEAD
 protected:
     const Paths & getPathsImpl() const override TSA_REQUIRES_SHARED(paths_mutex) { return paths; }
     void setPathsImpl(const Paths & paths_) override TSA_REQUIRES(paths_mutex)
     {
         paths = paths_;
     }
+=======
+    ASTPtr createArgsWithAccessData() const override;
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
 private:
     void initializeFromParsedArguments(const HDFSStorageParsedArguments & parsed_arguments);

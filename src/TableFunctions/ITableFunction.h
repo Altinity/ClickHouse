@@ -114,7 +114,7 @@ public:
 
     virtual bool supportsReadingSubsetOfColumns(const ContextPtr &) { return true; }
 
-    virtual bool canBeUsedToCreateTable() const { return true; }
+    virtual void validateUseToCreateTable() const {}
 
     /// Like `canBeUsedToCreateTable`, for a table function that may be used to create a table only under some settings of
     /// the query. Throws if it may not. Called with the arguments parsed, see `setReplayedDefinition`.

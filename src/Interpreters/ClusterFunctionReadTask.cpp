@@ -52,11 +52,25 @@ ClusterFunctionReadTaskResponse::ClusterFunctionReadTaskResponse(ObjectInfoPtr o
     if (!iceberg_info.has_value())
         file_size_hint = object->getFileSizeHint();
 
+<<<<<<< HEAD
     const bool send_over_whole_archive = !context->getSettingsRef()[Setting::cluster_function_process_archive_on_multiple_nodes];
     path = send_over_whole_archive ? object->getPathOrPathToArchiveIfArchive() : object->getPath();
     if (!send_over_whole_archive)
         archive_entry_index = object->archive_entry_index;
+=======
+    file_meta_info = object->relative_path_with_metadata.file_meta_info;
+
+    if (object->relative_path_with_metadata.getCommand().isValid())
+        path = object->relative_path_with_metadata.getCommand().toString();
+    else
+    {
+        const bool send_over_whole_archive = !context->getSettingsRef()[Setting::cluster_function_process_archive_on_multiple_nodes];
+        path = send_over_whole_archive ? object->getPathOrPathToArchiveIfArchive() : object->getPath();
+    }
+
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     read_source_index = object->relative_path_with_metadata.read_source_index;
+
     file_bucket_info = object->file_bucket_info;
 }
 
@@ -94,6 +108,8 @@ ObjectInfoPtr ClusterFunctionReadTaskResponse::getObjectInfo() const
     object->archive_entry_index = archive_entry_index;
     object->data_lake_metadata = data_lake_metadata;
     object->file_bucket_info = file_bucket_info;
+    if (file_meta_info.has_value())
+        object->relative_path_with_metadata.file_meta_info = file_meta_info;
 
     return object;
 }

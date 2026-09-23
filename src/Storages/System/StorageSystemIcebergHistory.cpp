@@ -23,7 +23,7 @@
 #include <Storages/ObjectStorage/DataLakes/Iceberg/Constant.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/IcebergMetadata.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/SnapshotSummary.h>
-#include <Storages/ObjectStorage/StorageObjectStorage.h>
+#include <Storages/ObjectStorage/StorageObjectStorageCluster.h>
 #include <Storages/SelectQueryInfo.h>
 #include <Storages/StorageProxy.h>
 #include <Storages/System/StorageSystemIcebergHistory.h>
@@ -97,7 +97,14 @@ void StorageSystemIcebergHistory::fillData(
     if (!access->isGranted(AccessType::SHOW_TABLES))
         return;
 
+<<<<<<< HEAD
     auto log = getLogger("SystemIcebergHistory");
+=======
+    auto add_history_record = [&](const String & database_name, const String & table_name, StorageObjectStorageCluster * object_storage)
+    {
+        if (!access->isGranted(AccessType::SHOW_TABLES, database_name, table_name))
+            return;
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     auto try_add_history_record = [&](const String & database_name, const String & table_name, StoragePtr & storage)
     {
@@ -227,7 +234,17 @@ void StorageSystemIcebergHistory::fillData(
 
         StoragePtr storage;
 
+<<<<<<< HEAD
         try
+=======
+        TableLockHolder lock
+            = storage->tryLockForShare(context_copy->getCurrentQueryId(), context_copy->getSettingsRef()[Setting::lock_acquire_timeout]);
+        if (!lock)
+            // Table was dropped while acquiring the lock, skipping table
+            continue;
+
+        if (auto * object_storage_table = dynamic_cast<StorageObjectStorageCluster *>(storage.get()))
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
         {
             storage = database->tryGetTable(table_name, context_copy);
             if (!storage)

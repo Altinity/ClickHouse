@@ -75,6 +75,7 @@ ColumnsDescription PartLogElement::getColumnsDescription()
             {"MovePart",      static_cast<Int8>(MOVE_PART)},
             {"MergePartsStart", static_cast<Int8>(MERGE_PARTS_START)},
             {"MutatePartStart", static_cast<Int8>(MUTATE_PART_START)},
+            {"ExportPart",      static_cast<Int8>(EXPORT_PART)},
         }
     );
 
@@ -119,7 +120,8 @@ ColumnsDescription PartLogElement::getColumnsDescription()
             "RemovePart — Removing or detaching a data part: after a merge or mutation, by [DETACH PARTITION](/reference/statements/alter/partition#detach-partitionpart), DROP PARTITION or TRUNCATE, or when the table is dropped. "
             "MutatePartStart — Mutating of a data part has started, "
             "MutatePart — Mutating of a data part has finished, "
-            "MovePart — Moving the data part from the one disk to another one."},
+            "MovePart — Moving the data part from the one disk to another one."
+            "ExportPart — Exporting the data part from a MergeTree table into a target table that represents external storage (e.g., object storage or a data lake).."},
         {"merge_reason", std::move(merge_reason_datatype),
             "The reason for the event with type MERGE_PARTS. Can have one of the following values: "
             "NotAMerge — The current event has the type other than MERGE_PARTS, "
@@ -134,6 +136,7 @@ ColumnsDescription PartLogElement::getColumnsDescription()
 
         {"duration_ms", make_intrusive<DataTypeUInt64>(), "Duration of this operation."},
 
+<<<<<<< HEAD
         {"database", make_intrusive<DataTypeString>(), "Name of the database the data part is in."},
         {"table", make_intrusive<DataTypeString>(), "Name of the table the data part is in."},
         {"table_uuid", make_intrusive<DataTypeUUID>(), "UUID of the table the data part belongs to."},
@@ -144,6 +147,19 @@ ColumnsDescription PartLogElement::getColumnsDescription()
         {"part_storage_type", make_intrusive<DataTypeString>(), "The type of `DataPartStorage`. Possible values: `Packed` - most part files are stored in a single archive (projections and a few service files such as `txn_version.txt` are written separately), `Full` - each file is stored separately."},
         {"disk_name", make_intrusive<DataTypeString>(), "The disk name data part lies on."},
         {"path_on_disk", make_intrusive<DataTypeString>(), "Absolute path to the folder with data part files."},
+=======
+        {"database", std::make_shared<DataTypeString>(), "Name of the database the data part is in."},
+        {"table", std::make_shared<DataTypeString>(), "Name of the table the data part is in."},
+        {"table_uuid", std::make_shared<DataTypeUUID>(), "UUID of the table the data part belongs to."},
+        {"part_name", std::make_shared<DataTypeString>(), "Name of the data part."},
+        {"partition_id", std::make_shared<DataTypeString>(), "ID of the partition that the data part was inserted to. The column takes the `all` value if the partitioning is by `tuple()`."},
+        {"partition", std::make_shared<DataTypeString>(), "The partition name."},
+        {"part_type", std::make_shared<DataTypeString>(), "The type of the part. Possible values: Wide and Compact."},
+        {"part_storage_type", std::make_shared<DataTypeString>(), "The type of `DataPartStorage`. Possible values: `Packed` - most part files are stored in a single archive (projections and a few service files such as `txn_version.txt` are written separately), `Full` - each file is stored separately."},
+        {"disk_name", std::make_shared<DataTypeString>(), "The disk name data part lies on."},
+        {"path_on_disk", std::make_shared<DataTypeString>(), "Absolute path to the folder with data part files."},
+        {"remote_file_paths", std::make_shared<DataTypeArray>(std::make_shared<DataTypeString>()), "In case of an export operation to remote storages, the file paths a given export generated"},
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
         {"rows", make_intrusive<DataTypeUInt64>(), "The number of rows in the data part."},
         {"size_in_bytes", make_intrusive<DataTypeUInt64>(), "Size of the data part on disk in bytes."},
@@ -205,6 +221,12 @@ void PartLogElement::appendToBlock(MutableColumns & columns) const
     columns[i++]->insert(part_format.storage_type.toString());
     columns[i++]->insert(disk_name);
     columns[i++]->insert(path_on_disk);
+
+    Array remote_file_paths_array;
+    remote_file_paths_array.reserve(remote_file_paths.size());
+    for (const auto & remote_file_path : remote_file_paths)
+        remote_file_paths_array.push_back(remote_file_path);
+    columns[i++]->insert(remote_file_paths_array);
 
     columns[i++]->insert(rows);
     columns[i++]->insert(bytes_compressed_on_disk);

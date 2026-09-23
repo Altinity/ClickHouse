@@ -43,8 +43,9 @@ StoragePtr TableFunctionObjectStorageCluster<Definition, Configuration, is_data_
         Base::checkPathsIfSourceGrantFiltered(context, is_insert_query);
 
     ColumnsDescription columns;
-    if (configuration->structure != "auto")
-        columns = parseColumnsListFromString(configuration->structure, context);
+
+    if (configuration->getStructure() != "auto")
+        columns = parseColumnsListFromString(configuration->getStructure(), context);
     else if (!Base::structure_hint.empty())
         columns = Base::structure_hint;
     else if (!cached_columns.empty())
@@ -119,8 +120,16 @@ StoragePtr TableFunctionObjectStorageCluster<Definition, Configuration, is_data_
             columns,
             ConstraintsDescription{},
             Base::partition_by,
+            /* order_by */ nullptr,
             context,
-            /* is_table_function */true);
+            /* comment */ String{},
+            /* format_settings */ std::nullopt, /// No format_settings
+            /* mode */ LoadingStrictnessLevel::CREATE,
+            /* catalog*/ nullptr,
+            /* if_not_exists */ false,
+            /* is_datalake_query*/ false,
+            /* is_table_function */ true,
+            /* lazy_init */ true);
     }
 
     storage->startup();
@@ -393,7 +402,6 @@ void registerTableFunctionIcebergCluster(TableFunctionFactory & factory)
         {.allow_readonly = false, .named_collection_argument = 1}
     );
 
-#if USE_AWS_S3
     factory.registerFunction<TableFunctionIcebergCluster>(
         {.description = R"DOCS_MD(
 This is an extension to the [iceberg](/reference/functions/table-functions/iceberg) table function.
@@ -446,40 +454,56 @@ SELECT * FROM icebergS3Cluster('cluster_simple', 'http://test.s3.amazonaws.com/c
         {.allow_readonly = false, .named_collection_argument = 1}
     );
 
+#   if USE_AWS_S3
     factory.registerFunction<TableFunctionIcebergS3Cluster>(
         {
             .description = R"(The table function can be used to read the Iceberg table stored on S3 object store in parallel for many nodes in a specified cluster.)",
             .syntax = "icebergS3Cluster(cluster, url, [, NOSIGN | access_key_id, secret_access_key, [session_token]], format, [,compression])",
             .category = FunctionDocumentation::Category::TableFunction
         },
+<<<<<<< HEAD
         DataLake::withSecretSettings(s3TableFunctionSecretArguments(true)),
         {.allow_readonly = false, .named_collection_argument = 1}
     );
 #endif
+=======
+        {.allow_readonly = false});
+#   endif
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
-#if USE_AZURE_BLOB_STORAGE
+#   if USE_AZURE_BLOB_STORAGE
     factory.registerFunction<TableFunctionIcebergAzureCluster>(
         {
             .description = R"(The table function can be used to read the Iceberg table stored on Azure object store in parallel for many nodes in a specified cluster.)",
             .syntax = "icebergAzureCluster(cluster, connection_string|storage_account_url, container_name, blobpath, [account_name, account_key, format, compression])",
             .category = FunctionDocumentation::Category::TableFunction
         },
+<<<<<<< HEAD
         DataLake::withSecretSettings(azureTableFunctionSecretArguments(true)),
         {.allow_readonly = false, .named_collection_argument = 1}
     );
 #endif
+=======
+        {.allow_readonly = false});
+#   endif
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
-#if USE_HDFS
+#   if USE_HDFS
     factory.registerFunction<TableFunctionIcebergHDFSCluster>(
         {
             .description = R"(The table function can be used to read the Iceberg table stored on HDFS virtual filesystem in parallel for many nodes in a specified cluster.)",
             .syntax = "icebergHDFSCluster(cluster, uri, [format], [structure], [compression_method])",
             .category = FunctionDocumentation::Category::TableFunction
         },
+<<<<<<< HEAD
         DataLake::withSecretSettings(hdfsSecretArguments()),
         {.allow_readonly = false, .named_collection_argument = 1}
     );
 #endif
+=======
+        {.allow_readonly = false});
+#   endif
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 void registerTableFunctionPaimonCluster(TableFunctionFactory & factory);

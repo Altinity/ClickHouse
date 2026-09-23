@@ -41,15 +41,18 @@ private:
         ASTPtr & query,
         const StorageSnapshotPtr & storage_snapshot,
         const ContextPtr & context,
+<<<<<<< HEAD
         const String & target_cluster_name,
         bool add_structure_and_format) override;
+=======
+        bool /*make_cluster_function*/) override;
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     void updateBeforeRead(const ContextPtr & context) override;
 
     Strings paths;
     std::optional<StorageFile::ArchiveInfo> archive_info;
     String filename;
     String format_name;
-    NamesAndTypesList hive_partition_columns_to_read_from_file_path;
 };
 
 }

@@ -29,7 +29,7 @@ namespace DB::Iceberg
 
 struct ProcessedManifestFileEntry;
 
-DB::ASTPtr getASTFromTransform(const String & transform_name_src, const String & column_name);
+DB::ASTPtr getASTFromTransform(const String & transform_name_src, const String & column_name, const String & time_zone);
 
 struct PartitionKeyFromSpec
 {

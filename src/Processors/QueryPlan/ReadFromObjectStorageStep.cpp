@@ -122,7 +122,11 @@ void ReadFromObjectStorageStep::applyFilters(ActionDAGNodes added_filter_nodes)
     if (!filter_actions_dag)
         return;
 
+<<<<<<< HEAD
     if (formatNeedsEagerKeyConditionSets(configuration->format))
+=======
+    if (boost::iequals(configuration->getFormat(), "Parquet") || boost::iequals(configuration->getFormat(), "ORC"))
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
         prepareEagerKeyConditionSets(
             filter_actions_dag,
             storage_snapshot, info.source_header,
@@ -426,6 +430,7 @@ void ReadFromObjectStorageStep::initializePipeline(QueryPipelineBuilder & pipeli
         pipe = Pipe(std::make_shared<NullSource>(std::make_shared<const Block>(info.source_header)));
 
     const bool parallelize_output = context->getSettingsRef()[Setting::parallelize_output_from_storages];
+<<<<<<< HEAD
     /// `max_num_streams` is a read-parallelism request, not a thread budget.
     const size_t resize_to = std::min(max_num_streams, build_settings.max_threads);
     /// The format of a data lake configuration is only the format new files are written in, while
@@ -441,6 +446,12 @@ void ReadFromObjectStorageStep::initializePipeline(QueryPipelineBuilder & pipeli
             resize_to,
             /* keep_streams = */ need_only_count || storage_snapshot->metadata->hasSortingKey(),
             build_settings.min_outstreams_per_resize_after_split);
+=======
+    if (parallelize_output
+        && FormatFactory::instance().checkParallelizeOutputAfterReading(configuration->getFormat(), context)
+        && output_ports > 0 && output_ports < max_num_streams)
+        pipe.resize(max_num_streams);
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     for (const auto & processor : pipe.getProcessors())
         processors.emplace_back(processor);

@@ -51,6 +51,7 @@ private:
 
     std::vector<FunctionOverloadResolverPtr> functions;
     std::vector<std::optional<size_t>> function_params;
+    std::vector<std::optional<String>> function_time_zones;
     std::vector<String> columns_to_apply;
     std::vector<String> partition_field_names;
     DataTypes result_data_types;

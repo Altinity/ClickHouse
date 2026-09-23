@@ -1,6 +1,21 @@
 #pragma once
 
 #include "config.h"
+#include <Core/Types.h>
+
+#include <optional>
+
+namespace DB::Iceberg
+{
+
+struct ColumnInfo
+{
+    std::optional<Int64> rows_count;
+    std::optional<Int64> bytes_size;
+    std::optional<Int64> nulls_count;
+};
+
+}
 
 #if USE_AVRO
 
@@ -51,6 +66,7 @@ enum class ManifestFileContentType
 
 String FileContentTypeToString(FileContentType type);
 
+<<<<<<< HEAD
 struct ColumnInfo
 {
     std::optional<Int64> rows_count;
@@ -59,6 +75,8 @@ struct ColumnInfo
     std::optional<Int64> nans_count;
 };
 
+=======
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 struct PartitionSpecsEntry
 {
     Int32 source_id;

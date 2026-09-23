@@ -6,8 +6,12 @@
 #include <Functions/FunctionFactory.h>
 #include <Columns/ColumnsNumber.h>
 #include <Columns/ColumnConst.h>
+<<<<<<< HEAD
 #include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/DataTypesNumber.h>
+=======
+#include <DataTypes/DataTypeString.h>
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 #include <Interpreters/Context.h>
 #include <Interpreters/castColumn.h>
 #include <Core/Settings.h>
@@ -22,6 +26,7 @@ namespace DB
 namespace Setting
 {
     extern const SettingsUInt64 iceberg_insert_max_partitions;
+    extern const SettingsTimezone iceberg_partition_timezone;
 }
 
 namespace ErrorCodes
@@ -83,7 +88,7 @@ ChunkPartitioner::ChunkPartitioner(
 
         auto & factory = FunctionFactory::instance();
 
-        auto transform_and_argument = Iceberg::parseTransformAndArgument(transform_name);
+        auto transform_and_argument = Iceberg::parseTransformAndArgument(transform_name, context->getSettingsRef()[Setting::iceberg_partition_timezone]);
         if (!transform_and_argument)
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "Unknown transform {}", transform_name);
 
@@ -104,6 +109,7 @@ ChunkPartitioner::ChunkPartitioner(
         is_truncate_of_int.push_back(isTruncateOfInt(transform_and_argument->transform_name, source_iceberg_type));
         functions.push_back(function);
         function_params.push_back(transform_and_argument->argument);
+        function_time_zones.push_back(transform_and_argument->time_zone);
         columns_to_apply.push_back(column_name);
         partition_field_names.push_back(partition_specification_field->getValue<String>(Iceberg::f_name));
     }
@@ -156,8 +162,19 @@ ChunkPartitioner::partitionChunk(const Chunk & chunk)
             arguments.push_back(ColumnWithTypeAndName(const_column->clone(), type, "#"));
         }
         arguments.push_back(name_to_column[columns_to_apply[transform_ind]]);
+<<<<<<< HEAD
         const auto & transform_result_type = transform_result_data_types[transform_ind];
         const auto & partition_field_type = result_data_types[transform_ind];
+=======
+        if (function_time_zones[transform_ind].has_value())
+        {
+            auto type = std::make_shared<DataTypeString>();
+            auto column_value = ColumnString::create();
+            column_value->insert(*function_time_zones[transform_ind]);
+            auto const_column = ColumnConst::create(std::move(column_value), chunk.getNumRows());
+            arguments.push_back(ColumnWithTypeAndName(const_column->clone(), type, "PartitioningTimezone"));
+        }
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
         auto result
             = functions[transform_ind]->build(arguments)->execute(arguments, transform_result_type, chunk.getNumRows(), false);
         /// A wrapping cast: it stores the 32-bit value Iceberg Java and iceberg-rust compute for an `int` near -2147483648.

@@ -330,6 +330,8 @@ public:
     /// can lead only to some postponing, not logical error.
     size_t getMaxTasksCount() const;
 
+    size_t getAvailableSlots() const;
+
     bool trySchedule(ExecutableTaskPtr task);
 
     /// Reserve up to `desired` free slots for merges that run outside this executor (e.g. the

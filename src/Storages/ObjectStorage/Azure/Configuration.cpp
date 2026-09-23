@@ -77,6 +77,7 @@ namespace ErrorCodes
     "partition_columns_in_data_file",
     "client_id",
     "tenant_id",
+    "storage_type",
 };
 
 String StorageAzureConfiguration::getRawURI() const
@@ -272,10 +273,6 @@ void AzureStorageParsedArguments::fromNamedCollection(const NamedCollection & co
 
     String connection_url;
     String container_name;
-    std::optional<String> account_name;
-    std::optional<String> account_key;
-    std::optional<String> client_id;
-    std::optional<String> tenant_id;
 
     if (collection.has("connection_string"))
         connection_url = collection.get<String>("connection_string");
@@ -512,15 +509,9 @@ void AzureStorageParsedArguments::fromAST(ASTs & engine_args, ContextPtr context
 
     std::unordered_map<std::string_view, size_t> engine_args_to_idx;
 
-
     String connection_url = checkAndGetLiteralArgument<String>(engine_args[0], "connection_string/storage_account_url");
     String container_name = checkAndGetLiteralArgument<String>(engine_args[1], "container");
     blob_path = checkAndGetLiteralArgument<String>(engine_args[2], "blobpath");
-
-    std::optional<String> account_name;
-    std::optional<String> account_key;
-    std::optional<String> client_id;
-    std::optional<String> tenant_id;
 
     collectCredentials(extra_credentials, client_id, tenant_id, context);
 
@@ -998,6 +989,26 @@ void StorageAzureConfiguration::initializeFromParsedArguments(const AzureStorage
     StorageObjectStorageConfiguration::initializeFromParsedArguments(parsed_arguments);
     blob_path = parsed_arguments.blob_path;
     connection_params = parsed_arguments.connection_params;
+    account_name = parsed_arguments.account_name;
+    account_key = parsed_arguments.account_key;
+    client_id = parsed_arguments.client_id;
+    tenant_id = parsed_arguments.tenant_id;
+}
+
+ASTPtr StorageAzureConfiguration::createArgsWithAccessData() const
+{
+    auto arguments = make_intrusive<ASTExpressionList>();
+
+    arguments->children.push_back(make_intrusive<ASTLiteral>(connection_params.endpoint.storage_account_url));
+    arguments->children.push_back(make_intrusive<ASTLiteral>(connection_params.endpoint.container_name));
+    arguments->children.push_back(make_intrusive<ASTLiteral>(blob_path.path));
+    if (account_name && account_key)
+    {
+        arguments->children.push_back(make_intrusive<ASTLiteral>(*account_name));
+        arguments->children.push_back(make_intrusive<ASTLiteral>(*account_key));
+    }
+
+    return arguments;
 }
 
 std::string StorageAzureConfiguration::getMetadataLocationURI() const
@@ -1026,13 +1037,13 @@ void StorageAzureConfiguration::addStructureAndFormatToArgsIfNeeded(
 
     if (disk)
     {
-        if (format == "auto")
+        if (getFormat() == "auto")
         {
             ASTs format_equal_func_args = {make_intrusive<ASTIdentifier>("format"), make_intrusive<ASTLiteral>(format_)};
             auto format_equal_func = makeASTFunction("equals", std::move(format_equal_func_args));
             args.push_back(format_equal_func);
         }
-        if (structure == "auto")
+        if (getStructure() == "auto")
         {
             ASTs structure_equal_func_args = {make_intrusive<ASTIdentifier>("structure"), make_intrusive<ASTLiteral>(structure_)};
             auto structure_equal_func = makeASTFunction("equals", std::move(structure_equal_func_args));

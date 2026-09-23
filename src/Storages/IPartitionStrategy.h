@@ -33,8 +33,7 @@ struct IPartitionStrategy
 
     [[nodiscard]] ColumnPtr computePartitionKey(const Chunk & chunk, const PartitionExpressionActionsAndColumnName & partition_key_actions) const;
 
-    virtual std::string getPathForRead(const std::string & prefix) = 0;
-    virtual std::string getPathForWrite(const std::string & prefix, const std::string & partition_key) = 0;
+    virtual ColumnPtr computePartitionKey(Block & block) const = 0;
 
     virtual ColumnRawPtrs getFormatChunkColumns(const Chunk & chunk)
     {
@@ -98,9 +97,15 @@ struct WildcardPartitionStrategy : IPartitionStrategy
 {
     WildcardPartitionStrategy(KeyDescription partition_key_description_, const Block & sample_block_, ContextPtr context_);
 
+<<<<<<< HEAD
     [[nodiscard]] PartitionExpressionActionsAndColumnName getPartitionKeyActions() const override;
     std::string getPathForRead(const std::string & prefix) override;
     std::string getPathForWrite(const std::string & prefix, const std::string & partition_key) override;
+=======
+    ColumnPtr computePartitionKey(const Chunk & chunk) const override;
+
+    ColumnPtr computePartitionKey(Block & block) const override;
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 };
 
 /*
@@ -118,9 +123,15 @@ struct HiveStylePartitionStrategy : IPartitionStrategy
         bool partition_columns_in_data_file_,
         const std::string & compression_method_);
 
+<<<<<<< HEAD
     [[nodiscard]] PartitionExpressionActionsAndColumnName getPartitionKeyActions() const override;
     std::string getPathForRead(const std::string & prefix) override;
     std::string getPathForWrite(const std::string & prefix, const std::string & partition_key) override;
+=======
+    ColumnPtr computePartitionKey(const Chunk & chunk) const override;
+
+    ColumnPtr computePartitionKey(Block & block) const override;
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     ColumnRawPtrs getFormatChunkColumns(const Chunk & chunk) override;
     Block getFormatHeader() override;

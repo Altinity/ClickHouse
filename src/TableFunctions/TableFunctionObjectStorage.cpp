@@ -319,7 +319,7 @@ template <typename Definition, typename Configuration, bool is_data_lake>
 ColumnsDescription TableFunctionObjectStorage<
     Definition, Configuration, is_data_lake>::getActualTableStructure(ContextPtr context, bool /*is_insert_query*/) const
 {
-    if (configuration->structure == "auto")
+    if (configuration->getStructure() == "auto")
     {
         /// The metadata is initialized here, so the check is set before. Resolving the structure only reads: `DESCRIBE` passes
         /// is_insert_query = true too. A table created from the function is not checked, as in `executeImpl`.
@@ -333,7 +333,6 @@ ColumnsDescription TableFunctionObjectStorage<
         ColumnsDescription columns;
         resolveSchemaAndFormat(
             columns,
-            configuration->format,
             std::move(storage),
             configuration,
             /* format_settings */std::nullopt,
@@ -350,7 +349,7 @@ ColumnsDescription TableFunctionObjectStorage<
 
         return columns;
     }
-    return parseColumnsListFromString(configuration->structure, context);
+    return parseColumnsListFromString(configuration->getStructure(), context);
 }
 
 template <typename Definition, typename Configuration, bool is_data_lake>
@@ -366,8 +365,8 @@ StoragePtr TableFunctionObjectStorage<Definition, Configuration, is_data_lake>::
         checkPathsIfSourceGrantFiltered(context, is_insert_query);
     ColumnsDescription columns;
 
-    if (configuration->structure != "auto")
-        columns = parseColumnsListFromString(configuration->structure, context);
+    if (configuration->getStructure() != "auto")
+        columns = parseColumnsListFromString(configuration->getStructure(), context);
     else if (!structure_hint.empty())
         columns = structure_hint;
     else if (!cached_columns.empty())
@@ -380,6 +379,7 @@ StoragePtr TableFunctionObjectStorage<Definition, Configuration, is_data_lake>::
     /// Only use parallel replicas if the Cluster variant of this table function exists
     /// (e.g. `s3Cluster` for `s3`). Table functions without a Cluster variant (e.g. `paimonLocal`)
     /// cannot distribute work via task iterators, so distributing would just read all data on every replica.
+<<<<<<< HEAD
     /// The data files of the change data feed of a Delta Lake table (`delta_lake_snapshot_start_version`) are not
     /// distributed between replicas, because their selected rows and additional columns are not sent to replicas.
     const bool is_delta_lake_change_data_feed = configuration->isDataLakeConfiguration()
@@ -388,6 +388,15 @@ StoragePtr TableFunctionObjectStorage<Definition, Configuration, is_data_lake>::
     const auto can_use_parallel_replicas = context->canReplaceClusterEngineWithClusterVariant()
         && TableFunctionFactory::instance().isTableFunctionName(String(name) + "Cluster")
         && !is_delta_lake_change_data_feed;
+=======
+    /// `getName`, not `Definition::name`: with `TableFunctionObjectStorageClusterFallback`
+    /// the definition is the *Cluster one, while the invoked function is `s3`.
+    const auto can_use_parallel_replicas = !parallel_replicas_cluster_name.empty()
+        && query_settings[Setting::parallel_replicas_for_cluster_engines]
+        && context->canUseTaskBasedParallelReplicas()
+        && !context->isDistributed()
+        && TableFunctionFactory::instance().isTableFunctionName(getName() + "Cluster");
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     const auto is_secondary_query = context->getClientInfo().query_kind == ClientInfo::QueryKind::SECONDARY_QUERY;
 
@@ -405,8 +414,15 @@ StoragePtr TableFunctionObjectStorage<Definition, Configuration, is_data_lake>::
             columns,
             ConstraintsDescription{},
             partition_by,
+            /* order_by */ nullptr,
             context,
-            /* is_table_function */true);
+            /* comment */ String{},
+            /* format_settings */ std::nullopt, /// No format_settings
+            /* mode */ LoadingStrictnessLevel::CREATE,
+            configuration->getCatalog(context, StorageID(getDatabaseName(), table_name)),
+            /* if_not_exists */ false,
+            /* is_datalake_query*/ false,
+            /* is_table_function */ true);
 
         storage->startup();
         return storage;
@@ -494,6 +510,7 @@ void registerTableFunctionObjectStorage(TableFunctionFactory & factory)
 {
     UNUSED(factory);
 #if USE_AWS_S3
+<<<<<<< HEAD
     factory.registerFunction<TableFunctionObjectStorage<S3Definition, StorageS3Configuration>>(
         {.description = R"DOCS_MD(
 Provides a table-like interface to select/insert files in [Amazon S3](https://aws.amazon.com/s3/) and [Google Cloud Storage](https://cloud.google.com/storage/). This table function is similar to the [hdfs function](/reference/functions/table-functions/hdfs), but provides S3-specific features.
@@ -952,6 +969,10 @@ SETTINGS schema_inference_mode='union';
     /// integration" section: the page documents the feature (experimental, off by default) regardless of
     /// whether this particular build has the native backend compiled in.
     const String gcs_description = R"DOCS_MD(
+=======
+    factory.registerFunction<TableFunctionObjectStorage<GCSDefinition, StorageS3Configuration, false>>(
+        {.description = R"DOCS_MD(
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 Provides a table-like interface to `SELECT` and `INSERT` data from [Google Cloud Storage](https://cloud.google.com/storage/). Requires the [`Storage Object User` IAM role](https://cloud.google.com/storage/docs/access-control/iam-roles).
 
 This is an alias of the [s3 table function](/reference/functions/table-functions/s3).
@@ -1199,7 +1220,7 @@ As a result, the data is written into three files in different buckets: `my_buck
         {.allow_readonly = false, .named_collection_argument = 0}
     );
 
-    factory.registerFunction<TableFunctionObjectStorage<COSNDefinition, StorageS3Configuration>>(
+    factory.registerFunction<TableFunctionObjectStorage<COSNDefinition, StorageS3Configuration, false>>(
         {
             .description=R"(The table function can be used to read the data stored on COSN.)",
             .syntax = "cosn(url, access_key_id, secret_access_key)",
@@ -1209,7 +1230,7 @@ As a result, the data is written into three files in different buckets: `my_buck
         {.allow_readonly = false, .named_collection_argument = 0}
     );
 
-    factory.registerFunction<TableFunctionObjectStorage<OSSDefinition, StorageS3Configuration>>(
+    factory.registerFunction<TableFunctionObjectStorage<OSSDefinition, StorageS3Configuration, false>>(
         {
             .description=R"(The table function can be used to read the data stored on OSS.)",
             .syntax = "oss(url, access_key_id, secret_access_key)",
@@ -1219,6 +1240,7 @@ As a result, the data is written into three files in different buckets: `my_buck
         {.allow_readonly = false, .named_collection_argument = 0}
     );
 #endif
+<<<<<<< HEAD
 
 #if USE_AZURE_BLOB_STORAGE
     factory.registerFunction<TableFunctionObjectStorage<AzureDefinition, StorageAzureConfiguration>>(
@@ -1631,24 +1653,30 @@ SELECT * FROM HDFS('hdfs://hdfs1:9000/data/path/date=*/country=*/code=*/*.parque
         {.allow_readonly = false, .named_collection_argument = 0}
     );
 #endif
+=======
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 #if USE_AZURE_BLOB_STORAGE
-template class TableFunctionObjectStorage<AzureDefinition, StorageAzureConfiguration>;
-template class TableFunctionObjectStorage<AzureClusterDefinition, StorageAzureConfiguration>;
+template class TableFunctionObjectStorage<AzureDefinition, StorageAzureConfiguration, false>;
+template class TableFunctionObjectStorage<AzureClusterDefinition, StorageAzureConfiguration, false>;
 #endif
 
 #if USE_AWS_S3
-template class TableFunctionObjectStorage<S3Definition, StorageS3Configuration>;
-template class TableFunctionObjectStorage<S3ClusterDefinition, StorageS3Configuration>;
-template class TableFunctionObjectStorage<GCSDefinition, StorageS3Configuration>;
-template class TableFunctionObjectStorage<COSNDefinition, StorageS3Configuration>;
-template class TableFunctionObjectStorage<OSSDefinition, StorageS3Configuration>;
+template class TableFunctionObjectStorage<S3Definition, StorageS3Configuration, false>;
+template class TableFunctionObjectStorage<S3ClusterDefinition, StorageS3Configuration, false>;
+template class TableFunctionObjectStorage<GCSDefinition, StorageS3Configuration, false>;
+template class TableFunctionObjectStorage<COSNDefinition, StorageS3Configuration, false>;
+template class TableFunctionObjectStorage<OSSDefinition, StorageS3Configuration, false>;
 #endif
 
 #if USE_HDFS
-template class TableFunctionObjectStorage<HDFSDefinition, StorageHDFSConfiguration>;
-template class TableFunctionObjectStorage<HDFSClusterDefinition, StorageHDFSConfiguration>;
+template class TableFunctionObjectStorage<HDFSDefinition, StorageHDFSConfiguration, false>;
+template class TableFunctionObjectStorage<HDFSClusterDefinition, StorageHDFSConfiguration, false>;
+#endif
+
+#if USE_AVRO
+template class TableFunctionObjectStorage<IcebergClusterDefinition, StorageIcebergConfiguration, true>;
 #endif
 
 #if USE_AVRO
@@ -1694,6 +1722,7 @@ template class TableFunctionObjectStorage<DeltaLakeAzureClusterDefinition, Stora
 template class TableFunctionObjectStorage<HudiClusterDefinition, StorageS3HudiConfiguration, true>;
 #endif
 
+<<<<<<< HEAD
 #if USE_AVRO
 void registerTableFunctionIceberg(TableFunctionFactory & factory);
 void registerTableFunctionIceberg(TableFunctionFactory & factory)
@@ -2481,6 +2510,8 @@ The command returns a table with `metric_name` and `metric_value` columns showin
 }
 #endif
 
+=======
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
 #if USE_AVRO
 void registerTableFunctionPaimon(TableFunctionFactory & factory);
@@ -2660,6 +2691,7 @@ Data types supported in Paimon partition keys:
 void registerTableFunctionDeltaLake(TableFunctionFactory & factory);
 void registerTableFunctionDeltaLake(TableFunctionFactory & factory)
 {
+<<<<<<< HEAD
 #if USE_AWS_S3
     factory.registerFunction<TableFunctionDeltaLake>(
          {.description = R"DOCS_MD(
@@ -2788,6 +2820,8 @@ Query id: 65032944-bed6-4d45-86b3-a71205a2b659
          DataLake::withSecretSettings(azureTableFunctionSecretArguments(false)),
          {.allow_readonly = false, .named_collection_argument = 0});
 #endif
+=======
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     // Register the new local Delta Lake table function
     factory.registerFunction<TableFunctionDeltaLakeLocal>(
          {.description = R"(The table function can be used to read the DeltaLake table stored locally.)",
@@ -2798,6 +2832,7 @@ Query id: 65032944-bed6-4d45-86b3-a71205a2b659
 }
 #endif
 
+<<<<<<< HEAD
 #if USE_AWS_S3
 void registerTableFunctionHudi(TableFunctionFactory & factory);
 void registerTableFunctionHudi(TableFunctionFactory & factory)
@@ -2849,22 +2884,17 @@ Merge-on-Read is not implemented: the log files of a Merge-on-Read table are not
 }
 #endif
 
+=======
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 void registerDataLakeTableFunctions(TableFunctionFactory & factory)
 {
     UNUSED(factory);
-#if USE_AVRO
-    registerTableFunctionIceberg(factory);
-#endif
-
-#if USE_AVRO
-    registerTableFunctionPaimon(factory);
-#endif
 
 #if USE_PARQUET && USE_DELTA_KERNEL_RS
     registerTableFunctionDeltaLake(factory);
 #endif
-#if USE_AWS_S3
-    registerTableFunctionHudi(factory);
+#if USE_AVRO
+    registerTableFunctionPaimon(factory);
 #endif
 }
 }

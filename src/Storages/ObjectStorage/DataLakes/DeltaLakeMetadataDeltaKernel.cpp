@@ -133,7 +133,7 @@ DeltaLakeMetadataDeltaKernel::DeltaLakeMetadataDeltaKernel(
     : log(getLogger("DeltaLakeMetadata"))
     , kernel_helper(DB::getKernelHelper(configuration_.lock(), object_storage_))
     , object_storage(object_storage_)
-    , format_name(configuration_.lock()->format)
+    , format_name(configuration_.lock()->getFormat())
     /// TODO: Supports size limit, not just elements limit.
     /// TODO: Support weight function (by default weight = 1 for all elements).
     /// TODO: Add a setting for cache size.
@@ -864,9 +864,14 @@ SinkToStoragePtr DeltaLakeMetadataDeltaKernel::write(
             context,
             sample_block,
             format_settings,
+<<<<<<< HEAD
             format_filter_info,
             configuration->format,
             configuration->compression_method);
+=======
+            configuration->getFormat(),
+            configuration->getCompressionMethod());
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     }
 
     return std::make_shared<DeltaLakePartitionedSink>(
@@ -877,9 +882,14 @@ SinkToStoragePtr DeltaLakeMetadataDeltaKernel::write(
         context,
         sample_block,
         format_settings,
+<<<<<<< HEAD
         format_filter_info,
         configuration->format,
         configuration->compression_method);
+=======
+        configuration->getFormat(),
+        configuration->getCompressionMethod());
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 namespace

@@ -30,8 +30,12 @@ public:
     explicit RemoteQueryExecutorReadContext(
         RemoteQueryExecutor & executor_,
         bool suspend_when_query_sent_,
+<<<<<<< HEAD
         bool read_packet_type_separately_,
         OpenTelemetry::TracingContextOnThread fragment_trace_context_);
+=======
+        bool read_packet_type_separately_);
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     ~RemoteQueryExecutorReadContext() override;
 
@@ -98,6 +102,7 @@ private:
     /// None -> Type -> Body -> None
     /// None -> Body -> None
     std::atomic<PacketPart> has_read_packet_part = PacketPart::None;
+    std::atomic_bool has_data_packets = false;
     Packet packet;
 
     RemoteQueryExecutor & executor;

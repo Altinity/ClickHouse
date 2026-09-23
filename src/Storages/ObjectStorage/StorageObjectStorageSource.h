@@ -15,6 +15,7 @@
 #include <Storages/ObjectStorage/StorageObjectStorage.h>
 #include <Storages/ObjectStorage/IObjectIterator.h>
 #include <Formats/FormatFilterInfo.h>
+#include <Storages/Cache/ObjectStorageListObjectsCache.h>
 
 namespace DB
 {
@@ -209,6 +210,12 @@ protected:
     size_t total_files_read = 0;
     LoggerPtr log = getLogger("StorageObjectStorageSource");
 
+    struct ConstColumnWithValue
+    {
+        NameAndTypePair name_and_type;
+        Field value;
+    };
+
     struct ReaderHolder : private boost::noncopyable
     {
     public:
@@ -217,9 +224,14 @@ protected:
             std::unique_ptr<ReadBuffer> read_buf_,
             std::shared_ptr<ISource> source_,
             std::unique_ptr<QueryPipeline> pipeline_,
+<<<<<<< HEAD
             std::unique_ptr<PullingPipelineExecutor> reader_);
         /// Reads `input_format` directly, without a pipeline.
         ReaderHolder(ObjectInfoPtr object_info_, InputFormatPtr input_format_, NamesAndTypesList columns_to_extract_);
+=======
+            std::unique_ptr<PullingPipelineExecutor> reader_,
+            std::map<size_t, ConstColumnWithValue> && constant_columns_with_values_);
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
         ReaderHolder() = default;
         ReaderHolder(ReaderHolder && other) noexcept { *this = std::move(other); }
@@ -246,7 +258,13 @@ protected:
         std::shared_ptr<ISource> source;
         std::unique_ptr<QueryPipeline> pipeline;
         std::unique_ptr<PullingPipelineExecutor> reader;
+<<<<<<< HEAD
         NamesAndTypesList columns_to_extract;
+=======
+
+    public:
+        std::map<size_t, ConstColumnWithValue> constant_columns_with_values;
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     };
 
     ReaderHolder reader;
@@ -330,14 +348,31 @@ private:
 class StorageObjectStorageSource::GlobIterator : public IObjectIterator, WithContext
 {
 public:
+    struct ListObjectsCacheWithKey
+    {
+        ListObjectsCacheWithKey(ObjectStorageListObjectsCache & cache_, const ObjectStorageListObjectsCache::Key & key_) : cache(cache_), key(key_) {}
+
+        void set(ObjectStorageListObjectsCache::Value && value) const
+        {
+            cache.set(key, std::make_shared<ObjectStorageListObjectsCache::Value>(std::move(value)));
+        }
+
+    private:
+        ObjectStorageListObjectsCache & cache;
+        ObjectStorageListObjectsCache::Key key;
+    };
+
+    using ConfigurationPtr = std::shared_ptr<StorageObjectStorageConfiguration>;
+
     GlobIterator(
-        ObjectStoragePtr object_storage_,
-        StorageObjectStorageConfigurationPtr configuration_,
+        const ObjectStorageIteratorPtr & object_storage_iterator_,
+        ConfigurationPtr configuration_,
         const ActionsDAG::Node * predicate,
         const NamesAndTypesList & virtual_columns_,
         const NamesAndTypesList & hive_columns_,
         ContextPtr context_,
         ObjectInfos * read_keys_,
+<<<<<<< HEAD
         size_t list_object_keys_size,
         size_t list_object_parallelism,
         bool throw_on_zero_files_match_,
@@ -345,6 +380,11 @@ public:
         bool with_tags,
         std::function<void(FileProgress)> file_progress_callback_ = {},
         const std::optional<FormatSettings> & format_settings_ = std::nullopt);
+=======
+        bool throw_on_zero_files_match_,
+        std::function<void(FileProgress)> file_progress_callback_ = {},
+        std::unique_ptr<ListObjectsCacheWithKey> list_cache_ = nullptr);
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     ~GlobIterator() override = default;
 
@@ -357,7 +397,7 @@ private:
     void createFilterAST(const String & any_key);
     void fillBufferForKey(const std::string & uri_key);
 
-    const ObjectStoragePtr object_storage;
+    ObjectStorageIteratorPtr object_storage_iterator;
     const StorageObjectStorageConfigurationPtr configuration;
     const NamesAndTypesList virtual_columns;
     const NamesAndTypesList hive_columns;
@@ -377,7 +417,6 @@ private:
     ObjectInfos object_infos;
     ObjectInfos * read_keys;
     ExpressionActionsPtr filter_expr;
-    ObjectStorageIteratorPtr object_storage_iterator;
     bool recursive{false};
     bool match_web_paths_only{false};
     std::vector<String> expanded_keys;
@@ -396,6 +435,9 @@ private:
     size_t total_glob_filtered = 0;
     size_t total_hidden_filtered = 0;
     size_t total_predicate_filtered = 0;
+
+    std::unique_ptr<ListObjectsCacheWithKey> list_cache;
+    ObjectInfos object_list;
 };
 
 class StorageObjectStorageSource::KeysIterator : public IObjectIterator
@@ -427,7 +469,7 @@ private:
     const ObjectStoragePtr object_storage;
     const NamesAndTypesList virtual_columns;
     const std::function<void(FileProgress)> file_progress_callback;
-    const std::vector<String> keys;
+    const Strings keys;
     std::atomic<size_t> index = 0;
     const bool ignore_non_existent_files;
     const bool skip_object_metadata;

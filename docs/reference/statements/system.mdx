@@ -468,6 +468,7 @@ Normally shuts down ClickHouse (like `service clickhouse-server stop` / `kill {$
 
 Aborts ClickHouse process (like `kill -9 {$ pid_clickhouse-server}`)
 
+<<<<<<< HEAD
 ## SYSTEM JEMALLOC PURGE {#jemalloc-purge}
 
 Introduced in: v24.1.0
@@ -514,6 +515,13 @@ No longer supported: `SYSTEM JEMALLOC ENABLE PROFILE` and `SYSTEM JEMALLOC DISAB
 SYSTEM JEMALLOC ENABLE PROFILE
 SYSTEM JEMALLOC DISABLE PROFILE
 ```
+=======
+## SYSTEM PRESHUTDOWN {#preshutdown}
+
+<CloudNotSupportedBadge/>
+
+Prepare node for graceful shutdown. Unregister in autodiscovered clusters, stop accepting distributed requests to object storages (s3Cluster, icebergCluster, etc.).
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
 ## SYSTEM INSTRUMENT {#instrument}
 

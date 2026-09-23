@@ -108,13 +108,14 @@ std::optional<Field> getIcebergInitialDefault(const Poco::JSON::Object::Ptr & fi
  *     }
  * }
  */
-class IcebergSchemaProcessor
+class IcebergSchemaProcessor : private WithContext
 {
     static std::string default_link;
 
     using Node = ActionsDAG::Node;
 
 public:
+<<<<<<< HEAD
     /// Where a schema copy being registered comes from. metadata.json is the authoritative source;
     /// the 'schema' key of a manifest file header is only a snapshot of the table schema at the time
     /// the manifest was written. A schema that came from a manifest is never authoritative: it is
@@ -142,8 +143,14 @@ public:
     /// Whether the id was made by `addIcebergTableSchemaWithoutId` for a schema that is not a schema of metadata.json.
     /// Such an id exists only inside ClickHouse and must not be written to a file. The ids of the specification are not negative.
     static bool isSchemaIdWithoutExternalIdentity(Int32 id) { return id < 0; }
+=======
+    explicit IcebergSchemaProcessor(ContextPtr context_, bool allow_geo_parser_ = false)
+        : WithContext(context_), allow_geo_parser(allow_geo_parser_) {}
+
+    void addIcebergTableSchema(Poco::JSON::Object::Ptr schema_ptr, ContextPtr context_);
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     std::shared_ptr<NamesAndTypesList> getClickHouseTableSchemaById(Int32 id);
-    std::shared_ptr<const ActionsDAG> getSchemaTransformationDagByIds(Int32 old_id, Int32 new_id);
+    std::shared_ptr<const ActionsDAG> getSchemaTransformationDagByIds(ContextPtr context_, Int32 old_id, Int32 new_id);
     NameAndTypePair getFieldCharacteristics(Int32 schema_version, Int32 source_id) const;
     std::optional<NameAndTypePair> tryGetFieldCharacteristics(Int32 schema_version, Int32 source_id) const;
     NamesAndTypesList tryGetFieldsCharacteristics(Int32 schema_id, const std::vector<Int32> & source_ids) const;
@@ -152,7 +159,11 @@ public:
     bool hasClickHouseTableSchemaById(Int32 id) const;
     bool isSchemaRegisteredFromMetadata(Int32 id) const;
 
+<<<<<<< HEAD
     static DataTypePtr getSimpleType(const String & type_name, bool allow_geo_parser = true, const String & timezone_for_timestamptz = "UTC");
+=======
+    static DataTypePtr getSimpleType(const String & type_name, ContextPtr context_, bool allow_geo_parser = true);
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     /// The first Iceberg spec violation in `schema`, or nullopt: a field, list element, map key or value without the members
     /// its type needs, or invalid geo type parameters. With `is_table_schema`, also a non-`struct` schema or an
@@ -286,10 +297,15 @@ private:
     void dropCachedSchema(Int32 schema_id) TSA_REQUIRES(mutex);
 
     NamesAndTypesList getSchemaType(const Poco::JSON::Object::Ptr & schema);
-    DataTypePtr getComplexTypeFromObject(const Poco::JSON::Object::Ptr & type, String & current_full_name, bool is_subfield_of_root);
+    DataTypePtr getComplexTypeFromObject(
+        const Poco::JSON::Object::Ptr & type,
+        String & current_full_name,
+        ContextPtr context_,
+        bool is_subfield_of_root);
     DataTypePtr getFieldType(
         const Poco::JSON::Object::Ptr & field,
         const String & type_key,
+        ContextPtr context_,
         bool required,
         String & current_full_name = default_link,
         bool is_subfield_of_root = false);
@@ -301,7 +317,11 @@ private:
     const Node * getDefaultNodeForField(const Poco::JSON::Object::Ptr & field);
 
     std::shared_ptr<ActionsDAG> getSchemaTransformationDag(
-        const Poco::JSON::Object::Ptr & old_schema, const Poco::JSON::Object::Ptr & new_schema, Int32 old_id, Int32 new_id);
+        const Poco::JSON::Object::Ptr & old_schema,
+        const Poco::JSON::Object::Ptr & new_schema,
+        ContextPtr context_,
+        Int32 old_id,
+        Int32 new_id);
 
     mutable SharedMutex mutex;
     bool allow_geo_parser = true;

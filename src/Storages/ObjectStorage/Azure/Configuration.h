@@ -78,6 +78,11 @@ struct AzureStorageParsedArguments : private StorageParsedArguments
 
     Path blob_path;
     AzureBlobStorage::ConnectionParams connection_params;
+
+    std::optional<std::string> account_name;
+    std::optional<std::string> account_key;
+    std::optional<std::string> client_id;
+    std::optional<std::string> tenant_id;
 };
 
 class StorageAzureConfiguration : public StorageObjectStorageConfiguration
@@ -147,6 +152,7 @@ public:
         onelake_use_blob_endpoint = use_blob_endpoint_;
         is_onelake = true;
     }
+    ASTPtr createArgsWithAccessData() const override;
 
 protected:
     const Paths & getPathsImpl() const override TSA_REQUIRES_SHARED(paths_mutex) { return blobs_paths; }
@@ -161,7 +167,11 @@ private:
     Path blob_path;
     Paths blobs_paths TSA_GUARDED_BY(paths_mutex);
     AzureBlobStorage::ConnectionParams connection_params;
-    DiskPtr disk;
+
+    std::optional<std::string> account_name;
+    std::optional<std::string> account_key;
+    std::optional<std::string> client_id;
+    std::optional<std::string> tenant_id;
 
     String onelake_client_id;
     SecretString onelake_client_secret;
@@ -173,8 +183,11 @@ private:
     bool onelake_use_blob_endpoint = true;
     bool is_onelake = false;
 
+    DiskPtr disk;
+
     void initializeFromParsedArguments(const AzureStorageParsedArguments & parsed_arguments);
 };
+
 }
 
 #endif

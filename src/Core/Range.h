@@ -100,7 +100,13 @@ public:
 
     [[nodiscard]] bool isBlank() const;
 
+<<<<<<< HEAD
     [[nodiscard]] bool intersectsRange(const Range & r) const;
+=======
+    bool isPoint() const;
+
+    bool intersectsRange(const Range & r) const;
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     [[nodiscard]] bool containsRange(const Range & r) const;
 
@@ -119,7 +125,14 @@ public:
     /// TODO If field is integer, case like [2, 3], [4, 5] is excluded.
     [[nodiscard]] bool nearByWith(const Range & r) const;
 
+<<<<<<< HEAD
     [[nodiscard]] String toString() const;
+=======
+    String toString() const;
+
+    String serialize(bool base64 = false) const;
+    void deserialize(const String & range, bool base64 = false);
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 };
 
 Range intersect(const Range & a, const Range & b);

@@ -398,10 +398,13 @@ private:
     std::unique_ptr<PlainCommittingBlockHolder> fillNewPartName(MutableDataPartPtr & part, DataPartsLock & lock);
     std::unique_ptr<PlainCommittingBlockHolder> fillNewPartNameAndResetLevel(MutableDataPartPtr & part, DataPartsLock & lock);
 
+<<<<<<< HEAD
     void startBackgroundMovesIfNeeded() override;
     bool areBackgroundWorkersEnabled() const override { return background_workers_enabled; }
     bool isReadonlyCommitInFlight() const override { return readonly_commit_in_flight; }
 
+=======
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     BackupEntries backupMutations(UInt64 version, const String & data_path_in_backup) const;
 
     /// Attaches restored parts to the storage.

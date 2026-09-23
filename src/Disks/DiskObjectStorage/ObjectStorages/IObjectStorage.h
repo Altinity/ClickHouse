@@ -188,10 +188,51 @@ struct ObjectMetadata
     static ObjectMetadata fromTableRecords(std::optional<UInt64> size, String immutable_content_id = {});
 };
 
+
+struct DataFileInfo;
+class DataFileMetaInfo;
+using DataFileMetaInfoPtr = std::shared_ptr<DataFileMetaInfo>;
+
 struct DataLakeObjectMetadata;
 
 struct RelativePathWithMetadata
 {
+    class CommandInTaskResponse
+    {
+    public:
+        CommandInTaskResponse() = default;
+        explicit CommandInTaskResponse(const std::string & task);
+
+        bool isValid() const { return is_valid; }
+        void setFilePath(const std::string & file_path_ )
+        {
+            file_path = file_path_;
+            is_valid = true;
+        }
+        void setRetryAfterUs(Poco::Timestamp::TimeDiff time_us)
+        {
+            retry_after_us = time_us;
+            is_valid = true;
+        }
+        void setFileMetaInfo(DataFileMetaInfoPtr file_meta_info_ )
+        {
+            file_meta_info = file_meta_info_;
+            is_valid = true;
+        }
+
+        std::string toString() const;
+
+        std::optional<std::string> getFilePath() const { return file_path; }
+        std::optional<Poco::Timestamp::TimeDiff> getRetryAfterUs() const { return retry_after_us; }
+        std::optional<DataFileMetaInfoPtr> getFileMetaInfo() const { return file_meta_info; }
+
+    private:
+        bool is_valid = false;
+        std::optional<std::string> file_path;
+        std::optional<Poco::Timestamp::TimeDiff> retry_after_us;
+        std::optional<DataFileMetaInfoPtr> file_meta_info;
+    };
+
     String relative_path;
     std::optional<size_t> read_source_index;
     std::optional<String> path_for_glob_matching;
@@ -209,13 +250,26 @@ struct RelativePathWithMetadata
     UUID table_uuid_for_content_cache = UUIDHelpers::Nil;
     /// Object metadata: size, modification time, etc.
     std::optional<ObjectMetadata> metadata;
+    /// Information about columns
+    std::optional<DataFileMetaInfoPtr> file_meta_info;
+    /// Retry request after short pause
+    CommandInTaskResponse command;
 
     RelativePathWithMetadata() = default;
 
-    explicit RelativePathWithMetadata(String relative_path_, std::optional<ObjectMetadata> metadata_ = std::nullopt)
-        : relative_path(std::move(relative_path_))
+    explicit RelativePathWithMetadata(String command_or_path, std::optional<ObjectMetadata> metadata_ = std::nullopt)
+        : relative_path(std::move(command_or_path))
         , metadata(std::move(metadata_))
-    {}
+        , command(relative_path)
+    {
+        if (command.isValid())
+        {
+            relative_path = command.getFilePath().value_or("");
+            file_meta_info = command.getFileMetaInfo();
+        }
+    }
+
+    explicit RelativePathWithMetadata(const DataFileInfo & info, std::optional<ObjectMetadata> metadata_ = std::nullopt);
 
     RelativePathWithMetadata(String relative_path_, std::optional<size_t> read_source_index_, std::optional<ObjectMetadata> metadata_ = std::nullopt)
         : relative_path(std::move(relative_path_))
@@ -247,8 +301,19 @@ struct RelativePathWithMetadata
         /// with how direct `url` reads use the URL path component.
         return last_component(std::string(stripQueryAndFragment(relative_path)));
     }
+<<<<<<< HEAD
     [[nodiscard]] std::string getPath() const { return relative_path; }
     [[nodiscard]] std::string getPathForGlobMatching() const { return path_for_glob_matching.value_or(relative_path); }
+=======
+    std::string getPath() const { return relative_path; }
+    std::string getPathForGlobMatching() const { return path_for_glob_matching.value_or(relative_path); }
+
+    void setFileMetaInfo(std::optional<DataFileMetaInfoPtr> file_meta_info_ ) { file_meta_info = file_meta_info_; }
+    std::optional<DataFileMetaInfoPtr> getFileMetaInfo() const { return file_meta_info; }
+
+    const CommandInTaskResponse & getCommand() const { return command; }
+    std::string getFileNameWithoutExtension() const { return std::filesystem::path(relative_path).stem(); }
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 };
 
 struct ObjectKeyWithMetadata
@@ -637,6 +702,7 @@ public:
     /// Returns nullptr for non-decorator types, meaning this storage is already the base.
     virtual ObjectStoragePtr getUnderlying() { return nullptr; }
 
+<<<<<<< HEAD
     /// Creates a private copy of this object storage: same settings and an equivalent client, but
     /// no shared mutable state, so `applyNewSettings` on the copy cannot affect the original.
     /// Decorators (e.g. `CachedObjectStorage`) clone the wrapped storage and keep sharing the
@@ -665,6 +731,9 @@ private:
         String write_resource_name;
     };
     std::shared_ptr<IOSchedulingResourceNames> io_scheduling_resource_names = std::make_shared<IOSchedulingResourceNames>();
+=======
+    virtual bool supportsListObjectsCache() { return false; }
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 };
 
 using ObjectStoragePtr = std::shared_ptr<IObjectStorage>;

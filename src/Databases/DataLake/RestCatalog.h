@@ -36,9 +36,14 @@ public:
         std::string_view auth_header_,
         const std::string & oauth_server_uri_,
         bool oauth_server_use_request_body_,
+<<<<<<< HEAD
         bool flat_namespaces_,
         DB::ContextPtr context_,
         DB::DatabaseDataLakeSnapshotLoadingMode snapshot_loading_mode_);
+=======
+        const std::string & namespaces_,
+        DB::ContextPtr context_);
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     ~RestCatalog() override = default;
 
@@ -53,11 +58,13 @@ public:
     void getTableMetadata(
         const std::string & namespace_name,
         const std::string & table_name,
+        DB::ContextPtr context_,
         TableMetadata & result) const override;
 
     bool tryGetTableMetadata(
         const std::string & namespace_name,
         const std::string & table_name,
+        DB::ContextPtr context_,
         TableMetadata & result) const override;
 
     std::optional<StorageType> getStorageType() const override;
@@ -164,9 +171,14 @@ protected:
         const std::string & auth_scope_,
         const std::string & oauth_server_uri_,
         bool oauth_server_use_request_body_,
+<<<<<<< HEAD
         bool flat_namespaces_,
         DB::ContextPtr context_,
         DB::DatabaseDataLakeSnapshotLoadingMode snapshot_loading_mode_);
+=======
+        const std::string & namespaces_,
+        DB::ContextPtr context_);
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     void createNamespaceIfNotExists(const String & namespace_name) const override;
 
@@ -191,6 +203,26 @@ protected:
     bool flat_namespaces = false;
     const DB::DatabaseDataLakeSnapshotLoadingMode snapshot_loading_mode;
     mutable MultiVersion<AccessToken> access_token;
+
+public:
+    class AllowedNamespaces
+    {
+    public:
+        AllowedNamespaces() {}
+        explicit AllowedNamespaces(const std::string & namespaces_);
+
+        /// Check if nested namespaces (nested=true) or tables (nested=false) are allowed in namespace
+        bool isNamespaceAllowed(const std::string & namespace_, bool nested) const;
+
+    private:
+        /// List of allowed nested namespaces
+        std::unordered_map<std::string, AllowedNamespaces> nested_namespaces;
+        /// Tables from current level are allowed
+        bool allow_tables = false;
+    };
+
+protected:
+    AllowedNamespaces allowed_namespaces;
 
     Poco::Net::HTTPBasicCredentials credentials{};
 
@@ -242,6 +274,7 @@ protected:
     bool getTableMetadataImpl(
         const std::string & namespace_name,
         const std::string & table_name,
+        DB::ContextPtr context_,
         TableMetadata & result) const;
 
     /// Load catalog config (special http handler) utilizing information from catalog_state and auth_headers.
@@ -323,9 +356,14 @@ public:
         const std::string & auth_scope_,
         const std::string & oauth_server_uri_,
         bool oauth_server_use_request_body_,
+<<<<<<< HEAD
         bool flat_namespaces_,
         DB::ContextPtr context_,
         DB::DatabaseDataLakeSnapshotLoadingMode snapshot_loading_mode_);
+=======
+        const std::string & namespaces_,
+        DB::ContextPtr context_);
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     DB::DatabaseDataLakeCatalogType getCatalogType() const override
     {
@@ -375,7 +413,11 @@ public:
         std::string_view google_adc_client_secret_,
         std::string_view google_adc_refresh_token_,
         const std::string & google_adc_quota_project_id_,
+<<<<<<< HEAD
         std::string_view google_service_account_key_,
+=======
+        const std::string & namespaces_,
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
         DB::ContextPtr context_,
         bool allow_server_credentials_in_user_queries_,
         DB::DatabaseDataLakeSnapshotLoadingMode snapshot_loading_mode_);
@@ -454,9 +496,14 @@ public:
         std::string_view auth_header_,
         const std::string & oauth_server_uri_,
         bool oauth_server_use_request_body_,
+<<<<<<< HEAD
         bool flat_namespaces_,
         DB::ContextPtr context_,
         DB::DatabaseDataLakeSnapshotLoadingMode snapshot_loading_mode_);
+=======
+        const std::string & namespaces_,
+        DB::ContextPtr context_);
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     DB::DatabaseDataLakeCatalogType getCatalogType() const override
     {

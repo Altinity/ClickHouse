@@ -5,6 +5,7 @@
 #include <Storages/ObjectStorage/DataLakes/Iceberg/FileNamesGenerator.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/IcebergPath.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/DataFileStatistics.h>
+#include <Storages/ObjectStorage/DataLakes/Iceberg/IcebergDataFileEntry.h>
 
 #include <deque>
 
@@ -48,7 +49,8 @@ public:
         ContextPtr context_,
         const std::optional<FormatSettings> & format_settings_,
         const String & write_format_,
-        SharedHeader sample_block_);
+        SharedHeader sample_block_,
+        std::function<void(const std::string &)> new_file_path_callback_ = {});
 
     void consume(const Chunk & chunk);
     void startNewFile();
@@ -77,14 +79,35 @@ public:
         return data_file_byte_counts;
     }
 
+<<<<<<< HEAD
     [[nodiscard]] const std::vector<DataFileStatisticsPtr> & getPerFileStatistics() const
+=======
+    const DataFileStatistics & getResultStatistics() const
+    {
+        return aggregate_stats;
+    }
+
+    const std::vector<DataFileStatisticsPtr> & getPerFileStatistics() const
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     {
         return completed_file_stats;
     }
 
+    /// Returns one entry per written data file, with the accurate row count, byte size,
+    /// and per-file column statistics collected during finalization.
+    /// Must be called only after finalize().
+    std::vector<IcebergDataFileEntry> getDataFileEntries() const;
+
 private:
     UInt64 max_data_file_num_rows;
     UInt64 max_data_file_num_bytes;
+<<<<<<< HEAD
+=======
+    Poco::JSON::Array::Ptr schema;
+    DataFileStatistics aggregate_stats;   /// accumulates across all files
+    DataFileStatisticsPtr current_file_stats; /// accumulates for the current file only
+    std::vector<DataFileStatisticsPtr> completed_file_stats;
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     /// Pre-built ColumnMapper for `startNewFile`. Traversing the Iceberg schema is invariant
     /// for the lifetime of the writer, so we compute the mapping once and reuse it across
     /// every rolled-over data file instead of recomputing it on each rollover.
@@ -109,7 +132,11 @@ private:
     const String& write_format;
     SharedHeader sample_block;
     UInt64 total_bytes = 0;
+<<<<<<< HEAD
     bool cancelled = false;
+=======
+    std::function<void(const std::string &)> new_file_path_callback;
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 };
 
 #endif

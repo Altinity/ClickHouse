@@ -1,11 +1,15 @@
 #include <gtest/gtest.h>
 
+<<<<<<< HEAD
 #include <Columns/IColumn.h>
 #include <Core/Block.h>
 #include <Core/Field.h>
 #include <DataTypes/DataTypeFactory.h>
 #include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/DataTypesNumber.h>
+=======
+#include <Common/tests/gtest_global_context.h>
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 #include <DataTypes/IDataType.h>
 #include <Interpreters/ActionsDAG.h>
 #include <Interpreters/ExpressionActions.h>
@@ -34,109 +38,109 @@ Poco::JSON::Object::Ptr parseSchema(const std::string & json)
 
 TEST(IcebergSchemaProcessor, GetSimpleTypeBoolean)
 {
-    auto type = IcebergSchemaProcessor::getSimpleType("boolean");
+    auto type = IcebergSchemaProcessor::getSimpleType("boolean", getContext().context);
     EXPECT_EQ(type->getName(), "Bool");
 }
 
 TEST(IcebergSchemaProcessor, GetSimpleTypeInt)
 {
-    auto type = IcebergSchemaProcessor::getSimpleType("int");
+    auto type = IcebergSchemaProcessor::getSimpleType("int", getContext().context);
     EXPECT_EQ(type->getName(), "Int32");
 }
 
 TEST(IcebergSchemaProcessor, GetSimpleTypeLong)
 {
-    auto type = IcebergSchemaProcessor::getSimpleType("long");
+    auto type = IcebergSchemaProcessor::getSimpleType("long", getContext().context);
     EXPECT_EQ(type->getName(), "Int64");
 }
 
 TEST(IcebergSchemaProcessor, GetSimpleTypeBigint)
 {
-    auto type = IcebergSchemaProcessor::getSimpleType("bigint");
+    auto type = IcebergSchemaProcessor::getSimpleType("bigint", getContext().context);
     EXPECT_EQ(type->getName(), "Int64");
 }
 
 TEST(IcebergSchemaProcessor, GetSimpleTypeFloat)
 {
-    auto type = IcebergSchemaProcessor::getSimpleType("float");
+    auto type = IcebergSchemaProcessor::getSimpleType("float", getContext().context);
     EXPECT_EQ(type->getName(), "Float32");
 }
 
 TEST(IcebergSchemaProcessor, GetSimpleTypeDouble)
 {
-    auto type = IcebergSchemaProcessor::getSimpleType("double");
+    auto type = IcebergSchemaProcessor::getSimpleType("double", getContext().context);
     EXPECT_EQ(type->getName(), "Float64");
 }
 
 TEST(IcebergSchemaProcessor, GetSimpleTypeDate)
 {
-    auto type = IcebergSchemaProcessor::getSimpleType("date");
+    auto type = IcebergSchemaProcessor::getSimpleType("date", getContext().context);
     EXPECT_EQ(type->getName(), "Date32");
 }
 
 TEST(IcebergSchemaProcessor, GetSimpleTypeTime)
 {
-    auto type = IcebergSchemaProcessor::getSimpleType("time");
+    auto type = IcebergSchemaProcessor::getSimpleType("time", getContext().context);
     EXPECT_EQ(type->getName(), "Int64");
 }
 
 TEST(IcebergSchemaProcessor, GetSimpleTypeTimestamp)
 {
-    auto type = IcebergSchemaProcessor::getSimpleType("timestamp");
+    auto type = IcebergSchemaProcessor::getSimpleType("timestamp", getContext().context);
     EXPECT_EQ(type->getName(), "DateTime64(6)");
 }
 
 TEST(IcebergSchemaProcessor, GetSimpleTypeTimestamptz)
 {
-    auto type = IcebergSchemaProcessor::getSimpleType("timestamptz");
+    auto type = IcebergSchemaProcessor::getSimpleType("timestamptz", getContext().context);
     EXPECT_EQ(type->getName(), "DateTime64(6, 'UTC')");
 }
 
 TEST(IcebergSchemaProcessor, GetSimpleTypeTimestampNs)
 {
-    auto type = IcebergSchemaProcessor::getSimpleType("timestamp_ns");
+    auto type = IcebergSchemaProcessor::getSimpleType("timestamp_ns", getContext().context);
     EXPECT_EQ(type->getName(), "DateTime64(9)");
 }
 
 TEST(IcebergSchemaProcessor, GetSimpleTypeTimestamptzNs)
 {
-    auto type = IcebergSchemaProcessor::getSimpleType("timestamptz_ns");
+    auto type = IcebergSchemaProcessor::getSimpleType("timestamptz_ns", getContext().context);
     EXPECT_EQ(type->getName(), "DateTime64(9, 'UTC')");
 }
 
 TEST(IcebergSchemaProcessor, GetSimpleTypeString)
 {
-    auto type = IcebergSchemaProcessor::getSimpleType("string");
+    auto type = IcebergSchemaProcessor::getSimpleType("string", getContext().context);
     EXPECT_EQ(type->getName(), "String");
 }
 
 TEST(IcebergSchemaProcessor, GetSimpleTypeBinary)
 {
-    auto type = IcebergSchemaProcessor::getSimpleType("binary");
+    auto type = IcebergSchemaProcessor::getSimpleType("binary", getContext().context);
     EXPECT_EQ(type->getName(), "String");
 }
 
 TEST(IcebergSchemaProcessor, GetSimpleTypeUuid)
 {
-    auto type = IcebergSchemaProcessor::getSimpleType("uuid");
+    auto type = IcebergSchemaProcessor::getSimpleType("uuid", getContext().context);
     EXPECT_EQ(type->getName(), "UUID");
 }
 
 TEST(IcebergSchemaProcessor, GetSimpleTypeFixed)
 {
-    auto type = IcebergSchemaProcessor::getSimpleType("fixed[16]");
+    auto type = IcebergSchemaProcessor::getSimpleType("fixed[16]", getContext().context);
     EXPECT_EQ(type->getName(), "FixedString(16)");
 }
 
 TEST(IcebergSchemaProcessor, GetSimpleTypeDecimal)
 {
-    auto type = IcebergSchemaProcessor::getSimpleType("decimal(10, 2)");
+    auto type = IcebergSchemaProcessor::getSimpleType("decimal(10, 2)", getContext().context);
     EXPECT_EQ(type->getName(), "Decimal(10, 2)");
 }
 
 TEST(IcebergSchemaProcessor, GetSimpleTypeUnknownThrows)
 {
-    EXPECT_THROW(IcebergSchemaProcessor::getSimpleType("unknown_type"), DB::Exception);
+    EXPECT_THROW(IcebergSchemaProcessor::getSimpleType("unknown_type", getContext().context), DB::Exception);
 }
 
 /// The Iceberg primitive type grammar is a closed set: scalars, decimal(P, S) and fixed[N] whose
@@ -146,7 +150,7 @@ TEST(IcebergSchemaProcessor, GetSimpleTypeUnknownThrows)
 /// any comparison runs, so canonicalizeTypeSpacing never sees whitespace inside a quoted literal.
 TEST(IcebergSchemaProcessor, GetSimpleTypeWithStringLiteralArgumentThrows)
 {
-    EXPECT_THROW(IcebergSchemaProcessor::getSimpleType("MyType('Hello ( world )')"), DB::Exception);
+    EXPECT_THROW(IcebergSchemaProcessor::getSimpleType("MyType('Hello ( world )')", getContext().context), DB::Exception);
 }
 
 /// The same string-literal-bearing spelling must be rejected as an initial schema type, i.e. the
@@ -154,8 +158,8 @@ TEST(IcebergSchemaProcessor, GetSimpleTypeWithStringLiteralArgumentThrows)
 TEST(IcebergSchemaProcessor, InitialSchemaTypeWithStringLiteralArgumentThrows)
 {
     auto schema = parseSchema(R"json({"schema-id":0,"fields":[{"id":1,"name":"c0","required":false,"type":"MyType('Hello ( world )')"}]})json");
-    IcebergSchemaProcessor processor;
-    EXPECT_THROW(processor.addIcebergTableSchema(schema), DB::Exception);
+    IcebergSchemaProcessor processor(getContext().context);
+    EXPECT_THROW(processor.addIcebergTableSchema(schema, getContext().context), DB::Exception);
 }
 
 /// The primitive parser must accept the same inner-whitespace spellings that the
@@ -164,13 +168,13 @@ TEST(IcebergSchemaProcessor, InitialSchemaTypeWithStringLiteralArgumentThrows)
 /// "fixed[ 16 ]" fail to parse even though they denote decimal(20, 0) / fixed[16].
 TEST(IcebergSchemaProcessor, GetSimpleTypeDecimalInnerWhitespace)
 {
-    auto type = IcebergSchemaProcessor::getSimpleType("decimal( 20, 0 )");
+    auto type = IcebergSchemaProcessor::getSimpleType("decimal( 20, 0 )", getContext().context);
     EXPECT_EQ(type->getName(), "Decimal(20, 0)");
 }
 
 TEST(IcebergSchemaProcessor, GetSimpleTypeFixedInnerWhitespace)
 {
-    auto type = IcebergSchemaProcessor::getSimpleType("fixed[ 16 ]");
+    auto type = IcebergSchemaProcessor::getSimpleType("fixed[ 16 ]", getContext().context);
     EXPECT_EQ(type->getName(), "FixedString(16)");
 }
 
@@ -184,9 +188,9 @@ TEST(IcebergSchemaProcessor, DecimalTypeWhitespaceIsInsensitive)
 {
     auto first = parseSchema(R"json({"schema-id":0,"fields":[{"id":1,"name":"c0","required":false,"type":"decimal(20,0)"}]})json");
     auto second = parseSchema(R"json({"schema-id":0,"fields":[{"id":1,"name":"c0","required":false,"type":"decimal(20, 0)"}]})json");
-    IcebergSchemaProcessor processor;
-    processor.addIcebergTableSchema(first);
-    EXPECT_NO_THROW(processor.addIcebergTableSchema(second));
+    IcebergSchemaProcessor processor(getContext().context);
+    processor.addIcebergTableSchema(first, getContext().context);
+    EXPECT_NO_THROW(processor.addIcebergTableSchema(second, getContext().context));
 }
 
 /// A genuinely different type bound to the same schema-id must still be rejected.
@@ -194,9 +198,9 @@ TEST(IcebergSchemaProcessor, RebindingSchemaIdToDifferentTypeStillRejected)
 {
     auto first = parseSchema(R"json({"schema-id":0,"fields":[{"id":1,"name":"c0","required":false,"type":"decimal(20,0)"}]})json");
     auto second = parseSchema(R"json({"schema-id":0,"fields":[{"id":1,"name":"c0","required":false,"type":"decimal(20,2)"}]})json");
-    IcebergSchemaProcessor processor;
-    processor.addIcebergTableSchema(first);
-    EXPECT_THROW(processor.addIcebergTableSchema(second), DB::Exception);
+    IcebergSchemaProcessor processor(getContext().context);
+    processor.addIcebergTableSchema(first, getContext().context);
+    EXPECT_THROW(processor.addIcebergTableSchema(second, getContext().context), DB::Exception);
 }
 
 /// The manifest header 'schema' key is only a copy of the table schema at write time; metadata.json
@@ -360,9 +364,9 @@ TEST(IcebergSchemaProcessor, RebindingSchemaIdToRenamedFieldStillRejected)
 {
     auto first = parseSchema(R"json({"schema-id":0,"fields":[{"id":1,"name":"c0","required":false,"type":"long"}]})json");
     auto second = parseSchema(R"json({"schema-id":0,"fields":[{"id":1,"name":"c9","required":false,"type":"long"}]})json");
-    IcebergSchemaProcessor processor;
-    processor.addIcebergTableSchema(first);
-    EXPECT_THROW(processor.addIcebergTableSchema(second), DB::Exception);
+    IcebergSchemaProcessor processor(getContext().context);
+    processor.addIcebergTableSchema(first, getContext().context);
+    EXPECT_THROW(processor.addIcebergTableSchema(second, getContext().context), DB::Exception);
 }
 
 /// The whitespace-insensitive comparison must reach into list/map wrappers: the nested
@@ -374,9 +378,9 @@ TEST(IcebergSchemaProcessor, ListElementDecimalWhitespaceIsInsensitive)
         R"json({"schema-id":0,"fields":[{"id":1,"name":"c0","required":false,"type":{"type":"list","element-id":2,"element-required":false,"element":"decimal(20,0)"}}]})json");
     auto second = parseSchema(
         R"json({"schema-id":0,"fields":[{"id":1,"name":"c0","required":false,"type":{"type":"list","element-id":2,"element-required":false,"element":"decimal(20, 0)"}}]})json");
-    IcebergSchemaProcessor processor;
-    processor.addIcebergTableSchema(first);
-    EXPECT_NO_THROW(processor.addIcebergTableSchema(second));
+    IcebergSchemaProcessor processor(getContext().context);
+    processor.addIcebergTableSchema(first, getContext().context);
+    EXPECT_NO_THROW(processor.addIcebergTableSchema(second, getContext().context));
 }
 
 /// Same for map key/value primitive types (here map<decimal, decimal>).
@@ -386,9 +390,9 @@ TEST(IcebergSchemaProcessor, MapKeyValueDecimalWhitespaceIsInsensitive)
         R"json({"schema-id":0,"fields":[{"id":1,"name":"c0","required":false,"type":{"type":"map","key-id":2,"key":"decimal(20,0)","value-id":3,"value-required":false,"value":"decimal(10,2)"}}]})json");
     auto second = parseSchema(
         R"json({"schema-id":0,"fields":[{"id":1,"name":"c0","required":false,"type":{"type":"map","key-id":2,"key":"decimal(20, 0)","value-id":3,"value-required":false,"value":"decimal(10, 2)"}}]})json");
-    IcebergSchemaProcessor processor;
-    processor.addIcebergTableSchema(first);
-    EXPECT_NO_THROW(processor.addIcebergTableSchema(second));
+    IcebergSchemaProcessor processor(getContext().context);
+    processor.addIcebergTableSchema(first, getContext().context);
+    EXPECT_NO_THROW(processor.addIcebergTableSchema(second, getContext().context));
 }
 
 /// The Iceberg geography/geometry primitives carry parameters too, e.g.
@@ -397,11 +401,19 @@ TEST(IcebergSchemaProcessor, MapKeyValueDecimalWhitespaceIsInsensitive)
 /// different spacing must not be rejected.
 TEST(IcebergSchemaProcessor, GeographyTypeWhitespaceIsInsensitive)
 {
+<<<<<<< HEAD
     auto first = parseSchema(R"json({"schema-id":0,"fields":[{"id":1,"name":"c0","required":false,"type":"geography(OGC:CRS84,spherical)"}]})json");
     auto second = parseSchema(R"json({"schema-id":0,"fields":[{"id":1,"name":"c0","required":false,"type":"geography(OGC:CRS84, spherical)"}]})json");
     IcebergSchemaProcessor processor(/*allow_geo_parser_=*/true);
     processor.addIcebergTableSchema(first);
     EXPECT_NO_THROW(processor.addIcebergTableSchema(second));
+=======
+    auto first = parseSchema(R"json({"schema-id":0,"fields":[{"id":1,"name":"c0","required":false,"type":"geography(C,A)"}]})json");
+    auto second = parseSchema(R"json({"schema-id":0,"fields":[{"id":1,"name":"c0","required":false,"type":"geography(C, A)"}]})json");
+    IcebergSchemaProcessor processor(getContext().context, /*allow_geo_parser_=*/true);
+    processor.addIcebergTableSchema(first, getContext().context);
+    EXPECT_NO_THROW(processor.addIcebergTableSchema(second, getContext().context));
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 /// A geo type string carrying leading/trailing whitespace must map to its alias just like the
@@ -410,11 +422,19 @@ TEST(IcebergSchemaProcessor, GeographyTypeWhitespaceIsInsensitive)
 /// instead of one skipping aliasing (staying "geography") and the other becoming "binary".
 TEST(IcebergSchemaProcessor, GeographyTypeEdgeWhitespaceIsInsensitive)
 {
+<<<<<<< HEAD
     auto first = parseSchema(R"json({"schema-id":0,"fields":[{"id":1,"name":"c0","required":false,"type":" geography(OGC:CRS84,spherical) "}]})json");
     auto second = parseSchema(R"json({"schema-id":0,"fields":[{"id":1,"name":"c0","required":false,"type":"geography(OGC:CRS84, spherical)"}]})json");
     IcebergSchemaProcessor processor(/*allow_geo_parser_=*/true);
     processor.addIcebergTableSchema(first);
     EXPECT_NO_THROW(processor.addIcebergTableSchema(second));
+=======
+    auto first = parseSchema(R"json({"schema-id":0,"fields":[{"id":1,"name":"c0","required":false,"type":" geography(C,A) "}]})json");
+    auto second = parseSchema(R"json({"schema-id":0,"fields":[{"id":1,"name":"c0","required":false,"type":"geography(C, A)"}]})json");
+    IcebergSchemaProcessor processor(getContext().context, /*allow_geo_parser_=*/true);
+    processor.addIcebergTableSchema(first, getContext().context);
+    EXPECT_NO_THROW(processor.addIcebergTableSchema(second, getContext().context));
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 }
 
 /// Schema-evolution path: renaming a geo field across two schema-ids while only changing the
@@ -423,13 +443,21 @@ TEST(IcebergSchemaProcessor, GeographyTypeEdgeWhitespaceIsInsensitive)
 /// unchanged and the DAG would still expose the old name.
 TEST(IcebergSchemaProcessor, RenameGeoFieldAcrossSchemaIdsWithWhitespaceIsRename)
 {
+<<<<<<< HEAD
     auto old_schema = parseSchema(R"json({"schema-id":0,"fields":[{"id":1,"name":"a","required":false,"type":"geography(OGC:CRS84,spherical)"}]})json");
     auto new_schema = parseSchema(R"json({"schema-id":1,"fields":[{"id":1,"name":"b","required":false,"type":"geography(OGC:CRS84, spherical)"}]})json");
     IcebergSchemaProcessor processor(/*allow_geo_parser_=*/true);
     processor.addIcebergTableSchema(old_schema);
     processor.addIcebergTableSchema(new_schema);
+=======
+    auto old_schema = parseSchema(R"json({"schema-id":0,"fields":[{"id":1,"name":"a","required":false,"type":"geography(C,A)"}]})json");
+    auto new_schema = parseSchema(R"json({"schema-id":1,"fields":[{"id":1,"name":"b","required":false,"type":"geography(C, A)"}]})json");
+    IcebergSchemaProcessor processor(getContext().context, /*allow_geo_parser_=*/true);
+    processor.addIcebergTableSchema(old_schema, getContext().context);
+    processor.addIcebergTableSchema(new_schema, getContext().context);
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
-    auto dag = processor.getSchemaTransformationDagByIds(0, 1);
+    auto dag = processor.getSchemaTransformationDagByIds(getContext().context, 0, 1);
     ASSERT_TRUE(dag);
     const auto & outputs = dag->getOutputs();
     ASSERT_EQ(outputs.size(), 1u);
@@ -442,8 +470,8 @@ TEST(IcebergSchemaProcessor, RenameGeoFieldAcrossSchemaIdsWithWhitespaceIsRename
 TEST(IcebergSchemaProcessor, InitialSchemaDecimalInnerWhitespaceAccepted)
 {
     auto schema = parseSchema(R"json({"schema-id":0,"fields":[{"id":1,"name":"c0","required":false,"type":"decimal( 20, 0 )"}]})json");
-    IcebergSchemaProcessor processor;
-    EXPECT_NO_THROW(processor.addIcebergTableSchema(schema));
+    IcebergSchemaProcessor processor(getContext().context);
+    EXPECT_NO_THROW(processor.addIcebergTableSchema(schema, getContext().context));
 }
 
 /// Schema-evolution across two schema-ids where a decimal widens (allowed conversion) while its
@@ -453,11 +481,11 @@ TEST(IcebergSchemaProcessor, WidenDecimalAcrossSchemaIdsWithInnerWhitespace)
 {
     auto old_schema = parseSchema(R"json({"schema-id":0,"fields":[{"id":1,"name":"c0","required":false,"type":"decimal(10,2)"}]})json");
     auto new_schema = parseSchema(R"json({"schema-id":1,"fields":[{"id":1,"name":"c0","required":false,"type":"decimal( 20, 2 )"}]})json");
-    IcebergSchemaProcessor processor;
-    processor.addIcebergTableSchema(old_schema);
-    processor.addIcebergTableSchema(new_schema);
+    IcebergSchemaProcessor processor(getContext().context);
+    processor.addIcebergTableSchema(old_schema, getContext().context);
+    processor.addIcebergTableSchema(new_schema, getContext().context);
 
-    auto dag = processor.getSchemaTransformationDagByIds(0, 1);
+    auto dag = processor.getSchemaTransformationDagByIds(getContext().context, 0, 1);
     ASSERT_TRUE(dag);
     const auto & outputs = dag->getOutputs();
     ASSERT_EQ(outputs.size(), 1u);
@@ -498,9 +526,9 @@ TEST(IcebergSchemaProcessor, RebindingListElementToDifferentTypeStillRejected)
         R"json({"schema-id":0,"fields":[{"id":1,"name":"c0","required":false,"type":{"type":"list","element-id":2,"element-required":false,"element":"decimal(20,0)"}}]})json");
     auto second = parseSchema(
         R"json({"schema-id":0,"fields":[{"id":1,"name":"c0","required":false,"type":{"type":"list","element-id":2,"element-required":false,"element":"decimal(20,2)"}}]})json");
-    IcebergSchemaProcessor processor;
-    processor.addIcebergTableSchema(first);
-    EXPECT_THROW(processor.addIcebergTableSchema(second), DB::Exception);
+    IcebergSchemaProcessor processor(getContext().context);
+    processor.addIcebergTableSchema(first, getContext().context);
+    EXPECT_THROW(processor.addIcebergTableSchema(second, getContext().context), DB::Exception);
 }
 
 /// Spacing normalization only removes whitespace adjacent to the delimiters '(', ')', '[', ']', ','.
@@ -508,12 +536,12 @@ TEST(IcebergSchemaProcessor, RebindingListElementToDifferentTypeStillRejected)
 /// "decimal(2 0,0)" or "fixed[1 6]" must NOT canonicalize to a valid type and must still be rejected.
 TEST(IcebergSchemaProcessor, GetSimpleTypeDecimalMalformedInnerTokenWhitespaceThrows)
 {
-    EXPECT_THROW(IcebergSchemaProcessor::getSimpleType("decimal(2 0,0)"), DB::Exception);
+    EXPECT_THROW(IcebergSchemaProcessor::getSimpleType("decimal(2 0,0)", getContext().context), DB::Exception);
 }
 
 TEST(IcebergSchemaProcessor, GetSimpleTypeFixedMalformedInnerTokenWhitespaceThrows)
 {
-    EXPECT_THROW(IcebergSchemaProcessor::getSimpleType("fixed[1 6]"), DB::Exception);
+    EXPECT_THROW(IcebergSchemaProcessor::getSimpleType("fixed[1 6]", getContext().context), DB::Exception);
 }
 
 /// The same malformed spelling must be rejected when it appears as an initial schema type, i.e. the
@@ -521,8 +549,8 @@ TEST(IcebergSchemaProcessor, GetSimpleTypeFixedMalformedInnerTokenWhitespaceThro
 TEST(IcebergSchemaProcessor, InitialSchemaDecimalMalformedInnerTokenWhitespaceThrows)
 {
     auto schema = parseSchema(R"json({"schema-id":0,"fields":[{"id":1,"name":"c0","required":false,"type":"decimal(2 0,0)"}]})json");
-    IcebergSchemaProcessor processor;
-    EXPECT_THROW(processor.addIcebergTableSchema(schema), DB::Exception);
+    IcebergSchemaProcessor processor(getContext().context);
+    EXPECT_THROW(processor.addIcebergTableSchema(schema, getContext().context), DB::Exception);
 }
 
 /// Trailing garbage after the scale token must be rejected. Canonicalizing spacing does not remove
@@ -530,15 +558,15 @@ TEST(IcebergSchemaProcessor, InitialSchemaDecimalMalformedInnerTokenWhitespaceTh
 /// stop after reading the scale and silently ignore the rest. This mirrors the fixed[N] handling.
 TEST(IcebergSchemaProcessor, GetSimpleTypeDecimalTrailingGarbageInScaleThrows)
 {
-    EXPECT_THROW(IcebergSchemaProcessor::getSimpleType("decimal(20,0 0)"), DB::Exception);
+    EXPECT_THROW(IcebergSchemaProcessor::getSimpleType("decimal(20,0 0)", getContext().context), DB::Exception);
 }
 
 /// The same malformed scale spelling must be rejected as an initial schema type.
 TEST(IcebergSchemaProcessor, InitialSchemaDecimalTrailingGarbageInScaleThrows)
 {
     auto schema = parseSchema(R"json({"schema-id":0,"fields":[{"id":1,"name":"c0","required":false,"type":"decimal(20,0 0)"}]})json");
-    IcebergSchemaProcessor processor;
-    EXPECT_THROW(processor.addIcebergTableSchema(schema), DB::Exception);
+    IcebergSchemaProcessor processor(getContext().context);
+    EXPECT_THROW(processor.addIcebergTableSchema(schema, getContext().context), DB::Exception);
 }
 
 /// A new schema-id introduced during evolution is parsed at add time (getSimpleType runs on every
@@ -548,9 +576,9 @@ TEST(IcebergSchemaProcessor, SchemaEvolutionDecimalTrailingGarbageInScaleThrows)
 {
     auto old_schema = parseSchema(R"json({"schema-id":0,"fields":[{"id":1,"name":"c0","required":false,"type":"decimal(10,2)"}]})json");
     auto new_schema = parseSchema(R"json({"schema-id":1,"fields":[{"id":1,"name":"c0","required":false,"type":"decimal(20,2 2)"}]})json");
-    IcebergSchemaProcessor processor;
-    processor.addIcebergTableSchema(old_schema);
-    EXPECT_THROW(processor.addIcebergTableSchema(new_schema), DB::Exception);
+    IcebergSchemaProcessor processor(getContext().context);
+    processor.addIcebergTableSchema(old_schema, getContext().context);
+    EXPECT_THROW(processor.addIcebergTableSchema(new_schema, getContext().context), DB::Exception);
 }
 
 /// A missing scale ("decimal(20,)") or a sign-only scale ("decimal(20,+)") is malformed metadata and
@@ -558,12 +586,12 @@ TEST(IcebergSchemaProcessor, SchemaEvolutionDecimalTrailingGarbageInScaleThrows)
 /// at end of buffer or on a non-digit, matching how the precision is parsed.
 TEST(IcebergSchemaProcessor, GetSimpleTypeDecimalEmptyScaleThrows)
 {
-    EXPECT_THROW(IcebergSchemaProcessor::getSimpleType("decimal(20,)"), DB::Exception);
+    EXPECT_THROW(IcebergSchemaProcessor::getSimpleType("decimal(20,)", getContext().context), DB::Exception);
 }
 
 TEST(IcebergSchemaProcessor, GetSimpleTypeDecimalSignOnlyScaleThrows)
 {
-    EXPECT_THROW(IcebergSchemaProcessor::getSimpleType("decimal(20,+)"), DB::Exception);
+    EXPECT_THROW(IcebergSchemaProcessor::getSimpleType("decimal(20,+)", getContext().context), DB::Exception);
 }
 
 /// A manifest schema without `schema-id` gets 0 only when metadata.json binds 0 to the same fields; every other schema gets a

@@ -20,7 +20,11 @@
 #include <optional>
 #include <Databases/DataLake/StorageCredentials.h>
 #include <Storages/MergeTree/BackgroundJobsAssignee.h>
+<<<<<<< HEAD
 #include <Common/SharedMutex.h>
+=======
+#include <Storages/ObjectStorage/ObjectStorageFilePathGenerator.h>
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
 namespace DB
 {
@@ -83,18 +87,26 @@ public:
 
         std::string path;
 
+<<<<<<< HEAD
         [[nodiscard]] bool hasPartitionWildcard() const;
         [[nodiscard]] bool hasSchemaHashWildcard() const;
         [[nodiscard]] bool hasGlobsIgnorePlaceholders() const;
         [[nodiscard]] bool hasGlobs() const;
         [[nodiscard]] std::string cutGlobs(bool supports_partial_prefix) const;
+=======
+        bool hasPartitionWildcard() const;
+        bool hasSchemaHashWildcard() const;
+        bool hasGlobsIgnorePlaceholders() const;
+        bool hasExportFilenameWildcard() const;
+        bool hasGlobs() const;
+        std::string cutGlobs(bool supports_partial_prefix) const;
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     };
 
     using Paths = std::vector<Path>;
 
     /// Initialize configuration from either AST or NamedCollection.
-    static void initialize(
-        StorageObjectStorageConfiguration & configuration_to_initialize,
+    virtual void initialize(
         ASTs & engine_args,
         ContextPtr local_context,
         bool with_table_structure,
@@ -119,6 +131,7 @@ public:
     /// The URI that source grant filters are matched against; empty when only the whole-source grant applies.
     [[nodiscard]] virtual String getRawURI() const = 0;
 
+<<<<<<< HEAD
     /// The function returns the URI of the object at `write_path` in the form the source access check uses, so that a
     /// write to a path computed at write time is checked against the same filtered grants. An empty string means that
     /// only an unfiltered grant allows the write, e.g. when the raw URI does not end with the raw path.
@@ -127,8 +140,15 @@ public:
     [[nodiscard]] const Path & getPathForRead() const;
     // Path used for writing, it should not be globbed and might contain a partition key
     [[nodiscard]] Path getPathForWrite(const std::string & partition_id = "") const;
+=======
+    virtual const Path & getPathForRead() const;
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
-    void setPathForRead(const Path & path)
+    // Path used for writing, it should not be globbed and might contain a partition key
+    virtual Path getPathForWrite(const std::string & partition_id = "") const;
+    virtual Path getPathForWrite(const std::string & partition_id, const std::string & filename_override) const;
+
+    virtual void setPathForRead(const Path & path)
     {
         read_path = path;
     }
@@ -157,11 +177,19 @@ public:
     virtual void addStructureAndFormatToArgsIfNeeded(
         ASTs & args, const String & structure_, const String & format_, ContextPtr context, bool with_structure) = 0;
 
+<<<<<<< HEAD
     [[nodiscard]] bool isNamespaceWithGlobs() const;
 
     [[nodiscard]] virtual bool isArchive() const { return false; }
     [[nodiscard]] bool isPathInArchiveWithGlobs() const;
     [[nodiscard]] virtual std::string getPathInArchive() const;
+=======
+    virtual bool isNamespaceWithGlobs() const;
+
+    virtual bool isArchive() const { return false; }
+    virtual bool isPathInArchiveWithGlobs() const;
+    virtual std::string getPathInArchive() const;
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     virtual void check(ContextPtr context);
     virtual void validateNamespace(const String & /* name */) const {}
@@ -220,9 +248,9 @@ public:
         const PrepareReadingFromFormatHiveParams & hive_parameters);
 
     static String computeSchemaHash(const ColumnsDescription & columns);
-    void setSchemaHash(const String & hash);
+    virtual void setSchemaHash(const String & hash);
 
-    void initPartitionStrategy(ASTPtr partition_by, const ColumnsDescription & columns, ContextPtr context);
+    virtual void initPartitionStrategy(ASTPtr partition_by, const ColumnsDescription & columns, ContextPtr context);
 
     [[nodiscard]] virtual std::optional<DataLakeTableStateSnapshot> getTableStateSnapshot(ContextPtr local_context) const;
     [[nodiscard]] virtual std::unique_ptr<StorageInMemoryMetadata> buildStorageMetadataFromState(const DataLakeTableStateSnapshot & state, ContextPtr local_context) const;
@@ -349,10 +377,57 @@ public:
         throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Method getDataLakeSettings() is not implemented for configuration type {}", getTypeName());
     }
 
+<<<<<<< HEAD
     virtual void setDataLakeSettings(ContextPtr /*context*/, DataLakeStorageSettingsPtr /*new_settings*/)
     {
         throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Method setDataLakeSettings() is not implemented for configuration type {}", getTypeName());
     }
+=======
+    /// Create arguments for table function with path and access parameters
+    virtual ASTPtr createArgsWithAccessData() const
+    {
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Method createArgsWithAccessData is not supported by storage {}", getEngineName());
+    }
+
+    virtual void fromNamedCollection(const NamedCollection & collection, ContextPtr context) = 0;
+    virtual void fromAST(ASTs & args, ContextPtr context, bool with_structure) = 0;
+    virtual void fromDisk(const String & /*disk_name*/, ASTs & /*args*/, ContextPtr /*context*/, bool /*with_structure*/)
+    {
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "method fromDisk is not implemented");
+    }
+
+    virtual ObjectStorageType extractDynamicStorageType(ASTs & /* args */, ContextPtr /* context */, ASTPtr * /* type_arg */, bool /* cluster_name_first */) const
+    { return ObjectStorageType::None; }
+
+    virtual const String & getFormat() const { return format; }
+    virtual const String & getCompressionMethod() const { return compression_method; }
+    virtual const String & getStructure() const { return structure; }
+
+    virtual PartitionStrategyFactory::StrategyType getPartitionStrategyType() const { return partition_strategy_type; }
+    virtual bool getPartitionColumnsInDataFile() const { return partition_columns_in_data_file; }
+    virtual std::shared_ptr<IPartitionStrategy> getPartitionStrategy() const { return partition_strategy; }
+
+    virtual void setFormat(const String & format_) { format = format_; }
+    virtual void setCompressionMethod(const String & compression_method_) { compression_method = compression_method_; }
+    virtual void setStructure(const String & structure_) { structure = structure_; }
+
+    virtual void setPartitionStrategyType(PartitionStrategyFactory::StrategyType partition_strategy_type_)
+    {
+        partition_strategy_type = partition_strategy_type_;
+    }
+    virtual void setPartitionColumnsInDataFile(bool partition_columns_in_data_file_)
+    {
+        partition_columns_in_data_file = partition_columns_in_data_file_;
+    }
+    virtual void setPartitionStrategy(const std::shared_ptr<IPartitionStrategy> & partition_strategy_)
+    {
+        partition_strategy = partition_strategy_;
+    }
+
+    virtual void assertInitialized() const;
+
+    virtual ColumnMapperPtr getColumnMapperForObject(ObjectInfoPtr /**/) const { return nullptr; }
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     [[nodiscard]] virtual ColumnMapperPtr getColumnMapperForObject(ObjectInfoPtr /**/) const { return nullptr; }
 
@@ -434,6 +509,8 @@ public:
         return 0;
     }
 
+    virtual bool isClusterSupported() const { return true; }
+
     String format = "auto";
     String compression_method = "auto";
     String structure = "auto";
@@ -503,14 +580,6 @@ protected:
     void checkFormat() const;
 
     void initializeFromParsedArguments(const StorageParsedArguments & parsed_arguments);
-    virtual void fromNamedCollection(const NamedCollection & collection, ContextPtr context) = 0;
-    virtual void fromAST(ASTs & args, ContextPtr context, bool with_structure) = 0;
-    virtual void fromDisk(const String & /*disk_name*/, ASTs & /*args*/, ContextPtr /*context*/, bool /*with_structure*/)
-    {
-        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "method fromDisk is not implemented");
-    }
-
-    void assertInitialized() const;
 
     bool initialized = false;
     String schema_hash;
@@ -520,7 +589,11 @@ private:
     // When using `partition_strategy=hive`, a recursive reading pattern will be appended `'table_root/**.parquet'
     Path read_path;
 
+<<<<<<< HEAD
     SourceAccessCheck source_access_check;
+=======
+    std::shared_ptr<ObjectStorageFilePathGenerator> file_path_generator;
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 };
 
 using StorageObjectStorageConfigurationPtr = std::shared_ptr<StorageObjectStorageConfiguration>;

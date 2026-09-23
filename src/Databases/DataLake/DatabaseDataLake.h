@@ -169,7 +169,7 @@ private:
     /// sets `unavailable_reason`. A user-initiated create/attach stays fail-closed and the `ACCESS_DENIED` propagates.
     std::shared_ptr<DataLake::ICatalog> createCatalogOrLeaveUnavailable(const DatabaseDataLakeSettings & settings, String & unavailable_reason) const;
 
-    std::shared_ptr<StorageObjectStorageConfiguration> getConfiguration(
+    StorageObjectStorageConfigurationPtr getConfiguration(
         DatabaseDataLakeStorageType type,
         DataLakeStorageSettingsPtr storage_settings,
         DataLake::DataLakeTableFormat table_format) const;

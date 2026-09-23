@@ -318,6 +318,7 @@ public:
     [[nodiscard]] std::unique_ptr<Cluster> getClusterWithMultipleShards(const std::vector<size_t> & indices) const;
 
     /// Get a new Cluster that contains all servers (all shards with all replicas) from existing cluster as independent shards.
+<<<<<<< HEAD
     [[nodiscard]] std::unique_ptr<Cluster> getClusterWithReplicasAsShards(const Settings & settings, size_t max_replicas_from_shard = 0) const;
 
     /// Get a new Cluster with the replicas that point to this server stripped from their shards, while
@@ -328,6 +329,9 @@ public:
     /// never needed) or when some shard consists of local replicas only (there is nothing to fall back
     /// to for that shard, and dropping it would silently serve only a subset of the shards).
     [[nodiscard]] std::unique_ptr<Cluster> tryGetClusterWithoutLocalReplicas(const Settings & settings) const;
+=======
+    std::unique_ptr<Cluster> getClusterWithReplicasAsShards(const Settings & settings, size_t max_replicas_from_shard = 0, size_t max_hosts = 0) const;
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     /// Returns false if cluster configuration doesn't allow to use it for cross-replication.
     /// NOTE: true does not mean, that it's actually a cross-replication cluster.
@@ -380,7 +384,7 @@ private:
 
     /// For getClusterWithReplicasAsShards implementation
     struct ReplicasAsShardsTag {};
-    Cluster(ReplicasAsShardsTag, const Cluster & from, const Settings & settings, size_t max_replicas_from_shard);
+    Cluster(ReplicasAsShardsTag, const Cluster & from, const Settings & settings, size_t max_replicas_from_shard, size_t max_hosts);
 
     /// For tryGetClusterWithoutLocalReplicas implementation
     struct RemoteReplicasTag {};
@@ -394,6 +398,9 @@ private:
         String current_shard_name = "",
         UInt32 weight = 1,
         bool internal_replication = false);
+
+    /// Reduce size of cluster to max_hosts
+    void constrainShardInfoAndAddressesToMaxHosts(size_t max_hosts);
 
     /// Inter-server secret
     SecretString secret;

@@ -56,6 +56,8 @@ namespace DB
     PAUSEABLE_ONCE(access_control_pause_after_feature_tier_check) \
     ONCE(connection_stale_on_establish) \
     REGULAR(cluster_discovery_faults) \
+    REGULAR(cluster_discovery_unregister_fail) \
+    ONCE(cluster_discovery_retry_signal_fail) \
     REGULAR(stripe_log_sink_write_fallpoint) \
     REGULAR(parallel_gzip_compression_fail) \
     REGULAR(parallel_gzip_compression_late_fail) \
@@ -356,8 +358,19 @@ namespace DB
     PAUSEABLE_ONCE(hudi_pause_in_listing_data_files) \
     PAUSEABLE_ONCE(hudi_pause_after_listing_timeline) \
     REGULAR(storage_cluster_read_sleep) \
+<<<<<<< HEAD
     REGULAR(s3_slow_response) \
     REGULAR(local_object_storage_slow_response) \
+=======
+    ONCE(iceberg_writes_non_retry_cleanup) \
+    ONCE(iceberg_writes_post_publish_throw) \
+    ONCE(iceberg_export_after_commit_before_zk_completed) \
+    REGULAR(export_partition_commit_always_throw) \
+    ONCE(export_partition_status_change_throw) \
+    REGULAR(export_partition_processed_paths_sync_fail) \
+    REGULAR(export_part_non_retryable_throw) \
+    REGULAR(export_part_retryable_throw) \
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     ONCE(backup_add_empty_memory_table) \
     ONCE(backup_from_snapshot_fail_after_batch) \
     ONCE(backup_from_snapshot_fail_after_lock_file_creation) \

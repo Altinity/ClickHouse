@@ -323,17 +323,15 @@ IPartitionStrategy::PartitionExpressionActionsAndColumnName WildcardPartitionStr
         [&] { return buildToStringPartitionAST(partition_key_description.definition_ast); });
 }
 
-std::string WildcardPartitionStrategy::getPathForRead(
-    const std::string & prefix)
+ColumnPtr WildcardPartitionStrategy::computePartitionKey(Block & block) const
 {
-    return prefix;
-}
+    auto actions_with_column = getCachedOrBuildActions(
+        cached_result,
+        *this,
+        [&] { return buildToStringPartitionAST(partition_key_description.definition_ast); });
 
-std::string WildcardPartitionStrategy::getPathForWrite(
-    const std::string & prefix,
-    const std::string & partition_key)
-{
-    return PartitionedSink::replaceWildcards(prefix, partition_key);
+    actions_with_column.actions->execute(block);
+    return block.getByName(actions_with_column.column_name).column;
 }
 
 HiveStylePartitionStrategy::HiveStylePartitionStrategy(
@@ -363,6 +361,7 @@ HiveStylePartitionStrategy::HiveStylePartitionStrategy(
     cacheDeterministicActions(cached_result, actions_with_column);
 }
 
+<<<<<<< HEAD
 std::string HiveStylePartitionStrategy::getPathForRead(const std::string & prefix)
 {
     /// Match every file extension registered for the format, not only the lowercased format
@@ -450,11 +449,25 @@ std::string HiveStylePartitionStrategy::getPathForWrite(
 }
 
 IPartitionStrategy::PartitionExpressionActionsAndColumnName HiveStylePartitionStrategy::getPartitionKeyActions() const
+=======
+ColumnPtr HiveStylePartitionStrategy::computePartitionKey(const Chunk & chunk) const
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 {
     return getCachedOrBuildActions(
         cached_result,
         *this,
         [&] { return buildHivePartitionAST(partition_key_description.definition_ast, getPartitionColumns()); });
+}
+
+ColumnPtr HiveStylePartitionStrategy::computePartitionKey(Block & block) const
+{
+    auto actions_with_column = getCachedOrBuildActions(
+        cached_result,
+        *this,
+        [&] { return buildHivePartitionAST(partition_key_description.definition_ast, getPartitionColumns()); });
+
+    actions_with_column.actions->execute(block);
+    return block.getByName(actions_with_column.column_name).column;
 }
 
 ColumnRawPtrs HiveStylePartitionStrategy::getFormatChunkColumns(const Chunk & chunk)

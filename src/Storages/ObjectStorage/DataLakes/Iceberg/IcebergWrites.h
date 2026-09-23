@@ -30,9 +30,13 @@
 #include <Storages/ObjectStorage/DataLakes/Iceberg/ManifestFile.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/ChunkPartitioner.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/DataFileStatistics.h>
+<<<<<<< HEAD
 #include <Storages/ObjectStorage/DataLakes/Iceberg/IcebergTableStatisticsNdv.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/ManifestWriter.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/SnapshotWriter.h>
+=======
+#include <Storages/ObjectStorage/DataLakes/Iceberg/IcebergDataFileEntry.h>
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 #include <Storages/ObjectStorage/DataLakes/Iceberg/MultipleFileWriter.h>
 
 #include <Common/randomSeed.h>
@@ -57,9 +61,129 @@ String stringifyJSON(const Poco::Dynamic::Var & json, unsigned indent = 0);
 
 Poco::JSON::Object::Ptr getCurrentSchema(const Poco::JSON::Object::Ptr & metadata);
 
+<<<<<<< HEAD
 /// One insert into an Iceberg table: reads the table metadata at the start, and commits the files written by its sinks.
 /// A sink may commit its files early in a snapshot of their own, see `iceberg_insert_snapshot_interval_minutes`; the rest are committed in one snapshot.
 class IcebergWriteSession final : public IStorageWriteSession, public std::enable_shared_from_this<IcebergWriteSession>
+=======
+/// Per-file manifest-entry lineage (`added_snapshot_id`, data `sequence_number` and `file_sequence_number`) carried over for a manifest-only rewrite.
+struct DataFileEntryLineage
+{
+    std::optional<Int64> added_snapshot_id;
+    std::optional<Int64> sequence_number;
+    std::optional<Int64> file_sequence_number;
+};
+
+/// Read a data-file sidecar and return its contents in Iceberg wire format.
+/// The returned struct carries the row count, byte size, and per-column statistics.
+IcebergSerializedFileStats readDataFileSidecar(
+    const String & sidecar_storage_path,
+    const ObjectStoragePtr & object_storage,
+    const ContextPtr & context);
+
+/// Write a sidecar Avro file alongside a data file.
+/// All six fields are written; empty stat vectors are valid when statistics are unavailable.
+void writeDataFileSidecar(
+    const String & data_file_storage_path,
+    const IcebergSerializedFileStats & stats,
+    const ObjectStoragePtr & object_storage,
+    const ContextPtr & context);
+
+/// Convert in-memory DataFileStatistics (ClickHouse-internal) to the Iceberg wire format.
+/// Bounds are serialized to bytes using the same encoding used in the manifest file,
+/// so the result can be stored in sidecar Avro files and used at commit time on any node.
+IcebergSerializedFileStats serializeDataFileStats(
+    const DataFileStatistics & stats,
+    SharedHeader sample_block,
+    Int64 record_count,
+    Int64 file_size_in_bytes);
+
+/// Generate an Iceberg manifest file for a set of data files.
+///
+/// \param data_file_statistics  Aggregate column statistics applied to every file (regular
+///     INSERT and mutation paths).  Ignored when \p per_file_stats is non-empty.
+/// \param per_file_stats  Per-file pre-serialized statistics (export-commit path).
+///     When non-empty each entry overrides both the record count / file size AND the column
+///     statistics for the corresponding file.  Leave empty to preserve the existing behaviour.
+void generateManifestFile(
+    Poco::JSON::Object::Ptr metadata,
+    const std::vector<String> & partition_columns,
+    const std::vector<Field> & partition_values,
+    const DataTypes & partition_types,
+    const std::vector<Iceberg::IcebergPathFromMetadata> & data_file_names,
+    const std::vector<UInt64> & data_file_row_counts,
+    const std::vector<UInt64> & data_file_byte_counts,
+    const std::optional<DataFileStatistics> & data_file_statistics,
+    SharedHeader sample_block,
+    Poco::JSON::Object::Ptr new_snapshot,
+    const String & format,
+    Poco::JSON::Object::Ptr partition_spec,
+    Int64 partition_spec_id,
+    WriteBuffer & buf,
+    Iceberg::FileContentType content_type,
+    std::optional<Int64> user_defined_sequence_number = std::nullopt,
+    /// Optional snapshot-id override for ADDED entries; used when regenerating a manifest whose
+    /// adding snapshot is known from the source manifest-list entry (and may already be expired
+    /// from table metadata), so rewritten entries keep the original lineage instead of being
+    /// re-attributed to a later snapshot.
+    std::optional<Int64> user_defined_snapshot_id = std::nullopt,
+    /// Optional per-file formats parallel to `data_file_names`; when non-empty each entry's original `file_format` is preserved, else `format` is used.
+    const std::vector<String> & data_file_formats = {},
+    /// Optional per-file column statistics parallel to `data_file_names`; when non-empty each entry's stats come from the matching element, else `data_file_statistics` is used.
+    const std::vector<DataFileColumnStatistics> & per_file_statistics = {},
+    /// Optional per-file `sort_order_id` parallel to `data_file_names`; when set it is written back to preserve sortedness, else the field is left null.
+    const std::vector<std::optional<Int32>> & data_file_sort_order_ids = {},
+    /// Optional per-file manifest-entry lineage parallel to `data_file_names`; when non-empty entries are written as EXISTING keeping their original snapshot-id and sequence number, else as ADDED by the new snapshot.
+    const std::vector<DataFileEntryLineage> & per_file_entry_lineage = {},
+    /// Optional schema to serialize into the manifest's Avro `schema` header; when null the table's current schema is used.
+    Poco::JSON::Object::Ptr schema_to_serialize = nullptr,
+    /// Optional freshly-computed per-file statistics parallel to `data_file_names`; when set each entry's stats
+    /// describe only its own data file, else the shared `data_file_statistics` is used for every entry.
+    const std::vector<const DataFileStatistics *> * per_file_fresh_statistics = nullptr,
+    /// Optional per-file pre-serialized statistics (export-commit path). When non-empty each entry
+    /// overrides both the record count / file size AND the column statistics for the corresponding file.
+    const std::vector<IcebergSerializedFileStats> & per_file_stats = {});
+
+/// Per manifest-list entry file/row counts and lineage for rewritten manifests.
+struct ManifestListEntryCounts
+{
+    Int64 files_count = 0;
+    Int64 rows_count = 0;
+    /// Minimum data sequence number across the entries in this manifest, used as the manifest-list `min_sequence_number`.
+    Int64 min_sequence_number = 0;
+    /// True when the manifest's entries are ADDED in the snapshot whose manifest list is being
+    /// written, so its counts are reported as added_*. False when the manifest is carried
+    /// forward from an earlier snapshot or contains only pre-existing files (metadata-only
+    /// rewrite), so its counts are reported as existing_*.
+    bool counts_are_added = false;
+    /// When set, override the entry's `added_snapshot_id` / `sequence_number`, preserving the
+    /// lineage of a manifest that was first added by an earlier snapshot and is carried
+    /// forward into this manifest list.
+    std::optional<Int64> added_snapshot_id;
+    std::optional<Int64> added_sequence_number;
+};
+
+void generateManifestList(
+    const Iceberg::IcebergPathResolver & path_resolver,
+    Poco::JSON::Object::Ptr metadata,
+    ObjectStoragePtr object_storage,
+    ContextPtr context,
+    const std::vector<Iceberg::IcebergPathFromMetadata> & manifest_entry_names,
+    Poco::JSON::Object::Ptr new_snapshot,
+    const std::vector<Int64> & manifest_entry_sizes,
+    WriteBuffer & buf,
+    Iceberg::FileContentType content_type,
+    bool use_previous_snapshots = true,
+    const std::vector<Iceberg::FileContentType> & per_entry_content_types = {},
+    const std::vector<ManifestListEntryCounts> & entry_counts = {},
+    const std::unordered_set<String> & carry_forward_manifest_paths = {},
+    const std::vector<Int64> & entry_partition_spec_ids = {},
+    const std::vector<std::vector<std::pair<Field, DataTypePtr>>> & entry_partition_summaries = {});
+
+std::string getIcebergExportPartSidecarStoragePath(const String & data_file_storage_path);
+
+class IcebergStorageSink final : public SinkToStorage
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 {
 public:
     IcebergWriteSession(
@@ -255,6 +379,50 @@ private:
     void finalizeBuffers();
     void releaseBuffers();
     void cancelBuffers();
+};
+
+class IcebergImportSink : public SinkToStorage
+{
+public:
+    IcebergImportSink(
+        std::shared_ptr<DataLake::ICatalog> catalog_,
+        const Iceberg::PersistentTableComponents & persistent_table_components_,
+        Poco::JSON::Object::Ptr metadata_json_,
+        ObjectStoragePtr object_storage_,
+        ContextPtr context_,
+        std::optional<FormatSettings> format_settings_,
+        const String & write_format_,
+        SharedHeader sample_block_,
+        const DataLakeStorageSettings & data_lake_settings_,
+        std::function<void(const std::string &)> new_file_path_callback_ = {});
+
+    ~IcebergImportSink() override;
+
+    String getName() const override { return "IcebergImportSink"; }
+
+    void consume(Chunk & chunk) override;
+
+    void onFinish() override;
+    void onException(std::exception_ptr exception) override;
+
+private:
+    void finalizeBuffers();
+    void releaseBuffers();
+    void cancelBuffers();
+
+    std::shared_ptr<DataLake::ICatalog> catalog;
+    const Iceberg::PersistentTableComponents & persistent_table_components;
+    Poco::JSON::Object::Ptr metadata_json;
+    Poco::JSON::Object::Ptr current_schema;
+    FileNamesGenerator filename_generator;
+    ObjectStoragePtr object_storage;
+    ContextPtr context;
+    std::optional<FormatSettings> format_settings;
+    const String& write_format;
+    SharedHeader sample_block;
+    std::unique_ptr<MultipleFileWriter> writer;
+    const DataLakeStorageSettings & data_lake_settings;
+    std::function<void(const std::string &)> new_file_path_callback;
 };
 
 }

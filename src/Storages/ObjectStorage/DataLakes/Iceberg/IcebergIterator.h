@@ -48,7 +48,7 @@ public:
         IDataLakeMetadata::FileProgressCallback callback_,
         Iceberg::TableStateSnapshotPtr table_snapshot_,
         Iceberg::IcebergDataSnapshotPtr data_snapshot_,
-        Iceberg::PersistentTableComponents persistent_components);
+        Iceberg::PersistentTableComponents persistent_components_);
 
     ObjectInfoPtr next(size_t) override;
 
@@ -104,6 +104,7 @@ private:
     size_t delete_manifests_in_progress TSA_GUARDED_BY(deletes_mutex) = 0;
     bool deletes_ready TSA_GUARDED_BY(deletes_mutex) = false;
     std::exception_ptr deletes_exception TSA_GUARDED_BY(deletes_mutex);
+<<<<<<< HEAD
 
     std::mutex data_files_mutex;
     std::condition_variable data_manifest_released;
@@ -120,6 +121,11 @@ private:
     std::mutex puffin_footers_mutex;
     /// Footers of the Puffin files of the attached deletion vectors, read once per query.
     UnorderedMapWithMemoryTracking<String, std::shared_ptr<PuffinFooterOnce>> puffin_footers TSA_GUARDED_BY(puffin_footers_mutex);
+=======
+    std::exception_ptr exception;
+    std::mutex exception_mutex;
+    Int32 table_schema_id;
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 };
 }
 

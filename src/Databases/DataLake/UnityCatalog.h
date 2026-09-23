@@ -21,7 +21,12 @@ public:
     UnityCatalog(
         const std::string & catalog_,
         const std::string & base_url_,
+<<<<<<< HEAD
         std::string_view catalog_credential_,
+=======
+        const std::string & catalog_credential_,
+        const std::string & namespaces_,
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
         DB::ContextPtr context_);
 
     ~UnityCatalog() override = default;
@@ -37,11 +42,13 @@ public:
     void getTableMetadata(
         const std::string & namespace_name,
         const std::string & table_name,
+        DB::ContextPtr context_,
         TableMetadata & result) const override;
 
     bool tryGetTableMetadata(
         const std::string & schema_name,
         const std::string & table_name,
+        DB::ContextPtr context_,
         TableMetadata & result) const override;
 
     [[nodiscard]] std::optional<StorageType> getStorageType() const override { return std::nullopt; }
@@ -76,7 +83,16 @@ private:
     [[nodiscard]] std::pair<Poco::Dynamic::Var, std::string> getJSONRequest(const std::string & route, const Poco::URI::QueryParameters & params = {}) const;
     std::pair<Poco::Dynamic::Var, std::string> postJSONRequest(const std::string & route, std::function<void(DB::WriteBuffer &)> out_stream_callaback) const;
 
+<<<<<<< HEAD
     [[nodiscard]] DataLake::ICatalog::Namespaces getSchemas(const std::string & base_prefix, size_t limit = 0) const;
+=======
+    std::unordered_set<std::string> allowed_namespaces;
+
+    bool isNamespaceAllowed(const std::string & namespace_) const;
+
+
+    DataLake::ICatalog::Namespaces getSchemas(const std::string & base_prefix, size_t limit = 0) const;
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     /// Throw if the catalog `warehouse` has no schema `schema_name` (or the catalog itself does not exist), so
     /// a misconfigured namespace stays an error instead of being reported as an absent table by `existsTable`.

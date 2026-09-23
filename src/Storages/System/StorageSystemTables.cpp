@@ -36,6 +36,9 @@
 #include <QueryPipeline/Pipe.h>
 #include <QueryPipeline/QueryPipelineBuilder.h>
 #include <Storages/MergeTree/MergeTreeData.h>
+#include <Storages/ObjectStorage/StorageObjectStorage.h>
+#include <Storages/ObjectStorage/StorageObjectStorageCluster.h>
+#include <Storages/ObjectStorage/DataLakes/IDataLakeMetadata.h>
 #include <Storages/SelectQueryInfo.h>
 #include <Storages/StorageAlias.h>
 #include <Storages/StorageDictionary.h>
@@ -218,6 +221,23 @@ ColumnPtr getFilteredTables(
         VirtualColumnUtils::filterBlockWithExpression(VirtualColumnUtils::buildFilterExpression(std::move(*dag), context), block);
 
     return block.getByPosition(0).column;
+}
+
+}
+
+namespace
+{
+
+/// Returns data lake metadata (Iceberg, DeltaLake, ...) of the table, if it has any.
+/// Object storage table engines are instantiated as StorageObjectStorageCluster, which is not derived
+/// from StorageObjectStorage, so both storage types have to be handled here.
+std::shared_ptr<IDataLakeMetadata> tryGetDataLakeMetadata(const StoragePtr & table, ContextPtr context)
+{
+    if (auto * object_storage = dynamic_cast<StorageObjectStorage *>(table.get()))
+        return object_storage->getExternalMetadata(context);
+    if (auto * object_storage_cluster = dynamic_cast<StorageObjectStorageCluster *>(table.get()))
+        return object_storage_cluster->getExternalMetadata(context);
+    return nullptr;
 }
 
 }
@@ -846,6 +866,7 @@ protected:
 
                 auto insert_expression_or_default = [&](const ASTPtr & expression_ptr)
                 {
+<<<<<<< HEAD
                     if (can_show_columns && expression_ptr)
                         res_columns[res_index++]->insert(format({context, *expression_ptr}));
                     else
@@ -854,6 +875,67 @@ protected:
 
                 if (columns_mask[src_index++])
                     insert_expression_or_default(metadata_snapshot ? metadata_snapshot->getPartitionKeyAST() : nullptr);
+=======
+                    bool inserted = false;
+
+                    try
+                    {
+                        // Extract from specific DataLake metadata if suitable
+                        if (auto dl_meta = tryGetDataLakeMetadata(table, context))
+                        {
+                            if (auto p = dl_meta->partitionKey(context); p.has_value())
+                            {
+                                res_columns[res_index++]->insert(*p);
+                                inserted = true;
+                            }
+                        }
+                    }
+                    catch (const Exception &)
+                    {
+                        /// Failed to get info. It's not critical, just log it.
+                        tryLogCurrentException("StorageSystemTables");
+                    }
+
+                    if (!inserted)
+                    {
+                        if (metadata_snapshot && (expression_ptr = metadata_snapshot->getPartitionKeyAST()))
+                            res_columns[res_index++]->insert(format({context, *expression_ptr}));
+                        else
+                            res_columns[res_index++]->insertDefault();
+                    }
+                }
+
+                if (columns_mask[src_index++])
+                {
+                    bool inserted = false;
+
+                    try
+                    {
+                        // Extract from specific DataLake metadata if suitable
+                        if (auto dl_meta = tryGetDataLakeMetadata(table, context))
+                        {
+                            if (auto p = dl_meta->sortingKey(context); p.has_value())
+                            {
+                                res_columns[res_index++]->insert(*p);
+                                inserted = true;
+                            }
+                        }
+                    }
+                    catch (const Exception &)
+                    {
+                        /// Failed to get info. It's not critical, just log it.
+                        tryLogCurrentException("StorageSystemTables");
+                    }
+
+                    if (!inserted)
+                    {
+                        if (metadata_snapshot && (expression_ptr = metadata_snapshot->getSortingKey().expression_list_ast))
+                            res_columns[res_index++]->insert(format({context, *expression_ptr}));
+                        else
+                            res_columns[res_index++]->insertDefault();
+                    }
+                }
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
                 if (columns_mask[src_index++])
                     insert_expression_or_default(metadata_snapshot ? metadata_snapshot->getSortingKey().expression_list_ast : nullptr);

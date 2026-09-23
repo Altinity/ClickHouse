@@ -71,9 +71,15 @@ MultipleFileWriter::MultipleFileWriter(
     ContextPtr context_,
     const std::optional<FormatSettings> & format_settings_,
     const String & write_format_,
-    SharedHeader sample_block_)
+    SharedHeader sample_block_,
+    std::function<void(const std::string &)> new_file_path_callback_)
     : max_data_file_num_rows(max_data_file_num_rows_)
     , max_data_file_num_bytes(max_data_file_num_bytes_)
+<<<<<<< HEAD
+=======
+    , schema(schema_)
+    , aggregate_stats(schema_)
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     , column_mapper(Iceberg::createColumnMapperFromFields(schema_))
     , required_field_ids(DataFileStatistics::getRequiredFieldIds(schema_))
     , filename_generator(filename_generator_)
@@ -84,13 +90,16 @@ MultipleFileWriter::MultipleFileWriter(
     , format_settings(format_settings_)
     , write_format(std::move(write_format_))
     , sample_block(sample_block_)
+    , new_file_path_callback(std::move(new_file_path_callback_))
 {
 }
 
 void MultipleFileWriter::startNewFile()
 {
     if (buffer)
+    {
         finalize();
+    }
 
     current_file_stats = std::make_shared<DataFileStatistics>(fieldIdsOfWrittenColumns(*column_mapper, *sample_block), required_field_ids);
     current_file_num_rows = 0;
@@ -98,6 +107,9 @@ void MultipleFileWriter::startNewFile()
     auto storage_path = path_resolver->resolve(metadata_path);
 
     data_file_names.push_back(metadata_path);
+    if (new_file_path_callback)
+        new_file_path_callback(storage_path);
+
     buffer = object_storage->writeObject(
         StoredObject(storage_path), WriteMode::Rewrite, std::nullopt, DBMS_DEFAULT_BUFFER_SIZE, context->getWriteSettings());
 
@@ -140,6 +152,11 @@ void MultipleFileWriter::consume(const Chunk & chunk)
     output_format->write(sample_block->cloneWithColumns(chunk.getColumns()));
     output_format->flush();
     *current_file_num_rows += chunk.getNumRows();
+<<<<<<< HEAD
+=======
+    *current_file_num_bytes += chunk.bytes();
+    aggregate_stats.update(chunk);
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     current_file_stats->update(chunk);
 }
 
@@ -169,6 +186,31 @@ void MultipleFileWriter::finalize()
 
     buffer->preFinalize();
     data_file_uploads.add(std::move(buffer));
+}
+
+std::vector<IcebergDataFileEntry> MultipleFileWriter::getDataFileEntries() const
+{
+    chassert(data_file_names.size() == data_file_row_counts.size());
+    chassert(data_file_names.size() == data_file_byte_counts.size());
+    chassert(data_file_names.size() == completed_file_stats.size());
+
+    std::vector<IcebergDataFileEntry> entries;
+    entries.reserve(data_file_names.size());
+
+    for (size_t i = 0; i < data_file_names.size(); ++i)
+    {
+        std::optional<DataFileStatistics> statistics;
+        if (completed_file_stats[i])
+            statistics = *completed_file_stats[i];
+
+        entries.emplace_back(
+            path_resolver.resolve(data_file_names[i]),
+            static_cast<Int64>(data_file_row_counts[i]),
+            static_cast<Int64>(data_file_byte_counts[i]),
+            std::move(statistics));
+    }
+
+    return entries;
 }
 
 void MultipleFileWriter::release()

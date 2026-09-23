@@ -26,8 +26,13 @@ struct ClusterFunctionReadTaskResponse
     DataLakeObjectMetadata data_lake_metadata;
     /// Iceberg object metadata
     std::optional<Iceberg::IcebergObjectSerializableInfo> iceberg_info;
+<<<<<<< HEAD
     /// The size of a data lake object recorded in the table metadata, unless `iceberg_info` carries it.
     std::optional<size_t> file_size_hint;
+=======
+    /// File's columns info
+    std::optional<DataFileMetaInfoPtr> file_meta_info;
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
 
     /// Convert received response into ObjectInfo.
     [[nodiscard]] ObjectInfoPtr getObjectInfo() const;

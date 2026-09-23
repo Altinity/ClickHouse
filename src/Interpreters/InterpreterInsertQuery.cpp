@@ -1490,6 +1490,15 @@ std::optional<QueryPipeline> InterpreterInsertQuery::distributedWriteIntoReplica
     if (!src_storage_cluster)
         return {};
 
+<<<<<<< HEAD
+=======
+    if (src_storage_cluster->getClusterName(local_context).empty())
+        return {};
+
+    if (!isInsertSelectTrivialEnoughForDistributedExecution(query))
+        return {};
+
+>>>>>>> 40e33702cf4a (Merge pull request #2399 from Altinity/feature/antalya-26.8/auto-grp-pr-2141)
     /// Do not enable parallel distributed INSERT SELECT in case when query probably comes from another server
     if (local_context->getClientInfo().query_kind != ClientInfo::QueryKind::INITIAL_QUERY)
         return {};
