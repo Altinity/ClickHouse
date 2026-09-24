@@ -10257,6 +10257,7 @@ but makes distributed index analysis less efficient if large tables are used in 
         {"26.4", false, false, "New setting."}) \
     DECLARE(Bool, distributed_index_analysis_for_non_shared_merge_tree, false, R"(
 Enable distributed index analysis even for non SharedMergeTree (cloud only engine).
+<<<<<<< HEAD
 )", 0, \
         {"26.1", false, false, "New setting"}) \
     DECLARE_WITH_ALIAS(Bool, allow_database_iceberg, false, R"(
@@ -10275,6 +10276,21 @@ Cloud default value: `1`.
         {"25.3", false, false, "Allow experimental database engine DataLakeCatalog with catalog_type = 'unity'. At the time the setting was named `allow_experimental_database_unity_catalog`, which is now an alias of it."}) \
     DECLARE_WITH_ALIAS(Bool, allow_database_glue_catalog, false, R"(
 Allow database engine `DataLakeCatalog` with `catalog_type = 'glue'`
+=======
+)", 0) \
+    DECLARE_WITH_ALIAS(Bool, allow_experimental_database_iceberg, true, R"(
+Allow experimental database engine DataLakeCatalog with catalog_type = 'iceberg'
+
+Cloud default value: `1`.
+)", BETA, allow_database_iceberg) \
+    DECLARE_WITH_ALIAS(Bool, allow_experimental_database_unity_catalog, true, R"(
+Allow experimental database engine DataLakeCatalog with catalog_type = 'unity'
+
+Cloud default value: `1`.
+)", BETA, allow_database_unity_catalog) \
+    DECLARE_WITH_ALIAS(Bool, allow_experimental_database_glue_catalog, true, R"(
+Allow experimental database engine DataLakeCatalog with catalog_type = 'glue'
+>>>>>>> 27c83a6a658 (Merge pull request #2371 from Altinity/feature/antalya-26.8/pr-2040)
 
 Cloud default value: `1`.
 )", BETA, allow_experimental_database_glue_catalog, \
