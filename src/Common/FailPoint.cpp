@@ -61,9 +61,13 @@ namespace DB
     REGULAR(parallel_gzip_compression_late_fail) \
     REGULAR(file_checker_update_and_save_fail_reading_sizes) \
     REGULAR(file_checker_update_and_save_fail_persisting) \
+<<<<<<< HEAD
     REGULAR(file_checker_repair_memory_limit_exceeded) \
     ONCE(rocksdb_rename_throw_filesystem_error) \
     REGULAR(rocksdb_rename_fail_reopen) \
+=======
+    REGULAR(hybrid_watermarks_read_fail) \
+>>>>>>> a87b65bce227 (Merge pull request #2372 from Altinity/feature/antalya-26.8/pr-2144)
     ONCE(smt_commit_merge_mutate_zk_fail_after_op) \
     ONCE(smt_commit_merge_mutate_zk_fail_before_op) \
     ONCE(smt_commit_write_zk_fail_after_op) \
