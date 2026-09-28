@@ -10,8 +10,11 @@ from pyiceberg.partitioning import PartitionSpec
 
 CATALOG_NAME = "demo"
 
+<<<<<<< HEAD
 WAREHOUSE_BUCKET = "warehouse-rest"
 
+=======
+>>>>>>> 640494377eb4 (Merge pull request #2374 from Altinity/feature/antalya-26.8/pr-2125)
 def load_catalog_impl(started_cluster):
     return load_catalog(
         CATALOG_NAME,
@@ -25,6 +28,7 @@ def load_catalog_impl(started_cluster):
     )
 
 
+<<<<<<< HEAD
 def create_rest_backed_table(started_cluster, name_prefix):
     """Create a fresh REST-catalog namespace + table (via PyIceberg) and a matching
     ClickHouse `DataLakeCatalog` database. Returns everything the tests need to drive
@@ -63,6 +67,8 @@ def create_rest_backed_table(started_cluster, name_prefix):
     return instance, catalog, namespace, table_name, ch_table_identifier
 
 
+=======
+>>>>>>> 640494377eb4 (Merge pull request #2374 from Altinity/feature/antalya-26.8/pr-2125)
 def test_iceberg_truncate_restart(started_cluster_iceberg_no_spark):
     instance = started_cluster_iceberg_no_spark.instances["node1"]
     catalog = load_catalog_impl(started_cluster_iceberg_no_spark)
@@ -118,6 +124,7 @@ def test_iceberg_truncate_restart(started_cluster_iceberg_no_spark):
     assert int(instance.query(f"SELECT count() FROM {namespace}.{ch_table_identifier}").strip()) == 1
 
     instance.query(f"DROP DATABASE {namespace}")
+<<<<<<< HEAD
 
 
 def test_iceberg_truncate_force_latest_under_stale_cache(started_cluster_iceberg_no_spark):
@@ -210,3 +217,5 @@ def test_iceberg_truncate_no_stray_metadata_file(started_cluster_iceberg_no_spar
     )
 
     instance.query(f"DROP DATABASE {namespace}")
+=======
+>>>>>>> 640494377eb4 (Merge pull request #2374 from Altinity/feature/antalya-26.8/pr-2125)
