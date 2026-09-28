@@ -58,9 +58,13 @@ public:
         std::optional<Int64> user_defined_snapshot_id = std::nullopt,
         std::optional<Int64> user_defined_timestamp = std::nullopt,
         SnapshotOperation operation = SnapshotOperation::Append,
+<<<<<<< HEAD
         /// Incremental refreshable-MV cursor to embed in the summary of an `append` snapshot (see `f_refresh_cursor`).
         const std::optional<String> & refresh_cursor = std::nullopt,
         const SnapshotRemovals & removals = {});
+=======
+        bool is_truncate = false);
+>>>>>>> 640494377eb (Merge pull request #2374 from Altinity/feature/antalya-26.8/pr-2125)
 
     /// Create a manifest-only rewrite snapshot (`replace` operation) carrying `total-*` counters forward so `OPTIMIZE ... MANIFEST` is idempotent.
     NextMetadataResult generateManifestOnlySnapshot(
