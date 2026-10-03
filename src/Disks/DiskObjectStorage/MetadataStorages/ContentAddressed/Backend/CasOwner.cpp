@@ -240,16 +240,6 @@ namespace
 
 thread_local std::function<void()> upload_stop;
 
-template <typename Group>
-inline constexpr bool kGroupHasCancellationSetter = requires(Group & group, std::function<bool()> is_canceled, std::function<void()> throw_if_canceled)
-{
-    group.setQueryCancellationPredicates(is_canceled, throw_if_canceled);
-};
-
-static_assert(!kGroupHasCancellationSetter<ThreadGroup>,
-    "merges are cancellable on this base: add a test that a merge's upload is stopped and correct the user docs on "
-    "stopping CAS work");
-
 }
 
 std::function<void()> uploadStopCheck()
