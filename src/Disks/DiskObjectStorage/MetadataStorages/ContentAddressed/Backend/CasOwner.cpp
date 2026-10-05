@@ -240,15 +240,6 @@ namespace
 
 thread_local std::function<void()> upload_stop;
 
-template <typename Status>
-bool cancellationBlocked()
-{
-    if constexpr (requires { typename Status::QueryCancellationBlocker; })
-        return Status::QueryCancellationBlocker::isActive();
-    else
-        return false;
-}
-
 template <typename Group>
 inline constexpr bool kGroupHasCancellationSetter = requires(Group & group, std::function<bool()> is_canceled, std::function<void()> throw_if_canceled)
 {
@@ -264,7 +255,7 @@ static_assert(!kGroupHasCancellationSetter<ThreadGroup>,
 std::function<void()> uploadStopCheck()
 {
     const auto & owner = OwnerScope::current;
-    if (owner.owed || owner.shared || cancellationBlocked<ThreadStatus>())
+    if (owner.owed || owner.shared)
         return {};
     ThreadGroupPtr thread_group = CurrentThread::getGroup();
     if (!thread_group)
