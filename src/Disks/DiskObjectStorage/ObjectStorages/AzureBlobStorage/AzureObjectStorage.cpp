@@ -19,6 +19,7 @@
 #include <Disks/IO/ReadBufferFromRemoteFSGather.h>
 #include <Disks/IO/AsynchronousBoundedReadBuffer.h>
 #include <IO/AzureBlobStorage/copyAzureBlobStorageFile.h>
+#include <IO/AzureBlobStorage/isRetryableAzureException.h>
 
 #include <azure/storage/files/datalake/datalake_file_client.hpp>
 #include <azure/storage/files/datalake/datalake_options.hpp>
@@ -140,6 +141,37 @@ private:
     Azure::Storage::Blobs::ListBlobsOptions options;
 };
 
+/// Capture by value: buffers may outlive the storage.
+AzureBlobStorage::ContainerClientRefreshCallback makeContainerClientRefresher(
+    const AzureObjectStorage::AzureCredentialsRefreshCallback & credentials_refresh_callback)
+{
+    if (!credentials_refresh_callback)
+        return {};
+
+    return [credentials_refresh_callback]() -> std::unique_ptr<const AzureBlobStorage::ContainerClient>
+    {
+        auto params = credentials_refresh_callback();
+        if (!params)
+            return nullptr;
+        return params->createForContainer();
+    };
+}
+
+WriteBufferFromAzureDataLakeStorage::FileClientRefreshCallback makeDataLakeFileClientRefresher(
+    const AzureObjectStorage::AzureCredentialsRefreshCallback & credentials_refresh_callback, const String & blob_path)
+{
+    if (!credentials_refresh_callback)
+        return {};
+
+    return [credentials_refresh_callback, blob_path]() -> std::optional<Azure::Storage::Files::DataLake::DataLakeFileClient>
+    {
+        auto params = credentials_refresh_callback();
+        if (!params)
+            return {};
+        return makeAdlsGen2FileClient(params->endpoint, params->auth_method, params->client_options, blob_path);
+    };
+}
+
 }
 
 
@@ -150,18 +182,25 @@ AzureObjectStorage::AzureObjectStorage(
     const AzureBlobStorage::ConnectionParams & connection_params_,
     const String & object_namespace_,
     const String & description_,
-    const String & common_key_prefix_)
+    const String & common_key_prefix_,
+    AzureCredentialsRefreshCallback credentials_refresh_callback_)
     : name(name_)
     , client(std::move(client_))
     , settings(std::move(settings_))
     , object_namespace(object_namespace_)
     , description(description_)
     , common_key_prefix(common_key_prefix_)
+<<<<<<< HEAD
     , connection_params(std::make_unique<AzureBlobStorage::ConnectionParams>(connection_params_))
+=======
+    , connection_params(connection_params_)
+    , credentials_refresh_callback(std::move(credentials_refresh_callback_))
+>>>>>>> b0a8a7e8b9e (Merge pull request #2382 from Altinity/feature/antalya-26.8/ClickHouse-ClickHouse-pr-107960)
     , log(getLogger("AzureObjectStorage"))
 {
 }
 
+<<<<<<< HEAD
 ObjectStoragePtr AzureObjectStorage::cloneImpl() const
 {
     /// `ContainerClient` is a thin copyable wrapper around the Azure SDK client, so the copy
@@ -180,6 +219,34 @@ ObjectStoragePtr AzureObjectStorage::cloneImpl() const
     std::lock_guard copy_lock(copy->client_inputs_mutex);
     copy->client_inputs = client_inputs;
     return copy;
+=======
+bool AzureObjectStorage::tryRefreshClient(const Azure::Core::RequestFailedException & e) const
+{
+    if (!credentials_refresh_callback || !isAzureAccessTokenExpiredError(e))
+        return false;
+
+    auto params = credentials_refresh_callback();
+    if (!params)
+        return false;
+
+    client.set(params->createForContainer());
+    LOG_DEBUG(log, "Refreshed Azure credentials after an authentication failure");
+    return true;
+}
+
+std::optional<Azure::Storage::Files::DataLake::DataLakeFileClient>
+AzureObjectStorage::tryRefreshDataLakeFileClient(const Azure::Core::RequestFailedException & e, const String & blob_path) const
+{
+    if (!credentials_refresh_callback || !isAzureAccessTokenExpiredError(e))
+        return {};
+
+    auto params = credentials_refresh_callback();
+    if (!params)
+        return {};
+
+    LOG_DEBUG(log, "Refreshed Azure credentials for `{}` after an authentication failure", blob_path);
+    return makeAdlsGen2FileClient(params->endpoint, params->auth_method, params->client_options, blob_path);
+>>>>>>> b0a8a7e8b9e (Merge pull request #2382 from Altinity/feature/antalya-26.8/ClickHouse-ClickHouse-pr-107960)
 }
 
 ObjectStorageKeyGeneratorPtr AzureObjectStorage::createKeyGenerator() const
@@ -189,23 +256,28 @@ ObjectStorageKeyGeneratorPtr AzureObjectStorage::createKeyGenerator() const
 
 bool AzureObjectStorage::exists(const StoredObject & object) const
 {
-    auto client_ptr = client.get();
-
-    ProfileEvents::increment(ProfileEvents::AzureGetProperties);
-    if (client_ptr->IsClientForDisk())
-        ProfileEvents::increment(ProfileEvents::DiskAzureGetProperties);
-
-    try
+    for (size_t attempt = 0; ; ++attempt)
     {
-        auto blob_client = client_ptr->GetBlobClient(object.remote_path);
-        blob_client.GetProperties();
-        return true;
-    }
-    catch (const Azure::Storage::StorageException & e)
-    {
-        if (e.StatusCode == Azure::Core::Http::HttpStatusCode::NotFound)
-            return false;
-        throw;
+        auto client_ptr = client.get();
+
+        ProfileEvents::increment(ProfileEvents::AzureGetProperties);
+        if (client_ptr->IsClientForDisk())
+            ProfileEvents::increment(ProfileEvents::DiskAzureGetProperties);
+
+        try
+        {
+            auto blob_client = client_ptr->GetBlobClient(object.remote_path);
+            blob_client.GetProperties();
+            return true;
+        }
+        catch (const Azure::Storage::StorageException & e)
+        {
+            if (e.StatusCode == Azure::Core::Http::HttpStatusCode::NotFound)
+                return false;
+            if (attempt == 0 && tryRefreshClient(e))
+                continue;
+            throw;
+        }
     }
 }
 
@@ -224,8 +296,6 @@ ObjectStorageIteratorPtr AzureObjectStorage::iterate(
 
 void AzureObjectStorage::listObjects(const std::string & path, RelativePathsWithMetadata & children, size_t max_keys) const
 {
-    auto client_ptr = client.get();
-
     Azure::Storage::Blobs::ListBlobsOptions options;
     options.Prefix = path;
     options.Include = Azure::Storage::Blobs::Models::ListBlobsIncludeFlags::Metadata;
@@ -234,15 +304,44 @@ void AzureObjectStorage::listObjects(const std::string & path, RelativePathsWith
     else
         options.PageSizeHint = settings.get()->list_object_keys_size;
 
+    /// The continuation token stays valid across a credentials refresh, so a page can be re-fetched without restarting the listing.
+    auto list_blobs = [&]
+    {
+        for (size_t attempt = 0; ; ++attempt)
+        {
+            auto client_ptr = client.get();
+            try
+            {
+                auto response = client_ptr->ListBlobs(options);
+
+                ProfileEvents::increment(ProfileEvents::AzureListObjects);
+                if (client_ptr->IsClientForDisk())
+                    ProfileEvents::increment(ProfileEvents::DiskAzureListObjects);
+
+                return response;
+            }
+            catch (const Azure::Core::RequestFailedException & e)
+            {
+                if (attempt == 0 && tryRefreshClient(e))
+                    continue;
+                throw;
+            }
+        }
+    };
+
     /// Re-issue ListBlobs per page through the client wrapper (which strips the endpoint prefix); the SDK's
     /// MoveToNextPage refetches pages 2..N directly and would leave the raw Azure prefix on their blob names.
     while (true)
     {
+<<<<<<< HEAD
         auto blob_list_response = client_ptr->ListBlobs(options);
-
-        ProfileEvents::increment(ProfileEvents::AzureListObjects);
-        if (client_ptr->IsClientForDisk())
-            ProfileEvents::increment(ProfileEvents::DiskAzureListObjects);
+=======
+        AzureBlobStorage::ListBlobsPagedResponse blob_list_response;
+        {
+            ProfileEventTimeIncrement<Microseconds> watch(ProfileEvents::AzureListObjectsMicroseconds);
+            blob_list_response = list_blobs();
+        }
+>>>>>>> b0a8a7e8b9e (Merge pull request #2382 from Altinity/feature/antalya-26.8/ClickHouse-ClickHouse-pr-107960)
 
         for (const auto & blob : blob_list_response.Blobs)
         {
@@ -318,6 +417,7 @@ std::unique_ptr<ReadBufferFromFileBase> AzureObjectStorage::readObject( /// NOLI
         restrict_seek,
         /* read_until_position */ known_size,
         std::move(blob_storage_log),
+<<<<<<< HEAD
         connection_params.get()->getContainer(),
         /// The size is only a correct bound for the generation of the object it was recorded for,
         /// so the read is pinned to that generation when the caller has recorded its `ETag`, and
@@ -328,6 +428,10 @@ std::unique_ptr<ReadBufferFromFileBase> AzureObjectStorage::readObject( /// NOLI
         /// an earlier end of the file as corruption) sees the bound the read has, and not the size
         /// of whatever generation a live `GetProperties` request would meet.
         /* file_size */ known_size);
+=======
+        connection_params.getContainer(),
+        makeContainerClientRefresher(credentials_refresh_callback));
+>>>>>>> b0a8a7e8b9e (Merge pull request #2382 from Altinity/feature/antalya-26.8/ClickHouse-ClickHouse-pr-107960)
 }
 
 SmallObjectDataWithMetadata AzureObjectStorage::readSmallObjectAndGetObjectMetadata( /// NOLINT
@@ -436,8 +540,14 @@ std::unique_ptr<WriteBufferFromFileBase> AzureObjectStorage::writeObject( /// NO
             write_settings.use_adaptive_write_buffer ? std::min(write_settings.adaptive_write_buffer_initial_size, buf_size) : buf_size,
             patchSettings(write_settings),
             settings.get(),
+<<<<<<< HEAD
             params->getContainer(),
             std::move(blob_storage_log));
+=======
+            connection_params.getContainer(),
+            std::move(blob_storage_log),
+            makeDataLakeFileClientRefresher(credentials_refresh_callback, object.remote_path));
+>>>>>>> b0a8a7e8b9e (Merge pull request #2382 from Altinity/feature/antalya-26.8/ClickHouse-ClickHouse-pr-107960)
     }
 
     return std::make_unique<WriteBufferFromAzureBlobStorage>(
@@ -448,7 +558,8 @@ std::unique_ptr<WriteBufferFromFileBase> AzureObjectStorage::writeObject( /// NO
         settings.get(),
         params->getContainer(),
         std::move(blob_storage_log),
-        std::move(scheduler));
+        std::move(scheduler),
+        makeContainerClientRefresher(credentials_refresh_callback));
 }
 
 void AzureObjectStorage::removeObjectImpl(
@@ -458,13 +569,10 @@ void AzureObjectStorage::removeObjectImpl(
     BlobStorageLogWriterPtr blob_storage_log,
     StoredObjects * successful_objects)
 {
-    ProfileEvents::increment(ProfileEvents::AzureDeleteObjects);
-    if (client_ptr->IsClientForDisk())
-        ProfileEvents::increment(ProfileEvents::DiskAzureDeleteObjects);
-
     const auto & path = object.remote_path;
     LOG_TEST(log, "Removing single object: {}", path);
 
+<<<<<<< HEAD
     auto params = connection_params.get();
 
     HTTPConnectionInfoScope connection_info_scope(blob_storage_log != nullptr);
@@ -493,9 +601,25 @@ void AzureObjectStorage::removeObjectImpl(
     {
         error_code = static_cast<Int32>(e.StatusCode);
         error_message = e.Message;
+=======
+    const bool is_adls_gen2 = isAdlsGen2Endpoint(connection_params.endpoint);
+    auto current_client = client_ptr;
+    std::optional<Azure::Storage::Files::DataLake::DataLakeFileClient> refreshed_file_client;
+>>>>>>> b0a8a7e8b9e (Merge pull request #2382 from Altinity/feature/antalya-26.8/ClickHouse-ClickHouse-pr-107960)
 
-        if (!if_exists)
+    for (size_t attempt = 0; ; ++attempt)
+    {
+        ProfileEvents::increment(ProfileEvents::AzureDeleteObjects);
+        if (current_client->IsClientForDisk())
+            ProfileEvents::increment(ProfileEvents::DiskAzureDeleteObjects);
+
+        Stopwatch watch;
+        Int32 error_code = 0;
+        String error_message;
+        bool success = false;
+        try
         {
+<<<<<<< HEAD
             if (blob_storage_log)
                 blob_storage_log->addEvent(
                     BlobStorageLogElement::EventType::Delete,
@@ -506,9 +630,85 @@ void AzureObjectStorage::removeObjectImpl(
                     watch.elapsedMicroseconds(),
                     error_code,
                     error_message);
+=======
+            if (is_adls_gen2)
+            {
+                if (refreshed_file_client)
+                    refreshed_file_client->Delete();
+                else
+                    buildDataLakeFileClient(path)->Delete();
+                success = true;
+            }
+            else
+            {
+                auto delete_info = current_client->GetBlobClient(path).Delete();
+                success = delete_info.Value.Deleted;
+                if (!if_exists && !delete_info.Value.Deleted)
+                    throw Exception(
+                        ErrorCodes::AZURE_BLOB_STORAGE_ERROR, "Failed to delete file (path: {}) in AzureBlob Storage, reason: {}",
+                        path, delete_info.RawResponse ? delete_info.RawResponse->GetReasonPhrase() : "Unknown");
+            }
+        }
+        catch (const Azure::Storage::StorageException & e)
+        {
+            error_code = static_cast<Int32>(e.StatusCode);
+            error_message = e.Message;
+
+            if (attempt == 0)
+            {
+                if (is_adls_gen2)
+                {
+                    refreshed_file_client = tryRefreshDataLakeFileClient(e, path);
+                    if (refreshed_file_client)
+                        continue;
+                }
+                else if (tryRefreshClient(e))
+                {
+                    current_client = client.get();
+                    continue;
+                }
+            }
+
+            if (!if_exists)
+            {
+                if (blob_storage_log)
+                    blob_storage_log->addEvent(
+                        BlobStorageLogElement::EventType::Delete,
+                        /* bucket */ connection_params.getContainer(),
+                        /* remote_path */ path,
+                        object.local_path,
+                        object.bytes_size,
+                        watch.elapsedMicroseconds(),
+                        error_code,
+                        error_message);
+                throw;
+            }
+
+            /// If object doesn't exist.
+            if (e.StatusCode == Azure::Core::Http::HttpStatusCode::NotFound)
+            {
+                auto elapsed = watch.elapsedMicroseconds();
+                if (blob_storage_log)
+                    blob_storage_log->addEvent(
+                        BlobStorageLogElement::EventType::Delete,
+                        /* bucket */ connection_params.getContainer(),
+                        /* remote_path */ path,
+                        object.local_path,
+                        object.bytes_size,
+                        elapsed,
+                        error_code,
+                        error_message);
+
+                return;
+            }
+
+            tryLogCurrentException(__PRETTY_FUNCTION__);
+>>>>>>> b0a8a7e8b9e (Merge pull request #2382 from Altinity/feature/antalya-26.8/ClickHouse-ClickHouse-pr-107960)
             throw;
         }
+        auto elapsed = watch.elapsedMicroseconds();
 
+<<<<<<< HEAD
         /// If object doesn't exist.
         if (e.StatusCode == Azure::Core::Http::HttpStatusCode::NotFound)
         {
@@ -549,6 +749,20 @@ void AzureObjectStorage::removeObjectImpl(
             elapsed,
             success ? 0 : error_code,
             success ? "" : error_message);
+=======
+        if (blob_storage_log)
+            blob_storage_log->addEvent(
+                BlobStorageLogElement::EventType::Delete,
+                /* bucket */ connection_params.getContainer(),
+                /* remote_path */ path,
+                object.local_path,
+                object.bytes_size,
+                elapsed,
+                success ? 0 : error_code,
+                success ? "" : error_message);
+        return;
+    }
+>>>>>>> b0a8a7e8b9e (Merge pull request #2382 from Altinity/feature/antalya-26.8/ClickHouse-ClickHouse-pr-107960)
 }
 
 void AzureObjectStorage::removeObjectIfExists(const StoredObject & object)
@@ -558,7 +772,7 @@ void AzureObjectStorage::removeObjectIfExists(const StoredObject & object)
 }
 
 void AzureObjectStorage::removeObjectsBatchIfExists(
-    const StoredObjects & objects,
+    StoredObjectsSpan & rest_objects,
     const std::shared_ptr<const AzureBlobStorage::ContainerClient> & client_ptr,
     BlobStorageLogWriterPtr blob_storage_log,
     StoredObjects * successful_objects)
@@ -586,11 +800,9 @@ void AzureObjectStorage::removeObjectsBatchIfExists(
         }
     };
 
-    StoredObjectsSpan rest_objects = objects;
     while (!rest_objects.empty())
     {
         auto object_batch = rest_objects.first(std::min(rest_objects.size(), AZURE_BATCH_MAX_SUBREQUESTS));
-        SCOPE_EXIT({ rest_objects = rest_objects.last(rest_objects.size() - object_batch.size()); });
 
         HTTPConnectionInfoScope connection_info_scope(blob_storage_log != nullptr);
         Stopwatch watch;
@@ -662,6 +874,8 @@ void AzureObjectStorage::removeObjectsBatchIfExists(
 
         if (throw_at_end)
             std::rethrow_exception(throw_at_end);
+
+        rest_objects = rest_objects.last(rest_objects.size() - object_batch.size());
     }
 }
 
@@ -672,17 +886,35 @@ void AzureObjectStorage::removeObjectsIfExist( /// NOLINT
     if (objects.empty())
         return;
 
-    auto client_ptr = client.get();
     auto blob_storage_log = BlobStorageLogWriter::create(name);
 
     if (isAdlsGen2Endpoint(connection_params.get()->endpoint))
     {
+        auto client_ptr = client.get();
         for (const auto & object : objects)
             removeObjectImpl(object, client_ptr, /*if_exists=*/ true, blob_storage_log, successful_objects);
         return;
     }
 
+<<<<<<< HEAD
     removeObjectsBatchIfExists(objects, client_ptr, blob_storage_log, successful_objects);
+=======
+    StoredObjectsSpan rest_objects = objects;
+    for (size_t attempt = 0; ; ++attempt)
+    {
+        try
+        {
+            removeObjectsBatchIfExists(rest_objects, client.get(), blob_storage_log);
+            return;
+        }
+        catch (const Azure::Core::RequestFailedException & e)
+        {
+            if (attempt == 0 && tryRefreshClient(e))
+                continue;
+            throw;
+        }
+    }
+>>>>>>> b0a8a7e8b9e (Merge pull request #2382 from Altinity/feature/antalya-26.8/ClickHouse-ClickHouse-pr-107960)
 }
 
 static void setAzureBlobTag(
@@ -746,6 +978,7 @@ ObjectMetadata AzureObjectStorage::getObjectMetadataOfListedGeneration(const Sto
 
 ObjectMetadata AzureObjectStorage::getObjectMetadata(const std::string & path, bool) const
 {
+<<<<<<< HEAD
     auto client_ptr = client.get();
     auto blob_client = client_ptr->GetBlobClient(path);
     auto properties = blob_client.GetProperties().Value;
@@ -758,13 +991,39 @@ ObjectMetadata AzureObjectStorage::getObjectMetadata(const std::string & path, b
     result.size_bytes = properties.BlobSize;
     result.etag = AzureBlobStorage::getETag(properties.ETag, path);
     if (!properties.Metadata.empty())
+=======
+    for (size_t attempt = 0; ; ++attempt)
+>>>>>>> b0a8a7e8b9e (Merge pull request #2382 from Altinity/feature/antalya-26.8/ClickHouse-ClickHouse-pr-107960)
     {
-        result.attributes.emplace();
-        for (const auto & [key, value] : properties.Metadata)
-            result.attributes[key] = value;
+        auto client_ptr = client.get();
+        try
+        {
+            auto blob_client = client_ptr->GetBlobClient(path);
+            auto properties = blob_client.GetProperties().Value;
+
+            ProfileEvents::increment(ProfileEvents::AzureGetProperties);
+            if (client_ptr->IsClientForDisk())
+                ProfileEvents::increment(ProfileEvents::DiskAzureGetProperties);
+
+            ObjectMetadata result;
+            result.size_bytes = properties.BlobSize;
+            result.etag = properties.ETag.ToString();
+            if (!properties.Metadata.empty())
+            {
+                result.attributes.emplace();
+                for (const auto & [key, value] : properties.Metadata)
+                    result.attributes[key] = value;
+            }
+            result.last_modified = static_cast<std::chrono::system_clock::time_point>(properties.LastModified).time_since_epoch().count();
+            return result;
+        }
+        catch (const Azure::Core::RequestFailedException & e)
+        {
+            if (attempt == 0 && tryRefreshClient(e))
+                continue;
+            throw;
+        }
     }
-    result.last_modified = static_cast<std::chrono::system_clock::time_point>(properties.LastModified).time_since_epoch().count();
-    return result;
 }
 
 std::optional<ObjectMetadata> AzureObjectStorage::tryGetObjectMetadata(const std::string & path, bool with_tags) const

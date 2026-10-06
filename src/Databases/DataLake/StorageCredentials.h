@@ -20,6 +20,7 @@ public:
     virtual ~IStorageCredentials() = default;
 
     virtual void addCredentialsToEngineArgs(DB::ASTs & engine_args) const = 0;
+    virtual bool isEmpty() const = 0;
 };
 
 class S3Credentials final : public IStorageCredentials
@@ -34,7 +35,11 @@ public:
         , session_token(session_token_)
     {}
 
+<<<<<<< HEAD
     [[nodiscard]] bool isEmpty() const { return access_key_id.empty() || secret_access_key.empty(); }
+=======
+    bool isEmpty() const override { return access_key_id.empty() || secret_access_key.empty(); }
+>>>>>>> b0a8a7e8b9e (Merge pull request #2382 from Altinity/feature/antalya-26.8/ClickHouse-ClickHouse-pr-107960)
 
     void addCredentialsToEngineArgs(DB::ASTs & engine_args) const override
     {
@@ -91,7 +96,13 @@ public:
                     DB::make_intrusive<DB::ASTLiteral>(fmt::format("Bearer {}", oauth_token)))));
     }
 
+<<<<<<< HEAD
     [[nodiscard]] std::string_view getToken() const { return oauth_token; }
+=======
+    bool isEmpty() const override { return oauth_token.empty(); }
+
+    const std::string & getToken() const { return oauth_token; }
+>>>>>>> b0a8a7e8b9e (Merge pull request #2382 from Altinity/feature/antalya-26.8/ClickHouse-ClickHouse-pr-107960)
 
 private:
     DB::SecretString oauth_token;
@@ -112,6 +123,10 @@ public:
 
         engine_args.push_back(DB::make_intrusive<DB::ASTLiteral>(String(sas_token)));
     }
+
+    bool isEmpty() const override { return sas_token.empty(); }
+
+    const std::string & getToken() const { return sas_token; }
 
 private:
     DB::SecretString sas_token;
