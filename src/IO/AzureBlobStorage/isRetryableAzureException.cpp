@@ -36,6 +36,12 @@ Int32 getAzureErrorCodeForLog(const Azure::Core::RequestFailedException & e)
     return static_cast<Int32>(e.StatusCode);
 }
 
+bool isAzureAccessTokenExpiredError(const Azure::Core::RequestFailedException & e)
+{
+    return e.StatusCode == Azure::Core::Http::HttpStatusCode::Unauthorized
+        || e.StatusCode == Azure::Core::Http::HttpStatusCode::Forbidden;
+}
+
 }
 
 #endif

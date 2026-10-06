@@ -606,7 +606,6 @@ UnityCatalog::UnityCatalog(
 {
 }
 
-/// getCredentialsConfigurationCallback method is supported only for S3 storage
 ICatalog::CredentialsRefreshCallback UnityCatalog::getCredentialsConfigurationCallback(
     const DB::StorageID & table_id, const TableMetadata & table_metadata)
 {
@@ -639,7 +638,10 @@ ICatalog::CredentialsRefreshCallback UnityCatalog::getCredentialsCallbackForOper
     {
         LOG_DEBUG(log, "Update {} credentials in the catalog", operation);
 
-        return parseS3Credentials(requestCredentials(unity_table_id, operation));
+        auto response = requestCredentials(unity_table_id, operation);
+        if (hasValueAndItsNotNone("azure_user_delegation_sas", response))
+            return parseAzureCredentials(response);
+        return parseS3Credentials(response);
     };
 }
 
