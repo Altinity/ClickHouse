@@ -21,6 +21,7 @@ namespace DB
     ONCE(reverse_index_build_index_throw) \
     ONCE(reattach_tables_throw_after_detach) \
     REGULAR(replicated_queue_unfail_entries) \
+<<<<<<< HEAD
     REGULAR(ldap_access_storage_fail_role_reconciliation_after_first_user) \
     REGULAR(executing_graph_add_node_fail) \
     ONCE(transaction_metadata_store_fail) \
@@ -32,6 +33,10 @@ namespace DB
     ONCE(transaction_mutation_csn_store_fail_after_write) \
     REGULAR(transaction_skip_store_pending_invalid_tids) \
     ONCE(local_directory_sync_fail) \
+=======
+    ONCE(transaction_metadata_store_fail) \
+    ONCE(transaction_mutation_csn_store_fail) \
+>>>>>>> cc10dd14733f (Merge pull request #2488 from Altinity/feature/antalya-26.8/pr-2396)
     ONCE(replicated_merge_tree_insert_quorum_fail_0) \
     REGULAR(replicated_merge_tree_commit_zk_fail_when_recovering_from_hw_fault) \
     REGULAR(rmt_dedup_conflict_part_name_missing) \

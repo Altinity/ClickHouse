@@ -23,9 +23,14 @@
 #include <Common/ThreadPool.h>
 #include <Common/ThreadStatus.h>
 #include <Common/TransactionID.h>
+#include <Common/Stopwatch.h>
 #include <Common/ZooKeeper/IKeeper.h>
+<<<<<<< HEAD
 #include <Common/ZooKeeper/Types.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
+=======
+#include <Common/logger_useful.h>
+>>>>>>> cc10dd14733f (Merge pull request #2488 from Altinity/feature/antalya-26.8/pr-2396)
 #include <Common/noexcept_scope.h>
 
 #include <base/sleep.h>
@@ -52,6 +57,78 @@ namespace FailPoints
     extern const char transaction_pause_before_mutation_csn_store[];
     extern const char transaction_rollback_pause_after_mark[];
     extern const char transaction_rollback_reset_removal_tid_fail[];
+}
+
+namespace
+{
+
+/// A metadata write made after the commit point, or during rollback, has no one to report
+/// an error to: the caller is a noexcept callback and the transaction's fate is already
+/// decided in the transaction log. Instead of letting the exception terminate the server,
+/// the write is retried for a bounded time. `LOGICAL_ERROR` and `NOT_IMPLEMENTED` are invariant
+/// violations and are rethrown at once. When the budget is exhausted, or the server is
+/// shutting down, the error is rethrown too: this keeps the old behaviour rather than
+/// hiding a write that did not happen. One budget covers the whole callback, so a commit
+/// of many parts cannot wait for a multiple of it; a write that hangs inside the storage
+/// is not interrupted.
+constexpr UInt64 TRANSACTION_METADATA_STORE_RETRY_TIMEOUT_SECONDS = 60;
+constexpr UInt64 TRANSACTION_METADATA_STORE_RETRY_BACKOFF_MS = 100;
+constexpr UInt64 TRANSACTION_METADATA_STORE_RETRY_MAX_BACKOFF_MS = 2000;
+
+/// `watch` runs from the start of the callback and is shared by all its writes.
+/// `describe` is called only when a log line is written, so a callback that never fails
+/// formats nothing.
+template <typename Describe, typename F>
+void retryMetadataStore(LoggerPtr log, const Stopwatch & watch, Describe && describe, F && store)
+{
+    UInt64 backoff_ms = TRANSACTION_METADATA_STORE_RETRY_BACKOFF_MS;
+    size_t attempts = 0;
+    while (true)
+    {
+        ++attempts;
+        try
+        {
+            store();
+            if (attempts > 1)
+                LOG_INFO(log, "Stored transaction metadata for {} after {} attempts", describe(), attempts);
+            return;
+        }
+        catch (...)
+        {
+            int code = getCurrentExceptionCode();
+            if (code == ErrorCodes::LOGICAL_ERROR || code == ErrorCodes::NOT_IMPLEMENTED)
+                throw;
+
+            bool give_up = watch.elapsedSeconds() >= TRANSACTION_METADATA_STORE_RETRY_TIMEOUT_SECONDS
+                || TransactionLog::instance().isShuttingDown();
+            if (give_up)
+            {
+                LOG_ERROR(log, "Cannot store transaction metadata for {} after {} attempts in {:.1f} s, giving up: {}",
+                    describe(), attempts, watch.elapsedSeconds(), getCurrentExceptionMessage(false));
+                throw;
+            }
+
+            if (attempts == 1)
+                LOG_WARNING(log, "Cannot store transaction metadata for {}, will retry: {}", describe(), getCurrentExceptionMessage(false));
+            else
+                LOG_DEBUG(log, "Cannot store transaction metadata for {}, attempt {}: {}", describe(), attempts, getCurrentExceptionMessage(false));
+        }
+
+        sleepForMilliseconds(backoff_ms);
+        backoff_ms = std::min(backoff_ms * 2, TRANSACTION_METADATA_STORE_RETRY_MAX_BACKOFF_MS);
+    }
+}
+
+String partDescription(const IMergeTreeDataPart & part)
+{
+    return fmt::format("part {} of {}", part.name, part.storage.getStorageID().getNameForLogs());
+}
+
+String mutationDescription(const IStorage & storage, const String & mutation_id)
+{
+    return fmt::format("mutation {} of {}", mutation_id, storage.getStorageID().getNameForLogs());
+}
+
 }
 
 static void checkNotOrdinaryDatabase(const StoragePtr & storage)
@@ -531,6 +608,9 @@ void MergeTreeTransaction::afterCommit(CSN assigned_csn) noexcept
         affected_storages = storages;
     }
 
+    auto log = getLogger("MergeTreeTransaction");
+    Stopwatch retry_watch;
+
     /// Persist per-part version metadata BEFORE flipping `csn` below.
     /// `csn.exchange(assigned_csn)` is the signal that `MergeTreeTransaction::waitStateChange`
     /// blocks on; doing the disk-backed `setAndStore...CSN` calls first ensures that once a
@@ -544,10 +624,9 @@ void MergeTreeTransaction::afterCommit(CSN assigned_csn) noexcept
     /// `setAndStore...CSN` did not complete; `TransactionManager::getCSN(tid)` returns the right
     /// answer after restart.
     for (const auto & part : created_parts)
-    {
-        part->version->setAndStoreCreationCSN(assigned_csn);
-    }
+        retryMetadataStore(log, retry_watch, [&] { return partDescription(*part); }, [&] { part->version->setAndStoreCreationCSN(assigned_csn); });
 
+<<<<<<< HEAD
     for (const auto & removed : removed_parts)
     {
         /// The removal lock was already committed in the commit Multi (kept parts) or removed by
@@ -555,12 +634,17 @@ void MergeTreeTransaction::afterCommit(CSN assigned_csn) noexcept
         /// the committed CSN onto the part.
         removed.part->version->setAndStoreRemovalCSN(assigned_csn);
     }
+=======
+    for (const auto & part : removed_parts)
+        retryMetadataStore(log, retry_watch, [&] { return partDescription(*part); }, [&] { part->version->setAndStoreRemovalCSN(assigned_csn); });
+>>>>>>> cc10dd14733f (Merge pull request #2488 from Altinity/feature/antalya-26.8/pr-2396)
 
     /// Test-only pause point: lets `KILL MUTATION` erase a committed mutation before its CSN is stored.
     FailPointInjection::pauseFailPoint(FailPoints::transaction_pause_before_mutation_csn_store);
 
     for (const auto & storage_and_mutation : committed_mutations)
-        storage_and_mutation.first->setMutationCSN(storage_and_mutation.second, assigned_csn);
+        retryMetadataStore(log, retry_watch, [&] { return mutationDescription(*storage_and_mutation.first, storage_and_mutation.second); },
+            [&] { storage_and_mutation.first->setMutationCSN(storage_and_mutation.second, assigned_csn); });
 
 #if CLICKHOUSE_CLOUD
     StorageSharedMergeTree::bumpVirtualPartsForStorages(
@@ -571,9 +655,9 @@ void MergeTreeTransaction::afterCommit(CSN assigned_csn) noexcept
 
     /// Test-only pause point. With this failpoint enabled, a regression test can verify that
     /// `waitStateChange` does not return until every part has its new CSN persisted (above).
-    /// Not wrapped in try/catch: `pauseFailPoint` only takes a mutex and a condvar, and the
-    /// surrounding `setAndStore...CSN` calls already trust their callees not to throw under
-    /// the same `noexcept` contract.
+    /// Not wrapped in try/catch: `pauseFailPoint` only takes a mutex and a condvar. The writes
+    /// above go through retryMetadataStore, which absorbs recoverable storage errors within its
+    /// retry budget.
     FailPointInjection::pauseFailPoint(FailPoints::transaction_after_commit_pause);
 
     /// Flip the atomic last so that `waitStateChange` only wakes up after all metadata is durable.
@@ -628,7 +712,13 @@ MergeTreeTransaction::RollbackResult MergeTreeTransaction::rollback() noexcept
         locks_to_release = locked_parts;
     }
 
-    /// Forcefully stop related mutations if any
+    auto log = getLogger("MergeTreeTransaction");
+    Stopwatch retry_watch;
+
+    /// Forcefully stop related mutations if any. killMutation erases the mutation from the
+    /// table's map before deleting its file, so a retry after a failure could not delete the
+    /// file anyway; a file left behind is ignored while the server runs and removed at the
+    /// next load, because its transaction has no CSN. Invariant violations still propagate.
     for (const auto & table_and_mutation : mutations_to_kill)
     {
         try
@@ -637,10 +727,18 @@ MergeTreeTransaction::RollbackResult MergeTreeTransaction::rollback() noexcept
         }
         catch (...)
         {
+<<<<<<< HEAD
             /// Safe: the mutation task will detect that the transaction is rolled back (RolledBackCSN)
             /// and will stop on its own. Failing to send the kill signal is not fatal.
             tryLogCurrentException(getLogger("MergeTreeTransaction"), fmt::format(
                 "Failed to kill mutation {} during rollback, ignoring", table_and_mutation.second));
+=======
+            int code = getCurrentExceptionCode();
+            if (code == ErrorCodes::LOGICAL_ERROR || code == ErrorCodes::NOT_IMPLEMENTED)
+                throw;
+            LOG_WARNING(log, "Cannot kill {} on rollback, its file is removed at the next load: {}",
+                mutationDescription(*table_and_mutation.first, table_and_mutation.second), getCurrentExceptionMessage(false));
+>>>>>>> cc10dd14733f (Merge pull request #2488 from Altinity/feature/antalya-26.8/pr-2396)
         }
     }
 
@@ -651,6 +749,7 @@ MergeTreeTransaction::RollbackResult MergeTreeTransaction::rollback() noexcept
     /// creation csn, so its retry finds the entries already gone.
     for (const auto & part : parts_to_remove)
     {
+<<<<<<< HEAD
         try
         {
             const_cast<MergeTreeData &>(part->storage).dropDeduplicationOfRolledBackPart(*part);
@@ -677,6 +776,10 @@ MergeTreeTransaction::RollbackResult MergeTreeTransaction::rollback() noexcept
                 fmt::format("Failed to persist RolledBackCSN for part {}", part->name));
             any_failed = true;
         }
+=======
+        /// Write special RolledBackCSN, so we will be able to cleanup transaction log
+        retryMetadataStore(log, retry_watch, [&] { return partDescription(*part); }, [&] { part->version->setAndStoreCreationCSN(Tx::RolledBackCSN); });
+>>>>>>> cc10dd14733f (Merge pull request #2488 from Altinity/feature/antalya-26.8/pr-2396)
     }
 
     for (const auto & part : parts_to_remove)
@@ -714,6 +817,7 @@ MergeTreeTransaction::RollbackResult MergeTreeTransaction::rollback() noexcept
     /// demotes the part again.
     for (const auto & entry : parts_to_activate)
     {
+<<<<<<< HEAD
         const auto & part = entry.part;
         /// Clear removal_tid so we needn't tell never-committed TIDs apart from long-committed ones.
         /// The fingerprint gates the clear on still owning the lock.
@@ -816,6 +920,12 @@ MergeTreeTransaction::RollbackResult MergeTreeTransaction::rollback() noexcept
                 fmt::format("Failed to release removal_lock for source part {} during rollback", locked.part->name));
             any_failed = true;
         }
+=======
+        /// Clear removal_tid from version metadata file, so we will not need to distinguish TIDs that were not committed
+        /// and TIDs that were committed long time ago and were removed from the log on log cleanup.
+        retryMetadataStore(log, retry_watch, [&] { return partDescription(*part); }, [&] { part->version->setAndStoreRemovalTID(Tx::EmptyTID); });
+        part->version->unlockRemovalTID(tid, TransactionInfoContext{part->storage.getStorageID(), part->name});
+>>>>>>> cc10dd14733f (Merge pull request #2488 from Altinity/feature/antalya-26.8/pr-2396)
     }
 
     chassert([&]()
