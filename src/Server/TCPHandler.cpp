@@ -11,7 +11,11 @@
 #include <Compression/CompressedReadBuffer.h>
 #include <Compression/CompressedWriteBuffer.h>
 #include <Compression/CompressionFactory.h>
+<<<<<<< HEAD
 #include <Compression/chooseNetworkCompressionCodec.h>
+=======
+#include <Core/AntalyaProtocol.h>
+>>>>>>> 0d8f0107562 (Merge pull request #2487 from Altinity/feature/antalya-26.8/auto-grp-pr-2378)
 #include <Core/Block.h>
 #include <Core/ProtocolDefines.h>
 #include <Core/ServerSettings.h>
@@ -252,7 +256,8 @@ void validateClientInfo(const ClientInfo & session_client_info, const ClientInfo
 
     if (session_client_info.interface == ClientInfo::Interface::TCP)
     {
-        if (session_client_info.client_name != client_info.client_name)
+        /// The Antalya marker is only in the Hello `client_name`, not in the Query packet.
+        if (AntalyaProtocol::removeMarker(session_client_info.client_name) != client_info.client_name)
             throw Exception(
                 DB::ErrorCodes::CLIENT_INFO_DOES_NOT_MATCH,
                 "Client info's client_name does not match: {} not equal to {}",
@@ -2342,6 +2347,7 @@ void TCPHandler::receiveHello()
     }
 
     readStringBinary(client_name, *in, MAX_HELLO_STRING_SIZE);
+    client_antalya_protocol_version = AntalyaProtocol::parseMarker(client_name);
     readVarUInt(client_version_major, *in);
     readVarUInt(client_version_minor, *in);
     // NOTE For backward compatibility of the protocol, client cannot send its version_patch.
@@ -2555,7 +2561,7 @@ void TCPHandler::receiveAddendum()
 void TCPHandler::sendHello()
 {
     writeVarUInt(Protocol::Server::Hello, *out);
-    writeStringBinary(VERSION_NAME, *out);
+    writeStringBinary(AntalyaProtocol::appendMarker(VERSION_NAME), *out);
     writeVarUInt(VERSION_MAJOR, *out);
     writeVarUInt(VERSION_MINOR, *out);
     writeVarUInt(DBMS_TCP_PROTOCOL_VERSION, *out);
