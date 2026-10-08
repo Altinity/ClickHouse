@@ -255,7 +255,7 @@ static_assert(!kGroupHasCancellationSetter<ThreadGroup>,
 std::function<void()> uploadStopCheck()
 {
     const auto & owner = OwnerScope::current;
-    if (owner.owed || owner.shared)
+    if (owner.owed || owner.shared || ThreadStatus::QueryCancellationBlocker::isActive())
         return {};
     ThreadGroupPtr thread_group = CurrentThread::getGroup();
     if (!thread_group)

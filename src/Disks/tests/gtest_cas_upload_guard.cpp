@@ -166,6 +166,21 @@ TEST(CASUploadGuard, StopCheckIsEmptyWhereWorkMustFinish)
     onThread(false, [] { EXPECT_FALSE(uploadStopCheck()); });
 }
 
+TEST(CASUploadGuard, StopIsEmptyUnderACancellationBlocker)
+{
+    onKillableQueryThread([](CasKillableQuery & query)
+    {
+        query.kill();
+        {
+            ThreadStatus::QueryCancellationBlocker blocker;
+            EXPECT_FALSE(uploadStopCheck());
+        }
+        const std::function<void()> stop = uploadStopCheck();
+        ASSERT_TRUE(stop);
+        EXPECT_EQ(codeOf(stop), ErrorCodes::QUERY_WAS_CANCELLED);
+    });
+}
+
 TEST(CASUploadGuard, StopCheckCarriesTheQueryVerdictAndKeepsTheGroup)
 {
     std::function<void()> check;
@@ -715,6 +730,56 @@ TEST(CASUploadGuard, TheStagingSinkCarriesTheGuardAndKeepsItsDefaults)
             EXPECT_EQ(codeOf([&] { sink_throttler->throttle(32768, 0); }), ErrorCodes::QUERY_WAS_CANCELLED);
         });
     }
+}
+
+TEST(CASUploadGuard, APoolJobInheritsTheBlockerOnlyForItself)
+{
+    ThreadPool pool(CurrentMetrics::LocalThread, CurrentMetrics::LocalThreadActive, CurrentMetrics::LocalThreadScheduled, 1, 1, 0);
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool released = false;
+    std::thread::id gate_thread;
+    std::thread::id thread_a;
+    std::thread::id thread_b;
+    bool active_a = false;
+    bool active_b = true;
+
+    /// The only worker is busy here, so job A starts after the scheduling scope below is gone.
+    pool.scheduleOrThrow(
+        [&]
+        {
+            std::unique_lock lock(mutex);
+            gate_thread = std::this_thread::get_id();
+            cv.wait(lock, [&] { return released; });
+        });
+    {
+        ThreadStatus::QueryCancellationBlocker blocker;
+        pool.scheduleOrThrow(
+            [&]
+            {
+                thread_a = std::this_thread::get_id();
+                active_a = ThreadStatus::QueryCancellationBlocker::isActive();
+            });
+    }
+    EXPECT_FALSE(ThreadStatus::QueryCancellationBlocker::isActive());
+    pool.scheduleOrThrow(
+        [&]
+        {
+            thread_b = std::this_thread::get_id();
+            active_b = ThreadStatus::QueryCancellationBlocker::isActive();
+        });
+    {
+        std::lock_guard lock(mutex);
+        released = true;
+    }
+    cv.notify_all();
+    pool.wait();
+
+    EXPECT_TRUE(active_a);
+    EXPECT_FALSE(active_b);
+    EXPECT_EQ(thread_a, gate_thread) << "the jobs must share the one retained worker";
+    EXPECT_EQ(thread_b, gate_thread);
 }
 
 #endif
