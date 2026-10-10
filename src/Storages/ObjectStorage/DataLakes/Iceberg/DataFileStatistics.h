@@ -44,19 +44,35 @@ public:
     void setSplitOffsets(VectorWithMemoryTracking<UInt64> split_offsets_) { split_offsets = std::move(split_offsets_); }
     void merge(const DataFileStatistics & other);
 
+<<<<<<< HEAD
     [[nodiscard]] std::vector<std::pair<size_t, size_t>> getColumnSizes() const;
     [[nodiscard]] std::vector<std::pair<size_t, size_t>> getNullCounts() const;
     [[nodiscard]] std::vector<std::pair<size_t, size_t>> getNanCounts() const;
     [[nodiscard]] std::vector<std::pair<size_t, Field>> getLowerBounds() const;
     [[nodiscard]] std::vector<std::pair<size_t, Field>> getUpperBounds() const;
+=======
+    /// Marks schema positions whose column is not stored in the data file (e.g. a column of only the
+    /// Iceberg `unknown` type): the getters omit them, so no statistics describe a column that was not written.
+    void excludeColumns(std::vector<bool> excluded_);
+
+    std::vector<std::pair<size_t, size_t>> getColumnSizes() const;
+    std::vector<std::pair<size_t, size_t>> getNullCounts() const;
+    std::vector<std::pair<size_t, Field>> getLowerBounds() const;
+    std::vector<std::pair<size_t, Field>> getUpperBounds() const;
+>>>>>>> 7fe386015231 (Merge pull request #2537 from Altinity/feature/antalya-26.8/pr-2363)
 
     [[nodiscard]] const std::vector<Int64> & getFieldIds() const { return field_ids; }
     [[nodiscard]] const VectorWithMemoryTracking<UInt64> & getSplitOffsets() const { return split_offsets; }
 private:
     static Range uniteRanges(const Range & left, const Range & right);
+    bool isExcluded(size_t i) const { return i < excluded.size() && excluded[i]; }
 
     std::vector<Int64> field_ids;
+<<<<<<< HEAD
     std::unordered_set<Int64> required_field_ids;
+=======
+    std::vector<bool> excluded;
+>>>>>>> 7fe386015231 (Merge pull request #2537 from Altinity/feature/antalya-26.8/pr-2363)
     std::vector<Int64> column_sizes;
     std::vector<Int64> null_counts;
     std::vector<Int64> nan_counts;

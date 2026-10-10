@@ -1629,7 +1629,13 @@ DataTypePtr IcebergSchemaProcessor::getSimpleType(const String & type_name_arg, 
         return DataTypeFactory::instance().get("Geometry");
     }
     if (type_name == f_uuid)
+<<<<<<< HEAD
         return make_intrusive<DataTypeUUID>();
+=======
+        return std::make_shared<DataTypeUUID>();
+    if (type_name == f_unknown)
+        return std::make_shared<DataTypeNothing>();
+>>>>>>> 7fe386015231 (Merge pull request #2537 from Altinity/feature/antalya-26.8/pr-2363)
 
     if (type_name.starts_with("fixed[") && type_name.ends_with(']'))
     {

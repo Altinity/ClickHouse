@@ -164,6 +164,7 @@ void DataFileStatistics::update(const Chunk & chunk)
     }
 }
 
+<<<<<<< HEAD
 void DataFileStatistics::addColumnSizesOnDisk(const UnorderedMapWithMemoryTracking<String, size_t> & sizes_by_column_name, const Block & sample_block)
 {
     if (sizes_by_column_name.empty())
@@ -188,10 +189,17 @@ void DataFileStatistics::addColumnSizesOnDisk(const UnorderedMapWithMemoryTracki
                 ErrorCodes::LOGICAL_ERROR, "Written data file does not report the on-disk size of column {}", column_name);
         column_sizes[i] += static_cast<Int64>(it->second);
     }
+=======
+void DataFileStatistics::excludeColumns(std::vector<bool> excluded_)
+{
+    chassert(excluded_.size() == field_ids.size());
+    excluded = std::move(excluded_);
+>>>>>>> 7fe386015231 (Merge pull request #2537 from Altinity/feature/antalya-26.8/pr-2363)
 }
 
 void DataFileStatistics::merge(const DataFileStatistics & other)
 {
+<<<<<<< HEAD
     if (!other.column_sizes.empty())
     {
         if (column_sizes.empty())
@@ -207,6 +215,14 @@ void DataFileStatistics::merge(const DataFileStatistics & other)
     }
 
     if (other.ranges.empty())
+=======
+    if (excluded.size() < other.excluded.size())
+        excluded.resize(other.excluded.size(), false);
+    for (size_t i = 0; i < other.excluded.size(); ++i)
+        excluded[i] = excluded[i] || other.excluded[i];
+
+    if (other.column_sizes.empty())
+>>>>>>> 7fe386015231 (Merge pull request #2537 from Altinity/feature/antalya-26.8/pr-2363)
         return;
 
     if (ranges.empty())
@@ -270,7 +286,8 @@ std::vector<std::pair<size_t, size_t>> DataFileStatistics::getColumnSizes() cons
     std::vector<std::pair<size_t, size_t>> result;
     for (size_t i = 0; i < column_sizes.size(); ++i)
     {
-        result.push_back({field_ids[i], column_sizes[i]});
+        if (!isExcluded(i))
+            result.push_back({field_ids[i], column_sizes[i]});
     }
     return result;
 }
@@ -280,7 +297,8 @@ std::vector<std::pair<size_t, size_t>> DataFileStatistics::getNullCounts() const
     std::vector<std::pair<size_t, size_t>> result;
     for (size_t i = 0; i < null_counts.size(); ++i)
     {
-        result.push_back({field_ids[i], null_counts[i]});
+        if (!isExcluded(i))
+            result.push_back({field_ids[i], null_counts[i]});
     }
     return result;
 }
@@ -302,7 +320,8 @@ std::vector<std::pair<size_t, Field>> DataFileStatistics::getLowerBounds() const
     std::vector<std::pair<size_t, Field>> result;
     for (size_t i = 0; i < ranges.size(); ++i)
     {
-        result.push_back({field_ids[i], ranges[i].left});
+        if (!isExcluded(i))
+            result.push_back({field_ids[i], ranges[i].left});
     }
     return result;
 }
@@ -312,7 +331,8 @@ std::vector<std::pair<size_t, Field>> DataFileStatistics::getUpperBounds() const
     std::vector<std::pair<size_t, Field>> result;
     for (size_t i = 0; i < ranges.size(); ++i)
     {
-        result.push_back({field_ids[i], ranges[i].right});
+        if (!isExcluded(i))
+            result.push_back({field_ids[i], ranges[i].right});
     }
     return result;
 }

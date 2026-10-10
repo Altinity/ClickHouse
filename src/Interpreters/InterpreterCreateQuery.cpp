@@ -3321,10 +3321,18 @@ void checkForUnsupportedColumns(
 {
     auto metadata_snapshot = storage.getInMemoryMetadataPtr(context, false);
 
+<<<<<<< HEAD
     /// Re-check inferred column types only for a fresh definition of a persisted table: the pre-construction
     /// check does not see inferred columns, and replays, temporary tables and views/dictionaries are not
     /// subject to this check on load.
     if (isFreshDefinition(mode) && !is_temporary && !storage.isView() && !storage.isDictionary())
+=======
+    /// Re-check inferred column types only for a fresh, persisted table: the pre-construction check
+    /// does not see inferred columns, and ATTACH/RESTORE, temporary tables and views/dictionaries are
+    /// not subject to this check on load. Data lakes are skipped because their schema may legitimately
+    /// contain `Nullable(Nothing)` (the Iceberg v3 `unknown` type).
+    if (mode <= LoadingStrictnessLevel::CREATE && !is_temporary && !storage.isView() && !storage.isDictionary() && !storage.isDataLake())
+>>>>>>> 7fe386015231 (Merge pull request #2537 from Altinity/feature/antalya-26.8/pr-2363)
         checkAllTypesAreAllowedInTable(metadata_snapshot->getColumns().getAll());
 
     if (!isReplayedTableDefinition(mode, create, context) && hasColumnsWithDynamicStructure(metadata_snapshot->getColumns())
