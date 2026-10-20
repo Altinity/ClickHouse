@@ -93,7 +93,10 @@ jobs:
       build_sha: ${{ inputs.build_sha }}
       pr_number: ${{ github.event.number }}
       artifacts: builds
+<<<<<<< HEAD
       S3_ARTIFACT_BUCKET: ${{ vars.S3_ARTIFACT_BUCKET }}
+=======
+>>>>>>> bd4ee4cf7794 (Merge pull request #2556 from Altinity/ci/antalya-26.8/port-26.6-ci-fixes)
       regression_args: ${{ inputs.regression_args }}
       # Args
       args: --test-to-end
