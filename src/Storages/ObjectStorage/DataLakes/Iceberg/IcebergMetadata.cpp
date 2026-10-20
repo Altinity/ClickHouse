@@ -1188,7 +1188,14 @@ void IcebergMetadata::checkAlterPartitionIsPossible(const PartitionCommands & co
 }
 
 Pipe IcebergMetadata::alterPartition(
+<<<<<<< HEAD
     const PartitionCommands & commands, ContextPtr context, std::shared_ptr<DataLake::ICatalog> catalog, StorageID storage_id)
+=======
+    const PartitionCommands & commands,
+    ContextPtr context,
+    std::shared_ptr<DataLake::ICatalog> catalog,
+    StorageID storage_id)
+>>>>>>> 25d9892715f2 (Merge pull request #2613 from Altinity/feature/antalya-26.8/advanced-iceberg-drop-partition)
 {
     if (!context->getSettingsRef()[Setting::allow_insert_into_iceberg].value)
     {
@@ -1207,6 +1214,7 @@ Pipe IcebergMetadata::alterPartition(
     if (command.part || command.detach)
         throw Exception(ErrorCodes::NOT_IMPLEMENTED, "{} is not supported by Iceberg", command.typeToString());
 
+<<<<<<< HEAD
     if (catalog)
     {
         const auto catalog_type = catalog->getCatalogType();
@@ -1231,12 +1239,22 @@ Pipe IcebergMetadata::alterPartition(
     }
 
     alterPartitionDropImpl(command, context, std::move(catalog), std::move(storage_id));
+=======
+    alterPartitionDropImpl(command, context, std::move(catalog), storage_id);
+>>>>>>> 25d9892715f2 (Merge pull request #2613 from Altinity/feature/antalya-26.8/advanced-iceberg-drop-partition)
     persistent_components.invalidateMetadataCache();
     return {};
 }
 
 void IcebergMetadata::alterPartitionDropImpl(
+<<<<<<< HEAD
     const PartitionCommand & command, ContextPtr context, std::shared_ptr<DataLake::ICatalog> catalog, StorageID storage_id)
+=======
+    const PartitionCommand & command,
+    ContextPtr context,
+    std::shared_ptr<DataLake::ICatalog> catalog,
+    const StorageID & storage_id)
+>>>>>>> 25d9892715f2 (Merge pull request #2613 from Altinity/feature/antalya-26.8/advanced-iceberg-drop-partition)
 {
     Iceberg::AlterDropPartitionExecutor executor(
         command,
@@ -1248,7 +1266,11 @@ void IcebergMetadata::alterPartitionDropImpl(
         write_format,
         log,
         std::move(catalog),
+<<<<<<< HEAD
         std::move(storage_id));
+=======
+        storage_id);
+>>>>>>> 25d9892715f2 (Merge pull request #2613 from Altinity/feature/antalya-26.8/advanced-iceberg-drop-partition)
     executor.run();
 }
 

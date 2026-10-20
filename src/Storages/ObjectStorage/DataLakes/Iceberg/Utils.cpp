@@ -427,8 +427,16 @@ bool writeMetadataFile(
     const GeneratedMetadataFileWithInfo & metadata_file_info,
     const std::string & metadata_file_content,
     DB::ObjectStoragePtr object_storage,
+<<<<<<< HEAD
     DB::ContextPtr context)
+=======
+    DB::ContextPtr context,
+    bool try_write_version_hint,
+    bool * version_hint_names_metadata_file)
+>>>>>>> 25d9892715f2 (Merge pull request #2613 from Altinity/feature/antalya-26.8/advanced-iceberg-drop-partition)
 {
+    bool hint_names_metadata_file = false;
+
     auto storage_metadata_path = resolver.resolve(metadata_file_info.path);
     bool write_attempted = false;
     try
@@ -524,11 +532,17 @@ bool tryWriteVersionHintFile(
         }
         catch (...)
         {
+<<<<<<< HEAD
             /// A hint that cannot be read is not overwritten: without its ETag the write cannot be conditional.
             LockMemoryExceptionInThread lock(VariableContext::Global);
             tryLogCurrentException(
                 getLogger("IcebergWrites"), fmt::format("Cannot read version hint {}", storage_version_hint_path), LogsLevel::warning);
             return false;
+=======
+            /// The file does not exist and this writer was not asked to create it.
+            hint_names_metadata_file = true;
+            break;
+>>>>>>> 25d9892715f2 (Merge pull request #2613 from Altinity/feature/antalya-26.8/advanced-iceberg-drop-partition)
         }
 
         /// second, let's check exit conditions on the hint's state
@@ -538,9 +552,37 @@ bool tryWriteVersionHintFile(
                 return false;
             else if (old_version == metadata_file_info.version)
             {
+<<<<<<< HEAD
                 auto resolved = resolveMetadataFilenameFromVersionHint(
                     version_hint_value, resolver.getTableRoot(), object_storage, metadata_file_info.compression_method, context);
                 return resolved && std::filesystem::path(*resolved).filename() == std::filesystem::path(storage_metadata_path).filename();
+=======
+                old_version = parseMetadataVersion(version_hint_value, version_hint_value);
+            }
+            else
+            {
+                old_version = getMetadataFileAndVersion(version_hint_value).version;
+            }
+        }
+        if (old_version < metadata_file_info.version)
+        {
+            try
+            {
+                /// Write just the version number for Spark/spec compatibility.
+                Iceberg::writeMessageToFile(
+                    std::to_string(metadata_file_info.version),
+                    storage_version_hint_path,
+                    object_storage,
+                    context,
+                    write_if_none_match,
+                    /* write-if-match */ etag);
+                hint_names_metadata_file = true;
+                break;
+            }
+            catch (...)
+            {
+                tryLogCurrentException(__PRETTY_FUNCTION__);
+>>>>>>> 25d9892715f2 (Merge pull request #2613 from Altinity/feature/antalya-26.8/advanced-iceberg-drop-partition)
             }
         }
         else
@@ -595,6 +637,7 @@ bool writeMetadataFileAndVersionHint(
     if (!writeMetadataFile(resolver, metadata_file_info, metadata_file_content, object_storage, context))
         return false;
 
+<<<<<<< HEAD
     (void)tryWriteVersionHintFile(
         resolver,
         metadata_file_info,
@@ -603,6 +646,11 @@ bool writeMetadataFileAndVersionHint(
         context,
         /* create */ try_write_version_hint,
         /* assert_version_exactly */ false);
+=======
+    if (version_hint_names_metadata_file)
+        *version_hint_names_metadata_file = hint_names_metadata_file;
+
+>>>>>>> 25d9892715f2 (Merge pull request #2613 from Altinity/feature/antalya-26.8/advanced-iceberg-drop-partition)
     return true;
 }
 
