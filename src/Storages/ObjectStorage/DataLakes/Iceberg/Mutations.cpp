@@ -403,6 +403,19 @@ static UpdatedDataFiles writeUpdatedDataFiles(
     bool write_statistics,
     bool preserve_row_lineage)
 {
+<<<<<<< HEAD
+=======
+    chassert(commands.size() == 1);
+    auto iceberg_format_settings = format_settings;
+    if (!iceberg_format_settings)
+        iceberg_format_settings = getFormatSettings(context);
+    iceberg_format_settings->parquet.output_timestamp_adjusted_to_utc_from_timezone = true;
+    DataFileWriteResultByPartitionKey delete_data_result;
+    DataFileStatisticsByPartitionKey delete_data_statistics;
+    std::unordered_map<ChunkPartitioner::PartitionKey, std::unique_ptr<WriteBuffer>, ChunkPartitioner::PartitionKeyHasher> delete_data_write_buffers;
+    std::unordered_map<ChunkPartitioner::PartitionKey, OutputFormatPtr, ChunkPartitioner::PartitionKeyHasher> delete_data_writers;
+
+>>>>>>> 16bf984e9a9b (Merge pull request #2610 from Altinity/bugfix/antalya-26.8/iceberg-partition-pruning-by-nanoseconds)
     DataFileWriteResultByPartitionKey update_data_result;
     DataFileStatisticsByPartitionKey update_data_statistics;
     PartitionWriteBuffers update_data_write_buffers;
@@ -482,11 +495,26 @@ static UpdatedDataFiles writeUpdatedDataFiles(
                 it = update_data_writers.emplace(partition_key, std::move(data_output_format)).first;
             }
 
+<<<<<<< HEAD
             update_data_result[partition_key].total_rows += partition_block.rows();
             it->second->write(partition_block);
             update_data_statistics.at(partition_key).update(partition_chunk);
         }
     }
+=======
+                    auto delete_file_sample_block = getPositionDeleteFileSampleBlock();
+                    ColumnMapperPtr column_mapper = std::make_shared<ColumnMapper>();
+                    std::unordered_map<String, Int64> field_ids;
+                    field_ids[IcebergPositionDeleteTransform::positions_column_name] = IcebergPositionDeleteTransform::positions_column_field_id;
+                    field_ids[IcebergPositionDeleteTransform::data_file_path_column_name] = IcebergPositionDeleteTransform::data_file_path_column_field_id;
+                    column_mapper->setStorageColumnEncoding(std::move(field_ids));
+                    /// `file_path` is Iceberg `string`, so mark it: without this the string-path-aware
+                    /// writer would emit it as `binary` and produce spec-incompatible delete files.
+                    column_mapper->setIcebergStringPaths({String(IcebergPositionDeleteTransform::data_file_path_column_name)});
+                    FormatFilterInfoPtr format_filter_info = std::make_shared<FormatFilterInfo>(nullptr, context, column_mapper, nullptr, nullptr);
+                    auto output_format = FormatFactory::instance().getOutputFormat(
+                        write_format, *write_buffer, delete_file_sample_block, context, iceberg_format_settings, format_filter_info);
+>>>>>>> 16bf984e9a9b (Merge pull request #2610 from Altinity/bugfix/antalya-26.8/iceberg-partition-pruning-by-nanoseconds)
 
     for (const auto & [partition_key, _] : update_data_result)
     {
@@ -672,8 +700,27 @@ static std::optional<DataFileWriteResultWithStats> writePositionDeleteFiles(
             {
                 if (pending_uploads.size() == max_pending_uploads)
                 {
+<<<<<<< HEAD
                     finishDeleteFileUpload(pending_uploads.front(), object_storage, path_resolver);
                     pending_uploads.pop_front();
+=======
+                    auto data_file_path = generator.generateDataFileName();
+                    update_data_result[partition_key].path = data_file_path;
+                    auto data_write_buffer = object_storage->writeObject(
+                        StoredObject(path_resolver.resolve(data_file_path)),
+                        WriteMode::Rewrite,
+                        std::nullopt,
+                        DBMS_DEFAULT_BUFFER_SIZE,
+                        context->getWriteSettings());
+
+                    ColumnMapperPtr data_column_mapper = createColumnMapper(data_schema);
+                    FormatFilterInfoPtr data_format_filter_info = std::make_shared<FormatFilterInfo>(nullptr, context, data_column_mapper, nullptr, nullptr);
+                    auto data_output_format = FormatFactory::instance().getOutputFormat(
+                        write_format, *data_write_buffer, data_block, context, iceberg_format_settings, data_format_filter_info);
+
+                    update_data_write_buffers[partition_key] = std::move(data_write_buffer);
+                    it = update_data_writers.emplace(partition_key, std::move(data_output_format)).first;
+>>>>>>> 16bf984e9a9b (Merge pull request #2610 from Altinity/bugfix/antalya-26.8/iceberg-partition-pruning-by-nanoseconds)
                 }
                 auto write_buffer = writePositionDeleteFile(
                     data_file_path, positions, context, object_storage, write_format, generator, path_resolver, format_settings, partition_files);

@@ -31,10 +31,14 @@ struct WriteOptions
     bool output_datetime_as_uint32 = false;
     bool output_date_as_uint16 = false;
     bool output_enum_as_byte_array = false;
+<<<<<<< HEAD
     /// Write decimals as INT32, INT64 or FIXED_LEN_BYTE_ARRAY of the minimum width for the precision,
     /// as the Iceberg spec requires, instead of FIXED_LEN_BYTE_ARRAY of the column's width.
     bool output_decimal_minimal_physical_type = false;
     VariantSettings variant_settings;
+=======
+    bool output_timestamp_adjusted_to_utc_from_timezone = false;
+>>>>>>> 16bf984e9a9b (Merge pull request #2610 from Altinity/bugfix/antalya-26.8/iceberg-partition-pruning-by-nanoseconds)
 
     /// Note: the meaning of some compression methods here is different from
     /// wrapReadBufferWithCompressionMethod:

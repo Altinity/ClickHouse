@@ -1612,7 +1612,14 @@ DataTypePtr IcebergSchemaProcessor::getSimpleType(const String & type_name_arg, 
     if (type_name == f_timestamp_ns)
         return make_intrusive<DataTypeDateTime64>(9);
     if (type_name == f_timestamptz_ns)
+<<<<<<< HEAD
         return make_intrusive<DataTypeDateTime64>(9, timezone_for_timestamptz);
+=======
+    {
+        std::string timezone = context_->getSettingsRef()[Setting::iceberg_timezone_for_timestamptz];
+        return std::make_shared<DataTypeDateTime64>(9, timezone);
+    }
+>>>>>>> 16bf984e9a9b (Merge pull request #2610 from Altinity/bugfix/antalya-26.8/iceberg-partition-pruning-by-nanoseconds)
     if (type_name == f_string || type_name == f_binary)
         return make_intrusive<DataTypeString>();
     if (type_name == f_variant)

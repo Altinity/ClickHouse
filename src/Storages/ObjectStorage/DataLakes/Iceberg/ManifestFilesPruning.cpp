@@ -31,6 +31,46 @@
 
 using namespace DB;
 
+<<<<<<< HEAD
+=======
+namespace DB::ErrorCodes
+{
+    extern const int ICEBERG_SPECIFICATION_VIOLATION;
+    extern const int LOGICAL_ERROR;
+}
+
+namespace
+{
+
+/// Avro does not map timestamp-nanos to DateTime64, so identity partition values for
+/// Iceberg `timestamp_ns` / `timestamptz_ns` (and similarly `Time64`) arrive as Int64.
+/// `KeyCondition` compares DateTime64/Time64 predicates as DecimalField with a scale,
+/// so wrap the raw ticks before `mayBeTrueInRange`. Calendar transforms stay Int64.
+void wrapIntegerPartitionValuesAsDateTime64(Row & partition_values, const DataTypes & data_types)
+{
+    const size_t size = std::min(partition_values.size(), data_types.size());
+    for (size_t i = 0; i < size; ++i)
+    {
+        auto & field = partition_values[i];
+        if (field.isNull() || field.getType() != Field::Types::Int64)
+            continue;
+
+        auto type = removeNullable(data_types[i]);
+        WhichDataType which(type);
+        if (which.isDateTime64())
+        {
+            field = DecimalField<DateTime64>(DateTime64(field.safeGet<Int64>()), getDecimalScale(*type));
+        }
+        else if (which.isTime64())
+        {
+            field = DecimalField<Time64>(Time64(field.safeGet<Int64>()), getDecimalScale(*type));
+        }
+    }
+}
+
+}
+
+>>>>>>> 16bf984e9a9b (Merge pull request #2610 from Altinity/bugfix/antalya-26.8/iceberg-partition-pruning-by-nanoseconds)
 namespace DB::Iceberg
 {
 
@@ -491,10 +531,29 @@ PruningReturnStatus ManifestFilesPruner::canBePruned(
     bool partition_values_reliable = true;
     if (!columns_with_unreliable_statistics.empty() && entry->common_partition_specification)
     {
+<<<<<<< HEAD
         for (const auto & partition_field : *entry->common_partition_specification)
             if (columns_with_unreliable_statistics.contains(partition_field.source_id))
                 partition_values_reliable = false;
     }
+=======
+        Row wrapped_partition_value = partition_value;
+        wrapIntegerPartitionValuesAsDateTime64(wrapped_partition_value, partition_key->data_types);
+
+        std::vector<FieldRef> index_value(wrapped_partition_value.begin(), wrapped_partition_value.end());
+        for (size_t i = 0; i < index_value.size(); ++i)
+        {
+            auto & field = index_value[i];
+            const auto & type = partition_key->data_types.at(i);
+            // NULL_LAST
+            if (field.isNull())
+                field = POSITIVE_INFINITY;
+            else if (field.getType() == Field::Types::Int64 && WhichDataType(type).isDateTime64()) /// clickhouse used to write timestamp as simple long in avro
+                field = DecimalField<Decimal64>(field.safeGet<Int64>(), getDecimalScale(*type));
+            else if (field.getType() == Field::Types::String && WhichDataType(type).isDecimal())
+                field = decodePartitionDecimalByType(field.safeGet<String>(), *type);
+        }
+>>>>>>> 16bf984e9a9b (Merge pull request #2610 from Altinity/bugfix/antalya-26.8/iceberg-partition-pruning-by-nanoseconds)
 
     if (partition_key_condition.has_value() && partition_values_reliable)
     {
