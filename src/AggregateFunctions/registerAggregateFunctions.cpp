@@ -64,6 +64,14 @@ void registerAggregateFunctionSumMap(AggregateFunctionFactory &);
 void registerAggregateFunctionsUniq(AggregateFunctionFactory &);
 void registerAggregateFunctionUniqCombined(AggregateFunctionFactory &);
 void registerAggregateFunctionUniqUpTo(AggregateFunctionFactory &);
+<<<<<<< HEAD
+=======
+/// Apache DataSketches hashes values and serializes sketches in the byte order of the host, so `uniqApacheHLL` is registered only on
+/// little-endian platforms, as if DataSketches were not built.
+#if USE_DATASKETCHES && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+void registerAggregateFunctionUniqApacheHLL(AggregateFunctionFactory &);
+#endif
+>>>>>>> 05fd3f6734ad (Merge pull request #2545 from Altinity/feature/antalya-26.8/uniq-apache-hll-extended)
 void registerAggregateFunctionTopK(AggregateFunctionFactory &);
 void registerAggregateFunctionsBitwise(AggregateFunctionFactory &);
 void registerAggregateFunctionsBitmap(AggregateFunctionFactory &);
@@ -184,6 +192,12 @@ void registerAggregateFunctions()
         registerAggregateFunctionsUniq(factory);
         registerAggregateFunctionUniqCombined(factory);
         registerAggregateFunctionUniqUpTo(factory);
+<<<<<<< HEAD
+=======
+#if USE_DATASKETCHES && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        registerAggregateFunctionUniqApacheHLL(factory);
+#endif
+>>>>>>> 05fd3f6734ad (Merge pull request #2545 from Altinity/feature/antalya-26.8/uniq-apache-hll-extended)
         registerAggregateFunctionTopK(factory);
         registerAggregateFunctionsBitwise(factory);
         registerAggregateFunctionCramersV(factory);
