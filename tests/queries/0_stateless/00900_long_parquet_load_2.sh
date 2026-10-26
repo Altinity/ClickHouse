@@ -84,6 +84,7 @@ EXCLUDE=(
     # Unsupported `VARIANT` specification version and one-sided null leaves, on purpose.
     05306_variant_unsupported_version.parquet
     05307_variant_one_sided_null.parquet
+<<<<<<< HEAD
     # Hand-crafted files with only min or only max statistics for the 05230 partial-statistics test.
     05230_date_max_only_statistics.parquet
     05230_date_min_only_statistics.parquet
@@ -102,6 +103,8 @@ EXCLUDE=(
     05479_delta_binary_packed_filter_int8.parquet
     # Two-level LIST fixture, tested by 05872.
     05872_parquet_two_level_list_single_field.parquet
+=======
+>>>>>>> 08370bad95c2 (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
 )
 
 for NAME in $(find "$DATA_DIR" -type f \( -iname '*.parquet' -o -iname '*.parquet.gz' \) -print0 | xargs -0 -n 1 basename | LC_ALL=C sort | grep -vFf <(printf '%s\n' "${EXCLUDE[@]}")); do
