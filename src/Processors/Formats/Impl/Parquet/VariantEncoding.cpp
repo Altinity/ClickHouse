@@ -1,12 +1,16 @@
 #include <Processors/Formats/Impl/Parquet/VariantEncoding.h>
+<<<<<<< HEAD
 #include <Common/VectorWithMemoryTracking.h>
 #include <Common/ListWithMemoryTracking.h>
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>
+=======
+>>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
 
 #include <Columns/ColumnArray.h>
 #include <Columns/ColumnDecimal.h>
 #include <Columns/ColumnDynamic.h>
+<<<<<<< HEAD
 #include <Columns/ColumnFixedString.h>
 #include <Columns/ColumnLowCardinality.h>
 #include <Columns/ColumnMap.h>
@@ -28,6 +32,10 @@
 #include <DataTypes/DataTypesDecimal.h>
 #include <IO/ReadBufferFromMemory.h>
 #include <IO/ReadHelpers.h>
+=======
+#include <Columns/ColumnNullable.h>
+#include <DataTypes/DataTypeNullable.h>
+>>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
 #include <Columns/ColumnObject.h>
 #include <Columns/ColumnString.h>
 #include <Columns/ColumnTuple.h>
@@ -41,15 +49,20 @@
 #include <Common/Exception.h>
 #include <Common/assert_cast.h>
 #include <Common/checkStackSize.h>
+<<<<<<< HEAD
 #include <Common/isValidUTF8.h>
 #include <Common/re2.h>
 #include <base/arithmeticOverflow.h>
 #include <base/scope_guard.h>
+=======
+#include <Common/re2.h>
+>>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
 #include <base/unaligned.h>
 
 #include <algorithm>
 #include <bit>
 #include <cstring>
+<<<<<<< HEAD
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -60,6 +73,16 @@
 namespace DB::ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
+=======
+#include <list>
+#include <optional>
+#include <vector>
+
+#include <fmt/format.h>
+
+namespace DB::ErrorCodes
+{
+>>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
     extern const int INCORRECT_DATA;
     extern const int TOO_DEEP_RECURSION;
     extern const int TYPE_MISMATCH;
@@ -71,8 +94,11 @@ namespace DB::Parquet
 namespace
 {
 
+<<<<<<< HEAD
 constexpr Int64 microseconds_per_second = 1'000'000;
 
+=======
+>>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
 /// https://github.com/apache/parquet-format/blob/master/VariantEncoding.md
 enum class PrimitiveType : UInt8
 {
@@ -116,11 +142,19 @@ void checkRange(std::string_view data, size_t pos, size_t size)
             size, pos, data.size());
 }
 
+<<<<<<< HEAD
 template <typename T, std::endian endian = std::endian::little>
 T readFixed(std::string_view data, size_t pos)
 {
     checkRange(data, pos, sizeof(T));
     return unalignedLoadEndian<endian, T>(data.data() + pos);
+=======
+template <typename T>
+T readFixed(std::string_view data, size_t pos)
+{
+    checkRange(data, pos, sizeof(T));
+    return unalignedLoadLittleEndian<T>(data.data() + pos);
+>>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
 }
 
 UInt8 readByte(std::string_view data, size_t pos)
@@ -138,6 +172,7 @@ std::string_view readSlice(std::string_view data, size_t pos, size_t size)
 UInt32 readUnsigned(std::string_view data, size_t pos, UInt8 size)
 {
     checkRange(data, pos, size);
+<<<<<<< HEAD
     return unalignedLoadLittleEndian<UInt32>(data.data() + pos, size);
 }
 
@@ -177,6 +212,12 @@ void writeFixed(String & out, T value)
 void writePrimitiveHeader(String & out, PrimitiveType type)
 {
     out.push_back(static_cast<char>(UInt8(type) << 2));
+=======
+    UInt32 res = 0;
+    for (UInt8 i = 0; i < size; ++i)
+        res |= UInt32(UInt8(data[pos + i])) << (8 * i);
+    return res;
+>>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
 }
 
 struct Metadata
@@ -187,7 +228,11 @@ struct Metadata
     UInt32 count = 0;
     UInt8 offset_size = 0;
 
+<<<<<<< HEAD
     [[nodiscard]] std::string_view getName(UInt32 id) const
+=======
+    std::string_view getName(UInt32 id) const
+>>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
     {
         if (id >= count)
             throw Exception(
@@ -226,7 +271,10 @@ struct DecodeContext
 {
     const Metadata & metadata;
     size_t max_depth;
+<<<<<<< HEAD
     bool escape_dots_in_json_keys;
+=======
+>>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
 };
 
 void checkDepth(const DecodeContext & context, size_t depth)
@@ -240,8 +288,11 @@ void checkDepth(const DecodeContext & context, size_t depth)
             context.max_depth);
 }
 
+<<<<<<< HEAD
 }
 
+=======
+>>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
 /// Typed paths and `SKIP` clauses of a `JSON` column requested by the user.
 class JSONPathsFilter
 {
@@ -250,14 +301,21 @@ public:
         : type(type_)
         , sorted_paths_to_skip(type.getPathsToSkip().begin(), type.getPathsToSkip().end())
         , use_partial_match(use_partial_match_)
+<<<<<<< HEAD
         , typed_paths_have_trivial_defaults(type.isDefaultInsertTrivial())
+=======
+>>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
     {
         std::sort(sorted_paths_to_skip.begin(), sorted_paths_to_skip.end());
         for (const auto & regexp : type.getPathRegexpsToSkip())
             path_regexps_to_skip.emplace_back(regexp);
     }
 
+<<<<<<< HEAD
     [[nodiscard]] bool shouldSkip(const String & path) const
+=======
+    bool shouldSkip(const String & path) const
+>>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
     {
         if (type.getPathsToSkip().contains(path))
             return true;
@@ -274,13 +332,18 @@ public:
         return false;
     }
 
+<<<<<<< HEAD
     [[nodiscard]] const DataTypePtr * findTypedPath(const String & path) const
+=======
+    const DataTypePtr * findTypedPath(const String & path) const
+>>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
     {
         const auto & typed_paths = type.getTypedPaths();
         auto it = typed_paths.find(path);
         return it == typed_paths.end() ? nullptr : &it->second;
     }
 
+<<<<<<< HEAD
     [[nodiscard]] bool typedPathsHaveTrivialDefaults() const { return typed_paths_have_trivial_defaults; }
 
 private:
@@ -294,6 +357,15 @@ private:
 namespace
 {
 
+=======
+private:
+    const DataTypeObject & type;
+    std::vector<String> sorted_paths_to_skip;
+    std::list<re2::RE2> path_regexps_to_skip;
+    bool use_partial_match;
+};
+
+>>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
 struct ObjectLayout
 {
     UInt32 num_elements = 0;
@@ -303,11 +375,16 @@ struct ObjectLayout
     size_t offsets_pos = 0;
     size_t values_pos = 0;
 
+<<<<<<< HEAD
     [[nodiscard]] UInt32 fieldId(std::string_view data, UInt32 i) const
+=======
+    UInt32 fieldId(std::string_view data, UInt32 i) const
+>>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
     {
         return readUnsigned(data, ids_pos + size_t(i) * id_size, id_size);
     }
 
+<<<<<<< HEAD
     [[nodiscard]] size_t valuePos(std::string_view data, UInt32 i) const
     {
         return values_pos + readUnsigned(data, offsets_pos + size_t(i) * offset_size, offset_size);
@@ -352,6 +429,28 @@ struct ObjectLayout
     }
 };
 
+=======
+    size_t valuePos(std::string_view data, UInt32 i) const
+    {
+        return values_pos + readUnsigned(data, offsets_pos + size_t(i) * offset_size, offset_size);
+    }
+};
+
+ObjectLayout parseObjectLayout(std::string_view data, size_t pos, UInt8 value_header)
+{
+    const bool is_large = (value_header >> 4) & 0x01;
+    ObjectLayout res;
+    res.id_size = ((value_header >> 2) & 0x03) + 1;
+    res.offset_size = (value_header & 0x03) + 1;
+    res.num_elements = readUnsigned(data, pos, is_large ? 4 : 1);
+    res.ids_pos = pos + (is_large ? 4 : 1);
+    res.offsets_pos = res.ids_pos + size_t(res.num_elements) * res.id_size;
+    res.values_pos = res.offsets_pos + (size_t(res.num_elements) + 1) * res.offset_size;
+    checkRange(data, res.ids_pos, res.values_pos - res.ids_pos);
+    return res;
+}
+
+>>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
 struct ArrayLayout
 {
     UInt32 num_elements = 0;
@@ -359,6 +458,7 @@ struct ArrayLayout
     size_t offsets_pos = 0;
     size_t values_pos = 0;
 
+<<<<<<< HEAD
     [[nodiscard]] size_t elementPos(std::string_view data, UInt32 i) const
     {
         return values_pos + readUnsigned(data, offsets_pos + size_t(i) * offset_size, offset_size);
@@ -519,6 +619,25 @@ struct ShortString
         return readSlice(data, pos, value_header);
     }
 };
+=======
+    size_t elementPos(std::string_view data, UInt32 i) const
+    {
+        return values_pos + readUnsigned(data, offsets_pos + size_t(i) * offset_size, offset_size);
+    }
+};
+
+ArrayLayout parseArrayLayout(std::string_view data, size_t pos, UInt8 value_header)
+{
+    const bool is_large = (value_header >> 2) & 0x01;
+    ArrayLayout res;
+    res.offset_size = (value_header & 0x03) + 1;
+    res.num_elements = readUnsigned(data, pos, is_large ? 4 : 1);
+    res.offsets_pos = pos + (is_large ? 4 : 1);
+    res.values_pos = res.offsets_pos + (size_t(res.num_elements) + 1) * res.offset_size;
+    checkRange(data, res.offsets_pos, res.values_pos - res.offsets_pos);
+    return res;
+}
+>>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
 
 bool isObject(std::string_view data, size_t pos)
 {
@@ -527,7 +646,11 @@ bool isObject(std::string_view data, size_t pos)
 
 bool isArrayOfObjects(std::string_view data, size_t pos, UInt8 value_header)
 {
+<<<<<<< HEAD
     const ArrayLayout layout = ArrayLayout::deserialize(data, pos, value_header);
+=======
+    const ArrayLayout layout = parseArrayLayout(data, pos, value_header);
+>>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
     if (layout.num_elements == 0)
         return false;
     for (UInt32 i = 0; i < layout.num_elements; ++i)
@@ -540,7 +663,11 @@ bool isArrayOfObjects(std::string_view data, size_t pos, UInt8 value_header)
 
 String decimalTypeName(std::string_view data, size_t pos, UInt8 precision)
 {
+<<<<<<< HEAD
     const UInt8 scale = Decimal4Primitive::decodeScale(data, pos + 1);
+=======
+    const UInt8 scale = readByte(data, pos + 1);
+>>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
     if (scale > precision)
         throw Exception(
             ErrorCodes::INCORRECT_DATA, "Malformed Parquet variant: decimal with precision {} has invalid scale {}", UInt16(precision), UInt16(scale));
@@ -627,6 +754,7 @@ void decodePrimitiveIntoColumn(std::string_view data, size_t pos, PrimitiveType 
     switch (type_id)
     {
         case PrimitiveType::True:
+<<<<<<< HEAD
         case PrimitiveType::False:
             assert_cast<ColumnUInt8 &>(target).insertValue(BooleanPrimitive::decode(type_id));
             return;
@@ -683,6 +811,75 @@ void decodePrimitiveIntoColumn(std::string_view data, size_t pos, PrimitiveType 
         case PrimitiveType::String:
         {
             const std::string_view value = StringPrimitive::decode(data, pos);
+=======
+            assert_cast<ColumnUInt8 &>(target).insertValue(1);
+            return;
+        case PrimitiveType::False:
+            assert_cast<ColumnUInt8 &>(target).insertValue(0);
+            return;
+        case PrimitiveType::Int8:
+            assert_cast<ColumnInt8 &>(target).insertValue(readFixed<Int8>(data, pos));
+            return;
+        case PrimitiveType::Int16:
+            assert_cast<ColumnInt16 &>(target).insertValue(readFixed<Int16>(data, pos));
+            return;
+        case PrimitiveType::Int32:
+            assert_cast<ColumnInt32 &>(target).insertValue(readFixed<Int32>(data, pos));
+            return;
+        case PrimitiveType::Int64:
+            assert_cast<ColumnInt64 &>(target).insertValue(readFixed<Int64>(data, pos));
+            return;
+        case PrimitiveType::Float:
+            assert_cast<ColumnFloat32 &>(target).insertValue(readFixed<Float32>(data, pos));
+            return;
+        case PrimitiveType::Double:
+            assert_cast<ColumnFloat64 &>(target).insertValue(readFixed<Float64>(data, pos));
+            return;
+        case PrimitiveType::Decimal4:
+            assert_cast<ColumnDecimal<Decimal32> &>(target).insertValue(Decimal32(readFixed<Int32>(data, pos + 1)));
+            return;
+        case PrimitiveType::Decimal8:
+            assert_cast<ColumnDecimal<Decimal64> &>(target).insertValue(Decimal64(readFixed<Int64>(data, pos + 1)));
+            return;
+        case PrimitiveType::Decimal16:
+            assert_cast<ColumnDecimal<Decimal128> &>(target).insertValue(Decimal128(readFixed<Int128>(data, pos + 1)));
+            return;
+        case PrimitiveType::Date:
+            assert_cast<ColumnDate32 &>(target).insertValue(readFixed<Int32>(data, pos));
+            return;
+        case PrimitiveType::TimestampTZ:
+        case PrimitiveType::TimestampNTZ:
+        case PrimitiveType::TimestampNanosTZ:
+        case PrimitiveType::TimestampNanosNTZ:
+            assert_cast<ColumnDecimal<DateTime64> &>(target).insertValue(DateTime64(readFixed<Int64>(data, pos)));
+            return;
+        case PrimitiveType::TimeNTZ:
+            assert_cast<ColumnDecimal<Time64> &>(target).insertValue(Time64(readFixed<Int64>(data, pos)));
+            return;
+        case PrimitiveType::UUID:
+        {
+            const std::string_view bytes = readSlice(data, pos, sizeof(UUID));
+            UUID uuid;
+            memcpy(&uuid, bytes.data(), sizeof(UUID));
+            auto * halves = reinterpret_cast<UInt8 *>(&uuid);
+            if constexpr (std::endian::native == std::endian::little)
+            {
+                std::reverse(halves, halves + 8);
+                std::reverse(halves + 8, halves + 16);
+            }
+            else
+            {
+                std::swap_ranges(halves, halves + 8, halves + 8);
+            }
+            assert_cast<ColumnUUID &>(target).insertValue(uuid);
+            return;
+        }
+        case PrimitiveType::Binary:
+        case PrimitiveType::String:
+        {
+            const UInt32 length = readFixed<UInt32>(data, pos);
+            const std::string_view value = readSlice(data, pos + 4, length);
+>>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
             assert_cast<ColumnString &>(target).insertData(value.data(), value.size());
             return;
         }
@@ -733,6 +930,7 @@ void insertObjectPaths(
     ColumnObject & column,
     const JSONPathsFilter * filter,
     size_t prev_size,
+<<<<<<< HEAD
     VectorWithMemoryTracking<SharedDataValue> & shared_data_values)
 {
     const ObjectLayout layout = ObjectLayout::deserialize(data, pos, value_header);
@@ -743,6 +941,16 @@ void insertObjectPaths(
         if (context.escape_dots_in_json_keys)
             name = escapeDotInJSONKey(name);
         String path = is_root ? std::move(name) : prefix + "." + name;
+=======
+    std::vector<SharedDataValue> & shared_data_values)
+{
+    const ObjectLayout layout = parseObjectLayout(data, pos, value_header);
+
+    for (UInt32 i = 0; i < layout.num_elements; ++i)
+    {
+        const std::string_view name = context.metadata.getName(layout.fieldId(data, i));
+        String path = is_root ? String(name) : prefix + "." + String(name);
+>>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
         if (filter && filter->shouldSkip(path))
             continue;
 
@@ -808,7 +1016,11 @@ void decodeObjectIntoJSON(
 {
     const size_t prev_size = column.size();
 
+<<<<<<< HEAD
     VectorWithMemoryTracking<SharedDataValue> shared_data_values;
+=======
+    std::vector<SharedDataValue> shared_data_values;
+>>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
     insertObjectPaths(data, pos, value_header, context, depth, "", true, column, filter, prev_size, shared_data_values);
 
     /// Paths in shared data must be sorted.
@@ -837,6 +1049,7 @@ void decodeObjectIntoJSON(
     }
     column.getSharedDataOffsets().push_back(shared_data_paths->size());
 
+<<<<<<< HEAD
     /// Only the root object of a `JSON` column is decoded with a filter; nested objects have no typed paths.
     const bool trivial_defaults = !filter || filter->typedPathsHaveTrivialDefaults();
     for (auto & [path, typed_column] : column.getTypedPaths())
@@ -847,6 +1060,12 @@ void decodeObjectIntoJSON(
             typed_column->insertDefault();
         else
             (*filter->findTypedPath(path))->insertDefaultInto(*typed_column);
+=======
+    for (auto & [_, typed_column] : column.getTypedPaths())
+    {
+        if (typed_column->size() == prev_size)
+            typed_column->insertDefault();
+>>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
     }
 
     for (auto & [_, dynamic_column] : column.getDynamicPathsPtrs())
@@ -859,7 +1078,11 @@ void decodeObjectIntoJSON(
 void decodeArrayIntoColumn(
     std::string_view data, size_t pos, UInt8 value_header, const DecodeContext & context, size_t depth, IColumn & target)
 {
+<<<<<<< HEAD
     const ArrayLayout layout = ArrayLayout::deserialize(data, pos, value_header);
+=======
+    const ArrayLayout layout = parseArrayLayout(data, pos, value_header);
+>>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
 
     auto & array_column = assert_cast<ColumnArray &>(target);
     auto & elements = array_column.getData();
@@ -896,7 +1119,11 @@ void decodeValueIntoColumn(
             return;
         case BasicType::ShortString:
         {
+<<<<<<< HEAD
             const std::string_view value = ShortString::decode(data, pos + 1, value_header);
+=======
+            const std::string_view value = readSlice(data, pos + 1, value_header);
+>>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
             assert_cast<ColumnString &>(target).insertData(value.data(), value.size());
             return;
         }
@@ -945,6 +1172,7 @@ void decodeValueIntoDynamic(
     target.insertValueIntoSharedVariant(*single_value_column, type, type_name, 0);
 }
 
+<<<<<<< HEAD
 /// The name of the type that a value of `type` written by `ValueEncoder` is read as into `Dynamic`, see
 /// `getValueTypeName`. Empty for the types whose values cannot be converted back from that type.
 String getWrittenTypeName(const IDataType & type)
@@ -1093,6 +1321,8 @@ ColumnPtr convertDynamicToVariant(const ColumnPtr & dynamic, const DataTypeVaria
     return ColumnVariant::create(written_variant.getLocalDiscriminatorsPtr(), written_variant.getOffsetsPtr(), variants, local_to_global);
 }
 
+=======
+>>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
 const ColumnString & unwrapLeaf(const IColumn & column, const NullMap *& out_null_map)
 {
     const IColumn * inner = &column;
@@ -1101,6 +1331,7 @@ const ColumnString & unwrapLeaf(const IColumn & column, const NullMap *& out_nul
         out_null_map = &nullable->getNullMapData();
         inner = &nullable->getNestedColumn();
     }
+<<<<<<< HEAD
     const auto * string = typeid_cast<const ColumnString *>(inner);
     if (!string)
         throw Exception(ErrorCodes::INCORRECT_DATA, "Malformed Parquet variant: metadata and value leaves must be binary strings");
@@ -1641,6 +1872,11 @@ void VariantValueDecoder::decode(std::string_view metadata_blob, std::string_vie
     decodeObjectIntoJSON(value_blob, 1, header >> 2, context, 0, assert_cast<ColumnObject &>(output_inner), filter.get());
     if (output_nullable)
         output_nullable->getNullMapData().push_back(false);
+=======
+    return assert_cast<const ColumnString &>(*inner);
+}
+
+>>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
 }
 
 void decodeVariantColumn(
@@ -1650,6 +1886,7 @@ void decodeVariantColumn(
     const DataTypePtr & output_type,
     const String & column_name,
     size_t num_rows,
+<<<<<<< HEAD
     const VariantSettings & settings)
 {
     if (const auto * variant_type = typeid_cast<const DataTypeVariant *>(output_type.get()); variant_type && !output_type->getCustomName())
@@ -1662,13 +1899,40 @@ void decodeVariantColumn(
         return;
     }
 
+=======
+    const FormatSettings & format_settings)
+{
+>>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
     const NullMap * metadata_nulls = nullptr;
     const ColumnString & metadata_strings = unwrapLeaf(metadata, metadata_nulls);
 
     const NullMap * value_nulls = nullptr;
     const ColumnString & value_strings = unwrapLeaf(value, value_nulls);
 
+<<<<<<< HEAD
     const VariantValueDecoder decoder(output_type, column_name, settings);
+=======
+    /// `Nullable(JSON)`: values are decoded into the nested column, nulls (of the whole group or a variant
+    /// null) go through `output.insertDefault()`, which inserts NULL into a nullable column.
+    IColumn * output_inner = &output;
+    NullMap * output_null_map = nullptr;
+    DataTypePtr inner_type = output_type;
+    if (auto * output_nullable = typeid_cast<ColumnNullable *>(&output))
+    {
+        output_inner = &output_nullable->getNestedColumn();
+        output_null_map = &output_nullable->getNullMapData();
+        inner_type = removeNullable(output_type);
+    }
+
+    auto * output_dynamic = typeid_cast<ColumnDynamic *>(output_inner);
+    auto * output_object = typeid_cast<ColumnObject *>(output_inner);
+    std::optional<JSONPathsFilter> filter;
+    if (output_object)
+        filter.emplace(
+            assert_cast<const DataTypeObject &>(*inner_type), format_settings.json.type_json_use_partial_match_to_skip_paths_by_regexp);
+    else
+        chassert(output_dynamic);
+>>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
 
     for (size_t row = 0; row < num_rows; ++row)
     {
@@ -1684,7 +1948,11 @@ void decodeVariantColumn(
         const bool value_missing = (value_nulls && (*value_nulls)[row]) || value_blob.empty();
         if (metadata_missing && value_missing)
         {
+<<<<<<< HEAD
             output_type->insertDefaultInto(output);
+=======
+            output.insertDefault();
+>>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
             continue;
         }
         if (metadata_missing || value_missing)
@@ -1693,6 +1961,7 @@ void decodeVariantColumn(
                 "Malformed Parquet variant column '{}': a row has {} but no {}",
                 column_name, metadata_missing ? "`value`" : "`metadata`", metadata_missing ? "`metadata`" : "`value`");
 
+<<<<<<< HEAD
         decoder.decode(metadata_blob, value_blob, output);
     }
 }
@@ -1734,6 +2003,40 @@ void encodeVariantColumn(
         encoder.encode(column, *type, row, metadata_blob, value_blob);
         metadata.insertData(metadata_blob.data(), metadata_blob.size());
         value.insertData(value_blob.data(), value_blob.size());
+=======
+        const Metadata parsed_metadata = parseMetadata(metadata_blob);
+        const DecodeContext context{.metadata = parsed_metadata, .max_depth = format_settings.max_parser_depth};
+
+        if (output_dynamic)
+        {
+            decodeValueIntoDynamic(value_blob, 0, context, 0, *output_dynamic);
+            if (output_null_map)
+                output_null_map->push_back(false);
+            continue;
+        }
+
+        const UInt8 header = readByte(value_blob, 0);
+        if (BasicType(header & 0x03) != BasicType::Object)
+        {
+            const String type_name = getValueTypeName(value_blob, 0);
+            /// A variant null is an empty object, the same as a null of the whole column.
+            if (type_name.empty())
+            {
+                output.insertDefault();
+                continue;
+            }
+            throw Exception(
+                ErrorCodes::TYPE_MISMATCH,
+                "Cannot read Parquet variant column '{}' as {}: it contains a value of type {}, but only objects can be "
+                "read as JSON. Read the column as Dynamic instead",
+                column_name, output_type->getName(), type_name);
+        }
+
+        checkDepth(context, 0);
+        decodeObjectIntoJSON(value_blob, 1, header >> 2, context, 0, *output_object, &*filter);
+        if (output_null_map)
+            output_null_map->push_back(false);
+>>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
     }
 }
 

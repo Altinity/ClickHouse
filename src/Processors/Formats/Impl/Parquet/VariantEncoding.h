@@ -1,5 +1,6 @@
 #pragma once
 
+<<<<<<< HEAD
 #include <Columns/ColumnString.h>
 #include <Columns/IColumn.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>
@@ -10,6 +11,11 @@
 #include <memory>
 #include <string_view>
 
+=======
+#include <Columns/IColumn.h>
+#include <DataTypes/IDataType.h>
+
+>>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
 namespace DB
 {
 struct FormatSettings;
@@ -18,6 +24,7 @@ struct FormatSettings;
 namespace DB::Parquet
 {
 
+<<<<<<< HEAD
 class JSONPathsFilter;
 
 struct VariantSettings
@@ -63,6 +70,9 @@ private:
 };
 
 /// `output` must be a column of `output_type`, which is one of the types of `VariantValueDecoder` or an ordinary `Variant`.
+=======
+/// `output` must be a column of `output_type`, which is either `Dynamic` or `JSON`.
+>>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
 void decodeVariantColumn(
     const IColumn & metadata,
     const IColumn & value,
@@ -70,6 +80,7 @@ void decodeVariantColumn(
     const DataTypePtr & output_type,
     const String & column_name,
     size_t num_rows,
+<<<<<<< HEAD
     const VariantSettings & settings);
 
 /// Encodes every row of `column` as an unshredded variant. With `null_map`, a NULL row of a `Dynamic` or
@@ -82,5 +93,8 @@ void encodeVariantColumn(
     ColumnString & metadata,
     ColumnString & value,
     PaddedPODArray<UInt8> * null_map);
+=======
+    const FormatSettings & format_settings);
+>>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
 
 }
