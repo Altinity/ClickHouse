@@ -7,6 +7,11 @@
 #include <Common/FieldAccurateComparison.h>
 #include <DataTypes/DataTypeArray.h>
 #include <DataTypes/DataTypeMapHelpers.h>
+<<<<<<< HEAD
+=======
+#include <DataTypes/DataTypeNullable.h>
+#include <DataTypes/DataTypeString.h>
+>>>>>>> fec5c39ca98 (Address review: keep index analysis for empty-string comparisons on `LowCardinality`)
 #include <DataTypes/DataTypeTuple.h>
 #include <Functions/FunctionsMiscellaneous.h>
 #include <Functions/IFunction.h>
@@ -723,6 +728,36 @@ bool MergeTreeIndexConditionBloomFilter::traverseFunction(const RPNBuilderTreeNo
         }
     }
 
+<<<<<<< HEAD
+=======
+    /// Handle isNotNull for JSON subcolumns: isNotNull(json.some.path)
+    /// When a JSON path is absent, the value is NULL (for Dynamic/Nullable types),
+    /// so isNotNull(NULL) = false — always safe to skip granules where path is absent.
+    if (function_name == "isNotNull" && arguments_size == 1)
+    {
+        auto arg = function.getArgumentAt(0);
+        if (auto json_info = tryMatchNodeToJSONIndex(arg, header, "JSONAllPaths", json_argument_types))
+        {
+            auto arg_type = arg.getDAGNode()->result_type;
+            /// It doesn't make sense to use bloom filter for isNotNull on non-Nullable type, as isNotNull will be always true.
+            if (!canContainNull(*arg_type))
+                return false;
+
+            fillJSONPathBloomPredicate(*json_info, header, out);
+            out.function = RPNElement::FUNCTION_HAS;
+            return true;
+        }
+    }
+
+    /// `empty(s)` of a string is the same as `s = ''`: `ConvertEmptyStringComparisonToFunctionPass` rewrites the latter to the former.
+    if (function_name == "empty" && arguments_size == 1 && parent == nullptr)
+    {
+        auto arg = function.getArgumentAt(0);
+        if (isString(removeNullable(removeLowCardinality(arg.getDAGNode()->result_type))))
+            return traverseTreeEquals("equals", arg, std::make_shared<DataTypeString>(), Field(String()), out, nullptr);
+    }
+
+>>>>>>> fec5c39ca98 (Address review: keep index analysis for empty-string comparisons on `LowCardinality`)
     if (arguments_size != 2)
         return false;
 
