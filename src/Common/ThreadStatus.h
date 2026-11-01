@@ -155,6 +155,10 @@ public:
     static ThreadGroupPtr createForFlushAsyncInsertQueue(ContextPtr context, ThreadGroupPtr parent_thread_group);
     static ThreadGroupPtr createForExplainAnalyze(ThreadGroupPtr parent_thread_group);
 
+    /// For background work outside of any query (e.g. a system log flush): the threads of the group share its memory
+    /// tracker, but get no query context and so none of the query settings (e.g. the profilers).
+    static ThreadGroupPtr createWithoutQueryContext(ContextPtr global_context_);
+
     std::vector<UInt64> getInvolvedThreadIds() const;
     size_t getPeakThreadsUsage() const;
     UInt64 getGroupElapsedMs() const;
@@ -184,6 +188,7 @@ private:
 
     explicit ThreadGroup(ThreadGroupPtr parent_thread_group);
     ThreadGroup(ContextPtr query_context_, ThreadGroupPtr parent_thread_group);
+    explicit ThreadGroup(const ContextWeakPtr & global_context_);
 };
 
 /** Encapsulates all per-thread info (ProfileEvents, MemoryTracker, query_id, query context, etc.).

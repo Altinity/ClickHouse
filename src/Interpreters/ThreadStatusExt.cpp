@@ -131,6 +131,15 @@ ThreadGroup::ThreadGroup(ContextPtr query_context_, Int32 os_threads_nice_value_
     };
 }
 
+// c-tor for method createWithoutQueryContext
+ThreadGroup::ThreadGroup(const ContextWeakPtr & global_context_)
+    : master_thread_id(CurrentThread::get().thread_id)
+    , global_context(global_context_)
+    , os_threads_nice_value(0)
+    , memory_spill_scheduler(std::make_shared<MemorySpillScheduler>())
+{
+}
+
 ThreadGroup::ThreadGroup(ThreadGroupPtr parent_thread_group)
     : parent(std::move(parent_thread_group))
     , master_thread_id(parent->master_thread_id)
@@ -267,6 +276,11 @@ ThreadGroupPtr ThreadGroup::createForMaterializedView(ContextPtr context)
     }
     res_group->memory_tracker.setDescription("MaterializeView");
     return res_group;
+}
+
+ThreadGroupPtr ThreadGroup::createWithoutQueryContext(ContextPtr global_context_)
+{
+    return ThreadGroupPtr(new ThreadGroup(ContextWeakPtr(global_context_->getGlobalContext())));
 }
 
 ThreadGroupPtr ThreadGroup::createForExplainAnalyze(ThreadGroupPtr parent_thread_group)
