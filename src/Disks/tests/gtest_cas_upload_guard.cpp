@@ -40,6 +40,7 @@
 
 namespace DB::ErrorCodes
 {
+    extern const int ABORTED;
     extern const int QUERY_WAS_CANCELLED;
 }
 
@@ -202,7 +203,7 @@ TEST(CASUploadGuard, StopCheckCarriesTheQueryVerdictAndKeepsTheGroup)
     EXPECT_TRUE(group.expired());
 }
 
-TEST(CASUploadGuard, AMergeThreadGroupGetsAStopThatNeverThrows)
+TEST(CASUploadGuard, AMergeThreadGroupWithNoTaskPredicateInstalledGetsAStopThatNeverThrows)
 {
     onThread(true, []
     {
@@ -215,6 +216,30 @@ TEST(CASUploadGuard, AMergeThreadGroupGetsAStopThatNeverThrows)
         auto guard = makeUploadGuard(limiter, stop);
         EXPECT_NO_THROW(guard->throttle(32768, 0));
         EXPECT_EQ(limiter->amount, 32768u);
+    });
+}
+
+TEST(CASUploadGuard, AGroupWithATaskPredicateThrowsThroughTheGuard)
+{
+    onThread(true, []
+    {
+        auto group = ThreadGroup::createForMergeMutate(getContext().context);
+        std::atomic<bool> cancelled = false;
+        group->setQueryCancellationPredicates(
+            [&cancelled] { return cancelled.load(); },
+            [&cancelled]
+            {
+                if (cancelled.load())
+                    throw Exception(ErrorCodes::ABORTED, "Cancelled merging parts");
+            });
+        CurrentThread::attachToGroup(group);
+
+        auto limiter = std::make_shared<RecordingThrottler>();
+        auto guard = makeUploadGuard(limiter, uploadStopCheck());
+        EXPECT_NO_THROW(guard->throttle(32768, 0));
+
+        cancelled = true;
+        EXPECT_EQ(codeOf([&] { guard->throttle(32768, 0); }), ErrorCodes::ABORTED);
     });
 }
 
