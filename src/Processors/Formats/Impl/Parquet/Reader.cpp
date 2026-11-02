@@ -539,17 +539,21 @@ void Reader::getHyperrectangleForRowGroup(size_t row_group_idx, Hyperrectangle &
             bool can_be_null = !column_meta.statistics.__isset.null_count ||
                             column_meta.statistics.null_count != 0;
             bool null_as_default = options.format.null_as_default && !column_info.output_nullable;
+            /// NULL itself can satisfy the filter (`assumeNotNull`, `nullIn`), so bounds cannot reject the row group.
+            bool null_can_match = can_be_null && column_info.output_nullable && format_filter_info->key_condition
+                && format_filter_info->key_condition->mayBeTrueOnNull(column_info.idx_in_output_block);
 
             if (nullable && always_null)
             {
                 /// Single-point range containing either the default value or one of the infinities.
                 if (null_as_default)
                     range.right = range.left = output_block_type.getDefault();
-                else
+                else if (!null_can_match)
                     range.right = range.left;
                 continue;
             }
 
+<<<<<<< HEAD
             const bool has_min = column_meta.statistics.__isset.min_value;
             const bool has_max = column_meta.statistics.__isset.max_value;
             const auto & converter = column_info.decoder.fixed_size_converter;
@@ -570,6 +574,17 @@ void Reader::getHyperrectangleForRowGroup(size_t row_group_idx, Hyperrectangle &
 
             if (!adjustRangeFromIndexIfNeeded(range, column_info, can_be_null))
                 range = Range::createWholeUniverse();
+=======
+            if (null_can_match)
+                continue;
+
+            if (column_meta.statistics.__isset.min_value)
+                column_info.decoder.decodeField(column_meta.statistics.min_value, /*is_max=*/ false, *column_info.decoded_type, output_block_type, range.left);
+            if (column_meta.statistics.__isset.max_value)
+                column_info.decoder.decodeField(column_meta.statistics.max_value, /*is_max=*/ true, *column_info.decoded_type, output_block_type, range.right);
+
+            adjustRangeFromIndexIfNeeded(range, column_info, can_be_null && !(column_info.output_nullable && format_filter_info->key_condition));
+>>>>>>> a7561812f25 (Merge pull request #2657 from Altinity/feature/antalya-26.8/iceberg-nullable-minmax-pruning)
         }
         catch (Exception & e)
         {
@@ -1466,6 +1481,18 @@ void Reader::prefilterAndInitRowGroups(const RowGroupSelection & row_group_selec
 
         if (options.format.parquet.filter_push_down && format_filter_info->key_condition)
         {
+            /// An all-null column has no finite min/max. Drop the row group when SQL NULL cannot match.
+            if (std::any_of(primitive_columns.begin(), primitive_columns.end(), [&](const PrimitiveColumnInfo & column_info)
+                {
+                    if (!column_info.used_by_key_condition || !column_info.output_nullable)
+                        return false;
+                    const auto & column_meta = meta->columns.at(column_info.column_idx).meta_data;
+                    return column_meta.__isset.statistics && column_meta.statistics.__isset.null_count
+                        && column_meta.statistics.null_count == column_meta.num_values
+                        && !format_filter_info->key_condition->mayBeTrueOnNull(column_info.idx_in_output_block);
+                }))
+                continue;
+
             if (!format_filter_info->key_condition->checkInHyperrectangle(
                     hyperrectangle, extended_sample_block_data_types).can_be_true)
                 continue;
@@ -3053,8 +3080,14 @@ void Reader::applyColumnIndex(ColumnChunk & column, const PrimitiveColumnInfo & 
                     = column_info.decoder.decodeField(column_index.min_values[page_idx], /*is_max=*/ false, *column_info.decoded_type, output_block_type, range.left)
                     && column_info.decoder.decodeField(column_index.max_values[page_idx], /*is_max=*/ true, *column_info.decoded_type, output_block_type, range.right);
 
+<<<<<<< HEAD
                 if (!stats_usable || !adjustRangeFromIndexIfNeeded(range, column_info, can_be_null))
                     range = Range::createWholeUniverse();
+=======
+                /// Nullability is checked against each extracted condition below. A nullable
+                /// ClickHouse output can therefore keep the finite range from the column index.
+                adjustRangeFromIndexIfNeeded(range, column_info, can_be_null && !column_info.output_nullable);
+>>>>>>> a7561812f25 (Merge pull request #2657 from Altinity/feature/antalya-26.8/iceberg-nullable-minmax-pruning)
             }
 
             /// All conjunctive predicates on this column (e.g. two `pointInPolygon` calls sharing
@@ -3076,6 +3109,9 @@ void Reader::applyColumnIndex(ColumnChunk & column, const PrimitiveColumnInfo & 
                     if (c.spatial_key_condition_idx != SIZE_MAX
                         && (can_be_null || always_null
                             || !spatialBboxStatsHaveNoNulls(row_group.row_group_idx, c.spatial_key_condition_idx)))
+                        return true;
+                    if (column_info.output_nullable && can_be_null
+                        && c.condition->mayBeTrueOnNull(column_info.idx_in_output_block))
                         return true;
                     return c.condition->checkInHyperrectangle(hyperrectangle, extended_sample_block_data_types).can_be_true;
                 });
