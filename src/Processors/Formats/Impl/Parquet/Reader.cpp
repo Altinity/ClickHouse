@@ -5082,6 +5082,7 @@ void Reader::readRowsInPage(size_t end_row_idx, ColumnSubchunk & subchunk, Colum
 
         if (page.is_dictionary_encoded)
         {
+<<<<<<< HEAD
             /// A subgroup whose rows all pass is read like an unfiltered one, through the fused path.
             if (filter && row_subgroup->filter.rows_pass == row_subgroup->filter.rows_total)
                 filter = nullptr;
@@ -5090,13 +5091,23 @@ void Reader::readRowsInPage(size_t end_row_idx, ColumnSubchunk & subchunk, Colum
             /// Fused decode-and-gather; falls back to materializing the indexes as a column when
             /// filtering, or when the decoder or the dictionary mode does not support the fusion.
             else if (filter || !page.decoder->decodeAndIndex(encoded_values_to_read, column.dictionary, *subchunk.column))
+=======
+            chassert(!filter);
+            /// Fused decode-and-gather; falls back to materializing the indexes as a column when
+            /// the decoder or the dictionary mode does not support the fusion.
+            if (!page.decoder->decodeAndIndex(encoded_values_to_read, column.dictionary, *subchunk.column))
+>>>>>>> 8d2c42696778 (Merge pull request #2750 from Altinity/backports/antalya-26.8/115819)
             {
                 if (!page.indices_column)
                     page.indices_column = ColumnUInt32::create();
                 auto & indices_column_uint32 = assert_cast<ColumnUInt32 &>(*page.indices_column);
                 auto & data = indices_column_uint32.getData();
                 chassert(data.empty());
+<<<<<<< HEAD
                 page.decoder->decode(encoded_values_to_read, *page.indices_column, filter, filter_offset);
+=======
+                page.decoder->decode(encoded_values_to_read, *page.indices_column, nullptr, 0);
+>>>>>>> 8d2c42696778 (Merge pull request #2750 from Altinity/backports/antalya-26.8/115819)
                 column.dictionary.index(indices_column_uint32, *subchunk.column);
                 data.clear();
             }
