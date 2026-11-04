@@ -112,7 +112,11 @@ public:
         /// and deduplicated (see `prepareBloomFilterData`), which lets an implementation with a sorted
         /// value set intersect the two sequences in one pass instead of searching for each hash
         /// separately. Returns true if any of them may be present.
+<<<<<<< HEAD
         virtual bool findAnyHash(const VectorWithMemoryTracking<uint64_t> & hashes) = 0;
+=======
+        virtual bool findAnyHash(const std::vector<uint64_t> & hashes) = 0;
+>>>>>>> c185499b4ef (Merge pull request #2735 from Altinity/backports/antalya-26.8/115744)
     };
 
     using ColumnIndexToBloomFilter = std::unordered_map<std::size_t, std::unique_ptr<BloomFilter>>;

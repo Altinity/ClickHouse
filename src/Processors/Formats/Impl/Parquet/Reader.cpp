@@ -28,8 +28,12 @@
 #include <DataTypes/hasNullable.h>
 #include <Common/FieldAccurateComparison.h>
 #include <Common/checkStackSize.h>
+<<<<<<< HEAD
 #include <Common/SipHash.h>
 #include <Common/findExtreme.h>
+=======
+#include <base/arithmeticOverflow.h>
+>>>>>>> c185499b4ef (Merge pull request #2735 from Altinity/backports/antalya-26.8/115744)
 #include <Formats/FormatFilterInfo.h>
 #include <Functions/FunctionTopKFilter.h>
 #include <Functions/IFunction.h>
@@ -2645,13 +2649,18 @@ bool Reader::columnChunkCanUseDictionaryFilter(const parq::ColumnChunk & column_
 }
 
 /// The value set of one column chunk's dictionary, prepared for lookups: the hashes of all
+<<<<<<< HEAD
 /// dictionary values, sorted lazily (see `containsAny`). `default_value_hash` stands for the values the
+=======
+/// dictionary values, sorted for binary search. `default_value_hash` stands for the values the
+>>>>>>> c185499b4ef (Merge pull request #2735 from Altinity/backports/antalya-26.8/115744)
 /// dictionary does not hold: nulls decoded as the type's default under `input_format_null_as_default`
 /// (see `hashDictionaryValues`). It is kept out of `hashes` so the vector stays exactly the
 /// allocation `parquetTryHashColumn` made, which the pruning-memory reservation accounts for;
 /// appending would regrow the vector geometrically past the reserved amount.
 struct DictionaryValueHashes
 {
+<<<<<<< HEAD
     VectorWithMemoryTracking<UInt64> hashes;
     std::optional<UInt64> default_value_hash;
     bool sorted = false;
@@ -2659,6 +2668,12 @@ struct DictionaryValueHashes
 
     /// Whether any of `probes` is among the dictionary's values.
     /// Sorting costs about log2(n) scans, so the first max(8, log2(n)) probes scan the unsorted `hashes`.
+=======
+    std::vector<UInt64> hashes;
+    std::optional<UInt64> default_value_hash;
+
+    /// Whether any of `probes` is among the dictionary's values.
+>>>>>>> c185499b4ef (Merge pull request #2735 from Altinity/backports/antalya-26.8/115744)
     ///
     /// For a sorted probe sequence - which is what `KeyCondition::prepareBloomFilterData` produces -
     /// this is an intersection of two sorted sequences rather than a sequence of independent binary
@@ -2670,6 +2685,7 @@ struct DictionaryValueHashes
     /// still prune them, which means `findAnyHash` can be called with thousands of probes for one
     /// column chunk. An out-of-order probe merely restarts the window, so the result does not depend
     /// on the probes being sorted.
+<<<<<<< HEAD
     bool containsAny(const VectorWithMemoryTracking<UInt64> & probes)
     {
         for (UInt64 probe : probes)
@@ -2691,10 +2707,19 @@ struct DictionaryValueHashes
             sorted = true;
         }
 
+=======
+    bool containsAny(const std::vector<UInt64> & probes) const
+    {
+>>>>>>> c185499b4ef (Merge pull request #2735 from Altinity/backports/antalya-26.8/115744)
         auto it = hashes.begin();
         UInt64 previous_probe = 0;
         for (UInt64 probe : probes)
         {
+<<<<<<< HEAD
+=======
+            if (probe == default_value_hash)
+                return true;
+>>>>>>> c185499b4ef (Merge pull request #2735 from Altinity/backports/antalya-26.8/115744)
             if (probe < previous_probe)
                 it = hashes.begin();
             previous_probe = probe;
@@ -2742,7 +2767,11 @@ static std::optional<DictionaryValueHashes> hashDictionaryValues(
     /// `estimated_value_set_bytes` must be an upper bound on the peak transient memory allocated below,
     /// so that once the reservation succeeds the value set is guaranteed to stay within budget while it
     /// is built. The `hashes` vector (allocated at exactly `count` capacity by `parquetTryHashColumn`, so
+<<<<<<< HEAD
     /// exactly `count * sizeof(UInt64)`) is always built in place (and sorted in place, if at all); the
+=======
+    /// exactly `count * sizeof(UInt64)`) is always built and sorted in place; the
+>>>>>>> c185499b4ef (Merge pull request #2735 from Altinity/backports/antalya-26.8/115744)
     /// hashing itself allocates nothing on top - `parquetTryHashColumn` hashes string values in place
     /// from the column's buffers rather than copying each into a `Field` scratch string, and every other
     /// hashable type is stored inline in `Field`. When
@@ -2811,10 +2840,18 @@ static std::optional<DictionaryValueHashes> hashDictionaryValues(
     DictionaryValueHashes value_hashes;
     value_hashes.hashes = std::move(*hashes);
     hashes.reset();
+<<<<<<< HEAD
     /// The vector is searched in place (see `DictionaryValueHashes::containsAny`), which needs no extra
     /// memory, unlike a hash table of the values, whose buffer (a power-of-two sized to a maximum fill
     /// factor of 0.5) would hold up to ~4 cells per value on top of this vector - several times the
     /// footprint for a value set that is built once per column chunk and probed a handful of times.
+=======
+    /// Sort once so every lookup is a binary search. Sorting in place needs no extra memory, unlike
+    /// a hash table of the values, whose buffer (a power-of-two sized to a maximum fill factor of
+    /// 0.5) would hold up to ~4 cells per value on top of this vector - several times the footprint
+    /// for a value set that is built once per column chunk and probed a handful of times.
+    std::sort(value_hashes.hashes.begin(), value_hashes.hashes.end());
+>>>>>>> c185499b4ef (Merge pull request #2735 from Altinity/backports/antalya-26.8/115744)
 
     /// The dictionary holds only the non-null values of the column chunk, so we must account for how
     /// nulls are read into the output, mirroring the conservative null handling of the min/max path in
@@ -2846,7 +2883,11 @@ static std::optional<DictionaryValueHashes> hashDictionaryValues(
     }
 
     /// The value set is kept alive (in its `DictionaryLookup`) until this whole row-group filter
+<<<<<<< HEAD
     /// evaluation finishes, so keep its persistent footprint - the `hashes` buffer - reserved
+=======
+    /// evaluation finishes, so keep its persistent footprint - the sorted `hashes` buffer - reserved
+>>>>>>> c185499b4ef (Merge pull request #2735 from Altinity/backports/antalya-26.8/115744)
     /// against the shared budget and hand the amount to the caller to release when the value set is
     /// freed. The transient `indexes`/`values` allocations were already freed by leaving their scope
     /// above, so release that part of the reservation now: a second dictionary-filtered column, or
@@ -2925,6 +2966,7 @@ bool Reader::DictionaryLookup::findAnyHash(const VectorWithMemoryTracking<uint64
     if (!value_hashes.has_value())
         return bloom_fallback ? bloom_fallback->findAnyHash(hashes) : true;
     return value_hashes->containsAny(hashes);
+<<<<<<< HEAD
 }
 
 bool Reader::applyBloomFilters(RowGroup & row_group)
@@ -2959,6 +3001,8 @@ bool Reader::applyBloomFilters(RowGroup & row_group)
         if (column->use_dictionary_filter && lookup->probed && !lookup->found)
             column->use_dictionary_filter = false;
     return true;
+=======
+>>>>>>> c185499b4ef (Merge pull request #2735 from Altinity/backports/antalya-26.8/115744)
 }
 
 bool Reader::applyBloomAndDictionaryFilters(RowGroup & row_group, PruningMemoryReservation reservation)
