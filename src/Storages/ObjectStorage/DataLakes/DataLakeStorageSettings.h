@@ -3,9 +3,11 @@
 #include <Core/BaseSettingsFwdMacros.h>
 #include <Core/SettingsEnums.h>
 #include <Core/SettingsFields.h>
+#include <Core/SettingsTierType.h>
 #include <base/unit.h>
 
 #include <limits>
+#include <optional>
 
 
 namespace DB
@@ -264,6 +266,8 @@ struct DataLakeStorageSettings
 
     /// Throws if one of the deprecated settings that connected a table to a catalog is set.
     void checkNoDeprecatedCatalogSettings() const;
+
+    static std::optional<SettingsTierType> tryGetTierOfBuiltin(std::string_view name);
 
     void serialize(WriteBuffer & out) const;
     static DataLakeStorageSettings deserialize(ReadBuffer & in);

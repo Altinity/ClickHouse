@@ -68,6 +68,11 @@ bool DataLakeStorageSettings::hasBuiltin(std::string_view name)
     return DataLakeStorageSettingsImpl::hasBuiltin(name);
 }
 
+std::optional<SettingsTierType> DataLakeStorageSettings::tryGetTierOfBuiltin(std::string_view name)
+{
+    return DataLakeStorageSettingsImpl::tryGetTierOfBuiltin(name);
+}
+
 std::string_view DataLakeStorageSettings::resolveName(std::string_view name)
 {
     return DataLakeStorageSettingsTraits::resolveName(name);
