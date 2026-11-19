@@ -235,6 +235,37 @@ std::optional<Field> deserializeFieldFromBinaryRepr(
         return std::nullopt;
 
     auto column = non_nullable_type->createColumn();
+<<<<<<< HEAD
+=======
+    if (WhichDataType(non_nullable_type).isDecimal())
+    {
+        if (str.empty())
+            return std::nullopt;
+
+        const UInt32 scale = getDecimalScale(*non_nullable_type);
+        if (checkDecimal<Decimal32>(*non_nullable_type))
+            return deserializeDecimalBound<Decimal32>(str, scale, lower_bound, compensate_rounding);
+        if (checkDecimal<Decimal64>(*non_nullable_type))
+            return deserializeDecimalBound<Decimal64>(str, scale, lower_bound, compensate_rounding);
+        if (checkDecimal<Decimal128>(*non_nullable_type))
+            return deserializeDecimalBound<Decimal128>(str, scale, lower_bound, compensate_rounding);
+        if (checkDecimal<Decimal256>(*non_nullable_type))
+            return deserializeDecimalBound<Decimal256>(str, scale, lower_bound, compensate_rounding);
+        return std::nullopt;
+    }
+
+    if (non_nullable_type->getTypeId() == TypeIndex::Variant)
+        return std::nullopt;
+
+    /// `insertData` of a fixed-size column ignores the length and reads the width of the type, so a
+    /// shorter bound would read past the buffer. Iceberg keeps the bound as written, which for a
+    /// promoted column (`int` -> `long`) is narrower than the column is now.
+    if (non_nullable_type->haveMaximumSizeOfValue() && str.size() < non_nullable_type->getSizeOfValueInMemory())
+        return std::nullopt;
+
+    /// For all other types except decimal binary representation
+    /// matches our internal representation
+>>>>>>> a4bd62be317d (Merge pull request #2913 from Altinity/2897-antalya-268-amd_msan-server-crashes-in-iceberg-manifest-list-pruning-after-intlong-promotion)
     column->insertData(str.data(), str.length());
     Field result;
     column->get(0, result);
