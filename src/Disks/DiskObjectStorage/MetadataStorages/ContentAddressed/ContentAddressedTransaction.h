@@ -237,6 +237,10 @@ private:
     PartStaging & stagingFor(const ContentAddressedMetadataStorage::Route & r);
     /// Finds existing staging state without creating an entry; returns nullptr when untouched.
     PartStaging * findStaging(const ContentAddressedMetadataStorage::Route & r);
+    /// A whole-part removal supersedes what this transaction staged for the same ref: files written,
+    /// per-file removal marks and an open build. Without the discard the commit would publish a part the
+    /// caller just removed, or chase a ref that is already dropped.
+    void discardStagingOf(const ContentAddressedMetadataStorage::Route & r);
     /// Finds the staged manifest entry for a routed file without consulting committed storage.
     const Cas::ManifestEntry * findStagedEntry(const ContentAddressedMetadataStorage::Route & r) const;
     /// Returns the pending (staged but not yet uploaded) blob for `ref`, or nullptr when it has

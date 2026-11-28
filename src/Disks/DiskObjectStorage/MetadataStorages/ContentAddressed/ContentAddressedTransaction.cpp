@@ -1251,6 +1251,21 @@ void ContentAddressedTransaction::createDirectoryRecursive(const std::string &)
     metadata_storage.checkOpAdmitted(CasOpClass::Write);
 }
 
+void ContentAddressedTransaction::discardStagingOf(const ContentAddressedMetadataStorage::Route & r)
+{
+    auto * st = findStaging(r);
+    if (!st)
+        return;
+    st->content_removed.clear();
+    clearEntries(*st);
+    st->base_manifest_ref.reset();
+    if (st->build)
+    {
+        st->build->abandon();
+        st->build.reset();
+    }
+}
+
 void ContentAddressedTransaction::removeDirectory(const std::string & path)
 {
     /// CONTRACT: `removeDirectory`/`moveDirectory` mutate durable refs at CALL TIME, not at commit —
@@ -1273,22 +1288,7 @@ void ContentAddressedTransaction::removeDirectory(const std::string & path)
     if (auto r = routeOf(path); r && !r->ref.empty() && r->file.empty())
     {
         metadata_storage.partAccess()->dropRefIfPresent(r->refKey());
-        /// This transaction's staged removal marks for the same ref (content_removed, populated by
-        /// unlinkFile's per-file unlinks that the MergeTree fast-removal path issues right before this
-        /// call) are superseded by the whole-part ref-drop just performed above — discard them so
-        /// publishStaging's committed-ref repoint branch never chases an already-dropped ref, and the
-        /// dominant removal path pays zero repoints (one ref-drop only).
-        if (auto * st = findStaging(*r))
-        {
-            st->content_removed.clear();
-            clearEntries(*st);
-            st->base_manifest_ref.reset();
-            if (st->build)
-            {
-                st->build->abandon();
-                st->build.reset();
-            }
-        }
+        discardStagingOf(*r);
         return;
     }
 }
@@ -1384,6 +1384,7 @@ void ContentAddressedTransaction::removeRecursive(const std::string & path, cons
         if (r && !r->ref.empty() && r->file.empty())
         {
             metadata_storage.partAccess()->dropRefIfPresent(r->refKey());
+            discardStagingOf(*r);
             return;
         }
         /// A projection subdir: virtual (nested in the parent tree) - removal is a no-op; the
