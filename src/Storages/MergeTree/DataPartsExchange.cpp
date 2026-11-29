@@ -9,6 +9,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/ContentAddressedExchange.h>
 #include <Storages/MergeTree/DataPartsExchangeCasRouting.h>
 #include <Storages/MergeTree/MergeTreeDataPartBuilder.h>
+#include <Storages/MergeTree/BackgroundOperationCancellation.h>
 #include <Formats/NativeWriter.h>
 #include <IO/HTTPCommon.h>
 #include <IO/ReadWriteBufferFromHTTP.h>
@@ -35,6 +36,9 @@
 #include <Common/Jemalloc.h>
 #include <Common/JemallocMergeTreeArena.h>
 #include <Common/randomDelay.h>
+#include <Common/CurrentThread.h>
+#include <Common/setThreadName.h>
+#include <Common/ThreadGroupSwitcher.h>
 #include <Common/thread_local_rng.h>
 #include <Core/UUID.h>
 #include <base/sleep.h>
@@ -85,6 +89,7 @@ namespace ErrorCodes
     extern const int INSECURE_PATH;
     extern const int LOGICAL_ERROR;
     extern const int NO_REPLICA_HAS_PART;
+    extern const int QUERY_WAS_CANCELLED;
     extern const int S3_ERROR;
     extern const int ZERO_COPY_REPLICATION_ERROR;
 }
@@ -185,7 +190,7 @@ struct ReplicatedFetchReadCallback
     {
         /// The entry is cancelled on server shutdown - there is no point in finishing
         /// the download, its result would be discarded anyway.
-        if (replicated_fetch_entry->is_cancelled)
+        if (replicated_fetch_entry->is_cancelled->load())
             throw Exception(ErrorCodes::ABORTED,
                 "Fetching of part {} was cancelled", replicated_fetch_entry->result_part_name);
 
@@ -998,7 +1003,26 @@ std::pair<MergeTreeData::MutableDataPartPtr, scope_guard> Fetcher::fetchSelected
         part_info.getPartitionId(), part_name, new_part_path,
         replica_path, uri, to_detached, sum_files_size);
 
+    /// Run the fetch in its own thread group, so that a stop reaches the writes below it (requests to the
+    /// destination and their retries) and not only the reads of the response. The predicates are installed
+    /// before any thread attaches to the group.
+    auto thread_group = ThreadGroup::createForBackgroundOperation(data.getContext(), CurrentThread::getGroup());
+    installCancellationPredicates(*thread_group, (*entry)->is_cancelled, {blocker}, "Fetching of part was cancelled");
+    std::optional<ThreadGroupSwitcher> group_switcher;
+    group_switcher.emplace(thread_group, getThreadName(), /*allow_existing_group=*/ true);
+    checkAttachedTo(thread_group);
+
     in->setNextCallback(ReplicatedFetchReadCallback(*entry));
+
+    /// Ends this attempt before a retry that calls this function again: the response must no longer touch the
+    /// entry, the group is left before the entry and the directory lock are released.
+    auto end_attempt = [&]
+    {
+        in->setNextCallback([](size_t) {});
+        group_switcher.reset();
+        entry.reset();
+        temporary_directory_lock = {};
+    };
 
     /// CAS replication — fetch-by-relink (`part_manifest_v2`). The sender
     /// chose to relink: it sent only the part's encoded PartManifest body, no file bytes, and the
@@ -1029,8 +1053,7 @@ std::pair<MergeTreeData::MutableDataPartPtr, scope_guard> Fetcher::fetchSelected
         auto fall_back_to_byte_fetch = [&]
         {
             /// The recursive call registers its own entry in the `ReplicatedFetchList`.
-            entry.reset();
-            temporary_directory_lock = {};
+            end_attempt();
             return fetchSelectedPart(
                 metadata_snapshot, context, part_name, zookeeper_name, replica_path, host, port, timeouts,
                 user, password, interserver_scheme, throttler, to_detached, tmp_prefix, nullptr, false, disk,
@@ -1122,9 +1145,7 @@ std::pair<MergeTreeData::MutableDataPartPtr, scope_guard> Fetcher::fetchSelected
             LOG_WARNING(log, "Will retry fetching part without zero-copy: {}", e.message());
 
             /// The recursive call registers its own entry in the `ReplicatedFetchList`.
-            /// `in` still holds a callback referencing this entry, but it is never read after this point.
-            entry.reset();
-            temporary_directory_lock = {};
+            end_attempt();
 
             /// Try again but without zero-copy. `allow_ca_relink=false` for the same reason as the relink
             /// branch's fallback above: this is a same-sender byte re-request, and it must not re-open a
@@ -1350,12 +1371,29 @@ MergeTreeData::MutableDataPartPtr Fetcher::downloadPartToDisk(
     catch (const Exception & e)
     {
         /// Remove the whole part directory if fetch of base
-        /// part or fetch of any projection was stopped.
-        if (e.code() == ErrorCodes::ABORTED)
+        /// part or fetch of any projection was stopped. A fetch run by a query is stopped by the
+        /// inherited predicate of the query, which throws `QUERY_WAS_CANCELLED`.
+        if (e.code() == ErrorCodes::ABORTED || e.code() == ErrorCodes::QUERY_WAS_CANCELLED)
         {
-            part_storage_for_loading->removeSharedRecursive(true);
-            if (part_storage_for_loading->hasActiveTransaction())
-                part_storage_for_loading->commitTransaction();
+            /// The group's predicates already report the stop, which would end the retries of this cleanup.
+            ThreadStatus::QueryCancellationBlocker cancellation_blocker;
+            try
+            {
+                part_storage_for_loading->removeSharedRecursive(true);
+                if (part_storage_for_loading->hasActiveTransaction())
+                    part_storage_for_loading->commitTransaction();
+            }
+            catch (...)
+            {
+                /// Nothing may replace the stop that is rethrown below, and building the log prefix can throw.
+                try
+                {
+                    tryLogCurrentException(log, "Cannot remove the directory of the stopped fetch");
+                }
+                catch (...) // NOLINT(bugprone-empty-catch)
+                {
+                }
+            }
         }
         throw;
     }
@@ -1367,11 +1405,16 @@ MergeTreeData::MutableDataPartPtr Fetcher::downloadPartToDisk(
         if (part_storage_for_loading->hasActiveTransaction())
             part_storage_for_loading->commitTransaction();
 
-        MergeTreeDataPartBuilder builder(data, part_name, volume, part_relative_path, part_dir, getReadSettings(), PartDirIntent::OpenExisting);
-        new_data_part = builder.withPartFormatFromDisk().build();
+        {
+            /// A stop between the commit and `is_temp` would leave a directory that no part object owns.
+            ThreadStatus::QueryCancellationBlocker cancellation_blocker;
 
-        new_data_part->version->setAndStoreCreationTID(Tx::NonTransactionalTID, nullptr);
-        new_data_part->is_temp = true;
+            MergeTreeDataPartBuilder builder(data, part_name, volume, part_relative_path, part_dir, getReadSettings(), PartDirIntent::OpenExisting);
+            new_data_part = builder.withPartFormatFromDisk().build();
+
+            new_data_part->version->setAndStoreCreationTID(Tx::NonTransactionalTID, nullptr);
+            new_data_part->is_temp = true;
+        }
         /// In case of replicated merge tree with zero copy replication
         /// Here ClickHouse claims that this new part can be deleted in temporary state without unlocking the blobs
         /// The blobs have to stay intact, this temporary part does not own them and does not share them yet.

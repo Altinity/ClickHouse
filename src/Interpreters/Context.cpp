@@ -1084,13 +1084,13 @@ struct ContextSharedPart : boost::noncopyable
         StreamingStorageRegistry::instance().shutdown();
 
         /// Stop all MergeTree background executors and cancel the in-flight merges,
-        /// mutations and fetches, in this order:
+        /// mutations, fetches and moves, in this order:
         ///
         /// 1. Flip every executor into shutdown mode without joining it. From this point on
         ///    no new task can be scheduled (`trySchedule` rejects them) and no pending task
         ///    can start (worker threads exit at the next step boundary), so the set of
         ///    running tasks cannot grow.
-        /// 2. Cancel everything that is currently running. `cancelAll` also marks entries
+        /// 2. Cancel the running merges, mutations, fetches and moves. `cancelAll` also marks entries
         ///    inserted later as cancelled, so a task that is inside its first step and has
         ///    not registered itself in the list yet cannot escape the cancellation.
         /// 3. Join the executors.
@@ -1101,13 +1101,17 @@ struct ContextSharedPart : boost::noncopyable
         /// current task step completes, and a single slow step (e.g. a merge applying huge
         /// patch parts, which can spend minutes inside one block under sanitizers, or a
         /// fetch of a large part) would delay shutdown beyond any timeout. The results of
-        /// these merges and fetches are discarded after the restart anyway, so finishing
-        /// them is pure waste. Without step 1, the cancellation would be racy: a task
+        /// merges and fetches are discarded after the restart anyway, so finishing them is pure
+        /// waste. A finished move is kept, but it would only delay the shutdown. A running export step
+        /// is not cancelled and is waited for: the manifest of a direct `EXPORT PART` lives in memory
+        /// only, so a cancelled export would not be resumed. Without step 1, the cancellation would be racy: a task
         /// scheduled after step 2 would be invisible to `cancelAll` and block `wait` again.
         ///
         /// Merge and mutate tasks check `MergeListElement::is_cancelled` on every block
         /// through `MergeProgressCallback` and abort with the `ABORTED` exception; fetches
-        /// check `ReplicatedFetchListElement::is_cancelled` on every buffer refill.
+        /// check `ReplicatedFetchListElement::is_cancelled` on every buffer refill. Fetches and moves
+        /// also run in their own thread group, whose predicates see `cancelAll` of their list, so
+        /// the writes below them stop as well.
         ///
         /// Waiting for the executors before shutting down databases also ensures no
         /// background task is accessing a storage's data (e.g. data_parts_indexes) while
@@ -1123,9 +1127,10 @@ struct ContextSharedPart : boost::noncopyable
         if (common_executor)
             common_executor->requestShutdown();
 
-        LOG_TRACE(log, "Cancelling merges, mutations and fetches");
+        LOG_TRACE(log, "Cancelling merges, mutations, fetches and moves");
         merge_list.cancelAll();
         replicated_fetch_list.cancelAll();
+        moves_list.cancelAll();
 
         SHUTDOWN(log, "merges executor", merge_mutate_executor, wait());
         SHUTDOWN(log, "fetches executor", fetch_executor, wait());

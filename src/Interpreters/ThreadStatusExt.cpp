@@ -286,6 +286,13 @@ ThreadGroupPtr ThreadGroup::createWithoutQueryContext(ContextPtr global_context_
     return ThreadGroupPtr(new ThreadGroup(ContextWeakPtr(global_context_->getGlobalContext())));
 }
 
+ThreadGroupPtr ThreadGroup::createForBackgroundOperation(ContextPtr global_context_, ThreadGroupPtr parent_thread_group)
+{
+    if (!parent_thread_group)
+        return createWithoutQueryContext(std::move(global_context_));
+    return ThreadGroupPtr(new ThreadGroup(std::move(parent_thread_group)));
+}
+
 ThreadGroupPtr ThreadGroup::createForExplainAnalyze(ThreadGroupPtr parent_thread_group)
 {
     return ThreadGroupPtr(new ThreadGroup(parent_thread_group));

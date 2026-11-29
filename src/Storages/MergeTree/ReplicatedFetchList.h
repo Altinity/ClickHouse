@@ -3,6 +3,8 @@
 #include <boost/noncopyable.hpp>
 #include <Storages/MergeTree/BackgroundProcessList.h>
 #include <Common/Stopwatch.h>
+#include <atomic>
+#include <memory>
 #include <Poco/URI.h>
 
 
@@ -69,9 +71,12 @@ struct ReplicatedFetchListElement : private boost::noncopyable
 
     const UInt64 thread_id;
 
-    /// Set on server shutdown. Checked in `ReplicatedFetchReadCallback` on every buffer
-    /// refill of the part download, which aborts with the `ABORTED` exception.
-    std::atomic<bool> is_cancelled{};
+    /// Set on server shutdown, or when a poll of the cancellation predicates sees the fetcher's blocker cancelled.
+    /// Checked in `ReplicatedFetchReadCallback` on every buffer refill of the part download, which aborts with
+    /// the `ABORTED` exception.
+    /// Shared, unlike `MergeListElement::is_cancelled`: the cancellation predicates of the fetch's thread group
+    /// outlive the entry's scope on other threads.
+    std::shared_ptr<std::atomic_bool> is_cancelled = std::make_shared<std::atomic_bool>(false);
 
     ReplicatedFetchListElement(
         const std::string & database_, const std::string & table_,
@@ -117,7 +122,7 @@ public:
     {
         std::lock_guard lock{mutex};
         for (auto & fetch_element : entries)
-            fetch_element.is_cancelled = true;
+            fetch_element.is_cancelled->store(true);
     }
 
     template <typename... Args>
@@ -125,7 +130,7 @@ public:
     {
         auto entry = Parent::insert(std::forward<Args>(args)...);
         if (all_cancelled)
-            (*entry)->is_cancelled = true;
+            (*entry)->is_cancelled->store(true);
         return entry;
     }
 };

@@ -123,7 +123,7 @@ public:
         ThrowIfQueryCanceledPredicate throw_if_query_canceled_predicate = {};
     };
 
-    SharedData getSharedData()
+    SharedData getSharedData() const
     {
         /// Critical section for making the copy of shared_data
         std::lock_guard lock(mutex);
@@ -162,6 +162,12 @@ public:
     /// For background work outside of any query (e.g. a system log flush): the threads of the group share its memory
     /// tracker, but get no query context and so none of the query settings (e.g. the profilers).
     static ThreadGroupPtr createWithoutQueryContext(ContextPtr global_context_);
+
+    /// For a background operation that owns its cancellation (e.g. a replication fetch or a part move): the group of
+    /// its own, nested in `parent` if there is one (it inherits the predicates of the parent), else without a query
+    /// context. It is not `createForMergeMutate`: the memory of a fetch or move must not count against the merges and
+/// mutations tracker, unless `parent` is a merge's group.
+    static ThreadGroupPtr createForBackgroundOperation(ContextPtr global_context_, ThreadGroupPtr parent_thread_group);
 
     std::vector<UInt64> getInvolvedThreadIds() const;
     size_t getPeakThreadsUsage() const;
