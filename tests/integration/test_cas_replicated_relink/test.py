@@ -758,6 +758,105 @@ def test_recursion_brake_bounds_relink_to_one_attempt():
     drop_everywhere(table)
 
 
+def test_cancelled_fetch_does_not_fall_back_to_a_byte_fetch():
+    """A fetch cancelled while relink is in progress ends with `ABORTED` and asks the sender nothing more.
+
+    Relink preparation reads a stop as "relink not possible", and the fallback then fetched the bytes.
+    A stop that the byte fetch sees on entry (`SYSTEM STOP FETCHES`) would end the fallback anyway. The veto
+    matters for a stop it does not see: an inherited one (a killed `FETCH PARTITION`, a merge task's fetch)
+    or a latched per-attempt one. The first failpoint injects that kind of stop by cancelling the fetch's own
+    entry, not the fetcher's blocker. The second failpoint lands in the mechanism-failure branch, the one that
+    falls back. The sender must see relink offers only and no byte request; the part arrives by relink once
+    the failpoints are off.
+    """
+    node1 = cluster.instances["node1"]
+    node2 = cluster.instances["node2"]
+    table = "veto"
+    drop_everywhere(table)
+
+    create_replicated(node1, table)
+    create_replicated(node2, table)
+
+    node2.query("SYSTEM STOP FETCHES {}".format(table))
+    insert_rows(node1, table, 2_000_000)
+    part = active_part_names(node1, table)[0]
+    # Every pattern names the table and the part, and counts start from a baseline: a part name repeats across
+    # tables and a rerun of the test leaves lines of the same table in the log.
+    sender_requests = r"default\.{} .*Sending part {}$".format(table, re.escape(part))
+    sender_offers = relink_offer_pattern(table, part)
+    aborted = r"default\.{} .*Fetching of part was cancelled".format(table)
+    forced_failure = r"default\.{} .*Failpoint cas_relink_receiver_force_mechanism_failure: abandoning the relink of part {}".format(
+        table, re.escape(part)
+    )
+    not_possible = r"default\.{} .*Relink of part {} is not possible on this pair".format(table, re.escape(part))
+    byte_download = download_finished_pattern(table, part)
+
+    def new_lines(node, pattern):
+        return log_lines(node, pattern)[baseline[(node.name, pattern)]:]
+
+    baseline = {
+        (node.name, pattern): len(log_lines(node, pattern))
+        for node, patterns in ((node1, (sender_requests, sender_offers)), (node2, (aborted, forced_failure, not_possible, byte_download)))
+        for pattern in patterns
+    }
+
+    node2.query("SYSTEM ENABLE FAILPOINT cas_relink_receiver_cancel_fetches_in_preparation")
+    node2.query("SYSTEM ENABLE FAILPOINT cas_relink_receiver_force_mechanism_failure")
+    try:
+        node2.query("SYSTEM START FETCHES {}".format(table))
+
+        wait_until(
+            lambda: new_lines(node2, aborted) or new_lines(node2, byte_download),
+            timeout=60,
+            what="the fetch of {} to end".format(part),
+        )
+        assert not new_lines(node2, byte_download), "the cancelled fetch fetched the bytes"
+        assert new_lines(node2, aborted), "the fetch did not end with ABORTED"
+        assert new_lines(node2, forced_failure), "the mechanism-failure branch was not reached"
+        assert new_lines(node2, not_possible)
+        # The receiver logs the abort before the queue entry publishes `last_exception`, so the entry is awaited.
+        wait_until(
+            lambda: "ABORTED"
+            in node2.query(
+                "SELECT last_exception FROM system.replication_queue WHERE database = 'default' AND table = '{}'".format(table)
+            ),
+            timeout=30,
+            what="the queue entry of {} to publish the abort".format(part),
+        )
+
+        def sender_counts():
+            """New request lines and new offer lines, counted in one read of the sender's log."""
+            lines = log_lines(node1, "({})|({})".format(sender_requests, sender_offers))
+            requests = [line for line in lines if re.search(sender_requests, line)]
+            offers = [line for line in lines if re.search(sender_offers, line)]
+            return (
+                len(requests) - baseline[(node1.name, sender_requests)],
+                len(offers) - baseline[(node1.name, sender_offers)],
+            )
+
+        # Every request the sender logs must be a relink offer: an offer logs both lines, a byte request only the
+        # first. The second line follows the first, so the counts are awaited; a byte request never evens them.
+        def only_offers():
+            requests, offers = sender_counts()
+            return offers > 0 and requests == offers
+
+        wait_until(
+            only_offers,
+            timeout=10,
+            what="every request of the sender for {} to be a relink offer".format(part),
+        )
+        assert active_part_names(node2, table) == []
+    finally:
+        node2.query("SYSTEM DISABLE FAILPOINT cas_relink_receiver_force_mechanism_failure")
+        node2.query("SYSTEM DISABLE FAILPOINT cas_relink_receiver_cancel_fetches_in_preparation")
+
+    node2.query("SYSTEM SYNC REPLICA {}".format(table), timeout=90)
+    assert_relinked(node2, table, part)
+    assert int(node2.query("SELECT count() FROM {}".format(table))) == NUM_ROWS
+
+    drop_everywhere(table)
+
+
 # Settings that make node1 drop an outdated part — and with it the CA ref the confirm asks about —
 # within a few seconds instead of the default eight minutes.
 FAST_OLD_PART_REMOVAL = (
@@ -1271,41 +1370,43 @@ def test_stopped_byte_fetch_leaves_no_tmp_fetch_ref(policy, disk):
         "SETTINGS storage_policy = '{policy}'"
     )
     drop_everywhere(table)
-    zk = "/clickhouse/tables/" + table
-    node1.query(create_sql.format(policy=STORAGE_POLICY, zk=zk))
-    node2.query(create_sql.format(policy=policy, zk=zk))
-    node2.query("SYSTEM STOP FETCHES {}".format(table))
-    insert_rows(node1, table, 0)
-    part = active_part_names(node1, table)[0]
-    expected_sum = int(node1.query("SELECT sum(v) FROM {}".format(table)))
-    data_path = node2.query(
-        "SELECT arrayJoin(data_paths) FROM system.tables WHERE database = 'default' AND name = '{}'".format(table)
-    ).strip()
-    table_path = data_path[data_path.index("store/"):]
-
-    node2.query("SYSTEM ENABLE FAILPOINT " + failpoint)
     try:
-        node2.query("SYSTEM START FETCHES {}".format(table))
-        node2.query("SYSTEM WAIT FAILPOINT {} PAUSE".format(failpoint), timeout=120)
-        assert int(node2.query("SELECT count() FROM system.replicated_fetches WHERE table = '{}'".format(table))) == 1
+        zk = "/clickhouse/tables/" + table
+        node1.query(create_sql.format(policy=STORAGE_POLICY, zk=zk))
+        node2.query(create_sql.format(policy=policy, zk=zk))
         node2.query("SYSTEM STOP FETCHES {}".format(table))
+        insert_rows(node1, table, 0)
+        part = active_part_names(node1, table)[0]
+        expected_digest = node1.query("SELECT count(), sum(cityHash64(id, v, s)) FROM {}".format(table))
+        data_path = node2.query(
+            "SELECT arrayJoin(data_paths) FROM system.tables WHERE database = 'default' AND name = '{}'".format(table)
+        ).strip()
+        table_path = data_path[data_path.index("store/"):]
+
+        node2.query("SYSTEM ENABLE FAILPOINT " + failpoint)
+        try:
+            node2.query("SYSTEM START FETCHES {}".format(table))
+            node2.query("SYSTEM WAIT FAILPOINT {} PAUSE".format(failpoint), timeout=120)
+            assert int(node2.query("SELECT count() FROM system.replicated_fetches WHERE table = '{}'".format(table))) == 1
+            node2.query("SYSTEM STOP FETCHES {}".format(table))
+        finally:
+            node2.query("SYSTEM DISABLE FAILPOINT " + failpoint)
+
+        wait_until(
+            lambda: int(node2.query("SELECT count() FROM system.replicated_fetches WHERE table = '{}'".format(table))) == 0,
+            60,
+            "the stopped fetch to leave system.replicated_fetches",
+        )
+        entries = list_disk_dir(node2, disk, table_path) + list_disk_dir(node2, disk, table_path + "detached")
+        assert not [e for e in entries if e.startswith("tmp-fetch_")], entries
+        assert fsck(node2, disk)["dangling"] == "0"
+        assert any_state_part_count(node2, table, part) == 0
+
+        node2.query("SYSTEM START FETCHES {}".format(table))
+        node2.query("SYSTEM SYNC REPLICA {}".format(table), timeout=90)
+        assert node2.query("SELECT count(), sum(cityHash64(id, v, s)) FROM {}".format(table)) == expected_digest
+        assert int(node2.query("SELECT count() FROM {}".format(table))) == NUM_ROWS
+        # Control for the listing helper: it must see the part that arrived.
+        assert part in list_disk_dir(node2, disk, table_path)
     finally:
-        node2.query("SYSTEM DISABLE FAILPOINT " + failpoint)
-
-    wait_until(
-        lambda: int(node2.query("SELECT count() FROM system.replicated_fetches WHERE table = '{}'".format(table))) == 0,
-        60,
-        "the stopped fetch to leave system.replicated_fetches",
-    )
-    entries = list_disk_dir(node2, disk, table_path) + list_disk_dir(node2, disk, table_path + "detached")
-    assert not [e for e in entries if e.startswith("tmp-fetch_")], entries
-    assert fsck(node2, disk)["dangling"] == "0"
-    assert any_state_part_count(node2, table, part) == 0
-
-    node2.query("SYSTEM START FETCHES {}".format(table))
-    node2.query("SYSTEM SYNC REPLICA {}".format(table), timeout=90)
-    assert int(node2.query("SELECT count() FROM {}".format(table))) == NUM_ROWS
-    assert int(node2.query("SELECT sum(v) FROM {}".format(table))) == expected_sum
-    # Control for the listing helper: it must see the part that arrived.
-    assert part in list_disk_dir(node2, disk, table_path)
-    drop_everywhere(table)
+        drop_everywhere(table)

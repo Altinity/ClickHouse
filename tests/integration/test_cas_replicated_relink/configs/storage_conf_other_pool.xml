@@ -1,7 +1,7 @@
 <clickhouse>
-    <!-- A SECOND, independent content-addressed pool, loaded by node2 only. It exists for exactly one
-         assertion: a relink offer is gated on the receiver and the sender naming the SAME pool, so a
-         fetch into this pool from a part living in `shared_pool` must degrade to a byte transfer.
+    <!-- A SECOND, independent content-addressed pool, loaded by node2 only. It serves tests that need a
+         fetch into a pool other than the sender's: a relink offer is gated on the receiver and the sender naming
+         the SAME pool, so such a fetch must degrade to a byte transfer.
          Only one server mounts it, so it needs no per-instance `server_root_id` override.
          GC is off: nothing here is ever meant to be reclaimed,
          and a second GC scheduler would only add background noise to the other tests' timing. -->
@@ -33,8 +33,8 @@
                 <cas_staging_backend>s3</cas_staging_backend>
                 <cas_gc_enabled>0</cas_gc_enabled>
             </disk_cas_other_s3>
-            <!-- Read-only window over the same pool and server root: `clickhouse disks` cannot mount the
-                 writable disk while the server holds it, and lists what that server's refs hold. -->
+            <!-- Read-only windows over the two pools above (this and the next disk), with the same server root: `clickhouse
+                 disks` cannot mount a writable disk while the server holds it, and lists what that server's refs hold. -->
             <disk_cas_other_ro>
                 <type>object_storage</type>
                 <object_storage_type>s3</object_storage_type>
@@ -46,8 +46,6 @@
                 <readonly>true</readonly>
                 <cas_gc_enabled>0</cas_gc_enabled>
             </disk_cas_other_ro>
-            <!-- Read-only window over the same pool and server root: `clickhouse disks` cannot mount the
-                 writable disk while the server holds it, and lists what that server's refs hold. -->
             <disk_cas_other_s3_ro>
                 <type>object_storage</type>
                 <object_storage_type>s3</object_storage_type>

@@ -22,19 +22,32 @@ previous one, so this server is never restarted.
 
 Each test drops the tables it leaves and scopes its fault rules and trace to its own pool, so the module
 passes in any order and when repeated.
+
+The cut-upload tests (from `CUT_PREFIX` on) run a reduced parameter set by default; `CAS_CUT_FULL_MATRIX=1` selects
+all listed variants (`matrix`). Both sets were run locally.
 """
 
+import datetime
+import hashlib
+import hmac
 import json
 import logging
 import os
 import re
+import shlex
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
+from xml.etree import ElementTree
 
 import pytest
 
+from helpers.cas_paced_body import (
+    DEFAULT_RATE_BYTES_PER_S, arm_paced_body, control_call, now_mono_ms, paced_requests, record_of, release_pace, wait_body_gate,
+    wait_complete, wait_cut)
 from helpers.cluster import ClickHouseCluster
 
 cluster = ClickHouseCluster(__file__)
@@ -54,15 +67,6 @@ STORE_URL = "http://rustfs1:11121"
 GC_DISK = "disk_cas_gc"
 # Without slashes, so it also matches a listing's URL-encoded `prefix` parameter.
 GC_POOL = "cas_request_gc"
-
-
-def _control(url, path, patch=None):
-    data = None if patch is None else json.dumps(patch).encode()
-    request = urllib.request.Request(
-        url + path, data=data, headers={"Content-Type": "application/json"}, method="GET" if data is None else "POST"
-    )
-    with urllib.request.urlopen(request, timeout=10) as response:
-        return json.loads(response.read().decode())
 
 
 def _wait_until(probe, timeout, describe=None):
@@ -90,12 +94,16 @@ def node():
                          with_rustfs=True, with_zookeeper=True, stay_alive=True)
     cluster.add_instance("node_gc", main_configs=["configs/storage_conf_gc.xml"], with_rustfs=True)
     cluster.add_instance("node_guard", main_configs=["configs/guard.xml"], with_rustfs=True, stay_alive=True)
+    # The source of the fetches into `node_cut`: its tables are on the local disk, so a part is sent as bytes.
+    cluster.add_instance("node_src", macros={"shard": "01", "replica": "node_src"}, with_zookeeper=True)
+    cluster.add_instance("node_cut", main_configs=["configs/storage_conf_cut.xml", "configs/drop_delay.xml"],
+                         with_rustfs=True, with_zookeeper=True, stay_alive=True)
     cluster.base_cmd.extend(["--file", os.path.join(os.path.dirname(__file__), "docker_compose_proxy.yml")])
     try:
         cluster.start()
         binding = subprocess.check_output(cluster.base_cmd + ["port", "s3proxy", "8474"], text=True).strip()
         cluster.proxy_url = "http://{}".format(binding)
-        _wait_until(lambda: _control(cluster.proxy_url, "/healthz"), timeout=30)
+        _wait_until(lambda: control_call(cluster.proxy_url, "/healthz"), timeout=30)
         yield cluster.instances["node"]
     finally:
         cluster.shutdown()
@@ -116,6 +124,18 @@ def node_guard(node):
     return cluster.instances["node_guard"]
 
 
+@pytest.fixture(scope="module")
+def node_src(node):
+    return cluster.instances["node_src"]
+
+
+@pytest.fixture(scope="module")
+def node_cut(node):
+    """Keeper, a local-staging and an S3-staging CAS policy on pools of their own behind the proxy, and no other
+    writer to those pools. Body requests may last 300 s, longer than the paced duration of the largest body."""
+    return cluster.instances["node_cut"]
+
+
 def _drop_all_tables(instance):
     for name in instance.query("SELECT table FROM system.detached_tables WHERE database = 'default'").split():
         instance.query("ATTACH TABLE default.`{}`".format(name))
@@ -124,20 +144,26 @@ def _drop_all_tables(instance):
 
 
 @pytest.fixture(autouse=True)
-def clean_state(node, node_stop, node_gc, node_guard):
-    _control(cluster.proxy_url, "/config", {"reset": True})
+def clean_state(request, node, node_stop, node_gc, node_guard, node_cut, node_src):
+    control_call(cluster.proxy_url, "/config", {"reset": True})
+    first_line = node_cut.count_log_lines() + 1
     yield
-    _control(cluster.proxy_url, "/config", {"reset": True})
-    for instance in (node, node_stop, node_gc, node_guard):
+    control_call(cluster.proxy_url, "/config", {"reset": True})
+    # A statement of `in_thread` that a failed case left running ends once the proxy is reset; the drop must not race it.
+    for thread in RUNNING_STATEMENTS:
+        thread.join(120)
+    RUNNING_STATEMENTS.clear()
+    for instance in (node, node_stop, node_gc, node_guard, node_cut, node_src):
         _drop_all_tables(instance)
+    record_log_anomalies(node_cut, request.node.name, first_line)
 
 
 def _arm(**config):
-    _control(cluster.proxy_url, "/config", dict(rate=1.0, trace=True, **config))
+    control_call(cluster.proxy_url, "/config", dict(rate=1.0, trace=True, **config))
 
 
 def _stats():
-    return _control(cluster.proxy_url, "/stats")
+    return control_call(cluster.proxy_url, "/stats")
 
 
 def _create(node, name):
@@ -239,7 +265,7 @@ def _rule(method, path_substring, action, count=1, body_substring=None):
 
 
 def _arm_rules(rules):
-    _control(cluster.proxy_url, "/config",
+    control_call(cluster.proxy_url, "/config",
              {"rules": rules, "trace": True, "trace_path_substring": STOP_PREFIX, "trace_bodies": True})
 
 
@@ -252,7 +278,7 @@ def _stop_and_release(node, query_id, path_substring, respond="forward", kill=Tr
     """Parked request, stop, `is_cancelled`, release: nothing the stopped query does after the release
     can predate the stop. Returns the release time on the proxy's clock."""
     parked = _wait_until(
-        lambda: [p for p in _control(cluster.proxy_url, "/parked")["parked"] if path_substring in p["path"]], timeout=60)
+        lambda: [p for p in control_call(cluster.proxy_url, "/parked")["parked"] if path_substring in p["path"]], timeout=60)
     assert len(parked) == 1, parked
     # The release must reach the parked request before its socket times out, or the stopped query sees a timeout
     # instead of the released answer. Killed and polled over HTTP: a client start per query is slow in a sanitizer
@@ -263,7 +289,7 @@ def _stop_and_release(node, query_id, path_substring, respond="forward", kill=Tr
     _wait_until(lambda: node.http_query(
         "SELECT is_cancelled FROM system.processes WHERE query_id = '{}'".format(query_id)).strip() == "1",
         timeout=STOP_ATTEMPT_TIMEOUT_S - 1)
-    _control(cluster.proxy_url, "/release", {"id": parked[0]["id"], "respond": respond})
+    control_call(cluster.proxy_url, "/release", {"id": parked[0]["id"], "respond": respond})
     released = [r for r in _stats()["trace"] if r["t_release_mono_ms"] is not None]
     assert len(released) == 1, released
     return released[0]["t_release_mono_ms"]
@@ -389,7 +415,7 @@ def test_failed_read_after_a_lost_race_and_stop_starts_no_further_put(node_stop,
     query's own stop."""
 
     def lose_race_then_fail_the_read(suffix):
-        _control(cluster.proxy_url, "/config", {"reset": True})
+        control_call(cluster.proxy_url, "/config", {"reset": True})
         _arm_rules([_rule("PUT", STOP_CATALOG, "412"), _rule("GET", STOP_CATALOG, "hold"),
                     _rule("PUT", STOP_CATALOG, "412", count=1000)])
         query_id = "failed_read_{}_{}".format(suffix, stop)
@@ -404,7 +430,7 @@ def test_failed_read_after_a_lost_race_and_stop_starts_no_further_put(node_stop,
         return request.get_error()
 
     # A table created without faults leaves the lane holding the catalog it wrote.
-    _control(cluster.proxy_url, "/config", {"reset": True})
+    control_call(cluster.proxy_url, "/config", {"reset": True})
     node_stop.query(_create_sql("failed_read_warm_" + stop), timeout=120)
     error = lose_race_then_fail_the_read("cached")
     # `ABORTED`: the conflict the settling read could not resolve.
@@ -429,7 +455,7 @@ def test_kill_after_ambiguous_create_keeps_unresolved_exit(node_stop):
     assert _remaining_counts() == [0, 0]
 
     # Control: a live owner decides again after each ambiguous attempt until one lands.
-    _control(cluster.proxy_url, "/config", {"reset": True})
+    control_call(cluster.proxy_url, "/config", {"reset": True})
     _arm_rules([_rule("PUT", STOP_CATALOG, "503", count=8)])
     node_stop.query(_create_sql("ambiguous_create_live"), timeout=120)
     statuses = [r["status"] for r in _catalog_puts(_stats()["trace"])]
@@ -450,7 +476,7 @@ def test_killed_leader_with_chunk_in_flight_leaves_a_usable_lane(node_stop):
     sync = {"async_insert": 0}
     leader = node_stop.get_query_request("INSERT INTO ref_batch VALUES (1, 'leader')", query_id="ref_batch_leader",
                                          settings=sync, timeout=120)
-    _wait_until(lambda: _control(cluster.proxy_url, "/parked")["parked"], timeout=60)
+    _wait_until(lambda: control_call(cluster.proxy_url, "/parked")["parked"], timeout=60)
     neighbor = node_stop.get_query_request("INSERT INTO ref_batch VALUES (2, 'neighbor')", settings=sync, timeout=120)
     # The release answers 503 without forwarding, so the chunk's settling read meets a 404.
     released_ms = _stop_and_release(node_stop, "ref_batch_leader", "/_log/", respond="503")
@@ -479,16 +505,16 @@ def test_atomic_sync_drop_kill_releases_only_waiter(node_stop):
     seen = len(_stats()["trace"])
     query_id = "atomic_sync_drop"
     request = node_stop.get_query_request("DROP TABLE atomic_sync_drop SYNC", query_id=query_id, timeout=120)
-    parked = _wait_until(lambda: _control(cluster.proxy_url, "/parked")["parked"], timeout=60)
+    parked = _wait_until(lambda: control_call(cluster.proxy_url, "/parked")["parked"], timeout=60)
     assert len(parked) == 1, parked
     # Over HTTP: the parked write must still be parked when the kill returns.
     node_stop.http_query("KILL QUERY WHERE query_id = '{}' SYNC".format(query_id))
     _wait_until(lambda: request.process.poll() is not None, timeout=30)
     error = request.get_error()
     assert re.search(r"Code: 394\b", error), error
-    assert _control(cluster.proxy_url, "/parked")["parked"] == parked
+    assert control_call(cluster.proxy_url, "/parked")["parked"] == parked
 
-    _control(cluster.proxy_url, "/release", {"id": parked[0]["id"], "respond": "forward"})
+    control_call(cluster.proxy_url, "/release", {"id": parked[0]["id"], "respond": "forward"})
     _wait_until(lambda: node_stop.query(
         "SELECT count() FROM system.dropped_tables WHERE uuid = '{}'".format(uuid)).strip() == "0", timeout=60)
     _wait_until(lambda: _removal_records(node_stop, _stats()["trace"][seen:], life), timeout=60)
@@ -510,7 +536,7 @@ def _detach_cold(node, name):
     parts = _active_parts(node, name)
     node.query("DETACH TABLE {} PERMANENTLY".format(name))
     node.restart_clickhouse()
-    _control(cluster.proxy_url, "/config", {"reset": True})
+    control_call(cluster.proxy_url, "/config", {"reset": True})
     return life, parts
 
 
@@ -594,7 +620,7 @@ def test_kill_in_recovery_backoff_keeps_the_store_error(node_stop):
     assert re.search(r"Code: 210\b", error) and re.search(r"_log/.*gave up at the \w+ deadline", error, re.DOTALL), error
     assert len([r for r in _stats()["trace"] if life in r["path"]]) == life_gets_at_kill, "another walk started"
 
-    _control(cluster.proxy_url, "/config", {"reset": True})
+    control_call(cluster.proxy_url, "/config", {"reset": True})
     node_stop.query("ATTACH TABLE {}".format(name))
     _assert_reattached(node_stop, name, parts)
 
@@ -659,7 +685,7 @@ def _checked_blob_fixture(node, name, table, insert, new_blobs):
     assert len(puts) == new_blobs and puts == missing, \
         "the fixture of {} publishes {} blob(s), not {}: PUT {}, HEAD 404 {}".format(name, len(puts), new_blobs, puts, missing)
     node.query("CREATE TABLE {} {}".format(name, table))
-    _control(cluster.proxy_url, "/config", {"reset": True})
+    control_call(cluster.proxy_url, "/config", {"reset": True})
 
 
 def _blob_fixture_insert(node, name, insert):
@@ -924,7 +950,7 @@ def test_manual_gc_kill_preserves_owner_code(node_gc):
                                           params={"default_format": "JSONEachRow"}, method="POST"))
     assert first["acquired_lease"] in (1, True), first
     catalog = GC_POOL + "/cas/ref_catalog"
-    _control(cluster.proxy_url, "/config",
+    control_call(cluster.proxy_url, "/config",
              {"rules": [_rule("GET", catalog, "hold")], "trace": True, "trace_path_substring": GC_POOL})
     query_id = "manual_gc_kill"
     request = node_gc.get_query_request("SYSTEM CAS GC RUN {}".format(GC_DISK), query_id=query_id, timeout=120)
@@ -955,22 +981,21 @@ def test_shutdown_hands_atomic_drop_to_restart(node_stop):
     shutting_down_before = int(node_stop.count_in_log("Waiting for current connections to close").strip())
     fatal_before = int(node_stop.count_in_log("<Fatal>").strip())
     # Taken before the hold, so only the kill and the log poll run before the parked `PUT`'s attempt timeout.
-    pid = node_stop.get_process_pid("clickhouse")
-    assert pid is not None
+    pid = server_pid(node_stop)
 
-    _control(cluster.proxy_url, "/config", {"reset": True})
+    control_call(cluster.proxy_url, "/config", {"reset": True})
     # Only this table's `Live -> Removing` write names its life as `Removing`.
     _arm_rules([_rule("PUT", STOP_CATALOG, "hold", body_substring=_removing_body(life))])
     node_stop.query("DROP TABLE {}".format(name))
-    parked = _wait_until(lambda: _control(cluster.proxy_url, "/parked")["parked"], timeout=60)
+    parked = _wait_until(lambda: control_call(cluster.proxy_url, "/parked")["parked"], timeout=60)
     assert len(parked) == 1, parked
     node_stop.exec_in_container(["bash", "-c", "kill -15 {}".format(pid)], user="root")
     # Logged right after `IsServerShuttingDown` is set, so the removal resumes under shutdown.
     _wait_until(lambda: int(node_stop.count_in_log("Waiting for current connections to close").strip())
                 > shutting_down_before, timeout=30)
-    _control(cluster.proxy_url, "/release", {"id": parked[0]["id"], "respond": "forward"})
+    control_call(cluster.proxy_url, "/release", {"id": parked[0]["id"], "respond": "forward"})
     released_ms = [r for r in _stats()["trace"] if r["t_release_mono_ms"] is not None][0]["t_release_mono_ms"]
-    _wait_until(lambda: node_stop.get_process_pid("clickhouse") is None, timeout=60)
+    _wait_until(lambda: not _server_alive(node_stop, pid), timeout=60)
 
     trace = _stats()["trace"]
     held = next(r for r in trace if r["rule"] == "hold")
@@ -1213,6 +1238,47 @@ def _server_alive(node, pid):
     return bool(state) and not state.startswith("Z")
 
 
+def server_pid(instance):
+    """The PID the running server logged at its start: the server process itself. `get_process_pid` returns the
+    first match of `pgrep`, which can be the watchdog that supervises the server."""
+    line = instance.exec_in_container(["bash", "-c", "grep -a 'Application: Starting ClickHouse' "
+                                                     "/var/log/clickhouse-server/clickhouse-server.log | tail -n 1"])
+    pid = int(line.rsplit("PID ", 1)[1].strip())
+    assert _server_alive(instance, pid), line
+    return pid
+
+
+def sigterm_orderly(instance, exit_deadline_s=30, after_exit=None):
+    """One SIGTERM to the exact server PID: the server must exit by itself within `exit_deadline_s` and log the
+    orderly shutdown (a forced exit can lose its own line, so the two success lines carry the check). A second
+    signal, or SIGKILL, would end the process without the shutdown under test, so the process is killed only when
+    the check failed. `after_exit(seconds)` runs between the exit and the check of the log. Returns the seconds from the
+    signal to the exit. The caller starts the server again."""
+    # The success line only: the warning about remaining connections starts with the same words.
+    closed = "Application: Closed connections\\.$"
+    forced = "Will shutdown forcefully"
+    storages = "Shut down storages\\."
+    markers = (closed, forced, storages, "<Fatal>", "LOGICAL_ERROR")
+    before = {line: int(instance.count_in_log(line).strip()) for line in markers}
+    pid = server_pid(instance)
+    signalled = time.monotonic()
+    try:
+        instance.exec_in_container(["bash", "-c", "kill -15 {}".format(pid)], user="root")
+        # The deadline runs from the signal, the exec that sends it included, and a probe that succeeds after it fails.
+        _wait_until(lambda: not _server_alive(instance, pid), timeout=max(0.0, exit_deadline_s - (time.monotonic() - signalled)),
+                    describe=lambda: "{} still alive {:.1f} s after the signal".format(pid, time.monotonic() - signalled))
+        exited = time.monotonic() - signalled
+        assert exited <= exit_deadline_s, "the server exited {:.1f} s after the signal, over {} s".format(exited, exit_deadline_s)
+        if after_exit is not None:
+            after_exit(exited)
+        delta = {line: int(instance.count_in_log(line).strip()) - count for line, count in before.items()}
+        assert delta == {closed: 1, forced: 0, storages: 1, "<Fatal>": 0, "LOGICAL_ERROR": 0}, delta
+    finally:
+        if _server_alive(instance, pid):
+            instance.exec_in_container(["bash", "-c", "kill -9 {}".format(pid)], user="root")
+    return exited
+
+
 def test_sigterm_during_insert_upload_is_orderly(node_guard):
     """SIGTERM while a paced body goes out: shutdown kills the query, its upload stops, and the server closes its
     connections within `shutdown_wait_unfinished` (30 s, well below the body's remaining time), shuts its storages
@@ -1220,29 +1286,1036 @@ def test_sigterm_during_insert_upload_is_orderly(node_guard):
     the process without the orderly shutdown under test."""
     node_guard.query("CREATE TABLE sigterm_upload (id UInt64, payload String) ENGINE = MergeTree ORDER BY id "
                      "SETTINGS storage_policy = '{}'".format(GUARD_POLICY))
-    # The success line only: the warning about remaining connections starts with the same words.
-    closed = "Application: Closed connections\\.$"
-    forced = "Will shutdown forcefully"
-    storages = "Shut down storages\\."
-    before = {line: int(node_guard.count_in_log(line).strip()) for line in (closed, forced, storages, "<Fatal>")}
-    pid = node_guard.get_process_pid("clickhouse")
-    assert pid is not None
     query_id = "sigterm_upload_insert"
     request = node_guard.get_query_request(PACED_INSERT.format("sigterm_upload"), query_id=query_id,
                                            settings=_paced(), timeout=UNSTOPPED_WAIT_S)
     try:
         sent = _wait_body_going_out(node_guard, request, query_id, baseline=0)
-        signalled = time.monotonic()
-        node_guard.exec_in_container(["bash", "-c", "kill -15 {}".format(pid)], user="root")
-        _wait_until(lambda: not _server_alive(node_guard, pid), timeout=120, describe=lambda: "{} still alive {:.1f} s "
-                    "after the signal".format(pid, time.monotonic() - signalled))
-        logging.info("sigterm: %d bytes paced at the gate, server exited %.1f s after the signal",
-                     sent, time.monotonic() - signalled)
-        _wait_until(lambda: request.process.poll() is not None, timeout=60)
-        delta = {line: int(node_guard.count_in_log(line).strip()) - count for line, count in before.items()}
-        # A forced exit can lose its own log line, so the two success lines carry the check.
-        assert delta == {closed: 1, forced: 0, storages: 1, "<Fatal>": 0}, delta
+        exited = sigterm_orderly(node_guard, exit_deadline_s=120,
+                                 after_exit=lambda _: _wait_until(lambda: request.process.poll() is not None, timeout=60))
+        logging.info("sigterm: %d bytes paced at the gate, server exited %.1f s after the signal", sent, exited)
     finally:
-        if node_guard.get_process_pid("clickhouse") is None:
-            node_guard.start_clickhouse()
+        node_guard.start_clickhouse()
     assert node_guard.query("SELECT 1").strip() == "1"
+
+
+# The paced-body tooling (`helpers/cas_paced_body.py`) and the pools of `node_cut` (`configs/storage_conf_cut.xml`).
+# Where a data body goes: local staging uploads it to `blobs/` at the disk commit of the part; S3 staging uploads it to
+# `staging/` while the file is written. Arming on these prefixes keeps leases, ref logs and manifests out of reach.
+CUT_PREFIX = {"local": "/test/cas_request_cut/blobs/", "s3": "/test/cas_request_cut_s3/staging/",
+              "local_mp": "/test/cas_request_cut_mp/blobs/", "s3_mp": "/test/cas_request_cut_s3_mp/staging/"}
+CUT_POLICY = {"local": "cas_cut", "s3": "cas_cut_s3", "local_mp": "cas_cut_mp", "s3_mp": "cas_cut_s3_mp"}
+# A body of a cut case: incompressible, over the claim bound `CUT_MIN_BODY`, and over what the kernels of both ends queue
+# for a sender (about 2.3 MB were measured on loopback): a sender that is stopped must still have bytes to withhold, or
+# the proxy sees the whole body. At the default pace (256 KiB/s) it is in flight for 32 s, far longer than the few
+# seconds from the gate to the signal.
+CUT_BODY = 8 << 20
+CUT_MIN_BODY = 1 << 20
+# The merge selector takes equal parts only once there are enough of them.
+SEED_PARTS = 6
+SEED_PART = CUT_BODY // SEED_PARTS
+# A no-signal control proves that a paced body completes and no timeout is taken for a cut, so its body is small and
+# its pace is fast enough to finish in seconds, slow enough to be seen at the gate.
+CONTROL_BODY = 2 << 20
+CONTROL_SEED_PART = CONTROL_BODY // SEED_PARTS
+CONTROL_RATE = 512 << 10
+CONTROL_MIN_LEFT_S = 1
+NO_SIGNAL_TIMEOUT_S = 60
+# The multipart cases use the `*_mp` disks, whose part size is the smallest the object store accepts: a body over two
+# parts is multipart and the claim bound is a full part (parts go out in parallel and the last one is shorter).
+CUT_PART = 5 << 20
+MULTIPART_BODY = 12 << 20
+MULTIPART_SEED_PART = MULTIPART_BODY // SEED_PARTS
+
+FULL_MATRIX = os.environ.get("CAS_CUT_FULL_MATRIX") == "1"
+
+
+def matrix(default, full):
+    """The parameter list of a cut-upload test: `default` in CI, `full` when `CAS_CUT_FULL_MATRIX=1`."""
+    return full if FULL_MATRIX else default
+
+
+def create_large_body_table(instance, name, staging, replicated=False):
+    """A table whose data is one incompressible `String` column in a `Wide` part, so that a part of
+    `insert_large_body` has one body of its own."""
+    engine = "ReplicatedMergeTree('/clickhouse/tables/{}', '{{replica}}')".format(name) if replicated else "MergeTree"
+    instance.query(
+        "CREATE TABLE {} (id UInt64, payload String CODEC(NONE)) ENGINE = {} ORDER BY id "
+        "SETTINGS storage_policy = '{}', min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0, "
+        "min_bytes_for_full_part_storage = 0".format(name, engine, CUT_POLICY[staging]))
+
+
+def insert_large_body(instance, name, row_id, size=CUT_BODY):
+    """One part holding one row with `size` random bytes."""
+    instance.query("INSERT INTO {} SELECT {}, randomString({})".format(name, row_id, size),
+                   settings={"async_insert": 0}, timeout=120)
+
+
+def seed_mergeable_parts(instance, name, parts=SEED_PARTS, size=SEED_PART):
+    """Stops merges of `name` and inserts `parts` equal parts, so that the merge selector takes all of them at once
+    after `SYSTEM START MERGES`. The merged column body is `parts * size` bytes."""
+    instance.query("SYSTEM STOP MERGES {}".format(name))
+    for row_id in range(1, parts + 1):
+        insert_large_body(instance, name, row_id, size=size)
+
+
+def payload_digest(instance, name):
+    return instance.query("SELECT count(), sum(cityHash64(id, payload)) FROM {}".format(name)).strip()
+
+
+def _s3_url(pool, key):
+    return "http://s3proxy:11121/test/{}/{}".format(pool, key)
+
+
+def _s3_function(pool, key):
+    return "s3('{}', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')".format(_s3_url(pool, key))
+
+
+# The self-tests only need some bytes at the gate; the paced read of a sender that writes at full speed is slow to start.
+SELFTEST_GATE_BYTES = 64 << 10
+
+
+def test_proxy_paces_one_body(node_cut):
+    """The proxy claims one matching body and then disarms: a second matching upload passes at once, while the claimed
+    body is still being read at the armed rate. The order is read from the proxy's own records."""
+    size = 1 << 20
+    claimed_size = 8 << 20
+    rate = 256 << 10
+    control_call(cluster.proxy_url, "/config", {"trace": True, "trace_path_substring": "/test/selftest_paced/bystander"})
+    request_id = arm_paced_body(cluster.proxy_url, "/test/selftest_paced/", 512 << 10, rate_bytes_per_s=rate)
+    request = node_cut.get_query_request(
+        "INSERT INTO FUNCTION {} SELECT randomString({})".format(_s3_function("selftest_paced", "claimed.bin"), claimed_size),
+        timeout=120)
+    record = wait_body_gate(cluster.proxy_url, request_id, min_received=SELFTEST_GATE_BYTES, min_left_s=20)
+    assert record["method"] == "PUT" and record["key"] == "/test/selftest_paced/claimed.bin", record
+    assert record["content_length"] == claimed_size and record["upload_id"] is None, record
+
+    # The bystander matches the armed prefix and size: it passes only if the mode disarmed after the claim.
+    node_cut.query("INSERT INTO FUNCTION {} SELECT randomString({})".format(
+        _s3_function("selftest_paced", "bystander.bin"), size))
+
+    def bystander_done():
+        stats = _stats()
+        done = [r for r in stats["trace"] if r["method"] == "PUT" and r["path"] == "/test/selftest_paced/bystander.bin"
+                and r["t_done_mono_ms"] is not None]
+        return (done, stats) if done else None
+
+    bystander, stats = _wait_until(bystander_done, timeout=60)
+    assert len(bystander) == 1 and bystander[0]["status"] == 200, bystander
+    assert not [e for e in stats["paced_trace"] if e["event"] == "ended"], stats["paced_trace"]
+    assert {e["request_id"] for e in stats["paced_trace"]} == {request_id}, stats["paced_trace"]
+
+    release_pace(cluster.proxy_url, record)
+    ended = wait_complete(cluster.proxy_url, record, timeout_s=60)
+    assert bystander[0]["t_done_mono_ms"] < ended["t_ended_mono_ms"], \
+        "the bystander finished only after the claimed body: {} {}".format(bystander, ended)
+    request.get_answer()
+    for key, expected in (("claimed.bin", claimed_size), ("bystander.bin", size)):
+        assert node_cut.query("SELECT length(x) FROM {}".format(_s3_function("selftest_paced", key))).strip() == str(expected)
+    assert len({e["request_id"] for e in _stats()["paced_trace"]}) == 1
+
+
+def test_proxy_holds_a_get_after_its_headers(node_cut):
+    """`hold_get` sends the headers of the first `GET`, waits for the release and then sends half of the body."""
+    size = 1 << 20
+    node_cut.query("INSERT INTO FUNCTION {} SELECT randomString({})".format(_s3_function("selftest_get", "o.bin"), size))
+    control_call(cluster.proxy_url, "/config", {"hold_get": {"prefix": "/test/selftest_get/"}})
+    request = node_cut.get_query_request(
+        "SELECT length(x) FROM {} SETTINGS s3_max_get_rps = 0, s3_retry_attempts = 1".format(
+            _s3_function("selftest_get", "o.bin")), timeout=60)
+    held = _wait_until(lambda: next((h for h in _stats()["held_gets"] if h["state"] == "waiting"), None), timeout=30)
+    # The first `GET` may be a ranged read, so its body can be shorter than the object.
+    assert held["key"] == "/test/selftest_get/o.bin" and 0 < held["content_length"] <= size, held
+    assert held["t_release_mono_ms"] is None, held
+    control_call(cluster.proxy_url, "/release_get", {"id": held["id"]})
+    released = _wait_until(lambda: next((h for h in _stats()["held_gets"] if h["state"] == "truncated"), None), timeout=30)
+    assert released["t_release_mono_ms"] >= held["t_headers_mono_ms"], released
+    # The client may serve the query from another read or retry this one: the mode disarmed itself.
+    _wait_until(lambda: request.process.poll() is not None, timeout=60)
+
+
+def test_proxy_fails_one_abort(node_cut):
+    """`fail_abort` answers the first `DELETE ?uploadId=` of the key with 503 and forwards the second."""
+    key = "/test/selftest_abort/k.bin"
+    control_call(cluster.proxy_url, "/config", {"fail_abort": {"key": key, "upload_id": "u1", "remaining": 1}})
+    url = "http://s3proxy:11121{}?uploadId=u1".format(key)
+    statuses = [node_cut.exec_in_container(
+        ["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "-X", "DELETE", url]).strip() for _ in range(2)]
+    other = node_cut.exec_in_container(
+        ["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "-X", "DELETE", url.replace("u1", "u2")]).strip()
+    assert statuses[0] == "503" and statuses[1] != "503" and other != "503", (statuses, other)
+    trace = _stats()["abort_trace"]
+    assert [(r["upload_id"], r["injected"], r["status"]) for r in trace] == [("u1", True, 503), ("u1", False, int(statuses[1]))], trace
+
+
+# A client for the cut self-tests, run next to the proxy: it sends one large `PUT` as fast as the connection takes it.
+# `fin` and `rst` wait for a line on stdin and then end the process, like a server that stops its upload: the kernel
+# closes the socket with a FIN queued behind the bytes it still holds, or with an RST that drops them. `complete`
+# sends the whole body.
+PUT_CLIENT = r"""
+import os, socket, struct, sys, threading
+mode, size, key = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+sock = socket.create_connection(("127.0.0.1", 11121))
+sock.sendall(("PUT %s HTTP/1.1\r\nHost: s3proxy:11121\r\nContent-Length: %d\r\n\r\n" % (key, size)).encode())
+print("connected", flush=True)
+body = b"x" * size
+if mode == "complete":
+    sock.sendall(body)
+    print("sent", flush=True)
+    print(sock.recv(4096).split(b"\r\n")[0].decode(), flush=True)
+else:
+    threading.Thread(target=lambda: sock.sendall(body), daemon=True).start()
+    sys.stdin.readline()
+    if mode == "rst":
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    os._exit(0)
+"""
+# Over what the kernels of both ends queue for a sender (about 2.3 MB were measured), so that the sender is still
+# writing when it ends.
+SELFTEST_CUT_SIZE = 8 << 20
+
+
+def start_put_client(mode, key):
+    return subprocess.Popen(
+        cluster.base_cmd + ["exec", "-T", "s3proxy", "python3", "-c", PUT_CLIENT, mode, str(SELFTEST_CUT_SIZE), "/test/selftest_cut/" + key],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+
+def close_put_client(client):
+    client.stdin.write("close\n")
+    client.stdin.flush()
+    client.wait(timeout=30)
+
+
+@pytest.mark.parametrize("mode", matrix(["fin"], ["fin", "rst"]))
+def test_proxy_sees_a_cut_body(node_cut, mode):
+    """A sender that ends its process mid-body is seen as `peer_eof` (FIN) or `peer_reset` (RST) with fewer bytes than
+    `Content-Length`, promptly after `release_pace`. Without the release the queued bytes drain at the paced rate first
+    (measured once with a 24 MiB body: 60 s after a FIN, so the tests always release)."""
+    request_id = arm_paced_body(cluster.proxy_url, "/test/selftest_cut/", 1 << 20)
+    client = start_put_client(mode, "{}.bin".format(mode))
+    try:
+        assert client.stdout.readline().strip() == "connected"
+        record = wait_body_gate(cluster.proxy_url, request_id, min_received=SELFTEST_GATE_BYTES)
+        before_close = now_mono_ms(cluster.proxy_url)
+        close_put_client(client)
+        release_pace(cluster.proxy_url, record)
+        ended = wait_cut(cluster.proxy_url, record, 30, not_before_mono_ms=before_close)
+    finally:
+        if client.poll() is None:
+            client.kill()
+    assert record_of(cluster.proxy_url, record)["forwarded"] is False, "a short body must not be forwarded: {}".format(
+        record_of(cluster.proxy_url, record))
+    delay = (ended["t_ended_mono_ms"] - before_close) / 1000.0
+    expected = "peer_eof" if mode == "fin" else "peer_reset"
+    record_measurement("selftest_cut_" + mode, delay_s=round(delay, 1), outcome=ended["outcome"],
+                       received=ended["received"], received_at_close=record["received"])
+    assert ended["outcome"] == expected, ended
+    assert delay < 15, "a released pace must see the close quickly: {}".format(ended)
+
+
+def test_proxy_sees_a_complete_body_after_release(node_cut):
+    """The reverse control: a sender that is not cut finishes the body at full speed after `release_pace`, and
+    `wait_cut` rejects it while `wait_complete` accepts it."""
+    request_id = arm_paced_body(cluster.proxy_url, "/test/selftest_cut/", 1 << 20)
+    client = start_put_client("complete", "complete.bin")
+    try:
+        assert client.stdout.readline().strip() == "connected"
+        record = wait_body_gate(cluster.proxy_url, request_id, min_received=SELFTEST_GATE_BYTES)
+        release_pace(cluster.proxy_url, record)
+        with pytest.raises(AssertionError, match="not cut"):
+            wait_cut(cluster.proxy_url, record, 30)
+        wait_complete(cluster.proxy_url, record, 5)
+        _wait_until(lambda: record_of(cluster.proxy_url, record)["forwarded"], timeout=10)
+    finally:
+        client.kill()
+
+
+def test_wait_cut_rejects_a_cut_before_the_signal(node_cut):
+    request_id = arm_paced_body(cluster.proxy_url, "/test/selftest_cut/", 1 << 20)
+    client = start_put_client("rst", "early.bin")
+    try:
+        assert client.stdout.readline().strip() == "connected"
+        record = wait_body_gate(cluster.proxy_url, request_id, min_received=SELFTEST_GATE_BYTES)
+        close_put_client(client)
+        after_close = now_mono_ms(cluster.proxy_url)
+        release_pace(cluster.proxy_url, record)
+        with pytest.raises(AssertionError, match="before the signal"):
+            wait_cut(cluster.proxy_url, record, 30, not_before_mono_ms=after_close + 1000)
+    finally:
+        if client.poll() is None:
+            client.kill()
+
+
+def test_wait_cut_bounds_the_time_from_the_signal_statement(node_cut):
+    """The deadline counts from the clock read before the signal statement, not from when the wait starts."""
+    request_id = arm_paced_body(cluster.proxy_url, "/test/selftest_cut/", 1 << 20)
+    client = start_put_client("rst", "late.bin")
+    try:
+        assert client.stdout.readline().strip() == "connected"
+        record = wait_body_gate(cluster.proxy_url, request_id, min_received=SELFTEST_GATE_BYTES)
+        before_close = now_mono_ms(cluster.proxy_url)
+        close_put_client(client)
+        release_pace(cluster.proxy_url, record)
+        wait_cut(cluster.proxy_url, record, 30, not_before_mono_ms=before_close, signal_mono_ms=before_close)
+        with pytest.raises(AssertionError, match="after the signal statement was issued"):
+            wait_cut(cluster.proxy_url, record, 30, signal_mono_ms=before_close - 60 * 1000)
+    finally:
+        if client.poll() is None:
+            client.kill()
+
+
+def test_paced_body_claims_only_the_bodies_it_is_armed_for(node_cut):
+    """A lower bound of 0 is refused. Under the armed prefix a small `PUT`, a large `PUT` with a query (`?tagging`) and
+    a large `PUT` with `x-amz-copy-source` are not claimed; the control is that a plain large `PUT` is."""
+    with pytest.raises(AssertionError):
+        arm_paced_body(cluster.proxy_url, "/test/selftest_claim/", 0)
+    with pytest.raises(urllib.error.HTTPError):
+        control_call(cluster.proxy_url, "/config", {"paced_body": {"prefix": "/test/selftest_claim/", "min_content_length": 0}})
+    arm_paced_body(cluster.proxy_url, "/test/selftest_claim/", 1 << 20, rate_bytes_per_s=1 << 20)
+    node_cut.query("INSERT INTO FUNCTION {} SELECT randomString(1000)".format(_s3_function("selftest_claim", "small.bin")))
+    node_cut.exec_in_container(["bash", "-c", "head -c 2000000 /dev/zero > /tmp/claim_body.bin"])
+
+    def put(path, *headers):
+        # Unsigned: the store refuses it, which does not matter; the proxy decides on the request line and headers.
+        node_cut.exec_in_container(["curl", "-s", "--max-time", "60", "-o", "/dev/null", "-X", "PUT", "--data-binary", "@/tmp/claim_body.bin",
+                                    *[a for h in headers for a in ("-H", h)], "http://s3proxy:11121/test/selftest_claim/" + path])
+
+    put("tagged.bin?tagging")
+    put("copied.bin", "x-amz-copy-source: /test/selftest_claim/small.bin")
+    assert _stats()["paced_trace"] == []
+    put("plain.bin")
+    claimed = _wait_until(lambda: [r for r in paced_requests(cluster.proxy_url) if r["key"] == "/test/selftest_claim/plain.bin"],
+                          timeout=30)
+    assert claimed[0]["content_length"] == 2000000, claimed
+
+
+@pytest.mark.parametrize("staging", matrix(["local"], ["local", "s3"]))
+def test_merge_without_a_stop_completes_paced(node_cut, staging):
+    """No-signal control of a merge: the paced body is neither cut nor timed out, the merge commits and the data is
+    the sources' data."""
+    name = "ctl_merge_" + staging
+    create_large_body_table(node_cut, name, staging)
+    merge, record, sources, digest = start_paced_merge(
+        node_cut, name, staging, part_size=CONTROL_SEED_PART, rate_bytes_per_s=CONTROL_RATE, min_left_s=CONTROL_MIN_LEFT_S)
+    wait_complete(cluster.proxy_url, record, NO_SIGNAL_TIMEOUT_S)
+    _wait_until(lambda: part_names(node_cut, name, active_only=True) == [merge], timeout=NO_SIGNAL_TIMEOUT_S)
+    assert payload_digest(node_cut, name) == digest
+
+
+def test_mutation_without_a_stop_completes_paced(node_cut):
+    """No-signal control of a mutation (local staging): the paced body of the rewritten column completes, the
+    mutation finishes and the data is the mutated data."""
+    name = "ctl_mutation"
+    create_large_body_table(node_cut, name, "local")
+    source, result_part, record, original, mutated = start_paced_mutation(
+        node_cut, name, size=CONTROL_BODY, rate_bytes_per_s=CONTROL_RATE, min_left_s=CONTROL_MIN_LEFT_S)
+    wait_complete(cluster.proxy_url, record, NO_SIGNAL_TIMEOUT_S)
+    _wait_until(lambda: node_cut.query("SELECT is_done FROM system.mutations WHERE table = '{}'".format(name)).strip() == "1",
+                timeout=NO_SIGNAL_TIMEOUT_S)
+    assert payload_digest(node_cut, name) == mutated
+
+
+CUT_DISK = {"local": "disk_cas_cut", "s3": "disk_cas_cut_s3", "local_mp": "disk_cas_cut_mp", "s3_mp": "disk_cas_cut_s3_mp"}
+# An upper bound: a stopped body is cut within about a second.
+CUT_DEADLINE_S = 10
+# The cases whose signal is a synchronous statement (`DROP TABLE ... SYNC`, `DETACH TABLE ... SYNC`,
+# `KILL QUERY ... SYNC`) free the pace only after the statement has returned. That takes 5 to 6 s on the development
+# machine, so the bound leaves room for a runner that is twice as slow. The other cases cut within 1 s locally and
+# keep `CUT_DEADLINE_S`.
+SYNC_CUT_DEADLINE_S = 20
+RO_DISKS_CONFIG = "/etc/clickhouse-server/cut_ro_disks.xml"
+
+
+def list_disk_dir(instance, disk, path):
+    """Entries of `path` as the pool's read-only window lists them: a part's files are refs, not files of a local
+    directory. An absent directory lists as empty; any other error fails the test."""
+    return list_disk_dir_or_absent(instance, disk, path) or []
+
+
+def list_disk_dir_or_absent(instance, disk, path):
+    """Like `list_disk_dir`, but None for an absent directory, so that "absent" and "present and empty" differ."""
+    instance.copy_file_to_container(os.path.join(os.path.dirname(__file__), "configs", "cut_ro_disks.xml"), RO_DISKS_CONFIG)
+    out = instance.exec_in_container(
+        ["bash", "-c", "clickhouse disks -C {} --disk {} --save-logs --query {} 2>&1; true".format(
+            RO_DISKS_CONFIG, shlex.quote(disk + "_ro"), shlex.quote("list '{}'".format(path)))])
+    if "Code: 107" in out or "Code: 479" in out:
+        return None
+    assert "Code:" not in out, out
+    return out.split()
+
+
+def fsck(instance, disk):
+    """`SYSTEM CAS FSCK <disk>` as a dict of column -> value."""
+    out = instance.exec_in_container(
+        ["bash", "-c", "clickhouse client --format TSVWithNames --query {}".format(shlex.quote("SYSTEM CAS FSCK '{}'".format(disk)))]
+    ).splitlines()
+    summary = dict(zip(out[0].split("\t"), out[1].split("\t")))
+    assert "dangling" in summary, out
+    return summary
+
+
+def table_namespace(instance, name):
+    data_path = instance.query("SELECT arrayJoin(data_paths) FROM system.tables WHERE database = 'default' AND name = '{}'".format(name)).strip()
+    first = data_path.splitlines()[0]
+    return first[first.index("store/"):]
+
+
+def part_names(instance, name, active_only=False):
+    return instance.query("SELECT name FROM system.parts WHERE database = 'default' AND table = '{}'{} ORDER BY name".format(
+        name, " AND active" if active_only else "")).split()
+
+
+def assert_namespace_holds_only_parts(instance, name, staging, namespace):
+    """The table's directory lists the parts the table knows (any state) and nothing else; `detached/` and `moving/`
+    are empty. The listing has a positive control: it must show the active parts."""
+    disk = CUT_DISK[staging]
+    entries = list_disk_dir(instance, disk, namespace)
+    known = set(part_names(instance, name))
+    assert set(part_names(instance, name, active_only=True)) <= set(entries), ("the listing does not show the active parts", entries)
+    extra = {e for e in set(entries) - known - {"detached", "moving", "format_version.txt"} if not re.fullmatch(r"mutation_\d+\.txt", e)}
+    assert not extra, ("extra entries in the table namespace", sorted(extra), entries)
+    for sub in ("detached", "moving"):
+        assert list_disk_dir(instance, disk, namespace + sub) == [], sub
+    assert instance.query("SELECT count() FROM system.detached_parts WHERE database = 'default' AND table = '{}'".format(name)).strip() == "0"
+    assert fsck(instance, disk)["dangling"] == "0"
+
+
+def merges_of(instance, name):
+    return int(instance.query("SELECT count() FROM system.merges WHERE database = 'default' AND table = '{}'".format(name)))
+
+
+def timed_cut(instance, name, record, signal, rows=merges_of, deadline_s=CUT_DEADLINE_S):
+    """Runs `signal`, which may return a waiter for a statement that is still running (waited for, so the stop flag is
+    set), then releases the pace, requires the body to be cut within the deadline and the task to leave
+    its system table (`rows` counts the table's rows there, merges by default). Returns the seconds from the signal to
+    the cut (proxy clock) and to the row leaving that table, the outcome and the bytes received."""
+    t_proxy = now_mono_ms(cluster.proxy_url)
+    t_signal = time.monotonic()
+    waiter = signal()
+    statement = waiter(STATEMENT_RETURN_S) if callable(waiter) else None
+    release_pace(cluster.proxy_url, record)
+    ended = wait_cut(cluster.proxy_url, record, deadline_s, not_before_mono_ms=t_proxy, signal_mono_ms=t_proxy)
+    _wait_until(lambda: rows(instance, name) == 0, timeout=deadline_s)
+    result = ((ended["t_ended_mono_ms"] - t_proxy) / 1000.0, time.monotonic() - t_signal, ended["outcome"], ended["received"])
+    record_measurement(name, cut_s=round(result[0], 1), row_gone_s=round(result[1], 1), outcome=result[2], received=result[3],
+                       statement_s=None if statement is None else round(statement[0], 1))
+    return result
+
+
+def record_measurement(case, **values):
+    """Logs a measurement for the reader of a run."""
+    logging.info("MEASURED %s %s", case, values)
+
+
+def part_blocks(part):
+    """(min block, max block) of a part name such as `all_0_4_1`."""
+    fields = part.split("_")
+    return int(fields[1]), int(fields[2])
+
+
+def start_paced_merge(instance, name, staging, part_size=SEED_PART, min_body=CUT_MIN_BODY,
+                      rate_bytes_per_s=DEFAULT_RATE_BYTES_PER_S, min_left_s=5):
+    """Seeds mergeable parts, arms the proxy, starts the merge and waits at the gate. Returns the result part name,
+    the gate record, the source part names and the data digest. The selector may leave the newest part out of the
+    range (a replicated table does), so the range is read from `system.merges` and checked against the sources."""
+    seed_mergeable_parts(instance, name, size=part_size)
+    sources = part_names(instance, name, active_only=True)
+    digest = payload_digest(instance, name)
+    request_id = arm_paced_body(cluster.proxy_url, CUT_PREFIX[staging], min_body, rate_bytes_per_s)
+    instance.query("SYSTEM START MERGES {}".format(name))
+    merge = _wait_until(lambda: instance.query("SELECT result_part_name FROM system.merges WHERE table = '{}'".format(name)).strip(),
+                        timeout=60)
+    record = wait_body_gate(cluster.proxy_url, request_id, min_left_s=min_left_s)
+    assert merges_of(instance, name) == 1
+    first, last = part_blocks(merge)
+    lowest = min(part_blocks(source)[0] for source in sources)
+    highest = max(part_blocks(source)[1] for source in sources)
+    assert lowest <= first and last <= highest, (merge, sources)
+    assert last > first, merge
+    if not instance.query("SELECT engine FROM system.tables WHERE database = 'default' AND name = '{}'".format(name)).startswith("Replicated"):
+        # A plain table merges every source: the result is deterministic.
+        assert merge == "all_{}_{}_1".format(lowest, highest), (merge, sources)
+    return merge, record, sources, digest
+
+
+def merge_result_active(instance, name, merge):
+    """A part that covers `merge` is active: the merge completed, or was followed by a wider one."""
+    first, last = part_blocks(merge)
+    return int(instance.query("SELECT count() FROM system.parts WHERE database = 'default' AND table = '{}' AND active "
+                              "AND min_block_number <= {} AND max_block_number >= {}".format(name, first, last))) == 1
+
+
+def queue_entry(instance, name):
+    return instance.query("SELECT node_name, num_tries FROM system.replication_queue WHERE database = 'default' AND table = '{}' "
+                          "AND type = 'MERGE_PARTS'".format(name)).strip()
+
+
+@pytest.mark.parametrize("engine, staging", matrix(
+    [("mergetree", "local"), ("replicated", "s3")],
+    [("mergetree", "local"), ("mergetree", "s3"), ("replicated", "local"), ("replicated", "s3")]))
+def test_stop_merges_cuts_the_merge_upload(node_cut, engine, staging):
+    name = "stop_{}_{}".format(engine, staging)
+    replicated = engine == "replicated"
+    create_large_body_table(node_cut, name, staging, replicated)
+    merge, record, sources, digest = start_paced_merge(node_cut, name, staging)
+    queue = queue_entry(node_cut, name) if replicated else None
+    assert not replicated or queue, "no MERGE_PARTS entry while the merge runs"
+    timed_cut(node_cut, name, record, lambda: node_cut.query("SYSTEM STOP MERGES {}".format(name)))
+    # While the stop holds: no merge starts, the queue entry is the same and was not tried again.
+    assert_quiet(node_cut, name)
+    assert part_names(node_cut, name, active_only=True) == sources
+    assert payload_digest(node_cut, name) == digest
+    if replicated:
+        assert queue_entry(node_cut, name) == queue, (queue, queue_entry(node_cut, name))
+        record_measurement("stop_" + engine + "_" + staging + "_queue", before=queue, held=queue_entry(node_cut, name))
+    namespace = table_namespace(node_cut, name)
+    assert_namespace_holds_only_parts(node_cut, name, staging, namespace)
+    node_cut.query("SYSTEM START MERGES {}".format(name))
+    _wait_until(lambda: merge_result_active(node_cut, name, merge), timeout=120, describe=lambda: part_names(node_cut, name))
+    assert payload_digest(node_cut, name) == digest
+    assert_namespace_holds_only_parts(node_cut, name, staging, namespace)
+
+
+MUTATION_SQL = "ALTER TABLE {} UPDATE payload = reverse(payload) WHERE 1"
+MUTATED_DIGEST_SQL = "SELECT count(), sum(cityHash64(id, reverse(payload))) FROM {}"
+# How long a stopped task must stay unselected. The full matrix keeps the 10 s that match the idle sleep of a
+# background assignee; the default set waits half of it.
+QUIET_S = 10 if FULL_MATRIX else 5
+# A statement that waits for the cut task: measured at 0.2 to 0.6 s, so this bound has a wide margin.
+STATEMENT_RETURN_S = 60
+
+
+def start_paced_mutation(instance, name, staging="local", size=CUT_BODY, rate_bytes_per_s=DEFAULT_RATE_BYTES_PER_S,
+                         min_left_s=5):
+    """One part with one large body, a mutation that rewrites it, the proxy armed, the mutation at the gate. Returns
+    the part name, the gate record, the digest of the original data and the digest the mutation produces."""
+    insert_large_body(instance, name, 1, size=size)
+    source = part_names(instance, name, active_only=True)
+    assert len(source) == 1, source
+    original = payload_digest(instance, name)
+    mutated = instance.query(MUTATED_DIGEST_SQL.format(name)).strip()
+    request_id = arm_paced_body(cluster.proxy_url, CUT_PREFIX[staging], CUT_MIN_BODY, rate_bytes_per_s)
+    instance.query(MUTATION_SQL.format(name), settings={"mutations_sync": 0})
+    probe = "SELECT result_part_name FROM system.merges WHERE database = 'default' AND table = '{}' AND is_mutation".format(name)
+    result_part = _wait_until(lambda: instance.query(probe).strip(), timeout=60)
+    assert result_part.startswith(source[0] + "_"), (source, result_part)
+    record = wait_body_gate(cluster.proxy_url, request_id, min_left_s=min_left_s)
+    assert merges_of(instance, name) == 1
+    return source[0], result_part, record, original, mutated
+
+
+def assert_quiet(instance, name, rows=merges_of):
+    """No task of the table starts while the stop or the kill holds. `rows` counts the table's rows in the system
+    table of the task."""
+    for _ in range(2 * QUIET_S):
+        assert rows(instance, name) == 0
+        time.sleep(0.5)
+
+
+# Threads of `in_thread`; `clean_state` joins them before the tables are dropped.
+RUNNING_STATEMENTS = []
+
+
+def in_thread(statement):
+    """Runs `statement` in a thread. Returns a function that waits for it and returns the seconds it took."""
+    outcome = {}
+
+    def run():
+        begin = time.monotonic()
+        try:
+            statement()
+        except Exception as error:  # reported by the waiter, in the test's thread
+            outcome["error"] = error
+        outcome["seconds"] = time.monotonic() - begin
+
+    thread = threading.Thread(target=run, daemon=True)
+    RUNNING_STATEMENTS.append(thread)
+    thread.start()
+
+    def wait(timeout_s):
+        thread.join(timeout_s)
+        assert not thread.is_alive(), "the statement did not return within {} s".format(timeout_s)
+        assert "error" not in outcome, outcome["error"]
+        return (outcome["seconds"],)
+
+    return wait
+
+
+def mutation_rows(instance, name):
+    return int(instance.query("SELECT count() FROM system.mutations WHERE database = 'default' AND table = '{}'".format(name)))
+
+
+def test_stop_then_start_resumes_a_registered_mutation(node_cut):
+    name = "stop_mutation_local"
+    create_large_body_table(node_cut, name, "local")
+    source, result_part, record, original, mutated = start_paced_mutation(node_cut, name)
+    timed_cut(node_cut, name, record, lambda: node_cut.query("SYSTEM STOP MERGES {}".format(name)))
+    assert_quiet(node_cut, name)
+    assert part_names(node_cut, name, active_only=True) == [source]
+    assert payload_digest(node_cut, name) == original
+    assert node_cut.query("SELECT is_done FROM system.mutations WHERE table = '{}'".format(name)).strip() == "0"
+    namespace = table_namespace(node_cut, name)
+    assert_namespace_holds_only_parts(node_cut, name, "local", namespace)
+    node_cut.query("SYSTEM START MERGES {}".format(name))
+    _wait_until(lambda: node_cut.query("SELECT is_done FROM system.mutations WHERE table = '{}'".format(name)).strip() == "1",
+                timeout=120)
+    assert part_names(node_cut, name, active_only=True) == [result_part]
+    assert payload_digest(node_cut, name) == mutated
+    assert_namespace_holds_only_parts(node_cut, name, "local", namespace)
+
+
+@pytest.mark.parametrize("engine, staging", matrix(
+    [("replicated", "local")],
+    [("mergetree", "local"), ("replicated", "local"), ("mergetree", "s3"), ("replicated", "s3")]))
+def test_kill_mutation_cuts_the_upload(node_cut, engine, staging):
+    name = "kill_mutation_{}_{}".format(engine, staging)
+    replicated = engine == "replicated"
+    create_large_body_table(node_cut, name, staging, replicated)
+    source, result_part, record, original, mutated = start_paced_mutation(node_cut, name, staging)
+    kill = "KILL MUTATION WHERE database = 'default' AND table = '{}'".format(name)
+    timed_cut(node_cut, name, record, lambda: node_cut.query(kill))
+    _wait_until(lambda: mutation_rows(node_cut, name) == 0, timeout=60)
+    if replicated:
+        # The entry that survives the kill runs once more with no command left, which shows as a merge row, so the
+        # quiet period starts when it has left the queue.
+        _wait_until(lambda: node_cut.query("SELECT count() FROM system.replication_queue WHERE database = 'default' "
+                                           "AND table = '{}' AND type = 'MUTATE_PART'".format(name)).strip() == "0", timeout=60,
+                    describe=lambda: node_cut.query("SELECT * FROM system.replication_queue WHERE table = '{}' FORMAT Vertical".format(name)))
+    assert_quiet(node_cut, name)
+    active = part_names(node_cut, name, active_only=True)
+    # A replicated entry that survives the kill runs again with no command left and may leave the part one data
+    # version higher with the same data: the digest is the check, the name is recorded.
+    assert active == [source] or (replicated and len(active) == 1 and active[0].startswith(source + "_")), active
+    record_measurement(name + "_part", source=source, active=active)
+    assert payload_digest(node_cut, name) == original
+    assert_namespace_holds_only_parts(node_cut, name, staging, table_namespace(node_cut, name))
+
+
+def store_request(method, key, query=""):
+    """A hand-signed (SigV4) request sent to the object store directly, not through the proxy. `key` is a proxy path
+    such as `/test/<pool>/blobs/<name>`. Returns `(status, body)`; an error status is returned, not raised."""
+    bucket, _, object_key = key.lstrip("/").partition("/")
+    host = "{}:{}".format(cluster.rustfs_ip, cluster.rustfs_port)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    amz_date, date = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
+    payload_hash = hashlib.sha256(b"").hexdigest()
+    path = "/" + bucket + ("/" + urllib.parse.quote(object_key, safe="/-_.~") if object_key and not query else "")
+    headers = "host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n".format(host, payload_hash, amz_date)
+    signed = "host;x-amz-content-sha256;x-amz-date"
+    canonical = "\n".join([method, path, query, headers, signed, payload_hash])
+    scope = "{}/us-east-1/s3/aws4_request".format(date)
+    to_sign = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope, hashlib.sha256(canonical.encode()).hexdigest()])
+
+    def mac(key_bytes, message):
+        return hmac.new(key_bytes, message.encode(), hashlib.sha256).digest()
+
+    signing_key = mac(mac(mac(mac(("AWS4" + cluster.rustfs_secret_key).encode(), date), "us-east-1"), "s3"), "aws4_request")
+    request = urllib.request.Request("http://{}{}{}".format(host, path, "?" + query if query else ""), method=method, headers={
+        "x-amz-date": amz_date, "x-amz-content-sha256": payload_hash,
+        "Authorization": "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}".format(
+            cluster.rustfs_access_key, scope, signed, hmac.new(signing_key, to_sign.encode(), hashlib.sha256).hexdigest())})
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as error:
+        return error.code, error.read()
+
+
+def open_multipart_uploads(key):
+    """`(key, upload id)` of every multipart upload the store lists for `key` (a proxy path), by a signed
+    `ListMultipartUploads`. An error status fails the test."""
+    bucket, _, object_key = key.lstrip("/").partition("/")
+    status, body = store_request("GET", "/" + bucket, "prefix={}&uploads=".format(urllib.parse.quote(object_key, safe="-_.~")))
+    assert status == 200, "ListMultipartUploads answered {}: {}".format(status, body[:300])
+    uploads = []
+    for upload in ElementTree.fromstring(body).iter():
+        if upload.tag.rpartition("}")[2] == "Upload":
+            fields = {child.tag.rpartition("}")[2]: child.text for child in upload}
+            uploads.append((fields["Key"], fields["UploadId"]))
+    return uploads
+
+
+def arm_failed_abort(record):
+    """The proxy answers the first abort of the claimed multipart upload with 503 and forwards the retry. The listing
+    must show the upload now: that is the control for the listing that later shows it gone."""
+    assert record["upload_id"], "the claimed body is not a part of a multipart upload: {}".format(record)
+    object_key = record["key"].partition("/")[2].partition("/")[2]
+    assert (object_key, record["upload_id"]) in open_multipart_uploads(record["key"]), record
+    control_call(cluster.proxy_url, "/config", {"fail_abort": {"key": record["key"], "upload_id": record["upload_id"], "remaining": 1}})
+
+
+def assert_abort_retried_and_gone(record):
+    """The abort `DELETE` of the upload failed once (injected 503) and succeeded on retry, and the store no longer
+    lists the upload."""
+    def attempts():
+        trace = [r for r in _stats()["abort_trace"] if r["key"] == record["key"] and r["upload_id"] == record["upload_id"]]
+        # The proxy records a `DELETE` before it forwards it, so the retry's status is set a moment later.
+        return trace if len(trace) >= 2 and trace[1]["status"] is not None else None
+
+    trace = _wait_until(attempts, timeout=30, describe=lambda: _stats()["abort_trace"])
+    assert [(r["injected"], r["status"]) for r in trace][0] == (True, 503), trace
+    assert not trace[1]["injected"] and 200 <= trace[1]["status"] < 300, trace
+    _wait_until(lambda: not open_multipart_uploads(record["key"]), timeout=30, describe=lambda: open_multipart_uploads(record["key"]))
+    assert not any(upload_id == record["upload_id"] for _, upload_id in open_multipart_uploads(record["key"]))
+
+
+def test_killed_insert_retries_the_multipart_abort(node_cut):
+    name = "abort_insert"
+    create_large_body_table(node_cut, name, "local_mp")
+    insert_large_body(node_cut, name, 0, size=1 << 20)
+    digest = payload_digest(node_cut, name)
+    sources = part_names(node_cut, name, active_only=True)
+    request_id = arm_paced_body(cluster.proxy_url, CUT_PREFIX["local_mp"], CUT_PART)
+    query_id = name + "_insert"
+    request = node_cut.get_query_request(
+        "INSERT INTO {} SELECT 1, randomString({})".format(name, MULTIPART_BODY), query_id=query_id,
+        settings={"async_insert": 0}, timeout=NO_SIGNAL_TIMEOUT_S)
+    record = wait_body_gate(cluster.proxy_url, request_id, min_received=SELFTEST_GATE_BYTES)
+    assert node_cut.query("SELECT count() FROM system.processes WHERE query_id = '{}'".format(query_id)).strip() == "1"
+    arm_failed_abort(record)
+    t_proxy = now_mono_ms(cluster.proxy_url)
+    node_cut.http_query("KILL QUERY WHERE query_id = '{}' SYNC".format(query_id), timeout=STATEMENT_RETURN_S)
+    release_pace(cluster.proxy_url, record)
+    wait_cut(cluster.proxy_url, record, SYNC_CUT_DEADLINE_S, not_before_mono_ms=t_proxy, signal_mono_ms=t_proxy)
+    assert_abort_retried_and_gone(record)
+    _wait_until(lambda: request.process.poll() is not None, timeout=60)
+    assert part_names(node_cut, name, active_only=True) == sources
+    assert payload_digest(node_cut, name) == digest
+
+
+def test_stopped_merge_retries_the_multipart_abort(node_cut):
+    name = "abort_merge"
+    create_large_body_table(node_cut, name, "s3_mp")
+    # The merged body is over two parts of the `*_mp` disk, so it goes out as a multipart upload.
+    merge, record, sources, digest = start_paced_merge(node_cut, name, "s3_mp", part_size=MULTIPART_SEED_PART, min_body=CUT_PART)
+    arm_failed_abort(record)
+    timed_cut(node_cut, name, record, lambda: node_cut.query("SYSTEM STOP MERGES {}".format(name)))
+    assert_abort_retried_and_gone(record)
+    assert part_names(node_cut, name, active_only=True) == sources
+    assert payload_digest(node_cut, name) == digest
+
+
+def queue_state(instance, name, result_part):
+    """The one queue entry that creates `result_part`, as a dict of the columns that a failure changes."""
+    rows = instance.query(
+        "SELECT is_currently_executing, num_tries, num_postponed, last_exception, postpone_reason FROM system.replication_queue "
+        "WHERE database = 'default' AND table = '{}' AND type = 'MERGE_PARTS' AND new_part_name = '{}' FORMAT JSONEachRow".format(
+            name, result_part)).splitlines()
+    assert len(rows) == 1, rows
+    return json.loads(rows[0])
+
+
+def test_merge_stopped_during_a_failing_read_ends_aborted(node_cut):
+    """A source read that is held after its headers and then truncated fails while the merge is already stopped. The
+    cancellation must win over the read error. The check that carries this is `last_exception`: it must be empty or
+    the cancellation. `num_tries` unchanged is only the no-backoff half and holds with the read error too.
+
+    What the trace does not prove: that the held `GET` is a read of this merge. The proxy is armed after the table is
+    filled and its digest read, and nothing else reads that prefix then, so the first `GET` under `blobs/` after
+    `SYSTEM START MERGES` can only be the merge's; the key is not mapped to a source part."""
+    name = "read_order"
+    create_large_body_table(node_cut, name, "local", replicated=True)
+    seed_mergeable_parts(node_cut, name)
+    sources = part_names(node_cut, name, active_only=True)
+    digest = payload_digest(node_cut, name)
+    control_call(cluster.proxy_url, "/config", {"hold_get": {"prefix": CUT_PREFIX["local"]}})
+    node_cut.query("SYSTEM START MERGES {}".format(name))
+    held = _wait_until(lambda: next((h for h in _stats()["held_gets"] if h["state"] == "waiting"), None), timeout=60)
+    assert held["key"].startswith(CUT_PREFIX["local"]), held
+    result_part = _wait_until(lambda: node_cut.query("SELECT result_part_name FROM system.merges WHERE table = '{}'".format(name)).strip(),
+                              timeout=60)
+    assert merges_of(node_cut, name) == 1
+    before = queue_state(node_cut, name, result_part)
+    assert before["is_currently_executing"] == 1, before
+    node_cut.query("SYSTEM STOP MERGES {}".format(name))
+    control_call(cluster.proxy_url, "/release_get", {"id": held["id"]})
+    _wait_until(lambda: merges_of(node_cut, name) == 0, timeout=CUT_DEADLINE_S)
+    # The entry records the outcome of the attempt when the executing flag drops.
+    after = _wait_until(lambda: (lambda state: state if state["is_currently_executing"] == 0 else None)(queue_state(node_cut, name, result_part)),
+                        timeout=CUT_DEADLINE_S)
+    record_measurement("read_order_queue", before=before, after=after, held=held)
+    assert after["last_exception"] == "" or "Cancelled merging parts" in after["last_exception"], str(after)[:400]
+    assert after["num_tries"] == before["num_tries"], (before, after)
+    assert part_names(node_cut, name, active_only=True) == sources
+    assert payload_digest(node_cut, name) == digest
+
+
+@pytest.mark.parametrize("staging", matrix(["local"], ["local", "s3"]))
+def test_drop_table_cuts_the_merge_upload(node_cut, staging):
+    name = "drop_" + staging
+    create_large_body_table(node_cut, name, staging)
+    merge, record, sources, digest = start_paced_merge(node_cut, name, staging)
+    namespace = table_namespace(node_cut, name)
+    timed_cut(node_cut, name, record, lambda: in_thread(lambda: node_cut.query("DROP TABLE {} SYNC".format(name))), deadline_s=SYNC_CUT_DEADLINE_S)
+    assert_dropped_and_clean(node_cut, name, staging, namespace)
+
+
+def test_detach_table_cuts_the_merge_upload(node_cut):
+    name = "detach_replicated_local"
+    create_large_body_table(node_cut, name, "local", replicated=True)
+    merge, record, sources, digest = start_paced_merge(node_cut, name, "local")
+    namespace = table_namespace(node_cut, name)
+    timed_cut(node_cut, name, record, lambda: in_thread(lambda: node_cut.query("DETACH TABLE {} SYNC".format(name))), deadline_s=SYNC_CUT_DEADLINE_S)
+    assert node_cut.query("SELECT count() FROM system.tables WHERE database = 'default' AND name = '{}'".format(name)).strip() == "0"
+    node_cut.query("ATTACH TABLE {}".format(name))
+    assert payload_digest(node_cut, name) == digest
+    _wait_until(lambda: merge_result_active(node_cut, name, merge), timeout=180, describe=lambda: part_names(node_cut, name))
+    assert payload_digest(node_cut, name) == digest
+    assert_namespace_holds_only_parts(node_cut, name, "local", namespace)
+
+
+@pytest.mark.parametrize("task, staging", matrix(
+    [("merge", "local"), ("mutation", "s3")],
+    [("merge", "local"), ("merge", "s3"), ("mutation", "local"), ("mutation", "s3")]))
+def test_sigterm_during_a_background_task_upload_is_orderly(node_cut, task, staging):
+    """One SIGTERM to the exact server PID while a background merge or mutation sends its paced body, with no client
+    connected. The process must exit by itself within 30 s; the task finishes after the restart."""
+    name = "sigterm_{}_{}".format(task, staging)
+    create_large_body_table(node_cut, name, staging)
+    if task == "merge":
+        target, record, _, digest = start_paced_merge(node_cut, name, staging)
+        expected_digest = digest
+    else:
+        source, target, record, digest, expected_digest = start_paced_mutation(node_cut, name, staging)
+    sigterm_and_restart(node_cut, "sigterm_{}_{}".format(task, staging), record)
+    if task == "merge":
+        _wait_until(lambda: merge_result_active(node_cut, name, target), timeout=180, describe=lambda: part_names(node_cut, name))
+        assert payload_digest(node_cut, name) == expected_digest
+    else:
+        _wait_until(lambda: node_cut.query("SELECT is_done FROM system.mutations WHERE table = '{}'".format(name)).strip() == "1",
+                    timeout=180)
+        assert part_names(node_cut, name, active_only=True) == [target]
+        assert payload_digest(node_cut, name) == expected_digest
+
+
+# Fetches and moves onto the pool. A fetch is a byte fetch from `node_src` (local disk, so the sender offers no relink)
+# into a replica on a CAS pool; a move is a TTL move from the local volume to the CAS volume of `cas_move`. Nothing
+# paces either one except the proxy.
+MOVE_POLICY = {"local": "cas_move", "s3": "cas_move_s3"}
+# The cold volumes do not take a part at insert (`perform_ttl_move_on_insert` 0), so rows that are already expired
+# still land on the local volume and only the move task takes them away.
+MOVE_TTL_S = 3
+WIDE_SETTINGS = "min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0, min_bytes_for_full_part_storage = 0"
+
+
+def fetches_of(instance, name):
+    return int(instance.query("SELECT count() FROM system.replicated_fetches WHERE database = 'default' AND table = '{}'".format(name)))
+
+
+def moves_of(instance, name):
+    return int(instance.query("SELECT count() FROM system.moves WHERE database = 'default' AND table = '{}'".format(name)))
+
+
+def assert_cas_namespace(instance, staging, namespace, parts):
+    """The table's directory on the pool lists exactly `parts` (the part refs, in any state) and nothing else, so no
+    `tmp-fetch_` ref is left; `detached/` and `moving/` are empty and the pool has no dangling blob. A call with the
+    part present is the positive control of the listing."""
+    disk = CUT_DISK[staging]
+    entries = list_disk_dir(instance, disk, namespace)
+    listed = sorted(set(entries) - {"detached", "moving", "format_version.txt"})
+    assert listed == sorted(parts), ("the table namespace lists other entries than the parts", listed, entries)
+    for sub in ("detached", "moving"):
+        assert list_disk_dir(instance, disk, namespace + sub) == [], sub
+    assert fsck(instance, disk)["dangling"] == "0"
+
+
+def start_paced_fetch(source, receiver, name, staging, size=CUT_BODY, rate_bytes_per_s=DEFAULT_RATE_BYTES_PER_S, min_left_s=5):
+    """A replica on the `staging` pool of `receiver` with fetches stopped, one large part inserted on `source`, the
+    proxy armed, fetches started and the fetch waited for at the gate. Returns the part name, the gate record and the
+    data digest."""
+    ddl = ("CREATE TABLE {} (id UInt64, payload String CODEC(NONE)) ENGINE = ReplicatedMergeTree('/clickhouse/tables/{}', "
+           "'{{replica}}') ORDER BY id SETTINGS {}")
+    source.query(ddl.format(name, name, WIDE_SETTINGS))
+    receiver.query(ddl.format(name, name, WIDE_SETTINGS + ", storage_policy = '{}'".format(CUT_POLICY[staging])))
+    receiver.query("SYSTEM STOP FETCHES {}".format(name))
+    insert_large_body(source, name, 1, size=size)
+    part = part_names(source, name, active_only=True)[0]
+    digest = payload_digest(source, name)
+    request_id = arm_paced_body(cluster.proxy_url, CUT_PREFIX[staging], CUT_MIN_BODY, rate_bytes_per_s)
+    receiver.query("SYSTEM START FETCHES {}".format(name))
+    _wait_until(lambda: fetches_of(receiver, name) == 1, timeout=60, describe=lambda: part_names(receiver, name))
+    record = wait_body_gate(cluster.proxy_url, request_id, min_left_s=min_left_s)
+    assert fetches_of(receiver, name) == 1
+    return part, record, digest
+
+
+def assert_fetch_completes(source, receiver, name, staging, part, digest):
+    _wait_until(lambda: part_names(receiver, name, active_only=True) == [part], timeout=120,
+                describe=lambda: part_names(receiver, name))
+    assert payload_digest(receiver, name) == digest
+    assert payload_digest(source, name) == digest
+    assert_cas_namespace(receiver, staging, table_namespace(receiver, name), [part])
+
+
+@pytest.mark.parametrize("staging", matrix(["s3"], ["local", "s3"]))
+def test_fetch_without_a_stop_completes_paced(node_cut, node_src, staging):
+    """No-signal control of a fetch: the paced body is neither cut nor timed out and the part arrives whole."""
+    name = "ctl_fetch_" + staging
+    part, record, digest = start_paced_fetch(
+        node_src, node_cut, name, staging, size=CONTROL_BODY, rate_bytes_per_s=CONTROL_RATE, min_left_s=CONTROL_MIN_LEFT_S)
+    # The part directory exists on the pool only as a ref after the publish, so at the gate the listing is non-empty
+    # but holds no part: the absence assertions of `assert_cas_namespace` prove "no published temporary part" only.
+    in_flight = list_disk_dir(node_cut, CUT_DISK[staging], table_namespace(node_cut, name))
+    assert in_flight == ["format_version.txt"], in_flight
+    wait_complete(cluster.proxy_url, record, NO_SIGNAL_TIMEOUT_S)
+    assert_fetch_completes(node_src, node_cut, name, staging, part, digest)
+
+
+@pytest.mark.parametrize("staging", ["local", "s3"])
+def test_stop_fetches_cuts_the_fetch_upload(node_cut, node_src, staging):
+    name = "stop_fetch_" + staging
+    part, record, digest = start_paced_fetch(node_src, node_cut, name, staging)
+    timed_cut(node_cut, name, record, lambda: node_cut.query("SYSTEM STOP FETCHES {}".format(name)), rows=fetches_of)
+    # While the stop holds: no fetch starts and no part appears.
+    assert_quiet(node_cut, name, fetches_of)
+    assert part_names(node_cut, name) == []
+    assert part_names(node_src, name, active_only=True) == [part]
+    assert payload_digest(node_src, name) == digest
+    namespace = table_namespace(node_cut, name)
+    assert_cas_namespace(node_cut, staging, namespace, [])
+    node_cut.query("SYSTEM START FETCHES {}".format(name))
+    assert_fetch_completes(node_src, node_cut, name, staging, part, digest)
+
+
+@pytest.mark.parametrize("staging", matrix(["local"], ["local", "s3"]))
+def test_drop_table_cuts_the_fetch_upload(node_cut, node_src, staging):
+    name = "drop_fetch_" + staging
+    part, record, digest = start_paced_fetch(node_src, node_cut, name, staging)
+    namespace = table_namespace(node_cut, name)
+    timed_cut(node_cut, name, record, lambda: in_thread(lambda: node_cut.query("DROP TABLE {} SYNC".format(name))), rows=fetches_of, deadline_s=SYNC_CUT_DEADLINE_S)
+    assert_dropped_and_clean(node_cut, name, staging, namespace)
+    assert part_names(node_src, name, active_only=True) == [part]
+    assert payload_digest(node_src, name) == digest
+
+
+def assert_dropped_and_clean(instance, name, staging, namespace):
+    """The table is gone, the pool has no dangling blob and the table's namespace on it is absent or empty."""
+    assert instance.query("SELECT count() FROM system.tables WHERE database = 'default' AND name = '{}'".format(name)).strip() == "0"
+    assert fsck(instance, CUT_DISK[staging])["dangling"] == "0"
+    entries = list_disk_dir_or_absent(instance, CUT_DISK[staging], namespace)
+    record_measurement("drop_" + name + "_namespace_after", entries=entries)
+    assert entries in (None, []), "the dropped table's namespace still lists {}".format(entries)
+
+
+def seed_ttl_move(instance, name, staging, size=CUT_BODY):
+    """A table whose one large part sits on the local volume with its move TTL expired and moves stopped, so that
+    `SYSTEM START MOVES` is what starts the move."""
+    instance.query(
+        "CREATE TABLE {} (id UInt64, payload String CODEC(NONE), d DateTime) ENGINE = MergeTree ORDER BY id "
+        "TTL d + toIntervalSecond({}) TO VOLUME 'cold' SETTINGS storage_policy = '{}', {}".format(
+            name, MOVE_TTL_S, MOVE_POLICY[staging], WIDE_SETTINGS))
+    instance.query("SYSTEM STOP MOVES {}".format(name))
+    instance.query("INSERT INTO {} SELECT 1, randomString({}), now() - toIntervalHour(1)".format(name, size),
+                   settings={"async_insert": 0}, timeout=120)
+    assert part_disks(instance, name) == ["default"]
+
+
+def part_disks(instance, name):
+    return instance.query("SELECT disk_name FROM system.parts WHERE database = 'default' AND table = '{}' AND active".format(name)).split()
+
+
+def start_paced_move(instance, name, staging, size=CUT_BODY, rate_bytes_per_s=DEFAULT_RATE_BYTES_PER_S, min_left_s=5):
+    """Returns the part name, the gate record and the data digest of a move that is going out at the gate."""
+    seed_ttl_move(instance, name, staging, size=size)
+    part = part_names(instance, name, active_only=True)[0]
+    digest = payload_digest(instance, name)
+    request_id = arm_paced_body(cluster.proxy_url, CUT_PREFIX[staging], CUT_MIN_BODY, rate_bytes_per_s)
+    instance.query("SYSTEM START MOVES {}".format(name))
+    _wait_until(lambda: moves_of(instance, name) == 1, timeout=60, describe=lambda: part_disks(instance, name))
+    record = wait_body_gate(cluster.proxy_url, request_id, min_left_s=min_left_s)
+    assert moves_of(instance, name) == 1
+    return part, record, digest
+
+
+def assert_move_completes(instance, name, staging, part, digest):
+    _wait_until(lambda: part_disks(instance, name) == [CUT_DISK[staging]], timeout=120, describe=lambda: part_disks(instance, name))
+    assert part_names(instance, name, active_only=True) == [part]
+    assert payload_digest(instance, name) == digest
+    assert_cas_namespace(instance, staging, table_namespace(instance, name), [part])
+
+
+@pytest.mark.parametrize("staging", matrix(["s3"], ["local", "s3"]))
+def test_move_without_a_stop_completes_paced(node_cut, staging):
+    """No-signal control of a policy move: the paced body is neither cut nor timed out and the part is on the pool."""
+    name = "ctl_move_" + staging
+    part, record, digest = start_paced_move(
+        node_cut, name, staging, size=CONTROL_BODY, rate_bytes_per_s=CONTROL_RATE, min_left_s=CONTROL_MIN_LEFT_S)
+    wait_complete(cluster.proxy_url, record, NO_SIGNAL_TIMEOUT_S)
+    assert_move_completes(node_cut, name, staging, part, digest)
+
+
+@pytest.mark.parametrize("staging", ["local", "s3"])
+def test_stop_moves_cuts_the_move_upload(node_cut, staging):
+    name = "stop_move_" + staging
+    part, record, digest = start_paced_move(node_cut, name, staging)
+    timed_cut(node_cut, name, record, lambda: node_cut.query("SYSTEM STOP MOVES {}".format(name)), rows=moves_of)
+    assert_quiet(node_cut, name, moves_of)
+    assert part_disks(node_cut, name) == ["default"]
+    assert part_names(node_cut, name, active_only=True) == [part]
+    assert payload_digest(node_cut, name) == digest
+    assert_cas_namespace(node_cut, staging, table_namespace(node_cut, name), [])
+    # The TTL rule selects the part again once moves are allowed.
+    node_cut.query("SYSTEM START MOVES {}".format(name))
+    assert_move_completes(node_cut, name, staging, part, digest)
+
+
+@pytest.mark.parametrize("staging", matrix(["s3"], ["local", "s3"]))
+def test_drop_table_cuts_the_move_upload(node_cut, staging):
+    name = "drop_move_" + staging
+    part, record, digest = start_paced_move(node_cut, name, staging)
+    namespace = table_namespace(node_cut, name)
+    timed_cut(node_cut, name, record, lambda: in_thread(lambda: node_cut.query("DROP TABLE {} SYNC".format(name))), rows=moves_of, deadline_s=SYNC_CUT_DEADLINE_S)
+    assert_dropped_and_clean(node_cut, name, staging, namespace)
+
+
+def sigterm_and_restart(instance, case, record):
+    """`sigterm_orderly` while the claimed body `record` is going out, with no client connected. The pace is released
+    after the exit: the dead process closed the connection whatever the product did, so this checks that the body did
+    not complete, not how fast it was cut. The server is started again before the function returns."""
+    t_proxy = now_mono_ms(cluster.proxy_url)
+
+    def body_did_not_complete(exited):
+        release_pace(cluster.proxy_url, record)
+        wait_cut(cluster.proxy_url, record, CUT_DEADLINE_S, not_before_mono_ms=t_proxy)
+        ended = record_of(cluster.proxy_url, record)
+        record_measurement(case, exit_s=round(exited, 1), cut_s=round((ended["t_ended_mono_ms"] - t_proxy) / 1000.0, 1),
+                           outcome=ended["outcome"])
+
+    try:
+        sigterm_orderly(instance, after_exit=body_did_not_complete)
+    finally:
+        instance.start_clickhouse()
+
+
+@pytest.mark.parametrize("staging", matrix(["local"], ["local", "s3"]))
+def test_sigterm_during_a_fetch_upload_is_orderly(node_cut, node_src, staging):
+    """The fetch is a queue entry, so it runs again after the restart and the part arrives whole."""
+    name = "sigterm_fetch_" + staging
+    part, record, digest = start_paced_fetch(node_src, node_cut, name, staging)
+    sigterm_and_restart(node_cut, "sigterm_fetch_" + staging, record)
+    assert_fetch_completes(node_src, node_cut, name, staging, part, digest)
+
+
+@pytest.mark.parametrize("staging", matrix(["s3"], ["local", "s3"]))
+def test_sigterm_during_a_move_upload_is_orderly(node_cut, staging):
+    """The expired TTL selects the part again after the restart, and it ends on the pool."""
+    name = "sigterm_move_" + staging
+    part, record, digest = start_paced_move(node_cut, name, staging)
+    sigterm_and_restart(node_cut, "sigterm_move_" + staging, record)
+    assert_move_completes(node_cut, name, staging, part, digest)
+
+
+def record_log_anomalies(instance, case, first_line):
+    """Records the distinct `<Error>` and `<Fatal>` messages and every `LOGICAL_ERROR` that `instance` logged since
+    `first_line`, for the reader of a run: a passed test can still log them."""
+    lines = instance.exec_in_container(
+        ["bash", "-c", "tail -n +{} /var/log/clickhouse-server/clickhouse-server.log | grep -a '<Error>\\|<Fatal>\\|LOGICAL_ERROR' || true".format(first_line)])
+    distinct = {}
+    for line in lines.splitlines():
+        # Drop the timestamp, thread and query id: what is left is the logger and the message.
+        key = re.sub(r"^\S+ \S+ \[ \d+ \] \{[^}]*\} ", "", line)[:300]
+        distinct[key] = distinct.get(key, 0) + 1
+    if distinct:
+        record_measurement("log_anomalies:" + case, messages=sorted(distinct.items(), key=lambda kv: -kv[1])[:20])
+
