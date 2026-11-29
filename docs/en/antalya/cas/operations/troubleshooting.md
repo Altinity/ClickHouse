@@ -167,16 +167,59 @@ A stop also ends the upload of a part that is being built:
 - The server aborts the incomplete multipart upload of a cut body. If the abort fails, the upload stays until the
   bucket's lifecycle rule removes it.
 - A stopped upload may log an error line for each cancelled request of a multipart upload.
-- The upload of a merge, a mutation, a background replication fetch or a background move is not stopped. Server
-  shutdown waits for it. A fetch or a move that a query runs itself (`ALTER TABLE ... FETCH PARTITION`,
-  `ALTER TABLE ... MOVE PARTITION`) is stopped with that query.
+- A fetch or a move that a query runs itself (`ALTER TABLE ... FETCH PARTITION`, `ALTER TABLE ... MOVE PARTITION`)
+  is stopped with that query.
+
+The upload of the result of a merge or a mutation, of a fetched part and of a moved part is stopped too. The stop
+reaches the body being sent at its next check. On a test stand the upload stopped within seconds. That is a measured
+time, not a bound.
+
+| What stops the upload | What does not |
+|---|---|
+| `SYSTEM STOP MERGES`, `SYSTEM STOP FETCHES`, `SYSTEM STOP MOVES` for the table | `KILL QUERY` on a foreground `OPTIMIZE`: the merge runs under its own task. `OPTIMIZE ... DRY RUN PARTS` runs inside the query and stops with it |
+| `KILL MUTATION` | A shutdown while a client connection is still open: it waits for the connection first |
+| `DROP TABLE`, `DETACH TABLE` | Another replica that is already uploading the same result |
+| Server shutdown | `SYSTEM STOP MERGES ... ON VOLUME`: it changes selection and does not cancel a running merge |
+| | A server-side copy: no body is streamed |
+
+What you see after such a stop:
+
+- A cancelled merge or mutation is expected after a stop, not a failure. A `MergeTree` table usually logs an error
+  line "Cancelled merging parts" or "Cancelled mutating parts" with code `ABORTED`. A cut that lands at the final
+  commit can log it at a lower level. A `ReplicatedMergeTree` table logs the cancellation at information level and
+  leaves `last_exception` of the queue entry as it was.
+- A cut with local staging may leave no failed row in `system.part_log`.
+- The source parts of a merge or mutation stay active, as long as the table exists. `DROP TABLE` removes its data.
+- After `SYSTEM STOP MERGES`, `SYSTEM STOP FETCHES` or `SYSTEM STOP MOVES`, work that is still eligible can be
+  selected again after the matching `SYSTEM START`. A `MergeTree` table selects afresh, so an insert made while
+  merges were stopped can change which parts are merged. After a restart, the work is scheduled again. This holds while the table and the work
+  still exist: a killed mutation is gone.
+- A running fetch has a row in `system.replicated_fetches`, also a fetch by relink. A running move has a row in
+  `system.moves`.
+
+A stop can leave:
+
+- The objects of a cancelled merge or mutation whose result part goes to a plain S3 disk of the same storage policy.
+- The objects that a stopped byte fetch onto a plain S3 disk had already written.
+- A `tmp-fetch_` directory or a `moving/` directory, when the stop coincides with a failed request. A later byte fetch of the same part removes
+  a `tmp-fetch_` directory only when it uses the same disk and the same temporary path; a retry can choose another disk. The startup
+  cleanup does not look under `detached/`: there, `ALTER TABLE ... DROP DETACHED PART` removes a named leftover, and it needs the
+  setting `allow_drop_detached`. A `moving/` directory is
+  removed when the table is loaded again, if removal of stale moving parts is enabled (the default).
+
+Known limits:
+
+- A `SYSTEM STOP` followed by a `SYSTEM START` in quick succession can be missed by an upload that is running.
+- Other work can still hold a shutdown, for example a fetch blocked in a read that does not return.
+- A running step of an `EXPORT PART` is not cancelled by a shutdown. It is waited for and can hold the shutdown.
+- Cleanup after a cut retries its requests. A shutdown with the object store unreachable waits for those retries.
 
 No stop interrupts:
 
 - Any other request already in flight.
 - The first attempt of a read, and a read that only waits for another reader's result.
 - A recovery walk that is already running. On S3 the walk of a stopped query still fails at the first error answer. A walk that looks for a record after its last one ends with such an answer, the `404` for that key; a walk that ends at the table's final removal record looks for none. The failed read is not retried. When the stop cuts short the read that follows a refused write of the walk, the walk ends with a retry-later `NETWORK_ERROR` (210) instead of starting again.
-- Cleanup that the operation owes after a send, and merges.
+- Cleanup that the operation owes after a send.
 
 If the stop lands after a metadata write whose outcome is unknown, the error is the retry-later `NETWORK_ERROR` (210), and its message says the write is unresolved or its outcome is unknown. Check the table before you repeat the write.
 

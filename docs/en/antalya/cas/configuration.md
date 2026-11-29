@@ -477,7 +477,8 @@ are a token request with `http_client = gcp_oauth` and the bucket region lookup 
 request yet.
 
 After an upgrade, a server that already has one of these limits set starts to pace `CAS` uploads. A low server-wide
-limit makes merges and mutations hold their queue slots longer, and they are not stopped while they upload.
+limit makes merges and mutations hold their queue slots longer while they upload. A stop ends such an upload; see
+[stopping `CAS` work](/antalya/cas/operations/troubleshooting#stopping-cas-work).
 
 ## `SYSTEM CAS` commands {#system-commands}
 
