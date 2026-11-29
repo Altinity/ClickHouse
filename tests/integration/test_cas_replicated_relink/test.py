@@ -21,6 +21,8 @@ CA_DISK = "disk_cas_shared"
 # must degrade to bytes.
 OTHER_STORAGE_POLICY = "cas_other"
 OTHER_CA_DISK = "disk_cas_other"
+OTHER_S3_STORAGE_POLICY = "cas_other_s3"
+OTHER_S3_CA_DISK = "disk_cas_other_s3"
 
 # node2-only policies (configs/storage_conf_tiered.xml). `cas_tiered` = [local `default`] then
 # [disk_cas_shared]: an ordinary reservation lands on `default`, so a relink onto the pool's disk is a
@@ -1232,4 +1234,78 @@ def test_relink_wins_over_ttl_then_mover_converges():
     finally:
         node2.query("SYSTEM START FETCHES {}".format(table))
         node2.query("SYSTEM START MOVES {}".format(table))
+    drop_everywhere(table)
+
+
+def list_disk_dir(node, disk, path):
+    """Entries of `path` as the disk lists them (a staged part is a ref, not a file in a local directory)."""
+    out = node.exec_in_container(
+        [
+            "bash",
+            "-c",
+            "clickhouse disks -C /etc/clickhouse-server/config.xml --disk {} --save-logs --query {} 2>&1; true".format(
+                shlex.quote(disk + "_ro"), shlex.quote("list '{}'".format(path))
+            ),
+        ]
+    )
+    assert "Code:" not in out, out
+    return out.split()
+
+
+@pytest.mark.parametrize(
+    "policy, disk",
+    [
+        pytest.param(OTHER_STORAGE_POLICY, OTHER_CA_DISK, id="local"),
+        pytest.param(OTHER_S3_STORAGE_POLICY, OTHER_S3_CA_DISK, id="s3"),
+    ],
+)
+def test_stopped_byte_fetch_leaves_no_tmp_fetch_ref(policy, disk):
+    node1 = cluster.instances["node1"]
+    node2 = cluster.instances["node2"]
+    table = "stopped_fetch_" + policy
+    failpoint = "replicated_fetch_pause_after_projections"
+    create_sql = (
+        "CREATE TABLE " + table + " (id Int64, v UInt64, s String, "
+        "PROJECTION p_by_s (SELECT s, sum(v) GROUP BY s)) "
+        "ENGINE = ReplicatedMergeTree('{zk}', '{{replica}}') ORDER BY id "
+        "SETTINGS storage_policy = '{policy}'"
+    )
+    drop_everywhere(table)
+    zk = "/clickhouse/tables/" + table
+    node1.query(create_sql.format(policy=STORAGE_POLICY, zk=zk))
+    node2.query(create_sql.format(policy=policy, zk=zk))
+    node2.query("SYSTEM STOP FETCHES {}".format(table))
+    insert_rows(node1, table, 0)
+    part = active_part_names(node1, table)[0]
+    expected_sum = int(node1.query("SELECT sum(v) FROM {}".format(table)))
+    data_path = node2.query(
+        "SELECT arrayJoin(data_paths) FROM system.tables WHERE database = 'default' AND name = '{}'".format(table)
+    ).strip()
+    table_path = data_path[data_path.index("store/"):]
+
+    node2.query("SYSTEM ENABLE FAILPOINT " + failpoint)
+    try:
+        node2.query("SYSTEM START FETCHES {}".format(table))
+        node2.query("SYSTEM WAIT FAILPOINT {} PAUSE".format(failpoint), timeout=120)
+        assert int(node2.query("SELECT count() FROM system.replicated_fetches WHERE table = '{}'".format(table))) == 1
+        node2.query("SYSTEM STOP FETCHES {}".format(table))
+    finally:
+        node2.query("SYSTEM DISABLE FAILPOINT " + failpoint)
+
+    wait_until(
+        lambda: int(node2.query("SELECT count() FROM system.replicated_fetches WHERE table = '{}'".format(table))) == 0,
+        60,
+        "the stopped fetch to leave system.replicated_fetches",
+    )
+    entries = list_disk_dir(node2, disk, table_path) + list_disk_dir(node2, disk, table_path + "detached")
+    assert not [e for e in entries if e.startswith("tmp-fetch_")], entries
+    assert fsck(node2, disk)["dangling"] == "0"
+    assert any_state_part_count(node2, table, part) == 0
+
+    node2.query("SYSTEM START FETCHES {}".format(table))
+    node2.query("SYSTEM SYNC REPLICA {}".format(table), timeout=90)
+    assert int(node2.query("SELECT count() FROM {}".format(table))) == NUM_ROWS
+    assert int(node2.query("SELECT sum(v) FROM {}".format(table))) == expected_sum
+    # Control for the listing helper: it must see the part that arrived.
+    assert part in list_disk_dir(node2, disk, table_path)
     drop_everywhere(table)

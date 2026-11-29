@@ -56,6 +56,7 @@ namespace FailPoints
     /// neither is reachable from configuration, so an integration test cannot produce them any other way.
     extern const char cas_relink_receiver_force_mechanism_failure[];
     extern const char cas_relink_receiver_pause_before_confirm[];
+    extern const char replicated_fetch_pause_after_projections[];
     /// Stands in for a sender that predates the `cas_pool_uuid` response cookie: the offer is made
     /// without naming the pool, and the receiver has to fall back on "the single advertised pool".
     extern const char cas_relink_sender_omit_pool_cookie[];
@@ -1286,6 +1287,9 @@ MergeTreeData::MutableDataPartPtr Fetcher::downloadPartToDisk(
             data_checksums.addFile(
                 projection_name + ".proj", projection_checksum.getTotalSizeOnDisk(), projection_checksum.getTotalChecksumUInt128());
         }
+
+        /// Test-only: lets a test stop the fetch while the projections are finalized and the base part is not started.
+        FailPointInjection::pauseFailPoint(FailPoints::replicated_fetch_pause_after_projections);
 
         downloadBaseOrProjectionPartToDisk(
             replica_path, part_storage_for_loading, in, output_buffer_getter, data_checksums, throttler, sync);
