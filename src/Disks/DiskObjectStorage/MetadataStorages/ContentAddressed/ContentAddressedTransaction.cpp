@@ -108,11 +108,6 @@ namespace
         "content-addressed write path.", op);
 }
 
-/// Inline candidates above this size spill to a blob instead of riding the tree object — a tuning
-/// knob (could become a disk setting later). Keeps the tree object bounded against an unexpectedly
-/// large eager file.
-constexpr size_t INLINE_CAP = 1024 * 1024;   /// 1 MiB
-
 bool hasTopLevelFile(const std::vector<Cas::ManifestEntry> & entries)
 {
     return std::any_of(entries.begin(), entries.end(),
@@ -405,10 +400,6 @@ namespace
 std::vector<Cas::BlobUploadRequest> applyManifestInlineBudget(
     std::vector<Cas::ManifestEntry> & entries_to_add_or_replace, uint64_t inline_bytes_from_unchanged_base_entries, Cas::BlobHashAlgo algo)
 {
-    if (inline_bytes_from_unchanged_base_entries > Cas::kMaxManifestInlineBytesTotal)
-        throw Exception(ErrorCodes::LIMIT_EXCEEDED, "Retained manifest entries contain {} inline bytes, exceeding the cap of {}",
-            inline_bytes_from_unchanged_base_entries, Cas::kMaxManifestInlineBytesTotal);
-
     uint64_t total_inline_bytes = inline_bytes_from_unchanged_base_entries;
     for (const auto & entry : entries_to_add_or_replace)
         if (entry.placement == Cas::EntryPlacement::Inline)
@@ -610,6 +601,10 @@ void ContentAddressedTransaction::publishStaging(const Cas::RootNamespace & ns, 
                 inline_bytes_from_unchanged_base_entries += entry.inline_bytes.size();
             merged_manifest_entries.push_back(entry);
         }
+        if (inline_bytes_from_unchanged_base_entries > Cas::kMaxManifestInlineBytesTotal)
+            throw Exception(ErrorCodes::LIMIT_EXCEEDED,
+                "Unchanged manifest entries for {}/{} contain {} inline bytes, exceeding the cap of {}",
+                ns.string(), ref, inline_bytes_from_unchanged_base_entries, Cas::kMaxManifestInlineBytesTotal);
     }
 
     auto blob_upload_requests = applyManifestInlineBudget(st.entries, inline_bytes_from_unchanged_base_entries, metadata_storage.store()->writeAlgo());
@@ -765,6 +760,8 @@ void ContentAddressedTransaction::commit(const TransactionCommitOptionsVariant &
     }
     catch (...)
     {
+        /// Publication may already have moved inline bytes out of staged entries into blob upload requests.
+        /// Retrying requires a new transaction with fresh entries.
         failed = true;
         /// Compensating rollback. Best-effort: a ref we cannot unpublish becomes unreferenced debris
         /// (GC-reclaimed); never mask the original failure with a rollback failure. Only a slot whose
@@ -1206,7 +1203,7 @@ std::unique_ptr<WriteBufferFromFileBase> ContentAddressedTransaction::writeFile(
         return create_local_blob_writer();
 
     return std::make_unique<WriteBufferInlineOrBlob>(
-        path, INLINE_CAP, /*create_blob_if_empty=*/false, std::move(create_local_blob_writer),
+        path, Cas::kMaxManifestInlineEntryBytes, /*create_blob_if_empty=*/false, std::move(create_local_blob_writer),
         [this, route = std::move(*r), hash_algo](FinalizeResult && result)
         {
             auto * inlined = std::get_if<InlineData>(&result);

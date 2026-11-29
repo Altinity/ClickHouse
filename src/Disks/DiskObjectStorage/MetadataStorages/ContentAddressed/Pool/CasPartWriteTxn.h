@@ -15,7 +15,8 @@ namespace DB { class WriteBuffer; }
 namespace DB::Cas
 {
 
-inline constexpr uint64_t kMaxManifestInlineBytesTotal = 16ULL << 20;     /// 16 MiB
+inline constexpr uint64_t kMaxManifestInlineEntryBytes = 1ULL << 20;  /// 1 MiB
+inline constexpr uint64_t kMaxManifestInlineBytesTotal = 16ULL << 20; /// 16 MiB
 
 /// Re-readable source for one content-addressed blob upload.
 ///

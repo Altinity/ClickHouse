@@ -294,7 +294,7 @@ namespace DB::Cas
 /// Part files that must NOT be inlined into the tree: per-column data (`.bin`) and marks (`.mrk*`/
 /// `.cmrk*`) — inlining them would force a full-part fetch and destroy column-read selectivity — plus
 /// `primary.idx`, which can be large (a size-threshold inlining of small primary.idx is a follow-up).
-/// Everything else (the small eager metadata files) is an inline candidate, subject to INLINE_CAP.
+/// Other files are inline candidates, subject to the per-entry and total manifest byte limits.
 bool partFileMustStayBlob(std::string_view file_name);
 
 /// Opens a locally staged blob payload of `payload_size` bytes for upload, with a read buffer no larger

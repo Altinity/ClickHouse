@@ -56,7 +56,6 @@ namespace
 
 /// Backpressure caps, enforced fail-closed in stageManifest before the body write returns.
 constexpr uint64_t kMaxManifestEntries = 1048576;
-constexpr uint64_t kMaxLargestInlineEntryBytes = 1ULL << 20;       /// 1 MiB
 
 /// Two thread_local_rng draws composed into a UInt128. Used both to mint build ids and to mint, on
 /// every upload/re-upload, a FRESH incarnation_tag (W-FRESH-TAG).
@@ -638,10 +637,10 @@ ManifestId PartWriteTxn::stageManifest(std::vector<ManifestEntry> entries)
     {
         if (e.placement == EntryPlacement::Inline)
         {
-            if (e.inline_bytes.size() > kMaxLargestInlineEntryBytes)
+            if (e.inline_bytes.size() > kMaxManifestInlineEntryBytes)
                 throw Exception(ErrorCodes::LIMIT_EXCEEDED,
                     "stageManifest: inline entry '{}' of {} bytes exceeds cap {}",
-                    e.path, e.inline_bytes.size(), kMaxLargestInlineEntryBytes);
+                    e.path, e.inline_bytes.size(), kMaxManifestInlineEntryBytes);
             inline_total += e.inline_bytes.size();
         }
     }

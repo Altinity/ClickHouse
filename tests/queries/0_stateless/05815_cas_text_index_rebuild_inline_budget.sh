@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tags: no-fasttest
+# Tags: no-fasttest, no-random-merge-tree-settings
 # ^ cas is an object-storage metadata type; keep it off the minimal fasttest image.
 # A merge or a mutation that rebuilds a text index writes one temporary segment per flush into
 # `<part>/text_index_tmp/` and commits that directory on its own. Every segment file is small; their sum is
@@ -33,7 +33,8 @@ check() {
     ${CLIENT} -q "CHECK TABLE $1 SETTINGS check_query_single_value_result = 1"
 }
 
-# Pin LZ4 so files from the 20 five-row segments exceed the 16 MiB inline budget even when the server defaults to ZSTD.
+# Dictionary block size and front coding affect the size of each segment file.
+# Use the default dictionary settings and LZ4 so the 20 segments exceed the 16 MiB inline budget.
 SEGMENTS="index_granularity = 5, merge_max_block_size = 5, text_index_max_processed_tokens_before_flush = 1,
     default_compression_codec = 'LZ4',
     max_bytes_to_merge_at_max_space_in_pool = 1, text_index_max_memory_usage_before_flush = '1Gi'"
@@ -41,8 +42,10 @@ SEGMENTS="index_granularity = 5, merge_max_block_size = 5, text_index_max_proces
 # Both counters must come from the successful operation that produced the readable part.
 segments() {
     ${CLIENT} -q "SYSTEM FLUSH LOGS part_log"
-    ${CLIENT} -q "SELECT '$1', countIf(ProfileEvents['TextIndexTemporarySegmentsWritten'] >= 20
-            AND ProfileEvents['CASManifestInlineEntriesSelectedForBlob'] > 0) = 1 FROM system.part_log
+    ${CLIENT} -q "SELECT '$1', count() = 1,
+            max(ProfileEvents['TextIndexTemporarySegmentsWritten']) >= 20,
+            max(ProfileEvents['CASManifestInlineEntriesSelectedForBlob']) > 0
+        FROM system.part_log
         WHERE database = currentDatabase() AND table = '$1' AND event_type = '$2' AND error = 0
           AND part_name IN (SELECT name FROM system.parts WHERE database = currentDatabase() AND table = '$1' AND active)"
 }
