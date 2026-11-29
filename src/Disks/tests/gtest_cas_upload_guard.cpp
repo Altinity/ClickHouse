@@ -224,12 +224,12 @@ TEST(CASUploadGuard, AGroupWithATaskPredicateThrowsThroughTheGuard)
     onThread(true, []
     {
         auto group = ThreadGroup::createForMergeMutate(getContext().context);
-        std::atomic<bool> cancelled = false;
+        auto cancelled = std::make_shared<std::atomic<bool>>(false);
         group->setQueryCancellationPredicates(
-            [&cancelled] { return cancelled.load(); },
-            [&cancelled]
+            [cancelled] { return cancelled->load(); },
+            [cancelled]
             {
-                if (cancelled.load())
+                if (cancelled->load())
                     throw Exception(ErrorCodes::ABORTED, "Cancelled merging parts");
             });
         CurrentThread::attachToGroup(group);
@@ -238,7 +238,7 @@ TEST(CASUploadGuard, AGroupWithATaskPredicateThrowsThroughTheGuard)
         auto guard = makeUploadGuard(limiter, uploadStopCheck());
         EXPECT_NO_THROW(guard->throttle(32768, 0));
 
-        cancelled = true;
+        *cancelled = true;
         EXPECT_EQ(codeOf([&] { guard->throttle(32768, 0); }), ErrorCodes::ABORTED);
     });
 }

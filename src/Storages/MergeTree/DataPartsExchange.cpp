@@ -56,15 +56,18 @@ namespace DB
 
 namespace FailPoints
 {
-    /// CAS fetch-by-relink, receiver side. Both exist because the two exits they drive are properties of
-    /// the sender/receiver PAIR and of the interval between the receiver's publish and its confirm — and
-    /// neither is reachable from configuration, so an integration test cannot produce them any other way.
+    /// Receiver side of a relink: fails the relink mechanism before anything is staged.
     extern const char cas_relink_receiver_force_mechanism_failure[];
+    /// Receiver side of a relink: cancels the current fetch while the relink is prepared.
+    extern const char cas_relink_receiver_cancel_fetches_in_preparation[];
+    /// Receiver side of a relink: pauses between the publish and the confirm.
     extern const char cas_relink_receiver_pause_before_confirm[];
-    extern const char replicated_fetch_pause_after_projections[];
     /// Stands in for a sender that predates the `cas_pool_uuid` response cookie: the offer is made
     /// without naming the pool, and the receiver has to fall back on "the single advertised pool".
     extern const char cas_relink_sender_omit_pool_cookie[];
+
+    /// Pauses the receiver between the projections and the base part of a byte fetch.
+    extern const char replicated_fetch_pause_after_projections[];
 }
 
 namespace MergeTreeSetting
@@ -1052,6 +1055,11 @@ std::pair<MergeTreeData::MutableDataPartPtr, scope_guard> Fetcher::fetchSelected
         /// one as evidence that the brake is redundant.)
         auto fall_back_to_byte_fetch = [&]
         {
+            /// Relink preparation reads a stop as "relink not possible", and a stopped fetch must not go on
+            /// to fetch the bytes. The recursive call does not see every stop at once: an inherited one (a
+            /// killed `FETCH PARTITION`, a fetch inside a merge task) and a latched one whose blocker was
+            /// released are visible only through this predicate.
+            getThrowingCancellationPredicate(*thread_group)();
             /// The recursive call registers its own entry in the `ReplicatedFetchList`.
             end_attempt();
             return fetchSelectedPart(
@@ -1634,6 +1642,15 @@ MergeTreeData::MutableDataPartPtr Fetcher::relinkPartToDisk(
         return nullptr;
     }
 
+    /// Test-only. Cancels the running fetches the way a server shutdown does, which sets the flag of the
+    /// fetch's entry but not the fetcher's blocker.
+    fiu_do_on(FailPoints::cas_relink_receiver_cancel_fetches_in_preparation,
+    {
+        LOG_INFO(log, "Failpoint cas_relink_receiver_cancel_fetches_in_preparation: cancelling the fetches while part {} "
+            "is in relink preparation", part_name);
+        data.getContext()->getReplicatedFetchList().cancelCurrent();
+    });
+
     /// Test-only. Forces the "mechanism failed, the sender still has the part" exit (the ACTION of
     /// taxonomy rows 2 and 5) on EVERY attempt, which is precisely the shape the recursion brake has to
     /// bound: a persistent property of this sender/receiver pair, so the byte re-request re-offers and
@@ -1785,6 +1802,9 @@ MergeTreeData::MutableDataPartPtr Fetcher::relinkPartToDisk(
                 "committed, so the bytes must NOT be fetched; the fetch will be retried later",
                 part_name, fetch_uri.getHost());
     }
+    /// A stop between the commit and `is_temp` would leave a directory that no part object owns.
+    std::optional<ThreadStatus::QueryCancellationBlocker> cancellation_blocker(std::in_place);
+
     /// The single terminal operation is done, so the handle owes nothing; releasing it here also disarms
     /// the scope guard for the part-building code below.
     prepared.reset();
@@ -1799,6 +1819,7 @@ MergeTreeData::MutableDataPartPtr Fetcher::relinkPartToDisk(
 
     new_data_part->version->setAndStoreCreationTID(Tx::NonTransactionalTID, nullptr);
     new_data_part->is_temp = true;
+    cancellation_blocker.reset();
     /// The blobs are shared in the pool; a discarded temporary relink part must NOT reclaim them (another
     /// replica's ref keeps them alive). Same policy a zero-copy-fetched temporary part uses.
     new_data_part->remove_tmp_policy = IMergeTreeDataPart::BlobsRemovalPolicyForTemporaryParts::PRESERVE_BLOBS;

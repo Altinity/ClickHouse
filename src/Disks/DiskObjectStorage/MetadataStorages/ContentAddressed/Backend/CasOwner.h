@@ -173,8 +173,11 @@ private:
 
 /// The check an upload of a new build runs while it sends, built on the publishing thread; the callable may run on any
 /// thread. Empty inside `owed` or `shared`, on a thread with no thread group, and while the calling thread holds a
-/// `QueryCancellationBlocker`. Otherwise it runs the group's throwing cancellation predicate. It holds the thread
-/// group, so it may outlive the scope that built it. Background owners are not part of it.
+/// `QueryCancellationBlocker`. The blocker is read when the stop is captured; the callable runs on pool threads and
+/// does not read it again, so a stop captured outside a blocker stays live. Otherwise it runs the group's throwing
+/// cancellation predicate. It holds the thread group, so it may outlive the scope that built it, but not the
+/// operation that installed the group's inherited predicates (a merge's list entry). Background owners are not part
+/// of it.
 std::function<void()> uploadStopCheck();
 
 /// Carries the stop check of the build being published from the publishing thread to the code that builds each
