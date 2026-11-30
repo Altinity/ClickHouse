@@ -119,7 +119,6 @@ namespace ErrorCodes
     extern const int FILE_DOESNT_EXIST;
     extern const int TOO_MANY_ROWS;
     extern const int UNSUPPORTED_METHOD;
-    extern const int ICEBERG_SPECIFICATION_VIOLATION;
 }
 
 namespace
@@ -157,6 +156,25 @@ namespace
         if (!metadata || metadata->etag.empty())
             return std::nullopt;
         return QueryConditionCache::makeFilePartName(identifier, metadata->etag);
+    }
+
+    /// The bound of a column that holds one value in a file is a `Field` of the type of the file, while the
+    /// column has the type of the current schema. The `Field` does not know the type of the file, so the bound
+    /// stands for the value of the column only when the conversion to the column type keeps the kind of the
+    /// `Field` (for example int -> long). A conversion that changes the kind (days of a date -> ticks of a
+    /// timestamp, a number -> a string) would give a wrong value, and a column of a type that the bound cannot
+    /// be converted to (for example a struct) would be built from a `Field` of another kind, which fails with
+    /// `BAD_GET`. In these cases the bound is not used, and the column is read from the file, where the schema
+    /// evolution converts the values or rejects the change.
+    std::optional<Field> tryGetConstantFromBound(const Field & bound, const IDataType & column_type)
+    {
+        if (bound.isNull())
+            return bound;
+
+        Field converted = tryConvertFieldToType(bound, column_type);
+        if (converted.isNull() || converted.getType() != bound.getType())
+            return std::nullopt;
+        return converted;
     }
 
     std::optional<Map> tryGetHeadersFromReadBuffer(const ReadBuffer * read_buffer)
@@ -1363,33 +1381,27 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
                     if (i_column == requested_columns_list.end())
                         continue;
 
+                    /// isPoint() method checks before that left==right
+                    std::optional<Field> constant_value;
                     if (column.second.hyperrectangle.value().isPoint() &&
                         (!column.second.nulls_count.has_value() || column.second.nulls_count.value() <= 0))
                     {
-                        /// isPoint() method checks before that left==right
-                        /// The bound is a value of the file's type, while the column has the requested (table) type.
-                        /// Only a promotion of the file type (for example int -> long) can hold the bound. Any other
-                        /// change is not a valid Iceberg schema evolution, so reject it here instead of building a
-                        /// column from a Field of another kind.
-                        const auto & bound = column.second.hyperrectangle.value().left;
-                        Field constant_value = bound;
-                        if (!bound.isNull())
-                        {
-                            constant_value = tryConvertFieldToType(bound, *i_column->second.second.type);
-                            if (constant_value.isNull())
-                                throw Exception(
-                                    ErrorCodes::ICEBERG_SPECIFICATION_VIOLATION,
-                                    "Column '{}' in file {} has the value {} that can't be converted to the requested type {}",
-                                    column_name,
-                                    object_info->getPath(),
-                                    bound.dump(),
-                                    i_column->second.second.type->getName());
-                        }
+                        constant_value = tryGetConstantFromBound(
+                            column.second.hyperrectangle.value().left, *i_column->second.second.type);
 
+                        if (!constant_value.has_value())
+                            LOG_DEBUG(log, "In file {} the bound of column '{}' can't be used as a constant of type '{}', reading the column from the file",
+                                object_info->getPath(),
+                                column_name,
+                                i_column->second.second.type);
+                    }
+
+                    if (constant_value.has_value())
+                    {
                         constant_columns_with_values[i_column->second.first] =
                             ConstColumnWithValue{
                                 i_column->second.second,
-                                constant_value
+                                constant_value.value()
                             };
                         constant_columns.insert(column_name);
 
@@ -1397,7 +1409,7 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
                             object_info->getPath(),
                             column_name,
                             i_column->second.second.type,
-                            constant_value.dump());
+                            constant_value->dump());
                     }
                     else if (column.second.rows_count.has_value() && column.second.nulls_count.has_value()
                             && column.second.rows_count.value() == column.second.nulls_count.value()
