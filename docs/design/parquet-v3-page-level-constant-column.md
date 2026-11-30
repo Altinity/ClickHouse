@@ -89,6 +89,10 @@ touch the `allow_stats` decision itself.
 - Gate on the existing `input_format_parquet_use_constant_column_optimization` setting; the
   force-load above is additionally gated by
   `input_format_parquet_use_column_index_for_constant_columns`.
+- Not applied when `input_format_parquet_verify_checksums` is enabled (its default). A constant
+  chunk or subchunk is materialized without reading its data pages, so their page checksums would
+  never be verified. With verification requested, such chunks are decoded normally, and the
+  optimization applies only when verification is turned off.
 - Partial-page subgroup boundaries are fine: a partial overlap of a constant page still yields that
   value, as long as every overlapping page is constant with the shared value.
 

@@ -36,6 +36,7 @@ ${CLICKHOUSE_CLIENT} --query_id="${qid_on}" -q "
   SELECT c_int, c_str, c_dt, c_nullable, count()
   FROM file('${DATA_FILE}', Parquet, '${STRUCTURE}')
   GROUP BY 1, 2, 3, 4
+  SETTINGS input_format_parquet_verify_checksums = 0
 "
 
 echo "-- values, optimization off (must be identical)"
@@ -43,15 +44,15 @@ ${CLICKHOUSE_CLIENT} --query_id="${qid_off}" -q "
   SELECT c_int, c_str, c_dt, c_nullable, count()
   FROM file('${DATA_FILE}', Parquet, '${STRUCTURE}')
   GROUP BY 1, 2, 3, 4
-  SETTINGS input_format_parquet_use_constant_column_optimization = 0
+  SETTINGS input_format_parquet_use_constant_column_optimization = 0, input_format_parquet_verify_checksums = 0
 "
 
 echo "-- the varying column is read correctly (not treated as constant)"
-${CLICKHOUSE_CLIENT} -q "SELECT sum(k), min(k), max(k), count() FROM file('${DATA_FILE}', Parquet, '${STRUCTURE}')"
+${CLICKHOUSE_CLIENT} -q "SELECT sum(k), min(k), max(k), count() FROM file('${DATA_FILE}', Parquet, '${STRUCTURE}') SETTINGS input_format_parquet_verify_checksums = 0"
 
 echo "-- filters on a constant column still work"
-${CLICKHOUSE_CLIENT} -q "SELECT count() FROM file('${DATA_FILE}', Parquet, '${STRUCTURE}') WHERE c_int = 42"
-${CLICKHOUSE_CLIENT} -q "SELECT count() FROM file('${DATA_FILE}', Parquet, '${STRUCTURE}') WHERE c_int = 43"
+${CLICKHOUSE_CLIENT} -q "SELECT count() FROM file('${DATA_FILE}', Parquet, '${STRUCTURE}') WHERE c_int = 42 SETTINGS input_format_parquet_verify_checksums = 0"
+${CLICKHOUSE_CLIENT} -q "SELECT count() FROM file('${DATA_FILE}', Parquet, '${STRUCTURE}') WHERE c_int = 43 SETTINGS input_format_parquet_verify_checksums = 0"
 
 echo "-- optimization fired only when enabled"
 ${CLICKHOUSE_CLIENT} -q "

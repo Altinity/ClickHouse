@@ -2599,6 +2599,10 @@ bool Reader::constColumnMaterializationEligible(const PrimitiveColumnInfo & colu
 {
     if (!options.format.parquet.use_constant_column_optimization)
         return false;
+    /// A constant chunk or subchunk is materialized from statistics without reading its data pages,
+    /// so their page checksums would never be verified. When verification is requested, decode normally.
+    if (options.format.parquet.verify_checksums)
+        return false;
     /// We rely on min/max statistics being both present and decodable.
     if (!column_info.decoder.allow_stats)
         return false;

@@ -32,6 +32,7 @@ ${CLICKHOUSE_CLIENT} --query_id="${qid_on}" -q "
   SELECT c_null IS NULL AS is_null, count()
   FROM file('${DATA_FILE}', Parquet, '${STRUCTURE}')
   GROUP BY 1
+  SETTINGS input_format_parquet_verify_checksums = 0
 "
 
 echo "-- all-null column, optimization off (must be identical)"
@@ -39,22 +40,22 @@ ${CLICKHOUSE_CLIENT} --query_id="${qid_off}" -q "
   SELECT c_null IS NULL AS is_null, count()
   FROM file('${DATA_FILE}', Parquet, '${STRUCTURE}')
   GROUP BY 1
-  SETTINGS input_format_parquet_use_constant_column_optimization = 0
+  SETTINGS input_format_parquet_use_constant_column_optimization = 0, input_format_parquet_verify_checksums = 0
 "
 
 echo "-- the varying column is read correctly (not treated as constant)"
-${CLICKHOUSE_CLIENT} -q "SELECT sum(k), min(k), max(k), count() FROM file('${DATA_FILE}', Parquet, '${STRUCTURE}')"
+${CLICKHOUSE_CLIENT} -q "SELECT sum(k), min(k), max(k), count() FROM file('${DATA_FILE}', Parquet, '${STRUCTURE}') SETTINGS input_format_parquet_verify_checksums = 0"
 
 echo "-- IS NULL / IS NOT NULL filters on an all-null column"
-${CLICKHOUSE_CLIENT} -q "SELECT count() FROM file('${DATA_FILE}', Parquet, '${STRUCTURE}') WHERE c_null IS NULL"
-${CLICKHOUSE_CLIENT} -q "SELECT count() FROM file('${DATA_FILE}', Parquet, '${STRUCTURE}') WHERE c_null IS NOT NULL"
+${CLICKHOUSE_CLIENT} -q "SELECT count() FROM file('${DATA_FILE}', Parquet, '${STRUCTURE}') WHERE c_null IS NULL SETTINGS input_format_parquet_verify_checksums = 0"
+${CLICKHOUSE_CLIENT} -q "SELECT count() FROM file('${DATA_FILE}', Parquet, '${STRUCTURE}') WHERE c_null IS NOT NULL SETTINGS input_format_parquet_verify_checksums = 0"
 
 echo "-- null_as_default: a non-nullable hint substitutes the default (0) for every row"
 ${CLICKHOUSE_CLIENT} -q "
   SELECT c_null, count()
   FROM file('${DATA_FILE}', Parquet, 'k UInt64, c_null Int64')
   GROUP BY 1
-  SETTINGS input_format_null_as_default = 1
+  SETTINGS input_format_null_as_default = 1, input_format_parquet_verify_checksums = 0
 "
 
 echo "-- optimization fired only when enabled"
