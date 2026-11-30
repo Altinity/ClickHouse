@@ -183,6 +183,11 @@ private:
     size_t min_bytes_for_seek{};
     size_t bytes_per_read_task{};
 
+    /// Fixed boundary grid (bytes) for read alignment: no coalesced read task straddles a multiple of it.
+    /// 0 = off. And the anti-fragmentation min aligned-segment size. Set in init(), read-only after.
+    size_t read_alignment_stride = 0;
+    size_t read_alignment_min_bytes = 0;
+
     std::shared_ptr<ShutdownHelper> shutdown = std::make_shared<ShutdownHelper>();
 
     /// Locked when creating a Task.

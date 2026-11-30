@@ -8,6 +8,7 @@
 #include <Common/Exception.h>
 #include <Common/ProfileEvents.h>
 
+#include <limits>
 #include <shared_mutex>
 
 namespace DB::ErrorCodes
@@ -22,6 +23,8 @@ namespace ProfileEvents
     extern const Event ParquetPrefetcherReadRandomRead;
     extern const Event ParquetPrefetcherReadSeekAndRead;
     extern const Event ParquetPrefetcherReadEntireFile;
+    extern const Event ParquetPrefetcherPartAlignedTasks;
+    extern const Event ParquetPrefetcherAlignmentSkippedSmall;
 }
 
 namespace DB::Parquet
@@ -31,6 +34,8 @@ void Prefetcher::init(ReadBuffer * reader_, const ReadOptions & options, FormatP
 {
     min_bytes_for_seek = options.min_bytes_for_seek;
     bytes_per_read_task = options.bytes_per_read_task;
+    read_alignment_stride = options.format.parquet.read_alignment_bytes;
+    read_alignment_min_bytes = options.format.parquet.read_alignment_min_bytes;
     parser_shared_resources = parser_shared_resources_;
     determineReadModeAndFileSize(reader_, options);
     range_sets.resize(1);
@@ -323,6 +328,31 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
     size_t end_idx = range_idx + 1;
     size_t total_length_of_covered_ranges = end_offset - start_offset;
 
+    /// EXPERIMENTAL read alignment: keep this coalesced task within a single window [part_lo, part_hi)
+    /// of a fixed grid (read_alignment_stride) - the window containing the initial requested range's
+    /// start - so one read never straddles a multiple of the stride. With the stride set to the writer's
+    /// multipart part size, no read straddles two parts (an AWS best practice for multipart-uploaded
+    /// objects). This only limits *coalescing* across a boundary; a single requested range larger than a
+    /// window is left as is (it would require splitting).
+    size_t part_lo = 0;
+    size_t part_hi = std::numeric_limits<size_t>::max();
+    bool alignment_active = false;
+    if (read_alignment_stride > 0)
+    {
+        part_lo = start_offset / read_alignment_stride * read_alignment_stride;
+        part_hi = part_lo + read_alignment_stride;
+        alignment_active = true;
+    }
+
+    /// Anti-fragmentation: if the aligned segment ahead of the initial range would be smaller than
+    /// read_alignment_min_bytes, cutting here would emit a tiny read - allow the straddle instead.
+    if (alignment_active && read_alignment_min_bytes > 0 && part_hi - start_offset < read_alignment_min_bytes)
+    {
+        alignment_active = false;
+        ProfileEvents::increment(ProfileEvents::ParquetPrefetcherAlignmentSkippedSmall);
+    }
+    bool part_boundary_constrained = false;
+
     /// Go left.
     size_t initial_offset = start_offset;
     for (size_t idx = range_idx; idx > 0; --idx)
@@ -332,6 +362,12 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
             r.start + bytes_per_read_task <= initial_offset || // task not too big
             !r.request->allow_incidental_read.load(std::memory_order_relaxed)) // range wants to be coalesced
             break;
+
+        if (alignment_active && r.start < part_lo) // would cross below this boundary window
+        {
+            part_boundary_constrained = true;
+            break;
+        }
 
         const auto s = r.request->state.load(std::memory_order_relaxed);
         if (s == RequestState::State::HasRange)
@@ -368,6 +404,12 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
             !r.request->allow_incidental_read.load(std::memory_order_relaxed))
             break;
 
+        if (alignment_active && r.end > part_hi) // would cross above this boundary window
+        {
+            part_boundary_constrained = true;
+            break;
+        }
+
         const auto s = r.request->state.load(std::memory_order_relaxed);
         if (s == RequestState::State::HasRange)
         {
@@ -383,6 +425,9 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
             break;
         }
     }
+
+    if (part_boundary_constrained)
+        ProfileEvents::increment(ProfileEvents::ParquetPrefetcherPartAlignedTasks);
 
     /// Create task.
     Task & task = tasks.emplace_back();

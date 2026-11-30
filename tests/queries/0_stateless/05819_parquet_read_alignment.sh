@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Tags: no-fasttest
+
+CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=../shell_config.sh
+. "$CUR_DIR"/../shell_config.sh
+
+USER_FILES_PATH=$($CLICKHOUSE_CLIENT_BINARY --query "select _path,_file from file('nonexist.txt', 'CSV', 'val1 char')" 2>&1 | grep Exception | awk '{gsub("/nonexist.txt","",$9); print $9}')
+WORKING_DIR="${USER_FILES_PATH}/${CLICKHOUSE_TEST_UNIQUE_NAME}"
+mkdir -p "${WORKING_DIR}"
+DATA_FILE="${WORKING_DIR}/alignment.parquet"
+
+# 200000 rows, 20000 rows per row group => 10 row groups with 8 neighbouring column chunks each, so that the
+# prefetcher coalesces the chunks of a row group into shared read tasks.
+${CLICKHOUSE_CLIENT} -q "
+  INSERT INTO FUNCTION file('${DATA_FILE}', Parquet)
+  SELECT
+    number AS k,
+    number % 1000 AS a,
+    cityHash64(number) AS b,
+    toString(number) AS s1,
+    toString(number * 7) AS s2,
+    number / 3 AS d,
+    toString(cityHash64(number)) AS e,
+    number * number AS f
+  FROM numbers(200000)
+  SETTINGS engine_file_truncate_on_insert = 1, output_format_parquet_row_group_size = 20000,
+           output_format_parquet_compression_method = 'none'
+"
+
+STRUCTURE="k UInt64, a UInt32, b UInt64, s1 String, s2 String, d Float64, e String, f UInt64"
+COMMON="input_format_parquet_use_native_reader_v3 = 1"
+
+run()
+{
+    ${CLICKHOUSE_CLIENT} --query_id="${CLICKHOUSE_TEST_UNIQUE_NAME}_$1" -q "
+      SELECT sum(k), sum(a), sum(b), sum(length(s1)), sum(length(s2)), sum(toUInt64(d)), sum(length(e)), sum(f)
+      FROM file('${DATA_FILE}', Parquet, '${STRUCTURE}')
+      SETTINGS ${COMMON}, $2
+    "
+}
+
+echo "-- read alignment off (default)"
+run off "input_format_parquet_read_alignment_bytes = 0"
+echo "-- aligned to a fixed grid: same result"
+run aligned "input_format_parquet_read_alignment_bytes = 100000, input_format_parquet_read_alignment_min_bytes = 1"
+echo "-- aligned, but the aligned segments are smaller than the minimum: same result"
+run small "input_format_parquet_read_alignment_bytes = 100000, input_format_parquet_read_alignment_min_bytes = 1048576"
+
+echo "-- read alignment engages only when enabled, and the minimum segment size guard skips it"
+${CLICKHOUSE_CLIENT} -q "
+  SYSTEM FLUSH LOGS query_log;
+  SELECT
+    substring(query_id, length('${CLICKHOUSE_TEST_UNIQUE_NAME}_') + 1) AS name,
+    multiIf(
+      name = 'off', ProfileEvents['ParquetPrefetcherPartAlignedTasks'] = 0 AND ProfileEvents['ParquetPrefetcherAlignmentSkippedSmall'] = 0,
+      name = 'aligned', ProfileEvents['ParquetPrefetcherPartAlignedTasks'] > 0 AND ProfileEvents['ParquetPrefetcherAlignmentSkippedSmall'] = 0,
+      ProfileEvents['ParquetPrefetcherPartAlignedTasks'] = 0 AND ProfileEvents['ParquetPrefetcherAlignmentSkippedSmall'] > 0) AS ok
+  FROM system.query_log
+  WHERE event_date >= yesterday() AND event_time >= now() - 600
+    AND query_id LIKE '${CLICKHOUSE_TEST_UNIQUE_NAME}_%' AND type = 'QueryFinish' AND current_database = currentDatabase()
+  ORDER BY name
+"
+
+rm -rf "${WORKING_DIR}"
