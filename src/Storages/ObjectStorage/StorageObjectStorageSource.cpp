@@ -119,6 +119,7 @@ namespace ErrorCodes
     extern const int FILE_DOESNT_EXIST;
     extern const int TOO_MANY_ROWS;
     extern const int UNSUPPORTED_METHOD;
+    extern const int ICEBERG_SPECIFICATION_VIOLATION;
 }
 
 namespace
@@ -1366,10 +1367,29 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
                         (!column.second.nulls_count.has_value() || column.second.nulls_count.value() <= 0))
                     {
                         /// isPoint() method checks before that left==right
+                        /// The bound is a value of the file's type, while the column has the requested (table) type.
+                        /// Only a promotion of the file type (for example int -> long) can hold the bound. Any other
+                        /// change is not a valid Iceberg schema evolution, so reject it here instead of building a
+                        /// column from a Field of another kind.
+                        const auto & bound = column.second.hyperrectangle.value().left;
+                        Field constant_value = bound;
+                        if (!bound.isNull())
+                        {
+                            constant_value = tryConvertFieldToType(bound, *i_column->second.second.type);
+                            if (constant_value.isNull())
+                                throw Exception(
+                                    ErrorCodes::ICEBERG_SPECIFICATION_VIOLATION,
+                                    "Column '{}' in file {} has the value {} that can't be converted to the requested type {}",
+                                    column_name,
+                                    object_info->getPath(),
+                                    bound.dump(),
+                                    i_column->second.second.type->getName());
+                        }
+
                         constant_columns_with_values[i_column->second.first] =
                             ConstColumnWithValue{
                                 i_column->second.second,
-                                column.second.hyperrectangle.value().left
+                                constant_value
                             };
                         constant_columns.insert(column_name);
 
@@ -1377,7 +1397,7 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
                             object_info->getPath(),
                             column_name,
                             i_column->second.second.type,
-                            column.second.hyperrectangle.value().left.dump());
+                            constant_value.dump());
                     }
                     else if (column.second.rows_count.has_value() && column.second.nulls_count.has_value()
                             && column.second.rows_count.value() == column.second.nulls_count.value()
