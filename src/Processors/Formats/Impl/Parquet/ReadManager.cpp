@@ -28,6 +28,7 @@ namespace ProfileEvents
     extern const Event ParquetDecodingTaskBatches;
     extern const Event ParquetReadRowGroups;
     extern const Event ParquetPrunedRowGroups;
+    extern const Event ParquetPrefetchBackPressureStalls;
 }
 
 namespace DB::Parquet
@@ -668,7 +669,10 @@ void ReadManager::scheduleTasksIfNeeded(ReadStage stage_idx)
             double compressed_in_flight = static_cast<double>(memory_usage)
                 + static_cast<double>(std::max<ssize_t>(0, diff.by_stage[size_t(stage_idx)]));
             if (compressed_in_flight >= prefetch_ahead_bytes_limit)
+            {
                 can_schedule = false;
+                ProfileEvents::increment(ProfileEvents::ParquetPrefetchBackPressureStalls);
+            }
         }
         bool is_privileged = is_privileged_task(row_group_idx);
         LOG_TEST(getLogger("ParquetReadManager"), "scheduleTasksIfNeeded: stage={} rg={} can_schedule={} is_privileged={}",
