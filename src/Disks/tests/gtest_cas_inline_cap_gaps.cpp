@@ -6,14 +6,27 @@
 #include <Disks/tests/cas_test_helpers.h>
 #include <IO/ReadHelpers.h>
 #include <IO/ReadSettings.h>
+#include <IO/WriteBufferFromString.h>
+#include <Common/CurrentThread.h>
 #include <Common/Exception.h>
 #include <Common/MemoryTracker.h>
+#include <Common/ProfileEvents.h>
 #include <Common/ThreadStatus.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/Local/LocalObjectStorage.h>
 
+#include <fmt/format.h>
+
+#include <algorithm>
+#include <array>
 #include <filesystem>
 #include <future>
 #include <map>
+
+namespace ProfileEvents
+{
+    extern const Event CASInlineWriteMemoryBudgetSpills;
+    extern const Event CASManifestInlineEntriesSelectedForBlob;
+}
 
 namespace DB::ErrorCodes
 {
@@ -699,6 +712,110 @@ TEST(CASInlineCandidateMemory, ThresholdPreservesPlacementAndPayload)
     expectBlob(*storage, ref, "over.idx", over_limit);
 }
 
+TEST(CASInlineCandidateMemory, LastAvailableByteCanBeReservedAndReused)
+{
+    using namespace DB;
+    auto budget = std::make_shared<Cas::InlineWriteMemoryBudget>(1);
+    Cas::InlineCandidatePayloadPtr retained;
+    size_t spills = 0;
+    auto write_one_byte = [&](char byte)
+    {
+        Cas::InlineCandidateWriteBuffer writer(
+            "count.txt",
+            64 * kib,
+            mib,
+            budget,
+            [&]
+            {
+                ++spills;
+                return std::make_unique<WriteBufferFromOwnString>();
+            },
+            [&](Cas::InlineCandidatePayloadPtr bytes) { retained = std::move(bytes); });
+        writer.write(byte);
+        writer.finalize();
+    };
+
+    write_one_byte('1');
+    ASSERT_NE(retained, nullptr);
+    EXPECT_EQ(retained->view(), "1");
+    EXPECT_EQ(budget->reservedBytes(), 1);
+    EXPECT_EQ(spills, 0);
+
+    write_one_byte('2');
+    EXPECT_EQ(retained->view(), "1");
+    EXPECT_EQ(budget->reservedBytes(), 1);
+    EXPECT_EQ(spills, 1);
+
+    retained.reset();
+    EXPECT_EQ(budget->reservedBytes(), 0);
+    write_one_byte('3');
+    ASSERT_NE(retained, nullptr);
+    EXPECT_EQ(retained->view(), "3");
+    EXPECT_EQ(budget->reservedBytes(), 1);
+    EXPECT_EQ(spills, 1);
+}
+
+TEST(CASInlineCandidateMemory, PublishedInlineHardlinkPreservesNestedFilesAtAnyBudget)
+{
+    const std::string dictionary = "skp_idx_msg.dct.idx";
+    const std::string segment = segmentFile(0, "msg", ".dct");
+    const std::string source = table_dir + "all_1_1_0/" + dictionary;
+    const std::string destination = table_dir + "tmp_mut_all_1_1_0_2/";
+    const auto bytes = payload(600 * kib, 71);
+
+    for (const bool fill_budget : {false, true})
+    {
+        SCOPED_TRACE(fill_budget);
+        auto storage = openStorage();
+        auto setup = storage->createTransaction();
+        writeFileTx(*setup, source, bytes);
+        writeFileTx(*setup, destination + segment, "original segment");
+        setup->commit(DB::NoCommitOptions{});
+        ASSERT_TRUE(storage->tryGetInManifestBytes(source) == bytes);
+
+        auto tx = storage->createTransaction();
+        auto & ca_tx = dynamic_cast<DB::ContentAddressedTransaction &>(*tx);
+        std::vector<std::unique_ptr<DB::WriteBufferFromFileBase>> pressure;
+        if (fill_budget)
+        {
+            const std::string block(mib, 'x');
+            size_t reserved = 0;
+            while (reserved < inline_total_budget)
+            {
+                /// Leave room for the old and new allocations while this writer grows.
+                const size_t remaining = inline_total_budget - reserved;
+                const size_t size = std::min(mib, std::max<size_t>(remaining / 2, 1));
+                auto writer = ca_tx.writeFile(
+                    table_dir + "all_2_2_0/" + std::to_string(pressure.size()) + ".idx", size, DB::WriteMode::Rewrite, {});
+                writer->write(block.data(), size);
+                writer->sync();
+                pressure.emplace_back(std::move(writer));
+                const size_t now = ca_tx.inlineCandidateReservedBytesForTest();
+                ASSERT_GT(now, reserved);
+                ASSERT_LE(now, inline_total_budget);
+                reserved = now;
+            }
+        }
+        ASSERT_EQ(ca_tx.inlineCandidateReservedBytesForTest(), fill_budget ? inline_total_budget : 0);
+
+        const auto link = destination + dictionary;
+        tx->createHardLink(source, link);
+        auto reader = ca_tx.tryReadFileInFlight(link, {}, {});
+        ASSERT_NE(reader, nullptr);
+        std::string result;
+        DB::readStringUntilEOF(result, *reader);
+        EXPECT_TRUE(result == bytes);
+        reader.reset();
+
+        for (auto & writer : pressure)
+            writer->cancel();
+        tx->commit(DB::NoCommitOptions{});
+        EXPECT_TRUE(storage->tryGetInManifestBytes(link) == bytes);
+        EXPECT_TRUE(readPartFile(*storage, source) == bytes);
+        EXPECT_EQ(readPartFile(*storage, destination + segment), "original segment");
+    }
+}
+
 TEST(CASInlineCandidateMemory, OpenAndFinalizedWritersShareOneBudgetAcrossParts)
 {
     auto storage = openStorage();
@@ -730,6 +847,68 @@ TEST(CASInlineCandidateMemory, OpenAndFinalizedWritersShareOneBudgetAcrossParts)
         writer->cancel();
     EXPECT_EQ(ca_tx.inlineCandidateReservedBytesForTest(), retained);
     EXPECT_TRUE(std::filesystem::is_empty(storage->scratchPath()));
+}
+
+TEST(CASInlineCandidateMemory, ManifestPlacementIsIndependentOfLocalSpillOrder)
+{
+    constexpr size_t file_count = 64;
+    constexpr size_t file_size = 600 * kib;
+    constexpr size_t inline_count = inline_total_budget / file_size;
+    constexpr size_t blob_count = file_count - inline_count;
+    const auto filename = [](size_t i) { return fmt::format("skp_idx_msg_{:02}.dct.idx", i); };
+
+    std::array<std::array<bool, file_count>, 2> in_memory{};
+    for (size_t pass = 0; pass < in_memory.size(); ++pass)
+    {
+        SCOPED_TRACE(pass);
+        auto storage = openStorage();
+        const std::string ref = "all_1_1_0";
+        const std::string dir = table_dir + ref + "/";
+        auto tx = storage->createTransaction();
+        auto & ca_tx = dynamic_cast<DB::ContentAddressedTransaction &>(*tx);
+        const auto & events = DB::CurrentThread::getProfileEvents();
+        const auto spills_before = events[ProfileEvents::CASInlineWriteMemoryBudgetSpills];
+        size_t reserved = 0;
+        for (size_t n = 0; n < file_count; ++n)
+        {
+            const size_t i = pass == 0 ? n : file_count - 1 - n;
+            writeFileTx(*tx, dir + filename(i), payload(file_size, i));
+            const size_t after = ca_tx.inlineCandidateReservedBytesForTest();
+            ASSERT_LE(after, inline_total_budget);
+            ASSERT_GE(after, reserved);
+            in_memory[pass][i] = after > reserved;
+            reserved = after;
+        }
+
+        const auto disk_files = std::ranges::count(in_memory[pass], false);
+        ASSERT_TRUE(std::filesystem::is_directory(storage->scratchPath()));
+        EXPECT_EQ(std::ranges::distance(std::filesystem::directory_iterator(storage->scratchPath())), disk_files);
+        EXPECT_EQ(events[ProfileEvents::CASInlineWriteMemoryBudgetSpills] - spills_before, static_cast<size_t>(disk_files));
+        const auto selected_before = events[ProfileEvents::CASManifestInlineEntriesSelectedForBlob];
+        tx->commit(DB::NoCommitOptions{});
+        EXPECT_EQ(events[ProfileEvents::CASManifestInlineEntriesSelectedForBlob] - selected_before, blob_count);
+
+        const auto manifest = manifestOf(*storage, uuid, ref);
+        ASSERT_EQ(manifest.entries.size(), file_count);
+        EXPECT_EQ(inlineTotal(manifest), inline_count * file_size);
+        for (size_t i = 0; i < file_count; ++i)
+        {
+            const auto name = filename(i);
+            const auto * entry = DB::Cas::findEntry(manifest.entries, name);
+            ASSERT_NE(entry, nullptr) << name;
+            /// Equal sizes make the relative path the tie-breaker. The first names must become blobs in both runs.
+            EXPECT_EQ(entry->placement, i < blob_count ? DB::Cas::EntryPlacement::Blob : DB::Cas::EntryPlacement::Inline) << name;
+            EXPECT_TRUE(readPartFile(*storage, dir + name) == payload(file_size, i)) << name;
+        }
+        const std::string order = pass == 0 ? "forward_" : "reverse_";
+        ::testing::Test::RecordProperty(order + "reserved_before_commit", std::to_string(reserved));
+        ::testing::Test::RecordProperty(order + "local_files", std::to_string(disk_files));
+    }
+
+    /// Both final placements include a file that changed its staging source when written in reverse order.
+    const auto & [forward, reverse] = in_memory;
+    EXPECT_FALSE(std::equal(forward.begin(), forward.begin() + blob_count, reverse.begin()));
+    EXPECT_FALSE(std::equal(forward.begin() + blob_count, forward.end(), reverse.begin() + blob_count));
 }
 
 TEST(CASInlineCandidateMemory, LocalSpillCanStillBecomeInlineAndReadersRetainTheirSource)
