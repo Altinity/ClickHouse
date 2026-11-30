@@ -881,6 +881,45 @@ TEST(CASS3Staging, ReadYourWritesReturnsStagedBytesFromS3StagingObject)
     EXPECT_EQ(got, payload);
 }
 
+TEST(CASS3Staging, OpenBlobReaderKeepsStagingObjectThroughCommitOrAbort)
+{
+    for (bool commit : {false, true})
+    {
+        SCOPED_TRACE(commit);
+        auto objects = makeFakeNativeCopyStorage(/*native_only_copy_supported=*/true);
+        auto storage = makeS3StagingMetadataStorageForTest(objects, "mountReaderLifetime");
+        storage->startup();
+        auto tx = storage->createTransaction();
+        const String path = "a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/data.bin";
+        String bytes(64 * 1024, 'a');
+        bytes.back() = 'z';
+        writeThroughS3Transaction(dynamic_cast<DB::ContentAddressedTransaction &>(*tx), path, bytes);
+
+        DB::RelativePathsWithMetadata staged;
+        objects->listObjects(storage->stagingKeyPrefix(), staged, /*max_keys=*/0);
+        ASSERT_EQ(staged.size(), 1u);
+        const DB::StoredObject key(staged.front()->relative_path);
+        DB::ReadSettings settings;
+        settings.local_fs_settings.buffer_size = 4096;
+        auto reader = tx->tryReadFileInFlight(path, settings, {});
+        ASSERT_NE(reader, nullptr);
+        char byte;
+        reader->readStrict(&byte, 1);
+        EXPECT_EQ(byte, 'a');
+        if (commit)
+            tx->commit(DB::NoCommitOptions{});
+        tx.reset();
+
+        /// The fake store can read an unlinked file through an open descriptor. S3 needs the key for a later range GET.
+        ASSERT_TRUE(objects->exists(key));
+        reader->seek(bytes.size() - 1, SEEK_SET);
+        reader->readStrict(&byte, 1);
+        EXPECT_EQ(byte, 'z');
+        reader.reset();
+        EXPECT_FALSE(objects->exists(key));
+    }
+}
+
 TEST(CASS3Staging, OversizedInlineCandidateKeepsLocalStaging)
 {
     auto objects = makeFakeNativeCopyStorage(/*native_only_copy_supported=*/true);

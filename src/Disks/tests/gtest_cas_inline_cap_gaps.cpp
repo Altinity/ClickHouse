@@ -2,6 +2,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/ContentAddressedMetadataStorage.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/ContentAddressedTransaction.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasInlineCandidateWriteBuffer.h>
 #include <Disks/tests/cas_test_helpers.h>
 #include <IO/ReadHelpers.h>
 #include <IO/ReadSettings.h>
@@ -696,4 +697,136 @@ TEST(CASInlineCandidateMemory, ThresholdPreservesPlacementAndPayload)
 
     EXPECT_TRUE(storage->tryGetInManifestBytes(dir + "at.idx") == at_limit);
     expectBlob(*storage, ref, "over.idx", over_limit);
+}
+
+TEST(CASInlineCandidateMemory, OpenAndFinalizedWritersShareOneBudgetAcrossParts)
+{
+    auto storage = openStorage();
+    auto tx = storage->createTransaction();
+    auto & ca_tx = dynamic_cast<DB::ContentAddressedTransaction &>(*tx);
+    const auto first = table_dir + "all_1_1_0/";
+    const auto second = table_dir + "all_2_2_0/";
+    const std::string bytes = payload(600 * kib, 27);
+    for (size_t i = 0; i < 12; ++i)
+        writeFileTx(*tx, first + std::to_string(i) + ".idx", bytes);
+    const auto retained = ca_tx.inlineCandidateReservedBytesForTest();
+    EXPECT_GE(retained, 12 * bytes.size());
+    EXPECT_LE(retained, inline_total_budget);
+
+    std::vector<std::unique_ptr<DB::WriteBufferFromFileBase>> writers;
+    for (size_t i = 0; i < 20; ++i)
+    {
+        auto writer = ca_tx.writeFile(second + std::to_string(i) + ".idx", 64 * kib, DB::WriteMode::Rewrite, {});
+        writer->write(bytes.data(), bytes.size());
+        writer->sync();
+        EXPECT_LE(ca_tx.inlineCandidateReservedBytesForTest(), inline_total_budget);
+        writers.push_back(std::move(writer));
+    }
+
+    /// All files are smaller than the per-file threshold. Scratch here must be caused by transaction pressure.
+    ASSERT_TRUE(std::filesystem::is_directory(storage->scratchPath()));
+    EXPECT_FALSE(std::filesystem::is_empty(storage->scratchPath()));
+    for (auto & writer : writers)
+        writer->cancel();
+    EXPECT_EQ(ca_tx.inlineCandidateReservedBytesForTest(), retained);
+    EXPECT_TRUE(std::filesystem::is_empty(storage->scratchPath()));
+}
+
+TEST(CASInlineCandidateMemory, LocalSpillCanStillBecomeInlineAndReadersRetainTheirSource)
+{
+    auto storage = openStorage();
+    auto tx = storage->createTransaction();
+    auto & ca_tx = dynamic_cast<DB::ContentAddressedTransaction &>(*tx);
+    const auto first = table_dir + "all_1_1_0/";
+    const auto second = table_dir + "all_2_2_0/";
+    const auto bytes = payload(600 * kib, 42);
+    std::vector<std::unique_ptr<DB::WriteBufferFromFileBase>> writers;
+    /// Hold other candidates open to force at least one local spill under the same transaction.
+    for (size_t i = 0; i < 32; ++i)
+    {
+        auto writer = ca_tx.writeFile(first + std::to_string(i) + ".idx", 64 * kib, DB::WriteMode::Rewrite, {});
+        writer->write(bytes.data(), bytes.size());
+        writers.push_back(std::move(writer));
+    }
+
+    const auto path = second + "dict.dct.idx";
+    ASSERT_TRUE(std::filesystem::is_directory(storage->scratchPath()));
+    const auto before = std::distance(std::filesystem::directory_iterator(storage->scratchPath()), std::filesystem::directory_iterator{});
+    auto probe = ca_tx.writeFile(path, 64 * kib, DB::WriteMode::Rewrite, {});
+    probe->write(bytes.data(), bytes.size());
+    probe->finalize();
+    const auto after = std::distance(std::filesystem::directory_iterator(storage->scratchPath()), std::filesystem::directory_iterator{});
+    ASSERT_EQ(after, before + 1);
+
+    auto reader = ca_tx.tryReadFileInFlight(path, {}, {});
+    ASSERT_NE(reader, nullptr);
+    for (auto & writer : writers)
+        writer->cancel();
+    tx->commit(DB::NoCommitOptions{});
+    tx.reset();
+    EXPECT_TRUE(storage->tryGetInManifestBytes(path) == bytes);
+    std::string result;
+    DB::readStringUntilEOF(result, *reader);
+    EXPECT_TRUE(result == bytes);
+    reader.reset();
+    EXPECT_TRUE(std::filesystem::is_empty(storage->scratchPath()));
+}
+
+TEST(CASInlineCandidateMemory, HardlinkSharesOneReservationUntilTheLastOwnerReleasesIt)
+{
+    auto storage = openStorage();
+    auto tx = storage->createTransaction();
+    auto & ca_tx = dynamic_cast<DB::ContentAddressedTransaction &>(*tx);
+    const auto dir = table_dir + "all_1_1_0/";
+    const auto bytes = payload(600 * kib, 17);
+    writeFileTx(*tx, dir + "source.idx", bytes);
+    const size_t retained = ca_tx.inlineCandidateReservedBytesForTest();
+    ASSERT_GE(retained, bytes.size());
+    tx->createHardLink(dir + "source.idx", dir + "link.idx");
+    EXPECT_EQ(ca_tx.inlineCandidateReservedBytesForTest(), retained);
+    auto reader = ca_tx.tryReadFileInFlight(dir + "link.idx", {}, {});
+    ASSERT_NE(reader, nullptr);
+    tx->unlinkFile(dir + "source.idx", false, true);
+    tx->unlinkFile(dir + "link.idx", false, true);
+    EXPECT_EQ(ca_tx.inlineCandidateReservedBytesForTest(), retained);
+    std::string result;
+    DB::readStringUntilEOF(result, *reader);
+    EXPECT_TRUE(result == bytes);
+    reader.reset();
+    EXPECT_EQ(ca_tx.inlineCandidateReservedBytesForTest(), 0);
+}
+
+TEST(CASInlineCandidateMemory, FailedRegistrationReturnsTheMemoryReservation)
+{
+    auto storage = openStorage();
+    auto tx = storage->createTransaction();
+    auto & ca_tx = dynamic_cast<DB::ContentAddressedTransaction &>(*tx);
+    const auto path = table_dir + "all_1_1_0/dict.dct.idx";
+    ca_tx.failNextFileRegistrationForTest();
+    EXPECT_THROW(writeFileTx(*tx, path, payload(600 * kib, 51)), DB::Exception);
+    EXPECT_EQ(ca_tx.inlineCandidateReservedBytesForTest(), 0);
+    EXPECT_FALSE(ca_tx.tryGetInFlightFileSize(path).has_value());
+    writeFileTx(*tx, path, "retry");
+    tx->commit(DB::NoCommitOptions{});
+    EXPECT_EQ(readPartFile(*storage, path), "retry");
+}
+
+TEST(CASInlineCandidateMemory, FailedLocalSpillReleasesAnOpenWritersReservation)
+{
+    using namespace DB;
+    auto budget = std::make_shared<Cas::InlineWriteMemoryBudget>(4 * kib);
+    Cas::InlineCandidateWriteBuffer writer(
+        "pressure.idx", 64 * kib, mib, budget,
+        []() -> std::unique_ptr<WriteBuffer> { throw std::runtime_error("injected local staging failure"); },
+        [](Cas::InlineCandidatePayloadPtr) { FAIL() << "failed write was finalized"; });
+
+    const std::string block(3 * kib, 'a');
+    writer.write(block.data(), block.size());
+    const auto allocated = budget->reservedBytes();
+    writer.next();
+    EXPECT_EQ(budget->reservedBytes(), allocated);
+    EXPECT_GE(allocated, block.size());
+    EXPECT_THROW(writer.write(block.data(), block.size()), std::runtime_error);
+    EXPECT_TRUE(writer.isCanceled());
+    EXPECT_EQ(budget->reservedBytes(), 0);
 }
