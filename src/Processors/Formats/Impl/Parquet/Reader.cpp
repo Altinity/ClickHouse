@@ -2617,6 +2617,11 @@ bool Reader::constColumnMaterializationEligible(const PrimitiveColumnInfo & colu
     const auto & output_idx = sample_block_to_output_columns_idx.at(column_info.idx_in_output_block);
     if (!output_idx.has_value() || !output_columns[output_idx.value()].is_primitive)
         return false;
+    /// A constant is materialized from its decoded (input) value. Without a post-decode cast, that
+    /// value is also the output value (the same invariant the Column Index path relies on, see
+    /// willFillConstantPages), so a column that needs a cast is read and decoded normally.
+    if (output_columns[output_idx.value()].needs_cast)
+        return false;
     return true;
 }
 
@@ -2677,7 +2682,8 @@ void Reader::detectConstantColumn(ColumnChunk & column, const PrimitiveColumnInf
     /// a single value short enough to be stored exactly, so `is_*_value_exact` is implied.
 
     Field value;
-    column_info.decoder.decodeField(stats.min_value, /*is_max=*/ false, value);
+    /// Decoded (input) domain, which is the output domain because no cast is applied (see above).
+    column_info.decoder.decodeField(stats.min_value, /*is_max=*/ false, *column_info.decoded_type, *column_info.decoded_type, value);
     /// decodeField leaves `value` unchanged (Null) if the physical type is unsupported for stats.
     if (value.isNull())
         return;
