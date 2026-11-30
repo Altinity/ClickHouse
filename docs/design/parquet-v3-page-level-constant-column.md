@@ -81,11 +81,16 @@ touch the `allow_stats` decision itself.
 
 ## Guardrails
 
-- All types, including `BYTE_ARRAY` / `FIXED_LEN_BYTE_ARRAY` strings. No truncation guard is needed
-  for the `min == max` case: statistics/Column-Index bounds are always valid
-  (`min <= every value <= max`) and truncation only widens them, so `min == max` proves a single
-  exact value (a truncated or multi-valued page yields `min < max`). This holds at both the chunk
-  level (tier 1) and per page (tier 2), so neither needs the `is_*_value_exact` flag.
+- All types with a total order, including `BYTE_ARRAY` / `FIXED_LEN_BYTE_ARRAY` strings. No
+  truncation guard is needed for the `min == max` case: statistics/Column-Index bounds are always
+  valid (`min <= every value <= max`) and truncation only widens them, so `min == max` proves a
+  single exact value (a truncated or multi-valued page yields `min < max`). This holds at both the
+  chunk level (tier 1) and per page (tier 2), so neither needs the `is_*_value_exact` flag.
+- Not applied to `Float32` / `Float64` by `min == max`: floating-point has no total order. NaN is
+  excluded from the statistics (a chunk of `[1.0, NaN]` has `min == max == 1.0`), and `+0.0` and
+  `-0.0` compare equal (a page of `+0.0` values has `min = -0.0`, `max = +0.0` per the Parquet
+  spec, but would materialize as `-0.0`). Float columns are decoded normally unless the chunk or
+  page is all-null, which does not depend on `min` / `max`.
 - Gate on the existing `input_format_parquet_use_constant_column_optimization` setting; the
   force-load above is additionally gated by
   `input_format_parquet_use_column_index_for_constant_columns`.

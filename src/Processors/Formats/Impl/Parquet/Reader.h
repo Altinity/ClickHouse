@@ -663,6 +663,15 @@ struct Reader
     /// stats are decodable, and the leaf is a flat top-level primitive output column.
     bool constColumnMaterializationEligible(const PrimitiveColumnInfo & column_info) const;
 
+    /// Whether `min_value == max_value` in the statistics (chunk footer or per-page Column Index)
+    /// proves that every non-null value is that single value. That holds only for types with a
+    /// total order. It does not hold for Float32/Float64: NaN is excluded from the statistics, so
+    /// a chunk of [1.0, NaN] has min == max == 1.0, and +0.0 / -0.0 compare equal, so the bounds
+    /// of a page of +0.0 values (min = -0.0, max = +0.0 per the Parquet spec) look single-valued
+    /// but would materialize as -0.0. Such columns can still use the all-null shortcut, which
+    /// does not rely on min/max.
+    static bool minMaxEqualityProvesSingleValue(const PrimitiveColumnInfo & column_info);
+
     /// Tier 2 (per row subgroup): using the retained per-page Column Index info
     /// (ColumnChunk::page_const_info), decide whether `column` is constant over the row range
     /// [start_row, end_row) covered by a subgroup. Returns true and sets out_all_null / out_value

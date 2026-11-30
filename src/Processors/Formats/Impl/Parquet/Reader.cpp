@@ -2104,7 +2104,7 @@ void Reader::applyColumnIndex(ColumnChunk & column, const PrimitiveColumnInfo & 
                 /// A page with no nulls whose decoded min == max holds a single value (post-cast
                 /// output domain, like tier 1). Captured before adjustRangeFromIndexIfNeeded, which
                 /// mutates the range for null/default handling.
-                if (record_page_const && !can_be_null
+                if (record_page_const && !can_be_null && minMaxEqualityProvesSingleValue(column_info)
                     && !range.left.isNull() && range.left == range.right)
                 {
                     column.page_const_info[page_idx].is_const = true;
@@ -2629,6 +2629,11 @@ bool Reader::constColumnMaterializationEligible(const PrimitiveColumnInfo & colu
     return true;
 }
 
+bool Reader::minMaxEqualityProvesSingleValue(const PrimitiveColumnInfo & column_info)
+{
+    return !WhichDataType(*column_info.decoded_type).isFloat();
+}
+
 void Reader::detectConstantColumn(ColumnChunk & column, const PrimitiveColumnInfo & column_info) const
 {
     if (!constColumnMaterializationEligible(column_info))
@@ -2672,6 +2677,11 @@ void Reader::detectConstantColumn(ColumnChunk & column, const PrimitiveColumnInf
     /// columns - is unnecessary. A chunk that mixes the value with nulls has two distinct logical
     /// values and still needs a null map.
     if (physically_nullable && (!stats.__isset.null_count || stats.null_count != 0))
+        return;
+
+    /// min == max does not prove a single value for floating-point types (NaN is not reflected in
+    /// the statistics, +0.0 == -0.0), see minMaxEqualityProvesSingleValue.
+    if (!minMaxEqualityProvesSingleValue(column_info))
         return;
 
     if (!stats.__isset.min_value || !stats.__isset.max_value)
