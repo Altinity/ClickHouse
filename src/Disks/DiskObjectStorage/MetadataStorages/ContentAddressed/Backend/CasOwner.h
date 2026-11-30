@@ -59,13 +59,15 @@ namespace DB::Cas
 ///   except that a vetoed resend with refreshed credentials ends as a retry-later `NETWORK_ERROR` carrying the
 ///   refusal. A scan head throws the query's verdict.
 /// - A killed query's conditional write that loses a race can end as `ABORTED` "conflict": the S3 client replaces the
-///   412 with the query's exception, and the settling read shows the other writer's object.
+///   412 with the query's exception, and the settling read shows the other writer's object. Where the thread's
+///   cancellation is masked (`shared` held with a `ThreadStatus::QueryCancellationBlocker`), the 412 stays a conflict.
 /// - An unresolved sent write keeps its "outcome unknown" exit; a later owner verdict does not overwrite it.
 /// - `OwnerScope::owed` removes the checks before work and the query's cut of a pause: the pause runs to its end, and
 ///   the next attempt is sent unless the fence, the lease or a deadline refuses it after the pause. A failure after a
 ///   stop is still not retried, and a background owner's verdict still replaces it. `OwnerScope::shared` removes the
-///   owner. Neither hides a query from the S3 client, which replaces a failed request's answer with the query's
-///   verdict; a bulk delete that succeeds with an error for one key keeps that key's error.
+///   owner. `owed` does not hide a query from the S3 client, which replaces a failed request's answer with the query's
+///   verdict; a bulk delete that succeeds with an error for one key keeps that key's error. Where the thread's
+///   cancellation is masked, such as `owed` nested under `shared` held with the blocker, nothing is replaced.
 /// - Code above the engine may still do follow-up work its own counts bound, such as another recovery walk. With a
 ///   lease loss or a credential refusal at the same time, the error can be the less specific of the two.
 
@@ -78,7 +80,8 @@ std::exception_ptr ownerStopRequested();
 
 /// True when the thread's query, not a background owner, asked to stop. False inside `shared`.
 /// The S3 client throws the query's verdict in place of a failed request's answer, but not of one key's error in a
-/// bulk delete that succeeded, and it cannot see a background owner.
+/// bulk delete that succeeded, and it cannot see a background owner. It sees no query where the thread's cancellation
+/// is masked by a `ThreadStatus::QueryCancellationBlocker`.
 bool queryStopRequested();
 
 /// Rethrows the verdict of the background owners in scope, except inside `owed` or `shared`. Ignores the query.
@@ -96,7 +99,8 @@ std::exception_ptr backgroundStopRequested();
 /// True when `e` is the query's stored cancellation cause, the one verdict rethrown as the same object to every thread
 /// the query stops; false inside `shared`. A kill or timeout without a stored cause and every background owner's verdict
 /// are built anew on each check, so they never match. Such a cause is neither a store answer nor a local fault,
-/// whatever its code or type.
+/// whatever its code or type. The cause is recognized only while the thread's cancellation check is enabled: under a
+/// `QueryCancellationBlocker` the check does not throw and the answer is false.
 bool isQueryStoredCause(const std::exception_ptr & e);
 
 /// Adds `message` to `e`, the exception being handled, unless `e` is the query's stored cause, whatever the scope:
@@ -136,8 +140,9 @@ public:
     static OwnerScope background(std::function<void()> throw_if_stopped);
     /// Work owed to a possibly-sent write, a failed commit or a claimed resource: no throwing check.
     static OwnerScope owed();
-    /// Work for several callers: CAS owner checks see no owner. The S3 client still replaces a failed answer with the
-    /// exception of the thread's query.
+    /// Work for several callers: CAS owner checks see no owner. The caller must also hold a
+    /// `ThreadStatus::QueryCancellationBlocker` for the scope's lifetime. Without it the S3 client replaces a failed
+    /// answer with the thread's query exception, and nothing inside this scope recognizes that as no store answer.
     static OwnerScope shared();
 
     /// This thread's background owner check, to keep calling inside a later `shared` scope. Valid only while the
