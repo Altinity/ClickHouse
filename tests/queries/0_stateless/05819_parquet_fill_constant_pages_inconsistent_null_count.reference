@@ -1,0 +1,6 @@
+-- valid file: filling constant and all-null pages gives the same result as decoding them
+385	10	40
+385	10	40
+-- inconsistent file: an error, with and without filling
+ATTEMPT_TO_READ_AFTER_EOF
+ATTEMPT_TO_READ_AFTER_EOF

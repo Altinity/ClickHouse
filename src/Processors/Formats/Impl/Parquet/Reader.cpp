@@ -2085,8 +2085,14 @@ void Reader::applyColumnIndex(ColumnChunk & column, const PrimitiveColumnInfo & 
             /// spuriously true for every required column and the is_const branch would never fire.
             bool can_be_null = nullable && (!column_index.__isset.null_counts || column_index.null_counts[page_idx] != 0);
 
+            /// An all-null page is only trusted when the column can hold nulls and the footer
+            /// statistics did not rule them out (`need_null_map`, which is false when the footer
+            /// says null_count == 0). If the Column Index contradicts the footer, the file is
+            /// inconsistent, so don't materialize or fill the page from the Column Index: leave it
+            /// to the normal decode path, which will report the inconsistency. Constant / fill
+            /// paths rely on a null map existing wherever they produce nulls.
             if (record_page_const)
-                column.page_const_info[page_idx].all_null = always_null;
+                column.page_const_info[page_idx].all_null = nullable && column.need_null_map && always_null;
 
             if (nullable && always_null)
             {
@@ -2897,8 +2903,10 @@ void Reader::fillConstantPagesAndDecodeRest(
             else if (pci.all_null)
             {
                 /// All-null page: no non-null values; mark these rows null (expand() fills defaults
-                /// later). null_map exists here (an all-null page implies need_null_map).
-                chassert(null_map_data);
+                /// later). applyColumnIndex only records an all-null page when need_null_map is set,
+                /// so the null map exists here.
+                if (!null_map_data)
+                    throw Exception(ErrorCodes::LOGICAL_ERROR, "All-null page in column {} has no null map to fill", column_info.name);
                 null_map_data->resize_fill(null_map_data->size() + count, 1);
             }
             else

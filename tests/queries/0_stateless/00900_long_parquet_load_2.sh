@@ -81,6 +81,9 @@ EXCLUDE=(
     05299_variant_read_as_json.parquet
     # Intentionally truncated variant blobs for the 05228 malformed-input test.
     05228_variant_malformed.parquet
+    # The footer says there are no NULLs but the Column Index has an all-null page, on purpose, so
+    # loading it here would print an exception (05819).
+    05819_parquet_fill_constant_pages_inconsistent_null_count.parquet
     # Unsupported `VARIANT` specification version and one-sided null leaves, on purpose.
     05306_variant_unsupported_version.parquet
     05307_variant_one_sided_null.parquet
