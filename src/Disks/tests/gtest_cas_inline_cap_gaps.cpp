@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <future>
 #include <map>
+#include <optional>
 
 namespace ProfileEvents
 {
@@ -949,6 +950,55 @@ TEST(CASInlineCandidateMemory, LocalSpillCanStillBecomeInlineAndReadersRetainThe
     EXPECT_TRUE(result == bytes);
     reader.reset();
     EXPECT_TRUE(std::filesystem::is_empty(storage->scratchPath()));
+}
+
+TEST(CASInlineCandidateMemory, InlinePlacementReleasesOnlyTheMaterializedPath)
+{
+    auto storage = openStorage();
+    const std::string src_ref = "all_1_1_0";
+    const std::string dst_ref = "all_2_2_0";
+    const auto src = table_dir + src_ref + "/";
+    const auto dst = table_dir + dst_ref;
+    {
+        auto setup = storage->createTransaction();
+        writeFullBudget(*setup, dst);
+        setup->commit(DB::NoCommitOptions{});
+    }
+
+    auto tx = storage->createTransaction();
+    auto & ca_tx = dynamic_cast<DB::ContentAddressedTransaction &>(*tx);
+    const auto reader_bytes = payload(600 * kib, 41);
+    writeFileTx(*tx, src + "reader.idx", reader_bytes);
+    const size_t reader_reservation = ca_tx.inlineCandidateReservedBytesForTest();
+    ASSERT_GE(reader_reservation, reader_bytes.size());
+    auto reader = ca_tx.tryReadFileInFlight(src + "reader.idx", {}, {});
+    ASSERT_NE(reader, nullptr);
+
+    const auto linked_bytes = payload(600 * kib, 42);
+    writeFileTx(*tx, src + "source.idx", linked_bytes);
+    tx->createHardLink(src + "source.idx", dst + "/link.idx");
+    const size_t shared_reservations = ca_tx.inlineCandidateReservedBytesForTest();
+    ASSERT_GE(shared_reservations, reader_reservation + linked_bytes.size());
+    const auto unshared_bytes = payload(600 * kib, 43);
+    writeFileTx(*tx, src + "unshared.idx", unshared_bytes);
+    ASSERT_GT(ca_tx.inlineCandidateReservedBytesForTest(), shared_reservations);
+
+    /// The source part publishes first. Only the open reader and the destination hardlink still need their sources.
+    std::optional<size_t> reserved_after_source_publish;
+    storage->setAfterPromoteHookForTest(
+        {storage->liveNamespace(uuid), src_ref}, [&] { reserved_after_source_publish = ca_tx.inlineCandidateReservedBytesForTest(); });
+    tx->commit(DB::NoCommitOptions{});
+    EXPECT_EQ(reserved_after_source_publish, shared_reservations);
+    EXPECT_TRUE(storage->tryGetInManifestBytes(src + "unshared.idx") == unshared_bytes);
+    EXPECT_TRUE(storage->tryGetInManifestBytes(src + "source.idx") == linked_bytes);
+    expectBlob(*storage, dst_ref, "link.idx", linked_bytes);
+    EXPECT_EQ(ca_tx.inlineCandidateReservedBytesForTest(), reader_reservation);
+
+    std::string result;
+    DB::readStringUntilEOF(result, *reader);
+    EXPECT_TRUE(result == reader_bytes);
+    reader.reset();
+    EXPECT_EQ(ca_tx.inlineCandidateReservedBytesForTest(), 0);
 }
 
 TEST(CASInlineCandidateMemory, HardlinkSharesOneReservationUntilTheLastOwnerReleasesIt)

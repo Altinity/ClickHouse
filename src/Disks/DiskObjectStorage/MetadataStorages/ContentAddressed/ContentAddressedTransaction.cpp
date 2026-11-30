@@ -478,6 +478,8 @@ std::vector<Cas::BlobUploadRequest> ContentAddressedTransaction::applyManifestIn
             }
             entry->placement = Cas::EntryPlacement::Inline;
             entry->blob_size = 0;
+            /// The entry now owns its bytes. Hardlinks and open readers retain their own references to the staging source.
+            st.staged_part_files.erase(entry->path);
         }
     }
 
