@@ -1,0 +1,16 @@
+-- hedging off (default)
+799980000	19980000	8939407425391640837	188890	224125
+-- hedge when the whole read exceeds the threshold: same result
+799980000	19980000	8939407425391640837	188890	224125
+-- hedge when the first byte does not arrive in time (it usually arrives in time here): same result
+799980000	19980000	8939407425391640837	188890	224125
+-- reads larger than the size cap are not hedged: same result
+799980000	19980000	8939407425391640837	188890	224125
+-- no concurrent hedges allowed: same result
+799980000	19980000	8939407425391640837	188890	224125
+-- hedged reads are issued only when enabled, within the size and concurrency caps
+capped	1
+no_inflight	1
+off	1
+total	1
+ttfb	1
