@@ -3877,10 +3877,15 @@ MutableColumnPtr Reader::formOutputColumn(RowSubgroup & row_subgroup, size_t out
                 single_value->insert(subchunk.constant_value);
                 result = ColumnConst::create(std::move(single_value), num_rows);
 
-                /// An all-null chunk must record every row in block_missing_values, matching the
-                /// normal decode path (which records nulls from the null map); needed for
-                /// input_format_null_as_default.
-                if (output_info.idx_in_output_block.has_value()
+                /// Only a non-nullable output substitutes the NULLs with the default (input_format_null_as_default),
+                /// so only then the rows are recorded in block_missing_values for AddingDefaultsTransform. A
+                /// Nullable output keeps its NULLs: the normal decode path drops the null map in
+                /// decodePrimitiveColumn (it is consumed by the ColumnNullable wrap) and never records them, so
+                /// AddingDefaultsTransform must not replace them with the DEFAULT either (for example with
+                /// input_format_defaults_for_omitted_fields).
+                const bool nulls_substituted_by_default = !primitive_columns.at(primitive_idx).output_nullable;
+                if (nulls_substituted_by_default
+                    && output_info.idx_in_output_block.has_value()
                     && *output_info.idx_in_output_block < row_subgroup.block_missing_values.getNumColumns())
                 {
                     row_subgroup.block_missing_values.setBits(*output_info.idx_in_output_block, num_rows);
