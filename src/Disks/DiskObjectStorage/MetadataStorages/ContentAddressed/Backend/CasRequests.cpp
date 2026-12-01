@@ -26,7 +26,8 @@
 #include <ctime>
 #include <limits>
 #include <numeric>
-#include <set>
+#include <string_view>
+#include <unordered_set>
 #include <utility>
 
 namespace ProfileEvents
@@ -536,6 +537,19 @@ bool CasOperation::fits(uint64_t needed_ms, const Retry::Bound & bound) const
 namespace
 {
 
+/// An empty result lets the caller report the marked key outside the retry loop.
+std::optional<Removal> toRemoval(const Backend::RawRemoval raw)
+{
+    switch (raw)
+    {
+        case Backend::RawRemoval::Removed: return Removal::Removed;
+        case Backend::RawRemoval::Gone: return Removal::Gone;
+        case Backend::RawRemoval::Mismatch: return Removal::Mismatch;
+        case Backend::RawRemoval::DeleteMarker: return std::nullopt;
+    }
+    UNREACHABLE();
+}
+
 /// Ordered by priority when a complete batch response reports different errors for different keys.
 enum class ReadFaultAction
 {
@@ -657,13 +671,8 @@ Removal CasOperation::removeUnder(const String & key, const String & expected_va
     {
         return owner.backend->remove(key, expected_value, access);
     });
-    switch (raw)
-    {
-        case Backend::RawRemoval::Removed:  return Removal::Removed;
-        case Backend::RawRemoval::Gone:     return Removal::Gone;
-        case Backend::RawRemoval::Mismatch: return Removal::Mismatch;
-        case Backend::RawRemoval::DeleteMarker: break;
-    }
+    if (const auto removal = toRemoval(raw))
+        return removal.value();
     /// Report the observed marker outside the retry loop so a later attempt cannot mask it.
     throw Exception(ErrorCodes::CAS_DELETE_MARKER, "CAS removal created a delete marker for '{}'", key);
 }
@@ -724,6 +733,26 @@ std::vector<Removal> CasOperation::removeManyByConditional(
     return removeManyByConditional(removals, policy, ConditionalDeletePurpose::Remove);
 }
 
+std::vector<Backend::RawConditionalRemove> CasOperation::prepareRawRemovals(const std::vector<ConditionalRemove> & removals) const
+{
+    std::unordered_set<std::string_view> seen_keys;
+    seen_keys.reserve(removals.size());
+
+    std::vector<Backend::RawConditionalRemove> raw_removals;
+    raw_removals.reserve(removals.size());
+
+    for (const ConditionalRemove & removal : removals)
+    {
+        if (!seen_keys.emplace(removal.key).second)
+            throw Exception(ErrorCodes::LOGICAL_ERROR,
+                "CAS removeManyByConditional: duplicate key '{}' in one chunk", removal.key);
+
+        raw_removals.push_back({removal.key, owner.valueFor(removal.key, removal.expected_token)});
+    }
+
+    return raw_removals;
+}
+
 std::vector<Removal> CasOperation::removeManyByConditional(
     const std::vector<ConditionalRemove> & removals, const Retry & policy, const ConditionalDeletePurpose purpose)
 {
@@ -737,16 +766,7 @@ std::vector<Removal> CasOperation::removeManyByConditional(
     if (removals.empty())
         return {};
 
-    std::set<String> keys;
-    std::vector<Backend::RawConditionalRemove> raw_removals;
-    raw_removals.reserve(removals.size());
-    for (const ConditionalRemove & removal : removals)
-    {
-        if (!keys.emplace(removal.key).second)
-            throw Exception(ErrorCodes::LOGICAL_ERROR,
-                "CAS removeManyByConditional: duplicate key '{}' in one chunk", removal.key);
-        raw_removals.push_back({removal.key, owner.valueFor(removal.key, removal.expected_token)});
-    }
+    auto raw_removals = prepareRawRemovals(removals);
 
     const Retry::Bound bound = owner.bindPolicy(policy);
     const String subject = fmt::format("{} (+{} keys)", removals.front().key, removals.size() - 1);
@@ -760,6 +780,7 @@ std::vector<Removal> CasOperation::removeManyByConditional(
         "removeManyByConditional", subject, policy, bound, [&](auto & access) -> std::optional<size_t>
         {
             const auto reply = owner.backend->removeManyByConditional(raw_removals, access);
+
             if (reply.size() != raw_removals.size())
                 throw Exception(ErrorCodes::LOGICAL_ERROR,
                     "CAS removeManyByConditional: backend returned {} results for {} keys", reply.size(), raw_removals.size());
@@ -774,13 +795,10 @@ std::vector<Removal> CasOperation::removeManyByConditional(
                 const size_t position = original_positions[i];
                 if (reply[i])
                 {
-                    switch (*reply[i])
-                    {
-                        case Backend::RawRemoval::Removed: results[position] = Removal::Removed; break;
-                        case Backend::RawRemoval::Gone: results[position] = Removal::Gone; break;
-                        case Backend::RawRemoval::Mismatch: results[position] = Removal::Mismatch; break;
-                        case Backend::RawRemoval::DeleteMarker: return position;
-                    }
+                    const auto removal = toRemoval(*reply[i]);
+                    if (!removal)
+                        return position;
+                    results[position] = removal.value();
                 }
                 else
                 {
@@ -798,6 +816,7 @@ std::vector<Removal> CasOperation::removeManyByConditional(
                     }
                 }
             }
+
             if (error_to_rethrow)
             {
                 /// The probe needs every outcome from one multi-key request. A singleton retry would only prove DeleteObject.
@@ -808,6 +827,7 @@ std::vector<Removal> CasOperation::removeManyByConditional(
                 }
                 std::rethrow_exception(error_to_rethrow);
             }
+
             return std::nullopt;
         });
 
@@ -815,6 +835,7 @@ std::vector<Removal> CasOperation::removeManyByConditional(
         throw Exception(ErrorCodes::CAS_DELETE_MARKER,
             "CAS conditional batch removal created a delete marker for '{}'",
             removals[*marker_position].key);
+
     return results;
 }
 

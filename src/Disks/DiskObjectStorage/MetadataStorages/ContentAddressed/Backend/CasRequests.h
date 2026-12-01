@@ -416,6 +416,7 @@ private:
     enum class ConditionalDeletePurpose { Remove, Probe };
     std::vector<Removal> removeManyByConditional(
         const std::vector<ConditionalRemove> & removals, const Retry & policy, ConditionalDeletePurpose purpose);
+    std::vector<Backend::RawConditionalRemove> prepareRawRemovals(const std::vector<ConditionalRemove> & removals) const;
 
     friend class CasRequests;
     /// The lane waits on this operation's own admission and reads and writes through its verbs; it
