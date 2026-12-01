@@ -4762,13 +4762,20 @@ void Context::updateObjectStorageIdentityCacheConfiguration(const Poco::Util::Ab
     if (size > max_cache_size)
         size = max_cache_size;
 
-    /// Startup with size 0 leaves the pointer unset. A reload that raises the size has to create the
-    /// cache here: returning would keep every read uncached until the next process start.
+    /// Startup with size 0 leaves the pointer unset, and a reload to 0 does the same: a cache with a zero
+    /// limit would still count a miss for every lookup and take its locks. A reader that holds the pointer
+    /// finishes with the old cache, which only drops the entries. The next reload that raises the size
+    /// creates an empty cache, so no entry from before the switch survives.
+    if (size == 0)
+    {
+        shared->object_storage_identity_cache.reset();
+        return;
+    }
+
+    /// A reload that raises the size from 0 has to create the cache here: returning would keep every
+    /// read uncached until the next process start.
     if (!shared->object_storage_identity_cache)
     {
-        if (size == 0)
-            return;
-
         const String policy = config.getString("object_storage_identity_cache_policy", "SLRU");
         const double size_ratio = config.getDouble("object_storage_identity_cache_size_ratio", 0.5);
         shared->object_storage_identity_cache = std::make_shared<ObjectStorageIdentityCache>(policy, size, size_ratio);
