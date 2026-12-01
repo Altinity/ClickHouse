@@ -4,7 +4,7 @@
 # Tag no-parallel: the identity cache is process-global
 # Tag no-parallel-replicas: per-query cache counters change when a read is spread across replicas
 
-# A query with `s3_ignore_non_existent_file = 1` asks the store for the object without the identity cache and
+# A query with `s3_ignore_file_doesnt_exist = 1` asks the store for the object without the identity cache and
 # gets "not found" for an object that was deleted outside the server. The identity cached for it must go,
 # or the next read would take the previous size and ETag from the cache and send a GET for a deleted object.
 
@@ -46,7 +46,7 @@ done
 curl -fsS -X DELETE "$URL" >/dev/null || fail "external delete failed"
 
 # The ignored read finds no object and must drop the identity.
-rows=$(${CLICKHOUSE_CLIENT} -q "$(read_query ', s3_ignore_non_existent_file = 1')") || fail "ignored read failed"
+rows=$(${CLICKHOUSE_CLIENT} -q "$(read_query ', s3_ignore_file_doesnt_exist = 1')") || fail "ignored read failed"
 [[ $rows == "0" ]] || fail "ignored read returned '${rows}', expected 0"
 
 QID="idcache_ignored_missing_${CLICKHOUSE_DATABASE}"
