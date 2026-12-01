@@ -386,6 +386,13 @@ DataLakeObjectMetadata::ExcludedRowsPtr loadDeletionVector(
     if (!puffin_object.metadata)
         puffin_object.metadata = object_storage->getObjectMetadata(puffin_object.getPath(), /*with_tags=*/ false);
 
+    /// The ETag keys the Puffin files cache. On a cache hit no GET is sent, so `If-Match` cannot notice that
+    /// the Puffin file was overwritten, and the old deletion vector would be applied. An identity-cache hit
+    /// has the ETag of an earlier HEAD, so confirm it with a HEAD before it keys the cache. An unchanged
+    /// object keeps the same key. A replaced one gets a new key and is read again.
+    if (puffin_object.metadata->is_from_identity_cache)
+        puffin_object.metadata = object_storage->getObjectMetadataIgnoringIdentityCache(puffin_object, /*with_tags=*/ false);
+
     if (!puffin_object.metadata->isEtagUsableAsCacheKey())
     {
         LOG_TRACE(
