@@ -110,15 +110,18 @@ std::optional<time_t> ExportPartitionTaskScheduler::run()
 
         const auto & manifest = entry.manifest;
         const auto key = entry.getCompositeKey();
-        const auto database = storage.getContext()->resolveDatabase(manifest.destination_database);
+
+        /// Catalog destinations must be resolved with the settings persisted by the initiating query.
+        const auto destination_resolution_context = ExportPartitionUtils::getContextCopyWithTaskSettings(storage.getContext(), manifest);
+
+        const auto database = destination_resolution_context->resolveDatabase(manifest.destination_database);
         const auto & table = manifest.destination_table;
 
         const auto destination_storage_id = StorageID(QualifiedTableName {database, table});
 
-        /// Resolve the destination with the task context: this scheduler runs in the background with no user session,
-        /// so a data lake catalog that forwards user tokens must be reached with its service identity.
-        const auto destination_storage = DatabaseCatalog::instance().tryGetTable(
-            destination_storage_id, ExportPartitionUtils::getContextCopyWithTaskSettings(storage.getContext(), manifest));
+        /// This scheduler runs in the background with no user session, so the task context also makes a data lake
+        /// catalog that forwards user tokens reach the destination with its service identity.
+        const auto destination_storage = DatabaseCatalog::instance().tryGetTable(destination_storage_id, destination_resolution_context);
 
         if (!destination_storage)
         {

@@ -28,6 +28,7 @@
 #include <Storages/ObjectStorage/Utils.h>
 #include <Poco/JSON/Stringifier.h>
 #include <Poco/String.h>
+#include <Common/FailPoint.h>
 #include <Common/FieldVisitorDump.h>
 #include <Common/Logger.h>
 #include <boost/container_hash/hash.hpp>
@@ -44,6 +45,11 @@ namespace DB::ErrorCodes
     extern const int UNFINISHED;
 }
 
+namespace DB::FailPoints
+{
+    extern const char iceberg_compaction_pause_before_metadata_commit[];
+}
+
 namespace DB::Setting
 {
     extern const SettingsUInt64 iceberg_target_data_file_size_bytes;
@@ -53,7 +59,6 @@ namespace DB::Setting
 namespace DB::DataLakeStorageSetting
 {
     extern const DataLakeStorageSettingsBool iceberg_use_version_hint;
-    extern const DataLakeStorageSettingsString iceberg_metadata_file_path;
 }
 
 namespace DB::Iceberg
@@ -386,8 +391,7 @@ BinPackPlan buildBinPackPlan(
             current_schema_id);
 
     /// Build partition types from the partitioner.
-    for (UInt32 i = 0; i < schemas->size(); ++i)
-        persistent_table_components.schema_processor->addIcebergTableSchema(schemas->getObject(i), context);
+    addIcebergTableSchemasFromMetadata(metadata_object, *persistent_table_components.schema_processor, context);
 
     auto fields_characteristics = persistent_table_components.schema_processor->tryGetFieldsCharacteristics(
         static_cast<Int32>(current_schema_id), partition_source_ids);
@@ -595,100 +599,6 @@ BinPackPlan buildBinPackPlan(
     return plan;
 }
 
-struct LatestMetadata
-{
-    /// The new metadata file gets version `version + 1`.
-    Int32 version;
-    Poco::JSON::Object::Ptr object;
-    /// The catalog's metadata location the compaction is based on; empty without a catalog.
-    String catalog_metadata_location;
-};
-
-String getCatalogMetadataLocation(const DataLake::ICatalog & catalog, const StorageID & storage_id, ContextPtr context)
-{
-    DataLake::TableMetadata table_metadata = DataLake::TableMetadata().withDataLakeSpecificProperties().withLocation();
-    const auto & [namespace_name, table_name] = DataLake::parseTableName(storage_id.getTableName());
-    catalog.getTableMetadata(namespace_name, table_name, context, table_metadata);
-
-    auto specific_properties = table_metadata.getDataLakeSpecificProperties();
-    if (!specific_properties.has_value() || specific_properties->iceberg_metadata_file_location.empty())
-        throw Exception(
-            ErrorCodes::BAD_ARGUMENTS,
-            "Catalog did not return a metadata file location for table '{}.{}'",
-            namespace_name, table_name);
-
-    return table_metadata.getMetadataLocation(specific_properties->iceberg_metadata_file_location);
-}
-
-LatestMetadata readLatestMetadata(
-    const PersistentTableComponents & persistent_table_components,
-    ObjectStoragePtr object_storage,
-    const DataLakeStorageSettings & data_lake_settings,
-    ContextPtr context,
-    const std::shared_ptr<DataLake::ICatalog> & catalog,
-    const StorageID & storage_id,
-    LoggerPtr log)
-{
-    if (catalog)
-    {
-        /// The catalog, not the newest file in the `metadata` directory, holds the current
-        /// snapshot: a newer file may be left by a commit that failed before updating the catalog.
-        String catalog_metadata_location = getCatalogMetadataLocation(*catalog, storage_id, context);
-
-        DataLakeStorageSettings effective_settings = data_lake_settings;
-        effective_settings[DataLakeStorageSetting::iceberg_metadata_file_path] = catalog_metadata_location;
-        const auto catalog_metadata = getLatestOrExplicitMetadataFileAndVersion(
-            object_storage,
-            persistent_table_components.table_path,
-            effective_settings,
-            persistent_table_components.metadata_cache,
-            context,
-            log.get(),
-            persistent_table_components.table_uuid,
-            persistent_table_components.metadata_compression_method,
-            /* force_fetch_latest_metadata */ true,
-            /* ignore_explicit_metadata_file_path */ false);
-
-        auto metadata_object = getMetadataJSONObject(
-            catalog_metadata.path,
-            object_storage,
-            persistent_table_components.metadata_cache,
-            context,
-            log,
-            catalog_metadata.compression_method,
-            persistent_table_components.table_uuid);
-
-        /// The new metadata file must not reuse the name of a newer file left in the directory.
-        const auto max_directory_version = getMaxMetadataFileVersionInDirectory(object_storage, persistent_table_components.table_path);
-        const Int32 version = std::max(catalog_metadata.version, max_directory_version.value_or(catalog_metadata.version));
-
-        return {version, metadata_object, std::move(catalog_metadata_location)};
-    }
-
-    const auto [metadata_version, metadata_file_path, _] = getLatestOrExplicitMetadataFileAndVersion(
-        object_storage,
-        persistent_table_components.table_path,
-        data_lake_settings,
-        persistent_table_components.metadata_cache,
-        context,
-        log.get(),
-        persistent_table_components.table_uuid,
-        persistent_table_components.metadata_compression_method,
-        /* force_fetch_latest_metadata */ true,
-        /* ignore_explicit_metadata_file_path */ true);
-
-    auto metadata_object = getMetadataJSONObject(
-        metadata_file_path,
-        object_storage,
-        persistent_table_components.metadata_cache,
-        context,
-        log,
-        persistent_table_components.metadata_compression_method,
-        persistent_table_components.table_uuid);
-
-    return {metadata_version, metadata_object, {}};
-}
-
 enum class MetadataFileOwner : uint8_t
 {
     Absent,
@@ -754,9 +664,7 @@ bool hasLivePositionDeletes(
         return false;
 
     const auto current_schema_id = metadata_object->getValue<Int32>(f_current_schema_id);
-    auto schemas = metadata_object->getArray(f_schemas);
-    for (UInt32 i = 0; i < schemas->size(); ++i)
-        persistent_table_components.schema_processor->addIcebergTableSchema(schemas->getObject(i), context);
+    addIcebergTableSchemasFromMetadata(metadata_object, *persistent_table_components.schema_processor, context);
 
     auto manifest_list = getManifestList(
         object_storage, persistent_table_components, context,
@@ -821,6 +729,7 @@ RewriteResult rewriteBins(
     FileNamesGenerator & generator,
     const IcebergPathResolver & path_resolver,
     const String & write_format,
+    const std::optional<FormatSettings> & format_settings,
     UInt64 target_size,
     std::vector<IcebergPathFromMetadata> & new_data_file_paths,
     LoggerPtr log)
@@ -844,7 +753,7 @@ RewriteResult rewriteBins(
             path_resolver,
             object_storage,
             context,
-            std::nullopt, /// format_settings
+            format_settings,
             write_format,
             sample_block,
             [&](const std::string & path)
@@ -1330,13 +1239,16 @@ BinPackCommitResult commitMetadata(
     const std::shared_ptr<DataLake::ICatalog> & catalog,
     const StorageID & storage_id,
     const String & catalog_metadata_location,
+    const String & raw_catalog_metadata_location,
     bool & keep_files_on_error,
     const std::function<void()> & cleanup,
     LoggerPtr log)
 {
-    /// A catalog may repoint the table without a compare-and-swap (Glue `UpdateTable` is unconditional),
-    /// so a snapshot built on a superseded metadata file would replace the newer history. This check
-    /// narrows that window; it cannot close it.
+    /// A snapshot built on a superseded metadata file would replace the newer history. This check only
+    /// narrows that window, since a commit can still land after it. The window is closed by the catalog,
+    /// which `updateMetadataIfCurrent` asks to apply the update only if it still points at the base:
+    /// REST does it through the update requirements, Glue by comparing the location and sending
+    /// `UpdateTable` with the `VersionId` of that same read.
     if (catalog)
     {
         const String current_location = getCatalogMetadataLocation(*catalog, storage_id, context);
@@ -1355,6 +1267,10 @@ BinPackCommitResult commitMetadata(
     /// must not remove them. Paths that know the snapshot did not land call `cleanup` themselves.
     keep_files_on_error = true;
 
+    /// Test hook for Altinity/ClickHouse#2733: suspend here so a test can land a concurrent commit
+    /// before the metadata file is written and the catalog pointer is updated.
+    FailPointInjection::pauseFailPoint(FailPoints::iceberg_compaction_pause_before_metadata_commit);
+
     /// A transactional catalog writes the metadata file itself and is the source of truth for the
     /// current metadata, so the storage-side metadata file and version hint are not written for it.
     const bool catalog_writes_metadata_file = catalog && catalog->isTransactional();
@@ -1372,7 +1288,8 @@ BinPackCommitResult commitMetadata(
     {
         const auto catalog_filename = path_resolver.resolveForCatalog(generated_metadata_info.path);
         const auto & [namespace_name, table_name] = DataLake::parseTableName(storage_id.getTableName());
-        if (!catalog->updateMetadata(namespace_name, table_name, catalog_filename, snapshot, context->getForwardedAuthToken()))
+        if (!catalog->updateMetadataIfCurrent(
+                namespace_name, table_name, catalog_filename, snapshot, raw_catalog_metadata_location, context->getForwardedAuthToken()))
         {
             /// A catalog reports both a lost race and a request whose outcome is unknown (a timeout or
             /// a 5xx response) as a rejection, so the snapshot may still be live: the files stay.
@@ -1396,6 +1313,7 @@ BinPackCommitResult executeBinPackCompaction(
     const DataLakeStorageSettings & data_lake_settings,
     ContextPtr context,
     const String & write_format,
+    const std::optional<FormatSettings> & format_settings,
     std::shared_ptr<DataLake::ICatalog> catalog,
     const StorageID & storage_id)
 {
@@ -1405,7 +1323,7 @@ BinPackCommitResult executeBinPackCompaction(
     UInt64 target_size = settings[Setting::iceberg_target_data_file_size_bytes];
     UInt64 min_size = settings[Setting::iceberg_min_data_file_size_bytes];
 
-    const auto [metadata_version, metadata_object, catalog_metadata_location]
+    const auto [metadata_version, metadata_object, catalog_metadata_location, raw_catalog_metadata_location, _]
         = readLatestMetadata(persistent_table_components, object_storage, data_lake_settings, context, catalog, storage_id, log);
 
     /// Format version 3 requires row lineage (`_row_id`, `_last_updated_sequence_number`) to be carried
@@ -1492,7 +1410,7 @@ BinPackCommitResult executeBinPackCompaction(
         auto rewrite = rewriteBins(
             plan, persistent_table_components, object_storage, secondary_storages, context,
             current_schema, schema_processor, current_schema_id_int, sample_block,
-            current_schema_column_mapper, generator, path_resolver, write_format,
+            current_schema_column_mapper, generator, path_resolver, write_format, format_settings,
             target_size, new_data_file_paths, log);
 
         if (rewrite.bin_results.empty())
@@ -1530,7 +1448,8 @@ BinPackCommitResult executeBinPackCompaction(
         auto commit = commitMetadata(
             metadata_object, snapshot_result.snapshot, generated_metadata_info,
             generator, path_resolver, persistent_table_components, object_storage,
-            context, data_lake_settings, catalog, storage_id, catalog_metadata_location, keep_files_on_error, cleanup, log);
+            context, data_lake_settings, catalog, storage_id, catalog_metadata_location, raw_catalog_metadata_location,
+            keep_files_on_error, cleanup, log);
 
         if (commit != BinPackCommitResult::Committed)
             return commit;

@@ -1529,6 +1529,13 @@ Buffering blocks can increase memory use and delay the first record batch until 
 
 `0` (the default) disables the byte target. Try `1048576` (1 MiB) as a starting value.
 )", 0) \
+    DECLARE(UInt64, output_format_arrow_max_record_batch_size_bytes, 2147483646, R"(
+Upper bound on the `Utf8`, `Binary` and `List` buffers of a single record batch in the `Arrow` and `ArrowStream` output formats. A block whose strings, binary values or list elements exceed this is written as several record batches.
+
+Unlike [output_format_arrow_record_batch_size_bytes](#output_format_arrow_record_batch_size_bytes), which is a target that combines small blocks, this is a limit that splits large ones. The default is the largest value Arrow can address, because it offsets those buffers with 32-bit integers; a larger value has no effect.
+
+Only the buffers named above are bounded: a column of a fixed-width type has no offsets to overflow and stays in one batch. A single row never splits either, so a row above the limit still produces a batch that exceeds it.
+)", 0) \
     \
     DECLARE(Bool, output_format_orc_string_as_string, true, R"(
 Use ORC String type instead of Binary for String columns
@@ -1735,6 +1742,22 @@ Use geo column parser to convert Array(UInt8) into Point/MultiPoint/Linestring/P
 )", 0) \
     DECLARE(Bool, input_format_parquet_detect_variant_by_structure, true, R"(
 Read a Parquet group that has no `VARIANT` logical type, but has the layout of an unshredded variant (a `metadata` and a `value` field of type `BYTE_ARRAY`), as a variant, i.e. as `Dynamic`, instead of `Tuple`. Spark 4.0 writes variant columns this way. Groups annotated with the `VARIANT` logical type are always read as a variant.
+)", 0) \
+    DECLARE(Bool, allow_aggregate_function_states_in_open_formats, false, R"(
+Apply the ClickHouse types recorded in Parquet files and Iceberg tables, and allow writing `AggregateFunction` states to
+them. A state is stored as binary, with its ClickHouse type recorded in `clickhouse.column_types` (Parquet file metadata)
+or `clickhouse.type.<field-id>.<schema-id>` (Iceberg table properties). The recorded type chooses the deserializer for
+the stored bytes, so enable the setting only for trusted sources.
+
+When disabled, the recorded types are not applied, so a `SimpleAggregateFunction(f, T)` column is `T` and a state column
+reads as `String`. Writing an `AggregateFunction` column throws `SUPPORT_IS_DISABLED`. `SimpleAggregateFunction` types are
+recorded on write either way.
+
+A table (for example with the `S3`, `File` or `IcebergS3` engine) takes the value from the `SETTINGS` clause of its
+engine, or the server's value (from the server settings profile) without one. The query's value does not apply to a
+table, only to a table function.
+More [in Parquet](/reference/formats/Parquet/Parquet#aggregate-function-states) and
+[in Iceberg](/reference/engines/table-engines/integrations/iceberg#aggregate-function-states).
 )", 0) \
     DECLARE(Bool, output_format_parquet_geometadata, true, R"(
 Allow to write information about geo columns in parquet metadata and encode columns in WKB format.
