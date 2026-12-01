@@ -2183,7 +2183,20 @@ void Reader::applyColumnIndex(ColumnChunk & column, const PrimitiveColumnInfo & 
                 column.row_ranges_after_column_index.emplace_back(0, size_t(row_group.meta->num_rows));
             return;
         }
-        e.addMessage("in column index; use input_format_parquet_page_filter_push_down=0 to ignore");
+        /// The Column Index is read for page-level predicate pruning (column_index_conditions are only
+        /// extracted with input_format_parquet_page_filter_push_down) and/or, when the setting is on,
+        /// for the constant-column optimization of every eligible column. Name the setting(s) that
+        /// can actually switch off the read that failed.
+        const bool read_for_pruning = !column_info.column_index_conditions.empty();
+        const bool read_for_const = options.format.parquet.use_column_index_for_constant_columns
+            && constColumnMaterializationEligible(column_info);
+        if (read_for_pruning && read_for_const)
+            e.addMessage("in column index; use input_format_parquet_page_filter_push_down=0 and "
+                "input_format_parquet_use_column_index_for_constant_columns=0 to ignore");
+        else if (read_for_const)
+            e.addMessage("in column index; use input_format_parquet_use_column_index_for_constant_columns=0 to ignore");
+        else
+            e.addMessage("in column index; use input_format_parquet_page_filter_push_down=0 to ignore");
         throw;
     }
 }
