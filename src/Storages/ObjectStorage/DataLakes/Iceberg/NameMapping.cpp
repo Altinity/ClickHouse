@@ -1,12 +1,13 @@
 #include <Storages/ObjectStorage/DataLakes/Iceberg/NameMapping.h>
 
-#if USE_AVRO
 
 #include <Common/Exception.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/Constant.h>
-#include <Storages/ObjectStorage/DataLakes/Iceberg/IcebergWrites.h>
 
 #include <Poco/JSON/Parser.h>
+#include <Poco/JSON/Stringifier.h>
+
+#include <sstream>
 
 namespace DB
 {
@@ -25,6 +26,17 @@ namespace
 constexpr auto name_mapping_names = "names";
 constexpr auto name_mapping_field_id = "field-id";
 constexpr auto name_mapping_fields = "fields";
+
+String stringifyMapping(const Poco::JSON::Array::Ptr & mapping)
+{
+    std::ostringstream oss; // STYLE_CHECK_ALLOW_STD_STRING_STREAM
+    Poco::JSON::Stringifier::stringify(mapping, oss, /* indent */ 0);
+    String result = oss.str();
+    /// Same as `stringifyJSON` of the Iceberg writes: do not leave escaped slashes in the metadata.
+    for (size_t pos = result.find("\\/"); pos != String::npos; pos = result.find("\\/", pos))
+        result.erase(pos, 1);
+    return result;
+}
 
 Poco::JSON::Array::Ptr parseMappingArray(const String & json)
 {
@@ -182,7 +194,7 @@ Poco::JSON::Array::Ptr buildNameMappingOfType(const Poco::Dynamic::Var & type_va
 
 String buildNameMapping(const Poco::JSON::Array::Ptr & schema_fields)
 {
-    return stringifyJSON(buildSchemaMappingArray(schema_fields), /* indent */ 0);
+    return stringifyMapping(buildSchemaMappingArray(schema_fields));
 }
 
 std::optional<String> mergeSchemaIntoNameMapping(const String & existing_mapping, const Poco::JSON::Array::Ptr & schema_fields)
@@ -190,7 +202,7 @@ std::optional<String> mergeSchemaIntoNameMapping(const String & existing_mapping
     auto existing = parseMappingArray(existing_mapping);
     if (!mergeMappingArrays(existing, buildSchemaMappingArray(schema_fields)))
         return std::nullopt;
-    return stringifyJSON(existing, /* indent */ 0);
+    return stringifyMapping(existing);
 }
 
 std::optional<String> updateNameMappingProperty(const Poco::JSON::Object::Ptr & metadata, const Poco::JSON::Array::Ptr & schema_fields)
@@ -216,5 +228,3 @@ NameMappingPtr parseNameMapping(const String & name_mapping_json)
 
 }
 }
-
-#endif

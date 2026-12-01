@@ -1,9 +1,5 @@
 #pragma once
 
-#include "config.h"
-
-#if USE_AVRO
-
 #include <Core/Types.h>
 #include <Formats/FormatFilterInfo.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/Constant.h>
@@ -39,5 +35,3 @@ std::optional<String> updateNameMappingProperty(const Poco::JSON::Object::Ptr & 
 NameMappingPtr parseNameMapping(const String & name_mapping_json);
 
 }
-
-#endif
