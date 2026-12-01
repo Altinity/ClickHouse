@@ -664,6 +664,7 @@ void ReadManager::scheduleTasksIfNeeded(ReadStage stage_idx)
                 memory_usage, size_t(diff.by_stage[size_t(stage_idx)]),
                 batches_in_progress, tasks.size(), limits);
         /// Bandwidth back-pressure: hold off further prefetch when the link is already fed.
+        bool held_by_back_pressure = false;
         if (can_schedule && prefetch_ahead_bytes_limit > 0)
         {
             double compressed_in_flight = static_cast<double>(memory_usage)
@@ -671,7 +672,7 @@ void ReadManager::scheduleTasksIfNeeded(ReadStage stage_idx)
             if (compressed_in_flight >= prefetch_ahead_bytes_limit)
             {
                 can_schedule = false;
-                ProfileEvents::increment(ProfileEvents::ParquetPrefetchBackPressureStalls);
+                held_by_back_pressure = true;
             }
         }
         bool is_privileged = is_privileged_task(row_group_idx);
@@ -679,7 +680,13 @@ void ReadManager::scheduleTasksIfNeeded(ReadStage stage_idx)
                   magic_enum::enum_name(stage_idx), row_group_idx, can_schedule, is_privileged);
 
         if (!can_schedule && !is_privileged)
+        {
+            /// Count only the row groups the back-pressure actually held back, not the ones that the
+            /// privileged escape lets through anyway.
+            if (held_by_back_pressure)
+                ProfileEvents::increment(ProfileEvents::ParquetPrefetchBackPressureStalls);
             break;
+        }
 
         if (!stage.schedulable_row_groups.unset(row_group_idx, std::memory_order_acquire))
         {
