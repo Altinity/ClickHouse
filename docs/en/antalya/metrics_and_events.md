@@ -28,6 +28,7 @@ or `Milliseconds` is accumulated time.
 SELECT event, value, description
 FROM system.events
 WHERE event LIKE 'CAS%'
+    OR event = 'DiskS3ConditionalDeleteObjects'
 ORDER BY event
 SETTINGS system_events_show_zero_values = 1
 ```
@@ -99,11 +100,12 @@ These counters cover the intra-part fan-out of unique blob uploads.
 
 #### Bulk delete {#cas-bulk-delete}
 
-This counter covers batch deletion of write-once keys.
+CAS uses batch deletion for write-once keys and conditional batch deletion for blobs on S3 disks.
 
 | Event | Type | Description |
 | --- | --- | --- |
 | `CASBulkDeleteRequests` | `Number` | Number of CAS batch delete requests: one DeleteObjects carrying up to 1000 write-once keys (manifest bodies, ref logs, ref snapshots). The per-key class counters (CASManifestDelete, CASRootDelete) say how many keys each request carried. |
+| `DiskS3ConditionalDeleteObjects` | `Number` | Number of signed multi-key S3 disk DeleteObjects attempts with per-key ETags, including retries and capability probes. |
 
 #### Manifest requests {#cas-manifest-requests}
 

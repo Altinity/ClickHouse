@@ -52,6 +52,7 @@ namespace ProfileEvents
     extern const Event S3ListObjects;
     extern const Event S3ListObjectsMicroseconds;
     extern const Event DiskS3DeleteObjects;
+    extern const Event DiskS3ConditionalDeleteObjects;
     extern const Event DiskS3ListObjects;
 }
 
@@ -701,6 +702,11 @@ S3::DeleteObjectsRequest makeConditionalDeleteRequest(
     S3::DeleteObjectsRequest request;
     request.SetBucket(batch.bucket);
     request.SetDelete(std::move(payload));
+    /// One call to the SDK can sign and send the request more than once.
+    request.SetRequestSignedHandler([](const Aws::Http::HttpRequest &)
+    {
+        ProfileEvents::increment(ProfileEvents::DiskS3ConditionalDeleteObjects);
+    });
 
     if (attempt_number != 0)
         S3::setClickHouseAttemptNumber(request, attempt_number);

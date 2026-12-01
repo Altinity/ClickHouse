@@ -13,6 +13,7 @@
 #include <IO/S3/URI.h>
 #include <IO/S3Settings.h>
 #include <IO/S3Common.h>
+#include <Common/ProfileEvents.h>
 #include <Common/RemoteHostFilter.h>
 #include <Common/tests/gtest_global_context.h>
 #include <base/defines.h>
@@ -41,6 +42,11 @@
 #include <Poco/URI.h>
 #include <aws/core/utils/xml/XmlSerializer.h>
 #include <aws/s3/model/Delete.h>
+
+namespace ProfileEvents
+{
+extern const Event DiskS3ConditionalDeleteObjects;
+}
 
 namespace DB::ErrorCodes
 {
@@ -374,6 +380,7 @@ TEST(CASS3ConditionalBatchDelete, UnsupportedConditionalRequestDoesNotDisableOrd
     });
     auto storage = makeStorageForTest(server.getUrl(), DB::S3Capabilities{});
 
+    const auto requests_before = ProfileEvents::global_counters[ProfileEvents::DiskS3ConditionalDeleteObjects];
     expectNotImplemented([&]
     {
         storage->removeObjectsIfTokensMatch(
@@ -385,6 +392,29 @@ TEST(CASS3ConditionalBatchDelete, UnsupportedConditionalRequestDoesNotDisableOrd
         {DB::StoredObject("first"), DB::StoredObject("second")}, DB::ObjectStorageControlRequest{}));
     EXPECT_EQ(server.countMethod("POST"), 2u);
     EXPECT_EQ(server.countMethod("DELETE"), 0u);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::DiskS3ConditionalDeleteObjects] - requests_before, 1u);
+}
+
+TEST(CASS3ConditionalBatchDelete, CountsEachSDKAttempt)
+{
+    (void)contextForTest();
+    std::atomic<size_t> attempts{0};
+    ScriptedS3Server server([&](const Poco::Net::HTTPServerRequest &, Poco::Net::HTTPServerResponse & response)
+    {
+        if (attempts++ == 0)
+            sendBatchInternalError(response);
+        else
+            sendConditionalDeleteObjectsResult(response);
+    });
+    auto storage = makeStorageForTest(server.getUrl(), DB::S3Capabilities{}, {}, {}, /*max_retries=*/1);
+
+    const auto requests_before = ProfileEvents::global_counters[ProfileEvents::DiskS3ConditionalDeleteObjects];
+    const auto results = storage->removeObjectsIfTokensMatch(
+        {{DB::StoredObject("first"), "etag-first"}, {DB::StoredObject("second"), "etag-second"}},
+        DB::ObjectStorageControlRequest{});
+    ASSERT_EQ(results.size(), 2u);
+    EXPECT_EQ(server.countMethod("POST"), 2u);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::DiskS3ConditionalDeleteObjects] - requests_before, 2u);
 }
 
 TEST(CASS3ConditionalBatchDelete, RefreshesExpiredCredentialsBeforeReturningFailure)
@@ -880,6 +910,7 @@ TEST(CASS3ConditionalBatchDelete, DeleteMarkerWithSlowDownReportsMarkedKeyWithou
 TEST(CASS3ConditionalBatchDelete, RetriesOnlyUnresolvedKeysAndReturnsResultsInInputOrder)
 {
     using DB::Cas::Removal;
+    const auto requests_before = ProfileEvents::global_counters[ProfileEvents::DiskS3ConditionalDeleteObjects];
     const auto results = runConditionalDelete({
         {{"slow-a", "gone", "removed", "slow-b"},
             "<Deleted><Key>removed</Key></Deleted>"
@@ -892,6 +923,7 @@ TEST(CASS3ConditionalBatchDelete, RetriesOnlyUnresolvedKeysAndReturnsResultsInIn
         {{"slow-b"}, {}},
     });
     EXPECT_EQ(results, (std::vector{Removal::Mismatch, Removal::Gone, Removal::Removed, Removal::Removed}));
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::DiskS3ConditionalDeleteObjects] - requests_before, 2u);
 }
 
 TEST(CASS3ConditionalBatchDelete, EntityTooLargeAfterSlowDownFailsWithoutRetry)

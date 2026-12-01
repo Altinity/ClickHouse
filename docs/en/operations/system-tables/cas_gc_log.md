@@ -173,8 +173,11 @@ Two caveats when reading these rows:
   `fold_ref_intake` and `fold_reduce` — also run on other threads and are missing from those phase
   rows' `ProfileEvents`. They still count in `system.events`. With `cas_gc_io_concurrency = 1`,
   the `pending_deletes` row's `DiskS3DeleteObjects` includes S3 requests for both blob deletes and
-  intent cleanup, including retries. On that row, `CASBulkDeleteRequests` counts successful
-  write-once requests for intent cleanup, including singletons.
+  intent cleanup, including retries. `DiskS3ConditionalDeleteObjects` counts each signed conditional
+  multi-key `DeleteObjects` attempt, even when S3 returns an error. If a retry has only one blob
+  left, GC uses `DeleteObject` and the counter stays unchanged. The server-wide value also includes
+  conditional `DeleteObjects` attempts made by capability probes. On the phase row,
+  `CASBulkDeleteRequests` counts successful write-once requests for intent cleanup, including singletons.
 - Phase durations do not sum to the round's `duration_ms`. The round also performs untimed
   bookkeeping between phases, and the `Finish` row's `duration_ms` remains the authority on total
   round time.
