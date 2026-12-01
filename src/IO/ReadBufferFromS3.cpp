@@ -773,6 +773,12 @@ Aws::S3::Model::GetObjectResult ReadBufferFromS3::sendRequest(size_t attempt, si
     if (version_id.empty() && S3::isNotFoundError(error.GetErrorType()))
         rejectCachedIdentity();
 
+    /// A range that starts at or past the end of the object. An S3-compatible store that ignores `If-Match` answers
+    /// a read bounded by the size of a cached identity this way when the object was replaced by a shorter one. The
+    /// size is then wrong and would fail the same way on every retry.
+    if (version_id.empty() && error.GetResponseCode() == Aws::Http::HttpResponseCode::REQUESTED_RANGE_NOT_SATISFIABLE)
+        rejectCachedIdentity();
+
     throw S3Exception(error.GetMessage(), error.GetErrorType());
 }
 
