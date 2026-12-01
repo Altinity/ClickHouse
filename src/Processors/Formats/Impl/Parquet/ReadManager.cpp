@@ -616,10 +616,12 @@ void ReadManager::scheduleTasksIfNeeded(ReadStage stage_idx)
     size_t memory_usage = stage.memory_usage.load(std::memory_order_relaxed);
     size_t batches_in_progress = stage.batches_in_progress.load(std::memory_order_relaxed);
 
-    /// Read back-pressure: once the compressed data already in flight covers more than
+    /// Read back-pressure: once the compressed data already buffered by this stage covers more than
     /// `prefetch_bandwidth_hide_seconds` of the measured read throughput, the storage link is fed, so
     /// stop prefetching further ahead - extra compressed buffering would only waste memory without
-    /// improving throughput. The compressed in-flight bytes are exactly this stage's memory usage.
+    /// improving throughput. The buffered bytes are this stage's memory usage: it is charged when a
+    /// read is queued (not when it completes) and released only after decoding (dictionary pages: after
+    /// the whole row group is read), so it also covers downloaded data waiting to be decoded.
     /// Fail-open: 0 (disabled), or unknown throughput, means no throttle. The privileged-task escape
     /// below still applies, so this can never deadlock.
     double prefetch_ahead_bytes_limit = 0; // 0 = no back-pressure
