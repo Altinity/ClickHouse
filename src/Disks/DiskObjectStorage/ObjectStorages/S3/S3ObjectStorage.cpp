@@ -44,6 +44,8 @@
 #include <Common/Macros.h>
 #include <Common/ElapsedTimeProfileEventIncrement.h>
 
+#include <Poco/String.h>
+
 #include <aws/core/client/CoreErrors.h>
 #include <aws/s3/model/Tag.h>
 #include <aws/s3/model/Tagging.h>
@@ -79,11 +81,15 @@ namespace DB
 /// - different request headers. Per-query `headers(...)` of the `s3` table function, `Authorization`, SSE-C key headers and the like
 ///   are sent as extra headers after signing, so with the same (or empty) credentials the headers alone decide which principal is
 ///   allowed to see the object.
+/// - a different `gcp_oauth` identity. That client sends a bearer token that its HTTP layer mints from the Google
+///   service account of the metadata server or from an explicit ADC triple, and its AWS credentials are empty, so
+///   without this the principal would not differ from an anonymous client.
 /// Headers configured on the server are the same for every user, so they do not split the cache.
 static UInt64 s3CredentialHash(const S3::Client & client)
 {
     const auto credentials = client.getCredentials();
-    const auto & extra_headers = client.getClientConfiguration().extra_headers;
+    const auto & client_configuration = client.getClientConfiguration();
+    const auto & extra_headers = client_configuration.extra_headers;
     SipHash hash;
     const auto update_field = [&](const auto & field)
     {
@@ -93,6 +99,16 @@ static UInt64 s3CredentialHash(const S3::Client & client)
     update_field(credentials.GetAWSAccessKeyId());
     update_field(credentials.GetAWSSecretKey());
     update_field(credentials.GetSessionToken());
+    if (Poco::toLower(client_configuration.http_client) == "gcp_oauth")
+    {
+        update_field(std::string_view("gcp_oauth"));
+        update_field(client_configuration.service_account);
+        update_field(client_configuration.metadata_service);
+        update_field(client_configuration.request_token_path);
+        update_field(client_configuration.google_adc_client_id);
+        update_field(client_configuration.google_adc_client_secret);
+        update_field(client_configuration.google_adc_refresh_token);
+    }
     /// The count separates the credential fields from the header fields, and each name and value ends with a NUL byte,
     /// which an HTTP header cannot contain.
     hash.update(extra_headers.size());
