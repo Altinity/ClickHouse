@@ -757,7 +757,7 @@ const DB::StoredObjects kTwoObjects{DB::StoredObject("key-a"), DB::StoredObject(
 struct ConditionalDeleteAttempt
 {
     std::vector<std::string> keys;
-    /// Entries of the `DeleteObjects` reply, or the S3 error code for a failed `DeleteObject`.
+    /// Entries of the `DeleteObjects` reply, or the S3 error code for a failed `DeleteObject` (empty for a bodyless response).
     std::string reply;
     std::optional<Poco::Net::HTTPResponse::HTTPStatus> singleton_error_status = std::nullopt;
 };
@@ -809,10 +809,12 @@ std::vector<DB::Cas::Removal> runConditionalDelete(
             }
             EXPECT_EQ(uri.getPath(), "/test-bucket/" + attempt.keys.front());
             EXPECT_EQ(request.get("If-Match", ""), etag(attempt.keys.front()));
-            if (attempt.singleton_error_status)
-                sendSingleDeleteError(response, *attempt.singleton_error_status, attempt.reply, "conditional delete failed");
-            else
+            if (!attempt.singleton_error_status)
                 sendDeleteObjectSuccess(response);
+            else if (attempt.reply.empty())
+                sendXml(response, *attempt.singleton_error_status, {});
+            else
+                sendSingleDeleteError(response, *attempt.singleton_error_status, attempt.reply, "conditional delete failed");
             return;
         }
 
@@ -947,6 +949,19 @@ TEST(CASS3ConditionalBatchDelete, NarrowedSingletonRetriesNoSuchBucketWithOrigin
         {{"pending"}, {}},
     });
     EXPECT_EQ(results, (std::vector{Removal::Removed, Removal::Gone}));
+}
+
+TEST(CASS3ConditionalBatchDelete, NarrowedSingletonRetriesBodyless404WithOriginalETag)
+{
+    using DB::Cas::Removal;
+    const auto results = runConditionalDelete({
+        {{"removed", "pending"},
+            "<Deleted><Key>removed</Key></Deleted>"
+            "<Error><Key>pending</Key><Code>SlowDown</Code></Error>"},
+        {{"pending"}, {}, Poco::Net::HTTPResponse::HTTP_NOT_FOUND},
+        {{"pending"}, "PreconditionFailed", Poco::Net::HTTPResponse::HTTP_PRECONDITION_FAILED},
+    });
+    EXPECT_EQ(results, (std::vector{Removal::Removed, Removal::Mismatch}));
 }
 
 TEST(CASS3ConditionalBatchDelete, RetryDeadlineNamesTheKeyStillPending)
