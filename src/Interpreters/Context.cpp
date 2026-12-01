@@ -4756,33 +4756,44 @@ void Context::setObjectStorageIdentityCache(const String & cache_policy, size_t 
 
 void Context::updateObjectStorageIdentityCacheConfiguration(const Poco::Util::AbstractConfiguration & config, size_t max_cache_size)
 {
-    std::lock_guard lock(shared->mutex);
+    /// The cache that a reload to 0 detaches. It is emptied after `shared->mutex` is released, as the other
+    /// caches are, so freeing its entries does not stall the callers that wait for the mutex.
+    ObjectStorageIdentityCachePtr detached_cache;
 
-    size_t size = config.getUInt64("object_storage_identity_cache_size", 67108864);
-    if (size > max_cache_size)
-        size = max_cache_size;
-
-    /// Startup with size 0 leaves the pointer unset, and a reload to 0 does the same: a cache with a zero
-    /// limit would still count a miss for every lookup and take its locks. A reader that holds the pointer
-    /// finishes with the old cache, which only drops the entries. The next reload that raises the size
-    /// creates an empty cache, so no entry from before the switch survives.
-    if (size == 0)
     {
-        shared->object_storage_identity_cache.reset();
-        return;
+        std::lock_guard lock(shared->mutex);
+
+        size_t size = config.getUInt64("object_storage_identity_cache_size", 67108864);
+        if (size > max_cache_size)
+            size = max_cache_size;
+
+        /// Startup with size 0 leaves the pointer unset, and a reload to 0 does the same: a cache with a zero
+        /// limit would still count a miss for every lookup and take its locks. A reader that holds the pointer
+        /// finishes with the old cache. The next reload that raises the size creates an empty cache, so no
+        /// entry from before the switch survives.
+        if (size == 0)
+        {
+            detached_cache = std::move(shared->object_storage_identity_cache);
+        }
+        else if (!shared->object_storage_identity_cache)
+        {
+            /// A reload that raises the size from 0 has to create the cache here: returning would keep every
+            /// read uncached until the next process start.
+            const String policy = config.getString("object_storage_identity_cache_policy", "SLRU");
+            const double size_ratio = config.getDouble("object_storage_identity_cache_size_ratio", 0.5);
+            shared->object_storage_identity_cache = std::make_shared<ObjectStorageIdentityCache>(policy, size, size_ratio);
+        }
+        else
+        {
+            shared->object_storage_identity_cache->setMaxSizeInBytes(size);
+        }
     }
 
-    /// A reload that raises the size from 0 has to create the cache here: returning would keep every
-    /// read uncached until the next process start.
-    if (!shared->object_storage_identity_cache)
-    {
-        const String policy = config.getString("object_storage_identity_cache_policy", "SLRU");
-        const double size_ratio = config.getDouble("object_storage_identity_cache_size_ratio", 0.5);
-        shared->object_storage_identity_cache = std::make_shared<ObjectStorageIdentityCache>(policy, size, size_ratio);
-        return;
-    }
-
-    shared->object_storage_identity_cache->setMaxSizeInBytes(size);
+    /// A read that still holds the detached cache can store into it until it ends, but the entries that the
+    /// cache had are released now, and its metrics go to 0, as a `SYSTEM CLEAR OBJECT STORAGE IDENTITY CACHE`
+    /// can no longer reach it.
+    if (detached_cache)
+        detached_cache->clear();
 }
 
 std::shared_ptr<ObjectStorageIdentityCache> Context::getObjectStorageIdentityCache() const
