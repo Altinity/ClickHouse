@@ -1804,9 +1804,18 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
         logIcebergFileStats(object_info, log);
 
         InputFormatPtr input_format;
+
+        /// A hit of the identity cache that was not confirmed by a HEAD must not take part in the parquet
+        /// metadata cache, neither to read nor to fill it. The gate before `createReadBuffer` looked at the cache
+        /// earlier: another read can put the footer of this ETag there after that, and an object replaced in the
+        /// meantime would then be answered from the footer with no GET. The read has its own GET, pinned to the
+        /// ETag, and reads the footer itself. The data files of a data lake are not overwritten in place.
+        const bool identity_confirmed_or_immutable
+            = !object_info->getObjectMetadata()->is_from_identity_cache || configuration->dataFilesAreImmutable();
         if (context_->getSettingsRef()[Setting::use_parquet_metadata_cache]
             && (Poco::toLower(format_name) == "parquet")
-            && object_info->getObjectMetadata()->isEtagUsableAsCacheKey())
+            && object_info->getObjectMetadata()->isEtagUsableAsCacheKey()
+            && identity_confirmed_or_immutable)
         {
             std::optional<RelativePathWithMetadata> object_with_metadata = object_info->relative_path_with_metadata;
             if (object_info->isArchive())
