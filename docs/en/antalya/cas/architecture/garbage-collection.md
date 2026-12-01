@@ -583,7 +583,7 @@ deleted its blobs. GC waits for the submitted jobs in that shard and records the
 chunks' outcomes in memory before propagating a job or enqueue error. A body or intent delete
 that fails leaves the previous state committed, so the next round rechecks those rows.
 For example, missing permission to delete from `blob-intents/` fails every round that needs to remove an intent.
-If S3 reports a delete marker for any key, GC raises `CAS_DELETE_MARKER` with that key,
+If a complete S3 response reports a delete marker for any key, GC raises `CAS_DELETE_MARKER` with that key,
 even if the same response reports `SlowDown` for another key. With versioning enabled, S3
 retains the previous version. With versioning suspended, S3 can create a marker and remove
 the version whose `VersionId` is `null` in the same operation.
@@ -603,10 +603,12 @@ the optional batch check leaves GC using one-key chunks. A request-level `Invali
 `InvalidArgument` propagates and fails the mount. After a successful probe, a batch request error
 follows the normal request retry policy and does not change the pinned capability.
 
-When S3 returns an outcome for every key, CAS keeps completed outcomes and retries only keys
-with retryable errors. Each retry uses the original `ETag`. If a response is lost, CAS retries
-the keys from that attempt because their outcomes are unknown. A single remaining key uses
-conditional `DeleteObject`. The mount probe retries its full four-key batch so that one
+When S3 returns exactly one result per requested key, CAS keeps completed outcomes. If all
+remaining errors are retryable, CAS resends only those keys with their original `ETag` values.
+A single remaining key uses conditional `DeleteObject`. If a response is lost, CAS retries the keys from that attempt
+because their outcomes are unknown. If a `DeleteObjects` response omits a requested key,
+repeats a key or includes an unrequested key, CAS raises `CORRUPTED_DATA` and does not retry
+the delete. The mount probe retries its full four-key batch on retryable errors so that one
 `DeleteObjects` response demonstrates all four expected outcomes.
 
 CAS skips the optional conditional batch delete check on Google Cloud Storage in generation-token

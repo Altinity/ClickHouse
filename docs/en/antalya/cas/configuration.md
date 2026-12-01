@@ -266,6 +266,11 @@ counters are unaffected, except for a shard whose log an earlier attempt of the 
 | `cas_gc_round_handoff_prefix_wholesale_budget` | `0` | `0` = unbounded | Post-`CAS` hand-off generation-prefix reclaim cap per round, reserved separately so pruning cannot starve the one-shot hand-off. At the cap the rest of the prefix is never revisited; only `cas-fsck` reclaims it. Leave it at `0` |
 | `cas_gc_round_outcome_entry_budget` | `0` | `0` = unbounded | `GcOutcomes` entry cap across the re-delete/spared audit log per round. At `0` the audit log of one shard is still limited: rows are dropped once a conservative estimate of its size reaches 128 MiB per round, so the written log is smaller (about 52 MiB with 34-character S3 ETags and a 128-bit hash). Deletes are unaffected |
 
+GC checks the S3 disk's `objects_chunk_size_to_delete` limit again before sending each
+conditional blob-delete chunk. If the limit falls below the number of keys in a prepared
+chunk, GC fails the round with `LIMIT_EXCEEDED` before sending that chunk. The next round
+sizes its chunks using the new limit.
+
 ### Orphan-manifest sweep schedule {#orphan-manifest-sweep-schedule}
 
 The first eligible traversal starts on the next ordinary GC fold. Once started, it continues in bounded
