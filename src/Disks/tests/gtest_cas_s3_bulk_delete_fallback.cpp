@@ -45,6 +45,7 @@
 namespace DB::ErrorCodes
 {
 extern const int CAS_DELETE_MARKER;
+extern const int CORRUPTED_DATA;
 extern const int LOGICAL_ERROR;
 extern const int NOT_IMPLEMENTED;
 }
@@ -550,63 +551,6 @@ void expectLogicalError(const std::function<void()> & operation, const char * ex
 #endif
 }
 
-void expectMalformedConditionalResponse(const std::string & entries, const char * expected_message)
-{
-    /// Construct the server in the death-test child rather than forking its running threads.
-    expectLogicalError([&]
-    {
-        (void)contextForTest();
-        ScriptedS3Server server([&](const Poco::Net::HTTPServerRequest &, Poco::Net::HTTPServerResponse & response)
-        {
-            sendXml(response, Poco::Net::HTTPResponse::HTTP_OK,
-                "<DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">" + entries + "</DeleteResult>");
-        });
-        auto storage = makeStorageForTest(server.getUrl(), DB::S3Capabilities{});
-
-        storage->removeObjectsIfTokensMatch(
-            {{DB::StoredObject("first"), "etag-first"}, {DB::StoredObject("second"), "etag-second"}},
-            DB::ObjectStorageControlRequest{});
-    }, expected_message);
-}
-
-}
-
-#if defined(DEBUG_OR_SANITIZER_BUILD)
-TEST(CASS3ConditionalBatchDeleteDeathTest, RejectsDuplicateResponseKey)
-#else
-TEST(CASS3ConditionalBatchDelete, RejectsDuplicateResponseKey)
-#endif
-{
-    expectMalformedConditionalResponse(
-        "<Deleted><Key>first</Key></Deleted><Deleted><Key>first</Key></Deleted>"
-        "<Error><Key>second</Key><Code>PreconditionFailed</Code><Message>stale</Message></Error>",
-        "unexpected or duplicate key first");
-    expectMalformedConditionalResponse(
-        "<Deleted><Key>first</Key></Deleted><Deleted><Key>second</Key></Deleted>"
-        "<Error><Key>first</Key><Code>PreconditionFailed</Code></Error>",
-        "unexpected or duplicate key first");
-}
-
-#if defined(DEBUG_OR_SANITIZER_BUILD)
-TEST(CASS3ConditionalBatchDeleteDeathTest, RejectsMissingResponseKey)
-#else
-TEST(CASS3ConditionalBatchDelete, RejectsMissingResponseKey)
-#endif
-{
-    expectMalformedConditionalResponse("<Deleted><Key>first</Key></Deleted>", "response omitted keys");
-}
-
-#if defined(DEBUG_OR_SANITIZER_BUILD)
-TEST(CASS3ConditionalBatchDeleteDeathTest, RejectsUnexpectedResponseKey)
-#else
-TEST(CASS3ConditionalBatchDelete, RejectsUnexpectedResponseKey)
-#endif
-{
-    for (const std::string entry : {"<Deleted><Key>foreign</Key></Deleted>", "<Error><Key>foreign</Key><Code>NoSuchKey</Code></Error>"})
-    {
-        SCOPED_TRACE(entry);
-        expectMalformedConditionalResponse("<Deleted><Key>first</Key></Deleted>" + entry, "unexpected or duplicate key foreign");
-    }
 }
 
 TEST(S3BulkDeleteFallback, UnsupportedBatchReplyRecordsCapabilityFalseAndThrowsNotImplemented)
@@ -877,6 +821,40 @@ std::vector<DB::Cas::Removal> runConditionalDelete(
     return op.removeManyByConditional(removals, policy);
 }
 
+void expectMalformedConditionalResponse(const std::string & entries, const char * expected_message)
+{
+    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::CORRUPTED_DATA, expected_message, [&]
+    {
+        runConditionalDelete({{{"first", "second"}, entries}});
+    });
+}
+
+}
+
+TEST(CASS3ConditionalBatchDelete, RejectsDuplicateResponseKey)
+{
+    expectMalformedConditionalResponse(
+        "<Deleted><Key>first</Key></Deleted><Deleted><Key>first</Key></Deleted>"
+        "<Error><Key>second</Key><Code>PreconditionFailed</Code><Message>stale</Message></Error>",
+        "unexpected or duplicate key first");
+    expectMalformedConditionalResponse(
+        "<Deleted><Key>first</Key></Deleted><Deleted><Key>second</Key></Deleted>"
+        "<Error><Key>first</Key><Code>PreconditionFailed</Code></Error>",
+        "unexpected or duplicate key first");
+}
+
+TEST(CASS3ConditionalBatchDelete, RejectsMissingResponseKey)
+{
+    expectMalformedConditionalResponse("<Deleted><Key>first</Key></Deleted>", "response omitted keys");
+}
+
+TEST(CASS3ConditionalBatchDelete, RejectsUnexpectedResponseKey)
+{
+    for (const std::string entry : {"<Deleted><Key>foreign</Key></Deleted>", "<Error><Key>foreign</Key><Code>NoSuchKey</Code></Error>"})
+    {
+        SCOPED_TRACE(entry);
+        expectMalformedConditionalResponse("<Deleted><Key>first</Key></Deleted>" + entry, "unexpected or duplicate key foreign");
+    }
 }
 
 TEST(CASS3ConditionalBatchDelete, DeleteMarkerWithSlowDownReportsMarkedKeyWithoutRetryInEitherOrder)

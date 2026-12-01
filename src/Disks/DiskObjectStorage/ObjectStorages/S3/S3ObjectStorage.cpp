@@ -99,6 +99,7 @@ namespace ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
     extern const int CANNOT_READ_ALL_DATA;
+    extern const int CORRUPTED_DATA;
     extern const int LOGICAL_ERROR;
     extern const int NOT_IMPLEMENTED;
 }
@@ -745,7 +746,7 @@ std::vector<ConditionalBatchRemoveResult> parseConditionalDeleteResponse(
         if (it == response_entries_by_key.end() || it->second.deleted || it->second.error)
         {
             batch.logFailure(Aws::S3::S3Errors::UNKNOWN, "DeleteObjects response has unexpected or duplicate keys");
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "S3 conditional DeleteObjects response has unexpected or duplicate key {}", key);
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "S3 conditional DeleteObjects response has unexpected or duplicate key {}", key);
         }
         return it->second;
     };
@@ -758,7 +759,7 @@ std::vector<ConditionalBatchRemoveResult> parseConditionalDeleteResponse(
     if (reply.GetDeleted().size() + reply.GetErrors().size() != response_entries_by_key.size())
     {
         batch.logFailure(Aws::S3::S3Errors::UNKNOWN, "DeleteObjects response omitted keys");
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "S3 conditional DeleteObjects response omitted keys");
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "S3 conditional DeleteObjects response omitted keys");
     }
 
     /// Emit per-key events only after the entire reply has passed validation.
