@@ -1157,7 +1157,11 @@ ObjectMetadata S3ObjectStorage::getObjectMetadataImpl(const std::string & path, 
         /// (including `compatibility` before 26.7) nothing checks the ETag, so an external replace would
         /// be read as the previous generation. Skip the hit and HEAD. The result is still stored, so a
         /// later read that does check the ETag can hit.
-        bool consult_identity_cache = use_identity_cache;
+        ///
+        /// A read of a given version (`?versionId=`) never uses a hit. The key has no version, so a hit can
+        /// carry the size of another version, and `ReadBufferFromS3` sends no `If-Match` for a versioned GET,
+        /// so nothing would reject it: a larger version would be cut at the size of the cached one.
+        bool consult_identity_cache = use_identity_cache && uri.version_id.empty();
         if (consult_identity_cache)
         {
             if (auto query_context = CurrentThread::tryGetQueryContext())
