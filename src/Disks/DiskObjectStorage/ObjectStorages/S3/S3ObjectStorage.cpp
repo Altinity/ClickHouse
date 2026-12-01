@@ -67,6 +67,7 @@ namespace DB::FailPoints
 {
     extern const char object_storage_force_refresh_callback_success[];
     extern const char object_storage_identity_cache_pause_before_store[];
+    extern const char s3_head_omit_etag[];
 }
 
 
@@ -1199,6 +1200,10 @@ ObjectMetadata S3ObjectStorage::getObjectMetadataImpl(const std::string & path, 
         }
     }
 
+    /// Simulates an S3-compatible store whose HEAD response has no ETag.
+    if (identity_only)
+        fiu_do_on(FailPoints::s3_head_omit_etag, { object_info.etag.clear(); });
+
     ObjectMetadata result;
     result.size_bytes = object_info.size;
     result.is_size_known = object_info.is_size_known;
@@ -1215,6 +1220,17 @@ ObjectMetadata S3ObjectStorage::getObjectMetadataImpl(const std::string & path, 
         /// The read that reached this point already holds the identity from before any overwrite that
         /// happened while it was paused. Resuming must not store that identity.
         FailPointInjection::pauseFailPoint(FailPoints::object_storage_identity_cache_pause_before_store);
+
+        /// An identity without an ETag cannot be checked on read: the GET has no `If-Match`, and the response
+        /// ETag has nothing to compare with. A hit would bound the read by a size that an external replace
+        /// can change, and the read would return the previous length without an error. Never store it, and
+        /// drop an entry stored earlier for the key, so that the next read asks the store again.
+        if (result.etag.empty())
+        {
+            identity_cache->invalidate(identity_key);
+            return result;
+        }
+
         ObjectStorageIdentity identity;
         identity.etag = result.etag;
         identity.size = result.size_bytes;
