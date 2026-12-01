@@ -1,4 +1,5 @@
 #include <Storages/MergeTree/ExportPartitionUtils.h>
+#include <Access/ForwardedAuthToken.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ProfileEvents.h>
 #include <Common/FailPoint.h>
@@ -30,6 +31,7 @@
 #include <Functions/FunctionHelpers.h>
 #include <Interpreters/ActionsDAG.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/DatabaseCatalog.h>
 #include <Interpreters/ExpressionActions.h>
 #include <Processors/QueryPlan/Optimizations/actionsDAGUtils.h>
 #include <Storages/ColumnsDescription.h>
@@ -261,6 +263,13 @@ namespace ExportPartitionUtils
         auto context_copy = Context::createCopy(context);
         context_copy->makeQueryContextForExportPart();
         context_copy->setCurrentQueryId(manifest.query_id);
+
+        /// The task runs in the background, possibly on another replica and long after the initiator's session and its
+        /// token have gone, and the token is deliberately not stored in the manifest. So any catalog call made with this
+        /// context (resolving the destination, loading its metadata, committing) authenticates with the catalog's own
+        /// service identity. A catalog that forwards user tokens and has no service credential fails with an explicit error.
+        context_copy->setForwardedAuthToken(makeServiceIdentityAuthToken("export partition task " + manifest.query_id));
+
         context_copy->setSetting("output_format_parallel_formatting", manifest.parallel_formatting);
         context_copy->setSetting("output_format_parquet_parallel_encoding", manifest.parquet_parallel_encoding);
 
@@ -319,6 +328,25 @@ namespace ExportPartitionUtils
             context_copy->setSetting("min_bytes_to_use_direct_io", *manifest.min_bytes_to_use_direct_io);
 
         return context_copy;
+    }
+
+    void verifyDestinationReachableInBackground(const StorageID & destination_storage_id, const ContextPtr & query_context)
+    {
+        auto background_context = Context::createCopy(query_context);
+        background_context->setForwardedAuthToken(
+            makeServiceIdentityAuthToken("export partition request " + query_context->getCurrentQueryId()));
+
+        try
+        {
+            DatabaseCatalog::instance().getTable(destination_storage_id, background_context);
+        }
+        catch (Exception & e)
+        {
+            e.addMessage(
+                "while checking that the background export tasks, which have no user session, can reach the destination table {}",
+                destination_storage_id.getNameForLogs());
+            throw;
+        }
     }
 
     template ContextPtr getContextCopyWithTaskSettings<ExportReplicatedMergeTreePartitionManifest>(

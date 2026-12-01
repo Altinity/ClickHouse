@@ -7,6 +7,7 @@ import requests
 
 from helpers.cluster import ClickHouseCluster
 from helpers.config_cluster import minio_access_key, minio_secret_key
+from helpers.export_partition_helpers import make_rmt, wait_for_export_status
 
 SECRET = "datalake_token_forwarding_secret"
 BASE_URL = "http://rest:8181/v1"
@@ -34,6 +35,8 @@ def started_cluster():
             user_configs=["configs/users.xml"],
             stay_alive=True,
             with_iceberg_catalog=True,
+            with_zookeeper=True,
+            keeper_required_feature_flags=["multi_read"],
             extra_parameters={
                 "docker_compose_file_name": "docker_compose_iceberg_rest_catalog.yml"
             },
@@ -43,7 +46,7 @@ def started_cluster():
 
         node = cluster.instances["node1"]
         node.query("CREATE ROLE IF NOT EXISTS token_users")
-        node.query("GRANT CHECK, DROP TABLE, INSERT, SELECT, SHOW ON *.* TO token_users")
+        node.query("GRANT CHECK, DROP TABLE, INSERT, SELECT, SHOW, ALTER EXPORT PARTITION ON *.* TO token_users")
         node.query("GRANT S3 ON *.* TO token_users")
 
         yield cluster
@@ -76,15 +79,16 @@ def query_with_token(node, token, sql, **kwargs):
     return response.text
 
 
-def create_database(node, storage_credentials=False):
+def create_database(node, storage_credentials=False, without_settings=()):
     arguments = f"'{BASE_URL}'"
     if storage_credentials:
         arguments += f", '{minio_access_key}', '{minio_secret_key}'"
+    settings = {k: v for k, v in DATABASE_SETTINGS.items() if k not in without_settings}
     node.query(f"DROP DATABASE IF EXISTS {CATALOG_NAME}")
     node.query(
         f"SET allow_experimental_database_iceberg=true;"
         f"CREATE DATABASE {CATALOG_NAME} ENGINE = DataLakeCatalog({arguments}) "
-        f"SETTINGS {','.join(k + '=' + repr(v) for k, v in DATABASE_SETTINGS.items())}"
+        f"SETTINGS {','.join(k + '=' + repr(v) for k, v in settings.items())}"
     )
 
 
@@ -224,3 +228,70 @@ def test_drop_table_reaches_the_catalog_as_the_querying_user(started_cluster):
 
     assert table not in catalog_tables(started_cluster, namespace)
     assert profile_event(node, query_id, "DataLakeRestCatalogAuthTokenRetrieve") == 0
+
+
+EXPORT_SETTINGS = {"allow_insert_into_iceberg": 1, "write_full_path_in_iceberg_metadata": 1}
+
+
+def export_fixture(started_cluster, node, **create_database_kwargs):
+    """An Iceberg table registered in the forwarding catalog and a replicated source table."""
+    namespace, table = write_fixture(started_cluster, node)
+    if create_database_kwargs:
+        create_database(node, storage_credentials=True, **create_database_kwargs)
+
+    source = f"rmt_{uuid.uuid4().hex[:8]}"
+    make_rmt(node, source, "x Nullable(String)", "tuple()")
+    node.query(f"INSERT INTO {source} VALUES ('a'), ('b'), ('c')")
+    partition_id = node.query(
+        f"SELECT DISTINCT partition_id FROM system.parts WHERE table = '{source}' AND active"
+    ).strip()
+    return namespace, table, source, partition_id
+
+
+def event_value(node, event):
+    return int(node.query(f"SELECT value FROM system.events WHERE event = '{event}'").strip() or 0)
+
+
+def test_export_partition_uses_the_catalog_credential_in_the_background(started_cluster):
+    node = started_cluster.instances["node1"]
+    namespace, table, source, partition_id = export_fixture(started_cluster, node)
+    destination = f"{CATALOG_NAME}.`{namespace}.{table}`"
+    token = make_token("exporter")
+    service_tokens_before = event_value(node, "DataLakeRestCatalogAuthTokenRetrieve")
+
+    query_with_token(
+        node,
+        token,
+        f"ALTER TABLE {source} EXPORT PARTITION ID '{partition_id}' TO TABLE {destination}",
+        params=EXPORT_SETTINGS,
+    )
+
+    # The background tasks have no user session, so without a service identity they fail with
+    # `CATALOG_USER_TOKEN_NOT_AVAILABLE` and the export never completes.
+    wait_for_export_status(node, source, None, partition_id, timeout=120)
+
+    assert query_with_token(node, token, f"SELECT count() FROM {destination}").strip() == "3"
+
+    # The service token is minted from `catalog_credential`, which only the background tasks and the
+    # `ALTER`-time check of them use: the user queries above forward the JWT instead.
+    assert event_value(node, "DataLakeRestCatalogAuthTokenRetrieve") > service_tokens_before
+
+
+def test_export_partition_is_rejected_without_a_catalog_credential(started_cluster):
+    node = started_cluster.instances["node1"]
+    namespace, table, source, partition_id = export_fixture(
+        started_cluster, node, without_settings=("catalog_credential",)
+    )
+
+    response = node.http_request(
+        "",
+        method="POST",
+        data=f"ALTER TABLE {source} EXPORT PARTITION ID '{partition_id}' TO TABLE {CATALOG_NAME}.`{namespace}.{table}`",
+        headers={"Authorization": f"Bearer {make_token('exporter')}"},
+        params=EXPORT_SETTINGS,
+    )
+
+    # Refused while the initiator is waiting, instead of being accepted and then failing every few seconds in the background.
+    assert response.status_code != 200
+    assert "has no service credential for background work" in response.text, response.text
+    assert node.query(f"SELECT count() FROM system.partition_exports WHERE source_table = '{source}'").strip() == "0"

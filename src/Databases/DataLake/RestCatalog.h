@@ -145,6 +145,9 @@ public:
 
     void onTokenForwardingDisabled() const override { user_token_cache.clear(); }
 
+    /// A catalog that forwards user tokens has a service identity only if it also holds `catalog_credential`.
+    bool hasServiceIdentity() const override;
+
     void loadConfigIfNeeded(const DB::ForwardedAuthTokenPtr & auth_token) const override;
 
     void setVendedCredentialsCacheTTL(std::chrono::seconds ttl) override;
@@ -370,7 +373,7 @@ protected:
     String getForwardedToken(
         const CatalogState & catalog_state, UInt64 generation, const DB::ForwardedAuthTokenPtr & auth_token, bool update_token) const;
 
-    bool shouldRetryWithFreshToken(Poco::Net::HTTPResponse::HTTPStatus status) const;
+    bool shouldRetryWithFreshToken(Poco::Net::HTTPResponse::HTTPStatus status, const DB::ForwardedAuthTokenPtr & auth_token) const;
 
     void validateAuthHeaders(const DB::HTTPHeaderEntry & header) const;
 

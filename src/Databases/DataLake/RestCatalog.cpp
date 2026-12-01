@@ -675,12 +675,22 @@ DB::HTTPHeaderEntries RestCatalog::getAuthHeaders(const AuthContext & auth_conte
 
     if (token_forwarding.forward_user_token)
     {
-        DB::HTTPHeaderEntries headers;
-        headers.emplace_back(
-            "Authorization",
-            "Bearer "
-                + getForwardedToken(catalog_state, auth_context.generation, auth_context.auth_token, auth_context.update_token));
-        return headers;
+        /// Background work without a user session (e.g. export partition) authenticates with the service
+        /// credential below, but only if the database has one. This is never chosen implicitly: a missing user
+        /// token on an ordinary query still fails in `getForwardedToken`.
+        if (DB::isServiceIdentityAuthToken(auth_context.auth_token))
+        {
+            validateForwardedToken(auth_context.auth_token);
+        }
+        else
+        {
+            DB::HTTPHeaderEntries headers;
+            headers.emplace_back(
+                "Authorization",
+                "Bearer "
+                    + getForwardedToken(catalog_state, auth_context.generation, auth_context.auth_token, auth_context.update_token));
+            return headers;
+        }
     }
 
     /// Option 2: user provided grant_type and client credentials for OAuthClientCredentialsRequest.
@@ -725,6 +735,15 @@ MultiVersion<AccessToken>::Version RestCatalog::publishServiceToken(AccessToken 
 void RestCatalog::validateForwardedToken(const DB::ForwardedAuthTokenPtr & auth_token) const
 {
     ICatalog::validateForwardedToken(getContext(), auth_token, warehouse);
+}
+
+bool RestCatalog::hasServiceIdentity() const
+{
+    if (!token_forwarding.forward_user_token)
+        return true;
+
+    const auto catalog_state = getStateSnapshot();
+    return !catalog_state->client_id.empty() || !catalog_state->client_secret.empty();
 }
 
 String RestCatalog::getForwardedToken(
@@ -1770,7 +1789,7 @@ DB::ReadWriteBufferFromHTTPPtr RestCatalog::createReadBuffer(
     catch (const DB::HTTPException & e)
     {
         const auto status = e.getHTTPStatus();
-        if (!shouldRetryWithFreshToken(status))
+        if (!shouldRetryWithFreshToken(status, auth_token))
             throw;
 
         ProfileEvents::increment(ProfileEvents::DataLakeRestCatalogUnauthorized);
@@ -1779,9 +1798,11 @@ DB::ReadWriteBufferFromHTTPPtr RestCatalog::createReadBuffer(
     }
 }
 
-bool RestCatalog::shouldRetryWithFreshToken(Poco::Net::HTTPResponse::HTTPStatus status) const
+bool RestCatalog::shouldRetryWithFreshToken(
+    Poco::Net::HTTPResponse::HTTPStatus status, const DB::ForwardedAuthTokenPtr & auth_token) const
 {
-    if (token_forwarding.forward_user_token)
+    /// The service identity uses the client-credentials token, which is refreshed like in a non-forwarding catalog.
+    if (token_forwarding.forward_user_token && !DB::isServiceIdentityAuthToken(auth_token))
         return token_forwarding.exchangeEnabled() && status == Poco::Net::HTTPResponse::HTTPStatus::HTTP_UNAUTHORIZED;
 
     return update_token_if_expired
@@ -2611,7 +2632,7 @@ void RestCatalog::sendRequest(
     }
     catch (const DB::HTTPException & e)
     {
-        if (!shouldRetryWithFreshToken(e.getHTTPStatus()))
+        if (!shouldRetryWithFreshToken(e.getHTTPStatus(), auth_token))
             throw;
 
         ProfileEvents::increment(ProfileEvents::DataLakeRestCatalogUnauthorized);

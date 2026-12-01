@@ -5,14 +5,22 @@ import uuid
 
 import jwt
 import pytest
+from pyiceberg.catalog import load_catalog
+from pyiceberg.partitioning import PartitionField, PartitionSpec
+from pyiceberg.schema import Schema
+from pyiceberg.transforms import IdentityTransform
+from pyiceberg.types import LongType, NestedField, StringType
 
 from helpers.cluster import ClickHouseCluster
+from helpers.config_cluster import minio_access_key, minio_secret_key
+from helpers.export_partition_helpers import make_rmt, wait_for_export_status
 from helpers.mock_servers import start_mock_servers
 
 SECRET = "glue_token_forwarding_secret"
 BASE_URL = "http://glue:3000"
 ROLE_ARN = "arn:aws:iam::123456789012:role/data-lake-reader"
 STS_CONTAINER = "sts"
+WAREHOUSE_ENDPOINT = "http://minio1:9001/warehouse-glue"
 
 DATABASE_SETTINGS = {
     "catalog_type": "glue",
@@ -38,6 +46,8 @@ def started_cluster():
             user_configs=["configs/users.xml"],
             stay_alive=True,
             with_glue_catalog=True,
+            with_zookeeper=True,
+            keeper_required_feature_flags=["multi_read"],
         )
 
         sts = cluster.add_instance(
@@ -59,24 +69,34 @@ def started_cluster():
 
         node = cluster.instances["node1"]
         node.query("CREATE ROLE IF NOT EXISTS token_users")
-        node.query("GRANT SHOW, SELECT ON *.* TO token_users")
+        node.query("GRANT SHOW, SELECT, INSERT, ALTER EXPORT PARTITION ON *.* TO token_users")
 
         yield cluster
     finally:
         cluster.shutdown()
 
 
-def sts_requests(started_cluster):
+def sts_log(started_cluster, path):
     output = started_cluster.exec_in_container(
         started_cluster.get_container_id(STS_CONTAINER),
         [
             "python3",
             "-c",
             "import urllib.request;"
-            "print(urllib.request.urlopen('http://localhost:80/_requests').read().decode())",
+            f"print(urllib.request.urlopen('http://localhost:80/{path}').read().decode())",
         ],
     )
     return json.loads(output)
+
+
+def sts_requests(started_cluster):
+    """`AssumeRoleWithWebIdentity` requests: one per user session."""
+    return sts_log(started_cluster, "_requests")
+
+
+def sts_assume_role_requests(started_cluster):
+    """`AssumeRole` requests: made by ClickHouse itself, signed with the base credentials of the database."""
+    return sts_log(started_cluster, "_assume_role_requests")
 
 
 @pytest.fixture(autouse=True)
@@ -104,11 +124,12 @@ def create_database(node, name):
     node.query(create_database_query(name), settings={"allow_database_glue_catalog": 1})
 
 
-def query_with_token(node, token, sql):
+def query_with_token(node, token, sql, **kwargs):
     response = node.http_request(
-        "", method="POST", data=sql, headers={"Authorization": f"Bearer {token}"}
+        "", method="POST", data=sql, headers={"Authorization": f"Bearer {token}"}, **kwargs
     )
     response.raise_for_status()
+    return response.text
 
 
 def test_user_tokens_are_exchanged_into_separate_sts_sessions(started_cluster):
@@ -153,3 +174,117 @@ def test_sts_endpoint_checked_against_remote_host_filter(started_cluster):
         settings={"allow_database_glue_catalog": 1},
     )
     assert "UNACCEPTABLE_URL" in error, error
+
+
+def connect_catalog(started_cluster):
+    return load_catalog(
+        "glue_test",
+        **{
+            "type": "glue",
+            "glue.endpoint": f"http://localhost:{started_cluster.glue_catalog_port}",
+            "glue.region": "us-east-1",
+            "s3.endpoint": f"http://{started_cluster.minio_ip}:{started_cluster.minio_port}",
+            "s3.access-key-id": minio_access_key,
+            "s3.secret-access-key": minio_secret_key,
+        },
+    )
+
+
+def create_iceberg_table(catalog, namespace, table):
+    catalog.create_namespace((namespace,))
+    catalog.create_table(
+        identifier=f"{namespace}.{table}",
+        schema=Schema(
+            NestedField(field_id=1, name="id", field_type=LongType(), required=True),
+            NestedField(field_id=2, name="region", field_type=StringType(), required=True),
+        ),
+        location=f"s3://warehouse-glue/data/{table}",
+        partition_spec=PartitionSpec(
+            PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="region")
+        ),
+        properties={
+            "write.metadata.compression-codec": "none",
+            "write.format.default": "parquet",
+            "format-version": "2",
+        },
+    )
+
+
+def export_fixture(started_cluster, node, **database_overrides):
+    """A forwarding Glue database, an Iceberg table registered in it and a replicated source table."""
+    suffix = uuid.uuid4().hex[:8]
+    database, namespace, table, source = f"glue_{suffix}", f"ns_{suffix}", f"tbl_{suffix}", f"rmt_{suffix}"
+
+    create_iceberg_table(connect_catalog(started_cluster), namespace, table)
+    node.query(
+        create_database_query(
+            database,
+            storage_endpoint=WAREHOUSE_ENDPOINT,
+            # The base credentials with which ClickHouse itself assumes `aws_role_arn` for background work.
+            aws_access_key_id=minio_access_key,
+            aws_secret_access_key=minio_secret_key,
+            **database_overrides,
+        ),
+        settings={"allow_database_glue_catalog": 1},
+    )
+
+    make_rmt(node, source, "id Int64, region String", "region", order_by="id")
+    node.query(f"INSERT INTO {source} VALUES (1, 'EU'), (2, 'EU'), (3, 'EU')")
+    partition_id = node.query(
+        f"SELECT DISTINCT partition_id FROM system.parts WHERE table = '{source}' AND active"
+    ).strip()
+    return database, namespace, table, source, partition_id
+
+
+EXPORT_SETTINGS = {"allow_insert_into_iceberg": 1, "write_full_path_in_iceberg_metadata": 1}
+
+
+def test_export_partition_uses_the_service_identity_in_the_background(started_cluster):
+    node = started_cluster.instances["node1"]
+    database, namespace, table, source, partition_id = export_fixture(started_cluster, node)
+    destination = f"{database}.`{namespace}.{table}`"
+    token = make_token("exporter")
+
+    query_with_token(
+        node,
+        token,
+        f"ALTER TABLE {source} EXPORT PARTITION ID '{partition_id}' TO TABLE {destination}",
+        params=EXPORT_SETTINGS,
+    )
+
+    # The background tasks have no user session, so without a service identity they fail with
+    # `CATALOG_USER_TOKEN_NOT_AVAILABLE` and the export never completes.
+    wait_for_export_status(node, source, None, partition_id, timeout=120)
+
+    assert connect_catalog(started_cluster).load_table(f"{namespace}.{table}").current_snapshot() is not None
+    assert query_with_token(node, token, f"SELECT count() FROM {destination}").strip() == "3"
+
+    # The initiator was exchanged for its own STS session, only while the `ALTER` was waiting for it.
+    assert {request["role_session_name"] for request in sts_requests(started_cluster)} == {"exporter"}
+
+    # The background work assumed the role with the base credentials of the database, not with a user token.
+    service_requests = sts_assume_role_requests(started_cluster)
+    assert service_requests, "The background export did not assume the role with the service identity"
+    assert all(request["role_arn"] == ROLE_ARN for request in service_requests)
+    assert all(request["signer_access_key"] == minio_access_key for request in service_requests)
+
+
+def test_export_partition_is_rejected_when_the_service_identity_is_unusable(started_cluster):
+    node = started_cluster.instances["node1"]
+    # The mock STS refuses to let the service identity assume the role for this session name.
+    database, namespace, table, source, partition_id = export_fixture(
+        started_cluster, node, aws_role_session_name="rejected"
+    )
+
+    response = node.http_request(
+        "",
+        method="POST",
+        data=f"ALTER TABLE {source} EXPORT PARTITION ID '{partition_id}' TO TABLE {database}.`{namespace}.{table}`",
+        headers={"Authorization": f"Bearer {make_token('exporter')}"},
+        params=EXPORT_SETTINGS,
+    )
+
+    # Refused while the initiator is waiting, instead of being accepted and then failing every few seconds in the background.
+    assert response.status_code != 200
+    assert "Could not obtain the service credentials" in response.text, response.text
+    assert node.query(f"SELECT count() FROM system.partition_exports WHERE source_table = '{source}'").strip() == "0"

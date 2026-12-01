@@ -170,6 +170,19 @@ Notes:
 
   Extra source columns are still read and evaluated (including `MATERIALIZED`/`ALIAS` columns, and any column another kept column's `ALIAS`/`MATERIALIZED` expression depends on) before being dropped, so this setting only changes which columns end up in the destination, not what is computed while reading the part. Type conversion and `export_merge_tree_part_allow_lossy_cast` are applied after columns are matched.
 
+## Exporting to a catalog that forwards user tokens {#catalog-token-forwarding}
+
+When the destination is a table of a [`DataLakeCatalog`](/engines/database-engines/datalakecatalog) database with `oauth_forward_user_token = 1`, catalog calls normally authenticate as the querying user. An export outlives that query: its tasks run in the background, possibly on another replica and after the user's session and token are gone, and the token is never stored in Keeper. So the export tasks authenticate to the catalog with the **service identity** of the database instead:
+
+- **Iceberg REST**: the `catalog_credential` of the database. ClickHouse requests a token with the client-credentials grant and renews it as it expires. A database in passthrough mode without `catalog_credential` has no service identity.
+- **Glue**: `aws_role_arn` is assumed with the base credentials of the database, which are `aws_access_key_id` and `aws_secret_access_key` if given, or else the server's own AWS identity (subject to the restriction on server credentials in user queries, `s3_allow_server_credentials_in_user_queries`). The role's trust policy must allow this identity in addition to the web identity of the users.
+
+The service identity is used only by the export tasks. Ordinary queries without a user token still fail with `CATALOG_USER_TOKEN_NOT_AVAILABLE`.
+
+When the command is issued, the user's token is used to resolve the destination table, and the user needs the `ALTER EXPORT PARTITION` privilege on the source and `INSERT` on the destination. Then the destination is resolved once more with the service identity, so that a destination the background tasks cannot reach is rejected right away with an explicit error, instead of the export being accepted and failing repeatedly in the background.
+
+Note that the tasks write to the destination with the permissions of the service identity, which can be broader than those of the user who issued the command.
+
 ## Examples
 
 ### Basic Export to S3

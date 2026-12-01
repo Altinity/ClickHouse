@@ -55,6 +55,12 @@ namespace ExportPartitionUtils
     template <typename ManifestT>
     ContextPtr getContextCopyWithTaskSettings(const ContextPtr & context, const ManifestT & manifest);
 
+    /// The export is executed later by background tasks that have no user session, so they reach the destination
+    /// with the service identity of its catalog (see `getContextCopyWithTaskSettings`). Resolve the destination that way
+    /// now, while the initiator is waiting, so that a destination the tasks cannot reach is rejected with an explicit
+    /// error instead of the export being accepted and then failing in the background.
+    void verifyDestinationReachableInBackground(const StorageID & destination_storage_id, const ContextPtr & query_context);
+
 #if USE_AVRO
     std::string verifyAndExtractDestinationIcebergMetadataJson(
         const StorageMetadataPtr & source_metadata,

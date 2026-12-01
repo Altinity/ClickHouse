@@ -431,6 +431,20 @@ std::string_view ICatalog::getTableEngineName(const TableMetadata & table_metada
 void ICatalog::validateForwardedToken(
     const DB::ContextPtr & context, const DB::ForwardedAuthTokenPtr & auth_token, const std::string & catalog_description) const
 {
+    /// Background work without a user session authenticates with the catalog's own credential, which does not
+    /// depend on token forwarding. The caller must then use that credential rather than `auth_token->token`.
+    if (DB::isServiceIdentityAuthToken(auth_token))
+    {
+        if (!hasServiceIdentity())
+            throw DB::Exception(
+                DB::ErrorCodes::CATALOG_USER_TOKEN_NOT_AVAILABLE,
+                "Catalog `{}` forwards user tokens and has no service credential for background work. "
+                "Configure a service credential for the database, for example `catalog_credential` for an Iceberg REST catalog "
+                "or `aws_access_key_id` and `aws_secret_access_key` for a Glue catalog.",
+                catalog_description);
+        return;
+    }
+
     /// Recheck the hot-reloadable switch so existing sessions stop forwarding when it is disabled.
     if (!context->getGlobalContext()->getAccessControl().isTokenForwardingEnabled())
     {

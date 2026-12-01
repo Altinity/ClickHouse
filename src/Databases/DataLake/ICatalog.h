@@ -370,6 +370,12 @@ public:
 
     virtual void onTokenForwardingDisabled() const {}
 
+    /// Whether the catalog can authenticate without a user token, for background work that has
+    /// no user session (e.g. export partition). Catalogs that do not forward user tokens always
+    /// use their own credentials. A catalog that forwards user tokens overrides this to report
+    /// whether it was also given a service credential.
+    virtual bool hasServiceIdentity() const { return true; }
+
     virtual void setVendedCredentialsCacheTTL(std::chrono::seconds /*ttl*/) {}
     virtual CredentialsRefreshCallback getWriteCredentialsConfigurationCallback(const DB::StorageID & /*storage_id*/)
     {

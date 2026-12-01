@@ -115,7 +115,10 @@ std::optional<time_t> ExportPartitionTaskScheduler::run()
 
         const auto destination_storage_id = StorageID(QualifiedTableName {database, table});
 
-        const auto destination_storage = DatabaseCatalog::instance().tryGetTable(destination_storage_id, storage.getContext());
+        /// Resolve the destination with the task context: this scheduler runs in the background with no user session,
+        /// so a data lake catalog that forwards user tokens must be reached with its service identity.
+        const auto destination_storage = DatabaseCatalog::instance().tryGetTable(
+            destination_storage_id, ExportPartitionUtils::getContextCopyWithTaskSettings(storage.getContext(), manifest));
 
         if (!destination_storage)
         {

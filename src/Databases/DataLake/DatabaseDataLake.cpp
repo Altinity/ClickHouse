@@ -358,12 +358,14 @@ void DatabaseDataLake::validateGlueTokenForwardingSettings(const DatabaseDataLak
             ErrorCodes::BAD_ARGUMENTS,
             "`oauth_forward_user_token` requires a non-empty `aws_role_arn` for a Glue catalog");
 
-    if (!settings[DatabaseDataLakeSetting::aws_access_key_id].value.empty()
-        || !settings[DatabaseDataLakeSetting::aws_secret_access_key].value.empty())
+    /// The keys never authenticate a user. They are the base credentials with which ClickHouse itself assumes
+    /// `aws_role_arn` for background work that has no user session (e.g. export partition). Without keys, the
+    /// server's own AWS identity is used for that.
+    if (settings[DatabaseDataLakeSetting::aws_access_key_id].value.empty()
+        != settings[DatabaseDataLakeSetting::aws_secret_access_key].value.empty())
         throw Exception(
             ErrorCodes::BAD_ARGUMENTS,
-            "`oauth_forward_user_token` cannot be combined with `aws_access_key_id` / "
-            "`aws_secret_access_key` for a Glue catalog");
+            "`aws_access_key_id` and `aws_secret_access_key` must be set together for a Glue catalog");
 
     if (!settings[DatabaseDataLakeSetting::oauth_token_exchange_uri].value.empty())
         throw Exception(
