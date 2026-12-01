@@ -923,13 +923,15 @@ TEST(CASGCRedeleteConcurrency, ChunkFailuresAreReportedAfterWorkersFinishAndReth
         const auto warning = log.find("CAS gc: delete chunk job failed");
         ASSERT_NE(warning, String::npos);
         EXPECT_LT(log.rfind("Test delete chunk finished"), warning);
-        EXPECT_EQ(capture.count("CAS gc: delete chunk job failed"), 4u);
+        EXPECT_EQ(capture.count("CAS gc: delete chunk job failed"), 2u);
+        for (const size_t chunk_index : {0, 2})
+            EXPECT_EQ(capture.count(fmt::format("shard 0, chunk {}, 2 keys, first key '{}'", chunk_index, pending[chunk_index * 2].key)), 1u);
+        EXPECT_EQ(capture.count("injected chunk fault"), 2u);
         EXPECT_EQ(previewPendingDeletes(gc).size(), pending.size());
         for (size_t i = 0; i < pending.size(); ++i)
         {
             const bool failed = i < 2 || i >= 4;
             EXPECT_EQ(objectPresent(*backend, pending[i].key), failed);
-            EXPECT_EQ(log.find(pending[i].key, warning) != String::npos, failed) << pending[i].key;
         }
         store->renewWatermarkOnce();
         EXPECT_EQ(runRegularRoundReclaiming(gc).deleted, 4u);

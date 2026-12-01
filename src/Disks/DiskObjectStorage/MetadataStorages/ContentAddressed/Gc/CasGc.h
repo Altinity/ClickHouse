@@ -902,13 +902,6 @@ private:
 
     void applyRedeleteOutcome(RedeleteRoundContext & ctx, const RetiredEntry & entry, const Layout & layout, Removal removal);
 
-    void reportRedeleteFailure(
-        RedeleteRoundContext & ctx,
-        const RetiredEntry & entry,
-        const Layout & layout,
-        std::exception_ptr exception,
-        std::optional<size_t> unsent_count = std::nullopt);
-
     void redeleteBlobs(
         RedeleteRoundContext & ctx,
         const std::vector<BodyDelete> & entries,

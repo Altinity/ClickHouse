@@ -117,21 +117,21 @@ enum class RetiredCount : uint8_t
 };
 
 /// Each of these counters keeps its released name beside it, for the dashboards and tests that read that name.
-void countRetired(RetiredCount count)
+void countRetired(RetiredCount count, uint64_t amount = 1)
 {
     switch (count)
     {
         case RetiredCount::IntentConfirmed:
-            ProfileEvents::increment(ProfileEvents::CASGCRetiredIntentConfirmed);
-            ProfileEvents::increment(ProfileEvents::CASGCRetiredGraduated);
+            ProfileEvents::increment(ProfileEvents::CASGCRetiredIntentConfirmed, amount);
+            ProfileEvents::increment(ProfileEvents::CASGCRetiredGraduated, amount);
             return;
         case RetiredCount::BodyDeleted:
-            ProfileEvents::increment(ProfileEvents::CASGCRetiredBodyDeleted);
-            ProfileEvents::increment(ProfileEvents::CASGCRetiredRedeleted);
+            ProfileEvents::increment(ProfileEvents::CASGCRetiredBodyDeleted, amount);
+            ProfileEvents::increment(ProfileEvents::CASGCRetiredRedeleted, amount);
             return;
         case RetiredCount::BodyDeleteFailed:
-            ProfileEvents::increment(ProfileEvents::CASGCRetiredBodyDeleteFailed);
-            ProfileEvents::increment(ProfileEvents::CASGCRetiredRedeleteFailed);
+            ProfileEvents::increment(ProfileEvents::CASGCRetiredBodyDeleteFailed, amount);
+            ProfileEvents::increment(ProfileEvents::CASGCRetiredRedeleteFailed, amount);
             return;
     }
 }
@@ -695,27 +695,6 @@ void Gc::applyRedeleteOutcome(RedeleteRoundContext & ctx, const RetiredEntry & e
     countRetired(RetiredCount::BodyDeleted);
 }
 
-void Gc::reportRedeleteFailure(
-    RedeleteRoundContext & ctx,
-    const RetiredEntry & entry,
-    const Layout & layout,
-    std::exception_ptr exception,
-    std::optional<size_t> unsent_count)
-{
-    countRetired(RetiredCount::BodyDeleteFailed);
-    ++ctx.report.body_delete_failed;
-    LOG_WARNING(
-        logger,
-        "CAS gc: {} failed for blob {} (key `{}`, condemned at round {}); the round fails before its commit "
-        "and the row stays pending: {}{}",
-        unsent_count ? "scheduling delete chunk job" : "delete chunk job",
-        blobIdOf(entry.ref),
-        layout.blobKey(entry.ref),
-        entry.condemn_round,
-        getExceptionMessage(exception, false),
-        unsent_count ? fmt::format("; {} re-delete entries were not submitted", *unsent_count) : String{});
-}
-
 Gc::IoJobsResult Gc::runRedeleteIoJobs(
     ThreadPool & pool,
     const size_t concurrency,
@@ -833,18 +812,27 @@ void Gc::redeleteBlobs(
         if (!error)
             continue;
         ++ctx.delete_chunk_jobs_failed;
-        for (const BodyDelete & body : chunk_entries(i))
-            reportRedeleteFailure(ctx, body.entry, layout, error);
+        const auto chunk = chunk_entries(i);
+        /// The store may already have removed some bodies. The next round rechecks every pending row.
+        countRetired(RetiredCount::BodyDeleteFailed, chunk.size());
+        ctx.report.body_delete_failed += chunk.size();
+        LOG_WARNING(logger, "CAS gc: delete chunk job failed (round {}, shard {}, chunk {}, {} keys, first key '{}'): {}",
+            ctx.new_round, ctx.shard, i, chunk.size(), layout.blobKey(chunk.front().entry.ref), getExceptionMessage(error, false));
         if (!first_error)
             first_error = error;
     }
     if (jobs.job_schedule_error)
     {
         ++ctx.delete_chunk_job_schedule_failures;
-        const size_t first_unscheduled = jobs.job_schedule_error->index * keys_per_chunk;
+        const size_t chunk_index = jobs.job_schedule_error->index;
+        const size_t first_unscheduled = chunk_index * keys_per_chunk;
         chassert(first_unscheduled < entries.size());
-        reportRedeleteFailure(
-            ctx, entries[first_unscheduled].entry, layout, jobs.job_schedule_error->exception, entries.size() - first_unscheduled);
+        countRetired(RetiredCount::BodyDeleteFailed);
+        ++ctx.report.body_delete_failed;
+        LOG_WARNING(logger, "CAS gc: scheduling delete chunk job failed (round {}, shard {}, chunk {}, first key '{}'): "
+            "{} re-delete entries were not submitted: {}", ctx.new_round, ctx.shard, chunk_index,
+            layout.blobKey(entries[first_unscheduled].entry.ref), entries.size() - first_unscheduled,
+            getExceptionMessage(jobs.job_schedule_error->exception, false));
         if (!first_error)
             first_error = jobs.job_schedule_error->exception;
     }
