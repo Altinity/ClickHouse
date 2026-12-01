@@ -1,0 +1,2 @@
+t	Tuple(\n    x AggregateFunction(uniq, UInt64))
+5
