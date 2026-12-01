@@ -279,8 +279,18 @@ void WriteBufferFromS3::cancelImpl() noexcept
     /// A buffer cancelled after `preFinalize` can already have sent `PutObject` or `CompleteMultipartUpload`:
     /// `tryToAbortMultipartUpload` waits for those tasks and drops their errors, so the object may have been
     /// replaced. The wait has finished, so the flag written by the worker is visible here.
+    /// This function is `noexcept`, so an exception of the callback must not leave it.
     if (object_creation_request_sent)
-        notifyUploadComplete();
+    {
+        try
+        {
+            notifyUploadComplete();
+        }
+        catch (...)
+        {
+            tryLogCurrentException(__PRETTY_FUNCTION__);
+        }
+    }
 }
 
 void WriteBufferFromS3::notifyUploadComplete()
