@@ -551,6 +551,13 @@ std::optional<Removal> toRemoval(const Backend::RawRemoval raw)
     UNREACHABLE();
 }
 
+[[noreturn]] void throwDeleteMarker(std::string_view operation, const String & key)
+{
+    throw Exception(ErrorCodes::CAS_DELETE_MARKER,
+        "CAS {} created a delete marker for '{}'. S3 can create delete markers when bucket versioning is enabled or suspended. "
+        "CAS requires a bucket where versioning has never been enabled.", operation, key);
+}
+
 /// Ordered by priority when a complete batch response reports different errors for different keys.
 enum class ReadFaultAction
 {
@@ -675,7 +682,7 @@ Removal CasOperation::removeUnder(const String & key, const String & expected_va
     if (const auto removal = toRemoval(raw))
         return removal.value();
     /// Report the observed marker outside the retry loop so a later attempt cannot mask it.
-    throw Exception(ErrorCodes::CAS_DELETE_MARKER, "CAS removal created a delete marker for '{}'", key);
+    throwDeleteMarker("removal", key);
 }
 
 std::optional<Object> CasOperation::read(const String & key, const Retry & policy, OnMemoryLimit on_memory_limit)
@@ -762,15 +769,22 @@ std::vector<Removal> CasOperation::removeManyByConditional(
 
     if (removals.size() > limit)
         throw Exception(ErrorCodes::LIMIT_EXCEEDED,
-            "CAS removeManyByConditional: {} keys in one chunk, the limit is {}; the consumer chunks its input",
-            removals.size(), limit);
+            "CAS removeManyByConditional: {} keys in one chunk, the limit is {}. CAS allows at most {} keys. "
+            "On S3, check objects_chunk_size_to_delete and whether the mount probe verified conditional batch deletion.",
+            removals.size(), limit, kBulkDeleteMaxKeys);
     if (removals.empty())
         return {};
 
     auto raw_removals = prepareRawRemovals(removals);
 
     const Retry::Bound bound = owner.bindPolicy(policy);
-    const String subject = fmt::format("{} (+{} keys)", removals.front().key, removals.size() - 1);
+    const auto describe_attempt = [&raw_removals]
+    {
+        if (raw_removals.size() == 1)
+            return raw_removals.front().key;
+        return fmt::format("{} (+{} keys)", raw_removals.front().key, raw_removals.size() - 1);
+    };
+    String subject = describe_attempt();
 
     std::vector<Removal> results(removals.size());
     std::vector<size_t> original_positions(removals.size());
@@ -825,6 +839,8 @@ std::vector<Removal> CasOperation::removeManyByConditional(
                 {
                     raw_removals = std::move(failed_removals);
                     original_positions = std::move(failed_positions);
+                    if (raw_removals.size() != reply.size())
+                        subject = describe_attempt();
                 }
                 std::rethrow_exception(error_to_rethrow);
             }
@@ -833,9 +849,7 @@ std::vector<Removal> CasOperation::removeManyByConditional(
         });
 
     if (marker_position)
-        throw Exception(ErrorCodes::CAS_DELETE_MARKER,
-            "CAS conditional batch removal created a delete marker for '{}'",
-            removals[*marker_position].key);
+        throwDeleteMarker("conditional batch removal", removals[*marker_position].key);
 
     return results;
 }

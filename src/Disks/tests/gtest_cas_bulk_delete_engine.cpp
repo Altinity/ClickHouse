@@ -254,7 +254,7 @@ TEST(CASConditionalBatchDeleteEngine, DeleteMarkerFailsTheChunk)
     ASSERT_EQ(op.remove("a", first, Retry::once()), Removal::Removed);
     backend->setSimulateDeleteMarkers(true);
 
-    DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::CAS_DELETE_MARKER, [&]
+    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::CAS_DELETE_MARKER, "versioning is enabled or suspended", [&]
     {
         op.removeManyByConditional({{"a", first}, {"b", second}}, Retry::once());
     });
@@ -351,10 +351,12 @@ TEST(CASConditionalBatchDeleteEngine, RejectsChunkAboveBackendLimitBeforeSending
     const auto second = std::get<Committed>(op.create("b", "body", Retry::once())).etag;
     ASSERT_EQ(backend->conditionalBatchDeleteKeyLimit(), 1u);
 
-    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::LIMIT_EXCEEDED, "2 keys in one chunk, the limit is 1", [&]
+    const String message = DB::Cas::tests::messageOf(DB::ErrorCodes::LIMIT_EXCEEDED, [&]
     {
         op.removeManyByConditional({{"a", first}, {"b", second}}, Retry::standard());
     });
+    EXPECT_NE(message.find("2 keys in one chunk, the limit is 1"), String::npos) << message;
+    EXPECT_NE(message.find("objects_chunk_size_to_delete"), String::npos) << message;
     EXPECT_TRUE(backend->attempts.empty());
 }
 

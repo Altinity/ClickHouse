@@ -47,6 +47,7 @@ namespace DB::ErrorCodes
 extern const int CAS_DELETE_MARKER;
 extern const int CORRUPTED_DATA;
 extern const int LOGICAL_ERROR;
+extern const int NETWORK_ERROR;
 extern const int NOT_IMPLEMENTED;
 }
 
@@ -914,6 +915,23 @@ TEST(CASS3ConditionalBatchDelete, NarrowedSingletonRetriesNoSuchBucketWithOrigin
         {{"pending"}, {}},
     });
     EXPECT_EQ(results, (std::vector{Removal::Removed, Removal::Gone}));
+}
+
+TEST(CASS3ConditionalBatchDelete, RetryDeadlineNamesTheKeyStillPending)
+{
+    /// On the fake clock one 800–1200 ms pause fits, but two cannot.
+    auto policy = DB::Cas::Retry::within(1500);
+    policy.attempt_spacing_ms = 1000;
+    DB::Cas::tests::expectThrowsCodeWithMessage(
+        DB::ErrorCodes::NETWORK_ERROR, "of 'pending': gave up at the policy deadline after 2 attempt(s)", [&]
+    {
+        runConditionalDelete({
+            {{"removed", "pending"},
+                "<Deleted><Key>removed</Key></Deleted>"
+                "<Error><Key>pending</Key><Code>SlowDown</Code></Error>"},
+            {{"pending"}, "SlowDown", Poco::Net::HTTPResponse::HTTP_SERVICE_UNAVAILABLE},
+        }, policy);
+    });
 }
 
 TEST(CASS3ConditionalBatchDelete, SingletonDistinguishesMissingKeyFromMissingBucket)
