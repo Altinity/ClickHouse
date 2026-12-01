@@ -1582,10 +1582,18 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
             /// The HEAD is only needed when the footer is in the cache: a miss reads it with a GET, which
             /// `If-Match` checks. The data files of a data lake are never overwritten in place, so the
             /// footer of a path cannot go stale, and a scan of them keeps the saving of the identity cache.
+            ///
+            /// The second pass of lazy materialization (`rows_to_read` is set) never refreshes the metadata:
+            /// the row numbers come from the generation that the main pass read, which is the one in the
+            /// metadata. A refresh would pin the read to the generation of the HEAD, and a footer that the
+            /// main pass has put in the cache since then would make the gate true. An object replaced in
+            /// between would then be read with the row numbers of the previous one. The unrefreshed ETag
+            /// keeps the GET pinned to the main pass generation, so a replaced object fails the read.
             const bool revalidate_identity_for_parquet_metadata_cache =
                 context_->getSettingsRef()[Setting::use_parquet_metadata_cache]
                 && Poco::toLower(format_name) == "parquet"
                 && !configuration->dataFilesAreImmutable()
+                && !object_info->rows_to_read
                 && parquetFooterMayComeFromMetadataCache(*object_info, context_);
             read_buf = createReadBuffer(
                 object_info->relative_path_with_metadata,
@@ -2142,8 +2150,9 @@ std::unique_ptr<ReadBufferFromFileBase> createReadBuffer(
     /// A filesystem, page, or parquet-metadata cache hit never issues the GET, so it cannot notice
     /// that the object was replaced. Re-read the identity before using its ETag as the cache key.
     /// An unchanged object keeps the same key. A replaced object gets a new key and is read again.
-    /// The parquet flag is set for every Parquet read that can use the parquet metadata cache: whether the
-    /// read GETs at all depends on the file content (row group pruning can drop every row group).
+    /// The parquet flag is set for a Parquet read whose footer may come from the parquet metadata cache:
+    /// whether the read then GETs at all depends on the file content (row group pruning can drop every row
+    /// group). A miss reads the footer with a GET that `If-Match` checks.
     ///
     /// The same re-read is required when this query does not check the ETag at all. `getObjectMetadata`
     /// skips the hit when the query context carries `s3_validate_etag_on_read = 0`, but a hit taken
