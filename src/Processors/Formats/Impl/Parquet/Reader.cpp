@@ -3882,7 +3882,13 @@ MutableColumnPtr Reader::formOutputColumn(RowSubgroup & row_subgroup, size_t out
                 /// input_format_null_as_default.
                 if (output_info.idx_in_output_block.has_value()
                     && *output_info.idx_in_output_block < row_subgroup.block_missing_values.getNumColumns())
+                {
                     row_subgroup.block_missing_values.setBits(*output_info.idx_in_output_block, num_rows);
+                    /// AddingDefaultsTransform replaces the marked rows with the column's DEFAULT, and it
+                    /// only handles full columns: on a ColumnConst, mixNumberColumns throws and mixColumns
+                    /// leaves the value unchanged. So expand the constant here, as the normal path does.
+                    result = result->convertToFullColumnIfConst();
+                }
             }
             else
             {
