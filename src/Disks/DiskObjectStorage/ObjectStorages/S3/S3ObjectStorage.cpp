@@ -1198,9 +1198,12 @@ ObjectMetadata S3ObjectStorage::getObjectMetadataImpl(const std::string & path, 
     };
 
     S3::ObjectInfo object_info;
+    /// The client that signed the request which produced `object_info`. A concurrent credential refresh replaces
+    /// `client`, and the entry must carry the credentials that were used, not those of a later client.
+    auto signing_client = client.get();
     try
     {
-        object_info = fetch(*client.get());
+        object_info = fetch(*signing_client);
     }
     catch (DB::Exception & e)
     {
@@ -1211,7 +1214,8 @@ ObjectMetadata S3ObjectStorage::getObjectMetadataImpl(const std::string & path, 
             if (new_client)
             {
                 client.set(std::move(new_client));
-                object_info = fetch(*client.get());
+                signing_client = client.get();
+                object_info = fetch(*signing_client);
                 updated = true;
             }
         }
@@ -1269,8 +1273,7 @@ ObjectMetadata S3ObjectStorage::getObjectMetadataImpl(const std::string & path, 
         identity.is_last_modified_known = result.is_last_modified_known;
         if (identity.is_last_modified_known)
             identity.last_modified = static_cast<Int64>(result.last_modified.epochTime());
-        /// After a credential refresh the client that signed the HEAD may not be the one looked up.
-        identity.credential_hash = s3CredentialHash(*client.get());
+        identity.credential_hash = s3CredentialHash(*signing_client);
         identity_cache->setIfNotInvalidated(identity_key, std::move(identity), identity_read);
     }
 
