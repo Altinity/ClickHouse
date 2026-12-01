@@ -1193,12 +1193,20 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
 
         /// The cached size is the previous object's. Re-HEAD before treating it as empty, or a
         /// replaced object is skipped and never read. `s3_skip_empty_files` defaults to true.
+        ///
+        /// `One` never reads the object, so no GET follows and `If-Match` never checks a hit. Its row
+        /// describes the object by the virtual columns `_size`, `_etag` and `_time`, and a deleted object
+        /// must fail as it does without the cache instead of giving a row. The HEAD has to come before
+        /// the empty-file check too: a replaced object that is now empty must be skipped, not counted.
         const auto cached_metadata = object_info->getObjectMetadata();
+        const bool format_does_not_read_file
+            = Poco::toLower(object_info->getFileFormat().value_or(configuration->getFormat())) == "one";
         if (cached_metadata
             && cached_metadata->is_from_identity_cache
-            && query_settings.skip_empty_files
-            && cached_metadata->is_size_known
-            && cached_metadata->size_bytes == 0)
+            && (format_does_not_read_file
+                || (query_settings.skip_empty_files
+                    && cached_metadata->is_size_known
+                    && cached_metadata->size_bytes == 0)))
             revalidateIdentityCachedObjectMetadata(*object_info, object_storage);
 
         if (query_settings.skip_empty_files && object_info->getObjectMetadata()
@@ -1532,11 +1540,8 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
         CompressionMethod compression_method = {};
         if (input_format_does_not_read_file)
         {
-            /// `One` produces a single row per object without consuming the underlying `ReadBuffer`, so no
-            /// GET follows and `If-Match` never checks a hit of the identity cache. Confirm it with a HEAD:
-            /// the virtual columns `_size`, `_etag` and `_time` describe the object, and a deleted object
-            /// must fail as it does without the cache instead of giving a row.
-            revalidateIdentityCachedObjectMetadata(*object_info, object_storage);
+            /// `One` produces a single row per object without consuming the underlying `ReadBuffer`.
+            /// A hit of the identity cache was already confirmed by the HEAD before the empty-file check.
             read_buf = std::make_unique<EmptyReadBuffer>();
             compression_method = CompressionMethod::None;
         }
