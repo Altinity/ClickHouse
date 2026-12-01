@@ -2121,12 +2121,20 @@ std::unique_ptr<ReadBufferFromFileBase> createReadBuffer(
     /// The same re-read is required when this query does not check the ETag at all. `getObjectMetadata`
     /// skips the hit when the query context carries `s3_validate_etag_on_read = 0`, but a hit taken
     /// without that context still has the previous size, and a small-file prefetch stops at that size.
+    ///
+    /// A cached size of 0 needs the same re-read. A small-file prefetch stops at the size, and a read that
+    /// stops at 0 sends no GET at all, so `If-Match` never notices that the object now has content, and the
+    /// query returns no rows. The caller revalidates an empty hit before the empty-file check only when
+    /// `s3_skip_empty_files` is on, and a hit that reaches this point with it off was not confirmed.
     const bool identity_from_cache = object_info.metadata && object_info.metadata->is_from_identity_cache;
     const bool revalidate_for_content_cache = identity_from_cache
         && (use_filesystem_cache || use_page_cache || revalidate_identity_for_parquet_metadata_cache)
         && object_info.metadata->is_size_known
         && object_info.metadata->isEtagUsableAsCacheKey();
-    if (revalidate_for_content_cache || (identity_from_cache && !validate_etag_on_read))
+    const bool revalidate_empty_hit = identity_from_cache
+        && object_info.metadata->is_size_known
+        && object_info.metadata->size_bytes == 0;
+    if (revalidate_for_content_cache || revalidate_empty_hit || (identity_from_cache && !validate_etag_on_read))
     {
         object_info.metadata = object_storage->getObjectMetadataIgnoringIdentityCache(object_info, /*with_tags=*/ false);
     }
