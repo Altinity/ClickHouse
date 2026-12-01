@@ -9,6 +9,7 @@
 
 #include <Disks/IDisk.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/ObjectStorageIdentityCache.h>
+#include <Common/scope_guard_safe.h>
 
 #include <IO/S3/getObjectInfo.h>
 #include <IO/S3/Credentials.h>
@@ -278,11 +279,16 @@ void KeeperSnapshotManagerS3::uploadSnapshotImpl(const SnapshotFileInfo & snapsh
             LOG_INFO(log, "Removing lock file");
             try
             {
+                /// `DeleteObject` can throw after the request was sent, so drop the cached identity on every exit.
+                SCOPE_EXIT_MEMORY(
+                {
+                    invalidateObjectStorageIdentityCache(s3_client->uri.endpoint, s3_client->uri.bucket, lock_file);
+                });
+
                 S3::DeleteObjectRequest delete_request;
                 delete_request.SetBucket(s3_client->uri.bucket);
                 delete_request.SetKey(lock_file);
                 auto delete_outcome = s3_client->client->DeleteObject(delete_request);
-                invalidateObjectStorageIdentityCache(s3_client->uri.endpoint, s3_client->uri.bucket, lock_file);
 
                 if (!delete_outcome.IsSuccess())
                     throw S3Exception(delete_outcome.GetError().GetMessage(), delete_outcome.GetError().GetErrorType());
