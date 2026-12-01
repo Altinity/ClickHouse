@@ -2761,8 +2761,10 @@ bool Reader::detectConstantSubchunk(
         const size_t p_end = (p + 1 < num_pages)
             ? static_cast<size_t>(column.offset_index.page_locations[p + 1].first_row_index)
             : row_group_num_rows;
-        if (p_end <= start_row || p_start >= end_row)
-            continue; // page does not overlap the subgroup's row range
+        if (p_start >= end_row)
+            break; // this and all later pages are past the subgroup's row range
+        if (p_end <= start_row)
+            continue;
 
         any = true;
         const auto & pci = column.page_const_info[p];
@@ -2852,7 +2854,9 @@ bool Reader::willFillConstantPages(
     {
         const size_t p_start = size_t(pages[p].first_row_index);
         const size_t p_end = (p + 1 < num_pages) ? size_t(pages[p + 1].first_row_index) : rg_rows;
-        if (p_end <= start || p_start >= end)
+        if (p_start >= end)
+            break;
+        if (p_end <= start)
             continue;
         const auto & pci = column.page_const_info[p];
         if (pci.all_null && !nulls_representable)
