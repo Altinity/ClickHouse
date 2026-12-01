@@ -866,15 +866,16 @@ void S3ObjectStorage::removeObjectsIfExistImpl(
 
     ProfileEvents::increment(ProfileEvents::DiskS3DeleteObjects);
 
-    /// Until the loop below settles each key, an exit that throws leaves the outcome in doubt: a lost response
-    /// can follow an applied batch, and the blob storage log below can throw before the classification.
+    /// Drop every key on every exit, as the other delete paths do. A key that was deleted, or was already gone,
+    /// must not keep its previous size and ETag. The outcome is in doubt when the call throws (a lost response
+    /// can follow an applied batch), and also for a key that failed with an error other than `AccessDenied`
+    /// (`InternalError`, `SlowDown`, ...): it can still have been deleted. A stale entry costs more than the
+    /// HEAD that the next read of an object that still exists makes.
     /// Locks memory exceptions: a destructor is noexcept.
-    bool identities_settled = false;
     SCOPE_EXIT_MEMORY(
     {
-        if (!identities_settled)
-            for (const auto & object : objects)
-                invalidateCachedIdentity(object.remote_path);
+        for (const auto & object : objects)
+            invalidateCachedIdentity(object.remote_path);
     });
 
     auto outcome = used_client->DeleteObjects(request);
@@ -931,22 +932,6 @@ void S3ObjectStorage::removeObjectsIfExistImpl(
             first_error_name = err.GetCode();
         }
     }
-    /// A key that was deleted, or was already gone, must not keep its previous size and ETag.
-    /// A key whose delete failed is still the object the cache describes.
-    for (const auto & object : objects)
-    {
-        bool delete_failed = false;
-        for (const auto & err : outcome.GetResult().GetErrors())
-        {
-            if (err.GetKey() != object.remote_path)
-                continue;
-            if (!S3::isNotFoundError(classifyDeleteObjectsErrorCode(err.GetCode())))
-                delete_failed = true;
-        }
-        if (!delete_failed)
-            invalidateCachedIdentity(object.remote_path);
-    }
-    identities_settled = true;
     if (first_error_type)
         throw S3Exception(
             PreformattedMessage::create("batch removal left objects behind: [{}]", failed_keys), *first_error_type, first_error_name);
