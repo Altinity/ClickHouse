@@ -1530,6 +1530,9 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
 
     std::optional<size_t> num_rows_from_cache = can_use_count_cache ? try_get_num_rows_from_cache() : std::nullopt;
 
+    /// Set when the HEAD that `createReadBuffer` sent for a hit of the identity cache found the object empty.
+    bool object_emptied_by_revalidation = false;
+
     if (num_rows_from_cache)
     {
         /// We should not return single chunk with all number of rows,
@@ -1595,6 +1598,8 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
                 && !configuration->dataFilesAreImmutable()
                 && !object_info->rows_to_read
                 && parquetFooterMayComeFromMetadataCache(*object_info, context_);
+            const bool identity_hit_before_read_buffer
+                = object_info->getObjectMetadata() && object_info->getObjectMetadata()->is_from_identity_cache;
             read_buf = createReadBuffer(
                 object_info->relative_path_with_metadata,
                 object_info->getResolvedStorage(object_storage),
@@ -1604,6 +1609,17 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
                 /*allow_page_cache=*/ !headers_requested,
                 /*pin_to_metadata_etag=*/ false,
                 revalidate_identity_for_parquet_metadata_cache);
+
+            /// `createReadBuffer` confirms a hit with a HEAD in cases that the empty-file check before the loop
+            /// does not know about (a content cache, a tiny size). An object that was replaced by an empty one
+            /// is skipped, as it is when the empty-file check sees it. Formats such as Parquet reject an empty
+            /// file, and a file that `s3_skip_empty_files` skips must not fail the query.
+            if (identity_hit_before_read_buffer && query_settings.skip_empty_files)
+            {
+                const auto revalidated = object_info->getObjectMetadata();
+                object_emptied_by_revalidation
+                    = revalidated && revalidated->is_size_known && revalidated->size_bytes == 0;
+            }
         }
 
         Block initial_header = read_from_format_info.format_header;
@@ -1804,65 +1820,74 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
         logIcebergFileStats(object_info, log);
 
         InputFormatPtr input_format;
-
-        /// A hit of the identity cache that was not confirmed by a HEAD must not take part in the parquet
-        /// metadata cache, neither to read nor to fill it. The gate before `createReadBuffer` looked at the cache
-        /// earlier: another read can put the footer of this ETag there after that, and an object replaced in the
-        /// meantime would then be answered from the footer with no GET. The read has its own GET, pinned to the
-        /// ETag, and reads the footer itself. The data files of a data lake are not overwritten in place.
-        const bool identity_confirmed_or_immutable
-            = !object_info->getObjectMetadata()->is_from_identity_cache || configuration->dataFilesAreImmutable();
-        if (context_->getSettingsRef()[Setting::use_parquet_metadata_cache]
-            && (Poco::toLower(format_name) == "parquet")
-            && object_info->getObjectMetadata()->isEtagUsableAsCacheKey()
-            && identity_confirmed_or_immutable)
+        if (object_emptied_by_revalidation)
         {
-            std::optional<RelativePathWithMetadata> object_with_metadata = object_info->relative_path_with_metadata;
-            if (object_info->isArchive())
-                object_with_metadata->relative_path = object_info->getPath();
-            input_format = FormatFactory::instance().getInputWithMetadata(
+            /// No rows, and no input format: it would read the empty object. Like the count-from-cache source
+            /// above, it is not a `source` to cancel or to take the read progress from.
+            builder.init(Pipe(std::make_shared<ConstChunkGenerator>(
+                std::make_shared<const Block>(initial_header.cloneEmpty()), 0, max_block_size)));
+        }
+        else
+        {
+            /// A hit of the identity cache that was not confirmed by a HEAD must not take part in the parquet
+            /// metadata cache, neither to read nor to fill it. The gate before `createReadBuffer` looked at the cache
+            /// earlier: another read can put the footer of this ETag there after that, and an object replaced in the
+            /// meantime would then be answered from the footer with no GET. The read has its own GET, pinned to the
+            /// ETag, and reads the footer itself. The data files of a data lake are not overwritten in place.
+            const bool identity_confirmed_or_immutable
+                = !object_info->getObjectMetadata()->is_from_identity_cache || configuration->dataFilesAreImmutable();
+            if (context_->getSettingsRef()[Setting::use_parquet_metadata_cache]
+                && (Poco::toLower(format_name) == "parquet")
+                && object_info->getObjectMetadata()->isEtagUsableAsCacheKey()
+                && identity_confirmed_or_immutable)
+            {
+                std::optional<RelativePathWithMetadata> object_with_metadata = object_info->relative_path_with_metadata;
+                if (object_info->isArchive())
+                    object_with_metadata->relative_path = object_info->getPath();
+                input_format = FormatFactory::instance().getInputWithMetadata(
+                    format_name,
+                    *read_buf,
+                    initial_header,
+                    context_,
+                    max_block_size,
+                    object_with_metadata,
+                    format_settings,
+                    parser_shared_resources,
+                    filter_info,
+                    true /* is_remote_fs */,
+                    compression_method,
+                    effective_need_only_count,
+                    std::nullopt /*min_block_size_bytes*/,
+                    std::nullopt /*min_block_size_rows*/,
+                    std::nullopt /*max_block_size_bytes*/);
+            }
+            else
+            {
+                input_format = FormatFactory::instance().getInput(
                 format_name,
                 *read_buf,
                 initial_header,
                 context_,
                 max_block_size,
-                object_with_metadata,
                 format_settings,
                 parser_shared_resources,
                 filter_info,
                 true /* is_remote_fs */,
                 compression_method,
-                effective_need_only_count,
-                std::nullopt /*min_block_size_bytes*/,
-                std::nullopt /*min_block_size_rows*/,
-                std::nullopt /*max_block_size_bytes*/);
+                effective_need_only_count);
+            }
+
+            input_format->setBucketsToRead(object_info->file_bucket_info);
+            input_format->setSerializationHints(read_from_format_info.serialization_hints);
+
+            if (effective_need_only_count)
+                input_format->needOnlyCount();
+
+            if (prefetch_input_format)
+                input_format->prefetch();
+
+            builder.init(Pipe(input_format));
         }
-        else
-        {
-            input_format = FormatFactory::instance().getInput(
-            format_name,
-            *read_buf,
-            initial_header,
-            context_,
-            max_block_size,
-            format_settings,
-            parser_shared_resources,
-            filter_info,
-            true /* is_remote_fs */,
-            compression_method,
-            effective_need_only_count);
-        }
-
-        input_format->setBucketsToRead(object_info->file_bucket_info);
-        input_format->setSerializationHints(read_from_format_info.serialization_hints);
-
-        if (effective_need_only_count)
-            input_format->needOnlyCount();
-
-        if (prefetch_input_format)
-            input_format->prefetch();
-
-        builder.init(Pipe(input_format));
 
         if (!identity_partition_columns.empty())
         {
@@ -2003,7 +2028,7 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
             });
         }
 
-        if (read_from_format_info.columns_description.hasDefaults())
+        if (read_from_format_info.columns_description.hasDefaults() && input_format)
         {
             builder.addSimpleTransform(
                 [&](const SharedHeader & header)
