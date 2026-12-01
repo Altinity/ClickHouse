@@ -2033,6 +2033,17 @@ bool Reader::applyBloomAndDictionaryFilters(RowGroup & row_group, PruningMemoryR
         row_group.hyperrectangle, extended_sample_block_data_types, filter_map).can_be_true;
 }
 
+/// Whether `min_value == max_value` in the statistics (chunk footer or per-page Column Index)
+/// proves that every non-null value is that single value. That holds only for types with a total
+/// order. It does not hold for Float32/Float64: NaN is excluded from the statistics, so a chunk of
+/// [1.0, NaN] has min == max == 1.0, and +0.0 / -0.0 compare equal, so the bounds of a page of +0.0
+/// values (min = -0.0, max = +0.0 per the Parquet spec) look single-valued but would materialize as
+/// -0.0. Such columns can still use the all-null shortcut, which does not rely on min/max.
+static bool minMaxEqualityProvesSingleValue(const Reader::PrimitiveColumnInfo & column_info)
+{
+    return !WhichDataType(*column_info.decoded_type).isFloat();
+}
+
 void Reader::applyColumnIndex(ColumnChunk & column, const PrimitiveColumnInfo & column_info, const RowGroup & row_group)
 {
     try
@@ -2085,12 +2096,9 @@ void Reader::applyColumnIndex(ColumnChunk & column, const PrimitiveColumnInfo & 
             /// spuriously true for every required column and the is_const branch would never fire.
             bool can_be_null = nullable && (!column_index.__isset.null_counts || column_index.null_counts[page_idx] != 0);
 
-            /// An all-null page is only trusted when the column can hold nulls and the footer
-            /// statistics did not rule them out (`need_null_map`, which is false when the footer
-            /// says null_count == 0). If the Column Index contradicts the footer, the file is
-            /// inconsistent, so don't materialize or fill the page from the Column Index: leave it
-            /// to the normal decode path, which will report the inconsistency. Constant / fill
-            /// paths rely on a null map existing wherever they produce nulls.
+            /// Trust an all-null page only if a null map exists (`need_null_map` is false when the footer says
+            /// null_count == 0). A Column Index that contradicts the footer is left to the normal decode path,
+            /// which reports the inconsistency.
             if (record_page_const)
                 column.page_const_info[page_idx].all_null = nullable && column.need_null_map && always_null;
 
@@ -2183,20 +2191,11 @@ void Reader::applyColumnIndex(ColumnChunk & column, const PrimitiveColumnInfo & 
                 column.row_ranges_after_column_index.emplace_back(0, size_t(row_group.meta->num_rows));
             return;
         }
-        /// The Column Index is read for page-level predicate pruning (column_index_conditions are only
-        /// extracted with input_format_parquet_page_filter_push_down) and/or, when the setting is on,
-        /// for the constant-column optimization of every eligible column. Name the setting(s) that
-        /// can actually switch off the read that failed.
-        const bool read_for_pruning = !column_info.column_index_conditions.empty();
-        const bool read_for_const = options.format.parquet.use_column_index_for_constant_columns
-            && constColumnMaterializationEligible(column_info);
-        if (read_for_pruning && read_for_const)
-            e.addMessage("in column index; use input_format_parquet_page_filter_push_down=0 and "
-                "input_format_parquet_use_column_index_for_constant_columns=0 to ignore");
-        else if (read_for_const)
-            e.addMessage("in column index; use input_format_parquet_use_column_index_for_constant_columns=0 to ignore");
-        else
-            e.addMessage("in column index; use input_format_parquet_page_filter_push_down=0 to ignore");
+        /// The Column Index is read for page-level predicate pruning (input_format_parquet_page_filter_push_down)
+        /// and/or for the constant-column optimization of every eligible column
+        /// (input_format_parquet_use_column_index_for_constant_columns); either setting can be the reason.
+        e.addMessage("in column index; use input_format_parquet_page_filter_push_down=0 and "
+            "input_format_parquet_use_column_index_for_constant_columns=0 to ignore");
         throw;
     }
 }
@@ -2648,11 +2647,6 @@ bool Reader::constColumnMaterializationEligible(const PrimitiveColumnInfo & colu
     return true;
 }
 
-bool Reader::minMaxEqualityProvesSingleValue(const PrimitiveColumnInfo & column_info)
-{
-    return !WhichDataType(*column_info.decoded_type).isFloat();
-}
-
 void Reader::detectConstantColumn(ColumnChunk & column, const PrimitiveColumnInfo & column_info) const
 {
     if (!constColumnMaterializationEligible(column_info))
@@ -2726,18 +2720,6 @@ void Reader::detectConstantColumn(ColumnChunk & column, const PrimitiveColumnInf
     ProfileEvents::increment(ProfileEvents::ParquetConstantColumnChunks);
 }
 
-/// Index of the first page that can overlap a row range starting at `start_row`: the last page whose
-/// first_row_index is <= start_row. Page locations are strictly increasing by first_row_index
-/// (validated in decodeOffsetIndex), so this is a binary search; the caller then walks forward until
-/// a page starts at or after the end of the range. That keeps a per-subgroup scan proportional to the
-/// pages the subgroup overlaps instead of to all the pages of the row group.
-static size_t firstPageOverlapping(const std::vector<parq::PageLocation> & pages, size_t start_row)
-{
-    auto it = std::upper_bound(pages.begin(), pages.end(), start_row,
-        [](size_t row, const parq::PageLocation & loc) { return row < size_t(loc.first_row_index); });
-    return it == pages.begin() ? 0 : size_t(it - pages.begin()) - 1;
-}
-
 bool Reader::detectConstantSubchunk(
     const ColumnChunk & column, const PrimitiveColumnInfo & column_info,
     size_t start_row, size_t end_row, size_t row_group_num_rows,
@@ -2755,7 +2737,7 @@ bool Reader::detectConstantSubchunk(
     Field value;
     bool value_set = false;
 
-    for (size_t p = firstPageOverlapping(column.offset_index.page_locations, start_row); p < num_pages; ++p)
+    for (size_t p = 0; p < num_pages; ++p)
     {
         const size_t p_start = static_cast<size_t>(column.offset_index.page_locations[p].first_row_index);
         const size_t p_end = (p + 1 < num_pages)
@@ -2850,7 +2832,7 @@ bool Reader::willFillConstantPages(
     const size_t end = start + row_subgroup.filter.rows_total;
     const size_t rg_rows = size_t(row_group.meta->num_rows);
     bool any_fillable = false;
-    for (size_t p = firstPageOverlapping(pages, start); p < num_pages; ++p)
+    for (size_t p = 0; p < num_pages; ++p)
     {
         const size_t p_start = size_t(pages[p].first_row_index);
         const size_t p_end = (p + 1 < num_pages) ? size_t(pages[p + 1].first_row_index) : rg_rows;
@@ -2890,7 +2872,7 @@ void Reader::fillConstantPagesAndDecodeRest(
     /// that contiguous sub-range. This produces the compact (non-null) values + null map that the
     /// caller's expand() / Nullable-wrap / null_as_default tail finalizes - matching the normal
     /// decode for any rows_pass, so no rows_pass == rows_total restriction is needed.
-    size_t page_cursor = firstPageOverlapping(pages, start); // forward cursor over page_locations
+    size_t page_cursor = 0; // forward cursor over page_locations
     size_t row_subidx = 0;  // offset within [0, rows_total)
     while (true)
     {

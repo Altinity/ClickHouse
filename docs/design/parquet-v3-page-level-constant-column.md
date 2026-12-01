@@ -78,9 +78,8 @@ dictionary encoding stats) instead of an all-or-nothing switch.
 The force-load is an explicit opt-in, so it does not honor `input_format_parquet_use_offset_index` or
 `input_format_parquet_page_filter_push_down`: the Offset Index and Column Index are read for eligible
 columns even when those are disabled. A malformed Column Index then fails the query even for a column
-with no predicate; the error message names `input_format_parquet_use_column_index_for_constant_columns`
-(and `input_format_parquet_page_filter_push_down` if a predicate also uses the index) as the setting to
-turn off.
+with no predicate; the error message names both `input_format_parquet_page_filter_push_down` and
+`input_format_parquet_use_column_index_for_constant_columns` as the settings to turn off.
 
 ## Cast safety (future-proofing) {#cast-safety-future-proofing}
 

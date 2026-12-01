@@ -36,7 +36,4 @@ run "" "input_format_parquet_use_column_index_for_constant_columns = 1, input_fo
 echo "-- predicate on the column, page filtering only"
 run "WHERE v > 5" "input_format_parquet_use_column_index_for_constant_columns = 0"
 
-echo "-- predicate on the column and the constant-column optimization"
-run "WHERE v > 5" "input_format_parquet_use_column_index_for_constant_columns = 1"
-
 rm -rf "${WORKING_DIR}"
