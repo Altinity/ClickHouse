@@ -176,6 +176,37 @@ bool isWeakETag(std::string_view etag)
     return etag.starts_with("W/") || etag.starts_with("w/");
 }
 
+/// Stores the identity that a request observed, unless it cannot be checked on read.
+///
+/// An identity without an ETag cannot be checked on read: the GET has no `If-Match`, and the response
+/// ETag has nothing to compare with. A hit would bound the read by a size that an external replace
+/// can change, and the read would return the previous length without an error. Never store it, and
+/// drop an entry stored earlier for the key, so that the next read asks the store again.
+/// A weak ETag is no better: the content can change under the same ETag.
+void storeObservedIdentity(
+    ObjectStorageIdentityCache & identity_cache,
+    const String & identity_key,
+    const ObjectMetadata & observed,
+    UInt64 credential_hash,
+    const ObjectStorageIdentityCache::Read & identity_read)
+{
+    if (!observed.isEtagUsableAsCacheKey())
+    {
+        identity_cache.invalidate(identity_key);
+        return;
+    }
+
+    ObjectStorageIdentity identity;
+    identity.etag = observed.etag;
+    identity.size = observed.size_bytes;
+    identity.is_size_known = observed.is_size_known;
+    identity.is_last_modified_known = observed.is_last_modified_known;
+    if (identity.is_last_modified_known)
+        identity.last_modified = static_cast<Int64>(observed.last_modified.epochTime());
+    identity.credential_hash = credential_hash;
+    identity_cache.setIfNotInvalidated(identity_key, std::move(identity), identity_read);
+}
+
 void requireNativeOnlyForSingleAttemptCreation(const WriteSettings & write_settings)
 {
     if (write_settings.object_storage_single_attempt_object_creation
@@ -1092,6 +1123,21 @@ std::optional<ObjectMetadata> S3ObjectStorage::tryGetObjectMetadataImpl(
     size_t attempt_seed) const
 {
     auto settings_ptr = s3_settings.get();
+
+    /// This request does not use the identity cache, but what it observes is as fresh as a miss of
+    /// `getObjectMetadataImpl`, so it updates the cache the same way. Otherwise a read that looks at the
+    /// object here first (the schema cache lookup, `s3_ignore_file_doesnt_exist`) and then takes the stale
+    /// hit from the cache fails on the changed ETag, or sends the HEAD twice.
+    ObjectStorageIdentityCachePtr identity_cache;
+    ObjectStorageIdentityCache::Read identity_read;
+    if (!with_tags)
+    {
+        if (auto global_context = Context::getGlobalContextInstance())
+            identity_cache = global_context->getObjectStorageIdentityCache();
+        if (identity_cache)
+            identity_read = identity_cache->beginFetch();
+    }
+
     auto object_info = S3::getObjectInfoIfExists(
         *used_client, uri.bucket, path, {}, /* with_metadata= */ true, with_tags, request_mode, attempt_seed);
 
@@ -1111,6 +1157,17 @@ std::optional<ObjectMetadata> S3ObjectStorage::tryGetObjectMetadataImpl(
     result.etag_is_strong = !isWeakETag(result.etag);
     result.tags = object_info.tags;
     result.attributes = object_info.metadata;
+    /// Epoch 0 means the response had no Last-Modified, as in `getObjectMetadataImpl`.
+    if (!with_tags)
+        result.is_last_modified_known = object_info.last_modification_time != 0;
+
+    if (identity_cache)
+        storeObservedIdentity(
+            *identity_cache,
+            makeObjectStorageIdentityCacheKey(uri.endpoint, uri.bucket, path),
+            result,
+            s3CredentialHash(*used_client),
+            identity_read);
 
     return result;
 }
@@ -1275,26 +1332,7 @@ ObjectMetadata S3ObjectStorage::getObjectMetadataImpl(const std::string & path, 
         /// happened while it was paused. Resuming must not store that identity.
         FailPointInjection::pauseFailPoint(FailPoints::object_storage_identity_cache_pause_before_store);
 
-        /// An identity without an ETag cannot be checked on read: the GET has no `If-Match`, and the response
-        /// ETag has nothing to compare with. A hit would bound the read by a size that an external replace
-        /// can change, and the read would return the previous length without an error. Never store it, and
-        /// drop an entry stored earlier for the key, so that the next read asks the store again.
-        /// A weak ETag is no better: the content can change under the same ETag.
-        if (!result.isEtagUsableAsCacheKey())
-        {
-            identity_cache->invalidate(identity_key);
-            return result;
-        }
-
-        ObjectStorageIdentity identity;
-        identity.etag = result.etag;
-        identity.size = result.size_bytes;
-        identity.is_size_known = result.is_size_known;
-        identity.is_last_modified_known = result.is_last_modified_known;
-        if (identity.is_last_modified_known)
-            identity.last_modified = static_cast<Int64>(result.last_modified.epochTime());
-        identity.credential_hash = s3CredentialHash(*signing_client);
-        identity_cache->setIfNotInvalidated(identity_key, std::move(identity), identity_read);
+        storeObservedIdentity(*identity_cache, identity_key, result, s3CredentialHash(*signing_client), identity_read);
     }
 
     return result;
