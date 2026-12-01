@@ -100,7 +100,7 @@ void logSkippedCapabilityProbe(const String & srid, const String & pool_prefix, 
 {
     LOG_INFO(getLogger("CasPool"),
         "CAS pool '{}' (prefix '{}'): the capability probe was skipped ({}); unverified on this mount: bucket "
-        "versioning, conditional-write support, list-after-write visibility",
+        "versioning, conditional-write support, list-after-write visibility, conditional batch deletion",
         srid, pool_prefix, reason);
 }
 

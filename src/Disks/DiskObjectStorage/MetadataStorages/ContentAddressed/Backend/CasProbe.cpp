@@ -2,8 +2,12 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasBlobIntentFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasLayout.h>
 #include <Common/Exception.h>
+#include <Common/logger_useful.h>
 #include <Common/thread_local_rng.h>
 #include <base/scope_guard.h>
+#include <magic_enum.hpp>
+
+#include <array>
 
 namespace DB
 {
@@ -99,13 +103,17 @@ void removeIfPresent(CasOperation & op, const String & key) noexcept
 
 bool probeConditionalBatchDelete(CasOperation & op, const String & probe_prefix, const ConditionalRemove & absent_key)
 {
+    const auto logger = getLogger("CasProbe");
     /// The optional batch probe sends S3-compatible XML `DeleteObjects`. GCS rejects per-object `ETag` conditions.
     /// https://docs.cloud.google.com/storage/docs/object-deletion-overview
     /// GCS JSON API batch can group separate `DELETE` requests, each with its own `ifGenerationMatch`.
     /// https://docs.cloud.google.com/storage/docs/batch
     /// https://docs.cloud.google.com/storage/docs/json_api/v1/objects/delete#parameters
     if (absent_key.expected_token.dialect() == Dialect::Generation)
+    {
+        LOG_INFO(logger, "Conditional batch delete disabled for '{}': generation tokens require single-key deletes", probe_prefix);
         return false;
+    }
 
     const String first_matching_key = probe_prefix + "/batch-first";
     const String replaced_key = probe_prefix + "/batch-second";
@@ -130,20 +138,43 @@ bool probeConditionalBatchDelete(CasOperation & op, const String & probe_prefix,
             {{first_matching_key, first_matching_token}, {replaced_key, stale_token},
              {second_matching_key, second_matching_token}, absent_key},
             Retry::standard(), CasOperation::ConditionalDeletePurpose::Probe);
-        if (removals.size() != 4 || removals[0] != Removal::Removed || removals[1] != Removal::Mismatch
-            || removals[2] != Removal::Removed || removals[3] != Removal::Gone)
+        constexpr std::array expected{Removal::Removed, Removal::Mismatch, Removal::Removed, Removal::Gone};
+        if (removals.size() != expected.size())
+        {
+            LOG_WARNING(logger, "Conditional batch delete disabled for '{}': expected {} probe results, got {}",
+                probe_prefix, expected.size(), removals.size());
             return false;
+        }
+        for (size_t i = 0; i < expected.size(); ++i)
+        {
+            if (removals[i] != expected[i])
+            {
+                LOG_WARNING(logger, "Conditional batch delete disabled for '{}': probe key {} of {} expected {}, got {}",
+                    probe_prefix, i + 1, expected.size(), magic_enum::enum_name(expected[i]), magic_enum::enum_name(removals[i]));
+                return false;
+            }
+        }
 
         /// Check before cleanup, which would otherwise hide a successful response without deletion.
         const auto first = op.head(first_matching_key, Retry::standard());
         const auto replacement = op.read(replaced_key, Retry::standard());
         const auto second = op.head(second_matching_key, Retry::standard());
-        return !first && !second && replacement && replacement->bytes == replacement_bytes;
+        const bool replacement_intact = replacement && replacement->bytes == replacement_bytes;
+        if (first || second || !replacement_intact)
+        {
+            LOG_WARNING(logger, "Conditional batch delete disabled for '{}': probe readback found matching keys present=({}, {}), "
+                "replacement present={}, replacement intact={}", probe_prefix, first.has_value(), second.has_value(),
+                replacement.has_value(), replacement_intact);
+            return false;
+        }
+        LOG_INFO(logger, "Conditional batch delete probe passed for '{}'", probe_prefix);
+        return true;
     }
     catch (const DB::Exception & e)
     {
         if (e.code() != DB::ErrorCodes::NOT_IMPLEMENTED)
             throw;
+        LOG_WARNING(logger, "Conditional batch delete disabled for '{}': {}", probe_prefix, e.message());
         return false;
     }
 }

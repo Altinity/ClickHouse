@@ -152,19 +152,24 @@ public:
 
 TEST(CASProbe, ReportsConditionalBatchCapability)
 {
+    DB::Cas::tests::ScopedLogCapture capture("CasProbe", "information");
     InMemoryBackend enforcing;
     auto enforcing_requests = makeRequests(enforcing);
     auto enforcing_op = enforcing_requests.admit();
     EXPECT_TRUE(runCapabilityProbe(enforcing_op, "p/.cas_probe").conditional_batch_delete_supported);
+    EXPECT_EQ(capture.count("Conditional batch delete probe passed for 'p/.cas_probe'"), 1u);
 
     IgnoresConditionalBatchTokensBackend ignores;
     auto ignores_requests = makeRequests(ignores);
     auto ignores_op = ignores_requests.admit();
     EXPECT_FALSE(runCapabilityProbe(ignores_op, "p/.cas_probe").conditional_batch_delete_supported);
+    EXPECT_EQ(capture.count("Conditional batch delete disabled"), 1u);
+    EXPECT_EQ(capture.count("probe key 2 of 4 expected Mismatch, got Removed"), 1u);
 }
 
 TEST(CASProbe, SkipsConditionalBatchDeleteForGenerationTokens)
 {
+    DB::Cas::tests::ScopedLogCapture capture("CasProbe", "information");
     GenerationConditionalBatchBackend backend(std::make_exception_ptr(
         DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "conditional batch delete unsupported")));
     auto requests = makeRequests(backend);
@@ -172,16 +177,19 @@ TEST(CASProbe, SkipsConditionalBatchDeleteForGenerationTokens)
 
     EXPECT_FALSE(runCapabilityProbe(op, "p/.cas_probe").conditional_batch_delete_supported);
     EXPECT_EQ(backend.batch_attempts, 0u);
+    EXPECT_EQ(capture.count("generation tokens require single-key deletes"), 1u);
     EXPECT_TRUE(op.list("p/.cas_probe", "", 10, Retry::once()).keys.empty());
 }
 
 TEST(CASProbe, RejectsConditionalBatchSuccessWithoutDeletion)
 {
+    DB::Cas::tests::ScopedLogCapture capture("CasProbe", "warning");
     NoOpConditionalBatchDeleteBackend backend;
     auto requests = makeRequests(backend);
     auto op = requests.admit();
 
     EXPECT_FALSE(runCapabilityProbe(op, "p/.cas_probe").conditional_batch_delete_supported);
+    EXPECT_EQ(capture.count("matching keys present=(true, true), replacement present=true, replacement intact=true"), 1u);
     EXPECT_TRUE(op.list("p/.cas_probe", "", 10, Retry::once()).keys.empty());
 }
 
@@ -227,6 +235,7 @@ TEST(CASProbe, SingletonMismatchCannotProveBatchTokenEnforcement)
 
 TEST(CASProbe, ExplicitlyUnsupportedConditionalBatchReturnsFalseAndCleansUp)
 {
+    DB::Cas::tests::ScopedLogCapture capture("CasProbe", "warning");
     FailingConditionalBatchBackend backend(std::make_exception_ptr(
         DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "conditional batch delete unsupported")));
     auto requests = makeRequests(backend);
@@ -234,6 +243,7 @@ TEST(CASProbe, ExplicitlyUnsupportedConditionalBatchReturnsFalseAndCleansUp)
 
     EXPECT_FALSE(runCapabilityProbe(op, "p/.cas_probe").conditional_batch_delete_supported);
     EXPECT_EQ(backend.batch_attempts, 1u);
+    EXPECT_EQ(capture.count("Conditional batch delete disabled for 'p/.cas_probe': conditional batch delete unsupported"), 1u);
     EXPECT_TRUE(op.list("p/.cas_probe", "", 10, Retry::once()).keys.empty());
 }
 
