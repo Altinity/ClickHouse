@@ -3785,10 +3785,12 @@ ChangeableSettingsMap collectChangeableServerSettings(ContextPtr context)
             {"parquet_metadata_cache_size",
              {std::to_string(context->getParquetMetadataCache()->maxSizeInBytes()), ChangeableWithoutRestart::Yes}});
 #endif
-    if (const auto identity_cache = context->getObjectStorageIdentityCache())
-        changeable_settings.insert(
-            {"object_storage_identity_cache_size",
-             {std::to_string(identity_cache->maxSizeInBytes()), ChangeableWithoutRestart::Yes}});
+    /// A disabled cache is not created, and a reload with a non-zero size creates it, so the setting is
+    /// changeable without restart also while the cache does not exist.
+    const auto identity_cache = context->getObjectStorageIdentityCache();
+    changeable_settings.insert(
+        {"object_storage_identity_cache_size",
+         {std::to_string(identity_cache ? identity_cache->maxSizeInBytes() : 0), ChangeableWithoutRestart::Yes}});
     if (context->getPuffinFilesCache())
         changeable_settings.insert(
             {"puffin_files_cache_size",
