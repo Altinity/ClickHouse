@@ -650,7 +650,13 @@ struct Reader
     /// May assign dictionary_page_prefetch.
     void determinePagesToPrefetch(ColumnChunk & column, const ColumnSubchunk & subchunk, const PrimitiveColumnInfo & column_info, const RowSubgroup & row_subgroup, const RowGroup & row_group, std::vector<PrefetchHandle *> & out);
 
+    /// Whether a constant chunk or subchunk (ColumnChunk::is_constant, ColumnSubchunk::is_constant)
+    /// is delivered as a single-value ColumnConst, which needs no memory per row. False for an
+    /// all-null one read into a non-nullable column, which formOutputColumn expands to a full column.
+    static bool constantIsSingleValueColumn(bool is_all_null, const PrimitiveColumnInfo & column_info);
+
     /// Guess how much memory ColumnSubchunk::{column, arrays_offsets} will use, per row.
+    /// Zero for a constant column chunk that is delivered as a single value.
     double estimateColumnMemoryBytesPerRow(const ColumnChunk & column, const RowGroup & row_group, const PrimitiveColumnInfo & column_info) const;
 
     void decodePrimitiveColumn(ColumnChunk & column, const PrimitiveColumnInfo & column_info, ColumnSubchunk & subchunk, const RowGroup & row_group, RowSubgroup & row_subgroup, MemoryUsageDiff & diff);

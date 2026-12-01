@@ -2591,8 +2591,19 @@ double Reader::estimateAverageStringLengthPerRow(const ColumnChunk & column, con
     return column_chunk_bytes / static_cast<double>(row_group.meta->num_rows);
 }
 
+bool Reader::constantIsSingleValueColumn(bool is_all_null, const PrimitiveColumnInfo & column_info)
+{
+    /// An all-null constant read into a non-nullable column is expanded by formOutputColumn to a full
+    /// column of defaults, because AddingDefaultsTransform replaces its rows with the column DEFAULT.
+    return !is_all_null || column_info.output_nullable;
+}
+
 double Reader::estimateColumnMemoryBytesPerRow(const ColumnChunk & column, const RowGroup & row_group, const PrimitiveColumnInfo & column_info) const
 {
+    /// A constant column chunk is never decoded: it is a single value, so it takes no memory per row.
+    if (column.is_constant && constantIsSingleValueColumn(column.is_all_null, column_info))
+        return 0;
+
     double res = 0;
     if (column_info.output_type->haveMaximumSizeOfValue())
         /// Fixed-size values, e.g. numbers or FixedString.
