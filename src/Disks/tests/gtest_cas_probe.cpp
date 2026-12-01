@@ -181,6 +181,26 @@ TEST(CASProbe, SkipsConditionalBatchDeleteForGenerationTokens)
     EXPECT_TRUE(op.list("p/.cas_probe", "", 10, Retry::once()).keys.empty());
 }
 
+TEST(CASProbe, SingleKeyStorageLimitSkipsOnlyTheBatchProbe)
+{
+    DB::Cas::tests::BatchCapabilityBackend backend;
+    backend.setStorageLimit(1);
+    DB::Cas::tests::ScopedLogCapture capture("CasProbe", "information");
+    auto requests = makeRequests(backend);
+    auto op = requests.admit();
+    const String prefix = "p/_probe/test";
+    const String token_key = prefix + "/token";
+    EXPECT_FALSE(runCapabilityProbe(op, prefix).conditional_batch_delete_supported);
+    EXPECT_EQ(backend.deleteCount(token_key), 2u); /// The stale-token and matching-token single-key deletes.
+    EXPECT_EQ(backend.deleteTotal(), backend.deleteCount(token_key));
+    EXPECT_EQ(backend.writeTotal(), backend.writeCount(token_key));
+    EXPECT_EQ(capture.prioritiesOf("storage delete chunk size is 1"), std::vector{Poco::Message::PRIO_INFORMATION});
+
+    backend.setStorageLimit(2);
+    EXPECT_EQ(backend.conditionalBatchDeleteKeyLimit(), 1u);
+    EXPECT_TRUE(runCapabilityProbe(op, prefix).conditional_batch_delete_supported);
+}
+
 TEST(CASProbe, RejectsConditionalBatchSuccessWithoutDeletion)
 {
     DB::Cas::tests::ScopedLogCapture capture("CasProbe", "warning");

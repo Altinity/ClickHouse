@@ -104,6 +104,13 @@ void removeIfPresent(CasOperation & op, const String & key) noexcept
 bool probeConditionalBatchDelete(CasOperation & op, const String & probe_prefix, const ConditionalRemove & absent_key)
 {
     const auto logger = getLogger("CasProbe");
+    if (op.configuredBatchDeleteKeyLimit() == 1)
+    {
+        LOG_INFO(logger, "Conditional batch delete probe skipped for '{}': storage delete chunk size is 1 (objects_chunk_size_to_delete on S3)",
+            probe_prefix);
+        return false;
+    }
+
     /// The optional batch probe sends S3-compatible XML `DeleteObjects`. GCS rejects per-object `ETag` conditions.
     /// https://docs.cloud.google.com/storage/docs/object-deletion-overview
     /// GCS JSON API batch can group separate `DELETE` requests, each with its own `ifGenerationMatch`.

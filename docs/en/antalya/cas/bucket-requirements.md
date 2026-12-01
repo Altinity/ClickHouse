@@ -40,8 +40,11 @@ when this capability is unavailable or the probe is skipped. GC can still use or
 Look for `Conditional batch delete probe passed` in the server log to confirm that the probe
 succeeded. If the store reports that the operation is unsupported, returns an unexpected
 per-key outcome, or leaves unexpected objects or contents behind, `CasProbe` logs
-`Conditional batch delete disabled` and the reason at warning level. In generation-token
-mode it logs at information level that the probe was skipped. With `skip_access_check`,
+`Conditional batch delete disabled` and the reason at warning level.
+With `objects_chunk_size_to_delete = 1`, the mount runs the required single-key checks,
+skips the batch probe before creating its scratch objects, and logs `Conditional batch delete probe skipped`
+with the reason at information level. Generation tokens also cause the batch probe to be skipped.
+With `skip_access_check`,
 `CasPool` logs that conditional batch deletion was not verified.
 
 Bucket **versioning is not required** — in fact it must be **disabled** on the generation-token

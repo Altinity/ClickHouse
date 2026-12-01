@@ -34,7 +34,7 @@ struct CapabilityProbeResult
 ///
 /// A failed mandatory check throws. A refused write preserves the store's error code.
 /// After the mandatory checks pass, the result reports whether the store demonstrated conditional
-/// multi-key deletion. The generation dialect skips the optional XML batch probe.
+/// multi-key deletion. The optional XML batch probe is skipped for generation tokens and a configured storage limit of one key.
 ///
 /// Cleanup of the probe key is best-effort and runs unconditionally: after the battery completes, or on
 /// the failure path immediately before the check-failing exception is rethrown. Cleanup itself suppresses

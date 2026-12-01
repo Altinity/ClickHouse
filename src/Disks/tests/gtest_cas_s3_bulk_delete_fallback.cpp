@@ -1112,6 +1112,7 @@ TEST(CASConditionalBatchDeleteBackend, RuntimeFailureDoesNotDowngradePinnedCapab
     auto backend = std::make_shared<ObjectStorageBackend>(storage, ObjectStorageBackend::Mode::Native);
     auto requests = tests::openRequestsForTest(backend);
     auto op = requests.admit();
+    EXPECT_EQ(backend->configuredBatchDeleteKeyLimit(), 7u);
     EXPECT_EQ(backend->conditionalBatchDeleteKeyLimit(), 1u);
     backend->pinConditionalBatchDeleteSupport(true);
     ASSERT_EQ(backend->conditionalBatchDeleteKeyLimit(), 7u);

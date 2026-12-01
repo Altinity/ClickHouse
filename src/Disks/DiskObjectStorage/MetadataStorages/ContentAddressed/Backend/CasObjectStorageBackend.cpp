@@ -1016,11 +1016,16 @@ size_t ObjectStorageBackend::bulkDeleteKeyLimit() const
     return mode == Mode::Native ? object_storage->batchDeleteKeyLimit() : kBulkDeleteMaxKeys;
 }
 
+size_t ObjectStorageBackend::configuredBatchDeleteKeyLimit() const
+{
+    return object_storage->configuredBatchDeleteKeyLimit();
+}
+
 size_t ObjectStorageBackend::conditionalBatchDeleteKeyLimit() const
 {
     if (mode != Mode::Native || !conditional_batch_delete_supported.load())
         return 1;
-    return object_storage->configuredBatchDeleteKeyLimit();
+    return configuredBatchDeleteKeyLimit();
 }
 
 void ObjectStorageBackend::pinConditionalBatchDeleteSupport(const bool supported)

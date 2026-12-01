@@ -314,6 +314,8 @@ public:
     /// must forward it: the default of 1 would turn every batch below it into one-key requests.
     virtual size_t bulkDeleteKeyLimit() const { return 1; }
 
+    /// Storage limit before the optional probe has established conditional batch support.
+    virtual size_t configuredBatchDeleteKeyLimit() const { return 1; }
     virtual size_t conditionalBatchDeleteKeyLimit() const { return 1; }
     virtual void pinConditionalBatchDeleteSupport(bool) {}
 

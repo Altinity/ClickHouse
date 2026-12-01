@@ -153,6 +153,7 @@ TEST(CASConditionalBatchDeleteBackend, InstrumentedBackendForwardsMultiKeyCondit
     const Etag first_token = std::get<Committed>(op.create(first_key, "v1", Retry::once())).etag;
     const Etag second_token = std::get<Committed>(op.create(second_key, "v1", Retry::once())).etag;
 
+    EXPECT_EQ(backend->configuredBatchDeleteKeyLimit(), kBulkDeleteMaxKeys);
     EXPECT_EQ(backend->conditionalBatchDeleteKeyLimit(), kBulkDeleteMaxKeys);
     const std::vector<Removal> results = op.removeManyByConditional(
         {{first_key, first_token}, {second_key, second_token}}, Retry::once());
@@ -169,6 +170,7 @@ TEST(CASBulkDeleteBackend, ThrottlingBackendForwardsStorageLimit)
     inner->setStorageLimit(250);
     ThrottlingBackend backend(inner, ThrottlingBackend::Mode::FirstPerKey, 1, 429);
     EXPECT_EQ(backend.bulkDeleteKeyLimit(), 250u);
+    EXPECT_EQ(backend.configuredBatchDeleteKeyLimit(), 250u);
 }
 
 TEST(CASBulkDeleteBackend, ThrottlingRefusesTheChunkOnceAndTheEngineReissuesIt)
