@@ -16,23 +16,14 @@ fail()
     exit 1
 }
 
-free_port()
-{
-    python3 -c "
-import socket
-s = socket.socket()
-s.bind(('127.0.0.1', 0))
-print(s.getsockname()[1])
-s.close()
-"
-}
+PORTS_FILE="${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}.ports"
+rm -f "$PORTS_FILE"
 
-PORT_A=$(free_port)
-PORT_B=$(free_port)
-[[ -n $PORT_A && -n $PORT_B && $PORT_A != "$PORT_B" ]] || fail "could not reserve two ports"
-
+# The servers bind port 0 themselves and report the ports that they got, so no port is picked first and
+# bound later.
 python3 -c "
 from http.server import HTTPServer, BaseHTTPRequestHandler
+import os
 import threading
 
 SMALL = b'1\n'
@@ -91,14 +82,23 @@ def make_handler(body):
             self.respond(True)
     return Handler
 
-def serve(port, body):
-    HTTPServer(('127.0.0.1', port), make_handler(body)).serve_forever()
-
-threading.Thread(target=serve, args=(${PORT_A}, SMALL), daemon=True).start()
-serve(${PORT_B}, LARGE)
+server_a = HTTPServer(('127.0.0.1', 0), make_handler(SMALL))
+server_b = HTTPServer(('127.0.0.1', 0), make_handler(LARGE))
+with open('${PORTS_FILE}.tmp', 'w') as f:
+    f.write(str(server_a.server_address[1]) + ' ' + str(server_b.server_address[1]) + '\\n')
+os.rename('${PORTS_FILE}.tmp', '${PORTS_FILE}')
+threading.Thread(target=server_a.serve_forever, daemon=True).start()
+server_b.serve_forever()
 " &
 HTTP_PID=$!
-trap 'kill $HTTP_PID 2>/dev/null; wait $HTTP_PID 2>/dev/null' EXIT
+trap 'kill $HTTP_PID 2>/dev/null; wait $HTTP_PID 2>/dev/null; rm -f "$PORTS_FILE" "$PORTS_FILE.tmp"' EXIT
+
+for _ in $(seq 1 100); do
+    [[ -s $PORTS_FILE ]] && break
+    sleep 0.1
+done
+read -r PORT_A PORT_B < "$PORTS_FILE"
+[[ -n $PORT_A && -n $PORT_B && $PORT_A != "$PORT_B" ]] || fail "the shards did not report two ports"
 
 for _ in $(seq 1 50); do
     curl -sf "http://127.0.0.1:${PORT_A}/data/" >/dev/null && curl -sf "http://127.0.0.1:${PORT_B}/data/" >/dev/null && break
