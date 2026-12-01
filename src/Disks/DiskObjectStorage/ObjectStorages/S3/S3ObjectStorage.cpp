@@ -1217,6 +1217,15 @@ ObjectMetadata S3ObjectStorage::getObjectMetadataImpl(const std::string & path, 
         }
         if (!updated)
         {
+            /// The object is gone. An entry stored before it was deleted must not stay: a read that skips the
+            /// cache (`s3_validate_etag_on_read` off, or a revalidation after a hit) found it missing, and a
+            /// later hit would describe an object that does not exist.
+            if (identity_cache)
+            {
+                const auto * s3_exception = dynamic_cast<const S3Exception *>(&e);
+                if (s3_exception && S3::isNotFoundError(s3_exception->getS3ErrorCode()))
+                    identity_cache->invalidate(identity_key);
+            }
             e.addMessage("while reading '{}' in bucket '{}' on disk '{}'", path, uri.bucket, disk_name);
             throw;
         }

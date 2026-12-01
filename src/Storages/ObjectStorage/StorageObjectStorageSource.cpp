@@ -1532,7 +1532,11 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
         CompressionMethod compression_method = {};
         if (input_format_does_not_read_file)
         {
-            /// `One` produces a single row per object without consuming the underlying `ReadBuffer`.
+            /// `One` produces a single row per object without consuming the underlying `ReadBuffer`, so no
+            /// GET follows and `If-Match` never checks a hit of the identity cache. Confirm it with a HEAD:
+            /// the virtual columns `_size`, `_etag` and `_time` describe the object, and a deleted object
+            /// must fail as it does without the cache instead of giving a row.
+            revalidateIdentityCachedObjectMetadata(*object_info, object_storage);
             read_buf = std::make_unique<EmptyReadBuffer>();
             compression_method = CompressionMethod::None;
         }
