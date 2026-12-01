@@ -1102,7 +1102,12 @@ std::optional<ObjectMetadata> S3ObjectStorage::tryGetObjectMetadataImpl(
         *used_client, uri.bucket, path, {}, /* with_metadata= */ true, with_tags, request_mode, attempt_seed);
 
     if (object_info.size == 0 && object_info.last_modification_time == 0 && object_info.metadata.empty())
+    {
+        /// The object is gone. An identity cached before it was deleted must not stay, or a read that
+        /// uses the cache would describe an object that does not exist.
+        invalidateCachedIdentity(path);
         return {};
+    }
 
     ObjectMetadata result;
     result.size_bytes = object_info.size;
@@ -1207,6 +1212,18 @@ ObjectMetadata S3ObjectStorage::getObjectMetadataImpl(const std::string & path, 
     }
     catch (DB::Exception & e)
     {
+        /// The object is gone. An entry stored before it was deleted must not stay: a read that skips the
+        /// cache (`s3_validate_etag_on_read` off, or a revalidation after a hit) found it missing, and a
+        /// later hit would describe an object that does not exist.
+        const auto invalidate_if_not_found = [&](const DB::Exception & exception)
+        {
+            if (!identity_cache)
+                return;
+            const auto * s3_exception = dynamic_cast<const S3Exception *>(&exception);
+            if (s3_exception && S3::isNotFoundError(s3_exception->getS3ErrorCode()))
+                identity_cache->invalidate(identity_key);
+        };
+
         bool updated = false;
         if (credentials_refresh_callback)
         {
@@ -1215,21 +1232,22 @@ ObjectMetadata S3ObjectStorage::getObjectMetadataImpl(const std::string & path, 
             {
                 client.set(std::move(new_client));
                 signing_client = client.get();
-                object_info = fetch(*signing_client);
+                try
+                {
+                    object_info = fetch(*signing_client);
+                }
+                catch (const DB::Exception & retry_exception)
+                {
+                    /// The retry found the object missing: the first failure may have been the same 404.
+                    invalidate_if_not_found(retry_exception);
+                    throw;
+                }
                 updated = true;
             }
         }
         if (!updated)
         {
-            /// The object is gone. An entry stored before it was deleted must not stay: a read that skips the
-            /// cache (`s3_validate_etag_on_read` off, or a revalidation after a hit) found it missing, and a
-            /// later hit would describe an object that does not exist.
-            if (identity_cache)
-            {
-                const auto * s3_exception = dynamic_cast<const S3Exception *>(&e);
-                if (s3_exception && S3::isNotFoundError(s3_exception->getS3ErrorCode()))
-                    identity_cache->invalidate(identity_key);
-            }
+            invalidate_if_not_found(e);
             e.addMessage("while reading '{}' in bucket '{}' on disk '{}'", path, uri.bucket, disk_name);
             throw;
         }
