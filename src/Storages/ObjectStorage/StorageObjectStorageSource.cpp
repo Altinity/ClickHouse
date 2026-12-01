@@ -2758,6 +2758,12 @@ ObjectInfoPtr StorageObjectStorageSource::ReadTaskIterator::createObjectInfoInAr
     archive_object->relative_path_with_metadata.read_source_index = read_source_index;
     if (!archive_object->getObjectMetadata())
         archive_object->setObjectMetadata(object_storage->getObjectMetadata(archive_object->relative_path_with_metadata, /*with_tags=*/ false));
+    /// The archive reader seeks from the end of the archive by its size, and the archive is then read through
+    /// `createReadBuffer`, which can refresh the metadata of a hit of the identity cache (for the filesystem cache,
+    /// the page cache, or when the ETag is not validated). A size taken from a hit before that belongs to the previous
+    /// object when the archive was replaced: the reader looks for the end of the archive at the wrong place and fails
+    /// with `CANNOT_UNPACK_ARCHIVE` for a valid archive. Confirm the hit with a HEAD first.
+    revalidateIdentityCachedObjectMetadata(*archive_object, object_storage);
 
     std::shared_ptr<IArchiveReader> archive_reader;
     {
@@ -2861,6 +2867,7 @@ ObjectInfoPtr StorageObjectStorageSource::ArchiveIterator::next(size_t processor
                     ObjectStoragePtr storage_to_use = archive_object->getResolvedStorage(object_storage);
                     archive_object->setObjectMetadata(storage_to_use->getObjectMetadata(archive_object->relative_path_with_metadata, /*with_tags=*/ false));
                 }
+                revalidateIdentityCachedObjectMetadata(*archive_object, object_storage);
 
                 archive_reader = createArchiveReader(archive_object);
                 file_enumerator = archive_reader->firstFile();
@@ -2890,6 +2897,7 @@ ObjectInfoPtr StorageObjectStorageSource::ArchiveIterator::next(size_t processor
                 ObjectStoragePtr storage_to_use = archive_object->getResolvedStorage(object_storage);
                 archive_object->setObjectMetadata(storage_to_use->getObjectMetadata(archive_object->relative_path_with_metadata, /*with_tags=*/ false));
             }
+            revalidateIdentityCachedObjectMetadata(*archive_object, object_storage);
 
             archive_reader = createArchiveReader(archive_object);
             if (!archive_reader->fileExists(path_in_archive))
