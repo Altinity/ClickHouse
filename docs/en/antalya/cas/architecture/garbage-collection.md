@@ -582,6 +582,10 @@ GC then writes one outcome log per shard with budget-admitted outcomes.
 deleted its blobs. GC waits for the submitted jobs in that shard and records the successful
 chunks' outcomes in memory before propagating a job or enqueue error. A body or intent delete
 that fails leaves the previous state committed, so the next round rechecks those rows.
+GC logs one warning per failed body-delete chunk, with the round, shard, zero-based chunk
+index, key count, first key and exception. The first key identifies the chunk. A per-key
+storage error can name a different key in the exception. An enqueue refusal logs one warning
+with the first unscheduled chunk and the total number of blob rows left unsubmitted.
 For example, missing permission to delete from `blob-intents/` fails every round that needs to remove an intent.
 If a complete S3 response reports a delete marker for any key, GC raises `CAS_DELETE_MARKER` with that key,
 even if the same response reports `SlowDown` for another key. With versioning enabled, S3
@@ -608,8 +612,10 @@ remaining errors are retryable, CAS resends only those keys with their original 
 A single remaining key uses conditional `DeleteObject`. If a response is lost, CAS retries the keys from that attempt
 because their outcomes are unknown. If a `DeleteObjects` response omits a requested key,
 repeats a key or includes an unrequested key, CAS raises `CORRUPTED_DATA` and does not retry
-the delete. The mount probe retries its full four-key batch on retryable errors so that one
-`DeleteObjects` response demonstrates all four expected outcomes.
+the delete. The mount probe retries its full four-key batch on retryable errors and requires
+all four expected outcomes in one response. If the store applied an earlier attempt before
+its response was lost, a matching key can return `Gone` on retry. The probe then logs the
+expected `Removed` and observed `Gone`, and the mount uses one-key chunks.
 
 CAS skips the optional conditional batch delete check on Google Cloud Storage in generation-token
 mode. The [S3-compatible XML `DeleteObjects` API](https://docs.cloud.google.com/storage/docs/object-deletion-overview)
