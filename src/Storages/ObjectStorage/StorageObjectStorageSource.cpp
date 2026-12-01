@@ -1598,6 +1598,9 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
                 && !configuration->dataFilesAreImmutable()
                 && !object_info->rows_to_read
                 && parquetFooterMayComeFromMetadataCache(*object_info, context_);
+            const String lower_format_name = Poco::toLower(format_name);
+            const bool format_rejects_short_files
+                = lower_format_name == "parquet" || lower_format_name == "orc" || lower_format_name == "arrow";
             const bool identity_hit_before_read_buffer
                 = object_info->getObjectMetadata() && object_info->getObjectMetadata()->is_from_identity_cache;
             read_buf = createReadBuffer(
@@ -1608,7 +1611,8 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
                 std::nullopt,
                 /*allow_page_cache=*/ !headers_requested,
                 /*pin_to_metadata_etag=*/ false,
-                revalidate_identity_for_parquet_metadata_cache);
+                revalidate_identity_for_parquet_metadata_cache,
+                /*revalidate_short_identity_hit=*/ format_rejects_short_files);
 
             /// `createReadBuffer` confirms a hit with a HEAD in cases that the empty-file check before the loop
             /// does not know about (a content cache, a tiny size). An object that was replaced by an empty one
@@ -2125,7 +2129,8 @@ std::unique_ptr<ReadBufferFromFileBase> createReadBuffer(
     const std::optional<ReadSettings> & read_settings,
     bool allow_page_cache,
     bool pin_to_metadata_etag,
-    bool revalidate_identity_for_parquet_metadata_cache)
+    bool revalidate_identity_for_parquet_metadata_cache,
+    bool revalidate_short_identity_hit)
 {
     const auto & settings = context_->getSettingsRef();
     const auto & effective_read_settings = read_settings.has_value() ? read_settings.value() : context_->getReadSettings();
@@ -2192,13 +2197,15 @@ std::unique_ptr<ReadBufferFromFileBase> createReadBuffer(
     /// skips the hit when the query context carries `s3_validate_etag_on_read = 0`, but a hit taken
     /// without that context still has the previous size, and a small-file prefetch stops at that size.
     ///
-    /// A cached size of 0 or a tiny size needs the same re-read. A small-file prefetch stops at the size, and a
-    /// read that stops at 0 sends no GET at all, so `If-Match` never notices that the object now has content,
-    /// and the query returns no rows. A format that checks the size before it reads anything (Parquet, ORC and
-    /// Arrow reject a file shorter than their magic and footer) fails on the previous object's size with
-    /// `INCORRECT_DATA` before any GET, and with the prefetch off no GET rejects the hit, so every retry fails the
-    /// same way. The caller revalidates an empty hit before the empty-file check only when `s3_skip_empty_files`
-    /// is on, and a hit that reaches this point with it off was not confirmed.
+    /// A cached size of 0 needs the same re-read. A read that stops at 0 sends no GET at all, so `If-Match`
+    /// never notices that the object now has content, and the query returns no rows. The caller revalidates an
+    /// empty hit before the empty-file check only when `s3_skip_empty_files` is on, and a hit that reaches this
+    /// point with it off was not confirmed.
+    ///
+    /// A format that checks the size before it reads anything (Parquet, ORC and Arrow reject a file shorter than
+    /// their magic and footer) fails on the previous object's size with `INCORRECT_DATA` before any GET, and with
+    /// the prefetch off no GET rejects the hit, so every retry fails the same way. The caller sets
+    /// `revalidate_short_identity_hit` for such a format. For other formats a GET follows, and `If-Match` rejects it.
     constexpr uint64_t max_size_rejected_before_reading = 32;
     const bool identity_from_cache = object_info.metadata && object_info.metadata->is_from_identity_cache;
     const bool revalidate_for_content_cache = identity_from_cache
@@ -2207,7 +2214,8 @@ std::unique_ptr<ReadBufferFromFileBase> createReadBuffer(
         && object_info.metadata->isEtagUsableAsCacheKey();
     const bool revalidate_tiny_hit = identity_from_cache
         && object_info.metadata->is_size_known
-        && object_info.metadata->size_bytes <= max_size_rejected_before_reading;
+        && (object_info.metadata->size_bytes == 0
+            || (revalidate_short_identity_hit && object_info.metadata->size_bytes <= max_size_rejected_before_reading));
     if (revalidate_for_content_cache || revalidate_tiny_hit || (identity_from_cache && !validate_etag_on_read))
     {
         object_info.metadata = object_storage->getObjectMetadataIgnoringIdentityCache(object_info, /*with_tags=*/ false);

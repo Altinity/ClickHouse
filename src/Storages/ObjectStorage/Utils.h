@@ -35,6 +35,9 @@ void validateLakeSchemaColumnNames(const NamesAndTypesList & schema, std::string
 /// that then skips the read never issues the GET that would notice a replace.
 void revalidateIdentityCachedObjectMetadata(ObjectInfo & object_info, const ObjectStoragePtr & object_storage);
 
+/// `revalidate_short_identity_hit` is set for a format that rejects a file shorter than its magic and footer
+/// before it reads anything (Parquet, ORC, Arrow). A hit of the identity cache that short is confirmed by a HEAD,
+/// because no GET may follow that `If-Match` could reject.
 /// `pin_to_metadata_etag` pins the read to `object_info.metadata->etag` even when the backend's
 /// `validate_etag_on_read` setting is off. The Puffin deletion-vector cache uses it so bytes stored
 /// under a listed etag cannot come from a later in-place overwrite.
@@ -46,7 +49,8 @@ std::unique_ptr<ReadBufferFromFileBase> createReadBuffer(
     const std::optional<ReadSettings> & read_settings = std::nullopt,
     bool allow_page_cache = true,
     bool pin_to_metadata_etag = false,
-    bool revalidate_identity_for_parquet_metadata_cache = false);
+    bool revalidate_identity_for_parquet_metadata_cache = false,
+    bool revalidate_short_identity_hit = false);
 
 ASTs::iterator getFirstKeyValueArgument(ASTs & args);
 std::unordered_map<std::string, Field> parseKeyValueArguments(const ASTs & function_args, ContextPtr context);
