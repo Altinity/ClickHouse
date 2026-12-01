@@ -2162,6 +2162,51 @@ def test_fetch_without_a_stop_completes_paced(node_cut, node_src, staging):
     assert_fetch_completes(node_src, node_cut, name, staging, part, digest)
 
 
+FETCH_LIMIT_BODY = 4 << 20
+FETCH_LIMIT = 1 << 20
+# The throttler lets one second of the limit through at once, and the bound keeps a margin under the rest.
+FETCH_LIMIT_MIN_S = 0.8 * (FETCH_LIMIT_BODY - FETCH_LIMIT) / FETCH_LIMIT
+
+
+def timed_byte_fetch(source, receiver, name, staging, source_settings="", receiver_settings=""):
+    """One `FETCH_LIMIT_BODY` part fetched as bytes into the `staging` pool of `receiver`, not paced by the proxy.
+    Returns the seconds from `SYSTEM START FETCHES` to the active part."""
+    ddl = ("CREATE TABLE {} (id UInt64, payload String CODEC(NONE)) ENGINE = ReplicatedMergeTree('/clickhouse/tables/{}', "
+           "'{{replica}}') ORDER BY id SETTINGS {}")
+    source.query(ddl.format(name, name, WIDE_SETTINGS + source_settings))
+    receiver.query(ddl.format(name, name, WIDE_SETTINGS + ", storage_policy = '{}'".format(CUT_POLICY[staging])
+                              + receiver_settings))
+    receiver.query("SYSTEM STOP FETCHES {}".format(name))
+    insert_large_body(source, name, 1, size=FETCH_LIMIT_BODY)
+    part = part_names(source, name, active_only=True)[0]
+    digest = payload_digest(source, name)
+    started = time.monotonic()
+    receiver.query("SYSTEM START FETCHES {}".format(name))
+    _wait_until(lambda: part_names(receiver, name, active_only=True) == [part], timeout=60,
+                describe=lambda: part_names(receiver, name))
+    elapsed = time.monotonic() - started
+    assert payload_digest(receiver, name) == digest
+    assert_cas_namespace(receiver, staging, table_namespace(receiver, name), [part])
+    return elapsed
+
+
+@pytest.mark.parametrize("limit, staging", matrix(
+    [("fetches", "local"), ("sends", "s3")],
+    [("fetches", "local"), ("fetches", "s3"), ("sends", "local"), ("sends", "s3")]))
+def test_replication_bandwidth_limit_paces_a_byte_fetch(node_cut, node_src, limit, staging):
+    """`max_replicated_fetches_network_bandwidth` of the receiving table and `max_replicated_sends_network_bandwidth`
+    of the sending one pace a byte fetch into a CAS pool. The same fetch without the limit is the control."""
+    name = "limit_{}_{}".format(limit, staging)
+    setting = ", max_replicated_{}_network_bandwidth = {}".format(limit, FETCH_LIMIT)
+    free_s = timed_byte_fetch(node_src, node_cut, name + "_free", staging)
+    limited_s = timed_byte_fetch(
+        node_src, node_cut, name, staging,
+        source_settings=setting if limit == "sends" else "", receiver_settings=setting if limit == "fetches" else "")
+    record_measurement(name, free_s=round(free_s, 1), limited_s=round(limited_s, 1))
+    assert free_s < FETCH_LIMIT_MIN_S, "the control fetch is as slow as a paced one"
+    assert limited_s >= FETCH_LIMIT_MIN_S
+
+
 @pytest.mark.parametrize("staging", ["local", "s3"])
 def test_stop_fetches_cuts_the_fetch_upload(node_cut, node_src, staging):
     name = "stop_fetch_" + staging
