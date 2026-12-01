@@ -2726,6 +2726,18 @@ void Reader::detectConstantColumn(ColumnChunk & column, const PrimitiveColumnInf
     ProfileEvents::increment(ProfileEvents::ParquetConstantColumnChunks);
 }
 
+/// Index of the first page that can overlap a row range starting at `start_row`: the last page whose
+/// first_row_index is <= start_row. Page locations are strictly increasing by first_row_index
+/// (validated in decodeOffsetIndex), so this is a binary search; the caller then walks forward until
+/// a page starts at or after the end of the range. That keeps a per-subgroup scan proportional to the
+/// pages the subgroup overlaps instead of to all the pages of the row group.
+static size_t firstPageOverlapping(const std::vector<parq::PageLocation> & pages, size_t start_row)
+{
+    auto it = std::upper_bound(pages.begin(), pages.end(), start_row,
+        [](size_t row, const parq::PageLocation & loc) { return row < size_t(loc.first_row_index); });
+    return it == pages.begin() ? 0 : size_t(it - pages.begin()) - 1;
+}
+
 bool Reader::detectConstantSubchunk(
     const ColumnChunk & column, const PrimitiveColumnInfo & column_info,
     size_t start_row, size_t end_row, size_t row_group_num_rows,
@@ -2743,7 +2755,7 @@ bool Reader::detectConstantSubchunk(
     Field value;
     bool value_set = false;
 
-    for (size_t p = 0; p < num_pages; ++p)
+    for (size_t p = firstPageOverlapping(column.offset_index.page_locations, start_row); p < num_pages; ++p)
     {
         const size_t p_start = static_cast<size_t>(column.offset_index.page_locations[p].first_row_index);
         const size_t p_end = (p + 1 < num_pages)
@@ -2836,7 +2848,7 @@ bool Reader::willFillConstantPages(
     const size_t end = start + row_subgroup.filter.rows_total;
     const size_t rg_rows = size_t(row_group.meta->num_rows);
     bool any_fillable = false;
-    for (size_t p = 0; p < num_pages; ++p)
+    for (size_t p = firstPageOverlapping(pages, start); p < num_pages; ++p)
     {
         const size_t p_start = size_t(pages[p].first_row_index);
         const size_t p_end = (p + 1 < num_pages) ? size_t(pages[p + 1].first_row_index) : rg_rows;
@@ -2874,7 +2886,7 @@ void Reader::fillConstantPagesAndDecodeRest(
     /// that contiguous sub-range. This produces the compact (non-null) values + null map that the
     /// caller's expand() / Nullable-wrap / null_as_default tail finalizes - matching the normal
     /// decode for any rows_pass, so no rows_pass == rows_total restriction is needed.
-    size_t page_cursor = 0; // forward cursor over page_locations
+    size_t page_cursor = firstPageOverlapping(pages, start); // forward cursor over page_locations
     size_t row_subidx = 0;  // offset within [0, rows_total)
     while (true)
     {
