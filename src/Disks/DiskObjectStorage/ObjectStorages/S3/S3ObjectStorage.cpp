@@ -169,6 +169,13 @@ void applyWriteErrorRetryOverride(S3::S3RequestSettings & request_settings, cons
             = write_settings.s3_max_unexpected_write_error_retries_override;
 }
 
+/// A weak validator (`W/"..."`, RFC 9110) can stay the same when the content changes. AWS S3 returns strong
+/// ETags, but an S3-compatible gateway or proxy can return a weak one.
+bool isWeakETag(std::string_view etag)
+{
+    return etag.starts_with("W/") || etag.starts_with("w/");
+}
+
 void requireNativeOnlyForSingleAttemptCreation(const WriteSettings & write_settings)
 {
     if (write_settings.object_storage_single_attempt_object_creation
@@ -1114,6 +1121,7 @@ std::optional<ObjectMetadata> S3ObjectStorage::tryGetObjectMetadataImpl(
     result.is_size_known = object_info.is_size_known;
     result.last_modified = Poco::Timestamp::fromEpochTime(object_info.last_modification_time);
     result.etag = object_info.etag;
+    result.etag_is_strong = !isWeakETag(result.etag);
     result.tags = object_info.tags;
     result.attributes = object_info.metadata;
 
@@ -1262,6 +1270,7 @@ ObjectMetadata S3ObjectStorage::getObjectMetadataImpl(const std::string & path, 
     result.is_size_known = object_info.is_size_known;
     result.last_modified = Poco::Timestamp::fromEpochTime(object_info.last_modification_time);
     result.etag = object_info.etag;
+    result.etag_is_strong = !isWeakETag(result.etag);
     result.tags = std::move(object_info.tags);
     result.attributes = object_info.metadata;
     /// Epoch 0 means the response had no Last-Modified. Keep it out of `_time` and the schema and count caches.
@@ -1278,7 +1287,8 @@ ObjectMetadata S3ObjectStorage::getObjectMetadataImpl(const std::string & path, 
         /// ETag has nothing to compare with. A hit would bound the read by a size that an external replace
         /// can change, and the read would return the previous length without an error. Never store it, and
         /// drop an entry stored earlier for the key, so that the next read asks the store again.
-        if (result.etag.empty())
+        /// A weak ETag is no better: the content can change under the same ETag.
+        if (!result.isEtagUsableAsCacheKey())
         {
             identity_cache->invalidate(identity_key);
             return result;
