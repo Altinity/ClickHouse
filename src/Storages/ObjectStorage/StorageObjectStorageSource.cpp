@@ -292,6 +292,22 @@ static void logIcebergFileStats(const ObjectInfoPtr & object_info, const LoggerP
 #endif
 }
 
+/// Whether a Parquet read of this object can take the footer from the Parquet metadata cache. Only such a read can
+/// avoid every GET, and a read with a GET is checked by `If-Match`. The key holds the ETag of the identity that the
+/// read would use, so a footer cached for another generation of the object does not count.
+static bool parquetFooterMayComeFromMetadataCache([[maybe_unused]] const ObjectInfo & object_info, [[maybe_unused]] const ContextPtr & context)
+{
+#if USE_PARQUET
+    const auto cache = context->tryGetParquetMetadataCache();
+    const auto metadata = object_info.getObjectMetadata();
+    if (!cache || !metadata)
+        return false;
+    return cache->contains(ParquetMetadataCache::createKey(object_info.getPath(), metadata->etag));
+#else
+    return false;
+#endif
+}
+
 /// Count-from-files cache key is data-file identity only. Skip when row filtering can change
 /// independently (DVs / selection vectors, Iceberg eq/pos deletes) or when the task is a bucket subset.
 /// Cache must stay fail-closed even when need_only_count is allowed for position deletes / DVs:
@@ -1562,9 +1578,15 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
             /// never rejects a replaced object, and the read returns the previous object's data. Re-HEAD
             /// before the ETag of an identity-cache hit keys the parquet metadata cache. Whether the read
             /// would GET depends on the file content, so the HEAD is not limited to a footer-only count.
+            ///
+            /// The HEAD is only needed when the footer is in the cache: a miss reads it with a GET, which
+            /// `If-Match` checks. The data files of a data lake are never overwritten in place, so the
+            /// footer of a path cannot go stale, and a scan of them keeps the saving of the identity cache.
             const bool revalidate_identity_for_parquet_metadata_cache =
                 context_->getSettingsRef()[Setting::use_parquet_metadata_cache]
-                && Poco::toLower(format_name) == "parquet";
+                && Poco::toLower(format_name) == "parquet"
+                && !configuration->dataFilesAreImmutable()
+                && parquetFooterMayComeFromMetadataCache(*object_info, context_);
             read_buf = createReadBuffer(
                 object_info->relative_path_with_metadata,
                 object_info->getResolvedStorage(object_storage),
