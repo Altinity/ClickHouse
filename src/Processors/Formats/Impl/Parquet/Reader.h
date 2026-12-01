@@ -349,6 +349,9 @@ struct Reader
         /// `null_as_default` substitutes nulls for a non-nullable output. formOutputColumn also
         /// records every row in block_missing_values (the plain constant case has no nulls).
         bool is_all_null = false;
+        /// Whether ParquetConstantColumnChunks was already incremented for this chunk, which happens
+        /// when decodePrimitiveColumn first serves a subgroup from it.
+        bool constant_event_reported = false;
 
         /// Per-page constant info from the Column Index (tier 2; see applyColumnIndex and
         /// detectConstantSubchunk). Populated only when the column index is loaded, indexed by data

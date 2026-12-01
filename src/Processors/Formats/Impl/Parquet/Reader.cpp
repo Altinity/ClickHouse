@@ -2404,7 +2404,6 @@ void Reader::intersectColumnIndexResultsAndInitSubgroups(RowGroup & row_group)
                         subchunk.is_constant = true;
                         subchunk.is_all_null = all_null;
                         subchunk.constant_value = std::move(value);
-                        ProfileEvents::increment(ProfileEvents::ParquetConstantColumnSubchunks);
                     }
                 }
             }
@@ -2691,7 +2690,6 @@ void Reader::detectConstantColumn(ColumnChunk & column, const PrimitiveColumnInf
 
         column.is_constant = true;
         column.is_all_null = true;
-        ProfileEvents::increment(ProfileEvents::ParquetConstantColumnChunks);
         return;
     }
 
@@ -2728,7 +2726,6 @@ void Reader::detectConstantColumn(ColumnChunk & column, const PrimitiveColumnInf
 
     column.is_constant = true;
     column.constant_value = std::move(value);
-    ProfileEvents::increment(ProfileEvents::ParquetConstantColumnChunks);
 }
 
 bool Reader::detectConstantSubchunk(
@@ -2969,6 +2966,18 @@ void Reader::decodePrimitiveColumn(ColumnChunk & column, const PrimitiveColumnIn
         /// the per-output-column bookkeeping below so the output column is formed once the last of its
         /// primitive columns is done. (The subchunk fields were set above for tier 1, or during
         /// subgroup init for tier 2.)
+        /// Count the optimization only where it takes effect: a row group that is pruned later or
+        /// read by another reader, and a subgroup with no rows left after the filters, never get here.
+        /// A whole-chunk constant is counted once, by the first subgroup served from it (the subgroups
+        /// of a column chunk are decoded one at a time).
+        if (!column.is_constant)
+            ProfileEvents::increment(ProfileEvents::ParquetConstantColumnSubchunks);
+        else if (!column.constant_event_reported)
+        {
+            column.constant_event_reported = true;
+            ProfileEvents::increment(ProfileEvents::ParquetConstantColumnChunks);
+        }
+
         OutputColumnState & state = row_subgroup.output.at(column_info.idx_in_output_block);
         chassert(!state.column);
         size_t prev_count = state.primitive_columns_remaining.fetch_sub(1);
