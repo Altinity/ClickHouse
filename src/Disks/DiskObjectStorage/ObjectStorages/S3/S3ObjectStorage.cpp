@@ -1212,13 +1212,14 @@ ObjectMetadata S3ObjectStorage::getObjectMetadataImpl(const std::string & path, 
         /// The object is gone. An entry stored before it was deleted must not stay: a read that skips the
         /// cache (`s3_validate_etag_on_read` off, or a revalidation after a hit) found it missing, and a
         /// later hit would describe an object that does not exist.
+        ///
+        /// It goes through the global cache, not the pointer captured above: a request for tags does not
+        /// use the cache and has no pointer, and a reload can have replaced the cache during the request.
         const auto invalidate_if_not_found = [&](const DB::Exception & exception)
         {
-            if (!identity_cache)
-                return;
             const auto * s3_exception = dynamic_cast<const S3Exception *>(&exception);
             if (s3_exception && S3::isNotFoundError(s3_exception->getS3ErrorCode()))
-                identity_cache->invalidate(identity_key);
+                invalidateCachedIdentity(path);
         };
 
         bool updated = false;
