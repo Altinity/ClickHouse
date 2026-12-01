@@ -2162,7 +2162,7 @@ def test_fetch_without_a_stop_completes_paced(node_cut, node_src, staging):
     assert_fetch_completes(node_src, node_cut, name, staging, part, digest)
 
 
-FETCH_LIMIT_BODY = 4 << 20
+FETCH_LIMIT_BODY = 6 << 20
 FETCH_LIMIT = 1 << 20
 # The throttler lets one second of the limit through at once, and the bound keeps a margin under the rest.
 FETCH_LIMIT_MIN_S = 0.8 * (FETCH_LIMIT_BODY - FETCH_LIMIT) / FETCH_LIMIT
@@ -2170,7 +2170,8 @@ FETCH_LIMIT_MIN_S = 0.8 * (FETCH_LIMIT_BODY - FETCH_LIMIT) / FETCH_LIMIT
 
 def timed_byte_fetch(source, receiver, name, staging, source_settings="", receiver_settings=""):
     """One `FETCH_LIMIT_BODY` part fetched as bytes into the `staging` pool of `receiver`, not paced by the proxy.
-    Returns the seconds from `SYSTEM START FETCHES` to the active part."""
+    Returns the seconds the fetch took by the receiver's `system.part_log`, so the time of the client, of the
+    replication queue and of the polling here is not in it."""
     ddl = ("CREATE TABLE {} (id UInt64, payload String CODEC(NONE)) ENGINE = ReplicatedMergeTree('/clickhouse/tables/{}', "
            "'{{replica}}') ORDER BY id SETTINGS {}")
     source.query(ddl.format(name, name, WIDE_SETTINGS + source_settings))
@@ -2180,14 +2181,17 @@ def timed_byte_fetch(source, receiver, name, staging, source_settings="", receiv
     insert_large_body(source, name, 1, size=FETCH_LIMIT_BODY)
     part = part_names(source, name, active_only=True)[0]
     digest = payload_digest(source, name)
-    started = time.monotonic()
     receiver.query("SYSTEM START FETCHES {}".format(name))
     _wait_until(lambda: part_names(receiver, name, active_only=True) == [part], timeout=60,
                 describe=lambda: part_names(receiver, name))
-    elapsed = time.monotonic() - started
     assert payload_digest(receiver, name) == digest
     assert_cas_namespace(receiver, staging, table_namespace(receiver, name), [part])
-    return elapsed
+    receiver.query("SYSTEM FLUSH LOGS part_log")
+    durations = receiver.query(
+        "SELECT duration_ms FROM system.part_log WHERE database = 'default' AND table = '{}' "
+        "AND event_type = 'DownloadPart' AND part_name = '{}' AND error = 0".format(name, part)).split()
+    assert len(durations) == 1, durations
+    return int(durations[0]) / 1000.0
 
 
 @pytest.mark.parametrize("limit, staging", matrix(
