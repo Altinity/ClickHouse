@@ -91,6 +91,11 @@ void ReadManager::init(FormatParserSharedResourcesPtr parser_shared_resources_, 
         throw Exception(ErrorCodes::BAD_ARGUMENTS,
             "input_format_parquet_decode_thread_fraction must be in [0, 1], got {}", decode_thread_fraction);
 
+    const double bandwidth_hide_seconds = reader.options.format.parquet.prefetch_bandwidth_hide_seconds;
+    if (!(bandwidth_hide_seconds >= 0))
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "input_format_parquet_prefetch_bandwidth_hide_seconds must be non-negative, got {}", bandwidth_hide_seconds);
+
     auto set_fractions = [&](ReadStage s, double memory_fraction, double thread_fraction)
     {
         stages[size_t(s)].memory_target_fraction = memory_fraction;
