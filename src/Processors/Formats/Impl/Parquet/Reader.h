@@ -352,9 +352,12 @@ struct Reader
 
         /// Per-page constant info from the Column Index (tier 2; see applyColumnIndex and
         /// detectConstantSubchunk). Populated only when the column index is loaded, indexed by data
-        /// page. `value` is in the output (post-cast) domain. Empty when unavailable. For truncatable
-        /// physical types (BYTE_ARRAY / FIXED_LEN_BYTE_ARRAY) only `all_null` is trusted, never
-        /// `is_const` (the Column Index has no per-page exactness flag).
+        /// page. `value` is in the output domain (columns that need a cast are not eligible, see
+        /// constColumnMaterializationEligible, so it is also the decoded domain). Empty when
+        /// unavailable. `is_const` is also set for truncatable physical types (BYTE_ARRAY /
+        /// FIXED_LEN_BYTE_ARRAY): bounds are always valid and truncation only widens them, so a
+        /// page with min_value == max_value holds one exact value even without a per-page
+        /// exactness flag. It is never set for floating-point types (see minMaxEqualityProvesSingleValue).
         struct PageConstInfo
         {
             bool is_const = false; /// page holds a single non-null value
@@ -428,7 +431,8 @@ struct Reader
         /// Set by decodePrimitiveColumn when the source column chunk is constant (see
         /// ColumnChunk::is_constant): `column` is then left empty and formOutputColumn materializes
         /// `constant_value` directly in the final output type. `constant_value` is in the output
-        /// (post-cast) domain.
+        /// domain; that is also the decoded domain, because constant columns never need a cast (see
+        /// constColumnMaterializationEligible).
         bool is_constant = false;
         Field constant_value;
         /// Mirror of ColumnChunk::is_all_null (see there).

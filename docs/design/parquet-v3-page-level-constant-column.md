@@ -1,6 +1,14 @@
-# Parquet v3: per-subgroup (page-level) constant-column detection
+---
+description: 'Design of the per-subgroup (page-level) constant-column optimization in the Parquet v3 reader.'
+sidebarTitle: 'Parquet v3 page-level constants'
+slug: /design/parquet-v3-page-level-constant-column
+title: 'Parquet v3: page-level constant-column detection'
+doc_type: 'reference'
+---
 
-## Motivation
+# Parquet v3: per-subgroup (page-level) constant-column detection {#parquet-v3-per-subgroup-page-level-constant-column-detection}
+
+## Motivation {#motivation}
 
 The current constant-column optimization (`detectConstantColumn`) fires only when a whole
 Parquet **column chunk** is single-valued (footer `min == max`, no nulls). Data that is sorted or
@@ -13,19 +21,19 @@ push-down, so per-page "is this page constant?" is available at zero extra I/O. 
 column constant for the row range of an individual **row subgroup** (the unit that becomes one
 output `Chunk`) and materialize it as a `ColumnConst`, skipping the covered pages' reads and decode.
 
-## Tiers (both kept)
+## Tiers (both kept) {#tiers-both-kept}
 
 | Tier | Source | Always present? | Exact flag? | Granularity |
 |------|--------|-----------------|-------------|-------------|
 | 1 (existing) | footer `ColumnMetaData.statistics` | yes | yes (`is_min_value_exact`) | whole chunk |
-| 2 (this doc) | Column Index (per page) | no (optional) | no | per subgroup |
+| 2 (this doc) | Column Index (per page) | no (optional) | no (not needed, see Guardrails) | per subgroup |
 
-Tier 1 stays the always-on baseline and the **only** safe detector for `BYTE_ARRAY` /
-`FIXED_LEN_BYTE_ARRAY` (Column Index has no per-page exactness flag; 16-byte truncation can make two
-distinct strings compare equal). Tier 2 is opportunistic: only for fixed-width numeric/date/time,
-only when the Column Index is already loaded, only for chunks tier 1 did not already mark constant.
+Tier 1 stays the always-on baseline. Tier 2 is opportunistic: only when the Column Index is already
+loaded (or force-loaded, see below), only for chunks tier 1 did not already mark constant. Both tiers
+cover `BYTE_ARRAY` / `FIXED_LEN_BYTE_ARRAY` strings, but neither applies `min == max` to floating-point
+types (see Guardrails).
 
-## Key decision: do NOT change subgroup sizing
+## Key decision: do NOT change subgroup sizing {#key-decision-do-not-change-subgroup-sizing}
 
 Aligning subgroups to page boundaries would fragment the block stream into many tiny chunks
 (pages are far smaller than a row group), and a subgroup carries all columns so its size is bounded
@@ -34,7 +42,7 @@ by the non-constant columns anyway. Instead, keep subgroup boundaries exactly as
 page overlapping the subgroup's row range is constant with the *same* value (or every such page is
 `null_pages`). Chunk count is unchanged; we just catch subgroups that sit inside a constant run.
 
-## Phases
+## Phases {#phases}
 
 - **Phase 0** — retain per-page constant info. `applyColumnIndex` currently discards the parsed
   `parq::ColumnIndex`. Keep a compact per-page summary on `ColumnChunk` (value + `is_const` +
@@ -50,13 +58,13 @@ page overlapping the subgroup's row range is constant with the *same* value (or 
 - **Phase 3** — skip work for constant subchunks: `decodePrimitiveColumn` skips decode on
   `subchunk.is_constant`; `determinePagesToPrefetch` skips fetching a page only when it is constant
   in **every** subgroup that overlaps it.
-- **Phase 4** — stateless tests (page-run constant, all-null-per-page, byte-array negative/truncation
-  guard, `GROUP BY` correctness), with a new `ParquetConstantColumnSubchunks` ProfileEvent to prove
-  tier 2 fired.
+- **Phase 4** — stateless tests (page-run constant, all-null-per-page, string truncation guard,
+  `GROUP BY` correctness), with a new `ParquetConstantColumnSubchunks` ProfileEvent to prove tier 2
+  fired.
 - **Phase 5** — ProfileEvents comparison on clustered data: expect further `S3GetObject` /
   `ParquetFetchWaitTimeMicroseconds` drops with chunk count unchanged.
 
-## Optional force-load
+## Optional force-load {#optional-force-load}
 
 By default tier 2 only uses the Column Index when it is already loaded (columns with a predicate
 push-down). `input_format_parquet_use_column_index_for_constant_columns` (default off) extends it:
@@ -86,7 +94,7 @@ synthesized directly in the output domain (Null / output default), so it is not 
 already goes through the normal `formOutputColumn` cast, so it is future-safe too. This does not
 touch the `allow_stats` decision itself.
 
-## Guardrails
+## Guardrails {#guardrails}
 
 - All types with a total order, including `BYTE_ARRAY` / `FIXED_LEN_BYTE_ARRAY` strings. No
   truncation guard is needed for the `min == max` case: statistics/Column-Index bounds are always
@@ -108,7 +116,7 @@ touch the `allow_stats` decision itself.
 - Partial-page subgroup boundaries are fine: a partial overlap of a constant page still yields that
   value, as long as every overlapping page is constant with the shared value.
 
-## Mixed-topology fill (Approach B) — implemented, default off
+## Mixed-topology fill (Approach B) — implemented, default off {#mixed-topology-fill-approach-b-implemented-default-off}
 
 `input_format_parquet_fill_constant_pages` handles constant runs *shorter* than / straddling a
 subgroup: `fillConstantPagesAndDecodeRest` fills single-value pages from the Column Index and decodes
@@ -121,6 +129,7 @@ and decode time (so the prefetch-skip can never drop a page the decode needs). A
 filled (nulls via the compact values + null map + `expand` path, or the output default under
 `null_as_default`); a subgroup with an all-null page falls back only when the output can represent
 neither null nor a default. The one remaining gate is `needs_cast`: the fill writes the Column Index
-value into the `decoded_type` column, valid only when no post-decode cast applies (resolving whether
-`decodeField` yields the decoded or the output value domain is build-gated). Experimental, off by
-default; needs a build + correctness tests before it can be trusted.
+value into the `decoded_type` column, valid only when no post-decode cast applies. An all-null page is
+filled only when the footer statistics allow nulls (a null map exists); a Column Index that contradicts
+the footer (`null_count = 0` but an all-null page) is not trusted, and the page goes through the normal
+decode path, which reports the inconsistency. Experimental, off by default.

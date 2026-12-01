@@ -2386,8 +2386,8 @@ void Reader::intersectColumnIndexResultsAndInitSubgroups(RowGroup & row_group)
             /// (tier 1), check whether it is constant over this subgroup's row range using the
             /// per-page Column Index info retained in applyColumnIndex. If so, mark the subchunk so
             /// decodePrimitiveColumn skips decoding it and formOutputColumn materializes a ColumnConst.
-            /// The subgroup's pages are still skipped forward by the next subgroup's
-            /// skipToRowOrNextPage; skipping the prefetch itself is a separate follow-up.
+            /// determinePagesToPrefetch then does not claim this subgroup's pages for the column
+            /// (a page shared with a non-constant neighbour is still fetched by that neighbour).
             if (row_group.need_to_process)
             {
                 for (size_t i = 0; i < primitive_columns.size(); ++i)
@@ -2964,10 +2964,11 @@ void Reader::decodePrimitiveColumn(ColumnChunk & column, const PrimitiveColumnIn
     {
         /// This subchunk provably holds a single value in every row - either the whole chunk (tier 1,
         /// detectConstantColumn; its data pages were never fetched) or just this subgroup's row range
-        /// (tier 2, detectConstantSubchunk; the pages are skipped forward by the next subgroup's
-        /// skipToRowOrNextPage). Skip decoding and hand the value to formOutputColumn, which
-        /// materializes it directly in the final output type. The value is in the output (post-cast)
-        /// domain, so it must not go through the decoded_type column and castColumn path. We still run
+        /// (tier 2, detectConstantSubchunk; its pages are not claimed for prefetch by
+        /// determinePagesToPrefetch). Skip decoding and hand the value to formOutputColumn, which
+        /// materializes it directly in the final output type. The value is in the output domain (no
+        /// cast is needed, see constColumnMaterializationEligible), so it must not go through the
+        /// decoded_type column and castColumn path. We still run
         /// the per-output-column bookkeeping below so the output column is formed once the last of its
         /// primitive columns is done. (The subchunk fields were set above for tier 1, or during
         /// subgroup init for tier 2.)
