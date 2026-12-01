@@ -749,6 +749,14 @@ ConditionalRemoveResult S3ObjectStorage::removeObjectIfTokenMatchesImpl(
 
     ProfileEvents::increment(ProfileEvents::DiskS3DeleteObjects);
 
+    /// Runs on every exit, including a throw from the request or from the blob storage log below. A delete that
+    /// was applied, one whose response was lost, and one rejected because the token or the object is gone all
+    /// leave the cached size and ETag stale or in doubt. Locks memory exceptions: a destructor is noexcept.
+    SCOPE_EXIT_MEMORY(
+    {
+        invalidateCachedIdentity(object.remote_path);
+    });
+
     auto outcome = used_client->DeleteObject(request);
 
     /// Mirror removeObjectImpl (deleteFileFromS3): every conditional delete lands in
@@ -763,34 +771,23 @@ ConditionalRemoveResult S3ObjectStorage::removeObjectIfTokenMatchesImpl(
                                    outcome.IsSuccess() ? "" : outcome.GetError().GetMessage());
 
     if (outcome.IsSuccess())
-    {
-        invalidateCachedIdentity(object.remote_path);
         return {ConditionalRemoveOutcome::Removed, outcome.GetResult().GetDeleteMarker()};
-    }
 
     const auto & err = outcome.GetError();
 
     /// The token did not match the current incarnation: the conditional delete is rejected with a 412
     /// (see `S3::isPreconditionFailedError` for the one policy). Callers treat 'mismatch' and 'gone'
     /// alike (re-validate); a genuine absence is disambiguated downstream by a HEAD re-check.
+    /// The etag we held is not the object's etag, so the cached identity is not this generation.
     if (S3::isPreconditionFailedError(err))
-    {
-        /// The etag we held is not the object's etag, so the cached identity is not this generation.
-        invalidateCachedIdentity(object.remote_path);
         return {ConditionalRemoveOutcome::TokenMismatch, false};
-    }
 
     /// The object no longer exists (404). Protocol callers treat 'mismatch' and 'gone' alike (re-validate).
     if (S3::isNotFoundError(err.GetErrorType()))
-    {
-        invalidateCachedIdentity(object.remote_path);
         return {ConditionalRemoveOutcome::NotFound, false};
-    }
 
     /// Any other error leaves the outcome unknown: a lost response or a timeout can follow a delete that
-    /// was applied. The next read must not send the previous ETag.
-    invalidateCachedIdentity(object.remote_path);
-
+    /// was applied.
     throw S3Exception(err.GetErrorType(),
         "{} (Code: {}, S3 exception: '{}') while conditionally removing object with path {} from S3",
         err.GetMessage(), static_cast<size_t>(err.GetErrorType()), err.GetExceptionName(), object.remote_path);
@@ -861,6 +858,18 @@ void S3ObjectStorage::removeObjectsIfExistImpl(
         S3::setClickHouseAttemptNumber(request, attempt_seed);
 
     ProfileEvents::increment(ProfileEvents::DiskS3DeleteObjects);
+
+    /// Until the loop below settles each key, an exit that throws leaves the outcome in doubt: a lost response
+    /// can follow an applied batch, and the blob storage log below can throw before the classification.
+    /// Locks memory exceptions: a destructor is noexcept.
+    bool identities_settled = false;
+    SCOPE_EXIT_MEMORY(
+    {
+        if (!identities_settled)
+            for (const auto & object : objects)
+                invalidateCachedIdentity(object.remote_path);
+    });
+
     auto outcome = used_client->DeleteObjects(request);
 
     /// Every key lands in system.blob_storage_log, as the single-key paths do; the batch's outcome is
@@ -891,11 +900,7 @@ void S3ObjectStorage::removeObjectsIfExistImpl(
             throw Exception(ErrorCodes::NOT_IMPLEMENTED, "{} does not support DeleteObjects", getName());
         }
 
-        /// The request failed as a whole, so which keys were deleted is unknown (a lost response can follow
-        /// an applied batch).
-        for (const auto & object : objects)
-            invalidateCachedIdentity(object.remote_path);
-
+        /// The request failed as a whole, so which keys were deleted is unknown. The guard above drops them all.
         throw S3Exception(
             PreformattedMessage::create("{} (Code: {}) while removing {} objects from S3 in one request",
                 err.GetMessage(), static_cast<size_t>(err.GetErrorType()), objects.size()),
@@ -934,6 +939,7 @@ void S3ObjectStorage::removeObjectsIfExistImpl(
         if (!delete_failed)
             invalidateCachedIdentity(object.remote_path);
     }
+    identities_settled = true;
     if (first_error_type)
         throw S3Exception(
             PreformattedMessage::create("batch removal left objects behind: [{}]", failed_keys), *first_error_type, first_error_name);

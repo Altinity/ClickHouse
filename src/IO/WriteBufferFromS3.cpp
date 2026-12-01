@@ -372,6 +372,22 @@ WriteBufferFromS3::~WriteBufferFromS3()
     /// Wait for all tasks, because they contain reference to this write buffer.
     task_tracker->safeWaitAll();
 
+    /// A buffer that was pre-finalized and then destroyed without `finalize` or `cancel` (for example when another
+    /// buffer of the same write failed) has still run its upload task: `PutObject` or `CompleteMultipartUpload` was
+    /// sent, and a destroyed task does not stop it. The object may have been replaced, so drop the cached identity.
+    /// The wait has finished, so the flag written by the worker is visible here.
+    if (object_creation_request_sent)
+    {
+        try
+        {
+            notifyUploadComplete();
+        }
+        catch (...)
+        {
+            tryLogCurrentException(__PRETTY_FUNCTION__);
+        }
+    }
+
     if (!canceled && !multipart_upload_id.empty() && !multipart_upload_finished)
     {
         LOG_WARNING(log, "WriteBufferFromS3 was neither finished nor aborted, try to abort upload in destructor. {}.", getVerboseLogDetails());
