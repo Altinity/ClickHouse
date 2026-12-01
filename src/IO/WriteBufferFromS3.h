@@ -16,6 +16,7 @@
 #include <Common/BlobStorageLogWriter.h>
 #include <Common/BufferAllocationPolicy.h>
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -111,8 +112,10 @@ private:
     OnUploadComplete on_upload_complete;
     bool upload_complete_notified = false;
     /// Set by the upload worker immediately before `PutObject` or `CompleteMultipartUpload`. A lost
-    /// response can still have committed the object. Read after `waitAll` (happens-before).
-    bool object_creation_request_sent = false;
+    /// response can still have committed the object. The readers run after the worker finished
+    /// (`waitAll`, `safeWaitAll`, or the wait of `TaskTracker::add` that rethrows its failure), but the
+    /// failure of `TaskTracker::add` itself can come from the code that queues the task, so the flag is atomic.
+    std::atomic<bool> object_creation_request_sent = false;
     LoggerPtr log = getLogger("WriteBufferFromS3");
     LogSeriesLimiterPtr limited_log = std::make_shared<LogSeriesLimiter>(log, 1, 5);
 
