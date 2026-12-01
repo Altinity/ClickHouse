@@ -298,11 +298,11 @@ void InMemoryBackend::removeManyWriteOnce(const std::vector<WriteOnceKey> & keys
     }
 }
 
-std::vector<Backend::RawBatchRemoveResult> InMemoryBackend::removeManyByConditional(
+std::vector<Backend::RawBatchRemoveResult> InMemoryBackend::removeManyIfTokensMatch(
     const std::vector<RawConditionalRemove> & removals, TransportAccess & access)
 {
     if (removals.size() <= 1)
-        return Backend::removeManyByConditional(removals, access);
+        return Backend::removeManyIfTokensMatch(removals, access);
 
     for (const RawConditionalRemove & removal : removals)
         checkExpectedValue(removal.key, removal.expected_token);

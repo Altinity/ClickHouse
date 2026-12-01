@@ -1055,7 +1055,7 @@ void ObjectStorageBackend::removeManyWriteOnce(const std::vector<WriteOnceKey> &
     }
 }
 
-std::vector<Backend::RawBatchRemoveResult> ObjectStorageBackend::removeManyByConditional(
+std::vector<Backend::RawBatchRemoveResult> ObjectStorageBackend::removeManyIfTokensMatch(
     const std::vector<RawConditionalRemove> & removals, TransportAccess & access)
 {
     if (removals.empty())
@@ -1079,7 +1079,7 @@ std::vector<Backend::RawBatchRemoveResult> ObjectStorageBackend::removeManyByCon
         objects.push_back({StoredObject(removal.key), removal.expected_token});
     }
 
-    const auto storage_results = object_storage->removeObjectsIfTokensMatch(objects, controlRequest(access.attemptNo()));
+    const auto storage_results = object_storage->removeObjectsIfTokensMatch(std::move(objects), controlRequest(access.attemptNo()));
     if (storage_results.size() != removals.size())
         throw Exception(ErrorCodes::LOGICAL_ERROR, "CAS backend: conditional batch removal returned {} results for {} keys", storage_results.size(), removals.size());
 

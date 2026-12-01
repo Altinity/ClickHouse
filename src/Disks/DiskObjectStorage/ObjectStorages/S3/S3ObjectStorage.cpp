@@ -44,6 +44,7 @@
 #include <aws/s3/model/Tagging.h>
 
 #include <base/defines.h>
+#include <string_view>
 #include <unordered_map>
 
 namespace ProfileEvents
@@ -649,8 +650,8 @@ namespace
 
 struct ConditionalDeleteBatch
 {
-    const std::vector<ConditionalRemoveObject> & objects;
-    const String & bucket;
+    std::vector<ConditionalRemoveObject> objects;
+    const std::string_view bucket;
     BlobStorageLogWriterPtr log;
 
     void logObject(const StoredObject & object, Int32 code, const String & message) const
@@ -788,14 +789,14 @@ std::vector<ConditionalBatchRemoveResult> parseConditionalDeleteResponse(
 }
 
 std::vector<ConditionalBatchRemoveResult> S3ObjectStorage::removeObjectsIfTokensMatch(
-    const std::vector<ConditionalRemoveObject> & objects, const ObjectStorageControlRequest & request)
+    std::vector<ConditionalRemoveObject> && objects, const ObjectStorageControlRequest & request)
 {
     if (objects.empty())
         return {};
     if (objects.size() == 1)
         return {removeObjectIfTokenMatches(objects.front().object, objects.front().expected_token, request)};
 
-    const ConditionalDeleteBatch batch{objects, uri.bucket, BlobStorageLogWriter::create(disk_name)};
+    const ConditionalDeleteBatch batch{std::move(objects), uri.bucket, BlobStorageLogWriter::create(disk_name)};
     ConditionalDeleteResponseEntriesByKey response_entries_by_key;
     auto s3_request = makeConditionalDeleteRequest(batch, request.attempt_number, response_entries_by_key);
 

@@ -70,7 +70,7 @@ namespace
 class IgnoresConditionalBatchTokensBackend : public InMemoryBackend
 {
 public:
-    std::vector<RawBatchRemoveResult> removeManyByConditional(
+    std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
         const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
     {
         std::vector<RawBatchRemoveResult> results;
@@ -87,7 +87,7 @@ public:
 class NoOpConditionalBatchDeleteBackend : public InMemoryBackend
 {
 public:
-    std::vector<RawBatchRemoveResult> removeManyByConditional(
+    std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
         const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
     {
         std::vector<RawBatchRemoveResult> results;
@@ -109,10 +109,10 @@ public:
 class ReportsAbsentKeyAsRemovedBackend : public InMemoryBackend
 {
 public:
-    std::vector<RawBatchRemoveResult> removeManyByConditional(
+    std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
         const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
     {
-        auto results = InMemoryBackend::removeManyByConditional(removals, access);
+        auto results = InMemoryBackend::removeManyIfTokensMatch(removals, access);
         EXPECT_EQ(results, (std::vector<RawBatchRemoveResult>{RawRemoval::Removed, RawRemoval::Mismatch, RawRemoval::Removed, RawRemoval::Gone}));
         for (auto & result : results)
             if (result == RawRemoval::Gone)
@@ -128,7 +128,7 @@ public:
     {
     }
 
-    std::vector<RawBatchRemoveResult> removeManyByConditional(const std::vector<RawConditionalRemove> &, TransportAccess &) override
+    std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(const std::vector<RawConditionalRemove> &, TransportAccess &) override
     {
         ++batch_attempts;
         std::rethrow_exception(failure);
@@ -200,19 +200,19 @@ TEST(CASProbe, SingletonMismatchCannotProveBatchTokenEnforcement)
     {
     public:
         std::vector<size_t> request_sizes;
-        std::vector<RawBatchRemoveResult> removeManyByConditional(
+        std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
             const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
         {
             request_sizes.push_back(removals.size());
             if (request_sizes.size() == 1 && removals.size() == 4)
             {
-                auto reply = InMemoryBackend::removeManyByConditional(removals, access);
+                auto reply = InMemoryBackend::removeManyIfTokensMatch(removals, access);
                 reply[1] = std::unexpected(std::make_exception_ptr(Poco::TimeoutException("stale key throttled")));
                 return reply;
             }
             if (removals.size() == 1)
-                return InMemoryBackend::removeManyByConditional(removals, access);
-            return IgnoresConditionalBatchTokensBackend::removeManyByConditional(removals, access);
+                return InMemoryBackend::removeManyIfTokensMatch(removals, access);
+            return IgnoresConditionalBatchTokensBackend::removeManyIfTokensMatch(removals, access);
         }
     };
 

@@ -95,12 +95,12 @@ public:
         inner->removeManyWriteOnce(keys, access);
     }
 
-    std::vector<RawBatchRemoveResult> removeManyByConditional(
+    std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
         const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
     {
         for (const RawConditionalRemove & removal : removals)
             refuseOrPass(removal.key);
-        return inner->removeManyByConditional(removals, access);
+        return inner->removeManyIfTokensMatch(removals, access);
     }
 
     std::expected<String, RawConflict> write(const String & key, const String & bytes,

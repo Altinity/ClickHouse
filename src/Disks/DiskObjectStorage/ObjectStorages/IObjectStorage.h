@@ -459,7 +459,7 @@ public:
 
     /// A complete response has one outcome or store error per input key, in request order.
     virtual std::vector<ConditionalBatchRemoveResult> removeObjectsIfTokensMatch(
-        const std::vector<ConditionalRemoveObject> & objects, const ObjectStorageControlRequest & request);
+        std::vector<ConditionalRemoveObject> && objects, const ObjectStorageControlRequest & request);
 
     /// Removes every object in ONE request with no per-key precondition; an absent object is success.
     /// Content-addressed callers use it for write-once keys only, at most 1000 per call. Throws on a

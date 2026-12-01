@@ -178,10 +178,10 @@ void InstrumentedBackend::removeManyWriteOnce(const std::vector<WriteOnceKey> & 
         incrementCasEvent(classifyCasNs(key.str(), pool_prefix), CasOp::Delete);
 }
 
-std::vector<Backend::RawBatchRemoveResult> InstrumentedBackend::removeManyByConditional(
+std::vector<Backend::RawBatchRemoveResult> InstrumentedBackend::removeManyIfTokensMatch(
     const std::vector<RawConditionalRemove> & removals, TransportAccess & access)
 {
-    std::vector<RawBatchRemoveResult> results = inner->removeManyByConditional(removals, access);
+    std::vector<RawBatchRemoveResult> results = inner->removeManyIfTokensMatch(removals, access);
     for (size_t i = 0; i < std::min(removals.size(), results.size()); ++i)
         if (results[i])
             incrementCasEvent(classifyCasNs(removals[i].key, pool_prefix), CasOp::Delete);

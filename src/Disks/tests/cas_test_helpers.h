@@ -2166,11 +2166,11 @@ public:
 
     /// A conditional delete has the same per-key verb for a single key and for a batch. Keep the
     /// request boundary in the journal, and let single-key fixtures intercept their usual remove.
-    std::vector<RawBatchRemoveResult> removeManyByConditional(
+    std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
         const std::vector<RawConditionalRemove> & removals, DB::Cas::TransportAccess & access) override
     {
         if (removals.size() <= 1)
-            return Backend::removeManyByConditional(removals, access);
+            return Backend::removeManyIfTokensMatch(removals, access);
 
         std::vector<String> keys;
         keys.reserve(removals.size());
@@ -2179,7 +2179,7 @@ public:
         append(JournalVerb::Remove, std::move(keys), {});
         for (const auto & removal : removals)
             tick(delete_counts, delete_total, removal.key);
-        return InMemoryBackend::removeManyByConditional(removals, access);
+        return InMemoryBackend::removeManyIfTokensMatch(removals, access);
     }
 
     /// One `removeManyWriteOnce` call is one bulk-delete request that names every key it carried; the

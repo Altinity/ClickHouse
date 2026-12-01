@@ -780,7 +780,7 @@ std::vector<Removal> CasOperation::removeManyByConditional(
     const auto marker_position = readLoop(
         "removeManyByConditional", subject, policy, bound, [&](auto & access) -> std::optional<size_t>
         {
-            const auto reply = owner.backend->removeManyByConditional(raw_removals, access);
+            const auto reply = owner.backend->removeManyIfTokensMatch(raw_removals, access);
 
             if (reply.size() != raw_removals.size())
                 throw Exception(ErrorCodes::LOGICAL_ERROR,

@@ -131,7 +131,7 @@ public:
         const StoredObject & object, const std::string & etag, const ObjectStorageControlRequest & request) override;
 
     std::vector<ConditionalBatchRemoveResult> removeObjectsIfTokensMatch(
-        const std::vector<ConditionalRemoveObject> & objects, const ObjectStorageControlRequest & request) override;
+        std::vector<ConditionalRemoveObject> && objects, const ObjectStorageControlRequest & request) override;
 
     /// One `DeleteObjects` for the given objects (the caller chunks to at most 1000); absence is success.
     /// Exactly one object is always a plain `DeleteObject` instead (never gated on `s3_capabilities`: a

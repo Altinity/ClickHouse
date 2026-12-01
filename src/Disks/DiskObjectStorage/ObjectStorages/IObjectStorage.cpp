@@ -68,7 +68,7 @@ ObjectStorageIteratorPtr IObjectStorage::iterate(
 }
 
 std::vector<ConditionalBatchRemoveResult> IObjectStorage::removeObjectsIfTokensMatch(
-    const std::vector<ConditionalRemoveObject> & objects, const ObjectStorageControlRequest & request)
+    std::vector<ConditionalRemoveObject> && objects, const ObjectStorageControlRequest & request)
 {
     if (objects.size() > 1)
         throw Exception(ErrorCodes::NOT_IMPLEMENTED,

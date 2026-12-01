@@ -300,7 +300,7 @@ public:
     virtual void removeManyWriteOnce(const std::vector<WriteOnceKey> & keys, TransportAccess &) = 0;
 
     /// One item per input key, in input order. A request-level failure throws without any per-key results.
-    virtual std::vector<RawBatchRemoveResult> removeManyByConditional(
+    virtual std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
         const std::vector<RawConditionalRemove> & removals, TransportAccess & access)
     {
         if (removals.size() > 1)

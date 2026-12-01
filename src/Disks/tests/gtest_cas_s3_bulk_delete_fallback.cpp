@@ -1008,7 +1008,7 @@ TEST(CASS3ConditionalBatchDelete, SingleAttemptPropagatesExpiredTokenWithoutRefr
 
         expectRefusalNamed([&]
         {
-            storage->removeObjectsIfTokensMatch(objects, {.profile = DB::ObjectStorageRetryProfile::SingleAttempt, .attempt_number = 7});
+            storage->removeObjectsIfTokensMatch(std::move(objects), {.profile = DB::ObjectStorageRetryProfile::SingleAttempt, .attempt_number = 7});
         }, "ExpiredToken");
         EXPECT_EQ(refreshes.load(), 0u);
         EXPECT_EQ(requests.load(), 1u);
@@ -1031,12 +1031,12 @@ TEST(CASConditionalBatchDeleteBackend, RejectsMalformedRawTokenBeforeSendingBatc
         {
         }
 
-        std::vector<RawBatchRemoveResult> removeManyByConditional(
+        std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
             const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
         {
             auto malformed = removals;
             malformed.back().expected_token = "*";
-            return native.removeManyByConditional(malformed, access);
+            return native.removeManyIfTokensMatch(malformed, access);
         }
 
     private:

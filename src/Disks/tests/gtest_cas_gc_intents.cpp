@@ -182,17 +182,17 @@ public:
         return result;
     }
 
-    std::vector<RawBatchRemoveResult> removeManyByConditional(
+    std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
         const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
     {
         if (removals.size() <= 1)
-            return CountingBackend::removeManyByConditional(removals, access);
+            return CountingBackend::removeManyIfTokensMatch(removals, access);
 
         auto prepared = removals;
         bool unanswered = false;
         for (auto & removal : prepared)
             prepareBodyDelete(removal, access, unanswered);
-        auto results = CountingBackend::removeManyByConditional(prepared, access);
+        auto results = CountingBackend::removeManyIfTokensMatch(prepared, access);
         throwIfUnanswered(unanswered);
         return results;
     }

@@ -138,7 +138,7 @@ public:
         return raw;
     }
 
-    std::vector<RawBatchRemoveResult> removeManyByConditional(
+    std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
         const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
     {
         {
@@ -146,7 +146,7 @@ public:
             for (const auto & removal : removals)
                 remove_calls.emplace_back(removal.key, removal.expected_token);
         }
-        return CountingBackend::removeManyByConditional(removals, access);
+        return CountingBackend::removeManyIfTokensMatch(removals, access);
     }
 
 private:

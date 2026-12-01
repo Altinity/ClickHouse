@@ -78,13 +78,13 @@ public:
         return InMemoryBackend::remove(key, expected_value, access);
     }
 
-    std::vector<RawBatchRemoveResult> removeManyByConditional(
+    std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
         const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
     {
         for (const RawConditionalRemove & removal : removals)
             if (takeFault(remove_keys, removal.key))
                 throw std::runtime_error("injected worker remove fault for key " + removal.key);
-        return InMemoryBackend::removeManyByConditional(removals, access);
+        return InMemoryBackend::removeManyIfTokensMatch(removals, access);
     }
 
     std::optional<RawMeta> head(const String & key, TransportAccess & access) override
@@ -121,15 +121,15 @@ class RedeleteDiagnosticsBackend : public InMemoryBackend
 public:
     std::function<void(const std::vector<RawConditionalRemove> &, TransportAccess &)> delete_chunk_hook;
 
-    std::vector<RawBatchRemoveResult> removeManyByConditional(
+    std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
         const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
     {
         if (!delete_chunk_hook)
-            return InMemoryBackend::removeManyByConditional(removals, access);
+            return InMemoryBackend::removeManyIfTokensMatch(removals, access);
 
         SCOPE_EXIT({ LOG_WARNING(logger, "Test delete chunk finished"); });
         delete_chunk_hook(removals, access);
-        return InMemoryBackend::removeManyByConditional(removals, access);
+        return InMemoryBackend::removeManyIfTokensMatch(removals, access);
     }
 
 private:
@@ -190,7 +190,7 @@ public:
         return result;
     }
 
-    std::vector<RawBatchRemoveResult> removeManyByConditional(
+    std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
         const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
     {
         std::vector<RawBatchRemoveResult> results;

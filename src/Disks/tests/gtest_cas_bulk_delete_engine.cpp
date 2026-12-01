@@ -58,7 +58,7 @@ public:
     std::vector<std::vector<RawConditionalRemove>> attempts;
     bool lose_next_pair_response = false;
 
-    std::vector<RawBatchRemoveResult> removeManyByConditional(
+    std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
         const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
     {
         attempts.push_back(removals);
@@ -71,7 +71,7 @@ public:
             EXPECT_TRUE(write(second.key, "replacement", second.expected_token, access).has_value());
             throw Poco::TimeoutException("lost conditional delete response");
         }
-        return InMemoryBackend::removeManyByConditional(removals, access);
+        return InMemoryBackend::removeManyIfTokensMatch(removals, access);
     }
 };
 
@@ -205,11 +205,11 @@ TEST(CASConditionalBatchDeleteEngine, LostResponseRetriesOnlyTheOutstandingPair)
     class PartialReplyBackend final : public RecordingConditionalBackend
     {
     public:
-        std::vector<RawBatchRemoveResult> removeManyByConditional(
+        std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
             const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
         {
             if (!attempts.empty() || removals.size() != 3)
-                return RecordingConditionalBackend::removeManyByConditional(removals, access);
+                return RecordingConditionalBackend::removeManyIfTokensMatch(removals, access);
 
             attempts.push_back(removals);
             const auto error = std::unexpected(std::make_exception_ptr(Poco::TimeoutException("retry key")));
