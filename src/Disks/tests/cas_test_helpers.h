@@ -2713,12 +2713,6 @@ inline RoundWithCallback runRoundWithCallback(DB::Cas::Gc & gc, RoundInterleaveP
 class BatchCapabilityBackend : public CountingBackend
 {
 public:
-    size_t configuredBatchDeleteKeyLimit() const override
-    {
-        std::lock_guard lock(capability_mutex);
-        return storage_limit;
-    }
-
     size_t bulkDeleteKeyLimit() const override
     {
         std::lock_guard lock(capability_mutex);

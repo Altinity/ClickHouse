@@ -60,7 +60,7 @@ TEST(CASProbe, PassesOnEnforcingBackend)
     auto b = std::make_shared<InMemoryBackend>();
     auto requests = makeRequests(*b);
     auto op = requests.admit();
-    EXPECT_NO_THROW(runCapabilityProbe(op, "p/.cas_probe"));
+    EXPECT_NO_THROW(runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true));
     EXPECT_TRUE(op.list("p/.cas_probe", "", 10, Retry::once()).keys.empty());   // probe cleans up after itself
 }
 
@@ -156,13 +156,13 @@ TEST(CASProbe, ReportsConditionalBatchCapability)
     InMemoryBackend enforcing;
     auto enforcing_requests = makeRequests(enforcing);
     auto enforcing_op = enforcing_requests.admit();
-    EXPECT_TRUE(runCapabilityProbe(enforcing_op, "p/.cas_probe").conditional_batch_delete_supported);
+    EXPECT_TRUE(runCapabilityProbe(enforcing_op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true).conditional_batch_delete_supported);
     EXPECT_EQ(capture.count("Conditional batch delete probe passed for 'p/.cas_probe'"), 1u);
 
     IgnoresConditionalBatchTokensBackend ignores;
     auto ignores_requests = makeRequests(ignores);
     auto ignores_op = ignores_requests.admit();
-    EXPECT_FALSE(runCapabilityProbe(ignores_op, "p/.cas_probe").conditional_batch_delete_supported);
+    EXPECT_FALSE(runCapabilityProbe(ignores_op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true).conditional_batch_delete_supported);
     EXPECT_EQ(capture.count("Conditional batch delete disabled"), 1u);
     EXPECT_EQ(capture.count("probe key 2 of 4 expected Mismatch, got Removed"), 1u);
 }
@@ -175,7 +175,7 @@ TEST(CASProbe, SkipsConditionalBatchDeleteForGenerationTokens)
     auto requests = makeRequests(backend);
     auto op = requests.admit();
 
-    EXPECT_FALSE(runCapabilityProbe(op, "p/.cas_probe").conditional_batch_delete_supported);
+    EXPECT_FALSE(runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true).conditional_batch_delete_supported);
     EXPECT_EQ(backend.batch_attempts, 0u);
     EXPECT_EQ(capture.count("generation tokens require single-key deletes"), 1u);
     EXPECT_TRUE(op.list("p/.cas_probe", "", 10, Retry::once()).keys.empty());
@@ -183,22 +183,13 @@ TEST(CASProbe, SkipsConditionalBatchDeleteForGenerationTokens)
 
 TEST(CASProbe, SingleKeyStorageLimitSkipsOnlyTheBatchProbe)
 {
-    DB::Cas::tests::BatchCapabilityBackend backend;
-    backend.setStorageLimit(1);
+    auto backend = std::make_shared<DB::Cas::tests::CountingBackend>();
     DB::Cas::tests::ScopedLogCapture capture("CasProbe", "information");
-    auto requests = makeRequests(backend);
-    auto op = requests.admit();
-    const String prefix = "p/_probe/test";
-    const String token_key = prefix + "/token";
-    EXPECT_FALSE(runCapabilityProbe(op, prefix).conditional_batch_delete_supported);
-    EXPECT_EQ(backend.deleteCount(token_key), 2u); /// The stale-token and matching-token single-key deletes.
-    EXPECT_EQ(backend.deleteTotal(), backend.deleteCount(token_key));
-    EXPECT_EQ(backend.writeTotal(), backend.writeCount(token_key));
+    auto pool = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test", .probe_conditional_batch_delete = false});
+    EXPECT_EQ(pool->poolBackendPtr()->conditionalBatchDeleteKeyLimit(), 1u);
+    EXPECT_EQ(backend->deleteCountForKeysContaining("p/_probe/"), 2u); /// The stale-token and matching-token single-key deletes.
+    EXPECT_EQ(backend->ioCountForKeysContaining("/batch-"), 0u);
     EXPECT_EQ(capture.prioritiesOf("storage delete chunk size is 1"), std::vector{Poco::Message::PRIO_INFORMATION});
-
-    backend.setStorageLimit(2);
-    EXPECT_EQ(backend.conditionalBatchDeleteKeyLimit(), 1u);
-    EXPECT_TRUE(runCapabilityProbe(op, prefix).conditional_batch_delete_supported);
 }
 
 TEST(CASProbe, RejectsConditionalBatchSuccessWithoutDeletion)
@@ -208,7 +199,7 @@ TEST(CASProbe, RejectsConditionalBatchSuccessWithoutDeletion)
     auto requests = makeRequests(backend);
     auto op = requests.admit();
 
-    EXPECT_FALSE(runCapabilityProbe(op, "p/.cas_probe").conditional_batch_delete_supported);
+    EXPECT_FALSE(runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true).conditional_batch_delete_supported);
     EXPECT_EQ(capture.count("matching keys present=(true, true), replacement present=true, replacement intact=true"), 1u);
     EXPECT_TRUE(op.list("p/.cas_probe", "", 10, Retry::once()).keys.empty());
 }
@@ -219,7 +210,7 @@ TEST(CASProbe, RequiresGoneForAnAlreadyDeletedKeyInTheBatch)
     auto requests = makeRequests(backend);
     auto op = requests.admit();
 
-    EXPECT_FALSE(runCapabilityProbe(op, "p/.cas_probe").conditional_batch_delete_supported);
+    EXPECT_FALSE(runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true).conditional_batch_delete_supported);
 }
 
 TEST(CASProbe, SingletonMismatchCannotProveBatchTokenEnforcement)
@@ -248,7 +239,7 @@ TEST(CASProbe, SingletonMismatchCannotProveBatchTokenEnforcement)
     DB::Cas::tests::FakeClock clock;
     CasRequests requests(backend, Fence::open(), clock.nowFn(), clock.sleepFn(), nullptr, kDefaultRequestWindowMs);
     auto op = requests.admit();
-    EXPECT_FALSE(runCapabilityProbe(op, "p/.cas_probe").conditional_batch_delete_supported);
+    EXPECT_FALSE(runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true).conditional_batch_delete_supported);
     EXPECT_EQ(backend->request_sizes, (std::vector<size_t>{4, 4}));
     EXPECT_TRUE(op.list("p/.cas_probe", "", 10, Retry::once()).keys.empty());
 }
@@ -261,7 +252,7 @@ TEST(CASProbe, ExplicitlyUnsupportedConditionalBatchReturnsFalseAndCleansUp)
     auto requests = makeRequests(backend);
     auto op = requests.admit();
 
-    EXPECT_FALSE(runCapabilityProbe(op, "p/.cas_probe").conditional_batch_delete_supported);
+    EXPECT_FALSE(runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true).conditional_batch_delete_supported);
     EXPECT_EQ(backend.batch_attempts, 1u);
     EXPECT_EQ(capture.count("Conditional batch delete disabled for 'p/.cas_probe': conditional batch delete unsupported"), 1u);
     EXPECT_TRUE(op.list("p/.cas_probe", "", 10, Retry::once()).keys.empty());
@@ -277,7 +268,7 @@ TEST(CASProbe, ConditionalBatchAccessDeniedPropagatesAndCleansUp)
 
     try
     {
-        runCapabilityProbe(op, "p/.cas_probe");
+        runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true);
         ADD_FAILURE() << "expected S3 access denial";
     }
     catch (const DB::S3Exception & e)
@@ -297,7 +288,7 @@ TEST(CASProbe, ConditionalBatchTimeoutPropagatesAfterRetriesAndCleansUp)
     auto op = requests.admit();
 
     DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::NETWORK_ERROR, "removeManyByConditional",
-        [&] { runCapabilityProbe(op, "p/.cas_probe"); });
+        [&] { runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true); });
     EXPECT_GT(backend->batch_attempts, 1u);
     EXPECT_TRUE(op.list("p/.cas_probe", "", 10, Retry::once()).keys.empty());
 }
@@ -308,7 +299,7 @@ TEST(CASProbe, FailsClosedOnNonEnforcingDelete)
     b->setEnforceTokens(false);                                  // the MinIO-OSS failure mode
     auto requests = makeRequests(*b);
     auto op = requests.admit();
-    EXPECT_THROW(runCapabilityProbe(op, "p/.cas_probe"), DB::Exception);
+    EXPECT_THROW(runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true), DB::Exception);
 }
 
 TEST(CASProbe, FailsClosedOnDeleteMarkers)
@@ -320,7 +311,7 @@ TEST(CASProbe, FailsClosedOnDeleteMarkers)
     String message;
     try
     {
-        runCapabilityProbe(op, "p/.cas_probe");
+        runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true);
     }
     catch (const DB::Exception & e)
     {
@@ -336,7 +327,7 @@ TEST(CASProbe, PassesOnEmulatedLocal)
         DB::Cas::tests::makeLocalObjectStorageForTest(), ObjectStorageBackend::Mode::EmulatedSingleProcess);
     auto requests = makeRequests(*b);
     auto op = requests.admit();
-    EXPECT_NO_THROW(runCapabilityProbe(op, "p/.cas_probe"));
+    EXPECT_NO_THROW(runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true));
 }
 
 /// Two servers mounting the SAME shared CA pool concurrently must not race on the probe keys.
@@ -450,12 +441,12 @@ TEST(CASProbe, ExactDeleteBatteryDetectsMissingGenerationMode)
     IgnoresDeleteTokenBackend ignores;
     auto ignores_requests = makeRequests(ignores);
     auto ignores_op = ignores_requests.admit();
-    EXPECT_THROW(runCapabilityProbe(ignores_op, "p/.cas_probe"), DB::Exception);
+    EXPECT_THROW(runCapabilityProbe(ignores_op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true), DB::Exception);
 
     RejectsDeleteTokenBackend rejects;
     auto rejects_requests = makeRequests(rejects);
     auto rejects_op = rejects_requests.admit();
-    EXPECT_THROW(runCapabilityProbe(rejects_op, "p/.cas_probe"), DB::Exception);
+    EXPECT_THROW(runCapabilityProbe(rejects_op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true), DB::Exception);
 }
 
 namespace
@@ -516,7 +507,7 @@ TEST(CASProbe, ReorderedProbePassesOnAllThreeDialects)
         DialectGatedBackend b(dialect);
         auto requests = makeRequests(b);
         auto op = requests.admit();
-        EXPECT_NO_THROW(runCapabilityProbe(op, "p/.cas_probe")) << "dialect " << static_cast<int>(dialect);
+        EXPECT_NO_THROW(runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true)) << "dialect " << static_cast<int>(dialect);
         EXPECT_TRUE(op.list("p/.cas_probe", "", 10, Retry::once()).keys.empty()) << "dialect " << static_cast<int>(dialect);
         /// The optional batch check adds four writes and one cleanup remove when it runs.
         const bool runs_batch_probe = dialect != Dialect::Generation;
@@ -536,7 +527,7 @@ TEST(CASProbe, RefusesATokenThatIsNotAnIdentity)
         auto requests = makeRequests(*weak);
         auto op = requests.admit();
         const String message
-            = DB::Cas::tests::messageOf(DB::ErrorCodes::NOT_IMPLEMENTED, [&] { runCapabilityProbe(op, "p/_probe/u"); });
+            = DB::Cas::tests::messageOf(DB::ErrorCodes::NOT_IMPLEMENTED, [&] { runCapabilityProbe(op, "p/_probe/u", /*probe_conditional_batch_delete=*/true); });
         EXPECT_NE(message.find(expected), String::npos) << message;
         EXPECT_NE(message.find("W/\"x\""), String::npos) << message;
     }
@@ -579,7 +570,7 @@ TEST(CASProbe, ReadOnlyStoreIsReportedAtOnce)
     CasRequests requests(backend, Fence::open(), clock.nowFn(), clock.sleepFn(), nullptr, DB::Cas::kDefaultRequestWindowMs);
     auto op = requests.admit();
 
-    const String message = DB::Cas::tests::messageOf(DB::ErrorCodes::READONLY, [&] { runCapabilityProbe(op, "p/.cas_probe"); });
+    const String message = DB::Cas::tests::messageOf(DB::ErrorCodes::READONLY, [&] { runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true); });
     EXPECT_NE(message.find("CasProbe: the store refused the create of 'p/.cas_probe/token'"), String::npos) << message;
     EXPECT_NE(message.find("readonly"), String::npos) << message;
     EXPECT_TRUE(clock.sleeps.empty()) << "the refused create was retried " << clock.sleeps.size() << " time(s)";
@@ -595,7 +586,7 @@ TEST(CASProbe, OccupiedProbeKeyKeepsItsMessage)
 
     DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::NOT_IMPLEMENTED, "CasProbe: create on a fresh key did not commit", [&]
     {
-        runCapabilityProbe(op, "p/.cas_probe");
+        runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true);
     });
 }
 

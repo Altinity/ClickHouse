@@ -104,13 +104,6 @@ void removeIfPresent(CasOperation & op, const String & key) noexcept
 bool probeConditionalBatchDelete(CasOperation & op, const String & probe_prefix, const ConditionalRemove & absent_key)
 {
     const auto logger = getLogger("CasProbe");
-    if (op.configuredBatchDeleteKeyLimit() == 1)
-    {
-        LOG_INFO(logger, "Conditional batch delete probe skipped for '{}': storage delete chunk size is 1 (objects_chunk_size_to_delete on S3)",
-            probe_prefix);
-        return false;
-    }
-
     /// The optional batch probe sends S3-compatible XML `DeleteObjects`. GCS rejects per-object `ETag` conditions.
     /// https://docs.cloud.google.com/storage/docs/object-deletion-overview
     /// GCS JSON API batch can group separate `DELETE` requests, each with its own `ifGenerationMatch`.
@@ -186,7 +179,7 @@ bool probeConditionalBatchDelete(CasOperation & op, const String & probe_prefix,
     }
 }
 
-CapabilityProbeResult runCapabilityProbe(CasOperation & op, const String & probe_prefix)
+CapabilityProbeResult runCapabilityProbe(CasOperation & op, const String & probe_prefix, const bool probe_conditional_batch_delete)
 {
     // Sub-directory style ("probe_prefix/token") ensures that list(probe_prefix, …) works for both the
     // in-memory backend (prefix match) and the LocalObjectStorage backend (directory listing).
@@ -324,7 +317,11 @@ CapabilityProbeResult runCapabilityProbe(CasOperation & op, const String & probe
         }
 
         /// The single-object delete verified that `key` was gone, so reuse its token for the absent entry.
-        result.conditional_batch_delete_supported = probeConditionalBatchDelete(op, probe_prefix, {key, t2});
+        if (probe_conditional_batch_delete)
+            result.conditional_batch_delete_supported = probeConditionalBatchDelete(op, probe_prefix, {key, t2});
+        else
+            LOG_INFO(getLogger("CasProbe"), "Conditional batch delete probe skipped for '{}': storage delete chunk size is 1 "
+                "(objects_chunk_size_to_delete on S3)", probe_prefix);
     }
     catch (...)
     {

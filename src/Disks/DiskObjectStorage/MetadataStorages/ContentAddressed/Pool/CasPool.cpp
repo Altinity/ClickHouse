@@ -583,7 +583,7 @@ PoolPtr Pool::open(BackendPtr backend, PoolConfig config)
             const UInt128 probe_uid = (static_cast<UInt128>(thread_local_rng()) << 64) | thread_local_rng();
             CasOperation probe_op = bootstrap_requests.admit();
             const CapabilityProbeResult probe_result = runCapabilityProbe(
-                probe_op, config.pool_prefix + "/_probe/" + u128ToHex(probe_uid));
+                probe_op, config.pool_prefix + "/_probe/" + u128ToHex(probe_uid), config.probe_conditional_batch_delete);
             /// A writable mount may run GC, which creates and deletes intents; its writers read them.
             runIntentPrefixProbe(probe_op, layout, IntentPrefixRights::ReadWrite);
             probe_backend.pinConditionalBatchDeleteSupport(probe_result.conditional_batch_delete_supported);

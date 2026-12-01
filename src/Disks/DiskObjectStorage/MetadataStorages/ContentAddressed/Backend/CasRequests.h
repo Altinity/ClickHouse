@@ -413,7 +413,6 @@ public:
 private:
     friend bool probeConditionalBatchDelete(CasOperation & op, const String & probe_prefix, const ConditionalRemove & absent_key);
 
-    size_t configuredBatchDeleteKeyLimit() const { return owner.backend->configuredBatchDeleteKeyLimit(); }
     enum class ConditionalDeletePurpose { Remove, Probe };
     std::vector<Removal> removeManyByConditional(
         const std::vector<ConditionalRemove> & removals, const Retry & policy, ConditionalDeletePurpose purpose);

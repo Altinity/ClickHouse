@@ -107,7 +107,6 @@ public:
     /// Native: the object storage's own limit. Emulated: `kBulkDeleteMaxKeys`, since this backend deletes
     /// the keys one by one under its emulation lock.
     size_t bulkDeleteKeyLimit() const override;
-    size_t configuredBatchDeleteKeyLimit() const override;
     size_t conditionalBatchDeleteKeyLimit() const override;
     void pinConditionalBatchDeleteSupport(bool supported) override;
     /// Native mints its store's own dialect (ETag or GCS generation); the emulated adapter mints its

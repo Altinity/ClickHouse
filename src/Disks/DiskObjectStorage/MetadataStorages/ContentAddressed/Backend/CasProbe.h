@@ -39,7 +39,7 @@ struct CapabilityProbeResult
 /// Cleanup of the probe key is best-effort and runs unconditionally: after the battery completes, or on
 /// the failure path immediately before the check-failing exception is rethrown. Cleanup itself suppresses
 /// exceptions so that it cannot hide the capability-check failure.
-CapabilityProbeResult runCapabilityProbe(CasOperation & op, const String & probe_prefix);
+CapabilityProbeResult runCapabilityProbe(CasOperation & op, const String & probe_prefix, bool probe_conditional_batch_delete);
 
 class Layout;
 
