@@ -67,7 +67,9 @@ reader_pid=$!
 
 ${CLICKHOUSE_CLIENT} -q "SYSTEM WAIT FAILPOINT ${FAILPOINT} PAUSE" || fail "wait for pause failed"
 
-insert_values "SELECT 10 UNION ALL SELECT 20 UNION ALL SELECT 30"
+# The overwrite goes around the server. An `INSERT` through the server invalidates the key, and that alone
+# rejects the paused store, so the drop below would not be what the test checks.
+curl -fsS -X PUT "$URL" --data-binary $'10\n20\n30\n' >/dev/null || fail "external overwrite failed"
 
 # Drops every entry and stops the stores of fetches in flight while the read is still paused.
 ${CLICKHOUSE_CLIENT} -q "SYSTEM CLEAR OBJECT STORAGE IDENTITY CACHE" || fail "clear during fetch failed"
