@@ -27,6 +27,7 @@ using DB::Cas::tests::openRequestsForTest;
 namespace DB::ErrorCodes
 {
     extern const int CAS_DELETE_MARKER;
+    extern const int LIMIT_EXCEEDED;
     extern const int LOGICAL_ERROR;
 }
 
@@ -341,11 +342,23 @@ TEST(CASBulkDeleteEngineDeathTest, MoreThanOneThousandKeysIsACallerBug)
 }
 #endif
 
-#if defined(DEBUG_OR_SANITIZER_BUILD)
-TEST(CASConditionalBatchDeleteEngineDeathTest, MoreThanOneThousandKeysIsRejectedEvenIfBackendReportsALargerLimit)
-#else
+TEST(CASConditionalBatchDeleteEngine, RejectsChunkAboveBackendLimitBeforeSending)
+{
+    auto backend = std::make_shared<RecordingConditionalBackend>();
+    auto requests = openRequestsForTest(backend);
+    auto op = requests.admit();
+    const auto first = std::get<Committed>(op.create("a", "body", Retry::once())).etag;
+    const auto second = std::get<Committed>(op.create("b", "body", Retry::once())).etag;
+    ASSERT_EQ(backend->conditionalBatchDeleteKeyLimit(), 1u);
+
+    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::LIMIT_EXCEEDED, "2 keys in one chunk, the limit is 1", [&]
+    {
+        op.removeManyByConditional({{"a", first}, {"b", second}}, Retry::standard());
+    });
+    EXPECT_TRUE(backend->attempts.empty());
+}
+
 TEST(CASConditionalBatchDeleteEngine, MoreThanOneThousandKeysIsRejectedEvenIfBackendReportsALargerLimit)
-#endif
 {
     auto backend = std::make_shared<UnlimitedConditionalBatchBackend>();
     backend->pinConditionalBatchDeleteSupport(true);
@@ -359,9 +372,8 @@ TEST(CASConditionalBatchDeleteEngine, MoreThanOneThousandKeysIsRejectedEvenIfBac
         removals.push_back({key, std::get<Committed>(op.create(key, "v", Retry::once())).etag});
     }
 
-#if defined(DEBUG_OR_SANITIZER_BUILD)
-    EXPECT_DEATH({ op.removeManyByConditional(removals, Retry::once()); }, "CAS removeManyByConditional: 1001 keys");
-#else
-    EXPECT_THROW(op.removeManyByConditional(removals, Retry::once()), DB::Exception);
-#endif
+    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::LIMIT_EXCEEDED, "1001 keys in one chunk, the limit is 1000", [&]
+    {
+        op.removeManyByConditional(removals, Retry::once());
+    });
 }

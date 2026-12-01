@@ -48,6 +48,7 @@ namespace DB::ErrorCodes
     extern const int BAD_ARGUMENTS;
     extern const int CAS_DELETE_MARKER;
     extern const int CORRUPTED_DATA;
+    extern const int LIMIT_EXCEEDED;
     extern const int LOGICAL_ERROR;
     extern const int MEMORY_LIMIT_EXCEEDED;
     extern const int NETWORK_ERROR;
@@ -760,7 +761,7 @@ std::vector<Removal> CasOperation::removeManyByConditional(
     const size_t limit = probing ? kBulkDeleteMaxKeys : std::min(kBulkDeleteMaxKeys, owner.backend->conditionalBatchDeleteKeyLimit());
 
     if (removals.size() > limit)
-        throw Exception(ErrorCodes::LOGICAL_ERROR,
+        throw Exception(ErrorCodes::LIMIT_EXCEEDED,
             "CAS removeManyByConditional: {} keys in one chunk, the limit is {}; the consumer chunks its input",
             removals.size(), limit);
     if (removals.empty())
