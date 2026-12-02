@@ -316,4 +316,91 @@ TEST(ParquetPrefetcher, FailedHedgeIsCounted)
     test_thread.join();
 }
 
+namespace
+{
+
+/// A file that answers at once, and remembers whether the read got a progress callback.
+class RecordingFile : public SeekableReadBuffer, public WithFileSize
+{
+public:
+    explicit RecordingFile(size_t size_) : SeekableReadBuffer(nullptr, 0), size(size_) {}
+
+    bool nextImpl() override { return false; }
+    off_t seek(off_t off, int) override { return off; }
+    off_t getPosition() override { return 0; }
+    std::optional<size_t> tryGetFileSize() override { return size; }
+    bool supportsReadAt() override { return true; }
+
+    size_t readBigAt(char * to, size_t n, size_t /*offset*/, const std::function<bool(size_t)> & progress_callback) const override
+    {
+        had_callback = bool(progress_callback);
+        memset(to, 'x', n);
+        return n;
+    }
+
+    const size_t size;
+    mutable std::atomic<bool> had_callback{false};
+};
+
+/// Reads one range of 100 bytes with these options, and tells whether the read was given a progress callback.
+bool readGetsProgressCallback(const ReadOptions & options)
+{
+    bool had_callback = false;
+    std::thread test_thread([&]
+    {
+        ThreadStatus thread_status;
+        auto thread_group = std::make_shared<ThreadGroup>(getContext().context, 0);
+
+        ThreadPool pool(
+            CurrentMetrics::LocalThread, CurrentMetrics::LocalThreadActive, CurrentMetrics::LocalThreadScheduled,
+            /*max_threads=*/ 4, /*max_free_threads=*/ 4, /*queue_size=*/ 100);
+
+        Settings settings;
+        auto shared_resources = std::make_shared<FormatParserSharedResources>(settings, 1);
+        shared_resources->io_runner.initThreadPool(pool, 4, ThreadName::PARQUET_PREFETCH, thread_group);
+        shared_resources->opaque = std::make_shared<SharedResourcesExt>();
+
+        RecordingFile file(1000);
+        MemoryUsageDiff diff(ReadStage::ColumnData);
+        {
+            Prefetcher prefetcher;
+            prefetcher.init(&file, options, shared_resources);
+            PrefetchHandle handle = prefetcher.registerRange(0, 100, /*likely_to_be_used=*/ true);
+            prefetcher.finalizeRanges();
+            prefetcher.startPrefetch({&handle}, &diff);
+            EXPECT_EQ(prefetcher.getRangeData(handle).size(), 100u);
+            had_callback = file.had_callback;
+            handle.reset(&diff);
+        }
+        diff.finalized = true;
+    });
+    test_thread.join();
+    return had_callback;
+}
+
+}
+
+/// A reader that gets a progress callback splits off the first byte of the read, so only the reads that can be
+/// hedged are given one.
+TEST(ParquetPrefetcher, ProgressCallbackOnlyForReadsThatCanBeHedged)
+{
+    ReadOptions options;
+    options.hedged_read_max_bytes = 0;
+    options.hedged_read_max_inflight = 4;
+
+    /// Hedging is off.
+    EXPECT_FALSE(readGetsProgressCallback(options));
+
+    options.hedged_read_threshold_ms = 1000;
+    EXPECT_TRUE(readGetsProgressCallback(options));
+
+    options.hedged_read_threshold_ms = 0;
+    options.hedged_read_ttfb_threshold_ms = 1000;
+    EXPECT_TRUE(readGetsProgressCallback(options));
+
+    /// The read is larger than the limit of the size of a hedged read.
+    options.hedged_read_max_bytes = 10;
+    EXPECT_FALSE(readGetsProgressCallback(options));
+}
+
 #endif

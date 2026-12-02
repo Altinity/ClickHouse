@@ -743,14 +743,25 @@ Prefetcher::Task::State Prefetcher::runTask(Task * task, bool in_io_thread)
             /// soon as it arrives (readers that don't report progress leave it to the end of the read).
             /// notify() is idempotent, so firing on every progress step is fine. The return value is a
             /// cancel flag, and this read must run to completion.
-            readSync(task->buf.data(), task->length, task->offset, [task, in_io_thread](size_t)
+            /// Only a read that can be hedged needs it. For the others it would be a cost for nothing: a
+            /// reader that gets a callback splits off the first byte as a read of its own.
+            std::function<bool(size_t)> progress_callback;
+            if (canHedge(task))
+            {
+                progress_callback = [task, in_io_thread](size_t)
                 {
                     task->first_byte.notify();
-                    /// Stands for a transfer that has started and then stalls.
+                    /// Stands for a transfer that has started and then stalls. (The name is made once: the
+                    /// function takes a `String`, and this is called for every chunk of every read.)
                     if (in_io_thread)
-                        FailPointInjection::pauseFailPoint(FailPoints::parquet_prefetcher_primary_after_first_byte_pause);
+                    {
+                        static const String failpoint_name = FailPoints::parquet_prefetcher_primary_after_first_byte_pause;
+                        FailPointInjection::pauseFailPoint(failpoint_name);
+                    }
                     return false;
-                });
+                };
+            }
+            readSync(task->buf.data(), task->length, task->offset, progress_callback);
         }
     }
     catch (...)
