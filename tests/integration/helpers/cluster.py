@@ -99,6 +99,8 @@ DEFAULT_ENV_NAME = ".env"
 # the cwd, which differs between a CI job and a native pytest run.
 TEMP_ABS_DIR = p.abspath(p.join(HELPERS_DIR, "..", temp_dir))
 
+sensitive_var_pattern = re.compile(r"[A-Z_]*(SECRET|PASSWORD|KEY|TOKEN|AZURE)[A-Z_]*")
+
 # Per-module coverage (a `WITH_COVERAGE_DEPTH` build). When this is set, every ClickHouse
 # process of a cluster (servers, Keeper, bridges) gets `CLICKHOUSE_COVERAGE_TEST_NAME` = the
 # running test module, arms coverage for it at startup, and appends every flush (exit, crash,
@@ -755,7 +757,10 @@ class ClickHouseCluster:
         s3_server="minio",
     ):
         for param in list(os.environ.keys()):
-            logging.debug("ENV %40s %s" % (param, os.environ[param]))
+            value = os.environ[param]
+            if sensitive_var_pattern.match(param):
+                value = f"SECRET[{param}]"
+            logging.debug("ENV %40s %s" % (param, value))
         self.base_path = base_path
         self.base_dir = p.dirname(base_path)
         self.name = name if name is not None else extract_test_name(base_path)
@@ -1602,7 +1607,7 @@ class ClickHouseCluster:
 
         env_variables["keeper_binary"] = binary_path
         env_variables["keeper_cmd_prefix"] = keeper_cmd_prefix
-        env_variables["image"] = "clickhouse/integration-test:" + DOCKER_BASE_TAG
+        env_variables["image"] = "altinityinfra/integration-test:" + DOCKER_BASE_TAG
         env_variables["user"] = str(os.getuid())
         env_variables["keeper_fs"] = "bind"
         env_variables["keeper_workdir"] = DOLOR_KEEPER_CORE_DIR if self.with_dolor else "/"
@@ -2379,7 +2384,7 @@ class ClickHouseCluster:
         hostname=None,
         env_variables=None,
         instance_env_variables=False,
-        image="clickhouse/integration-test",
+        image="altinityinfra/integration-test",
         tag=None,
         # keep the docker container running when clickhouse server is stopped
         stay_alive=False,
@@ -4063,7 +4068,9 @@ class ClickHouseCluster:
             else:
                 # sometimes dockerhub/proxy can be flaky
                 images_pull_cmd = self.base_cmd + ["pull"]
-                retry(log_function=logging_pulling_images, retries=3, delay=8, jitter=8)(run_and_check, images_pull_cmd, timeout=180)
+                retry(
+                    log_function=logging_pulling_images, retries=3, delay=8, jitter=120
+                )(run_and_check, images_pull_cmd, timeout=600)
 
             def logging_compose_up(**kwargs):
                 if "exception" in kwargs:
@@ -5267,6 +5274,8 @@ services:
         {cpu_limit}
         {cpuset}
         {pids_limit}
+        ulimits:
+            core: -1
         cap_add:
             - SYS_PTRACE
             - NET_ADMIN
@@ -5379,7 +5388,7 @@ class ClickHouseInstance:
         hostname=None,
         env_variables=None,
         instance_env_variables=False,
-        image="clickhouse/integration-test",
+        image="altinityinfra/integration-test",
         tag="latest",
         stay_alive=False,
         ipv4_address=None,
@@ -7126,7 +7135,7 @@ class ClickHouseInstance:
 
         if (
             self.randomize_settings
-            and self.image == "clickhouse/integration-test"
+            and self.image == "altinityinfra/integration-test"
             and self.tag == DOCKER_BASE_TAG
             and self.base_config_dir == DEFAULT_BASE_CONFIG_DIR
         ):

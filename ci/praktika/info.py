@@ -120,6 +120,10 @@ class Info:
         return self.env.FORK_NAME
 
     @property
+    def is_community_pr(self):
+        return "community" in self.env.WORKFLOW_NAME.lower()
+
+    @property
     def commit_message(self):
         return self.env.COMMIT_MESSAGE
 
@@ -221,9 +225,9 @@ class Info:
             assert branch
             ref_param = f"REF={branch}"
         path = Settings.S3_REPORT_BUCKET
-        for bucket, endpoint in (Settings.S3_BUCKET_TO_HTTP_ENDPOINT or {}).items():
+        for bucket, config in (Settings.S3_EXTERNAL_BUCKETS or {}).items():
             if bucket in path:
-                path = path.replace(bucket, endpoint)
+                path = path.replace(bucket, config["http_endpoint"])
                 break
         workflow_name = workflow_name or self.env.WORKFLOW_NAME
         res = f"https://{path}/{Path(Settings.HTML_PAGE_FILE).name}?{ref_param}&sha={sha}&name_0={urllib.parse.quote(workflow_name, safe='')}"
@@ -241,9 +245,9 @@ class Info:
             assert branch
             ref_param = f"REF={branch}"
         path = Settings.S3_REPORT_BUCKET
-        for bucket, endpoint in (Settings.S3_BUCKET_TO_HTTP_ENDPOINT or {}).items():
+        for bucket, config in (Settings.S3_EXTERNAL_BUCKETS or {}).items():
             if bucket in path:
-                path = path.replace(bucket, endpoint)
+                path = path.replace(bucket, config["http_endpoint"])
                 break
         res = f"https://{path}/{Path(Settings.HTML_PAGE_FILE).name}?{ref_param}&sha={sha}&name_0={urllib.parse.quote(workflow_name, safe='')}"
         if job_name:

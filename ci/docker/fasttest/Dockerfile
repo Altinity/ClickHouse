@@ -1,4 +1,4 @@
-# docker build -t clickhouse/fasttest .
+# docker build -t altinityinfra/fasttest .
 ARG CCTOOLS_TAG
 FROM clickhouse/cctools:${CCTOOLS_TAG} AS cctools
 FROM ubuntu:24.04

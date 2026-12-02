@@ -1,7 +1,7 @@
 import dataclasses
 import importlib.util
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 
 @dataclasses.dataclass
@@ -149,6 +149,8 @@ class _Settings:
     # hours of the PR's previous run — keeping the digest cache warm across rapid
     # iterations. 0 disables it (always merge against the live tip).
     STICKY_MERGE_BASE_HOURS: float = 0
+    # bucket/prefix of the submodule archive, defaults to CACHE_S3_PATH
+    SUBMODULE_CACHE_S3_PATH: str = ""
 
     # v2: records carry the producing workflow event, used as the reuse trust
     # signal instead of the branch (see CacheRunnerHooks.configure).
@@ -164,6 +166,11 @@ class _Settings:
     # Optional: upstream report bucket to merge issue catalogs from (e.g. "clickhouse-test-reports")
     S3_UPSTREAM_REPORT_BUCKET: str = ""
     HTML_PAGE_FILE: str = "./ci/praktika/praktika.html"
+    # {bucket: {http_endpoint, endpoint_url?, region?, access_key_env?, secret_key_env?, public_read?, download_concurrency?}}
+    # http_endpoint is the public host spliced into links. endpoint_url marks a non-AWS bucket.
+    # Keys are read from the named env vars; with public_read, jobs without them read unsigned.
+    # download_concurrency (optional): parallel ranged GETs, for links with a low rate per connection.
+    S3_EXTERNAL_BUCKETS: Optional[Dict[str, Dict[str, Any]]] = None
     S3_BUCKET_TO_HTTP_ENDPOINT: Optional[Dict[str, str]] = None
     TEXT_CONTENT_EXTENSIONS: Iterable[str] = frozenset([".txt", ".log"])
     # Compress if text file size exceeds this threshold (in MB, 0 - disable compression)
@@ -231,6 +238,8 @@ _USER_DEFINED_SETTINGS = [
     "AWS_REGION",
     "AWS_ACCOUNT_ID",
     "AWS_PROFILE",
+    "S3_EXTERNAL_BUCKETS",
+    "SUBMODULE_CACHE_S3_PATH",
     "S3_BUCKET_TO_HTTP_ENDPOINT",
     "TEXT_CONTENT_EXTENSIONS",
     "TEMP_DIR",

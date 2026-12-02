@@ -3,6 +3,7 @@ from pathlib import Path
 
 from ci.jobs.scripts.cidb_cluster import CIDBCluster
 from ci.jobs.scripts.clickhouse_proc import ClickHouseProc
+from ci.praktika.settings import Settings
 from ci.jobs.scripts.coverage_selection import (
     build_candidate_query,
     build_selector_smoke_seed_query,
@@ -24,6 +25,7 @@ class CoverageExporter:
         src: ClickHouseProc,
         dest: CIDBCluster,
         job_name: str,
+        branch: str,
         check_start_time="",
         to_file=False,
     ):
@@ -31,6 +33,7 @@ class CoverageExporter:
         self.dest = dest
         assert to_file or self.dest.is_ready(), "Destination cluster is not ready"
         self.job_name = job_name
+        self.branch = branch
         self.check_start_time = check_start_time or Utils.timestamp_to_str(
             Utils.timestamp()
         )

@@ -29,6 +29,7 @@ class CIDB:
         Result.Status.DROPPED: "dropped",
         Result.Status.UNKNOWN: "failure",
         Result.Status.XFAIL: "success",
+        Result.Status.BROKEN: "success",
         Result.Status.XPASS: "failure",
     }
 
@@ -149,7 +150,7 @@ class CIDB:
         tn = (test_name or "").replace("'", "''")
         jn = (job_name or "").replace("'", "''") if job_name else None
         # Prefer configured table name if available, fall back to default
-        table = Settings.CI_DB_TABLE_NAME or "checks"
+        table = f"`{Settings.CI_DB_DB_NAME}`.{Settings.CI_DB_TABLE_NAME or 'checks'}"
 
         # Find first matching failure pattern in test output
         matched_pattern = None

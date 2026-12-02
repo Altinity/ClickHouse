@@ -542,6 +542,8 @@ Cross-check the verdict against the issue found in step 2: a known tracking issu
 *or* across other PRs strengthens **REAL**.
 
 Always keep the per-test **CIDB link** from step 1 in the final report for manual drill-down.
+`play.clickhouse.com` is ClickHouse Inc master history; Altinity `--cidb` links are drill-down
+only, not a substitute for that gate.
 
 Tests classified **FLAKY** need no artifacts — go straight to the report. Only **REAL**,
 **UNCERTAIN**, or **INFRA/BUILD** failures need the step-4 download.

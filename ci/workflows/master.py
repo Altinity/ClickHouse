@@ -1,5 +1,7 @@
 from praktika import Workflow
 
+from ci.defs.altinity_jobs import AltinityArtifactConfigs, AltinityJobConfigs
+
 from ci.defs.defs import (
     BASE_BRANCH,
     DOCKERS,
@@ -37,27 +39,44 @@ clickhouse_binaries_with_tags = with_long_retention_tags(
 
 workflow = Workflow.Config(
     name="MasterCI",
-    event=Workflow.Event.PUSH,
-    branches=[BASE_BRANCH],
+    event=Workflow.Event.DISPATCH,
+    tags=["*"],
+    inputs=[
+        Workflow.Config.InputConfig(
+            name="no_cache",
+            description="Run without cache",
+            is_required=False,
+            default_value="false",
+            is_boolean=True,
+        ),
+    ],
     engine=Workflow.Engine.GH_ACTIONS,
     jobs=[
         *JobConfigs.tidy_build_arm_jobs,
         *JobConfigs.build_jobs_with_examples,
+        JobConfigs.coverage_build_jobs[1],
+        # NOTE (strtgbb): no clickhouse-examples, nothing uses it and it delays the ThinLTO link of clickhouse
         *JobConfigs.release_build_jobs,
-        *JobConfigs.performance_reference_build_jobs,
+        # *JobConfigs.performance_reference_build_jobs,
         *[
             job.set_run_after(
-                REGULAR_BUILD_NAMES + [j.name for j in JobConfigs.tidy_build_arm_jobs]
+                REGULAR_BUILD_NAMES
             )
             for job in JobConfigs.special_build_jobs
+            if "ppc64le" in job.name
         ],
         *JobConfigs.wasm_parser_build_jobs,
         *JobConfigs.unittest_jobs,
         JobConfigs.docker_server,
         JobConfigs.docker_keeper,
         *JobConfigs.install_check_master_jobs,
+        *AltinityJobConfigs.sign_release_jobs,
         *JobConfigs.compatibility_test_jobs,
-        *MASTER_FUNCTIONAL_TESTS_JOBS,
+        *[
+            j
+            for j in MASTER_FUNCTIONAL_TESTS_JOBS
+            if "coverage" not in j.name
+        ],
         *JobConfigs.functional_tests_jobs_azure,
         *JobConfigs.integration_test_jobs_required,
         *JobConfigs.integration_test_jobs_non_required,
@@ -66,16 +85,22 @@ workflow = Workflow.Config(
         *JobConfigs.stress_test_azure_jobs,
         *JobConfigs.ast_fuzzer_jobs,
         *JobConfigs.lacasadeldolor_jobs,
-        *JobConfigs.performance_comparison_with_master_head_jobs,
-        *JobConfigs.clickbench_jobs,
+        # *JobConfigs.performance_comparison_with_master_head_jobs, # NOTE (strtgbb): fails due to GH secrets not being handled properly
+        # *JobConfigs.clickbench_jobs,
         JobConfigs.sqltest_master_job,
         JobConfigs.sqllogic_test_master_job,
         JobConfigs.sqlstorm_test_job,
-        JobConfigs.docs_examples_job,
+        # JobConfigs.docs_examples_job,
+    ],
+    additional_jobs=[
+        "GrypeScan",
+        "Regression",
+        "CIReport",
     ],
     artifacts=[
         *ArtifactConfigs.unittests_binaries,
         *clickhouse_binaries_with_tags,
+        *ArtifactConfigs.clickhouse_binaries_gh,
         *ArtifactConfigs.clickhouse_performance_reference_binaries,
         *ArtifactConfigs.clickhouse_darwin_plain_binaries,
         *ArtifactConfigs.clickhouse_debians,
@@ -83,31 +108,34 @@ workflow = Workflow.Config(
         *ArtifactConfigs.clickhouse_tgzs,
         ArtifactConfigs.clickhouse_wasm,
         ArtifactConfigs.wasm_parser,
+        *AltinityArtifactConfigs.signed_hashes,
         ArtifactConfigs.fuzzers,
         ArtifactConfigs.fuzzers_corpus,
-        ArtifactConfigs.clickhouse_examples,
+        # ArtifactConfigs.clickhouse_examples,
     ],
     dockers=DOCKERS,
     enable_dockers_manifest_merge=True,
     set_latest_for_docker_merged_manifest=True,
     secrets=SECRETS + LOOM_SECRETS,
-    enable_job_filtering_by_changes=True,
+    enable_job_filtering_by_changes=False,
     enable_cache=True,
     enable_report=True,
     enable_cidb=True,
     enable_commit_status_on_failure=True,
-    enable_slack_feed=True,
+    enable_slack_feed=False,
     pre_hooks=[
-        "python3 ./ci/jobs/scripts/workflow_hooks/store_data.py",
+        '[ "$GITHUB_REF_TYPE" != "tag" ] || python3 ./tests/ci/version_helper.py --check-tag',
+        # "python3 ./ci/jobs/scripts/workflow_hooks/store_data.py", # NOTE (carlosfelipeor): we don't use this in master CI
         "python3 ./ci/jobs/scripts/workflow_hooks/version_log.py",
-        "python3 ./ci/jobs/scripts/workflow_hooks/merge_sync_pr.py",
-        "python3 ./ci/jobs/scripts/workflow_hooks/loom_code_refresh.py",
+        "python3 ./ci/jobs/scripts/workflow_hooks/parse_ci_tags.py",
+        # "python3 ./ci/jobs/scripts/workflow_hooks/merge_sync_pr.py", # NOTE (strtgbb): we don't do this
+        # "python3 ./ci/jobs/scripts/workflow_hooks/loom_code_refresh.py",
     ],
     workflow_filter_hooks=[should_skip_job],
     post_hooks=[],
     # merge_sync_pr.py needs a token with a broader permission scope - mint it
     # from the dedicated lambda.
-    gh_auth_lambda_name=GH_AUTH_TRUSTED_LAMBDA_NAME,
+    #gh_auth_lambda_name=GH_AUTH_TRUSTED_LAMBDA_NAME,
 )
 
 WORKFLOWS = [

@@ -9,14 +9,18 @@ S3_BUCKET_HTTP_ENDPOINT = "clickhouse-builds.s3.amazonaws.com"
 S3_REPORT_BUCKET_HTTP_ENDPOINT = "s3.amazonaws.com/clickhouse-test-reports"
 
 class RunnerLabels:
-    AMD_TINY = ["self-hosted", "amd-tiny"]
-    ARM_TINY = ["self-hosted", "arm-tiny"]
+    STYLE_CHECK_AMD = ["self-hosted", "altinity-on-demand", "altinity-style-checker"]
+    STYLE_CHECK_ARM = [
+        "self-hosted",
+        "altinity-on-demand",
+        "altinity-style-checker-aarch64",
+    ]
 
 
 MAIN_BRANCH = "master"
 S3_ARTIFACT_BUCKET = S3_BUCKET_NAME
 S3_REPORT_BUCKET = S3_REPORT_BUCKET_NAME
-CI_CONFIG_RUNS_ON = RunnerLabels.ARM_TINY
+CI_CONFIG_RUNS_ON = RunnerLabels.AMD_TINY
 
 ENABLE_MULTIPLATFORM_DOCKER_IN_ONE_JOB = False
 DOCKER_MERGE_RUNS_ON = RunnerLabels.AMD_TINY
@@ -31,6 +35,10 @@ S3_REPORT_BUCKET = S3_REPORT_BUCKET_NAME
 S3_BUCKET_TO_HTTP_ENDPOINT = {
     S3_BUCKET_NAME: S3_BUCKET_HTTP_ENDPOINT,
     S3_REPORT_BUCKET_NAME: S3_REPORT_BUCKET_HTTP_ENDPOINT,
+}
+S3_EXTERNAL_BUCKETS = {
+    S3_BUCKET_NAME: {"http_endpoint": S3_BUCKET_HTTP_ENDPOINT},
+    S3_REPORT_BUCKET_NAME: {"http_endpoint": S3_REPORT_BUCKET_HTTP_ENDPOINT},
 }
 COMPRESS_THRESHOLD_MB = 32
 TEXT_CONTENT_EXTENSIONS = [

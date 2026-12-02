@@ -23,9 +23,11 @@ import mimetypes
 import os
 import shutil
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
+import re
 
 from .settings import Settings
 from .usage import StorageUsage
@@ -33,8 +35,10 @@ from .utils import Utils
 
 try:
     import boto3
+    from botocore import UNSIGNED
     from botocore.config import Config
     from botocore.exceptions import ClientError, NoCredentialsError
+    from boto3.s3.transfer import TransferConfig
 
     BOTO3_AVAILABLE = True
 except ImportError:
@@ -43,6 +47,36 @@ except ImportError:
     ClientError = None
     NoCredentialsError = None
 
+sensitive_var_pattern = re.compile(r"[A-Z_]*(SECRET|PASSWORD|KEY|TOKEN|AZURE)[A-Z_]*")
+sensitive_strings = {
+    var: value for var, value in os.environ.items() if sensitive_var_pattern.match(var)
+}
+
+def scan_file_for_sensitive_data(file_content, file_name):
+    """
+    Scan the content of a file for sensitive strings.
+    Raises ValueError if any sensitive values are found.
+    """
+
+    def clean_line(line):
+        for name, value in sensitive_strings.items():
+            line = line.replace(value, f"SECRET[{name}]")
+        return line
+
+    matches = []
+    for line_number, line in enumerate(file_content.splitlines(), start=1):
+        for name, value in sensitive_strings.items():
+            if value in line:
+                matches.append((file_name, line_number, clean_line(line)))
+
+    if not matches:
+        return
+
+    print(f"ERROR: Sensitive values found in {file_name}")
+    for file_name, line_number, match in matches:
+        print(f"{file_name}:{line_number}: {match}")
+
+    raise ValueError(f"Sensitive values found in {file_name}")
 
 def _is_local_run() -> bool:
     """True when S3 calls should be redirected to the local filesystem.
@@ -249,6 +283,14 @@ class S3:
         if not s3_full_path.endswith(file_name) and not with_rename:
             s3_full_path = f"{s3_path}/{Path(local_path).name}"
 
+        # NOTE (strtgbb): compressed files either come from _upload_file_to_s3, and are already scanned, or are low risk statistics files.
+        if Path(local_path).suffix.lower() not in (".gz", ".zst", ".bz2", ".xz"):
+            try:
+                file_content = Path(local_path).read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                print(f"WARNING: Failed to scan file {local_path}, unknown encoding")
+            else:
+                scan_file_for_sensitive_data(file_content, Path(local_path).name)
         if _is_local_run():
             dst = _to_local_path(s3_full_path)
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -312,9 +354,17 @@ class S3:
             if not no_strict:
                 raise
         except Exception as e:
-            print(f"ERROR: Failed to upload to S3: {e}")
-            if not no_strict:
-                raise
+            recovered = (
+                bucket
+                and cls._external_bucket_config(bucket)
+                and type(e).__name__ == "S3UploadFailedError"
+                and "multipart completion is already in progress" in str(e)
+                and cls._wait_until_object_fresh(s3_full_path)
+            )
+            if not recovered:
+                print(f"ERROR: Failed to upload to S3 using boto3: {e}")
+                if not no_strict:
+                    raise
 
         try:
             StorageUsage.add_uploaded(local_path)
@@ -459,7 +509,12 @@ class S3:
 
                 def _download():
                     client = cls._ensure_boto3()
-                    client.download_file(bucket, key, str(local_file))
+                   concurrency = (cls._external_bucket_config(bucket) or {}).get(
+                            "download_concurrency"
+                        )
+                    client.download_file(bucket, key, str(local_file), Config=TransferConfig(max_concurrency=concurrency)
+                            if concurrency
+                            else None,)
 
                 cls._retry_on_no_credentials(_download)
 
@@ -722,6 +777,11 @@ class S3:
                     print(
                         f"NOTE: File [{local_file_path}] exceeds threshold [Settings.COMPRESS_THRESHOLD_MB:{Settings.COMPRESS_THRESHOLD_MB}] - compress"
                     )
+                    try:
+                        file_content = Path(local_file_path).read_text(encoding="utf-8")
+                        scan_file_for_sensitive_data(file_content, Path(local_file_path).name)
+                    except UnicodeDecodeError:
+                        print(f"WARNING: Failed to scan file {local_file_path}, unknown encoding")
                     text = False
                     local_file_path = Utils.compress_file(local_file_path)
             html_link = S3.copy_file_to_s3(

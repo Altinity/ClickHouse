@@ -46,7 +46,7 @@ DO_NOT_TEST_JOBS = [
 ]
 
 PRELIMINARY_JOBS = [
-    JobNames.STYLE_CHECK,
+    # JobNames.STYLE_CHECK,
     JobNames.FAST_TEST,
 ]
 
@@ -949,6 +949,12 @@ def _small_pr_skip_decision(job_name, changed_files):
 
     return None
 
+def _is_coverage_family_job(job_name):
+    return (
+        "llvm_coverage" in job_name
+        or "excluded_from_llvm" in job_name
+        or job_name == JobNames.LLVM_COVERAGE
+    )
 
 def should_skip_job(job_name):
     global _info_cache
@@ -967,6 +973,13 @@ def should_skip_job(job_name):
         or Labels.RELEASE_LTS in _info_cache.pr_labels
     ):
         return True, "Skipped for release PR"
+
+    # Coverage rows are keyed by git branch for PR test selection. A tag push
+    # would store GITHUB_REF_NAME (the tag) in that column. Check before the
+    # empty-changed-files return: MasterCI tag runs have no PR file list.
+    if _is_coverage_family_job(job_name) and os.getenv("GITHUB_REF_TYPE") == "tag":
+        return True, "Skipped: coverage is not collected on tag pushes"
+
 
     # A draft is work in progress: the fast test gives the author quick feedback, and the
     # full CI starts when the PR is marked ready for review (the PR workflow also runs on
@@ -1251,6 +1264,21 @@ def should_skip_job(job_name):
         and _info_cache.pr_number  # run all performance jobs on master
     ):
         from ci.jobs.scripts.performance_selection import full_suite_reason
+
+    # The CI tags live in workflow_config.custom_data (see parse_ci_tags.py),
+    # which runs as a pre-hook, so the value is present by the time this runs.
+    ci_exclude_tags = (
+        RunConfig.from_fs(_info_cache.workflow_name).custom_data.get("ci_exclude_tags")
+        or []
+    )
+    for tag in ci_exclude_tags:
+        if is_ci_excluded_by_tag(job_name, tag):
+            # The Keeper stress job is not affected by exclude tags, so keep its binary build
+            if job_name == KEEPER_STRESS_BUILD_NAME and _has_keeper_stress_changes(
+                changed_files
+            ):
+                continue
+            return True, f"Skipped, job name includes excluded tag '{tag}'"
 
         # Automatic full ARM runs enable selected AMD runs, just like pr-performance.
         if not full_suite_reason(_info_cache, "arm_release"):

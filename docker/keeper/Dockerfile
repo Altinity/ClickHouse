@@ -35,9 +35,11 @@ RUN arch=${TARGETARCH:-amd64} \
         arm64) ln -sf /lib/ld-2.35.so /lib/ld-linux-aarch64.so.1 ;; \
     esac
 
+# NOTE (strtgbb): Removed install methods other than direct URL install to tidy the Dockerfile
+
 # lts / testing / prestable / etc
 ARG REPO_CHANNEL="stable"
-ARG REPOSITORY="https://packages.clickhouse.com/tgz/${REPO_CHANNEL}"
+ARG REPOSITORY=""
 ARG VERSION="26.10.7.24"
 ARG PACKAGES="clickhouse-common-static clickhouse-keeper"
 ARG DIRECT_DOWNLOAD_URLS=""
@@ -99,12 +101,7 @@ RUN arch=${TARGETARCH:-amd64} \
             && wget_with_retry "$url" \
         ; done \
     else \
-        for package in ${PACKAGES}; do \
-            cd /tmp \
-            && echo "Get ${REPOSITORY}/${package}-${VERSION}-${arch}.tgz" \
-            && wget_with_retry "${REPOSITORY}/${package}-${VERSION}-${arch}.tgz" \
-            && wget_with_retry "${REPOSITORY}/${package}-${VERSION}-${arch}.tgz.sha512" \
-        ; done \
+        exit 1; \
     fi \
     && cat *.tgz.sha512 | sha512sum -c \
     && for file in *.tgz; do \
@@ -127,6 +124,8 @@ RUN clickhouse-keeper --version \
     && chown clickhouse:clickhouse "${DEFAULT_DATA_DIR}" \
     && chown root:clickhouse "${DEFAULT_LOG_DIR}" \
     && chmod ugo+Xrw -R "${DEFAULT_DATA_DIR}" "${DEFAULT_LOG_DIR}" "${DEFAULT_CONFIG_DIR}"
+
+RUN apk update && apk upgrade --no-cache
 
 # /var/lib/clickhouse is necessary due to the current default configuration for Keeper
 VOLUME "${DEFAULT_DATA_DIR}" /var/lib/clickhouse

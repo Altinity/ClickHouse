@@ -1,0 +1,124 @@
+from praktika import Artifact, Job
+
+from ci.defs.defs import TEMP_DIR, ArtifactNames, RunnerLabels
+from ci.defs.job_configs import common_ft_job_config
+
+
+class AltinityArtifactNames:
+    SIGNED_AMD_RELEASE = "SIGNED_AMD_RELEASE"
+    SIGNED_ARM_RELEASE = "SIGNED_ARM_RELEASE"
+
+
+class AltinityArtifactConfigs:
+    signed_hashes = Artifact.Config(
+        name="*",
+        type=Artifact.Type.S3,
+        path=f"{TEMP_DIR}/*.gpg",
+    ).parametrize(
+        names=[
+            AltinityArtifactNames.SIGNED_AMD_RELEASE,
+            AltinityArtifactNames.SIGNED_ARM_RELEASE,
+        ]
+    )
+
+
+class AltinityJobNames:
+    SIGN_RELEASE = "Sign release"
+
+
+class AltinityJobConfigs:
+    sign_release_jobs = Job.Config(
+        name=AltinityJobNames.SIGN_RELEASE,
+        runs_on=[],  # from parametrize()
+        command="python3 ./ci/jobs/sign_release.py",
+        digest_config=Job.CacheDigestConfig(
+            include_paths=[
+                "./ci/jobs/sign_release.py",
+            ],
+        ),
+        timeout=900,
+    ).parametrize(
+        Job.ParamSet(
+            parameter="amd_release",
+            runs_on=RunnerLabels.STYLE_CHECK_AMD,
+            requires=[
+                ArtifactNames.DEB_AMD_RELEASE,
+                ArtifactNames.RPM_AMD_RELEASE,
+                ArtifactNames.TGZ_AMD_RELEASE,
+                ArtifactNames.CH_AMD_RELEASE,
+            ],
+            provides=[AltinityArtifactNames.SIGNED_AMD_RELEASE],
+        ),
+        Job.ParamSet(
+            parameter="arm_release",
+            runs_on=RunnerLabels.STYLE_CHECK_AMD,
+            requires=[
+                ArtifactNames.DEB_ARM_RELEASE,
+                ArtifactNames.RPM_ARM_RELEASE,
+                ArtifactNames.TGZ_ARM_RELEASE,
+                ArtifactNames.CH_ARM_RELEASE,
+            ],
+            provides=[AltinityArtifactNames.SIGNED_ARM_RELEASE],
+        ),
+    )
+    # Stateless tests with a content-addressed disk as the default MergeTree storage.
+    cas_functional_tests_jobs = common_ft_job_config.parametrize(
+        # CAS over S3: RustFS, not MinIO OSS, because the incarnation pool needs
+        # enforced conditional deletes.
+        Job.ParamSet(
+            parameter="amd_binary, cas s3 storage, parallel",
+            runs_on=RunnerLabels.AMD_MEDIUM_CPU,
+            requires=[ArtifactNames.CH_AMD_BINARY_GH],
+        ),
+        # The sanitizer lanes use the runner, shard count and timeout of the ordinary
+        # stateless parallel lane of the same sanitizer; they are sharded because an
+        # unsharded one exceeds the 6h GitHub job timeout and is killed before it uploads
+        # any results.
+        *[
+            Job.ParamSet(
+                parameter=f"amd_asan_ubsan, cas s3 storage, parallel, {batch}/{total_batches}",
+                # Under ASan the server RSS is mostly per-thread runtime state (fake
+                # stacks, thread stacks, allocator regions), not query memory, and it
+                # grows with the number of pool threads for the life of the process.
+                # On the 32 GiB runner a shard crosses the 0.8 memory-pressure
+                # threshold of clickhouse-test after ~2 h, and shedding workers does
+                # not lower RSS, so the shard drains to one worker and hits the job
+                # timeout. Same remedy as the plain ASan parallel lane: the LARGE
+                # runner has the same 16 vCPU and twice the RAM.
+                runs_on=RunnerLabels.AMD_LARGE,
+                requires=[ArtifactNames.CH_AMD_ASAN_UBSAN_GH],
+            )
+            for total_batches in (2,)
+            for batch in range(1, total_batches + 1)
+        ],
+        *[
+            Job.ParamSet(
+                parameter=f"amd_tsan, cas s3 storage, parallel, {batch}/{total_batches}",
+                runs_on=RunnerLabels.AMD_LARGE,
+                requires=[ArtifactNames.CH_AMD_TSAN_GH],
+            )
+            for total_batches in (4,)
+            for batch in range(1, total_batches + 1)
+        ],
+        *[
+            Job.ParamSet(
+                parameter=f"amd_msan, cas s3 storage, parallel, {batch}/{total_batches}",
+                runs_on=RunnerLabels.AMD_LARGE,
+                requires=[ArtifactNames.CH_AMD_MSAN_GH],
+                timeout=3600 * 4,
+            )
+            for total_batches in (6,)
+            for batch in range(1, total_batches + 1)
+        ],
+        Job.ParamSet(
+            parameter="arm_binary, cas s3 storage, parallel",
+            runs_on=RunnerLabels.ARM_MEDIUM_CPU,
+            requires=[ArtifactNames.CH_ARM_BINARY_GH],
+        ),
+        # CAS over local object storage.
+        Job.ParamSet(
+            parameter="amd_binary, cas storage, parallel",
+            runs_on=RunnerLabels.AMD_MEDIUM_CPU,
+            requires=[ArtifactNames.CH_AMD_BINARY_GH],
+        ),
+    )

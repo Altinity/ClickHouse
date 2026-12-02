@@ -1,9 +1,9 @@
-# docker build -t clickhouse/performance-comparison .
+# docker build -t altinityinfra/performance-comparison .
 
 ARG CCTOOLS_TAG
 ARG FROM_TAG=latest
 FROM clickhouse/cctools:${CCTOOLS_TAG} AS cctools
-FROM clickhouse/test-base:$FROM_TAG
+FROM altinityinfra/test-base:$FROM_TAG
 
 # Remove problematic Kitware repository
 RUN rm -f /etc/apt/sources.list.d/*kitware* || true

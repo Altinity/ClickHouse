@@ -9,8 +9,14 @@ from ci.defs.defs import (
     ArtifactConfigs,
     with_long_retention_tags,
 )
+from ci.defs.altinity_jobs import AltinityJobConfigs
 from ci.defs.job_configs import JobConfigs
 from ci.jobs.scripts.workflow_hooks.filter_job import should_skip_job
+
+FUNCTIONAL_TESTS_JOBS = [
+    *JobConfigs.functional_tests_jobs,
+    *AltinityJobConfigs.cas_functional_tests_jobs,
+]
 
 builds_for_release_branch = [
     job
@@ -23,7 +29,7 @@ clickhouse_binaries_with_tags = with_long_retention_tags(
 )
 
 # Reports and CIDB are public; only a build in the public repository may write to them.
-is_public_repository = os.getenv("GITHUB_REPOSITORY") == "ClickHouse/ClickHouse"
+is_public_repository = os.getenv("GITHUB_REPOSITORY") == "Altinity/ClickHouse"
 
 workflow = Workflow.Config(
     name="ReleaseBranchCI",

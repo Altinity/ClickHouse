@@ -11,6 +11,7 @@ from pathlib import Path
 
 from . import Job, Workflow
 from ._environment import _Environment
+from .cache import Cache
 from .cidb import CIDB
 from .digest import Digest
 from .docker import Docker
@@ -299,13 +300,22 @@ def _prepare_submodule_cache(workflow, workflow_config: RunConfig) -> Result:
             )
 
         cache_hash = hashlib.sha256(submodule_shas.encode()).hexdigest()[:16]
-        s3_path = f"{Settings.CACHE_S3_PATH}/submodules/{cache_hash}.tar.zst"
+        s3_path = Cache.submodule_archive_s3_path(cache_hash)
         print(f"Submodule cache hash: {cache_hash}")
 
         # Check if cache already exists in S3
         if S3.head_object(s3_path):
             print(f"Submodule cache hit: {s3_path}")
             info = f"cache hit: {cache_hash}"
+        elif Info().is_community_pr:
+            # Like sccache, community PRs only read; jobs clone without a hash.
+            print(f"Submodule cache miss, community PR will not create it: {s3_path}")
+            return Result.create_from(
+                name="Submodule Cache",
+                status=Result.Status.OK,
+                stopwatch=stop_watch,
+                info=f"cache miss, not creating (read-only): {cache_hash}",
+            )
         else:
             print(f"Submodule cache miss, creating: {s3_path}")
             # Remove stale .git/modules state left over from a previous run on
@@ -326,6 +336,12 @@ def _prepare_submodule_cache(workflow, workflow_config: RunConfig) -> Result:
                 retries=3,
                 env=_submodule_auth_env(workflow),
             )
+            # The archive is public: never upload it with the clone token inside.
+            leaked = Shell.get_output(
+                "grep -rIlF x-access-token .git/config .git/modules --exclude-dir=objects"
+            )
+            if leaked:
+                raise RuntimeError(f"submodule cache would contain a GitHub token: {leaked}")
             archive_path = f"{Settings.TEMP_DIR}/submodules_{cache_hash}.tar.zst"
             Shell.check(
                 f"tar -cf - .git/modules | zstd -c -T0 > {archive_path}",
@@ -348,6 +364,8 @@ def _prepare_submodule_cache(workflow, workflow_config: RunConfig) -> Result:
                 no_strict=True,
             )
             Shell.check(f"rm -f {archive_path}")
+            if not created and not S3.head_object(s3_path):
+                raise RuntimeError(f"failed to upload submodule cache {s3_path}")
             info = (
                 f"cache miss, created: {cache_hash}"
                 if created
@@ -721,7 +739,16 @@ def _prepare_repo_snapshot(workflow, workflow_config: RunConfig) -> Result:
         )
 
 
-def _filter_unaffected_jobs(jobs, workflow_config, changed_files, affected_dockers=()):
+
+
+
+def _filter_unaffected_jobs(
+    jobs,
+    workflow_config,
+    changed_files,
+    affected_dockers=(),
+    additional_required_artifacts=(),
+):
     """
     Update workflow_config.filtered_jobs for jobs unaffected by changed_files.
 
@@ -736,7 +763,7 @@ def _filter_unaffected_jobs(jobs, workflow_config, changed_files, affected_docke
     """
     affected_artifacts = []
     unaffected_jobs = {}  # name → job
-    all_required_artifacts = set()
+    all_required_artifacts = set(additional_required_artifacts)
 
     for job in jobs:
         if _is_praktika_job(job.name):
@@ -769,6 +796,8 @@ def _filter_unaffected_jobs(jobs, workflow_config, changed_files, affected_docke
             print(f"Job [{job.name}] is not affected by the change")
             unaffected_jobs[job.name] = job
 
+    if additional_required_artifacts:
+        print(f"Including artifacts for custom jobs [{additional_required_artifacts}]")
     print(f"All required artifacts [{all_required_artifacts}]")
     print(f"Affected artifacts [{affected_artifacts}]")
 
@@ -813,7 +842,9 @@ def _resolve_workflow_start_time(env):
 def _config_workflow(workflow: Workflow.Config, job_name) -> Result:
     stop_watch = Utils.Stopwatch()
     # debug info
-    GH.print_log_in_group("GITHUB envs", Shell.get_output("env | grep GITHUB"))
+    GH.print_log_in_group(
+        "GITHUB envs", Shell.get_output("env | grep -P '^GITHUB_(?!.*TOKEN)'")
+    )
 
     def _check_yaml_up_to_date():
         print("Check workflows are up to date")
@@ -1127,7 +1158,12 @@ def _config_workflow(workflow: Workflow.Config, job_name) -> Result:
         # report messages through a separate Info instance.
         env = _Environment.get()
 
-    if workflow.enable_job_filtering_by_changes and results[-1].is_ok():
+    pr_allows_cache = "[x] <!---no_ci_cache" not in Info().pr_body
+    if (
+        workflow.enable_job_filtering_by_changes
+        and results[-1].is_ok()
+        and pr_allows_cache
+    ):
         print("Filter not affected jobs")
 
         def check_affected_jobs():
@@ -1157,8 +1193,34 @@ def _config_workflow(workflow: Workflow.Config, job_name) -> Result:
             if all_affected_dockers:
                 print(f"Affected docker images [{all_affected_dockers}]")
 
+            # NOTE (strtgbb): We always want these build artifacts for our report and regression tests.
+            # If we make FinishCIReport and regression tests into praktika jobs, we can remove this.
+            extra_required: set = set()
+            if "CIReport" in workflow.additional_jobs:
+                extra_required.update(
+                    [
+                        "CH_AMD_RELEASE",
+                        "CH_ARM_RELEASE",
+                    ]
+                )
+            if (
+                "Regression" in workflow.additional_jobs
+                or "RegressionPR" in workflow.additional_jobs
+            ) and "regression" not in workflow_config.custom_data.get(
+                "ci_exclude_tags", []
+            ):
+                extra_required.update(["CH_AMD_BINARY"])
+                if "aarch64" not in workflow_config.custom_data.get(
+                    "ci_exclude_tags", []
+                ):
+                    extra_required.update(["CH_ARM_BIN"])
+
             _filter_unaffected_jobs(
-                workflow.jobs, workflow_config, changed_files, all_affected_dockers
+                workflow.jobs,
+                workflow_config,
+                changed_files,
+                all_affected_dockers,
+                additional_required_artifacts=extra_required,
             )
 
             workflow_config.dump()
@@ -1171,6 +1233,11 @@ def _config_workflow(workflow: Workflow.Config, job_name) -> Result:
         )
 
     if results[-1].is_ok() and workflow.enable_cache:
+        # NOTE (strtgbb): We can't safely skip this code block entirely if enable_cache=True is set at the workflow level
+        # set DISABLE_CI_CACHE=1 to signal that the cache should be skipped
+        if not pr_allows_cache:
+            os.environ["DISABLE_CI_CACHE"] = "1"
+
         print("Cache Lookup")
         stop_watch = Utils.Stopwatch()
         info = ""

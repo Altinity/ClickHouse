@@ -3,9 +3,15 @@ import atexit
 import json
 import logging
 import os
+import shlex
+import shutil
 import tempfile
+import threading
+import traceback
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Dict, List
+from urllib.parse import unquote, urlparse
 
 from ci.defs.job_configs import JobConfigs
 from ci.jobs.scripts.clickhouse_version import CHVersion
@@ -42,6 +48,74 @@ with tempfile.NamedTemporaryFile("w", delete=False) as f:
     )
     atexit.register(os.remove, f.name)
 
+def package_files_from_dir(pkg_dir: Path, image_repo: str) -> Dict[str, List[Path]]:
+    if "clickhouse-server" in image_repo:
+        packages = [
+            "clickhouse-client",
+            "clickhouse-server",
+            "clickhouse-common-static",
+        ]
+    elif "clickhouse-keeper" in image_repo:
+        packages = ["clickhouse-common-static", "clickhouse-keeper"]
+    else:
+        assert False, "BUG"
+
+    files = [f for f in pkg_dir.iterdir() if f.is_file() and "-dbg" not in f.name]
+    result: Dict[str, List[Path]] = {}
+    for arch in ARCH:
+        matched = []
+        for f in files:
+            if not any(pkg in f.name for pkg in packages):
+                continue
+            if f"_{arch}." not in f.name and f"-{arch}." not in f.name:
+                continue
+            matched.append(f)
+        result[arch] = sorted(matched, key=lambda p: p.name)
+    return result
+
+
+def start_package_http_server(files: List[Path]) -> ThreadingHTTPServer:
+    http_root = temp_path / "docker_pkg_http"
+    if http_root.exists():
+        shutil.rmtree(http_root)
+    http_root.mkdir(parents=True)
+    allowed = set()
+    for f in files:
+        dest = http_root / f.name
+        if dest.exists():
+            continue
+        try:
+            os.link(f, dest)
+        except OSError:
+            shutil.copy2(f, dest)
+        allowed.add(f.name)
+
+    class Handler(SimpleHTTPRequestHandler):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, directory=str(http_root), **kwargs)
+
+        def list_directory(self, _path):
+            self.send_error(404, "Not found")
+            return None
+
+        def do_GET(self):
+            name = Path(unquote(urlparse(self.path).path)).name
+            if name not in allowed:
+                self.send_error(404, "Not found")
+                return
+            self.path = "/" + name
+            super().do_GET()
+
+        def log_message(self, fmt, *args):
+            logging.info("package-http " + fmt, *args)
+
+    # 0.0.0.0: buildx uses the docker-container driver; wget runs in that
+    # container and reaches the runner via host.docker.internal/host-gateway.
+    httpd = ThreadingHTTPServer(("0.0.0.0", 0), Handler)
+    threading.Thread(
+        target=httpd.serve_forever, daemon=True, name="package-http"
+    ).start()
+    return httpd
 
 def read_build_urls(build_name: str):
     artifact_report = temp_path / f"artifact_report_build_{build_name}.json"
@@ -70,12 +144,10 @@ def docker_login(relogin: bool = True) -> None:
         "docker system info | grep --quiet -E 'Username|Registry'"
     ):
         Shell.check(
-            "docker login --username 'robotclickhouse' --password-stdin",
+            "docker login --username 'altinityinfra' --password-stdin",
             strict=True,
             stdin_str=Secret.Config(
-                "dockerhub_robot_password",
-                type=Secret.Type.AWS_SSM_PARAMETER,
-                region="us-east-1",
+                "DOCKER_PASSWORD", type=Secret.Type.GH_SECRET
             ).get_value(),
             encoding="utf-8",
         )
@@ -243,7 +315,7 @@ def build_and_push_image(
     init_args = ["docker", "buildx", "build"]
     if push:
         init_args.append("--push")
-        init_args.append("--output=type=image,push-by-digest=true")
+        init_args.append("--output=type=image")
         init_args.append(f"--tag={image.name}")
     else:
         init_args.append("--output=type=docker")
@@ -272,6 +344,8 @@ def build_and_push_image(
             else:
                 urls = [url for url in direct_urls[arch] if ".tgz" in url]
         cmd_args = list(init_args)
+        if urls and any("host.docker.internal" in url for url in urls):
+            cmd_args.append("--add-host=host.docker.internal:host-gateway")
         cmd_args.extend(
             buildx_args(
                 repo_urls,
@@ -390,11 +464,11 @@ def main():
 
     if "server image" in info.job_name:
         image_path = args.image_path or "docker/server"
-        image_repo = args.image_repo or "clickhouse/clickhouse-server"
+        image_repo = args.image_repo or "altinityinfra/clickhouse-server"
         job_timeout = JobConfigs.docker_server.timeout
     elif "keeper image" in info.job_name:
         image_path = args.image_path or "docker/keeper"
-        image_repo = args.image_repo or "clickhouse/clickhouse-keeper"
+        image_repo = args.image_repo or "altinityinfra/clickhouse-keeper"
         job_timeout = JobConfigs.docker_keeper.timeout
     else:
         assert False, f"Unexpected job name [{info.job_name}]"
@@ -416,43 +490,31 @@ def main():
         push = True
 
     image = DockerImageData(image_repo, image_path)
-    tags = gen_tags(version.string, args.tag_type)
+    tags = [f'{info.pr_number}-{version.string}']
     repo_urls = {}
     direct_urls: Dict[str, List[str]] = {}
 
-    for arch, build_name in zip(ARCH, ("amd_release", "arm_release")):
-        if args.allow_build_reuse:
-            # read s3 urls from pre-downloaded build reports
-            if "clickhouse-server" in image_repo:
-                PACKAGES = [
-                    "clickhouse-client",
-                    "clickhouse-server",
-                    "clickhouse-common-static",
-                ]
-            elif "clickhouse-keeper" in image_repo:
-                # Both packages are needed by all three keeper image variants:
-                # clickhouse-common-static provides the clickhouse binary, and
-                # clickhouse-keeper provides the config and the clickhouse-keeper
-                # symlinks to it. The distroless image installs the .deb packages,
-                # alpine and ubuntu install the .tgz packages.
-                PACKAGES = ["clickhouse-common-static", "clickhouse-keeper"]
-            else:
-                assert False, "BUG"
-            urls = read_build_urls(build_name)
-            assert urls, "URLS has not been read from build report"
-            direct_urls[arch] = [
-                url
-                for url in urls
-                if any(package in url for package in PACKAGES) and "-dbg" not in url
-            ]
-        elif args.bucket_prefix:
-            assert not args.allow_build_reuse
+    if args.bucket_prefix:
+        for arch, build_name in zip(ARCH, ("amd_release", "arm_release")):
             repo_urls[arch] = f"{args.bucket_prefix}/{build_name}"
-            print(f"Bucket prefix is set: Fetching packages from [{repo_urls}]")
-        else:
-            assert (
-                False
-            ), "--sha, --bucket_prefix or --allow-build-reuse (to fetch packages from build report) must be provided"
+        print(f"Bucket prefix is set: Fetching packages from [{repo_urls}]")
+    else:
+        # Praktika downloads job.requires (DEB_*/TGZ_*) into ci/tmp. Serve only
+        # those package files so the Dockerfile wget path works without S3 creds.
+        files_by_arch = package_files_from_dir(temp_path, image_repo)
+        package_files = [f for files in files_by_arch.values() for f in files]
+        assert package_files, f"No packages found in {temp_path} for {image_repo}"
+        httpd = start_package_http_server(package_files)
+        atexit.register(httpd.shutdown)
+        port = httpd.server_address[1]
+        base_url = f"http://host.docker.internal:{port}"
+        logging.info("Serving %s package files at %s", len(package_files), base_url)
+        direct_urls = {
+            arch: [f"{base_url}/{f.name}" for f in files]
+            for arch, files in files_by_arch.items()
+        }
+        for arch, urls in direct_urls.items():
+            logging.info("Package URLs [%s]: %s", arch, urls)
 
     if push:
         docker_login()
@@ -468,7 +530,7 @@ def main():
                     repo_urls,
                     os_,
                     tag,
-                    version.describe,
+                    version.string,
                     direct_urls,
                     run_url=info.run_url,
                     sha=info.sha,
@@ -485,7 +547,7 @@ def main():
     if not push:
         # The image is built locally only when we don't push it
         # See `--output=type=docker`
-        test_docker_library(test_results)
+        # test_docker_library(test_results) # NOTE (strtgbb): tests against the official docker library version of ClickHouse
         if bugfix_tests and any(
             label in info.pr_labels
             for label in (Labels.PR_BUGFIX, Labels.PR_CRITICAL_BUGFIX)

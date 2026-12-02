@@ -266,14 +266,24 @@ def main():
     # builds (pr_number == 0) are allowed to write entries.
     if info.pr_number > 0:
         os.environ["SCCACHE_S3_RW_MODE"] = "READ_ONLY"
-    if info.is_local_run:
+    if info.is_local_run or info.is_community_pr:
         print("NOTE: It's a local run")
         if os.environ.get("SCCACHE_ENDPOINT"):
             print(f"NOTE: Using custom sccache endpoint: {os.environ['SCCACHE_ENDPOINT']}")
-        if os.environ.get("AWS_ACCESS_KEY_ID"):
+        if os.environ.get("AWS_ACCESS_KEY_ID") and not info.is_community_pr:
             print("NOTE: Using custom AWS credentials for sccache")
         else:
+            print("NOTE: Community contribution or local run - set sccache to run without AWS credentials")
             os.environ["SCCACHE_S3_NO_CREDENTIALS"] = "true"
+            # NOTE (strtgbb): sccache will throw an error if AWS credentials are present with SCCACHE_S3_NO_CREDENTIALS=1
+            os.environ.pop("AWS_SECRET_ACCESS_KEY", None)
+            os.environ.pop("AWS_ACCESS_KEY_ID", None)
+            if not os.environ.get("SCCACHE_BUCKET"):
+                # NOTE (strtgbb): fork PRs and local runs have no S3_ARTIFACT_BUCKET
+                print("NOTE: sccache bucket unset, reading altinity-build-artifacts read-only")
+                os.environ["SCCACHE_BUCKET"] = "altinity-build-artifacts"
+                os.environ["SCCACHE_S3_READ_ONLY"] = "true"
+
 
     Utils.add_to_PATH(
         f"{os.path.dirname(clickhouse_bin_path)}:{current_directory}/tests"
@@ -430,7 +440,7 @@ def main():
 
         test_exit_code = CH.run_test(fast_test_command)
 
-        test_results = FTResultsProcessor(wd=Settings.OUTPUT_DIR).run(
+        test_results = FTResultsProcessor(wd=Settings.OUTPUT_DIR, test_options=["fast"]).run(
             runner_exit_code=test_exit_code,
         )
         fail_slow_new_tests(test_results, info.get_kv_data("new_stateless_test_files"))
