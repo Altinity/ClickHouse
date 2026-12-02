@@ -145,6 +145,7 @@ function start_query_until_parked()
 {
     local failpoint=$1
     shift
+    local name=$1
     local rc
     for _ in $(seq 1 30)
     do
@@ -154,7 +155,9 @@ function start_query_until_parked()
         [ "$rc" -ne 2 ] && return "$rc"
         wait "$QPID" ||:
     done
-    echo "failpoint $failpoint was not reached in 30 attempts"
+    echo "failpoint $failpoint was not reached in 30 attempts, the last query said:"
+    cat "${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}_${name}.out"
+    rm -f "${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}_${name}.out"
     failed=1
     return 1
 }
