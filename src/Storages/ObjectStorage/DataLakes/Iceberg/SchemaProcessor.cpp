@@ -904,9 +904,6 @@ bool IcebergSchemaProcessor::allowPrimitiveTypeConversion(const String & old_typ
 std::shared_ptr<ActionsDAG> IcebergSchemaProcessor::getSchemaTransformationDag(
     const Poco::JSON::Object::Ptr & old_schema,
     const Poco::JSON::Object::Ptr & new_schema,
-    const ClickHouseTypeAnnotations & old_annotations,
-    const ClickHouseTypeAnnotations & new_annotations,
-    ContextPtr context_,
     Int32 old_id,
     Int32 new_id)
 {
@@ -919,8 +916,7 @@ std::shared_ptr<ActionsDAG> IcebergSchemaProcessor::getSchemaTransformationDag(
         auto field = old_schema_fields->getObject(static_cast<UInt32>(i));
         size_t id = field->getValue<size_t>(f_id);
         auto name = field->getValue<String>(f_name);
-        bool required = field->getValue<bool>(f_required);
-        old_schema_entries[id] = {field, &dag->addInput(name, getFieldType(field, f_type, context_, old_annotations, required))};
+        old_schema_entries[id] = {field, &dag->addInput(name, clickhouse_types_by_source_ids.at({old_id, static_cast<Int32>(id)}).type)};
     }
     auto new_schema_fields = new_schema->get(f_fields).extract<Poco::JSON::Array::Ptr>();
     for (size_t i = 0; i != new_schema_fields->size(); ++i)
@@ -929,7 +925,7 @@ std::shared_ptr<ActionsDAG> IcebergSchemaProcessor::getSchemaTransformationDag(
         size_t id = field->getValue<size_t>(f_id);
         auto name = field->getValue<String>(f_name);
         bool required = field->getValue<bool>(f_required);
-        auto type = getFieldType(field, f_type, context_, new_annotations, required);
+        const auto & type = clickhouse_types_by_source_ids.at({new_id, static_cast<Int32>(id)}).type;
         auto old_node_it = old_schema_entries.find(id);
         if (old_node_it != old_schema_entries.end())
         {
@@ -948,8 +944,7 @@ std::shared_ptr<ActionsDAG> IcebergSchemaProcessor::getSchemaTransformationDag(
                         old_id,
                         new_id);
                 }
-                auto old_type = getFieldType(old_json, "type", context_, old_annotations, required);
-                auto transform = std::make_shared<EvolutionFunctionStruct>(DataTypes{type}, DataTypes{old_type}, old_json, field);
+                auto transform = std::make_shared<EvolutionFunctionStruct>(DataTypes{type}, DataTypes{old_node->result_type}, old_json, field);
                 old_node = &dag->addFunction(transform, std::vector<const Node *>{old_node}, name);
 
                 outputs.push_back(old_node);
@@ -989,7 +984,7 @@ std::shared_ptr<ActionsDAG> IcebergSchemaProcessor::getSchemaTransformationDag(
                 }
                 else if (allowPrimitiveTypeConversion(old_type, new_type))
                 {
-                    node = &dag->addCast(*old_node, getFieldType(field, f_type, context_, new_annotations, required), name, nullptr);
+                    node = &dag->addCast(*old_node, type, name, nullptr);
                 }
                 outputs.push_back(node);
             }
@@ -1017,10 +1012,7 @@ std::shared_ptr<ActionsDAG> IcebergSchemaProcessor::getSchemaTransformationDag(
     return dag;
 }
 
-std::shared_ptr<const ActionsDAG> IcebergSchemaProcessor::getSchemaTransformationDagByIds(
-    ContextPtr context_,
-    Int32 old_id,
-    Int32 new_id)
+std::shared_ptr<const ActionsDAG> IcebergSchemaProcessor::getSchemaTransformationDagByIds(Int32 old_id, Int32 new_id)
 {
     if (old_id == new_id)
         return nullptr;
@@ -1041,9 +1033,6 @@ std::shared_ptr<const ActionsDAG> IcebergSchemaProcessor::getSchemaTransformatio
     return transform_dags_by_ids[{old_id, new_id}] = getSchemaTransformationDag(
                old_schema_it->second,
                new_schema_it->second,
-               clickhouse_type_annotations_by_schema_ids.at(old_id),
-               clickhouse_type_annotations_by_schema_ids.at(new_id),
-               context_,
                old_id,
                new_id);
 }

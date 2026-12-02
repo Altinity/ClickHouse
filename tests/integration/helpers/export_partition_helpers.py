@@ -335,7 +335,6 @@ def make_iceberg_s3(
     url=None,
     s3_retry_attempts=3,
     if_not_exists=False,
-    settings=None,
     table_settings="",
 ):
     """Create an IcebergS3 table at a MinIO prefix.
@@ -352,8 +351,7 @@ def make_iceberg_s3(
         ENGINE = IcebergS3('{url}', '{MINIO_USER}', '{MINIO_PASS}')
         {pclause}
         SETTINGS s3_retry_attempts = {s3_retry_attempts}{", " + table_settings if table_settings else ""}
-        """,
-        settings=settings,
+        """
     )
 
 

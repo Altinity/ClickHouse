@@ -105,18 +105,6 @@ FormatSettings getFormatSettings(const ContextPtr & context)
     return getFormatSettings(context, settings);
 }
 
-void setTableAllowAggregateFunctionStates(
-    FormatSettings & table_format_settings, const SettingsChanges * table_settings, const ContextPtr & global_context)
-{
-    bool table_allow = global_context->getSettingsRef()[Setting::allow_aggregate_function_states_in_open_formats];
-    if (table_settings)
-    {
-        if (const auto * value = table_settings->tryGet("allow_aggregate_function_states_in_open_formats"))
-            table_allow = SettingFieldBool(*value).value;
-    }
-    table_format_settings.parquet.allow_aggregate_function_states = table_allow;
-}
-
 FormatSettings getFormatSettings(const ContextPtr & context, const Settings & settings)
 {
     FormatSettings format_settings;
