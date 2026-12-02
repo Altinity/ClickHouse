@@ -171,7 +171,8 @@ assert (
     f"{JobNames.BUILD} ({BuildTypes.AMD_BINARY})" in FUNCTIONAL_TEST_FLAKY_CHECK_JOBS
 ), "LLVM_COVERAGE_ONLY_JOBS no longer keeps the amd_binary build"
 assert all(
-    j.requires == [ArtifactNames.CH_AMD_BINARY]
+    # The fork consumes the GH copy of the binary build (see `*_GH` artifacts).
+    j.requires == [ArtifactNames.CH_AMD_BINARY_GH]
     for j in JobConfigs.functional_test_excluded_from_llvm_job
     + JobConfigs.integration_test_excluded_from_llvm_job
 ), "the excluded_from_llvm jobs need a build that LLVM_COVERAGE_ONLY_JOBS does not keep"

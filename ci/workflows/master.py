@@ -3,7 +3,6 @@ from praktika import Workflow
 from ci.defs.altinity_jobs import AltinityArtifactConfigs, AltinityJobConfigs
 
 from ci.defs.defs import (
-    BASE_BRANCH,
     DOCKERS,
     GH_AUTH_TRUSTED_LAMBDA_NAME,
     LOOM_SECRETS,
@@ -55,7 +54,8 @@ workflow = Workflow.Config(
     ],
     engine=Workflow.Engine.GH_ACTIONS,
     jobs=[
-        *JobConfigs.tidy_build_arm_jobs,
+        # NOTE (strtgbb): we don't run tidy build jobs
+        # *JobConfigs.tidy_build_arm_jobs,
         *JobConfigs.build_jobs,
         JobConfigs.coverage_build_jobs[1],
         # NOTE (strtgbb): no clickhouse-examples, nothing uses it and it delays the ThinLTO link of clickhouse
@@ -68,7 +68,9 @@ workflow = Workflow.Config(
             for job in JobConfigs.special_build_jobs
             if "ppc64le" in job.name
         ],
-        *JobConfigs.wasm_parser_build_jobs,
+        # NOTE (strtgbb): the wasm parser is built on PRs only; master skips it
+        # *JobConfigs.wasm_parser_build_jobs,
+        JobConfigs.smoke_test_ppc64le,
         *JobConfigs.unittest_jobs,
         JobConfigs.docker_server,
         JobConfigs.docker_keeper,
@@ -104,7 +106,8 @@ workflow = Workflow.Config(
         *ArtifactConfigs.unittests_binaries,
         *clickhouse_binaries_with_tags,
         *ArtifactConfigs.clickhouse_binaries_gh,
-        *ArtifactConfigs.clickhouse_performance_reference_binaries,
+        # Its producer is commented out above, so nothing uploads these
+        # *ArtifactConfigs.clickhouse_performance_reference_binaries,
         *ArtifactConfigs.clickhouse_darwin_plain_binaries,
         *ArtifactConfigs.clickhouse_debians,
         *ArtifactConfigs.clickhouse_rpms,

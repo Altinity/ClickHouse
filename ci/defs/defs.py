@@ -120,9 +120,10 @@ SECRETS = [
         type=Secret.Type.GH_SECRET,
     ),
     Secret.Config(
+        # NOTE (strtgbb): the fork has no AWS SSM; this repo holds a GH secret of
+        # the same name with the JSON {"url","user","password"} payload.
         name="clickhouse-test-stat-connection",
-        type=Secret.Type.AWS_SSM_PARAMETER,
-        region="us-east-1",
+        type=Secret.Type.GH_SECRET,
     ),
     #TODO: remove
     #Secret.Config(

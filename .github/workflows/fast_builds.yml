@@ -10,6 +10,8 @@ on:
     secrets:
       DOCKER_PASSWORD:
         required: true
+      clickhouse-test-stat-connection:
+        required: true
       CLICKHOUSE_TEST_STAT_URL:
         required: true
       CLICKHOUSE_TEST_STAT_LOGIN:
@@ -30,6 +32,7 @@ env:
   GH_TOKEN: ${{ github.token }}
   CHECKOUT_REF: ""
   DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+  clickhouse-test-stat-connection: ${{ secrets.clickhouse-test-stat-connection }}
   CLICKHOUSE_TEST_STAT_URL: ${{ secrets.CLICKHOUSE_TEST_STAT_URL }}
   CLICKHOUSE_TEST_STAT_LOGIN: ${{ secrets.CLICKHOUSE_TEST_STAT_LOGIN }}
   CLICKHOUSE_TEST_STAT_PASSWORD: ${{ secrets.CLICKHOUSE_TEST_STAT_PASSWORD }}
@@ -1180,7 +1183,7 @@ jobs:
           PYTHONUNBUFFERED=1 python3 -m praktika run 'Docker keeper image' --workflow "Fast Builds" --ci --timestamp
 
   install_packages_amd_release_deb:
-    runs-on: [self-hosted, altinity-on-demand, altinity-style-checker]
+    runs-on: [self-hosted, altinity-on-demand, altinity-func-tester]
     needs:
     - build_amd_release
     - config_workflow
@@ -1229,7 +1232,7 @@ jobs:
           PYTHONUNBUFFERED=1 python3 -m praktika run 'Install packages (amd_release, deb)' --workflow "Fast Builds" --ci --timestamp
 
   install_packages_amd_release_rpm:
-    runs-on: [self-hosted, altinity-on-demand, altinity-style-checker]
+    runs-on: [self-hosted, altinity-on-demand, altinity-func-tester]
     needs:
     - build_amd_release
     - config_workflow
@@ -1278,7 +1281,7 @@ jobs:
           PYTHONUNBUFFERED=1 python3 -m praktika run 'Install packages (amd_release, rpm)' --workflow "Fast Builds" --ci --timestamp
 
   install_packages_amd_release_tgz:
-    runs-on: [self-hosted, altinity-on-demand, altinity-style-checker]
+    runs-on: [self-hosted, altinity-on-demand, altinity-func-tester]
     needs:
     - build_amd_release
     - config_workflow
@@ -1327,7 +1330,7 @@ jobs:
           PYTHONUNBUFFERED=1 python3 -m praktika run 'Install packages (amd_release, tgz)' --workflow "Fast Builds" --ci --timestamp
 
   install_packages_arm_release_deb:
-    runs-on: [self-hosted, altinity-on-demand, altinity-style-checker-aarch64]
+    runs-on: [self-hosted, altinity-on-demand, altinity-func-tester-aarch64]
     needs:
     - build_arm_release
     - config_workflow
@@ -1376,7 +1379,7 @@ jobs:
           PYTHONUNBUFFERED=1 python3 -m praktika run 'Install packages (arm_release, deb)' --workflow "Fast Builds" --ci --timestamp
 
   install_packages_arm_release_rpm:
-    runs-on: [self-hosted, altinity-on-demand, altinity-style-checker-aarch64]
+    runs-on: [self-hosted, altinity-on-demand, altinity-func-tester-aarch64]
     needs:
     - build_arm_release
     - config_workflow
@@ -1425,7 +1428,7 @@ jobs:
           PYTHONUNBUFFERED=1 python3 -m praktika run 'Install packages (arm_release, rpm)' --workflow "Fast Builds" --ci --timestamp
 
   install_packages_arm_release_tgz:
-    runs-on: [self-hosted, altinity-on-demand, altinity-style-checker-aarch64]
+    runs-on: [self-hosted, altinity-on-demand, altinity-func-tester-aarch64]
     needs:
     - build_arm_release
     - config_workflow
@@ -1614,6 +1617,13 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_ARM_BIN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_ARM_BIN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
@@ -1663,6 +1673,13 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_ARM_BIN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_ARM_BIN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
@@ -1711,6 +1728,13 @@ jobs:
           ${{ toJson(needs) }}
           EOF
           ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_ARM_BIN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_ARM_BIN_GH
+          path: ./ci/tmp
 
       - name: Run
         id: run

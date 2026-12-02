@@ -1,6 +1,5 @@
 from praktika import Workflow
 
-from ci.defs.altinity_jobs import AltinityJobConfigs
 
 from ci.defs.defs import (
     BASE_BRANCH,
@@ -290,6 +289,7 @@ workflow = Workflow.Config(
         ),
         *JobConfigs.toolchain_build_jobs,
     ],
+    additional_jobs=["GrypeScan", "RegressionPR", "CIReport"],
     artifacts=[
         *ArtifactConfigs.unittests_binaries,
         *ArtifactConfigs.clickhouse_binaries,

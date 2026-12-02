@@ -22,6 +22,8 @@ on:
     secrets:
       DOCKER_PASSWORD:
         required: true
+      clickhouse-test-stat-connection:
+        required: true
       CLICKHOUSE_TEST_STAT_URL:
         required: true
       CLICKHOUSE_TEST_STAT_LOGIN:
@@ -45,6 +47,7 @@ env:
   CHECKOUT_REF: ""
   DISABLE_CI_CACHE: ${{ github.ref_type == 'tag' && '1' || github.event.inputs.no_cache || '0' }}
   DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+  clickhouse-test-stat-connection: ${{ secrets.clickhouse-test-stat-connection }}
   CLICKHOUSE_TEST_STAT_URL: ${{ secrets.CLICKHOUSE_TEST_STAT_URL }}
   CLICKHOUSE_TEST_STAT_LOGIN: ${{ secrets.CLICKHOUSE_TEST_STAT_LOGIN }}
   CLICKHOUSE_TEST_STAT_PASSWORD: ${{ secrets.CLICKHOUSE_TEST_STAT_PASSWORD }}
@@ -261,198 +264,6 @@ jobs:
         run: |
           . ./ci/tmp/praktika_setup_env.sh
           PYTHONUNBUFFERED=1 python3 -m praktika run 'Dockers Build (multiplatform manifest)' --workflow "MasterCI" --ci --timestamp
-
-  build_arm_tidy_1_4:
-    runs-on: [self-hosted, altinity-on-demand, altinity-func-tester-aarch64, 16c]
-    needs:
-    - config_workflow
-    - dockers_build_amd
-    - dockers_build_arm
-    - dockers_build_multiplatform_manifest
-    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'QnVpbGQgKGFybV90aWR5LCAxLzQp') }}
-    name: "Build (arm_tidy, 1/4)"
-    outputs:
-      data: ${{ steps.run.outputs.DATA }}
-      pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ env.CHECKOUT_REF }}
-
-      - name: Setup
-        uses: ./.github/actions/runner_setup
-      - name: Docker setup
-        uses: ./.github/actions/docker_setup
-        with:
-          test_name: "Build (arm_tidy, 1/4)"
-
-      - name: Prepare env script
-        run: |
-          rm -rf ./ci/tmp
-          mkdir -p ./ci/tmp
-          cat > ./ci/tmp/praktika_setup_env.sh << 'ENV_SETUP_SCRIPT_EOF'
-          export PYTHONPATH=.:./ci
-          cat > ./ci/tmp/workflow_inputs.json << 'EOF'
-          ${{ toJson(inputs) }}
-          EOF
-          cat > ./ci/tmp/workflow_job.json << 'EOF'
-          ${{ toJson(job) }}
-          EOF
-          cat > ./ci/tmp/workflow_status.json << 'EOF'
-          ${{ toJson(needs) }}
-          EOF
-          ENV_SETUP_SCRIPT_EOF
-
-      - name: Run
-        id: run
-        run: |
-          . ./ci/tmp/praktika_setup_env.sh
-          PYTHONUNBUFFERED=1 python3 -m praktika run 'Build (arm_tidy, 1/4)' --workflow "MasterCI" --ci --timestamp
-
-  build_arm_tidy_2_4:
-    runs-on: [self-hosted, altinity-on-demand, altinity-func-tester-aarch64, 16c]
-    needs:
-    - config_workflow
-    - dockers_build_amd
-    - dockers_build_arm
-    - dockers_build_multiplatform_manifest
-    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'QnVpbGQgKGFybV90aWR5LCAyLzQp') }}
-    name: "Build (arm_tidy, 2/4)"
-    outputs:
-      data: ${{ steps.run.outputs.DATA }}
-      pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ env.CHECKOUT_REF }}
-
-      - name: Setup
-        uses: ./.github/actions/runner_setup
-      - name: Docker setup
-        uses: ./.github/actions/docker_setup
-        with:
-          test_name: "Build (arm_tidy, 2/4)"
-
-      - name: Prepare env script
-        run: |
-          rm -rf ./ci/tmp
-          mkdir -p ./ci/tmp
-          cat > ./ci/tmp/praktika_setup_env.sh << 'ENV_SETUP_SCRIPT_EOF'
-          export PYTHONPATH=.:./ci
-          cat > ./ci/tmp/workflow_inputs.json << 'EOF'
-          ${{ toJson(inputs) }}
-          EOF
-          cat > ./ci/tmp/workflow_job.json << 'EOF'
-          ${{ toJson(job) }}
-          EOF
-          cat > ./ci/tmp/workflow_status.json << 'EOF'
-          ${{ toJson(needs) }}
-          EOF
-          ENV_SETUP_SCRIPT_EOF
-
-      - name: Run
-        id: run
-        run: |
-          . ./ci/tmp/praktika_setup_env.sh
-          PYTHONUNBUFFERED=1 python3 -m praktika run 'Build (arm_tidy, 2/4)' --workflow "MasterCI" --ci --timestamp
-
-  build_arm_tidy_3_4:
-    runs-on: [self-hosted, altinity-on-demand, altinity-func-tester-aarch64, 16c]
-    needs:
-    - config_workflow
-    - dockers_build_amd
-    - dockers_build_arm
-    - dockers_build_multiplatform_manifest
-    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'QnVpbGQgKGFybV90aWR5LCAzLzQp') }}
-    name: "Build (arm_tidy, 3/4)"
-    outputs:
-      data: ${{ steps.run.outputs.DATA }}
-      pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ env.CHECKOUT_REF }}
-
-      - name: Setup
-        uses: ./.github/actions/runner_setup
-      - name: Docker setup
-        uses: ./.github/actions/docker_setup
-        with:
-          test_name: "Build (arm_tidy, 3/4)"
-
-      - name: Prepare env script
-        run: |
-          rm -rf ./ci/tmp
-          mkdir -p ./ci/tmp
-          cat > ./ci/tmp/praktika_setup_env.sh << 'ENV_SETUP_SCRIPT_EOF'
-          export PYTHONPATH=.:./ci
-          cat > ./ci/tmp/workflow_inputs.json << 'EOF'
-          ${{ toJson(inputs) }}
-          EOF
-          cat > ./ci/tmp/workflow_job.json << 'EOF'
-          ${{ toJson(job) }}
-          EOF
-          cat > ./ci/tmp/workflow_status.json << 'EOF'
-          ${{ toJson(needs) }}
-          EOF
-          ENV_SETUP_SCRIPT_EOF
-
-      - name: Run
-        id: run
-        run: |
-          . ./ci/tmp/praktika_setup_env.sh
-          PYTHONUNBUFFERED=1 python3 -m praktika run 'Build (arm_tidy, 3/4)' --workflow "MasterCI" --ci --timestamp
-
-  build_arm_tidy_4_4:
-    runs-on: [self-hosted, altinity-on-demand, altinity-func-tester-aarch64, 16c]
-    needs:
-    - config_workflow
-    - dockers_build_amd
-    - dockers_build_arm
-    - dockers_build_multiplatform_manifest
-    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'QnVpbGQgKGFybV90aWR5LCA0LzQp') }}
-    name: "Build (arm_tidy, 4/4)"
-    outputs:
-      data: ${{ steps.run.outputs.DATA }}
-      pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ env.CHECKOUT_REF }}
-
-      - name: Setup
-        uses: ./.github/actions/runner_setup
-      - name: Docker setup
-        uses: ./.github/actions/docker_setup
-        with:
-          test_name: "Build (arm_tidy, 4/4)"
-
-      - name: Prepare env script
-        run: |
-          rm -rf ./ci/tmp
-          mkdir -p ./ci/tmp
-          cat > ./ci/tmp/praktika_setup_env.sh << 'ENV_SETUP_SCRIPT_EOF'
-          export PYTHONPATH=.:./ci
-          cat > ./ci/tmp/workflow_inputs.json << 'EOF'
-          ${{ toJson(inputs) }}
-          EOF
-          cat > ./ci/tmp/workflow_job.json << 'EOF'
-          ${{ toJson(job) }}
-          EOF
-          cat > ./ci/tmp/workflow_status.json << 'EOF'
-          ${{ toJson(needs) }}
-          EOF
-          ENV_SETUP_SCRIPT_EOF
-
-      - name: Run
-        id: run
-        run: |
-          . ./ci/tmp/praktika_setup_env.sh
-          PYTHONUNBUFFERED=1 python3 -m praktika run 'Build (arm_tidy, 4/4)' --workflow "MasterCI" --ci --timestamp
 
   build_amd_debug:
     runs-on: [self-hosted, altinity-on-demand, altinity-func-tester-aarch64, 16c]
@@ -1055,7 +866,7 @@ jobs:
         run: echo "::warning title=GH artifact upload failed::Failed to upload [CH_ARM_MSAN_GH] to GitHub artifacts (e.g. quota/rate limit). Downstream consumers will fall back to S3."
 
   build_amd_llvm_coverage_per_test:
-    runs-on: [self-hosted, altinity-on-demand, altinity-func-tester, 16c]
+    runs-on: [self-hosted, altinity-on-demand, altinity-func-tester]
     needs:
     - config_workflow
     - dockers_build_amd
@@ -1268,15 +1079,26 @@ jobs:
         if: steps.upload_CH_PPC64LE_BIN_GH.outcome == 'failure'
         run: echo "::warning title=GH artifact upload failed::Failed to upload [CH_PPC64LE_BIN_GH] to GitHub artifacts (e.g. quota/rate limit). Downstream consumers will fall back to S3."
 
-  build_wasm_parser:
-    runs-on: [self-hosted, altinity-on-demand, altinity-func-tester-aarch64, 16c]
+  smoke_test_ppc64le:
+    runs-on: [self-hosted, altinity-on-demand, altinity-func-tester]
     needs:
+    - build_amd_asan_ubsan
+    - build_amd_binary
+    - build_amd_debug
+    - build_amd_msan
+    - build_amd_tsan
+    - build_arm_asan_ubsan
+    - build_arm_binary
+    - build_arm_debug
+    - build_arm_msan
+    - build_arm_tsan
+    - build_ppc64le
     - config_workflow
     - dockers_build_amd
     - dockers_build_arm
     - dockers_build_multiplatform_manifest
-    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'QnVpbGQgKHdhc21fcGFyc2VyKQ==') }}
-    name: "Build (wasm_parser)"
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U21va2UgdGVzdCAocHBjNjRsZSk=') }}
+    name: "Smoke test (ppc64le)"
     outputs:
       data: ${{ steps.run.outputs.DATA }}
       pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
@@ -1291,7 +1113,7 @@ jobs:
       - name: Docker setup
         uses: ./.github/actions/docker_setup
         with:
-          test_name: "Build (wasm_parser)"
+          test_name: "Smoke test (ppc64le)"
 
       - name: Prepare env script
         run: |
@@ -1310,11 +1132,18 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_PPC64LE_BIN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_PPC64LE_BIN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
           . ./ci/tmp/praktika_setup_env.sh
-          PYTHONUNBUFFERED=1 python3 -m praktika run 'Build (wasm_parser)' --workflow "MasterCI" --ci --timestamp
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Smoke test (ppc64le)' --workflow "MasterCI" --ci --timestamp
 
   unit_tests_amd_debug:
     runs-on: [self-hosted, altinity-on-demand, altinity-builder, 64g]
@@ -1760,7 +1589,7 @@ jobs:
           PYTHONUNBUFFERED=1 python3 -m praktika run 'Docker keeper image' --workflow "MasterCI" --ci --timestamp
 
   install_packages_amd_release_deb:
-    runs-on: [self-hosted, altinity-on-demand, altinity-style-checker]
+    runs-on: [self-hosted, altinity-on-demand, altinity-func-tester]
     needs:
     - build_amd_release
     - config_workflow
@@ -1809,7 +1638,7 @@ jobs:
           PYTHONUNBUFFERED=1 python3 -m praktika run 'Install packages (amd_release, deb)' --workflow "MasterCI" --ci --timestamp
 
   install_packages_amd_release_rpm:
-    runs-on: [self-hosted, altinity-on-demand, altinity-style-checker]
+    runs-on: [self-hosted, altinity-on-demand, altinity-func-tester]
     needs:
     - build_amd_release
     - config_workflow
@@ -1858,7 +1687,7 @@ jobs:
           PYTHONUNBUFFERED=1 python3 -m praktika run 'Install packages (amd_release, rpm)' --workflow "MasterCI" --ci --timestamp
 
   install_packages_amd_release_tgz:
-    runs-on: [self-hosted, altinity-on-demand, altinity-style-checker]
+    runs-on: [self-hosted, altinity-on-demand, altinity-func-tester]
     needs:
     - build_amd_release
     - config_workflow
@@ -1907,7 +1736,7 @@ jobs:
           PYTHONUNBUFFERED=1 python3 -m praktika run 'Install packages (amd_release, tgz)' --workflow "MasterCI" --ci --timestamp
 
   install_packages_arm_release_deb:
-    runs-on: [self-hosted, altinity-on-demand, altinity-style-checker-aarch64]
+    runs-on: [self-hosted, altinity-on-demand, altinity-func-tester-aarch64]
     needs:
     - build_arm_release
     - config_workflow
@@ -1956,7 +1785,7 @@ jobs:
           PYTHONUNBUFFERED=1 python3 -m praktika run 'Install packages (arm_release, deb)' --workflow "MasterCI" --ci --timestamp
 
   install_packages_arm_release_rpm:
-    runs-on: [self-hosted, altinity-on-demand, altinity-style-checker-aarch64]
+    runs-on: [self-hosted, altinity-on-demand, altinity-func-tester-aarch64]
     needs:
     - build_arm_release
     - config_workflow
@@ -2005,7 +1834,7 @@ jobs:
           PYTHONUNBUFFERED=1 python3 -m praktika run 'Install packages (arm_release, rpm)' --workflow "MasterCI" --ci --timestamp
 
   install_packages_arm_release_tgz:
-    runs-on: [self-hosted, altinity-on-demand, altinity-style-checker-aarch64]
+    runs-on: [self-hosted, altinity-on-demand, altinity-func-tester-aarch64]
     needs:
     - build_arm_release
     - config_workflow
@@ -2152,7 +1981,7 @@ jobs:
           PYTHONUNBUFFERED=1 python3 -m praktika run 'Sign release (arm_release)' --workflow "MasterCI" --ci --timestamp
 
   compatibility_check_amd_release:
-    runs-on: [self-hosted, altinity-on-demand, altinity-style-checker]
+    runs-on: [self-hosted, altinity-on-demand, altinity-func-tester]
     needs:
     - build_amd_release
     - config_workflow
@@ -2201,7 +2030,7 @@ jobs:
           PYTHONUNBUFFERED=1 python3 -m praktika run 'Compatibility check (amd_release)' --workflow "MasterCI" --ci --timestamp
 
   compatibility_check_arm_release:
-    runs-on: [self-hosted, altinity-on-demand, altinity-style-checker-aarch64]
+    runs-on: [self-hosted, altinity-on-demand, altinity-func-tester-aarch64]
     needs:
     - build_arm_release
     - config_workflow
@@ -2537,6 +2366,13 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_AMD_DEBUG_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_DEBUG_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
@@ -2586,13 +2422,20 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_AMD_DEBUG_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_DEBUG_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
           . ./ci/tmp/praktika_setup_env.sh
           PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (amd_debug, sequential)' --workflow "MasterCI" --ci --timestamp
 
-  stateless_tests_amd_tsan_parallel:
+  stateless_tests_amd_tsan_parallel_1_4:
     runs-on: [self-hosted, altinity-on-demand, altinity-builder, 64g]
     needs:
     - build_amd_tsan
@@ -2600,8 +2443,8 @@ jobs:
     - dockers_build_amd
     - dockers_build_arm
     - dockers_build_multiplatform_manifest
-    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhbWRfdHNhbiwgcGFyYWxsZWwp') }}
-    name: "Stateless tests (amd_tsan, parallel)"
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhbWRfdHNhbiwgcGFyYWxsZWwsIDEvNCk=') }}
+    name: "Stateless tests (amd_tsan, parallel, 1/4)"
     outputs:
       data: ${{ steps.run.outputs.DATA }}
       pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
@@ -2616,7 +2459,7 @@ jobs:
       - name: Docker setup
         uses: ./.github/actions/docker_setup
         with:
-          test_name: "Stateless tests (amd_tsan, parallel)"
+          test_name: "Stateless tests (amd_tsan, parallel, 1/4)"
 
       - name: Prepare env script
         run: |
@@ -2635,11 +2478,186 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_AMD_TSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_TSAN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
           . ./ci/tmp/praktika_setup_env.sh
-          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (amd_tsan, parallel)' --workflow "MasterCI" --ci --timestamp
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (amd_tsan, parallel, 1/4)' --workflow "MasterCI" --ci --timestamp
+
+  stateless_tests_amd_tsan_parallel_2_4:
+    runs-on: [self-hosted, altinity-on-demand, altinity-builder, 64g]
+    needs:
+    - build_amd_tsan
+    - config_workflow
+    - dockers_build_amd
+    - dockers_build_arm
+    - dockers_build_multiplatform_manifest
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhbWRfdHNhbiwgcGFyYWxsZWwsIDIvNCk=') }}
+    name: "Stateless tests (amd_tsan, parallel, 2/4)"
+    outputs:
+      data: ${{ steps.run.outputs.DATA }}
+      pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Setup
+        uses: ./.github/actions/runner_setup
+      - name: Docker setup
+        uses: ./.github/actions/docker_setup
+        with:
+          test_name: "Stateless tests (amd_tsan, parallel, 2/4)"
+
+      - name: Prepare env script
+        run: |
+          rm -rf ./ci/tmp
+          mkdir -p ./ci/tmp
+          cat > ./ci/tmp/praktika_setup_env.sh << 'ENV_SETUP_SCRIPT_EOF'
+          export PYTHONPATH=.:./ci
+          cat > ./ci/tmp/workflow_inputs.json << 'EOF'
+          ${{ toJson(inputs) }}
+          EOF
+          cat > ./ci/tmp/workflow_job.json << 'EOF'
+          ${{ toJson(job) }}
+          EOF
+          cat > ./ci/tmp/workflow_status.json << 'EOF'
+          ${{ toJson(needs) }}
+          EOF
+          ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_AMD_TSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_TSAN_GH
+          path: ./ci/tmp
+
+      - name: Run
+        id: run
+        run: |
+          . ./ci/tmp/praktika_setup_env.sh
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (amd_tsan, parallel, 2/4)' --workflow "MasterCI" --ci --timestamp
+
+  stateless_tests_amd_tsan_parallel_3_4:
+    runs-on: [self-hosted, altinity-on-demand, altinity-builder, 64g]
+    needs:
+    - build_amd_tsan
+    - config_workflow
+    - dockers_build_amd
+    - dockers_build_arm
+    - dockers_build_multiplatform_manifest
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhbWRfdHNhbiwgcGFyYWxsZWwsIDMvNCk=') }}
+    name: "Stateless tests (amd_tsan, parallel, 3/4)"
+    outputs:
+      data: ${{ steps.run.outputs.DATA }}
+      pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Setup
+        uses: ./.github/actions/runner_setup
+      - name: Docker setup
+        uses: ./.github/actions/docker_setup
+        with:
+          test_name: "Stateless tests (amd_tsan, parallel, 3/4)"
+
+      - name: Prepare env script
+        run: |
+          rm -rf ./ci/tmp
+          mkdir -p ./ci/tmp
+          cat > ./ci/tmp/praktika_setup_env.sh << 'ENV_SETUP_SCRIPT_EOF'
+          export PYTHONPATH=.:./ci
+          cat > ./ci/tmp/workflow_inputs.json << 'EOF'
+          ${{ toJson(inputs) }}
+          EOF
+          cat > ./ci/tmp/workflow_job.json << 'EOF'
+          ${{ toJson(job) }}
+          EOF
+          cat > ./ci/tmp/workflow_status.json << 'EOF'
+          ${{ toJson(needs) }}
+          EOF
+          ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_AMD_TSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_TSAN_GH
+          path: ./ci/tmp
+
+      - name: Run
+        id: run
+        run: |
+          . ./ci/tmp/praktika_setup_env.sh
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (amd_tsan, parallel, 3/4)' --workflow "MasterCI" --ci --timestamp
+
+  stateless_tests_amd_tsan_parallel_4_4:
+    runs-on: [self-hosted, altinity-on-demand, altinity-builder, 64g]
+    needs:
+    - build_amd_tsan
+    - config_workflow
+    - dockers_build_amd
+    - dockers_build_arm
+    - dockers_build_multiplatform_manifest
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhbWRfdHNhbiwgcGFyYWxsZWwsIDQvNCk=') }}
+    name: "Stateless tests (amd_tsan, parallel, 4/4)"
+    outputs:
+      data: ${{ steps.run.outputs.DATA }}
+      pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Setup
+        uses: ./.github/actions/runner_setup
+      - name: Docker setup
+        uses: ./.github/actions/docker_setup
+        with:
+          test_name: "Stateless tests (amd_tsan, parallel, 4/4)"
+
+      - name: Prepare env script
+        run: |
+          rm -rf ./ci/tmp
+          mkdir -p ./ci/tmp
+          cat > ./ci/tmp/praktika_setup_env.sh << 'ENV_SETUP_SCRIPT_EOF'
+          export PYTHONPATH=.:./ci
+          cat > ./ci/tmp/workflow_inputs.json << 'EOF'
+          ${{ toJson(inputs) }}
+          EOF
+          cat > ./ci/tmp/workflow_job.json << 'EOF'
+          ${{ toJson(job) }}
+          EOF
+          cat > ./ci/tmp/workflow_status.json << 'EOF'
+          ${{ toJson(needs) }}
+          EOF
+          ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_AMD_TSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_TSAN_GH
+          path: ./ci/tmp
+
+      - name: Run
+        id: run
+        run: |
+          . ./ci/tmp/praktika_setup_env.sh
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (amd_tsan, parallel, 4/4)' --workflow "MasterCI" --ci --timestamp
 
   stateless_tests_amd_tsan_sequential_1_2:
     runs-on: [self-hosted, altinity-on-demand, altinity-func-tester]
@@ -2683,6 +2701,13 @@ jobs:
           ${{ toJson(needs) }}
           EOF
           ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_AMD_TSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_TSAN_GH
+          path: ./ci/tmp
 
       - name: Run
         id: run
@@ -2733,13 +2758,20 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_AMD_TSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_TSAN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
           . ./ci/tmp/praktika_setup_env.sh
           PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (amd_tsan, sequential, 2/2)' --workflow "MasterCI" --ci --timestamp
 
-  stateless_tests_amd_msan_parallel_1_3:
+  stateless_tests_amd_msan_parallel_1_6:
     runs-on: [self-hosted, altinity-on-demand, altinity-builder, 64g]
     needs:
     - build_amd_msan
@@ -2747,8 +2779,8 @@ jobs:
     - dockers_build_amd
     - dockers_build_arm
     - dockers_build_multiplatform_manifest
-    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhbWRfbXNhbiwgcGFyYWxsZWwsIDEvMyk=') }}
-    name: "Stateless tests (amd_msan, parallel, 1/3)"
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhbWRfbXNhbiwgcGFyYWxsZWwsIDEvNik=') }}
+    name: "Stateless tests (amd_msan, parallel, 1/6)"
     outputs:
       data: ${{ steps.run.outputs.DATA }}
       pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
@@ -2763,7 +2795,7 @@ jobs:
       - name: Docker setup
         uses: ./.github/actions/docker_setup
         with:
-          test_name: "Stateless tests (amd_msan, parallel, 1/3)"
+          test_name: "Stateless tests (amd_msan, parallel, 1/6)"
 
       - name: Prepare env script
         run: |
@@ -2782,13 +2814,20 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_AMD_MSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_MSAN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
           . ./ci/tmp/praktika_setup_env.sh
-          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (amd_msan, parallel, 1/3)' --workflow "MasterCI" --ci --timestamp
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (amd_msan, parallel, 1/6)' --workflow "MasterCI" --ci --timestamp
 
-  stateless_tests_amd_msan_parallel_2_3:
+  stateless_tests_amd_msan_parallel_2_6:
     runs-on: [self-hosted, altinity-on-demand, altinity-builder, 64g]
     needs:
     - build_amd_msan
@@ -2796,8 +2835,8 @@ jobs:
     - dockers_build_amd
     - dockers_build_arm
     - dockers_build_multiplatform_manifest
-    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhbWRfbXNhbiwgcGFyYWxsZWwsIDIvMyk=') }}
-    name: "Stateless tests (amd_msan, parallel, 2/3)"
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhbWRfbXNhbiwgcGFyYWxsZWwsIDIvNik=') }}
+    name: "Stateless tests (amd_msan, parallel, 2/6)"
     outputs:
       data: ${{ steps.run.outputs.DATA }}
       pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
@@ -2812,7 +2851,7 @@ jobs:
       - name: Docker setup
         uses: ./.github/actions/docker_setup
         with:
-          test_name: "Stateless tests (amd_msan, parallel, 2/3)"
+          test_name: "Stateless tests (amd_msan, parallel, 2/6)"
 
       - name: Prepare env script
         run: |
@@ -2831,13 +2870,20 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_AMD_MSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_MSAN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
           . ./ci/tmp/praktika_setup_env.sh
-          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (amd_msan, parallel, 2/3)' --workflow "MasterCI" --ci --timestamp
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (amd_msan, parallel, 2/6)' --workflow "MasterCI" --ci --timestamp
 
-  stateless_tests_amd_msan_parallel_3_3:
+  stateless_tests_amd_msan_parallel_3_6:
     runs-on: [self-hosted, altinity-on-demand, altinity-builder, 64g]
     needs:
     - build_amd_msan
@@ -2845,8 +2891,8 @@ jobs:
     - dockers_build_amd
     - dockers_build_arm
     - dockers_build_multiplatform_manifest
-    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhbWRfbXNhbiwgcGFyYWxsZWwsIDMvMyk=') }}
-    name: "Stateless tests (amd_msan, parallel, 3/3)"
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhbWRfbXNhbiwgcGFyYWxsZWwsIDMvNik=') }}
+    name: "Stateless tests (amd_msan, parallel, 3/6)"
     outputs:
       data: ${{ steps.run.outputs.DATA }}
       pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
@@ -2861,7 +2907,7 @@ jobs:
       - name: Docker setup
         uses: ./.github/actions/docker_setup
         with:
-          test_name: "Stateless tests (amd_msan, parallel, 3/3)"
+          test_name: "Stateless tests (amd_msan, parallel, 3/6)"
 
       - name: Prepare env script
         run: |
@@ -2880,13 +2926,188 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_AMD_MSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_MSAN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
           . ./ci/tmp/praktika_setup_env.sh
-          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (amd_msan, parallel, 3/3)' --workflow "MasterCI" --ci --timestamp
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (amd_msan, parallel, 3/6)' --workflow "MasterCI" --ci --timestamp
 
-  stateless_tests_amd_msan_sequential_1_2:
+  stateless_tests_amd_msan_parallel_4_6:
+    runs-on: [self-hosted, altinity-on-demand, altinity-builder, 64g]
+    needs:
+    - build_amd_msan
+    - config_workflow
+    - dockers_build_amd
+    - dockers_build_arm
+    - dockers_build_multiplatform_manifest
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhbWRfbXNhbiwgcGFyYWxsZWwsIDQvNik=') }}
+    name: "Stateless tests (amd_msan, parallel, 4/6)"
+    outputs:
+      data: ${{ steps.run.outputs.DATA }}
+      pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Setup
+        uses: ./.github/actions/runner_setup
+      - name: Docker setup
+        uses: ./.github/actions/docker_setup
+        with:
+          test_name: "Stateless tests (amd_msan, parallel, 4/6)"
+
+      - name: Prepare env script
+        run: |
+          rm -rf ./ci/tmp
+          mkdir -p ./ci/tmp
+          cat > ./ci/tmp/praktika_setup_env.sh << 'ENV_SETUP_SCRIPT_EOF'
+          export PYTHONPATH=.:./ci
+          cat > ./ci/tmp/workflow_inputs.json << 'EOF'
+          ${{ toJson(inputs) }}
+          EOF
+          cat > ./ci/tmp/workflow_job.json << 'EOF'
+          ${{ toJson(job) }}
+          EOF
+          cat > ./ci/tmp/workflow_status.json << 'EOF'
+          ${{ toJson(needs) }}
+          EOF
+          ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_AMD_MSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_MSAN_GH
+          path: ./ci/tmp
+
+      - name: Run
+        id: run
+        run: |
+          . ./ci/tmp/praktika_setup_env.sh
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (amd_msan, parallel, 4/6)' --workflow "MasterCI" --ci --timestamp
+
+  stateless_tests_amd_msan_parallel_5_6:
+    runs-on: [self-hosted, altinity-on-demand, altinity-builder, 64g]
+    needs:
+    - build_amd_msan
+    - config_workflow
+    - dockers_build_amd
+    - dockers_build_arm
+    - dockers_build_multiplatform_manifest
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhbWRfbXNhbiwgcGFyYWxsZWwsIDUvNik=') }}
+    name: "Stateless tests (amd_msan, parallel, 5/6)"
+    outputs:
+      data: ${{ steps.run.outputs.DATA }}
+      pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Setup
+        uses: ./.github/actions/runner_setup
+      - name: Docker setup
+        uses: ./.github/actions/docker_setup
+        with:
+          test_name: "Stateless tests (amd_msan, parallel, 5/6)"
+
+      - name: Prepare env script
+        run: |
+          rm -rf ./ci/tmp
+          mkdir -p ./ci/tmp
+          cat > ./ci/tmp/praktika_setup_env.sh << 'ENV_SETUP_SCRIPT_EOF'
+          export PYTHONPATH=.:./ci
+          cat > ./ci/tmp/workflow_inputs.json << 'EOF'
+          ${{ toJson(inputs) }}
+          EOF
+          cat > ./ci/tmp/workflow_job.json << 'EOF'
+          ${{ toJson(job) }}
+          EOF
+          cat > ./ci/tmp/workflow_status.json << 'EOF'
+          ${{ toJson(needs) }}
+          EOF
+          ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_AMD_MSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_MSAN_GH
+          path: ./ci/tmp
+
+      - name: Run
+        id: run
+        run: |
+          . ./ci/tmp/praktika_setup_env.sh
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (amd_msan, parallel, 5/6)' --workflow "MasterCI" --ci --timestamp
+
+  stateless_tests_amd_msan_parallel_6_6:
+    runs-on: [self-hosted, altinity-on-demand, altinity-builder, 64g]
+    needs:
+    - build_amd_msan
+    - config_workflow
+    - dockers_build_amd
+    - dockers_build_arm
+    - dockers_build_multiplatform_manifest
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhbWRfbXNhbiwgcGFyYWxsZWwsIDYvNik=') }}
+    name: "Stateless tests (amd_msan, parallel, 6/6)"
+    outputs:
+      data: ${{ steps.run.outputs.DATA }}
+      pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Setup
+        uses: ./.github/actions/runner_setup
+      - name: Docker setup
+        uses: ./.github/actions/docker_setup
+        with:
+          test_name: "Stateless tests (amd_msan, parallel, 6/6)"
+
+      - name: Prepare env script
+        run: |
+          rm -rf ./ci/tmp
+          mkdir -p ./ci/tmp
+          cat > ./ci/tmp/praktika_setup_env.sh << 'ENV_SETUP_SCRIPT_EOF'
+          export PYTHONPATH=.:./ci
+          cat > ./ci/tmp/workflow_inputs.json << 'EOF'
+          ${{ toJson(inputs) }}
+          EOF
+          cat > ./ci/tmp/workflow_job.json << 'EOF'
+          ${{ toJson(job) }}
+          EOF
+          cat > ./ci/tmp/workflow_status.json << 'EOF'
+          ${{ toJson(needs) }}
+          EOF
+          ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_AMD_MSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_MSAN_GH
+          path: ./ci/tmp
+
+      - name: Run
+        id: run
+        run: |
+          . ./ci/tmp/praktika_setup_env.sh
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (amd_msan, parallel, 6/6)' --workflow "MasterCI" --ci --timestamp
+
+  stateless_tests_amd_msan_sequential_1_4:
     runs-on: [self-hosted, altinity-on-demand, altinity-func-tester, 32g]
     needs:
     - build_amd_msan
@@ -2894,8 +3115,8 @@ jobs:
     - dockers_build_amd
     - dockers_build_arm
     - dockers_build_multiplatform_manifest
-    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhbWRfbXNhbiwgc2VxdWVudGlhbCwgMS8yKQ==') }}
-    name: "Stateless tests (amd_msan, sequential, 1/2)"
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhbWRfbXNhbiwgc2VxdWVudGlhbCwgMS80KQ==') }}
+    name: "Stateless tests (amd_msan, sequential, 1/4)"
     outputs:
       data: ${{ steps.run.outputs.DATA }}
       pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
@@ -2910,7 +3131,7 @@ jobs:
       - name: Docker setup
         uses: ./.github/actions/docker_setup
         with:
-          test_name: "Stateless tests (amd_msan, sequential, 1/2)"
+          test_name: "Stateless tests (amd_msan, sequential, 1/4)"
 
       - name: Prepare env script
         run: |
@@ -2929,13 +3150,20 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_AMD_MSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_MSAN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
           . ./ci/tmp/praktika_setup_env.sh
-          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (amd_msan, sequential, 1/2)' --workflow "MasterCI" --ci --timestamp
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (amd_msan, sequential, 1/4)' --workflow "MasterCI" --ci --timestamp
 
-  stateless_tests_amd_msan_sequential_2_2:
+  stateless_tests_amd_msan_sequential_2_4:
     runs-on: [self-hosted, altinity-on-demand, altinity-func-tester, 32g]
     needs:
     - build_amd_msan
@@ -2943,8 +3171,8 @@ jobs:
     - dockers_build_amd
     - dockers_build_arm
     - dockers_build_multiplatform_manifest
-    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhbWRfbXNhbiwgc2VxdWVudGlhbCwgMi8yKQ==') }}
-    name: "Stateless tests (amd_msan, sequential, 2/2)"
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhbWRfbXNhbiwgc2VxdWVudGlhbCwgMi80KQ==') }}
+    name: "Stateless tests (amd_msan, sequential, 2/4)"
     outputs:
       data: ${{ steps.run.outputs.DATA }}
       pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
@@ -2959,7 +3187,7 @@ jobs:
       - name: Docker setup
         uses: ./.github/actions/docker_setup
         with:
-          test_name: "Stateless tests (amd_msan, sequential, 2/2)"
+          test_name: "Stateless tests (amd_msan, sequential, 2/4)"
 
       - name: Prepare env script
         run: |
@@ -2978,11 +3206,130 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_AMD_MSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_MSAN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
           . ./ci/tmp/praktika_setup_env.sh
-          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (amd_msan, sequential, 2/2)' --workflow "MasterCI" --ci --timestamp
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (amd_msan, sequential, 2/4)' --workflow "MasterCI" --ci --timestamp
+
+  stateless_tests_amd_msan_sequential_3_4:
+    runs-on: [self-hosted, altinity-on-demand, altinity-func-tester, 32g]
+    needs:
+    - build_amd_msan
+    - config_workflow
+    - dockers_build_amd
+    - dockers_build_arm
+    - dockers_build_multiplatform_manifest
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhbWRfbXNhbiwgc2VxdWVudGlhbCwgMy80KQ==') }}
+    name: "Stateless tests (amd_msan, sequential, 3/4)"
+    outputs:
+      data: ${{ steps.run.outputs.DATA }}
+      pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Setup
+        uses: ./.github/actions/runner_setup
+      - name: Docker setup
+        uses: ./.github/actions/docker_setup
+        with:
+          test_name: "Stateless tests (amd_msan, sequential, 3/4)"
+
+      - name: Prepare env script
+        run: |
+          rm -rf ./ci/tmp
+          mkdir -p ./ci/tmp
+          cat > ./ci/tmp/praktika_setup_env.sh << 'ENV_SETUP_SCRIPT_EOF'
+          export PYTHONPATH=.:./ci
+          cat > ./ci/tmp/workflow_inputs.json << 'EOF'
+          ${{ toJson(inputs) }}
+          EOF
+          cat > ./ci/tmp/workflow_job.json << 'EOF'
+          ${{ toJson(job) }}
+          EOF
+          cat > ./ci/tmp/workflow_status.json << 'EOF'
+          ${{ toJson(needs) }}
+          EOF
+          ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_AMD_MSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_MSAN_GH
+          path: ./ci/tmp
+
+      - name: Run
+        id: run
+        run: |
+          . ./ci/tmp/praktika_setup_env.sh
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (amd_msan, sequential, 3/4)' --workflow "MasterCI" --ci --timestamp
+
+  stateless_tests_amd_msan_sequential_4_4:
+    runs-on: [self-hosted, altinity-on-demand, altinity-func-tester, 32g]
+    needs:
+    - build_amd_msan
+    - config_workflow
+    - dockers_build_amd
+    - dockers_build_arm
+    - dockers_build_multiplatform_manifest
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhbWRfbXNhbiwgc2VxdWVudGlhbCwgNC80KQ==') }}
+    name: "Stateless tests (amd_msan, sequential, 4/4)"
+    outputs:
+      data: ${{ steps.run.outputs.DATA }}
+      pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Setup
+        uses: ./.github/actions/runner_setup
+      - name: Docker setup
+        uses: ./.github/actions/docker_setup
+        with:
+          test_name: "Stateless tests (amd_msan, sequential, 4/4)"
+
+      - name: Prepare env script
+        run: |
+          rm -rf ./ci/tmp
+          mkdir -p ./ci/tmp
+          cat > ./ci/tmp/praktika_setup_env.sh << 'ENV_SETUP_SCRIPT_EOF'
+          export PYTHONPATH=.:./ci
+          cat > ./ci/tmp/workflow_inputs.json << 'EOF'
+          ${{ toJson(inputs) }}
+          EOF
+          cat > ./ci/tmp/workflow_job.json << 'EOF'
+          ${{ toJson(job) }}
+          EOF
+          cat > ./ci/tmp/workflow_status.json << 'EOF'
+          ${{ toJson(needs) }}
+          EOF
+          ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_AMD_MSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_MSAN_GH
+          path: ./ci/tmp
+
+      - name: Run
+        id: run
+        run: |
+          . ./ci/tmp/praktika_setup_env.sh
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (amd_msan, sequential, 4/4)' --workflow "MasterCI" --ci --timestamp
 
   stateless_tests_amd_debug_distributed_plan_s3_storage_parallel:
     runs-on: [self-hosted, altinity-on-demand, altinity-func-tester, 16c]
@@ -3026,6 +3373,13 @@ jobs:
           ${{ toJson(needs) }}
           EOF
           ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_AMD_DEBUG_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_DEBUG_GH
+          path: ./ci/tmp
 
       - name: Run
         id: run
@@ -3076,6 +3430,13 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_AMD_DEBUG_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_DEBUG_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
@@ -3124,6 +3485,13 @@ jobs:
           ${{ toJson(needs) }}
           EOF
           ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_AMD_TSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_TSAN_GH
+          path: ./ci/tmp
 
       - name: Run
         id: run
@@ -3174,6 +3542,13 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_AMD_TSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_TSAN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
@@ -3222,6 +3597,13 @@ jobs:
           ${{ toJson(needs) }}
           EOF
           ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_AMD_TSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_TSAN_GH
+          path: ./ci/tmp
 
       - name: Run
         id: run
@@ -3272,6 +3654,13 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_AMD_TSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_TSAN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
@@ -3320,6 +3709,13 @@ jobs:
           ${{ toJson(needs) }}
           EOF
           ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_AMD_TSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_TSAN_GH
+          path: ./ci/tmp
 
       - name: Run
         id: run
@@ -3664,6 +4060,13 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_ARM_BIN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_ARM_BIN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
@@ -3712,6 +4115,13 @@ jobs:
           ${{ toJson(needs) }}
           EOF
           ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_ARM_BIN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_ARM_BIN_GH
+          path: ./ci/tmp
 
       - name: Run
         id: run
@@ -3762,6 +4172,13 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_ARM_BIN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_ARM_BIN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
@@ -3810,6 +4227,13 @@ jobs:
           ${{ toJson(needs) }}
           EOF
           ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_AMD_DEBUG_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_DEBUG_GH
+          path: ./ci/tmp
 
       - name: Run
         id: run
@@ -3860,6 +4284,13 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_AMD_DEBUG_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_DEBUG_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
@@ -3908,6 +4339,13 @@ jobs:
           ${{ toJson(needs) }}
           EOF
           ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_ARM_BIN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_ARM_BIN_GH
+          path: ./ci/tmp
 
       - name: Run
         id: run
@@ -3958,6 +4396,13 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_ARM_BIN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_ARM_BIN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
@@ -4006,6 +4451,13 @@ jobs:
           ${{ toJson(needs) }}
           EOF
           ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_ARM_BIN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_ARM_BIN_GH
+          path: ./ci/tmp
 
       - name: Run
         id: run
@@ -4056,13 +4508,20 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_ARM_BIN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_ARM_BIN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
           . ./ci/tmp/praktika_setup_env.sh
           PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (arm_binary, ParallelReplicas, plan-based, s3 storage, sequential)' --workflow "MasterCI" --ci --timestamp
 
-  stateless_tests_arm_asan_ubsan_azure_parallel:
+  stateless_tests_arm_asan_ubsan_azure_parallel_1_8:
     runs-on: [self-hosted, altinity-on-demand, altinity-func-tester-aarch64, 16c]
     needs:
     - build_arm_asan_ubsan
@@ -4070,8 +4529,8 @@ jobs:
     - dockers_build_amd
     - dockers_build_arm
     - dockers_build_multiplatform_manifest
-    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhcm1fYXNhbl91YnNhbiwgYXp1cmUsIHBhcmFsbGVsKQ==') }}
-    name: "Stateless tests (arm_asan_ubsan, azure, parallel)"
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhcm1fYXNhbl91YnNhbiwgYXp1cmUsIHBhcmFsbGVsLCAxLzgp') }}
+    name: "Stateless tests (arm_asan_ubsan, azure, parallel, 1/8)"
     outputs:
       data: ${{ steps.run.outputs.DATA }}
       pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
@@ -4086,7 +4545,7 @@ jobs:
       - name: Docker setup
         uses: ./.github/actions/docker_setup
         with:
-          test_name: "Stateless tests (arm_asan_ubsan, azure, parallel)"
+          test_name: "Stateless tests (arm_asan_ubsan, azure, parallel, 1/8)"
 
       - name: Prepare env script
         run: |
@@ -4105,11 +4564,410 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_ARM_ASAN_UBSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_ARM_ASAN_UBSAN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
           . ./ci/tmp/praktika_setup_env.sh
-          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (arm_asan_ubsan, azure, parallel)' --workflow "MasterCI" --ci --timestamp
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (arm_asan_ubsan, azure, parallel, 1/8)' --workflow "MasterCI" --ci --timestamp
+
+  stateless_tests_arm_asan_ubsan_azure_parallel_2_8:
+    runs-on: [self-hosted, altinity-on-demand, altinity-func-tester-aarch64, 16c]
+    needs:
+    - build_arm_asan_ubsan
+    - config_workflow
+    - dockers_build_amd
+    - dockers_build_arm
+    - dockers_build_multiplatform_manifest
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhcm1fYXNhbl91YnNhbiwgYXp1cmUsIHBhcmFsbGVsLCAyLzgp') }}
+    name: "Stateless tests (arm_asan_ubsan, azure, parallel, 2/8)"
+    outputs:
+      data: ${{ steps.run.outputs.DATA }}
+      pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Setup
+        uses: ./.github/actions/runner_setup
+      - name: Docker setup
+        uses: ./.github/actions/docker_setup
+        with:
+          test_name: "Stateless tests (arm_asan_ubsan, azure, parallel, 2/8)"
+
+      - name: Prepare env script
+        run: |
+          rm -rf ./ci/tmp
+          mkdir -p ./ci/tmp
+          cat > ./ci/tmp/praktika_setup_env.sh << 'ENV_SETUP_SCRIPT_EOF'
+          export PYTHONPATH=.:./ci
+          cat > ./ci/tmp/workflow_inputs.json << 'EOF'
+          ${{ toJson(inputs) }}
+          EOF
+          cat > ./ci/tmp/workflow_job.json << 'EOF'
+          ${{ toJson(job) }}
+          EOF
+          cat > ./ci/tmp/workflow_status.json << 'EOF'
+          ${{ toJson(needs) }}
+          EOF
+          ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_ARM_ASAN_UBSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_ARM_ASAN_UBSAN_GH
+          path: ./ci/tmp
+
+      - name: Run
+        id: run
+        run: |
+          . ./ci/tmp/praktika_setup_env.sh
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (arm_asan_ubsan, azure, parallel, 2/8)' --workflow "MasterCI" --ci --timestamp
+
+  stateless_tests_arm_asan_ubsan_azure_parallel_3_8:
+    runs-on: [self-hosted, altinity-on-demand, altinity-func-tester-aarch64, 16c]
+    needs:
+    - build_arm_asan_ubsan
+    - config_workflow
+    - dockers_build_amd
+    - dockers_build_arm
+    - dockers_build_multiplatform_manifest
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhcm1fYXNhbl91YnNhbiwgYXp1cmUsIHBhcmFsbGVsLCAzLzgp') }}
+    name: "Stateless tests (arm_asan_ubsan, azure, parallel, 3/8)"
+    outputs:
+      data: ${{ steps.run.outputs.DATA }}
+      pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Setup
+        uses: ./.github/actions/runner_setup
+      - name: Docker setup
+        uses: ./.github/actions/docker_setup
+        with:
+          test_name: "Stateless tests (arm_asan_ubsan, azure, parallel, 3/8)"
+
+      - name: Prepare env script
+        run: |
+          rm -rf ./ci/tmp
+          mkdir -p ./ci/tmp
+          cat > ./ci/tmp/praktika_setup_env.sh << 'ENV_SETUP_SCRIPT_EOF'
+          export PYTHONPATH=.:./ci
+          cat > ./ci/tmp/workflow_inputs.json << 'EOF'
+          ${{ toJson(inputs) }}
+          EOF
+          cat > ./ci/tmp/workflow_job.json << 'EOF'
+          ${{ toJson(job) }}
+          EOF
+          cat > ./ci/tmp/workflow_status.json << 'EOF'
+          ${{ toJson(needs) }}
+          EOF
+          ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_ARM_ASAN_UBSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_ARM_ASAN_UBSAN_GH
+          path: ./ci/tmp
+
+      - name: Run
+        id: run
+        run: |
+          . ./ci/tmp/praktika_setup_env.sh
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (arm_asan_ubsan, azure, parallel, 3/8)' --workflow "MasterCI" --ci --timestamp
+
+  stateless_tests_arm_asan_ubsan_azure_parallel_4_8:
+    runs-on: [self-hosted, altinity-on-demand, altinity-func-tester-aarch64, 16c]
+    needs:
+    - build_arm_asan_ubsan
+    - config_workflow
+    - dockers_build_amd
+    - dockers_build_arm
+    - dockers_build_multiplatform_manifest
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhcm1fYXNhbl91YnNhbiwgYXp1cmUsIHBhcmFsbGVsLCA0Lzgp') }}
+    name: "Stateless tests (arm_asan_ubsan, azure, parallel, 4/8)"
+    outputs:
+      data: ${{ steps.run.outputs.DATA }}
+      pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Setup
+        uses: ./.github/actions/runner_setup
+      - name: Docker setup
+        uses: ./.github/actions/docker_setup
+        with:
+          test_name: "Stateless tests (arm_asan_ubsan, azure, parallel, 4/8)"
+
+      - name: Prepare env script
+        run: |
+          rm -rf ./ci/tmp
+          mkdir -p ./ci/tmp
+          cat > ./ci/tmp/praktika_setup_env.sh << 'ENV_SETUP_SCRIPT_EOF'
+          export PYTHONPATH=.:./ci
+          cat > ./ci/tmp/workflow_inputs.json << 'EOF'
+          ${{ toJson(inputs) }}
+          EOF
+          cat > ./ci/tmp/workflow_job.json << 'EOF'
+          ${{ toJson(job) }}
+          EOF
+          cat > ./ci/tmp/workflow_status.json << 'EOF'
+          ${{ toJson(needs) }}
+          EOF
+          ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_ARM_ASAN_UBSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_ARM_ASAN_UBSAN_GH
+          path: ./ci/tmp
+
+      - name: Run
+        id: run
+        run: |
+          . ./ci/tmp/praktika_setup_env.sh
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (arm_asan_ubsan, azure, parallel, 4/8)' --workflow "MasterCI" --ci --timestamp
+
+  stateless_tests_arm_asan_ubsan_azure_parallel_5_8:
+    runs-on: [self-hosted, altinity-on-demand, altinity-func-tester-aarch64, 16c]
+    needs:
+    - build_arm_asan_ubsan
+    - config_workflow
+    - dockers_build_amd
+    - dockers_build_arm
+    - dockers_build_multiplatform_manifest
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhcm1fYXNhbl91YnNhbiwgYXp1cmUsIHBhcmFsbGVsLCA1Lzgp') }}
+    name: "Stateless tests (arm_asan_ubsan, azure, parallel, 5/8)"
+    outputs:
+      data: ${{ steps.run.outputs.DATA }}
+      pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Setup
+        uses: ./.github/actions/runner_setup
+      - name: Docker setup
+        uses: ./.github/actions/docker_setup
+        with:
+          test_name: "Stateless tests (arm_asan_ubsan, azure, parallel, 5/8)"
+
+      - name: Prepare env script
+        run: |
+          rm -rf ./ci/tmp
+          mkdir -p ./ci/tmp
+          cat > ./ci/tmp/praktika_setup_env.sh << 'ENV_SETUP_SCRIPT_EOF'
+          export PYTHONPATH=.:./ci
+          cat > ./ci/tmp/workflow_inputs.json << 'EOF'
+          ${{ toJson(inputs) }}
+          EOF
+          cat > ./ci/tmp/workflow_job.json << 'EOF'
+          ${{ toJson(job) }}
+          EOF
+          cat > ./ci/tmp/workflow_status.json << 'EOF'
+          ${{ toJson(needs) }}
+          EOF
+          ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_ARM_ASAN_UBSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_ARM_ASAN_UBSAN_GH
+          path: ./ci/tmp
+
+      - name: Run
+        id: run
+        run: |
+          . ./ci/tmp/praktika_setup_env.sh
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (arm_asan_ubsan, azure, parallel, 5/8)' --workflow "MasterCI" --ci --timestamp
+
+  stateless_tests_arm_asan_ubsan_azure_parallel_6_8:
+    runs-on: [self-hosted, altinity-on-demand, altinity-func-tester-aarch64, 16c]
+    needs:
+    - build_arm_asan_ubsan
+    - config_workflow
+    - dockers_build_amd
+    - dockers_build_arm
+    - dockers_build_multiplatform_manifest
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhcm1fYXNhbl91YnNhbiwgYXp1cmUsIHBhcmFsbGVsLCA2Lzgp') }}
+    name: "Stateless tests (arm_asan_ubsan, azure, parallel, 6/8)"
+    outputs:
+      data: ${{ steps.run.outputs.DATA }}
+      pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Setup
+        uses: ./.github/actions/runner_setup
+      - name: Docker setup
+        uses: ./.github/actions/docker_setup
+        with:
+          test_name: "Stateless tests (arm_asan_ubsan, azure, parallel, 6/8)"
+
+      - name: Prepare env script
+        run: |
+          rm -rf ./ci/tmp
+          mkdir -p ./ci/tmp
+          cat > ./ci/tmp/praktika_setup_env.sh << 'ENV_SETUP_SCRIPT_EOF'
+          export PYTHONPATH=.:./ci
+          cat > ./ci/tmp/workflow_inputs.json << 'EOF'
+          ${{ toJson(inputs) }}
+          EOF
+          cat > ./ci/tmp/workflow_job.json << 'EOF'
+          ${{ toJson(job) }}
+          EOF
+          cat > ./ci/tmp/workflow_status.json << 'EOF'
+          ${{ toJson(needs) }}
+          EOF
+          ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_ARM_ASAN_UBSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_ARM_ASAN_UBSAN_GH
+          path: ./ci/tmp
+
+      - name: Run
+        id: run
+        run: |
+          . ./ci/tmp/praktika_setup_env.sh
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (arm_asan_ubsan, azure, parallel, 6/8)' --workflow "MasterCI" --ci --timestamp
+
+  stateless_tests_arm_asan_ubsan_azure_parallel_7_8:
+    runs-on: [self-hosted, altinity-on-demand, altinity-func-tester-aarch64, 16c]
+    needs:
+    - build_arm_asan_ubsan
+    - config_workflow
+    - dockers_build_amd
+    - dockers_build_arm
+    - dockers_build_multiplatform_manifest
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhcm1fYXNhbl91YnNhbiwgYXp1cmUsIHBhcmFsbGVsLCA3Lzgp') }}
+    name: "Stateless tests (arm_asan_ubsan, azure, parallel, 7/8)"
+    outputs:
+      data: ${{ steps.run.outputs.DATA }}
+      pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Setup
+        uses: ./.github/actions/runner_setup
+      - name: Docker setup
+        uses: ./.github/actions/docker_setup
+        with:
+          test_name: "Stateless tests (arm_asan_ubsan, azure, parallel, 7/8)"
+
+      - name: Prepare env script
+        run: |
+          rm -rf ./ci/tmp
+          mkdir -p ./ci/tmp
+          cat > ./ci/tmp/praktika_setup_env.sh << 'ENV_SETUP_SCRIPT_EOF'
+          export PYTHONPATH=.:./ci
+          cat > ./ci/tmp/workflow_inputs.json << 'EOF'
+          ${{ toJson(inputs) }}
+          EOF
+          cat > ./ci/tmp/workflow_job.json << 'EOF'
+          ${{ toJson(job) }}
+          EOF
+          cat > ./ci/tmp/workflow_status.json << 'EOF'
+          ${{ toJson(needs) }}
+          EOF
+          ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_ARM_ASAN_UBSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_ARM_ASAN_UBSAN_GH
+          path: ./ci/tmp
+
+      - name: Run
+        id: run
+        run: |
+          . ./ci/tmp/praktika_setup_env.sh
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (arm_asan_ubsan, azure, parallel, 7/8)' --workflow "MasterCI" --ci --timestamp
+
+  stateless_tests_arm_asan_ubsan_azure_parallel_8_8:
+    runs-on: [self-hosted, altinity-on-demand, altinity-func-tester-aarch64, 16c]
+    needs:
+    - build_arm_asan_ubsan
+    - config_workflow
+    - dockers_build_amd
+    - dockers_build_arm
+    - dockers_build_multiplatform_manifest
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'U3RhdGVsZXNzIHRlc3RzIChhcm1fYXNhbl91YnNhbiwgYXp1cmUsIHBhcmFsbGVsLCA4Lzgp') }}
+    name: "Stateless tests (arm_asan_ubsan, azure, parallel, 8/8)"
+    outputs:
+      data: ${{ steps.run.outputs.DATA }}
+      pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Setup
+        uses: ./.github/actions/runner_setup
+      - name: Docker setup
+        uses: ./.github/actions/docker_setup
+        with:
+          test_name: "Stateless tests (arm_asan_ubsan, azure, parallel, 8/8)"
+
+      - name: Prepare env script
+        run: |
+          rm -rf ./ci/tmp
+          mkdir -p ./ci/tmp
+          cat > ./ci/tmp/praktika_setup_env.sh << 'ENV_SETUP_SCRIPT_EOF'
+          export PYTHONPATH=.:./ci
+          cat > ./ci/tmp/workflow_inputs.json << 'EOF'
+          ${{ toJson(inputs) }}
+          EOF
+          cat > ./ci/tmp/workflow_job.json << 'EOF'
+          ${{ toJson(job) }}
+          EOF
+          cat > ./ci/tmp/workflow_status.json << 'EOF'
+          ${{ toJson(needs) }}
+          EOF
+          ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_ARM_ASAN_UBSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_ARM_ASAN_UBSAN_GH
+          path: ./ci/tmp
+
+      - name: Run
+        id: run
+        run: |
+          . ./ci/tmp/praktika_setup_env.sh
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Stateless tests (arm_asan_ubsan, azure, parallel, 8/8)' --workflow "MasterCI" --ci --timestamp
 
   stateless_tests_arm_asan_ubsan_azure_sequential_1_2:
     runs-on: [self-hosted, altinity-on-demand, altinity-func-tester-aarch64, 32g]
@@ -4153,6 +5011,13 @@ jobs:
           ${{ toJson(needs) }}
           EOF
           ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_ARM_ASAN_UBSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_ARM_ASAN_UBSAN_GH
+          path: ./ci/tmp
 
       - name: Run
         id: run
@@ -4203,6 +5068,13 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_ARM_ASAN_UBSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_ARM_ASAN_UBSAN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
@@ -4251,6 +5123,13 @@ jobs:
           ${{ toJson(needs) }}
           EOF
           ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_AMD_ASAN_UBSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_ASAN_UBSAN_GH
+          path: ./ci/tmp
 
       - name: Run
         id: run
@@ -4301,6 +5180,13 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_AMD_ASAN_UBSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_ASAN_UBSAN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
@@ -4349,6 +5235,13 @@ jobs:
           ${{ toJson(needs) }}
           EOF
           ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_AMD_ASAN_UBSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_ASAN_UBSAN_GH
+          path: ./ci/tmp
 
       - name: Run
         id: run
@@ -4399,6 +5292,13 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_AMD_ASAN_UBSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_ASAN_UBSAN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
@@ -4447,6 +5347,13 @@ jobs:
           ${{ toJson(needs) }}
           EOF
           ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_AMD_ASAN_UBSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_ASAN_UBSAN_GH
+          path: ./ci/tmp
 
       - name: Run
         id: run
@@ -4497,6 +5404,13 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_AMD_ASAN_UBSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_ASAN_UBSAN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
@@ -4545,6 +5459,13 @@ jobs:
           ${{ toJson(needs) }}
           EOF
           ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_AMD_ASAN_UBSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_ASAN_UBSAN_GH
+          path: ./ci/tmp
 
       - name: Run
         id: run
@@ -4595,6 +5516,13 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_AMD_ASAN_UBSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_ASAN_UBSAN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
@@ -4643,6 +5571,13 @@ jobs:
           ${{ toJson(needs) }}
           EOF
           ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_ARM_BIN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_ARM_BIN_GH
+          path: ./ci/tmp
 
       - name: Run
         id: run
@@ -4693,6 +5628,13 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_ARM_BIN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_ARM_BIN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
@@ -4741,6 +5683,13 @@ jobs:
           ${{ toJson(needs) }}
           EOF
           ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_ARM_BIN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_ARM_BIN_GH
+          path: ./ci/tmp
 
       - name: Run
         id: run
@@ -4791,6 +5740,13 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_ARM_BIN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_ARM_BIN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
@@ -4839,6 +5795,13 @@ jobs:
           ${{ toJson(needs) }}
           EOF
           ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_AMD_TSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_TSAN_GH
+          path: ./ci/tmp
 
       - name: Run
         id: run
@@ -4889,6 +5852,13 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_AMD_TSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_TSAN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
@@ -4937,6 +5907,13 @@ jobs:
           ${{ toJson(needs) }}
           EOF
           ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_AMD_TSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_TSAN_GH
+          path: ./ci/tmp
 
       - name: Run
         id: run
@@ -4987,6 +5964,13 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_AMD_TSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_TSAN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
@@ -5035,6 +6019,13 @@ jobs:
           ${{ toJson(needs) }}
           EOF
           ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_AMD_TSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_TSAN_GH
+          path: ./ci/tmp
 
       - name: Run
         id: run
@@ -5085,6 +6076,13 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_AMD_TSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_TSAN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
@@ -5133,6 +6131,13 @@ jobs:
           ${{ toJson(needs) }}
           EOF
           ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_AMD_TSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_TSAN_GH
+          path: ./ci/tmp
 
       - name: Run
         id: run
@@ -5183,13 +6188,20 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_AMD_TSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_TSAN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
           . ./ci/tmp/praktika_setup_env.sh
           PYTHONUNBUFFERED=1 python3 -m praktika run 'Integration tests (amd_tsan, 8/8)' --workflow "MasterCI" --ci --timestamp
 
-  integration_tests_amd_msan_1_8:
+  integration_tests_amd_msan_1_10:
     runs-on: [self-hosted, altinity-on-demand, altinity-func-tester, 16c]
     needs:
     - build_amd_msan
@@ -5197,8 +6209,8 @@ jobs:
     - dockers_build_amd
     - dockers_build_arm
     - dockers_build_multiplatform_manifest
-    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'SW50ZWdyYXRpb24gdGVzdHMgKGFtZF9tc2FuLCAxLzgp') }}
-    name: "Integration tests (amd_msan, 1/8)"
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'SW50ZWdyYXRpb24gdGVzdHMgKGFtZF9tc2FuLCAxLzEwKQ==') }}
+    name: "Integration tests (amd_msan, 1/10)"
     outputs:
       data: ${{ steps.run.outputs.DATA }}
       pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
@@ -5213,7 +6225,7 @@ jobs:
       - name: Docker setup
         uses: ./.github/actions/docker_setup
         with:
-          test_name: "Integration tests (amd_msan, 1/8)"
+          test_name: "Integration tests (amd_msan, 1/10)"
 
       - name: Prepare env script
         run: |
@@ -5232,13 +6244,20 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_AMD_MSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_MSAN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
           . ./ci/tmp/praktika_setup_env.sh
-          PYTHONUNBUFFERED=1 python3 -m praktika run 'Integration tests (amd_msan, 1/8)' --workflow "MasterCI" --ci --timestamp
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Integration tests (amd_msan, 1/10)' --workflow "MasterCI" --ci --timestamp
 
-  integration_tests_amd_msan_2_8:
+  integration_tests_amd_msan_2_10:
     runs-on: [self-hosted, altinity-on-demand, altinity-func-tester, 16c]
     needs:
     - build_amd_msan
@@ -5246,8 +6265,8 @@ jobs:
     - dockers_build_amd
     - dockers_build_arm
     - dockers_build_multiplatform_manifest
-    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'SW50ZWdyYXRpb24gdGVzdHMgKGFtZF9tc2FuLCAyLzgp') }}
-    name: "Integration tests (amd_msan, 2/8)"
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'SW50ZWdyYXRpb24gdGVzdHMgKGFtZF9tc2FuLCAyLzEwKQ==') }}
+    name: "Integration tests (amd_msan, 2/10)"
     outputs:
       data: ${{ steps.run.outputs.DATA }}
       pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
@@ -5262,7 +6281,7 @@ jobs:
       - name: Docker setup
         uses: ./.github/actions/docker_setup
         with:
-          test_name: "Integration tests (amd_msan, 2/8)"
+          test_name: "Integration tests (amd_msan, 2/10)"
 
       - name: Prepare env script
         run: |
@@ -5281,13 +6300,20 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_AMD_MSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_MSAN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
           . ./ci/tmp/praktika_setup_env.sh
-          PYTHONUNBUFFERED=1 python3 -m praktika run 'Integration tests (amd_msan, 2/8)' --workflow "MasterCI" --ci --timestamp
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Integration tests (amd_msan, 2/10)' --workflow "MasterCI" --ci --timestamp
 
-  integration_tests_amd_msan_3_8:
+  integration_tests_amd_msan_3_10:
     runs-on: [self-hosted, altinity-on-demand, altinity-func-tester, 16c]
     needs:
     - build_amd_msan
@@ -5295,8 +6321,8 @@ jobs:
     - dockers_build_amd
     - dockers_build_arm
     - dockers_build_multiplatform_manifest
-    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'SW50ZWdyYXRpb24gdGVzdHMgKGFtZF9tc2FuLCAzLzgp') }}
-    name: "Integration tests (amd_msan, 3/8)"
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'SW50ZWdyYXRpb24gdGVzdHMgKGFtZF9tc2FuLCAzLzEwKQ==') }}
+    name: "Integration tests (amd_msan, 3/10)"
     outputs:
       data: ${{ steps.run.outputs.DATA }}
       pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
@@ -5311,7 +6337,7 @@ jobs:
       - name: Docker setup
         uses: ./.github/actions/docker_setup
         with:
-          test_name: "Integration tests (amd_msan, 3/8)"
+          test_name: "Integration tests (amd_msan, 3/10)"
 
       - name: Prepare env script
         run: |
@@ -5330,13 +6356,20 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_AMD_MSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_MSAN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
           . ./ci/tmp/praktika_setup_env.sh
-          PYTHONUNBUFFERED=1 python3 -m praktika run 'Integration tests (amd_msan, 3/8)' --workflow "MasterCI" --ci --timestamp
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Integration tests (amd_msan, 3/10)' --workflow "MasterCI" --ci --timestamp
 
-  integration_tests_amd_msan_4_8:
+  integration_tests_amd_msan_4_10:
     runs-on: [self-hosted, altinity-on-demand, altinity-func-tester, 16c]
     needs:
     - build_amd_msan
@@ -5344,8 +6377,8 @@ jobs:
     - dockers_build_amd
     - dockers_build_arm
     - dockers_build_multiplatform_manifest
-    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'SW50ZWdyYXRpb24gdGVzdHMgKGFtZF9tc2FuLCA0Lzgp') }}
-    name: "Integration tests (amd_msan, 4/8)"
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'SW50ZWdyYXRpb24gdGVzdHMgKGFtZF9tc2FuLCA0LzEwKQ==') }}
+    name: "Integration tests (amd_msan, 4/10)"
     outputs:
       data: ${{ steps.run.outputs.DATA }}
       pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
@@ -5360,7 +6393,7 @@ jobs:
       - name: Docker setup
         uses: ./.github/actions/docker_setup
         with:
-          test_name: "Integration tests (amd_msan, 4/8)"
+          test_name: "Integration tests (amd_msan, 4/10)"
 
       - name: Prepare env script
         run: |
@@ -5379,13 +6412,20 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_AMD_MSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_MSAN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
           . ./ci/tmp/praktika_setup_env.sh
-          PYTHONUNBUFFERED=1 python3 -m praktika run 'Integration tests (amd_msan, 4/8)' --workflow "MasterCI" --ci --timestamp
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Integration tests (amd_msan, 4/10)' --workflow "MasterCI" --ci --timestamp
 
-  integration_tests_amd_msan_5_8:
+  integration_tests_amd_msan_5_10:
     runs-on: [self-hosted, altinity-on-demand, altinity-func-tester, 16c]
     needs:
     - build_amd_msan
@@ -5393,8 +6433,8 @@ jobs:
     - dockers_build_amd
     - dockers_build_arm
     - dockers_build_multiplatform_manifest
-    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'SW50ZWdyYXRpb24gdGVzdHMgKGFtZF9tc2FuLCA1Lzgp') }}
-    name: "Integration tests (amd_msan, 5/8)"
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'SW50ZWdyYXRpb24gdGVzdHMgKGFtZF9tc2FuLCA1LzEwKQ==') }}
+    name: "Integration tests (amd_msan, 5/10)"
     outputs:
       data: ${{ steps.run.outputs.DATA }}
       pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
@@ -5409,7 +6449,7 @@ jobs:
       - name: Docker setup
         uses: ./.github/actions/docker_setup
         with:
-          test_name: "Integration tests (amd_msan, 5/8)"
+          test_name: "Integration tests (amd_msan, 5/10)"
 
       - name: Prepare env script
         run: |
@@ -5428,13 +6468,20 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_AMD_MSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_MSAN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
           . ./ci/tmp/praktika_setup_env.sh
-          PYTHONUNBUFFERED=1 python3 -m praktika run 'Integration tests (amd_msan, 5/8)' --workflow "MasterCI" --ci --timestamp
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Integration tests (amd_msan, 5/10)' --workflow "MasterCI" --ci --timestamp
 
-  integration_tests_amd_msan_6_8:
+  integration_tests_amd_msan_6_10:
     runs-on: [self-hosted, altinity-on-demand, altinity-func-tester, 16c]
     needs:
     - build_amd_msan
@@ -5442,8 +6489,8 @@ jobs:
     - dockers_build_amd
     - dockers_build_arm
     - dockers_build_multiplatform_manifest
-    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'SW50ZWdyYXRpb24gdGVzdHMgKGFtZF9tc2FuLCA2Lzgp') }}
-    name: "Integration tests (amd_msan, 6/8)"
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'SW50ZWdyYXRpb24gdGVzdHMgKGFtZF9tc2FuLCA2LzEwKQ==') }}
+    name: "Integration tests (amd_msan, 6/10)"
     outputs:
       data: ${{ steps.run.outputs.DATA }}
       pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
@@ -5458,7 +6505,7 @@ jobs:
       - name: Docker setup
         uses: ./.github/actions/docker_setup
         with:
-          test_name: "Integration tests (amd_msan, 6/8)"
+          test_name: "Integration tests (amd_msan, 6/10)"
 
       - name: Prepare env script
         run: |
@@ -5477,13 +6524,20 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_AMD_MSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_MSAN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
           . ./ci/tmp/praktika_setup_env.sh
-          PYTHONUNBUFFERED=1 python3 -m praktika run 'Integration tests (amd_msan, 6/8)' --workflow "MasterCI" --ci --timestamp
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Integration tests (amd_msan, 6/10)' --workflow "MasterCI" --ci --timestamp
 
-  integration_tests_amd_msan_7_8:
+  integration_tests_amd_msan_7_10:
     runs-on: [self-hosted, altinity-on-demand, altinity-func-tester, 16c]
     needs:
     - build_amd_msan
@@ -5491,8 +6545,8 @@ jobs:
     - dockers_build_amd
     - dockers_build_arm
     - dockers_build_multiplatform_manifest
-    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'SW50ZWdyYXRpb24gdGVzdHMgKGFtZF9tc2FuLCA3Lzgp') }}
-    name: "Integration tests (amd_msan, 7/8)"
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'SW50ZWdyYXRpb24gdGVzdHMgKGFtZF9tc2FuLCA3LzEwKQ==') }}
+    name: "Integration tests (amd_msan, 7/10)"
     outputs:
       data: ${{ steps.run.outputs.DATA }}
       pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
@@ -5507,7 +6561,7 @@ jobs:
       - name: Docker setup
         uses: ./.github/actions/docker_setup
         with:
-          test_name: "Integration tests (amd_msan, 7/8)"
+          test_name: "Integration tests (amd_msan, 7/10)"
 
       - name: Prepare env script
         run: |
@@ -5526,13 +6580,20 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_AMD_MSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_MSAN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
           . ./ci/tmp/praktika_setup_env.sh
-          PYTHONUNBUFFERED=1 python3 -m praktika run 'Integration tests (amd_msan, 7/8)' --workflow "MasterCI" --ci --timestamp
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Integration tests (amd_msan, 7/10)' --workflow "MasterCI" --ci --timestamp
 
-  integration_tests_amd_msan_8_8:
+  integration_tests_amd_msan_8_10:
     runs-on: [self-hosted, altinity-on-demand, altinity-func-tester, 16c]
     needs:
     - build_amd_msan
@@ -5540,8 +6601,8 @@ jobs:
     - dockers_build_amd
     - dockers_build_arm
     - dockers_build_multiplatform_manifest
-    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'SW50ZWdyYXRpb24gdGVzdHMgKGFtZF9tc2FuLCA4Lzgp') }}
-    name: "Integration tests (amd_msan, 8/8)"
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'SW50ZWdyYXRpb24gdGVzdHMgKGFtZF9tc2FuLCA4LzEwKQ==') }}
+    name: "Integration tests (amd_msan, 8/10)"
     outputs:
       data: ${{ steps.run.outputs.DATA }}
       pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
@@ -5556,7 +6617,7 @@ jobs:
       - name: Docker setup
         uses: ./.github/actions/docker_setup
         with:
-          test_name: "Integration tests (amd_msan, 8/8)"
+          test_name: "Integration tests (amd_msan, 8/10)"
 
       - name: Prepare env script
         run: |
@@ -5575,11 +6636,130 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_AMD_MSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_MSAN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
           . ./ci/tmp/praktika_setup_env.sh
-          PYTHONUNBUFFERED=1 python3 -m praktika run 'Integration tests (amd_msan, 8/8)' --workflow "MasterCI" --ci --timestamp
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Integration tests (amd_msan, 8/10)' --workflow "MasterCI" --ci --timestamp
+
+  integration_tests_amd_msan_9_10:
+    runs-on: [self-hosted, altinity-on-demand, altinity-func-tester, 16c]
+    needs:
+    - build_amd_msan
+    - config_workflow
+    - dockers_build_amd
+    - dockers_build_arm
+    - dockers_build_multiplatform_manifest
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'SW50ZWdyYXRpb24gdGVzdHMgKGFtZF9tc2FuLCA5LzEwKQ==') }}
+    name: "Integration tests (amd_msan, 9/10)"
+    outputs:
+      data: ${{ steps.run.outputs.DATA }}
+      pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Setup
+        uses: ./.github/actions/runner_setup
+      - name: Docker setup
+        uses: ./.github/actions/docker_setup
+        with:
+          test_name: "Integration tests (amd_msan, 9/10)"
+
+      - name: Prepare env script
+        run: |
+          rm -rf ./ci/tmp
+          mkdir -p ./ci/tmp
+          cat > ./ci/tmp/praktika_setup_env.sh << 'ENV_SETUP_SCRIPT_EOF'
+          export PYTHONPATH=.:./ci
+          cat > ./ci/tmp/workflow_inputs.json << 'EOF'
+          ${{ toJson(inputs) }}
+          EOF
+          cat > ./ci/tmp/workflow_job.json << 'EOF'
+          ${{ toJson(job) }}
+          EOF
+          cat > ./ci/tmp/workflow_status.json << 'EOF'
+          ${{ toJson(needs) }}
+          EOF
+          ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_AMD_MSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_MSAN_GH
+          path: ./ci/tmp
+
+      - name: Run
+        id: run
+        run: |
+          . ./ci/tmp/praktika_setup_env.sh
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Integration tests (amd_msan, 9/10)' --workflow "MasterCI" --ci --timestamp
+
+  integration_tests_amd_msan_10_10:
+    runs-on: [self-hosted, altinity-on-demand, altinity-func-tester, 16c]
+    needs:
+    - build_amd_msan
+    - config_workflow
+    - dockers_build_amd
+    - dockers_build_arm
+    - dockers_build_multiplatform_manifest
+    if: ${{ !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.cache_success_base64, 'SW50ZWdyYXRpb24gdGVzdHMgKGFtZF9tc2FuLCAxMC8xMCk=') }}
+    name: "Integration tests (amd_msan, 10/10)"
+    outputs:
+      data: ${{ steps.run.outputs.DATA }}
+      pipeline_status: ${{ steps.run.outputs.pipeline_status || 'undefined' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Setup
+        uses: ./.github/actions/runner_setup
+      - name: Docker setup
+        uses: ./.github/actions/docker_setup
+        with:
+          test_name: "Integration tests (amd_msan, 10/10)"
+
+      - name: Prepare env script
+        run: |
+          rm -rf ./ci/tmp
+          mkdir -p ./ci/tmp
+          cat > ./ci/tmp/praktika_setup_env.sh << 'ENV_SETUP_SCRIPT_EOF'
+          export PYTHONPATH=.:./ci
+          cat > ./ci/tmp/workflow_inputs.json << 'EOF'
+          ${{ toJson(inputs) }}
+          EOF
+          cat > ./ci/tmp/workflow_job.json << 'EOF'
+          ${{ toJson(job) }}
+          EOF
+          cat > ./ci/tmp/workflow_status.json << 'EOF'
+          ${{ toJson(needs) }}
+          EOF
+          ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_AMD_MSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_MSAN_GH
+          path: ./ci/tmp
+
+      - name: Run
+        id: run
+        run: |
+          . ./ci/tmp/praktika_setup_env.sh
+          PYTHONUNBUFFERED=1 python3 -m praktika run 'Integration tests (amd_msan, 10/10)' --workflow "MasterCI" --ci --timestamp
 
   integration_tests_arm_binary_1_5:
     runs-on: [self-hosted, altinity-on-demand, altinity-func-tester-aarch64, 16c]
@@ -5623,6 +6803,13 @@ jobs:
           ${{ toJson(needs) }}
           EOF
           ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_ARM_BIN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_ARM_BIN_GH
+          path: ./ci/tmp
 
       - name: Run
         id: run
@@ -5673,6 +6860,13 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_ARM_BIN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_ARM_BIN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
@@ -5721,6 +6915,13 @@ jobs:
           ${{ toJson(needs) }}
           EOF
           ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_ARM_BIN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_ARM_BIN_GH
+          path: ./ci/tmp
 
       - name: Run
         id: run
@@ -5771,6 +6972,13 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_ARM_BIN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_ARM_BIN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
@@ -5819,6 +7027,13 @@ jobs:
           ${{ toJson(needs) }}
           EOF
           ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_ARM_BIN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_ARM_BIN_GH
+          path: ./ci/tmp
 
       - name: Run
         id: run
@@ -6457,6 +7672,13 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_AMD_DEBUG_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_DEBUG_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
@@ -6505,6 +7727,13 @@ jobs:
           ${{ toJson(needs) }}
           EOF
           ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_ARM_ASAN_UBSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_ARM_ASAN_UBSAN_GH
+          path: ./ci/tmp
 
       - name: Run
         id: run
@@ -6555,6 +7784,13 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_AMD_TSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_TSAN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
@@ -6603,6 +7839,13 @@ jobs:
           ${{ toJson(needs) }}
           EOF
           ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_AMD_MSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_MSAN_GH
+          path: ./ci/tmp
 
       - name: Run
         id: run
@@ -6702,6 +7945,13 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_AMD_DEBUG_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_DEBUG_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
@@ -6750,6 +8000,13 @@ jobs:
           ${{ toJson(needs) }}
           EOF
           ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_ARM_ASAN_UBSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_ARM_ASAN_UBSAN_GH
+          path: ./ci/tmp
 
       - name: Run
         id: run
@@ -6800,6 +8057,13 @@ jobs:
           EOF
           ENV_SETUP_SCRIPT_EOF
 
+      - name: Download artifact CH_AMD_TSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_TSAN_GH
+          path: ./ci/tmp
+
       - name: Run
         id: run
         run: |
@@ -6848,6 +8112,13 @@ jobs:
           ${{ toJson(needs) }}
           EOF
           ENV_SETUP_SCRIPT_EOF
+
+      - name: Download artifact CH_AMD_MSAN_GH
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: CH_AMD_MSAN_GH
+          path: ./ci/tmp
 
       - name: Run
         id: run
@@ -7022,13 +8293,8 @@ jobs:
     - build_arm_debug
     - build_arm_msan
     - build_arm_release
-    - build_arm_tidy_1_4
-    - build_arm_tidy_2_4
-    - build_arm_tidy_3_4
-    - build_arm_tidy_4_4
     - build_arm_tsan
     - build_ppc64le
-    - build_wasm_parser
     - compatibility_check_amd_release
     - compatibility_check_arm_release
     - config_workflow
@@ -7051,14 +8317,16 @@ jobs:
     - integration_tests_amd_asan_ubsan_db_disk_6_8
     - integration_tests_amd_asan_ubsan_db_disk_7_8
     - integration_tests_amd_asan_ubsan_db_disk_8_8
-    - integration_tests_amd_msan_1_8
-    - integration_tests_amd_msan_2_8
-    - integration_tests_amd_msan_3_8
-    - integration_tests_amd_msan_4_8
-    - integration_tests_amd_msan_5_8
-    - integration_tests_amd_msan_6_8
-    - integration_tests_amd_msan_7_8
-    - integration_tests_amd_msan_8_8
+    - integration_tests_amd_msan_10_10
+    - integration_tests_amd_msan_1_10
+    - integration_tests_amd_msan_2_10
+    - integration_tests_amd_msan_3_10
+    - integration_tests_amd_msan_4_10
+    - integration_tests_amd_msan_5_10
+    - integration_tests_amd_msan_6_10
+    - integration_tests_amd_msan_7_10
+    - integration_tests_amd_msan_8_10
+    - integration_tests_amd_msan_9_10
     - integration_tests_amd_tsan_1_8
     - integration_tests_amd_tsan_2_8
     - integration_tests_amd_tsan_3_8
@@ -7082,6 +8350,7 @@ jobs:
     - la_casa_del_dolor_arm_asan_ubsan
     - sign_release_amd_release
     - sign_release_arm_release
+    - smoke_test_ppc64le
     - sqllogic_test
     - sqlstorm_test
     - sqltest
@@ -7096,16 +8365,24 @@ jobs:
     - stateless_tests_amd_debug_parallelreplicas_s3_storage_parallel
     - stateless_tests_amd_debug_parallelreplicas_s3_storage_sequential
     - stateless_tests_amd_debug_sequential
-    - stateless_tests_amd_msan_parallel_1_3
-    - stateless_tests_amd_msan_parallel_2_3
-    - stateless_tests_amd_msan_parallel_3_3
-    - stateless_tests_amd_msan_sequential_1_2
-    - stateless_tests_amd_msan_sequential_2_2
+    - stateless_tests_amd_msan_parallel_1_6
+    - stateless_tests_amd_msan_parallel_2_6
+    - stateless_tests_amd_msan_parallel_3_6
+    - stateless_tests_amd_msan_parallel_4_6
+    - stateless_tests_amd_msan_parallel_5_6
+    - stateless_tests_amd_msan_parallel_6_6
+    - stateless_tests_amd_msan_sequential_1_4
+    - stateless_tests_amd_msan_sequential_2_4
+    - stateless_tests_amd_msan_sequential_3_4
+    - stateless_tests_amd_msan_sequential_4_4
     - stateless_tests_amd_release_parallel_1_2
     - stateless_tests_amd_release_parallel_2_2
     - stateless_tests_amd_release_sequential_1_2
     - stateless_tests_amd_release_sequential_2_2
-    - stateless_tests_amd_tsan_parallel
+    - stateless_tests_amd_tsan_parallel_1_4
+    - stateless_tests_amd_tsan_parallel_2_4
+    - stateless_tests_amd_tsan_parallel_3_4
+    - stateless_tests_amd_tsan_parallel_4_4
     - stateless_tests_amd_tsan_s3_storage_parallel_1_3
     - stateless_tests_amd_tsan_s3_storage_parallel_2_3
     - stateless_tests_amd_tsan_s3_storage_parallel_3_3
@@ -7113,7 +8390,14 @@ jobs:
     - stateless_tests_amd_tsan_s3_storage_sequential_2_2
     - stateless_tests_amd_tsan_sequential_1_2
     - stateless_tests_amd_tsan_sequential_2_2
-    - stateless_tests_arm_asan_ubsan_azure_parallel
+    - stateless_tests_arm_asan_ubsan_azure_parallel_1_8
+    - stateless_tests_arm_asan_ubsan_azure_parallel_2_8
+    - stateless_tests_arm_asan_ubsan_azure_parallel_3_8
+    - stateless_tests_arm_asan_ubsan_azure_parallel_4_8
+    - stateless_tests_arm_asan_ubsan_azure_parallel_5_8
+    - stateless_tests_arm_asan_ubsan_azure_parallel_6_8
+    - stateless_tests_arm_asan_ubsan_azure_parallel_7_8
+    - stateless_tests_arm_asan_ubsan_azure_parallel_8_8
     - stateless_tests_arm_asan_ubsan_azure_sequential_1_2
     - stateless_tests_arm_asan_ubsan_azure_sequential_2_2
     - stateless_tests_arm_binary_asyncinsert_s3_storage_parallel
@@ -7243,10 +8527,6 @@ jobs:
       - dockers_build_amd
       - dockers_build_arm
       - dockers_build_multiplatform_manifest
-      - build_arm_tidy_1_4
-      - build_arm_tidy_2_4
-      - build_arm_tidy_3_4
-      - build_arm_tidy_4_4
       - build_amd_debug
       - build_amd_asan_ubsan
       - build_amd_binary
@@ -7261,7 +8541,7 @@ jobs:
       - build_amd_release
       - build_arm_release
       - build_ppc64le
-      - build_wasm_parser
+      - smoke_test_ppc64le
       - unit_tests_amd_debug
       - unit_tests_asan_ubsan
       - unit_tests_tsan
@@ -7288,14 +8568,22 @@ jobs:
       - stateless_tests_amd_asan_ubsan_db_disk_distributed_plan_sequential_3_3
       - stateless_tests_amd_debug_parallel
       - stateless_tests_amd_debug_sequential
-      - stateless_tests_amd_tsan_parallel
+      - stateless_tests_amd_tsan_parallel_1_4
+      - stateless_tests_amd_tsan_parallel_2_4
+      - stateless_tests_amd_tsan_parallel_3_4
+      - stateless_tests_amd_tsan_parallel_4_4
       - stateless_tests_amd_tsan_sequential_1_2
       - stateless_tests_amd_tsan_sequential_2_2
-      - stateless_tests_amd_msan_parallel_1_3
-      - stateless_tests_amd_msan_parallel_2_3
-      - stateless_tests_amd_msan_parallel_3_3
-      - stateless_tests_amd_msan_sequential_1_2
-      - stateless_tests_amd_msan_sequential_2_2
+      - stateless_tests_amd_msan_parallel_1_6
+      - stateless_tests_amd_msan_parallel_2_6
+      - stateless_tests_amd_msan_parallel_3_6
+      - stateless_tests_amd_msan_parallel_4_6
+      - stateless_tests_amd_msan_parallel_5_6
+      - stateless_tests_amd_msan_parallel_6_6
+      - stateless_tests_amd_msan_sequential_1_4
+      - stateless_tests_amd_msan_sequential_2_4
+      - stateless_tests_amd_msan_sequential_3_4
+      - stateless_tests_amd_msan_sequential_4_4
       - stateless_tests_amd_debug_distributed_plan_s3_storage_parallel
       - stateless_tests_amd_debug_distributed_plan_s3_storage_sequential
       - stateless_tests_amd_tsan_s3_storage_parallel_1_3
@@ -7318,7 +8606,14 @@ jobs:
       - stateless_tests_arm_binary_asyncinsert_s3_storage_sequential
       - stateless_tests_arm_binary_parallelreplicas_plan_based_s3_storage_parallel
       - stateless_tests_arm_binary_parallelreplicas_plan_based_s3_storage_sequential
-      - stateless_tests_arm_asan_ubsan_azure_parallel
+      - stateless_tests_arm_asan_ubsan_azure_parallel_1_8
+      - stateless_tests_arm_asan_ubsan_azure_parallel_2_8
+      - stateless_tests_arm_asan_ubsan_azure_parallel_3_8
+      - stateless_tests_arm_asan_ubsan_azure_parallel_4_8
+      - stateless_tests_arm_asan_ubsan_azure_parallel_5_8
+      - stateless_tests_arm_asan_ubsan_azure_parallel_6_8
+      - stateless_tests_arm_asan_ubsan_azure_parallel_7_8
+      - stateless_tests_arm_asan_ubsan_azure_parallel_8_8
       - stateless_tests_arm_asan_ubsan_azure_sequential_1_2
       - stateless_tests_arm_asan_ubsan_azure_sequential_2_2
       - integration_tests_amd_asan_ubsan_db_disk_1_8
@@ -7341,14 +8636,16 @@ jobs:
       - integration_tests_amd_tsan_6_8
       - integration_tests_amd_tsan_7_8
       - integration_tests_amd_tsan_8_8
-      - integration_tests_amd_msan_1_8
-      - integration_tests_amd_msan_2_8
-      - integration_tests_amd_msan_3_8
-      - integration_tests_amd_msan_4_8
-      - integration_tests_amd_msan_5_8
-      - integration_tests_amd_msan_6_8
-      - integration_tests_amd_msan_7_8
-      - integration_tests_amd_msan_8_8
+      - integration_tests_amd_msan_1_10
+      - integration_tests_amd_msan_2_10
+      - integration_tests_amd_msan_3_10
+      - integration_tests_amd_msan_4_10
+      - integration_tests_amd_msan_5_10
+      - integration_tests_amd_msan_6_10
+      - integration_tests_amd_msan_7_10
+      - integration_tests_amd_msan_8_10
+      - integration_tests_amd_msan_9_10
+      - integration_tests_amd_msan_10_10
       - integration_tests_arm_binary_1_5
       - integration_tests_arm_binary_2_5
       - integration_tests_arm_binary_3_5
