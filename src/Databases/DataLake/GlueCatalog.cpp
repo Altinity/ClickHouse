@@ -81,11 +81,13 @@ namespace DB::ErrorCodes
 namespace DB::FailPoints
 {
     extern const char check_database_datalake_negative[];
+    extern const char iceberg_glue_update_table_fail[];
 }
 
 namespace DB::Setting
 {
     extern const SettingsBool allow_experimental_geo_types_in_iceberg;
+    extern const SettingsBool allow_aggregate_function_states_in_open_formats;
     extern const SettingsUInt64 s3_max_connections;
     extern const SettingsUInt64 s3_max_redirects;
     extern const SettingsUInt64 s3_retry_attempts;
@@ -723,7 +725,10 @@ bool GlueCatalog::tryGetTableMetadata(
                     auto metadata_object = getOrFetchMetadataObject(client, table_specific_properties->iceberg_metadata_file_location, result);
                     const bool allow_geo_parser
                         = getContext()->getSettingsRef()[DB::Setting::allow_experimental_geo_types_in_iceberg].value;
-                    auto schema_processor = DB::Iceberg::IcebergSchemaProcessor(context_, allow_geo_parser);
+                    auto schema_processor = DB::Iceberg::IcebergSchemaProcessor(
+                        context_,
+                        allow_geo_parser,
+                        context_->getSettingsRef()[DB::Setting::allow_aggregate_function_states_in_open_formats].value);
                     auto id = DB::IcebergMetadata::parseTableSchema(metadata_object, schema_processor, context_, log);
                     auto parsed_schema = schema_processor.getClickHouseTableSchemaById(id);
                     if (parsed_schema)
@@ -1269,6 +1274,9 @@ bool GlueCatalog::updateTableInGlue(
 
     request.SetTableInput(table_input);
 
+    /// Simulates Glue rejecting the update with `CONCURRENT_MODIFICATION` or `VERSION_MISMATCH`, without applying it.
+    fiu_do_on(DB::FailPoints::iceberg_glue_update_table_fail, { return false; });
+
     /// Optimistic concurrency: when a VersionId is supplied, Glue rejects the
     /// update if the table has been modified since that version was read. It is only sound together
     /// with a check of `metadata_location` made on the same read (see `updateMetadataIfCurrent`).
@@ -1341,6 +1349,7 @@ bool GlueCatalog::updateSchema(
     Int32 /*previous_schema_id*/,
     Int32 /*new_last_column_id*/,
     Poco::JSON::Object::Ptr /*metadata*/,
+    Poco::JSON::Object::Ptr /*previous_properties*/,
     const DB::ForwardedAuthTokenPtr & auth_token) const
 {
     std::vector<Aws::Glue::Model::Column> columns;

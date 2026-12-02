@@ -13,12 +13,15 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/ContentAddressedMetadataStorage.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/ContentAddressedTransaction.h>
+#include "cas_killable_query.h"
 #include "cas_test_helpers.h"
 #include "config.h"
 #if USE_AWS_S3
 #include <IO/S3Common.h>
 #endif
 
+#include <Common/ThreadStatus.h>
+#include <Common/tests/gtest_global_context.h>
 #include <Poco/Exception.h>
 #include <base/scope_guard.h>
 #include <algorithm>
@@ -1208,6 +1211,71 @@ TEST(CASFsckAuthority, CheckpointBaseTransportFailureIsUnchecked)
 }
 #endif
 
+/// A query's stored cause with the `CORRUPTED_DATA` code is no finding about the chain: a killed `SYSTEM CAS FSCK`
+/// whose base read fails with it leaves the namespace unchecked instead of reporting `ChainBroken`.
+TEST(CASFsckAuthority, StoredCorruptedDataIsNotChainBroken)
+{
+    class StoredCauseOnGetBackend final : public InMemoryBackend
+    {
+    public:
+        String key;
+        std::function<void()> on_get;
+
+        std::optional<Raw> read(const String & requested_key, TransportAccess & access) override
+        {
+            if (requested_key == key && on_get)
+                on_get();
+            return InMemoryBackend::read(requested_key, access);
+        }
+    };
+
+    auto backend = std::make_shared<StoredCauseOnGetBackend>();
+    auto store = openPoolForTest(backend);
+    const Layout & layout = store->layout();
+    const RootNamespace ns{"00/stored_corruption@cas@"};
+    fixture::admitLive(*backend, layout, ns);
+
+    const RefTxnId base{1, 1};
+    CasRequests requests = DB::Cas::tests::openRequestsForTest(backend);
+    CasOperation op = requests.admit();
+    const NamespaceLifeId life = *CasRefCatalog::lifeIfCataloged(op, layout, ns);
+    fixture::writeRefLogRaw(*backend, layout, RefLogTxn{
+        .ns = ns.string(), .txn_id = base, .ops = {namespaceBirthOp()}, .prev_epoch_seal = std::nullopt});
+    RefTableState state;
+    applyRefLogTxn(state, RefLogTxn{
+        .ns = ns.string(), .txn_id = base, .ops = {namespaceBirthOp()}, .prev_epoch_seal = std::nullopt});
+    writeRefSnapshotRaw(*backend, layout, snapshotOf(state, ns.string()));
+    writeFsckCheckpointWithBase(*backend, layout, ns, base);
+    backend->key = layout.refSnapshotKey(life, base);
+
+    std::optional<FsckReport> report;
+    std::exception_ptr error;
+    std::thread worker([&]
+    {
+        DB::ThreadStatus thread_status;
+        DB::Cas::tests::CasKillableQuery query(getContext().context);
+        /// The store fails the base read the way the S3 client does for a killed query: with the query's cause.
+        backend->on_get = [&]
+        {
+            query.kill(std::make_exception_ptr(DB::Exception(DB::ErrorCodes::CORRUPTED_DATA, "the query's stored cause")));
+            DB::CurrentThread::checkIfNotCancelled();
+        };
+        try
+        {
+            report = runFsck(*store, /*detail=*/true);
+        }
+        catch (...)
+        {
+            error = std::current_exception();
+        }
+        backend->on_get = {};
+    });
+    worker.join();
+    ASSERT_TRUE(report.has_value()) << DB::getExceptionMessage(error, false);
+    EXPECT_EQ(report->chain_broken, 0u);
+    EXPECT_EQ(report->unchecked, 1u);
+}
+
 /// Cleanup may advance `_ckpt` after fsck sampled it and retire the old base before fsck exact-reads it.
 /// The miss is authority instability, so fsck walks again from the new `_ckpt`, which here names no base.
 /// Mutation caught: classifying `CORRUPTED_DATA` without rechecking the sampled checkpoint token.
@@ -1970,13 +2038,6 @@ ToolDeadline fsckDeadlineIn(Pool & store, std::chrono::milliseconds timeout)
     return ToolDeadline(store.openRequests(), timeout, "fsck", "raise --timeout");
 }
 
-void spinPast(const ToolDeadline & deadline)
-{
-    while (!deadline.passed())
-    {
-    }
-}
-
 /// Moves the virtual clock just past `deadline`.
 void advancePast(VirtualRetryClock & clock, const ToolDeadline & deadline)
 {
@@ -2462,9 +2523,10 @@ TEST(CASFsck, FixLoopChecksTheDeadlineBeforeEachRequest)
         f.marker(1);
         f.marker(2);
         const std::vector<String> keys{f.markerKey(1), f.markerKey(2)};
+        const auto clock = VirtualRetryClock::installOn(f.store);
         const ToolDeadline deadline = fsckDeadlineIn(*f.store, std::chrono::seconds(1));
-        /// The pool's clock is the real one, so the slow `HEAD` waits for it to pass the deadline.
-        f.backend->beforeHead(keys[slow], [&deadline] { spinPast(deadline); });
+        /// The slow `HEAD` moves the pool's virtual clock past the deadline.
+        f.backend->beforeHead(keys[slow], [clock, &deadline] { advancePast(*clock, deadline); });
         f.backend->clearJournal();
         uint64_t reported = 99;
 
@@ -5280,14 +5342,11 @@ TEST(CASFsckPartial, DeadlineReportsHeldFindingsAsUnchecked)
     const String hole = layout.refLogKey(broken_life, RefTxnId{1, 2});
     removeForFsck(*backend, hole);
 
+    const auto clock = VirtualRetryClock::installOn(store);
     const ToolDeadline deadline = fsckDeadlineIn(*store, std::chrono::seconds(2));
-    /// Runs out the clock while the first life's walk meets its hole, so the deadline fires before the
-    /// second life, after the first life's finding is held.
-    backend->armOnFirstGet(hole, [&]
-    {
-        while (!deadline.passed())
-            std::this_thread::yield();
-    });
+    /// Runs out the virtual clock while the first life's walk meets its hole, so the deadline fires
+    /// before the second life, after the first life's finding is held.
+    backend->armOnFirstGet(hole, [&] { advancePast(*clock, deadline); });
 
     const FsckReport report = runFsck(*store, /*detail=*/true, {}, deadline, /*partial_on_deadline=*/true);
     ASSERT_TRUE(report.partial);
@@ -5338,15 +5397,12 @@ TEST(CASFsckPartial, DeadlineInTheBlobLoopReportsHeldDanglingsAsUnchecked)
     const uint64_t sequence = publishCommittedTransition(*backend, layout, ns, "tbl", std::nullopt, r);
     writeFsckCheckpoint(*backend, layout, ns, RefTxnId{1, sequence});
 
+    const auto clock = VirtualRetryClock::installOn(store);
     const ToolDeadline deadline = fsckDeadlineIn(*store, std::chrono::seconds(2));
-    /// Both blobs are missing. The first is re-resolved and held; the clock runs out before the second
-    /// one's recheck, so the deadline fires inside the blob loop with one dangling held.
+    /// Both blobs are missing. The first is re-resolved and held; the virtual clock runs out before the
+    /// second one's recheck, so the deadline fires inside the blob loop with one dangling held.
     backend->blobs_prefix = layout.blobsPrefix();
-    backend->on_second_blob_head = [&]
-    {
-        while (!deadline.passed())
-            std::this_thread::yield();
-    };
+    backend->on_second_blob_head = [&] { advancePast(*clock, deadline); };
 
     const FsckReport report = runFsck(*store, /*detail=*/true, {}, deadline, /*partial_on_deadline=*/true);
     ASSERT_TRUE(report.partial);
