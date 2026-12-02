@@ -188,6 +188,8 @@ private:
         /// Notified when the hedge job is over, whatever its outcome. Needed when the primary
         /// failed and a consumer has to wait for the hedge before giving up.
         CompletionNotification hedge_done;
+        /// Set when a consumer takes data from `hedge_buf` for the first time: the hedge won, counted once.
+        std::atomic<bool> hedge_win_counted {false};
     };
 
     enum class ReadMode

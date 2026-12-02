@@ -569,9 +569,9 @@ void Prefetcher::runHedge(Task * task)
 
     if (ok)
     {
-        /// Whether the hedge actually beat the primary: the primary may be finishing right now.
-        if (task->state.load(std::memory_order_acquire) != Task::State::Done)
-            ProfileEvents::increment(ProfileEvents::ParquetPrefetcherHedgedWins);
+        /// (Whether the hedge was useful is not known yet: the primary may be finishing right now, and a
+        /// consumer that prefers its result never looks at `hedge_buf`. The win is counted in `getRangeData`,
+        /// where a consumer actually takes the hedge's data.)
         task->hedge_state.store(Task::HedgeState::Succeeded, std::memory_order_release);
         /// Wake the consumers that wait for the primary. If the primary has finished already, they
         /// are awake and prefer its result; if it fails later, they'll find the hedge result.
@@ -645,6 +645,9 @@ std::span<const char> Prefetcher::getRangeData(const PrefetchHandle & request)
     if (use_hedge)
     {
         chassert(task->hedge_buf.size() == task->length);
+        /// A win is a hedge whose data a consumer used. Once per task, however many ranges it serves.
+        if (!task->hedge_win_counted.exchange(true, std::memory_order_relaxed))
+            ProfileEvents::increment(ProfileEvents::ParquetPrefetcherHedgedWins);
         return std::span(task->hedge_buf.data() + req->task_offset, req->length);
     }
 
