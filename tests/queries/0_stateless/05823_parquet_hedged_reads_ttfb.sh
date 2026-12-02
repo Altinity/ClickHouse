@@ -17,6 +17,8 @@
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
+# shellcheck source=./05815_parquet_hedged_reads.lib
+. "$CUR_DIR"/05815_parquet_hedged_reads.lib
 
 FP="parquet_prefetcher_primary_after_first_byte_pause"
 FP_SKIPPED="parquet_prefetcher_hedge_skipped_pause"
@@ -33,82 +35,9 @@ function cleanup()
 }
 trap cleanup EXIT
 
-${CLICKHOUSE_CLIENT} -q "
-  INSERT INTO FUNCTION s3(s3_conn, filename = '${FILE}', format = Parquet)
-  SELECT
-    number AS k,
-    number % 1000 AS a,
-    cityHash64(number) AS b,
-    toString(number) AS s1,
-    toString(number * 7) AS s2
-  FROM numbers(${ROWS})
-  SETTINGS s3_truncate_on_insert = 1, output_format_parquet_row_group_size = 10000,
-           output_format_parquet_compression_method = 'none'
-"
+write_parquet_file "${FILE}" ${ROWS}
 
 failed=0
-
-function arm()
-{
-    if ! $CLICKHOUSE_CLIENT --query "SYSTEM ENABLE FAILPOINT $1"; then
-        echo "cannot arm failpoint $1"
-        failed=1
-        return 1
-    fi
-}
-
-# Waits until a thread is parked at the failpoint. `SYSTEM WAIT FAILPOINT` itself has no timeout, so it is
-# bounded here, and given up as soon as the query (`QPID`, started by start_query) is gone, or after 120
-# seconds: it must not hang the test until the test runner kills it.
-# Returns 0 when a thread is parked, 2 when the query has ended without reaching the failpoint (see
-# start_query_until_parked), 1 for any other failure (reported).
-function wait_for_pause()
-{
-    $CLICKHOUSE_CLIENT --query "SYSTEM WAIT FAILPOINT $1 PAUSE" &
-    local waiter=$!
-    local deadline=$((SECONDS + 120))
-    while kill -0 "$waiter" 2>/dev/null
-    do
-        if ! kill -0 "$QPID" 2>/dev/null
-        then
-            kill "$waiter" 2>/dev/null
-            wait "$waiter" 2>/dev/null ||:
-            return 2
-        fi
-        if [ "$SECONDS" -ge "$deadline" ]
-        then
-            kill "$waiter" 2>/dev/null
-            wait "$waiter" 2>/dev/null ||:
-            echo "failpoint $1 was not reached in 120 seconds"
-            failed=1
-            return 1
-        fi
-        sleep 0.1
-    done
-    if ! wait "$waiter"
-    then
-        echo "wait for failpoint $1 failed"
-        failed=1
-        return 1
-    fi
-}
-
-function hedged_reads_of_running_query()
-{
-    $CLICKHOUSE_CLIENT --query "SELECT sum(ProfileEvents['ParquetPrefetcherHedgedReads']) FROM system.processes WHERE query_id = '$1'"
-}
-
-# Waits until the query has read all the rows.
-function wait_for_all_rows()
-{
-    for _ in $(seq 1 300)
-    do
-        rows=$($CLICKHOUSE_CLIENT --query "SELECT sum(read_rows) FROM system.processes WHERE query_id = '$1'")
-        [ "$rows" = "$ROWS" ] && return 0
-        sleep 0.2
-    done
-    return 1
-}
 
 # Starts the query in the background. $2 is the name of the threshold setting, and $3 its value (100 ms by default).
 function start_query()
@@ -120,39 +49,6 @@ function start_query()
         FROM s3(s3_conn, filename = '${FILE}', format = Parquet, structure = 'k UInt64, a UInt32, b UInt64, s1 String, s2 String')
     " > "${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}_$1.out" 2>&1 &
     QPID=$!
-}
-
-function finish_query()
-{
-    wait "$QPID" || { echo "query $1 failed"; failed=1; }
-    cat "${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}_$1.out"
-    rm -f "${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}_$1.out"
-}
-
-# Starts the query (the arguments are the ones of start_query) and waits until it is parked at the failpoint $1.
-# A task that no IO thread has started yet is run by the consumer itself, in its own thread, which is not
-# the stalled read of the IO pool that the failpoint stands for. If the consumers win all the tasks of a query
-# (the IO pool has just started, the machine is busy), the query ends without reaching the failpoint, and
-# is started again.
-function start_query_until_parked()
-{
-    local failpoint=$1
-    shift
-    local name=$1
-    local rc
-    for _ in $(seq 1 30)
-    do
-        start_query "$@"
-        wait_for_pause "$failpoint" && return 0
-        rc=$?
-        [ "$rc" -ne 2 ] && return "$rc"
-        wait "$QPID" ||:
-    done
-    echo "failpoint $failpoint was not reached in 30 attempts, the last query said:"
-    cat "${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}_${name}.out"
-    rm -f "${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}_${name}.out"
-    failed=1
-    return 1
 }
 
 echo "-- ttfb threshold: the transfer stalls after the first byte, no hedge"

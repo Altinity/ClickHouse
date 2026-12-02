@@ -9,23 +9,14 @@
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
+# shellcheck source=./05815_parquet_hedged_reads.lib
+. "$CUR_DIR"/05815_parquet_hedged_reads.lib
 
 FILE="${CLICKHOUSE_TEST_UNIQUE_NAME}/hedged.parquet"
 Q="${CLICKHOUSE_TEST_UNIQUE_NAME}_"
 
 # Several row groups with neighbouring column chunks, so that the reader issues a number of read tasks.
-${CLICKHOUSE_CLIENT} -q "
-  INSERT INTO FUNCTION s3(s3_conn, filename = '${FILE}', format = Parquet)
-  SELECT
-    number AS k,
-    number % 1000 AS a,
-    cityHash64(number) AS b,
-    toString(number) AS s1,
-    toString(number * 7) AS s2
-  FROM numbers(40000)
-  SETTINGS s3_truncate_on_insert = 1, output_format_parquet_row_group_size = 10000,
-           output_format_parquet_compression_method = 'none'
-"
+write_parquet_file "${FILE}" 40000
 
 run()
 {
