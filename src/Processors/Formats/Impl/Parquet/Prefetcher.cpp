@@ -349,10 +349,12 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
     {
         if (!alignment_active)
             return false;
-        const size_t boundary = (earlier_start / read_alignment_stride + 1) * read_alignment_stride;
-        if (boundary >= joint_end)
+        /// The joint span [earlier_start, joint_end) crosses a multiple of the stride iff its first and
+        /// last bytes are in different windows of the grid.
+        if (earlier_start / read_alignment_stride == (joint_end - 1) / read_alignment_stride)
             return false;
-        if (read_alignment_min_bytes > 0 && boundary - earlier_start < read_alignment_min_bytes)
+        /// Distance from the start of the earlier range to the first multiple of the stride after it.
+        if (read_alignment_min_bytes > 0 && read_alignment_stride - earlier_start % read_alignment_stride < read_alignment_min_bytes)
         {
             skipped_small = true;
             return false;
