@@ -107,12 +107,12 @@ function wait_for_all_rows()
     return 1
 }
 
-# Starts the query in the background; the hedge threshold is short, so a parked read is hedged soon.
+# Starts the query in the background. The hedge threshold ($2, 50 ms by default) is short, so a parked read is hedged soon.
 function start_query()
 {
     $CLICKHOUSE_CLIENT --query_id "${Q}$1" \
         --enable_parallel_replicas 0 --use_page_cache_for_object_storage 0 --use_page_cache_for_disks_without_file_cache 0 --max_download_threads 4 --input_format_parquet_enable_row_group_prefetch 1 \
-        --input_format_parquet_hedged_read_threshold_ms 50 -q "
+        --input_format_parquet_hedged_read_threshold_ms "${2:-50}" -q "
         SELECT sum(k), sum(a), sum(b), sum(length(s1)), sum(length(s2))
         FROM s3(s3_conn, filename = '${FILE}', format = Parquet, structure = 'k UInt64, a UInt32, b UInt64, s1 String, s2 String')
     " > "${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}_$1.out" 2>&1 &
@@ -172,7 +172,9 @@ arm "$FP_PRIMARY" && {
 
 echo "-- the primary read is stalled, the hedge is slow too: the primary result is used when it arrives"
 arm "$FP_PRIMARY" && arm "$FP_HEDGE" && {
-    start_query_until_parked "$FP_PRIMARY" primary_wins
+    # The check below is of every read of the query, so the threshold is larger here: a read of another row group
+    # whose primary is slow only because the machine is busy must not hedge and win.
+    start_query_until_parked "$FP_PRIMARY" primary_wins 1000
     wait_for_pause_or_fail "$FP_HEDGE"
     # The hedge is parked and will not run. Release the primary read: its result must be enough.
     $CLICKHOUSE_CLIENT --query "SYSTEM DISABLE FAILPOINT $FP_PRIMARY"
