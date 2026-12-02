@@ -32,10 +32,7 @@ ForwardedAuthTokenPtr makeForwardedAuthToken(const TokenCredentials & credential
 /// `initiator` is used for logging only.
 ForwardedAuthTokenPtr makeServiceIdentityAuthToken(const String & initiator);
 
-/// True if `token` is the service-identity marker.
-inline bool isServiceIdentityAuthToken(const ForwardedAuthTokenPtr & token)
-{
-    return token && token->is_service_identity;
-}
+/// True if `token` is the service-identity marker. A null token is not.
+bool isServiceIdentityAuthToken(const ForwardedAuthTokenPtr & token);
 
 }

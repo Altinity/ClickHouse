@@ -25,4 +25,9 @@ ForwardedAuthTokenPtr makeServiceIdentityAuthToken(const String & initiator)
     return result;
 }
 
+bool isServiceIdentityAuthToken(const ForwardedAuthTokenPtr & token)
+{
+    return token && token->is_service_identity;
+}
+
 }

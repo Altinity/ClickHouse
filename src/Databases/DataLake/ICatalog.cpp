@@ -428,25 +428,22 @@ std::string_view ICatalog::getTableEngineName(const TableMetadata & table_metada
     }
 }
 
+void ICatalog::requireServiceIdentity(const std::string & catalog_description) const
+{
+    if (!hasServiceIdentity())
+        throw DB::Exception(
+            DB::ErrorCodes::CATALOG_USER_TOKEN_NOT_AVAILABLE,
+            "Catalog `{}` forwards user tokens and is not set up to serve background work that has no user session, "
+            "such as export partition. Create the database with `oauth_background_service_identity = 1` and a service "
+            "credential: `catalog_credential` for an Iceberg REST catalog, or `aws_role_arn` (which is mandatory with "
+            "forwarding) for a Glue catalog, assumed with `aws_access_key_id` and `aws_secret_access_key` or with the "
+            "server's own AWS identity.",
+            catalog_description);
+}
+
 void ICatalog::validateForwardedToken(
     const DB::ContextPtr & context, const DB::ForwardedAuthTokenPtr & auth_token, const std::string & catalog_description) const
 {
-    /// Background work without a user session authenticates with the catalog's own credential, which does not
-    /// depend on token forwarding. The caller must then use that credential rather than `auth_token->token`.
-    if (DB::isServiceIdentityAuthToken(auth_token))
-    {
-        if (!hasServiceIdentity())
-            throw DB::Exception(
-                DB::ErrorCodes::CATALOG_USER_TOKEN_NOT_AVAILABLE,
-                "Catalog `{}` forwards user tokens and is not set up to serve background work that has no user session, "
-                "such as export partition. Create the database with `oauth_background_service_identity = 1` and a service "
-                "credential: `catalog_credential` for an Iceberg REST catalog, or `aws_role_arn` (which is mandatory with "
-                "forwarding) for a Glue catalog, assumed with `aws_access_key_id` and `aws_secret_access_key` or with the "
-                "server's own AWS identity.",
-                catalog_description);
-        return;
-    }
-
     /// Recheck the hot-reloadable switch so existing sessions stop forwarding when it is disabled.
     if (!context->getGlobalContext()->getAccessControl().isTokenForwardingEnabled())
     {

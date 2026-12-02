@@ -436,10 +436,17 @@ public:
     }
 
 protected:
+    /// Checks a forwarded user token: token forwarding must still be enabled on the server and the token must be present.
+    /// Throws `CATALOG_USER_TOKEN_NOT_AVAILABLE` otherwise.
     void validateForwardedToken(
         const DB::ContextPtr & context,
         const DB::ForwardedAuthTokenPtr & auth_token,
         const std::string & catalog_description) const;
+
+    /// For background work that carries the service-identity marker (no user session, so no token to check): checks that
+    /// the database is set up to serve it, that is, `hasServiceIdentity`. Throws `CATALOG_USER_TOKEN_NOT_AVAILABLE` otherwise.
+    /// It does not depend on token forwarding being enabled on the server.
+    void requireServiceIdentity(const std::string & catalog_description) const;
 
     /// List tables directly in `namespace_name` (non-recursive), as fully-qualified
     /// `namespace.table` entries carrying an `is_readable` flag like getTables().

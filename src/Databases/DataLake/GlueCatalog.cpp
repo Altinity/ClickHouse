@@ -434,7 +434,7 @@ GlueCatalog::AuthenticatedClient GlueCatalog::getClient(const DB::ForwardedAuthT
     /// user token is missing.
     if (DB::isServiceIdentityAuthToken(auth_token))
     {
-        validateForwardedToken(getContext(), auth_token, fmt::format("Glue({})", region));
+        requireServiceIdentity(fmt::format("Glue({})", region));
 
         /// Resolves (and caches) the credentials now, so that an unusable service identity is reported here instead of
         /// as an opaque `AccessDenied` from Glue.

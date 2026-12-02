@@ -770,7 +770,7 @@ DB::HTTPHeaderEntries RestCatalog::getAuthHeaders(const AuthContext & auth_conte
         /// token on an ordinary query still fails in `getForwardedToken`.
         if (DB::isServiceIdentityAuthToken(auth_context.auth_token))
         {
-            validateForwardedToken(auth_context.auth_token);
+            requireServiceIdentity(warehouse);
         }
         else
         {
