@@ -62,7 +62,7 @@ SETTINGS use_page_cache_for_object_storage = 1,
          remote_filesystem_read_prefetch = 0,
          max_download_threads = 4,
          input_format_parquet_enable_row_group_prefetch = 1,
-         input_format_parquet_hedged_read_threshold_ms = 1;
+         input_format_parquet_hedged_read_ttfb_threshold_ms = 1;
 
 SELECT sum(k), sum(a), sum(b), sum(length(s1)), sum(length(s2))
 FROM s3('${URL}/large.parquet', 'test', 'testtest', 'Parquet', 'k UInt64, a UInt32, b UInt64, s1 String, s2 String')
@@ -71,7 +71,7 @@ SETTINGS use_page_cache_for_object_storage = 1,
          remote_filesystem_read_prefetch = 0,
          max_download_threads = 4,
          input_format_parquet_enable_row_group_prefetch = 1,
-         input_format_parquet_hedged_read_threshold_ms = 1;
+         input_format_parquet_hedged_read_ttfb_threshold_ms = 1;
 
 SELECT
     (SELECT sum(value) FROM system.events WHERE event = 'PageCacheReadBytes') > 0 AS page_cache_used,
@@ -87,7 +87,7 @@ SETTINGS use_page_cache_for_object_storage = 1,
          remote_filesystem_read_prefetch = 1,
          max_download_threads = 4,
          input_format_parquet_enable_row_group_prefetch = 1,
-         input_format_parquet_hedged_read_threshold_ms = 1;
+         input_format_parquet_hedged_read_ttfb_threshold_ms = 1;
 
 SELECT sum(k), sum(length(s))
 FROM s3('${URL}/small.parquet', 'test', 'testtest', 'Parquet', 'k UInt64, s String')
@@ -96,7 +96,7 @@ SETTINGS use_page_cache_for_object_storage = 1,
          remote_filesystem_read_prefetch = 1,
          max_download_threads = 4,
          input_format_parquet_enable_row_group_prefetch = 1,
-         input_format_parquet_hedged_read_threshold_ms = 1;
+         input_format_parquet_hedged_read_ttfb_threshold_ms = 1;
 
 SELECT
     (SELECT sum(value) FROM system.events WHERE event = 'PageCacheReadBytes') > 0 AS page_cache_used,

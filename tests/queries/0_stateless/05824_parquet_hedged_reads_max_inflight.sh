@@ -57,7 +57,7 @@ function start_query()
 {
     $CLICKHOUSE_CLIENT --query_id "${Q}$1" \
         --enable_parallel_replicas 0 --use_page_cache_for_object_storage 0 --use_page_cache_for_disks_without_file_cache 0 --max_threads $FILES --max_download_threads 64 --input_format_parquet_enable_row_group_prefetch 1 \
-        --input_format_parquet_hedged_read_threshold_ms 1 --input_format_parquet_hedged_read_max_inflight "$2" -q "
+        --input_format_parquet_hedged_read_ttfb_threshold_ms 1 --input_format_parquet_hedged_read_max_inflight "$2" -q "
         SELECT sum(k), sum(a), sum(b), sum(length(s1)), sum(length(s2))
         FROM s3(s3_conn, filename = '${DIR}/f_{1..${FILES}}.parquet', format = Parquet, structure = 'k UInt64, a UInt32, b UInt64, s1 String, s2 String')
     " > "${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}_$1.out" 2>&1 &

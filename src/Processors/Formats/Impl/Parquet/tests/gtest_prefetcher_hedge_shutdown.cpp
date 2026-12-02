@@ -127,7 +127,7 @@ TEST(ParquetPrefetcher, HedgeIsCancelledByShutdown)
         shared_resources->opaque = ext;
 
         ReadOptions options;
-        options.format.parquet.hedged_read_threshold_ms = 1;
+        options.format.parquet.hedged_read_ttfb_threshold_ms = 1;
         options.format.parquet.hedged_read_max_bytes = 0;
         options.format.parquet.hedged_read_max_inflight = 4;
 
@@ -233,7 +233,7 @@ TEST(ParquetPrefetcher, HedgeAtTheCapIsLeftToThePrimary)
         shared_resources->opaque = ext;
 
         ReadOptions options;
-        options.format.parquet.hedged_read_threshold_ms = 1;
+        options.format.parquet.hedged_read_ttfb_threshold_ms = 1;
         options.format.parquet.hedged_read_max_bytes = 0;
         options.format.parquet.hedged_read_max_inflight = 1;
 
@@ -369,7 +369,7 @@ TEST(ParquetPrefetcher, FailedHedgeIsCounted)
         shared_resources->opaque = std::make_shared<SharedResourcesExt>();
 
         ReadOptions options;
-        options.format.parquet.hedged_read_threshold_ms = 1;
+        options.format.parquet.hedged_read_ttfb_threshold_ms = 1;
         options.format.parquet.hedged_read_max_bytes = 0;
         options.format.parquet.hedged_read_max_inflight = 4;
 
@@ -512,10 +512,6 @@ TEST(ParquetPrefetcher, ProgressCallbackOnlyForReadsThatCanBeHedged)
     /// Hedging is off.
     EXPECT_FALSE(readGetsProgressCallback(options));
 
-    options.format.parquet.hedged_read_threshold_ms = 1000;
-    EXPECT_TRUE(readGetsProgressCallback(options));
-
-    options.format.parquet.hedged_read_threshold_ms = 0;
     options.format.parquet.hedged_read_ttfb_threshold_ms = 1000;
     EXPECT_TRUE(readGetsProgressCallback(options));
 
@@ -588,7 +584,7 @@ TEST(ParquetPrefetcher, RefusedHedgeIsStartedByALaterConsumer)
         shared_resources->opaque = ext;
 
         ReadOptions options;
-        options.format.parquet.hedged_read_threshold_ms = 1;
+        options.format.parquet.hedged_read_ttfb_threshold_ms = 1;
         options.format.parquet.hedged_read_max_bytes = 0;
         options.format.parquet.hedged_read_max_inflight = 1;
 

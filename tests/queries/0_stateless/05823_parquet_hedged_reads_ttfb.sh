@@ -4,8 +4,8 @@
 # Tag no-parallel: uses a global PAUSEABLE failpoint, which concurrent instances would share.
 
 # `input_format_parquet_hedged_read_ttfb_threshold_ms` hedges a read only if its first byte does not
-# arrive in time. A transfer that has started and then stalls must not be hedged by it, while the
-# total-time threshold `input_format_parquet_hedged_read_threshold_ms` does hedge it.
+# arrive in time. A transfer that has started and then stalls must not be hedged by it: only the first
+# byte is checked, so a slow transfer after its first byte is left to its primary read.
 #
 # The failpoint `parquet_prefetcher_hedge_skipped_pause` is reached by the consumer that has decided not to hedge the
 # transfer, because its first byte has arrived. It makes the decision observable, so no time has to be waited out.
@@ -65,14 +65,6 @@ arm "$FP" && arm "$FP_SKIPPED" && {
     finish_query ttfb
 }
 
-echo "-- total threshold: the same stall is hedged and the hedge delivers the data"
-arm "$FP" && {
-    start_query_until_parked "$FP" total input_format_parquet_hedged_read_threshold_ms
-    wait_for_all_rows "${Q}total" && echo "all rows read while the transfer was parked" || { echo "FAIL: the stalled read was not hedged"; failed=1; }
-    $CLICKHOUSE_CLIENT --query "SYSTEM DISABLE FAILPOINT $FP"
-    finish_query total
-}
-
 ${CLICKHOUSE_CLIENT} -q "SYSTEM FLUSH LOGS query_log"
 
 echo "-- hedged reads in the finished queries"
@@ -81,9 +73,7 @@ ${CLICKHOUSE_CLIENT} -q "
   (
     SELECT
       substring(query_id, length('${Q}') + 1) AS name,
-      if(name = 'ttfb',
-         ProfileEvents['ParquetPrefetcherHedgedReads'] = 0,
-         ProfileEvents['ParquetPrefetcherHedgedReads'] > 0) AS ok,
+      ProfileEvents['ParquetPrefetcherHedgedReads'] = 0 AS ok,
       event_time_microseconds
     FROM system.query_log
     WHERE event_date >= yesterday() AND event_time >= now() - 600

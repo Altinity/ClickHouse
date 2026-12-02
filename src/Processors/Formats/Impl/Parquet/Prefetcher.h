@@ -236,7 +236,6 @@ private:
     /// Hedged reads (tail-latency mitigation). Set in init(), read-only after. The live count of hedges
     /// is `SharedResourcesExt::hedges_inflight`, shared by the file readers of the scan and bounded by
     /// hedged_read_max_inflight (0 = no limit).
-    size_t hedged_read_threshold_ms = 0;
     size_t hedged_read_ttfb_threshold_ms = 0;
     size_t hedged_read_max_bytes = 0;
     size_t hedged_read_max_inflight = 0;
@@ -272,9 +271,8 @@ private:
     /// remote file, is small enough, and there is an IO thread pool to run the hedge in.
     bool canHedge(const Task * task) const;
 
-    /// Called by a consumer that is about to block on a running `task`. Waits for the primary
-    /// read (for its first byte if hedged_read_ttfb_threshold_ms is set, to finish otherwise) for
-    /// the threshold time; if it is still slow, starts a duplicate (hedged) read of the same range
+    /// Called by a consumer that is about to block on a running `task`. Waits up to hedged_read_ttfb_threshold_ms for
+    /// the first byte of the primary read; if none has arrived by then, starts a duplicate (hedged) read of the same range
     /// in the IO thread pool, to cut the tail latency. Doesn't wait for the hedge: the consumer
     /// then waits on `task->completion`, which is notified by whichever read finishes first.
     /// At most one hedge per task, at most hedged_read_max_inflight reading at a time (see runHedge).

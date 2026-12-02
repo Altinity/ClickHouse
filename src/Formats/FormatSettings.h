@@ -386,7 +386,6 @@ struct FormatSettings
         size_t footer_read_size = 0;
         bool page_filter_push_down = true;
         bool use_offset_index = true;
-        UInt64 hedged_read_threshold_ms = 0;
         UInt64 hedged_read_ttfb_threshold_ms = 0;
         UInt64 hedged_read_max_bytes = 4194304;
         UInt64 hedged_read_max_inflight = 4;

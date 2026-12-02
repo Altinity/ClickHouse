@@ -2,8 +2,8 @@
 # Tags: no-fasttest
 # Tag no-fasttest: needs MinIO
 
-# Hedged reads: if a read the Parquet reader is blocked on does not finish (or does not receive its first byte)
-# within a threshold, the reader issues a duplicate read of the same range and uses the one that returns first.
+# Hedged reads: if a read the Parquet reader is blocked on does not receive its first byte within a threshold,
+# the reader issues a duplicate read of the same range and uses the one that returns first.
 # The results must not change, and the hedges must be bounded by the size and concurrency caps.
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -28,15 +28,13 @@ run()
 }
 
 echo "-- hedging off (default)"
-run off "input_format_parquet_hedged_read_threshold_ms = 0"
-echo "-- hedge when the whole read exceeds the threshold: same result"
-run total "input_format_parquet_hedged_read_threshold_ms = 1"
+run off "input_format_parquet_hedged_read_ttfb_threshold_ms = 0"
 echo "-- hedge when the first byte does not arrive in time (it usually arrives in time here): same result"
 run ttfb "input_format_parquet_hedged_read_ttfb_threshold_ms = 1"
 echo "-- reads larger than the size cap are not hedged: same result"
-run capped "input_format_parquet_hedged_read_threshold_ms = 1, input_format_parquet_hedged_read_max_bytes = 1"
+run capped "input_format_parquet_hedged_read_ttfb_threshold_ms = 1, input_format_parquet_hedged_read_max_bytes = 1"
 echo "-- no limit on concurrent hedges (max_inflight = 0): same result"
-run unlimited "input_format_parquet_hedged_read_threshold_ms = 1, input_format_parquet_hedged_read_max_inflight = 0"
+run unlimited "input_format_parquet_hedged_read_ttfb_threshold_ms = 1, input_format_parquet_hedged_read_max_inflight = 0"
 
 ${CLICKHOUSE_CLIENT} -q "SYSTEM FLUSH LOGS query_log"
 

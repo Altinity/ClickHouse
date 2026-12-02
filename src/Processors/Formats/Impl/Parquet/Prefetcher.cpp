@@ -47,7 +47,6 @@ void Prefetcher::init(ReadBuffer * reader_, const ReadOptions & options, FormatP
 {
     min_bytes_for_seek = options.min_bytes_for_seek;
     bytes_per_read_task = options.bytes_per_read_task;
-    hedged_read_threshold_ms = options.format.parquet.hedged_read_threshold_ms;
     hedged_read_ttfb_threshold_ms = options.format.parquet.hedged_read_ttfb_threshold_ms;
     hedged_read_max_bytes = options.format.parquet.hedged_read_max_bytes;
     hedged_read_max_inflight = options.format.parquet.hedged_read_max_inflight;
@@ -471,7 +470,7 @@ bool Prefetcher::canHedge(const Task * task) const
     /// `task->cached_region` here would race with `runTask` writing it on the IO thread, and a
     /// duplicate `readBigAt` through `PageCache::getOrSet` would block on the primary's insert
     /// token instead of racing S3.
-    return (hedged_read_ttfb_threshold_ms > 0 || hedged_read_threshold_ms > 0)
+    return hedged_read_ttfb_threshold_ms > 0
         && read_mode == ReadMode::RandomRead && !supports_retain_cells
         && parser_shared_resources && parser_shared_resources->io_runner.getMode() == ThreadPoolCallbackRunnerFast::Mode::ThreadPool
         && parser_shared_resources->opaque
@@ -486,17 +485,13 @@ void Prefetcher::maybeStartHedge(Task * task)
     if (task->hedge_state.load(std::memory_order_acquire) != Task::HedgeState::NotStarted)
         return;
 
-    /// Wait for the primary before hedging. With a TTFB threshold set, wait for the primary's FIRST
-    /// BYTE (`first_byte` is also notified on completion, so a finished primary releases us too);
-    /// this hedges a stalled connection without hedging a slow-but-progressing large transfer.
-    /// Otherwise use the total-completion threshold.
-    const bool use_ttfb = hedged_read_ttfb_threshold_ms > 0;
-    if (use_ttfb ? task->first_byte.wait_for(hedged_read_ttfb_threshold_ms)
-                 : task->completion.wait_for(hedged_read_threshold_ms))
+    /// Wait for the primary's FIRST BYTE (`first_byte` is also notified on completion, so a finished primary releases
+    /// us too). This hedges a stalled connection without hedging a slow-but-progressing large transfer.
+    if (task->first_byte.wait_for(hedged_read_ttfb_threshold_ms))
     {
         /// The first byte has arrived, and the transfer goes on (or has stalled): this is a decision not to hedge.
         /// It is visible from here on, so a test needs no wait to know that the decision was made.
-        if (use_ttfb && task->primary_at_stall_point.load(std::memory_order_acquire))
+        if (task->primary_at_stall_point.load(std::memory_order_acquire))
             FailPointInjection::pauseFailPoint(FailPoints::parquet_prefetcher_hedge_skipped_pause);
         return;
     }
