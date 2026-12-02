@@ -1,0 +1,6 @@
+-- cap 1: a parked hedge holds the only slot of the whole query
+hedged reads while the only hedge is parked: 1
+3199920000	79920000	17310885627857011732	755560	896500
+-- cap 0: no limit, the hedge delivers the data of a stalled read
+all rows read while the primary read was parked
+3199920000	79920000	17310885627857011732	755560	896500

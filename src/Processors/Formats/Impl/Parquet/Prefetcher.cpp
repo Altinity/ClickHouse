@@ -469,8 +469,14 @@ bool Prefetcher::canHedge(const Task * task) const
     return (hedged_read_ttfb_threshold_ms > 0 || hedged_read_threshold_ms > 0)
         && read_mode == ReadMode::RandomRead && !supports_retain_cells
         && parser_shared_resources && parser_shared_resources->io_runner.getMode() == ThreadPoolCallbackRunnerFast::Mode::ThreadPool
+        && parser_shared_resources->opaque
         && task->length > 0
         && (hedged_read_max_bytes == 0 || task->length <= hedged_read_max_bytes);
+}
+
+std::atomic<size_t> & Prefetcher::hedgesInflight() const
+{
+    return static_cast<SharedResourcesExt *>(parser_shared_resources->opaque.get())->hedges_inflight;
 }
 
 void Prefetcher::maybeStartHedge(Task * task)
@@ -486,9 +492,10 @@ void Prefetcher::maybeStartHedge(Task * task)
 
     /// Primary is slow. Cost cap: bound concurrent hedges so a slow region can't double all traffic.
     /// (Taken before the task's hedge_state changes, so that the Running state always has a job behind it.)
-    if (hedges_inflight.fetch_add(1) >= hedged_read_max_inflight)
+    /// The cap is for the whole query (all its file readers), 0 means no limit.
+    if (hedgesInflight().fetch_add(1) >= hedged_read_max_inflight && hedged_read_max_inflight > 0)
     {
-        hedges_inflight.fetch_sub(1);
+        hedgesInflight().fetch_sub(1);
         return;
     }
 
@@ -496,7 +503,7 @@ void Prefetcher::maybeStartHedge(Task * task)
     auto expected = Task::HedgeState::NotStarted;
     if (!task->hedge_state.compare_exchange_strong(expected, Task::HedgeState::Running))
     {
-        hedges_inflight.fetch_sub(1);
+        hedgesInflight().fetch_sub(1);
         return;
     }
 
@@ -525,7 +532,7 @@ void Prefetcher::maybeStartHedge(Task * task)
         /// The job will never run. Undo everything, so that nobody waits for it, and let the error out.
         task->hedge_state.store(Task::HedgeState::NoResult, std::memory_order_release);
         task->hedge_done.notify();
-        hedges_inflight.fetch_sub(1);
+        hedgesInflight().fetch_sub(1);
         decreaseTaskRefcount(task, 1);
         throw;
     }
@@ -574,7 +581,7 @@ void Prefetcher::runHedge(Task * task)
     }
     task->hedge_done.notify();
 
-    hedges_inflight.fetch_sub(1);
+    hedgesInflight().fetch_sub(1);
     /// Must be the last access to the task. May free the buffers if all consumers are gone.
     decreaseTaskRefcount(task, 1);
 }

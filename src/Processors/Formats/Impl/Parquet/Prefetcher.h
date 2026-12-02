@@ -223,13 +223,13 @@ private:
     size_t min_bytes_for_seek{};
     size_t bytes_per_read_task{};
 
-    /// Hedged reads (tail-latency mitigation). Set in init(), read-only after. hedges_inflight is the
-    /// live count, bounded by hedged_read_max_inflight.
+    /// Hedged reads (tail-latency mitigation). Set in init(), read-only after. The live count of hedges
+    /// is `SharedResourcesExt::hedges_inflight`, shared by the file readers of the query and bounded by
+    /// hedged_read_max_inflight (0 = no limit).
     size_t hedged_read_threshold_ms = 0;
     size_t hedged_read_ttfb_threshold_ms = 0;
     size_t hedged_read_max_bytes = 0;
     size_t hedged_read_max_inflight = 0;
-    std::atomic<size_t> hedges_inflight {0};
 
     std::shared_ptr<ShutdownHelper> shutdown = std::make_shared<ShutdownHelper>();
 
@@ -262,12 +262,15 @@ private:
     /// remote file, is small enough, and there is an IO thread pool to run the hedge in.
     bool canHedge(const Task * task) const;
 
+    /// The query-wide counter of the running hedges. Only valid if canHedge is true.
+    std::atomic<size_t> & hedgesInflight() const;
+
     /// Called by a consumer that is about to block on a running `task`. Waits for the primary
     /// read (for its first byte if hedged_read_ttfb_threshold_ms is set, to finish otherwise) for
     /// the threshold time; if it is still slow, starts a duplicate (hedged) read of the same range
     /// in the IO thread pool, to cut the tail latency. Doesn't wait for the hedge: the consumer
     /// then waits on `task->completion`, which is notified by whichever read finishes first.
-    /// At most one hedge per task, at most hedged_read_max_inflight at a time.
+    /// At most one hedge per task, at most hedged_read_max_inflight at a time in the query.
     void maybeStartHedge(Task * task);
 
     /// The body of the hedge job. Reads the task's range into `task->hedge_buf` unless the primary
