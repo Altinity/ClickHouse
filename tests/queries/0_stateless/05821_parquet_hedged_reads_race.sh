@@ -59,9 +59,29 @@ function arm()
     fi
 }
 
+# Waits until a thread is parked at the failpoint. `SYSTEM WAIT FAILPOINT` itself has no timeout, so it is
+# bounded here, and given up as soon as the query (`QPID`, started by start_query) is gone: a failpoint that
+# is never reached (the query failed, or every read ran in a consumer thread instead of the IO pool) must
+# fail the test, not hang it until the test runner kills it.
 function wait_for_pause()
 {
-    if ! $CLICKHOUSE_CLIENT --query "SYSTEM WAIT FAILPOINT $1 PAUSE"; then
+    $CLICKHOUSE_CLIENT --query "SYSTEM WAIT FAILPOINT $1 PAUSE" &
+    local waiter=$!
+    local deadline=$((SECONDS + 120))
+    while kill -0 "$waiter" 2>/dev/null
+    do
+        if ! kill -0 "$QPID" 2>/dev/null || [ "$SECONDS" -ge "$deadline" ]
+        then
+            kill "$waiter" 2>/dev/null
+            wait "$waiter" 2>/dev/null ||:
+            echo "failpoint $1 was not reached: the query has ended, or 120 seconds have passed"
+            failed=1
+            return 1
+        fi
+        sleep 0.1
+    done
+    if ! wait "$waiter"
+    then
         echo "wait for failpoint $1 failed"
         failed=1
         return 1
