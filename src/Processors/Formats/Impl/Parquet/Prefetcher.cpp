@@ -726,10 +726,13 @@ Prefetcher::Task::State Prefetcher::runTask(Task * task, bool in_io_thread)
         /// block the consumer itself, and there would be nobody to hedge.
         if (in_io_thread)
         {
-            FailPointInjection::pauseFailPoint(FailPoints::parquet_prefetcher_primary_read_pause);
+            /// (The names are made once: the function takes a `String`, and this is called for every read.)
+            static const String pause_failpoint_name = FailPoints::parquet_prefetcher_primary_read_pause;
+            static const String stall_failpoint_name = FailPoints::parquet_prefetcher_primary_read_stall_pause;
+            FailPointInjection::pauseFailPoint(pause_failpoint_name);
             /// The same, for every such read, not only for the first one: a test that needs several consumers to
             /// want a hedge at once cannot count on the reads of the other files being slow by themselves.
-            FailPointInjection::pauseFailPoint(FailPoints::parquet_prefetcher_primary_read_stall_pause);
+            FailPointInjection::pauseFailPoint(stall_failpoint_name);
         }
 
         /// When the reader supports zero-copy cached reads, get retained cache cells
