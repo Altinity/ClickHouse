@@ -438,9 +438,11 @@ void ICatalog::validateForwardedToken(
         if (!hasServiceIdentity())
             throw DB::Exception(
                 DB::ErrorCodes::CATALOG_USER_TOKEN_NOT_AVAILABLE,
-                "Catalog `{}` forwards user tokens and has no service credential for background work. "
-                "Configure a service credential for the database, for example `catalog_credential` for an Iceberg REST catalog "
-                "or `aws_access_key_id` and `aws_secret_access_key` for a Glue catalog.",
+                "Catalog `{}` forwards user tokens and is not set up to serve background work that has no user session, "
+                "such as export partition. Create the database with `oauth_background_service_identity = 1` and a service "
+                "credential: `catalog_credential` for an Iceberg REST catalog, or `aws_role_arn` (which is mandatory with "
+                "forwarding) for a Glue catalog, assumed with `aws_access_key_id` and `aws_secret_access_key` or with the "
+                "server's own AWS identity.",
                 catalog_description);
         return;
     }

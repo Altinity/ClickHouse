@@ -832,6 +832,9 @@ bool RestCatalog::hasServiceIdentity() const
     if (!token_forwarding.forward_user_token)
         return true;
 
+    if (!token_forwarding.background_service_identity)
+        return false;
+
     const auto catalog_state = getStateSnapshot();
     return !catalog_state->client_id.empty() || !catalog_state->client_secret.empty();
 }

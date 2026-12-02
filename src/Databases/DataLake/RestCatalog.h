@@ -49,6 +49,8 @@ struct TokenForwardingConfig
     String requested_token_type;
     bool forward_actor_token = false;
     UInt64 user_token_cache_ttl = 0;
+    /// Background work without a user session may use the service credential (`catalog_credential`).
+    bool background_service_identity = false;
 
     bool exchangeEnabled() const { return forward_user_token && !token_exchange_uri.empty(); }
 };
@@ -154,7 +156,8 @@ public:
 
     void onTokenForwardingDisabled() const override { user_token_cache.clear(); }
 
-    /// A catalog that forwards user tokens has a service identity only if it also holds `catalog_credential`.
+    /// A catalog that forwards user tokens has a service identity for background work only if the database
+    /// opted in with `oauth_background_service_identity` and holds `catalog_credential`.
     bool hasServiceIdentity() const override;
 
     void loadConfigIfNeeded(const DB::ForwardedAuthTokenPtr & auth_token) const override;

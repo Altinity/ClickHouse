@@ -172,16 +172,29 @@ Notes:
 
 ## Exporting to a catalog that forwards user tokens {#catalog-token-forwarding}
 
-When the destination is a table of a [`DataLakeCatalog`](/engines/database-engines/datalakecatalog) database with `oauth_forward_user_token = 1`, catalog calls normally authenticate as the querying user. An export outlives that query: its tasks run in the background, possibly on another replica and after the user's session and token are gone, and the token is never stored in Keeper. So the export tasks authenticate to the catalog with the **service identity** of the database instead:
+When the destination is a table of a [`DataLakeCatalog`](/engines/database-engines/datalakecatalog) database with `oauth_forward_user_token = 1`, catalog calls normally authenticate as the querying user. An export outlives that query: its tasks run in the background, possibly on another replica and after the user's session and token are gone, and the token is never stored in Keeper. So such a database has to be explicitly set up to serve the tasks with a **service identity**:
 
-- **Iceberg REST**: the `catalog_credential` of the database. ClickHouse requests a token with the client-credentials grant and renews it as it expires. A database in passthrough mode without `catalog_credential` has no service identity.
-- **Glue**: `aws_role_arn` is assumed with the base credentials of the database, which are `aws_access_key_id` and `aws_secret_access_key` if given, or else the server's own AWS identity (subject to the restriction on server credentials in user queries, `s3_allow_server_credentials_in_user_queries`). The role's trust policy must allow this identity in addition to the web identity of the users.
+```sql
+CREATE DATABASE demo
+ENGINE = DataLakeCatalog('http://lakekeeper:8181/catalog')
+SETTINGS
+    catalog_type = 'rest',
+    warehouse = 'demo',
+    catalog_credential = 'clickhouse:<client-secret>',
+    oauth_forward_user_token = 1,
+    oauth_background_service_identity = 1;
+```
+
+`oauth_background_service_identity` is off by default and cannot be changed after the database is created. Without it, `ALTER TABLE ... EXPORT PARTITION` to a table of a forwarding database is rejected right away. With it, the export tasks authenticate to the catalog with:
+
+- **Iceberg REST**: the `catalog_credential` of the database, which is then required. ClickHouse requests a token with the client-credentials grant and renews it as it expires.
+- **Glue**: `aws_role_arn` (already required for forwarding), assumed with the base credentials of the database. These are `aws_access_key_id` and `aws_secret_access_key` if given (only allowed together with `oauth_background_service_identity`; user queries never use them), or else the server's own AWS identity, subject to the restriction on server credentials in user queries (`s3_allow_server_credentials_in_user_queries`). The role's trust policy must allow this identity in addition to the web identity of the users.
 
 The service identity is used only by the export tasks. Ordinary queries without a user token still fail with `CATALOG_USER_TOKEN_NOT_AVAILABLE`.
 
-When the command is issued, the user's token is used to resolve the destination table, and the user needs the `ALTER EXPORT PARTITION` privilege on the source and `INSERT` on the destination. Then the destination is resolved once more with the service identity, so that a destination the background tasks cannot reach is rejected right away with an explicit error, instead of the export being accepted and failing repeatedly in the background.
+When the command is issued, the user's token is used to resolve the destination table, and the user needs the `ALTER EXPORT PARTITION` privilege on the source and `INSERT` on the destination. Then the destination is resolved once more with the service identity, so that a destination the background tasks cannot reach is rejected right away with an explicit error, instead of the export being accepted and failing repeatedly in the background. This check covers the catalog only: it does not verify that the service identity can write to the storage of the table.
 
-Note that the tasks write to the destination with the permissions of the service identity, which can be broader than those of the user who issued the command.
+Note that the tasks write to the destination with the permissions of the service identity. For Glue these are the permissions of `aws_role_arn`, which the users get as well; for Iceberg REST they can be broader than those of the user who issued the command. The catalog sees the service identity, not the user, for this work.
 
 ## Examples
 

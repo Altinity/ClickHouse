@@ -343,7 +343,7 @@ Whoever creates the database chooses the endpoints that receive users' tokens. G
 :::
 
 - Only the session's verified token is forwarded. It is not inherited by `EXECUTE AS` or `DEFINER` views, not sent to other ClickHouse nodes, and not written to disk.
-- Background work that has no user session, such as [`ALTER TABLE EXPORT PARTITION`](/docs/en/antalya/partition_export.md#catalog-token-forwarding), authenticates to the catalog with the service identity of the database instead of a user token: the `catalog_credential` of an Iceberg REST catalog, or the `aws_role_arn` of a Glue catalog assumed with the base credentials of the database.
+- Background work that has no user session, such as [`ALTER TABLE EXPORT PARTITION`](/docs/en/antalya/partition_export.md#catalog-token-forwarding), cannot use a user token. A database can opt in to serve it with its own service identity (`oauth_background_service_identity = 1`): the `catalog_credential` of an Iceberg REST catalog, or the `aws_role_arn` of a Glue catalog assumed with the base credentials of the database. Without the opt-in, that work is rejected.
 - HTTP requests authenticate separately, so a new token takes effect on the next request; native TCP sessions must reconnect.
 - With `async_insert = 1`, each queued batch keeps its token until it is flushed, even with `wait_for_async_insert = 0`. Inserts with different tokens go to separate batches.
 

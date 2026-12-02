@@ -408,10 +408,12 @@ GlueCatalog::GlueCatalog(
         };
     }
 
-    /// The service client is always built. Without token forwarding it serves every request. With token forwarding it
-    /// serves only background work that has no user session (see `getClient`), such as export partition. As for a catalog
-    /// without forwarding, it signs with `aws_access_key_id` and `aws_secret_access_key` if given, and `aws_role_arn`
-    /// (mandatory with forwarding) is assumed on top of them or on top of the server's own AWS identity.
+    /// Without token forwarding the service client serves every request. With token forwarding it is built only if the
+    /// database opted in with `oauth_background_service_identity`, and then serves only background work that has no user
+    /// session (see `getClient`), such as export partition. As for a catalog without forwarding, it signs with
+    /// `aws_access_key_id` and `aws_secret_access_key` if given, and `aws_role_arn` (mandatory with forwarding) is assumed
+    /// on top of them or on top of the server's own AWS identity.
+    if (!settings.forward_user_token || settings.background_service_identity)
     {
         auto service_credentials_provider = DB::S3::getCredentialsProvider(poco_config, credentials, creds_config);
         service_client = AuthenticatedClient{build_glue_client(service_credentials_provider), service_credentials_provider, /* token_fingerprint */ {}};
