@@ -546,6 +546,9 @@ void Prefetcher::runHedge(Task * task)
         /// If the primary has succeeded while the job was waiting for a thread, there's nothing to hedge.
         if (task->state.load(std::memory_order_acquire) != Task::State::Done)
         {
+            /// Memory: not charged to the reader's `MemoryUsageToken` (it belongs to a batch and can only be
+            /// charged by the thread that owns the batch, not from here). It is bounded by the cap on the running
+            /// hedges times `hedged_read_max_bytes`, and the query memory tracker sees it.
             task->hedge_buf.resize(task->length);
             /// Give up as soon as the primary succeeds, nobody needs this read anymore. (If the primary failed,
             /// we are the only hope, so keep going. The state can't be Deallocated: we hold a reference.)
