@@ -58,7 +58,7 @@ ${CLICKHOUSE_CLIENT} -q "
     multiIf(
       name IN ('off', 'capped', 'no_inflight'), sum(ProfileEvents['ParquetPrefetcherHedgedReads']) = 0,
       name = 'ttfb', sum(ProfileEvents['ParquetPrefetcherHedgedWins']) <= sum(ProfileEvents['ParquetPrefetcherHedgedReads']),
-      sum(ProfileEvents['ParquetPrefetcherHedgedReads']) > 0 AND sum(ProfileEvents['ParquetPrefetcherHedgedWins']) > 0) AS ok
+      sum(ProfileEvents['ParquetPrefetcherHedgedReads']) > 0 AND sum(ProfileEvents['ParquetPrefetcherHedgedWins']) <= sum(ProfileEvents['ParquetPrefetcherHedgedReads'])) AS ok
   FROM system.query_log
   WHERE event_date >= yesterday() AND event_time >= now() - 600
     AND initial_query_id LIKE '${Q}%' AND type = 'QueryFinish'

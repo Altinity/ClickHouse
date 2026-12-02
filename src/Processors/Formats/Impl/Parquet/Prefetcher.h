@@ -3,6 +3,7 @@
 #include <Common/PODArray.h>
 #include <Processors/Formats/Impl/Parquet/ReadCommon.h>
 
+#include <functional>
 #include <optional>
 #include <span>
 
@@ -62,10 +63,11 @@ public:
     /// The returned pointer is valid as long as the PrefetchHandle is alive.
     std::span<const char> getRangeData(const PrefetchHandle & request);
 
-    /// Pass-through read from the underlying ReadBuffer. When `notify_first_byte` is set (only on the
-    /// primary read path), notifies its `first_byte` when the underlying read reports its first bytes,
-    /// so TTFB-triggered hedging can tell a stalled connection from a slow-but-progressing transfer.
-    void readSync(char * to, size_t n, size_t offset, Task * notify_first_byte = nullptr);
+    /// Pass-through read from the underlying ReadBuffer.
+    /// `progress_callback` is passed to `readBigAt`: it is called as the read makes progress, and
+    /// returning true cancels the read (which then fails with an "unexpected eof" exception).
+    /// It is ignored by the read modes that can't report progress.
+    void readSync(char * to, size_t n, size_t offset, const std::function<bool(size_t)> & progress_callback = {});
 
     size_t getFileSize() const { return file_size; }
 
@@ -153,8 +155,9 @@ private:
         std::atomic<State> state {State::Scheduled};
         /// How many RequestState-s in HasTask state point to this Task.
         std::atomic<size_t> refcount {};
-        /// Notified when the state changes from Running to Done or Exception (by the primary read, or
-        /// by a hedge read - whichever finishes first).
+        /// Notified when the primary read finishes (Done or Exception), or when a hedge read
+        /// succeeds, whichever happens first. A waiter must check `state` and `hedge_state` to
+        /// find out which one it was.
         CompletionNotification completion;
         /// Notified when the primary read receives its first byte (from the readBigAt progress
         /// callback), and unconditionally when the primary read finishes - so a waiter is always
@@ -164,12 +167,27 @@ private:
         std::exception_ptr exception;
 
         /// Hedging (tail-latency mitigation): a second read of the same range, raced against the
-        /// primary. Whichever finishes first CAS-wins `hedge_winner` (1 = primary, 2 = hedge) and
-        /// notifies `completion`; getRangeData then returns the winner's buffer. `hedge_buf` holds
-        /// the hedge read; `hedge_started` guards launching it at most once.
+        /// primary. It runs in the background (see runHedge), at most once per task, and holds
+        /// one reference in `refcount` until it is over, so `hedge_buf` is never freed under it.
+        /// Both reads read the same bytes, so a consumer just takes the primary's `buf` if the
+        /// primary succeeded, and `hedge_buf` otherwise (if the hedge succeeded).
+        enum class HedgeState : UInt8
+        {
+            NotStarted,
+            /// The hedge job is scheduled or running. It will always notify `hedge_done`.
+            Running,
+            /// `hedge_buf` holds the whole range. It's immutable from now on.
+            Succeeded,
+            /// The hedge job is over and didn't produce data (skipped, cancelled or failed).
+            NoResult,
+        };
+        std::atomic<HedgeState> hedge_state {HedgeState::NotStarted};
+        /// Written only by the hedge job, before it sets `hedge_state` to Succeeded (release).
+        /// Read by consumers only after they observe Succeeded (acquire).
         PaddedPODArray<char> hedge_buf;
-        std::atomic<int> hedge_winner {0};
-        std::atomic<bool> hedge_started {false};
+        /// Notified when the hedge job is over, whatever its outcome. Needed when the primary
+        /// failed and a consumer has to wait for the hedge before giving up.
+        CompletionNotification hedge_done;
     };
 
     enum class ReadMode
@@ -230,18 +248,26 @@ private:
     void pickRangesAndCreateTaskIfNotExists(RequestState *, const PrefetchHandle &, bool splitting, size_t start_offset, size_t end_offset, std::unique_lock<std::mutex> lock);
     static void decreaseTaskRefcount(Task * task, size_t amount);
     void scheduleTask(Task * task);
-    Task::State runTask(Task * task);
+    /// `in_io_thread` is true when called from the IO thread pool rather than inline by a consumer.
+    Task::State runTask(Task * task, bool in_io_thread = false);
     [[noreturn]] void rethrowException(Task * task);
 
-    /// Issue a duplicate (hedged) read of `task`'s range when the primary is slow, to cut tail
-    /// latency. Phase A: the read runs synchronously on the calling (already-blocked) consumer
-    /// thread into task->hedge_buf; on success sets hedge_winner=2 and notifies so sharers wake.
-    /// Returns true if a usable hedge result was produced. At most once per task (hedge_started
-    /// guard), bounded by hedged_read_max_inflight, and only for real (non-cached) remote reads.
-    /// NOTE: a fully async race (Phase B) would need decreaseTaskRefcount to defer freeing
-    /// hedge_buf until an in-flight hedge finishes (the refcount/Deallocated path assumes one
-    /// reader) - deferred to avoid a use-after-free on hedge_buf.
-    bool hedgeReadSync(Task * task);
+    /// Whether a slow `task` may be hedged: hedging is on, the read goes to a real (non-cached)
+    /// remote file, is small enough, and there is an IO thread pool to run the hedge in.
+    bool canHedge(const Task * task) const;
+
+    /// Called by a consumer that is about to block on a running `task`. Waits for the primary
+    /// read (for its first byte if hedged_read_ttfb_threshold_ms is set, to finish otherwise) for
+    /// the threshold time; if it is still slow, starts a duplicate (hedged) read of the same range
+    /// in the IO thread pool, to cut the tail latency. Doesn't wait for the hedge: the consumer
+    /// then waits on `task->completion`, which is notified by whichever read finishes first.
+    /// At most one hedge per task, at most hedged_read_max_inflight at a time.
+    void maybeStartHedge(Task * task);
+
+    /// The body of the hedge job. Reads the task's range into `task->hedge_buf` unless the primary
+    /// has already succeeded, and cancels the read as soon as the primary succeeds.
+    /// Releases the reference to the task that maybeStartHedge took.
+    void runHedge(Task * task);
 };
 
 /// Pins a pre-registered range that we may want to read.

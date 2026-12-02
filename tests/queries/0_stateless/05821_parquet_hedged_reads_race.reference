@@ -1,0 +1,9 @@
+-- the primary read is stalled: the hedge delivers the data
+all rows read while the primary read was parked
+799980000	19980000	8939407425391640837	188890	224125
+-- the primary read is stalled, the hedge is slow too: the primary result is used when it arrives
+all rows read while the hedge job was parked
+799980000	19980000	8939407425391640837	188890	224125
+-- the hedge won only in the first case
+hedge_wins	1
+primary_wins	1
