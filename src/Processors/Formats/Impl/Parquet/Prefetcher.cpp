@@ -474,9 +474,10 @@ bool Prefetcher::canHedge(const Task * task) const
         && (hedged_read_max_bytes == 0 || task->length <= hedged_read_max_bytes);
 }
 
-std::atomic<size_t> & Prefetcher::hedgesInflight() const
+std::shared_ptr<std::atomic<size_t>> Prefetcher::hedgeInflightCounter() const
 {
-    return static_cast<SharedResourcesExt *>(parser_shared_resources->opaque.get())->hedges_inflight;
+    auto ext = std::static_pointer_cast<SharedResourcesExt>(parser_shared_resources->opaque);
+    return std::shared_ptr<std::atomic<size_t>>(ext, &ext->hedges_inflight);
 }
 
 void Prefetcher::maybeStartHedge(Task * task)
@@ -492,20 +493,16 @@ void Prefetcher::maybeStartHedge(Task * task)
 
     /// Primary is slow. Cost cap: bound concurrent hedges so a slow region can't double all traffic.
     /// (Taken before the task's hedge_state changes, so that the Running state always has a job behind it.)
-    /// The cap is for the whole query (all its file readers), 0 means no limit.
-    if (hedgesInflight().fetch_add(1) >= hedged_read_max_inflight && hedged_read_max_inflight > 0)
-    {
-        hedgesInflight().fetch_sub(1);
+    /// The cap is for the whole query (all its file readers), 0 means no limit. The slot is released by its
+    /// destructor, wherever this function returns, and when the job that holds it is over or dropped.
+    auto slot = HedgeSlot::tryAcquire(hedgeInflightCounter(), hedged_read_max_inflight);
+    if (!slot)
         return;
-    }
 
     /// Only one consumer hedges a given task.
     auto expected = Task::HedgeState::NotStarted;
     if (!task->hedge_state.compare_exchange_strong(expected, Task::HedgeState::Running))
-    {
-        hedgesInflight().fetch_sub(1);
         return;
-    }
 
     ProfileEvents::increment(ProfileEvents::ParquetPrefetcherHedgedReads);
 
@@ -515,7 +512,9 @@ void Prefetcher::maybeStartHedge(Task * task)
 
     try
     {
-        parser_shared_resources->io_runner([this, task, _shutdown = shutdown]
+        /// `_slot` is for the job to keep: if the reader is shut down before the job starts, it returns without
+        /// touching the Prefetcher, and the slot is still released, because the slot doesn't need it.
+        parser_shared_resources->io_runner([this, task, _shutdown = shutdown, _slot = slot]
             {
                 /// Stands for a hedge job that sits in the thread pool queue behind other jobs.
                 /// (Deliberately before taking the shutdown lock, like a job that hasn't started.)
@@ -532,7 +531,6 @@ void Prefetcher::maybeStartHedge(Task * task)
         /// The job will never run. Undo everything, so that nobody waits for it, and let the error out.
         task->hedge_state.store(Task::HedgeState::NoResult, std::memory_order_release);
         task->hedge_done.notify();
-        hedgesInflight().fetch_sub(1);
         decreaseTaskRefcount(task, 1);
         throw;
     }
@@ -584,7 +582,6 @@ void Prefetcher::runHedge(Task * task)
     }
     task->hedge_done.notify();
 
-    hedgesInflight().fetch_sub(1);
     /// Must be the last access to the task. May free the buffers if all consumers are gone.
     decreaseTaskRefcount(task, 1);
 }

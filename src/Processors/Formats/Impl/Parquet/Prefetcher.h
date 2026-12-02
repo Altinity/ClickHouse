@@ -262,8 +262,9 @@ private:
     /// remote file, is small enough, and there is an IO thread pool to run the hedge in.
     bool canHedge(const Task * task) const;
 
-    /// The query-wide counter of the running hedges. Only valid if canHedge is true.
-    std::atomic<size_t> & hedgesInflight() const;
+    /// The query-wide counter of the running hedges. Only valid if canHedge is true. The pointer keeps
+    /// the counter alive, so the slots (see HedgeSlot) can outlive this Prefetcher.
+    std::shared_ptr<std::atomic<size_t>> hedgeInflightCounter() const;
 
     /// Called by a consumer that is about to block on a running `task`. Waits for the primary
     /// read (for its first byte if hedged_read_ttfb_threshold_ms is set, to finish otherwise) for
@@ -275,7 +276,8 @@ private:
 
     /// The body of the hedge job. Reads the task's range into `task->hedge_buf` unless the primary
     /// has already succeeded, and cancels the read as soon as the primary succeeds.
-    /// Releases the reference to the task that maybeStartHedge took.
+    /// Releases the reference to the task that maybeStartHedge took. The cap slot is not released here:
+    /// it belongs to the job (see HedgeSlot).
     void runHedge(Task * task);
 };
 
