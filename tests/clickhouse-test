@@ -3876,6 +3876,8 @@ class TestCase:
         log_opt = " --client_logs_file=" + self.fatal_sanitizer_prefix + " "
         client_options += log_opt
 
+        # These apply to processes started by the tests (clients, `clickhouse-local`).
+        # In CI the server gets its sanitizer options in `ci/jobs/scripts/clickhouse_proc.py`.
         for env_name in [
             "TSAN_OPTIONS",
             "ASAN_OPTIONS",
