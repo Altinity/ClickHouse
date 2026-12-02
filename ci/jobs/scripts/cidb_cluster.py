@@ -30,6 +30,36 @@ class CIDBCluster:
                 f"Failed to resolve CIDB secret [{secret_name}]"
             ) from ex
 
+    @staticmethod
+    def connection(info):
+        """The (url, user, password) of the CI DB.
+
+        Upstream keeps them in a single JSON secret. The fork already ships the
+        trio as separate GH secrets and rotates them together, so assemble the
+        connection from those when the JSON secret is absent.
+        NOTE (strtgbb)
+        """
+        from settings import altinity_overrides
+
+        secret = None
+        try:
+            secret = info.get_secret(CIDBCluster.CONNECTION_SECRET)
+            if not (secret.get_value() or "").strip():
+                secret = None
+        except Exception:
+            secret = None
+        if secret is not None:
+            conn = json.loads(secret.get_value())
+            return conn.get("url"), conn.get("user"), conn.get("password")
+        try:
+            return (
+                info.get_secret(altinity_overrides.SECRET_CI_DB_URL).get_value(),
+                info.get_secret(altinity_overrides.SECRET_CI_DB_USER).get_value(),
+                info.get_secret(altinity_overrides.SECRET_CI_DB_PASSWORD).get_value(),
+            )
+        except Exception:
+            return None, None, None
+
     def __init__(self, url=None, user=None, pwd=None):
         info = Info()
         if url and user is not None and pwd is not None:
@@ -38,10 +68,19 @@ class CIDBCluster:
             self.user = user
             self.pwd = pwd
         else:
-            self.conn_secret = self._get_secret_or_raise(info, self.CONNECTION_SECRET)
-            self.user = None
-            self.url = None
-            self.pwd = None
+            url, user, pwd = self.connection(info)
+            if url:
+                self.conn_secret = None
+                self.url = url
+                self.user = user
+                self.pwd = pwd
+            else:
+                # No connection secret and no trio: keep upstream's lazy path so
+                # `is_ready` reports the missing secret the same way.
+                self.conn_secret = self._get_secret_or_raise(info, self.CONNECTION_SECRET)
+                self.user = None
+                self.url = None
+                self.pwd = None
         self._session = None
         self._auth = {}
         # Why the last `is_ready` or `do_insert_query` call failed, whether
