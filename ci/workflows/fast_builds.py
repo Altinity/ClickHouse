@@ -73,7 +73,6 @@ workflow = Workflow.Config(
     ],
     dockers=DOCKERS,
     enable_dockers_manifest_merge=True,
-    set_latest_for_docker_merged_manifest=True,
     secrets=SECRETS,
     enable_job_filtering_by_changes=False,
     enable_cache=False,

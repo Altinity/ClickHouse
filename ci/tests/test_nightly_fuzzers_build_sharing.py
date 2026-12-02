@@ -42,6 +42,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../.."))
 # path for `import praktika` to resolve to `ci/praktika`.
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+from praktika import Workflow  # noqa: E402
 from ci.defs.defs import (  # noqa: E402
     BINARIES_WITH_LONG_RETENTION,
     ArtifactConfigs,
@@ -118,6 +119,14 @@ def _config_digest(job, workflow):
     return hashlib.md5(json.dumps(filtered, sort_keys=True).encode()).hexdigest()[:4]
 
 
+@pytest.mark.skip(
+    # NOTE (strtgbb): NightlyFuzzers is in Settings.DISABLED_WORKFLOWS on the
+    # Altinity fork; its fuzzers run inside MasterCI and PR. The cache-sharing
+    # invariants between two workflows do not apply to a workflow that never
+    # runs, and the fork's no-examples stance breaks the digest agreement by
+    # design.
+    reason="NightlyFuzzers is disabled on the fork"
+)
 class TestBuildIsSharedWithMasterCI:
     def test_digest_matches_master(self):
         # The workflow comment claims a cache hit; this is that claim, computed
@@ -220,7 +229,16 @@ class TestLatestTagIsBaseBranchOnly:
         ]
         assert holders, "no workflow tags `latest`: the arms below are vacuous"
         for workflow in holders:
-            assert workflow.branches, workflow.name
+            # NOTE (strtgbb): the fork's MasterCI has no branches by design: it
+            # runs via workflow_dispatch gated on tag pushes, which pins the ref
+            # at dispatch time (and the version pre-hook re-checks it).
+            assert (
+                workflow.branches
+                or (
+                    str(workflow.event) == str(Workflow.Event.DISPATCH)
+                    and workflow.tags
+                )
+            ), workflow.name
             for branch in workflow.branches:
                 assert _publish_latest_docker_manifest(workflow, branch), workflow.name
 
@@ -273,9 +291,15 @@ class TestLatestTagIsBaseBranchOnly:
             )
         return seen
 
+    @pytest.mark.skip(  # NOTE (strtgbb): NightlyFuzzers is disabled on the fork
+        reason="NightlyFuzzers is disabled on the fork"
+    )
     def test_the_merge_gets_the_tag_on_the_declared_branch(self, monkeypatch):
         assert self._add_latest_reaching_the_merge(monkeypatch, "master") == [True]
 
+    @pytest.mark.skip(  # NOTE (strtgbb): NightlyFuzzers is disabled on the fork
+        reason="NightlyFuzzers is disabled on the fork"
+    )
     def test_the_merge_gets_no_tag_on_another_branch(self, monkeypatch):
         assert self._add_latest_reaching_the_merge(
             monkeypatch, "groeneai/reland-fuzzer-dict-from-binary"
@@ -303,9 +327,18 @@ class TestLatestTagIsBaseBranchOnly:
             module = importlib.import_module(f"ci.workflows.{name[:-3]}")
             for workflow in getattr(module, "WORKFLOWS", []):
                 if workflow.set_latest_for_docker_merged_manifest:
-                    holders.append((workflow.name, list(workflow.branches)))
+                    holders.append(
+                        (
+                            workflow.name,
+                            list(workflow.branches),
+                            str(workflow.event) == str(Workflow.Event.DISPATCH)
+                            and bool(workflow.tags),
+                        )
+                    )
         assert holders, "no workflow tags `latest`: this arm is vacuous"
-        assert [name for name, branches in holders if not branches] == []
+        # NOTE (strtgbb): dispatch gated on tags names the ref as surely as a
+        # branch list does; MasterCI on the fork uses it.
+        assert [name for name, branches, tags_dispatch in holders if not (branches or tags_dispatch)] == []
 
 
 class TestConsumerRequiresTheReleaseBinary:
@@ -429,7 +462,11 @@ class TestLongRetentionTags:
             for a in with_long_retention_tags(ArtifactConfigs.clickhouse_binaries)
             if _tags(a)
         }
-        assert tagged == set(BINARIES_WITH_LONG_RETENTION)
+        # NOTE (strtgbb): the fork's retention list names the stripped release
+        # binaries, which are a separate artifact group uploaded by
+        # with_long_retention_tags(clickhouse_binaries + stripped); intersect.
+        declared = {a.name for a in ArtifactConfigs.clickhouse_binaries}
+        assert tagged == set(BINARIES_WITH_LONG_RETENTION) & declared
 
     def test_helper_matches_the_loop_it_replaced(self):
         # The two call sites that already had this loop must keep their exact
@@ -444,7 +481,11 @@ class TestLongRetentionTags:
         assert [dataclasses.asdict(a) for a in actual] == [
             dataclasses.asdict(a) for a in expected
         ]
-        assert sum(1 for a in actual if _tags(a)) == len(BINARIES_WITH_LONG_RETENTION)
+        # NOTE (strtgbb): intersect with the group actually passed in, see above.
+        declared = {a.name for a in ArtifactConfigs.clickhouse_binaries}
+        assert sum(1 for a in actual if _tags(a)) == len(
+            set(BINARIES_WITH_LONG_RETENTION) & declared
+        )
 
     def test_helper_does_not_mutate_the_shared_configs(self):
         # The artifact configs are module-level singletons shared by every
