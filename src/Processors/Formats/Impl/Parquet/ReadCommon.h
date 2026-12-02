@@ -43,10 +43,13 @@ struct ReadOptions
     /// and at most hedged_read_max_inflight hedges run concurrently in the whole scan (all the file readers that share
     /// the parser resources, not the whole query: a query may have several scans), cost cap, 0 = no
     /// limit, like hedged_read_max_bytes. EXPERIMENTAL.
+    /// The defaults of the size limit and of the cap are the defaults of the settings
+    /// (`input_format_parquet_hedged_read_max_bytes`, `input_format_parquet_hedged_read_max_inflight`),
+    /// so that a caller that sets only a threshold gets the bounded hedging that a user gets, not an unbounded one.
     size_t hedged_read_threshold_ms = 0;
     size_t hedged_read_ttfb_threshold_ms = 0;
-    size_t hedged_read_max_bytes = 0;
-    size_t hedged_read_max_inflight = 0;
+    size_t hedged_read_max_bytes = 4 << 20;
+    size_t hedged_read_max_inflight = 4;
 };
 
 struct SharedResourcesExt
