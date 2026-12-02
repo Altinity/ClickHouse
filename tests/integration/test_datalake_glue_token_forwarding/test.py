@@ -220,7 +220,9 @@ def export_fixture(started_cluster, node, **database_overrides):
         create_database_query(
             database,
             storage_endpoint=WAREHOUSE_ENDPOINT,
-            # The base credentials with which ClickHouse itself assumes `aws_role_arn` for background work.
+            # The database opts in to use its own credentials for background work that has no user session.
+            oauth_background_service_identity="1",
+            # The base credentials with which ClickHouse itself assumes `aws_role_arn` for that work.
             aws_access_key_id=minio_access_key,
             aws_secret_access_key=minio_secret_key,
             **database_overrides,
@@ -288,3 +290,61 @@ def test_export_partition_is_rejected_when_the_service_identity_is_unusable(star
     assert response.status_code != 200
     assert "Could not obtain the service credentials" in response.text, response.text
     assert node.query(f"SELECT count() FROM system.partition_exports WHERE source_table = '{source}'").strip() == "0"
+
+
+def test_export_partition_is_rejected_unless_the_database_opts_in(started_cluster):
+    node = started_cluster.instances["node1"]
+    suffix = uuid.uuid4().hex[:8]
+    database, namespace, table, source = f"glue_{suffix}", f"ns_{suffix}", f"tbl_{suffix}", f"rmt_{suffix}"
+
+    create_iceberg_table(connect_catalog(started_cluster), namespace, table)
+    # A plain forwarding database: no `oauth_background_service_identity`, so no service identity for background work.
+    node.query(
+        create_database_query(database, storage_endpoint=WAREHOUSE_ENDPOINT),
+        settings={"allow_database_glue_catalog": 1},
+    )
+    make_rmt(node, source, "id Int64, region String", "region", order_by="id")
+    node.query(f"INSERT INTO {source} VALUES (1, 'EU')")
+    partition_id = node.query(
+        f"SELECT DISTINCT partition_id FROM system.parts WHERE table = '{source}' AND active"
+    ).strip()
+
+    response = node.http_request(
+        "",
+        method="POST",
+        data=f"ALTER TABLE {source} EXPORT PARTITION ID '{partition_id}' TO TABLE {database}.`{namespace}.{table}`",
+        headers={"Authorization": f"Bearer {make_token('exporter')}"},
+        params=EXPORT_SETTINGS,
+    )
+
+    assert response.status_code != 200
+    assert "oauth_background_service_identity = 1" in response.text, response.text
+    assert node.query(f"SELECT count() FROM system.partition_exports WHERE source_table = '{source}'").strip() == "0"
+    # The service credentials were never needed, so no `AssumeRole` call was made.
+    assert sts_assume_role_requests(started_cluster) == []
+
+
+def test_static_keys_with_forwarding_require_the_opt_in(started_cluster):
+    node = started_cluster.instances["node1"]
+
+    error = node.query_and_get_error(
+        create_database_query(
+            f"glue_{uuid.uuid4().hex[:8]}",
+            aws_access_key_id=minio_access_key,
+            aws_secret_access_key=minio_secret_key,
+        ),
+        settings={"allow_database_glue_catalog": 1},
+    )
+    assert "unless `oauth_background_service_identity = 1`" in error, error
+
+
+def test_background_service_identity_requires_token_forwarding(started_cluster):
+    node = started_cluster.instances["node1"]
+
+    error = node.query_and_get_error(
+        create_database_query(
+            f"glue_{uuid.uuid4().hex[:8]}", oauth_forward_user_token="0", oauth_background_service_identity="1"
+        ),
+        settings={"allow_database_glue_catalog": 1},
+    )
+    assert "`oauth_background_service_identity` requires `oauth_forward_user_token = 1`" in error, error

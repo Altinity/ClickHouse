@@ -79,11 +79,12 @@ def query_with_token(node, token, sql, **kwargs):
     return response.text
 
 
-def create_database(node, storage_credentials=False, without_settings=()):
+def create_database(node, storage_credentials=False, without_settings=(), extra_settings=None):
     arguments = f"'{BASE_URL}'"
     if storage_credentials:
         arguments += f", '{minio_access_key}', '{minio_secret_key}'"
     settings = {k: v for k, v in DATABASE_SETTINGS.items() if k not in without_settings}
+    settings.update(extra_settings or {})
     node.query(f"DROP DATABASE IF EXISTS {CATALOG_NAME}")
     node.query(
         f"SET allow_experimental_database_iceberg=true;"
@@ -233,11 +234,15 @@ def test_drop_table_reaches_the_catalog_as_the_querying_user(started_cluster):
 EXPORT_SETTINGS = {"allow_insert_into_iceberg": 1, "write_full_path_in_iceberg_metadata": 1}
 
 
-def export_fixture(started_cluster, node, **create_database_kwargs):
+def export_fixture(started_cluster, node, background_service_identity=True, without_settings=()):
     """An Iceberg table registered in the forwarding catalog and a replicated source table."""
     namespace, table = write_fixture(started_cluster, node)
-    if create_database_kwargs:
-        create_database(node, storage_credentials=True, **create_database_kwargs)
+    create_database(
+        node,
+        storage_credentials=True,
+        without_settings=without_settings,
+        extra_settings={"oauth_background_service_identity": 1} if background_service_identity else None,
+    )
 
     source = f"rmt_{uuid.uuid4().hex[:8]}"
     make_rmt(node, source, "x Nullable(String)", "tuple()")
@@ -277,21 +282,48 @@ def test_export_partition_uses_the_catalog_credential_in_the_background(started_
     assert event_value(node, "DataLakeRestCatalogAuthTokenRetrieve") > service_tokens_before
 
 
-def test_export_partition_is_rejected_without_a_catalog_credential(started_cluster):
-    node = started_cluster.instances["node1"]
-    namespace, table, source, partition_id = export_fixture(
-        started_cluster, node, without_settings=("catalog_credential",)
-    )
-
+def export_rejected(node, source, partition_id, destination):
     response = node.http_request(
         "",
         method="POST",
-        data=f"ALTER TABLE {source} EXPORT PARTITION ID '{partition_id}' TO TABLE {CATALOG_NAME}.`{namespace}.{table}`",
+        data=f"ALTER TABLE {source} EXPORT PARTITION ID '{partition_id}' TO TABLE {destination}",
         headers={"Authorization": f"Bearer {make_token('exporter')}"},
         params=EXPORT_SETTINGS,
     )
+    assert response.status_code != 200
+    return response.text
+
+
+def test_export_partition_is_rejected_unless_the_database_opts_in(started_cluster):
+    node = started_cluster.instances["node1"]
+    # `catalog_credential` is set, but the database did not opt in with `oauth_background_service_identity`.
+    namespace, table, source, partition_id = export_fixture(started_cluster, node, background_service_identity=False)
 
     # Refused while the initiator is waiting, instead of being accepted and then failing every few seconds in the background.
-    assert response.status_code != 200
-    assert "has no service credential for background work" in response.text, response.text
+    error = export_rejected(node, source, partition_id, f"{CATALOG_NAME}.`{namespace}.{table}`")
+    assert "oauth_background_service_identity = 1" in error, error
     assert node.query(f"SELECT count() FROM system.partition_exports WHERE source_table = '{source}'").strip() == "0"
+
+
+def test_background_service_identity_requires_a_catalog_credential(started_cluster):
+    node = started_cluster.instances["node1"]
+
+    error = node.query_and_get_error(
+        f"SET allow_experimental_database_iceberg=true;"
+        f"CREATE DATABASE {CATALOG_NAME}_no_credential ENGINE = DataLakeCatalog('{BASE_URL}') "
+        f"SETTINGS catalog_type = 'rest', warehouse = 'demo', oauth_forward_user_token = 1, "
+        f"oauth_background_service_identity = 1"
+    )
+    assert "`oauth_background_service_identity` requires a non-empty `catalog_credential`" in error, error
+
+
+def test_background_service_identity_requires_token_forwarding(started_cluster):
+    node = started_cluster.instances["node1"]
+
+    error = node.query_and_get_error(
+        f"SET allow_experimental_database_iceberg=true;"
+        f"CREATE DATABASE {CATALOG_NAME}_no_forwarding ENGINE = DataLakeCatalog('{BASE_URL}') "
+        f"SETTINGS catalog_type = 'rest', warehouse = 'demo', catalog_credential = 'service:principal', "
+        f"oauth_background_service_identity = 1"
+    )
+    assert "`oauth_background_service_identity` requires `oauth_forward_user_token = 1`" in error, error
