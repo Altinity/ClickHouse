@@ -14,3 +14,20 @@ x	Int64
 2	20	Int64
 1	10	Int64
 2	20	Int64
+current-schema-id 1
+add the annotation
+k	Int32
+x	SimpleAggregateFunction(sum, Int64)
+1	10	SimpleAggregateFunction(sum, Int64)
+2	20	SimpleAggregateFunction(sum, Int64)
+1	10	SimpleAggregateFunction(sum, Int64)
+2	20	SimpleAggregateFunction(sum, Int64)
+current-schema-id 1
+change the aggregate function
+k	Int32
+x	SimpleAggregateFunction(max, Int64)
+1	10	SimpleAggregateFunction(max, Int64)
+2	20	SimpleAggregateFunction(max, Int64)
+1	10	SimpleAggregateFunction(max, Int64)
+2	20	SimpleAggregateFunction(max, Int64)
+current-schema-id 1
