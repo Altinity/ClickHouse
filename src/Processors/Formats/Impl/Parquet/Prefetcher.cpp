@@ -21,6 +21,7 @@ namespace DB::ErrorCodes
 namespace DB::FailPoints
 {
     extern const char parquet_prefetcher_primary_read_pause[];
+    extern const char parquet_prefetcher_primary_read_stall_pause[];
     extern const char parquet_prefetcher_primary_after_first_byte_pause[];
     extern const char parquet_prefetcher_hedge_job_pause[];
     extern const char parquet_prefetcher_hedge_refused_pause[];
@@ -724,7 +725,12 @@ Prefetcher::Task::State Prefetcher::runTask(Task * task, bool in_io_thread)
         /// Stands for a stalled primary read. Not for the reads that a consumer runs inline: it would
         /// block the consumer itself, and there would be nobody to hedge.
         if (in_io_thread)
+        {
             FailPointInjection::pauseFailPoint(FailPoints::parquet_prefetcher_primary_read_pause);
+            /// The same, for every such read, not only for the first one: a test that needs several consumers to
+            /// want a hedge at once cannot count on the reads of the other files being slow by themselves.
+            FailPointInjection::pauseFailPoint(FailPoints::parquet_prefetcher_primary_read_stall_pause);
+        }
 
         /// When the reader supports zero-copy cached reads, get retained cache cells
         /// instead of allocating a buffer and copying data into it.

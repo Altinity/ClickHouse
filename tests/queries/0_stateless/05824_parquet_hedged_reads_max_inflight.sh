@@ -6,7 +6,8 @@
 # `input_format_parquet_hedged_read_max_inflight` is a cap for the whole scan, not for each file
 # it reads, and 0 means "no limit" (like `input_format_parquet_hedged_read_max_bytes`).
 #
-# The failpoints park the first primary read and the first hedge job in the IO thread pool. The parked
+# The failpoints park the primary reads (all of them, or only the first one, as each case needs) and the first
+# hedge job in the IO thread pool. The parked
 # hedge keeps its slot of the cap for as long as it is parked, so with a cap of 1 no other hedge may
 # start in the scan, however many files it reads and however slow their reads are (the threshold of
 # 1 ms makes almost every read slow). A cap per file would let each of the other files start its own.
@@ -21,6 +22,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 FP_PRIMARY="parquet_prefetcher_primary_read_pause"
 FP_HEDGE="parquet_prefetcher_hedge_job_pause"
 FP_REFUSED="parquet_prefetcher_hedge_refused_pause"
+FP_STALL="parquet_prefetcher_primary_read_stall_pause"
 
 DIR="${CLICKHOUSE_TEST_UNIQUE_NAME}"
 Q="${CLICKHOUSE_TEST_UNIQUE_NAME}_"
@@ -32,6 +34,7 @@ function cleanup()
     $CLICKHOUSE_CLIENT --query "SYSTEM DISABLE FAILPOINT $FP_PRIMARY" 2>/dev/null ||:
     $CLICKHOUSE_CLIENT --query "SYSTEM DISABLE FAILPOINT $FP_HEDGE" 2>/dev/null ||:
     $CLICKHOUSE_CLIENT --query "SYSTEM DISABLE FAILPOINT $FP_REFUSED" 2>/dev/null ||:
+    $CLICKHOUSE_CLIENT --query "SYSTEM DISABLE FAILPOINT $FP_STALL" 2>/dev/null ||:
     wait 2>/dev/null ||:
 }
 trap cleanup EXIT
@@ -65,14 +68,15 @@ function arm()
 
 # Waits until a thread is parked at the failpoint. `SYSTEM WAIT FAILPOINT` itself has no timeout, so it is
 # bounded here, and given up as soon as the query (`QPID`, started by start_query) is gone, or after 120
-# seconds: it must not hang the test until the test runner kills it.
+# seconds: it must not hang the test until the test runner kills it. $2 is another limit, in seconds, that the
+# caller handles itself (see below).
 # Returns 0 when a thread is parked, 2 when the query has ended without reaching the failpoint (see
-# start_query_until_parked), 1 for any other failure (reported).
+# start_query_until_parked), 3 when the limit in $2 has passed (not reported), 1 for any other failure (reported).
 function wait_for_pause()
 {
     $CLICKHOUSE_CLIENT --query "SYSTEM WAIT FAILPOINT $1 PAUSE" &
     local waiter=$!
-    local deadline=$((SECONDS + 120))
+    local deadline=$((SECONDS + ${2:-120}))
     while kill -0 "$waiter" 2>/dev/null
     do
         if ! kill -0 "$QPID" 2>/dev/null
@@ -85,6 +89,7 @@ function wait_for_pause()
         then
             kill "$waiter" 2>/dev/null
             wait "$waiter" 2>/dev/null ||:
+            [ -n "$2" ] && return 3
             echo "failpoint $1 was not reached in 120 seconds"
             failed=1
             return 1
@@ -163,19 +168,41 @@ function start_query_until_parked()
 }
 
 echo "-- cap 1: a parked hedge holds the only slot of the whole query"
-arm "$FP_PRIMARY" && arm "$FP_HEDGE" && arm "$FP_REFUSED" && {
-    start_query_until_parked "$FP_PRIMARY" cap1 1
-    wait_for_pause_or_fail "$FP_HEDGE"
-    # The readers of the other files go on reading, and their reads are slower than the threshold: one of them
-    # wants a hedge, and the cap refuses it, because the parked hedge holds the only slot. With a cap per file
-    # the other files would hedge instead, and nothing would be refused.
-    wait_for_pause_or_fail "$FP_REFUSED"
-    echo "hedged reads while the only hedge is parked: $(hedged_reads_of_running_query "${Q}cap1")"
-    $CLICKHOUSE_CLIENT --query "SYSTEM DISABLE FAILPOINT $FP_PRIMARY"
+# Every primary read of the IO pool is parked, so the consumers of all the files wait for a read that is slower than
+# the threshold, and all of them want a hedge. The first hedge job is parked holding the only slot, and the cap
+# refuses the next one. With a cap per file the other files would hedge instead, and nothing would be refused.
+# A consumer runs a task itself if no IO thread has started it yet (the IO pool has just started, the machine is
+# busy). If that happens to the consumers of all the files but one, no second hedge is ever wanted, and the attempt
+# is made again: a refusal that is not reached within the limit does not fail the test, the last attempt does.
+cap1_done=0
+for attempt in $(seq 1 15)
+do
+    arm "$FP_STALL" && arm "$FP_HEDGE" && arm "$FP_REFUSED" || break
+    start_query_until_parked "$FP_STALL" cap1 1 || break
+    wait_for_pause_or_fail "$FP_HEDGE" || break
+    wait_for_pause "$FP_REFUSED" 6 && rc=0 || rc=$?
+    if [ "$rc" -eq 0 ]
+    then
+        echo "hedged reads while the only hedge is parked: $(hedged_reads_of_running_query "${Q}cap1")"
+        $CLICKHOUSE_CLIENT --query "SYSTEM DISABLE FAILPOINT $FP_STALL"
+        $CLICKHOUSE_CLIENT --query "SYSTEM DISABLE FAILPOINT $FP_HEDGE"
+        $CLICKHOUSE_CLIENT --query "SYSTEM DISABLE FAILPOINT $FP_REFUSED"
+        finish_query cap1
+        cap1_done=1
+        break
+    fi
+    $CLICKHOUSE_CLIENT --query "SYSTEM DISABLE FAILPOINT $FP_STALL"
     $CLICKHOUSE_CLIENT --query "SYSTEM DISABLE FAILPOINT $FP_HEDGE"
     $CLICKHOUSE_CLIENT --query "SYSTEM DISABLE FAILPOINT $FP_REFUSED"
-    finish_query cap1
-}
+    wait "$QPID" ||:
+    rm -f "${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}_cap1.out"
+    [ "$rc" -eq 3 ] || { echo "failpoint $FP_REFUSED was not reached: the query has ended"; failed=1; break; }
+done
+if [ "$cap1_done" -eq 0 ] && [ "$failed" -eq 0 ]
+then
+    echo "failpoint $FP_REFUSED was not reached in 15 attempts"
+    failed=1
+fi
 
 echo "-- cap 0: no limit, the hedge delivers the data of a stalled read"
 arm "$FP_PRIMARY" && {
