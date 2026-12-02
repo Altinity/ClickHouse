@@ -47,10 +47,10 @@ void Prefetcher::init(ReadBuffer * reader_, const ReadOptions & options, FormatP
 {
     min_bytes_for_seek = options.min_bytes_for_seek;
     bytes_per_read_task = options.bytes_per_read_task;
-    hedged_read_threshold_ms = options.hedged_read_threshold_ms;
-    hedged_read_ttfb_threshold_ms = options.hedged_read_ttfb_threshold_ms;
-    hedged_read_max_bytes = options.hedged_read_max_bytes;
-    hedged_read_max_inflight = options.hedged_read_max_inflight;
+    hedged_read_threshold_ms = options.format.parquet.hedged_read_threshold_ms;
+    hedged_read_ttfb_threshold_ms = options.format.parquet.hedged_read_ttfb_threshold_ms;
+    hedged_read_max_bytes = options.format.parquet.hedged_read_max_bytes;
+    hedged_read_max_inflight = options.format.parquet.hedged_read_max_inflight;
     parser_shared_resources = parser_shared_resources_;
     determineReadModeAndFileSize(reader_, options);
     range_sets.resize(1);

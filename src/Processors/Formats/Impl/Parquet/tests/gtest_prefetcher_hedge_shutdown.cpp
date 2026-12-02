@@ -127,9 +127,9 @@ TEST(ParquetPrefetcher, HedgeIsCancelledByShutdown)
         shared_resources->opaque = ext;
 
         ReadOptions options;
-        options.hedged_read_threshold_ms = 1;
-        options.hedged_read_max_bytes = 0;
-        options.hedged_read_max_inflight = 4;
+        options.format.parquet.hedged_read_threshold_ms = 1;
+        options.format.parquet.hedged_read_max_bytes = 0;
+        options.format.parquet.hedged_read_max_inflight = 4;
 
         StalledRemoteFile file(1000);
         auto primary_started = file.primary_started.get_future();
@@ -233,9 +233,9 @@ TEST(ParquetPrefetcher, HedgeAtTheCapIsLeftToThePrimary)
         shared_resources->opaque = ext;
 
         ReadOptions options;
-        options.hedged_read_threshold_ms = 1;
-        options.hedged_read_max_bytes = 0;
-        options.hedged_read_max_inflight = 1;
+        options.format.parquet.hedged_read_threshold_ms = 1;
+        options.format.parquet.hedged_read_max_bytes = 0;
+        options.format.parquet.hedged_read_max_inflight = 1;
 
         StalledRemoteFile file(1000);
         auto primary_started = file.primary_started.get_future();
@@ -369,9 +369,9 @@ TEST(ParquetPrefetcher, FailedHedgeIsCounted)
         shared_resources->opaque = std::make_shared<SharedResourcesExt>();
 
         ReadOptions options;
-        options.hedged_read_threshold_ms = 1;
-        options.hedged_read_max_bytes = 0;
-        options.hedged_read_max_inflight = 4;
+        options.format.parquet.hedged_read_threshold_ms = 1;
+        options.format.parquet.hedged_read_max_bytes = 0;
+        options.format.parquet.hedged_read_max_inflight = 4;
 
         FailingHedgeFile file(1000);
         auto primary_started = file.primary_started.get_future();
@@ -506,21 +506,21 @@ bool readGetsProgressCallback(const ReadOptions & options)
 TEST(ParquetPrefetcher, ProgressCallbackOnlyForReadsThatCanBeHedged)
 {
     ReadOptions options;
-    options.hedged_read_max_bytes = 0;
-    options.hedged_read_max_inflight = 4;
+    options.format.parquet.hedged_read_max_bytes = 0;
+    options.format.parquet.hedged_read_max_inflight = 4;
 
     /// Hedging is off.
     EXPECT_FALSE(readGetsProgressCallback(options));
 
-    options.hedged_read_threshold_ms = 1000;
+    options.format.parquet.hedged_read_threshold_ms = 1000;
     EXPECT_TRUE(readGetsProgressCallback(options));
 
-    options.hedged_read_threshold_ms = 0;
-    options.hedged_read_ttfb_threshold_ms = 1000;
+    options.format.parquet.hedged_read_threshold_ms = 0;
+    options.format.parquet.hedged_read_ttfb_threshold_ms = 1000;
     EXPECT_TRUE(readGetsProgressCallback(options));
 
     /// The read is larger than the limit of the size of a hedged read.
-    options.hedged_read_max_bytes = 10;
+    options.format.parquet.hedged_read_max_bytes = 10;
     EXPECT_FALSE(readGetsProgressCallback(options));
 }
 
@@ -588,9 +588,9 @@ TEST(ParquetPrefetcher, RefusedHedgeIsStartedByALaterConsumer)
         shared_resources->opaque = ext;
 
         ReadOptions options;
-        options.hedged_read_threshold_ms = 1;
-        options.hedged_read_max_bytes = 0;
-        options.hedged_read_max_inflight = 1;
+        options.format.parquet.hedged_read_threshold_ms = 1;
+        options.format.parquet.hedged_read_max_bytes = 0;
+        options.format.parquet.hedged_read_max_inflight = 1;
 
         StalledPrimaryFile file(1000);
         auto primary_started = file.primary_started.get_future();
