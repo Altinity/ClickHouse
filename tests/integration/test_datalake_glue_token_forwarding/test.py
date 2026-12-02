@@ -38,6 +38,10 @@ def make_token(user):
 
 @pytest.fixture(scope="module")
 def started_cluster():
+    # The tests register Iceberg tables in the mock Glue (moto) with `pyiceberg`, which signs its requests with the
+    # credentials it finds in the environment. Moto accepts any non-empty ones.
+    os.environ["AWS_ACCESS_KEY_ID"] = "testing"
+    os.environ["AWS_SECRET_ACCESS_KEY"] = "testing"
     cluster = ClickHouseCluster(__file__)
     try:
         cluster.add_instance(
