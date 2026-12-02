@@ -273,14 +273,15 @@ private:
     /// the threshold time; if it is still slow, starts a duplicate (hedged) read of the same range
     /// in the IO thread pool, to cut the tail latency. Doesn't wait for the hedge: the consumer
     /// then waits on `task->completion`, which is notified by whichever read finishes first.
-    /// At most one hedge per task, at most hedged_read_max_inflight at a time in the query.
+    /// At most one hedge per task, at most hedged_read_max_inflight reading at a time (see runHedge).
     void maybeStartHedge(Task * task);
 
-    /// The body of the hedge job. Reads the task's range into `task->hedge_buf` unless the primary
-    /// has already succeeded, and cancels the read as soon as the primary succeeds or the reader is
-    /// shut down (the shutdown waits for the job).
-    /// Releases the reference to the task that maybeStartHedge took. The cap slot is not released here:
-    /// it belongs to the job (see HedgeSlot).
+    /// The body of the hedge job. Takes a slot of the cap (see HedgeSlot) if the primary has not succeeded
+    /// yet, and if there is one, reads the task's range into `task->hedge_buf`, and cancels the read as soon
+    /// as the primary succeeds or the reader is shut down (the shutdown waits for the job). If there is
+    /// no slot, the task is left to its primary read. The slot is held only while the hedge reads, not while
+    /// the job waits in the queue.
+    /// Releases the reference to the task that maybeStartHedge took.
     void runHedge(Task * task);
 };
 

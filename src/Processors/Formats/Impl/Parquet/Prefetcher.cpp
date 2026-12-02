@@ -484,8 +484,7 @@ std::shared_ptr<std::atomic<size_t>> Prefetcher::hedgeInflightCounter() const
 void Prefetcher::maybeStartHedge(Task * task)
 {
     /// A task serves many ranges, so many consumers may come here. Only one of them hedges it, and the others
-    /// have nothing to do: they must not wait for the threshold once more, nor take a slot of the cap
-    /// (even for a moment: it would be refused to a consumer of another task that is at the cap).
+    /// have nothing to do: they must not wait for the threshold once more.
     if (task->hedge_state.load(std::memory_order_acquire) != Task::HedgeState::NotStarted)
         return;
 
@@ -502,21 +501,14 @@ void Prefetcher::maybeStartHedge(Task * task)
     if (task->hedge_state.load(std::memory_order_acquire) != Task::HedgeState::NotStarted)
         return;
 
-    /// Primary is slow. Cost cap: bound concurrent hedges so a slow region can't double all traffic.
-    /// (Taken before the task's hedge_state changes, so that the Running state always has a job behind it.)
-    /// The cap is for the whole query (all its file readers), 0 means no limit. The slot is released by its
-    /// destructor, wherever this function returns, and when the job that holds it is over or dropped.
-    auto slot = HedgeSlot::tryAcquire(hedgeInflightCounter(), hedged_read_max_inflight);
-    if (!slot)
-        return;
-
-    /// Only one consumer hedges a given task. (Checked above too, to avoid taking a slot in vain; this is the
-    /// check that decides, when two consumers get here together.)
+    /// Primary is slow. Only one consumer hedges a given task. (Checked above too, to avoid a useless job; this
+    /// is the check that decides, when two consumers get here together.)
+    /// The cost cap (see `HedgeSlot`) is applied by the job, when it is about to read: a job that sits in the
+    /// queue behind other jobs, and finds that its primary has finished by the time it runs, must not hold
+    /// a slot meanwhile and make the hedges of other tasks wait for nothing.
     auto expected = Task::HedgeState::NotStarted;
     if (!task->hedge_state.compare_exchange_strong(expected, Task::HedgeState::Running))
         return;
-
-    ProfileEvents::increment(ProfileEvents::ParquetPrefetcherHedgedReads);
 
     /// The job keeps the task alive. Taking the reference here is safe because the calling consumer
     /// owns a PrefetchHandle for this task.
@@ -524,14 +516,8 @@ void Prefetcher::maybeStartHedge(Task * task)
 
     try
     {
-        /// `_slot` is for the job to keep: if the reader is shut down before the job starts, it returns without
-        /// touching the Prefetcher, and the slot is still released, because the slot doesn't need it.
-        parser_shared_resources->io_runner([this, task, _shutdown = shutdown, _slot = slot]
+        parser_shared_resources->io_runner([this, task, _shutdown = shutdown]
             {
-                /// Stands for a hedge job that sits in the thread pool queue behind other jobs.
-                /// (Deliberately before taking the shutdown lock, like a job that hasn't started.)
-                FailPointInjection::pauseFailPoint(FailPoints::parquet_prefetcher_hedge_job_pause);
-
                 std::shared_lock shutdown_lock(*_shutdown, std::try_to_lock);
                 if (!shutdown_lock.owns_lock())
                     return;
@@ -554,7 +540,24 @@ void Prefetcher::runHedge(Task * task)
     try
     {
         /// If the primary has succeeded while the job was waiting for a thread, there's nothing to hedge.
+        /// Cost cap: bound concurrent hedges so a slow region can't double all traffic. The cap is for all the
+        /// file readers that share the resources of the scan, 0 means no limit. The slot is held for as long as
+        /// the hedge reads, and released by its destructor wherever this block is left. When the cap is
+        /// reached, the task is left to its primary read.
+        std::shared_ptr<HedgeSlot> slot;
         if (task->state.load(std::memory_order_acquire) != Task::State::Done)
+            slot = HedgeSlot::tryAcquire(hedgeInflightCounter(), hedged_read_max_inflight);
+
+        if (slot)
+        {
+            ProfileEvents::increment(ProfileEvents::ParquetPrefetcherHedgedReads);
+
+            /// Stands for a hedge that is slow to start: it holds its slot, but has not read anything yet.
+            FailPointInjection::pauseFailPoint(FailPoints::parquet_prefetcher_hedge_job_pause);
+        }
+
+        /// (The primary may have succeeded while the hedge was paused.)
+        if (slot && task->state.load(std::memory_order_acquire) != Task::State::Done)
         {
             /// Memory: not charged to the reader's `MemoryUsageToken` (it belongs to a batch and can only be
             /// charged by the thread that owns the batch, not from here). It is bounded by the cap on the running

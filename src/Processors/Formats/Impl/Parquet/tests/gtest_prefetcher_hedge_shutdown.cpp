@@ -200,6 +200,93 @@ TEST(ParquetPrefetcher, HedgeIsCancelledByShutdown)
     test_thread.join();
 }
 
+/// The cap on the running hedges is applied by the hedge job. A job that finds the cap reached leaves the task to its
+/// primary read, and tells the consumers that it has no result: the primary read fails here, and a consumer that
+/// waited for a job that does not end would never return.
+TEST(ParquetPrefetcher, HedgeAtTheCapIsLeftToThePrimary)
+{
+    std::thread test_thread([]
+    {
+        ThreadStatus thread_status;
+        auto thread_group = std::make_shared<ThreadGroup>(getContext().context, 0);
+
+        ThreadPool pool(
+            CurrentMetrics::LocalThread, CurrentMetrics::LocalThreadActive, CurrentMetrics::LocalThreadScheduled,
+            /*max_threads=*/ 4, /*max_free_threads=*/ 4, /*queue_size=*/ 100);
+
+        Settings settings;
+        auto shared_resources = std::make_shared<FormatParserSharedResources>(settings, 1);
+        shared_resources->io_runner.initThreadPool(pool, 4, ThreadName::PARQUET_PREFETCH, thread_group);
+        auto ext = std::make_shared<SharedResourcesExt>();
+        /// Another hedge of the scan is running, and the cap is 1.
+        ext->hedges_inflight = 1;
+        shared_resources->opaque = ext;
+
+        ReadOptions options;
+        options.hedged_read_threshold_ms = 1;
+        options.hedged_read_max_bytes = 0;
+        options.hedged_read_max_inflight = 1;
+
+        StalledRemoteFile file(1000);
+        auto primary_started = file.primary_started.get_future();
+        auto hedge_started = file.hedge_started.get_future();
+
+        MemoryUsageDiff diff(ReadStage::ColumnData);
+        {
+            Prefetcher prefetcher;
+            prefetcher.init(&file, options, shared_resources);
+            PrefetchHandle handle = prefetcher.registerRange(0, 100, /*likely_to_be_used=*/ true);
+            prefetcher.finalizeRanges();
+            prefetcher.startPrefetch({&handle}, &diff);
+
+            std::atomic<bool> consumer_got_exception{false};
+            std::atomic<bool> primary_released{false};
+            std::thread consumer;
+
+            /// See `HedgeIsCancelledByShutdown`: a failed assertion must not leave the primary read parked.
+            SCOPE_EXIT({
+                if (!primary_released.exchange(true))
+                    file.primary_release.set_value();
+                if (consumer.joinable())
+                    consumer.join();
+                prefetcher.shutdownTasks();
+            });
+
+            ASSERT_EQ(primary_started.wait_for(std::chrono::seconds(60)), std::future_status::ready);
+
+            consumer = std::thread([&]
+            {
+                try
+                {
+                    prefetcher.getRangeData(handle);
+                }
+                catch (...)
+                {
+                    consumer_got_exception = true;
+                }
+            });
+
+            /// The consumer waits for the threshold, and starts the job, which finds no slot. There is nothing
+            /// to wait for here: the hedge that must not happen is exactly what is looked for, so give it time.
+            EXPECT_EQ(hedge_started.wait_for(std::chrono::milliseconds(500)), std::future_status::timeout);
+
+            /// The primary read fails. The consumer must not wait for the hedge that the job has dropped.
+            if (!primary_released.exchange(true))
+                file.primary_release.set_value();
+            consumer.join();
+
+            EXPECT_TRUE(consumer_got_exception);
+            EXPECT_EQ(file.calls.load(), 1u);
+            /// The slot that was refused is given back, and the one of the other hedge is not touched.
+            EXPECT_EQ(ext->hedges_inflight.load(), 1u);
+
+            handle.reset(&diff);
+        }
+        diff.finalized = true;
+    });
+    test_thread.join();
+}
+
 namespace
 {
 
