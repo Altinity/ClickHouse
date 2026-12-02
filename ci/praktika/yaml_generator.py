@@ -92,7 +92,7 @@ on:
   workflow_dispatch:{DISPATCH_INPUTS_BLOCK}
 
 concurrency:
-  group: ${{{{{{{{ github.workflow }}}}}}}}-${{{{{{{{ github.ref }}}}}}}}
+  group: {CONCURRENCY_GROUP}{CONCURRENCY_QUEUE}
 
 env:
   PYTHONUNBUFFERED: 1
@@ -112,8 +112,7 @@ jobs:
 
 name: {NAME}
 concurrency:
-  group: ${{{{{{{{ github.workflow }}}}}}}}-${{{{{{{{ github.ref }}}}}}}}
-  cancel-in-progress: true
+  group: {CONCURRENCY_GROUP}{CONCURRENCY_QUEUE}{CONCURRENCY_CANCEL}
 on:
   workflow_dispatch:{DISPATCH_INPUTS_BLOCK}{WORKFLOW_CALL}{TAG_PUSH_TRIGGER}
 
@@ -633,10 +632,22 @@ class PullRequestPushYamlGen:
                 "DISPATCH_INPUTS_BLOCK": (
                     f"\n    inputs:{dispatch_inputs}" if dispatch_inputs else ""
                 ),
-                # Four braces survive the second .format() pass as `${{ github.workflow }}`.
-                "CONCURRENCY_GROUP": (
-                    self.parser.config.concurrency_group
-                    or "${{{{ github.workflow }}}}"
+                # NOTE (strtgbb): unlike upstream, a dispatch/schedule run on
+                # one ref must not serialize behind the same workflow on
+                # another, so the fork default is ref-scoped. A workflow that
+                # declares `concurrency_group` opts into that group verbatim.
+                # Four braces survive the second .format() pass as `${{ ... }}`.
+                "CONCURRENCY_GROUP": self.parser.config.concurrency_group
+                or (
+                    "$"
+                    + "{{{{"
+                    + " github.workflow "
+                    + "}}}}"
+                    + "-"
+                    + "$"
+                    + "{{{{"
+                    + " github.ref "
+                    + "}}}}"
                 ),
             }
             ENV_CHECKOUT_REFERENCE = (
@@ -698,10 +709,22 @@ class PullRequestPushYamlGen:
                 "GH_TOKEN_PERMISSIONS": (
                     YamlGenerator.Templates.TEMPLATE_GH_TOKEN_PERMISSIONS
                 ),
-                # Four braces survive the second .format() pass as `${{ github.workflow }}`.
-                "CONCURRENCY_GROUP": (
-                    self.parser.config.concurrency_group
-                    or "${{{{ github.workflow }}}}"
+                # NOTE (strtgbb): unlike upstream, a dispatch/schedule run on
+                # one ref must not serialize behind the same workflow on
+                # another, so the fork default is ref-scoped. A workflow that
+                # declares `concurrency_group` opts into that group verbatim.
+                # Four braces survive the second .format() pass as `${{ ... }}`.
+                "CONCURRENCY_GROUP": self.parser.config.concurrency_group
+                or (
+                    "$"
+                    + "{{{{"
+                    + " github.workflow "
+                    + "}}}}"
+                    + "-"
+                    + "$"
+                    + "{{{{"
+                    + " github.ref "
+                    + "}}}}"
                 ),
             }
             ENV_CHECKOUT_REFERENCE = (
@@ -754,6 +777,13 @@ class PullRequestPushYamlGen:
                 "\n  queue: max"
                 if self.workflow_config.config.enable_concurrency_queue
                 else ""
+            ),
+            # NOTE (strtgbb): an explicit queue means the runs must serialize,
+            # so the fork's blanket cancel-in-progress is omitted for them.
+            CONCURRENCY_CANCEL=(
+                ""
+                if self.workflow_config.config.enable_concurrency_queue
+                else "\n  cancel-in-progress: true"
             ),
             JOBS="{}" * len(job_items),
             ENV_CHECKOUT_REFERENCE=ENV_CHECKOUT_REFERENCE,

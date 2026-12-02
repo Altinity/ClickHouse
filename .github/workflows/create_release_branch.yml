@@ -2,8 +2,8 @@
 
 name: CreateReleaseBranch
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: CreateRelease
+  queue: max
 on:
   workflow_dispatch:
     inputs:
