@@ -44,21 +44,23 @@ echo "-- hedge when the first byte does not arrive in time (it usually arrives i
 run ttfb "input_format_parquet_hedged_read_ttfb_threshold_ms = 1"
 echo "-- reads larger than the size cap are not hedged: same result"
 run capped "input_format_parquet_hedged_read_threshold_ms = 1, input_format_parquet_hedged_read_max_bytes = 1"
-echo "-- no concurrent hedges allowed: same result"
-run no_inflight "input_format_parquet_hedged_read_threshold_ms = 1, input_format_parquet_hedged_read_max_inflight = 0"
+echo "-- no limit on concurrent hedges (max_inflight = 0): same result"
+run unlimited "input_format_parquet_hedged_read_threshold_ms = 1, input_format_parquet_hedged_read_max_inflight = 0"
 
 ${CLICKHOUSE_CLIENT} -q "SYSTEM FLUSH LOGS query_log"
 
 # With parallel replicas, `s3` is rewritten to `s3Cluster` and the files are read by secondary queries,
 # which run with `current_database = 'default'`, so the events are summed over `initial_query_id`.
-echo "-- hedged reads are issued only when enabled, within the size and concurrency caps"
+# Whether a hedge is issued when it is allowed depends on the timing (a read can finish before the threshold), so
+# only the cases where it must not be issued are asserted here. `05821_parquet_hedged_reads_race` and
+# `05824_parquet_hedged_reads_max_inflight` stall a read to make a hedge certain.
+echo "-- hedged reads are not issued when off or over the size cap, and a hedge never wins more often than it is issued"
 ${CLICKHOUSE_CLIENT} -q "
   SELECT
     substring(initial_query_id, length('${Q}') + 1) AS name,
-    multiIf(
-      name IN ('off', 'capped', 'no_inflight'), sum(ProfileEvents['ParquetPrefetcherHedgedReads']) = 0,
-      name = 'ttfb', sum(ProfileEvents['ParquetPrefetcherHedgedWins']) <= sum(ProfileEvents['ParquetPrefetcherHedgedReads']),
-      sum(ProfileEvents['ParquetPrefetcherHedgedReads']) > 0 AND sum(ProfileEvents['ParquetPrefetcherHedgedWins']) <= sum(ProfileEvents['ParquetPrefetcherHedgedReads'])) AS ok
+    if(name IN ('off', 'capped'),
+      sum(ProfileEvents['ParquetPrefetcherHedgedReads']) = 0,
+      sum(ProfileEvents['ParquetPrefetcherHedgedWins']) <= sum(ProfileEvents['ParquetPrefetcherHedgedReads'])) AS ok
   FROM system.query_log
   WHERE event_date >= yesterday() AND event_time >= now() - 600
     AND initial_query_id LIKE '${Q}%' AND type = 'QueryFinish'
