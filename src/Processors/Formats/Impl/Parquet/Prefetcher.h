@@ -176,7 +176,10 @@ private:
             /// No hedge is running. A hedge job that the cap refused goes back here, so that a consumer that asks
             /// later can start the hedge again.
             NotStarted,
-            /// The hedge job is scheduled or running. The job always leaves this state, and notifies `hedge_state`.
+            /// The hedge job is scheduled or running. It leaves this state, and notifies `hedge_state`, when it is over.
+            /// A job that is skipped by the shutdown of the reader does neither: it must not touch the task, because the
+            /// prefetcher may be gone by the time it runs. No consumer waits for a hedge during a shutdown, since the
+            /// shutdown is requested by the thread that reads (see `ParquetV3BlockInputFormat::resetReadBuffer`).
             Running,
             /// `hedge_buf` holds the whole range. It's immutable from now on.
             Succeeded,

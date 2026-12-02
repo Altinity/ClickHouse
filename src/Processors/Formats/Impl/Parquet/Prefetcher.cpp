@@ -518,6 +518,7 @@ void Prefetcher::maybeStartHedge(Task * task)
     {
         parser_shared_resources->io_runner([this, task, _shutdown = shutdown]
             {
+                /// Skipped by the shutdown: the job returns without touching the task (see `Task::HedgeState`).
                 std::shared_lock shutdown_lock(*_shutdown, std::try_to_lock);
                 if (!shutdown_lock.owns_lock())
                     return;
