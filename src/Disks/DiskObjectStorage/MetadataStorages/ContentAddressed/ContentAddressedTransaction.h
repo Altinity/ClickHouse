@@ -21,6 +21,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -168,10 +169,9 @@ private:
         std::vector<Cas::ManifestEntry> entries;   /// staged manifest entries (uploads + adoptions)
         /// The committed source of each entry in `entries` adopted without reading its body, keyed by entry path.
         /// It follows the entry through staged copies and renames; `confirmCopySources` checks it before promote.
-        /// Written only by `putEntry`, `eraseEntry`, `rekeyEntry` and `clearEntries`, which keep it in step with `entries`,
-        /// until a successful `commit` clears it.
+        /// Adding, replacing, renaming or removing an entry keeps this map in step with `entries`. A successful commit clears it.
         /// Entries borrowed from one source share one handle (`copy_sources_by_part`).
-        std::map<std::string, std::shared_ptr<Cas::CopySource>> copy_sources;
+        std::unordered_map<std::string, std::shared_ptr<Cas::CopySource>> borrowed_blob_sources_by_path;
         /// The committed manifest this transaction found under the part's name when it first staged a
         /// write to it; a later commit requires exactly that binding. Empty for a part the transaction
         /// creates (`tmp_*`), where a committed row at commit time is somebody else's part, not ours,
@@ -185,7 +185,7 @@ private:
                                                    /// loop is idempotent (never re-publishes a staging).
 
         /// Each newly written path and its hardlinks retain the original staging source.
-        std::map<String, StagedPartFilePtr> staged_part_files;
+        std::unordered_map<String, StagedPartFilePtr> staged_part_files_by_path;
         bool has_finalized_file_write = false;  /// A build opened only for a transfer cannot replace the temporary segment ref.
     };
 
@@ -210,21 +210,32 @@ private:
     /// Cleared in `commit()`'s epilogue.
     std::unordered_set<String> force_fresh_validated_refs;
 
-    void registerStagedFile(const ContentAddressedMetadataStorage::Route & route, const Cas::BlobRef & ref, size_t size,
-                            const std::shared_ptr<StagedPartFile> & file);
+    void registerFinalizedPartFile(const ContentAddressedMetadataStorage::Route & route, const Cas::BlobRef & ref, size_t size,
+                            const std::shared_ptr<StagedPartFile> & staged_file);
     /// Transfer the writer's private file or S3 object only on successful registration.
     void stageBlobPartFile(const ContentAddressedMetadataStorage::Route & route,
                            const Cas::BlobRef & ref, size_t size, const std::string & staging_key,
-                           ObjectStoragePtr remote_storage, const String & pool_key);
+                           ObjectStoragePtr remote_storage, const String & pool_staging_key);
 
     /// Builds the fixed-length CABL envelope header for a staging blob, with a fresh `incarnation_tag`,
     /// so the S3 staging object holds `[header][payload]` and the promote
     /// stays a verbatim server-side copy. `build_id` is left 0 (not known at stream time; diagnostic-only).
     std::string buildS3StagingBlobHeader(const ContentAddressedMetadataStorage::Route & route) const;
 
-    /// Replaces the staged entry at `entry.path`; `source` is its committed source when it was adopted from
-    /// another part without its bytes, and null when this transaction owns the bytes.
-    static void putEntry(PartStaging & st, Cas::ManifestEntry entry, std::shared_ptr<Cas::CopySource> source, StagedPartFilePtr file = {});
+    /// An Inline entry copied from a committed manifest already contains its file bytes.
+    static void putCopiedInlineEntry(PartStaging & part_staging, Cas::ManifestEntry && entry);
+
+    /// A writer finalized the file in this transaction. Keep its bytes in memory or staging for this path and any hardlinks.
+    static void putEntryWithStagedFile(PartStaging & part_staging, Cas::ManifestEntry && entry, StagedPartFilePtr staged_file);
+
+    /// A hardlink reuses a Blob entry from a committed manifest. Keep the source so commit can confirm the borrowed blob.
+    static void putBorrowedBlobEntry(
+        PartStaging & part_staging, Cas::ManifestEntry && entry, std::shared_ptr<Cas::CopySource> borrowed_blob_source);
+
+    /// Hardlinks and moves carry the original file or copy source to the destination path. An entry can have at most one.
+    static void putEntryForHardLinkOrMove(
+        PartStaging & part_staging, Cas::ManifestEntry && entry, std::shared_ptr<Cas::CopySource> borrowed_blob_source, StagedPartFilePtr staged_file);
+
     static void eraseEntry(PartStaging & st, const std::string & path);
     /// Renames `entry`, an element of `st.entries`, in place; `new_path` must not be staged.
     static void rekeyEntry(PartStaging & st, Cas::ManifestEntry & entry, std::string new_path);
