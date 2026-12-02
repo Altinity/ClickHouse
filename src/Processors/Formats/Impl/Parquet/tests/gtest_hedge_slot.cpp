@@ -58,21 +58,20 @@ TEST(HedgeSlot, ZeroMeansNoLimit)
     EXPECT_EQ(counter->load(), 0u);
 }
 
-/// A hedge job that never runs (its reader was shut down while the job was in the queue, or the queue was
-/// dropped) must give its slot back, or the query would have a smaller cap for the rest of its life.
-TEST(HedgeSlot, SlotOfAJobThatNeverRunsIsReleased)
+/// A hedge that takes a slot and is over without reading anything must give its slot back, or the query would have
+/// a smaller cap for the rest of its life. The copy below stands for the holder of the slot that never gets to read.
+TEST(HedgeSlot, SlotOfAHedgeThatDoesNotReadIsReleased)
 {
     auto counter = makeCounter();
     {
         auto slot = HedgeSlot::tryAcquire(counter, 1);
         ASSERT_TRUE(slot);
-        /// The job holds a copy of the slot, like the lambda in `Prefetcher::maybeStartHedge`.
-        std::function<void()> job = [_slot = slot] { FAIL() << "the job is not supposed to run"; };
-        slot.reset(); // the scheduling code is over, the job in the queue is the only holder
+        std::function<void()> holder = [_slot = slot] { FAIL() << "the holder is not supposed to be called"; };
+        slot.reset(); // the copy in `holder` is the only one left
         EXPECT_EQ(counter->load(), 1u);
-        EXPECT_FALSE(HedgeSlot::tryAcquire(counter, 1)); // the slot is held while the job is queued
+        EXPECT_FALSE(HedgeSlot::tryAcquire(counter, 1)); // the slot is held while the copy lives
         EXPECT_EQ(counter->load(), 1u);
-        /// `job` is destroyed without having been called.
+        /// `holder` is destroyed without having been called.
     }
     EXPECT_EQ(counter->load(), 0u);
     EXPECT_TRUE(HedgeSlot::tryAcquire(counter, 1));

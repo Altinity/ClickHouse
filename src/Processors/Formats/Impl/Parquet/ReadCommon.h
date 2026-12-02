@@ -70,9 +70,9 @@ struct SharedResourcesExt
 };
 
 /// A slot in the cap, shared by the file readers of a scan, on the running hedged reads (`SharedResourcesExt::hedges_inflight`).
-/// The slot is released when the last copy of the pointer is gone, so it is released whatever happens to
-/// the hedge job that holds it: it finishes, fails, or never runs (its reader was shut down while the job
-/// was in the queue, or the queue was dropped). It keeps the counter alive, so it can outlive the reader
+/// A hedge takes a slot only when it is about to read (see `Prefetcher::runHedge`), and holds it while it reads.
+/// The slot is released when the last copy of the pointer is gone, so it is released whatever happens to the hedge
+/// that holds it: it finishes, fails, or is cancelled. It keeps the counter alive, so it can outlive the reader
 /// that took it, and it can't be released twice.
 class HedgeSlot
 {
