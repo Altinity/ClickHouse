@@ -2,16 +2,15 @@ import copy
 from praktika import Workflow, Artifact
 
 from ci.defs.defs import BASE_BRANCH, DOCKERS, ArtifactConfigs, JobNames
-from ci.defs.altinity_jobs import AltinityJobConfigs
 from ci.defs.job_configs import JobConfigs
 from ci.jobs.scripts.workflow_hooks.filter_job import should_skip_job
 
 # Functional tests with sanitizers are trimmed down in pull requests: upstream 26.11
 # moved this trimming into JobConfigs.functional_tests_pr_jobs. Keep this aligned
 # with `ci/workflows/pull_request.py`. See ClickHouse/ClickHouse#114725.
-FUNCTIONAL_TESTS_JOBS = (
-    JobConfigs.functional_tests_pr_jobs + AltinityJobConfigs.cas_functional_tests_jobs
-)
+# NOTE (strtgbb): CAS lanes are parked until the CAS source lands on this
+# branch: JobConfigs.functional_tests_pr_jobs + cas_functional_tests_jobs
+FUNCTIONAL_TESTS_JOBS = JobConfigs.functional_tests_pr_jobs
 
 FUNCTIONAL_TESTS_PARALLEL_BLOCKING_JOB_NAMES = [
     job.name
@@ -22,9 +21,6 @@ FUNCTIONAL_TESTS_PARALLEL_BLOCKING_JOB_NAMES = [
             "_debug, parallel",
             "_binary, parallel",
             "_binary, sequential",
-            "_asan_ubsan, distributed plan, parallel",
-            "_asan_ubsan, db disk, distributed plan, sequential",
-            "_tsan, parallel",
         )
     )
 ]
@@ -79,14 +75,10 @@ workflow = Workflow.Config(
         # *JobConfigs.integration_test_asan_flaky_pr_jobs,
         # JobConfigs.bugfix_validation_ft_pr_job,
         # JobConfigs.bugfix_validation_it_job,
-        # The CAS stateless lanes need only their build artifact. Deferring them
-        # behind the blocking jobs makes a red ASan integration shard skip them
-        # silently, so they are not deferred.
         *[
             j.set_run_after(
                 FUNCTIONAL_TESTS_PARALLEL_BLOCKING_JOB_NAMES
                 if j.name not in FUNCTIONAL_TESTS_PARALLEL_BLOCKING_JOB_NAMES
-                and j not in AltinityJobConfigs.cas_functional_tests_jobs
                 else []
             )
             for j in FUNCTIONAL_TESTS_JOBS if 'coverage' not in j.name

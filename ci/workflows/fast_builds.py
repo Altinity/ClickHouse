@@ -7,7 +7,8 @@ from ci.jobs.scripts.workflow_hooks.filter_job import should_skip_job
 
 FUNCTIONAL_TESTS_JOBS = [
     *JobConfigs.functional_tests_jobs,
-    *AltinityJobConfigs.cas_functional_tests_jobs,
+    # NOTE (strtgbb): CAS is parked until its source lands on this branch.
+    # *AltinityJobConfigs.cas_functional_tests_jobs,
 ]
 
 # Add long retention tags to subset of artifacts
