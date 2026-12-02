@@ -38,8 +38,10 @@ disappeared and the replacement survived. If the store rejects the entire probe 
 `NotImplemented`, the pool opens with a limit of one key per conditional delete request.
 A request-level `InvalidRequest` or `InvalidArgument` fails the writable mount with the
 original S3 error. GC uses conditional `DeleteObject` for each blob
-when this capability is unavailable or the probe is skipped. GC can still use ordinary
-`DeleteObjects` requests to clean up `blob-intents/` on stores that support them.
+when this capability is unavailable or the probe is skipped. For a missing key, the store must
+return `NoSuchKey` for GC to record `Gone`. A `404` without an S3 error code triggers a
+[retry with the original `ETag`](/antalya/cas/architecture/garbage-collection#phase-12-pending-deletes).
+GC can still use ordinary `DeleteObjects` requests to clean up `blob-intents/` on stores that support them.
 Look for `Conditional batch delete probe passed` in the server log to confirm that the probe
 succeeded. If the store reports that the operation is unsupported, returns an unexpected
 per-key outcome, or leaves unexpected objects or contents behind, `CasProbe` logs

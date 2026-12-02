@@ -586,9 +586,10 @@ index, key count, first key and exception. The first key identifies the chunk. A
 storage error can name a different key in the exception. An enqueue refusal logs one warning
 with the first unscheduled chunk and the total number of blob rows left unsubmitted.
 For example, missing permission to delete from `blob-intents/` fails every round that needs to remove an intent.
-If a complete S3 response reports a delete marker for any key, GC raises `CAS_DELETE_MARKER` with that key,
-even if the same response reports `SlowDown` for another key. With versioning enabled, S3
-retains the previous version. With versioning suspended, S3 can create a marker and remove
+If a successful `DeleteObject` reports `x-amz-delete-marker: true`, GC fails the round with
+`CAS_DELETE_MARKER` and names the key. The same rule applies to a `Deleted` entry with
+`DeleteMarker=true` in a complete `DeleteObjects` response, even if another key reports `SlowDown`.
+With versioning enabled, S3 retains the previous version. With versioning suspended, S3 can create a marker and remove
 the version whose `VersionId` is `null` in the same operation.
 
 The phase row reports `bodies_deleted` (body deletes answered), `intents_deleted` (intent keys
@@ -611,8 +612,17 @@ follows the normal request retry policy and does not change the pinned capabilit
 
 When S3 returns exactly one result per requested key, CAS keeps completed outcomes. If all
 remaining errors are retryable, CAS resends only those keys with their original `ETag` values.
-A single remaining key uses conditional `DeleteObject`. If a response is lost, CAS retries the keys from that attempt
-because their outcomes are unknown. If a `DeleteObjects` response omits a requested key,
+A single remaining key uses conditional `DeleteObject`. For this operation, only the S3 error
+`NoSuchKey` means `Gone`. The [Amazon S3 error code list](https://docs.aws.amazon.com/AmazonS3/latest/developerguide/ErrorResponses.html#ErrorCodeList)
+maps both `NoSuchKey` and `NoSuchBucket` to HTTP `404`. AWS recommends using the
+[S3 error code](https://docs.aws.amazon.com/AmazonS3/latest/developerguide/ErrorBestPractices.html#UsingErrorsIsolate).
+If GC treated every `404` as `Gone`, a misdirected delete could leave the blob in its bucket
+while a later GC round removes its deletion intent and drops the row that tracks it.
+If the `404` response has no body and supplies no S3 error code, CAS retries that key with the
+original `ETag` in `If-Match`. If the retry budget runs out, the round fails.
+
+If a response is lost, CAS retries the keys from that attempt because their outcomes are unknown.
+If a `DeleteObjects` response omits a requested key,
 repeats a key or includes an unrequested key, CAS raises `CORRUPTED_DATA` and does not retry
 the delete. The mount probe retries its full four-key batch on retryable errors and requires
 all four expected outcomes in one response. If the store applied an earlier attempt before
