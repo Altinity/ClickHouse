@@ -795,7 +795,8 @@ bool TCPHandler::readDataNext()
     if (read_ok)
     {
         sendLogs();
-        sendInsertProfileEvents();
+        if (!state.skipping_data)
+            sendInsertProfileEvents();
     }
     else
         state.read_all_data = true;
