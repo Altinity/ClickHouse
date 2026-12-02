@@ -164,6 +164,10 @@ private:
         /// released even if the read produced no progress callback. Used by TTFB-triggered hedging
         /// (hedged_read_ttfb_threshold_ms): a hedge fires only if no first byte arrives in time.
         CompletionNotification first_byte;
+        /// Set by the primary read in an IO thread while it is at the failpoint that stands for a transfer that
+        /// has stalled after its first byte (`parquet_prefetcher_primary_after_first_byte_pause`). It lets a test
+        /// tell the stalled task from the healthy ones (see `maybeStartHedge`). Always false in production.
+        std::atomic<bool> primary_at_stall_point {false};
         std::exception_ptr exception;
 
         /// Hedging (tail-latency mitigation): a second read of the same range, raced against the

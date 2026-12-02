@@ -24,6 +24,7 @@ namespace DB::FailPoints
     extern const char parquet_prefetcher_primary_after_first_byte_pause[];
     extern const char parquet_prefetcher_hedge_job_pause[];
     extern const char parquet_prefetcher_hedge_refused_pause[];
+    extern const char parquet_prefetcher_hedge_skipped_pause[];
 }
 
 namespace ProfileEvents
@@ -496,7 +497,13 @@ void Prefetcher::maybeStartHedge(Task * task)
     const bool use_ttfb = hedged_read_ttfb_threshold_ms > 0;
     if (use_ttfb ? task->first_byte.wait_for(hedged_read_ttfb_threshold_ms)
                  : task->completion.wait_for(hedged_read_threshold_ms))
+    {
+        /// The first byte has arrived, and the transfer goes on (or has stalled): this is a decision not to hedge.
+        /// It is visible from here on, so a test needs no wait to know that the decision was made.
+        if (use_ttfb && task->primary_at_stall_point.load(std::memory_order_acquire))
+            FailPointInjection::pauseFailPoint(FailPoints::parquet_prefetcher_hedge_skipped_pause);
         return;
+    }
 
     /// Another consumer of the task may have started the hedge while we were waiting.
     if (task->hedge_state.load(std::memory_order_acquire) != Task::HedgeState::NotStarted)
@@ -771,13 +778,20 @@ Prefetcher::Task::State Prefetcher::runTask(Task * task, bool in_io_thread)
             {
                 progress_callback = [task, in_io_thread](size_t)
                 {
-                    task->first_byte.notify();
                     /// Stands for a transfer that has started and then stalls. (The name is made once: the
                     /// function takes a `String`, and this is called for every chunk of every read.)
                     if (in_io_thread)
                     {
+                        /// Set before the first byte is reported, so that a consumer released by it sees the flag.
+                        task->primary_at_stall_point.store(true, std::memory_order_release);
+                        task->first_byte.notify();
                         static const String failpoint_name = FailPoints::parquet_prefetcher_primary_after_first_byte_pause;
                         FailPointInjection::pauseFailPoint(failpoint_name);
+                        task->primary_at_stall_point.store(false, std::memory_order_release);
+                    }
+                    else
+                    {
+                        task->first_byte.notify();
                     }
                     return false;
                 };

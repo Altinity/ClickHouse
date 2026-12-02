@@ -7,6 +7,9 @@
 # arrive in time. A transfer that has started and then stalls must not be hedged by it, while the
 # total-time threshold `input_format_parquet_hedged_read_threshold_ms` does hedge it.
 #
+# The failpoint `parquet_prefetcher_hedge_skipped_pause` is reached by the consumer that has decided not to hedge the
+# transfer, because its first byte has arrived. It makes the decision observable, so no time has to be waited out.
+#
 # The failpoint `parquet_prefetcher_primary_after_first_byte_pause` parks the first primary read in the
 # IO thread pool right after its first byte has been reported. A parked job keeps the thread of the
 # file reader's IO pool, so the query itself cannot finish until the failpoint is released.
@@ -16,6 +19,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$CUR_DIR"/../shell_config.sh
 
 FP="parquet_prefetcher_primary_after_first_byte_pause"
+FP_SKIPPED="parquet_prefetcher_hedge_skipped_pause"
 
 FILE="${CLICKHOUSE_TEST_UNIQUE_NAME}/hedged_ttfb.parquet"
 Q="${CLICKHOUSE_TEST_UNIQUE_NAME}_"
@@ -24,6 +28,7 @@ ROWS=40000
 function cleanup()
 {
     $CLICKHOUSE_CLIENT --query "SYSTEM DISABLE FAILPOINT $FP" 2>/dev/null ||:
+    $CLICKHOUSE_CLIENT --query "SYSTEM DISABLE FAILPOINT $FP_SKIPPED" 2>/dev/null ||:
     wait 2>/dev/null ||:
 }
 trap cleanup EXIT
@@ -151,13 +156,15 @@ function start_query_until_parked()
 }
 
 echo "-- ttfb threshold: the transfer stalls after the first byte, no hedge"
-arm "$FP" && {
+arm "$FP" && arm "$FP_SKIPPED" && {
     # The count below is of the whole query, so the threshold is large: a first byte that is slow only because the
     # machine is busy must not make another read of the query hedge.
     start_query_until_parked "$FP" ttfb input_format_parquet_hedged_read_ttfb_threshold_ms 1000
-    # Twice the threshold: a hedge of the stalled transfer would have been issued by now.
-    sleep 2
+    # The consumer of the stalled transfer has decided not to hedge it. (The query cannot end before that: it is
+    # waiting for the parked read.)
+    wait_for_pause "$FP_SKIPPED" || { echo "the decision not to hedge was not reached"; failed=1; }
     echo "hedged reads while the transfer is stalled: $(hedged_reads_of_running_query "${Q}ttfb")"
+    $CLICKHOUSE_CLIENT --query "SYSTEM DISABLE FAILPOINT $FP_SKIPPED"
     $CLICKHOUSE_CLIENT --query "SYSTEM DISABLE FAILPOINT $FP"
     finish_query ttfb
 }
