@@ -247,7 +247,7 @@ void tryRemoveStagingObject(const ObjectStoragePtr & storage, const String & sta
 
 ContentAddressedTransaction::StagedPartFile::~StagedPartFile()
 {
-    if (!registered || memory)
+    if (!registered || in_memory_payload)
         return;
     if (remote_storage)
         tryRemoveStagingObject(remote_storage, staging_path);
@@ -492,25 +492,67 @@ ContentAddressedTransaction::routeOf(const std::string & path) const
     return metadata_storage.route(*p);
 }
 
+void ContentAddressedTransaction::convertInlineEntryToBlob(
+    Cas::ManifestEntry & entry, Cas::BlobHashAlgo hash_algo, std::vector<Cas::BlobUploadRequest> & blob_upload_requests)
+{
+    chassert(entry.placement == Cas::EntryPlacement::Inline);
+
+    /// A borrowed Inline has no staging file. Its bytes came from the committed manifest.
+    const auto size = entry.inline_bytes.size();
+    entry.ref = Cas::poolContentHash(hash_algo, entry.inline_bytes);
+
+    blob_upload_requests.push_back({entry.ref, Cas::BlobSource::fromString(std::exchange(entry.inline_bytes, {})), size});
+
+    entry.blob_size = size;
+    entry.placement = Cas::EntryPlacement::Blob;
+}
+
+void ContentAddressedTransaction::convertBlobEntryToInline(
+    Cas::ManifestEntry & entry, PartStaging & part_staging, const Cas::PoolPtr & pool)
+{
+    chassert(entry.placement == Cas::EntryPlacement::Blob);
+
+    const auto & staged_file = part_staging.staged_part_files_by_path.at(entry.path);
+
+    if (staged_file->in_memory_payload)
+        entry.inline_bytes.assign(staged_file->in_memory_payload->view());
+    else
+    {
+        auto input = openStagedPayload(staged_file, entry.blob_size, pool);
+        String bytes(entry.blob_size, '\0');
+
+        input->readStrict(bytes.data(), bytes.size());
+
+        if (!input->eof() || Cas::poolContentHash(entry.ref.algo, bytes) != entry.ref)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Staged inline payload does not match the size or hash of {}", entry.path);
+        entry.inline_bytes = std::move(bytes);
+    }
+
+    entry.placement = Cas::EntryPlacement::Inline;
+    entry.blob_size = 0;
+    /// The entry now owns its bytes. Hardlinks and open readers retain their own references to the staging source.
+    part_staging.staged_part_files_by_path.erase(entry.path);
+}
+
 std::vector<Cas::BlobUploadRequest> ContentAddressedTransaction::applyManifestInlineBudget(
-    PartStaging & st, uint64_t inline_bytes_from_unchanged_base_entries) const
+    PartStaging & part_staging, const uint64_t inline_bytes_from_unchanged_base_entries) const
 {
     const auto pool = metadata_storage.store();
-    uint64_t total_inline_bytes = inline_bytes_from_unchanged_base_entries;
-    std::vector<Cas::ManifestEntry *> candidates;
+    uint64_t inline_bytes_with_candidates = inline_bytes_from_unchanged_base_entries;
+    std::vector<Cas::ManifestEntry *> inline_placement_candidates;
 
-    for (auto & entry : st.entries)
+    for (auto & entry : part_staging.entries)
     {
-        const auto file = stagedFileOf(st, entry.path);
-        if (entry.placement == Cas::EntryPlacement::Inline || (file && file->allow_inline_by_name && entry.blob_size <= Cas::kMaxManifestInlineEntryBytes))
+        const auto staged_file = stagedFileOf(part_staging, entry.path);
+        if (entry.placement == Cas::EntryPlacement::Inline || (staged_file && staged_file->allow_inline_by_name && entry.blob_size <= Cas::kMaxManifestInlineEntryBytes))
         {
-            candidates.push_back(&entry);
-            total_inline_bytes += entry.size();
+            inline_placement_candidates.push_back(&entry);
+            inline_bytes_with_candidates += entry.size();
         }
     }
 
-    if (total_inline_bytes > Cas::kMaxManifestInlineBytesTotal)
-        std::sort(candidates.begin(), candidates.end(), [](const auto * lhs, const auto * rhs)
+    if (inline_bytes_with_candidates > Cas::kMaxManifestInlineBytesTotal)
+        std::sort(inline_placement_candidates.begin(), inline_placement_candidates.end(), [](const auto * lhs, const auto * rhs)
         {
             if (lhs->size() != rhs->size())
                 return lhs->size() > rhs->size();
@@ -518,48 +560,23 @@ std::vector<Cas::BlobUploadRequest> ContentAddressedTransaction::applyManifestIn
         });
 
     std::vector<Cas::BlobUploadRequest> blob_upload_requests;
-    size_t spilled = 0;
+    size_t entries_selected_for_blob = 0;
 
-    for (auto * entry : candidates)
+    for (auto * inline_candidate_entry : inline_placement_candidates)
     {
-        const auto size = entry->size();
-
-        if (total_inline_bytes > Cas::kMaxManifestInlineBytesTotal)
+        if (inline_bytes_with_candidates > Cas::kMaxManifestInlineBytesTotal)
         {
-            total_inline_bytes -= size;
-            ++spilled;
-            if (entry->placement == Cas::EntryPlacement::Inline)
-            {
-                /// A borrowed Inline has no staging file. Its bytes came from the committed manifest.
-                entry->ref = Cas::poolContentHash(pool->writeAlgo(), entry->inline_bytes);
-                blob_upload_requests.push_back({entry->ref, Cas::BlobSource::fromString(std::exchange(entry->inline_bytes, {})), size});
-                entry->blob_size = size;
-                entry->placement = Cas::EntryPlacement::Blob;
-            }
+            inline_bytes_with_candidates -= inline_candidate_entry->size();
+            ++entries_selected_for_blob;
+            if (inline_candidate_entry->placement == Cas::EntryPlacement::Inline)
+                convertInlineEntryToBlob(*inline_candidate_entry, pool->writeAlgo(), blob_upload_requests);
         }
-        else if (entry->placement == Cas::EntryPlacement::Blob)
-        {
-            const auto & file = st.staged_part_files_by_path.at(entry->path);
-            if (file->memory)
-                entry->inline_bytes.assign(file->memory->view());
-            else
-            {
-                auto input = openStagedPayload(file, size, pool);
-                String bytes(size, '\0');
-                input->readStrict(bytes.data(), bytes.size());
-                if (!input->eof() || Cas::poolContentHash(entry->ref.algo, bytes) != entry->ref)
-                    throw Exception(ErrorCodes::CORRUPTED_DATA, "Staged inline payload does not match the size or hash of {}", entry->path);
-                entry->inline_bytes = std::move(bytes);
-            }
-            entry->placement = Cas::EntryPlacement::Inline;
-            entry->blob_size = 0;
-            /// The entry now owns its bytes. Hardlinks and open readers retain their own references to the staging source.
-            st.staged_part_files_by_path.erase(entry->path);
-        }
+        else if (inline_candidate_entry->placement == Cas::EntryPlacement::Blob)
+            convertBlobEntryToInline(*inline_candidate_entry, part_staging, pool);
     }
 
-    if (spilled)
-        ProfileEvents::increment(ProfileEvents::CASManifestInlineEntriesSelectedForBlob, spilled);
+    if (entries_selected_for_blob)
+        ProfileEvents::increment(ProfileEvents::CASManifestInlineEntriesSelectedForBlob, entries_selected_for_blob);
     return blob_upload_requests;
 }
 
@@ -580,8 +597,8 @@ Cas::ManifestId ContentAddressedTransaction::precommitAndUpload(
 
 std::unique_ptr<ReadBuffer> ContentAddressedTransaction::openStagedPayload(const StagedPartFilePtr & file, uint64_t size, const Cas::PoolPtr & pool)
 {
-    if (file->memory)
-        return std::make_unique<ReaderWithStagedPayload<ReadBufferFromMemory>>(file, file->memory->view());
+    if (file->in_memory_payload)
+        return std::make_unique<ReaderWithStagedPayload<ReadBufferFromMemory>>(file, file->in_memory_payload->view());
     if (!file->remote_storage)
         return Cas::openLocalStagedBlobPayload(file->staging_path, size);
 
@@ -960,9 +977,9 @@ std::unique_ptr<ReadBufferFromFileBase> ContentAddressedTransaction::tryReadFile
         {
             if (auto file = stagedFileOf(it->second, entry->path))
             {
-                if (file->memory)
+                if (file->in_memory_payload)
                     return std::make_unique<ReaderWithStagedPayload<ReadBufferFromMemoryFileBase>>(
-                        file, /*owns_memory=*/false, path, file->memory->view());
+                        file, /*owns_memory=*/false, path, file->in_memory_payload->view());
                 if (file->remote_storage)
                 {
                     const auto offset = metadata_storage.store()->poolMeta().blob_header_len;
@@ -1321,7 +1338,7 @@ std::unique_ptr<WriteBufferFromFileBase> ContentAddressedTransaction::writeFile(
             const auto bytes = payload->view();
             const auto ref = Cas::poolContentHash(hash_algo, bytes);
             auto file = std::make_shared<StagedPartFile>();
-            file->memory = std::move(payload);
+            file->in_memory_payload = std::move(payload);
 
             registerFinalizedPartFile(route, ref, bytes.size(), file);
         });

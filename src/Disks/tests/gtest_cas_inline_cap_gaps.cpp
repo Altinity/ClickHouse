@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <map>
 #include <optional>
@@ -31,6 +32,7 @@ namespace ProfileEvents
 
 namespace DB::ErrorCodes
 {
+    extern const int CORRUPTED_DATA;
     extern const int INCORRECT_DATA;
 }
 
@@ -912,22 +914,34 @@ TEST(CASInlineCandidateMemory, ManifestPlacementIsIndependentOfLocalSpillOrder)
     EXPECT_FALSE(std::equal(forward.begin() + blob_count, forward.end(), reverse.begin() + blob_count));
 }
 
+namespace
+{
+
+std::vector<std::unique_ptr<DB::WriteBufferFromFileBase>> openWritersToForceLocalSpill(
+    DB::ContentAddressedTransaction & tx, const std::string & bytes)
+{
+    const auto directory = table_dir + "all_1_1_0/";
+    std::vector<std::unique_ptr<DB::WriteBufferFromFileBase>> writers;
+    /// Hold other candidates open to force at least one local spill under the same transaction.
+    for (size_t i = 0; i < 32; ++i)
+    {
+        auto writer = tx.writeFile(directory + std::to_string(i) + ".idx", 64 * kib, DB::WriteMode::Rewrite, {});
+        writer->write(bytes.data(), bytes.size());
+        writers.push_back(std::move(writer));
+    }
+    return writers;
+}
+
+}
+
 TEST(CASInlineCandidateMemory, LocalSpillCanStillBecomeInlineAndReadersRetainTheirSource)
 {
     auto storage = openStorage();
     auto tx = storage->createTransaction();
     auto & ca_tx = dynamic_cast<DB::ContentAddressedTransaction &>(*tx);
-    const auto first = table_dir + "all_1_1_0/";
     const auto second = table_dir + "all_2_2_0/";
     const auto bytes = payload(600 * kib, 42);
-    std::vector<std::unique_ptr<DB::WriteBufferFromFileBase>> writers;
-    /// Hold other candidates open to force at least one local spill under the same transaction.
-    for (size_t i = 0; i < 32; ++i)
-    {
-        auto writer = ca_tx.writeFile(first + std::to_string(i) + ".idx", 64 * kib, DB::WriteMode::Rewrite, {});
-        writer->write(bytes.data(), bytes.size());
-        writers.push_back(std::move(writer));
-    }
+    auto writers = openWritersToForceLocalSpill(ca_tx, bytes);
 
     const auto path = second + "dict.dct.idx";
     ASSERT_TRUE(std::filesystem::is_directory(storage->scratchPath()));
@@ -950,6 +964,41 @@ TEST(CASInlineCandidateMemory, LocalSpillCanStillBecomeInlineAndReadersRetainThe
     EXPECT_TRUE(result == bytes);
     reader.reset();
     EXPECT_TRUE(std::filesystem::is_empty(storage->scratchPath()));
+}
+
+TEST(CASInlineCandidateMemory, CorruptedLocalDictionaryDoesNotPublishPart)
+{
+    auto storage = openStorage();
+    auto tx = storage->createTransaction();
+    auto & ca_tx = dynamic_cast<DB::ContentAddressedTransaction &>(*tx);
+    const std::string ref = "all_2_2_0";
+    const auto ns = storage->liveNamespace(uuid);
+    ASSERT_FALSE(storage->store()->resolveRef(ns, ref));
+
+    const std::string bytes(600 * kib, 'd');
+    auto writers = openWritersToForceLocalSpill(ca_tx, bytes);
+    writeFileTx(*tx, table_dir + ref + "/dict.dct.idx", bytes);
+    for (auto & writer : writers)
+        writer->cancel();
+
+    /// Only the finalized dictionary remains in scratch after cancelling the other writers.
+    const auto & scratch = storage->scratchPath();
+    ASSERT_TRUE(std::filesystem::is_directory(scratch));
+    ASSERT_EQ(std::ranges::distance(std::filesystem::directory_iterator(scratch)), 1);
+    const auto staged_dictionary = std::filesystem::directory_iterator(scratch)->path();
+    ASSERT_EQ(std::filesystem::file_size(staged_dictionary), bytes.size());
+
+    std::fstream file(staged_dictionary, std::ios::binary | std::ios::in | std::ios::out);
+    ASSERT_EQ(file.get(), 'd');
+    file.seekp(0);
+    file.put('D');
+    file.close();
+    ASSERT_TRUE(file.good());
+    ASSERT_EQ(std::filesystem::file_size(staged_dictionary), bytes.size());
+
+    DB::Cas::tests::expectThrowsCodeWithMessage(
+        DB::ErrorCodes::CORRUPTED_DATA, "dict.dct.idx", [&] { tx->commit(DB::NoCommitOptions{}); });
+    EXPECT_FALSE(storage->store()->resolveRef(ns, ref));
 }
 
 TEST(CASInlineCandidateMemory, InlinePlacementReleasesOnlyTheMaterializedPath)

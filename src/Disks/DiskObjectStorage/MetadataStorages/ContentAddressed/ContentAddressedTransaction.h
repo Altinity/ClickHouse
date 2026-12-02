@@ -149,7 +149,7 @@ private:
     /// owns its reservation until the last holder releases its bytes.
     struct StagedPartFile
     {
-        std::shared_ptr<const Cas::InlineCandidatePayload> memory;
+        std::shared_ptr<const Cas::InlineCandidatePayload> in_memory_payload;
         String staging_path;  /// Local filesystem path or the S3 key used by IObjectStorage.
         ObjectStoragePtr remote_storage;
         String pool_staging_key;  /// Pool-relative address for reads through the request engine.
@@ -268,7 +268,12 @@ private:
 
     Cas::BlobSource stagedUploadSource(const StagedPartFilePtr & file, uint64_t size) const;
 
-    std::vector<Cas::BlobUploadRequest> applyManifestInlineBudget(PartStaging & st, uint64_t inline_bytes_from_unchanged_base_entries) const;
+    static void convertInlineEntryToBlob(
+        Cas::ManifestEntry & entry, Cas::BlobHashAlgo hash_algo, std::vector<Cas::BlobUploadRequest> & blob_upload_requests);
+    static void convertBlobEntryToInline(Cas::ManifestEntry & entry, PartStaging & part_staging, const Cas::PoolPtr & pool);
+
+    std::vector<Cas::BlobUploadRequest> applyManifestInlineBudget(
+        PartStaging & part_staging, uint64_t inline_bytes_from_unchanged_base_entries) const;
     /// Returns the part build, creating it lazily with the routed ref as its intended destination.
     Cas::PartWriteTxn & buildFor(const ContentAddressedMetadataStorage::Route & r, PartStaging & st);
     /// Parses a disk path and maps a part-file path to its namespace/ref/file route.
