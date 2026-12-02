@@ -361,9 +361,13 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
         return true;
     };
 
-    /// The ranges at the current edges of the task, for shouldCutBetween.
+    /// The ranges at the current edges of the task, for shouldCutBetween. A zero-length range has no
+    /// extent to carry a crossing, so for this purpose it takes one byte: otherwise an empty range at a
+    /// multiple of the stride would hide the boundary from both of the pairs it belongs to, and the
+    /// ranges on its sides would be joined across the boundary.
+    auto extentEnd = [](size_t start, size_t end) { return std::max(end, start + 1); };
     const size_t initial_start = start_offset;
-    const size_t initial_end = end_offset;
+    const size_t initial_end = extentEnd(start_offset, end_offset);
     size_t left_edge_end = initial_end;
     size_t right_edge_start = initial_start;
     size_t right_edge_end = initial_end;
@@ -383,9 +387,10 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
         {
             /// The alignment is checked only for a range that would actually be included: a cancelled
             /// range, or one that already has a task, must not stop the scan or count as a cut.
-            if (shouldCutBetween(r.start, std::max(r.end, left_edge_end)))
+            const size_t r_extent_end = extentEnd(r.start, r.end);
+            if (shouldCutBetween(r.start, std::max(r_extent_end, left_edge_end)))
                 break;
-            left_edge_end = r.end;
+            left_edge_end = r_extent_end;
 
             /// Include this range in the task.
             start_idx = idx - 1;
@@ -422,10 +427,11 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
         const auto s = r.request->state.load(std::memory_order_relaxed);
         if (s == RequestState::State::HasRange)
         {
-            if (shouldCutBetween(right_edge_start, std::max(right_edge_end, r.end)))
+            const size_t r_extent_end = extentEnd(r.start, r.end);
+            if (shouldCutBetween(right_edge_start, std::max(right_edge_end, r_extent_end)))
                 break;
             right_edge_start = r.start;
-            right_edge_end = r.end;
+            right_edge_end = r_extent_end;
 
             end_idx = idx + 1;
             total_length_of_covered_ranges += r.length();
