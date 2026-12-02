@@ -144,15 +144,17 @@ TEST(ParquetPrefetcher, HedgeIsCancelledByShutdown)
 
             /// A failed assertion returns from this scope. A joinable `std::thread` would then terminate the whole
             /// test binary, and the primary read, which is parked, would block the destructor of the `Prefetcher`
-            /// forever. So whatever happens, let the primary read go, shut the reader down, and join the threads.
+            /// forever. So whatever happens, let the primary read go, join the threads, and shut the reader down.
+            /// The consumer goes first: a hedge job that the shutdown has skipped, because it had not started,
+            /// never finishes, and a consumer that waits for it after a failed primary read would wait forever.
             SCOPE_EXIT({
                 if (!primary_released.exchange(true))
                     file.primary_release.set_value();
-                if (!shutdown_thread.joinable())
-                    shutdown_thread = std::thread([&] { prefetcher.shutdownTasks(); });
-                shutdown_thread.join();
                 if (consumer.joinable())
                     consumer.join();
+                if (shutdown_thread.joinable())
+                    shutdown_thread.join();
+                prefetcher.shutdownTasks();
             });
 
             /// The primary read is in the IO thread pool, so a consumer that waits for it can hedge.
