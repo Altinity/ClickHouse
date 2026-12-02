@@ -275,7 +275,8 @@ private:
     void maybeStartHedge(Task * task);
 
     /// The body of the hedge job. Reads the task's range into `task->hedge_buf` unless the primary
-    /// has already succeeded, and cancels the read as soon as the primary succeeds.
+    /// has already succeeded, and cancels the read as soon as the primary succeeds or the reader is
+    /// shut down (the shutdown waits for the job).
     /// Releases the reference to the task that maybeStartHedge took. The cap slot is not released here:
     /// it belongs to the job (see HedgeSlot).
     void runHedge(Task * task);

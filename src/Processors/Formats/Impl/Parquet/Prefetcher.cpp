@@ -550,9 +550,11 @@ void Prefetcher::runHedge(Task * task)
             task->hedge_buf.resize(task->length);
             /// Give up as soon as the primary succeeds, nobody needs this read anymore. (If the primary failed,
             /// we are the only hope, so keep going. The state can't be Deallocated: we hold a reference.)
-            readSync(task->hedge_buf.data(), task->length, task->offset, [task](size_t)
+            /// Give up when the reader is being shut down too: `shutdown` waits for this job, and nobody is
+            /// going to use the result.
+            readSync(task->hedge_buf.data(), task->length, task->offset, [this, task](size_t)
                 {
-                    return task->state.load(std::memory_order_acquire) == Task::State::Done;
+                    return task->state.load(std::memory_order_acquire) == Task::State::Done || shutdown->shutdown_requested();
                 });
             ok = true;
         }
@@ -560,8 +562,8 @@ void Prefetcher::runHedge(Task * task)
     catch (...)
     {
         /// A hedge is best effort, the primary read decides how the task ends. It's expected to fail
-        /// when cancelled because the primary succeeded; don't log that.
-        if (task->state.load(std::memory_order_acquire) != Task::State::Done)
+        /// when cancelled because the primary succeeded or the reader is shut down; don't log that.
+        if (task->state.load(std::memory_order_acquire) != Task::State::Done && !shutdown->shutdown_requested())
             tryLogCurrentException(getLogger("ParquetPrefetcher"), "Hedged read failed, relying on the primary read");
     }
 

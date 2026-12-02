@@ -1,0 +1,175 @@
+#include <gtest/gtest.h>
+#include <config.h>
+#if USE_PARQUET
+
+#include <Processors/Formats/Impl/Parquet/Prefetcher.h>
+
+#include <Core/Settings.h>
+#include <Formats/FormatParserSharedResources.h>
+#include <IO/SeekableReadBuffer.h>
+#include <IO/WithFileSize.h>
+#include <Common/CurrentMetrics.h>
+#include <Common/Exception.h>
+#include <Common/ThreadPool.h>
+#include <Common/ThreadStatus.h>
+#include <Common/setThreadName.h>
+#include <Common/tests/gtest_global_context.h>
+#include <Interpreters/Context.h>
+
+#include <atomic>
+#include <chrono>
+#include <future>
+#include <thread>
+
+namespace CurrentMetrics
+{
+    extern const Metric LocalThread;
+    extern const Metric LocalThreadActive;
+    extern const Metric LocalThreadScheduled;
+}
+
+namespace DB::ErrorCodes
+{
+    extern const int CANNOT_READ_FROM_ISTREAM;
+}
+
+using namespace DB;
+using namespace DB::Parquet;
+
+namespace
+{
+
+/// A remote file whose first `readBigAt` (the primary read of the task) stalls until released, and whose second
+/// one (the hedge) is a slow transfer: it has received its first byte, and keeps calling the progress callback
+/// until the callback asks it to stop. It never ends on its own within `max_transfer_ms`, which is far longer than
+/// a test is supposed to take.
+class StalledRemoteFile : public SeekableReadBuffer, public WithFileSize
+{
+public:
+    explicit StalledRemoteFile(size_t size_) : SeekableReadBuffer(nullptr, 0), size(size_) {}
+
+    bool nextImpl() override { return false; }
+    off_t seek(off_t off, int) override { return off; }
+    off_t getPosition() override { return 0; }
+    std::optional<size_t> tryGetFileSize() override { return size; }
+    bool supportsReadAt() override { return true; }
+
+    size_t readBigAt(char * to, size_t n, size_t /*offset*/, const std::function<bool(size_t)> & progress_callback) const override
+    {
+        if (calls.fetch_add(1) == 0)
+        {
+            primary_started.set_value();
+            primary_release.get_future().wait();
+            throw Exception(ErrorCodes::CANNOT_READ_FROM_ISTREAM, "The primary read failed");
+        }
+
+        /// The hedge.
+        memset(to, 'x', n);
+        hedge_started.set_value();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(max_transfer_ms);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            if (progress_callback && progress_callback(1))
+            {
+                hedge_cancelled = true;
+                hedge_finished.set_value();
+                return 1;
+            }
+            std::this_thread::yield();
+        }
+        hedge_finished.set_value();
+        return n;
+    }
+
+    const size_t size;
+    const size_t max_transfer_ms = 10000;
+    mutable std::atomic<size_t> calls{0};
+    mutable std::promise<void> primary_started;
+    mutable std::promise<void> primary_release;
+    mutable std::promise<void> hedge_started;
+    mutable std::promise<void> hedge_finished;
+    mutable std::atomic<bool> hedge_cancelled{false};
+};
+
+}
+
+/// A hedge read that is in progress when its reader is shut down must stop: `shutdown` waits for the job, and
+/// the result is of no use. The primary read is still stalled, so nothing else ends the hedge: it is not the
+/// case of the primary that has succeeded, which stops the hedge anyway.
+TEST(ParquetPrefetcher, HedgeIsCancelledByShutdown)
+{
+    std::thread test_thread([]
+    {
+        ThreadStatus thread_status;
+        auto thread_group = std::make_shared<ThreadGroup>(getContext().context, 0);
+
+        ThreadPool pool(
+            CurrentMetrics::LocalThread, CurrentMetrics::LocalThreadActive, CurrentMetrics::LocalThreadScheduled,
+            /*max_threads=*/ 4, /*max_free_threads=*/ 4, /*queue_size=*/ 100);
+
+        Settings settings;
+        auto shared_resources = std::make_shared<FormatParserSharedResources>(settings, 1);
+        shared_resources->io_runner.initThreadPool(pool, 4, ThreadName::PARQUET_PREFETCH, thread_group);
+        shared_resources->opaque = std::make_shared<SharedResourcesExt>();
+
+        ReadOptions options;
+        options.hedged_read_threshold_ms = 1;
+        options.hedged_read_max_bytes = 0;
+        options.hedged_read_max_inflight = 4;
+
+        StalledRemoteFile file(1000);
+        auto primary_started = file.primary_started.get_future();
+        auto hedge_started = file.hedge_started.get_future();
+        auto hedge_finished = file.hedge_finished.get_future();
+
+        MemoryUsageDiff diff(ReadStage::ColumnData);
+        {
+            Prefetcher prefetcher;
+            prefetcher.init(&file, options, shared_resources);
+            PrefetchHandle handle = prefetcher.registerRange(0, 100, /*likely_to_be_used=*/ true);
+            prefetcher.finalizeRanges();
+            prefetcher.startPrefetch({&handle}, &diff);
+
+            /// The primary read is in the IO thread pool, so a consumer that waits for it can hedge.
+            ASSERT_EQ(primary_started.wait_for(std::chrono::seconds(60)), std::future_status::ready);
+
+            std::atomic<bool> consumer_got_data{false};
+            std::atomic<bool> consumer_got_exception{false};
+            std::thread consumer([&]
+            {
+                try
+                {
+                    consumer_got_data = !prefetcher.getRangeData(handle).empty();
+                }
+                catch (...)
+                {
+                    consumer_got_exception = true;
+                }
+            });
+
+            /// The consumer has waited for the threshold and started the hedge, which is in progress now.
+            ASSERT_EQ(hedge_started.wait_for(std::chrono::seconds(60)), std::future_status::ready);
+
+            /// Blocks until the primary and the hedge are over. The hedge ends because of the shutdown.
+            std::thread shutdown_thread([&] { prefetcher.shutdownTasks(); });
+
+            EXPECT_EQ(hedge_finished.wait_for(std::chrono::seconds(60)), std::future_status::ready);
+            EXPECT_TRUE(file.hedge_cancelled) << "The hedge read went on after the shutdown was requested";
+
+            /// Let the primary read go. It fails, and so the consumer has no data: the hedge was cancelled.
+            file.primary_release.set_value();
+            shutdown_thread.join();
+            consumer.join();
+
+            EXPECT_TRUE(consumer_got_exception);
+            EXPECT_FALSE(consumer_got_data);
+            EXPECT_EQ(file.calls.load(), 2u);
+
+            handle.reset(&diff);
+        }
+        diff.finalized = true;
+    });
+    test_thread.join();
+}
+
+#endif
