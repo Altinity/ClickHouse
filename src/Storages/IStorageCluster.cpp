@@ -59,6 +59,9 @@
 #include <Parsers/stripQuerySettings.h>
 
 #include <Common/ProfileEvents.h>
+#include <Access/Common/RowPolicyDefs.h>
+#include <Access/EnabledRowPolicies.h>
+#include <Parsers/makeASTForLogicalFunction.h>
 
 #include <algorithm>
 #include <memory>
@@ -648,6 +651,46 @@ void IStorageCluster::readFromRemoteInitiator(
         query_plan, column_names, new_storage_snapshot, modified_query_info, storage_and_context.context, processed_stage, max_block_size, num_streams);
 }
 
+namespace
+{
+
+void applyRowPolicyToQueryToSend(ASTPtr & query_to_send, const StorageID & storage_id, const ContextPtr & context)
+{
+    if (!storage_id.hasDatabase())
+        return;
+
+    const auto row_policy_filter
+        = context->getRowPolicyFilter(storage_id.getDatabaseName(), storage_id.getTableName(), RowPolicyFilterType::SELECT_FILTER);
+    if (!row_policy_filter || row_policy_filter->isAlwaysTrue())
+        return;
+
+    query_to_send = query_to_send->clone();
+
+    auto * select_query = query_to_send->as<ASTSelectQuery>();
+    if (!select_query)
+    {
+        if (auto * union_query = query_to_send->as<ASTSelectWithUnionQuery>();
+            union_query && union_query->list_of_selects && union_query->list_of_selects->children.size() == 1)
+        {
+            select_query = union_query->list_of_selects->children[0]->as<ASTSelectQuery>();
+        }
+    }
+
+    if (!select_query || select_query->hasJoin())
+        throw Exception(
+            ErrorCodes::NOT_IMPLEMENTED,
+            "Row policies on {} cannot be applied to a query sent to cluster nodes that is not a single SELECT without JOIN",
+            storage_id.getNameForLogs());
+
+    const auto expression = select_query->prewhere() ? ASTSelectQuery::Expression::PREWHERE : ASTSelectQuery::Expression::WHERE;
+    auto conditions = ASTs{row_policy_filter->expression->clone()};
+    if (auto existing = select_query->getExpression(expression, /*with_alias=*/false))
+        conditions.push_back(std::move(existing));
+    select_query->setExpression(expression, makeASTForLogicalAnd(std::move(conditions)));
+}
+
+}
+
 /// The code executes on initiator
 void IStorageCluster::read(
     QueryPlan & query_plan,
@@ -740,6 +783,7 @@ void IStorageCluster::read(
     /// A join kept on the initiator replaces `query_to_send` but already has a resolved left-scan tree.
     QueryTreeNodePtr resolved_query_tree;
     updateQueryWithJoinToSendIfNeeded(query_to_send, query_info, context, &resolved_query_tree);
+    applyRowPolicyToQueryToSend(query_to_send, getStorageID(), context);
 
     if (settings[Setting::allow_experimental_analyzer])
     {
