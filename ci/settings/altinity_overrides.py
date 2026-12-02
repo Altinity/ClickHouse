@@ -100,6 +100,7 @@ DISABLED_WORKFLOWS = [
     "VectorSearchStress.py",
     "auto_releases.py",
     "create_release.py",
+    "create_release_branch.py",
     "nightly_docs_autogen.py",
     "nightly_sqlancer.py",
     "weekly_cfi.py",
