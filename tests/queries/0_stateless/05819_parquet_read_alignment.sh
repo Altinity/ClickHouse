@@ -29,7 +29,8 @@ ${CLICKHOUSE_CLIENT} -q "
 "
 
 STRUCTURE="k UInt64, a UInt32, b UInt64, s1 String, s2 String, d Float64, e String, f UInt64"
-COMMON="input_format_parquet_use_native_reader_v3 = 1"
+# The large local-file seek threshold lets the prefetcher coalesce neighbouring column chunks.
+COMMON="input_format_parquet_use_native_reader_v3 = 1, input_format_parquet_local_file_min_bytes_for_seek = 1048576"
 
 run()
 {

@@ -373,28 +373,30 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
             !r.request->allow_incidental_read.load(std::memory_order_relaxed)) // range wants to be coalesced
             break;
 
-        if (alignment_active)
-        {
-            const size_t new_start = std::min(start_offset, r.start);
-            const size_t new_end = std::max(end_offset, r.end);
-            /// Including this range would make the task cross the lower boundary of the window; if we
-            /// cut, [r.start, part_lo) stays on the near side.
-            bool cut = new_start < part_lo && shouldCutAtBoundary(part_lo - new_start);
-            /// Or the upper one (a range that starts inside the window but ends above it, e.g. with the
-            /// same start offset as the initial range or overlapping it); if we cut, [new_start, part_hi)
-            /// stays on the near side.
-            if (!cut && new_end > part_hi)
-                cut = shouldCutAtBoundary(part_hi - new_start);
-            if (cut)
-            {
-                part_boundary_constrained = true;
-                break;
-            }
-        }
-
         const auto s = r.request->state.load(std::memory_order_relaxed);
         if (s == RequestState::State::HasRange)
         {
+            /// The alignment is checked only for a range that would actually be included: a cancelled
+            /// range, or one that already has a task, must not stop the scan or count as a cut.
+            if (alignment_active)
+            {
+                const size_t new_start = std::min(start_offset, r.start);
+                const size_t new_end = std::max(end_offset, r.end);
+                /// Including this range would make the task cross the lower boundary of the window; if we
+                /// cut, [r.start, part_lo) stays on the near side.
+                bool cut = new_start < part_lo && shouldCutAtBoundary(part_lo - new_start);
+                /// Or the upper one (a range that starts inside the window but ends above it, e.g. with the
+                /// same start offset as the initial range or overlapping it); if we cut, [new_start, part_hi)
+                /// stays on the near side.
+                if (!cut && new_end > part_hi)
+                    cut = shouldCutAtBoundary(part_hi - new_start);
+                if (cut)
+                {
+                    part_boundary_constrained = true;
+                    break;
+                }
+            }
+
             /// Include this range in the task.
             start_idx = idx - 1;
             total_length_of_covered_ranges += r.length();
@@ -427,17 +429,17 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
             !r.request->allow_incidental_read.load(std::memory_order_relaxed))
             break;
 
-        /// Including this range would make the task cross the upper boundary of the window (also when
-        /// the initial range already does). If we cut, [start_offset, part_hi) stays on the near side.
-        if (alignment_active && std::max(end_offset, r.end) > part_hi && shouldCutAtBoundary(part_hi - start_offset))
-        {
-            part_boundary_constrained = true;
-            break;
-        }
-
         const auto s = r.request->state.load(std::memory_order_relaxed);
         if (s == RequestState::State::HasRange)
         {
+            /// Including this range would make the task cross the upper boundary of the window (also when
+            /// the initial range already does). If we cut, [start_offset, part_hi) stays on the near side.
+            if (alignment_active && std::max(end_offset, r.end) > part_hi && shouldCutAtBoundary(part_hi - start_offset))
+            {
+                part_boundary_constrained = true;
+                break;
+            }
+
             end_idx = idx + 1;
             total_length_of_covered_ranges += r.length();
             end_offset = std::max(end_offset, r.end);
