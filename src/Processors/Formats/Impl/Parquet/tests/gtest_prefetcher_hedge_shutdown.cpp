@@ -10,6 +10,7 @@
 #include <IO/WithFileSize.h>
 #include <Common/CurrentMetrics.h>
 #include <Common/Exception.h>
+#include <Common/FailPoint.h>
 #include <Common/ThreadPool.h>
 #include <Common/ThreadStatus.h>
 #include <Common/setThreadName.h>
@@ -33,6 +34,11 @@ namespace ProfileEvents
 {
     extern const Event ParquetPrefetcherHedgedReads;
     extern const Event ParquetPrefetcherHedgedFailures;
+}
+
+namespace DB::FailPoints
+{
+    extern const char parquet_prefetcher_hedge_refused_pause[];
 }
 
 namespace DB::ErrorCodes
@@ -582,8 +588,10 @@ TEST(ParquetPrefetcher, RefusedHedgeIsStartedByALaterConsumer)
             std::thread first_consumer;
             std::thread second_consumer;
 
-            /// See `HedgeIsCancelledByShutdown`: a failed assertion must not leave the primary read parked.
+            /// See `HedgeIsCancelledByShutdown`: a failed assertion must not leave the primary read parked. The paused
+            /// job of the refused hedge is released too.
             SCOPE_EXIT({
+                FailPointInjection::disableFailPoint(FailPoints::parquet_prefetcher_hedge_refused_pause);
                 if (!primary_released.exchange(true))
                     file.primary_release.set_value();
                 if (first_consumer.joinable())
@@ -595,8 +603,9 @@ TEST(ParquetPrefetcher, RefusedHedgeIsStartedByALaterConsumer)
 
             ASSERT_EQ(primary_started.wait_for(std::chrono::seconds(60)), std::future_status::ready);
 
-            /// The first consumer waits for the threshold, and asks for a hedge, which the cap refuses. The refusal
-            /// leaves no trace outside the job, so give the job time to run (as in `HedgeAtTheCapIsLeftToThePrimary`).
+            /// The first consumer waits for the threshold, and asks for a hedge, which the cap refuses. The job of the
+            /// refused hedge pauses right after it has set the state back to NotStarted, which is known to the test.
+            FailPointInjection::enableFailPoint(FailPoints::parquet_prefetcher_hedge_refused_pause);
             first_consumer = std::thread([&]
             {
                 try
@@ -608,12 +617,16 @@ TEST(ParquetPrefetcher, RefusedHedgeIsStartedByALaterConsumer)
                     /// Not expected: the primary read succeeds when it is released.
                 }
             });
-            EXPECT_EQ(hedge_started.wait_for(std::chrono::milliseconds(500)), std::future_status::timeout);
+
+            /// The refused job has not read anything, and the state is NotStarted now.
+            FailPointInjection::waitForPause(FailPoints::parquet_prefetcher_hedge_refused_pause);
+            EXPECT_EQ(hedge_started.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
 
             /// The cap has room again. The second consumer of the same task asks for the data: it starts the hedge, and
             /// gets the data of the hedge while the primary read is still parked. Without a hedge it would wait for the
             /// primary read, and the check below would fail; the cleanup releases the primary read then.
             ext->hedges_inflight = 0;
+            FailPointInjection::notifyFailPoint(FailPoints::parquet_prefetcher_hedge_refused_pause);
             second_consumer = std::thread([&]
             {
                 try

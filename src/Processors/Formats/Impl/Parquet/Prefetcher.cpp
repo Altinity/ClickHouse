@@ -23,6 +23,7 @@ namespace DB::FailPoints
     extern const char parquet_prefetcher_primary_read_pause[];
     extern const char parquet_prefetcher_primary_after_first_byte_pause[];
     extern const char parquet_prefetcher_hedge_job_pause[];
+    extern const char parquet_prefetcher_hedge_refused_pause[];
 }
 
 namespace ProfileEvents
@@ -610,6 +611,9 @@ void Prefetcher::runHedge(Task * task)
         task->hedge_buf = {};
         task->hedge_state.store(refused_by_cap ? Task::HedgeState::NotStarted : Task::HedgeState::NoResult, std::memory_order_release);
         task->hedge_state.notify_all();
+        /// The refusal is visible from here on, so a test can start the next consumer at a known point.
+        if (refused_by_cap)
+            FailPointInjection::pauseFailPoint(FailPoints::parquet_prefetcher_hedge_refused_pause);
     }
 
     /// Must be the last access to the task. May free the buffers if all consumers are gone.
