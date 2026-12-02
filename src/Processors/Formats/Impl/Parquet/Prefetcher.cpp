@@ -482,6 +482,12 @@ std::shared_ptr<std::atomic<size_t>> Prefetcher::hedgeInflightCounter() const
 
 void Prefetcher::maybeStartHedge(Task * task)
 {
+    /// A task serves many ranges, so many consumers may come here. Only one of them hedges it, and the others
+    /// have nothing to do: they must not wait for the threshold once more, nor take a slot of the cap
+    /// (even for a moment: it would be refused to a consumer of another task that is at the cap).
+    if (task->hedge_state.load(std::memory_order_acquire) != Task::HedgeState::NotStarted)
+        return;
+
     /// Wait for the primary before hedging. With a TTFB threshold set, wait for the primary's FIRST
     /// BYTE (`first_byte` is also notified on completion, so a finished primary releases us too);
     /// this hedges a stalled connection without hedging a slow-but-progressing large transfer.
@@ -489,6 +495,10 @@ void Prefetcher::maybeStartHedge(Task * task)
     const bool use_ttfb = hedged_read_ttfb_threshold_ms > 0;
     if (use_ttfb ? task->first_byte.wait_for(hedged_read_ttfb_threshold_ms)
                  : task->completion.wait_for(hedged_read_threshold_ms))
+        return;
+
+    /// Another consumer of the task may have started the hedge while we were waiting.
+    if (task->hedge_state.load(std::memory_order_acquire) != Task::HedgeState::NotStarted)
         return;
 
     /// Primary is slow. Cost cap: bound concurrent hedges so a slow region can't double all traffic.
@@ -499,7 +509,8 @@ void Prefetcher::maybeStartHedge(Task * task)
     if (!slot)
         return;
 
-    /// Only one consumer hedges a given task.
+    /// Only one consumer hedges a given task. (Checked above too, to avoid taking a slot in vain; this is the
+    /// check that decides, when two consumers get here together.)
     auto expected = Task::HedgeState::NotStarted;
     if (!task->hedge_state.compare_exchange_strong(expected, Task::HedgeState::Running))
         return;
