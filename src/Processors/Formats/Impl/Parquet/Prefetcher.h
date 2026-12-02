@@ -173,21 +173,22 @@ private:
         /// primary succeeded, and `hedge_buf` otherwise (if the hedge succeeded).
         enum class HedgeState : UInt8
         {
+            /// No hedge is running. A hedge job that the cap refused goes back here, so that a consumer that asks
+            /// later can start the hedge again.
             NotStarted,
-            /// The hedge job is scheduled or running. It will always notify `hedge_done`.
+            /// The hedge job is scheduled or running. The job always leaves this state, and notifies `hedge_state`.
             Running,
             /// `hedge_buf` holds the whole range. It's immutable from now on.
             Succeeded,
             /// The hedge job is over and didn't produce data (skipped, cancelled or failed).
             NoResult,
         };
+        /// Every change from Running is followed by `hedge_state.notify_all()`. A consumer that waits for the hedge
+        /// waits while the state is Running, so it is woken by any outcome, and it doesn't miss a notification.
         std::atomic<HedgeState> hedge_state {HedgeState::NotStarted};
         /// Written only by the hedge job, before it sets `hedge_state` to Succeeded (release).
         /// Read by consumers only after they observe Succeeded (acquire).
         PaddedPODArray<char> hedge_buf;
-        /// Notified when the hedge job is over, whatever its outcome. Needed when the primary
-        /// failed and a consumer has to wait for the hedge before giving up.
-        CompletionNotification hedge_done;
         /// Set when a consumer takes data from `hedge_buf` for the first time: the hedge won, counted once.
         std::atomic<bool> hedge_win_counted {false};
     };

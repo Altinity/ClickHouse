@@ -528,7 +528,7 @@ void Prefetcher::maybeStartHedge(Task * task)
     {
         /// The job will never run. Undo everything, so that nobody waits for it, and let the error out.
         task->hedge_state.store(Task::HedgeState::NoResult, std::memory_order_release);
-        task->hedge_done.notify();
+        task->hedge_state.notify_all();
         decreaseTaskRefcount(task, 1);
         throw;
     }
@@ -537,16 +537,22 @@ void Prefetcher::maybeStartHedge(Task * task)
 void Prefetcher::runHedge(Task * task)
 {
     bool ok = false;
+    /// The cap was reached while the primary was still running. Then no hedge runs, and the state goes back to
+    /// NotStarted, so that a consumer that asks later can start one.
+    bool refused_by_cap = false;
     try
     {
         /// If the primary has succeeded while the job was waiting for a thread, there's nothing to hedge.
         /// Cost cap: bound concurrent hedges so a slow region can't double all traffic. The cap is for all the
         /// file readers that share the resources of the scan, 0 means no limit. The slot is held for as long as
         /// the hedge reads, and released by its destructor wherever this block is left. When the cap is
-        /// reached, the task is left to its primary read.
+        /// reached, the primary read is left to finish alone for now.
         std::shared_ptr<HedgeSlot> slot;
         if (task->state.load(std::memory_order_acquire) != Task::State::Done)
+        {
             slot = HedgeSlot::tryAcquire(hedgeInflightCounter(), hedged_read_max_inflight);
+            refused_by_cap = !slot;
+        }
 
         if (slot)
         {
@@ -592,6 +598,7 @@ void Prefetcher::runHedge(Task * task)
         /// consumer that prefers its result never looks at `hedge_buf`. The win is counted in `getRangeData`,
         /// where a consumer actually takes the hedge's data.)
         task->hedge_state.store(Task::HedgeState::Succeeded, std::memory_order_release);
+        task->hedge_state.notify_all();
         /// Wake the consumers that wait for the primary. If the primary has finished already, they
         /// are awake and prefer its result; if it fails later, they'll find the hedge result.
         task->completion.notify();
@@ -599,9 +606,9 @@ void Prefetcher::runHedge(Task * task)
     else
     {
         task->hedge_buf = {};
-        task->hedge_state.store(Task::HedgeState::NoResult, std::memory_order_release);
+        task->hedge_state.store(refused_by_cap ? Task::HedgeState::NotStarted : Task::HedgeState::NoResult, std::memory_order_release);
+        task->hedge_state.notify_all();
     }
-    task->hedge_done.notify();
 
     /// Must be the last access to the task. May free the buffers if all consumers are gone.
     decreaseTaskRefcount(task, 1);
@@ -643,8 +650,13 @@ std::span<const char> Prefetcher::getRangeData(const PrefetchHandle & request)
     bool use_hedge = false;
     if (s != Task::State::Done)
     {
-        if (s == Task::State::Exception && task->hedge_state.load(std::memory_order_acquire) == Task::HedgeState::Running)
-            task->hedge_done.wait();
+        if (s == Task::State::Exception)
+        {
+            /// The primary failed, so a hedge that is running is the last hope: wait for its outcome. A hedge refused by
+            /// the cap goes back to NotStarted, which ends the wait too: there is no data to wait for then.
+            while (task->hedge_state.load(std::memory_order_acquire) == Task::HedgeState::Running)
+                task->hedge_state.wait(Task::HedgeState::Running, std::memory_order_acquire);
+        }
         use_hedge = task->hedge_state.load(std::memory_order_acquire) == Task::HedgeState::Succeeded;
         if (!use_hedge)
         {
