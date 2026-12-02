@@ -320,8 +320,7 @@ CapabilityProbeResult runCapabilityProbe(CasOperation & op, const String & probe
         if (probe_conditional_batch_delete)
             result.conditional_batch_delete_supported = probeConditionalBatchDelete(op, probe_prefix, {key, t2});
         else
-            LOG_INFO(getLogger("CasProbe"), "Conditional batch delete probe skipped for '{}': storage delete chunk size is 1 "
-                "(objects_chunk_size_to_delete on S3)", probe_prefix);
+            LOG_INFO(getLogger("CasProbe"), "Conditional batch delete probe skipped for '{}': storage delete chunk size is 1", probe_prefix);
     }
     catch (...)
     {

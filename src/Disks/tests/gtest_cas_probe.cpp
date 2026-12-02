@@ -190,6 +190,7 @@ TEST(CASProbe, SingleKeyStorageLimitSkipsOnlyTheBatchProbe)
     EXPECT_EQ(pool->poolBackendPtr()->conditionalBatchDeleteKeyLimit(), 1u);
     EXPECT_EQ(backend->deleteCountForKeysContaining("p/_probe/"), 2u); /// The stale-token and matching-token single-key deletes.
     EXPECT_EQ(backend->ioCountForKeysContaining("/batch-"), 0u);
+    EXPECT_EQ(capture.count(": storage delete chunk size is 1\n"), 1u);
     EXPECT_EQ(capture.prioritiesOf("storage delete chunk size is 1"), std::vector{Poco::Message::PRIO_INFORMATION});
 }
 
