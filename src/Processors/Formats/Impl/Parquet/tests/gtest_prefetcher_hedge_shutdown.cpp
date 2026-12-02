@@ -249,9 +249,14 @@ TEST(ParquetPrefetcher, HedgeAtTheCapIsLeftToThePrimary)
             std::atomic<bool> consumer_got_exception{false};
             std::atomic<bool> primary_released{false};
             std::thread consumer;
+            /// Declared before `SCOPE_EXIT`, so that the cleanup, which disables the failpoint and so ends the wait,
+            /// runs before this is destroyed (the destructor waits for the task).
+            std::future<void> refused_pause;
 
-            /// See `HedgeIsCancelledByShutdown`: a failed assertion must not leave the primary read parked.
+            /// See `HedgeIsCancelledByShutdown`: a failed assertion must not leave the primary read parked. The paused
+            /// job of the refused hedge is released too.
             SCOPE_EXIT({
+                FailPointInjection::disableFailPoint(FailPoints::parquet_prefetcher_hedge_refused_pause);
                 if (!primary_released.exchange(true))
                     file.primary_release.set_value();
                 if (consumer.joinable())
@@ -261,6 +266,9 @@ TEST(ParquetPrefetcher, HedgeAtTheCapIsLeftToThePrimary)
 
             ASSERT_EQ(primary_started.wait_for(std::chrono::seconds(60)), std::future_status::ready);
 
+            /// The job of the refused hedge pauses right after the refusal, which is the event that the test waits
+            /// for: it is not a time that has to pass for a hedge to show up.
+            FailPointInjection::enableFailPoint(FailPoints::parquet_prefetcher_hedge_refused_pause);
             consumer = std::thread([&]
             {
                 try
@@ -273,9 +281,15 @@ TEST(ParquetPrefetcher, HedgeAtTheCapIsLeftToThePrimary)
                 }
             });
 
-            /// The consumer waits for the threshold, and starts the job, which finds no slot. There is nothing
-            /// to wait for here: the hedge that must not happen is exactly what is looked for, so give it time.
-            EXPECT_EQ(hedge_started.wait_for(std::chrono::milliseconds(500)), std::future_status::timeout);
+            /// The consumer waits for the threshold, and starts the job, which finds no slot. The refused job has
+            /// not read anything. The wait is bounded: if the cap does not refuse, the test fails instead of hanging.
+            refused_pause = std::async(std::launch::async, []
+            {
+                FailPointInjection::waitForPause(FailPoints::parquet_prefetcher_hedge_refused_pause);
+            });
+            ASSERT_EQ(refused_pause.wait_for(std::chrono::seconds(60)), std::future_status::ready);
+            EXPECT_EQ(hedge_started.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+            FailPointInjection::notifyFailPoint(FailPoints::parquet_prefetcher_hedge_refused_pause);
 
             /// The primary read fails. The consumer must not wait for the hedge that the job has dropped.
             if (!primary_released.exchange(true))
@@ -595,6 +609,9 @@ TEST(ParquetPrefetcher, RefusedHedgeIsStartedByALaterConsumer)
             auto second_returned_future = second_returned.get_future();
             std::thread first_consumer;
             std::thread second_consumer;
+            /// Declared before `SCOPE_EXIT`, so that the cleanup, which disables the failpoint and so ends the wait,
+            /// runs before this is destroyed (the destructor waits for the task).
+            std::future<void> refused_pause;
 
             /// See `HedgeIsCancelledByShutdown`: a failed assertion must not leave the primary read parked. The paused
             /// job of the refused hedge is released too.
@@ -626,8 +643,13 @@ TEST(ParquetPrefetcher, RefusedHedgeIsStartedByALaterConsumer)
                 }
             });
 
-            /// The refused job has not read anything, and the state is NotStarted now.
-            FailPointInjection::waitForPause(FailPoints::parquet_prefetcher_hedge_refused_pause);
+            /// The refused job has not read anything, and the state is NotStarted now. The wait is bounded: if the
+            /// cap does not refuse, the test fails instead of hanging.
+            refused_pause = std::async(std::launch::async, []
+            {
+                FailPointInjection::waitForPause(FailPoints::parquet_prefetcher_hedge_refused_pause);
+            });
+            ASSERT_EQ(refused_pause.wait_for(std::chrono::seconds(60)), std::future_status::ready);
             EXPECT_EQ(hedge_started.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
 
             /// The cap has room again. The second consumer of the same task asks for the data: it starts the hedge, and
