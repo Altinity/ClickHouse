@@ -606,10 +606,20 @@ store enforces a separate `ETag` for each key. Both paths use `objects_chunk_siz
 as a size limit. When the S3 disk sets this limit to `1`
 at mount, CAS skips the optional batch probe and GC uses conditional `DeleteObject` for each blob.
 If the limit is later increased, GC continues using single-key deletes until the next mount
-verifies conditional batch support. A request-level `NotImplemented` from
-the optional batch check leaves GC using one-key chunks. A request-level `InvalidRequest` or
-`InvalidArgument` propagates and fails the mount. After a successful probe, a batch request error
-follows the normal request retry policy and does not change the pinned capability.
+verifies conditional batch support.
+
+The optional probe disables batching if S3 rejects the entire `DeleteObjects` request with
+`NotImplemented`, or if the outcome for a scratch key or a subsequent read contradicts the
+expected result (for example, the store deleted the replacement despite the stale `ETag`).
+The writable mount can then proceed and GC uses one-key chunks.
+
+Other request-level errors follow the normal request policy. A rejection such as `InvalidRequest`,
+`InvalidArgument` or `MalformedXML` fails the mount immediately. A malformed batch response
+(for example, a missing or duplicate key) fails it with `CORRUPTED_DATA`. CAS retries transient
+failures such as timeouts. If the retries are exhausted or access remains denied, the pool fails
+to open for writing. `cas_request_window_ms` bounds when new attempts can start for a single
+request (default 120 seconds). After a successful mount, a batch request error during GC follows
+the same retry policy and does not change the pinned capability.
 
 When S3 returns exactly one result per requested key, CAS keeps completed outcomes. If all
 remaining errors are retryable, CAS resends only those keys with their original `ETag` values.

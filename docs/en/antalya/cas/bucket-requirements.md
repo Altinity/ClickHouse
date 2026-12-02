@@ -34,18 +34,24 @@ these conditions is refused rather than trusted.
 A writable S3 mount also probes conditional batch deletion. It sends one `DeleteObjects`
 with four scratch keys and an individual `ETag` for each. The probe checks the per-key results
 for two matches, a stale `ETag` and an absent key, then verifies that both matching objects
-disappeared and the replacement survived. If the store rejects the entire probe request with
-`NotImplemented`, the pool opens with a limit of one key per conditional delete request.
-A request-level `InvalidRequest` or `InvalidArgument` fails the writable mount with the
-original S3 error. GC uses conditional `DeleteObject` for each blob
+disappeared and the replacement survived. If the store rejects the entire `DeleteObjects` request,
+only the S3 error `NotImplemented` lets the mount proceed with a one-key limit. The probe also
+disables batching if a scratch key has a valid but unexpected outcome or if reading the scratch
+objects shows that the store applied the conditions incorrectly.
+`CasProbe` logs `Conditional batch delete disabled` and the reason at warning level.
+
+Other request-level errors follow the CAS request policy. For example, `InvalidRequest`, `InvalidArgument`
+and `MalformedXML` fail the writable mount immediately. A persistent `AccessDenied`, a response
+that omits a requested key, or a timeout that exhausts the retry budget also prevents the pool
+from opening.
+
+GC uses conditional `DeleteObject` for each blob
 when this capability is unavailable or the probe is skipped. For a missing key, the store must
 return `NoSuchKey` for GC to record `Gone`. A `404` without an S3 error code triggers a
 [retry with the original `ETag`](/antalya/cas/architecture/garbage-collection#phase-12-pending-deletes).
 GC can still use ordinary `DeleteObjects` requests to clean up `blob-intents/` on stores that support them.
 Look for `Conditional batch delete probe passed` in the server log to confirm that the probe
-succeeded. If the store reports that the operation is unsupported, returns an unexpected
-per-key outcome, or leaves unexpected objects or contents behind, `CasProbe` logs
-`Conditional batch delete disabled` and the reason at warning level.
+succeeded.
 With `objects_chunk_size_to_delete = 1`, the mount runs the required single-key checks,
 skips the batch probe before creating its scratch objects, and logs `Conditional batch delete probe skipped`
 with the reason at information level. Generation tokens also cause the batch probe to be skipped.
