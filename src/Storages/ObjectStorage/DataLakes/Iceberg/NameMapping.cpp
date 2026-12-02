@@ -56,7 +56,7 @@ bool hasName(const Poco::JSON::Array::Ptr & names, const String & name)
 }
 
 /// Adds to `existing` what `desired` has and `existing` lacks. Returns whether `existing` changed.
-bool mergeMappingArrays(const Poco::JSON::Array::Ptr & existing, const Poco::JSON::Array::Ptr & desired)
+bool mergeMappingArrays(Poco::JSON::Array::Ptr existing, const Poco::JSON::Array::Ptr & desired)
 {
     bool changed = false;
     for (unsigned d = 0; d < desired->size(); ++d)
