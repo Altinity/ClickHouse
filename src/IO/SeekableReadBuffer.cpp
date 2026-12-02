@@ -105,6 +105,14 @@ void copyFromIStreamWithProgressCallback(std::istream & istr, char * to, size_t 
     while (copied < n)
     {
         size_t to_copy = std::min(chunk, n - copied);
+
+        /// `istr.read` blocks until it has all `to_copy` bytes (or EOF), so a callback that is called only
+        /// after a whole chunk would not tell a stalled connection from a slow transfer: for a read of
+        /// up to one chunk it would be called when the read is already over. Take the first byte on its
+        /// own, so that the callback reports it as soon as it arrives.
+        if (copied == 0 && progress_callback && to_copy > 1)
+            to_copy = 1;
+
         istr.read(to + copied, to_copy);
         size_t gcount = istr.gcount();
 

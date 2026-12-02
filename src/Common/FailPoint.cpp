@@ -406,6 +406,7 @@ static struct InitFiu
     REGULAR(cas_relink_receiver_force_mechanism_failure) \
     PAUSEABLE_ONCE(cas_relink_receiver_pause_before_confirm) \
     PAUSEABLE_ONCE(parquet_prefetcher_primary_read_pause) \
+    PAUSEABLE_ONCE(parquet_prefetcher_primary_after_first_byte_pause) \
     PAUSEABLE_ONCE(parquet_prefetcher_hedge_job_pause) \
     REGULAR(cas_relink_sender_omit_pool_cookie) \
     REGULAR(cas_relink_receiver_drop_forced_disk) \

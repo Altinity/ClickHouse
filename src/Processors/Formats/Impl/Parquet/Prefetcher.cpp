@@ -21,6 +21,7 @@ namespace DB::ErrorCodes
 namespace DB::FailPoints
 {
     extern const char parquet_prefetcher_primary_read_pause[];
+    extern const char parquet_prefetcher_primary_after_first_byte_pause[];
     extern const char parquet_prefetcher_hedge_job_pause[];
 }
 
@@ -710,12 +711,16 @@ Prefetcher::Task::State Prefetcher::runTask(Task * task, bool in_io_thread)
         else
         {
             task->buf.resize(task->length);
-            /// First-byte signal for TTFB-triggered hedging: notify as soon as the underlying read reports
-            /// progress. notify() is idempotent, so firing on every progress step is fine. The return value
-            /// is a cancel flag, and this read must run to completion.
-            readSync(task->buf.data(), task->length, task->offset, [task](size_t)
+            /// First-byte signal for TTFB-triggered hedging: the underlying read reports the first byte as
+            /// soon as it arrives (readers that don't report progress leave it to the end of the read).
+            /// notify() is idempotent, so firing on every progress step is fine. The return value is a
+            /// cancel flag, and this read must run to completion.
+            readSync(task->buf.data(), task->length, task->offset, [task, in_io_thread](size_t)
                 {
                     task->first_byte.notify();
+                    /// Stands for a transfer that has started and then stalls.
+                    if (in_io_thread)
+                        FailPointInjection::pauseFailPoint(FailPoints::parquet_prefetcher_primary_after_first_byte_pause);
                     return false;
                 });
         }
