@@ -9,7 +9,6 @@
 #include <Common/ProfileEvents.h>
 #include <Common/logger_useful.h>
 
-#include <limits>
 #include <shared_mutex>
 
 namespace DB::ErrorCodes
@@ -329,39 +328,45 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
     size_t end_idx = range_idx + 1;
     size_t total_length_of_covered_ranges = end_offset - start_offset;
 
-    /// EXPERIMENTAL read alignment: keep this coalesced task within a single window [part_lo, part_hi)
-    /// of a fixed grid (read_alignment_stride) - the window containing the initial requested range's
-    /// start - so one read never straddles a multiple of the stride. With the stride set to the writer's
-    /// multipart part size, no read straddles two parts (an AWS best practice for multipart-uploaded
-    /// objects). This only limits *coalescing* across a boundary; a single requested range larger than a
-    /// window is left as is (it would require splitting).
-    size_t part_lo = 0;
-    size_t part_hi = std::numeric_limits<size_t>::max();
-    bool alignment_active = false;
-    if (read_alignment_stride > 0)
-    {
-        part_lo = start_offset / read_alignment_stride * read_alignment_stride;
-        part_hi = part_lo + read_alignment_stride;
-        alignment_active = true;
-    }
-
+    /// EXPERIMENTAL read alignment: when coalescing, don't make a task cross a multiple of a fixed grid
+    /// (read_alignment_stride). With the stride set to the writer's multipart part size, no read straddles
+    /// two parts (an AWS best practice for multipart-uploaded objects). This only limits *coalescing*
+    /// across a boundary; a single requested range that crosses a boundary is left as is (it would require
+    /// splitting).
+    ///
+    /// The decision is made for each pair of neighbouring ranges (in the order of their start offsets)
+    /// that would be joined in the task, and depends only on the pair, so the resulting tasks don't depend
+    /// on which range of a chain starts the task. The pair is cut when the first multiple of the stride
+    /// after the start of the earlier range lies strictly inside the pair's joint span.
+    ///
+    /// Anti-fragmentation: cutting leaves the earlier range's part before the boundary as a separate
+    /// read. If that part is smaller than read_alignment_min_bytes, don't cut, allow the straddle instead.
+    const bool alignment_active = read_alignment_stride > 0;
     bool part_boundary_constrained = false;
     bool skipped_small = false;
 
-    /// Anti-fragmentation, applied per cut and symmetrically for both scan directions: cutting at a
-    /// boundary leaves the part of the task on the near side of it as a separate read, `segment` bytes
-    /// long. If that would be smaller than read_alignment_min_bytes, don't cut, allow the straddle
-    /// instead. Measuring the near-side segment (not "the side of the initial range") makes the result
-    /// the same whichever of two neighbouring ranges is the one that starts the task.
-    auto shouldCutAtBoundary = [&](size_t segment)
+    auto shouldCutBetween = [&](size_t earlier_start, size_t joint_end)
     {
-        if (read_alignment_min_bytes > 0 && segment < read_alignment_min_bytes)
+        if (!alignment_active)
+            return false;
+        const size_t boundary = (earlier_start / read_alignment_stride + 1) * read_alignment_stride;
+        if (boundary >= joint_end)
+            return false;
+        if (read_alignment_min_bytes > 0 && boundary - earlier_start < read_alignment_min_bytes)
         {
             skipped_small = true;
             return false;
         }
+        part_boundary_constrained = true;
         return true;
     };
+
+    /// The ranges at the current edges of the task, for shouldCutBetween.
+    const size_t initial_start = start_offset;
+    const size_t initial_end = end_offset;
+    size_t left_edge_end = initial_end;
+    size_t right_edge_start = initial_start;
+    size_t right_edge_end = initial_end;
 
     /// Go left.
     size_t initial_offset = start_offset;
@@ -378,24 +383,9 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
         {
             /// The alignment is checked only for a range that would actually be included: a cancelled
             /// range, or one that already has a task, must not stop the scan or count as a cut.
-            if (alignment_active)
-            {
-                const size_t new_start = std::min(start_offset, r.start);
-                const size_t new_end = std::max(end_offset, r.end);
-                /// Including this range would make the task cross the lower boundary of the window; if we
-                /// cut, [r.start, part_lo) stays on the near side.
-                bool cut = new_start < part_lo && shouldCutAtBoundary(part_lo - new_start);
-                /// Or the upper one (a range that starts inside the window but ends above it, e.g. with the
-                /// same start offset as the initial range or overlapping it); if we cut, [new_start, part_hi)
-                /// stays on the near side.
-                if (!cut && new_end > part_hi)
-                    cut = shouldCutAtBoundary(part_hi - new_start);
-                if (cut)
-                {
-                    part_boundary_constrained = true;
-                    break;
-                }
-            }
+            if (shouldCutBetween(r.start, std::max(r.end, left_edge_end)))
+                break;
+            left_edge_end = r.end;
 
             /// Include this range in the task.
             start_idx = idx - 1;
@@ -432,13 +422,10 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
         const auto s = r.request->state.load(std::memory_order_relaxed);
         if (s == RequestState::State::HasRange)
         {
-            /// Including this range would make the task cross the upper boundary of the window (also when
-            /// the initial range already does). If we cut, [start_offset, part_hi) stays on the near side.
-            if (alignment_active && std::max(end_offset, r.end) > part_hi && shouldCutAtBoundary(part_hi - start_offset))
-            {
-                part_boundary_constrained = true;
+            if (shouldCutBetween(right_edge_start, std::max(right_edge_end, r.end)))
                 break;
-            }
+            right_edge_start = r.start;
+            right_edge_end = r.end;
 
             end_idx = idx + 1;
             total_length_of_covered_ranges += r.length();
