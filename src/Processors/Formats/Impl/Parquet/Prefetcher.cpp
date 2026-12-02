@@ -567,8 +567,9 @@ void Prefetcher::runHedge(Task * task)
         if (slot && task->state.load(std::memory_order_acquire) != Task::State::Done)
         {
             /// Memory: not charged to the reader's `MemoryUsageToken` (it belongs to a batch and can only be
-            /// charged by the thread that owns the batch, not from here). It is bounded by the cap on the running
-            /// hedges times `hedged_read_max_bytes`, and the query memory tracker sees it.
+            /// charged by the thread that owns the batch, not from here). The cap limits the hedges that read at once,
+            /// not this buffer: it is kept until the task is released, which is after its last consumer. So the buffers
+            /// of the finished hedges of the tasks that are still alive are not bounded by the cap.
             task->hedge_buf.resize(task->length);
             /// Give up as soon as the primary succeeds, nobody needs this read anymore. (If the primary failed,
             /// we are the only hope, so keep going. The state can't be Deallocated: we hold a reference.)
