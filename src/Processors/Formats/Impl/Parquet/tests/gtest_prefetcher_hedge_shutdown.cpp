@@ -385,8 +385,16 @@ TEST(ParquetPrefetcher, FailedHedgeIsCounted)
 
             consumer = std::thread([&]
             {
-                auto data = prefetcher.getRangeData(handle);
-                consumer_got_primary_data = !data.empty() && data[0] == 'p';
+                /// An exception must not escape the thread, which would terminate the whole test binary. The check
+                /// below fails then, since the flag is not set.
+                try
+                {
+                    auto data = prefetcher.getRangeData(handle);
+                    consumer_got_primary_data = !data.empty() && data[0] == 'p';
+                }
+                catch (...)
+                {
+                }
             });
 
             /// The consumer has waited for the threshold and started the hedge, which fails at once, while the
