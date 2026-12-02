@@ -600,9 +600,10 @@ pool). The job counters `jobs_scheduled`, `jobs_failed`, `delete_chunk_jobs_sche
 metrics are `deleted`, `absent`, `intents_confirmed`, `replaced`, `spared`, `outcome_logs_written`
 and `outcome_rows_dropped`.
 
-Ordinary S3 batch deletion and conditional batch deletion have independent capability flags. Only
-the latter requires the store to enforce a separate `ETag` for each key in `DeleteObjects`. Both
-paths use `objects_chunk_size_to_delete` as a size limit. When the S3 disk sets this limit to `1`
+Setting `support_batch_delete = false` on the S3 disk disables ordinary `DeleteObjects` requests.
+CAS still probes conditional `DeleteObjects` independently and can use it for blob bodies if the
+store enforces a separate `ETag` for each key. Both paths use `objects_chunk_size_to_delete`
+as a size limit. When the S3 disk sets this limit to `1`
 at mount, CAS skips the optional batch probe and GC uses conditional `DeleteObject` for each blob.
 If the limit is later increased, GC continues using single-key deletes until the next mount
 verifies conditional batch support. A request-level `NotImplemented` from
