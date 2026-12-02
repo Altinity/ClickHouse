@@ -344,14 +344,23 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
         alignment_active = true;
     }
 
-    /// Anti-fragmentation: if the aligned segment ahead of the initial range would be smaller than
-    /// read_alignment_min_bytes, cutting here would emit a tiny read - allow the straddle instead.
-    if (alignment_active && read_alignment_min_bytes > 0 && part_hi - start_offset < read_alignment_min_bytes)
-    {
-        alignment_active = false;
-        ProfileEvents::increment(ProfileEvents::ParquetPrefetcherAlignmentSkippedSmall);
-    }
     bool part_boundary_constrained = false;
+    bool skipped_small = false;
+
+    /// Anti-fragmentation, applied per cut and symmetrically for both scan directions: cutting at a
+    /// boundary leaves the part of the task on the near side of it as a separate read, `segment` bytes
+    /// long. If that would be smaller than read_alignment_min_bytes, don't cut, allow the straddle
+    /// instead. Measuring the near-side segment (not "the side of the initial range") makes the result
+    /// the same whichever of two neighbouring ranges is the one that starts the task.
+    auto shouldCutAtBoundary = [&](size_t segment)
+    {
+        if (read_alignment_min_bytes > 0 && segment < read_alignment_min_bytes)
+        {
+            skipped_small = true;
+            return false;
+        }
+        return true;
+    };
 
     /// Go left.
     size_t initial_offset = start_offset;
@@ -363,10 +372,23 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
             !r.request->allow_incidental_read.load(std::memory_order_relaxed)) // range wants to be coalesced
             break;
 
-        if (alignment_active && r.start < part_lo) // would cross below this boundary window
+        if (alignment_active)
         {
-            part_boundary_constrained = true;
-            break;
+            const size_t new_start = std::min(start_offset, r.start);
+            const size_t new_end = std::max(end_offset, r.end);
+            /// Including this range would make the task cross the lower boundary of the window; if we
+            /// cut, [r.start, part_lo) stays on the near side.
+            bool cut = new_start < part_lo && shouldCutAtBoundary(part_lo - new_start);
+            /// Or the upper one (a range that starts inside the window but ends above it, e.g. with the
+            /// same start offset as the initial range or overlapping it); if we cut, [new_start, part_hi)
+            /// stays on the near side.
+            if (!cut && new_end > part_hi)
+                cut = shouldCutAtBoundary(part_hi - new_start);
+            if (cut)
+            {
+                part_boundary_constrained = true;
+                break;
+            }
         }
 
         const auto s = r.request->state.load(std::memory_order_relaxed);
@@ -404,7 +426,9 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
             !r.request->allow_incidental_read.load(std::memory_order_relaxed))
             break;
 
-        if (alignment_active && r.end > part_hi) // would cross above this boundary window
+        /// Including this range would make the task cross the upper boundary of the window (also when
+        /// the initial range already does). If we cut, [start_offset, part_hi) stays on the near side.
+        if (alignment_active && std::max(end_offset, r.end) > part_hi && shouldCutAtBoundary(part_hi - start_offset))
         {
             part_boundary_constrained = true;
             break;
@@ -428,6 +452,8 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
 
     if (part_boundary_constrained)
         ProfileEvents::increment(ProfileEvents::ParquetPrefetcherPartAlignedTasks);
+    if (skipped_small)
+        ProfileEvents::increment(ProfileEvents::ParquetPrefetcherAlignmentSkippedSmall);
 
     /// Create task.
     Task & task = tasks.emplace_back();
