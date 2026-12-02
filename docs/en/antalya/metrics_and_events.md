@@ -107,6 +107,12 @@ CAS uses batch deletion for write-once keys and conditional batch deletion for b
 | `CASBulkDeleteRequests` | `Number` | Number of CAS batch delete requests: one DeleteObjects carrying up to 1000 write-once keys (manifest bodies, ref logs, ref snapshots). The per-key class counters (CASManifestDelete, CASRootDelete) say how many keys each request carried. |
 | `DiskS3ConditionalDeleteObjects` | `Number` | Number of signed multi-key S3 disk DeleteObjects attempts with per-key ETags, including retries and capability probes. |
 
+#### Manifest inline budget {#cas-manifest-inline-budget}
+
+| Event | Type | Description |
+| --- | --- | --- |
+| `CASManifestInlineEntriesSelectedForBlob` | `Number` | Number of staged CAS file entries selected for blob placement because their manifest exceeded the total inline byte budget. |
+
 #### Manifest requests {#cas-manifest-requests}
 
 These counters total object-store requests for manifest keys.

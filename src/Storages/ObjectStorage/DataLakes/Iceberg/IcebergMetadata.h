@@ -108,11 +108,18 @@ public:
     std::shared_ptr<NamesAndTypesList> getInitialSchemaByPath(ContextPtr local_context, ObjectInfoPtr object_info) const override;
     std::shared_ptr<const ActionsDAG> getSchemaTransformer(ContextPtr local_context, ObjectInfoPtr object_info) const override;
 
+    enum class SchemaParsing
+    {
+        Parse,
+        Skip,
+    };
+
     static Int32 parseTableSchema(
         const Poco::JSON::Object::Ptr & metadata_object,
         Iceberg::IcebergSchemaProcessor & schema_processor,
         ContextPtr context_,
-        LoggerPtr metadata_logger);
+        LoggerPtr metadata_logger,
+        SchemaParsing schema_parsing = SchemaParsing::Parse);
 
     bool supportsUpdate() const override { return true; }
 
@@ -155,6 +162,10 @@ public:
         std::shared_ptr<DataLake::ICatalog> catalog) override;
 
     bool supportsImport(ContextPtr) const override { return true; }
+
+    NamesAndTypesList getExportDestinationColumns(const std::string & iceberg_metadata_json_string, ContextPtr context) const override;
+
+    void checkExportDestinationUnchanged(const std::string & iceberg_metadata_json_string, ContextPtr context) const override;
 
     SinkToStoragePtr import(
         std::shared_ptr<DataLake::ICatalog> catalog,
@@ -255,10 +266,14 @@ public:
 
     std::pair<Iceberg::IcebergDataSnapshotPtr, Iceberg::TableStateSnapshot> getRelevantState(
         const ContextPtr & context,
-        bool force_fetch_latest_metadata = false) const;
+        bool force_fetch_latest_metadata = false,
+        SchemaParsing schema_parsing = SchemaParsing::Parse) const;
 
-    std::pair<Iceberg::IcebergDataSnapshotPtr, Iceberg::TableStateSnapshot>
-    getState(const ContextPtr & local_context, const String & metadata_path, Int32 metadata_version) const;
+    std::pair<Iceberg::IcebergDataSnapshotPtr, Iceberg::TableStateSnapshot> getState(
+        const ContextPtr & local_context,
+        const String & metadata_path,
+        Int32 metadata_version,
+        SchemaParsing schema_parsing = SchemaParsing::Parse) const;
 
     const DB::Iceberg::PersistentTableComponents & getPersistentComponents() const
     {
@@ -278,12 +293,12 @@ private:
         ContextPtr context_,
         LoggerPtr log);
 
-    Iceberg::IcebergDataSnapshotPtr
-    getIcebergDataSnapshot(Poco::JSON::Object::Ptr metadata_object, Int64 snapshot_id, ContextPtr local_context) const;
+    Iceberg::IcebergDataSnapshotPtr getIcebergDataSnapshot(
+        Poco::JSON::Object::Ptr metadata_object, Int64 snapshot_id, ContextPtr local_context, SchemaParsing schema_parsing) const;
 
     Iceberg::IcebergDataSnapshotPtr createIcebergDataSnapshotFromSnapshotJSON(Poco::JSON::Object::Ptr metadata_object, Poco::JSON::Object::Ptr snapshot_object, Int64 snapshot_id, ContextPtr local_context) const;
     std::pair<Iceberg::IcebergDataSnapshotPtr, Int32>
-    getStateImpl(const ContextPtr & local_context, Poco::JSON::Object::Ptr metadata_object) const;
+    getStateImpl(const ContextPtr & local_context, Poco::JSON::Object::Ptr metadata_object, SchemaParsing schema_parsing) const;
     Iceberg::IcebergDataSnapshotPtr
     getRelevantDataSnapshotFromTableStateSnapshot(Iceberg::TableStateSnapshot table_state_snapshot, ContextPtr local_context) const;
     StorageObjectStorageConfigurationPtr getConfiguration() const;
@@ -331,6 +346,33 @@ private:
     mutable std::shared_ptr<ExternalStorageCache> external_storages;
     /// Set by `checkCanBeDropped` once the dropping user is allowed to delete the external files.
     mutable std::atomic<bool> external_files_drop_authorized = false;
+
+    /// What an export needs from the table metadata it was scheduled against: the schema id and the partition spec id
+    /// it pinned, and the columns that schema derives to. All of a task's parts carry the same metadata, so it is
+    /// parsed and derived once.
+    struct ExportDestinationInfo
+    {
+        Int64 schema_id = 0;
+        Int64 spec_id = 0;
+        NamesAndTypesList columns;
+    };
+
+    std::shared_ptr<const ExportDestinationInfo> getExportDestinationInfo(const std::string & iceberg_metadata_json_string, ContextPtr context) const;
+
+    static constexpr size_t export_destination_cache_capacity = 8;
+    mutable std::mutex export_destination_cache_mutex;
+    /// Keyed by the metadata text itself, so an entry can never be stale. Oldest entry is dropped first.
+    mutable std::vector<std::pair<String, std::shared_ptr<const ExportDestinationInfo>>> export_destination_cache TSA_GUARDED_BY(export_destination_cache_mutex);
+
+    /// The ids of the latest metadata file `checkExportDestinationUnchanged` has read. A metadata file never changes, so
+    /// they are reused for as long as the latest file is that same one.
+    struct LatestExportDestinationIds
+    {
+        String metadata_path;
+        Int64 schema_id = 0;
+        Int64 spec_id = 0;
+    };
+    mutable std::optional<LatestExportDestinationIds> export_latest_ids TSA_GUARDED_BY(export_destination_cache_mutex);
     DB::Iceberg::PersistentTableComponents persistent_components;
     const DataLakeStorageSettings & data_lake_settings;
     const String write_format;

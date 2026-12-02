@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasInMemoryBackend.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasOwner.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequests.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasLayout.h>
 #include <Disks/tests/cas_test_helpers.h>
@@ -26,6 +27,7 @@ using DB::Cas::tests::openRequestsForTest;
 
 namespace DB::ErrorCodes
 {
+    extern const int ABORTED;
     extern const int CAS_DELETE_MARKER;
     extern const int LIMIT_EXCEEDED;
     extern const int LOGICAL_ERROR;
@@ -138,6 +140,23 @@ TEST(CASConditionalBatchDeleteEngine, ReturnsMixedOutcomesInInputOrder)
     const auto replaced = op.read(replaced_key, Retry::once());
     ASSERT_TRUE(replaced.has_value());
     EXPECT_EQ(replaced->bytes, "v2");
+}
+
+TEST(CASConditionalBatchDeleteEngine, StoppedBackgroundOwnerSendsNoConditionalDelete)
+{
+    auto backend = std::make_shared<RecordingConditionalBackend>();
+    backend->pinConditionalBatchDeleteSupport(true);
+    auto requests = openRequestsForTest(backend);
+    auto op = requests.admit();
+    const auto first = std::get<Committed>(op.create("first", "a", Retry::once())).etag;
+    const auto second = std::get<Committed>(op.create("second", "b", Retry::once())).etag;
+
+    auto owner = OwnerScope::background([] { throw DB::Exception(DB::ErrorCodes::ABORTED, "GC stopped"); });
+    DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::ABORTED, [&]
+    {
+        op.removeManyByConditional({{"first", first}, {"second", second}}, Retry::standard());
+    });
+    EXPECT_TRUE(backend->attempts.empty());
 }
 
 TEST(CASConditionalBatchDeleteEngine, HeldDeletesRecheckTheSubmittedTokensWhenTheyLand)
@@ -337,7 +356,7 @@ TEST(CASBulkDeleteEngineDeathTest, MoreThanOneThousandKeysIsACallerBug)
     auto backend = std::make_shared<CountingBackend>();
     CasRequests requests = openRequestsForTest(backend);
     CasOperation op = requests.admit();
-    EXPECT_DEATH({ op.removeManyWriteOnce(manifestKeys(1001), Retry::once()); }, "removeManyWriteOnce");
+    CAS_EXPECT_DEATH({ op.removeManyWriteOnce(manifestKeys(1001), Retry::once()); }, "removeManyWriteOnce");
     EXPECT_EQ(backend->bulkRemoveCalls(), 0u);
 }
 #endif

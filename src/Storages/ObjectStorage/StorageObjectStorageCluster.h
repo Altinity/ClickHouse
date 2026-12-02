@@ -51,6 +51,14 @@ public:
         const IcebergCommitExportPartitionArguments & iceberg_commit_export_partition_arguments,
         ContextPtr local_context) override;
 
+    StorageMetadataHandle getExportDestinationMetadata(
+        const std::optional<std::string> & iceberg_metadata_json,
+        ContextPtr context) const override;
+
+    void checkExportDestinationUnchanged(
+        const std::optional<std::string> & iceberg_metadata_json,
+        ContextPtr context) const override;
+
     void checkTableCanBeDropped(ContextPtr query_context) const override { configuration->checkCanBeDropped(query_context); }
     void prepareForDrop(ContextPtr query_context) override;
 
@@ -194,6 +202,10 @@ public:
     bool isDataLake() const override { return configuration->isDataLakeConfiguration(); }
 
     bool isIcebergStorage() const { return configuration->isIcebergConfiguration(); }
+
+    /// Only Iceberg can name a snapshot in its table function, through `iceberg_metadata_file_path`, which a catalog
+    /// table gets from the catalog's metadata location.
+    bool isSnapshotPinnedByTableFunction(const ASTPtr & table_function) const override;
 
 private:
     void updateQueryToSendIfNeeded(

@@ -510,10 +510,11 @@ disk-level and server-level settings surface.
   is committed to the pool (never the object-storage key prefix). Defaults to
   `<clickhouse-path>/disks/<disk_name>/cas_scratch/`. A relative override is anchored to the server
   data path, not the process's current working directory.
-- `cas_staging_backend` — `local` (default) or `s3`. Selects where in-flight part data is staged before
-  being committed into the pool; `local` is byte-for-byte the original write path, `s3` enables
-  S3-native staging. A writable disk configured with `s3` must support native same-store copy and
-  fails closed instead of falling back to client-side copy.
+- `cas_staging_backend` — `local` (default) or `s3`. Selects where CAS stages part files that always
+  use blob placement, such as column data and marks. A writable disk configured with `s3` requires native
+  same-store copy. Files eligible for inline placement stay in memory up to 1 MiB per file.
+  Crossing that threshold spills the file to local temporary storage with either backend. At commit,
+  CAS can also select smaller files for blob placement to fit the 16 MiB inline budget per manifest.
 - `cas_blob_hash` — `cityhash128` (default), `xxh3-128`, or `sha256`. Selects the pool's blob
   content-hash function. The choice is fixed at pool creation; a reopen whose `cas_blob_hash` disagrees
   with the pool's recorded algorithm fails closed. See
