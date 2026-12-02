@@ -25,8 +25,7 @@ function cleanup()
 }
 trap cleanup EXIT
 
-# 1) Larger multi-row-group file (above 2 * max_download_buffer_size when lowered, or direct read):
-#    exercises CachedInMemoryReadBufferFromFile directly.
+# 1) Larger multi-row-group file (40000 rows in 4 row groups): exercises CachedInMemoryReadBufferFromFile directly.
 ${CLICKHOUSE_CLIENT} -q "
     INSERT INTO FUNCTION s3('${URL}/large.parquet', 'test', 'testtest', 'Parquet')
     SELECT
@@ -41,7 +40,7 @@ ${CLICKHOUSE_CLIENT} -q "
              output_format_parquet_compression_method = 'none'
 "
 
-# 2) Small file (< 2 * max_download_buffer_size): exercises AsynchronousBoundedReadBuffer wrapping
+# 2) Small file (2000 rows in 4 row groups): exercises AsynchronousBoundedReadBuffer wrapping
 #    CachedInMemoryReadBufferFromFile when `remote_filesystem_read_prefetch = 1`.
 ${CLICKHOUSE_CLIENT} -q "
     INSERT INTO FUNCTION s3('${URL}/small.parquet', 'test', 'testtest', 'Parquet')
