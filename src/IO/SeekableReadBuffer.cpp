@@ -123,24 +123,24 @@ void copyFromIStreamWithProgressCallback(std::istream & istr, char * to, size_t 
             cancelled = progress_callback(copied);
         *out_bytes_copied = copied;
 
-        if (gcount != to_copy)
-        {
-            if (!istr.eof())
-                throw Exception(
-                    ErrorCodes::CANNOT_READ_FROM_ISTREAM,
-                    "{} at offset {}",
-                    istr.fail() ? "Cannot read from istream" : "Unexpected state of istream",
-                    copied);
+        if (gcount != to_copy && !istr.eof())
+            throw Exception(
+                ErrorCodes::CANNOT_READ_FROM_ISTREAM,
+                "{} at offset {}",
+                istr.fail() ? "Cannot read from istream" : "Unexpected state of istream",
+                copied);
 
-            break;
-        }
-
+        /// A cancel requested by the last report counts even if that read has reached the end of the stream.
         if (cancelled)
         {
             if (out_cancelled != nullptr)
                 *out_cancelled = true;
             break;
         }
+
+        /// The end of the stream.
+        if (gcount != to_copy)
+            break;
     }
 
     *out_bytes_copied = copied;

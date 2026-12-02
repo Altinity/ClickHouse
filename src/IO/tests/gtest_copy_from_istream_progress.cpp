@@ -126,3 +126,23 @@ TEST(CopyFromIStreamWithProgressCallback, NoCallbackAndSingleByte)
         EXPECT_EQ(calls, std::vector<size_t>{1});
     }
 }
+
+/// A cancel requested by the report of the last, short, read of the stream is not lost, even though that read
+/// has reached the end of the stream.
+TEST(CopyFromIStreamWithProgressCallback, CancelOnTheShortReadAtTheEndOfTheStream)
+{
+    const std::string data = "hello";
+    std::istringstream istr(data);
+    std::vector<char> to(100);
+    std::vector<size_t> calls;
+    size_t bytes_copied = 0;
+    bool cancelled = false;
+    copyFromIStreamWithProgressCallback(
+        istr, to.data(), to.size(),
+        [&](size_t m) { calls.push_back(m); return calls.size() == 2; },
+        &bytes_copied, &cancelled);
+
+    EXPECT_EQ(bytes_copied, data.size());
+    EXPECT_TRUE(cancelled);
+    EXPECT_EQ(calls, (std::vector<size_t>{1, 5}));
+}
