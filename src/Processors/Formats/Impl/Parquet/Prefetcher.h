@@ -183,8 +183,10 @@ private:
     size_t min_bytes_for_seek{};
     size_t bytes_per_read_task{};
 
-    /// Fixed boundary grid (bytes) for read alignment: no coalesced read task straddles a multiple of it.
-    /// 0 = off. And the anti-fragmentation min aligned-segment size. Set in init(), read-only after.
+    /// Read alignment: ranges are not merged into one task across a multiple of read_alignment_stride
+    /// (0 = off), unless the part of the merged read before the boundary, measured from the start of the
+    /// earlier range, is smaller than read_alignment_min_bytes. A single requested range that crosses a
+    /// multiple is still read as one task. Set in init(), read-only after.
     size_t read_alignment_stride = 0;
     size_t read_alignment_min_bytes = 0;
 

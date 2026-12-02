@@ -237,7 +237,7 @@ When reading GeoParquet files, skip whole row groups and, together with `input_f
 Minor tweak to how pages are read from parquet file when no page filtering is used.
 )", 0) \
     DECLARE(UInt64, input_format_parquet_read_alignment_bytes, 0, R"(
-Experimental. Align coalesced Parquet read requests to a fixed byte grid of this size, so no read straddles a multiple of it. Set it to the writer's multipart part size (for example 10Mi for delta-rs, 64Mi for Spark/S3A) to keep reads within single parts of a multipart-uploaded object. 0 disables. Applies to the Parquet v3 reader.
+Experimental. When the Parquet v3 reader merges neighbouring requested ranges (for example column chunks) into one read, do not merge across a multiple of this size. Set it to the writer's multipart part size (for example 10Mi for delta-rs, 64Mi for Spark/S3A) to avoid merged reads that span two parts of a multipart-uploaded object. Only the merging is limited: a single requested range that crosses a multiple of this size is still read as one request, and `input_format_parquet_read_alignment_min_bytes` can allow a merged read to cross it too. 0 disables.
 )", 0) \
     DECLARE(UInt64, input_format_parquet_read_alignment_min_bytes, 1048576, R"(
 Experimental. Anti-fragmentation guard for `input_format_parquet_read_alignment_bytes`: do not cut a read at a boundary when the distance from the start of the range before the cut to the boundary is smaller than this many bytes. The read then straddles the boundary instead of emitting a tiny extra request. Default 1 MiB.
