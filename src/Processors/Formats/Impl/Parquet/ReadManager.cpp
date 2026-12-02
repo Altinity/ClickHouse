@@ -627,14 +627,19 @@ void ReadManager::scheduleTasksIfNeeded(ReadStage stage_idx)
     /// improving throughput. The buffered bytes are this stage's memory usage: it is charged when a
     /// read is queued (not when it completes) and released only after decoding (dictionary pages: after
     /// the whole row group is read), so it also covers downloaded data waiting to be decoded.
-    /// Fail-open: 0 (disabled), or unknown throughput, means no throttle. The privileged-task escape
-    /// below still applies, so this can never deadlock.
+    /// Until the throughput is known (the first completed reads), the limit is the fixed
+    /// `Prefetcher::bootstrap_prefetch_bytes` instead. Without it the very first scheduling pass, which
+    /// runs before any read completed, would admit row groups up to the stage's whole memory budget.
+    /// The estimate never becomes unknown again once it is known, and the admitted bootstrap reads are
+    /// what produces it. The limit is 0 (no back-pressure) only when the setting is 0 (disabled).
+    /// The privileged-task escape below still applies, so this can never deadlock.
     double prefetch_ahead_bytes_limit = 0; // 0 = no back-pressure
     if (stage_idx == ReadStage::ColumnDataPrefetch && reader.options.format.parquet.prefetch_bandwidth_hide_seconds > 0)
     {
         double throughput = reader.prefetcher.averageThroughputBytesPerSec();
-        if (throughput > 0)
-            prefetch_ahead_bytes_limit = throughput * reader.options.format.parquet.prefetch_bandwidth_hide_seconds;
+        prefetch_ahead_bytes_limit = throughput > 0
+            ? throughput * reader.options.format.parquet.prefetch_bandwidth_hide_seconds
+            : static_cast<double>(Prefetcher::bootstrap_prefetch_bytes);
     }
 
     LOG_TEST(getLogger("ParquetReadManager"), "scheduleTasksIfNeeded: stage={} memory_usage={} batches_in_progress={} limits: mem_low={} mem_high={} threads={}",

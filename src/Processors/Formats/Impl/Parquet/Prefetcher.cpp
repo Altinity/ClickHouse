@@ -41,9 +41,9 @@ double Prefetcher::averageThroughputBytesPerSec() const
 {
     double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - read_start_time).count();
     size_t bytes = total_bytes_read.load(std::memory_order_relaxed);
-    /// Too little read / too little time elapsed to estimate: report "unknown" so back-pressure
-    /// fails open (does not throttle).
-    if (seconds < 0.05 || bytes < (1u << 20))
+    /// Too little read / too little time elapsed to estimate: report "unknown". The caller then bounds
+    /// the prefetch by `bootstrap_prefetch_bytes` instead of by the throughput.
+    if (seconds < throughput_estimate_min_seconds || bytes < throughput_estimate_min_bytes)
         return 0;
     return static_cast<double>(bytes) / seconds;
 }
