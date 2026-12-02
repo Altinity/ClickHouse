@@ -73,11 +73,14 @@ public:
     /// much time passed since init.
     static constexpr size_t throughput_estimate_min_bytes = 1ul << 20;
     static constexpr double throughput_estimate_min_seconds = 0.05;
-    /// Compressed bytes the prefetch stage may buffer while the throughput is still unknown. Read
-    /// back-pressure (input_format_parquet_prefetch_bandwidth_hide_seconds) can't tell how much is too
-    /// much before the first estimate, but the memory limit alone would let the whole first scheduling
-    /// pass (up to the stage's memory budget, gigabytes by default) go out as one burst. Must be larger
-    /// than throughput_estimate_min_bytes: the admitted reads are what produces the first estimate.
+    /// While the throughput is still unknown, the prefetch stage admits no more row groups once it
+    /// buffers this many compressed bytes. Read back-pressure
+    /// (input_format_parquet_prefetch_bandwidth_hide_seconds) can't tell how much is too much before the
+    /// first estimate, but the memory limit alone would let the whole first scheduling pass (up to the
+    /// stage's memory budget, gigabytes by default) go out as one burst. This is a threshold checked
+    /// before admitting a row group, not a hard cap: a row group is always admitted when nothing is
+    /// buffered, whatever its size, and the last admitted one may overshoot. Must be larger than
+    /// throughput_estimate_min_bytes: the admitted reads are what produces the first estimate.
     static constexpr size_t bootstrap_prefetch_bytes = 2 * throughput_estimate_min_bytes;
     static_assert(bootstrap_prefetch_bytes > throughput_estimate_min_bytes);
 
