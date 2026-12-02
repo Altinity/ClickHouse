@@ -7,6 +7,7 @@
 #include <IO/WriteBufferFromVector.h>
 #include <Common/Exception.h>
 #include <Common/ProfileEvents.h>
+#include <Common/logger_useful.h>
 
 #include <limits>
 #include <shared_mutex>
@@ -482,6 +483,9 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
     decreaseTaskRefcount(&task, initial_refcount - actual_refcount);
 
     lock.unlock();
+
+    LOG_TEST(getLogger("ParquetPrefetcher"), "Read task: offset={} length={} ranges={} alignment_bytes={}",
+        task.offset, task.length, actual_refcount, read_alignment_stride);
 
     scheduleTask(&task);
 }

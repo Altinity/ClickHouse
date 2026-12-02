@@ -1,0 +1,4 @@
+-- off: coalescing happens and crosses the grid
+ok
+-- aligned: coalescing still happens, no coalesced task crosses the grid
+ok
