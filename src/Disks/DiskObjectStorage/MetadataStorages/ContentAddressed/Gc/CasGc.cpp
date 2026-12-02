@@ -832,6 +832,8 @@ void Gc::redeleteBlobs(
         if (!error)
             continue;
         ++ctx.delete_chunk_jobs_failed;
+        if (jobs.on_pool)
+            ++ctx.pooled_delete_chunk_jobs_failed;
         const auto chunk = chunk_entries(i);
         /// The store may already have removed some bodies. The next round rechecks every pending row.
         countRetired(RetiredCount::BodyDeleteFailed, chunk.size());
@@ -1183,19 +1185,19 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
     pending_deletes_timer.emplace(phase_sink, "pending_deletes");
     const uint64_t bodies_deleted_before = report.bodies_deleted;
     const uint64_t intent_confirmed_before = report.intent_confirmed;
-    const uint64_t body_delete_failed_before = report.body_delete_failed;
     uint64_t delete_chunk_jobs_scheduled = 0;
+    uint64_t pooled_delete_chunk_jobs_failed = 0;
     uint64_t delete_chunk_jobs_failed = 0;
     uint64_t delete_chunk_job_schedule_failures = 0;
     uint64_t delete_chunks = 0;
     const auto record_redelete_job_metrics = [&]
     {
         pending_deletes_timer->metric("jobs_scheduled", delete_chunk_jobs_scheduled);
+        pending_deletes_timer->metric("jobs_failed", pooled_delete_chunk_jobs_failed);
         pending_deletes_timer->metric("delete_chunk_jobs_scheduled", delete_chunk_jobs_scheduled);
         pending_deletes_timer->metric("delete_chunk_jobs_failed", delete_chunk_jobs_failed);
         pending_deletes_timer->metric("delete_chunk_job_schedule_failures", delete_chunk_job_schedule_failures);
         pending_deletes_timer->metric("delete_chunks", delete_chunks);
-        pending_deletes_timer->metric("jobs_failed", report.body_delete_failed - body_delete_failed_before);
     };
     SCOPE_EXIT_SAFE({
         if (pending_deletes_timer)
@@ -1231,6 +1233,7 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
             .outcomes = outcomes,
             .outcome_tallies = outcome_tallies,
             .delete_chunk_jobs_scheduled = delete_chunk_jobs_scheduled,
+            .pooled_delete_chunk_jobs_failed = pooled_delete_chunk_jobs_failed,
             .delete_chunk_jobs_failed = delete_chunk_jobs_failed,
             .delete_chunk_job_schedule_failures = delete_chunk_job_schedule_failures,
             .delete_chunks = delete_chunks};

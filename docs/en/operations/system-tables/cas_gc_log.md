@@ -48,7 +48,7 @@ specified (it is enabled by default in the shipped `config.xml`).
 - `entries_condemned` ([UInt64](/sql-reference/data-types/int-uint)) — Retired entries newly condemned this round (retired-cursor pipeline stage 1).
 - `entries_intent_confirmed` ([UInt64](/sql-reference/data-types/int-uint)) — Rows committed `pending` this round: blobs whose deletion intent this round created or found and confirmed. A later round whose cut shows in-degree `0` deletes the body.
 - `entries_bodies_deleted` ([UInt64](/sql-reference/data-types/int-uint)) — Exact-token blob body deletes answered this round.
-- `entries_body_delete_failed` ([UInt64](/sql-reference/data-types/int-uint)) — Counts each pending row with a failed `HEAD` or body-delete job, plus one per refused job enqueue. A failure leaves the round uncommitted.
+- `entries_body_delete_failed` ([UInt64](/sql-reference/data-types/int-uint)) — Counts each pending row with a failed `HEAD`, every row in a failed body-delete chunk, and one per refused enqueue. Some blobs in a failed chunk may already have been deleted. A failure leaves the round uncommitted.
 - `fence_outs` ([UInt64](/sql-reference/data-types/int-uint)) — Expired mounts fenced out by this round's heartbeat floor.
 - `anomalies` ([UInt64](/sql-reference/data-types/int-uint)) — Fold clamps surfaced (and survived) this round. A steady non-zero value warrants a look at the round log details.
 - `duration_ms` ([UInt64](/sql-reference/data-types/int-uint)) — The round wall-clock duration (on a `Finish` row).
@@ -160,12 +160,15 @@ The `pending_deletes` phase reports body work separately from intent cleanup.
 | `bodies_deleted` | Blob keys whose conditional delete answered `Removed`, `Gone` or `Mismatch`. `deleted` counts the `Deleted` outcomes. |
 | `delete_chunks` | Logical body-delete chunks executed inline or submitted to the I/O pool, including those that fail. A retry belongs to the same chunk. |
 | `jobs_scheduled`, `delete_chunk_jobs_scheduled` | Body-delete chunks successfully enqueued on the I/O pool. Both are zero for inline execution, including a shard with a single chunk. |
-| `jobs_failed` | One per blob in a failed chunk, plus one per enqueue refusal regardless of the number of unsent blobs. |
+| `jobs_failed` | Body-delete chunks enqueued on the I/O pool whose worker finished with an exception. A partially deleted chunk counts once. |
 | `delete_chunk_jobs_failed` | One per chunk that finishes with an exception, including inline execution. |
 | `delete_chunk_job_schedule_failures` | One per refusal to enqueue a chunk. |
 | `intents_deleted` | Intent keys removed by the separate write-once deletes. |
 
-The scheduling and failure counters are recorded even when the phase throws.
+The scheduling and failure counters are recorded even when the phase throws. For the failure rate
+among jobs submitted to the pool, divide `jobs_failed` by `jobs_scheduled` when the latter is
+nonzero. For all executed chunks, including inline deletes, use `delete_chunk_jobs_failed` and
+`delete_chunks`. Neither rate includes a refusal to enqueue a job.
 
 Two caveats when reading these rows:
 

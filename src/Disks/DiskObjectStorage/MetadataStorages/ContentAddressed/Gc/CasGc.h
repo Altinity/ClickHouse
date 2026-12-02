@@ -889,6 +889,7 @@ private:
         std::map<uint64_t, OutcomeLog> & outcomes;
         std::map<uint64_t, OutcomeTally> & outcome_tallies;
         uint64_t & delete_chunk_jobs_scheduled;
+        uint64_t & pooled_delete_chunk_jobs_failed;
         uint64_t & delete_chunk_jobs_failed;
         uint64_t & delete_chunk_job_schedule_failures;
         uint64_t & delete_chunks;

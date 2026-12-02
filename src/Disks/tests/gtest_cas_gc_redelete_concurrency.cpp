@@ -919,7 +919,7 @@ TEST(CASGCRedeleteConcurrency, ChunkFailuresAreReportedAfterWorkersFinishAndReth
         EXPECT_EQ(failedCounter() - failed_before, 4u);
         ASSERT_EQ(rows->rows.size(), 1u);
         const auto & metrics = rows->rows.front();
-        EXPECT_EQ(metrics.at("jobs_failed"), 4u);
+        EXPECT_EQ(metrics.at("jobs_failed"), concurrency == 1 ? 0u : 2u);
         EXPECT_EQ(metrics.at("delete_chunk_jobs_failed"), 2u);
         EXPECT_EQ(metrics.at("delete_chunk_job_schedule_failures"), 0u);
         EXPECT_EQ(metrics.at("delete_chunks"), 3u);
@@ -979,7 +979,7 @@ TEST(CASGCRedeleteConcurrency, EnqueueRefusalDrainsSubmittedChunksAndReportsUnsu
         EXPECT_EQ(progress.body_delete_failed, 1u);
         ASSERT_EQ(rows->rows.size(), 1u);
         const auto & metrics = rows->rows.front();
-        EXPECT_EQ(metrics.at("jobs_failed"), 1u);
+        EXPECT_EQ(metrics.at("jobs_failed"), 0u);
         EXPECT_EQ(metrics.at("jobs_scheduled"), refused_chunk);
         EXPECT_EQ(metrics.at("delete_chunk_jobs_scheduled"), refused_chunk);
         EXPECT_EQ(metrics.at("delete_chunk_jobs_failed"), 0u);
@@ -1075,7 +1075,7 @@ TEST(CASGCRedeleteConcurrency, SchedulingFailureAttemptsNothingAndTheNextRoundRe
     ASSERT_EQ(rows->rows.size(), 1u);
     ASSERT_TRUE(rows->lastRowHas("jobs_scheduled"));
     EXPECT_EQ(rows->total("jobs_scheduled"), 0u);
-    EXPECT_EQ(rows->total("jobs_failed"), 1u);
+    EXPECT_EQ(rows->total("jobs_failed"), 0u);
     EXPECT_EQ(rows->total("delete_chunk_job_schedule_failures"), 1u);
     EXPECT_EQ(rows->total("delete_chunk_jobs_failed"), 0u);
     EXPECT_EQ(rows->total("delete_chunks"), 0u);
@@ -1174,7 +1174,7 @@ TEST(CASGCRedeleteConcurrency, EnqueueRefusalYieldsToLowerIndexWorkerFailure)
     EXPECT_EQ(progress.body_delete_failed, 2u);
     EXPECT_EQ(failedCounter() - failed_before, 2u);
     EXPECT_EQ(rows->total("jobs_scheduled"), 3u);
-    EXPECT_EQ(rows->total("jobs_failed"), 2u);
+    EXPECT_EQ(rows->total("jobs_failed"), 1u);
     EXPECT_EQ(rows->total("delete_chunk_jobs_scheduled"), 3u);
     EXPECT_EQ(rows->total("delete_chunk_jobs_failed"), 1u);
     EXPECT_EQ(rows->total("delete_chunk_job_schedule_failures"), 1u);
@@ -1232,7 +1232,7 @@ TEST(CASGCRedeleteConcurrency, SingletonWorkerFailureIsCountedWithoutScheduling)
     EXPECT_EQ(progress.body_delete_failed, 1u);
     EXPECT_EQ(failedCounter() - failed_before, 1u);
     EXPECT_EQ(rows->total("jobs_scheduled"), 0u);
-    EXPECT_EQ(rows->total("jobs_failed"), 1u);
+    EXPECT_EQ(rows->total("jobs_failed"), 0u);
     EXPECT_EQ(rows->total("delete_chunk_jobs_scheduled"), 0u);
     EXPECT_EQ(rows->total("delete_chunk_jobs_failed"), 1u);
     EXPECT_EQ(rows->total("delete_chunks"), 1u);
@@ -1459,6 +1459,7 @@ TEST(CASGCRedeleteConcurrency, ExhaustedMultiKeyRetryKeepsPublishedPendingState)
     EXPECT_EQ(physical_attempts, 3u);
     ASSERT_EQ(rows->rows.size(), 1u);
     EXPECT_EQ(rows->total("delete_chunks"), 2u);
+    EXPECT_EQ(rows->total("jobs_failed"), 0u);
     EXPECT_EQ(rows->total("delete_chunk_jobs_failed"), 1u);
     EXPECT_EQ(progress.body_delete_failed, chunk_size);
     EXPECT_EQ(failedCounter() - failed_before, chunk_size);
