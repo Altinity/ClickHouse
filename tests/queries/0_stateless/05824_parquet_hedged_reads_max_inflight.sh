@@ -3,12 +3,12 @@
 # Tag no-fasttest: needs MinIO
 # Tag no-parallel: uses global PAUSEABLE failpoints, which concurrent instances would share.
 
-# `input_format_parquet_hedged_read_max_inflight` is a cap for the whole query, not for each file
+# `input_format_parquet_hedged_read_max_inflight` is a cap for the whole scan, not for each file
 # it reads, and 0 means "no limit" (like `input_format_parquet_hedged_read_max_bytes`).
 #
 # The failpoints park the first primary read and the first hedge job in the IO thread pool. The parked
 # hedge keeps its slot of the cap for as long as it is parked, so with a cap of 1 no other hedge may
-# start in the query, however many files it reads and however slow their reads are (the threshold of
+# start in the scan, however many files it reads and however slow their reads are (the threshold of
 # 1 ms makes almost every read slow). A cap per file would let each of the other files start its own.
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)

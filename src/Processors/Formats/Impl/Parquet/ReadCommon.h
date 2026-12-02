@@ -40,8 +40,9 @@ struct ReadOptions
     /// Hedged reads (tail-latency mitigation): if a read a consumer is blocked on hasn't completed
     /// within hedged_read_threshold_ms, issue a duplicate read and take whichever returns first.
     /// 0 = off. Only reads no larger than hedged_read_max_bytes are hedged (latency, not throughput),
-    /// and at most hedged_read_max_inflight hedges run concurrently in the whole query (cost cap, 0 = no
-    /// limit, like hedged_read_max_bytes). EXPERIMENTAL.
+    /// and at most hedged_read_max_inflight hedges run concurrently in the whole scan (all the file readers that share
+    /// the parser resources, not the whole query: a query may have several scans), cost cap, 0 = no
+    /// limit, like hedged_read_max_bytes. EXPERIMENTAL.
     size_t hedged_read_threshold_ms = 0;
     size_t hedged_read_ttfb_threshold_ms = 0;
     size_t hedged_read_max_bytes = 0;
@@ -53,9 +54,9 @@ struct SharedResourcesExt
     size_t total_memory_low_watermark = 0;
     size_t total_memory_high_watermark = 0;
 
-    /// The number of hedged reads running now in all the file readers of the query. The cap on it
-    /// (`hedged_read_max_inflight`) is for the query, not for a file: a query reading many files in
-    /// parallel must not multiply it.
+    /// The number of hedged reads running now in all the file readers that share these resources (one scan:
+    /// a table or a table function of the query). The cap on it (`hedged_read_max_inflight`) is for the scan,
+    /// not for a file: a scan reading many files in parallel must not multiply it.
     std::atomic<size_t> hedges_inflight {0};
 
     struct Limits
@@ -68,7 +69,7 @@ struct SharedResourcesExt
     static Limits getLimitsPerReader(const FormatParserSharedResources & parser_shared_resources, double memory_fraction, double thread_fraction);
 };
 
-/// A slot in the query-wide cap on the running hedged reads (`SharedResourcesExt::hedges_inflight`).
+/// A slot in the cap, shared by the file readers of a scan, on the running hedged reads (`SharedResourcesExt::hedges_inflight`).
 /// The slot is released when the last copy of the pointer is gone, so it is released whatever happens to
 /// the hedge job that holds it: it finishes, fails, or never runs (its reader was shut down while the job
 /// was in the queue, or the queue was dropped). It keeps the counter alive, so it can outlive the reader

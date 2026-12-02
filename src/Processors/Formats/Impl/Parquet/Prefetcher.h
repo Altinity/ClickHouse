@@ -226,7 +226,7 @@ private:
     size_t bytes_per_read_task{};
 
     /// Hedged reads (tail-latency mitigation). Set in init(), read-only after. The live count of hedges
-    /// is `SharedResourcesExt::hedges_inflight`, shared by the file readers of the query and bounded by
+    /// is `SharedResourcesExt::hedges_inflight`, shared by the file readers of the scan and bounded by
     /// hedged_read_max_inflight (0 = no limit).
     size_t hedged_read_threshold_ms = 0;
     size_t hedged_read_ttfb_threshold_ms = 0;
@@ -264,7 +264,7 @@ private:
     /// remote file, is small enough, and there is an IO thread pool to run the hedge in.
     bool canHedge(const Task * task) const;
 
-    /// The query-wide counter of the running hedges. Only valid if canHedge is true. The pointer keeps
+    /// The counter of the running hedges of the scan (the file readers that share the parser resources). Only valid if canHedge is true. The pointer keeps
     /// the counter alive, so the slots (see HedgeSlot) can outlive this Prefetcher.
     std::shared_ptr<std::atomic<size_t>> hedgeInflightCounter() const;
 

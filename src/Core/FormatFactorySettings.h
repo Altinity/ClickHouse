@@ -246,7 +246,7 @@ Experimental. Time-to-first-byte variant of `input_format_parquet_hedged_read_th
 Experimental. Only hedge Parquet reads (see `input_format_parquet_hedged_read_threshold_ms`) no larger than this - hedging targets latency of small/critical reads, not throughput of large coalesced reads. 0 = no size limit. Default 4 MiB.
 )", 0) \
     DECLARE(UInt64, input_format_parquet_hedged_read_max_inflight, 4, R"(
-Experimental. Cap on concurrent hedged Parquet reads (see `input_format_parquet_hedged_read_threshold_ms`), so a slow region cannot double all traffic. The cap is for the whole query, no matter how many files it reads in parallel. 0 = no limit. Default 4. The buffers of the running hedges (at most this many, each at most `input_format_parquet_hedged_read_max_bytes`) are counted by the query memory limit, but not by the memory watermarks of the Parquet reader.
+Experimental. Cap on concurrent hedged Parquet reads (see `input_format_parquet_hedged_read_threshold_ms`), so a slow region cannot double all traffic. The cap is for a scan (a table or a table function of the query, which shares the reading threads between all its files), no matter how many files it reads in parallel; a query with several scans, for example a `JOIN` of two Parquet tables, has the cap for each of them. 0 = no limit. Default 4. The buffers of the running hedges (at most this many, each at most `input_format_parquet_hedged_read_max_bytes`) are counted by the query memory limit, but not by the memory watermarks of the Parquet reader.
 )", 0) \
     DECLARE(Bool, input_format_parquet_verify_checksums, true, R"(
 Verify page checksums when reading parquet files.

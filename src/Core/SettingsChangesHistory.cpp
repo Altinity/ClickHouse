@@ -56,7 +56,7 @@ const VersionToSettingsChangesMap & getSettingsChangesHistory()
             {"export_merge_tree_part_allow_lossy_cast", false, false, "The setting is obsolete. `EXPORT PART` and `EXPORT PARTITION` cast values the way `INSERT ... SELECT` does."},
             {"input_format_parquet_hedged_read_threshold_ms", 0, 0, "New experimental setting: hedge a Parquet read (issue a duplicate, take the winner) if it exceeds this many ms, to cut the S3 GET tail latency. 0 disables."},
             {"input_format_parquet_hedged_read_max_bytes", 4194304, 4194304, "New experimental setting: only hedge Parquet reads no larger than this many bytes. Default 4 MiB."},
-            {"input_format_parquet_hedged_read_max_inflight", 4, 4, "New experimental setting: cap on concurrent hedged Parquet reads in a query (across all the files it reads in parallel). 0 = no limit. Default 4."},
+            {"input_format_parquet_hedged_read_max_inflight", 4, 4, "New experimental setting: cap on concurrent hedged Parquet reads in a scan (across all the files it reads in parallel). 0 = no limit. Default 4."},
             {"input_format_parquet_hedged_read_ttfb_threshold_ms", 0, 0, "New experimental setting: hedge a Parquet read when the primary's first byte (TTFB) has not arrived within this many ms, rather than when the whole read exceeds a budget - separates a stalled connection from a slow-but-progressing large transfer. Takes precedence over `input_format_parquet_hedged_read_threshold_ms`. 0 disables."},
         });
         addSettingsChanges(settings_changes_history, "26.8.35.20001.altinityantalya",
