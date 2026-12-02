@@ -72,30 +72,6 @@ struct SharedResourcesExt
     static Limits getLimitsPerReader(const FormatParserSharedResources & parser_shared_resources, double memory_fraction, double thread_fraction);
 };
 
-/// A slot in the cap, shared by the file readers of a scan, on the running hedged reads (`SharedResourcesExt::hedges_inflight`).
-/// A hedge takes a slot only when it is about to read (see `Prefetcher::runHedge`), and holds it while it reads.
-/// The slot is released when the last copy of the pointer is gone, so it is released whatever happens to the hedge
-/// that holds it: it finishes, fails, or is cancelled. It keeps the counter alive, so it can outlive the reader
-/// that took it, and it can't be released twice.
-class HedgeSlot
-{
-public:
-    /// Takes a slot, or returns nullptr if `max_inflight` hedges (0 = no limit) are running already.
-    static std::shared_ptr<HedgeSlot> tryAcquire(std::shared_ptr<std::atomic<size_t>> counter, size_t max_inflight);
-
-    ~HedgeSlot();
-    HedgeSlot(const HedgeSlot &) = delete;
-    HedgeSlot & operator=(const HedgeSlot &) = delete;
-
-private:
-    explicit HedgeSlot(std::shared_ptr<std::atomic<size_t>> counter_);
-
-    std::shared_ptr<std::atomic<size_t>> counter;
-    /// The number of the running hedges before this one.
-    size_t previous = 0;
-};
-
-
 /// Each column chunk goes through some subsequence of these stages, in order.
 ///
 /// The scheduling of all this work (in ReadManager) is pretty complicated.

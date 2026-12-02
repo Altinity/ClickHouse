@@ -33,26 +33,6 @@ SharedResourcesExt::Limits SharedResourcesExt::getLimitsPerReader(const FormatPa
         .parsing_threads = size_t(std::max(std::lround(parser_shared_resources.parsing_runner.getMaxThreads() * thread_fraction + .5), 1l))};
 }
 
-HedgeSlot::HedgeSlot(std::shared_ptr<std::atomic<size_t>> counter_)
-    : counter(std::move(counter_)), previous(counter->fetch_add(1, std::memory_order_acq_rel))
-{
-}
-
-HedgeSlot::~HedgeSlot()
-{
-    counter->fetch_sub(1, std::memory_order_acq_rel);
-}
-
-std::shared_ptr<HedgeSlot> HedgeSlot::tryAcquire(std::shared_ptr<std::atomic<size_t>> counter, size_t max_inflight)
-{
-    /// Count first and check after, so that two concurrent callers can't both take the last slot. A caller that
-    /// is over the cap gives its count back through the destructor, the same way as a finished hedge does.
-    std::shared_ptr<HedgeSlot> slot(new HedgeSlot(std::move(counter)));
-    if (max_inflight > 0 && slot->previous >= max_inflight)
-        return nullptr;
-    return slot;
-}
-
 #ifdef OS_LINUX
 
 bool CompletionNotification::check() const

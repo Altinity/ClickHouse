@@ -9,6 +9,7 @@
 #include <Common/FailPoint.h>
 #include <Common/ProfileEvents.h>
 #include <Common/logger_useful.h>
+#include <base/scope_guard.h>
 
 #include <shared_mutex>
 
@@ -478,12 +479,6 @@ bool Prefetcher::canHedge(const Task * task) const
         && (hedged_read_max_bytes == 0 || task->length <= hedged_read_max_bytes);
 }
 
-std::shared_ptr<std::atomic<size_t>> Prefetcher::hedgeInflightCounter() const
-{
-    auto ext = std::static_pointer_cast<SharedResourcesExt>(parser_shared_resources->opaque);
-    return std::shared_ptr<std::atomic<size_t>>(ext, &ext->hedges_inflight);
-}
-
 void Prefetcher::maybeStartHedge(Task * task)
 {
     /// A task serves many ranges, so many consumers may come here. Only one of them hedges it, and the others
@@ -512,7 +507,7 @@ void Prefetcher::maybeStartHedge(Task * task)
 
     /// Primary is slow. Only one consumer hedges a given task. (Checked above too, to avoid a useless job; this
     /// is the check that decides, when two consumers get here together.)
-    /// The cost cap (see `HedgeSlot`) is applied by the job, when it is about to read: a job that sits in the
+    /// The cost cap (`SharedResourcesExt::hedges_inflight`) is applied by the job, when it is about to read: a job that sits in the
     /// queue behind other jobs, and finds that its primary has finished by the time it runs, must not hold
     /// a slot meanwhile and make the hedges of other tasks wait for nothing.
     auto expected = Task::HedgeState::NotStarted;
@@ -555,13 +550,24 @@ void Prefetcher::runHedge(Task * task)
         /// If the primary has succeeded while the job was waiting for a thread, there's nothing to hedge.
         /// Cost cap: bound concurrent hedges so a slow region can't double all traffic. The cap is for all the
         /// file readers that share the resources of the scan, 0 means no limit. The slot is held for as long as
-        /// the hedge reads, and released by its destructor wherever this block is left. When the cap is
-        /// reached, the primary read is left to finish alone for now.
-        std::shared_ptr<HedgeSlot> slot;
+        /// the hedge reads, and released wherever this block is left. When the cap is reached, the primary read
+        /// is left to finish alone for now.
+        std::atomic<size_t> & inflight = static_cast<SharedResourcesExt *>(parser_shared_resources->opaque.get())->hedges_inflight;
+        bool slot = false;
+        SCOPE_EXIT(
+            if (slot)
+                inflight.fetch_sub(1, std::memory_order_acq_rel);
+        );
         if (task->state.load(std::memory_order_acquire) != Task::State::Done)
         {
-            slot = HedgeSlot::tryAcquire(hedgeInflightCounter(), hedged_read_max_inflight);
-            refused_by_cap = !slot;
+            /// Count first and check after, so that two concurrent jobs can't both take the last slot.
+            /// A job that is over the cap gives its count back at once.
+            const size_t previous = inflight.fetch_add(1, std::memory_order_acq_rel);
+            refused_by_cap = hedged_read_max_inflight > 0 && previous >= hedged_read_max_inflight;
+            if (refused_by_cap)
+                inflight.fetch_sub(1, std::memory_order_acq_rel);
+            else
+                slot = true;
         }
 
         if (slot)

@@ -272,10 +272,6 @@ private:
     /// remote file, is small enough, and there is an IO thread pool to run the hedge in.
     bool canHedge(const Task * task) const;
 
-    /// The counter of the running hedges of the scan (the file readers that share the parser resources). Only valid if canHedge is true. The pointer keeps
-    /// the counter alive, so the slots (see HedgeSlot) can outlive this Prefetcher.
-    std::shared_ptr<std::atomic<size_t>> hedgeInflightCounter() const;
-
     /// Called by a consumer that is about to block on a running `task`. Waits for the primary
     /// read (for its first byte if hedged_read_ttfb_threshold_ms is set, to finish otherwise) for
     /// the threshold time; if it is still slow, starts a duplicate (hedged) read of the same range
@@ -284,7 +280,7 @@ private:
     /// At most one hedge per task, at most hedged_read_max_inflight reading at a time (see runHedge).
     void maybeStartHedge(Task * task);
 
-    /// The body of the hedge job. Takes a slot of the cap (see HedgeSlot) if the primary has not succeeded
+    /// The body of the hedge job. Takes a slot of the cap (`SharedResourcesExt::hedges_inflight`) if the primary has not succeeded
     /// yet, and if there is one, reads the task's range into `task->hedge_buf`, and cancels the read as soon
     /// as the primary succeeds or the reader is shut down (the shutdown waits for the job). If there is
     /// no slot, the task is left to its primary read. The slot is held only while the hedge reads, not while

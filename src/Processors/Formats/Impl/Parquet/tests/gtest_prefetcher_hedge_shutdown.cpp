@@ -123,7 +123,8 @@ TEST(ParquetPrefetcher, HedgeIsCancelledByShutdown)
         Settings settings;
         auto shared_resources = std::make_shared<FormatParserSharedResources>(settings, 1);
         shared_resources->io_runner.initThreadPool(pool, 4, ThreadName::PARQUET_PREFETCH, thread_group);
-        shared_resources->opaque = std::make_shared<SharedResourcesExt>();
+        auto ext = std::make_shared<SharedResourcesExt>();
+        shared_resources->opaque = ext;
 
         ReadOptions options;
         options.hedged_read_threshold_ms = 1;
@@ -199,6 +200,8 @@ TEST(ParquetPrefetcher, HedgeIsCancelledByShutdown)
             EXPECT_EQ(file.calls.load(), 2u);
             /// A hedge that was cancelled is not a failed one.
             EXPECT_EQ(thread_group->performance_counters[ProfileEvents::ParquetPrefetcherHedgedFailures], 0u);
+            /// And it has given its slot of the cap back.
+            EXPECT_EQ(ext->hedges_inflight.load(), 0u);
 
             handle.reset(&diff);
         }
