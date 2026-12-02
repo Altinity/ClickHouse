@@ -210,6 +210,12 @@ private:
 
     std::mutex read_mutex;
     ReadMode read_mode{};
+    /// Set once in determineReadModeAndFileSize(): true when `reader` reads through the in-memory
+    /// page cache (`supportsReadAtRetainCells()`). Checked instead of `task->cached_region` when
+    /// deciding whether to hedge, so consumers never touch `task->cached_region` while the IO
+    /// thread is populating it, and page-cache reads (which deduplicate misses internally) are
+    /// never hedged.
+    bool supports_retain_cells = false;
     SeekableReadBuffer * reader = nullptr;
     PaddedPODArray<char> entire_file;
 

@@ -78,6 +78,7 @@ void Prefetcher::determineReadModeAndFileSize(ReadBuffer * reader_, const ReadOp
             {
                 reader = seekable;
                 read_mode = ReadMode::RandomRead;
+                supports_retain_cells = seekable->supportsReadAtRetainCells();
             }
             else if (seekable->checkIfActuallySeekable())
             {
@@ -460,10 +461,14 @@ bool Prefetcher::canHedge(const Task * task) const
 {
     /// The hedge runs in the IO thread pool, so it can't be started without one. In Manual mode
     /// nobody would pick it up, and with no runner there's no concurrency at all.
+    /// Page-cache reads (`supports_retain_cells`) are excluded up front: checking
+    /// `task->cached_region` here would race with `runTask` writing it on the IO thread, and a
+    /// duplicate `readBigAt` through `PageCache::getOrSet` would block on the primary's insert
+    /// token instead of racing S3.
     return (hedged_read_ttfb_threshold_ms > 0 || hedged_read_threshold_ms > 0)
-        && read_mode == ReadMode::RandomRead
+        && read_mode == ReadMode::RandomRead && !supports_retain_cells
         && parser_shared_resources && parser_shared_resources->io_runner.getMode() == ThreadPoolCallbackRunnerFast::Mode::ThreadPool
-        && !task->cached_region.has_value() && task->length > 0
+        && task->length > 0
         && (hedged_read_max_bytes == 0 || task->length <= hedged_read_max_bytes);
 }
 
@@ -666,7 +671,7 @@ Prefetcher::Task::State Prefetcher::runTask(Task * task, bool in_io_thread)
 
         /// When the reader supports zero-copy cached reads, get retained cache cells
         /// instead of allocating a buffer and copying data into it.
-        if (read_mode == ReadMode::RandomRead && reader->supportsReadAtRetainCells() && task->length > 0)
+        if (supports_retain_cells && task->length > 0)
         {
             auto cached_regions = reader->readBigAtRetainCells(task->length, task->offset);
             chassert(!cached_regions.empty());

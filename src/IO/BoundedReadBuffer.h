@@ -31,6 +31,12 @@ public:
 
     bool supportsReadAt() override { return impl->supportsReadAt(); }
 
+    bool supportsReadAtRetainCells() const override { return impl->supportsReadAtRetainCells(); }
+    VectorWithMemoryTracking<CachedRegion> readBigAtRetainCells(size_t n, size_t offset) const override
+    {
+        return impl->readBigAtRetainCells(n, offset);
+    }
+
     size_t readBigAt(char * to, size_t n, size_t range_begin, const std::function<bool(size_t)> & progress_callback) const override;
 
 private:
