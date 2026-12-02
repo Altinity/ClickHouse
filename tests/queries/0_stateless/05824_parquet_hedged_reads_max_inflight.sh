@@ -196,7 +196,13 @@ do
     $CLICKHOUSE_CLIENT --query "SYSTEM DISABLE FAILPOINT $FP_REFUSED"
     wait "$QPID" ||:
     rm -f "${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}_cap1.out"
-    [ "$rc" -eq 3 ] || { echo "failpoint $FP_REFUSED was not reached: the query has ended"; failed=1; break; }
+    # 3 is the limit passed to wait_for_pause. 1 has been reported already, and 2 means that the query has ended.
+    if [ "$rc" -ne 3 ]
+    then
+        [ "$rc" -eq 2 ] && { echo "failpoint $FP_REFUSED was not reached: the query has ended"; failed=1; }
+        failed=1
+        break
+    fi
 done
 if [ "$cap1_done" -eq 0 ] && [ "$failed" -eq 0 ]
 then
