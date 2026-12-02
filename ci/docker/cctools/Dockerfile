@@ -1,4 +1,4 @@
-# docker build -t altinityinfra/cctools .
+# docker build -t clickhouse/cctools .
 
 # This is a hack to significantly reduce the build time of the clickhouse/binary-builder
 # It's based on the assumption that we don't care of the cctools version so much

@@ -27,7 +27,7 @@ def sccache_env(monkeypatch, tmp_path):
         "ci.jobs.build_clickhouse.build_dir", str(tmp_path / "build")
     )
     monkeypatch.setattr("ci.jobs.build_clickhouse.temp_dir", str(tmp_path))
-    monkeypatch.setattr(Settings, "S3_ARTIFACT_PATH", "")
+    monkeypatch.setattr(Settings, "S3_ARTIFACT_BUCKET", "")
     for name in (
         "SCCACHE_BUCKET",
         "SCCACHE_S3_READ_ONLY",
@@ -45,6 +45,9 @@ def _info(*, local=False, community=False, pr_number=0):
         is_local_run=local,
         is_community_pr=community,
         pr_number=pr_number,
+        workflow_name="",
+        fork_name="",
+        repo_name="",
     )
 
 
@@ -72,7 +75,7 @@ def test_local_empty_bucket_reads_public_cache(sccache_env):
 def test_local_with_own_credentials_does_not_fall_back(sccache_env):
     sccache_env.setenv("AWS_ACCESS_KEY_ID", "key")
     sccache_env.setenv("AWS_SECRET_ACCESS_KEY", "secret")
-    sccache_env.setattr(Settings, "S3_ARTIFACT_PATH", "my-bucket")
+    sccache_env.setattr(Settings, "S3_ARTIFACT_BUCKET", "my-bucket")
 
     setup_build_caches_env(_info(local=True, pr_number=-1))
 

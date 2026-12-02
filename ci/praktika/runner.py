@@ -374,16 +374,17 @@ class Runner:
         if job.requires and not _is_praktika_job(job.name):
             print("Download required artifacts")
             required_artifacts = []
+            required_gh_artifacts = []
             job_names_with_provides = {
                 j.name for j in workflow.jobs if j.provides
             }
             for requires_artifact_name in job.requires:
                 for artifact in workflow.artifacts:
-                    if (
-                        artifact.name == requires_artifact_name
-                        and artifact.type == Artifact.Type.S3
-                    ):
-                        required_artifacts.append(artifact)
+                    if artifact.name == requires_artifact_name:
+                        if artifact.type == Artifact.Type.S3:
+                            required_artifacts.append(artifact)
+                        elif artifact.type == Artifact.Type.GH:
+                            required_gh_artifacts.append(artifact)
                         break
                 else:
                     if requires_artifact_name in job_names_with_provides:
@@ -538,12 +539,12 @@ class Runner:
                     recursive = False
                     include_pattern = ""
                     if "*" in fallback_path:
-                        s3_path = f"{Settings.S3_ARTIFACT_PATH}/{fallback_prefix}/{Utils.normalize_string(fallback_artifact._provided_by)}/"
+                        s3_path = f"{Settings.S3_ARTIFACT_BUCKET}/{fallback_prefix}/{Utils.normalize_string(fallback_artifact._provided_by)}/"
                         recursive = True
                         include_pattern = Path(fallback_path).name
                         assert "*" in include_pattern
                     else:
-                        s3_path = f"{Settings.S3_ARTIFACT_PATH}/{fallback_prefix}/{Utils.normalize_string(fallback_artifact._provided_by)}/{Path(fallback_path).name}"
+                        s3_path = f"{Settings.S3_ARTIFACT_BUCKET}/{fallback_prefix}/{Utils.normalize_string(fallback_artifact._provided_by)}/{Path(fallback_path).name}"
                     S3.copy_file_from_s3(
                         s3_path=s3_path,
                         local_path=Settings.INPUT_DIR,

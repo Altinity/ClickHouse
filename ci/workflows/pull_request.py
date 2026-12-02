@@ -93,6 +93,7 @@ PLAIN_INTEGRATION_TEST_JOB = [
 
 workflow = Workflow.Config(
     name="PR",
+    engine=Workflow.Engine.GH_ACTIONS,
     event=Workflow.Event.PULL_REQUEST,
     base_branches=[BASE_BRANCH, "releases/*", "antalya-*", "stable-*", "fips-*"],
     if_condition="github.repository == github.event.pull_request.head.repo.full_name || github.event_name == 'workflow_dispatch'",
@@ -105,7 +106,8 @@ workflow = Workflow.Config(
         # *JobConfigs.tidy_build_arm_jobs,
         *[
             job.set_run_after(STYLE_AND_FAST_TESTS)
-            for job in JobConfigs.build_jobs_with_examples
+            # NOTE (strtgbb): plain builds, no clickhouse-examples (fork policy).
+            for job in JobConfigs.build_jobs
         ],
         *[
             job.set_run_after(STYLE_AND_FAST_TESTS)
@@ -116,10 +118,11 @@ workflow = Workflow.Config(
             # NOTE (strtgbb): no clickhouse-examples, nothing uses it and it delays the ThinLTO link of clickhouse
             for job in JobConfigs.release_build_jobs
         ],
-        # The other cross-compiled builds run in the merge queue, see `MERGE_QUEUE_SPECIAL_BUILD_TYPES`.
+        # NOTE (strtgbb): upstream 26.11 moved ppc64le to the merge queue, which this branch
+        # does not run; this branch builds and smoke-tests it on PRs (see `ppc64le` support).
         *[
             job.set_run_after(CORE_BLOCKING_JOB_NAMES)
-            for job in JobConfigs.special_build_pr_jobs
+            for job in JobConfigs.special_build_jobs
             if "ppc64le" in job.name
         ],
         JobConfigs.smoke_test_ppc64le,
@@ -201,22 +204,24 @@ workflow = Workflow.Config(
             job.set_run_after(CORE_BLOCKING_JOB_NAMES)
             for job in JobConfigs.functional_tests_arm_binary_plan_based_parallel_replicas_jobs
         ],
-        *[
-            job.set_run_after(CORE_BLOCKING_JOB_NAMES)
-            for job in JobConfigs.functional_test_llvm_coverage_jobs
-        ],
-        *[
-            job.set_run_after(CORE_BLOCKING_JOB_NAMES)
-            for job in JobConfigs.functional_test_excluded_from_llvm_job
-        ],
-        *[
-            job.set_run_after(CORE_BLOCKING_JOB_NAMES)
-            for job in JobConfigs.integration_test_llvm_coverage_jobs
-        ],
-        *[
-            job.set_run_after(CORE_BLOCKING_JOB_NAMES)
-            for job in JobConfigs.integration_test_excluded_from_llvm_job
-        ],
+        # NOTE (strtgbb): the LLVM coverage family is too expensive on this branch's
+        # fleet; the `arm_binary` coverage replacement jobs above are the default.
+        # *[
+        #     job.set_run_after(CORE_BLOCKING_JOB_NAMES)
+        #     for job in JobConfigs.functional_test_llvm_coverage_jobs
+        # ],
+        # *[
+        #     job.set_run_after(CORE_BLOCKING_JOB_NAMES)
+        #     for job in JobConfigs.functional_test_excluded_from_llvm_job
+        # ],
+        # *[
+        #     job.set_run_after(CORE_BLOCKING_JOB_NAMES)
+        #     for job in JobConfigs.integration_test_llvm_coverage_jobs
+        # ],
+        # *[
+        #     job.set_run_after(CORE_BLOCKING_JOB_NAMES)
+        #     for job in JobConfigs.integration_test_excluded_from_llvm_job
+        # ],
         *JobConfigs.unittest_jobs,
         # *[
         #     job.set_run_after(CORE_BLOCKING_JOB_NAMES)
@@ -248,37 +253,36 @@ workflow = Workflow.Config(
             job.set_run_after(CORE_BLOCKING_JOB_NAMES)
             for job in JobConfigs.lacasadeldolor_jobs
         ],
-        *[
-            job.set_run_after(CORE_BLOCKING_JOB_NAMES)
-            for job in JobConfigs.performance_comparison_pr_jobs
-        ],
-        # Only when the Iceberg code changes, see `_has_iceberg_performance_changes` in `filter_job.py`.
-        *[
-            job.set_run_after(CORE_BLOCKING_JOB_NAMES)
-            for job in JobConfigs.performance_comparison_iceberg_jobs
-        ],
-        JobConfigs.parser_memory_check_job,
-        JobConfigs.storage_memory_check_job,
-        # ClickBench runs on PRs only when files in its digest change
-        # (see `clickbench_jobs.digest_config`), so the cost is bounded.
-        *[
-            job.set_run_after(CORE_BLOCKING_JOB_NAMES)
-            for job in JobConfigs.clickbench_jobs
-        ],
-        JobConfigs.llvm_coverage_job,
-        # Waits for the integration jobs of this workflow, which upload the compliance results.
-        # The full `arm_binary` run (or, with `ci-coverage`, the LLVM coverage run) is the one that
-        # always runs the compliance suite.
-        JobConfigs.promql_compliance_job.set_run_after(
-            INTEGRATION_TARGETED_JOBS
-            + INTEGRATION_COVERAGE_REPLACEMENT_JOBS
-            + JobConfigs.integration_test_llvm_coverage_jobs
-            + JobConfigs.integration_test_excluded_from_llvm_job,
-            reset=True,
-        ),
-        # TODO: stabilize and remove set_allow_failure
-        JobConfigs.build_profile_diff_job.set_allow_failure(),
-        JobConfigs.docs_examples_job.set_run_after(CORE_BLOCKING_JOB_NAMES),
+        # NOTE (strtgbb): failed previously due to GH secrets not being handled properly, try again later
+        # *[
+        #     job.set_run_after(CORE_BLOCKING_JOB_NAMES)
+        #     for job in JobConfigs.performance_comparison_pr_jobs
+        # ],
+        # *[
+        #     job.set_run_after(CORE_BLOCKING_JOB_NAMES)
+        #     for job in JobConfigs.performance_comparison_iceberg_jobs
+        # ],
+        # NOTE (strtgbb): both need the clickhouse-examples artifact, which this branch
+        # does not build or upload (see the commented examples lines above and below).
+        # JobConfigs.parser_memory_check_job,
+        # JobConfigs.storage_memory_check_job,
+        # NOTE (strtgbb): this branch does not run ClickBench, LLVM coverage, PromQL
+        # compliance, or build-profile diff on PRs (Inc-only or too expensive).
+        # *[
+        #     job.set_run_after(CORE_BLOCKING_JOB_NAMES)
+        #     for job in JobConfigs.clickbench_jobs
+        # ],
+        # JobConfigs.llvm_coverage_job,
+        # JobConfigs.promql_compliance_job.set_run_after(
+        #     INTEGRATION_TARGETED_JOBS
+        #     + INTEGRATION_COVERAGE_REPLACEMENT_JOBS
+        #     + JobConfigs.integration_test_llvm_coverage_jobs
+        #     + JobConfigs.integration_test_excluded_from_llvm_job,
+        #     reset=True,
+        # ),
+        # JobConfigs.build_profile_diff_job.set_allow_failure(),
+        # NOTE (strtgbb): builds and runs the examples, which this branch does not produce.
+        # JobConfigs.docs_examples_job.set_run_after(CORE_BLOCKING_JOB_NAMES),
         # Keeper stress (PR): 3 no-fault scenarios (prod-mix, read-multi, write-multi),
         # default backend only, 15 min each. Runs when src/Coordination or stress test files change.
         JobConfigs.keeper_stress_job.set_name("Keeper Stress Tests (PR)").set_timeout(
@@ -289,6 +293,8 @@ workflow = Workflow.Config(
     artifacts=[
         *ArtifactConfigs.unittests_binaries,
         *ArtifactConfigs.clickhouse_binaries,
+        *ArtifactConfigs.clickhouse_binaries_gh,
+        *ArtifactConfigs.clickhouse_stripped_binaries,
         *ArtifactConfigs.clickhouse_darwin_plain_binaries,
         *ArtifactConfigs.clickhouse_debians,
         *ArtifactConfigs.clickhouse_rpms,
@@ -363,7 +369,13 @@ _SINGLE_ARCH_SKIPPED_ARTIFACTS = {
 assert len(UNGATED_INTEGRATION_JOB_NAMES) == 1, (
     "the ASan targeted integration job is not found by its name"
 )
-assert len(_SINGLE_ARCH_SKIPPED_ARTIFACTS) == len(PR_SINGLE_ARCH_SKIPPED_BUILDS), (
+# NOTE (strtgbb): compare build names, not artifact counts: this branch's builds each
+# provide a plain and a _GH artifact, so one build no longer means one artifact.
+assert {
+    job.name
+    for job in workflow.jobs
+    if job.name in PR_SINGLE_ARCH_SKIPPED_BUILDS
+} == set(PR_SINGLE_ARCH_SKIPPED_BUILDS), (
     "every build in PR_SINGLE_ARCH_SKIPPED_BUILDS must be in the PR workflow"
 )
 _SINGLE_ARCH_SKIPPED_ARTIFACT_USERS = [

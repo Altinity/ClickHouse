@@ -31,7 +31,7 @@ import re
 
 from .settings import Settings
 from .usage import StorageUsage
-from .utils import Utils
+from .utils import Shell, Utils
 
 try:
     import boto3
@@ -136,9 +136,79 @@ def _file_url(local_path: Path) -> str:
 
 class S3:
     _boto3_client = None
+    _external_clients = {}
 
     @classmethod
-    def _get_boto3_client(cls):
+    def _external_bucket_config(cls, bucket):
+        config = (Settings.S3_EXTERNAL_BUCKETS or {}).get(bucket)
+        if not config or not config.get("endpoint_url"):
+            return None
+        return config
+
+    @classmethod
+    def _http_endpoint(cls, bucket):
+        config = (Settings.S3_EXTERNAL_BUCKETS or {}).get(bucket) or {}
+        endpoint = config.get("http_endpoint")
+        assert (
+            endpoint
+        ), f"S3 bucket [{bucket}] has no http_endpoint in S3_EXTERNAL_BUCKETS"
+        return endpoint
+
+    @classmethod
+    def _reads_anonymously(cls, bucket):
+        """Reads of a public_read bucket are unsigned unless this job has the bucket's keys."""
+        config = cls._external_bucket_config(bucket)
+        return bool(
+            config
+            and config.get("public_read")
+            and not (
+                os.environ.get(config["access_key_env"])
+                and os.environ.get(config["secret_key_env"])
+            )
+        )
+
+    @classmethod
+    def _get_external_client(cls, bucket, config, anonymous):
+        assert BOTO3_AVAILABLE, f"boto3 is required for S3 bucket [{bucket}]"
+        client = cls._external_clients.get((bucket, anonymous))
+        if client is None:
+            client_config = {
+                "max_pool_connections": config.get("download_concurrency", 10),
+                # NOTE (strtgbb): the 60s default is too low for large transfers to/from hetzner s3
+                "connect_timeout": 180,
+                "read_timeout": 180,
+            }
+            if anonymous:
+                credentials = {
+                    "config": Config(signature_version=UNSIGNED, **client_config)
+                }
+            else:
+                access_key = os.environ.get(config["access_key_env"], "")
+                secret_key = os.environ.get(config["secret_key_env"], "")
+                # boto3 would otherwise send the ambient AWS credentials to this endpoint
+                assert (
+                    access_key and secret_key
+                ), f"S3 bucket [{bucket}] needs [{config['access_key_env']}] and [{config['secret_key_env']}] set"
+                credentials = {
+                    "aws_access_key_id": access_key,
+                    "aws_secret_access_key": secret_key,
+                    "config": Config(**client_config),
+                }
+            client = boto3.client(
+                "s3",
+                endpoint_url=config["endpoint_url"],
+                region_name=config["region"],
+                **credentials,
+            )
+            cls._external_clients[(bucket, anonymous)] = client
+        return client
+
+    @classmethod
+    def _get_boto3_client(cls, bucket=None, read=False):
+        config = cls._external_bucket_config(bucket)
+        if config:
+            anonymous = read and cls._reads_anonymously(bucket)
+            return cls._get_external_client(bucket, config, anonymous)
         # Honor Settings.AWS_PROFILE on developer machines so SSO / named
         # profiles work without having to export AWS_PROFILE in the shell.
         # On EC2 runners the configured profile typically isn't present in
@@ -178,8 +248,8 @@ class S3:
         return cls._boto3_client
 
     @classmethod
-    def _ensure_boto3(cls):
-        client = cls._get_boto3_client()
+    def _ensure_boto3(cls, bucket=None, read=False):
+        client = cls._get_boto3_client(bucket, read=read)
         assert (
             BOTO3_AVAILABLE and client is not None
         ), "boto3 is required for S3 operations: install with `pip install boto3`"
@@ -223,6 +293,30 @@ class S3:
                     print(f"tag [{k}={v}] does not match meta [{meta}]")
                     return False
             return True
+
+    @classmethod
+    def _object_is_fresh(cls, s3_path, window_seconds=5 * 60):
+        obj = cls.head_object(s3_path)
+        if not obj or not obj.LastModified:
+            return False
+        mtime = datetime.fromisoformat(obj.LastModified)
+        if mtime.tzinfo is None:
+            mtime = mtime.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - mtime).total_seconds()
+        return abs(age) <= window_seconds
+
+    @classmethod
+    def _wait_until_object_fresh(cls, s3_path):
+        # NOTE (strtgbb): Ceph returns 500 while CompleteMultipartUpload still holds its lock; a recent mtime means the cache is fresh.
+        for attempt in range(15):
+            if attempt:
+                time.sleep(2)
+            if cls._object_is_fresh(s3_path):
+                print(
+                    f"NOTE: multipart completion already in progress for [{s3_path}], cache object is fresh"
+                )
+                return True
+        return False
 
     # ---- public API ----------------------------------------------------
 
@@ -312,6 +406,7 @@ class S3:
                 print(f"WARNING: Failed to record upload usage for {local_path}: {e}")
             return _file_url(dst)
 
+        bucket = ""
         try:
             s3_full_path_clean = str(s3_full_path).removeprefix("s3://")
             bucket, key = s3_full_path_clean.split("/", maxsplit=1)
@@ -330,7 +425,7 @@ class S3:
                 extra_args["ContentEncoding"] = content_encoding
 
             def _upload():
-                client = cls._ensure_boto3()
+                client = cls._ensure_boto3(bucket)
                 if extra_args:
                     client.upload_file(
                         str(local_path), bucket, key, ExtraArgs=extra_args
@@ -433,7 +528,7 @@ class S3:
 
         try:
             def _put():
-                client = cls._ensure_boto3()
+                client = cls._ensure_boto3(bucket)
                 kwargs = {"Bucket": bucket, "Key": key}
                 with open(local_path, "rb") as f:
                     kwargs["Body"] = f.read()
@@ -508,13 +603,18 @@ class S3:
                 local_file.parent.mkdir(parents=True, exist_ok=True)
 
                 def _download():
-                    client = cls._ensure_boto3()
-                   concurrency = (cls._external_bucket_config(bucket) or {}).get(
-                            "download_concurrency"
-                        )
-                    client.download_file(bucket, key, str(local_file), Config=TransferConfig(max_concurrency=concurrency)
-                            if concurrency
-                            else None,)
+                    client = cls._ensure_boto3(bucket, read=True)
+                    concurrency = (cls._external_bucket_config(bucket) or {}).get(
+                        "download_concurrency"
+                    )
+                    client.download_file(
+                        bucket,
+                        key,
+                        str(local_file),
+                        Config=TransferConfig(max_concurrency=concurrency)
+                        if concurrency
+                        else None,
+                    )
 
                 cls._retry_on_no_credentials(_download)
 
@@ -531,7 +631,11 @@ class S3:
                     raise
                 return False
             except Exception as e:
-                print(f"ERROR: Failed to download S3 object [{s3_path}]: {e}")
+                cause = getattr(e, "last_exception", None)
+                print(
+                    f"ERROR: Failed to download S3 object [{s3_path}]: {e}"
+                    + (f": {cause}" if cause else "")
+                )
                 if not no_strict:
                     raise
                 return False
@@ -652,29 +756,38 @@ class S3:
 
         cleaned = str(s3_path).removeprefix("s3://")
         bucket, key = cleaned.split("/", maxsplit=1)
-        try:
-            client = cls._ensure_boto3()
-            response = client.head_object(Bucket=bucket, Key=key)
-            last_modified = response.get("LastModified")
-            return cls.Object(
-                AcceptRanges=response.get("AcceptRanges", ""),
-                Expiration=response.get("Expiration", ""),
-                LastModified=(
-                    last_modified.strftime("%a, %d %b %Y %H:%M:%S GMT")
-                    if last_modified is not None
-                    else ""
-                ),
-                ContentLength=response.get("ContentLength", 0),
-                ETag=response.get("ETag", "").strip('"'),
-                ContentType=response.get("ContentType", ""),
-                ServerSideEncryption=response.get("ServerSideEncryption", ""),
-                Metadata=response.get("Metadata", {}) or {},
+        if cls._external_bucket_config(bucket):
+            try:
+                data = cls._ensure_boto3(bucket, read=True).head_object(
+                    Bucket=bucket, Key=key
+                )
+            except ClientError as e:
+                error_code = e.response.get("Error", {}).get("Code", "")
+                if error_code in ("404", "NoSuchKey", "NotFound"):
+                    return None
+                # A public bucket answers a missing key with 403 to callers who may not list it
+                if error_code == "403" and cls._reads_anonymously(bucket):
+                    return None
+                raise
+        else:
+            output = Shell.get_output(
+                f"aws s3api head-object --bucket {bucket} --key {key}", verbose=True
             )
-        except ClientError as e:
-            error_code = e.response.get("Error", {}).get("Code", "")
-            if error_code in ("404", "NoSuchKey", "NotFound"):
+            if not output:
                 return None
-            raise
+            data = json.loads(output)
+        # HeadObject omits optional fields (Expiration) unless a lifecycle Expire
+        # rule applies, and emits extra keys Object does not declare.
+        return cls.Object(
+            AcceptRanges=data.get("AcceptRanges", ""),
+            Expiration=data.get("Expiration", ""),
+            LastModified=str(data.get("LastModified", "")),
+            ContentLength=data.get("ContentLength", 0),
+            ETag=data.get("ETag", ""),
+            ContentType=data.get("ContentType", ""),
+            ServerSideEncryption=data.get("ServerSideEncryption", ""),
+            Metadata=data.get("Metadata") or {},
+        )
 
     @classmethod
     def delete(cls, s3_path):
@@ -755,8 +868,7 @@ class S3:
             return _file_url(_to_local_path(s3_path))
         cleaned = str(s3_path).removeprefix("s3://").lstrip("/")
         bucket = cleaned.split("/")[0]
-        endpoint = Settings.S3_BUCKET_TO_HTTP_ENDPOINT[bucket]
-        assert endpoint
+        endpoint = cls._http_endpoint(bucket)
         return quote(f"https://{cleaned}".replace(bucket, endpoint), safe=":/?&=")
 
     @classmethod

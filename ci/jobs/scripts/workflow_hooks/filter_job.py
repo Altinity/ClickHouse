@@ -1,3 +1,4 @@
+import os
 import re
 from pathlib import PurePosixPath
 
@@ -22,6 +23,8 @@ from ci.jobs.scripts.workflow_hooks.review_threads import (
 )
 from ci.jobs.scripts.workflow_hooks.store_data import PRODUCT_CODE_PATHS
 from ci.praktika.info import Info
+from ci.praktika.runtime import RunConfig
+from ci.praktika.settings import Settings
 from ci.praktika.utils import Shell
 
 
@@ -173,8 +176,27 @@ assert all(
     + JobConfigs.integration_test_excluded_from_llvm_job
 ), "the excluded_from_llvm jobs need a build that LLVM_COVERAGE_ONLY_JOBS does not keep"
 
+# The aarch64/arm exclude tags are meant to skip arm *tests*, but the arm release
+# build and its docker jobs are release artifacts, not tests, so they must keep
+# running even when arm tests are excluded.
+DOCKER_REQUIRED_ARM_JOBS = {
+    "Build (arm_release)",
+    Settings.DOCKER_BUILD_ARM_LINUX_JOB_NAME,
+    Settings.DOCKER_BUILD_MANIFEST_JOB_NAME,
+}
+
+
+def is_ci_excluded_by_tag(job_name, tag):
+    if tag in ("aarch64", "arm") and job_name in DOCKER_REQUIRED_ARM_JOBS:
+        return False
+
+    return tag in job_name.lower()
+
+
 # Must match ci.workflows.pull_request.KEEPER_STRESS_PR_NAME
 KEEPER_STRESS_PR_NAME = "Keeper Stress Tests (PR)"
+# Provides CH_ARM_BIN_GH required by the Keeper stress job
+KEEPER_STRESS_BUILD_NAME = "Build (arm_binary)"
 
 
 def _has_keeper_stress_changes(changed_files):
@@ -1265,6 +1287,10 @@ def should_skip_job(job_name):
     ):
         from ci.jobs.scripts.performance_selection import full_suite_reason
 
+        # Automatic full ARM runs enable selected AMD runs, just like pr-performance.
+        if not full_suite_reason(_info_cache, "arm_release"):
+            return True, "Skipped, not labeled with 'pr-performance'"
+
     # The CI tags live in workflow_config.custom_data (see parse_ci_tags.py),
     # which runs as a pre-hook, so the value is present by the time this runs.
     ci_exclude_tags = (
@@ -1279,10 +1305,6 @@ def should_skip_job(job_name):
             ):
                 continue
             return True, f"Skipped, job name includes excluded tag '{tag}'"
-
-        # Automatic full ARM runs enable selected AMD runs, just like pr-performance.
-        if not full_suite_reason(_info_cache, "arm_release"):
-            return True, "Skipped, not labeled with 'pr-performance'"
 
     # If only CI scripts changed (no product code), run a minimal set of tests
     # to validate the CI pipeline: stateless batch 1 and amd_asan_ubsan integration batch 1.

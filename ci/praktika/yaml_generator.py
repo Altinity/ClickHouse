@@ -2,7 +2,7 @@ import math
 import os
 from pathlib import Path
 
-from . import Artifact, Job, Workflow
+from . import Job, Workflow
 from .mangle import _get_workflows
 from .parser import WorkflowConfigParser
 from .settings import Settings
@@ -187,6 +187,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           ref: ${{{{ env.CHECKOUT_REF }}}}{CHECKOUT_EXTRA}
+{JOB_ADDONS}
       - name: Prepare env script
         run: |
           rm -rf {UNIQUE_WORK_DIRS}
@@ -382,28 +383,16 @@ class PullRequestPushYamlGen:
                 else " []"
             )
             job_name = job.name
+            # NOTE (strtgbb): runner_setup/docker_setup composite actions prepare the fork's
+            # self-hosted machines before any praktika step runs. The upstream job-addons
+            # mechanism (install_python, requirements_txt_path) is gone in 26.11.
             job_addons = []
-
-            job_addons.append(AltinityWorkflowTemplates.JOB_SETUP_STEPS.format(JOB_NAME_GH = job_name))
+            job_addons.append(
+                AltinityWorkflowTemplates.JOB_SETUP_STEPS.format(JOB_NAME_GH=job_name)
+            )
             if job_name == Settings.CI_CONFIG_JOB_NAME:
                 job_addons.append(AltinityWorkflowTemplates.ADDITIONAL_CI_CONFIG_STEPS)
 
-            for addon in job.addons:
-                if addon.install_python:
-                    job_addons.append(
-                        YamlGenerator.Templates.TEMPLATE_PY_INSTALL.format(
-                            PYTHON_VERSION=Settings.PYTHON_VERSION
-                        )
-                    )
-                if addon.requirements_txt_path:
-                    job_addons.append(
-                        YamlGenerator.Templates.TEMPLATE_PY_WITH_REQUIREMENTS.format(
-                            PYTHON=Settings.PYTHON_INTERPRETER,
-                            PIP=Settings.PYTHON_PACKET_MANAGER,
-                            PYTHON_VERSION=Settings.PYTHON_VERSION,
-                            REQUIREMENT_PATH=addon.requirements_txt_path,
-                        )
-                    )
             uploads_github = []
             for artifact in job.artifacts_gh_provides:
                 upload_template = YamlGenerator.Templates.TEMPLATE_GH_UPLOAD
@@ -549,6 +538,7 @@ class PullRequestPushYamlGen:
                 WORKFLOW_NAME=self.workflow_config.name,
                 ENV_SETUP_SCRIPT=Settings.ENV_SETUP_SCRIPT,
                 SETUP_ENVS="\n".join(secrets_envs),
+                JOB_ADDONS="".join(job_addons),
                 DOWNLOADS_GITHUB="\n".join(downloads_github),
                 UPLOADS_GITHUB="\n".join(uploads_github),
                 FAILURE_REPORT_UPLOAD=failure_report_upload,
@@ -785,9 +775,14 @@ class PullRequestPushYamlGen:
                 concurrency_block in res
             ), f"[{self.workflow_config.name}] misses the per-commit concurrency group"
         else:
-            assert (
-                "github.event.pull_request" not in res
-            ), f"[{self.workflow_config.name}] must not reference github.event.pull_request"
+            # NOTE (strtgbb): the fork's CI config steps read the PR context with an
+            # explicit fallback (`|| 0`, `|| github.sha`), so they are safe on dispatch
+            # and tag events too; unguarded references remain forbidden.
+            for line in res.splitlines():
+                if "github.event.pull_request" in line:
+                    assert (
+                        "||" in line
+                    ), f"[{self.workflow_config.name}] must not reference github.event.pull_request"
 
         ALL_JOBS = "\n".join(
             "      - " + Utils.normalize_string(job.name)

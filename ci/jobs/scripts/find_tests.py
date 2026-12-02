@@ -40,6 +40,13 @@ from ci.settings.settings import SECRET_CI_DB_CONNECTION
 
 GITHUB_API_URL = "https://api.github.com"
 
+
+def resolve_workflow_branch(info) -> str:
+    if getattr(info, "pr_number", 0) > 0:
+        return getattr(info, "base_branch", "") or getattr(info, "git_branch", "")
+    return getattr(info, "git_branch", "")
+
+
 # Query to fetch failed tests from CIDB for a given PR.
 # Pre-filters out commit/check_name combinations with >= 20 failures — these indicate
 # widespread failures (e.g. build broken, environment issue) where every test failed,

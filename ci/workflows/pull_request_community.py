@@ -6,21 +6,12 @@ from ci.defs.altinity_jobs import AltinityJobConfigs
 from ci.defs.job_configs import JobConfigs
 from ci.jobs.scripts.workflow_hooks.filter_job import should_skip_job
 
-# Functional tests with sanitizers are trimmed down in pull requests: instead of
-# the full suite, their `selected tests` counterparts run only the tests selected
-# for the change. Keep this aligned with `ci/workflows/pull_request.py`.
-# See ClickHouse/ClickHouse#114725.
-SANITIZERS = ("asan_ubsan", "tsan", "msan")
-
-FUNCTIONAL_TESTS_JOBS = [
-    job
-    for job in JobConfigs.functional_tests_jobs
-    if not any(sanitizer in job.name for sanitizer in SANITIZERS)
-    # All existing Wasm UDF functional tests are `no-msan`, so selected test
-    # discovery cannot provide a representative WasmEdge smoke test. Keep the
-    # established full-suite MSan/WasmEdge lanes until that coverage exists.
-    or "amd_msan, WasmEdge" in job.name
-] + JobConfigs.stateless_tests_selected_pr_jobs + AltinityJobConfigs.cas_functional_tests_jobs
+# Functional tests with sanitizers are trimmed down in pull requests: upstream 26.11
+# moved this trimming into JobConfigs.functional_tests_pr_jobs. Keep this aligned
+# with `ci/workflows/pull_request.py`. See ClickHouse/ClickHouse#114725.
+FUNCTIONAL_TESTS_JOBS = (
+    JobConfigs.functional_tests_pr_jobs + AltinityJobConfigs.cas_functional_tests_jobs
+)
 
 FUNCTIONAL_TESTS_PARALLEL_BLOCKING_JOB_NAMES = [
     job.name
@@ -61,6 +52,7 @@ def _normalize_gh_aliases(items):
 
 workflow = Workflow.Config(
     name="Community PR",
+    engine=Workflow.Engine.GH_ACTIONS,
     event=Workflow.Event.PULL_REQUEST,
     base_branches=[BASE_BRANCH, "releases/*", "antalya-*", "stable-*"],
     if_condition="github.repository != github.event.pull_request.head.repo.full_name",

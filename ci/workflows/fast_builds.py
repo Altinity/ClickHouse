@@ -34,6 +34,7 @@ BLOCKING_BUILD_JOBS = [
 
 workflow = Workflow.Config(
     name="Fast Builds",
+    engine=Workflow.Engine.GH_ACTIONS,
     event=Workflow.Event.DISPATCH,
     jobs=[
         *[

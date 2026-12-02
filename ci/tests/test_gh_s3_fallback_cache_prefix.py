@@ -32,7 +32,7 @@ def input_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(Settings, "INPUT_DIR", str(tmp_path))
     monkeypatch.setattr(Settings, "TEMP_DIR", str(tmp_path))
     monkeypatch.setattr(Settings, "OUTPUT_DIR", str(tmp_path))
-    monkeypatch.setattr(Settings, "S3_ARTIFACT_PATH", "altinity-build-artifacts")
+    monkeypatch.setattr(Settings, "S3_ARTIFACT_BUCKET", "altinity-build-artifacts")
     return tmp_path
 
 

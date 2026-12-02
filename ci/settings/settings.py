@@ -15,11 +15,15 @@ class RunnerLabels:
         "altinity-on-demand",
         "altinity-style-checker-aarch64",
     ]
+    # The fork has no tiny pool; upstream's small runners map onto the style-checkers.
+    AMD_TINY = STYLE_CHECK_AMD
+    ARM_TINY = STYLE_CHECK_ARM
 
 
 MAIN_BRANCH = "master"
 S3_ARTIFACT_BUCKET = S3_BUCKET_NAME
 S3_REPORT_BUCKET = S3_REPORT_BUCKET_NAME
+# NOTE (strtgbb): the fork runs the config job on AMD, not upstream's ARM.
 CI_CONFIG_RUNS_ON = RunnerLabels.AMD_TINY
 
 ENABLE_MULTIPLATFORM_DOCKER_IN_ONE_JOB = False

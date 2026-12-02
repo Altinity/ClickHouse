@@ -33,8 +33,11 @@ MASTER_FUNCTIONAL_TESTS_JOBS = (
     + JobConfigs.functional_tests_arm_binary_plan_based_parallel_replicas_jobs
 )
 
+# NOTE (strtgbb): the fork uploads and long-retains the stripped release binaries too;
+# this list feeds both the retention tagging and the artifact declarations below.
 clickhouse_binaries_with_tags = with_long_retention_tags(
     ArtifactConfigs.clickhouse_binaries
+    + ArtifactConfigs.clickhouse_stripped_binaries
 )
 
 workflow = Workflow.Config(
@@ -53,7 +56,7 @@ workflow = Workflow.Config(
     engine=Workflow.Engine.GH_ACTIONS,
     jobs=[
         *JobConfigs.tidy_build_arm_jobs,
-        *JobConfigs.build_jobs_with_examples,
+        *JobConfigs.build_jobs,
         JobConfigs.coverage_build_jobs[1],
         # NOTE (strtgbb): no clickhouse-examples, nothing uses it and it delays the ThinLTO link of clickhouse
         *JobConfigs.release_build_jobs,

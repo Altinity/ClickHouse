@@ -37,6 +37,8 @@ TEXT_CONTENT_EXTENSIONS = [".txt", ".log", ".err", ".out", ".tsv", ".csv", ".jso
 
 DOCKERHUB_USERNAME = "altinityinfra"
 DOCKERHUB_SECRET = "DOCKER_PASSWORD"
+# The GH secret holding the registry password, named by the fork, not upstream's.
+SECRET_DOCKER_REGISTRY = DOCKERHUB_SECRET
 
 CI_DB_DB_NAME = "gh-data"
 CI_DB_TABLE_NAME = "checks"
