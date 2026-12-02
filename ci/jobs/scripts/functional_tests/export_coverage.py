@@ -1,6 +1,8 @@
 import shlex
 from pathlib import Path
 
+from settings import altinity_overrides
+
 from ci.jobs.scripts.cidb_cluster import CIDBCluster
 from ci.jobs.scripts.clickhouse_proc import ClickHouseProc
 from ci.praktika.settings import Settings
@@ -76,15 +78,23 @@ class CoverageExporter:
                 f"FROM {source} INTO OUTFILE {sql_string(str(directory / 'coverage_log.tsv'))} FORMAT TSVWithNamesAndTypes"
             )
         else:
+            # NOTE (strtgbb): the Altinity CI DB serves every maintained branch from
+            # one table: tag each row with its branch, and keep the password out of
+            # the printed query text by letting the server expand `${VAR}` from the
+            # job environment (the s3 sensitive-data scanner rejects uploads whose
+            # logs contain secret values).
             remote = (
-                f"remoteSecure({sql_string(self.dest.url.removeprefix('https://'))}, "
-                f"'default.checks_coverage_lines', {sql_string(self.dest.user)}, {sql_string(self.dest.pwd)})"
+                f"remoteSecure({sql_string(self.dest.url.removeprefix('https://').split(':')[0])}, "
+                f"{sql_string(f'{Settings.CI_DB_DB_NAME}.checks_coverage_lines')}, "
+                f"{sql_string(self.dest.user)}, "
+                f"'${{{altinity_overrides.SECRET_CI_DB_PASSWORD}}}')"
             )
             # The legacy table already accepts second-resolution timestamps. Do
             # not round new exports to an hour or conflate different attempts.
             self._query(
                 f"INSERT INTO FUNCTION {remote} "
-                "SELECT file, line_start, line_end, "
+                "(branch, file, line_start, line_end, check_start_time, check_name, test_name, min_depth, branch_flag) "
+                f"SELECT {sql_string(self.branch)} AS branch, file, line_start, line_end, "
                 f"toDateTime({sql_string(self.check_start_time)}, 'UTC'), {sql_string(self.job_name)}, "
                 f"test_name, min_depth, branch_flag FROM {source}"
             )
@@ -111,12 +121,13 @@ class CoverageExporter:
             )
             if indirect_rows:
                 remote_indirect = remote.replace(
-                    "default.checks_coverage_lines",
-                    "default.checks_coverage_indirect_calls",
+                    "checks_coverage_lines",
+                    "checks_coverage_indirect_calls",
                 )
                 self._query(
                     f"INSERT INTO FUNCTION {remote_indirect} "
-                    f"SELECT toDateTime({sql_string(self.check_start_time)}, 'UTC'), {sql_string(self.job_name)}, "
+                    "(branch, check_start_time, check_name, test_name, caller_name_hash, caller_func_hash, callee_offset, call_count) "
+                    f"SELECT {sql_string(self.branch)} AS branch, toDateTime({sql_string(self.check_start_time)}, 'UTC'), {sql_string(self.job_name)}, "
                     "test_name, caller_name_hash, caller_func_hash, callee_offset, call_count "
                     "FROM system.coverage_indirect_calls FINAL WHERE notEmpty(test_name)"
                 )

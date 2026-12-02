@@ -54,6 +54,11 @@ def snapshot_query_settings(config=SELECTION_CONFIG):
     )
 
 
+def _branch_predicate(config) -> str:
+    # NOTE (strtgbb): scopes snapshot discovery to one branch of the shared
+    # Altinity CIDB table (see SelectionConfig.branch). No-op when unset.
+    return f" AND branch = {sql_string(config.branch)}" if getattr(config, "branch", "") else ""
+
 def snapshot_times_query(cutoff, config=SELECTION_CONFIG):
     # Reads only `check_start_time`, which compresses to almost nothing (about
     # 0.3 s for the 14-day window). It deliberately does not filter by
@@ -64,6 +69,7 @@ def snapshot_times_query(cutoff, config=SELECTION_CONFIG):
         WHERE check_start_time <= toDateTime({sql_string(cutoff)}, 'UTC')
           AND check_start_time > toDateTime({sql_string(cutoff)}, 'UTC')
               - INTERVAL {config.coverage_search_days} DAY
+        {_branch_predicate(config)}
         {snapshot_query_settings(config)}
         FORMAT JSONEachRow
     """
@@ -81,6 +87,7 @@ def snapshot_query(times, config=SELECTION_CONFIG):
         WHERE check_start_time IN ({keys})
           AND check_name LIKE {sql_string(config.coverage_check_name_like)}
           AND match(test_name, {sql_string(config.coverage_test_name_pattern)})
+          {_branch_predicate(config)}
         GROUP BY check_start_time, check_name
         HAVING exported_tests >= {config.min_exported_tests_per_shard}
         ORDER BY check_start_time DESC, check_name

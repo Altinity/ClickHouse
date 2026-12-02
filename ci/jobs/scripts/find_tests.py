@@ -5,7 +5,7 @@ import re
 import sys
 from pathlib import Path
 from collections import Counter
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 import time
 
@@ -92,8 +92,9 @@ class Targeting:
     INTEGRATION_JOB_TYPE = "Integration"
     STATELESS_JOB_TYPE = "Stateless"
 
-    def __init__(self, info: Info):
+    def __init__(self, info: Info, branch: str = ""):
         self.info = info
+        self.branch = branch or resolve_workflow_branch(info)
         self._cidb = None
         self.config = SELECTION_CONFIG
         self.selection_diagnostics = {}
@@ -104,6 +105,9 @@ class Targeting:
             self.config = INTEGRATION_SELECTION_CONFIG
         else:
             self.job_type = None
+        if self.branch and self.job_type is not None:
+            # NOTE (strtgbb): scope the fork's shared coverage table to this branch.
+            self.config = replace(self.config, branch=self.branch)
 
     @property
     def pr_number(self):
