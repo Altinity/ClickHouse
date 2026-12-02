@@ -110,8 +110,19 @@ METADATA_FILE=$(cd "${ICEBERG_PATH}" && ls metadata/*.metadata.json | sort -V | 
 ${CLIENT} --query "
     CREATE TABLE ${ICEBERG_PINNED} ENGINE = IcebergLocal('${ICEBERG_PATH}')
     SETTINGS ${SETTING} = 1, iceberg_metadata_file_path = '${METADATA_FILE}'"
-select_states "${ICEBERG_PINNED}" ${OFF} ${CLUSTER}
-run ${ON} ${CLUSTER} --query "SELECT toTypeName(s), toTypeName(simple), sum(s) FROM ${ICEBERG_NOT_STORED} GROUP BY ALL"
+select_states "${ICEBERG_PINNED}" ${OFF} ${CLUSTER} --log_comment="${ICEBERG}_cluster_enabled"
+run ${ON} ${CLUSTER} --log_comment="${ICEBERG}_cluster_disabled" --query "SELECT sum(s) FROM ${ICEBERG_NOT_STORED}"
+${CLIENT} --query "SYSTEM FLUSH LOGS query_log"
+# The enabled setting is an argument of the table function, the disabled one replaces the query's.
+${CLIENT} --query "
+    SELECT
+        log_comment = '${ICEBERG}_cluster_enabled' ? 'enabled' : 'disabled' AS table_setting,
+        min(position(query, log_comment = '${ICEBERG}_cluster_enabled' ? '${SETTING} = true)' : '${SETTING} = false') > 0)
+    FROM system.query_log
+    WHERE event_date >= yesterday() AND type = 'QueryFinish' AND is_initial_query = 0
+        AND log_comment IN ('${ICEBERG}_cluster_enabled', '${ICEBERG}_cluster_disabled')
+    GROUP BY table_setting
+    ORDER BY table_setting"
 
 echo "-- File, setting stored in the table, queries disable it"
 ${CLIENT} --query "CREATE TABLE file_states (${COLUMNS}) ENGINE = File(Parquet) SETTINGS ${SETTING} = 1"

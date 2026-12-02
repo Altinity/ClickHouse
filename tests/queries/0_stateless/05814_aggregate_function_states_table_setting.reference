@@ -16,7 +16,9 @@ SimpleAggregateFunction(sum, Int64)	SimpleAggregateFunction(anyLast, Nullable(St
 -- Iceberg on a cluster, the other nodes take the table's setting together with its other settings
 1	23	20000
 10	23	19800
-Int64	Nullable(String)	45
+45
+disabled	1
+enabled	1
 -- File, setting stored in the table, queries disable it
 0	23	9900
 1	23	10000

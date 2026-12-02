@@ -5,9 +5,11 @@
 #include <DataTypes/IDataType.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/SchemaProcessor.h>
 #include <Common/Exception.h>
+#include <Common/logger_useful.h>
 
 #include "config.h"
 #if USE_AVRO
+#include <Storages/ObjectStorage/DataLakes/Iceberg/IcebergMetadata.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/Utils.h>
 #endif
 
@@ -573,6 +575,35 @@ TEST(IcebergSchemaProcessor, AnnotationMustDescribeTheFieldType)
 }
 
 #if USE_AVRO
+TEST(IcebergSchemaProcessor, SkippingTheSchemaDoesNotPublishIt)
+{
+    tryRegisterAggregateFunctions();
+    Poco::JSON::Parser parser;
+    auto metadata = parser
+                        .parse(
+                            R"json({"format-version":2,"current-schema-id":0,"schemas":[{"schema-id":0,)json"
+                            R"json("fields":[{"id":1,"name":"u","required":true,"type":"binary"}]}],)json"
+                            R"json("properties":{"clickhouse.type.1.0":"AggregateFunction(uniq, UInt64)"}})json")
+                        .extract<Poco::JSON::Object::Ptr>();
+
+    auto log = getLogger("IcebergSchemaProcessorTest");
+    auto context = getContext().context;
+    DB::Iceberg::IcebergSchemaProcessor processor(context);
+
+    Int32 schema_id = -1;
+    ASSERT_NO_THROW(
+        schema_id = DB::IcebergMetadata::parseTableSchema(
+            metadata, processor, context, log, DB::IcebergMetadata::SchemaParsing::Skip));
+    EXPECT_EQ(schema_id, 0);
+
+    EXPECT_FALSE(processor.hasClickHouseTableSchemaById(0));
+    EXPECT_FALSE(processor.tryGetFieldCharacteristics(0, 1).has_value());
+    EXPECT_FALSE(processor.tryGetColumnIDByName(0, "u").has_value());
+
+    DB::IcebergMetadata::parseTableSchema(metadata, processor, context, log, DB::IcebergMetadata::SchemaParsing::Parse);
+    EXPECT_EQ(processor.getClickHouseTableSchemaById(0)->front().type->getName(), "String");
+}
+
 /// Per field, the property with the greatest schema id not above the requested one is in effect. Other keys are ignored.
 TEST(IcebergSchemaProcessor, ClickHouseTypeAnnotationsInEffectForSchema)
 {
