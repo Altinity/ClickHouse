@@ -14,6 +14,7 @@
 #include <Common/ThreadStatus.h>
 #include <Common/setThreadName.h>
 #include <Common/tests/gtest_global_context.h>
+#include <base/scope_guard.h>
 #include <Interpreters/Context.h>
 
 #include <atomic>
@@ -130,12 +131,29 @@ TEST(ParquetPrefetcher, HedgeIsCancelledByShutdown)
             prefetcher.finalizeRanges();
             prefetcher.startPrefetch({&handle}, &diff);
 
+            std::atomic<bool> consumer_got_data{false};
+            std::atomic<bool> consumer_got_exception{false};
+            std::atomic<bool> primary_released{false};
+            std::thread consumer;
+            std::thread shutdown_thread;
+
+            /// A failed assertion returns from this scope. A joinable `std::thread` would then terminate the whole
+            /// test binary, and the primary read, which is parked, would block the destructor of the `Prefetcher`
+            /// forever. So whatever happens, let the primary read go, shut the reader down, and join the threads.
+            SCOPE_EXIT({
+                if (!primary_released.exchange(true))
+                    file.primary_release.set_value();
+                if (!shutdown_thread.joinable())
+                    shutdown_thread = std::thread([&] { prefetcher.shutdownTasks(); });
+                shutdown_thread.join();
+                if (consumer.joinable())
+                    consumer.join();
+            });
+
             /// The primary read is in the IO thread pool, so a consumer that waits for it can hedge.
             ASSERT_EQ(primary_started.wait_for(std::chrono::seconds(60)), std::future_status::ready);
 
-            std::atomic<bool> consumer_got_data{false};
-            std::atomic<bool> consumer_got_exception{false};
-            std::thread consumer([&]
+            consumer = std::thread([&]
             {
                 try
                 {
@@ -151,13 +169,14 @@ TEST(ParquetPrefetcher, HedgeIsCancelledByShutdown)
             ASSERT_EQ(hedge_started.wait_for(std::chrono::seconds(60)), std::future_status::ready);
 
             /// Blocks until the primary and the hedge are over. The hedge ends because of the shutdown.
-            std::thread shutdown_thread([&] { prefetcher.shutdownTasks(); });
+            shutdown_thread = std::thread([&] { prefetcher.shutdownTasks(); });
 
             EXPECT_EQ(hedge_finished.wait_for(std::chrono::seconds(60)), std::future_status::ready);
             EXPECT_TRUE(file.hedge_cancelled) << "The hedge read went on after the shutdown was requested";
 
             /// Let the primary read go. It fails, and so the consumer has no data: the hedge was cancelled.
-            file.primary_release.set_value();
+            if (!primary_released.exchange(true))
+                file.primary_release.set_value();
             shutdown_thread.join();
             consumer.join();
 
