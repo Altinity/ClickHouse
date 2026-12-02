@@ -19,6 +19,7 @@
 #endif
 
 #include <exception>
+#include <utility>
 
 namespace DB::ErrorCodes
 {
@@ -373,6 +374,45 @@ TEST(CASProbe, PoolPinsConditionalBatchCapabilityOnlyAfterProbe)
         .pool_prefix = "skip", .server_root_id = "test", .skip_access_check = true});
     EXPECT_EQ(skipped->poolBackendPtr()->conditionalBatchDeleteKeyLimit(), 1u);
 }
+
+TEST(CASProbe, PoolOpensWithSingleKeyDeletesWhenBatchProbeIsNotImplemented)
+{
+    auto backend = std::make_shared<FailingConditionalBatchBackend>(std::make_exception_ptr(
+        DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "conditional batch delete unsupported")));
+    /// Start with batching enabled so the assertion checks that this mount pins the new probe result.
+    backend->pinConditionalBatchDeleteSupport(true);
+
+    const auto pool = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test"});
+    EXPECT_EQ(backend->batch_attempts, 1u);
+    EXPECT_EQ(pool->poolBackendPtr()->conditionalBatchDeleteKeyLimit(), 1u);
+}
+
+#if USE_AWS_S3
+TEST(CASProbe, PoolOpenPropagatesInvalidConditionalBatchRequests)
+{
+    using Aws::S3::S3Errors;
+    const std::pair<const char *, S3Errors> errors[] = {
+        {"InvalidRequest", S3Errors::INVALID_REQUEST},
+        {"InvalidArgument", S3Errors::UNKNOWN},
+    };
+    for (const auto & [name, code] : errors)
+    {
+        SCOPED_TRACE(name);
+        auto backend = std::make_shared<FailingConditionalBatchBackend>(std::make_exception_ptr(
+            DB::S3Exception("invalid conditional delete input", code, name)));
+        try
+        {
+            Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test"});
+            ADD_FAILURE() << "pool opened after the batch probe returned " << name;
+        }
+        catch (const DB::S3Exception & e)
+        {
+            EXPECT_EQ(e.getExceptionName(), name);
+        }
+        EXPECT_EQ(backend->batch_attempts, 1u);
+    }
+}
+#endif
 
 /// RFC cas-s3-timeout-retry-control: a Native-mode mount over an object storage that does not support
 /// the SingleAttempt retry profile must never silently proceed under the disk's default (~500-attempt)
