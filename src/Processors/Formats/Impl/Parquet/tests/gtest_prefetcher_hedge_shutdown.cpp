@@ -29,6 +29,11 @@ namespace CurrentMetrics
     extern const Metric LocalThreadScheduled;
 }
 
+namespace ProfileEvents
+{
+    extern const Event ParquetPrefetcherHedgedFailures;
+}
+
 namespace DB::ErrorCodes
 {
     extern const int CANNOT_READ_FROM_ISTREAM;
@@ -182,6 +187,126 @@ TEST(ParquetPrefetcher, HedgeIsCancelledByShutdown)
 
             EXPECT_TRUE(consumer_got_exception);
             EXPECT_FALSE(consumer_got_data);
+            EXPECT_EQ(file.calls.load(), 2u);
+            /// A hedge that was cancelled is not a failed one.
+            EXPECT_EQ(thread_group->performance_counters[ProfileEvents::ParquetPrefetcherHedgedFailures], 0u);
+
+            handle.reset(&diff);
+        }
+        diff.finalized = true;
+    });
+    test_thread.join();
+}
+
+namespace
+{
+
+/// A file whose primary read (the first `readBigAt`) is parked until released, and then succeeds, and whose
+/// hedge (the second one) fails at once.
+class FailingHedgeFile : public SeekableReadBuffer, public WithFileSize
+{
+public:
+    explicit FailingHedgeFile(size_t size_) : SeekableReadBuffer(nullptr, 0), size(size_) {}
+
+    bool nextImpl() override { return false; }
+    off_t seek(off_t off, int) override { return off; }
+    off_t getPosition() override { return 0; }
+    std::optional<size_t> tryGetFileSize() override { return size; }
+    bool supportsReadAt() override { return true; }
+
+    size_t readBigAt(char * to, size_t n, size_t /*offset*/, const std::function<bool(size_t)> & /*progress_callback*/) const override
+    {
+        if (calls.fetch_add(1) == 0)
+        {
+            primary_started.set_value();
+            primary_release.get_future().wait();
+            memset(to, 'p', n);
+            return n;
+        }
+
+        hedge_called.set_value();
+        throw Exception(ErrorCodes::CANNOT_READ_FROM_ISTREAM, "The hedged read failed");
+    }
+
+    const size_t size;
+    mutable std::atomic<size_t> calls{0};
+    mutable std::promise<void> primary_started;
+    mutable std::promise<void> primary_release;
+    mutable std::promise<void> hedge_called;
+};
+
+}
+
+/// A hedge that fails with an error (not because it was cancelled) is counted, and the consumer still gets the
+/// data of the primary read.
+TEST(ParquetPrefetcher, FailedHedgeIsCounted)
+{
+    std::thread test_thread([]
+    {
+        ThreadStatus thread_status;
+        auto thread_group = std::make_shared<ThreadGroup>(getContext().context, 0);
+
+        ThreadPool pool(
+            CurrentMetrics::LocalThread, CurrentMetrics::LocalThreadActive, CurrentMetrics::LocalThreadScheduled,
+            /*max_threads=*/ 4, /*max_free_threads=*/ 4, /*queue_size=*/ 100);
+
+        Settings settings;
+        auto shared_resources = std::make_shared<FormatParserSharedResources>(settings, 1);
+        shared_resources->io_runner.initThreadPool(pool, 4, ThreadName::PARQUET_PREFETCH, thread_group);
+        shared_resources->opaque = std::make_shared<SharedResourcesExt>();
+
+        ReadOptions options;
+        options.hedged_read_threshold_ms = 1;
+        options.hedged_read_max_bytes = 0;
+        options.hedged_read_max_inflight = 4;
+
+        FailingHedgeFile file(1000);
+        auto primary_started = file.primary_started.get_future();
+        auto hedge_called = file.hedge_called.get_future();
+
+        MemoryUsageDiff diff(ReadStage::ColumnData);
+        {
+            Prefetcher prefetcher;
+            prefetcher.init(&file, options, shared_resources);
+            PrefetchHandle handle = prefetcher.registerRange(0, 100, /*likely_to_be_used=*/ true);
+            prefetcher.finalizeRanges();
+            prefetcher.startPrefetch({&handle}, &diff);
+
+            std::atomic<bool> consumer_got_primary_data{false};
+            std::atomic<bool> primary_released{false};
+            std::thread consumer;
+
+            /// See `HedgeIsCancelledByShutdown`: a failed assertion must not leave the primary read parked.
+            SCOPE_EXIT({
+                if (!primary_released.exchange(true))
+                    file.primary_release.set_value();
+                if (consumer.joinable())
+                    consumer.join();
+                prefetcher.shutdownTasks();
+            });
+
+            ASSERT_EQ(primary_started.wait_for(std::chrono::seconds(60)), std::future_status::ready);
+
+            consumer = std::thread([&]
+            {
+                auto data = prefetcher.getRangeData(handle);
+                consumer_got_primary_data = !data.empty() && data[0] == 'p';
+            });
+
+            /// The consumer has waited for the threshold and started the hedge, which fails at once, while the
+            /// primary read is still parked. The failure is counted by the hedge job, a little later.
+            ASSERT_EQ(hedge_called.wait_for(std::chrono::seconds(60)), std::future_status::ready);
+            const auto count_by = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+            while (thread_group->performance_counters[ProfileEvents::ParquetPrefetcherHedgedFailures] == 0
+                   && std::chrono::steady_clock::now() < count_by)
+                std::this_thread::yield();
+            EXPECT_EQ(thread_group->performance_counters[ProfileEvents::ParquetPrefetcherHedgedFailures], 1u);
+
+            if (!primary_released.exchange(true))
+                file.primary_release.set_value();
+            consumer.join();
+
+            EXPECT_TRUE(consumer_got_primary_data);
             EXPECT_EQ(file.calls.load(), 2u);
 
             handle.reset(&diff);

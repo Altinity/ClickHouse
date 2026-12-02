@@ -33,6 +33,7 @@ namespace ProfileEvents
     extern const Event ParquetPrefetcherReadEntireFile;
     extern const Event ParquetPrefetcherHedgedReads;
     extern const Event ParquetPrefetcherHedgedWins;
+    extern const Event ParquetPrefetcherHedgedFailures;
 }
 
 namespace DB::Parquet
@@ -573,9 +574,13 @@ void Prefetcher::runHedge(Task * task)
     catch (...)
     {
         /// A hedge is best effort, the primary read decides how the task ends. It's expected to fail
-        /// when cancelled because the primary succeeded or the reader is shut down; don't log that.
+        /// when cancelled because the primary succeeded or the reader is shut down; that is not a failure.
+        /// Anything else is one, and it must be visible: count it, and log it.
         if (task->state.load(std::memory_order_acquire) != Task::State::Done && !shutdown->shutdown_requested())
+        {
+            ProfileEvents::increment(ProfileEvents::ParquetPrefetcherHedgedFailures);
             tryLogCurrentException(getLogger("ParquetPrefetcher"), "Hedged read failed, relying on the primary read");
+        }
     }
 
     if (ok)
