@@ -105,12 +105,12 @@ function wait_for_all_rows()
     return 1
 }
 
-# Starts the query in the background. $2 is the name of the setting with the 100 ms threshold.
+# Starts the query in the background. $2 is the name of the threshold setting, and $3 its value (100 ms by default).
 function start_query()
 {
     $CLICKHOUSE_CLIENT --query_id "${Q}$1" \
         --enable_parallel_replicas 0 --use_page_cache_for_object_storage 0 --use_page_cache_for_disks_without_file_cache 0 --max_download_threads 4 --input_format_parquet_enable_row_group_prefetch 1 \
-        --"$2" 100 -q "
+        --"$2" "${3:-100}" -q "
         SELECT sum(k), sum(a), sum(b), sum(length(s1)), sum(length(s2))
         FROM s3(s3_conn, filename = '${FILE}', format = Parquet, structure = 'k UInt64, a UInt32, b UInt64, s1 String, s2 String')
     " > "${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}_$1.out" 2>&1 &
@@ -152,9 +152,11 @@ function start_query_until_parked()
 
 echo "-- ttfb threshold: the transfer stalls after the first byte, no hedge"
 arm "$FP" && {
-    start_query_until_parked "$FP" ttfb input_format_parquet_hedged_read_ttfb_threshold_ms
-    # Ten times the threshold: a hedge, if there were one, would have been issued long ago.
-    sleep 1
+    # The count below is of the whole query, so the threshold is large: a first byte that is slow only because the
+    # machine is busy must not make another read of the query hedge.
+    start_query_until_parked "$FP" ttfb input_format_parquet_hedged_read_ttfb_threshold_ms 1000
+    # Twice the threshold: a hedge of the stalled transfer would have been issued by now.
+    sleep 2
     echo "hedged reads while the transfer is stalled: $(hedged_reads_of_running_query "${Q}ttfb")"
     $CLICKHOUSE_CLIENT --query "SYSTEM DISABLE FAILPOINT $FP"
     finish_query ttfb
