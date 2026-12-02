@@ -220,9 +220,8 @@ def export_fixture(started_cluster, node, **database_overrides):
         create_database_query(
             database,
             storage_endpoint=WAREHOUSE_ENDPOINT,
-            # The database opts in to use its own credentials for background work that has no user session.
-            oauth_background_service_identity="1",
-            # The base credentials with which ClickHouse itself assumes `aws_role_arn` for that work.
+            # `oauth_background_service_identity` is on by default. These are the base credentials with which
+            # ClickHouse itself assumes `aws_role_arn` for background work that has no user session.
             aws_access_key_id=minio_access_key,
             aws_secret_access_key=minio_secret_key,
             **database_overrides,
@@ -292,15 +291,15 @@ def test_export_partition_is_rejected_when_the_service_identity_is_unusable(star
     assert node.query(f"SELECT count() FROM system.partition_exports WHERE source_table = '{source}'").strip() == "0"
 
 
-def test_export_partition_is_rejected_unless_the_database_opts_in(started_cluster):
+def test_export_partition_is_rejected_when_the_database_turns_it_off(started_cluster):
     node = started_cluster.instances["node1"]
     suffix = uuid.uuid4().hex[:8]
     database, namespace, table, source = f"glue_{suffix}", f"ns_{suffix}", f"tbl_{suffix}", f"rmt_{suffix}"
 
     create_iceberg_table(connect_catalog(started_cluster), namespace, table)
-    # A plain forwarding database: no `oauth_background_service_identity`, so no service identity for background work.
+    # A forwarding database that turned off `oauth_background_service_identity`: no service identity for background work.
     node.query(
-        create_database_query(database, storage_endpoint=WAREHOUSE_ENDPOINT),
+        create_database_query(database, storage_endpoint=WAREHOUSE_ENDPOINT, oauth_background_service_identity="0"),
         settings={"allow_database_glue_catalog": 1},
     )
     make_rmt(node, source, "id Int64, region String", "region", order_by="id")
@@ -324,7 +323,7 @@ def test_export_partition_is_rejected_unless_the_database_opts_in(started_cluste
     assert sts_assume_role_requests(started_cluster) == []
 
 
-def test_static_keys_with_forwarding_require_the_opt_in(started_cluster):
+def test_static_keys_with_forwarding_are_rejected_when_the_database_turns_it_off(started_cluster):
     node = started_cluster.instances["node1"]
 
     error = node.query_and_get_error(
@@ -332,10 +331,11 @@ def test_static_keys_with_forwarding_require_the_opt_in(started_cluster):
             f"glue_{uuid.uuid4().hex[:8]}",
             aws_access_key_id=minio_access_key,
             aws_secret_access_key=minio_secret_key,
+            oauth_background_service_identity="0",
         ),
         settings={"allow_database_glue_catalog": 1},
     )
-    assert "unless `oauth_background_service_identity = 1`" in error, error
+    assert "when `oauth_background_service_identity = 0`" in error, error
 
 
 def test_background_service_identity_requires_token_forwarding(started_cluster):
@@ -347,4 +347,4 @@ def test_background_service_identity_requires_token_forwarding(started_cluster):
         ),
         settings={"allow_database_glue_catalog": 1},
     )
-    assert "`oauth_background_service_identity` requires `oauth_forward_user_token = 1`" in error, error
+    assert "`oauth_background_service_identity` has no effect without `oauth_forward_user_token = 1`" in error, error

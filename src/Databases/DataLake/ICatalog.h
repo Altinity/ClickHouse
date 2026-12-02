@@ -229,7 +229,7 @@ struct CatalogSettings
     String aws_sts_endpoint;
     bool forward_user_token = false;
     /// With `forward_user_token`: background work without a user session may use the service credential.
-    bool background_service_identity = false;
+    bool background_service_identity = true;
 
     DB::SettingsChanges allChanged() const;
 };

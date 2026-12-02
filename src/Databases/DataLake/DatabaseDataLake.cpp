@@ -291,10 +291,11 @@ void DatabaseDataLake::validateTokenForwardingSettings() const
             throw Exception(
                 ErrorCodes::BAD_ARGUMENTS,
                 "`oauth_forward_actor_token` requires `oauth_forward_user_token = 1`");
-        if (settings[DatabaseDataLakeSetting::oauth_background_service_identity].value)
+        /// It defaults to true, so only an explicitly set value is an error.
+        if (settings[DatabaseDataLakeSetting::oauth_background_service_identity].changed)
             throw Exception(
                 ErrorCodes::BAD_ARGUMENTS,
-                "`oauth_background_service_identity` requires `oauth_forward_user_token = 1`: "
+                "`oauth_background_service_identity` has no effect without `oauth_forward_user_token = 1`: "
                 "a database that does not forward user tokens always uses its own credentials");
         return;
     }
@@ -329,7 +330,10 @@ void DatabaseDataLake::validateTokenForwardingSettings() const
             ErrorCodes::BAD_ARGUMENTS,
             "`oauth_forward_actor_token` requires a non-empty `oauth_token_exchange_uri`");
 
-    if (settings[DatabaseDataLakeSetting::oauth_background_service_identity].value
+    /// Without `catalog_credential` the database simply has no service identity, which is the normal passthrough setup.
+    /// Only an explicit request for one is an error.
+    if (settings[DatabaseDataLakeSetting::oauth_background_service_identity].changed
+        && settings[DatabaseDataLakeSetting::oauth_background_service_identity].value
         && settings[DatabaseDataLakeSetting::catalog_credential].value.empty())
         throw Exception(
             ErrorCodes::BAD_ARGUMENTS,
@@ -378,12 +382,12 @@ void DatabaseDataLake::validateGlueTokenForwardingSettings(const DatabaseDataLak
     {
         /// The keys never authenticate a user: user queries use their own token. They are the base credentials with which
         /// ClickHouse itself assumes `aws_role_arn` for background work that has no user session (e.g. export partition),
-        /// so they only make sense when the database opted in to that.
+        /// so they are pointless, and rejected, when the database turned that off.
         if (!settings[DatabaseDataLakeSetting::oauth_background_service_identity].value)
             throw Exception(
                 ErrorCodes::BAD_ARGUMENTS,
                 "`oauth_forward_user_token` cannot be combined with `aws_access_key_id` / `aws_secret_access_key` for a Glue "
-                "catalog unless `oauth_background_service_identity = 1`: user queries authenticate with their own token "
+                "catalog when `oauth_background_service_identity = 0`: user queries authenticate with their own token "
                 "and never use the keys");
 
         if (settings[DatabaseDataLakeSetting::aws_access_key_id].value.empty()

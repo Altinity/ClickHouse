@@ -241,7 +241,8 @@ def export_fixture(started_cluster, node, background_service_identity=True, with
         node,
         storage_credentials=True,
         without_settings=without_settings,
-        extra_settings={"oauth_background_service_identity": 1} if background_service_identity else None,
+        # The default is on, so only the opposite has to be requested.
+        extra_settings=None if background_service_identity else {"oauth_background_service_identity": 0},
     )
 
     source = f"rmt_{uuid.uuid4().hex[:8]}"
@@ -294,14 +295,26 @@ def export_rejected(node, source, partition_id, destination):
     return response.text
 
 
-def test_export_partition_is_rejected_unless_the_database_opts_in(started_cluster):
+def test_export_partition_is_rejected_when_the_database_turns_it_off(started_cluster):
     node = started_cluster.instances["node1"]
-    # `catalog_credential` is set, but the database did not opt in with `oauth_background_service_identity`.
+    # `catalog_credential` is set, but the database turned off `oauth_background_service_identity`.
     namespace, table, source, partition_id = export_fixture(started_cluster, node, background_service_identity=False)
 
     # Refused while the initiator is waiting, instead of being accepted and then failing every few seconds in the background.
     error = export_rejected(node, source, partition_id, f"{CATALOG_NAME}.`{namespace}.{table}`")
     assert "oauth_background_service_identity = 1" in error, error
+    assert node.query(f"SELECT count() FROM system.partition_exports WHERE source_table = '{source}'").strip() == "0"
+
+
+def test_export_partition_is_rejected_without_a_catalog_credential(started_cluster):
+    node = started_cluster.instances["node1"]
+    # Passthrough forwarding without `catalog_credential` is a valid database, but it has no service identity.
+    namespace, table, source, partition_id = export_fixture(
+        started_cluster, node, without_settings=("catalog_credential",)
+    )
+
+    error = export_rejected(node, source, partition_id, f"{CATALOG_NAME}.`{namespace}.{table}`")
+    assert "has no service identity for background work" in error, error
     assert node.query(f"SELECT count() FROM system.partition_exports WHERE source_table = '{source}'").strip() == "0"
 
 
@@ -326,4 +339,4 @@ def test_background_service_identity_requires_token_forwarding(started_cluster):
         f"SETTINGS catalog_type = 'rest', warehouse = 'demo', catalog_credential = 'service:principal', "
         f"oauth_background_service_identity = 1"
     )
-    assert "`oauth_background_service_identity` requires `oauth_forward_user_token = 1`" in error, error
+    assert "`oauth_background_service_identity` has no effect without `oauth_forward_user_token = 1`" in error, error

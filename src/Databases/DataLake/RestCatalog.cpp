@@ -1030,6 +1030,12 @@ struct RestCatalog::PreparedAuthChanges : ICatalog::PreparedSettingsChanges
 {
     std::unique_ptr<const CatalogState> new_state;
     std::unique_ptr<AccessToken> new_access_token;
+
+    /// The catalog credential changed but no token was minted with the new one (a catalog that forwards user tokens
+    /// does not mint one, unless it also forwards an actor token). The cached service token was minted with the old
+    /// credential, and as long as the catalog still accepts it the refresh on 401/403 never runs, so drop it: the next
+    /// background call mints a token with the new credential.
+    bool drop_cached_service_token = false;
 };
 
 ICatalog::PreparedSettingsChangesPtr RestCatalog::prepareSettingsChanges(
@@ -1043,6 +1049,9 @@ ICatalog::PreparedSettingsChangesPtr RestCatalog::prepareSettingsChanges(
     auto prepared = std::make_unique<PreparedAuthChanges>();
     std::optional<DB::HTTPHeaderEntries> new_auth_headers;
     applySettingsChangesToState(changes, *old_state, new_state, new_auth_headers, prepared->new_access_token);
+
+    prepared->drop_cached_service_token = !prepared->new_access_token
+        && (new_state.client_id != old_state->client_id || new_state.client_secret != old_state->client_secret);
 
     if (token_forwarding.forward_user_token)
     {
@@ -1077,6 +1086,8 @@ void RestCatalog::commitSettingsChanges(ICatalog::PreparedSettingsChangesPtr pre
         state.set(std::move(prepared_auth->new_state));
         if (prepared_auth->new_access_token)
             access_token.set(std::move(prepared_auth->new_access_token));
+        else if (prepared_auth->drop_cached_service_token)
+            access_token.set(std::unique_ptr<const AccessToken>{});
 
         /// Publish the state before its generation; readers load them in the opposite order.
         auth_generation.fetch_add(1, std::memory_order_release);
