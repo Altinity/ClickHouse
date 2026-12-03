@@ -16,7 +16,11 @@ class RunnerLabels:
 
 
 MAIN_BRANCH = "antalya"
-S3_ARTIFACT_PATH = S3_BUCKET_NAME
+# Mirror upstream's derivation (`ci/settings/settings.py`: the engine whitelist
+# reads S3_ARTIFACT_BUCKET, derived from S3_BUCKET_NAME): the whitelist copies
+# field by field from this file, so the alias must be redeclared here too, or
+# containers keep upstream's bucket literal.
+S3_ARTIFACT_BUCKET = S3_BUCKET_NAME
 CI_CONFIG_RUNS_ON = RunnerLabels.STYLE_CHECK_AMD
 
 ENABLE_MULTIPLATFORM_DOCKER_IN_ONE_JOB = False
