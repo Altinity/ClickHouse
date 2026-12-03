@@ -187,11 +187,15 @@ class Workflow:
                     return secret
                 names.append(secret.name)
             # NOTE (strtgbb): the fork keeps the CI DB connection as the
-            # `CLICKHOUSE_TEST_STAT_*` trio and never declares the upstream
-            # JSON secret; materialize the config here so every consumer of
-            # the lookup is upstream verbatim, and Secret.Config.get_value
-            # assembles the JSON from the trio env vars.
-            if Settings.SECRET_CI_DB_CONNECTION and name == Settings.SECRET_CI_DB_CONNECTION:
+            # `CLICKHOUSE_TEST_STAT_*` trio and the registry password in the
+            # plaintext `DOCKER_PASSWORD`, and never declares the upstream JSON
+            # secrets for these roles; materialize the config here so every
+            # consumer of the lookup is upstream verbatim, and
+            # Secret.Config.get_value composes the JSON from those env vars.
+            if name in (
+                Settings.SECRET_CI_DB_CONNECTION,
+                Settings.SECRET_DOCKER_REGISTRY,
+            ):
                 return Secret.Config(name=name, type=Secret.Type.GH_SECRET)
             message = (
                 f"Failed to find secret [{name}] in workflow [{self.name}]. "

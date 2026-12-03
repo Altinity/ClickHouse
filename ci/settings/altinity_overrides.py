@@ -36,9 +36,10 @@ COMPRESS_THRESHOLD_MB = 32
 TEXT_CONTENT_EXTENSIONS = [".txt", ".log", ".err", ".out", ".tsv", ".csv", ".json"]
 
 DOCKERHUB_USERNAME = "altinityinfra"
+# NOTE (strtgbb): upstream's SECRET_DOCKER_REGISTRY holds a JSON blob; the fork
+# keeps the registry password in the plaintext DOCKER_PASSWORD secret and
+# Secret.Config.get_value composes the JSON from it for that role.
 DOCKERHUB_SECRET = "DOCKER_PASSWORD"
-# The GH secret holding the registry password, named by the fork, not upstream's.
-SECRET_DOCKER_REGISTRY = DOCKERHUB_SECRET
 
 CI_DB_DB_NAME = "gh-data"
 CI_DB_TABLE_NAME = "checks"

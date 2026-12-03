@@ -57,13 +57,13 @@ class Secret:
         def get_value(self):
             from .settings import Settings
 
-            # NOTE (strtgbb): the fork's CI DB connection, see
-            # compose_cidb_connection().
-            if (
-                Settings.SECRET_CI_DB_CONNECTION
-                and self.name == Settings.SECRET_CI_DB_CONNECTION
-            ):
+            # NOTE (strtgbb): the fork composes the CI DB connection and the
+            # dockerhub registry login secrets, see compose_cidb_connection
+            # and compose_dockerhub_connection.
+            if self.name == Settings.SECRET_CI_DB_CONNECTION:
                 return Secret.Config.compose_cidb_connection()
+            if self.name == Settings.SECRET_DOCKER_REGISTRY:
+                return Secret.Config.compose_dockerhub_connection()
             if self.type == Secret.Type.AWS_SSM_PARAMETER:
                 if isinstance(self.name, list):
                     return self.get_aws_ssm_parameters()
@@ -207,6 +207,23 @@ class Secret:
                     f"Failed to compose CI DB connection: env var [{Settings.SECRET_CI_DB_URL}] is unset"
                 )
             return json.dumps(trio)
+
+        @staticmethod
+        def compose_dockerhub_connection():
+            # NOTE (strtgbb): upstream's registry login secret is a JSON blob;
+            # the fork keeps the password as the plaintext DOCKER_PASSWORD GH
+            # secret it has always had. Compose the JSON shape so consumers -
+            # the engine's docker login included - stay upstream verbatim.
+            from .settings import Settings
+
+            password = os.getenv(Settings.DOCKERHUB_SECRET)
+            if not password:
+                raise RuntimeError(
+                    f"Failed to compose dockerhub connection: env var [{Settings.DOCKERHUB_SECRET}] is unset"
+                )
+            return json.dumps(
+                {"username": Settings.DOCKERHUB_USERNAME, "password": password}
+            )
 
         def join_with(self, other):
             """
