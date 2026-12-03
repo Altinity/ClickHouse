@@ -348,10 +348,10 @@ size_t Prefetcher::alignmentPieceStart(const std::vector<RangeState> & ranges, s
 {
     /// Walk to the left over the ranges that the scan in pickRangesAndCreateTaskIfNotExists would join into one
     /// task with this one, with the same checks: skip the cancelled ranges, stop at a range that already has a
-    /// task, at a gap of min_bytes_for_seek, and at a pair that is cut. The result depends only on the ranges
-    /// and not on the range that starts the task, so the decision for a pair is the same for the scan going
-    /// left and the scan going right. (The limit on the size of the task is not applied, because it depends on
-    /// the range that starts the task.)
+    /// task, at a range that does not want to be read incidentally, at a gap of min_bytes_for_seek, and at a
+    /// pair that is cut. The result depends only on the ranges and not on the range that starts the task, so
+    /// the decision for a pair is the same for the scan going left and the scan going right. (The limit on the
+    /// size of the task is not applied, because it depends on the range that starts the task.)
     size_t piece_start = start;
     size_t later_start = start;
     size_t later_end = end;
@@ -370,8 +370,13 @@ size_t Prefetcher::alignmentPieceStart(const std::vector<RangeState> & ranges, s
         if (s != RequestState::State::HasRange)
             return piece_start;
 
+        /// The scans never include such a range into the task of another range, and a range that starts a task
+        /// always allows it (see startPrefetch), so a task never continues over it. Counting it into the piece
+        /// would make the piece longer than the task that is left before the boundary, and the guard would let
+        /// a cut leave a part smaller than read_alignment_min_bytes.
         const RangeState & earlier = ranges[earlier_idx];
-        if (earlier.end + min_bytes_for_seek <= piece_start
+        if (!earlier.request->allow_incidental_read.load(std::memory_order_relaxed)
+            || earlier.end + min_bytes_for_seek <= piece_start
             || shouldCutForAlignment(ranges, earlier_idx, earlier.start, earlier.end, later_start, later_end, /*skipped_small=*/ nullptr))
             return piece_start;
 
