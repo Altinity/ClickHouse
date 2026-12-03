@@ -2,7 +2,7 @@ import re
 
 from praktika import Artifact, Docker, Secret
 from praktika.utils import MetaClasses, Utils
-from settings import altinity_overrides
+from ci.settings import altinity_overrides
 
 # i.e. "ClickHouse/ci/tmp"
 TEMP_DIR = f"{Utils.cwd()}/ci/tmp"  # == _Settings.TEMP_DIR != env_helper.TEMP_PATH

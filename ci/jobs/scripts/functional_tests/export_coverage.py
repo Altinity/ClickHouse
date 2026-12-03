@@ -1,7 +1,7 @@
 import shlex
 from pathlib import Path
 
-from settings import altinity_overrides
+from ci.settings import altinity_overrides
 
 from ci.jobs.scripts.cidb_cluster import CIDBCluster
 from ci.jobs.scripts.clickhouse_proc import ClickHouseProc
