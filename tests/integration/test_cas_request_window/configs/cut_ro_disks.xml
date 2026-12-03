@@ -1,0 +1,32 @@
+<clickhouse>
+    <!-- Read-only windows over the two pools of `storage_conf_cut.xml`, for `clickhouse disks` listings only. The file is
+         copied into the container and passed with `-C`: as part of the server's own configuration the server would find
+         the table directories on these disks at start and refuse to load the tables. -->
+    <storage_configuration>
+        <disks>
+            <disk_cas_cut_ro>
+                <type>object_storage</type>
+                <object_storage_type>s3</object_storage_type>
+                <metadata_type>cas</metadata_type>
+                <endpoint>http://rustfs1:11121/test/cas_request_cut/</endpoint>
+                <access_key_id>clickhouse</access_key_id>
+                <secret_access_key>clickhouse</secret_access_key>
+                <cas_server_root_id>itest-cas-cut</cas_server_root_id>
+                <readonly>true</readonly>
+                <cas_gc_enabled>false</cas_gc_enabled>
+            </disk_cas_cut_ro>
+            <disk_cas_cut_s3_ro>
+                <type>object_storage</type>
+                <object_storage_type>s3</object_storage_type>
+                <metadata_type>cas</metadata_type>
+                <endpoint>http://rustfs1:11121/test/cas_request_cut_s3/</endpoint>
+                <access_key_id>clickhouse</access_key_id>
+                <secret_access_key>clickhouse</secret_access_key>
+                <cas_server_root_id>itest-cas-cut-s3</cas_server_root_id>
+                <cas_staging_backend>s3</cas_staging_backend>
+                <readonly>true</readonly>
+                <cas_gc_enabled>false</cas_gc_enabled>
+            </disk_cas_cut_s3_ro>
+        </disks>
+    </storage_configuration>
+</clickhouse>
