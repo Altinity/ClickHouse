@@ -310,7 +310,7 @@ TEST(CASSweepDeletionPremise, TheCursorPageRetainsDebrisOfANamespaceThatFoldedNo
 
     const ManifestSweepResult page = sweepManifestCursorPageForTest(*f.store, "", /*list_budget*/100, /*delete_budget*/10);
     EXPECT_EQ(page.deleted, 0u);
-    EXPECT_EQ(page.retained_unconsumed_seal, 1u);
+    EXPECT_EQ(page.retained_before_view, 1u);
     EXPECT_TRUE(f.orphanExists());
 
     std::vector<String> warnings;
@@ -328,10 +328,14 @@ TEST(CASSweepDeletionPremise, ConsecutiveRoundsSurviveAnOrphanOfAnEmptyRefStream
     uint64_t now_ms = 1000;
     Gc gc(f.store, hexToU128("00000000000000000000000000000001"), [&] { return now_ms; });
     uint64_t pages_listed = 0;
+    uint64_t retained_before_view = 0;
     gc.setPhaseSink([&](const GcPhaseRecord & phase)
     {
         if (phase.phase == "orphan_sweep")
+        {
             pages_listed += phase.metrics.at("orphan_manifest_sweep_page_listed");
+            retained_before_view += phase.metrics.at("retained_before_view");
+        }
     });
 
     const RoundReport first = runRegularRoundReclaiming(gc);
@@ -343,12 +347,13 @@ TEST(CASSweepDeletionPremise, ConsecutiveRoundsSurviveAnOrphanOfAnEmptyRefStream
         EXPECT_NO_THROW(runRegularRoundReclaiming(gc)) << "round " << i + 2;
     }
     EXPECT_EQ(pages_listed, 3u);
+    EXPECT_EQ(retained_before_view, 3u) << "each page refuses the orphan before building a view";
     EXPECT_TRUE(f.orphanExists());
 
     /// Positive control: the adopted seal carries a zero cursor and the manifest is eligible, so the
     /// rounds above reached the premise rather than skipping the sweep.
     const ManifestSweepResult page = sweepManifestCursorPageForTest(*f.store, "", /*list_budget*/100, /*delete_budget*/10);
-    EXPECT_EQ(page.retained_unconsumed_seal, 1u);
+    EXPECT_EQ(page.retained_before_view, 1u);
 }
 
 /// The retention summary's total covers every class the "most of them" figure ranks, the work-budget class
@@ -359,30 +364,48 @@ TEST(CASSweepDeletionPremise, TheRetentionSummaryAndPhaseRowCountTheWorkBudgetCl
     auto store = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test",
                                                 .gc_round_sweep_namespace_budget = 1, .gc_fold_max_defer_rounds = 0});
     const Layout & layout = store->layout();
-    setWatermarkMinActive(*backend, layout, kServerRoot, kBuildEpoch, /*min_active_build_sequence*/6);
+    setWatermarkMinActive(*backend, layout, kServerRoot, kBuildEpoch + 1, /*min_active_build_sequence*/6);
+    /// Each chain crosses into the next epoch, so the first round seals a cursor there and the debris of
+    /// the build epoch passes the `UnconsumedSeal` check in the second round, which is the one that needs a view.
     for (const char * name : {"00/aa@cas@", "00/bb@cas@", "00/cc@cas@"})
     {
         const RootNamespace ns{name};
-        casAdmitRecoverableEntry(*backend, layout, ns);
+        casAdmitEntry(*backend, layout, ns);
+        publishAt(*backend, layout, ns, RefTxnId{kBuildEpoch, 1}, "live", /*build_sequence=*/100, DB::UInt128(0x7001), /*birth=*/true);
+        writeSealAt(*backend, layout, ns, RefTxnId{kBuildEpoch, 2});
+        publishAt(*backend, layout, ns, RefTxnId{kBuildEpoch + 1, 1}, "live2", /*build_sequence=*/200, DB::UInt128(0x7002),
+                  /*birth=*/false, /*prev_epoch_seal=*/RefTxnId{kBuildEpoch, 2});
+        writeRecoverableCkptForRawFixture(*backend, layout, ns, RefCkpt{
+            .life_epoch = kBuildEpoch, .committed_through = RefTxnId{kBuildEpoch + 1, 1},
+            .checkpoint_snapshot_id = std::nullopt, .last_epoch_seal = RefTxnId{kBuildEpoch, 2}});
         writeManifestRaw(*backend, layout, ns, ref(5, 0xAB), {blobEntryFor("a", DB::UInt128(1))});
     }
+    /// Retained after the view, by the `UnconsumedSeal` check: an unowned build of the cursor's own epoch.
+    writeManifestRaw(*backend, layout, RootNamespace{"00/aa@cas@"},
+                     ManifestRef{.writer_epoch = kBuildEpoch + 1, .build_sequence = 5, .manifest_ordinal = 0xAC},
+                     {blobEntryFor("a", DB::UInt128(2))});
+
+    uint64_t now_ms = 1000;
+    Gc gc(store, hexToU128("00000000000000000000000000000001"), [&] { return now_ms; });
+    ASSERT_TRUE(runRegularRoundReclaiming(gc).acquired_lease);
+    now_ms += store->poolConfig().orphan_manifest_sweep_interval_sec * 1000;
 
     ScopedLogCapture capture("CasGc", "information");
-    Gc gc(store, hexToU128("00000000000000000000000000000001"));
     std::vector<GcPhaseRecord> phases;
     gc.setPhaseSink([&](const GcPhaseRecord & phase) { phases.push_back(phase); });
     const RoundReport report = runRegularRoundReclaiming(gc);
     ASSERT_TRUE(report.acquired_lease);
     ASSERT_FALSE(report.deferred);
 
-    /// One namespace gets a view and is retained for lack of coverage; the two beyond the cap are
-    /// retained on the work budget, and the phase row carries both counts.
+    /// One namespace gets the view, deletes its older debris and retains the build of the cursor's epoch;
+    /// the two beyond the cap are retained on the work budget, and the phase row carries both counts.
     const auto sweep_phase = std::find_if(phases.begin(), phases.end(),
         [](const GcPhaseRecord & phase) { return phase.phase == "orphan_sweep"; });
     ASSERT_NE(sweep_phase, phases.end());
     ASSERT_TRUE(sweep_phase->metrics.contains("retained_work_budget"));
     EXPECT_EQ(sweep_phase->metrics.at("retained_work_budget"), 2u);
-    EXPECT_EQ(sweep_phase->metrics.at("retained_no_coverage"), 1u);
+    EXPECT_EQ(sweep_phase->metrics.at("retained_unconsumed_seal"), 1u);
+    EXPECT_EQ(sweep_phase->metrics.at("retained_before_view"), 0u);
     EXPECT_EQ(capture.count("retained 3 manifest body(ies) this pass, most of them (2 of 3) for 'work_budget_exhausted'"), 1u)
         << capture.captured();
 }
@@ -483,49 +506,61 @@ TEST(CASSweepDeletionPremise, DebrisUnderANamespaceTheFoldNeverWalksIsRetainedIn
 /// have to leave the process as COUNTERS or not at all. In Stage A that is nearly the whole story of
 /// the sweep, because rule (1) is satisfiable only for a closed-and-folded epoch.
 ///
-/// Non-vacuous by construction: two namespaces on ONE page are retained for DIFFERENT reasons, so a
-/// counter wired to the wrong class, or one bucket catching everything, changes the answer. A
-/// single-reason page would pass against a single mislabelled counter.
+/// Non-vacuous by construction: three namespaces on ONE page are retained for DIFFERENT reasons, so a
+/// counter wired to the wrong class, or one bucket catching everything, changes the answer.
 TEST(CASSweepDeletionPremise, DistinctRetainReasonsLandInDistinctCounters)
 {
     auto backend = std::make_shared<InMemoryBackend>();
     auto store = openPoolForTest(backend);
     const Layout & layout = store->layout();
+    const ManifestRef current_epoch_ref{.writer_epoch = kBuildEpoch + 1, .build_sequence = 5, .manifest_ordinal = 0xA2};
 
-    /// Namespace A: a cursor still INSIDE the build's epoch -> rule (1), `unconsumed_seal`.
+    /// Namespace A: an older build passes the `UnconsumedSeal` check and builds the view, which then retains an unowned
+    /// build of the cursor's own epoch -> `unconsumed_seal`. The older build is deleted.
     const RootNamespace ns_a{"00/aa@cas@"};
-    const ManifestRef ref_a = ref(5, 0xA1);
     casAdmitRecoverableEntry(*backend, layout, ns_a);
-    writeManifestRaw(*backend, layout, ns_a, ref_a, {blobEntryFor("a", DB::UInt128(1))});
-    seedCursorAt(*backend, layout, ns_a, RefTxnId{kBuildEpoch, 3});
+    writeManifestRaw(*backend, layout, ns_a, ref(5, 0xA1), {blobEntryFor("a", DB::UInt128(1))});
+    writeManifestRaw(*backend, layout, ns_a, current_epoch_ref, {blobEntryFor("a2", DB::UInt128(3))});
+    seedCursorAt(*backend, layout, ns_a, RefTxnId{kBuildEpoch + 1, 1});
 
-    /// Namespace B: a HELD row whose cursor is well above the build's epoch, so rule (1) is satisfied
-    /// and the hold is demonstrably what retained it.
+    /// Namespace B: a HELD row whose cursor is above the build's epoch. The hold is decidable without
+    /// the view, so the key is refused before it and counts in no class.
     const RootNamespace ns_b{"00/bb@cas@"};
-    const ManifestRef ref_b = ref(5, 0xB1);
     casAdmitRecoverableEntry(*backend, layout, ns_b);
-    writeManifestRaw(*backend, layout, ns_b, ref_b, {blobEntryFor("b", DB::UInt128(2))});
+    writeManifestRaw(*backend, layout, ns_b, ref(5, 0xB1), {blobEntryFor("b", DB::UInt128(2))});
     const RefHold hold{.reason = HoldReason::BodyUndecodable,
                        .offending_position = RefTxnId{kBuildEpoch + 1, 9},
                        .retry_count = 1, .next_retry_round = 4};
     seedCursorAt(*backend, layout, ns_b, RefTxnId{kBuildEpoch + 1, 8}, hold);
 
-    setWatermarkMinActive(*backend, layout, kServerRoot, kBuildEpoch, /*min_active_build_sequence*/6);
+    /// Namespace C: passes the `UnconsumedSeal` check, but namespace A spent the page's only view -> `work_budget`.
+    const RootNamespace ns_c{"00/cc@cas@"};
+    casAdmitRecoverableEntry(*backend, layout, ns_c);
+    writeManifestRaw(*backend, layout, ns_c, ref(5, 0xC1), {blobEntryFor("c", DB::UInt128(4))});
+    seedCursorAt(*backend, layout, ns_c, RefTxnId{kBuildEpoch + 1, 1});
 
-    const ManifestSweepResult result = sweepManifestCursorPageForTest(*store, "", /*list_budget*/100, /*delete_budget*/10);
+    setWatermarkMinActive(*backend, layout, kServerRoot, kBuildEpoch + 1, /*min_active_build_sequence*/6);
 
-    EXPECT_EQ(result.deleted, 0u);
-    EXPECT_EQ(result.retained_unconsumed_seal, 1u) << "namespace A's cursor is inside its build's epoch";
-    EXPECT_EQ(result.retained_hold, 1u) << "namespace B is held";
+    GcRoundWorkBudget budget;
+    budget.max_sweep_namespaces = 1;
+    const ManifestSweepResult result
+        = sweepManifestCursorPageForTest(*store, "", /*list_budget*/100, /*delete_budget*/10, &budget);
+
+    EXPECT_EQ(result.deleted, 1u) << "namespace A's older build";
+    EXPECT_EQ(result.retained_unconsumed_seal, 1u) << "namespace A's build of the cursor's epoch";
+    EXPECT_EQ(result.retained_before_view, 1u) << "namespace B is held";
+    EXPECT_EQ(result.retained_work_budget, 1u) << "namespace C got no view";
+    EXPECT_EQ(result.retained_hold, 0u);
     EXPECT_EQ(result.retained_no_coverage, 0u);
     EXPECT_EQ(result.retained_tail_removal, 0u);
-    EXPECT_GE(result.skipped, 2u) << "both retentions are also ordinary skips";
+    EXPECT_EQ(result.skipped, 3u) << "every retention is also an ordinary skip";
+    EXPECT_EQ(budget.sweep_namespaces_used, 1u) << "namespace B was refused before it could spend the budget";
 
     /// The rollup an operator reads. The two classes tie at one each and the tie resolves by enum
     /// order, which is what keeps an unchanged pool reporting an unchanged verdict pass after pass.
     const auto top = result.topRetainReason();
     EXPECT_EQ(top.second, 1u);
-    EXPECT_EQ(top.first, SweepRetainClass::Hold);
+    EXPECT_EQ(top.first, SweepRetainClass::UnconsumedSeal);
     EXPECT_EQ(String{sweepRetainClassName(SweepRetainClass::UnconsumedSeal)}, "unconsumed_seal");
 
     /// A page with no candidates reports nothing: the counters carry the premise's own refusals, not
@@ -610,7 +645,9 @@ TEST(CASSweepDeletionPremise, RecoveryWorkBudgetRetainsAndConvergesWithoutWedgin
     constexpr int kTailSize = 200;
     for (int i = 0; i < kTailSize; ++i)
         publishCommittedTransition(*backend, layout, ns, "tail" + std::to_string(i), std::nullopt, ref(2000 + i, 1));
-    seedFoldCursorForTest(*backend, layout, ns, RefTxnId{kBuildEpoch, 1});
+    /// A cursor in the next epoch lets the candidates pass the `UnconsumedSeal` check, so the page starts the owner
+    /// recovery, which runs out of budget before the cursor is ever resolved.
+    seedFoldCursorForTest(*backend, layout, ns, RefTxnId{kBuildEpoch + 1, 1});
 
     uint64_t total_retained_work_budget = 0;
     uint64_t total_skipped = 0;
@@ -831,6 +868,78 @@ TEST(CASSweepDeletionPremise, NamespaceWorkBudgetCapsDistinctViewsPerPage)
         if ((*survive_op).head(layout.manifestKey(ManifestId{p.first, p.second}), Retry::once()).has_value())
             ++surviving;
     EXPECT_EQ(surviving, 1u) << "exactly one candidate remains -- the one whose namespace had no budget left";
+}
+
+/// The namespace budget is charged where a view is built. A first namespace whose keys are all refused
+/// before the view takes no slot, so the second namespace gets the only view and its orphan is deleted.
+TEST(CASSweepDeletionPremise, NamespaceRefusedBeforeTheViewSpendsNoBudget)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = openPoolForTest(backend);
+    const Layout & layout = store->layout();
+
+    const RootNamespace ns_a{"00/aa@cas@"};
+    const RootNamespace ns_b{"00/bb@cas@"};
+    casAdmitRecoverableEntry(*backend, layout, ns_a);
+    casAdmitRecoverableEntry(*backend, layout, ns_b);
+    writeManifestRaw(*backend, layout, ns_a, ref(5, 0xA1), {blobEntryFor("a", DB::UInt128(1))});
+    writeManifestRaw(*backend, layout, ns_b, ref(5, 0xB1), {blobEntryFor("b", DB::UInt128(2))});
+    /// A's cursor is inside the build's epoch, so the `UnconsumedSeal` check refuses its key before any view.
+    seedCursorAt(*backend, layout, ns_a, RefTxnId{kBuildEpoch, 3});
+    seedCursorAt(*backend, layout, ns_b, RefTxnId{kBuildEpoch + 1, 1});
+    setWatermarkMinActive(*backend, layout, kServerRoot, kBuildEpoch, /*min_active_build_sequence*/6);
+
+    GcRoundWorkBudget budget;
+    budget.max_sweep_namespaces = 1;
+    const ManifestSweepResult result
+        = sweepManifestCursorPageForTest(*store, "", /*list_budget*/100, /*delete_budget*/10, &budget);
+
+    EXPECT_EQ(result.retained_before_view, 1u);
+    EXPECT_EQ(result.retained_work_budget, 0u);
+    EXPECT_EQ(result.deleted, 1u) << "namespace B got the page's only view";
+    EXPECT_EQ(budget.sweep_namespaces_used, 1u);
+    OperationForTest op(*backend);
+    EXPECT_TRUE((*op).head(layout.manifestKey(ManifestId{ns_a, ref(5, 0xA1)}), Retry::once()).has_value());
+    EXPECT_FALSE((*op).head(layout.manifestKey(ManifestId{ns_b, ref(5, 0xB1)}), Retry::once()).has_value());
+}
+
+/// An uncatalogued namespace has no premise and no view, and is charged the namespace budget at its first
+/// key, as before: ahead of a catalogued namespace it takes the slot, and behind one it finds none.
+TEST(CASSweepDeletionPremise, UncataloguedNamespaceIsChargedTheBudgetAtItsFirstKey)
+{
+    const RootNamespace catalogued{"00/bb@cas@"};
+    const auto run = [&](const RootNamespace & uncatalogued)
+    {
+        auto backend = std::make_shared<InMemoryBackend>();
+        auto store = openPoolForTest(backend);
+        const Layout & layout = store->layout();
+        casAdmitRecoverableEntry(*backend, layout, catalogued);
+        writeManifestRaw(*backend, layout, catalogued, ref(5, 0xB1), {blobEntryFor("b", DB::UInt128(2))});
+        seedCursorAt(*backend, layout, catalogued, RefTxnId{kBuildEpoch + 1, 1});
+        writeManifestRaw(*backend, layout, uncatalogued, ref(5, 0xC1), {blobEntryFor("c", DB::UInt128(3))});
+        setWatermarkMinActive(*backend, layout, kServerRoot, kBuildEpoch, /*min_active_build_sequence*/6);
+
+        GcRoundWorkBudget budget;
+        budget.max_sweep_namespaces = 1;
+        const ManifestSweepResult result
+            = sweepManifestCursorPageForTest(*store, "", /*list_budget*/100, /*delete_budget*/10, &budget);
+        EXPECT_EQ(budget.sweep_namespaces_used, 1u);
+        EXPECT_EQ(result.retained_before_view, 0u);
+        EXPECT_EQ(result.retained_work_budget, 1u);
+        EXPECT_EQ(result.deleted, 1u);
+        OperationForTest op(*backend);
+        return std::pair{
+            (*op).head(layout.manifestKey(ManifestId{uncatalogued, ref(5, 0xC1)}), Retry::once()).has_value(),
+            (*op).head(layout.manifestKey(ManifestId{catalogued, ref(5, 0xB1)}), Retry::once()).has_value()};
+    };
+
+    const auto [first_uncatalogued_kept, first_catalogued_kept] = run(RootNamespace{"00/aa@cas@"});
+    EXPECT_FALSE(first_uncatalogued_kept) << "the uncatalogued namespace listed first takes the slot and is decided";
+    EXPECT_TRUE(first_catalogued_kept) << "the catalogued namespace finds the budget spent";
+
+    const auto [second_uncatalogued_kept, second_catalogued_kept] = run(RootNamespace{"00/cc@cas@"});
+    EXPECT_TRUE(second_uncatalogued_kept) << "the uncatalogued namespace listed after the budget is spent is retained";
+    EXPECT_FALSE(second_catalogued_kept);
 }
 
 namespace
