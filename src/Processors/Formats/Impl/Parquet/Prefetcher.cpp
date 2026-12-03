@@ -327,7 +327,7 @@ static std::optional<size_t> lastCrossedBoundary(
 }
 
 bool Prefetcher::shouldCutForAlignment(
-    const std::vector<RangeState> & ranges, size_t earlier_idx, size_t earlier_start, size_t earlier_end,
+    const std::vector<RangeState> & ranges, const AlignmentInitialRange & initial, size_t earlier_idx, size_t earlier_start, size_t earlier_end,
     size_t later_start, size_t later_end, bool * skipped_small, AlignmentDecisions & decisions) const
 {
     chassert(read_alignment_stride > 0);
@@ -355,7 +355,7 @@ bool Prefetcher::shouldCutForAlignment(
     if (read_alignment_min_bytes <= read_alignment_stride)
     {
         const size_t lower_bound = part_end >= read_alignment_min_bytes ? part_end - read_alignment_min_bytes : 0;
-        const size_t piece_start = alignmentPieceStart(ranges, earlier_idx, earlier_start, earlier_end, lower_bound, decisions);
+        const size_t piece_start = alignmentPieceStart(ranges, initial, earlier_idx, earlier_start, earlier_end, lower_bound, decisions);
         small = std::min(read_alignment_stride, part_end - piece_start) < read_alignment_min_bytes;
     }
     if (small)
@@ -368,7 +368,7 @@ bool Prefetcher::shouldCutForAlignment(
 }
 
 size_t Prefetcher::alignmentPieceStart(
-    const std::vector<RangeState> & ranges, size_t idx, size_t start, size_t end, size_t lower_bound,
+    const std::vector<RangeState> & ranges, const AlignmentInitialRange & initial, size_t idx, size_t start, size_t end, size_t lower_bound,
     AlignmentDecisions & decisions) const
 {
     /// Walk to the left over the ranges that the scan in pickRangesAndCreateTaskIfNotExists would join into one
@@ -407,12 +407,16 @@ size_t Prefetcher::alignmentPieceStart(
         /// would make the piece longer than the task that is left before the boundary, and the guard would let
         /// a cut leave a part smaller than read_alignment_min_bytes.
         const RangeState & earlier = ranges[earlier_idx];
+        /// The initial range is read with its subrange, see AlignmentInitialRange.
+        const bool is_initial = earlier_idx == initial.idx;
+        const size_t earlier_start = is_initial ? initial.start : earlier.start;
+        const size_t earlier_end = is_initial ? initial.end : earlier.end;
         if (!earlier.request->allow_incidental_read.load(std::memory_order_relaxed)
-            || earlier.end + min_bytes_for_seek <= piece_start
-            || earlier.start + bytes_per_read_task <= start)
+            || earlier_end + min_bytes_for_seek <= piece_start
+            || earlier_start + bytes_per_read_task <= start)
             return piece_start;
 
-        const auto crossed_boundary = lastCrossedBoundary(read_alignment_stride, earlier.start, earlier.end, later_start, later_end);
+        const auto crossed_boundary = lastCrossedBoundary(read_alignment_stride, earlier_start, earlier_end, later_start, later_end);
 
         bool cut = false;
         if (crossed_boundary)
@@ -422,7 +426,7 @@ size_t Prefetcher::alignmentPieceStart(
             if (it == decisions.end())
             {
                 cut = shouldCutForAlignment(
-                    ranges, earlier_idx, earlier.start, earlier.end, later_start, later_end, /*skipped_small=*/ nullptr, decisions);
+                    ranges, initial, earlier_idx, earlier_start, earlier_end, later_start, later_end, /*skipped_small=*/ nullptr, decisions);
                 decisions.emplace(key, cut);
             }
             else
@@ -431,10 +435,10 @@ size_t Prefetcher::alignmentPieceStart(
         if (cut)
             return piece_start;
 
-        piece_start = std::min(piece_start, earlier.start);
+        piece_start = std::min(piece_start, earlier_start);
         later_idx = earlier_idx;
-        later_start = earlier.start;
-        later_end = earlier.end;
+        later_start = earlier_start;
+        later_end = earlier_end;
     }
     return piece_start;
 }
@@ -498,12 +502,14 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
     bool part_boundary_constrained = false;
     bool skipped_small = false;
     AlignmentDecisions alignment_decisions;
+    /// Taken before the scans change start_offset and end_offset.
+    const AlignmentInitialRange alignment_initial{range_idx, start_offset, end_offset};
 
     auto shouldCutBetween = [&](size_t earlier_idx, size_t earlier_start, size_t earlier_end, size_t later_start, size_t later_end)
     {
         if (!alignment_active)
             return false;
-        if (!shouldCutForAlignment(ranges, earlier_idx, earlier_start, earlier_end, later_start, later_end, &skipped_small, alignment_decisions))
+        if (!shouldCutForAlignment(ranges, alignment_initial, earlier_idx, earlier_start, earlier_end, later_start, later_end, &skipped_small, alignment_decisions))
             return false;
         part_boundary_constrained = true;
         return true;

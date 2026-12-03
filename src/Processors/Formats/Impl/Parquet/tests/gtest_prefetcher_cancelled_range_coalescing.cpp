@@ -104,4 +104,42 @@ TEST(ParquetPrefetcher, ScanToTheRightStopsAtGapAfterCancelledRange)
     EXPECT_EQ(reads[1], (std::pair<size_t, size_t>{2000, 100}));
 }
 
+/// A read of a split range is measured from the subrange it reads, not from the whole range it was split from. The
+/// parent is shorter than `min_bytes_for_seek`, so it is split without being cut. The subrange is the last 124 KiB of it,
+/// so the 892 KiB before the boundary at 8192 KiB are below the minimum of the anti-fragmentation guard, and the ranges
+/// after the parent must be read together with it, as they are when the same subrange is requested as a plain range.
+TEST(ParquetPrefetcher, SplitParentIsMeasuredFromSubrange)
+{
+    ReadOptions options;
+    options.min_bytes_for_seek = 4096 * KiB;
+    options.bytes_per_read_task = 16384 * KiB;
+    options.format.parquet.read_alignment_bytes = 8192 * KiB;
+    options.format.parquet.read_alignment_min_bytes = 1024 * KiB;
+
+    RecordingFile file(16384 * KiB);
+    MemoryUsageDiff diff(ReadStage::ColumnData);
+    {
+        Prefetcher prefetcher;
+        prefetcher.init(&file, options, /*parser_shared_resources_=*/ nullptr);
+
+        PrefetchHandle parent = prefetcher.registerRange(6656 * KiB, 768 * KiB, /*likely_to_be_used=*/ true);
+        PrefetchHandle first = prefetcher.registerRange(7800 * KiB, 904 * KiB, /*likely_to_be_used=*/ true);
+        PrefetchHandle second = prefetcher.registerRange(8704 * KiB, 512 * KiB, /*likely_to_be_used=*/ true);
+        prefetcher.finalizeRanges();
+
+        auto children = prefetcher.splitRange(std::move(parent), {{7300 * KiB, 124 * KiB}}, /*likely_to_be_used=*/ false);
+        ASSERT_EQ(children.size(), 1u);
+        EXPECT_EQ(prefetcher.getRangeData(children[0]).size(), 124 * KiB);
+
+        children[0].reset(&diff);
+        first.reset(&diff);
+        second.reset(&diff);
+    }
+    diff.finalized = true;
+
+    const auto reads = file.getReads();
+    ASSERT_EQ(reads.size(), 1u);
+    EXPECT_EQ(reads[0], (std::pair<size_t, size_t>{7300 * KiB, 1916 * KiB}));
+}
+
 #endif

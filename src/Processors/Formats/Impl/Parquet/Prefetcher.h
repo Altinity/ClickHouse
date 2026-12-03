@@ -227,15 +227,23 @@ private:
     /// task is smaller than its RangeState).
     using AlignmentDecisionKey = std::tuple<size_t, size_t, size_t>;
     using AlignmentDecisions = std::map<AlignmentDecisionKey, bool>;
+    /// The range that starts the task, with the extents it is read with: the subrange when splitting, which is
+    /// smaller than its RangeState. The read alignment has to measure the initial range with these extents.
+    struct AlignmentInitialRange
+    {
+        size_t idx;
+        size_t start;
+        size_t end;
+    };
     /// Whether the task has to be cut between a pair of neighbouring ranges, see
     /// pickRangesAndCreateTaskIfNotExists. `ranges` is the sorted range set, `earlier_idx` is the index of the
     /// earlier range of the pair. The extents of the pair are passed explicitly, because the range that starts
     /// a splitting task is smaller than its RangeState.
-    bool shouldCutForAlignment(const std::vector<RangeState> & ranges, size_t earlier_idx, size_t earlier_start, size_t earlier_end, size_t later_start, size_t later_end, bool * skipped_small, AlignmentDecisions & decisions) const;
+    bool shouldCutForAlignment(const std::vector<RangeState> & ranges, const AlignmentInitialRange & initial, size_t earlier_idx, size_t earlier_start, size_t earlier_end, size_t later_start, size_t later_end, bool * skipped_small, AlignmentDecisions & decisions) const;
     /// The start of the piece of neighbouring ranges that ends with the range `idx` and that would be one read
     /// if the pair after it was cut. The walk stops as soon as the start is at or before `lower_bound`, or when it
     /// meets a pair that is cut, or a range beyond the limit on the size of a task (see alignmentPieceStart in the .cpp).
-    size_t alignmentPieceStart(const std::vector<RangeState> & ranges, size_t idx, size_t start, size_t end, size_t lower_bound, AlignmentDecisions & decisions) const;
+    size_t alignmentPieceStart(const std::vector<RangeState> & ranges, const AlignmentInitialRange & initial, size_t idx, size_t start, size_t end, size_t lower_bound, AlignmentDecisions & decisions) const;
     static void decreaseTaskRefcount(Task * task, size_t amount);
     void scheduleTask(Task * task);
     Task::State runTask(Task * task);
