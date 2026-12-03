@@ -1,6 +1,7 @@
 #include <Interpreters/Context_fwd.h>
 
 #include <Common/HTTPHeaderFilter.h>
+#include <Common/parseRemoteDescription.h>
 #include <Core/QueryProcessingStage.h>
 #include <Core/Settings.h>
 
@@ -40,6 +41,7 @@ namespace ErrorCodes
 
 namespace Setting
 {
+    extern const SettingsBool enable_url_encoding;
     extern const SettingsUInt64 glob_expansion_max_elements;
     extern const SettingsBool use_hive_partitioning;
 }
@@ -145,13 +147,26 @@ public:
         const ContextPtr & context)
         : iterator(uri, max_addresses, predicate, virtual_columns, hive_partition_columns_to_read_from_file_path, context) {}
 
+<<<<<<< HEAD
     ~UrlTaskIterator() override = default;
 
     ClusterFunctionReadTaskResponsePtr operator()(size_t /* number_of_current_replica */) const override
+=======
+    auto next_callback = [iter = std::move(iterator), context](size_t) mutable -> ClusterFunctionReadTaskResponsePtr
+>>>>>>> v26.3.77.6-lts
     {
         auto url = iterator.next();
         if (url.empty())
             return std::make_shared<ClusterFunctionReadTaskResponse>();
+
+        /// The workers check the credentials under their own configuration, which can differ from this one.
+        const auto & settings = context->getSettingsRef();
+        for (const auto & option : parseRemoteDescription(url, 0, url.size(), '|', settings[Setting::glob_expansion_max_elements]))
+        {
+            Poco::Net::HTTPBasicCredentials credentials;
+            StorageURLSource::setCredentials(credentials, Poco::URI(option, settings[Setting::enable_url_encoding]), context->getHTTPHeaderFilter());
+        }
+
         return std::make_shared<ClusterFunctionReadTaskResponse>(std::move(url));
     }
 

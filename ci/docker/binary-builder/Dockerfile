@@ -19,6 +19,7 @@ COPY --from=altinityinfra/cctools:c0aae9395f33405b6e2b \
   /etc/ssl/
 
 RUN apt-get update \
+<<<<<<< HEAD
     && apt-get install software-properties-common --yes --no-install-recommends --verbose-versions
 
 RUN add-apt-repository ppa:ubuntu-toolchain-r/test --yes \
@@ -26,6 +27,8 @@ RUN add-apt-repository ppa:ubuntu-toolchain-r/test --yes \
     && apt-get remove --yes clang-tools-${LLVM_VERSION} || true \
     && apt-get install --yes \
         clang-tools-${LLVM_VERSION} \
+=======
+>>>>>>> v26.3.77.6-lts
     && apt-get install --yes \
         binutils-dev \
         build-essential \

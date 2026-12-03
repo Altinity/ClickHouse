@@ -11,6 +11,7 @@
 namespace DB
 {
 
+struct Map;
 class Block;
 class Chunk;
 class NamesAndTypesList;
@@ -140,9 +141,14 @@ struct VirtualsForFileLikeStorage
     const String * etag { nullptr };
     const std::map<String, String> * tags { nullptr };
     std::optional<UInt64> data_lake_snapshot_version { std::nullopt };
+<<<<<<< HEAD
     /// Original file path as stored in Iceberg metadata (before resolution to storage path).
     /// Used by Iceberg position deletes to reference data files in the metadata path format.
     const String * iceberg_metadata_file_path { nullptr };
+=======
+    /// The HTTP response headers of the read: the value of the `_headers` virtual column of the storages which read over HTTP.
+    const Map * http_response_headers { nullptr };
+>>>>>>> v26.3.77.6-lts
 };
 
 void addRequestedFileLikeStorageVirtualsToChunk(
