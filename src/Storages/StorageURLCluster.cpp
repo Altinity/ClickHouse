@@ -144,9 +144,9 @@ public:
         const ActionsDAG::Node * predicate,
         const NamesAndTypesList & virtual_columns,
         const NamesAndTypesList & hive_partition_columns_to_read_from_file_path,
-        const ContextPtr & context)
-        : iterator(uri, max_addresses, predicate, virtual_columns, hive_partition_columns_to_read_from_file_path, context)
-        , context(context) {}
+        const ContextPtr & context_)
+        : iterator(uri, max_addresses, predicate, virtual_columns, hive_partition_columns_to_read_from_file_path, context_)
+        , context(context_) {}
 
     ~UrlTaskIterator() override = default;
 
