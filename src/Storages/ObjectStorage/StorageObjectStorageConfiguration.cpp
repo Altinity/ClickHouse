@@ -106,14 +106,10 @@ void StorageObjectStorageConfiguration::initialize(
     if (!disk_name.empty())
         fromDisk(disk_name, engine_args, local_context, with_table_structure);
     else if (auto named_collection = tryGetNamedCollectionWithOverrides(engine_args, local_context, true, nullptr, table_id))
-<<<<<<< HEAD
-        fromNamedCollection(*named_collection, local_context);
-=======
     {
-        configuration_to_initialize.fromNamedCollection(*named_collection, local_context);
-        configuration_to_initialize.initialized_from_named_collection = true;
+        fromNamedCollection(*named_collection, local_context);
+        initialized_from_named_collection = true;
     }
->>>>>>> v26.3.77.6-lts
     else
         fromAST(engine_args, local_context, with_table_structure);
 
