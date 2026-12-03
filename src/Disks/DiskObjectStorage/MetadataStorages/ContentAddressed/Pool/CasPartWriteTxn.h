@@ -199,6 +199,9 @@ public:
     /// Test-only: runs in `promote` after its liveness checks and before its append. Set before `promote`.
     void setPromoteBeforeAppendHookForTest(std::function<void()> hook) { promote_before_append_hook_for_test = std::move(hook); }
 
+    /// Test-only: runs in `precommitAdd` after its liveness check and before its append. Set before `precommitAdd`.
+    void setPrecommitBeforeAppendHookForTest(std::function<void()> hook) { precommit_before_append_hook_for_test = std::move(hook); }
+
     /// Test-only DEEP snapshot of this build's recorded deps, keyed by `BlobRef`. A plain copy of the
     /// private `deps` map -- lets a test assert the whole build is byte-for-byte untouched after a
     /// rejected or aborted merge, rather than probing one ref at a time via `dependencyProof`.
@@ -331,6 +334,19 @@ public:
     enum class PrecommitState : uint8_t { NotAttempted, Uncertain, Durable, Settled };
     PrecommitState precommitState() const { return precommit_state; }
 
+    /// Test-only: the recorded precommit intent, the fields `precommitAdd` restores on a refusal.
+    struct PrecommitIntentForTest
+    {
+        RootNamespace target_ns;
+        String final_ref;
+        ManifestRef manifest;
+        PrecommitState state;
+    };
+    PrecommitIntentForTest precommitIntentForTest() const
+    {
+        return {precommit_target_ns, precommit_final_ref, precommit_manifest, precommit_state};
+    }
+
     /// Lifecycle of THIS build's promote (precommit -> committed) append, recorded for the same reason
     /// and in the same way as `precommitState`: a promote whose append threw may still have COMMITTED
     /// the ref. The distinction is load-bearing one layer up -- the interserver relink maps a promote
@@ -422,6 +438,8 @@ private:
     std::function<void(size_t)> adoption_hook_for_test;
     /// Backing state for `setPromoteBeforeAppendHookForTest`; empty in production.
     std::function<void()> promote_before_append_hook_for_test;
+    /// Backing state for `setPrecommitBeforeAppendHookForTest`; empty in production.
+    std::function<void()> precommit_before_append_hook_for_test;
 };
 
 }
