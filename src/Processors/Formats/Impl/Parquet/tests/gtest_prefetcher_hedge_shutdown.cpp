@@ -682,4 +682,141 @@ TEST(ParquetPrefetcher, RefusedHedgeIsStartedByALaterConsumer)
     test_thread.join();
 }
 
+namespace
+{
+
+/// A remote file whose primary read is stalled before its first byte until it is released, and whose hedge delivers the
+/// data at once. When the primary read is released, its first byte arrives, and the progress callback tells whether the
+/// read is to stop.
+class LateFirstByteFile : public SeekableReadBuffer, public WithFileSize
+{
+public:
+    explicit LateFirstByteFile(size_t size_) : SeekableReadBuffer(nullptr, 0), size(size_) {}
+
+    bool nextImpl() override { return false; }
+    off_t seek(off_t off, int) override { return off; }
+    off_t getPosition() override { return 0; }
+    std::optional<size_t> tryGetFileSize() override { return size; }
+    bool supportsReadAt() override { return true; }
+
+    size_t readBigAt(char * to, size_t n, size_t /*offset*/, const std::function<bool(size_t)> & progress_callback) const override
+    {
+        if (calls.fetch_add(1) == 0)
+        {
+            primary_started.set_value();
+            primary_release.get_future().wait();
+            /// The first byte arrives.
+            primary_cancelled = progress_callback && progress_callback(1);
+            primary_finished.set_value();
+            if (primary_cancelled)
+                return 1;
+            memset(to, 'p', n);
+            return n;
+        }
+
+        /// The hedge.
+        memset(to, 'x', n);
+        return n;
+    }
+
+    const size_t size;
+    mutable std::atomic<size_t> calls{0};
+    mutable std::promise<void> primary_started;
+    mutable std::promise<void> primary_release;
+    mutable std::promise<void> primary_finished;
+    mutable std::atomic<bool> primary_cancelled{false};
+};
+
+}
+
+/// The read that has lost is not left to finish: when a hedge has delivered the data, the primary read, which gets
+/// its first byte only now, is told to stop. (Before its first byte it has no progress step, so nothing can stop it.)
+TEST(ParquetPrefetcher, PrimaryIsCancelledOnceTheHedgeHasWon)
+{
+    std::thread test_thread([]
+    {
+        ThreadStatus thread_status;
+        auto thread_group = std::make_shared<ThreadGroup>(getContext().context, 0);
+
+        ThreadPool pool(
+            CurrentMetrics::LocalThread, CurrentMetrics::LocalThreadActive, CurrentMetrics::LocalThreadScheduled,
+            /*max_threads=*/ 4, /*max_free_threads=*/ 4, /*queue_size=*/ 100);
+
+        Settings settings;
+        auto shared_resources = std::make_shared<FormatParserSharedResources>(settings, 1);
+        shared_resources->io_runner.initThreadPool(pool, 4, ThreadName::PARQUET_PREFETCH, thread_group);
+        auto ext = std::make_shared<SharedResourcesExt>();
+        shared_resources->opaque = ext;
+
+        ReadOptions options;
+        options.format.parquet.hedged_read_ttfb_threshold_ms = 1;
+        options.format.parquet.hedged_read_max_bytes = 0;
+        options.format.parquet.hedged_read_max_inflight = 4;
+
+        LateFirstByteFile file(1000);
+        auto primary_started = file.primary_started.get_future();
+        auto primary_finished = file.primary_finished.get_future();
+
+        MemoryUsageDiff diff(ReadStage::ColumnData);
+        {
+            Prefetcher prefetcher;
+            prefetcher.init(&file, options, shared_resources);
+            PrefetchHandle handle = prefetcher.registerRange(0, 100, /*likely_to_be_used=*/ true);
+            prefetcher.finalizeRanges();
+            prefetcher.startPrefetch({&handle}, &diff);
+
+            /// Declared before `SCOPE_EXIT`, so that the thread is joined before these are destroyed.
+            std::atomic<bool> primary_released{false};
+            std::atomic<bool> consumer_got_exception{false};
+            std::atomic<char> consumer_first_byte{0};
+            std::promise<void> consumer_returned;
+            auto consumer_returned_future = consumer_returned.get_future();
+            std::thread consumer;
+
+            /// See `HedgeIsCancelledByShutdown`: a failed assertion must not leave the primary read parked.
+            SCOPE_EXIT({
+                if (!primary_released.exchange(true))
+                    file.primary_release.set_value();
+                if (consumer.joinable())
+                    consumer.join();
+                prefetcher.shutdownTasks();
+            });
+
+            ASSERT_EQ(primary_started.wait_for(std::chrono::seconds(60)), std::future_status::ready);
+
+            /// The consumer waits for the threshold, starts the hedge, and gets its data while the primary read is
+            /// still stalled.
+            consumer = std::thread([&]
+            {
+                try
+                {
+                    auto data = prefetcher.getRangeData(handle);
+                    consumer_first_byte = data.empty() ? 0 : data[0];
+                }
+                catch (...)
+                {
+                    consumer_got_exception = true;
+                }
+                consumer_returned.set_value();
+            });
+            ASSERT_EQ(consumer_returned_future.wait_for(std::chrono::seconds(60)), std::future_status::ready);
+            EXPECT_FALSE(consumer_got_exception);
+            EXPECT_EQ(consumer_first_byte.load(), 'x');
+
+            /// The first byte of the primary read arrives: the read must be told to stop.
+            if (!primary_released.exchange(true))
+                file.primary_release.set_value();
+            ASSERT_EQ(primary_finished.wait_for(std::chrono::seconds(60)), std::future_status::ready);
+            EXPECT_TRUE(file.primary_cancelled) << "The primary read was not told to stop after the hedge had delivered the data";
+
+            /// The consumers still get the data of the hedge, whatever the end of the primary read is.
+            EXPECT_EQ(prefetcher.getRangeData(handle)[0], 'x');
+
+            handle.reset(&diff);
+        }
+        diff.finalized = true;
+    });
+    test_thread.join();
+}
+
 #endif

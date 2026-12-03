@@ -779,8 +779,11 @@ Prefetcher::Task::State Prefetcher::runTask(Task * task, bool in_io_thread)
             task->buf.resize(task->length);
             /// First-byte signal for TTFB-triggered hedging: the underlying read reports the first byte as
             /// soon as it arrives (readers that don't report progress leave it to the end of the read).
-            /// notify() is idempotent, so firing on every progress step is fine. The return value is a
-            /// cancel flag, and this read must run to completion.
+            /// notify() is idempotent, so firing on every progress step is fine.
+            /// The return value is a cancel flag: once a hedge has delivered the data, nobody needs this read, so it
+            /// stops at its next progress step (it is over with an exception then, which nobody sees: the consumers
+            /// use the hedge, and `Succeeded` is final). A read that is stalled before its first byte has no
+            /// progress step, and runs until the request ends.
             /// Only a read that can be hedged needs it. For the others it would be a cost for nothing: a
             /// reader that gets a callback splits off the first byte as a read of its own.
             std::function<bool(size_t)> progress_callback;
@@ -803,7 +806,7 @@ Prefetcher::Task::State Prefetcher::runTask(Task * task, bool in_io_thread)
                     {
                         task->first_byte.notify();
                     }
-                    return false;
+                    return task->hedge_state.load(std::memory_order_acquire) == Task::HedgeState::Succeeded;
                 };
             }
             readSync(task->buf.data(), task->length, task->offset, progress_callback);
