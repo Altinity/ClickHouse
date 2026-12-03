@@ -4,8 +4,10 @@
 #include <Common/PODArray.h>
 #include <Processors/Formats/Impl/Parquet/ReadCommon.h>
 
+#include <map>
 #include <optional>
 #include <span>
+#include <tuple>
 
 namespace DB
 {
@@ -219,11 +221,17 @@ private:
     /// the earlier range of a pair of neighbouring ranges. The extents of the pair are passed explicitly,
     /// because the range that starts a splitting task is smaller than its RangeState.
     /// Whether the task has to be cut between the pair, see pickRangesAndCreateTaskIfNotExists.
-    bool shouldCutForAlignment(const std::vector<RangeState> & ranges, size_t earlier_idx, size_t earlier_start, size_t earlier_end, size_t later_start, size_t later_end, bool * skipped_small) const;
+    /// The results of shouldCutForAlignment for the pairs met by the walks in alignmentPieceStart, during one
+    /// pickRangesAndCreateTaskIfNotExists. The key is the earlier range and the extent of the later one
+    /// (the extent of the later one is not always its RangeState, see above).
+    using AlignmentDecisionKey = std::tuple<size_t, size_t, size_t>;
+    using AlignmentDecisions = std::map<AlignmentDecisionKey, bool>;
+    bool shouldCutForAlignment(const std::vector<RangeState> & ranges, size_t earlier_idx, size_t earlier_start, size_t earlier_end, size_t later_start, size_t later_end, bool * skipped_small, AlignmentDecisions & decisions) const;
     /// The start of the piece of neighbouring ranges that ends with the range `idx` and that would be one read
     /// if the pair after it was cut. The walk stops as soon as the start is at or before `lower_bound`, or when it
-    /// meets a pair that crosses `last_boundary`, the boundary of the pair that is being decided.
-    size_t alignmentPieceStart(const std::vector<RangeState> & ranges, size_t idx, size_t start, size_t end, size_t last_boundary, size_t lower_bound) const;
+    /// meets a pair that is cut, or that crosses `last_boundary`, the boundary of the pair that is being decided,
+    /// with its earlier range reaching it.
+    size_t alignmentPieceStart(const std::vector<RangeState> & ranges, size_t idx, size_t start, size_t end, size_t last_boundary, size_t lower_bound, AlignmentDecisions & decisions) const;
     static void decreaseTaskRefcount(Task * task, size_t amount);
     void scheduleTask(Task * task);
     Task::State runTask(Task * task);

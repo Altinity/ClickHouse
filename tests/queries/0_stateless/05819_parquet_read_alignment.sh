@@ -48,13 +48,11 @@ run()
     " 2> "${WORKING_DIR}/$1.log"
 }
 
-# Prints: the number of tasks that cover more than one requested range, how many of them cross a multiple of
-# ${STRIDE}, and how many of them contain a multiple of ${STRIDE} (not at the start of the task) with at least $2
-# bytes of the task before it, measured within one window of the grid (the part that the anti-fragmentation
-# guard has to keep from being left as a separate read).
+# Prints: the number of tasks that cover more than one requested range, and how many of them cross a multiple of
+# ${STRIDE}. (The third number is for the checks of the guard, see count_fragments.)
 count_tasks()
 {
-    awk -v stride=${STRIDE} -v min_part="${2:-1}" '
+    awk -v stride=${STRIDE} '
       /ParquetPrefetcher.*Read task: / {
         match($0, /offset=[0-9]+/);  offset = substr($0, RSTART + 7, RLENGTH - 7) + 0;
         match($0, /length=[0-9]+/);  length_ = substr($0, RSTART + 7, RLENGTH - 7) + 0;
@@ -64,19 +62,25 @@ count_tasks()
           multi += 1;
           if (int(offset / stride) != int((offset + length_ - 1) / stride))
             crossing += 1;
-          bad = 0;
-          for (b = (int(offset / stride) + 1) * stride; b < offset + length_; b += stride)
-          {
-            lo = b - stride;
-            if (offset > lo)
-              lo = offset;
-            if (b - lo >= min_part)
-              bad = 1;
-          }
-          violating += bad;
         }
       }
-      END { print multi + 0, crossing + 0, violating + 0 }' "${WORKING_DIR}/$1.log"
+      END { print multi + 0, crossing + 0 }' "${WORKING_DIR}/$1.log"
+}
+
+# Prints the number of tasks that are shorter than $2 bytes and are followed by another task closer than
+# the seek threshold: the fragment that a cut leaves before the next task. (The task that ends the data is
+# followed by the tasks of the metadata far after it.) The anti-fragmentation guard must not leave such a
+# fragment: the cut that does is skipped.
+count_fragments()
+{
+    awk '
+      /ParquetPrefetcher.*Read task: / {
+        match($0, /offset=[0-9]+/);  offset = substr($0, RSTART + 7, RLENGTH - 7) + 0;
+        match($0, /length=[0-9]+/);  length_ = substr($0, RSTART + 7, RLENGTH - 7) + 0;
+        print offset, length_
+      }' "${WORKING_DIR}/$1.log" \
+    | sort -n \
+    | awk -v min_part="$2" 'NR > 1 && $1 >= prev_end && $1 - prev_end < 1048576 && prev_length < min_part { n += 1 } { prev_end = $1 + $2; prev_length = $2 } END { print n + 0 }'
 }
 
 echo "-- read alignment off (default)"
@@ -105,18 +109,23 @@ ${CLICKHOUSE_CLIENT} -q "
 "
 
 # The control: without alignment, coalesced tasks do cross the multiples of the stride, so the check can fail.
-read -r multi crossing violating < <(count_tasks off ${GUARD_MIN})
+read -r multi crossing < <(count_tasks off)
 echo "-- off: coalescing happens and crosses the grid"
-[ "$multi" -gt 0 ] && [ "$crossing" -gt 0 ] && [ "$violating" -gt 0 ] && echo "ok" || echo "fail: multi=$multi crossing=$crossing violating=$violating"
+[ "$multi" -gt 0 ] && [ "$crossing" -gt 0 ] && echo "ok" || echo "fail: multi=$multi crossing=$crossing"
 
-read -r multi crossing violating < <(count_tasks aligned 1)
+read -r multi crossing < <(count_tasks aligned)
 echo "-- aligned: coalescing still happens, no coalesced task crosses the grid"
-[ "$multi" -gt 0 ] && [ "$crossing" -eq 0 ] && [ "$violating" -eq 0 ] && echo "ok" || echo "fail: multi=$multi crossing=$crossing violating=$violating"
+[ "$multi" -gt 0 ] && [ "$crossing" -eq 0 ] && echo "ok" || echo "fail: multi=$multi crossing=$crossing"
 
-# A pair of neighbouring ranges can be a small part of a longer run of ranges that the cut would leave before the
-# boundary: the guard has to measure the whole run, not only the range before the cut.
-read -r multi crossing violating < <(count_tasks guarded ${GUARD_MIN})
-echo "-- guarded: no coalesced task contains a multiple of the stride with a part of at least the minimum before it"
-[ "$multi" -gt 0 ] && [ "$violating" -eq 0 ] && echo "ok" || echo "fail: multi=$multi crossing=$crossing violating=$violating"
+# The control: when every pair is cut, the fragments before the cuts are short.
+echo "-- aligned: the cuts leave fragments shorter than the minimum"
+fragments=$(count_fragments aligned ${GUARD_MIN})
+[ "$fragments" -gt 0 ] && echo "ok" || echo "fail: fragments=$fragments"
+
+# A fragment that a cut leaves may be a run of several neighbouring ranges: the guard has to measure the whole run,
+# not only the range before the cut.
+echo "-- guarded: no cut leaves a fragment shorter than the minimum"
+fragments=$(count_fragments guarded ${GUARD_MIN})
+[ "$fragments" -eq 0 ] && echo "ok" || echo "fail: fragments=$fragments"
 
 rm -rf "${WORKING_DIR}"

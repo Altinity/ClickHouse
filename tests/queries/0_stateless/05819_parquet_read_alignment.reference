@@ -15,5 +15,7 @@ small	1
 ok
 -- aligned: coalescing still happens, no coalesced task crosses the grid
 ok
--- guarded: no coalesced task contains a multiple of the stride with a part of at least the minimum before it
+-- aligned: the cuts leave fragments shorter than the minimum
+ok
+-- guarded: no cut leaves a fragment shorter than the minimum
 ok

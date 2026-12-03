@@ -320,7 +320,7 @@ static std::optional<size_t> lastCrossedBoundary(
 
 bool Prefetcher::shouldCutForAlignment(
     const std::vector<RangeState> & ranges, size_t earlier_idx, size_t earlier_start, size_t earlier_end,
-    size_t later_start, size_t later_end, bool * skipped_small) const
+    size_t later_start, size_t later_end, bool * skipped_small, AlignmentDecisions & decisions) const
 {
     chassert(read_alignment_stride > 0);
 
@@ -331,20 +331,25 @@ bool Prefetcher::shouldCutForAlignment(
     if (read_alignment_min_bytes == 0)
         return true;
 
-    /// The part of a read before a multiple b of the stride is measured within one window of the grid, as
-    /// b - max(start, b - stride). It does not decrease in b, so the last multiple inside the joint span leaves
-    /// the largest part.
+    /// Cutting leaves the piece of neighbouring ranges that ends with the earlier range as a separate read.
+    /// The part of the piece that the guard measures is the part inside one window of the grid, up to the
+    /// boundary or up to the end of the earlier range, whichever comes first: the later range, which may
+    /// span many windows, is not left in the piece, so the bytes after the earlier range do not count. (The
+    /// piece can end after the earlier range if some range before it overlaps it. This is not counted,
+    /// which makes the guard skip the cut more often, never less.) Among the boundaries inside the joint span
+    /// the last one leaves the largest part, because the part does not decrease in the boundary.
     const size_t last_boundary = *crossed_boundary;
+    const size_t part_end = std::min(last_boundary, earlier_end);
 
-    /// Cutting leaves the piece of neighbouring ranges that ends with the earlier range. The piece may be
-    /// longer than the earlier range, so measure it from its start: the part is at least read_alignment_min_bytes
-    /// iff the piece starts at or before last_boundary - read_alignment_min_bytes.
+    /// The piece may be longer than the earlier range, so measure it from its start: the part is at least
+    /// read_alignment_min_bytes iff the piece starts at or before part_end - read_alignment_min_bytes.
     bool small = true;
     if (read_alignment_min_bytes <= read_alignment_stride)
     {
-        const size_t lower_bound = last_boundary >= read_alignment_min_bytes ? last_boundary - read_alignment_min_bytes : 0;
-        const size_t piece_start = alignmentPieceStart(ranges, earlier_idx, earlier_start, earlier_end, last_boundary, lower_bound);
-        small = std::min(read_alignment_stride, last_boundary - piece_start) < read_alignment_min_bytes;
+        const size_t lower_bound = part_end >= read_alignment_min_bytes ? part_end - read_alignment_min_bytes : 0;
+        const size_t piece_start = alignmentPieceStart(
+            ranges, earlier_idx, earlier_start, earlier_end, last_boundary, lower_bound, decisions);
+        small = std::min(read_alignment_stride, part_end - piece_start) < read_alignment_min_bytes;
     }
     if (small)
     {
@@ -356,7 +361,8 @@ bool Prefetcher::shouldCutForAlignment(
 }
 
 size_t Prefetcher::alignmentPieceStart(
-    const std::vector<RangeState> & ranges, size_t idx, size_t start, size_t end, size_t last_boundary, size_t lower_bound) const
+    const std::vector<RangeState> & ranges, size_t idx, size_t start, size_t end, size_t last_boundary, size_t lower_bound,
+    AlignmentDecisions & decisions) const
 {
     /// Walk to the left over the ranges that the scan in pickRangesAndCreateTaskIfNotExists would join into one
     /// task with this one, with the same checks: skip the cancelled ranges, stop at a range that already has a
@@ -365,15 +371,15 @@ size_t Prefetcher::alignmentPieceStart(
     /// the decision for a pair is the same for the scan going left and the scan going right. (The limit on the
     /// size of the task is not applied, because it depends on the range that starts the task.)
     ///
-    /// The pair that is cut or skipped on the way is decided by the recursion into shouldCutForAlignment. When
-    /// that pair crosses the same boundary as the pair being decided, the answer is known without it: if it is
-    /// cut, the piece starts after it, at piece_start, which is still after lower_bound; if it is skipped, its
-    /// own piece is the one that this walk would find, and it is also after lower_bound, because the lower bound
-    /// is the same for the same boundary. In both cases the part is too small, so the walk stops here. Without
-    /// this, ranges that overlap and cross the same boundary (a malformed file) make the recursion exponential
-    /// in their number. A pair that crosses an earlier boundary, at least one stride before last_boundary,
-    /// ends the walk after this recursion: if it is skipped, the piece starts before that boundary, which is at or
-    /// before lower_bound.
+    /// Whether the pair on the way is cut is decided by the recursion into shouldCutForAlignment. Its result
+    /// depends only on the pair, so it is remembered in `decisions` for the whole scan: otherwise ranges that
+    /// overlap (a malformed file) make the recursion exponential in their number.
+    ///
+    /// When that pair crosses the same boundary as the pair being decided, and the earlier range reaches that
+    /// boundary, the answer is known without the recursion: if the pair is cut, the piece starts after it, at
+    /// piece_start; if it is skipped, its own piece is the one that this walk would find, and it measures up to
+    /// the boundary, which is not less than the part measured here. In both cases the part is too small, so
+    /// the walk stops here, with a start that is after lower_bound.
     size_t piece_start = start;
     size_t later_start = start;
     size_t later_end = end;
@@ -398,9 +404,28 @@ size_t Prefetcher::alignmentPieceStart(
         /// a cut leave a part smaller than read_alignment_min_bytes.
         const RangeState & earlier = ranges[earlier_idx];
         if (!earlier.request->allow_incidental_read.load(std::memory_order_relaxed)
-            || earlier.end + min_bytes_for_seek <= piece_start
-            || lastCrossedBoundary(read_alignment_stride, earlier.start, earlier.end, later_start, later_end) == last_boundary
-            || shouldCutForAlignment(ranges, earlier_idx, earlier.start, earlier.end, later_start, later_end, /*skipped_small=*/ nullptr))
+            || earlier.end + min_bytes_for_seek <= piece_start)
+            return piece_start;
+
+        const auto crossed_boundary = lastCrossedBoundary(read_alignment_stride, earlier.start, earlier.end, later_start, later_end);
+        if (crossed_boundary == last_boundary && earlier.end >= last_boundary)
+            return piece_start;
+
+        bool cut = false;
+        if (crossed_boundary)
+        {
+            const AlignmentDecisionKey key{earlier_idx, later_start, later_end};
+            auto it = decisions.find(key);
+            if (it == decisions.end())
+            {
+                cut = shouldCutForAlignment(
+                    ranges, earlier_idx, earlier.start, earlier.end, later_start, later_end, /*skipped_small=*/ nullptr, decisions);
+                decisions.emplace(key, cut);
+            }
+            else
+                cut = it->second;
+        }
+        if (cut)
             return piece_start;
 
         piece_start = std::min(piece_start, earlier.start);
@@ -462,18 +487,20 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
     /// every multiple of the stride lies inside some range, and a rule that looks only at boundaries
     /// between the ranges would never cut.
     ///
-    /// Anti-fragmentation: cutting leaves the piece of neighbouring ranges before a boundary as a separate
-    /// read. If the part of that piece before the last boundary inside the joint span is smaller than
-    /// read_alignment_min_bytes, don't cut, allow the straddle instead. See shouldCutForAlignment.
+    /// Anti-fragmentation: cutting leaves the piece of neighbouring ranges that ends with the earlier range
+    /// as a separate read. If the part of that piece before the last boundary inside the joint span (and before
+    /// the end of the earlier range) is smaller than read_alignment_min_bytes, don't cut, allow the straddle
+    /// instead. See shouldCutForAlignment.
     const bool alignment_active = read_alignment_stride > 0;
     bool part_boundary_constrained = false;
     bool skipped_small = false;
+    AlignmentDecisions alignment_decisions;
 
     auto shouldCutBetween = [&](size_t earlier_idx, size_t earlier_start, size_t earlier_end, size_t later_start, size_t later_end)
     {
         if (!alignment_active)
             return false;
-        if (!shouldCutForAlignment(ranges, earlier_idx, earlier_start, earlier_end, later_start, later_end, &skipped_small))
+        if (!shouldCutForAlignment(ranges, earlier_idx, earlier_start, earlier_end, later_start, later_end, &skipped_small, alignment_decisions))
             return false;
         part_boundary_constrained = true;
         return true;
