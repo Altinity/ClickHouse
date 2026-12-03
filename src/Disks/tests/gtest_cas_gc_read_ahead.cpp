@@ -1020,7 +1020,7 @@ TEST(CASGCReadAhead, FoldIsIdenticalAtConcurrencyOneAndEight)
             {
                 const String & key = entry.first;
                 return key.ends_with("_awaited") || key.ends_with("_unhinted") || key.ends_with("_wait_us")
-                    || key.ends_with("_apply_us") || key == "cursor_resolve_us";
+                    || key.ends_with("_apply_us") || key.ends_with("_hinted_at_settle") || key == "cursor_resolve_us";
             });
         return rounds;
     };
@@ -2710,6 +2710,31 @@ struct StaleRunOutcome
     bool saw_overlap = false;
 };
 
+/// The condemned and zero rows of the last fold seal, and every intent key.
+void readFoldDecisions(Backend & backend, const Layout & layout, StaleRunOutcome & out)
+{
+    CasRequests requests = openRequestsForTest(backend);
+    CasOperation op = requests.admit();
+    const GcState st = decodeGcState(op.read(layout.gcStateKey(), Retry::once())->bytes);
+    const auto seal_bytes = op.read(layout.foldSealKey(st.snap_generation, st.snap_attempt), Retry::once());
+    ASSERT_TRUE(seal_bytes.has_value());
+    for (const RunRef & run : decodeFoldSeal(seal_bytes->bytes).blob_target_runs)
+    {
+        auto view = openSourceEdgeRun(op, run.key);
+        SourceEdgeRecord rec;
+        while (view.next(rec))
+        {
+            if (rec.marker == RunMarker::Condemned)
+                out.rows.push_back(fmt::format("condemned {} {}:{} pending={} standing={} round={}", layout.blobKey(rec.ref),
+                    rec.token.dialect, rec.token.value, rec.delete_pending, rec.standing, rec.condemn_round));
+            else if (rec.marker == RunMarker::Zero)
+                out.rows.push_back(fmt::format("zero {}", layout.blobKey(rec.ref)));
+        }
+    }
+    op.forEachListedKey(layout.blobIntentsPrefix(), [&](const ListedKey & k) { out.intents.push_back(k.key); return true; },
+                        Retry::standard(), CasOperation::kCasListPageKeys);
+}
+
 /// A baseline round folds both parts; the measured round folds the drop of the part that holds every blob. With
 /// `latch_shard` set, the tail `HEAD`s of that shard must overlap before they answer.
 void runStaleRun(uint64_t concurrency, uint64_t gc_shards, const ShardShape & shape, StaleRunOutcome & out,
@@ -2761,26 +2786,7 @@ void runStaleRun(uint64_t concurrency, uint64_t gc_shards, const ShardShape & sh
     out.fresh_heads = backend->allHeads(blobs.fresh_keys);
     out.saw_overlap = backend->sawOverlap();
 
-    CasRequests requests = openRequestsForTest(backend);
-    CasOperation op = requests.admit();
-    const GcState st = decodeGcState(op.read(layout.gcStateKey(), Retry::once())->bytes);
-    const auto seal_bytes = op.read(layout.foldSealKey(st.snap_generation, st.snap_attempt), Retry::once());
-    ASSERT_TRUE(seal_bytes.has_value());
-    for (const RunRef & run : decodeFoldSeal(seal_bytes->bytes).blob_target_runs)
-    {
-        auto view = openSourceEdgeRun(op, run.key);
-        SourceEdgeRecord rec;
-        while (view.next(rec))
-        {
-            if (rec.marker == RunMarker::Condemned)
-                out.rows.push_back(fmt::format("condemned {} {}:{} pending={} standing={} round={}", layout.blobKey(rec.ref),
-                    rec.token.dialect, rec.token.value, rec.delete_pending, rec.standing, rec.condemn_round));
-            else if (rec.marker == RunMarker::Zero)
-                out.rows.push_back(fmt::format("zero {}", layout.blobKey(rec.ref)));
-        }
-    }
-    op.forEachListedKey(layout.blobIntentsPrefix(), [&](const ListedKey & k) { out.intents.push_back(k.key); return true; },
-                        Retry::standard(), CasOperation::kCasListPageKeys);
+    ASSERT_NO_FATAL_FAILURE(readFoldDecisions(*backend, layout, out));
 }
 
 /// The fold at `gc_io_concurrency` 8 against 1 over the same input: the same condemned rows with the same tokens,
@@ -2867,4 +2873,103 @@ TEST(CASGCReadAhead, PassedCandidateHintsAreDrainedAtEachShardEnd)
     /// The second shard's tail `HEAD`s overlap only if the first shard's leftovers no longer hold the window.
     ASSERT_NO_FATAL_FAILURE(expectSameDecisionsAndTailReadAhead(2, shape, 2 * shape.tail, one, eight, /*latch_shard*/ 1));
     EXPECT_GT(eight.stale_heads, 2 * (kWindowAtEight - 1)) << "the trailing stale runs must be hinted, or the drain is untested";
+}
+
+namespace
+{
+
+constexpr size_t kPendingRows = 2 * kWindowAtEight + 16;
+
+/// Blob payloads by merge position: a fresh candidate first, then pending rows and unmerged candidates alternating,
+/// then a short fresh tail. The first fresh take fills the candidate window with the unmerged ones.
+struct InterleavedBlobs
+{
+    std::vector<String> pending;
+    std::vector<String> shared;
+    std::vector<String> fresh;
+};
+
+InterleavedBlobs mineInterleavedBlobs()
+{
+    constexpr size_t kTail = 4;
+    std::vector<std::pair<BlobRef, String>> sorted;
+    for (size_t i = 0; i < 1 + 2 * kPendingRows + kTail; ++i)
+    {
+        String payload = fmt::format("interleaved-payload-{}", i);
+        sorted.emplace_back(refOfPayload(payload), std::move(payload));
+    }
+    std::sort(sorted.begin(), sorted.end());
+
+    InterleavedBlobs blobs;
+    for (size_t rank = 0; rank < sorted.size(); ++rank)
+    {
+        const bool is_fresh = rank == 0 || rank > 2 * kPendingRows;
+        (is_fresh ? blobs.fresh : rank % 2 ? blobs.pending : blobs.shared).push_back(sorted[rank].second);
+    }
+    return blobs;
+}
+
+struct InterleavedOutcome
+{
+    StaleRunOutcome decisions;
+    uint64_t deleted = 0;
+};
+
+/// Round 1 condemns the pending set; round 2 drops the fresh set and one of two owners of the shared set.
+void runInterleavedRounds(uint64_t concurrency, InterleavedOutcome & out)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto store = Pool::open(backend,
+        PoolConfig{.pool_prefix = "p", .server_root_id = "test", .gc_shards = 1,
+                   .gc_fold_max_defer_rounds = 0, .gc_io_concurrency = concurrency});
+    const InterleavedBlobs blobs = mineInterleavedBlobs();
+    publishBlobs(store, "srv1/pending", "part", blobs.pending);
+    publishBlobs(store, "srv1/fresh", "part", blobs.fresh);
+    publishBlobs(store, "srv1/shared_a", "part", blobs.shared);
+    publishBlobs(store, "srv1/shared_b", "part", blobs.shared);
+    store->renewWatermarkOnce();
+
+    Gc gc(store, kGc);
+    ASSERT_EQ(gc.runRegularRound().condemned, 0u);
+    store->dropRef(RootNamespace{"srv1/pending"}, "part");
+    store->renewWatermarkOnce();
+    ASSERT_EQ(gc.runRegularRound().condemned, blobs.pending.size());
+    store->dropRef(RootNamespace{"srv1/fresh"}, "part");
+    store->dropRef(RootNamespace{"srv1/shared_a"}, "part");
+    store->renewWatermarkOnce();
+
+    gc.setPhaseSink([&](const GcPhaseRecord & rec)
+    {
+        if (rec.phase == "fold_reduce")
+            out.decisions.reduce = rec.metrics;
+    });
+    const RoundReport report = gc.runRegularRound();
+    gc.setPhaseSink({});
+    ASSERT_TRUE(report.acquired_lease);
+    out.decisions.condemned = report.condemned;
+    out.deleted = report.deleted;
+    ASSERT_NO_FATAL_FAILURE(readFoldDecisions(*backend, store->layout(), out.decisions));
+}
+
+}
+
+TEST(CASGCReadAhead, PendingRowsAreHintedWhileUnmergedCandidatesFillTheirOwnWindow)
+{
+    InterleavedOutcome one;
+    InterleavedOutcome eight;
+    ASSERT_NO_FATAL_FAILURE(runInterleavedRounds(1, one));
+    ASSERT_NO_FATAL_FAILURE(runInterleavedRounds(8, eight));
+
+    EXPECT_EQ(eight.decisions.rows, one.decisions.rows);
+    EXPECT_EQ(eight.decisions.intents, one.decisions.intents);
+    EXPECT_EQ(eight.decisions.condemned, one.decisions.condemned);
+    EXPECT_EQ(eight.deleted, one.deleted);
+    EXPECT_EQ(eight.deleted, kPendingRows) << "the pending rows must be deleted in the measured round";
+
+    const std::map<String, UInt64> & reduce = eight.decisions.reduce;
+    EXPECT_EQ(reduce.at("pending_head_takes"), kPendingRows);
+    /// Only the first settled row has no hint ahead of it. The count is decided by window accounting on the round
+    /// thread, so it does not depend on worker timing.
+    EXPECT_LE(reduce.at("pending_head_hinted_at_settle"), 1u);
+    EXPECT_GT(reduce.at("candidate_head_discarded"), 0u) << "unmerged candidates must have been hinted";
 }

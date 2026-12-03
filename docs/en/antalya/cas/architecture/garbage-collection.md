@@ -445,7 +445,7 @@ reads are hinted ahead onto a bounded pool (`cas_gc_io_concurrency`, default 16;
 taken by the walk at exactly the sites, and in exactly the order, of the inline reads, so every
 decision, decode, counter and event stays on the round thread. For the same completed work, the phase's metrics do
 not depend on the setting, except the ones that describe the read-ahead itself: `*_reads_issued`, `*_awaited`,
-`*_wait_us`, `*_apply_us` and the `candidate_head_*` keys other than `candidate_head_takes`. Two more things do: a request a worker performed lands on that worker's
+`*_wait_us`, `*_apply_us`, `*_hinted_at_settle`, and the `candidate_head_*` and `pending_head_*` keys other than their `_takes`. The three kinds of `HEAD` the merge reads ahead (candidates, pending rows, spared rows) each keep a window of their own, so a run of one kind cannot hold the look-ahead of another. Two more things do: a request a worker performed lands on that worker's
 `ProfileEvents`, not the phase row's, and a hinted key the walk never takes is a wasted request: ref logs and
 manifests of later ref logs read ahead of a walk that stops at a hold, at the end of its time slice or at a stop
 request, and a `HEAD` candidate that kept an edge. `CASGCReadAheadHit` and `CASGCReadAheadMiss` are charged to the
@@ -511,7 +511,8 @@ Recomputes the per-shard in-degree snapshot and computes the round's single dest
   shard that stayed a pure carry), `read_ahead_blobs` (blobs held to read row `HEAD`s ahead),
   `suppress_destructive`, `frontier_complete`, `parent_unconfirmed`, `condemned_rows` (rows the round leaves on
   file: `candidate`, `pending` and `standing`), `pending_rows` (`pending` and `standing` rows among them), and the
-  `candidate_head_*` keys: how the `HEAD`s of blobs that reach zero references with no row were served (see
+  `candidate_head_*`, `pending_head_*`, `intent_create*` and `head_discard_wait_us` keys: how the
+  `HEAD`s and intent creates of the merge were served and how long the round thread waited for them (see
   [`system.cas_gc_log`](/operations/system-tables/cas_gc_log))
 
 `suppress_destructive` is true on any recorded anomaly, any hold in the seal about to be made

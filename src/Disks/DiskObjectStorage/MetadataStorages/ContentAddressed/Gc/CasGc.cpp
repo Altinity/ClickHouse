@@ -2580,7 +2580,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
                 ++next_head_hint;
             first_live_hint = next_head_hint;
         }
-        while (next_head_hint < shard_candidates.size() && reads.pendingHeads() < reads.window())
+        while (next_head_hint < shard_candidates.size() && reads.pendingHeads(ReadFamily::CandidateHead) < reads.window())
             reads.hintHead(layout.blobKey(shard_candidates[next_head_hint++]), ReadFamily::CandidateHead);
     };
     const auto discardLiveHeadHints = [&]
@@ -2690,6 +2690,8 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     std::unordered_set<String> spare_head_reserved;
     /// The pending row whose redelete slot the fold has taken and whose `HEAD` it takes next.
     std::optional<String> settling_pending_head;
+    /// Pending rows whose `HEAD` no scan had hinted when the fold settled them.
+    uint64_t pending_heads_hinted_at_settle = 0;
 
     /// The `HEAD` before a pending row's body delete, taken when the merge settles the row. It is sent in the
     /// merge, so after the round's cut and before the row's run is written. A failed `HEAD` fails the round before
@@ -2701,7 +2703,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         settling_pending_head.reset();
         try
         {
-            return blobHeadOf(ref, reads.takeHead(key));
+            return blobHeadOf(ref, reads.takeHead(key, ReadFamily::PendingHead));
         }
         catch (...)
         {
@@ -2723,7 +2725,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         spare_head_reserved.erase(key);
         try
         {
-            return blobHeadOf(ref, reads.takeHead(key), /*spared*/ true);
+            return blobHeadOf(ref, reads.takeHead(key, ReadFamily::SpareHead), /*spared*/ true);
         }
         catch (...)
         {
@@ -4521,9 +4523,9 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         /// A row the rotation skips this round is carried without its `HEAD`.
         if (!work_budget.redeletes.admits(blobShard(ref, state.gc_shards), ref))
             return true;
-        if (reads.pendingHeads() >= reads.window())
+        if (reads.pendingHeads(ReadFamily::PendingHead) >= reads.window())
             return false;
-        reads.hintHead(key);
+        reads.hintHead(key, ReadFamily::PendingHead);
         pending_head_reserved.insert(key);
         return true;
     };
@@ -4535,9 +4537,9 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         const String key = layout.blobKey(ref);
         if (spare_head_reserved.contains(key))
             return true;
-        if (reads.pendingHeads() >= reads.window())
+        if (reads.pendingHeads(ReadFamily::SpareHead) >= reads.window())
             return false;
-        reads.hintHead(key);
+        reads.hintHead(key, ReadFamily::SpareHead);
         spare_head_reserved.insert(key);
         return true;
     };
@@ -4558,24 +4560,27 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         {
             const String key = layout.blobKey(ref);
             if (pending_head_reserved.erase(key) == 0)
-                reads.hintHead(key);
+            {
+                reads.hintHead(key, ReadFamily::PendingHead);
+                ++pending_heads_hinted_at_settle;
+            }
             settling_pending_head = key;
         },
         .take_spare = [&](const BlobRef & ref)
         {
             const String key = layout.blobKey(ref);
             if (spare_head_reserved.insert(key).second)
-                reads.hintHead(key);
+                reads.hintHead(key, ReadFamily::SpareHead);
         }};
     const PendingHeadHints * pending_hints = reads.window() > 0 ? &pending_head_hints : nullptr;
     /// A reservation left after a shard's merge belongs to no settlement.
     const auto discardReservedReads = [&]
     {
         for (const String & key : pending_head_reserved)
-            reads.discardHead(key);
+            reads.discardHead(key, ReadFamily::PendingHead);
         pending_head_reserved.clear();
         for (const String & key : spare_head_reserved)
-            reads.discardHead(key);
+            reads.discardHead(key, ReadFamily::SpareHead);
         spare_head_reserved.clear();
         discardLiveHeadHints();
     };
@@ -4751,6 +4756,17 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         reduce_timer->metric("candidate_head_unhinted", candidate_heads.unhinted);
         reduce_timer->metric("candidate_head_discarded", candidate_heads.discarded);
         reduce_timer->metric("candidate_head_wait_us", candidate_heads.wait_ns / 1000);
+        const ReadFamilyStats & pending_heads = reads.familyStats(ReadFamily::PendingHead);
+        reduce_timer->metric("pending_head_reads_issued", pending_heads.issued);
+        reduce_timer->metric("pending_head_takes", pending_heads.takes);
+        reduce_timer->metric("pending_head_awaited", pending_heads.awaited);
+        reduce_timer->metric("pending_head_hinted_at_settle", pending_heads_hinted_at_settle);
+        reduce_timer->metric("pending_head_discarded", pending_heads.discarded);
+        reduce_timer->metric("pending_head_wait_us", pending_heads.wait_ns / 1000);
+        const GcReadAhead::WaitStats & waits = reads.waitStats();
+        reduce_timer->metric("intent_creates_awaited", waits.creates_awaited);
+        reduce_timer->metric("intent_create_wait_us", waits.create_wait_ns / 1000);
+        reduce_timer->metric("head_discard_wait_us", waits.head_discard_wait_ns / 1000);
     }
     reduce_timer.reset();   /// emits the `fold_reduce` row
 

@@ -28,6 +28,10 @@ enum class ReadFamily : uint8_t
     Manifest,
     /// The `HEAD` of a blob the reduce may bring to in-degree zero with no row.
     CandidateHead,
+    /// The `HEAD` before the body delete of a pending row.
+    PendingHead,
+    /// The `HEAD` of a row whose blob gained a reference in this round.
+    SpareHead,
     Other,
 };
 
@@ -107,6 +111,17 @@ public:
     void closeApply();
     const ReadFamilyStats & familyStats(ReadFamily family) const { return stats[static_cast<size_t>(family)]; }
 
+    /// Owner-thread waits outside the family counters, in nanoseconds of `steadyNowNs`; zero while accounting is off.
+    struct WaitStats
+    {
+        /// Creates whose answer was not ready when the fold took it, and the time it waited for them.
+        UInt64 creates_awaited = 0;
+        UInt64 create_wait_ns = 0;
+        /// Time spent waiting for hinted `HEAD`s the fold dropped unused.
+        UInt64 head_discard_wait_ns = 0;
+    };
+    const WaitStats & waitStats() const { return wait_stats; }
+
     /// Drops a hinted key the caller will never take. The request is already in flight or done; the
     /// wait is bounded by that one request, its result and its exception are dropped, and the slot is
     /// counted as wasted now rather than in the destructor. The exception is dropped because no
@@ -129,6 +144,9 @@ public:
     size_t pending() const { return reads.size() + heads.size(); }
     /// Hinted HEADs not yet taken: the head hinting site throttles on its own count.
     size_t pendingHeads() const { return heads.size(); }
+    /// Hinted HEADs of one family not yet taken. Each family of the reduce throttles on its own count: with one
+    /// shared count the candidates and the pending rows take the window from each other in turn.
+    size_t pendingHeads(ReadFamily family) const { return head_slots_by_family[static_cast<size_t>(family)]; }
 
     /// How many requests a hinting site should keep in flight. Zero at concurrency 1, which is what
     /// makes every `while (pending() < window())` loop hint nothing at all on the sequential setting.
@@ -143,6 +161,7 @@ private:
         std::optional<T> result;
         std::promise<void> promise;
         std::future<void> future;
+        ReadFamily family = ReadFamily::Other;
         Slot() : future(promise.get_future()) {}
     };
 
@@ -180,6 +199,7 @@ private:
 
     Slots<Object> reads;
     Slots<Meta> heads;
+    std::array<size_t, static_cast<size_t>(ReadFamily::Other) + 1> head_slots_by_family{};
     std::unordered_map<uint64_t, std::future<IntentCreateResult>> creates;
     uint64_t next_create = 0;
     const std::shared_ptr<CreateFailure> create_failure = std::make_shared<CreateFailure>();
@@ -187,6 +207,7 @@ private:
     /// Null while accounting is off.
     UInt64 (*clock_ns)() noexcept = nullptr;
     std::array<ReadFamilyStats, static_cast<size_t>(ReadFamily::Other) + 1> stats{};
+    WaitStats wait_stats;
     std::optional<ReadFamily> apply_family;
     UInt64 apply_since_ns = 0;
 };
