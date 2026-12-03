@@ -332,6 +332,9 @@ public:
 
     virtual bool isClusterSupported() const { return true; }
 
+    /// Set by `initialize` when the arguments come from a named collection.
+    bool initialized_from_named_collection = false;
+
 private:
     String format = "auto";
     String compression_method = "auto";
@@ -342,9 +345,6 @@ private:
     /// Whether partition column values are contained in the actual data.
     /// And alternative is with hive partitioning, when they are contained in file path.
     bool partition_columns_in_data_file = true;
-
-    /// Set by `initialize` when the arguments come from a named collection.
-    bool initialized_from_named_collection = false;
 
 protected:
     void checkFormat() const;
