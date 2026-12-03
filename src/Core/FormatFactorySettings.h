@@ -240,7 +240,7 @@ Minor tweak to how pages are read from parquet file when no page filtering is us
 Experimental. When the Parquet v3 reader merges neighbouring requested ranges (for example column chunks) into one read, do not merge across a multiple of this size. Set it to the writer's multipart part size (for example 10Mi for delta-rs, 64Mi for Spark/S3A) to avoid merged reads that span two parts of a multipart-uploaded object. Only the merging is limited: a single requested range that crosses a multiple of this size is still read as one request, and `input_format_parquet_read_alignment_min_bytes` can allow a merged read to cross it too. 0 disables.
 )", 0) \
     DECLARE(UInt64, input_format_parquet_read_alignment_min_bytes, 1048576, R"(
-Experimental. Anti-fragmentation guard for `input_format_parquet_read_alignment_bytes`: do not cut a read at a boundary when the distance from the start of the range before the cut to the boundary is smaller than this many bytes. The read then straddles the boundary instead of emitting a tiny extra request. Default 1 MiB.
+Experimental. Anti-fragmentation guard for `input_format_parquet_read_alignment_bytes`: do not cut a merge at a boundary that the merge newly crosses when the largest part of the merged read before such a boundary is smaller than this many bytes. The read then straddles the boundary instead of emitting a tiny extra request. Default 1 MiB.
 )", 0) \
     DECLARE(Bool, input_format_parquet_verify_checksums, true, R"(
 Verify page checksums when reading parquet files.
