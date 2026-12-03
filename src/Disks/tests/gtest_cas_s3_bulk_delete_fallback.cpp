@@ -6,6 +6,7 @@
 
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasObjectStorageBackend.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/S3/S3ObjectStorage.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/S3/measureDeleteRequest.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/StoredObject.h>
 #include <Disks/tests/cas_test_helpers.h>
 #include <IO/S3/Client.h>
@@ -336,6 +337,41 @@ TEST(S3BulkDeleteFallback, PerKeyErrorsWithinASuccessfulBatchAreUnchanged)
     /// batch response, no fallback is expected here.
     EXPECT_EQ(server.countMethod("POST"), 1u);
     EXPECT_EQ(server.countMethod("DELETE"), 0u);
+}
+
+TEST(CASS3ConditionalBatchDelete, ElapsedTimeIsPerKeyOnSuccessFailureAndException)
+{
+    struct Timer
+    {
+        uint64_t elapsedMicroseconds() const { return 1001; }
+    };
+    using Outcome = Aws::S3::Model::DeleteObjectsOutcome;
+    std::vector<std::pair<uint64_t, int>> failures;
+    const auto log_failure = [&](uint64_t elapsed, int code, const String &)
+    {
+        failures.emplace_back(elapsed, code);
+    };
+    const auto success = [] { return Outcome(Aws::S3::Model::DeleteObjectsResult{}); };
+    EXPECT_EQ(DB::S3::measureDeleteRequest<Timer>(3, success, log_failure).second, 333u);
+    EXPECT_EQ(DB::S3::measureDeleteRequest<Timer>(1, success, log_failure).second, 1001u);
+    EXPECT_TRUE(failures.empty());
+
+    const auto sdk_failure = []
+    {
+        return Outcome(Aws::S3::S3Error(Aws::Client::AWSError<Aws::S3::S3Errors>(Aws::S3::S3Errors::NETWORK_CONNECTION, true)));
+    };
+    const auto [outcome, elapsed] = DB::S3::measureDeleteRequest<Timer>(4, sdk_failure, log_failure);
+    EXPECT_FALSE(outcome.IsSuccess());
+    EXPECT_EQ(elapsed, 250u);
+
+    const auto throws = []() -> Outcome { throw DB::Exception(DB::ErrorCodes::NETWORK_ERROR, "delete interrupted"); };
+    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::NETWORK_ERROR, "delete interrupted", [&]
+    {
+        DB::S3::measureDeleteRequest<Timer>(3, throws, log_failure);
+    });
+    ASSERT_EQ(failures.size(), 2u);
+    EXPECT_EQ(failures[0], std::make_pair(uint64_t{250}, static_cast<int>(Aws::S3::S3Errors::NETWORK_CONNECTION)));
+    EXPECT_EQ(failures[1], std::make_pair(uint64_t{333}, DB::ErrorCodes::NETWORK_ERROR));
 }
 
 TEST(CASS3ConditionalBatchDelete, ReturnsPerKeyOutcomesInInputOrder)
@@ -763,7 +799,8 @@ struct ConditionalDeleteAttempt
 };
 
 std::vector<DB::Cas::Removal> runConditionalDelete(
-    const std::vector<ConditionalDeleteAttempt> & attempts, const DB::Cas::Retry & policy = DB::Cas::Retry::standard())
+    const std::vector<ConditionalDeleteAttempt> & attempts, const DB::Cas::Retry & policy = DB::Cas::Retry::standard(),
+    DB::Cas::ConditionalDeleteAttemptStats * stats = nullptr)
 {
     using namespace DB::Cas;
     (void)contextForTest();
@@ -851,7 +888,7 @@ std::vector<DB::Cas::Removal> runConditionalDelete(
     std::vector<ConditionalRemove> removals;
     for (const auto & key : input)
         removals.push_back({key, op.head(key, Retry::once()).value().etag});
-    return op.removeManyByConditional(removals, policy);
+    return op.removeManyByConditional(removals, policy, stats);
 }
 
 void expectMalformedConditionalResponse(const std::string & entries, const char * expected_message)
@@ -912,6 +949,7 @@ TEST(CASS3ConditionalBatchDelete, DeleteMarkerWithSlowDownReportsMarkedKeyWithou
 TEST(CASS3ConditionalBatchDelete, RetriesOnlyUnresolvedKeysAndReturnsResultsInInputOrder)
 {
     using DB::Cas::Removal;
+    DB::Cas::ConditionalDeleteAttemptStats stats;
     const auto requests_before = ProfileEvents::global_counters[ProfileEvents::DiskS3ConditionalDeleteObjects];
     const auto results = runConditionalDelete({
         {{"slow-a", "gone", "removed", "slow-b"},
@@ -923,9 +961,26 @@ TEST(CASS3ConditionalBatchDelete, RetriesOnlyUnresolvedKeysAndReturnsResultsInIn
             "<Error><Key>slow-b</Key><Code>SlowDown</Code></Error>"
             "<Error><Key>slow-a</Key><Code>PreconditionFailed</Code></Error>"},
         {{"slow-b"}, {}},
-    });
+    }, DB::Cas::Retry::standard(), &stats);
+    EXPECT_EQ(stats.keys_resent, 3u);
+    EXPECT_EQ(stats.attempts_no_response, 0u);
     EXPECT_EQ(results, (std::vector{Removal::Mismatch, Removal::Gone, Removal::Removed, Removal::Removed}));
     EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::DiskS3ConditionalDeleteObjects] - requests_before, 2u);
+}
+
+TEST(CASS3ConditionalBatchDelete, ServiceErrorsAreResponsesEvenWhenRetried)
+{
+    for (const char * code : {"RequestTimeout", "ServiceUnavailable"})
+    {
+        SCOPED_TRACE(code);
+        DB::Cas::ConditionalDeleteAttemptStats stats;
+        runConditionalDelete({
+            {{"key"}, code, Poco::Net::HTTPResponse::HTTP_SERVICE_UNAVAILABLE},
+            {{"key"}, {}},
+        }, DB::Cas::Retry::standard(), &stats);
+        EXPECT_EQ(stats.keys_resent, 1u);
+        EXPECT_EQ(stats.attempts_no_response, 0u);
+    }
 }
 
 TEST(CASS3ConditionalBatchDelete, EntityTooLargeAfterSlowDownFailsWithoutRetry)

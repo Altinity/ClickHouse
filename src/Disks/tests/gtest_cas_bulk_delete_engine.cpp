@@ -11,6 +11,11 @@
 #include <Poco/ConsoleChannel.h>
 #include <Poco/Logger.h>
 #include <base/defines.h>
+#include "config.h"
+
+#if USE_AWS_S3
+#include <IO/S3Common.h>
+#endif
 
 /// The engine sends one chunk of at most 1000 write-once keys as one request under the ordinary
 /// attempt loop; a failed attempt reissues the whole chunk, which is sound because a key the failed
@@ -152,10 +157,13 @@ TEST(CASConditionalBatchDeleteEngine, StoppedBackgroundOwnerSendsNoConditionalDe
     const auto second = std::get<Committed>(op.create("second", "b", Retry::once())).etag;
 
     auto owner = OwnerScope::background([] { throw DB::Exception(DB::ErrorCodes::ABORTED, "GC stopped"); });
+    ConditionalDeleteAttemptStats stats;
     DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::ABORTED, [&]
     {
-        op.removeManyByConditional({{"first", first}, {"second", second}}, Retry::standard());
+        op.removeManyByConditional({{"first", first}, {"second", second}}, Retry::standard(), &stats);
     });
+    EXPECT_EQ(stats.keys_resent, 0u);
+    EXPECT_EQ(stats.attempts_no_response, 0u);
     EXPECT_TRUE(backend->attempts.empty());
 }
 
@@ -261,6 +269,51 @@ TEST(CASConditionalBatchDeleteEngine, LostResponseRetriesOnlyTheOutstandingPair)
     ASSERT_TRUE(replacement);
     EXPECT_EQ(replacement->bytes, "replacement");
 }
+
+#if USE_AWS_S3
+TEST(CASConditionalBatchDeleteEngine, LostReplyAfterPartialSuccessCountsOnlyRetriedKeys)
+{
+    class PartialReplyBackend final : public InMemoryBackend
+    {
+    public:
+        bool refuse = false;
+
+        std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
+            const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
+        {
+            if (refuse || access.attemptNo() == 2)
+                throw DB::S3Exception(Aws::S3::S3Errors::NETWORK_CONNECTION, "Connection refused");
+            if (access.attemptNo() == 1)
+            {
+                std::vector<RawBatchRemoveResult> reply(removals.size(), std::unexpected(std::make_exception_ptr(
+                    DB::S3Exception(Aws::S3::S3Errors::SLOW_DOWN, "SlowDown"))));
+                reply.front() = remove(removals.front().key, removals.front().expected_token, access);
+                return reply;
+            }
+            return InMemoryBackend::removeManyIfTokensMatch(removals, access);
+        }
+    };
+    auto backend = std::make_shared<PartialReplyBackend>();
+    backend->pinConditionalBatchDeleteSupport(true);
+    DB::Cas::tests::FakeClock clock;
+    CasRequests requests(backend, Fence::open(), clock.nowFn(), clock.sleepFn(), nullptr, kDefaultRequestWindowMs);
+    auto op = requests.admit();
+    std::vector<ConditionalRemove> removals;
+    for (const String key : {"a", "b", "c", "d"})
+        removals.push_back({key, std::get<Committed>(op.create(key, "v", Retry::once())).etag});
+
+    ConditionalDeleteAttemptStats stats;
+    EXPECT_EQ(op.removeManyByConditional(removals, Retry::standard(), &stats), std::vector<Removal>(4, Removal::Removed));
+    EXPECT_EQ(stats.attempts_no_response, 1u);
+    EXPECT_EQ(stats.keys_resent, 6u);
+
+    backend->refuse = true;
+    ConditionalDeleteAttemptStats terminal;
+    EXPECT_THROW(op.removeManyByConditional(removals, Retry::once(), &terminal), DB::S3Exception);
+    EXPECT_EQ(terminal.attempts_no_response, 1u);
+    EXPECT_EQ(terminal.keys_resent, 0u);
+}
+#endif
 
 TEST(CASConditionalBatchDeleteEngine, DeleteMarkerFailsTheChunk)
 {

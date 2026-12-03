@@ -159,6 +159,9 @@ The `pending_deletes` phase reports body work separately from intent cleanup.
 |---|---|
 | `bodies_deleted` | Blob keys whose conditional delete answered `Removed`, `Gone` or `Mismatch`. `deleted` counts the `Deleted` outcomes. |
 | `delete_chunks` | Logical body-delete chunks executed inline or submitted to the I/O pool, including those that fail. A retry belongs to the same chunk. |
+| `delete_blob_attempts_no_response` | Conditional blob delete attempts that returned the AWS SDK error `NETWORK_CONNECTION`, including connection refusal and the last failed attempt. An S3 `RequestTimeout` response contributes zero. |
+| `delete_blob_keys_resent` | Keys passed to the backend on retries of the same conditional blob delete. Each repeat counts the keys in that attempt. Retrying three unresolved keys twice contributes six. |
+| `delete_blob_keys_per_chunk` | Effective limit used when GC last divided a nonempty shard's blob keys into chunks during this phase. A short final chunk or a smaller retry retains this value. Zero when GC planned no blob deletes. |
 | `jobs_scheduled`, `delete_chunk_jobs_scheduled` | Body-delete chunks successfully enqueued on the I/O pool. Both are zero for inline execution, including a shard with a single chunk. |
 | `jobs_failed` | Body-delete chunks enqueued on the I/O pool whose worker finished with an exception. A partially deleted chunk counts once. |
 | `delete_chunk_jobs_failed` | One per chunk that finishes with an exception, including inline execution. |

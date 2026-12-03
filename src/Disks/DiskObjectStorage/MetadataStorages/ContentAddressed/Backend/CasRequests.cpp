@@ -830,9 +830,9 @@ void CasOperation::removeManyWriteOnce(const std::vector<WriteOnceKey> & keys, c
 }
 
 std::vector<Removal> CasOperation::removeManyByConditional(
-    const std::vector<ConditionalRemove> & removals, const Retry & policy)
+    const std::vector<ConditionalRemove> & removals, const Retry & policy, ConditionalDeleteAttemptStats * stats)
 {
-    return removeManyByConditional(removals, policy, ConditionalDeletePurpose::Remove);
+    return removeManyByConditional(removals, policy, ConditionalDeletePurpose::Remove, stats);
 }
 
 std::vector<Backend::RawConditionalRemove> CasOperation::prepareRawRemovals(const std::vector<ConditionalRemove> & removals) const
@@ -856,7 +856,8 @@ std::vector<Backend::RawConditionalRemove> CasOperation::prepareRawRemovals(cons
 }
 
 std::vector<Removal> CasOperation::removeManyByConditional(
-    const std::vector<ConditionalRemove> & removals, const Retry & policy, const ConditionalDeletePurpose purpose)
+    const std::vector<ConditionalRemove> & removals, const Retry & policy, const ConditionalDeletePurpose purpose,
+    ConditionalDeleteAttemptStats * stats)
 {
     const bool probing = purpose == ConditionalDeletePurpose::Probe;
     const size_t limit = probing ? kBulkDeleteMaxKeys : std::min(kBulkDeleteMaxKeys, owner.backend->conditionalBatchDeleteKeyLimit());
@@ -884,10 +885,30 @@ std::vector<Removal> CasOperation::removeManyByConditional(
 
     std::iota(original_positions.begin(), original_positions.end(), size_t{0});
 
+    const auto send_attempt = [&](TransportAccess & access)
+    {
+        if (stats && access.attemptNo() > 1)
+            stats->keys_resent += raw_removals.size();
+#if USE_AWS_S3
+        try
+        {
+            return owner.backend->removeManyIfTokensMatch(raw_removals, access);
+        }
+        catch (const S3Exception & error)
+        {
+            if (stats && error.getS3ErrorCode() == Aws::S3::S3Errors::NETWORK_CONNECTION)
+                ++stats->attempts_no_response;
+            throw;
+        }
+#else
+        return owner.backend->removeManyIfTokensMatch(raw_removals, access);
+#endif
+    };
+
     const auto marker_position = readLoop(
         "removeManyByConditional", subject, policy, [&](auto & access) -> std::optional<size_t>
         {
-            const auto reply = owner.backend->removeManyIfTokensMatch(raw_removals, access);
+            const auto reply = send_attempt(access);
 
             if (reply.size() != raw_removals.size())
                 throw Exception(ErrorCodes::LOGICAL_ERROR,

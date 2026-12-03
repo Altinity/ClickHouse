@@ -82,6 +82,7 @@ def reclaim_blob_bodies(pool_prefix, chunk_keys):
     created_blobs = list_keys(pool_prefix, "blobs")
     assert len(created_blobs) > 2
     first_round = latest_gc_round(node, disk_name)
+    before_drop_us = int(node.query("SELECT toUnixTimestamp64Micro(now64(6))"))
     node.query(f"DROP TABLE {table} SYNC")
 
     for _ in range(MAX_GC_ROUNDS):
@@ -103,6 +104,9 @@ def reclaim_blob_bodies(pool_prefix, chunk_keys):
         assert metrics["bodies_deleted"] == metrics["deleted"], row
         expected_chunks = (metrics["bodies_deleted"] + chunk_keys - 1) // chunk_keys
         assert metrics["delete_chunks"] == expected_chunks, row
+        assert metrics["delete_blob_keys_per_chunk"] == (chunk_keys if expected_chunks else 0), row
+        assert metrics["delete_blob_attempts_no_response"] == 0, row
+        assert metrics["delete_blob_keys_resent"] == 0, row
         # Only intent cleanup uses write-once deletes in this phase. The phase
         # also sees all conditional S3 requests because blob deletes run inline.
         expected_intent_requests = (metrics["intents_deleted"] + chunk_keys - 1) // chunk_keys
@@ -114,6 +118,30 @@ def reclaim_blob_bodies(pool_prefix, chunk_keys):
         total_intent_requests += row["intent_requests"]
     assert total_deleted == len(created_blobs)
     assert total_intent_requests > 0
+    timed_deletes = node.query(
+        "SELECT remote_path, elapsed_microseconds FROM system.blob_storage_log "
+        f"WHERE disk_name = '{disk_name}' AND event_type = 'Delete' "
+        f"AND toUnixTimestamp64Micro(event_time_microseconds) >= {before_drop_us} "
+        f"AND (startsWith(remote_path, '{pool_prefix}/blobs/') "
+        f"OR startsWith(remote_path, '{pool_prefix}/blob-intents/')) FORMAT JSONEachRow"
+    )
+    body_times = {}
+    intent_times = []
+    for row in map(json.loads, timed_deletes.splitlines()):
+        elapsed = int(row["elapsed_microseconds"])
+        if row["remote_path"] in created_blobs:
+            assert row["remote_path"] not in body_times, row
+            body_times[row["remote_path"]] = elapsed
+        else:
+            intent_times.append(elapsed)
+    assert body_times.keys() == created_blobs
+    assert any(body_times.values()), body_times
+    assert any(intent_times), intent_times
+    if chunk_keys == 2:
+        # At most this many rows came from a singleton tail. A nonzero time must also
+        # have reached the journal from a full conditional batch and a full intent batch.
+        assert sum(t > 0 for t in body_times.values()) > 2 * total_body_requests - len(body_times)
+        assert sum(t > 0 for t in intent_times) > 2 * total_intent_requests - len(intent_times)
     return total_deleted, total_body_requests
 
 

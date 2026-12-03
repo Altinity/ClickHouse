@@ -798,6 +798,7 @@ void Gc::redeleteBlobs(
         return;
 
     const size_t keys_per_chunk = conditionalDeleteKeysPerChunk();
+    ctx.delete_blob_keys_per_chunk = keys_per_chunk;
     const size_t chunk_count = 1 + (entries.size() - 1) / keys_per_chunk;
     const auto chunk_entries = [&](const size_t index)
     {
@@ -805,7 +806,12 @@ void Gc::redeleteBlobs(
         return std::span(entries).subspan(begin, std::min(keys_per_chunk, entries.size() - begin));
     };
 
-    std::vector<std::vector<Removal>> removal_results(chunk_count);
+    struct ChunkResult
+    {
+        std::vector<Removal> removals;
+        ConditionalDeleteAttemptStats attempts;
+    };
+    std::vector<ChunkResult> chunk_results(chunk_count);
     const auto delete_chunk = [&](const size_t chunk_index, CasOperation & job_op)
     {
         const auto chunk = chunk_entries(chunk_index);
@@ -817,7 +823,8 @@ void Gc::redeleteBlobs(
             chassert(body.observed);
             removals.push_back({layout.blobKey(body.entry.ref), body.observed->etag});
         }
-        removal_results[chunk_index] = job_op.removeManyByConditional(removals, Retry::standard());
+        auto & result = chunk_results[chunk_index];
+        result.removals = job_op.removeManyByConditional(removals, Retry::standard(), &result.attempts);
     };
     const IoJobsResult jobs = runRedeleteIoJobs(pool, concurrency, chunk_count, op, delete_chunk);
 
@@ -828,6 +835,8 @@ void Gc::redeleteBlobs(
     std::exception_ptr first_error;
     for (size_t i = 0; i < jobs.scheduled; ++i)
     {
+        ctx.delete_attempt_stats.attempts_no_response += chunk_results[i].attempts.attempts_no_response;
+        ctx.delete_attempt_stats.keys_resent += chunk_results[i].attempts.keys_resent;
         const auto & error = jobs.scheduled_job_errors[i];
         if (!error)
             continue;
@@ -865,7 +874,7 @@ void Gc::redeleteBlobs(
         if (jobs.scheduled_job_errors[i])
             continue;
         const auto chunk = chunk_entries(i);
-        const auto & results = removal_results[i];
+        const auto & results = chunk_results[i].removals;
         chassert(results.size() == chunk.size());
         for (size_t pos = 0; pos < chunk.size(); ++pos)
             applyRedeleteOutcome(ctx, chunk[pos].entry, layout, results[pos]);
@@ -1190,6 +1199,8 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
     uint64_t delete_chunk_jobs_failed = 0;
     uint64_t delete_chunk_job_schedule_failures = 0;
     uint64_t delete_chunks = 0;
+    ConditionalDeleteAttemptStats delete_attempt_stats;
+    size_t delete_blob_keys_per_chunk = 0;
     const auto record_redelete_job_metrics = [&]
     {
         pending_deletes_timer->metric("jobs_scheduled", delete_chunk_jobs_scheduled);
@@ -1198,6 +1209,9 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
         pending_deletes_timer->metric("delete_chunk_jobs_failed", delete_chunk_jobs_failed);
         pending_deletes_timer->metric("delete_chunk_job_schedule_failures", delete_chunk_job_schedule_failures);
         pending_deletes_timer->metric("delete_chunks", delete_chunks);
+        pending_deletes_timer->metric("delete_blob_attempts_no_response", delete_attempt_stats.attempts_no_response);
+        pending_deletes_timer->metric("delete_blob_keys_resent", delete_attempt_stats.keys_resent);
+        pending_deletes_timer->metric("delete_blob_keys_per_chunk", delete_blob_keys_per_chunk);
     };
     SCOPE_EXIT_SAFE({
         if (pending_deletes_timer)
@@ -1236,7 +1250,9 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
             .pooled_delete_chunk_jobs_failed = pooled_delete_chunk_jobs_failed,
             .delete_chunk_jobs_failed = delete_chunk_jobs_failed,
             .delete_chunk_job_schedule_failures = delete_chunk_job_schedule_failures,
-            .delete_chunks = delete_chunks};
+            .delete_chunks = delete_chunks,
+            .delete_attempt_stats = delete_attempt_stats,
+            .delete_blob_keys_per_chunk = delete_blob_keys_per_chunk};
         redeleteBlobs(redelete_ctx, redelete_now, *io_pool, store->poolConfig().gc_io_concurrency, layout, op);
         for (const RetiredEntry & entry : merge.to_standing)
             EventEmitter{*store}.emit([&](CasEvent & e)

@@ -328,6 +328,13 @@ struct ConditionalRemove
     Etag expected_token;
 };
 
+/// Updated at the backend call boundary so failed attempts are visible even if the operation throws.
+struct ConditionalDeleteAttemptStats
+{
+    uint64_t attempts_no_response = 0;
+    uint64_t keys_resent = 0;
+};
+
 /// One admitted operation: the unit a policy, a fence generation and a liveness predicate apply to.
 /// Move-only, and every request it makes re-checks its admission -- before each attempt, before each
 /// sleep, and once more after a proven commit, so a write whose fence was lost while it was in flight
@@ -400,7 +407,8 @@ public:
     /// success. Throws when the policy is exhausted. More keys than the cap is a caller bug: the
     /// consumer chunks, so that every chunk that succeeded is recorded before a later one can fail.
     void removeManyWriteOnce(const std::vector<WriteOnceKey> & keys, const Retry & policy);
-    std::vector<Removal> removeManyByConditional(const std::vector<ConditionalRemove> & removals, const Retry & policy);
+    std::vector<Removal> removeManyByConditional(
+        const std::vector<ConditionalRemove> & removals, const Retry & policy, ConditionalDeleteAttemptStats * stats = nullptr);
     /// The one primitive that reports failure as a value, so the policy reissues on the OUTCOME:
     /// `Indeterminate` is retried, the four authoritative outcomes return at once, and an
     /// `Indeterminate` that outlives the bound is returned rather than thrown. A lost fence or a spent
@@ -426,7 +434,8 @@ private:
 
     enum class ConditionalDeletePurpose { Remove, Probe };
     std::vector<Removal> removeManyByConditional(
-        const std::vector<ConditionalRemove> & removals, const Retry & policy, ConditionalDeletePurpose purpose);
+        const std::vector<ConditionalRemove> & removals, const Retry & policy, ConditionalDeletePurpose purpose,
+        ConditionalDeleteAttemptStats * stats);
     std::vector<Backend::RawConditionalRemove> prepareRawRemovals(const std::vector<ConditionalRemove> & removals) const;
 
     friend class CasRequests;

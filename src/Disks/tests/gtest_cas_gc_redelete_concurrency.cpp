@@ -29,6 +29,11 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include "cas_killable_query.h"
 #include "cas_test_helpers.h"
+#include "config.h"
+
+#if USE_AWS_S3
+#include <IO/S3Common.h>
+#endif
 
 namespace ProfileEvents
 {
@@ -451,6 +456,9 @@ TEST(CASGCRedeleteConcurrency, ConditionalDeleteBatchesAreRecorded)
     EXPECT_EQ(metrics.at("delete_chunk_jobs_failed"), 0u);
     EXPECT_EQ(metrics.at("delete_chunk_job_schedule_failures"), 0u);
     EXPECT_EQ(metrics.at("delete_chunks"), 3u);
+    EXPECT_EQ(metrics.at("delete_blob_keys_per_chunk"), 2u);
+    EXPECT_EQ(metrics.at("delete_blob_attempts_no_response"), 0u);
+    EXPECT_EQ(metrics.at("delete_blob_keys_resent"), 0u);
 
     const auto pair = [&](size_t i) { return std::pair{pending[i].key, pending[i].token.value}; };
     std::vector<Request> expected{{pair(0), pair(1)}, {pair(3), pair(4)}, {pair(5)}};
@@ -464,7 +472,50 @@ TEST(CASGCRedeleteConcurrency, ConditionalDeleteBatchesAreRecorded)
     runRegularRoundReclaiming(gc);
     EXPECT_TRUE(sent.empty());
     EXPECT_EQ(rows->rows.back().at("delete_chunks"), 0u);
+    EXPECT_EQ(rows->rows.back().at("delete_blob_keys_per_chunk"), 0u);
 }
+
+#if USE_AWS_S3
+TEST(CASGCRedeleteConcurrency, CountsRefusedAttemptsAcrossInlineAndPooledChunks)
+{
+    for (const auto & [concurrency, shards] : {std::pair{1u, 1u}, std::pair{4u, 1u}, std::pair{4u, static_cast<unsigned>(kShards)}})
+    {
+        SCOPED_TRACE(concurrency);
+        SCOPED_TRACE(shards);
+        auto backend = std::make_shared<RedeleteDiagnosticsBackend>();
+        backend->pinConditionalBatchDeleteSupport(true);
+        auto store = openPoolWithIoConcurrency(backend, concurrency, shards, 0, {}, std::nullopt, 2);
+        Gc gc(store, kGc);
+        ASSERT_NO_FATAL_FAILURE(publishThenDrop(*backend, store, gc));
+        ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*backend, gc, store, kFaultedBlob));
+        const bool fail_worker = concurrency > 1 && shards == 1;
+        const auto pending = previewPendingDeletes(gc);
+        ASSERT_EQ(pending.size(), kBlobs);
+        backend->delete_chunk_hook = [&](const auto & removals, TransportAccess & access)
+        {
+            if (access.attemptNo() == 1)
+                throw DB::S3Exception(Aws::S3::S3Errors::NETWORK_CONNECTION, "Connection refused");
+            if (fail_worker && removals.front().key == pending.front().key)
+                throw std::runtime_error("terminal delete failure");
+        };
+        auto rows = std::make_shared<PendingDeletesRows>();
+        gc.setPhaseSink(recordPendingDeletes(rows));
+        if (fail_worker)
+        {
+            EXPECT_THROW(runRegularRoundReclaiming(gc), std::runtime_error);
+        }
+        else
+        {
+            EXPECT_EQ(runRegularRoundReclaiming(gc).deleted, kBlobs);
+        }
+        ASSERT_EQ(rows->rows.size(), 1u);
+        const auto & metrics = rows->rows.front();
+        EXPECT_EQ(metrics.at("delete_blob_attempts_no_response"), metrics.at("delete_chunks"));
+        EXPECT_EQ(metrics.at("delete_blob_keys_resent"), kBlobs);
+        EXPECT_EQ(metrics.at("jobs_failed"), static_cast<uint64_t>(fail_worker));
+    }
+}
+#endif
 
 TEST(CASGCRedeleteConcurrency, BlobDeletesActuallyOverlap)
 {
@@ -985,6 +1036,8 @@ TEST(CASGCRedeleteConcurrency, EnqueueRefusalDrainsSubmittedChunksAndReportsUnsu
         EXPECT_EQ(metrics.at("delete_chunk_jobs_failed"), 0u);
         EXPECT_EQ(metrics.at("delete_chunk_job_schedule_failures"), 1u);
         EXPECT_EQ(metrics.at("delete_chunks"), refused_chunk);
+        EXPECT_EQ(metrics.at("delete_blob_keys_per_chunk"), chunk_size);
+        EXPECT_EQ(metrics.at("delete_blob_keys_resent"), 0u);
         EXPECT_EQ(previewPendingDeletes(gc).size(), pending.size());
         for (size_t i = 0; i < pending.size(); ++i)
             EXPECT_EQ(objectPresent(*backend, pending[i].key), i >= submitted) << pending[i].key;
@@ -1458,6 +1511,7 @@ TEST(CASGCRedeleteConcurrency, ExhaustedMultiKeyRetryKeepsPublishedPendingState)
     ASSERT_TRUE(replacement_token);
     EXPECT_EQ(physical_attempts, 3u);
     ASSERT_EQ(rows->rows.size(), 1u);
+    EXPECT_EQ(rows->total("delete_blob_keys_resent"), chunk_size);
     EXPECT_EQ(rows->total("delete_chunks"), 2u);
     EXPECT_EQ(rows->total("jobs_failed"), 0u);
     EXPECT_EQ(rows->total("delete_chunk_jobs_failed"), 1u);
@@ -1506,6 +1560,7 @@ TEST(CASGCRedeleteConcurrency, ExhaustedMultiKeyRetryKeepsPublishedPendingState)
     EXPECT_EQ(next.deleted, 1u);
     EXPECT_EQ(next.body_delete_failed, 0u);
     EXPECT_EQ(rows->total("delete_chunks"), 1u);
+    EXPECT_EQ(rows->total("delete_blob_keys_resent"), 0u);
     EXPECT_EQ(read_state().round, before.round + 1);
     const auto recovered_preview = gc.previewDeletes();
     ASSERT_EQ(recovered_preview.deletes.size(), pending.size());

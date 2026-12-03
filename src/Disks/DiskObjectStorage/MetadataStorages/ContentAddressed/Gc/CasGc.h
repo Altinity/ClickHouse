@@ -893,6 +893,8 @@ private:
         uint64_t & delete_chunk_jobs_failed;
         uint64_t & delete_chunk_job_schedule_failures;
         uint64_t & delete_chunks;
+        ConditionalDeleteAttemptStats & delete_attempt_stats;
+        size_t & delete_blob_keys_per_chunk;
     };
 
     IoJobsResult runRedeleteIoJobs(

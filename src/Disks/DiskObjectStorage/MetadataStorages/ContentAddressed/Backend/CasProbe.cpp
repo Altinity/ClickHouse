@@ -137,7 +137,7 @@ bool probeConditionalBatchDelete(CasOperation & op, const String & probe_prefix,
         const auto removals = op.removeManyByConditional(
             {{first_matching_key, first_matching_token}, {replaced_key, stale_token},
              {second_matching_key, second_matching_token}, absent_key},
-            Retry::standard(), CasOperation::ConditionalDeletePurpose::Probe);
+            Retry::standard(), CasOperation::ConditionalDeletePurpose::Probe, nullptr);
         constexpr std::array expected{Removal::Removed, Removal::Mismatch, Removal::Removed, Removal::Gone};
         if (removals.size() != expected.size())
         {
