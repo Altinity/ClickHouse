@@ -809,8 +809,14 @@ TEST(ParquetPrefetcher, PrimaryIsCancelledOnceTheHedgeHasWon)
             ASSERT_EQ(primary_finished.wait_for(std::chrono::seconds(60)), std::future_status::ready);
             EXPECT_TRUE(file.primary_cancelled) << "The primary read was not told to stop after the hedge had delivered the data";
 
-            /// The consumers still get the data of the hedge, whatever the end of the primary read is.
-            EXPECT_EQ(prefetcher.getRangeData(handle)[0], 'x');
+            /// The consumers still get the data of the hedge, whatever the end of the primary read is. (Not a bare call:
+            /// an exception that leaves this thread would end the whole test binary instead of failing the test.)
+            char later_consumer_first_byte = 0;
+            EXPECT_NO_THROW({
+                auto data = prefetcher.getRangeData(handle);
+                later_consumer_first_byte = data.empty() ? 0 : data[0];
+            });
+            EXPECT_EQ(later_consumer_first_byte, 'x');
 
             handle.reset(&diff);
         }
