@@ -547,7 +547,7 @@ disk-level and server-level settings surface.
   `0` disables decode caching entirely (a diagnostic mode).
 - `cas_gc_meta_pool_size` — declared and ignored: `GC` writes no per-blob metadata objects. A configuration
   that sets it still loads; the server logs a warning at start when it is set to a value other than the default.
-- `cas_gc_io_concurrency` — `16` by default. Bounded thread-pool size for the GC object-storage requests
+- `cas_gc_io_concurrency` — `48` by default. Bounded thread-pool size for the GC object-storage requests
   that run in parallel. It covers:
   - the fold's read-ahead of checkpoints, ref logs, manifest bodies and zero-candidate `HEAD`s;
   - the planning reads of the orphan-manifest sweep and the read-ahead of `SYSTEM CAS GC REBUILD`;

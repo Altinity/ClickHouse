@@ -178,7 +178,7 @@ struct PoolConfig
     /// Every decision stays on the round thread, in the order it always ran; only the requests
     /// overlap. `1` issues no read-ahead and no fan-out at all and is the sequential round, request
     /// for request.
-    uint64_t gc_io_concurrency = 16;
+    uint64_t gc_io_concurrency = 48;
     /// Tests drive `renewWatermarkOnce` explicitly; gates both persistent runtime workers.
     bool background_watermark = false;
     /// See `MountConfig::bounded_background_renewal`.
