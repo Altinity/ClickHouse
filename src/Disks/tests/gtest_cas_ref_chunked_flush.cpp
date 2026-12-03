@@ -10,9 +10,13 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasRefLedger.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasRefProtocol.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasInMemoryBackend.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasObjectStorageBackend.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequests.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasRefLogFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasTextFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFormat.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/Local/LocalObjectStorage.h>
+#include <Disks/WriteMode.h>
 #include <Disks/tests/cas_test_helpers.h>
 #include <Disks/tests/cas_killable_query.h>
 #include <Common/CurrentThread.h>
@@ -22,6 +26,8 @@
 #include <Common/tests/gtest_global_context.h>
 
 #include <IO/S3Common.h>
+#include <IO/WriteBufferFromFileBase.h>
+#include <IO/WriteHelpers.h>
 
 #include <Poco/Exception.h>
 
@@ -32,12 +38,14 @@
 #include <chrono>
 #include <condition_variable>
 #include <exception>
+#include <filesystem>
 #include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 namespace DB::ErrorCodes
@@ -47,6 +55,8 @@ extern const int CORRUPTED_DATA;
 extern const int NETWORK_ERROR;
 extern const int LOGICAL_ERROR;
 extern const int ABORTED;
+extern const int READONLY;
+extern const int BAD_ARGUMENTS;
 }
 
 namespace ProfileEvents
@@ -225,11 +235,12 @@ void waitEntered(const std::shared_ptr<CaseSync> & sync)
     sync->cv.wait_for(lk, std::chrono::seconds(10), [&] { return sync->entered; });
 }
 
-void waitPendingAtLeast(const PoolPtr & store, const RootNamespace & ns, size_t n)
+bool waitPendingAtLeast(const PoolPtr & store, const RootNamespace & ns, size_t n)
 {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (store->refQueuePendingForTest(ns) < n && std::chrono::steady_clock::now() < deadline)
         std::this_thread::yield();
+    return store->refQueuePendingForTest(ns) >= n;
 }
 
 /// Asserts `err` is non-null and carries EXACTLY `expected_code` -- distinguishes the new counts-only
@@ -1170,6 +1181,10 @@ public:
     std::function<void()> before_answer;
     std::atomic<bool> armed{false};
     std::atomic<bool> fired{false};
+    /// Runs right after the armed create landed, before its reply is lost or returned.
+    std::function<void()> after_landed;
+    /// The armed create lands, and its reply is lost.
+    bool lose_reply = false;
 
     std::expected<String, RawConflict> write(const String & key, const String & bytes,
                                              const std::optional<String> & expected_value,
@@ -1178,6 +1193,10 @@ public:
         if (!expected_value && key.starts_with(log_prefix) && armed.exchange(false))
         {
             fired = true;
+            if (lose_reply)
+                injectAmbiguousLandedWrite(key);
+            if (after_landed)
+                onWriteCommitted(key, after_landed);
             if (before_answer)
                 before_answer();
         }
@@ -1185,9 +1204,52 @@ public:
     }
 };
 
+/// Records the first exception of a ref-log create that leaves the client-like layer, which is what the request engine
+/// sees.
+class RecordingClientLikeBackend final : public CasClientLikeBackend
+{
+public:
+    RecordingClientLikeBackend(std::shared_ptr<LeaderKillLogPutBackend> faults_)
+        : CasClientLikeBackend(faults_), faults(std::move(faults_))
+    {
+    }
+
+    std::expected<String, RawConflict> write(const String & key, const String & bytes,
+                                             const std::optional<String> & expected_value,
+                                             DB::Cas::TransportAccess & access) override
+    {
+        try
+        {
+            return CasClientLikeBackend::write(key, bytes, expected_value, access);
+        }
+        catch (...)
+        {
+            if (key.starts_with(faults->log_prefix))
+            {
+                std::lock_guard lock(mutex);
+                if (!first_log_write_failure)
+                    first_log_write_failure = std::current_exception();
+            }
+            throw;
+        }
+    }
+
+    std::exception_ptr firstLogWriteFailure() const
+    {
+        std::lock_guard lock(mutex);
+        return first_log_write_failure;
+    }
+
+private:
+    std::shared_ptr<LeaderKillLogPutBackend> faults;
+    mutable std::mutex mutex;
+    std::exception_ptr first_log_write_failure;
+};
+
 struct KilledLeaderFixture
 {
     std::shared_ptr<LeaderKillLogPutBackend> faults = std::make_shared<LeaderKillLogPutBackend>();
+    std::shared_ptr<RecordingClientLikeBackend> client = std::make_shared<RecordingClientLikeBackend>(faults);
     PoolPtr store;
     std::shared_ptr<VirtualRetryClock> clock;
     RootNamespace ns;
@@ -1195,7 +1257,7 @@ struct KilledLeaderFixture
     explicit KilledLeaderFixture(const String & ns_suffix)
         : ns(String("srv1/") + ns_suffix)
     {
-        store = openPoolWith(std::make_shared<CasClientLikeBackend>(faults), PoolConfig{});
+        store = openPoolWith(client, PoolConfig{});
         clock = VirtualRetryClock::installOn(store);
         publishEmptyPart(store, ns, "seed");
         faults->log_prefix = store->layout().namespaceStreamPrefix(DB::Cas::tests::fixture::fixtureLife(ns)) + "_log/";
@@ -1217,6 +1279,22 @@ int exceptionCode(const std::exception_ptr & e)
     catch (...)
     {
         return -1;
+    }
+}
+
+bool isTransportTimeout(const std::exception_ptr & e)
+{
+    try
+    {
+        std::rethrow_exception(e);
+    }
+    catch (const Poco::TimeoutException &)
+    {
+        return true;
+    }
+    catch (...)
+    {
+        return false;
     }
 }
 
@@ -1255,18 +1333,79 @@ struct KilledLeaderOutcome
     LeaderRun leader;
     AppendResult neighbor;
     int neighbor_builds = 0;
+    /// The neighbor's item was queued before the blocked leader was released to carve.
+    bool neighbor_queued_before_release = false;
 };
 
-KilledLeaderOutcome runKilledLeaderChunk(KilledLeaderFixture & fx)
+/// What the leader thread does around its append: `before_answer` runs before the chunk's create is answered,
+/// `after_landed` right after a lost-reply create landed, and `finish` after the append returned or threw.
+struct LeaderArm
+{
+    std::function<void()> before_answer;
+    std::function<void()> after_landed;
+    std::function<void()> finish;
+};
+
+/// What a direct cancellation check on the calling thread does.
+struct CancellationProbe
+{
+    bool threw = false;
+    bool same_cause = false;
+    int code = 0;
+};
+
+CancellationProbe probeCancellation(const std::exception_ptr & cause)
+{
+    CancellationProbe probe;
+    try
+    {
+        DB::CurrentThread::checkIfNotCancelled();
+    }
+    catch (...)
+    {
+        const std::exception_ptr thrown = std::current_exception();
+        probe.threw = true;
+        probe.same_cause = thrown == cause;
+        probe.code = exceptionCode(thrown);
+    }
+    return probe;
+}
+
+enum class KillAt : uint8_t { BeforeAnswer, AfterLanded };
+
+/// Kills the leader's query at `at`; with `probe`, checks the cancellation again once the append ended.
+LeaderArm killLeaderWith(
+    CasKillableQuery & query, std::exception_ptr cause = nullptr, KillAt at = KillAt::BeforeAnswer, CancellationProbe * probe = nullptr)
+{
+    LeaderArm arm;
+    auto kill = [&query, cause] { query.kill(cause); };
+    (at == KillAt::BeforeAnswer ? arm.before_answer : arm.after_landed) = kill;
+    if (probe)
+        arm.finish = [probe, cause] { *probe = probeCancellation(cause); };
+    return arm;
+}
+
+std::exception_ptr storedCauseWithCode(int code)
+{
+    return std::make_exception_ptr(DB::Exception(code, "the query's stored cause"));
+}
+
+KilledLeaderOutcome runKilledLeaderChunk(
+    KilledLeaderFixture & fx,
+    const std::function<LeaderArm(CasKillableQuery &)> & arm = [](CasKillableQuery & query) { return killLeaderWith(query); },
+    bool lose_reply = false)
 {
     auto sync = std::make_shared<CaseSync>();
     armPreCarveBlock(fx.store, fx.ns, sync, 2);
     auto neighbor_builds = std::make_shared<std::atomic<int>>(0);
 
     std::thread leader_thread;
-    std::future<LeaderRun> leader = launchQueryLeader(leader_thread, [&fx](CasKillableQuery & query)
+    std::future<LeaderRun> leader = launchQueryLeader(leader_thread, [&fx, &arm, lose_reply](CasKillableQuery & query)
     {
-        fx.faults->before_answer = [&query] { query.kill(); };
+        const LeaderArm leader_arm = arm(query);
+        fx.faults->before_answer = leader_arm.before_answer;
+        fx.faults->after_landed = leader_arm.after_landed;
+        fx.faults->lose_reply = lose_reply;
         fx.faults->armed = true;
         AppendResult r;
         try
@@ -1279,15 +1418,18 @@ KilledLeaderOutcome runKilledLeaderChunk(KilledLeaderFixture & fx)
         {
             r.err = std::current_exception();
         }
+        if (leader_arm.finish)
+            leader_arm.finish();
         return r;
     });
     waitEntered(sync);
     AppendCaller neighbor = launchAppendOps(fx.store, fx.ns, MutationScope::ref("item_neighbor"),
         addRemovePrecommitPairs("item_neighbor", 1, 910000002), neighbor_builds);
-    waitPendingAtLeast(fx.store, fx.ns, 2);
+    const bool neighbor_queued = waitPendingAtLeast(fx.store, fx.ns, 2);
     sync->cv.notify_all();
 
     KilledLeaderOutcome out;
+    out.neighbor_queued_before_release = neighbor_queued;
     EXPECT_EQ(leader.wait_for(KILL_WATCHDOG), std::future_status::ready) << "the killed leader must not hang";
     EXPECT_EQ(neighbor.fut.wait_for(KILL_WATCHDOG), std::future_status::ready) << "the neighbor must not hang";
     out.leader = leader.get();
@@ -1295,6 +1437,8 @@ KilledLeaderOutcome runKilledLeaderChunk(KilledLeaderFixture & fx)
     leader_thread.join();
     neighbor.t.join();
     fx.faults->before_answer = {};
+    fx.faults->after_landed = {};
+    fx.faults->lose_reply = false;
     fx.store->setRefPreCarveHookForTest(nullptr);
     out.neighbor_builds = neighbor_builds->load();
     return out;
@@ -1323,6 +1467,495 @@ TEST(CASRefWriterChunkedFlush, KilledLeaderOnHealthyStoreCommitsWithNeighbor)
     EXPECT_EQ(std::count_if(logs.begin(), logs.end(), [&](const RefLogTxn & txn) { return txn.txn_id == out.neighbor.id; }), 1)
         << "the chunk is durable exactly once";
 }
+
+namespace
+{
+
+size_t countRequests(const DB::Cas::tests::CountingBackend & backend, DB::Cas::tests::JournalVerb verb, const String & key)
+{
+    const auto journal = backend.journal();
+    return static_cast<size_t>(std::count_if(journal.begin(), journal.end(), [&](const DB::Cas::tests::JournalEntry & entry)
+    {
+        return entry.verb == verb && entry.keys.size() == 1 && entry.keys.front() == key;
+    }));
+}
+
+/// The leader's query is killed with a stored cause right after the chunk's create landed and its reply was lost. The
+/// store's answer, not the cause, decides: one settling read finds the chunk, both callers commit, and the lane is not
+/// wedged, so the next distinct mutation takes the next id.
+void expectLostReplyOfKilledLeaderIsSettled(int cause_code, const String & ns_suffix)
+{
+    KilledLeaderFixture fx(ns_suffix);
+    const std::exception_ptr cause = storedCauseWithCode(cause_code);
+    CancellationProbe probe;
+
+    const KilledLeaderOutcome out = runKilledLeaderChunk(
+        fx, [&](CasKillableQuery & query) { return killLeaderWith(query, cause, KillAt::AfterLanded, &probe); }, true);
+
+    ASSERT_TRUE(fx.faults->fired) << "the kill never ran after the chunk's create";
+    EXPECT_TRUE(probe.threw) << "the kill took effect: the query is cancelled again once the leader returned";
+    EXPECT_TRUE(probe.same_cause) << "the check throws the stored cause itself, code " << probe.code;
+    /// Fatal: a failed append leaves a zero id, which the key derivation below rejects.
+    ASSERT_EQ(exceptionCode(out.leader.result.err), 0) << "the killed leader's item is acknowledged";
+    ASSERT_EQ(exceptionCode(out.neighbor.err), 0) << "the neighbor's item is acknowledged";
+    EXPECT_EQ(out.leader.result.id, out.neighbor.id) << "both items were in one chunk";
+    EXPECT_FALSE(fx.store->refLaneWedgedForTest(fx.ns));
+
+    const String log_key = fx.store->layout().refLogKey(DB::Cas::tests::fixture::fixtureLife(fx.ns), out.neighbor.id);
+    EXPECT_EQ(countRequests(*fx.faults, DB::Cas::tests::JournalVerb::Write, log_key), 1u) << "the chunk is sent once";
+    EXPECT_EQ(countRequests(*fx.faults, DB::Cas::tests::JournalVerb::Read, log_key), 1u) << "one settling read";
+    const std::vector<RefLogTxn> logs = listLogTxns(*fx.faults, fx.store->layout(), fx.ns);
+    EXPECT_EQ(std::count_if(logs.begin(), logs.end(), [&](const RefLogTxn & txn) { return txn.txn_id == out.neighbor.id; }), 1);
+
+    /// Synchronous on the test thread: a failed assertion cannot leave a blocked thread to join.
+    AppendResult after;
+    try
+    {
+        after.id = fx.store->appendRefOps(fx.ns, MutationScope::ref("item_next"),
+            [](const RefTableState &) { return addRemovePrecommitPairs("item_next", 1, 910000003); },
+            RootMutationOrigin::Writer, RootMutationKind::Publish);
+    }
+    catch (...)
+    {
+        after.err = std::current_exception();
+    }
+    EXPECT_EQ(exceptionCode(after.err), 0) << "a distinct mutation appends after the settled chunk";
+    EXPECT_EQ(after.id.writer_epoch, out.neighbor.id.writer_epoch);
+    EXPECT_EQ(after.id.ref_sequence, out.neighbor.id.ref_sequence + 1) << "the settled chunk's id is not reused";
+    EXPECT_FALSE(fx.store->refLaneWedgedForTest(fx.ns));
+}
+
+}
+
+/// The S3 client replaces a failed request's answer with the query's stored cause. A `READONLY` cause read as a store
+/// refusal would declare the landed chunk's id free.
+TEST(CASRefWriterChunkedFlush, KilledLeaderLostReplyWithReadonlyCauseIsSettledByRead)
+{
+    expectLostReplyOfKilledLeaderIsSettled(DB::ErrorCodes::READONLY, "killed_leader_lost_reply_readonly");
+}
+
+/// A `BAD_ARGUMENTS` cause read as a local fault would end the flush with no settling read and leave the lane wedged.
+TEST(CASRefWriterChunkedFlush, KilledLeaderLostReplyWithBadArgumentsCauseIsSettledByRead)
+{
+    expectLostReplyOfKilledLeaderIsSettled(DB::ErrorCodes::BAD_ARGUMENTS, "killed_leader_lost_reply_bad_arguments");
+}
+
+/// After the leader's flush ended, the query's own cancellation is visible again on its thread: a direct check throws
+/// the stored cause itself.
+TEST(CASRefWriterChunkedFlush, KilledLeaderQueryIsCancelledAgainAfterAFlush)
+{
+    KilledLeaderFixture fx("killed_leader_visible_after_flush");
+    const std::exception_ptr cause = storedCauseWithCode(DB::ErrorCodes::READONLY);
+    CancellationProbe probe;
+
+    const KilledLeaderOutcome out = runKilledLeaderChunk(
+        fx, [&](CasKillableQuery & query) { return killLeaderWith(query, cause, KillAt::BeforeAnswer, &probe); });
+
+    ASSERT_TRUE(fx.faults->fired);
+    EXPECT_EQ(exceptionCode(out.leader.result.err), 0);
+    EXPECT_TRUE(probe.threw) << "the killed query is cancelled again once the leader returned";
+    EXPECT_TRUE(probe.same_cause) << "the check throws the stored cause itself, code " << probe.code;
+}
+
+/// An exception that leaves the leader's flush ends its tenure with the cancellation visible again: the query's
+/// check throws the stored cause itself. The exception is the flush's own, not the cause, the check is masked while
+/// the flush runs, and a queued neighbor takes the baton and commits.
+TEST(CASRefWriterChunkedFlush, KilledLeaderQueryIsCancelledAgainAfterAThrowingFlush)
+{
+    KilledLeaderFixture fx("killed_leader_visible_after_throwing_flush");
+    const std::exception_ptr cause = storedCauseWithCode(DB::ErrorCodes::READONLY);
+    const String sentinel = "sentinel thrown from the carve plan";
+    std::atomic<bool> thrown{false};
+    bool masked_in_flush = false;
+    CancellationProbe probe;
+
+    const KilledLeaderOutcome out = runKilledLeaderChunk(fx, [&](CasKillableQuery & query)
+    {
+        fx.store->setCarveHookForTest([&](CasRefLedger::CarvePhaseForTest phase)
+        {
+            if (phase != CasRefLedger::CarvePhaseForTest::PlanSeenRefs || thrown.exchange(true))
+                return;
+            query.kill(cause);
+            masked_in_flush = !probeCancellation(cause).threw;
+            throw DB::Exception(DB::ErrorCodes::CORRUPTED_DATA, "{}", sentinel);
+        });
+        LeaderArm arm;
+        arm.finish = [&] { probe = probeCancellation(cause); };
+        return arm;
+    });
+    fx.store->setCarveHookForTest(nullptr);
+
+    ASSERT_TRUE(thrown) << "the exception never left the carve plan";
+    ASSERT_TRUE(out.neighbor_queued_before_release) << "the neighbor's item was not queued before the leader's flush began";
+    EXPECT_TRUE(masked_in_flush) << "a killed leader's cancellation is masked while its flush runs";
+    ASSERT_EQ(exceptionCode(out.leader.result.err), DB::ErrorCodes::CORRUPTED_DATA) << "the leader gets the flush's own exception";
+    try
+    {
+        std::rethrow_exception(out.leader.result.err);
+    }
+    catch (const DB::Exception & e)
+    {
+        EXPECT_NE(String(e.message()).find(sentinel), String::npos) << e.message();
+    }
+    EXPECT_TRUE(probe.threw) << "the killed query is cancelled again once the leader returned";
+    EXPECT_TRUE(probe.same_cause) << "the check throws the stored cause itself, code " << probe.code;
+    EXPECT_TRUE(out.leader.group_restored);
+
+    ASSERT_EQ(exceptionCode(out.neighbor.err), 0) << "the neighbor takes the baton and commits";
+    const std::vector<RefLogTxn> logs = listLogTxns(*fx.faults, fx.store->layout(), fx.ns);
+    EXPECT_EQ(std::count_if(logs.begin(), logs.end(), [&](const RefLogTxn & txn) { return txn.txn_id == out.neighbor.id; }), 1);
+    EXPECT_FALSE(fx.store->refLaneWedgedForTest(fx.ns));
+}
+
+/// A leader running a background operation whose group has a throwing cancellation predicate (a cancelled merge) is
+/// not a query. A lost reply inside its flush is still settled by a read, and the other callers' items are acknowledged.
+/// The transport timeout, not the operation's `ABORTED`, is what leaves the client-like layer.
+TEST(CASRefWriterChunkedFlush, LeaderOfACancelledBackgroundOperationSettlesALostReplyByRead)
+{
+    KilledLeaderFixture fx("cancelled_background_leader_lost_reply");
+    auto cancelled = std::make_shared<std::atomic<bool>>(false);
+    CancellationProbe probe;
+
+    const KilledLeaderOutcome out = runKilledLeaderChunk(fx, [&](CasKillableQuery & query)
+    {
+        auto group = DB::ThreadGroup::createForMergeMutate(getContext().context);
+        group->setQueryCancellationPredicates(
+            [cancelled] { return cancelled->load(); },
+            [cancelled]
+            {
+                if (cancelled->load())
+                    throw DB::Exception(DB::ErrorCodes::ABORTED, "Cancelled merging parts");
+            });
+        DB::CurrentThread::detachFromGroupIfNotDetached();
+        DB::CurrentThread::attachToGroup(group);
+        LeaderArm arm;
+        arm.before_answer = [cancelled] { *cancelled = true; };
+        arm.finish = [&query, &probe]
+        {
+            /// Still attached to the operation's group: its predicate is live.
+            probe = probeCancellation(nullptr);
+            DB::CurrentThread::detachFromGroupIfNotDetached();
+            query.attachCurrentThread();
+        };
+        return arm;
+    }, true);
+
+    ASSERT_TRUE(fx.faults->fired);
+    EXPECT_TRUE(probe.threw) << "the operation's cancellation predicate is live once the leader returned";
+    EXPECT_EQ(probe.code, DB::ErrorCodes::ABORTED);
+    const std::exception_ptr leaving_client = fx.client->firstLogWriteFailure();
+    ASSERT_TRUE(leaving_client != nullptr);
+    EXPECT_TRUE(isTransportTimeout(leaving_client)) << "the lost reply leaves the client-like layer as the transport timeout";
+    ASSERT_EQ(exceptionCode(out.leader.result.err), 0) << "the leader's item is acknowledged";
+    ASSERT_EQ(exceptionCode(out.neighbor.err), 0) << "the neighbor's item is acknowledged";
+    EXPECT_EQ(out.leader.result.id, out.neighbor.id);
+    EXPECT_FALSE(fx.store->refLaneWedgedForTest(fx.ns));
+    const String log_key = fx.store->layout().refLogKey(DB::Cas::tests::fixture::fixtureLife(fx.ns), out.neighbor.id);
+    EXPECT_EQ(countRequests(*fx.faults, DB::Cas::tests::JournalVerb::Write, log_key), 1u);
+    EXPECT_EQ(countRequests(*fx.faults, DB::Cas::tests::JournalVerb::Read, log_key), 1u) << "one settling read";
+}
+
+#if USE_AWS_S3
+
+namespace
+{
+
+/// Where a request classified by the native object-storage backend runs after its query was killed with a stored
+/// cause. `InsideLeaderFlush` is the production case. `SharedWithoutBlocker` is the control: the same scope the leader
+/// holds, minus the cancellation blocker, which shows that `OwnerScope::shared` alone does not keep the S3 client from
+/// substituting the query's cause.
+enum class KilledQueryPlace : uint8_t { InsideLeaderFlush, SharedWithoutBlocker };
+
+/// Kills a query with `cause` and runs `scenario` on its thread in `place`.
+template <typename Scenario>
+void runKilledQueryScenario(KilledQueryPlace place, const std::exception_ptr & cause, Scenario && scenario)
+{
+    if (place == KilledQueryPlace::SharedWithoutBlocker)
+    {
+        DB::Cas::tests::onKillableQueryThread([&](CasKillableQuery & query)
+        {
+            const auto shared = DB::Cas::OwnerScope::shared();
+            query.kill(cause);
+            scenario();
+        });
+        return;
+    }
+
+    KilledLeaderFixture fx("killed_leader_native_classifier");
+    std::atomic<bool> ran{false};
+    int append_code = -2;
+    DB::Cas::tests::onKillableQueryThread([&](CasKillableQuery & query)
+    {
+        fx.store->setRefPreCarveHookForTest([&]
+        {
+            if (ran.exchange(true))
+                return;
+            query.kill(cause);
+            scenario();
+        });
+        try
+        {
+            fx.store->appendRefOps(fx.ns, MutationScope::ref("item_leader"),
+                [](const RefTableState &) { return addRemovePrecommitPairs("item_leader", 1, 910000001); },
+                RootMutationOrigin::Writer, RootMutationKind::Publish);
+            append_code = 0;
+        }
+        catch (...)
+        {
+            append_code = exceptionCode(std::current_exception());
+        }
+    });
+    fx.store->setRefPreCarveHookForTest(nullptr);
+    EXPECT_TRUE(ran) << "the scenario never ran inside the leader's flush";
+    EXPECT_EQ(append_code, 0) << "the leader's own append commits";
+}
+
+/// A local object storage whose reads and conditional writes fail the way the S3 client fails a request: a failure
+/// first asks the thread's query, so the query's cause replaces the failure.
+class ClientLikeNativeStorage final : public DB::LocalObjectStorage
+{
+public:
+    using DB::LocalObjectStorage::LocalObjectStorage;
+
+    mutable std::atomic<bool> fail_next{false};
+    mutable std::atomic<bool> miss_next{false};
+    mutable std::atomic<int> reads{0};
+
+    DB::SmallObjectDataWithMetadata readSmallObjectAndGetObjectMetadata( /// NOLINT
+        const DB::StoredObject & object,
+        const DB::ReadSettings & read_settings,
+        size_t max_size_bytes,
+        std::optional<size_t> read_hint) const override
+    {
+        ++reads;
+        if (fail_next.exchange(false))
+        {
+            DB::CurrentThread::checkIfNotCancelled();
+            throw Poco::TimeoutException("ClientLikeNativeStorage: the read timed out");
+        }
+        if (miss_next.exchange(false))
+        {
+            DB::CurrentThread::checkIfNotCancelled();
+            throw DB::S3Exception("the store answered NoSuchKey for " + object.remote_path, Aws::S3::S3Errors::NO_SUCH_KEY, "NoSuchKey");
+        }
+        return DB::LocalObjectStorage::readSmallObjectAndGetObjectMetadata(object, read_settings, max_size_bytes, read_hint);
+    }
+};
+
+/// Finalizes by asking the thread's query, as the S3 client does, then failing with the store's own `412`.
+class PreconditionFailedNativeBuffer final : public DB::WriteBufferFromFileBase
+{
+public:
+    PreconditionFailedNativeBuffer() : DB::WriteBufferFromFileBase(DB::DBMS_DEFAULT_BUFFER_SIZE, nullptr, 0) {}
+
+    void sync() override { next(); }
+    std::string getFileName() const override { return "precondition-failed-native-buffer"; }
+
+private:
+    void nextImpl() override {}
+
+    void finalizeImpl() override
+    {
+        next();
+        DB::CurrentThread::checkIfNotCancelled();
+        throw DB::S3Exception("the store answered 412", Aws::S3::S3Errors::UNKNOWN, "PreconditionFailed");
+    }
+};
+
+class PreconditionFailedNativeStorage final : public DB::LocalObjectStorage
+{
+public:
+    using DB::LocalObjectStorage::LocalObjectStorage;
+
+    std::atomic<int> writes{0};
+
+    std::unique_ptr<DB::WriteBufferFromFileBase> writeObject(
+        const DB::StoredObject &, DB::WriteMode, std::optional<DB::ObjectAttributes>, size_t, const DB::WriteSettings &) override
+    {
+        ++writes;
+        return std::make_unique<PreconditionFailedNativeBuffer>();
+    }
+};
+
+template <typename Storage>
+std::shared_ptr<Storage> makeNativeTestStorage()
+{
+    static std::atomic<uint64_t> counter{0};
+    const auto root = (std::filesystem::temp_directory_path()
+        / ("cas_flush_native_unit_" + std::to_string(::getpid()) + "_" + std::to_string(counter.fetch_add(1)))).string();
+    std::filesystem::remove_all(root);
+    std::filesystem::create_directories(root);
+    DB::LocalObjectStorageSettings settings("test", root, /*read_only_=*/false);
+    return DB::Cas::tests::ownedByDirectory(std::make_shared<Storage>(std::move(settings)), root);
+}
+
+struct NativeReadOutcome
+{
+    bool absent = false;
+    String bytes;
+    bool cause_thrown = false;
+    int code = 0;
+    int reads = 0;
+};
+
+/// One native read through the request engine of an object that is present, whose first read fails with a timeout.
+NativeReadOutcome readWithFailedFirstGet(KilledQueryPlace place, const std::exception_ptr & cause)
+{
+    auto storage = makeNativeTestStorage<ClientLikeNativeStorage>();
+    const String key = DB::Cas::tests::nativeKeyUnder(storage, "present");
+    {
+        auto out = storage->writeObject(DB::StoredObject(key), DB::WriteMode::Rewrite);
+        DB::writeString(String("body"), *out);
+        out->finalize();
+    }
+    auto backend = std::make_shared<ObjectStorageBackend>(storage, ObjectStorageBackend::Mode::Native);
+    NativeReadOutcome out;
+    runKilledQueryScenario(place, cause, [&]
+    {
+        CasRequests requests(backend, Fence::open(), {}, [](uint64_t) {}, nullptr, kDefaultRequestWindowMs);
+        auto op = requests.admit();
+        storage->reads = 0;
+        storage->fail_next = true;
+        try
+        {
+            const auto read = op.read(key, Retry::standard());
+            out.absent = !read.has_value();
+            if (read)
+                out.bytes = String(read->bytes);
+        }
+        catch (...)
+        {
+            out.code = exceptionCode(std::current_exception());
+        }
+        out.reads = storage->reads.load();
+    });
+    return out;
+}
+
+}
+
+/// A failed GET of a present key, while the thread carries a stored `NoSuchKey`: the leader's masked cancellation lets
+/// the timeout be retried and the original bytes come back. Without the blocker the stored cause replaces the timeout
+/// and is read as the key's absence.
+TEST(CASRefWriterChunkedFlush, FailedGetOfAPresentKeyUnderAKilledLeaderIsRetried)
+{
+    const std::exception_ptr cause
+        = std::make_exception_ptr(DB::S3Exception("the query's stored cause", Aws::S3::S3Errors::NO_SUCH_KEY, "NoSuchKey"));
+    const NativeReadOutcome in_leader = readWithFailedFirstGet(KilledQueryPlace::InsideLeaderFlush, cause);
+    EXPECT_EQ(in_leader.code, 0);
+    EXPECT_FALSE(in_leader.absent) << "a failed GET of a present key is not absence";
+    EXPECT_EQ(in_leader.bytes, "body") << "the retry returns the original bytes";
+    EXPECT_EQ(in_leader.reads, 2) << "the timeout was retried once";
+
+    const NativeReadOutcome without_blocker = readWithFailedFirstGet(KilledQueryPlace::SharedWithoutBlocker, cause);
+    EXPECT_TRUE(without_blocker.absent) << "control: shared alone lets the stored NoSuchKey be read as absence; code "
+                                        << without_blocker.code;
+}
+
+/// A genuine `412` on a conditional write, while the thread carries a distinct stored cause: a clean conflict.
+/// Without the blocker the stored cause replaces the `412`, which is then not a conflict.
+TEST(CASRefWriterChunkedFlush, GenuinePreconditionFailedUnderAKilledLeaderIsAConflict)
+{
+    struct Outcome
+    {
+        bool conflict = false;
+        bool any_ambiguous = false;
+        bool refused = false;
+        int refused_code = 0;
+        int code = 0;
+        int writes = 0;
+    };
+    const auto run = [](KilledQueryPlace place)
+    {
+        auto storage = makeNativeTestStorage<PreconditionFailedNativeStorage>();
+        const String key = DB::Cas::tests::nativeKeyUnder(storage, "absent");
+        auto backend = std::make_shared<ObjectStorageBackend>(storage, ObjectStorageBackend::Mode::Native);
+        Outcome out;
+        runKilledQueryScenario(place, storedCauseWithCode(DB::ErrorCodes::READONLY), [&]
+        {
+            CasRequests requests(backend, Fence::open(), {}, [](uint64_t) {}, nullptr, kDefaultRequestWindowMs);
+            auto op = requests.admit();
+            try
+            {
+                const WriteResult written = op.create(key, "bytes", Retry::standard());
+                if (const auto * conflict = std::get_if<Conflict>(&written))
+                {
+                    out.conflict = true;
+                    out.any_ambiguous = conflict->any_ambiguous;
+                }
+                else if (const auto * refused = std::get_if<Refused>(&written))
+                {
+                    out.refused = true;
+                    out.refused_code = refused->store_error;
+                }
+            }
+            catch (...)
+            {
+                out.code = exceptionCode(std::current_exception());
+            }
+        });
+        out.writes = storage->writes.load();
+        return out;
+    };
+
+    const Outcome in_leader = run(KilledQueryPlace::InsideLeaderFlush);
+    EXPECT_EQ(in_leader.code, 0);
+    EXPECT_TRUE(in_leader.conflict) << "the store's own 412 is a conflict";
+    EXPECT_FALSE(in_leader.any_ambiguous);
+    EXPECT_EQ(in_leader.writes, 1);
+
+    const Outcome without_blocker = run(KilledQueryPlace::SharedWithoutBlocker);
+    EXPECT_FALSE(without_blocker.conflict) << "control: shared alone lets the stored cause replace the 412";
+    EXPECT_EQ(without_blocker.code, 0) << "control: the 412 is refused, not thrown";
+    EXPECT_TRUE(without_blocker.refused) << "control: the stored cause is read as a store refusal";
+    EXPECT_EQ(without_blocker.refused_code, DB::ErrorCodes::READONLY);
+    EXPECT_EQ(without_blocker.writes, 1) << "control: exactly one attempt was sent";
+}
+
+/// A genuine miss, which the fake checks the cancellation before emitting as the S3 client does: absence under the
+/// leader's masked cancellation. Without the blocker the stored cause replaces the miss.
+TEST(CASRefWriterChunkedFlush, GenuineMissUnderAKilledLeaderIsAbsence)
+{
+    const std::exception_ptr cause = storedCauseWithCode(DB::ErrorCodes::READONLY);
+    const auto run = [&cause](KilledQueryPlace place)
+    {
+        auto storage = makeNativeTestStorage<ClientLikeNativeStorage>();
+        const String key = DB::Cas::tests::nativeKeyUnder(storage, "absent");
+        auto backend = std::make_shared<ObjectStorageBackend>(storage, ObjectStorageBackend::Mode::Native);
+        NativeReadOutcome out;
+        runKilledQueryScenario(place, cause, [&]
+        {
+            CasRequests requests(backend, Fence::open(), {}, [](uint64_t) {}, nullptr, kDefaultRequestWindowMs);
+            auto op = requests.admit();
+            storage->reads = 0;
+            storage->miss_next = true;
+            try
+            {
+                out.absent = !op.read(key, Retry::standard()).has_value();
+            }
+            catch (...)
+            {
+                out.code = exceptionCode(std::current_exception());
+                out.cause_thrown = std::current_exception() == cause;
+            }
+            out.reads = storage->reads.load();
+        });
+        return out;
+    };
+
+    const NativeReadOutcome in_leader = run(KilledQueryPlace::InsideLeaderFlush);
+    EXPECT_EQ(in_leader.code, 0);
+    EXPECT_TRUE(in_leader.absent) << "the store's own miss is absence";
+    EXPECT_EQ(in_leader.reads, 1);
+
+    const NativeReadOutcome without_blocker = run(KilledQueryPlace::SharedWithoutBlocker);
+    EXPECT_FALSE(without_blocker.absent) << "control: shared alone lets the stored cause replace the miss";
+    EXPECT_EQ(without_blocker.code, DB::ErrorCodes::READONLY) << "control: the read throws the stored cause";
+    EXPECT_TRUE(without_blocker.cause_thrown) << "control: the exception is the stored cause itself";
+    EXPECT_EQ(without_blocker.reads, 1) << "control: exactly one attempt was sent";
+}
+
+#endif
 
 /// Leaving a query's thread group finalizes the thread's counters and writes a `system.query_thread_log` row, so a
 /// leader must flush in its caller's group: the same group before the append, inside the flush and after it.

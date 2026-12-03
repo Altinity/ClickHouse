@@ -1,0 +1,42 @@
+<clickhouse>
+    <storage_configuration>
+        <disks>
+            <move_s3>
+                <type>s3</type>
+                <endpoint>http://resolver:8083/root/data/move_s3/</endpoint>
+                <access_key_id>minio</access_key_id>
+                <secret_access_key>ClickHouse_Minio_P@ssw0rd</secret_access_key>
+                <skip_access_check>1</skip_access_check>
+                <!-- A budget the test could exhaust would make the deadline a race with the retries. -->
+                <s3_retry_attempts>1000000</s3_retry_attempts>
+            </move_s3>
+            <move_plain>
+                <type>object_storage</type>
+                <object_storage_type>s3</object_storage_type>
+                <metadata_type>plain_rewritable</metadata_type>
+                <endpoint>http://resolver:8083/root/data/move_plain/</endpoint>
+                <access_key_id>minio</access_key_id>
+                <secret_access_key>ClickHouse_Minio_P@ssw0rd</secret_access_key>
+                <skip_access_check>1</skip_access_check>
+                <s3_retry_attempts>1000000</s3_retry_attempts>
+            </move_plain>
+        </disks>
+        <policies>
+            <tiered>
+                <volumes>
+                    <hot><disk>default</disk></hot>
+                    <cold><disk>move_s3</disk></cold>
+                </volumes>
+                <!-- Only the TTL rule and the test move parts, not the free space of the host. -->
+                <move_factor>0</move_factor>
+            </tiered>
+            <tiered_plain>
+                <volumes>
+                    <hot><disk>default</disk></hot>
+                    <cold><disk>move_plain</disk></cold>
+                </volumes>
+                <move_factor>0</move_factor>
+            </tiered_plain>
+        </policies>
+    </storage_configuration>
+</clickhouse>
