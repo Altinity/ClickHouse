@@ -423,11 +423,16 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
     /// splitting).
     ///
     /// The decision is made for each pair of neighbouring ranges (in the order of their start offsets)
-    /// that would be joined in the task, and depends only on the pair, so the resulting tasks don't depend
-    /// on which range of a chain starts the task. The pair is cut when a multiple of the stride lies
-    /// strictly inside the pair's joint span, including when one of the ranges crosses it on its own:
-    /// the ranges of a file are usually contiguous, so then every multiple of the stride lies inside some
-    /// range, and a rule that looks only at boundaries between the ranges would never cut.
+    /// that would be joined in the task. It depends on the pair and on the ranges before it, but not on which
+    /// range starts the task, so the scan going left and the scan going right cut at the same places. The
+    /// other limits of a task still depend on the range that starts it (the gap of min_bytes_for_seek, the
+    /// size of bytes_per_read_task, allow_incidental_read), so the tasks can differ with the order in which
+    /// the ranges are requested, with or without the alignment.
+    ///
+    /// The pair is cut when a multiple of the stride lies strictly inside the pair's joint span, including
+    /// when one of the ranges crosses it on its own: the ranges of a file are usually contiguous, so then
+    /// every multiple of the stride lies inside some range, and a rule that looks only at boundaries
+    /// between the ranges would never cut.
     ///
     /// Anti-fragmentation: cutting leaves the piece of neighbouring ranges before a boundary as a separate
     /// read. If the part of that piece before the last boundary inside the joint span is smaller than
