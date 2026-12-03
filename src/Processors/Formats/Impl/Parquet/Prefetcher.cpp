@@ -594,7 +594,7 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
 
     lock.unlock();
 
-    LOG_TEST(getLogger("ParquetPrefetcher"), "Read task: offset={} length={} ranges={} alignment_bytes={}",
+    LOG_TEST(log, "Read task: offset={} length={} ranges={} alignment_bytes={}",
         task.offset, task.length, actual_refcount, read_alignment_stride);
 
     scheduleTask(&task);

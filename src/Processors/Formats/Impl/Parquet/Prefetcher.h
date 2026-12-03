@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Common/Logger.h>
 #include <Common/PODArray.h>
 #include <Processors/Formats/Impl/Parquet/ReadCommon.h>
 
@@ -189,6 +190,9 @@ private:
     /// multiple is still read as one task. Set in init(), read-only after.
     size_t read_alignment_stride = 0;
     size_t read_alignment_min_bytes = 0;
+
+    /// Looking a logger up by name takes a global lock, so it is done once, not for each task.
+    LoggerPtr log = getLogger("ParquetPrefetcher");
 
     std::shared_ptr<ShutdownHelper> shutdown = std::make_shared<ShutdownHelper>();
 
