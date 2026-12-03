@@ -355,8 +355,7 @@ bool Prefetcher::shouldCutForAlignment(
     if (read_alignment_min_bytes <= read_alignment_stride)
     {
         const size_t lower_bound = part_end >= read_alignment_min_bytes ? part_end - read_alignment_min_bytes : 0;
-        const size_t piece_start = alignmentPieceStart(
-            ranges, earlier_idx, earlier_start, earlier_end, last_boundary, lower_bound, decisions);
+        const size_t piece_start = alignmentPieceStart(ranges, earlier_idx, earlier_start, earlier_end, lower_bound, decisions);
         small = std::min(read_alignment_stride, part_end - piece_start) < read_alignment_min_bytes;
     }
     if (small)
@@ -369,25 +368,22 @@ bool Prefetcher::shouldCutForAlignment(
 }
 
 size_t Prefetcher::alignmentPieceStart(
-    const std::vector<RangeState> & ranges, size_t idx, size_t start, size_t end, size_t last_boundary, size_t lower_bound,
+    const std::vector<RangeState> & ranges, size_t idx, size_t start, size_t end, size_t lower_bound,
     AlignmentDecisions & decisions) const
 {
     /// Walk to the left over the ranges that the scan in pickRangesAndCreateTaskIfNotExists would join into one
-    /// task with this one, with the same checks: skip the cancelled ranges, stop at a range that already has a
-    /// task, at a range that does not want to be read incidentally, at a gap of min_bytes_for_seek, and at a
-    /// pair that is cut. The result depends only on the ranges and not on the range that starts the task, so
-    /// the decision for a pair is the same for the scan going left and the scan going right. (The limit on the
-    /// size of the task is not applied, because it depends on the range that starts the task.)
+    /// task with the range `start`, with the same checks: skip the cancelled ranges, stop at a range that already
+    /// has a task, at a range that does not want to be read incidentally, at a gap of min_bytes_for_seek, and at a
+    /// pair that is cut. The scan also stops at the limit on the size of a task, measured from the range that
+    /// starts the task: it does not take a range that starts at or before that range minus bytes_per_read_task.
+    /// The walk applies the same limit measured from `start`. A scan that starts the task at a range before `start`
+    /// takes at least the ranges that the walk takes, so the piece found here is never longer than the part that
+    /// the cut leaves, whichever range starts the task.
     ///
     /// Whether the pair on the way is cut is decided by the recursion into shouldCutForAlignment. Its result
     /// depends only on the pair, so it is remembered in `decisions` for the whole scan: otherwise ranges that
     /// overlap (a malformed file) make the recursion exponential in their number.
     ///
-    /// When that pair crosses the same boundary as the pair being decided, and the earlier range reaches that
-    /// boundary, the answer is known without the recursion: if the pair is cut, the piece starts after it, at
-    /// piece_start; if it is skipped, its own piece is the one that this walk would find, and it measures up to
-    /// the boundary, which is not less than the part measured here. In both cases the part is too small, so
-    /// the walk stops here, with a start that is after lower_bound.
     size_t piece_start = start;
     size_t later_start = start;
     size_t later_end = end;
@@ -412,12 +408,11 @@ size_t Prefetcher::alignmentPieceStart(
         /// a cut leave a part smaller than read_alignment_min_bytes.
         const RangeState & earlier = ranges[earlier_idx];
         if (!earlier.request->allow_incidental_read.load(std::memory_order_relaxed)
-            || earlier.end + min_bytes_for_seek <= piece_start)
+            || earlier.end + min_bytes_for_seek <= piece_start
+            || earlier.start + bytes_per_read_task <= start)
             return piece_start;
 
         const auto crossed_boundary = lastCrossedBoundary(read_alignment_stride, earlier.start, earlier.end, later_start, later_end);
-        if (crossed_boundary == last_boundary && earlier.end >= last_boundary)
-            return piece_start;
 
         bool cut = false;
         if (crossed_boundary)
