@@ -813,7 +813,13 @@ without that wait.
   (mount-floor lookups per namespace and the reads they cost), `deleted`, `skipped`,
   `undecodable`, `cursor_advanced`, `suppressed`, and the retained share of `skipped` by reason:
   `retained_no_coverage`, `retained_hold`, `retained_unconsumed_seal`, `retained_tail_removal`,
-  `retained_work_budget` (candidates retained because the sweep's work budget ran out)
+  `retained_work_budget` (candidates retained because the sweep's work budget ran out).
+  `retained_before_view` counts keys refused before their namespace's protection view was built.
+  The sweep has not checked who owns them, so they can be live parts. They are in `skipped`, not in
+  any other `retained_*` metric, and the sweep does not build a view for a namespace whose keys are
+  all refused this way. An unowned body of the epoch the namespace's fold cursor is in is counted
+  here, not in `retained_unconsumed_seal`, unless an older build of the same namespace earlier on the
+  page already built the view.
 
 Under `suppress_destructive` phase 10 planned nothing, so the nomination list is empty and the cursor
 does not move.

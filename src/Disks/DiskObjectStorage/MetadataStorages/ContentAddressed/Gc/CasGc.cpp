@@ -1698,12 +1698,13 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
         /// closed-and-folded epoch, so a pass in which everything examined was RETAINED is an ordinary
         /// outcome, and without these numbers it is indistinguishable on the row from a pass that found
         /// nothing to do.
-        /// A row where `deleted` is 0 and all five are 0 means the sweep genuinely had no candidates.
+        /// A row where `deleted` and every `retained_*` metric are 0 means the sweep genuinely had no candidates.
         t.metric("retained_no_coverage", sweep.retained_no_coverage);
         t.metric("retained_hold", sweep.retained_hold);
         t.metric("retained_unconsumed_seal", sweep.retained_unconsumed_seal);
         t.metric("retained_tail_removal", sweep.retained_tail_removal);
         t.metric("retained_work_budget", sweep.retained_work_budget);
+        t.metric("retained_before_view", sweep.retained_before_view);
     }
 
     uint64_t cleanup_evidence_rows = 0;
