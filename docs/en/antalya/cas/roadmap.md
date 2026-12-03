@@ -22,12 +22,8 @@ binary framing, no protobuf) so any object can be read with ordinary line-orient
 
 **Write path.** Conditional writes for mutable metadata/control objects; mandatory blob `HEAD`
 followed by adoption or unconditional, multipart-capable publication; a bounded thread pool
-fanning out multi-blob part materialization in parallel; carry-forward on mutation for `Wide` parts
-(an untouched column is re-referenced, not re-hashed); opt-in `Packed` parts through
-`cas_allow_packed_parts`, with each base or projection `data.packed` archive published as one CAS
-blob. `INSERT` and merge select `Packed` from the part-storage thresholds only when the actual
-destination disk allows it. A mutation preserves the source storage type, except that destination
-capability may change `Packed -> Full`; mutation does not provide `Full -> Packed` conversion.
+fanning out multi-blob part materialization in parallel; carry-forward on mutation for `Wide` parts (an
+untouched column is re-referenced, not re-hashed).
 
 **Read path.** Ref resolution to manifest to ranged blob reads, with a manifest-decode cache and
 a part-folder view cache sitting on that path.
@@ -47,7 +43,8 @@ timestamp); clean decommission of a permanently departed pool member
 
 **Backends.** AWS S3 (`ETag`-based conditional dialect) is validated. Google Cloud Storage's
 generation-token implementation and deterministic tests are complete, but its credentialed
-real-GCS release gate has not run. A capability probe runs when a writable disk starts and refuses a backend that does not enforce the
+[real-GCS release gate](/superpowers/cas/unconditional-blob-publication-live-results) has not run. A
+capability probe runs at every writable mount and refuses a backend that does not enforce the
 conditions CAS depends on.
 
 **Operability.** `system.cas_log`, `system.cas_gc_log`, and `system.cas_mounts` for introspection;
@@ -87,8 +84,7 @@ positioning.
   disk succeeds, but the first `INSERT` fails (`Autocommit writes are not supported for content part
   files on a content-addressed disk`). Layering a `cache` disk in front of `CAS` is the supported
   wrapper shape (see [configuration](/antalya/cas/configuration)); encryption at rest currently has
-  to come from the object store side. Enabling `cas_allow_packed_parts` does not change this
-  limitation.
+  to come from the object store side.
 - **The format and settings surface can still change.** CAS is pre-release: there is no persisted
   production data to keep compatible, so a format change costs a version bump, not a migration.
   Treat every detail on these pages as subject to change until the format is declared stable.
@@ -117,6 +113,7 @@ A short pointer list; the reasons and the counterexamples that drove each decisi
 - An integer in-degree refcount instead of a folded edge set.
 - A persistent, append-only namespace registry for GC discovery.
 - Per-incarnation body keys as an alternative to an in-body incarnation tag.
+- Using a blob's freshness metadata as the authority for its lifecycle instead of an advisory hint.
 - A separate all-shard fence-and-recheck phase per GC round.
 - A sparse ref-id allocator with a certificate stack bolted on to prove completeness.
 - Extending zero-copy replication instead of building a new mechanism — CAS is an alternative to

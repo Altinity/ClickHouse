@@ -281,13 +281,14 @@ the same node while the cluster is stable, which helps local caches. See
 ### Joins against local tables {#joins}
 
 A swarm query can `JOIN` a table that exists only on the initiator. Workers do not have that table,
-so you must choose how the join is rewritten with `object_storage_cluster_join_mode`:
+so you must choose how the join is rewritten with `object_storage_cluster_join_mode`
+(requires `allow_experimental_analyzer = 1` unless the value is `allow`):
 
 | Value | Behaviour |
 | --- | --- |
-| `allow` (default) | Send only the object-storage scan to the swarm; perform the join on the initiator. The right table does not need to exist on workers. |
-| `local` | Deprecated alias of `allow`. |
-| `global` | Read the right-hand side on the initiator first and ship it to workers as a temporary table. `INNER`, `LEFT`, and `CROSS` run on the workers. `RIGHT` and `FULL` stay on the initiator. |
+| `allow` (default) | Leave the join as written. Use this when both sides are object-storage cluster scans, or when workers can see the right-hand table. |
+| `local` | Send only the object-storage scan to the swarm; perform the join on the initiator. |
+| `global` | Read the right-hand side on the initiator first and ship it to workers as a temporary table. |
 
 ```sql
 SELECT *
@@ -466,6 +467,5 @@ connections drain.
 | `object_storage_max_nodes` | Cap on how many hosts from that cluster run a given query. `0` = all. |
 | `object_storage_remote_initiator` | Run the cluster query on a random swarm node instead of coordinating from the client-facing initiator. |
 | `object_storage_remote_initiator_cluster` | Cluster used only to pick that remote initiator. When empty, `object_storage_cluster` is used. |
-| `allow_object_storage_cluster_distributed_join` | Experimental. Send a whole `JOIN` over `DataLake` catalog tables to the cluster of its driving table. A query that cannot be sent uses `object_storage_cluster_join_mode`. |
-| `object_storage_cluster_join_mode` | How to rewrite `JOIN`s when workers cannot see the right-hand table: `allow` (initiator-local join), `local` (deprecated alias of `allow`), `global`. |
+| `object_storage_cluster_join_mode` | How to rewrite `JOIN`s when workers cannot see the right-hand table: `allow`, `local`, `global`. |
 | `lock_object_storage_task_distribution_ms` | How long a free worker waits before stealing another node's files. Higher values favor cache locality. Default `500`. |
