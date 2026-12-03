@@ -12,6 +12,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasRefCatalog.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasRefProtocol.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasServerRoot.h>
 #include <Common/Logger.h>
 #include <atomic>
 #include <exception>
@@ -1171,6 +1172,9 @@ private:
     /// leader (after a steal, or a process restart) starts empty, which only delays fencing an
     /// already-dead mount by one extra round (safe: never fences early).
     MountObservationMap mount_obs;
+    /// Leader-local cache of terminal (`gc_fenced` / clean-release) mount ETags so `computeHeartbeatFloor`
+    /// skips per-slot GETs for unchanged terminal slots.
+    MountTerminalCache mount_terminal_cache;
     /// Srids `computeHeartbeatFloor` already warned about for a lease length different from ours.
     /// In-memory: a new leader names each mismatched holder once more.
     std::set<String> lease_mismatch_warned;

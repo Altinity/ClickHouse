@@ -937,12 +937,13 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
     const uint64_t ttl_ms = static_cast<uint64_t>(store->poolConfig().mount_lease_ttl_ms.count());
     const uint64_t renew_period_ms = static_cast<uint64_t>(store->poolConfig().mount_renew_period.count());
 
-    /// Phase `heartbeat_floor`: one LIST of `gc/server-roots/`, one GET per mount slot, and a fence
-    /// PUT per newly-fenced mount.
+    /// Phase `heartbeat_floor`: one LIST of `gc/server-roots/`, one GET per live mount slot (cached
+    /// terminal slots skip GETs via ETag), and a fence PUT per newly-fenced mount.
     {
         GcPhaseTimer t(phase_sink, "heartbeat_floor");
-        const HeartbeatFloor floor = computeHeartbeatFloor(op, layout, now_ms_fn(), mono_ms_fn,
-                                                           ttl_ms, renew_period_ms, mount_obs, lease_mismatch_warned);
+        const HeartbeatFloor floor = computeHeartbeatFloor(
+            op, layout, now_ms_fn(), mono_ms_fn,
+            ttl_ms, renew_period_ms, mount_obs, lease_mismatch_warned, &mount_terminal_cache);
         report.fence_outs = floor.fenced_now;
         if (floor.fenced_now > 0)
             ProfileEvents::increment(ProfileEvents::CASGCHeartbeatFenceOuts, floor.fenced_now);
