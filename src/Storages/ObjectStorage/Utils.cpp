@@ -112,7 +112,7 @@ std::pair<ObjectStoragePtr, std::string> getOrCreateStorageAndKey(
 
     /// Create under lock to avoid duplicate creation and wasted work
     ObjectStoragePtr storage = ObjectStorageFactory::instance().create(
-        cache_key, *cfg, config_prefix, context, /*skip_access_check*/ true, RemoteHostFilterCheck::Enforce);
+        cache_key, *cfg, config_prefix, context, /*skip_access_check*/ true, /*run_local_paths_check*/ false, RemoteHostFilterCheck::Enforce);
 
     secondary_storages.storages.emplace(cache_key, storage);
     return {storage, key_to_use};

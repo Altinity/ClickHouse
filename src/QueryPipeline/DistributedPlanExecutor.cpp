@@ -715,7 +715,7 @@ std::pair<ObjectStoragePtr, String> getObjectStorageForTemporaryFiles(const Stri
     if (config.has(config_prefix))
     {
         ObjectStoragePtr object_storage = ObjectStorageFactory::instance().create(
-            "distributed_query_temp_files", config, config_prefix, context, false, RemoteHostFilterCheck::None);
+            "distributed_query_temp_files", config, config_prefix, context, /*run_access_check*/ false, /*run_local_paths_check*/ false, RemoteHostFilterCheck::None);
         return {object_storage, object_storage_path};
     }
     return {nullptr, object_storage_path};
