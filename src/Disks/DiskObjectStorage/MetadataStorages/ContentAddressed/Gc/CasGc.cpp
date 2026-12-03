@@ -655,9 +655,11 @@ size_t Gc::bulkDeleteChunkKeys() const
 
 size_t Gc::conditionalDeleteKeysPerChunk() const
 {
-    const uint64_t configured_limit = store->poolConfig().gc_bulk_delete_chunk_keys;
+    const auto & config = store->poolConfig();
     const uint64_t storage_limit = store->poolBackendPtr()->conditionalBatchDeleteKeyLimit();
-    return std::clamp<size_t>(std::min(configured_limit, storage_limit), 1, kBulkDeleteMaxKeys);
+    /// Each worker waits for its current chunk before taking another.
+    const uint64_t keys_per_worker = config.gc_blob_delete_max_keys_in_flight / std::max<uint64_t>(1, config.gc_io_concurrency);
+    return std::clamp<uint64_t>(std::min({config.gc_bulk_delete_chunk_keys, storage_limit, keys_per_worker}), 1, kBulkDeleteMaxKeys);
 }
 
 void Gc::sendIntentDeletes(CasOperation & op, const std::vector<WriteOnceKey> & keys)

@@ -151,77 +151,47 @@ private:
 class BlobRemoveWitnessBackend : public InMemoryBackend
 {
 public:
-    void arm(std::set<String> blob_keys_, size_t k_overlap_)
+    /// Hold full chunks until enough keys are in backend calls together. A short tail can finish in any order.
+    void arm(size_t overlap_keys_, size_t full_chunk_keys_ = 1)
     {
-        blob_keys = std::move(blob_keys_);
-        k_overlap = k_overlap_;
-        armed.store(true);
+        overlap_keys = overlap_keys_;
+        full_chunk_keys = full_chunk_keys_;
     }
 
-    bool sawOverlap() const { return saw_overlap.load(); }
-
-    size_t peakInFlight() const
-    {
-        std::lock_guard lock(mutex);
-        return peak;
-    }
-
-    size_t blobRemoves() const
-    {
-        std::lock_guard lock(mutex);
-        return total;
-    }
-
-    RawRemoval remove(const String & key, const String & expected_value, TransportAccess & access) override
-    {
-        if (!armed.load() || !blob_keys.contains(key))
-            return InMemoryBackend::remove(key, expected_value, access);
-        {
-            std::unique_lock lock(mutex);
-            ++total;
-            ++in_flight;
-            peak = std::max(peak, in_flight);
-            if (k_overlap > 1)
-            {
-                if (in_flight >= k_overlap)
-                {
-                    saw_overlap.store(true);
-                    gate.notify_all();
-                }
-                else
-                {
-                    gate.wait_for(lock, std::chrono::milliseconds(250), [&] { return in_flight >= k_overlap || saw_overlap.load(); });
-                }
-            }
-        }
-        const RawRemoval result = InMemoryBackend::remove(key, expected_value, access);
-        {
-            std::lock_guard lock(mutex);
-            --in_flight;
-        }
-        return result;
-    }
+    size_t peakInFlight() const { return peak; }
+    const std::vector<size_t> & requestSizes() const { return request_sizes; }
 
     std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
         const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
     {
-        std::vector<RawBatchRemoveResult> results;
-        results.reserve(removals.size());
-        for (const RawConditionalRemove & removal : removals)
-            results.push_back(remove(removal.key, removal.expected_token, access));
-        return results;
+        if (!overlap_keys)
+            return InMemoryBackend::removeManyIfTokensMatch(removals, access);
+
+        {
+            std::unique_lock lock(mutex);
+            request_sizes.push_back(removals.size());
+            in_flight += removals.size();
+            peak = std::max(peak, in_flight);
+            if (peak >= overlap_keys)
+                gate.notify_all();
+            else if (removals.size() == full_chunk_keys)
+                gate.wait_for(lock, std::chrono::seconds(5), [&] { return peak >= overlap_keys; });
+        }
+        SCOPE_EXIT({
+            std::lock_guard lock(mutex);
+            in_flight -= removals.size();
+        });
+        return InMemoryBackend::removeManyIfTokensMatch(removals, access);
     }
 
 private:
-    std::set<String> blob_keys;
-    size_t k_overlap = 1;
-    std::atomic<bool> armed{false};
-    mutable std::mutex mutex;
+    size_t overlap_keys = 0;
+    size_t full_chunk_keys = 1;
+    std::mutex mutex;
     std::condition_variable gate;
     size_t in_flight = 0;
     size_t peak = 0;
-    size_t total = 0;
-    std::atomic<bool> saw_overlap{false};
+    std::vector<size_t> request_sizes;
 };
 
 template <typename BackendT>
@@ -232,7 +202,8 @@ PoolPtr openPoolWithIoConcurrency(
     uint64_t outcome_entry_budget = 0,
     CasEventSink event_sink = {},
     std::optional<size_t> refuse_at_for_test = std::nullopt,
-    uint64_t gc_bulk_delete_chunk_keys = kBulkDeleteMaxKeys)
+    uint64_t gc_bulk_delete_chunk_keys = kBulkDeleteMaxKeys,
+    uint64_t blob_delete_key_budget = PoolConfig{}.gc_blob_delete_max_keys_in_flight)
 {
     PoolConfig config{.pool_prefix = "p", .server_root_id = "test"};
     config.gc_io_concurrency = concurrency;
@@ -241,6 +212,7 @@ PoolPtr openPoolWithIoConcurrency(
     config.event_sink = std::move(event_sink);
     config.gc_io_pool_refuse_at_for_test = refuse_at_for_test;
     config.gc_bulk_delete_chunk_keys = gc_bulk_delete_chunk_keys;
+    config.gc_blob_delete_max_keys_in_flight = blob_delete_key_budget;
     config.skip_access_check = true;
     return Pool::open(std::move(backend), std::move(config));
 }
@@ -258,20 +230,20 @@ std::set<String> allBlobKeys(const Pool & store)
     return keys;
 }
 
-bool allBlobsAbsent(Backend & backend, const Pool & store)
+bool allBlobsAbsent(Backend & backend, const Pool & store, uint64_t blob_count = kBlobs)
 {
-    for (uint64_t b = 1; b <= kBlobs; ++b)
+    for (uint64_t b = 1; b <= blob_count; ++b)
         if (!blobAbsent(backend, store.layout(), numberedBlobHash(b)))
             return false;
     return true;
 }
 
-void publishThenDrop(Backend & backend, const PoolPtr & store, Gc & gc)
+void publishThenDrop(Backend & backend, const PoolPtr & store, Gc & gc, uint64_t blob_count = kBlobs)
 {
     const RootNamespace ns{"00/aa@cas@"};
     const ManifestRef r{.writer_epoch = 1, .build_sequence = 1, .manifest_ordinal = 0xAA};
     std::vector<ManifestEntry> entries;
-    for (uint64_t b = 1; b <= kBlobs; ++b)
+    for (uint64_t b = 1; b <= blob_count; ++b)
     {
         writeBlobBody(backend, store->layout(), numberedBlobHash(b));
         entries.push_back(blobEntryFor("f" + std::to_string(b), numberedBlobHash(b)));
@@ -517,6 +489,72 @@ TEST(CASGCRedeleteConcurrency, CountsRefusedAttemptsAcrossInlineAndPooledChunks)
 }
 #endif
 
+TEST(CASGCRedeleteConcurrency, BlobDeleteKeyBudgetBoundsConcurrentRequests)
+{
+    constexpr uint64_t blob_count = 11;
+    auto backend = std::make_shared<BlobRemoveWitnessBackend>();
+    backend->pinConditionalBatchDeleteSupport(true);
+    auto store = openPoolWithIoConcurrency(backend, 3, 1, 0, {}, std::nullopt, kBulkDeleteMaxKeys, 10);
+    Gc gc(store, kGc);
+    ASSERT_NO_FATAL_FAILURE(publishThenDrop(*backend, store, gc, blob_count));
+
+    auto rows = std::make_shared<PendingDeletesRows>();
+    gc.setPhaseSink(recordPendingDeletes(rows));
+    backend->arm(/*overlap_keys=*/9, /*full_chunk_keys=*/3);
+    for (size_t round = 0; round < 8 && !allBlobsAbsent(*backend, *store, blob_count); ++round)
+    {
+        runRegularRoundReclaiming(gc);
+        store->renewWatermarkOnce();
+    }
+    EXPECT_TRUE(allBlobsAbsent(*backend, *store, blob_count));
+    auto sizes = backend->requestSizes();
+    std::sort(sizes.begin(), sizes.end());
+    EXPECT_EQ(sizes, (std::vector<size_t>{2, 3, 3, 3}));
+    EXPECT_EQ(backend->peakInFlight(), 9u);
+    EXPECT_EQ(rows->total("deleted"), blob_count);
+    EXPECT_EQ(rows->total("delete_chunks"), 4u);
+    for (const auto & row : rows->rows)
+        EXPECT_EQ(row.at("delete_blob_keys_per_chunk"), row.at("delete_chunks") ? 3u : 0u);
+}
+
+TEST(CASGCRedeleteConcurrency, BlobDeleteChunkSizeHonorsTheSmallestLimit)
+{
+    struct Limits
+    {
+        uint64_t workers;
+        uint64_t budget;
+        uint64_t configured_chunk_keys;
+        bool storage_supports_batch;
+        size_t expected_chunk_keys;
+    };
+    constexpr Limits cases[] = {
+        {3, 3, 1000, true, 1}, /// One key per worker.
+        {1, 1, 1000, true, 1}, /// Inline execution.
+        {2, 12, 2, true, 2},   /// Configured per-request limit.
+        {2, 12, 4, false, 1},  /// Single-key storage.
+    };
+    for (const auto & limits : cases)
+    {
+        SCOPED_TRACE(::testing::Message() << "workers=" << limits.workers << ", budget=" << limits.budget
+                                          << ", configured_chunk_keys=" << limits.configured_chunk_keys
+                                          << ", storage_supports_batch=" << limits.storage_supports_batch);
+        auto backend = std::make_shared<BlobRemoveWitnessBackend>();
+        backend->pinConditionalBatchDeleteSupport(limits.storage_supports_batch);
+        auto store = openPoolWithIoConcurrency(backend, limits.workers, 1, 0, {}, std::nullopt, limits.configured_chunk_keys, limits.budget);
+        Gc gc(store, kGc);
+        ASSERT_NO_FATAL_FAILURE(publishThenDrop(*backend, store, gc));
+        ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*backend, gc, store, kReplacedBlob));
+
+        auto rows = std::make_shared<PendingDeletesRows>();
+        gc.setPhaseSink(recordPendingDeletes(rows));
+        backend->arm(1);
+        EXPECT_EQ(runRegularRoundReclaiming(gc).deleted, kBlobs);
+        EXPECT_EQ(backend->requestSizes(), std::vector<size_t>(kBlobs / limits.expected_chunk_keys, limits.expected_chunk_keys));
+        ASSERT_EQ(rows->rows.size(), 1u);
+        EXPECT_EQ(rows->rows.front().at("delete_blob_keys_per_chunk"), limits.expected_chunk_keys);
+    }
+}
+
 TEST(CASGCRedeleteConcurrency, BlobDeletesActuallyOverlap)
 {
     auto backend = std::make_shared<BlobRemoveWitnessBackend>();
@@ -524,7 +562,7 @@ TEST(CASGCRedeleteConcurrency, BlobDeletesActuallyOverlap)
     Gc gc(store, kGc);
     publishThenDrop(*backend, store, gc);
 
-    backend->arm(allBlobKeys(*store), /*k_overlap*/ 2);
+    backend->arm(2);
     for (int i = 0; i < 8 && !allBlobsAbsent(*backend, *store); ++i)
     {
         runRegularRoundReclaiming(gc);
@@ -532,9 +570,7 @@ TEST(CASGCRedeleteConcurrency, BlobDeletesActuallyOverlap)
     }
 
     EXPECT_TRUE(allBlobsAbsent(*backend, *store));
-    EXPECT_EQ(backend->blobRemoves(), kBlobs);
-    EXPECT_TRUE(backend->sawOverlap()) << "no two blob deletes were ever in the backend at the same time; peak in flight was "
-                                       << backend->peakInFlight();
+    EXPECT_EQ(backend->requestSizes().size(), kBlobs);
     EXPECT_GT(backend->peakInFlight(), 1u);
 }
 
@@ -547,7 +583,7 @@ TEST(CASGCRedeleteConcurrency, ConcurrencyOneDeletesSequentially)
     auto rows = std::make_shared<PendingDeletesRows>();
     gc.setPhaseSink(recordPendingDeletes(rows));
 
-    backend->arm(allBlobKeys(*store), /*k_overlap*/ 1);
+    backend->arm(1);
     for (int i = 0; i < 8 && !allBlobsAbsent(*backend, *store); ++i)
     {
         runRegularRoundReclaiming(gc);
@@ -555,7 +591,7 @@ TEST(CASGCRedeleteConcurrency, ConcurrencyOneDeletesSequentially)
     }
 
     EXPECT_TRUE(allBlobsAbsent(*backend, *store));
-    EXPECT_EQ(backend->blobRemoves(), kBlobs);
+    EXPECT_EQ(backend->requestSizes().size(), kBlobs);
     EXPECT_EQ(backend->peakInFlight(), 1u);
     ASSERT_TRUE(rows->lastRowHas("jobs_scheduled"));
     EXPECT_EQ(rows->total("jobs_scheduled"), 0u) << "concurrency 1 must not use the pool";
