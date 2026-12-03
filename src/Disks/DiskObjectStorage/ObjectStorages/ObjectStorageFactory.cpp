@@ -247,14 +247,9 @@ static void registerAzureObjectStorage(ObjectStorageFactory & factory)
         const Poco::Util::AbstractConfiguration & config,
         const std::string & config_prefix,
         const ContextPtr & context,
-<<<<<<< HEAD
-        bool /* skip_access_check */,
-        RemoteHostFilterCheck remote_host_filter_check) -> ObjectStoragePtr
-=======
         bool /* run_access_check */,
         bool /* run_local_paths_check */,
-        RemoteHostFilterCheck /* remote_host_filter_check */) -> ObjectStoragePtr
->>>>>>> v26.8.54.12-lts
+        RemoteHostFilterCheck remote_host_filter_check) -> ObjectStoragePtr
     {
         auto azure_settings = AzureBlobStorage::getRequestSettings(config, config_prefix, context->getSettingsRef());
 
