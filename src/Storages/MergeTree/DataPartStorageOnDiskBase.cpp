@@ -28,6 +28,7 @@
 #include <Storages/MergeTree/MergeTreeData.h>
 #include <Storages/MergeTree/MergeTreeDataPartChecksum.h>
 #include <Storages/MergeTree/MergeTreeIndicesSerialization.h>
+#include <Common/ThreadStatus.h>
 #include <Common/formatReadable.h>
 #include <Common/logger_useful.h>
 
@@ -921,6 +922,10 @@ MutableDataPartStoragePtr DataPartStorageOnDiskBase::clonePart(
         }
         catch (...)
         {
+            /// The copy may have failed because the move was cancelled, and the cancelled group is still
+            /// attached: the removal must keep the retries of its own requests.
+            ThreadStatus::QueryCancellationBlocker cancellation_blocker;
+
             /// It's safe to remove it recursively (even with zero-copy-replication)
             /// because we've just did full copy through copyDirectoryContent
             LOG_WARNING(log, "Removing directory {} after failed attempt to move a data part", path_to_clone);

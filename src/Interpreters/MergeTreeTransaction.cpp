@@ -8,6 +8,7 @@
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
 #include <Common/ThreadPool.h>
+#include <Common/ThreadStatus.h>
 #include <Common/TransactionID.h>
 #include <Common/Stopwatch.h>
 #include <Common/ZooKeeper/IKeeper.h>
@@ -338,6 +339,8 @@ void MergeTreeTransaction::afterCommit(CSN assigned_csn) noexcept
 {
     auto blocker = CannotAllocateThreadFaultInjector::blockFaultInjections();
     LockMemoryExceptionInThread memory_tracker_lock(VariableContext::Global);
+    /// A cancelled query or merge must not interrupt this: an escaping exception terminates the server.
+    ThreadStatus::QueryCancellationBlocker cancellation_blocker;
 
     DataPartsVector created_parts;
     DataPartsVector removed_parts;
@@ -394,6 +397,8 @@ bool MergeTreeTransaction::rollback() noexcept
 {
     auto blocker = CannotAllocateThreadFaultInjector::blockFaultInjections();
     LockMemoryExceptionInThread memory_tracker_lock(VariableContext::Global);
+    /// A cancelled query or merge must not interrupt this: an escaping exception terminates the server.
+    ThreadStatus::QueryCancellationBlocker cancellation_blocker;
     CSN expected = Tx::UnknownCSN;
     bool need_rollback = csn.compare_exchange_strong(expected, Tx::RolledBackCSN);
 
