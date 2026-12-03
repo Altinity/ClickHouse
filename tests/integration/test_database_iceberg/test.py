@@ -5397,4 +5397,73 @@ def test_row_policy_does_not_require_grant_on_policy_column_with_object_storage_
     finally:
         node1.query(f"DROP ROW POLICY IF EXISTS policy_{user} ON {table}")
         node1.query(f"DROP USER IF EXISTS {user}")
-    assert node.query(f"SELECT id, s, toTypeName(s) FROM {CATALOG_NAME}.`{ns}.{tbl}`") == "1\t2\tInt64\n"
+        node1.query(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("enable_analyzer", [0, 1])
+def test_row_policy_rejects_array_join_with_object_storage_cluster(
+    started_cluster, enable_analyzer
+):
+    node1 = started_cluster.instances["node1"]
+
+    suffix = uuid.uuid4().hex[:8]
+    namespace = f"test_policy_array_join_{suffix}"
+    table_name = f"events_{suffix}"
+    table = f"{CATALOG_NAME}.`{namespace}.{table_name}`"
+    user = f"tenant_user_{suffix}"
+    password = "pass"
+
+    load_catalog_impl(started_cluster)
+    create_clickhouse_iceberg_database(started_cluster, node1, CATALOG_NAME)
+    create_clickhouse_iceberg_table(
+        started_cluster, node1, namespace, table_name, "(tenant_id UInt32, value String)"
+    )
+    node1.query(
+        f"INSERT INTO {table} VALUES (1, 'a'), (1, 'b'), (2, 'c'), (2, 'd'), (2, 'e')",
+        settings={
+            "allow_insert_into_iceberg": 1,
+            "write_full_path_in_iceberg_metadata": 1,
+        },
+    )
+
+    try:
+        node1.query(f"CREATE USER {user} IDENTIFIED BY '{password}'")
+        node1.query(f"GRANT SELECT ON {table} TO {user}")
+        node1.query(f"GRANT S3 ON *.* TO {user}")
+        node1.query(f"GRANT CREATE TEMPORARY TABLE ON *.* TO {user}")
+        node1.query(
+            f"CREATE ROW POLICY policy_{user} ON {table} USING tenant_id = 1 TO {user}"
+        )
+
+        settings = {"enable_analyzer": enable_analyzer}
+        swarm_settings = {**settings, "object_storage_cluster": "cluster_swarm"}
+
+        assert (
+            node1.query(
+                f"SELECT value FROM {table} ARRAY JOIN [1, 2] AS n ORDER BY value, n",
+                user=user,
+                password=password,
+                settings=settings,
+            )
+            == "a\na\nb\nb\n"
+        )
+
+        for query, expected in (
+            (
+                f"SELECT value FROM {table} ARRAY JOIN [1, 2] AS n ORDER BY value, n",
+                "a\na\nb\nb\n",
+            ),
+            (f"SELECT count() FROM {table} ARRAY JOIN [1, 2] AS n", "4\n"),
+        ):
+            answer, error = node1.query_and_get_answer_with_error(
+                query, user=user, password=password, settings=swarm_settings
+            )
+            if enable_analyzer == 0:
+                assert "NOT_IMPLEMENTED" in error
+                assert "ARRAY JOIN" in error
+            else:
+                assert answer == expected or "NOT_IMPLEMENTED" in error
+    finally:
+        node1.query(f"DROP ROW POLICY IF EXISTS policy_{user} ON {table}")
+        node1.query(f"DROP USER IF EXISTS {user}")
+        node1.query(f"DROP TABLE IF EXISTS {table}")

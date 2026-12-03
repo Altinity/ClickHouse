@@ -689,6 +689,20 @@ void collectAliases(const ASTPtr & ast, const String & table_alias, NameSet & al
         collectAliases(child, table_alias, aliases);
 }
 
+bool selectHasArrayJoin(const ASTSelectQuery & select_query)
+{
+    const auto tables = select_query.tables();
+    if (!tables)
+        return false;
+
+    for (const auto & child : tables->children)
+    {
+        if (child->as<ASTTablesInSelectQueryElement &>().array_join)
+            return true;
+    }
+    return false;
+}
+
 void applyRowPolicyToQueryToSend(ASTPtr & query_to_send, const StorageID & storage_id, const ContextPtr & context)
 {
     if (!storage_id.hasDatabase())
@@ -711,10 +725,10 @@ void applyRowPolicyToQueryToSend(ASTPtr & query_to_send, const StorageID & stora
         }
     }
 
-    if (!select_query || select_query->hasJoin())
+    if (!select_query || select_query->hasJoin() || selectHasArrayJoin(*select_query))
         throw Exception(
             ErrorCodes::NOT_IMPLEMENTED,
-            "Row policies on {} cannot be applied to a query sent to cluster nodes that is not a single SELECT without JOIN",
+            "Row policies on {} cannot be applied to a query sent to cluster nodes that is not a single SELECT without JOIN or ARRAY JOIN",
             storage_id.getNameForLogs());
 
     auto policy_names = NameSet{};
