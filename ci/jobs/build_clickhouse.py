@@ -534,12 +534,11 @@ def main():
         is_private=is_private,
     )
 
-    # PGO/BOLT profile integration for release builds
-    # ThinLTO cache for every build that links with ThinLTO. The cache-warmup
-    # builds only compile. Everyone reads the archive (community PRs anonymously);
-    # pushes and internal PRs write it, like the shared compiler cache.
+    # ThinLTO cache for every build that links with ThinLTO. Everyone reads the
+    # archive (community PRs anonymously); pushes and internal PRs write it,
+    # like the shared compiler cache.
     thinlto_cache_s3 = None
-    if "ENABLE_THINLTO=1" in cmake_cmd and not cache_warmup:
+    if "ENABLE_THINLTO=1" in cmake_cmd:
         thinlto_cache_s3 = thinlto_cache_s3_path(info, build_type, cmake_cmd)
     thinlto_cache_writable = not info.is_local_run and not info.is_community_pr
     if thinlto_cache_s3:
@@ -555,9 +554,7 @@ def main():
     if "ENABLE_THINLTO=1" in cmake_cmd:
         cmake_cmd += " -DPARALLEL_LINK_JOBS=2"
 
-    # PGO/BOLT profile integration for release builds. The sccache-warmup builds
-    # are deliberately excluded: they exist only to populate the shared compiler
-    # cache, and PGO/BOLT belong to the real release builds.
+    # PGO/BOLT profile integration for release builds.
     pgo_profile = "/opt/clickhouse-profiles/clickhouse-pgo.profdata"
     bolt_profile = "/opt/clickhouse-profiles/clickhouse-bolt.fdata"
     release_type = PERFORMANCE_REFERENCE_TO_RELEASE.get(build_type, build_type)
