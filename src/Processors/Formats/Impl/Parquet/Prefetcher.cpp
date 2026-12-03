@@ -336,30 +336,34 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
     ///
     /// The decision is made for each pair of neighbouring ranges (in the order of their start offsets)
     /// that would be joined in the task, and depends only on the pair, so the resulting tasks don't depend
-    /// on which range of a chain starts the task.
+    /// on which range of a chain starts the task. The pair is cut when a multiple of the stride lies
+    /// strictly inside the pair's joint span, including when one of the ranges crosses it on its own:
+    /// the ranges of a file are usually contiguous, so then every multiple of the stride lies inside some
+    /// range, and a rule that looks only at boundaries between the ranges would never cut.
     ///
-    /// Anti-fragmentation: cutting a pair leaves the part of the joined read before each boundary that the
-    /// pair newly introduces as a separate read. If the largest such part is smaller than
+    /// Anti-fragmentation: cutting leaves the part of the joint span before a boundary as a separate read.
+    /// If the largest such part (that of the last boundary inside the joint span) is smaller than
     /// read_alignment_min_bytes, don't cut, allow the straddle instead.
     const bool alignment_active = read_alignment_stride > 0;
     bool part_boundary_constrained = false;
     bool skipped_small = false;
 
-    /// `earlier_start`, `earlier_end` and `later_start` describe two ranges with earlier_start <= later_start.
-    /// The joined read newly crosses a multiple b of the stride iff neither range crosses b on its own and the
-    /// joined read contains bytes on both sides of b, i.e. earlier_end <= b <= later_start. The last such
-    /// boundary is the largest multiple of the stride not after later_start. The part of the joined read
-    /// before a boundary b is b - max(earlier_start, b - stride), which does not decrease in b, so the last
-    /// boundary leaves the largest part.
-    auto shouldCutBetween = [&](size_t earlier_start, size_t earlier_end, size_t later_start)
+    auto shouldCutBetween = [&](size_t earlier_start, size_t joint_end)
     {
         if (!alignment_active)
             return false;
-        const size_t last_boundary = later_start / read_alignment_stride * read_alignment_stride;
-        if (last_boundary < earlier_end)
+        /// The joint span [earlier_start, joint_end) crosses a multiple of the stride iff its first and
+        /// last bytes are in different windows of the grid.
+        const size_t last_window = (joint_end - 1) / read_alignment_stride;
+        if (earlier_start / read_alignment_stride == last_window)
             return false;
-        const size_t largest_part = std::min(read_alignment_stride, last_boundary - earlier_start);
-        if (read_alignment_min_bytes > 0 && largest_part < read_alignment_min_bytes)
+        /// The last multiple of the stride inside the joint span; it is after earlier_start. The part of the
+        /// joint span before a multiple b of the stride is measured within one window, as
+        /// b - max(earlier_start, b - stride). It does not decrease in b, so the last multiple leaves the
+        /// largest part. Measuring only the first multiple after earlier_start would allow a merge across
+        /// further multiples when the earlier range ends close after the first one.
+        const size_t last_boundary = last_window * read_alignment_stride;
+        if (read_alignment_min_bytes > 0 && std::min(read_alignment_stride, last_boundary - earlier_start) < read_alignment_min_bytes)
         {
             skipped_small = true;
             return false;
@@ -368,14 +372,16 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
         return true;
     };
 
-    /// The ranges adjacent to the scans, for shouldCutBetween. A zero-length range has no extent to carry a
-    /// crossing, so for this purpose it takes one byte: otherwise an empty range at a multiple of the stride
-    /// would hide the boundary from both of the pairs it belongs to, and the ranges on its sides would be
-    /// joined across the boundary.
+    /// The ranges at the current edges of the task, for shouldCutBetween. A zero-length range has no
+    /// extent to carry a crossing, so for this purpose it takes one byte: otherwise an empty range at a
+    /// multiple of the stride would hide the boundary from both of the pairs it belongs to, and the
+    /// ranges on its sides would be joined across the boundary.
     auto extentEnd = [](size_t start, size_t end) { return std::max(end, start + 1); };
-    size_t left_edge_start = start_offset;
-    size_t right_edge_start = start_offset;
-    size_t right_edge_end = extentEnd(start_offset, end_offset);
+    const size_t initial_start = start_offset;
+    const size_t initial_end = extentEnd(start_offset, end_offset);
+    size_t left_edge_end = initial_end;
+    size_t right_edge_start = initial_start;
+    size_t right_edge_end = initial_end;
 
     /// Go left.
     size_t initial_offset = start_offset;
@@ -392,9 +398,10 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
         {
             /// The alignment is checked only for a range that would actually be included: a cancelled
             /// range, or one that already has a task, must not stop the scan or count as a cut.
-            if (shouldCutBetween(r.start, extentEnd(r.start, r.end), left_edge_start))
+            const size_t r_extent_end = extentEnd(r.start, r.end);
+            if (shouldCutBetween(r.start, std::max(r_extent_end, left_edge_end)))
                 break;
-            left_edge_start = r.start;
+            left_edge_end = r_extent_end;
 
             /// Include this range in the task.
             start_idx = idx - 1;
@@ -431,10 +438,11 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
         const auto s = r.request->state.load(std::memory_order_relaxed);
         if (s == RequestState::State::HasRange)
         {
-            if (shouldCutBetween(right_edge_start, right_edge_end, r.start))
+            const size_t r_extent_end = extentEnd(r.start, r.end);
+            if (shouldCutBetween(right_edge_start, std::max(right_edge_end, r_extent_end)))
                 break;
             right_edge_start = r.start;
-            right_edge_end = extentEnd(r.start, r.end);
+            right_edge_end = r_extent_end;
 
             end_idx = idx + 1;
             total_length_of_covered_ranges += r.length();

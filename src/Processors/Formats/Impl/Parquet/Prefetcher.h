@@ -184,8 +184,8 @@ private:
     size_t bytes_per_read_task{};
 
     /// Read alignment: ranges are not merged into one task across a multiple of read_alignment_stride
-    /// (0 = off), unless the largest part of the merged read before a boundary that the merge newly crosses
-    /// is smaller than read_alignment_min_bytes. A single requested range that crosses a
+    /// (0 = off), unless the largest part of the merged read before a boundary (that of the last multiple
+    /// inside it) is smaller than read_alignment_min_bytes. A single requested range that crosses a
     /// multiple is still read as one task. Set in init(), read-only after.
     size_t read_alignment_stride = 0;
     size_t read_alignment_min_bytes = 0;
