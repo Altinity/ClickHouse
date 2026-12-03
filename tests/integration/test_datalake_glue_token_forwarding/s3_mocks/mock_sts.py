@@ -49,9 +49,13 @@ def signer_access_key():
 
 @route("/", method="POST")
 def sts():
-    body = request.body.read().decode()
-    params = {key: values[0] for key, values in parse_qs(body).items()}
-    action = params.get("Action", "")
+    # `AssumeRoleWithWebIdentity` sends its parameters in the request body, whereas ClickHouse sends `AssumeRole`
+    # (made with the base credentials of the database) with them in the query string, so read both.
+    params = {key: values[0] for key, values in parse_qs(request.query_string).items()}
+    params.update({key: values[0] for key, values in parse_qs(request.body.read().decode()).items()})
+
+    # The action is not necessarily sent as a parameter: only a web identity request carries a token.
+    action = params.get("Action") or ("AssumeRoleWithWebIdentity" if "WebIdentityToken" in params else "AssumeRole")
 
     expiration = datetime.now(timezone.utc) + timedelta(hours=1)
     expiration_str = expiration.strftime("%Y-%m-%dT%H:%M:%SZ")
