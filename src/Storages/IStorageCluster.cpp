@@ -1499,6 +1499,8 @@ ContextPtr ReadFromCluster::updateSettings(const Settings & settings)
 
     auto new_context = Context::createCopy(context);
     new_context->setSettings(new_settings);
+    if (!cluster->getSecret().empty())
+        new_context->setInitialUserName({});
     return new_context;
 }
 
