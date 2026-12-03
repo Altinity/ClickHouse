@@ -217,8 +217,9 @@ private:
     /// Whether the task has to be cut between the pair, see pickRangesAndCreateTaskIfNotExists.
     bool shouldCutForAlignment(const std::vector<RangeState> & ranges, size_t earlier_idx, size_t earlier_start, size_t earlier_end, size_t later_start, size_t later_end, bool * skipped_small) const;
     /// The start of the piece of neighbouring ranges that ends with the range `idx` and that would be one read
-    /// if the pair after it was cut. The walk stops as soon as the start is at or before `lower_bound`.
-    size_t alignmentPieceStart(const std::vector<RangeState> & ranges, size_t idx, size_t start, size_t end, size_t lower_bound) const;
+    /// if the pair after it was cut. The walk stops as soon as the start is at or before `lower_bound`, or when it
+    /// meets a pair that crosses `last_boundary`, the boundary of the pair that is being decided.
+    size_t alignmentPieceStart(const std::vector<RangeState> & ranges, size_t idx, size_t start, size_t end, size_t last_boundary, size_t lower_bound) const;
     static void decreaseTaskRefcount(Task * task, size_t amount);
     void scheduleTask(Task * task);
     Task::State runTask(Task * task);
