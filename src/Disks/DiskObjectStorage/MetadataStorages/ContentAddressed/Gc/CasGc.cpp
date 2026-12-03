@@ -2562,16 +2562,32 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     ///
     /// Hints are issued from INSIDE the lambda rather than in one burst at phase start, so the requests
     /// this can ever add are bounded by one window past the last candidate the merge actually reaches.
-    /// A superset that overshoots badly therefore costs a window, not its own size -- which matters
-    /// because nothing bounds a round's condemnation count.
     std::vector<std::vector<BlobRef>> head_candidates(state.gc_shards);
     size_t head_hint_shard = 0;
+    /// The candidates in `[first_live_hint, next_head_hint)` are hinted; the ones a take consumed hold no slot.
+    size_t first_live_hint = 0;
     size_t next_head_hint = 0;
-    const auto topUpHeadHints = [&]
+    /// Blobs close in strictly ascending order within a shard, so a candidate below `ref` is never taken: its slot
+    /// is freed and an unhinted one is skipped. Otherwise a run of candidates that keep an edge fills the window.
+    const auto topUpHeadHints = [&](const BlobRef & ref)
     {
         const std::vector<BlobRef> & shard_candidates = head_candidates[head_hint_shard];
+        for (; first_live_hint < next_head_hint && shard_candidates[first_live_hint] < ref; ++first_live_hint)
+            reads.discardHead(layout.blobKey(shard_candidates[first_live_hint]), ReadFamily::CandidateHead);
+        if (first_live_hint == next_head_hint)
+        {
+            while (next_head_hint < shard_candidates.size() && shard_candidates[next_head_hint] < ref)
+                ++next_head_hint;
+            first_live_hint = next_head_hint;
+        }
         while (next_head_hint < shard_candidates.size() && reads.pendingHeads() < reads.window())
-            reads.hintHead(layout.blobKey(shard_candidates[next_head_hint++]));
+            reads.hintHead(layout.blobKey(shard_candidates[next_head_hint++]), ReadFamily::CandidateHead);
+    };
+    const auto discardLiveHeadHints = [&]
+    {
+        const std::vector<BlobRef> & shard_candidates = head_candidates[head_hint_shard];
+        for (; first_live_hint < next_head_hint; ++first_live_hint)
+            reads.discardHead(layout.blobKey(shard_candidates[first_live_hint]), ReadFamily::CandidateHead);
     };
 
     /// Condemn-time observation: ONE HEAD per new zero-transition captures the exact incarnation token
@@ -2626,8 +2642,8 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
             e.gen = state.snap_generation + 1;
             e.reason = "last folded owner edge dropped; in-degree reached 0";
         });
-        topUpHeadHints();
-        const std::optional<Meta> observed = reads.takeHead(layout.blobKey(ref));
+        topUpHeadHints(ref);
+        const std::optional<Meta> observed = reads.takeHead(layout.blobKey(ref), ReadFamily::CandidateHead);
         EventEmitter{*store}.emit([&](CasEvent & e)
         {
             e.type = CasEventType::GcRetireObserve;
@@ -4561,6 +4577,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         for (const String & key : spare_head_reserved)
             reads.discardHead(key);
         spare_head_reserved.clear();
+        discardLiveHeadHints();
     };
 
     /// A nomination alone does not take a shard off the pure carry, or an idle pool with one intent left over a
@@ -4613,6 +4630,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         /// Empty deltas still settle the `RunMarker::Condemned` rows riding the parent run. Two replicas may
         /// run reducers for DIFFERENT shards concurrently (CasGcScheduler ownership); their run keys never collide.
         head_hint_shard = shard;
+        first_live_hint = 0;
         next_head_hint = 0;
         RunRef shard_run;
         bool absence_classified = false;
@@ -4726,6 +4744,13 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         }
         reduce_timer->metric("condemned_rows", condemned_rows);
         reduce_timer->metric("pending_rows", pending_rows);
+        const ReadFamilyStats & candidate_heads = reads.familyStats(ReadFamily::CandidateHead);
+        reduce_timer->metric("candidate_head_reads_issued", candidate_heads.issued);
+        reduce_timer->metric("candidate_head_takes", candidate_heads.takes);
+        reduce_timer->metric("candidate_head_awaited", candidate_heads.awaited);
+        reduce_timer->metric("candidate_head_unhinted", candidate_heads.unhinted);
+        reduce_timer->metric("candidate_head_discarded", candidate_heads.discarded);
+        reduce_timer->metric("candidate_head_wait_us", candidate_heads.wait_ns / 1000);
     }
     reduce_timer.reset();   /// emits the `fold_reduce` row
 

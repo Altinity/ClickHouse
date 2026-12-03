@@ -2,6 +2,7 @@
 
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcReadAhead.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcShardPlan.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasInMemoryBackend.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequests.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRetry.h>
@@ -547,8 +548,10 @@ TEST(CASGCReadAhead, FamilyCountersFollowTheCalls)
         ASSERT_NO_FATAL_FAILURE(runFamilyCalls(rig, reads));
 
         const bool hinting = concurrency > 1;
-        EXPECT_EQ(reads.familyStats(ReadFamily::RefLog), (ReadFamilyStats{.issued = 1, .takes = 1, .awaited = hinting ? 0u : 1u}));
-        EXPECT_EQ(reads.familyStats(ReadFamily::Manifest), (ReadFamilyStats{.issued = 2, .takes = 2, .awaited = hinting ? 1u : 2u}));
+        EXPECT_EQ(reads.familyStats(ReadFamily::RefLog),
+                  (ReadFamilyStats{.issued = 1, .takes = 1, .awaited = hinting ? 0u : 1u, .unhinted = hinting ? 0u : 1u}));
+        EXPECT_EQ(reads.familyStats(ReadFamily::Manifest),
+                  (ReadFamilyStats{.issued = 2, .takes = 2, .awaited = hinting ? 1u : 2u, .unhinted = hinting ? 1u : 2u}));
         EXPECT_EQ(reads.familyStats(ReadFamily::RefCheckpoint), ReadFamilyStats{});
         EXPECT_EQ(reads.familyStats(ReadFamily::Other), ReadFamilyStats{});
     }
@@ -683,11 +686,38 @@ TEST(CASGCReadAhead, ApplyBelongsToThePrecedingTake)
 namespace
 {
 
-/// Holds the read of one key inside the backend until `open`, bounded so a defect cannot hang the suite.
+std::mutex ticking_mutex;
+std::condition_variable ticking_cv;
+UInt64 ticking_calls = 0;
+
+/// Moves by one per call, so a take's wait is exactly one tick.
+UInt64 tickingClockNs() noexcept
+{
+    std::lock_guard lock(ticking_mutex);
+    const UInt64 now = ticking_calls++;
+    ticking_cv.notify_all();
+    return now;
+}
+
+void resetTickingClock()
+{
+    std::lock_guard lock(ticking_mutex);
+    ticking_calls = 0;
+}
+
+/// A take reads the clock once before it polls its slot, so the first tick marks a take that has begun.
+bool waitForFirstTick()
+{
+    std::unique_lock lock(ticking_mutex);
+    return ticking_cv.wait_for(lock, std::chrono::seconds(10), [] { return ticking_calls >= 1; });
+}
+
+/// Holds the read of one key inside the backend until a take has begun and for a fixed time after it,
+/// then lets it finish.
 class GatedReadBackend : public CountingBackend
 {
 public:
-    explicit GatedReadBackend(String gated_key_) : gated_key(std::move(gated_key_)) {}
+    GatedReadBackend(String gated_key_, std::chrono::milliseconds hold_) : gated_key(std::move(gated_key_)), hold(hold_) {}
 
     std::optional<DB::Cas::Backend::Raw> read(const String & key, DB::Cas::TransportAccess & access) override
     {
@@ -696,7 +726,12 @@ public:
             std::unique_lock lock(mutex);
             inside = true;
             cv.notify_all();
-            cv.wait_for(lock, std::chrono::seconds(10), [&] { return opened; });
+            lock.unlock();
+            waitForFirstTick();
+            lock.lock();
+            /// Nothing opens the gate: the read waits out the whole hold.
+            cv.wait_for(lock, hold, [] { return false; });
+            released_at = std::chrono::steady_clock::now();
         }
         return CountingBackend::read(key, access);
     }
@@ -707,42 +742,29 @@ public:
         return cv.wait_for(lock, std::chrono::seconds(10), [&] { return inside; });
     }
 
-    void open()
+    std::optional<std::chrono::steady_clock::time_point> releasedAt()
     {
         std::lock_guard lock(mutex);
-        opened = true;
-        cv.notify_all();
+        return released_at;
     }
 
 private:
     const String gated_key;
+    const std::chrono::milliseconds hold;
     std::mutex mutex;
     std::condition_variable cv;
     bool inside = false;
-    bool opened = false;
+    std::optional<std::chrono::steady_clock::time_point> released_at;
 };
-
-/// Moves by one per call; its second call after `reset` is the one after the readiness poll, and it
-/// signals the thread that opens the gate.
-std::atomic<UInt64> ticking_calls{0};
-std::atomic<bool> poll_passed{false};
-
-UInt64 tickingClockNs() noexcept
-{
-    const UInt64 call = ticking_calls.fetch_add(1);
-    if (call == 1)
-    {
-        poll_passed.store(true);
-        poll_passed.notify_all();
-    }
-    return call;
-}
 
 }
 
 TEST(CASGCReadAhead, AHintedUnreadyTakeIsAwaited)
 {
-    auto backend = std::make_shared<GatedReadBackend>("gated");
+    /// The read is released only after the take has read its clock, which is the statement before its readiness
+    /// poll, and then held 50 ms more: the poll sees an unready slot unless the round thread is descheduled for
+    /// that long between two adjacent statements.
+    auto backend = std::make_shared<GatedReadBackend>("gated", std::chrono::milliseconds(50));
     CasRequests requests = openRequestsForTest(backend);
     CasOperation op = requests.admit();
     ThreadPool pool{CurrentMetrics::LocalThread, CurrentMetrics::LocalThreadActive,
@@ -750,27 +772,21 @@ TEST(CASGCReadAhead, AHintedUnreadyTakeIsAwaited)
                     /*max_threads*/ 4, /*max_free_threads*/ 4, /*queue_size*/ 0};
     ASSERT_TRUE(std::holds_alternative<Committed>(op.create("gated", "bytes", Retry::once())));
     backend->resetCounts();
-
-    ticking_calls.store(0);
-    poll_passed.store(false);
-    std::thread releaser([&]
-    {
-        poll_passed.wait(false);
-        backend->open();
-    });
-    SCOPE_EXIT({
-        poll_passed.store(true);
-        poll_passed.notify_all();
-        releaser.join();
-    });
+    resetTickingClock();
 
     GcReadAhead reads(op, requests, pool, 4);
     reads.enableFamilyAccounting(&tickingClockNs);
     reads.hintRead("gated", ReadFamily::Manifest);
     ASSERT_TRUE(backend->waitUntilInside());
+    const auto take_began = std::chrono::steady_clock::now();
     const auto got = reads.takeRead("gated", ReadFamily::Manifest);
     ASSERT_TRUE(got.has_value());
     EXPECT_EQ(got->bytes, "bytes");
+
+    /// The control: the read was still held when the take began, so `awaited` below is not luck.
+    const auto released_at = backend->releasedAt();
+    ASSERT_TRUE(released_at.has_value());
+    EXPECT_LT(take_began, *released_at);
 
     const ReadFamilyStats & stats = reads.familyStats(ReadFamily::Manifest);
     EXPECT_EQ(stats.awaited, 1u);
@@ -994,15 +1010,17 @@ TEST(CASGCReadAhead, FoldIsIdenticalAtConcurrencyOneAndEight)
     for (size_t i = 0; i < kRounds; ++i)
         EXPECT_EQ(one.seals[i], eight.seals[i]) << "fold seal differs at round " << i;
 
-    /// Times differ between any two runs; the counts must not.
+    /// Times, and whether a take found its result hinted, differ between the two widths. The other counts are equal
+    /// here because this fixture has no candidate that keeps an edge; one would add to `candidate_head_reads_issued`
+    /// and `candidate_head_discarded` at width 8 only.
     const auto withoutTimes = [](std::vector<std::map<String, UInt64>> rounds)
     {
         for (std::map<String, UInt64> & metrics : rounds)
             std::erase_if(metrics, [](const auto & entry)
             {
                 const String & key = entry.first;
-                return key.ends_with("_awaited") || key.ends_with("_wait_us") || key.ends_with("_apply_us")
-                    || key == "cursor_resolve_us";
+                return key.ends_with("_awaited") || key.ends_with("_unhinted") || key.ends_with("_wait_us")
+                    || key.ends_with("_apply_us") || key == "cursor_resolve_us";
             });
         return rounds;
     };
@@ -1014,7 +1032,7 @@ TEST(CASGCReadAhead, FoldIsIdenticalAtConcurrencyOneAndEight)
                 EXPECT_EQ(run->intake[i].at(fmt::format("{}_reads_issued", family)),
                           run->intake[i].at(fmt::format("{}_takes", family)))
                     << family << " at round " << i << (run == &one ? " (concurrency 1)" : " (concurrency 8)");
-    EXPECT_EQ(one.reduce, eight.reduce);
+    EXPECT_EQ(withoutTimes(one.reduce), withoutTimes(eight.reduce));
     EXPECT_EQ(one.condemned, eight.condemned);
     EXPECT_EQ(one.deleted, eight.deleted);
 
@@ -2487,4 +2505,366 @@ TEST(CASGCReadAhead, FutureManifestWorkEndsWithTheVisit)
         EXPECT_EQ(code, DB::ErrorCodes::CORRUPTED_DATA);
         EXPECT_EQ(lifeCursor(*backend, layout), (RefTxnId{1, 2}));
     }
+}
+
+/// ============================ candidate HEAD hints the merge passes ============================
+
+namespace
+{
+
+/// Counts the `HEAD`s of watched keys by the thread that sends them: the round's own thread, or a read-ahead
+/// worker. With `latch` set, a `HEAD` of a latched key also waits until two of them are in flight at once. The
+/// wait is bounded, and waiting stops for good at the first overlap or the first timeout.
+class CandidateHeadBackend : public CountingBackend
+{
+public:
+    void watch(std::set<String> keys, std::set<String> latch)
+    {
+        std::lock_guard lock(mutex);
+        watched = std::move(keys);
+        latched = std::move(latch);
+        round_thread = std::this_thread::get_id();
+        armed = true;
+    }
+
+    void disarm()
+    {
+        std::lock_guard lock(mutex);
+        armed = false;
+    }
+
+    std::optional<DB::Cas::Backend::RawMeta> head(const String & key, DB::Cas::TransportAccess & access) override
+    {
+        bool is_latched = false;
+        {
+            std::unique_lock lock(mutex);
+            if (armed && watched.contains(key))
+                ++(std::this_thread::get_id() == round_thread ? on_round_thread : on_workers)[key];
+            is_latched = armed && latched.contains(key);
+            if (is_latched)
+            {
+                ++latched_in_flight;
+                if (latched_in_flight >= 2)
+                {
+                    saw_overlap = true;
+                    gate.notify_all();
+                }
+                else if (!gave_up)
+                {
+                    /// A watchdog, not a scheduling requirement: a second worker ends the wait at once. After one
+                    /// wait without overlap, more waits would only slow a failing run.
+                    gave_up = !gate.wait_for(lock, std::chrono::seconds(5), [&] { return saw_overlap; });
+                }
+            }
+        }
+        auto meta = CountingBackend::head(key, access);
+        if (is_latched)
+        {
+            std::lock_guard lock(mutex);
+            --latched_in_flight;
+        }
+        return meta;
+    }
+
+    uint64_t roundThreadHeads(const std::vector<String> & keys) const { return sum(on_round_thread, keys); }
+    uint64_t workerHeads(const std::vector<String> & keys) const { return sum(on_workers, keys); }
+    uint64_t allHeads(const std::vector<String> & keys) const { return roundThreadHeads(keys) + workerHeads(keys); }
+
+    bool sawOverlap() const
+    {
+        std::lock_guard lock(mutex);
+        return saw_overlap;
+    }
+
+private:
+    uint64_t sum(const std::map<String, uint64_t> & counts, const std::vector<String> & keys) const
+    {
+        std::lock_guard lock(mutex);
+        uint64_t total = 0;
+        for (const String & key : keys)
+            if (const auto it = counts.find(key); it != counts.end())
+                total += it->second;
+        return total;
+    }
+
+    mutable std::mutex mutex;
+    std::condition_variable gate;
+    bool armed = false;
+    std::set<String> watched;
+    std::set<String> latched;
+    std::thread::id round_thread;
+    std::map<String, uint64_t> on_round_thread;
+    std::map<String, uint64_t> on_workers;
+    size_t latched_in_flight = 0;
+    bool saw_overlap = false;
+    bool gave_up = false;
+};
+
+/// Blobs of one GC shard, in the merge's order: `lead` fresh candidates, a `stale` run, `tail` fresh candidates, a
+/// `trailing` stale run. A stale blob loses the edge of the dropped part and keeps the edge of a part the baseline
+/// round already folded, so it is a candidate the merge passes without a `HEAD`.
+struct ShardShape
+{
+    size_t lead = 0;
+    size_t stale = 0;
+    size_t tail = 0;
+    size_t trailing = 0;
+};
+
+struct StaleRunBlobs
+{
+    std::vector<String> payloads;   /// every blob, all in the dropped part
+    std::vector<String> keep;       /// the stale blobs, also in the kept part
+    std::vector<String> stale_keys;
+    std::vector<String> fresh_keys;
+    std::vector<std::vector<String>> tail_keys;   /// per shard
+};
+
+BlobRef refOfPayload(const String & payload)
+{
+    return BlobRef{BlobHashAlgo::CityHash128, BlobDigest::fromU128(u128Of(payload))};
+}
+
+StaleRunBlobs mineStaleRunBlobs(const Layout & layout, uint64_t gc_shards, const ShardShape & shape)
+{
+    const size_t per_shard = shape.lead + shape.stale + shape.tail + shape.trailing;
+    std::vector<std::vector<std::pair<BlobRef, String>>> by_shard(gc_shards);
+    for (size_t i = 0;; ++i)
+    {
+        bool full = true;
+        for (const auto & shard : by_shard)
+            full = full && shard.size() >= per_shard;
+        if (full)
+            break;
+        const String payload = fmt::format("stale-run-payload-{}", i);
+        auto & shard = by_shard[blobShard(refOfPayload(payload), gc_shards)];
+        if (shard.size() < per_shard)
+            shard.emplace_back(refOfPayload(payload), payload);
+    }
+
+    StaleRunBlobs blobs;
+    blobs.tail_keys.resize(gc_shards);
+    for (uint64_t shard = 0; shard < gc_shards; ++shard)
+    {
+        auto & sorted = by_shard[shard];
+        std::sort(sorted.begin(), sorted.end());
+        for (size_t rank = 0; rank < sorted.size(); ++rank)
+        {
+            const auto & [ref, payload] = sorted[rank];
+            const String key = layout.blobKey(ref);
+            blobs.payloads.push_back(payload);
+            const bool is_lead = rank < shape.lead;
+            const bool is_tail = rank >= shape.lead + shape.stale && rank < shape.lead + shape.stale + shape.tail;
+            if (is_lead || is_tail)
+            {
+                blobs.fresh_keys.push_back(key);
+                if (is_tail)
+                    blobs.tail_keys[shard].push_back(key);
+            }
+            else
+            {
+                blobs.keep.push_back(payload);
+                blobs.stale_keys.push_back(key);
+            }
+        }
+    }
+    return blobs;
+}
+
+/// One part of `ns` holding a blob per payload.
+void publishBlobs(const PoolPtr & s, const String & ns, const String & ref, const std::vector<String> & payloads)
+{
+    const RootNamespace nsr{ns};
+    PartWriteInfo info;
+    info.intended_ref = ns + "/" + ref;
+    auto build = s->beginPartWrite(info);
+
+    std::vector<ManifestEntry> entries;
+    for (size_t i = 0; i < payloads.size(); ++i)
+    {
+        ManifestEntry e;
+        e.path = fmt::format("data_{:05}.bin", i);
+        e.placement = EntryPlacement::Blob;
+        e.ref = refOfPayload(payloads[i]);
+        e.blob_size = payloads[i].size();
+        entries.push_back(std::move(e));
+    }
+    const ManifestId id = build->stageManifest(std::move(entries));
+    build->precommitAdd(nsr, ref, id);
+    for (const String & payload : payloads)
+        build->putBlob(idOf(payload), BlobSource::fromString(payload));
+    build->promote(nsr, ref, build->buildId(), id);
+}
+
+/// What the measured round decided and how its candidate `HEAD`s were served.
+struct StaleRunOutcome
+{
+    size_t condemned = 0;
+    std::vector<String> rows;      /// the condemned and zero rows of the round's runs, with their tokens
+    std::vector<String> intents;   /// every intent key after the round
+    std::map<String, UInt64> reduce;
+    uint64_t tail_on_round_thread = 0;
+    uint64_t tail_on_workers = 0;
+    uint64_t stale_heads = 0;
+    uint64_t fresh_heads = 0;
+    bool saw_overlap = false;
+};
+
+/// A baseline round folds both parts; the measured round folds the drop of the part that holds every blob. With
+/// `latch_shard` set, the tail `HEAD`s of that shard must overlap before they answer.
+void runStaleRun(uint64_t concurrency, uint64_t gc_shards, const ShardShape & shape, StaleRunOutcome & out,
+                 std::optional<uint64_t> latch_shard = std::nullopt)
+{
+    auto backend = std::make_shared<CandidateHeadBackend>();
+    auto store = Pool::open(backend,
+        PoolConfig{.pool_prefix = "p", .server_root_id = "test", .gc_shards = gc_shards,
+                   .gc_fold_max_defer_rounds = 0, .gc_io_concurrency = concurrency});
+    const Layout & layout = store->layout();
+    const StaleRunBlobs blobs = mineStaleRunBlobs(layout, gc_shards, shape);
+
+    publishBlobs(store, "srv1/keep", "part", blobs.keep);
+    publishBlobs(store, "srv1/drop", "part", blobs.payloads);
+    store->renewWatermarkOnce();
+
+    Gc gc(store, kGc);
+    const RoundReport baseline = gc.runRegularRound();
+    ASSERT_TRUE(baseline.acquired_lease);
+    ASSERT_EQ(baseline.condemned, 0u);
+
+    store->dropRef(RootNamespace{"srv1/drop"}, "part");
+    store->renewWatermarkOnce();
+
+    std::vector<String> all_tail;
+    for (const auto & keys : blobs.tail_keys)
+        all_tail.insert(all_tail.end(), keys.begin(), keys.end());
+    std::set<String> watched(blobs.stale_keys.begin(), blobs.stale_keys.end());
+    watched.insert(blobs.fresh_keys.begin(), blobs.fresh_keys.end());
+    std::set<String> latched;
+    if (latch_shard)
+        latched.insert(blobs.tail_keys[*latch_shard].begin(), blobs.tail_keys[*latch_shard].end());
+
+    gc.setPhaseSink([&](const GcPhaseRecord & rec)
+    {
+        if (rec.phase == "fold_reduce")
+            out.reduce = rec.metrics;
+    });
+    backend->watch(std::move(watched), std::move(latched));
+    const RoundReport report = gc.runRegularRound();
+    backend->disarm();
+    gc.setPhaseSink({});
+    ASSERT_TRUE(report.acquired_lease);
+
+    out.condemned = report.condemned;
+    out.tail_on_round_thread = backend->roundThreadHeads(all_tail);
+    out.tail_on_workers = backend->workerHeads(all_tail);
+    out.stale_heads = backend->allHeads(blobs.stale_keys);
+    out.fresh_heads = backend->allHeads(blobs.fresh_keys);
+    out.saw_overlap = backend->sawOverlap();
+
+    CasRequests requests = openRequestsForTest(backend);
+    CasOperation op = requests.admit();
+    const GcState st = decodeGcState(op.read(layout.gcStateKey(), Retry::once())->bytes);
+    const auto seal_bytes = op.read(layout.foldSealKey(st.snap_generation, st.snap_attempt), Retry::once());
+    ASSERT_TRUE(seal_bytes.has_value());
+    for (const RunRef & run : decodeFoldSeal(seal_bytes->bytes).blob_target_runs)
+    {
+        auto view = openSourceEdgeRun(op, run.key);
+        SourceEdgeRecord rec;
+        while (view.next(rec))
+        {
+            if (rec.marker == RunMarker::Condemned)
+                out.rows.push_back(fmt::format("condemned {} {}:{} pending={} standing={} round={}", layout.blobKey(rec.ref),
+                    rec.token.dialect, rec.token.value, rec.delete_pending, rec.standing, rec.condemn_round));
+            else if (rec.marker == RunMarker::Zero)
+                out.rows.push_back(fmt::format("zero {}", layout.blobKey(rec.ref)));
+        }
+    }
+    op.forEachListedKey(layout.blobIntentsPrefix(), [&](const ListedKey & k) { out.intents.push_back(k.key); return true; },
+                        Retry::standard(), CasOperation::kCasListPageKeys);
+}
+
+/// The fold at `gc_io_concurrency` 8 against 1 over the same input: the same condemned rows with the same tokens,
+/// the same intents, every tail `HEAD` sent by a worker rather than inline, and two tail `HEAD`s of `latch_shard` in
+/// flight at once. A window held by passed hints fails the last check even when its one free slot keeps the
+/// `HEAD`s off the round thread.
+void expectSameDecisionsAndTailReadAhead(uint64_t gc_shards, const ShardShape & shape, size_t tail_total,
+                                         StaleRunOutcome & one, StaleRunOutcome & eight, uint64_t latch_shard = 0)
+{
+    ASSERT_NO_FATAL_FAILURE(runStaleRun(1, gc_shards, shape, one));
+    ASSERT_NO_FATAL_FAILURE(runStaleRun(8, gc_shards, shape, eight, latch_shard));
+
+    EXPECT_TRUE(eight.saw_overlap) << "no two tail HEADs of shard " << latch_shard << " were in flight at once";
+
+    /// The sequential setting sends every candidate `HEAD` inline: the control for the thread attribution below.
+    EXPECT_EQ(one.tail_on_round_thread, tail_total);
+    EXPECT_EQ(one.tail_on_workers, 0u);
+
+    EXPECT_EQ(eight.tail_on_round_thread, 0u) << "tail candidate HEADs read inline on the round thread";
+    EXPECT_EQ(eight.tail_on_workers, tail_total);
+
+    const size_t fresh_total = gc_shards * (shape.lead + shape.tail);
+    EXPECT_EQ(one.condemned, fresh_total);
+    EXPECT_EQ(eight.condemned, fresh_total);
+    EXPECT_EQ(one.rows, eight.rows);
+    EXPECT_EQ(one.intents, eight.intents);
+    EXPECT_FALSE(one.rows.empty());
+    EXPECT_FALSE(one.intents.empty());
+
+    EXPECT_EQ(eight.reduce.at("candidate_head_takes"), fresh_total);
+    EXPECT_EQ(eight.reduce.at("candidate_head_unhinted"), 0u);
+    EXPECT_EQ(one.reduce.at("candidate_head_unhinted"), fresh_total);
+    /// Every stale `HEAD` the fold sent is a hint it dropped once the merge passed its key.
+    EXPECT_EQ(eight.reduce.at("candidate_head_discarded"), eight.stale_heads);
+    EXPECT_EQ(eight.reduce.at("candidate_head_reads_issued"), fresh_total + eight.stale_heads);
+}
+
+constexpr size_t kWindowAtEight = 32;
+
+}
+
+TEST(CASGCReadAhead, PassedCandidateHintsDoNotPinTheHeadWindow)
+{
+    /// One fresh candidate first, so the stale run behind it is really hinted; the run is longer than the window,
+    /// and the tail after it is longer than the window too.
+    const ShardShape shape{.lead = 1, .stale = kWindowAtEight + 8, .tail = 3 * kWindowAtEight};
+    StaleRunOutcome one;
+    StaleRunOutcome eight;
+    ASSERT_NO_FATAL_FAILURE(expectSameDecisionsAndTailReadAhead(1, shape, shape.tail, one, eight));
+    /// The lead's top-up fills the window: itself and one window less one of the stale run.
+    EXPECT_EQ(eight.stale_heads, kWindowAtEight - 1);
+    EXPECT_EQ(one.stale_heads, 0u);
+}
+
+TEST(CASGCReadAhead, AStaleRunBeforeTheFirstFreshTakeIsNeverRead)
+{
+    const ShardShape shape{.stale = kWindowAtEight + 8, .tail = 3 * kWindowAtEight};
+    StaleRunOutcome one;
+    StaleRunOutcome eight;
+    ASSERT_NO_FATAL_FAILURE(expectSameDecisionsAndTailReadAhead(1, shape, shape.tail, one, eight));
+    EXPECT_EQ(eight.stale_heads, 0u) << "the fold sent HEADs for stale candidates the merge had already passed";
+    EXPECT_EQ(eight.reduce.at("candidate_head_discarded"), 0u);
+}
+
+TEST(CASGCReadAhead, TheCandidateAtTheMergeKeepsItsHintedSlot)
+{
+    /// Only fresh candidates: every top-up finds the current key already hinted, and its slot must survive the
+    /// discard of the keys below it.
+    const ShardShape shape{.tail = 3 * kWindowAtEight};
+    StaleRunOutcome one;
+    StaleRunOutcome eight;
+    ASSERT_NO_FATAL_FAILURE(expectSameDecisionsAndTailReadAhead(1, shape, shape.tail, one, eight));
+    EXPECT_EQ(eight.fresh_heads, shape.tail);
+    EXPECT_EQ(eight.reduce.at("candidate_head_discarded"), 0u);
+}
+
+TEST(CASGCReadAhead, PassedCandidateHintsAreDrainedAtEachShardEnd)
+{
+    /// Each shard ends on a stale run its last take hinted, so the second shard starts with the first one's
+    /// leftovers unless they are drained.
+    const ShardShape shape{.lead = 1, .stale = kWindowAtEight + 8, .tail = 3 * kWindowAtEight, .trailing = kWindowAtEight + 8};
+    StaleRunOutcome one;
+    StaleRunOutcome eight;
+    /// The second shard's tail `HEAD`s overlap only if the first shard's leftovers no longer hold the window.
+    ASSERT_NO_FATAL_FAILURE(expectSameDecisionsAndTailReadAhead(2, shape, 2 * shape.tail, one, eight, /*latch_shard*/ 1));
+    EXPECT_GT(eight.stale_heads, 2 * (kWindowAtEight - 1)) << "the trailing stale runs must be hinted, or the drain is untested";
 }

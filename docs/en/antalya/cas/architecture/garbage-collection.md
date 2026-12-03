@@ -443,13 +443,14 @@ can issue additional `GET`s: none in some cases, several when it follows links a
 **Read-ahead.** The checkpoint, walk-position, manifest-edge and (in phase 10) zero-candidate `HEAD`
 reads are hinted ahead onto a bounded pool (`cas_gc_io_concurrency`, default 16; `1` runs the reads inline) and
 taken by the walk at exactly the sites, and in exactly the order, of the inline reads, so every
-decision, decode, counter and event stays on the round thread and, for the same completed work, the
-phase's semantic metrics do not depend on the setting. Two things do: a request a worker performed lands on that worker's
+decision, decode, counter and event stays on the round thread. For the same completed work, the phase's metrics do
+not depend on the setting, except the ones that describe the read-ahead itself: `*_reads_issued`, `*_awaited`,
+`*_wait_us`, `*_apply_us` and the `candidate_head_*` keys other than `candidate_head_takes`. Two more things do: a request a worker performed lands on that worker's
 `ProfileEvents`, not the phase row's, and a hinted key the walk never takes is a wasted request: ref logs and
 manifests of later ref logs read ahead of a walk that stops at a hold, at the end of its time slice or at a stop
 request, and a `HEAD` candidate that kept an edge. `CASGCReadAheadHit` and `CASGCReadAheadMiss` are charged to the
 phase that takes the result. `CASGCReadAheadWasted` is counted on the phase-8 row when a walk drops its unused reads,
-and in the round-level `ProfileEvents` for reads still untaken when the reader is destroyed after phase 11.
+on the phase-10 row for `HEAD`s read ahead in the merge and not taken, and in the round-level `ProfileEvents` for reads still untaken when the reader is destroyed after phase 11.
 
 ## Phase 9 — intent sweep list {#phase-9-intent-sweep-list}
 
@@ -509,7 +510,9 @@ Recomputes the per-shard in-degree snapshot and computes the round's single dest
   deletes decided), `adopted` (orphan intents given a row), `nominations_waiting` (nominated intents of a
   shard that stayed a pure carry), `read_ahead_blobs` (blobs held to read row `HEAD`s ahead),
   `suppress_destructive`, `frontier_complete`, `parent_unconfirmed`, `condemned_rows` (rows the round leaves on
-  file: `candidate`, `pending` and `standing`) and `pending_rows` (`pending` and `standing` rows among them)
+  file: `candidate`, `pending` and `standing`), `pending_rows` (`pending` and `standing` rows among them), and the
+  `candidate_head_*` keys: how the `HEAD`s of blobs that reach zero references with no row were served (see
+  [`system.cas_gc_log`](/operations/system-tables/cas_gc_log))
 
 `suppress_destructive` is true on any recorded anomaly, any hold in the seal about to be made
 durable, an incomplete frontier (`frontier_proven ≠ frontier_namespaces`, a universe neither
