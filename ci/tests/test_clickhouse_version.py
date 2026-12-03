@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 
 import pytest
+
 from ci.jobs.scripts import clickhouse_version
 from ci.jobs.scripts.clickhouse_version import CHVersion
 from ci.jobs.scripts.workflow_hooks import version_log
