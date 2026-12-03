@@ -57,6 +57,7 @@
 #include <Parsers/ASTTablesInSelectQuery.h>
 #include <Parsers/ASTSetQuery.h>
 #include <Parsers/stripQuerySettings.h>
+#include <Parsers/ASTWithAlias.h>
 
 #include <Common/ProfileEvents.h>
 #include <Access/Common/RowPolicyDefs.h>
@@ -654,6 +655,40 @@ void IStorageCluster::readFromRemoteInitiator(
 namespace
 {
 
+void collectIdentifierNames(const ASTPtr & ast, NameSet & names)
+{
+    if (const auto * identifier = ast->as<ASTIdentifier>())
+    {
+        names.insert(identifier->name());
+        if (!identifier->name_parts.empty())
+            names.insert(identifier->name_parts.front());
+    }
+
+    for (const auto & child : ast->children)
+        collectIdentifierNames(child, names);
+}
+
+void collectAliases(const ASTPtr & ast, const String & table_alias, NameSet & aliases)
+{
+    if (const auto * with_alias = dynamic_cast<const ASTWithAlias *>(ast.get()))
+    {
+        const auto alias = with_alias->tryGetAlias();
+        const auto * identifier = ast->as<ASTIdentifier>();
+        const auto is_identity_alias = identifier
+            && (identifier->name() == alias
+                || (!table_alias.empty() && identifier->name_parts.size() == 2 && identifier->name_parts[0] == table_alias
+                    && identifier->name_parts[1] == alias));
+        if (!alias.empty() && !is_identity_alias)
+            aliases.insert(alias);
+    }
+
+    if (ast->as<ASTSubquery>() || ast->as<ASTSelectWithUnionQuery>())
+        return;
+
+    for (const auto & child : ast->children)
+        collectAliases(child, table_alias, aliases);
+}
+
 void applyRowPolicyToQueryToSend(ASTPtr & query_to_send, const StorageID & storage_id, const ContextPtr & context)
 {
     if (!storage_id.hasDatabase())
@@ -681,6 +716,21 @@ void applyRowPolicyToQueryToSend(ASTPtr & query_to_send, const StorageID & stora
             ErrorCodes::NOT_IMPLEMENTED,
             "Row policies on {} cannot be applied to a query sent to cluster nodes that is not a single SELECT without JOIN",
             storage_id.getNameForLogs());
+
+    auto policy_names = NameSet{};
+    collectIdentifierNames(row_policy_filter->expression, policy_names);
+    auto aliases = NameSet{};
+    const auto table_alias = DatabaseAndTableWithAlias(*getTableExpression(*select_query, 0)).alias;
+    collectAliases(query_to_send, table_alias, aliases);
+    for (const auto & alias : aliases)
+    {
+        if (policy_names.contains(alias))
+            throw Exception(
+                ErrorCodes::NOT_IMPLEMENTED,
+                "Row policy on {} cannot be applied because the query defines the alias `{}` that shadows a column used by the policy",
+                storage_id.getNameForLogs(),
+                alias);
+    }
 
     const auto expression = select_query->prewhere() ? ASTSelectQuery::Expression::PREWHERE : ASTSelectQuery::Expression::WHERE;
     auto conditions = ASTs{row_policy_filter->expression->clone()};
@@ -783,7 +833,6 @@ void IStorageCluster::read(
     /// A join kept on the initiator replaces `query_to_send` but already has a resolved left-scan tree.
     QueryTreeNodePtr resolved_query_tree;
     updateQueryWithJoinToSendIfNeeded(query_to_send, query_info, context, &resolved_query_tree);
-    applyRowPolicyToQueryToSend(query_to_send, getStorageID(), context);
 
     if (settings[Setting::allow_experimental_analyzer])
     {
@@ -822,6 +871,8 @@ void IStorageCluster::read(
         sample_block = interpreter.getSampleBlock();
         query_to_send = interpreter.getQueryInfo().query->clone();
     }
+
+    applyRowPolicyToQueryToSend(query_to_send, getStorageID(), context);
 
     updateQueryToSendIfNeeded(
         query_to_send, storage_snapshot, context, /*make_cluster_function=*/true, /*add_structure_and_format=*/true);
