@@ -184,8 +184,8 @@ private:
     size_t bytes_per_read_task{};
 
     /// Read alignment: ranges are not merged into one task across a multiple of read_alignment_stride
-    /// (0 = off), unless the largest part of the merged read before a boundary (that of the last multiple
-    /// inside it) is smaller than read_alignment_min_bytes. A single requested range that crosses a
+    /// (0 = off), unless the piece of neighbouring ranges that the cut would leave before the last
+    /// multiple inside the merge is smaller than read_alignment_min_bytes. A single requested range that crosses a
     /// multiple is still read as one task. Set in init(), read-only after.
     size_t read_alignment_stride = 0;
     size_t read_alignment_min_bytes = 0;
@@ -211,6 +211,14 @@ private:
     /// If splitting, the request is being cancelled and replaced by a smaller range
     /// (splitAndPrefetchRange), and only subrange [subrange_start, subrange_end) needs to be read.
     void pickRangesAndCreateTaskIfNotExists(RequestState *, const PrefetchHandle &, bool splitting, size_t start_offset, size_t end_offset, std::unique_lock<std::mutex> lock);
+    /// Read alignment, called with the mutex held. `ranges` is the sorted range set, `earlier_idx` is the index of
+    /// the earlier range of a pair of neighbouring ranges. The extents of the pair are passed explicitly,
+    /// because the range that starts a splitting task is smaller than its RangeState.
+    /// Whether the task has to be cut between the pair, see pickRangesAndCreateTaskIfNotExists.
+    bool shouldCutForAlignment(const std::vector<RangeState> & ranges, size_t earlier_idx, size_t earlier_start, size_t earlier_end, size_t later_start, size_t later_end, bool * skipped_small) const;
+    /// The start of the piece of neighbouring ranges that ends with the range `idx` and that would be one read
+    /// if the pair after it was cut. The walk stops as soon as the start is at or before `lower_bound`.
+    size_t alignmentPieceStart(const std::vector<RangeState> & ranges, size_t idx, size_t start, size_t end, size_t lower_bound) const;
     static void decreaseTaskRefcount(Task * task, size_t amount);
     void scheduleTask(Task * task);
     Task::State runTask(Task * task);
