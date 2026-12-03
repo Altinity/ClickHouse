@@ -32,11 +32,11 @@ from ci.jobs.scripts.test_selection_config import (
     SELECTION_CONFIG,
 )
 
-from ci.jobs.scripts.cidb_cluster import CIDBCluster
 from ci.praktika.cidb import CIDB
 from ci.praktika.info import Info
 from ci.praktika.result import Result
 from ci.praktika.utils import Shell
+from ci.settings.settings import SECRET_CI_DB_CONNECTION
 
 GITHUB_API_URL = "https://api.github.com"
 
@@ -126,8 +126,12 @@ class Targeting:
         # rate/row/time-limited and must be used only for links handed to humans
         # (see CIDB.get_link_to_test_case_statistics).
         if self._cidb is None:
-            url, user, password = CIDBCluster.connection(self.info)
-            self._cidb = CIDB(url=url, user=user, passwd=password)
+            conn = json.loads(self.info.get_secret(SECRET_CI_DB_CONNECTION).get_value())
+            self._cidb = CIDB(
+                url=conn.get("url"),
+                user=conn.get("user"),
+                passwd=conn.get("password"),
+            )
         return self._cidb
 
     # The test selection code: a change here runs `test_selection_smoke` first.

@@ -119,9 +119,13 @@ SECRETS = [
         name=altinity_overrides.DOCKERHUB_SECRET,
         type=Secret.Type.GH_SECRET,
     ),
-    # NOTE (strtgbb): upstream reads the CI DB credentials from a single JSON
-    # secret stored in AWS SSM; the fork has no SSM and no such GH secret —
-    # CIDBCluster.connection assembles it from the trio declared below.
+    # NOTE (strtgbb): upstream reads the CI DB credentials from this JSON
+    # secret in AWS SSM; the fork has no SSM and declares no such GH secret -
+    # Workflow.get_secret materializes it from the trio declared below.
+    # Secret.Config(
+    #     name="clickhouse-test-stat-connection",
+    #     type=Secret.Type.AWS_SSM_PARAMETER,
+    # ),
     #TODO: remove
     #Secret.Config(
     #    name="dockerhub_robot_password",

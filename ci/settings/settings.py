@@ -64,6 +64,9 @@ CI_DB_TABLE_NAME = "checks"
 # Single JSON connection secret used by praktika CIDB:
 # {"url": ..., "user": ..., "password": ...}
 SECRET_CI_DB_CONNECTION = "clickhouse-test-stat-connection"
+SECRET_CI_DB_URL = "CLICKHOUSE_TEST_STAT_URL"
+SECRET_CI_DB_USER = "CLICKHOUSE_TEST_STAT_LOGIN"
+SECRET_CI_DB_PASSWORD = "CLICKHOUSE_TEST_STAT_PASSWORD"
 
 # Use the project's native token minter (deployed via github_token_minters);
 # its "{slug}-gh-token" name matches the orchestrator role's InvokeFunction grant.

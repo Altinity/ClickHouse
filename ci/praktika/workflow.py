@@ -178,12 +178,21 @@ class Workflow:
             return res
 
         def get_secret(self, name) -> Optional[Secret.Config]:
+            from .settings import Settings
+
             name = str(name)
             names = []
             for secret in self.secrets:
                 if secret.name == name:
                     return secret
                 names.append(secret.name)
+            # NOTE (strtgbb): the fork keeps the CI DB connection as the
+            # `CLICKHOUSE_TEST_STAT_*` trio and never declares the upstream
+            # JSON secret; materialize the config here so every consumer of
+            # the lookup is upstream verbatim, and Secret.Config.get_value
+            # assembles the JSON from the trio env vars.
+            if Settings.SECRET_CI_DB_CONNECTION and name == Settings.SECRET_CI_DB_CONNECTION:
+                return Secret.Config(name=name, type=Secret.Type.GH_SECRET)
             message = (
                 f"Failed to find secret [{name}] in workflow [{self.name}]. "
                 f"Available workflow secrets: [{names}]"

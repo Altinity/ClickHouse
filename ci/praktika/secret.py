@@ -55,6 +55,15 @@ class Secret:
             return boto3.client(service, region_name=region)
 
         def get_value(self):
+            from .settings import Settings
+
+            # NOTE (strtgbb): the fork's CI DB connection, see
+            # compose_cidb_connection().
+            if (
+                Settings.SECRET_CI_DB_CONNECTION
+                and self.name == Settings.SECRET_CI_DB_CONNECTION
+            ):
+                return Secret.Config.compose_cidb_connection()
             if self.type == Secret.Type.AWS_SSM_PARAMETER:
                 if isinstance(self.name, list):
                     return self.get_aws_ssm_parameters()
@@ -177,6 +186,27 @@ class Secret:
                     f"Failed to get GH_SECRET [{self.name}]: env var is unset or empty"
                 )
             return res
+
+        @staticmethod
+        def compose_cidb_connection():
+            # NOTE (strtgbb): upstream stores the CI DB connection in the JSON
+            # secret named by Settings.SECRET_CI_DB_CONNECTION (AWS SSM); the
+            # fork has no such secret and keeps the connection as the trio it
+            # has always had, exported to every job as env. Compose the JSON
+            # shape from the trio so consumers of the connection secret -
+            # jobs and the engine alike - stay upstream verbatim.
+            from .settings import Settings
+
+            trio = {
+                "url": os.getenv(Settings.SECRET_CI_DB_URL),
+                "user": os.getenv(Settings.SECRET_CI_DB_USER),
+                "password": os.getenv(Settings.SECRET_CI_DB_PASSWORD),
+            }
+            if not trio["url"]:
+                raise RuntimeError(
+                    f"Failed to compose CI DB connection: env var [{Settings.SECRET_CI_DB_URL}] is unset"
+                )
+            return json.dumps(trio)
 
         def join_with(self, other):
             """

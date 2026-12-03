@@ -192,6 +192,9 @@ class _Settings:
     # auth header" — runners rely on the server-side <no_password/> ACL
     # gated by VPC CIDR.
     SECRET_CI_DB_CONNECTION: str = ""
+    SECRET_CI_DB_URL: str = ""
+    SECRET_CI_DB_USER: str = ""
+    SECRET_CI_DB_PASSWORD: str = ""
     CI_DB_DB_NAME = ""
     CI_DB_TABLE_NAME = ""
     KEEPER_STRESS_METRICS_DB_NAME = "keeper_stress_tests"
@@ -269,6 +272,9 @@ _USER_DEFINED_SETTINGS = [
     "DOCKER_LAYER_COMPRESSION_LEVEL",
     "READY_FOR_MERGE_CUSTOM_STATUS_NAME",
     "SECRET_CI_DB_CONNECTION",
+    "SECRET_CI_DB_URL",
+    "SECRET_CI_DB_USER",
+    "SECRET_CI_DB_PASSWORD",
     "CI_DB_DB_NAME",
     "CI_DB_TABLE_NAME",
     "KEEPER_STRESS_METRICS_DB_NAME",

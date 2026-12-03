@@ -2,6 +2,7 @@ from datetime import datetime
 from typing import List
 
 from praktika.info import Info
+from praktika.runtime import RunConfig
 from praktika.utils import Shell
 
 from ci.jobs.scripts.cidb_cluster import CIDBCluster

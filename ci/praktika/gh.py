@@ -1956,7 +1956,7 @@ class GH:
         # debug info and useless without the real env.
         if not os.getenv("GITHUB_ACTIONS"):
             return
-        cls.print_log_in_group("GITHUB_ENVS", Shell.get_output("env | grep ^GITHUB_(?!.*TOKEN)'"))
+        cls.print_log_in_group("GITHUB_ENVS", Shell.get_output("env | grep -P '^GITHUB_(?!.*TOKEN)'"))
         cls.print_log_in_group(
             "GITHUB_EVENT", Shell.get_output("cat $GITHUB_EVENT_PATH")
         )
