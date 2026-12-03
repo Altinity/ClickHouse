@@ -563,7 +563,7 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
     initial_offset = end_offset;
     for (size_t idx = range_idx + 1; idx < ranges.size(); ++idx)
     {
-        const RangeState & r = ranges[end_idx];
+        const RangeState & r = ranges[idx];
         if (end_offset + min_bytes_for_seek <= r.start ||
             initial_offset + bytes_per_read_task <= r.end ||
             !r.request->allow_incidental_read.load(std::memory_order_relaxed))
@@ -574,7 +574,7 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
         {
             if (shouldCutBetween(right_edge_idx, right_edge_start, right_edge_end, r.start, r.end))
                 break;
-            right_edge_idx = end_idx;
+            right_edge_idx = idx;
             right_edge_start = r.start;
             right_edge_end = r.end;
 
@@ -589,6 +589,7 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
             chassert(s == RequestState::State::HasTask);
             break;
         }
+        /// A cancelled range is skipped, as in the scan to the left, and the scan goes on past it.
     }
 
     if (part_boundary_constrained)
