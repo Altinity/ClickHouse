@@ -835,6 +835,9 @@ void PartWriteTxn::precommitAdd(const RootNamespace & target_ns, const String & 
     precommit_manifest = id.ref;
     precommit_state = PrecommitState::Uncertain;
 
+    if (precommit_before_append_hook_for_test)
+        precommit_before_append_hook_for_test();
+
     try
     {
         store->appendRefOps(target_ns, MutationScope::ref(final_ref_name),
@@ -842,8 +845,17 @@ void PartWriteTxn::precommitAdd(const RootNamespace & target_ns, const String & 
             /// and manifest id) rather than `[&]`: defense-in-depth so a closure that ever outlives this
             /// stack frame (e.g. if the append lane stranded its item) never dereferences a dead stack. The
             /// ref-lane leadership guard is the real fix; this makes the closure self-contained regardless.
-            [pool = store, target_ns, final_ref_name, id, id_staged_by_this_txn, txn_build_id = build_id](const RefTableState & state) -> std::vector<RefOp>
+            [pool = store, target_ns, final_ref_name, id, id_staged_by_this_txn, txn_build_id = build_id, build_epoch = epoch](
+                const RefTableState & state) -> std::vector<RefOp>
             {
+                /// The entry check can pass and the caller stall across a whole self-remount; this runs in the
+                /// flush, after the remount published its epoch. A grant must not cross epochs: the orphan
+                /// sweep may already have deleted a superseded build's manifest.
+                if (const uint64_t live = pool->liveWriterEpoch(); build_epoch != live)
+                    throw RefAdmissionRefusedException(makeCasWriteRetryLaterException(fmt::format(
+                        "PartWriteTxn (writer_epoch {}) belongs to a superseded mount incarnation (live epoch {}) — "
+                        "the mount was self-remounted before its precommit was appended; restart the build",
+                        build_epoch, live)));
                 /// Idempotent re-add: the target ref is ALREADY committed to this EXACT manifest_ref (a
                 /// legitimate re-drive calling precommitAdd+promote again for content that is already
                 /// live -- see `promote`'s matching no-op guard). Nothing to append: re-adding a precommit
@@ -891,7 +903,7 @@ void PartWriteTxn::precommitAdd(const RootNamespace & target_ns, const String & 
     }
     catch (const RefAdmissionRefusedException &)
     {
-        /// Refused before the lane queued the append: this invocation created no binding and owes no duty.
+        /// This invocation's mutation was certainly not submitted: it created no binding and owes no duty.
         precommit_target_ns = std::move(previous_target_ns);
         precommit_final_ref = std::move(previous_final_ref);
         precommit_manifest = previous_manifest;
