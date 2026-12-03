@@ -217,15 +217,18 @@ private:
     /// If splitting, the request is being cancelled and replaced by a smaller range
     /// (splitAndPrefetchRange), and only subrange [subrange_start, subrange_end) needs to be read.
     void pickRangesAndCreateTaskIfNotExists(RequestState *, const PrefetchHandle &, bool splitting, size_t start_offset, size_t end_offset, std::unique_lock<std::mutex> lock);
-    /// Read alignment, called with the mutex held. `ranges` is the sorted range set, `earlier_idx` is the index of
-    /// the earlier range of a pair of neighbouring ranges. The extents of the pair are passed explicitly,
-    /// because the range that starts a splitting task is smaller than its RangeState.
-    /// Whether the task has to be cut between the pair, see pickRangesAndCreateTaskIfNotExists.
+    /// Read alignment, called with the mutex held.
+    ///
     /// The results of shouldCutForAlignment for the pairs met by the walks in alignmentPieceStart, during one
     /// pickRangesAndCreateTaskIfNotExists. The key is the earlier range and the extent of the later one
-    /// (the extent of the later one is not always its RangeState, see above).
+    /// (the extent of the later one is not always its RangeState, because the range that starts a splitting
+    /// task is smaller than its RangeState).
     using AlignmentDecisionKey = std::tuple<size_t, size_t, size_t>;
     using AlignmentDecisions = std::map<AlignmentDecisionKey, bool>;
+    /// Whether the task has to be cut between a pair of neighbouring ranges, see
+    /// pickRangesAndCreateTaskIfNotExists. `ranges` is the sorted range set, `earlier_idx` is the index of the
+    /// earlier range of the pair. The extents of the pair are passed explicitly, because the range that starts
+    /// a splitting task is smaller than its RangeState.
     bool shouldCutForAlignment(const std::vector<RangeState> & ranges, size_t earlier_idx, size_t earlier_start, size_t earlier_end, size_t later_start, size_t later_end, bool * skipped_small, AlignmentDecisions & decisions) const;
     /// The start of the piece of neighbouring ranges that ends with the range `idx` and that would be one read
     /// if the pair after it was cut. The walk stops as soon as the start is at or before `lower_bound`, or when it
