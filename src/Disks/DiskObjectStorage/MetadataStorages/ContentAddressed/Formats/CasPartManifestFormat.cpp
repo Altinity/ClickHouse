@@ -108,7 +108,9 @@ EntryPlacement entryPlacementFromWireWord(std::string_view w)
     return kEntryPlacementWords.fromWord(w, "PartManifest: EntryPlacement");
 }
 
-String encodePartManifest(const PartManifest & m)
+namespace
+{
+String encodePartManifestWithDigest(const PartManifest & m, const UInt128 & payload_digest)
 {
     /// Canonical path order plus duplicate-path rejection makes the encoded record sequence
     /// deterministic and establishes the ordering required by the lookup helpers.
@@ -144,7 +146,7 @@ String encodePartManifest(const PartManifest & m)
         bool first = true;
         writeManifestRefFields(out, first, kBareManifestRefKeys, m.ref);
         writeStringField(out, PartManifestWire::ns, m.root_namespace_id.string(), first);
-        writeHex128Field(out, PartManifestWire::payload_digest, m.payload_digest, first);
+        writeHex128Field(out, PartManifestWire::payload_digest, payload_digest, first);
         closeObject(out, first);
         check_line_bytes(out.size() - line_start, "descriptor");
         writeChar('\n', out);
@@ -174,6 +176,13 @@ String encodePartManifest(const PartManifest & m)
     }
 
     return std::move(out).take();
+}
+
+}
+
+String encodePartManifest(const PartManifest & m)
+{
+    return encodePartManifestWithDigest(m, m.payload_digest);
 }
 
 PartManifest decodePartManifest(std::string_view data)
@@ -321,9 +330,7 @@ PartManifest decodePartManifest(std::string_view data)
         throw Exception(ErrorCodes::CORRUPTED_DATA, "PartManifest: trailing bytes after the payload zone");
 
     /// Recompute and verify `payload_digest` last, over the fully-decoded body. `computePayloadDigest`
-    /// builds its own probe copy with payload_digest zeroed before hashing (see below), so calling it
-    /// directly here on `m` (whose payload_digest is whatever was read off the wire) is safe and
-    /// matches encode's own computation exactly.
+    /// encodes a zero digest in the descriptor regardless of the value read from the wire.
     ///
     /// The decoder accepts strings the encoder would escape longer (a raw control byte), so a line that fit
     /// the cap as stored can exceed it once re-encoded: these bytes are corrupt, not a writer's limit.
@@ -353,9 +360,7 @@ UInt128 computePayloadDigest(const PartManifest & m)
     /// itself (it would be circular otherwise) and is stable for identical bodies, changing whenever
     /// ref / namespace / entries change. Uses the CAS content-hash primitive (CityHash128) over the
     /// deterministic encodePartManifest bytes - the same primitive blob/tree hashing uses.
-    PartManifest probe = m;
-    probe.payload_digest = UInt128{};
-    const String bytes = encodePartManifest(probe);
+    const String bytes = encodePartManifestWithDigest(m, UInt128{});
     const auto h = CityHash_v1_0_2::CityHash128(bytes.data(), bytes.size());
     return (static_cast<UInt128>(h.high64) << 64) | static_cast<UInt128>(h.low64);
 }
