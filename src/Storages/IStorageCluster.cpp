@@ -52,6 +52,7 @@
 #include <Parsers/ASTIdentifier.h>
 #include <Parsers/ASTLiteral.h>
 #include <Parsers/ASTSelectQuery.h>
+#include <Parsers/ASTSetQuery.h>
 #include <Parsers/ASTSelectWithUnionQuery.h>
 #include <Parsers/ASTSubquery.h>
 #include <Parsers/ASTTablesInSelectQuery.h>
@@ -700,20 +701,31 @@ ContextPtr applyRowPolicyToQueryToSend(ASTPtr & query_to_send, const StorageID &
         table_function_with_alias->setAlias(table_alias);
     }
 
+    const auto * function = table_function->as<ASTFunction>();
+    const auto worker_table_name = fmt::format("_table_function.{}", function ? function->name : String{});
+
     auto policy_expression = row_policy_filter->expression->formatWithSecretsOneLine();
 
     auto new_settings = Settings{context->getSettingsRef()};
     auto filters = Map{};
+    filters.push_back(Tuple{table_alias, String{}});
     for (const auto & filter : new_settings[Setting::additional_table_filters].value)
     {
         const auto & tuple = filter.safeGet<Tuple>();
-        if (tuple.at(0).safeGet<String>() == table_alias)
+        const auto & key = tuple.at(0).safeGet<String>();
+        if (key == table_alias || key == worker_table_name)
             policy_expression = fmt::format("({}) AND ({})", policy_expression, tuple.at(1).safeGet<String>());
         else
             filters.push_back(filter);
     }
-    filters.push_back(Tuple{table_alias, std::move(policy_expression)});
-    new_settings[Setting::additional_table_filters] = std::move(filters);
+    filters.front() = Tuple{table_alias, std::move(policy_expression)};
+    new_settings[Setting::additional_table_filters] = filters;
+
+    if (auto * settings_ast = select_query->settings() ? select_query->settings()->as<ASTSetQuery>() : nullptr)
+    {
+        if (settings_ast->changes.removeSetting("additional_table_filters") || std::erase(settings_ast->default_settings, "additional_table_filters"))
+            settings_ast->changes.setSetting("additional_table_filters", Field{filters});
+    }
 
     auto new_context = Context::createCopy(context);
     new_context->setSettings(new_settings);

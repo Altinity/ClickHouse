@@ -5526,3 +5526,86 @@ def test_row_policy_is_applied_before_user_predicates_with_object_storage_cluste
         node1.query(f"DROP ROW POLICY IF EXISTS policy_{user} ON {table}")
         node1.query(f"DROP USER IF EXISTS {user}")
         node1.query(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("enable_analyzer", [0, 1])
+def test_row_policy_not_overridden_by_additional_table_filters_with_object_storage_cluster(
+    started_cluster, enable_analyzer
+):
+    node1 = started_cluster.instances["node1"]
+
+    suffix = uuid.uuid4().hex[:8]
+    namespace = f"test_policy_additional_filters_{suffix}"
+    table_name = f"events_{suffix}"
+    table = f"{CATALOG_NAME}.`{namespace}.{table_name}`"
+    user = f"tenant_user_{suffix}"
+    password = "pass"
+
+    load_catalog_impl(started_cluster)
+    create_clickhouse_iceberg_database(started_cluster, node1, CATALOG_NAME)
+    create_clickhouse_iceberg_table(
+        started_cluster, node1, namespace, table_name, "(tenant_id UInt32, value String)"
+    )
+    node1.query(
+        f"INSERT INTO {table} VALUES (1, 'a'), (1, 'b'), (2, 'c'), (2, 'd'), (2, 'e')",
+        settings={
+            "allow_insert_into_iceberg": 1,
+            "write_full_path_in_iceberg_metadata": 1,
+        },
+    )
+
+    try:
+        node1.query(f"CREATE USER {user} IDENTIFIED BY '{password}'")
+        node1.query(f"GRANT SELECT ON {table} TO {user}")
+        node1.query(f"GRANT S3 ON *.* TO {user}")
+        node1.query(f"GRANT CREATE TEMPORARY TABLE ON *.* TO {user}")
+        node1.query(
+            f"CREATE ROW POLICY policy_{user} ON {table} USING tenant_id = 1 TO {user}"
+        )
+
+        settings = {
+            "object_storage_cluster": "cluster_swarm",
+            "enable_analyzer": enable_analyzer,
+        }
+
+        def select(query, extra_settings=None):
+            return node1.query(
+                query,
+                user=user,
+                password=password,
+                settings={**settings, **(extra_settings or {})},
+            )
+
+        select_values = f"SELECT value FROM {table} ORDER BY value"
+
+        assert (
+            select(
+                select_values,
+                {"additional_table_filters": "{'_table_function.icebergS3Cluster':'1'}"},
+            )
+            == "a\nb\n"
+        )
+
+        assert (
+            select(
+                select_values,
+                {
+                    "additional_table_filters": "{'_table_function.icebergS3Cluster':'value = \\'a\\''}"
+                },
+            )
+            == "a\n"
+        )
+
+        assert (
+            select(f"{select_values} SETTINGS additional_table_filters = {{}}")
+            == "a\nb\n"
+        )
+
+        assert (
+            select(f"{select_values} SETTINGS additional_table_filters = DEFAULT")
+            == "a\nb\n"
+        )
+    finally:
+        node1.query(f"DROP ROW POLICY IF EXISTS policy_{user} ON {table}")
+        node1.query(f"DROP USER IF EXISTS {user}")
+        node1.query(f"DROP TABLE IF EXISTS {table}")
