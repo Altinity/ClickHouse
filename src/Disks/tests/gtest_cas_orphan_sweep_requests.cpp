@@ -63,8 +63,8 @@ struct PageFixture
         store = Pool::open(backend, config);
         const Layout & layout = store->layout();
         casAdmitEntry(*backend, layout, kNs);
-        /// One committed birth log at {1,1} and a checkpoint naming it, so the namespace has a protection
-        /// view and every eligible key reaches the premise (which retains it for lack of fold coverage).
+        /// One committed birth log at {1,1} and a checkpoint naming it. The namespace has no fold coverage,
+        /// so the premise retains every eligible key before a protection view is built.
         /// The live ref's own manifest occupies build_sequence == manifests (it is itself one of the
         /// `manifests` listed objects, always active); the loop below fills the debris below it.
         publishAt(*backend, layout, kNs, RefTxnId{1, 1}, "live", /*build_sequence=*/manifests,
@@ -303,8 +303,9 @@ TEST(CASOrphanSweepRequests, FloorIsReadOncePerNamespacePerPage)
     EXPECT_EQ(f.backend->getCount(layout.mountKey("test/store")), 1u);
     EXPECT_EQ(f.backend->getCount(layout.mountKey("test")), 1u);
     /// Builds 1..24 are retired under the floor and reach the premise, which retains them for lack of
-    /// coverage; builds 25..50 are active and never get that far.
-    EXPECT_EQ(result.retained_no_coverage, 24u);
+    /// coverage before any protection view is built; builds 25..50 are active and never get that far.
+    EXPECT_EQ(result.retained_before_view, 24u);
+    EXPECT_EQ(result.retained_no_coverage, 0u);
     EXPECT_TRUE(result.nominations.empty());
 }
 
@@ -326,6 +327,7 @@ TEST(CASOrphanSweepRequests, AbsentFloorRetainsEverythingWithOneLookup)
     EXPECT_EQ(result.listed, 10u);
     EXPECT_EQ(result.skipped, 10u);
     EXPECT_EQ(result.retained_no_coverage, 0u) << "an absent floor admits nothing, so no key reaches the premise";
+    EXPECT_EQ(result.retained_before_view, 0u) << "an absent floor admits nothing, so no key reaches the premise";
 }
 
 TEST(CASOrphanSweepRequests, RetainedKeysCostNoBodyRead)
@@ -333,7 +335,7 @@ TEST(CASOrphanSweepRequests, RetainedKeysCostNoBodyRead)
     PageFixture f(/*manifests=*/50, /*min_active=*/25);
     const Layout & layout = f.store->layout();
     const ManifestSweepResult result = f.page();
-    EXPECT_EQ(result.retained_no_coverage, 24u);
+    EXPECT_EQ(result.retained_before_view, 24u);
     for (uint64_t seq = 1; seq <= 50; ++seq)
         EXPECT_EQ(f.backend->getCount(layout.manifestKey(ManifestId{kNs, build(seq)})), 0u) << seq;
 }
@@ -399,7 +401,7 @@ TEST(CASOrphanSweepRequests, MountVanishingMidPageKeepsTheDecisionsOfTheFloorAsR
     const ManifestSweepResult result = planManifestCursorPage(*store, "", 1000, 100, true, nullptr);
     EXPECT_TRUE(backend->fired);
     EXPECT_EQ(result.floor_lookups, 1u);
-    EXPECT_EQ(result.retained_no_coverage, 24u) << "the 24 retired builds were decided under the floor as read";
+    EXPECT_EQ(result.retained_before_view, 24u) << "the 24 retired builds were decided under the floor as read";
     EXPECT_TRUE(result.nominations.empty());
     OperationForTest op(*backend);
     EXPECT_FALSE((*op).head(layout.mountKey("test"), Retry::once()).has_value());
@@ -565,6 +567,8 @@ TEST(CASOrphanSweepRequests, EpochCrossingDiscardsAtMostOneWindowAndTheNewEpochI
         .life_epoch = 1, .committed_through = RefTxnId{2, 40},
         .checkpoint_snapshot_id = std::nullopt, .last_epoch_seal = RefTxnId{1, 8}});
     writeManifestRaw(*backend, layout, kNs, build(1), {blobEntryFor("a", DB::UInt128(0x100))});
+    /// A fold cursor in epoch 2 lets the epoch-1 builds pass the `UnconsumedSeal` check, so the page builds the view.
+    seedFoldCursorForTest(*backend, layout, kNs, RefTxnId{2, 1});
     setWatermarkMinActive(*backend, layout, "test", 2, /*min_active=*/1000);
     backend->resetCounts();
 
@@ -579,14 +583,12 @@ TEST(CASOrphanSweepRequests, EpochCrossingDiscardsAtMostOneWindowAndTheNewEpochI
     /// every one of those (47) plus the one raw manifest -- the fixture is about the hint/discard
     /// mechanics of the ref-log walks a namespace's first candidate triggers, not about the listing.
     EXPECT_EQ(result.listed, 48u);
-    /// The SAME reader crosses the epoch twice on this fixture: once inside the recovery walk
-    /// `activeManifestKeys` runs via `recoverRefTableDetailedFromAuthorityBounded`, and again in its own
-    /// committed-tail walk over the same {1,1}..{2,40} range (today's pre-existing double walk, not
-    /// something this change introduces) -- so at most two windows are discarded, not one.
-    EXPECT_LE(wasted, 128u) << "at most two windows at concurrency 16: one per walk crossing the epoch";
+    /// Only the recovery walk, from {1,1}, crosses the epoch; the committed-tail walk starts at the
+    /// cursor in epoch 2. So at most one window is discarded.
+    EXPECT_LE(wasted, 64u) << "at most one window at concurrency 16";
     EXPECT_GE(hits, 30u) << "the new epoch's logs were hinted and taken";
-    /// Both walks read epoch 2's logs once each, so every key is read twice -- today's behaviour with
-    /// or without read-ahead, not something the hint/discard rule changes.
+    /// Every epoch-2 key is read twice: by the recovery walk, and by the committed-tail walk or, for
+    /// {2,1}, by the resolution of the cursor that sits on it.
     for (uint64_t seq = 1; seq <= 40; ++seq)
         EXPECT_EQ(backend->getCount(layout.refLogKey(NamespaceLifeId::fromCatalogEntry(kNs, catalogLifeIdForTest(*backend, layout, kNs)), RefTxnId{2, seq})), 2u) << seq;
 }
@@ -639,7 +641,7 @@ TEST(CASOrphanSweepRequests, GenerationThreeTailWalksHintAFewKeysPastTheEnd)
     EXPECT_LE(wasted, 2 * kHintDepth) << "CASGCReadAheadWasted " << wasted;
 }
 
-/// The same namespace through whole GC rounds at the default window: the fold reads the first absent key
+/// The same namespace through whole GC rounds at a window of 16: the fold reads the first absent key
 /// once per round and hints only listed keys; the sweep's two walks waste at most the hint depth each.
 TEST(CASOrphanSweepRequests, GcRoundsOverAQuietGenerationThreeNamespaceWasteFewReads)
 {
@@ -649,8 +651,7 @@ TEST(CASOrphanSweepRequests, GcRoundsOverAQuietGenerationThreeNamespaceWasteFewR
     auto store = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test",
                                                 .manifest_sweep_list_budget_keys = 1000,
                                                 .manifest_sweep_delete_budget_keys = 100,
-                                                .gc_fold_max_defer_rounds = 0});
-    ASSERT_EQ(store->poolConfig().gc_io_concurrency, 16u) << "the default window, or this measures the wrong shape";
+                                                .gc_fold_max_defer_rounds = 0, .gc_io_concurrency = 16});
     const Layout & layout = store->layout();
     casAdmitEntry(*backend, layout, kNs);
     for (uint64_t seq = 1; seq <= kDebrisManifests; ++seq)
@@ -672,9 +673,15 @@ TEST(CASOrphanSweepRequests, GcRoundsOverAQuietGenerationThreeNamespaceWasteFewR
     constexpr uint64_t kRounds = 2;
     const uint64_t wasted_before = ProfileEvents::global_counters[ProfileEvents::CASGCReadAheadWasted];
     {
-        Gc gc(store, hexToU128("00000000000000000000000000000001"));
+        /// The first round seals the cursor into epoch 2; the sweep of the second, due again because the
+        /// clock moved past the interval, is the one whose epoch-1 debris passes the `UnconsumedSeal` check and walks.
+        uint64_t now_ms = 1000;
+        Gc gc(store, hexToU128("00000000000000000000000000000001"), [&] { return now_ms; });
         for (uint64_t round = 0; round < kRounds; ++round)
+        {
             ASSERT_TRUE(gc.runRegularRound({}, /*allow_steal*/true, UniversePolicy::kDefault).acquired_lease);
+            now_ms += store->poolConfig().orphan_manifest_sweep_interval_sec * 1000;
+        }
     }
     const uint64_t wasted = ProfileEvents::global_counters[ProfileEvents::CASGCReadAheadWasted] - wasted_before;
     /// The fold reads the head once; any further read of it is a sweep walk.
@@ -689,4 +696,104 @@ TEST(CASOrphanSweepRequests, GcRoundsOverAQuietGenerationThreeNamespaceWasteFewR
     /// Per round: one absent read by the fold, and at most two sweep walks of one end key plus the hint depth.
     EXPECT_LE(past_end, kRounds * (1 + 2 * (1 + kHintDepth))) << "absent GETs past the end " << past_end;
     EXPECT_LE(wasted, kRounds * 2 * kHintDepth) << "CASGCReadAheadWasted " << wasted;
+}
+
+namespace
+{
+
+/// A catalogued namespace whose fold cursor sits in epoch 2, the epoch every listed manifest below is
+/// from: three committed parts and `kDebrisManifests` unowned bodies, all under the floor.
+struct CurrentEpochFixture
+{
+    std::shared_ptr<CountingBackend> backend = std::make_shared<CountingBackend>();
+    PoolPtr store;
+    NamespaceLifeId life = fixture::fixtureLife(kNs);
+
+    CurrentEpochFixture()
+    {
+        PoolConfig config;
+        config.pool_prefix = "p";
+        config.server_root_id = "test";
+        config.manifest_sweep_list_budget_keys = 1000;
+        config.manifest_sweep_delete_budget_keys = 100;
+        config.gc_fold_max_defer_rounds = 0;
+        store = Pool::open(backend, config);
+        const Layout & layout = store->layout();
+        casAdmitEntry(*backend, layout, kNs);
+        publishAt(*backend, layout, kNs, RefTxnId{2, 1}, "live1", /*build_sequence=*/101, DB::UInt128(0x7001), /*birth=*/true);
+        publishAt(*backend, layout, kNs, RefTxnId{2, 2}, "live2", 102, DB::UInt128(0x7002));
+        publishAt(*backend, layout, kNs, RefTxnId{2, 3}, "live3", 103, DB::UInt128(0x7003));
+        for (uint64_t seq = 1; seq <= kDebrisManifests; ++seq)
+            writeManifestRaw(*backend, layout, kNs, ManifestRef{.writer_epoch = 2, .build_sequence = seq, .manifest_ordinal = 1},
+                             {blobEntryFor("a", DB::UInt128(0x100 + seq))});
+        writeRecoverableCkptForRawFixture(*backend, layout, kNs, RefCkpt{
+            .life_epoch = 2, .committed_through = RefTxnId{2, 3},
+            .checkpoint_snapshot_id = std::nullopt, .last_epoch_seal = std::nullopt});
+        seedFoldCursorForTest(*backend, layout, kNs, RefTxnId{2, 1});
+        setWatermarkMinActive(*backend, layout, "test", /*writer_epoch=*/2, /*min_active=*/1000);
+        life = NamespaceLifeId::fromCatalogEntry(kNs, catalogLifeIdForTest(*backend, layout, kNs));
+    }
+
+    ManifestSweepResult page(GcRoundWorkBudget & budget)
+    {
+        backend->resetCounts();
+        return planManifestCursorPage(*store, "", /*list_budget=*/1000, /*nomination_budget=*/100,
+                                      /*catalog_recovery_authoritative=*/true, &budget);
+    }
+
+    uint64_t streamGets() const
+    {
+        const String prefix = store->layout().namespaceStreamPrefix(life);
+        uint64_t gets = 0;
+        for (const String & key : backend->touchedKeys())
+            if (key.starts_with(prefix))
+                gets += backend->getCount(key);
+        return gets;
+    }
+
+    uint64_t ckptGets() const { return backend->getCount(store->layout().refCkptKey(life)); }
+};
+
+}
+
+/// The `UnconsumedSeal` check refuses every build of the cursor's own epoch, owned or not, so a page whose keys are all
+/// of that epoch must not pay for the namespace's protection view.
+TEST(CASOrphanSweepRequests, CurrentEpochPageBuildsNoProtectionView)
+{
+    CurrentEpochFixture f;
+    GcRoundWorkBudget budget;
+    const ManifestSweepResult result = f.page(budget);
+
+    constexpr uint64_t kListed = 3 + kDebrisManifests;
+    EXPECT_EQ(result.listed, kListed);
+    EXPECT_EQ(result.retained_before_view, kListed);
+    EXPECT_EQ(result.skipped, kListed);
+    EXPECT_TRUE(result.nominations.empty());
+    EXPECT_EQ(result.retained_unconsumed_seal, 0u) << "ownership is unknown, so no key counts as retained debris";
+    EXPECT_EQ(result.topRetainReason().second, 0u);
+    EXPECT_EQ(f.ckptGets(), 0u);
+    EXPECT_EQ(f.streamGets(), 0u) << "no ref log or snapshot may be read";
+    EXPECT_EQ(budget.sweep_namespaces_used, 0u);
+    EXPECT_EQ(budget.sweep_recovery_ops_used, 0u);
+}
+
+/// One build below the cursor's epoch passes the `UnconsumedSeal` check, so the view is built once and the page decides
+/// every later key of the namespace with it.
+TEST(CASOrphanSweepRequests, OlderEpochKeyBuildsTheViewOnce)
+{
+    CurrentEpochFixture f;
+    const String old_key = f.store->layout().manifestKey(
+        writeManifestRaw(*f.backend, f.store->layout(), kNs, build(1), {blobEntryFor("a", DB::UInt128(0x99))}));
+    GcRoundWorkBudget budget;
+    const ManifestSweepResult result = f.page(budget);
+
+    EXPECT_EQ(result.listed, 4 + kDebrisManifests);
+    ASSERT_EQ(result.nominations.size(), 1u);
+    EXPECT_EQ(result.nominations[0].key, old_key);
+    EXPECT_EQ(result.retained_before_view, 0u) << "the older-epoch key sorts first and builds the view";
+    EXPECT_EQ(result.retained_unconsumed_seal, kDebrisManifests) << "unowned bodies of the cursor's epoch";
+    EXPECT_EQ(result.skipped, 3 + kDebrisManifests);
+    EXPECT_EQ(budget.sweep_namespaces_used, 1u);
+    EXPECT_GE(f.ckptGets(), 1u);
+    EXPECT_GT(f.streamGets(), 0u);
 }

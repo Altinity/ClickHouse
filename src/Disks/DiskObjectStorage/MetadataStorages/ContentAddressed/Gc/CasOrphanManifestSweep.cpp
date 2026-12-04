@@ -812,6 +812,28 @@ ManifestSweepResult planManifestCursorPage(
 
         const CatalogEntry * catalog_entry = catalogEntryOf(catalog_cut, parsed->ns);
         auto [view_it, view_inserted] = view_by_ns.emplace(parsed->ns.string(), NamespaceFoldView{});
+        if (view_inserted)
+            view_it->second.coverage = coverageOf(adopted_seal.seal, catalog_cut, parsed->ns);
+
+        /// The premise without its `TailRemoval` check, before the view is built: the view costs a table recovery and a
+        /// chain walk, and on a namespace whose listed builds are all of the cursor's epoch it decides
+        /// nothing. The `TailRemoval` check needs the view and is applied with it below. The key's ownership is not yet
+        /// known, so a refusal here is not counted as retained debris.
+        if (catalog_entry && !active_by_ns.contains(parsed->ns.string()))
+        {
+            String retain_reason;
+            if (!manifestDeletionPremise(view_it->second, ManifestKey{parsed->key, parsed->build_prefix}, &retain_reason))
+            {
+                LOG_DEBUG(getLogger("CasOrphanManifestSweep"),
+                          "CAS orphan sweep: retaining {} before its namespace's protection view -- {}",
+                          parsed->key, retain_reason);
+                ++result.retained_before_view;
+                ++result.skipped;
+                decided_through = listed.key;
+                continue;
+            }
+        }
+
         auto [active_it, inserted] = active_by_ns.emplace(parsed->ns.string(), std::set<String>{});
         if (inserted)
         {
@@ -833,7 +855,6 @@ ManifestSweepResult planManifestCursorPage(
             }
             if (work_budget)
                 ++work_budget->sweep_namespaces_used;
-            view_it->second.coverage = coverageOf(adopted_seal.seal, catalog_cut, parsed->ns);
             if (catalog_entry && !catalog_recovery_authoritative)
             {
                 LOG_DEBUG(getLogger("CasOrphanManifestSweep"),

@@ -40,9 +40,9 @@ enum class ResolveAudit : uint8_t { Emit, Deferred };
 /// its owner stopped and a leader owns its item, a wait it must not leave before the item is done.
 enum class FollowerWaitPhase : uint8_t { Queued, Carved };
 
-/// Thrown when a namespace's positive ref-mutation admission is closed for a removal: the call was refused
-/// before its mutation was queued, so it wrote nothing and bound nothing. Catch sites match by type; the code
-/// and text are those of `throwCasWriteRetryLater`.
+/// Thrown when this invocation's mutation was certainly not submitted, so it wrote nothing and bound nothing:
+/// the namespace's positive admission is closed for a removal, or a precommit's build belongs to a superseded
+/// mount incarnation. Catch sites match by type; the code and text are those of `throwCasWriteRetryLater`.
 class RefAdmissionRefusedException : public Exception
 {
 public:

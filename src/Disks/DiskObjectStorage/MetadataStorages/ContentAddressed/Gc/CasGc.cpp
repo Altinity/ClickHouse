@@ -1701,12 +1701,13 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
         /// closed-and-folded epoch, so a pass in which everything examined was RETAINED is an ordinary
         /// outcome, and without these numbers it is indistinguishable on the row from a pass that found
         /// nothing to do.
-        /// A row where `deleted` is 0 and all five are 0 means the sweep genuinely had no candidates.
+        /// A row where `deleted` and every `retained_*` metric are 0 means the sweep genuinely had no candidates.
         t.metric("retained_no_coverage", sweep.retained_no_coverage);
         t.metric("retained_hold", sweep.retained_hold);
         t.metric("retained_unconsumed_seal", sweep.retained_unconsumed_seal);
         t.metric("retained_tail_removal", sweep.retained_tail_removal);
         t.metric("retained_work_budget", sweep.retained_work_budget);
+        t.metric("retained_before_view", sweep.retained_before_view);
     }
 
     uint64_t cleanup_evidence_rows = 0;
@@ -2562,16 +2563,32 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     ///
     /// Hints are issued from INSIDE the lambda rather than in one burst at phase start, so the requests
     /// this can ever add are bounded by one window past the last candidate the merge actually reaches.
-    /// A superset that overshoots badly therefore costs a window, not its own size -- which matters
-    /// because nothing bounds a round's condemnation count.
     std::vector<std::vector<BlobRef>> head_candidates(state.gc_shards);
     size_t head_hint_shard = 0;
+    /// The candidates in `[first_live_hint, next_head_hint)` are hinted; the ones a take consumed hold no slot.
+    size_t first_live_hint = 0;
     size_t next_head_hint = 0;
-    const auto topUpHeadHints = [&]
+    /// Blobs close in strictly ascending order within a shard, so a candidate below `ref` is never taken: its slot
+    /// is freed and an unhinted one is skipped. Otherwise a run of candidates that keep an edge fills the window.
+    const auto topUpHeadHints = [&](const BlobRef & ref)
     {
         const std::vector<BlobRef> & shard_candidates = head_candidates[head_hint_shard];
-        while (next_head_hint < shard_candidates.size() && reads.pendingHeads() < reads.window())
-            reads.hintHead(layout.blobKey(shard_candidates[next_head_hint++]));
+        for (; first_live_hint < next_head_hint && shard_candidates[first_live_hint] < ref; ++first_live_hint)
+            reads.discardHead(layout.blobKey(shard_candidates[first_live_hint]), ReadFamily::CandidateHead);
+        if (first_live_hint == next_head_hint)
+        {
+            while (next_head_hint < shard_candidates.size() && shard_candidates[next_head_hint] < ref)
+                ++next_head_hint;
+            first_live_hint = next_head_hint;
+        }
+        while (next_head_hint < shard_candidates.size() && reads.pendingHeads(ReadFamily::CandidateHead) < reads.window())
+            reads.hintHead(layout.blobKey(shard_candidates[next_head_hint++]), ReadFamily::CandidateHead);
+    };
+    const auto discardLiveHeadHints = [&]
+    {
+        const std::vector<BlobRef> & shard_candidates = head_candidates[head_hint_shard];
+        for (; first_live_hint < next_head_hint; ++first_live_hint)
+            reads.discardHead(layout.blobKey(shard_candidates[first_live_hint]), ReadFamily::CandidateHead);
     };
 
     /// Condemn-time observation: ONE HEAD per new zero-transition captures the exact incarnation token
@@ -2626,8 +2643,8 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
             e.gen = state.snap_generation + 1;
             e.reason = "last folded owner edge dropped; in-degree reached 0";
         });
-        topUpHeadHints();
-        const std::optional<Meta> observed = reads.takeHead(layout.blobKey(ref));
+        topUpHeadHints(ref);
+        const std::optional<Meta> observed = reads.takeHead(layout.blobKey(ref), ReadFamily::CandidateHead);
         EventEmitter{*store}.emit([&](CasEvent & e)
         {
             e.type = CasEventType::GcRetireObserve;
@@ -2674,6 +2691,8 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     std::unordered_set<String> spare_head_reserved;
     /// The pending row whose redelete slot the fold has taken and whose `HEAD` it takes next.
     std::optional<String> settling_pending_head;
+    /// Pending rows whose `HEAD` no scan had hinted when the fold settled them.
+    uint64_t pending_heads_hinted_at_settle = 0;
 
     /// The `HEAD` before a pending row's body delete, taken when the merge settles the row. It is sent in the
     /// merge, so after the round's cut and before the row's run is written. A failed `HEAD` fails the round before
@@ -2685,7 +2704,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         settling_pending_head.reset();
         try
         {
-            return blobHeadOf(ref, reads.takeHead(key));
+            return blobHeadOf(ref, reads.takeHead(key, ReadFamily::PendingHead));
         }
         catch (...)
         {
@@ -2707,7 +2726,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         spare_head_reserved.erase(key);
         try
         {
-            return blobHeadOf(ref, reads.takeHead(key), /*spared*/ true);
+            return blobHeadOf(ref, reads.takeHead(key, ReadFamily::SpareHead), /*spared*/ true);
         }
         catch (...)
         {
@@ -4505,9 +4524,9 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         /// A row the rotation skips this round is carried without its `HEAD`.
         if (!work_budget.redeletes.admits(blobShard(ref, state.gc_shards), ref))
             return true;
-        if (reads.pendingHeads() >= reads.window())
+        if (reads.pendingHeads(ReadFamily::PendingHead) >= reads.window())
             return false;
-        reads.hintHead(key);
+        reads.hintHead(key, ReadFamily::PendingHead);
         pending_head_reserved.insert(key);
         return true;
     };
@@ -4519,9 +4538,9 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         const String key = layout.blobKey(ref);
         if (spare_head_reserved.contains(key))
             return true;
-        if (reads.pendingHeads() >= reads.window())
+        if (reads.pendingHeads(ReadFamily::SpareHead) >= reads.window())
             return false;
-        reads.hintHead(key);
+        reads.hintHead(key, ReadFamily::SpareHead);
         spare_head_reserved.insert(key);
         return true;
     };
@@ -4542,25 +4561,29 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         {
             const String key = layout.blobKey(ref);
             if (pending_head_reserved.erase(key) == 0)
-                reads.hintHead(key);
+            {
+                reads.hintHead(key, ReadFamily::PendingHead);
+                ++pending_heads_hinted_at_settle;
+            }
             settling_pending_head = key;
         },
         .take_spare = [&](const BlobRef & ref)
         {
             const String key = layout.blobKey(ref);
             if (spare_head_reserved.insert(key).second)
-                reads.hintHead(key);
+                reads.hintHead(key, ReadFamily::SpareHead);
         }};
     const PendingHeadHints * pending_hints = reads.window() > 0 ? &pending_head_hints : nullptr;
     /// A reservation left after a shard's merge belongs to no settlement.
     const auto discardReservedReads = [&]
     {
         for (const String & key : pending_head_reserved)
-            reads.discardHead(key);
+            reads.discardHead(key, ReadFamily::PendingHead);
         pending_head_reserved.clear();
         for (const String & key : spare_head_reserved)
-            reads.discardHead(key);
+            reads.discardHead(key, ReadFamily::SpareHead);
         spare_head_reserved.clear();
+        discardLiveHeadHints();
     };
 
     /// A nomination alone does not take a shard off the pure carry, or an idle pool with one intent left over a
@@ -4613,6 +4636,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         /// Empty deltas still settle the `RunMarker::Condemned` rows riding the parent run. Two replicas may
         /// run reducers for DIFFERENT shards concurrently (CasGcScheduler ownership); their run keys never collide.
         head_hint_shard = shard;
+        first_live_hint = 0;
         next_head_hint = 0;
         RunRef shard_run;
         bool absence_classified = false;
@@ -4726,6 +4750,24 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         }
         reduce_timer->metric("condemned_rows", condemned_rows);
         reduce_timer->metric("pending_rows", pending_rows);
+        const ReadFamilyStats & candidate_heads = reads.familyStats(ReadFamily::CandidateHead);
+        reduce_timer->metric("candidate_head_reads_issued", candidate_heads.issued);
+        reduce_timer->metric("candidate_head_takes", candidate_heads.takes);
+        reduce_timer->metric("candidate_head_awaited", candidate_heads.awaited);
+        reduce_timer->metric("candidate_head_unhinted", candidate_heads.unhinted);
+        reduce_timer->metric("candidate_head_discarded", candidate_heads.discarded);
+        reduce_timer->metric("candidate_head_wait_us", candidate_heads.wait_ns / 1000);
+        const ReadFamilyStats & pending_heads = reads.familyStats(ReadFamily::PendingHead);
+        reduce_timer->metric("pending_head_reads_issued", pending_heads.issued);
+        reduce_timer->metric("pending_head_takes", pending_heads.takes);
+        reduce_timer->metric("pending_head_awaited", pending_heads.awaited);
+        reduce_timer->metric("pending_head_hinted_at_settle", pending_heads_hinted_at_settle);
+        reduce_timer->metric("pending_head_discarded", pending_heads.discarded);
+        reduce_timer->metric("pending_head_wait_us", pending_heads.wait_ns / 1000);
+        const GcReadAhead::WaitStats & waits = reads.waitStats();
+        reduce_timer->metric("intent_creates_awaited", waits.creates_awaited);
+        reduce_timer->metric("intent_create_wait_us", waits.create_wait_ns / 1000);
+        reduce_timer->metric("head_discard_wait_us", waits.head_discard_wait_ns / 1000);
     }
     reduce_timer.reset();   /// emits the `fold_reduce` row
 

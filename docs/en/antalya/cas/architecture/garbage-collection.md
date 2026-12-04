@@ -441,15 +441,16 @@ proof that nothing was appended. When the GC process does not remember the curso
 can issue additional `GET`s: none in some cases, several when it follows links across epochs.
 
 **Read-ahead.** The checkpoint, walk-position, manifest-edge and (in phase 10) zero-candidate `HEAD`
-reads are hinted ahead onto a bounded pool (`cas_gc_io_concurrency`, default 16; `1` runs the reads inline) and
+reads are hinted ahead onto a bounded pool (`cas_gc_io_concurrency`, default 48; `1` runs the reads inline) and
 taken by the walk at exactly the sites, and in exactly the order, of the inline reads, so every
-decision, decode, counter and event stays on the round thread and, for the same completed work, the
-phase's semantic metrics do not depend on the setting. Two things do: a request a worker performed lands on that worker's
+decision, decode, counter and event stays on the round thread. For the same completed work, the phase's metrics do
+not depend on the setting, except the ones that describe the read-ahead itself: `*_reads_issued`, `*_awaited`,
+`*_wait_us`, `*_apply_us`, `*_hinted_at_settle`, and the `candidate_head_*` and `pending_head_*` keys other than their `_takes`. The three kinds of `HEAD` the merge reads ahead (candidates, pending rows, spared rows) each keep a window of their own, so a run of one kind cannot hold the look-ahead of another. Two more things do: a request a worker performed lands on that worker's
 `ProfileEvents`, not the phase row's, and a hinted key the walk never takes is a wasted request: ref logs and
 manifests of later ref logs read ahead of a walk that stops at a hold, at the end of its time slice or at a stop
 request, and a `HEAD` candidate that kept an edge. `CASGCReadAheadHit` and `CASGCReadAheadMiss` are charged to the
 phase that takes the result. `CASGCReadAheadWasted` is counted on the phase-8 row when a walk drops its unused reads,
-and in the round-level `ProfileEvents` for reads still untaken when the reader is destroyed after phase 11.
+on the phase-10 row for `HEAD`s read ahead in the merge and not taken, and in the round-level `ProfileEvents` for reads still untaken when the reader is destroyed after phase 11.
 
 ## Phase 9 — intent sweep list {#phase-9-intent-sweep-list}
 
@@ -509,7 +510,10 @@ Recomputes the per-shard in-degree snapshot and computes the round's single dest
   deletes decided), `adopted` (orphan intents given a row), `nominations_waiting` (nominated intents of a
   shard that stayed a pure carry), `read_ahead_blobs` (blobs held to read row `HEAD`s ahead),
   `suppress_destructive`, `frontier_complete`, `parent_unconfirmed`, `condemned_rows` (rows the round leaves on
-  file: `candidate`, `pending` and `standing`) and `pending_rows` (`pending` and `standing` rows among them)
+  file: `candidate`, `pending` and `standing`), `pending_rows` (`pending` and `standing` rows among them), and the
+  `candidate_head_*`, `pending_head_*`, `intent_create*` and `head_discard_wait_us` keys: how the
+  `HEAD`s and intent creates of the merge were served and how long the round thread waited for them (see
+  [`system.cas_gc_log`](/operations/system-tables/cas_gc_log))
 
 `suppress_destructive` is true on any recorded anomaly, any hold in the seal about to be made
 durable, an incomplete frontier (`frontier_proven ≠ frontier_namespaces`, a universe neither
@@ -789,7 +793,13 @@ without that wait.
   (mount-floor lookups per namespace and the reads they cost), `deleted`, `skipped`,
   `undecodable`, `cursor_advanced`, `suppressed`, and the retained share of `skipped` by reason:
   `retained_no_coverage`, `retained_hold`, `retained_unconsumed_seal`, `retained_tail_removal`,
-  `retained_work_budget` (candidates retained because the sweep's work budget ran out)
+  `retained_work_budget` (candidates retained because the sweep's work budget ran out).
+  `retained_before_view` counts keys refused before their namespace's protection view was built.
+  The sweep has not checked who owns them, so they can be live parts. They are in `skipped`, not in
+  any other `retained_*` metric, and the sweep does not build a view for a namespace whose keys are
+  all refused this way. An unowned body of the epoch the namespace's fold cursor is in is counted
+  here, not in `retained_unconsumed_seal`, unless an older build of the same namespace earlier on the
+  page already built the view.
 
 Under `suppress_destructive` phase 10 planned nothing, so the nomination list is empty and the cursor
 does not move.
@@ -1114,7 +1124,7 @@ disables the sweep and `cas_manifest_sweep_delete_budget_keys = 0` lists without
 | `cas_gc_round_sweep_namespace_budget` | 20 | namespaces whose protection view the sweep may build per page (phase 10) |
 | `cas_gc_round_sweep_recovery_op_budget` | 5000 | committed-tail ref-log reads the sweep's recovery walk may spend (phase 10) |
 | `cas_gc_bulk_delete_chunk_keys` | 1000 | keys per batch `DELETE` request for write-once families (phases 15, 17); `1` to `1000` |
-| `cas_gc_io_concurrency` | 16 | bounded pool for the fold's read-ahead of checkpoints, ref logs, manifest bodies and zero-candidate `HEAD`s (phases 8, 10), the orphan-sweep planning reads (phase 10), the rebuild read-ahead and the `pending_deletes` conditional `DELETE` fan-out (phase 12); other GC requests run on the round thread; `1` runs the covered requests sequentially. `cas_gc_read_concurrency` is rejected without an alias; use `cas_gc_io_concurrency` instead |
+| `cas_gc_io_concurrency` | 48 | bounded pool for the fold's read-ahead of checkpoints, ref logs, manifest bodies and zero-candidate `HEAD`s (phases 8, 10), the orphan-sweep planning reads (phase 10), the rebuild read-ahead and the `pending_deletes` conditional `DELETE` fan-out (phase 12); other GC requests run on the round thread; `1` runs the covered requests sequentially. `cas_gc_read_concurrency` is rejected without an alias; use `cas_gc_io_concurrency` instead |
 
 The fold-batching controls `gc_fold_threshold` (default 1), `gc_fold_max_defer_rounds` (default 8)
 and `gc_frontier_probe_budget` (default unbounded) are internal `PoolConfig` fields with no disk

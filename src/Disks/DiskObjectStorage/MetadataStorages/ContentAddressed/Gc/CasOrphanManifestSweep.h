@@ -138,6 +138,9 @@ struct ManifestSweepResult
     uint64_t retained_unconsumed_seal = 0;
     uint64_t retained_tail_removal = 0;
     uint64_t retained_work_budget = 0;
+    /// Keys the premise refused before their namespace's protection view was built. Their ownership is
+    /// unknown, so they may be live parts, and they are in no `retained_*` class above.
+    uint64_t retained_before_view = 0;
 
     /// The floor a namespace's builds are judged against is one mount body per server root. A page
     /// resolves it once per namespace (`floor_lookups`); each lookup reads the mount key of every
