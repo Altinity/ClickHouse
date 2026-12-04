@@ -4,6 +4,7 @@
 
 #include <Processors/Formats/Impl/Parquet/Prefetcher.h>
 
+#include <Common/ProfileEvents.h>
 #include <IO/SeekableReadBuffer.h>
 #include <IO/WithFileSize.h>
 
@@ -11,6 +12,11 @@
 #include <mutex>
 #include <utility>
 #include <vector>
+
+namespace ProfileEvents
+{
+    extern const Event ParquetPrefetcherAlignmentWalkLimited;
+}
 
 using namespace DB;
 using namespace DB::Parquet;
@@ -144,10 +150,12 @@ TEST(ParquetPrefetcher, SplitParentIsMeasuredFromSubrange)
 
 /// Many ranges that all overlap make the walk over the neighbouring ranges as long as their number, and the nested
 /// decisions as deep. Both are limited, so this must neither overflow the stack nor take long. The walk gives up
-/// without a cut, so the requested range is read in one piece.
+/// without a cut, so the requested range is read in one piece. The limit is reported once for the task, not once for
+/// each of the decisions that were abandoned.
 TEST(ParquetPrefetcher, ManyOverlappingRangesDoNotExhaustTheStack)
 {
     const size_t n = 200000;
+    const auto walk_limited_before = ProfileEvents::global_counters[ProfileEvents::ParquetPrefetcherAlignmentWalkLimited];
 
     ReadOptions options;
     options.min_bytes_for_seek = 64 * KiB;
@@ -178,6 +186,7 @@ TEST(ParquetPrefetcher, ManyOverlappingRangesDoNotExhaustTheStack)
     const auto reads = file.getReads();
     ASSERT_EQ(reads.size(), 1u);
     EXPECT_EQ(reads[0], (std::pair<size_t, size_t>{9 * MiB + MiB / 2, MiB}));
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::ParquetPrefetcherAlignmentWalkLimited] - walk_limited_before, 1u);
 }
 
 /// Many small contiguous ranges inside one guard window: the walk over them to the left is as long as the number of
