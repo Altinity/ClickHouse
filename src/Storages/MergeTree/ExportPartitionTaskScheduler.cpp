@@ -119,7 +119,28 @@ std::optional<time_t> ExportPartitionTaskScheduler::run()
 
         const auto destination_storage_id = StorageID(QualifiedTableName {database, table});
 
-        const auto destination_storage = DatabaseCatalog::instance().tryGetTable(destination_storage_id, destination_resolution_context);
+        /// This scheduler runs in the background with no user session, so the task context also makes a data lake
+        /// catalog that forwards user tokens reach the destination with its service identity.
+        ///
+        /// Resolving a catalog destination can throw (the catalog is unavailable, the service identity was rejected, ...).
+        /// That must only hold back this export: entries are walked from the oldest, so an exception that escaped the loop
+        /// would stall every younger export of this table, whatever their destination, on every tick. The failure is logged
+        /// and the export is tried again on the next tick.
+        StoragePtr destination_storage;
+        try
+        {
+            destination_storage = DatabaseCatalog::instance().tryGetTable(destination_storage_id, destination_resolution_context);
+        }
+        catch (...)
+        {
+            tryLogCurrentException(
+                storage.log.load(),
+                fmt::format(
+                    "ExportPartition scheduler task: Failed to resolve destination storage {} of export {}, skipping it for this pass",
+                    destination_storage_id.getNameForLogs(),
+                    key));
+            continue;
+        }
 
         if (!destination_storage)
         {

@@ -57,6 +57,8 @@ public:
 
     void onTokenForwardingDisabled() const override { user_clients.clear(); }
 
+    bool hasServiceIdentity() const override;
+
     bool tryGetTableMetadata(
         const std::string & database_name,
         const std::string & table_name,

@@ -15,4 +15,19 @@ ForwardedAuthTokenPtr makeForwardedAuthToken(const TokenCredentials & credential
     return result;
 }
 
+ForwardedAuthTokenPtr makeServiceIdentityAuthToken(const String & initiator)
+{
+    auto result = std::make_shared<ForwardedAuthToken>();
+    /// A user token fingerprint is a 32-character hex string, so this value cannot collide with one.
+    result->fingerprint = "service-identity";
+    result->principal = initiator;
+    result->is_service_identity = true;
+    return result;
+}
+
+bool isServiceIdentityAuthToken(const ForwardedAuthTokenPtr & token)
+{
+    return token && token->is_service_identity;
+}
+
 }

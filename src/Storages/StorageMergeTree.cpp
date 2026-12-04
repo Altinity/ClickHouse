@@ -4070,6 +4070,8 @@ void StorageMergeTree::exportPartitionToTable(const PartitionCommand & command, 
     if (!dest_storage->supportsImport(query_context))
         throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Destination storage {} does not support MergeTree parts or uses unsupported partitioning", dest_storage->getName());
 
+    ExportPartitionUtils::verifyDestinationReachableInBackground(dest_storage_id, query_context);
+
     /// The destination Iceberg metadata is read first: the export is validated and run against the destination types
     /// that this metadata defines, not against the in-memory columns of the destination table, which are only the
     /// ones it was declared with until a query reloads them from the Iceberg schema.

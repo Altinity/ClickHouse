@@ -376,7 +376,27 @@ namespace
                 LOG_DEBUG(log, "ExportPartition Manifest Updating Task: Cleanup found PENDING for {} with all parts exported, deferring commit recovery to post-lock phase", entry_path);
 
                 const auto destination_storage_id = StorageID(QualifiedTableName {metadata.destination_database, metadata.destination_table});
-                const auto destination_storage = DatabaseCatalog::instance().tryGetTable(destination_storage_id, context);
+                /// Resolving a catalog destination can throw (the catalog is unavailable, the service identity was rejected, ...).
+                /// This runs once per entry inside the poll loop, so an exception that escaped would abort the poll for every
+                /// other entry too: the refreshed model would not be published and the select task would not be woken up.
+                /// The recovery is simply tried again on the next poll.
+                StoragePtr destination_storage;
+                try
+                {
+                    destination_storage = DatabaseCatalog::instance().tryGetTable(destination_storage_id, context);
+                }
+                catch (...)
+                {
+                    tryLogCurrentException(
+                        log,
+                        fmt::format(
+                            "ExportPartition Manifest Updating Task: Failed to resolve destination storage {} for commit recovery of {}, "
+                            "skipping it for this poll",
+                            destination_storage_id.getNameForLogs(),
+                            entry_path));
+                    return;
+                }
+
                 if (!destination_storage)
                 {
                     LOG_WARNING(log, "ExportPartition Manifest Updating Task: Failed to reconstruct destination storage: {}, skipping", destination_storage_id.getNameForLogs());

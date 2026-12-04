@@ -248,6 +248,46 @@ TEST_F(RestCatalogTokenForwarding, AlteringCatalogCredentialDropsCachedTokensAnd
     EXPECT_EQ(parseForm(exchanges.back().body).at("client_secret"), "rotated_secret");
 }
 
+TEST_F(RestCatalogTokenForwarding, AlteringCatalogCredentialDropsTheCachedServiceToken)
+{
+    TestServer server;
+    installCatalogShape(*server);
+    /// The token carries the secret it was minted with, so the requests show which credential they were made with.
+    server->setRoute(CATALOG_TOKEN_PATH, [](const RecordedRequest & request)
+    {
+        return json(fmt::format(R"({{"access_token":"{}_service","expires_in":3600}})", parseForm(request.body).at("client_secret")));
+    });
+
+    auto context = makeQueryContext();
+    /// Passthrough forwarding: the service identity of the database is on by default, and there is no token exchange
+    /// and no actor token, so a credential change does not mint a token by itself.
+    TokenForwardingConfig forwarding;
+    forwarding.forward_user_token = true;
+    auto catalog = makeCatalog(server, context, forwarding);
+    const auto background = DB::makeServiceIdentityAuthToken("test");
+
+    ASSERT_EQ(tableNames(catalog->getTables(background)), DB::Names{"ns.t"});
+    ASSERT_EQ(server->countRequestsTo(CATALOG_TOKEN_PATH), 1u);
+    for (const auto & request : server->requestsTo(NAMESPACES_PATH))
+        EXPECT_EQ(request.header("Authorization"), "Bearer secret_service");
+
+    DB::SettingsChanges changes;
+    changes.emplace_back("catalog_credential", "client:rotated_secret");
+    catalog->applySettingsChanges(changes, makeToken());
+
+    server->clearRequests();
+    ASSERT_EQ(tableNames(catalog->getTables(background)), DB::Names{"ns.t"});
+
+    /// The token minted with the old credential must not outlive the rotation, even though it has not expired.
+    const auto minted = server->requestsTo(CATALOG_TOKEN_PATH);
+    ASSERT_EQ(minted.size(), 1u);
+    EXPECT_EQ(parseForm(minted.front().body).at("client_secret"), "rotated_secret");
+    const auto namespace_requests = server->requestsTo(NAMESPACES_PATH);
+    ASSERT_FALSE(namespace_requests.empty());
+    for (const auto & request : namespace_requests)
+        EXPECT_EQ(request.header("Authorization"), "Bearer rotated_secret_service");
+}
+
 TEST_F(RestCatalogTokenForwarding, RejectedConfigReloadDoesNotPublishPreparedUserSession)
 {
     TestServer server;
