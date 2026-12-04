@@ -1,0 +1,13 @@
+<clickhouse>
+    <remote_servers>
+        <cluster_swarm>
+            <secret>swarm_secret</secret>
+            <shard>
+                <replica>
+                    <host>node2</host>
+                    <port>9000</port>
+                </replica>
+            </shard>
+        </cluster_swarm>
+    </remote_servers>
+</clickhouse>
