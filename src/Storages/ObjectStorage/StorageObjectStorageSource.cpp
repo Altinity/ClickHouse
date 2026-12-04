@@ -831,19 +831,15 @@ Chunk StorageObjectStorageSource::generate()
                     .tags = &(object_metadata->tags),
                     .data_lake_snapshot_version = file_iterator->getSnapshotVersion(),
                     .iceberg_metadata_file_path = iceberg_metadata_file_path,
-<<<<<<< HEAD
                     .last_updated_sequence_number = last_updated_sequence_number,
                     .first_row_id = first_row_id,
                     .materialized_row_ids = materialized_row_ids,
                     .materialized_last_updated_sequence_numbers = materialized_last_updated_sequence_numbers,
-=======
                     .http_response_headers = http_response_headers ? &*http_response_headers : nullptr,
->>>>>>> v26.8.54.12-lts
                 },
                 read_context,
                 format_settings);
 
-<<<<<<< HEAD
             /// Not empty when allow_experimental_iceberg_read_optimization=true
             /// and some columns were removed from read list as columns with constant values.
             /// Restore data for these columns.
@@ -854,21 +850,6 @@ Chunk StorageObjectStorageSource::generate()
                         chunk.getNumRows(), constant_column.second.value));
             }
 
-            if (read_from_format_info.requested_virtual_columns.contains("_headers"))
-            {
-                auto type = std::make_shared<DataTypeMap>(
-                    std::make_shared<DataTypeLowCardinality>(std::make_shared<DataTypeString>()),
-                    std::make_shared<DataTypeLowCardinality>(std::make_shared<DataTypeString>()));
-
-                const Map headers = tryGetHeadersFromReadBuffer(reader.readBuffer()).value_or(objectAttributesToMap(object_metadata->attributes));
-
-                chunk.addColumn(type->createColumnConst(
-                    chunk.getNumRows(),
-                    headers)->convertToFullColumnIfConst());
-            }
-
-=======
->>>>>>> v26.8.54.12-lts
             if (lazy_row_index_registry)
             {
                 /// Lazy materialization: append the `__global_row_index` column, which combines the

@@ -25,7 +25,7 @@ TEST(GlueSchemaColumns, DeeplyNestedTypeThrows)
 
     try
     {
-        DataLake::getType(glue_type, /*nullable=*/true);
+        DataLake::getType(glue_type, /*nullable=*/true, /*context=*/nullptr);
         FAIL() << "expected TOO_DEEP_RECURSION";
     }
     catch (const DB::Exception & e)

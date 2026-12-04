@@ -44,11 +44,7 @@ void ITableFunction::checkSourceAccess(ContextPtr context, bool is_insert_query)
         if (is_insert_query)
             type_to_check = AccessType::WRITE;
 
-<<<<<<< HEAD
-        context->getAccess()->checkAccessWithFilter(type_to_check, toStringSource(*access_object), getFunctionURI());
-=======
         checkSourceAccessForURI(context, type_to_check, *access_object, getFunctionURI());
->>>>>>> v26.8.54.12-lts
     }
 }
 
@@ -114,8 +110,6 @@ StoragePtr ITableFunction::execute(const ASTPtr & ast_function, ContextPtr conte
                                                        std::move(cached_columns), needStructureConversion());
 }
 
-<<<<<<< HEAD
-=======
 String ITableFunction::normalizeURIForAccessCheck(const String & uri)
 {
     try
@@ -274,5 +268,4 @@ void ITableFunction::checkSourceAccessForURI(
     access->checkAccessWithFilter(flags, source_name, subject);
 }
 
->>>>>>> v26.8.54.12-lts
 }

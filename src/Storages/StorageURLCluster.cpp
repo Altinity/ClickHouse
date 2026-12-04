@@ -154,16 +154,14 @@ public:
         const ActionsDAG::Node * predicate,
         const NamesAndTypesList & virtual_columns,
         const NamesAndTypesList & hive_partition_columns_to_read_from_file_path,
-        const ContextPtr & context)
-        : iterator(uri, max_addresses, predicate, virtual_columns, hive_partition_columns_to_read_from_file_path, context) {}
+        const ContextPtr & context_)
+        : iterator(uri, max_addresses, predicate, virtual_columns, hive_partition_columns_to_read_from_file_path, context_)
+        , context(context_)
+    {}
 
-<<<<<<< HEAD
     ~UrlTaskIterator() override = default;
 
     ClusterFunctionReadTaskResponsePtr operator()(size_t /* number_of_current_replica */, UInt64 /* antalya_protocol_version */) const override
-=======
-    auto next_callback = [iter = std::move(iterator), context](size_t) mutable -> ClusterFunctionReadTaskResponsePtr
->>>>>>> v26.8.54.12-lts
     {
         auto url = iterator.next();
         if (url.empty())
@@ -182,6 +180,7 @@ public:
 
 private:
     mutable StorageURLSource::DisclosedGlobIterator iterator;
+    ContextPtr context;
 };
 
 RemoteQueryExecutor::Extension StorageURLCluster::getTaskIteratorExtension(

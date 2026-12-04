@@ -37,11 +37,8 @@
 #include <Parsers/ASTColumnDeclaration.h>
 #include <Parsers/ASTColumnsMatcher.h>
 #include <Parsers/ASTCreateQuery.h>
-<<<<<<< HEAD
 #include <Parsers/ASTDataType.h>
-=======
 #include <Parsers/ASTFunctionWithKeyValueArguments.h>
->>>>>>> v26.8.54.12-lts
 #include <Parsers/ASTIdentifier.h>
 #include <Parsers/ASTLiteral.h>
 #include <Parsers/ASTIndexDeclaration.h>

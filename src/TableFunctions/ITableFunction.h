@@ -164,10 +164,6 @@ private:
     /// For example for s3Cluster the database storage name is S3Cluster, and we need to check
     /// privileges as if it was S3.
     virtual const char * getNonClusteredStorageEngineName() const;
-<<<<<<< HEAD
-
-=======
->>>>>>> v26.8.54.12-lts
 };
 
 /// Properties of table function that are independent of argument types and parameters.

@@ -1000,17 +1000,7 @@ void MemoryWorker::updateResidentMemoryThread()
                 }
             }
 
-<<<<<<< HEAD
-            /// update MemoryTracker with resident memory information (cgroup or jemalloc) when:
-            ///  - it's a first run of MemoryWorker (MemoryTracker could've missed some allocation before its initialization)
-            ///  - MemoryTracker stores a negative value
-            ///  - `correct_tracker` is set to true
-            if (first_run || total_memory_tracker.get() < 0) [[unlikely]]
-                MemoryTracker::updateAllocated(memory_usage.allocated, /*log_change=*/true);
-            else if (correct_tracker)
-                MemoryTracker::updateAllocated(memory_usage.allocated, /*log_change=*/false);
-=======
-            /// update MemoryTracker with `allocated` (the maximum of resident and jemalloc `stats.allocated`) when:
+            /// update MemoryTracker with `allocated` (the maximum of resident memory (cgroup or jemalloc) and jemalloc `stats.allocated`) when:
             ///  - it's a first run of MemoryWorker (MemoryTracker could've missed some allocation before its initialization)
             ///  - MemoryTracker stores a negative value
             ///  - `correct_tracker` is set to true
@@ -1025,14 +1015,13 @@ void MemoryWorker::updateResidentMemoryThread()
                 /// behind them.
                 if (source != MemoryUsageSource::Jemalloc)
                     epoch_mib.setValue(0);
-                const Int64 allocated = std::max<Int64>(resident, allocated_mib.getValue());
+                const Int64 allocated = std::max<Int64>(memory_usage.allocated, allocated_mib.getValue());
 
                 if (first_run || total_memory_tracker.get() < 0) [[unlikely]]
                     MemoryTracker::updateAllocated(allocated, /*log_change=*/true);
                 else
                     MemoryTracker::updateAllocated(allocated, /*log_change=*/false);
             }
->>>>>>> v26.8.54.12-lts
 #else
             /// we don't update in the first run if we don't have jemalloc
             /// because without a sanitizer we can only use resident memory information

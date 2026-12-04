@@ -75,7 +75,6 @@ String DataSourceDescription::toString() const
                        name(), description, is_encrypted, is_cached, zookeeper_name);
 }
 
-<<<<<<< HEAD
 ObjectStorageType objectStorageTypeFromString(const std::string & type)
 {
     auto check_type = Poco::toLower(type);
@@ -115,15 +114,14 @@ std::string toString(ObjectStorageType type)
         case ObjectStorageType::Max:
             throw Exception(ErrorCodes::LOGICAL_ERROR, "Unexpected object storage type: Max");
     }
-=======
+}
+
 bool isDiskObjectStorage(std::shared_ptr<const IDisk> disk)
 {
     while (auto delegate_disk = disk->getDelegateDiskIfExists())
         disk = delegate_disk;
 
     return std::dynamic_pointer_cast<const DiskObjectStorage>(disk) != nullptr;
-
->>>>>>> v26.8.54.12-lts
 }
 
 }

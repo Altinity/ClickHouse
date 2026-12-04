@@ -159,15 +159,12 @@ struct VirtualsForFileLikeStorage
     /// Original file path as stored in Iceberg metadata (before resolution to storage path).
     /// Used by Iceberg position deletes to reference data files in the metadata path format.
     const String * iceberg_metadata_file_path { nullptr };
-<<<<<<< HEAD
     std::optional<UInt64> last_updated_sequence_number = std::nullopt;
     std::optional<UInt64> first_row_id = std::nullopt;
     ColumnPtr materialized_row_ids = {};
     ColumnPtr materialized_last_updated_sequence_numbers = {};
-=======
     /// The HTTP response headers of the read: the value of the `_headers` virtual column of the storages which read over HTTP.
     const Map * http_response_headers { nullptr };
->>>>>>> v26.8.54.12-lts
 };
 
 void addRequestedFileLikeStorageVirtualsToChunk(

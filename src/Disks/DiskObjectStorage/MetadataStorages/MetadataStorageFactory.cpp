@@ -12,11 +12,8 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/ContentAddressedSettings.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/Web/MetadataStorageFromStaticFilesWebServer.h>
 #include <Disks/DiskLocal.h>
-<<<<<<< HEAD
 #include <Core/ServerUUID.h>
-=======
 #include <Disks/loadLocalDiskConfig.h>
->>>>>>> v26.8.54.12-lts
 #include <Interpreters/Context.h>
 
 

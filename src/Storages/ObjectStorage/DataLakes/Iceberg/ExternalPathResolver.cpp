@@ -272,7 +272,8 @@ std::pair<ObjectStoragePtr, std::string> getOrCreateStorageAndKey(
                 *cfg,
                 config_prefix,
                 context,
-                /*skip_access_check*/ true,
+                /*run_access_check=*/false,
+                /*run_local_paths_check=*/false,
                 RemoteHostFilterCheck::None);
         });
 }

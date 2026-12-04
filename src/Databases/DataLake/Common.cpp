@@ -18,12 +18,10 @@
 
 #include <Storages/ObjectStorage/DataLakes/Iceberg/SchemaProcessor.h>
 
-<<<<<<< HEAD
+#include <Common/checkStackSize.h>
+
 #include <fmt/format.h>
 #include <Poco/URI.h>
-=======
-#include <Common/checkStackSize.h>
->>>>>>> v26.8.54.12-lts
 
 namespace DB::ErrorCodes
 {
@@ -84,11 +82,7 @@ std::vector<std::string_view> splitTypeArguments(std::string_view type_str)
     return args;
 }
 
-<<<<<<< HEAD
-DB::DataTypePtr getType(const String & type_name, bool nullable, DB::ContextPtr context, const String & prefix)
-=======
-DB::DataTypePtr getType(std::string_view type_name, bool nullable, const String & prefix)
->>>>>>> v26.8.54.12-lts
+DB::DataTypePtr getType(std::string_view type_name, bool nullable, DB::ContextPtr context, const String & prefix)
 {
     checkStackSize();
 
@@ -99,14 +93,9 @@ DB::DataTypePtr getType(std::string_view type_name, bool nullable, const String 
     /// the writer that registered the table used.
     if ((name.starts_with("array<") || name.starts_with("list<")) && name.ends_with(">"))
     {
-<<<<<<< HEAD
         const size_t open = name.find('<');
-        String inner = name.substr(open + 1, name.size() - open - 2);
+        std::string_view inner = name.substr(open + 1, name.size() - open - 2);
         return std::make_shared<DB::DataTypeArray>(getType(inner, nullable, context));
-=======
-        std::string_view inner = name.substr(6, name.size() - 7);
-        return std::make_shared<DB::DataTypeArray>(getType(inner, nullable));
->>>>>>> v26.8.54.12-lts
     }
 
     if (name.starts_with("map<") && name.ends_with(">"))
@@ -144,9 +133,8 @@ DB::DataTypePtr getType(std::string_view type_name, bool nullable, const String 
         return std::make_shared<DB::DataTypeTuple>(field_types, field_names);
     }
 
-<<<<<<< HEAD
-    return nullable ? DB::makeNullable(DB::Iceberg::IcebergSchemaProcessor::getSimpleType(name, context))
-                    : DB::Iceberg::IcebergSchemaProcessor::getSimpleType(name, context);
+    auto type = DB::Iceberg::IcebergSchemaProcessor::getSimpleType(String(name), context);
+    return nullable ? DB::makeNullable(type) : type;
 }
 
 DB::ForwardedAuthTokenPtr getForwardedAuthToken(const DB::ContextPtr & context)
@@ -154,10 +142,6 @@ DB::ForwardedAuthTokenPtr getForwardedAuthToken(const DB::ContextPtr & context)
     if (!context)
         return {};
     return context->getForwardedAuthToken();
-=======
-    auto type = DB::Iceberg::IcebergSchemaProcessor::getSimpleType(String(name));
-    return nullable ? DB::makeNullable(type) : type;
->>>>>>> v26.8.54.12-lts
 }
 
 std::pair<std::string, std::string> parseTableName(const std::string & name)
