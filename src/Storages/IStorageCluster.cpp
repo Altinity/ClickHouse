@@ -19,7 +19,6 @@
 #include <Interpreters/SelectQueryOptions.h>
 #include <Interpreters/InterpreterSelectQuery.h>
 #include <Interpreters/AddDefaultDatabaseVisitor.h>
-#include <Interpreters/QueryAliasesVisitor.h>
 #include <Interpreters/TranslateQualifiedNamesVisitor.h>
 #include <Interpreters/InterpreterSelectQueryAnalyzer.h>
 #include <Interpreters/formatWithPossiblyHidingSecrets.h>
@@ -80,6 +79,7 @@ namespace DB
 namespace Setting
 {
     extern const SettingsBool allow_experimental_analyzer;
+    extern const SettingsMap additional_table_filters;
     extern const SettingsBool async_query_sending_for_remote;
     extern const SettingsBool async_socket_for_remote;
     extern const SettingsBool skip_unavailable_shards;
@@ -656,15 +656,15 @@ void IStorageCluster::readFromRemoteInitiator(
 namespace
 {
 
-void applyRowPolicyToQueryToSend(ASTPtr & query_to_send, const StorageID & storage_id, const ContextPtr & context)
+ContextPtr applyRowPolicyToQueryToSend(ASTPtr & query_to_send, const StorageID & storage_id, const ContextPtr & context)
 {
     if (!storage_id.hasDatabase())
-        return;
+        return context;
 
     const auto row_policy_filter
         = context->getRowPolicyFilter(storage_id.getDatabaseName(), storage_id.getTableName(), RowPolicyFilterType::SELECT_FILTER);
     if (!row_policy_filter || row_policy_filter->isAlwaysTrue())
-        return;
+        return context;
 
     query_to_send = query_to_send->clone();
 
@@ -678,44 +678,46 @@ void applyRowPolicyToQueryToSend(ASTPtr & query_to_send, const StorageID & stora
         }
     }
 
-    if (!select_query || select_query->hasJoin() || select_query->arrayJoinExpressionList().first)
+    if (!select_query || select_query->hasJoin())
         throw Exception(
             ErrorCodes::NOT_IMPLEMENTED,
-            "Row policies on {} cannot be applied to a query sent to cluster nodes that is not a single SELECT without JOIN or ARRAY JOIN",
+            "Row policies on {} cannot be applied to a query sent to cluster nodes that is not a single SELECT without JOIN",
             storage_id.getNameForLogs());
 
-    auto policy_identifiers = IdentifierNameSet{};
-    row_policy_filter->expression->collectIdentifierNames(policy_identifiers);
-    auto policy_names = NameSet{};
-    for (const auto & identifier : policy_identifiers)
+    auto * table_function = getTableExpression(*select_query, 0)->table_function.get();
+    auto * table_function_with_alias = dynamic_cast<ASTWithAlias *>(table_function);
+    if (!table_function_with_alias)
+        throw Exception(
+            ErrorCodes::LOGICAL_ERROR,
+            "Expected a table function in the query sent to cluster nodes for {}, got '{}'",
+            storage_id.getNameForLogs(),
+            query_to_send->formatForErrorMessage());
+
+    auto table_alias = table_function_with_alias->tryGetAlias();
+    if (table_alias.empty())
     {
-        policy_names.insert(identifier);
-        policy_names.insert(identifier.substr(0, identifier.find('.')));
+        table_alias = "__row_policy_table";
+        table_function_with_alias->setAlias(table_alias);
     }
 
-    const auto table_alias = DatabaseAndTableWithAlias(*getTableExpression(*select_query, 0)).alias;
-    auto aliases = Aliases{};
-    QueryAliasesNoSubqueriesVisitor(aliases).visit(select_query->clone());
-    for (const auto & [alias, alias_ast] : aliases)
-    {
-        const auto * identifier = alias_ast->as<ASTIdentifier>();
-        const auto is_identity_alias = identifier
-            && (identifier->name() == alias
-                || (!table_alias.empty() && identifier->name_parts.size() == 2 && identifier->name_parts[0] == table_alias
-                    && identifier->name_parts[1] == alias));
-        if (!is_identity_alias && policy_names.contains(alias))
-            throw Exception(
-                ErrorCodes::NOT_IMPLEMENTED,
-                "Row policy on {} cannot be applied because the query defines the alias `{}` that shadows a column used by the policy",
-                storage_id.getNameForLogs(),
-                alias);
-    }
+    auto policy_expression = row_policy_filter->expression->formatWithSecretsOneLine();
 
-    const auto expression = select_query->prewhere() ? ASTSelectQuery::Expression::PREWHERE : ASTSelectQuery::Expression::WHERE;
-    auto conditions = ASTs{row_policy_filter->expression->clone()};
-    if (auto existing = select_query->getExpression(expression, /*with_alias=*/false))
-        conditions.push_back(std::move(existing));
-    select_query->setExpression(expression, makeASTForLogicalAnd(std::move(conditions)));
+    auto new_settings = Settings{context->getSettingsRef()};
+    auto filters = Map{};
+    for (const auto & filter : new_settings[Setting::additional_table_filters].value)
+    {
+        const auto & tuple = filter.safeGet<Tuple>();
+        if (tuple.at(0).safeGet<String>() == table_alias)
+            policy_expression = fmt::format("({}) AND ({})", policy_expression, tuple.at(1).safeGet<String>());
+        else
+            filters.push_back(filter);
+    }
+    filters.push_back(Tuple{table_alias, std::move(policy_expression)});
+    new_settings[Setting::additional_table_filters] = std::move(filters);
+
+    auto new_context = Context::createCopy(context);
+    new_context->setSettings(new_settings);
+    return new_context;
 }
 
 }
@@ -851,10 +853,12 @@ void IStorageCluster::read(
         query_to_send = interpreter.getQueryInfo().query->clone();
     }
 
-    applyRowPolicyToQueryToSend(query_to_send, getStorageID(), context);
-
     updateQueryToSendIfNeeded(
         query_to_send, storage_snapshot, context, /*make_cluster_function=*/true, /*add_structure_and_format=*/true);
+
+    const auto worker_context = applyRowPolicyToQueryToSend(query_to_send, getStorageID(), context);
+
+    const auto worker_context = applyRowPolicyToQueryToSend(query_to_send, getStorageID(), context);
 
     /// In case the current node is not supposed to initiate the clustered query
     /// Sends this query to a remote initiator using the `remote` table function
@@ -879,7 +883,7 @@ void IStorageCluster::read(
             column_names,
             storage_snapshot,
             query_info,
-            context,
+            worker_context,
             processed_stage,
             max_block_size,
             num_streams,
@@ -920,7 +924,7 @@ void IStorageCluster::read(
         column_names,
         query_info,
         storage_snapshot,
-        context,
+        worker_context,
         sample_block,
         std::move(this_ptr),
         std::move(query_to_send),

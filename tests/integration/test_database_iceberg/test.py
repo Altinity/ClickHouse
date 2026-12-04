@@ -5300,22 +5300,25 @@ def test_row_policy_not_bypassed_by_select_alias_with_object_storage_cluster(
             "prefer_column_name_to_alias": 0,
         }
 
-        answer, error = node1.query_and_get_answer_with_error(
-            f"SELECT 1 AS tenant_id, value FROM {table} ORDER BY value",
-            user=user,
-            password=password,
-            settings=settings,
+        assert (
+            node1.query(
+                f"SELECT 1 AS tenant_id, value FROM {table} ORDER BY value",
+                user=user,
+                password=password,
+                settings=settings,
+            )
+            == "1\ta\n1\tb\n"
         )
-        assert "NOT_IMPLEMENTED" in error
-        assert "shadows a column used by the policy" in error
 
-        answer, error = node1.query_and_get_answer_with_error(
-            f"WITH 1 AS tenant_id SELECT count() FROM {table}",
-            user=user,
-            password=password,
-            settings=settings,
+        assert (
+            node1.query(
+                f"WITH 1 AS tenant_id SELECT count() FROM {table}",
+                user=user,
+                password=password,
+                settings=settings,
+            )
+            == "2\n"
         )
-        assert answer == "2\n" or "NOT_IMPLEMENTED" in error
 
         assert (
             node1.query(
@@ -5401,7 +5404,7 @@ def test_row_policy_does_not_require_grant_on_policy_column_with_object_storage_
 
 
 @pytest.mark.parametrize("enable_analyzer", [0, 1])
-def test_row_policy_rejects_array_join_with_object_storage_cluster(
+def test_row_policy_applies_before_array_join_with_object_storage_cluster(
     started_cluster, enable_analyzer
 ):
     node1 = started_cluster.instances["node1"]
@@ -5455,14 +5458,70 @@ def test_row_policy_rejects_array_join_with_object_storage_cluster(
             ),
             (f"SELECT count() FROM {table} ARRAY JOIN [1, 2] AS n", "4\n"),
         ):
-            answer, error = node1.query_and_get_answer_with_error(
-                query, user=user, password=password, settings=swarm_settings
+            assert (
+                node1.query(
+                    query, user=user, password=password, settings=swarm_settings
+                )
+                == expected
             )
-            if enable_analyzer == 0:
-                assert "NOT_IMPLEMENTED" in error
-                assert "ARRAY JOIN" in error
-            else:
-                assert answer == expected or "NOT_IMPLEMENTED" in error
+    finally:
+        node1.query(f"DROP ROW POLICY IF EXISTS policy_{user} ON {table}")
+        node1.query(f"DROP USER IF EXISTS {user}")
+        node1.query(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_row_policy_is_applied_before_user_predicates_with_object_storage_cluster(
+    started_cluster,
+):
+    node1 = started_cluster.instances["node1"]
+
+    suffix = uuid.uuid4().hex[:8]
+    namespace = f"test_policy_side_channel_{suffix}"
+    table_name = f"events_{suffix}"
+    table = f"{CATALOG_NAME}.`{namespace}.{table_name}`"
+    user = f"tenant_user_{suffix}"
+    password = "pass"
+
+    load_catalog_impl(started_cluster)
+    create_clickhouse_iceberg_database(started_cluster, node1, CATALOG_NAME)
+    create_clickhouse_iceberg_table(
+        started_cluster, node1, namespace, table_name, "(tenant_id UInt32, value String)"
+    )
+    node1.query(
+        f"INSERT INTO {table} VALUES (1, 'a'), (1, 'b'), (2, 'c'), (2, 'd'), (2, 'e')",
+        settings={
+            "allow_insert_into_iceberg": 1,
+            "write_full_path_in_iceberg_metadata": 1,
+        },
+    )
+
+    try:
+        node1.query(f"CREATE USER {user} IDENTIFIED BY '{password}'")
+        node1.query(f"GRANT SELECT ON {table} TO {user}")
+        node1.query(f"GRANT S3 ON *.* TO {user}")
+        node1.query(f"GRANT CREATE TEMPORARY TABLE ON *.* TO {user}")
+        node1.query(
+            f"CREATE ROW POLICY policy_{user} ON {table} USING tenant_id = 1 TO {user}"
+        )
+
+        for enable_analyzer in (0, 1):
+            assert (
+                node1.query(
+                    f"SELECT value FROM {table} WHERE throwIf(tenant_id = 2) = 0 ORDER BY value",
+                    user=user,
+                    password=password,
+                    settings={
+                        "object_storage_cluster": "cluster_swarm",
+                        "enable_analyzer": enable_analyzer,
+                        "short_circuit_function_evaluation": "disable",
+                        "query_plan_optimize_prewhere": 0,
+                        "optimize_move_to_prewhere": 0,
+                        "query_plan_merge_filters": 0,
+                        "query_plan_filter_push_down": 0,
+                    },
+                )
+                == "a\nb\n"
+            )
     finally:
         node1.query(f"DROP ROW POLICY IF EXISTS policy_{user} ON {table}")
         node1.query(f"DROP USER IF EXISTS {user}")
