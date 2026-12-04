@@ -1,6 +1,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/ContentAddressedTransaction.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasOwner.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasBackend.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasUploadGuard.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPartWriteTxn.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasBlobEnvelopeFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasTypes.h>
@@ -624,6 +625,7 @@ Cas::BlobSource ContentAddressedTransaction::stagedUploadSource(const StagedPart
         .open = [pool = metadata_storage.store(), file, size] { return openStagedPayload(file, size, pool); },
         .server_side_copy_from = file->remote_storage ? std::optional(file->staging_path) : std::nullopt,
         .publication_attempted = std::shared_ptr<std::atomic<bool>>(file, &file->publication_attempted),
+        .remote_throttler = file->remote_throttler,
     };
 }
 
@@ -774,8 +776,13 @@ void ContentAddressedTransaction::publishStaging(const Cas::RootNamespace & ns, 
         throw Exception(ErrorCodes::LOGICAL_ERROR,
             "ContentAddressedTransaction: staged entries or removal marks for {}/{} without a Build", ns.string(), ref);
 
-    /// Promote is an atomic owner move that validates every blob dependency proof.
-    const Cas::ManifestId manifest_id = precommitAndUpload(ns, ref, st, blob_refs_with_upload_requests, blob_upload_requests);
+    /// Promote is an atomic owner move that validates every blob dependency proof. Only the uploads of a new build may
+    /// be stopped: nothing names it yet, and the promote itself must not be cut.
+    const Cas::ManifestId manifest_id = [&]
+    {
+        Cas::UploadStopScope upload_stop(Cas::uploadStopCheck());
+        return precommitAndUpload(ns, ref, st, blob_refs_with_upload_requests, blob_upload_requests);
+    }();
 
     /// Test-only fault seam (Task 3 TDD): simulate a promote-time backend failure for `ref` right
     /// before the durable promote call. A no-op in production (nothing ever arms it).
@@ -1092,7 +1099,8 @@ void ContentAddressedTransaction::registerFinalizedPartFile(
 
 void ContentAddressedTransaction::stageBlobPartFile(
     const ContentAddressedMetadataStorage::Route & route,
-    const Cas::BlobRef & ref, size_t size, const std::string & staging_key, ObjectStoragePtr remote_storage, const String & pool_staging_key)
+    const Cas::BlobRef & ref, size_t size, const std::string & staging_key, ObjectStoragePtr remote_storage,
+    const String & pool_staging_key, ThrottlerPtr remote_throttler)
 {
     /// The local writer still owns its scratch path if registration throws. The S3 sink
     /// has already finalized the object, so this callback cleans it up on failure.
@@ -1102,6 +1110,7 @@ void ContentAddressedTransaction::stageBlobPartFile(
         staged_file->staging_path = staging_key;
         staged_file->remote_storage = remote_storage;
         staged_file->pool_staging_key = pool_staging_key;
+        staged_file->remote_throttler = std::move(remote_throttler);
 
         registerFinalizedPartFile(route, ref, size, staged_file);
     }
@@ -1293,7 +1302,11 @@ std::unique_ptr<WriteBufferFromFileBase> ContentAddressedTransaction::writeFile(
         const auto staging_key = metadata_storage.stagingKey(incarnation.writer_epoch, leaf);
         const auto remote_storage = metadata_storage.objectStorage();
 
-        auto object_sink = remote_storage->writeObject(StoredObject(staging_key), WriteMode::Rewrite);
+        /// Only the throttler travels: the caller's other settings describe its own buffer, not this upload.
+        WriteSettings sink_settings;
+        sink_settings.remote_throttler = Cas::makeUploadGuard(settings.remote_throttler, Cas::uploadStopCheck());
+        auto object_sink = remote_storage->writeObject(
+            StoredObject(staging_key), WriteMode::Rewrite, /*attributes=*/std::nullopt, DBMS_DEFAULT_BUFFER_SIZE, sink_settings);
 
         return std::make_unique<Cas::CaContentWriteBuffer>(
             std::move(object_sink),
@@ -1303,16 +1316,17 @@ std::unique_ptr<WriteBufferFromFileBase> ContentAddressedTransaction::writeFile(
             buf_size,
             settings.use_adaptive_write_buffer,
             settings.adaptive_write_buffer_initial_size,
-            [this, route = *r, hash_algo, remote_storage, pool_staging_key](const std::string & hash_hex, size_t size, const std::string & staging_object_key)
+            [this, route = *r, hash_algo, remote_storage, pool_staging_key, throttler = settings.remote_throttler](
+                const std::string & hash_hex, size_t size, const std::string & staging_object_key)
             {
                 const Cas::BlobRef ref{hash_algo, Cas::codecFor(hash_algo).fromHex(hash_hex)};
-                stageBlobPartFile(route, ref, size, staging_object_key, remote_storage, pool_staging_key);
+                stageBlobPartFile(route, ref, size, staging_object_key, remote_storage, pool_staging_key, throttler);
             },
             [pool, generation = incarnation.fence_generation] { pool->checkFenceOrThrow(generation); });
     }
 
     /// Spill inline candidates locally on either backend, whether the per-file or transaction limit was reached.
-    auto create_local_blob_writer = [this, route = *r, hash_algo, buf_size,
+    auto create_local_blob_writer = [this, route = *r, hash_algo, buf_size, throttler = settings.remote_throttler,
                                      adaptive = settings.use_adaptive_write_buffer, initial_size = settings.adaptive_write_buffer_initial_size]
     {
         return std::make_unique<Cas::CaContentWriteBuffer>(
@@ -1321,10 +1335,10 @@ std::unique_ptr<WriteBufferFromFileBase> ContentAddressedTransaction::writeFile(
             buf_size,
             adaptive,
             initial_size,
-            [this, route, hash_algo](const std::string & hash_hex, size_t size, const std::string & temp_path)
+            [this, route, hash_algo, throttler](const std::string & hash_hex, size_t size, const std::string & temp_path)
             {
                 const Cas::BlobRef ref{hash_algo, Cas::codecFor(hash_algo).fromHex(hash_hex)};
-                stageBlobPartFile(route, ref, size, temp_path, nullptr, {});
+                stageBlobPartFile(route, ref, size, temp_path, nullptr, {}, throttler);
             });
     };
 
@@ -1333,12 +1347,13 @@ std::unique_ptr<WriteBufferFromFileBase> ContentAddressedTransaction::writeFile(
 
     return std::make_unique<Cas::InlineCandidateWriteBuffer>(
         path, buf_size, Cas::kMaxManifestInlineEntryBytes, inline_write_budget, std::move(create_local_blob_writer),
-        [this, route = std::move(*r), hash_algo](Cas::InlineCandidatePayloadPtr payload)
+        [this, route = std::move(*r), hash_algo, throttler = settings.remote_throttler](Cas::InlineCandidatePayloadPtr payload)
         {
             const auto bytes = payload->view();
             const auto ref = Cas::poolContentHash(hash_algo, bytes);
             auto file = std::make_shared<StagedPartFile>();
             file->in_memory_payload = std::move(payload);
+            file->remote_throttler = throttler;
 
             registerFinalizedPartFile(route, ref, bytes.size(), file);
         });
@@ -1355,6 +1370,21 @@ void ContentAddressedTransaction::createDirectory(const std::string &)
 void ContentAddressedTransaction::createDirectoryRecursive(const std::string &)
 {
     metadata_storage.checkOpAdmitted(CasOpClass::Write);
+}
+
+void ContentAddressedTransaction::discardStagingOf(const ContentAddressedMetadataStorage::Route & r)
+{
+    auto * st = findStaging(r);
+    if (!st)
+        return;
+    st->content_removed.clear();
+    clearEntries(*st);
+    st->base_manifest_ref.reset();
+    if (st->build)
+    {
+        st->build->abandon();
+        st->build.reset();
+    }
 }
 
 void ContentAddressedTransaction::removeDirectory(const std::string & path)
@@ -1379,22 +1409,7 @@ void ContentAddressedTransaction::removeDirectory(const std::string & path)
     if (auto r = routeOf(path); r && !r->ref.empty() && r->file.empty())
     {
         metadata_storage.partAccess()->dropRefIfPresent(r->refKey());
-        /// This transaction's staged removal marks for the same ref (content_removed, populated by
-        /// unlinkFile's per-file unlinks that the MergeTree fast-removal path issues right before this
-        /// call) are superseded by the whole-part ref-drop just performed above — discard them so
-        /// publishStaging's committed-ref repoint branch never chases an already-dropped ref, and the
-        /// dominant removal path pays zero repoints (one ref-drop only).
-        if (auto * st = findStaging(*r))
-        {
-            st->content_removed.clear();
-            clearEntries(*st);
-            st->base_manifest_ref.reset();
-            if (st->build)
-            {
-                st->build->abandon();
-                st->build.reset();
-            }
-        }
+        discardStagingOf(*r);
         return;
     }
 }
@@ -1490,6 +1505,7 @@ void ContentAddressedTransaction::removeRecursive(const std::string & path, cons
         if (r && !r->ref.empty() && r->file.empty())
         {
             metadata_storage.partAccess()->dropRefIfPresent(r->refKey());
+            discardStagingOf(*r);
             return;
         }
         /// A projection subdir: virtual (nested in the parent tree) - removal is a no-op; the
@@ -2167,6 +2183,8 @@ void fanOutBlobUploads(
         /// `waitForAllToFinish` only waits (never throws), so it is safe on the unwinding path (the B90
         /// lesson, `threadPoolCallbackRunner.h:68`).
         SCOPE_EXIT_SAFE({ ThreadPoolCallbackRunnerLocal<void>::waitForAllToFinish(handles); });
+        /// Read on the publishing thread, so every worker is stopped, or not, as its publisher would be.
+        const std::function<void()> upload_stop = UploadStopScope::current();
         size_t idx = 0;
         for (const auto & [ref, req] : grouped)
         {
@@ -2181,8 +2199,9 @@ void fanOutBlobUploads(
             /// task is now runnable) and the pre-reserved `emplace_back` records it without allocating, so
             /// there is no window in which a scheduled task is untracked.
             handles.emplace_back(runner.enqueueAndGiveOwnership([slot, txn, req_by_value = std::move(task_req), task_hooks,
-                                                                 group = CurrentThread::getGroup()]
+                                                                 group = CurrentThread::getGroup(), upload_stop]
             {
+                UploadStopScope adopted_stop(upload_stop);
                 throwUnlessInThreadGroup(group, "CAS blob upload worker");
                 if (task_hooks && task_hooks->in_task)
                     task_hooks->in_task(req_by_value.ref);

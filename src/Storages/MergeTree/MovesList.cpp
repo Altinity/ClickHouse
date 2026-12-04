@@ -20,6 +20,11 @@ MovesListElement::MovesListElement(
 {
 }
 
+void MovesList::cancelAll()
+{
+    shutdown_blocker.cancelForever();
+}
+
 MoveInfo MovesListElement::getInfo() const
 {
     MoveInfo res;

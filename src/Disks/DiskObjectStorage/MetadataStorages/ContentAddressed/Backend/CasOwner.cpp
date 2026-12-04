@@ -235,4 +235,43 @@ std::function<void()> OwnerScope::effectiveCheck()
     return current.background;
 }
 
+namespace
+{
+
+thread_local std::function<void()> upload_stop;
+
+}
+
+std::function<void()> uploadStopCheck()
+{
+    const auto & owner = OwnerScope::current;
+    /// The returned callable invokes the group's predicate directly, bypassing the blocker check of
+    /// `throwIfQueryCanceled`, and runs on pool threads that do not see this thread's blocker. So the blocker is
+    /// honoured here, when the stop is captured.
+    if (owner.owed || owner.shared || ThreadStatus::QueryCancellationBlocker::isActive())
+        return {};
+    ThreadGroupPtr thread_group = CurrentThread::getGroup();
+    if (!thread_group)
+        return {};
+    auto predicate = thread_group->getSharedData().throw_if_query_canceled_predicate;
+    if (!predicate)
+        return {};
+    return [keep_group = std::move(thread_group), stop = std::move(predicate)] { stop(); };
+}
+
+UploadStopScope::UploadStopScope(std::function<void()> stop)
+    : saved(std::exchange(upload_stop, std::move(stop)))
+{
+}
+
+UploadStopScope::~UploadStopScope()
+{
+    upload_stop = std::move(saved);
+}
+
+const std::function<void()> & UploadStopScope::current()
+{
+    return upload_stop;
+}
+
 }

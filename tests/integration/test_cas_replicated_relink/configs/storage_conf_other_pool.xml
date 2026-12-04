@@ -1,7 +1,7 @@
 <clickhouse>
-    <!-- A SECOND, independent content-addressed pool, loaded by node2 only. It exists for exactly one
-         assertion: a relink offer is gated on the receiver and the sender naming the SAME pool, so a
-         fetch into this pool from a part living in `shared_pool` must degrade to a byte transfer.
+    <!-- A SECOND, independent content-addressed pool, loaded by node2 only. It serves tests that need a
+         fetch into a pool other than the sender's: a relink offer is gated on the receiver and the sender naming
+         the SAME pool, so such a fetch must degrade to a byte transfer.
          Only one server mounts it, so it needs no per-instance `server_root_id` override.
          GC is off: nothing here is ever meant to be reclaimed,
          and a second GC scheduler would only add background noise to the other tests' timing. -->
@@ -19,6 +19,44 @@
                 <cas_server_root_id>node2_other</cas_server_root_id>
                 <cas_gc_enabled>0</cas_gc_enabled>
             </disk_cas_other>
+            <!-- The same, with part files staged in the store instead of a local scratch directory. -->
+            <disk_cas_other_s3>
+                <type>object_storage</type>
+                <object_storage_type>s3</object_storage_type>
+                <metadata_type>cas</metadata_type>
+                <http_keep_alive_timeout>30</http_keep_alive_timeout>
+                <http_keep_alive_max_requests>10000</http_keep_alive_max_requests>
+                <endpoint>http://rustfs1:11121/test/other_pool_s3/</endpoint>
+                <access_key_id>clickhouse</access_key_id>
+                <secret_access_key>clickhouse</secret_access_key>
+                <cas_server_root_id>node2_other_s3</cas_server_root_id>
+                <cas_staging_backend>s3</cas_staging_backend>
+                <cas_gc_enabled>0</cas_gc_enabled>
+            </disk_cas_other_s3>
+            <!-- Read-only windows over the two pools above (this and the next disk), with the same server root: `clickhouse
+                 disks` cannot mount a writable disk while the server holds it, and lists what that server's refs hold. -->
+            <disk_cas_other_ro>
+                <type>object_storage</type>
+                <object_storage_type>s3</object_storage_type>
+                <metadata_type>cas</metadata_type>
+                <endpoint>http://rustfs1:11121/test/other_pool/</endpoint>
+                <access_key_id>clickhouse</access_key_id>
+                <secret_access_key>clickhouse</secret_access_key>
+                <cas_server_root_id>node2_other</cas_server_root_id>
+                <readonly>true</readonly>
+                <cas_gc_enabled>0</cas_gc_enabled>
+            </disk_cas_other_ro>
+            <disk_cas_other_s3_ro>
+                <type>object_storage</type>
+                <object_storage_type>s3</object_storage_type>
+                <metadata_type>cas</metadata_type>
+                <endpoint>http://rustfs1:11121/test/other_pool_s3/</endpoint>
+                <access_key_id>clickhouse</access_key_id>
+                <secret_access_key>clickhouse</secret_access_key>
+                <cas_server_root_id>node2_other_s3</cas_server_root_id>
+                <readonly>true</readonly>
+                <cas_gc_enabled>0</cas_gc_enabled>
+            </disk_cas_other_s3_ro>
         </disks>
         <policies>
             <cas_other>
@@ -28,6 +66,13 @@
                     </main>
                 </volumes>
             </cas_other>
+            <cas_other_s3>
+                <volumes>
+                    <main>
+                        <disk>disk_cas_other_s3</disk>
+                    </main>
+                </volumes>
+            </cas_other_s3>
         </policies>
     </storage_configuration>
 </clickhouse>

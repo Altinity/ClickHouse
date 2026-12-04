@@ -38,3 +38,8 @@ services:
     depends_on:
       s3proxy:
         condition: service_healthy
+
+  node_cut:
+    depends_on:
+      s3proxy:
+        condition: service_healthy

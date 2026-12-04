@@ -153,6 +153,7 @@ private:
         String staging_path;  /// Local filesystem path or the S3 key used by IObjectStorage.
         ObjectStoragePtr remote_storage;
         String pool_staging_key;  /// Pool-relative address for reads through the request engine.
+        ThrottlerPtr remote_throttler;  /// The original writer's bandwidth limiter follows the file through hardlinks and moves.
         bool allow_inline_by_name = false;  /// Set from the original write path, before any hardlink or rename.
         bool registered = false;  /// The local writer owns its scratch path until registration succeeds.
         mutable std::atomic<bool> publication_attempted{false};
@@ -215,7 +216,7 @@ private:
     /// Transfer the writer's private file or S3 object only on successful registration.
     void stageBlobPartFile(const ContentAddressedMetadataStorage::Route & route,
                            const Cas::BlobRef & ref, size_t size, const std::string & staging_key,
-                           ObjectStoragePtr remote_storage, const String & pool_staging_key);
+                           ObjectStoragePtr remote_storage, const String & pool_staging_key, ThrottlerPtr remote_throttler);
 
     /// Builds the fixed-length CABL envelope header for a staging blob, with a fresh `incarnation_tag`,
     /// so the S3 staging object holds `[header][payload]` and the promote
@@ -259,6 +260,10 @@ private:
     PartStaging & stagingFor(const ContentAddressedMetadataStorage::Route & r);
     /// Finds existing staging state without creating an entry; returns nullptr when untouched.
     PartStaging * findStaging(const ContentAddressedMetadataStorage::Route & r);
+    /// A whole-part removal supersedes what this transaction staged for the same ref: files written,
+    /// per-file removal marks and an open build. Without the discard the commit would publish a part the
+    /// caller just removed, or chase a ref that is already dropped.
+    void discardStagingOf(const ContentAddressedMetadataStorage::Route & r);
     /// Finds the staged manifest entry for a routed file without consulting committed storage.
     const Cas::ManifestEntry * findStagedEntry(const ContentAddressedMetadataStorage::Route & r) const;
 
