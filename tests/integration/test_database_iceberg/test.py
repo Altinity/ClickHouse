@@ -5259,6 +5259,9 @@ ENGINE = IcebergS3('http://minio1:9001/warehouse-rest/{ns}/', '{minio_access_key
     assert annotations() == {"id": None, "s": "", "m": "SimpleAggregateFunction(max, Nullable(Int64))"}
     # The schema the first rows were written with keeps its annotation.
     assert annotations(0) == {"id": None, "s": "SimpleAggregateFunction(sum, Int64)"}
+    assert node.query(f"SELECT id, s, toTypeName(s) FROM {CATALOG_NAME}.`{ns}.{tbl}`") == "1\t2\tInt64\n"
+
+
 @pytest.mark.parametrize("enable_analyzer", [0, 1])
 def test_row_policy_not_bypassed_by_select_alias_with_object_storage_cluster(
     started_cluster, enable_analyzer

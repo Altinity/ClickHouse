@@ -891,8 +891,6 @@ void IStorageCluster::read(
 
     const auto worker_context = applyRowPolicyToQueryToSend(query_to_send, getStorageID(), context);
 
-    const auto worker_context = applyRowPolicyToQueryToSend(query_to_send, getStorageID(), context);
-
     /// In case the current node is not supposed to initiate the clustered query
     /// Sends this query to a remote initiator using the `remote` table function
     if (settings[Setting::object_storage_remote_initiator])
