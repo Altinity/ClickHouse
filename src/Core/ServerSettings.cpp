@@ -3763,10 +3763,10 @@ ChangeableSettingsMap collectChangeableServerSettings(ContextPtr context)
             {"parquet_metadata_cache_size",
              {std::to_string(parquet_metadata_cache->maxSizeInBytes()), ChangeableWithoutRestart::Yes}});
 #endif
-    if (context->getPuffinFilesCache())
+    if (const auto puffin_files_cache = context->tryGetPuffinFilesCache())
         changeable_settings.insert(
             {"puffin_files_cache_size",
-             {std::to_string(context->getPuffinFilesCache()->maxSizeInBytes()), ChangeableWithoutRestart::Yes}});
+             {std::to_string(puffin_files_cache->maxSizeInBytes()), ChangeableWithoutRestart::Yes}});
 
     /// `keeper_hosts` is not a regular config setting; it is derived from the `<zookeeper>` config and follows
     /// it on config reload, so the live value diverges from the empty default stored in `ServerSettings`.

@@ -1672,6 +1672,7 @@ public:
     void setPuffinFilesCache(const String & cache_policy, size_t max_size_in_bytes, size_t max_entries, double size_ratio);
     void updatePuffinFilesCacheConfiguration(const Poco::Util::AbstractConfiguration & config, size_t max_cache_size);
     std::shared_ptr<PuffinFilesCache> getPuffinFilesCache() const;
+    std::shared_ptr<PuffinFilesCache> tryGetPuffinFilesCache() const;
     void clearPuffinFilesCache() const;
 
     void setAllowedDisksForTableEngines(std::unordered_set<String> && allowed_disks_) { allowed_disks = std::move(allowed_disks_); }
