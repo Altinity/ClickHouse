@@ -147,6 +147,13 @@ public:
 
     ObjectMetadata getObjectMetadata(const std::string & path, bool with_tags) const override;
 
+    /// Declares that the objects behind this storage are never overwritten in place (a data lake writes a new object
+    /// for a change). Only then does `getObjectMetadata` use the identity cache for every query. Another storage
+    /// uses it only for a query that sets `object_storage_identity_cache_for_mutable_data`: for an object that an
+    /// external writer can overwrite, a hit makes the first read after the overwrite fail on the previous ETag.
+    /// Called once, before the storage is shared.
+    void markDataImmutable() { data_is_immutable = true; }
+
     ObjectMetadata getObjectMetadataIgnoringIdentityCache(const RelativePathWithMetadata & object, bool with_tags) const override
     {
         return getObjectMetadataImpl(object.getPath(), with_tags, /*use_identity_cache=*/ false);
@@ -269,6 +276,9 @@ private:
     template <typename Fn>
     auto refreshAndRetryOnExpiredCredentials(Fn && fn) const;
 
+    /// Whether the identity cache may be used for this query: the storage holds immutable data, or the query asks for it.
+    bool identityCacheAllowed() const;
+
     const S3::URI uri;
 
     std::string disk_name;
@@ -290,6 +300,8 @@ private:
     /// vice versa). Defaults to restricted (the server default) for callers that do not pass an explicit value.
     /// Atomic: `applyNewSettings` can run concurrently on a shared storage.
     mutable std::atomic<bool> client_restricts_server_credentials = true;
+    /// See `markDataImmutable`.
+    std::atomic<bool> data_is_immutable = false;
     MultiVersion<S3Settings> s3_settings;
     S3Capabilities s3_capabilities;
 

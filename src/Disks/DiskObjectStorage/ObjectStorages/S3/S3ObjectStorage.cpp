@@ -124,6 +124,7 @@ namespace Setting
 {
     extern const SettingsBool s3_validate_request_settings;
     extern const SettingsBool s3_validate_etag_on_read;
+    extern const SettingsBool object_storage_identity_cache_for_mutable_data;
 }
 
 namespace S3RequestSetting
@@ -1135,7 +1136,7 @@ std::optional<ObjectMetadata> S3ObjectStorage::tryGetObjectMetadataImpl(
     /// compared with one, so the observation of an existing object neither stores an identity nor invalidates one.
     ObjectStorageIdentityCachePtr identity_cache;
     ObjectStorageIdentityCache::Read identity_read;
-    if (!with_tags && request_mode == ObjectStorageRequestMode::Default)
+    if (!with_tags && request_mode == ObjectStorageRequestMode::Default && identityCacheAllowed())
     {
         if (auto global_context = Context::getGlobalContextInstance())
             identity_cache = global_context->getObjectStorageIdentityCache();
@@ -1177,6 +1178,16 @@ std::optional<ObjectMetadata> S3ObjectStorage::tryGetObjectMetadataImpl(
     return result;
 }
 
+bool S3ObjectStorage::identityCacheAllowed() const
+{
+    if (data_is_immutable)
+        return true;
+
+    /// A query that has no context (a background task) never uses the cache for mutable data.
+    const auto query_context = CurrentThread::tryGetQueryContext();
+    return query_context && query_context->getSettingsRef()[Setting::object_storage_identity_cache_for_mutable_data];
+}
+
 ObjectMetadata S3ObjectStorage::getObjectMetadata(const std::string & path, bool with_tags) const
 {
     return getObjectMetadataImpl(path, with_tags, /*use_identity_cache=*/ true);
@@ -1196,7 +1207,7 @@ ObjectMetadata S3ObjectStorage::getObjectMetadataImpl(const std::string & path, 
     /// Bucket and path alone collide when two endpoints reuse a bucket name.
     const String identity_key = makeObjectStorageIdentityCacheKey(uri.endpoint, uri.bucket, path);
     ObjectStorageIdentityCachePtr identity_cache;
-    if (identity_only)
+    if (identity_only && identityCacheAllowed())
     {
         if (auto global_context = Context::getGlobalContextInstance())
             identity_cache = global_context->getObjectStorageIdentityCache();
