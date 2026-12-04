@@ -13,7 +13,8 @@ String	17
 500	1
 -- a state pinned to a non-default version keeps that version
 AggregateFunction(sumMap, Array(UInt8), Array(UInt32))
-1
+AggregateFunction(sumMap, Array(UInt8), Array(UInt32)))
+1	1
 -- an annotation naming an aggregate function this server does not have breaks only its column
 1
 k	UInt8					

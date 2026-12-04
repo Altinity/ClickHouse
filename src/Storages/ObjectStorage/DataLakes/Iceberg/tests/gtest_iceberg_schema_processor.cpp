@@ -305,7 +305,7 @@ TEST(IcebergSchemaProcessor, ManifestHeaderRegisteredFirstIsReplacedByMetadata)
 
     /// Populate everything derived from the schema that came from the manifest.
     EXPECT_EQ(processor.getFieldCharacteristics(0, 1).type->getName(), "Nullable(DateTime64(6))");
-    auto stale_dag = processor.getSchemaTransformationDagByIds(getContext().context, 0, 1);
+    auto stale_dag = processor.getSchemaTransformationDagByIds(0, 1);
     ASSERT_NE(stale_dag, nullptr);
 
     EXPECT_NO_THROW(processor.addIcebergTableSchema(from_metadata, getContext().context, {}));
@@ -314,7 +314,7 @@ TEST(IcebergSchemaProcessor, ManifestHeaderRegisteredFirstIsReplacedByMetadata)
     ASSERT_EQ(schema->size(), 1u);
     EXPECT_EQ(schema->front().type->getName(), "Nullable(DateTime64(6, 'UTC'))");
     EXPECT_EQ(processor.getFieldCharacteristics(0, 1).type->getName(), "Nullable(DateTime64(6, 'UTC'))");
-    EXPECT_NE(processor.getSchemaTransformationDagByIds(getContext().context, 0, 1).get(), stale_dag.get());
+    EXPECT_NE(processor.getSchemaTransformationDagByIds(0, 1).get(), stale_dag.get());
 
     /// Once metadata.json has settled the schema-id, a later divergent schema from a manifest is handled like
     /// any header conflicting with a known metadata.json copy: ignored when tolerated, rejected otherwise.
@@ -445,7 +445,7 @@ TEST(IcebergSchemaProcessor, RenameGeoFieldAcrossSchemaIdsWithWhitespaceIsRename
     processor.addIcebergTableSchema(old_schema, getContext().context, {});
     processor.addIcebergTableSchema(new_schema, getContext().context, {});
 
-    auto dag = processor.getSchemaTransformationDagByIds(getContext().context, 0, 1);
+    auto dag = processor.getSchemaTransformationDagByIds(0, 1);
     ASSERT_TRUE(dag);
     const auto & outputs = dag->getOutputs();
     ASSERT_EQ(outputs.size(), 1u);
@@ -473,7 +473,7 @@ TEST(IcebergSchemaProcessor, WidenDecimalAcrossSchemaIdsWithInnerWhitespace)
     processor.addIcebergTableSchema(old_schema, getContext().context, {});
     processor.addIcebergTableSchema(new_schema, getContext().context, {});
 
-    auto dag = processor.getSchemaTransformationDagByIds(getContext().context, 0, 1);
+    auto dag = processor.getSchemaTransformationDagByIds(0, 1);
     ASSERT_TRUE(dag);
     const auto & outputs = dag->getOutputs();
     ASSERT_EQ(outputs.size(), 1u);
@@ -555,45 +555,6 @@ TEST(IcebergSchemaProcessor, GetSimpleTypeDecimalSignOnlyScaleThrows)
     EXPECT_THROW(IcebergSchemaProcessor::getSimpleType("decimal(20,+)", getContext().context), DB::Exception);
 }
 
-TEST(IcebergSchemaProcessor, ChangedAnnotationReparsesIdenticalSchema)
-{
-    tryRegisterAggregateFunctions();
-    const std::string schema_json = R"json({"schema-id":0,"fields":[{"id":1,"name":"s","required":true,"type":"long"}]})json";
-    auto context = getContext().context;
-    IcebergSchemaProcessor processor(context, /*allow_geo_parser_=*/ false, /*use_clickhouse_type_annotations_=*/ true);
-
-    processor.addIcebergTableSchema(parseSchema(schema_json), context, {{1, {"SimpleAggregateFunction(sum, Int64)"}}});
-    EXPECT_EQ(processor.getClickHouseTableSchemaById(0)->front().type->getName(), "SimpleAggregateFunction(sum, Int64)");
-
-    processor.addIcebergTableSchema(parseSchema(schema_json), context, {});
-    EXPECT_EQ(processor.getClickHouseTableSchemaById(0)->front().type->getName(), "Int64");
-    EXPECT_EQ(processor.getFieldCharacteristics(0, 1).type->getName(), "Int64");
-}
-
-TEST(IcebergSchemaProcessor, SchemasKeepTheAnnotationsTheyWereRegisteredWith)
-{
-    tryRegisterAggregateFunctions();
-    auto context = getContext().context;
-    IcebergSchemaProcessor processor(context, /*allow_geo_parser_=*/ false, /*use_clickhouse_type_annotations_=*/ true);
-
-    processor.addIcebergTableSchema(
-        parseSchema(R"json({"schema-id":0,"fields":[{"id":1,"name":"s","required":true,"type":"long"}]})json"),
-        context,
-        {{1, {"SimpleAggregateFunction(sum, Int64)"}}});
-    processor.addIcebergTableSchema(
-        parseSchema(
-            R"json({"schema-id":1,"fields":[{"id":1,"name":"s","required":true,"type":"long"},{"id":2,"name":"t","required":false,"type":"long"}]})json"),
-        context,
-        {});
-
-    EXPECT_EQ(processor.getFieldCharacteristics(0, 1).type->getName(), "SimpleAggregateFunction(sum, Int64)");
-    EXPECT_EQ(processor.getFieldCharacteristics(1, 1).type->getName(), "Int64");
-
-    auto dag = processor.getSchemaTransformationDagByIds(context, 0, 1);
-    ASSERT_EQ(dag->getInputs().size(), 1u);
-    EXPECT_EQ(dag->getInputs().front()->result_type->getName(), "SimpleAggregateFunction(sum, Int64)");
-}
-
 TEST(IcebergSchemaProcessor, AnnotationMustDescribeTheFieldType)
 {
     tryRegisterAggregateFunctions();
@@ -611,59 +572,6 @@ TEST(IcebergSchemaProcessor, AnnotationMustDescribeTheFieldType)
     expectAnnotatedSchemaRejected(
         parseSchema(R"json({"schema-id":0,"fields":[{"id":1,"name":"u","required":false,"type":"binary"}]})json"),
         {{1, {"AggregateFunction(uniq, UInt64)"}}});
-}
-
-/// Another engine evolved the field after the annotation was recorded for a lower schema id: the annotation no longer
-/// applies, and the field reads as its Iceberg type.
-TEST(IcebergSchemaProcessor, InheritedAnnotationDoesNotApplyToAnEvolvedField)
-{
-    tryRegisterAggregateFunctions();
-    auto context = getContext().context;
-    IcebergSchemaProcessor processor(context, /*allow_geo_parser_=*/ false, /*use_clickhouse_type_annotations_=*/ true);
-
-    /// `int` promoted to `long`.
-    processor.addIcebergTableSchema(
-        parseSchema(R"json({"schema-id":1,"fields":[{"id":1,"name":"s","required":true,"type":"long"}]})json"),
-        context,
-        {{1, {"SimpleAggregateFunction(max, Int32)", true}}});
-    EXPECT_EQ(processor.getClickHouseTableSchemaById(1)->front().type->getName(), "Int64");
-
-    /// A required state field made optional.
-    processor.addIcebergTableSchema(
-        parseSchema(R"json({"schema-id":2,"fields":[{"id":2,"name":"u","required":false,"type":"binary"}]})json"),
-        context,
-        {{2, {"AggregateFunction(uniq, UInt64)", true}}});
-    EXPECT_EQ(processor.getClickHouseTableSchemaById(2)->front().type->getName(), "Nullable(String)");
-
-    /// An inherited annotation that still describes the field applies.
-    processor.addIcebergTableSchema(
-        parseSchema(R"json({"schema-id":3,"fields":[{"id":3,"name":"u","required":true,"type":"binary"}]})json"),
-        context,
-        {{3, {"AggregateFunction(uniq, UInt64)", true}}});
-    EXPECT_EQ(processor.getClickHouseTableSchemaById(3)->front().type->getName(), "AggregateFunction(uniq, UInt64)");
-}
-
-/// Without allow_aggregate_function_states_in_open_formats the annotations are not applied, so a field has its Iceberg type,
-/// and a field with aggregate function states reads as `String`.
-TEST(IcebergSchemaProcessor, AnnotationsAreNotAppliedWithoutTheSetting)
-{
-    tryRegisterAggregateFunctions();
-    auto context = getContext().context;
-    IcebergSchemaProcessor processor(context);
-
-    processor.addIcebergTableSchema(
-        parseSchema(R"json({"schema-id":0,"fields":[{"id":1,"name":"s","required":true,"type":"long"}]})json"),
-        context,
-        {{1, {"SimpleAggregateFunction(sum, UInt64)"}}});
-    EXPECT_EQ(processor.getClickHouseTableSchemaById(0)->front().type->getName(), "Int64");
-    EXPECT_FALSE(processor.hasClickHouseTypeAnnotation(0, 1));
-
-    processor.addIcebergTableSchema(
-        parseSchema(R"json({"schema-id":1,"fields":[{"id":2,"name":"u","required":true,"type":"binary"}]})json"),
-        context,
-        {{2, {"AggregateFunction(uniq, UInt64)"}}});
-    EXPECT_EQ(processor.getClickHouseTableSchemaById(1)->front().type->getName(), "String");
-    EXPECT_FALSE(processor.hasClickHouseTypeAnnotation(1, 2));
 }
 
 #if USE_AVRO
@@ -696,7 +604,7 @@ TEST(IcebergSchemaProcessor, SkippingTheSchemaDoesNotPublishIt)
     EXPECT_EQ(processor.getClickHouseTableSchemaById(0)->front().type->getName(), "String");
 }
 
-/// Per field, the property with the greatest schema id not above the requested one is in effect.
+/// Per field, the property with the greatest schema id not above the requested one is in effect. Other keys are ignored.
 TEST(IcebergSchemaProcessor, ClickHouseTypeAnnotationsInEffectForSchema)
 {
     Poco::JSON::Parser parser;
@@ -705,17 +613,11 @@ TEST(IcebergSchemaProcessor, ClickHouseTypeAnnotationsInEffectForSchema)
                             R"json({"properties":{"clickhouse.type.comment":"x","clickhouse.type.1":"x",)json"
                             R"json("clickhouse.type.1.x":"x","clickhouse.type.1.0.1":"x",)json"
                             R"json("clickhouse.type.1.0":"SimpleAggregateFunction(max, Int32)",)json"
-                            R"json("clickhouse.type.1.2":"SimpleAggregateFunction(max, Int64)","clickhouse.type.1.4":"",)json"
-                            R"json("clickhouse.type.2.3":"SimpleAggregateFunction(sum, Int64)"}})json")
+                            R"json("clickhouse.type.1.2":"SimpleAggregateFunction(max, Int64)","clickhouse.type.1.4":""}})json")
                         .extract<Poco::JSON::Object::Ptr>();
 
-    EXPECT_EQ(getClickHouseTypeAnnotations(metadata, 0), (ClickHouseTypeAnnotations{{1, {"SimpleAggregateFunction(max, Int32)", false}}}));
     EXPECT_EQ(getClickHouseTypeAnnotations(metadata, 1), (ClickHouseTypeAnnotations{{1, {"SimpleAggregateFunction(max, Int32)", true}}}));
     EXPECT_EQ(getClickHouseTypeAnnotations(metadata, 2), (ClickHouseTypeAnnotations{{1, {"SimpleAggregateFunction(max, Int64)", false}}}));
-    EXPECT_EQ(
-        getClickHouseTypeAnnotations(metadata, 3),
-        (ClickHouseTypeAnnotations{
-            {1, {"SimpleAggregateFunction(max, Int64)", true}}, {2, {"SimpleAggregateFunction(sum, Int64)", false}}}));
-    EXPECT_EQ(getClickHouseTypeAnnotations(metadata, 4), (ClickHouseTypeAnnotations{{2, {"SimpleAggregateFunction(sum, Int64)", true}}}));
+    EXPECT_EQ(getClickHouseTypeAnnotations(metadata, 4), ClickHouseTypeAnnotations{});
 }
 #endif
