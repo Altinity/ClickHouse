@@ -10,6 +10,10 @@ S3_BUCKET_TO_HTTP_ENDPOINT = {
     S3_REPORT_BUCKET_NAME: S3_REPORT_BUCKET_HTTP_ENDPOINT,
 }
 
+# NOTE (strtgbb): upstream targets a named SSO profile in ~/.aws/config; CI
+# authenticates with the exported access keys, so use the default chain.
+AWS_PROFILE = ""
+
 
 class RunnerLabels:
     STYLE_CHECK_AMD = ["self-hosted", "altinity-on-demand", "altinity-style-checker"]
