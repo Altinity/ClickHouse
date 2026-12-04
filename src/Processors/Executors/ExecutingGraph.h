@@ -156,6 +156,13 @@ private:
     /// Add single edge to edges list. Check processor is known.
     Edge & addEdge(Edges & edges, Edge edge, const IProcessor * from, const IProcessor * to);
 
+    /// Remember positions of node's ports which do not have edges yet.
+    /// Must be called for all nodes before addEdges, so that addEdges can find the port number of a peer port in O(1).
+    void addPortNumbers(uint64_t node);
+
+    /// Position of the port in its processor's list of inputs or outputs.
+    uint64_t getPortNumber(const Port & port, const IProcessor * from) const;
+
     /// Append new edges for node. It is called for new node or when new port were added after ExpandPipeline.
     /// Returns true if new edge was added.
     bool addEdges(uint64_t node);
@@ -166,6 +173,10 @@ private:
 
     std::shared_ptr<Processors> processors;
     std::vector<bool> source_processors;
+
+    /// Port -> its position in processor's list of inputs or outputs. Filled by addPortNumbers.
+    std::unordered_map<const Port *, uint64_t> port_numbers;
+
     std::mutex processors_mutex;
 
     SharedMutex nodes_mutex;
