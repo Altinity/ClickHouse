@@ -689,3 +689,165 @@ TEST(CASGCRoundDefer, OneShardMergesWhenATableChangedWithoutAnyBlobDelta)
     ASSERT_FALSE(runRegularRoundReclaiming(gc).deferred);
     EXPECT_EQ(reduceMetrics().at("shards_pure_carry"), 1u) << "positive control: nothing changed, so the shard is carried";
 }
+
+/// Terminal (`gc_fenced` and clean-release) mount slots whose `LIST` ETag matches the leader's
+/// cached observation skip per-slot GETs on subsequent rounds.
+TEST(CASGCRoundDefer, CachesTerminalMountSlotEtagsAcrossRounds)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto store = Pool::open(backend,
+        PoolConfig{.pool_prefix = "p", .server_root_id = "test",
+                   .gc_fold_threshold = 1, .gc_fold_max_defer_rounds = 1});
+    const Layout & layout = store->layout();
+    const RootNamespace ns{"00/idle@cas@"};
+    const ManifestRef r1{.writer_epoch = 1, .build_sequence = 1, .manifest_ordinal = 0xAA};
+    writeBlobBody(*backend, layout, UInt128(1));
+    writeManifestRaw(*backend, layout, ns, r1, {blobEntryFor("a", UInt128(1))});
+    publishCommittedTransition(*backend, layout, ns, "tbl", std::nullopt, r1);
+
+    /// Seed one `gc_fenced` mount slot and one clean-release mount slot (the farewell sentinel is
+    /// `min_active_build_sequence == UINT64_MAX`, see `MountLease::isCleanRelease()`).
+    {
+        OperationForTest seed_op(*backend);
+        const MountLease fenced_mount{
+            .server_uuid = UInt128(0xDEAD),
+            .writer_epoch = 1,
+            .hostname = "ephemeral-fenced",
+            .pid = 42,
+            .started_at_ms = 1,
+            .seq = 1,
+            .expires_at_ms = 2,
+            .min_active_build_sequence = 0,
+            .gc_fenced = true,
+            .write_attempt_id = UInt128(1)};
+        ASSERT_TRUE(std::holds_alternative<Committed>(
+            (*seed_op).create(layout.mountKey("ephemeral-fenced"), encodeMountLease(fenced_mount), Retry::once())));
+
+        const MountLease released_mount{
+            .server_uuid = UInt128(0xBEEF),
+            .writer_epoch = 1,
+            .hostname = "ephemeral-released",
+            .pid = 43,
+            .started_at_ms = 1,
+            .seq = 2,
+            .expires_at_ms = 0,
+            .min_active_build_sequence = std::numeric_limits<uint64_t>::max(),
+            .gc_fenced = false,
+            .write_attempt_id = UInt128(2)};
+        ASSERT_TRUE(std::holds_alternative<Committed>(
+            (*seed_op).create(layout.mountKey("ephemeral-released"), encodeMountLease(released_mount), Retry::once())));
+    }
+
+    Gc gc(store, kGc);
+
+    /// Round 1: reads each terminal mount slot once and caches its ETag.
+    backend->resetCounts();
+    ASSERT_FALSE(gc.runRegularRound().deferred);
+    EXPECT_EQ(backend->getCount(layout.mountKey("ephemeral-fenced")), 1u);
+    EXPECT_EQ(backend->getCount(layout.mountKey("ephemeral-released")), 1u);
+
+    /// Round 2 (deferred): skips GETs on cached terminal mounts.
+    backend->resetCounts();
+    ASSERT_TRUE(gc.runRegularRound().deferred);
+    EXPECT_EQ(backend->getCount(layout.mountKey("ephemeral-fenced")), 0u);
+    EXPECT_EQ(backend->getCount(layout.mountKey("ephemeral-released")), 0u);
+
+    /// Round 3 (fold): skips GETs on cached terminal mounts.
+    backend->resetCounts();
+    ASSERT_FALSE(gc.runRegularRound().deferred);
+    EXPECT_EQ(backend->getCount(layout.mountKey("ephemeral-fenced")), 0u);
+    EXPECT_EQ(backend->getCount(layout.mountKey("ephemeral-released")), 0u);
+}
+
+/// A cached terminal mount slot whose body is overwritten (a successor reclaimed it: a new body
+/// under a new ETag) must be re-read and count `live` on the next round -- never classified
+/// `already_fenced` from the stale cache entry.
+TEST(CASGCRoundDefer, InvalidatesTerminalMountCacheWhenSlotChanges)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto store = Pool::open(backend,
+        PoolConfig{.pool_prefix = "p", .server_root_id = "test",
+                   .gc_fold_threshold = 1, .gc_fold_max_defer_rounds = 1});
+    const Layout & layout = store->layout();
+    const RootNamespace ns{"00/idle@cas@"};
+    const ManifestRef r1{.writer_epoch = 1, .build_sequence = 1, .manifest_ordinal = 0xAA};
+    writeBlobBody(*backend, layout, UInt128(1));
+    writeManifestRaw(*backend, layout, ns, r1, {blobEntryFor("a", UInt128(1))});
+    publishCommittedTransition(*backend, layout, ns, "tbl", std::nullopt, r1);
+
+    /// Seed one `gc_fenced` mount slot.
+    {
+        OperationForTest seed_op(*backend);
+        const MountLease fenced_mount{
+            .server_uuid = UInt128(0xDEAD),
+            .writer_epoch = 1,
+            .hostname = "reclaimed-fenced",
+            .pid = 42,
+            .started_at_ms = 1,
+            .seq = 1,
+            .expires_at_ms = 2,
+            .min_active_build_sequence = 0,
+            .gc_fenced = true,
+            .write_attempt_id = UInt128(1)};
+        ASSERT_TRUE(std::holds_alternative<Committed>(
+            (*seed_op).create(layout.mountKey("reclaimed-fenced"), encodeMountLease(fenced_mount), Retry::once())));
+    }
+
+    Gc gc(store, kGc);
+
+    /// Round 1: reads the terminal slot once and caches its ETag; round 2 (deferred) hits the cache.
+    backend->resetCounts();
+    ASSERT_FALSE(gc.runRegularRound().deferred);
+    EXPECT_EQ(backend->getCount(layout.mountKey("reclaimed-fenced")), 1u);
+
+    backend->resetCounts();
+    ASSERT_TRUE(gc.runRegularRound().deferred);
+    EXPECT_EQ(backend->getCount(layout.mountKey("reclaimed-fenced")), 0u)
+        << "sanity: the cache must be warm after round 1";
+
+    /// A successor reclaims the slot: a live body with a new `seq` lands a new ETag. The cache may
+    /// keep the stale entry, but the LIST ETag no longer matches it.
+    {
+        OperationForTest successor_op(*backend);
+        const MountLease reclaimed_mount{
+            .server_uuid = UInt128(0xCAFE),
+            .writer_epoch = 2,
+            .hostname = "reclaimed-fenced",
+            .pid = 43,
+            .started_at_ms = 10,
+            .seq = 100,
+            .expires_at_ms = 9999,
+            .min_active_build_sequence = 0,
+            .gc_fenced = false,
+            .write_attempt_id = UInt128(77)};
+        const auto reclaimed_seen = (*successor_op).read(layout.mountKey("reclaimed-fenced"), Retry::once());
+        ASSERT_TRUE(reclaimed_seen.has_value());
+        ASSERT_TRUE(std::holds_alternative<Committed>(
+            (*successor_op).replace(
+                layout.mountKey("reclaimed-fenced"), encodeMountLease(reclaimed_mount), reclaimed_seen->etag, Retry::once())));
+    }
+
+    /// The next round must notice the changed LIST ETag, GET the new body (cache invalidation), and
+    /// count the slot `live` -- not `already_fenced` from the stale cache entry.
+    backend->resetCounts();
+    std::vector<GcPhaseRecord> phases;
+    gc.setPhaseSink([&](const GcPhaseRecord & phase) { phases.push_back(phase); });
+    gc.runRegularRound();
+    EXPECT_EQ(backend->getCount(layout.mountKey("reclaimed-fenced")), 1u)
+        << "an ETag mismatch must invalidate the cache and force an exact GET of the new body";
+    const auto floor_phase = std::find_if(phases.begin(), phases.end(),
+        [](const GcPhaseRecord & phase) { return phase.phase == "heartbeat_floor"; });
+    ASSERT_NE(floor_phase, phases.end());
+    EXPECT_EQ(floor_phase->metrics.at("live"), 2u)
+        << "the reclaimed slot counts live this round (2 = the GC leader's own mount slot + the reclaimed slot)";
+    EXPECT_EQ(floor_phase->metrics.at("already_fenced"), 0u)
+        << "a stale cache entry must never classify a reclaimed slot as already_fenced";
+
+    /// A second round on the still-live (non-terminal) slot must GET it again: the cache erased the
+    /// entry when it read the new non-terminal body, and no live slot is ever cached.
+    backend->resetCounts();
+    phases.clear();
+    gc.runRegularRound();
+    EXPECT_EQ(backend->getCount(layout.mountKey("reclaimed-fenced")), 1u);
+}
+
