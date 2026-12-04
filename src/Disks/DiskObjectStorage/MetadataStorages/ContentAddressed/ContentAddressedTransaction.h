@@ -147,7 +147,7 @@ protected:
 private:
     /// One finalized source shared across paths, readers and uploads. The memory payload
     /// owns its reservation until the last holder releases its bytes.
-    struct StagedPartFile
+    struct StagedPartFilePayload
     {
         std::shared_ptr<const Cas::InlineCandidatePayload> in_memory_payload;
         String staging_path;  /// Local filesystem path or the S3 key used by IObjectStorage.
@@ -158,9 +158,9 @@ private:
         bool registered = false;  /// The local writer owns its scratch path until registration succeeds.
         mutable std::atomic<bool> publication_attempted{false};
 
-        ~StagedPartFile();
+        ~StagedPartFilePayload();
     };
-    using StagedPartFilePtr = std::shared_ptr<const StagedPartFile>;
+    using StagedPartFilePayloadPtr = std::shared_ptr<const StagedPartFilePayload>;
 
     /// State for one routed part. The build records its manifest dependencies at publication.
     struct PartStaging
@@ -186,7 +186,7 @@ private:
                                                    /// loop is idempotent (never re-publishes a staging).
 
         /// Each newly written path and its hardlinks retain the original staging source.
-        std::unordered_map<String, StagedPartFilePtr> staged_part_files_by_path;
+        std::unordered_map<String, StagedPartFilePayloadPtr> staged_payloads_by_path;
         bool has_finalized_file_write = false;  /// A build opened only for a transfer cannot replace the temporary segment ref.
     };
 
@@ -212,7 +212,7 @@ private:
     std::unordered_set<String> force_fresh_validated_refs;
 
     void registerFinalizedPartFile(const ContentAddressedMetadataStorage::Route & route, const Cas::BlobRef & ref, size_t size,
-                            const std::shared_ptr<StagedPartFile> & staged_file);
+                            const std::shared_ptr<StagedPartFilePayload> & staged_payload);
     /// Transfer the writer's private file or S3 object only on successful registration.
     void stageBlobPartFile(const ContentAddressedMetadataStorage::Route & route,
                            const Cas::BlobRef & ref, size_t size, const std::string & staging_key,
@@ -227,7 +227,7 @@ private:
     static void putCopiedInlineEntry(PartStaging & part_staging, Cas::ManifestEntry && entry);
 
     /// A writer finalized the file in this transaction. Keep its bytes in memory or staging for this path and any hardlinks.
-    static void putEntryWithStagedFile(PartStaging & part_staging, Cas::ManifestEntry && entry, StagedPartFilePtr staged_file);
+    static void putEntryWithStagedPayload(PartStaging & part_staging, Cas::ManifestEntry && entry, StagedPartFilePayloadPtr staged_payload);
 
     /// A hardlink reuses a Blob entry from a committed manifest. Keep the source so commit can confirm the borrowed blob.
     static void putBorrowedBlobEntry(
@@ -235,7 +235,7 @@ private:
 
     /// Hardlinks and moves carry the original file or copy source to the destination path. An entry can have at most one.
     static void putEntryForHardLinkOrMove(
-        PartStaging & part_staging, Cas::ManifestEntry && entry, std::shared_ptr<Cas::CopySource> borrowed_blob_source, StagedPartFilePtr staged_file);
+        PartStaging & part_staging, Cas::ManifestEntry && entry, std::shared_ptr<Cas::CopySource> borrowed_blob_source, StagedPartFilePayloadPtr staged_payload);
 
     static void eraseEntry(PartStaging & st, const std::string & path);
     /// Renames `entry`, an element of `st.entries`, in place; `new_path` must not be staged.
@@ -267,11 +267,11 @@ private:
     /// Finds the staged manifest entry for a routed file without consulting committed storage.
     const Cas::ManifestEntry * findStagedEntry(const ContentAddressedMetadataStorage::Route & r) const;
 
-    static StagedPartFilePtr stagedFileOf(const PartStaging & st, const String & path);
+    static StagedPartFilePayloadPtr findStagedPayload(const PartStaging & st, const String & path);
 
-    static std::unique_ptr<ReadBuffer> openStagedPayload(const StagedPartFilePtr & file, uint64_t size, const Cas::PoolPtr & pool);
+    static std::unique_ptr<ReadBuffer> openStagedPayload(const StagedPartFilePayloadPtr & staged_payload, uint64_t size, const Cas::PoolPtr & pool);
 
-    Cas::BlobSource stagedUploadSource(const StagedPartFilePtr & file, uint64_t size) const;
+    Cas::BlobSource stagedUploadSource(const StagedPartFilePayloadPtr & staged_payload, uint64_t size) const;
 
     static void convertInlineEntryToBlob(
         Cas::ManifestEntry & entry, Cas::BlobHashAlgo hash_algo, std::vector<Cas::BlobUploadRequest> & blob_upload_requests);

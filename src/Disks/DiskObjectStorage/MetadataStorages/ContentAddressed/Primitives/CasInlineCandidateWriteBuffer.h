@@ -41,6 +41,7 @@ private:
     friend class InlineCandidateWriteBuffer;
 
     bool trySetCapacity(size_t new_capacity);
+    void tryShrinkToFit();
 
     const std::shared_ptr<InlineWriteMemoryBudget> budget;
     std::unique_ptr<char[]> buffer;
@@ -53,12 +54,12 @@ using InlineCandidatePayloadPtr = std::shared_ptr<const InlineCandidatePayload>;
 class InlineCandidateWriteBuffer final : public WriteBufferFromFileBase
 {
 public:
-    using CreateLocalWriter = std::function<std::unique_ptr<WriteBuffer>()>;
-    using OnInline = std::function<void(InlineCandidatePayloadPtr)>;
+    using CreateLocalStagingWriter = std::function<std::unique_ptr<WriteBuffer>()>;
+    using OnInMemoryPayloadFinalized = std::function<void(InlineCandidatePayloadPtr)>;
 
     InlineCandidateWriteBuffer(
         String path_, size_t buf_size, size_t max_inline_bytes_, std::shared_ptr<InlineWriteMemoryBudget> budget,
-        CreateLocalWriter create_local_writer_, OnInline on_inline_);
+        CreateLocalStagingWriter create_local_staging_writer_, OnInMemoryPayloadFinalized on_in_memory_payload_finalized_);
     ~InlineCandidateWriteBuffer() override;
 
     String getFileName() const override { return path; }
@@ -70,14 +71,16 @@ private:
     void finalizeImpl() override;
     void cancelImpl() noexcept override;
 
-    String path;
-    size_t transfer_size;
-    size_t max_inline_bytes;
-    CreateLocalWriter create_local_writer;
-    OnInline on_inline;
-    std::shared_ptr<InlineCandidatePayload> payload;
-    std::unique_ptr<WriteBuffer> local;
-    /// Detect the first byte beyond the current allocation. In particular, exactly 1 MiB can still be inline.
+    const String path;
+    const size_t transfer_size;
+    const size_t max_inline_bytes;
+    const CreateLocalStagingWriter create_local_staging_writer;
+    const OnInMemoryPayloadFinalized on_in_memory_payload_finalized;
+
+    std::shared_ptr<InlineCandidatePayload> in_memory_payload;
+    std::unique_ptr<WriteBuffer> local_staging_writer;
+    /// Hold the first byte beyond the current allocation so that growth or spill waits for more input.
+    /// Flushing a file of exactly 1 MiB can then leave its payload in memory.
     char overflow_byte = 0;
     bool finishing = false;
 };

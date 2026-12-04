@@ -715,6 +715,41 @@ TEST(CASInlineCandidateMemory, ThresholdPreservesPlacementAndPayload)
     expectBlob(*storage, ref, "over.idx", over_limit);
 }
 
+TEST(CASInlineCandidateMemory, FinalizeCompactsWhenBothUnusedCapacityThresholdsAreMet)
+{
+    using namespace DB;
+    auto check_reservation = [](size_t file_size, size_t expected_before_finalize, size_t expected_after_finalize)
+    {
+        SCOPED_TRACE(file_size);
+        auto budget = std::make_shared<Cas::InlineWriteMemoryBudget>(2 * mib);
+        Cas::InlineCandidatePayloadPtr retained;
+        Cas::InlineCandidateWriteBuffer writer(
+            "dict.dct.idx", 2 * kib, mib, budget,
+            [] { return std::make_unique<WriteBufferFromOwnString>(); },
+            [&](Cas::InlineCandidatePayloadPtr bytes) { retained = std::move(bytes); });
+
+        const auto bytes = payload(file_size, 1);
+        writer.write(bytes.data(), bytes.size());
+        ASSERT_EQ(budget->reservedBytes(), expected_before_finalize);
+        writer.finalize();
+
+        ASSERT_NE(retained, nullptr);
+        EXPECT_EQ(budget->reservedBytes(), expected_after_finalize);
+        EXPECT_TRUE(retained->view() == bytes);
+    };
+
+    /// Both buffers are more than 25% unused. Only the second can return a full KiB.
+    check_reservation(kib + 1, 2 * kib, 2 * kib);
+    check_reservation(kib, 2 * kib, kib);
+
+    /// Both buffers can return at least 1 KiB. Only the second reaches 25% unused capacity.
+    check_reservation(6 * kib + 1, 8 * kib, 8 * kib);
+    check_reservation(6 * kib, 8 * kib, 6 * kib);
+
+    check_reservation(4095, 4096, 4096);
+    check_reservation(600 * kib, mib, 600 * kib);
+}
+
 TEST(CASInlineCandidateMemory, LastAvailableByteCanBeReservedAndReused)
 {
     using namespace DB;

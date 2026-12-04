@@ -1,6 +1,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasInlineCandidateWriteBuffer.h>
 
 #include <Common/ProfileEvents.h>
+#include <base/unit.h>
 
 #include <algorithm>
 #include <cstring>
@@ -49,24 +50,39 @@ bool InlineCandidatePayload::trySetCapacity(size_t new_capacity)
         budget->release(new_capacity);
         throw;
     }
+
     if (length)
         std::memcpy(replacement.get(), buffer.get(), length);
+
     buffer = std::move(replacement);
     budget->release(capacity);
     capacity = new_capacity;
+
     return true;
+}
+
+void InlineCandidatePayload::tryShrinkToFit()
+{
+    constexpr size_t min_bytes_to_reclaim = 1_KiB;
+    constexpr size_t max_bytes_to_copy_per_byte_reclaimed = 3;
+
+    /// Skip the extra allocation for small savings. A 3:1 copy limit requires at least 25% unused capacity.
+    /// Keep the current allocation if the budget cannot also accommodate the compact copy.
+    const size_t unused_capacity = capacity - length;
+    if (unused_capacity >= min_bytes_to_reclaim && length <= max_bytes_to_copy_per_byte_reclaimed * unused_capacity)
+        trySetCapacity(length);
 }
 
 InlineCandidateWriteBuffer::InlineCandidateWriteBuffer(
     String path_, size_t buf_size, size_t max_inline_bytes_, std::shared_ptr<InlineWriteMemoryBudget> budget,
-    CreateLocalWriter create_local_writer_, OnInline on_inline_)
+    CreateLocalStagingWriter create_local_staging_writer_, OnInMemoryPayloadFinalized on_in_memory_payload_finalized_)
     : WriteBufferFromFileBase(0, nullptr, 0)
     , path(std::move(path_))
     , transfer_size(std::clamp<size_t>(buf_size, 1, 65536))
     , max_inline_bytes(max_inline_bytes_)
-    , create_local_writer(std::move(create_local_writer_))
-    , on_inline(std::move(on_inline_))
-    , payload(std::make_shared<InlineCandidatePayload>(std::move(budget)))
+    , create_local_staging_writer(std::move(create_local_staging_writer_))
+    , on_in_memory_payload_finalized(std::move(on_in_memory_payload_finalized_))
+    , in_memory_payload(std::make_shared<InlineCandidatePayload>(std::move(budget)))
 {
     /// The caller can write directly into a payload array, so there is no separate uncharged inline I/O buffer.
     padded = false;
@@ -80,80 +96,83 @@ InlineCandidateWriteBuffer::~InlineCandidateWriteBuffer()
 
 void InlineCandidateWriteBuffer::nextImpl()
 {
-    if (local)
+    if (local_staging_writer)
     {
-        local->write(working_buffer.begin(), offset());
+        local_staging_writer->write(working_buffer.begin(), offset());
         return;
     }
 
-    if (working_buffer.begin() == &overflow_byte)
+    /// `length` excludes the bytes pending in this flush. When it already equals `capacity`
+    /// (including zero at construction), the active write range is `overflow_byte`.
+    /// `WriteBuffer::next` skips empty flushes, so that byte has been written.
+    if (in_memory_payload->length == in_memory_payload->capacity)
     {
-        const size_t needed = payload->length + 1;
+        const size_t needed = in_memory_payload->length + 1;
         const size_t target = finishing ? needed
-            : std::min(max_inline_bytes, payload->capacity ? 2 * payload->capacity : std::min<size_t>(transfer_size, 4096));
-        if (needed > max_inline_bytes || !payload->trySetCapacity(std::max(needed, target)))
+            : std::min(max_inline_bytes, in_memory_payload->capacity ? 2 * in_memory_payload->capacity : std::min<size_t>(transfer_size, 4096));
+
+        if (needed > max_inline_bytes || !in_memory_payload->trySetCapacity(std::max(needed, target)))
         {
-            local = create_local_writer();
-            const auto prefix = payload->view();
+            local_staging_writer = create_local_staging_writer();
+            const auto prefix = in_memory_payload->view();
             if (!prefix.empty())
-                local->write(prefix.data(), prefix.size());
-            local->write(overflow_byte);
-            payload.reset();
+                local_staging_writer->write(prefix.data(), prefix.size());
+            local_staging_writer->write(overflow_byte);
+            in_memory_payload.reset();
             resize(transfer_size);
             if (needed <= max_inline_bytes)
                 ProfileEvents::increment(ProfileEvents::CASInlineWriteMemoryBudgetSpills);
             return;
         }
-        payload->buffer[payload->length++] = overflow_byte;
+        in_memory_payload->buffer[in_memory_payload->length++] = overflow_byte;
     }
     else
     {
-        payload->length += offset();
+        in_memory_payload->length += offset();
     }
 
-    if (payload->length == payload->capacity)
+    if (in_memory_payload->length == in_memory_payload->capacity)
         set(&overflow_byte, 1);
     else
-        set(payload->buffer.get() + payload->length, payload->capacity - payload->length);
+        set(in_memory_payload->buffer.get() + in_memory_payload->length, in_memory_payload->capacity - in_memory_payload->length);
 }
 
 void InlineCandidateWriteBuffer::preFinalize()
 {
     finishing = true;
     next();
-    if (local)
-        local->preFinalize();
+    if (local_staging_writer)
+        local_staging_writer->preFinalize();
 }
 
 void InlineCandidateWriteBuffer::finalizeImpl()
 {
     finishing = true;
     next();
-    if (local)
+    if (local_staging_writer)
     {
-        local->finalize();
+        local_staging_writer->finalize();
         return;
     }
 
     set(&overflow_byte, 1);
-    /// Keep the current allocation if the budget cannot also accommodate a compact copy.
-    payload->trySetCapacity(payload->length);
-    on_inline(std::move(payload));
+    in_memory_payload->tryShrinkToFit();
+    on_in_memory_payload_finalized(std::move(in_memory_payload));
 }
 
 void InlineCandidateWriteBuffer::cancelImpl() noexcept
 {
     set(&overflow_byte, 1);
-    payload.reset();
-    if (local)
-        local->cancel();
+    in_memory_payload.reset();
+    if (local_staging_writer)
+        local_staging_writer->cancel();
 }
 
 void InlineCandidateWriteBuffer::sync()
 {
     next();
-    if (local)
-        local->sync();
+    if (local_staging_writer)
+        local_staging_writer->sync();
 }
 
 }

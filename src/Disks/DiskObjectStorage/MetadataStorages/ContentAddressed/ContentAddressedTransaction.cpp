@@ -246,7 +246,7 @@ void tryRemoveStagingObject(const ObjectStoragePtr & storage, const String & sta
 }
 }
 
-ContentAddressedTransaction::StagedPartFile::~StagedPartFile()
+ContentAddressedTransaction::StagedPartFilePayload::~StagedPartFilePayload()
 {
     if (!registered || in_memory_payload)
         return;
@@ -262,13 +262,13 @@ ContentAddressedTransaction::StagedPartFile::~StagedPartFile()
 void ContentAddressedTransaction::releaseStagedFiles() noexcept
 {
     for (auto & [key, st] : parts)
-        st.staged_part_files_by_path.clear();
+        st.staged_payloads_by_path.clear();
 }
 
-ContentAddressedTransaction::StagedPartFilePtr ContentAddressedTransaction::stagedFileOf(const PartStaging & st, const String & path)
+ContentAddressedTransaction::StagedPartFilePayloadPtr ContentAddressedTransaction::findStagedPayload(const PartStaging & st, const String & path)
 {
-    const auto it = st.staged_part_files_by_path.find(path);
-    return it == st.staged_part_files_by_path.end() ? nullptr : it->second;
+    const auto it = st.staged_payloads_by_path.find(path);
+    return it == st.staged_payloads_by_path.end() ? nullptr : it->second;
 }
 
 namespace
@@ -304,19 +304,19 @@ void ContentAddressedTransaction::putCopiedInlineEntry(PartStaging & part_stagin
 
     replaceManifestEntry(part_staging.entries, std::move(entry), [&](const String & path)
     {
-        part_staging.staged_part_files_by_path.erase(path);
+        part_staging.staged_payloads_by_path.erase(path);
         part_staging.borrowed_blob_sources_by_path.erase(path);
     });
 }
 
-void ContentAddressedTransaction::putEntryWithStagedFile(
-    PartStaging & part_staging, Cas::ManifestEntry && entry, StagedPartFilePtr staged_file)
+void ContentAddressedTransaction::putEntryWithStagedPayload(
+    PartStaging & part_staging, Cas::ManifestEntry && entry, StagedPartFilePayloadPtr staged_payload)
 {
-    chassert(staged_file);
+    chassert(staged_payload);
 
     replaceManifestEntry(part_staging.entries, std::move(entry), [&](const String & path)
     {
-        part_staging.staged_part_files_by_path.insert_or_assign(path, std::move(staged_file));
+        part_staging.staged_payloads_by_path.insert_or_assign(path, std::move(staged_payload));
         part_staging.borrowed_blob_sources_by_path.erase(path);
     });
 }
@@ -330,18 +330,18 @@ void ContentAddressedTransaction::putBorrowedBlobEntry(
     replaceManifestEntry(part_staging.entries, std::move(entry), [&](const String & path)
     {
         part_staging.borrowed_blob_sources_by_path.insert_or_assign(path, std::move(borrowed_blob_source));
-        part_staging.staged_part_files_by_path.erase(path);
+        part_staging.staged_payloads_by_path.erase(path);
     });
 }
 
 void ContentAddressedTransaction::putEntryForHardLinkOrMove(
-    PartStaging & part_staging, Cas::ManifestEntry && entry, std::shared_ptr<Cas::CopySource> borrowed_blob_source, StagedPartFilePtr staged_file)
+    PartStaging & part_staging, Cas::ManifestEntry && entry, std::shared_ptr<Cas::CopySource> borrowed_blob_source, StagedPartFilePayloadPtr staged_payload)
 {
-    chassert(!(borrowed_blob_source && staged_file));
+    chassert(!(borrowed_blob_source && staged_payload));
 
-    if (staged_file)
+    if (staged_payload)
     {
-        putEntryWithStagedFile(part_staging, std::move(entry), std::move(staged_file));
+        putEntryWithStagedPayload(part_staging, std::move(entry), std::move(staged_payload));
         return;
     }
 
@@ -364,19 +364,19 @@ void ContentAddressedTransaction::eraseEntry(PartStaging & st, const std::string
 {
     std::erase_if(st.entries, [&](const Cas::ManifestEntry & e) { return e.path == path; });
     st.borrowed_blob_sources_by_path.erase(path);
-    st.staged_part_files_by_path.erase(path);
+    st.staged_payloads_by_path.erase(path);
 }
 
 void ContentAddressedTransaction::rekeyEntry(PartStaging & st, Cas::ManifestEntry & entry, std::string new_path)
 {
-    auto file = stagedFileOf(st, entry.path);
+    auto staged_payload = findStagedPayload(st, entry.path);
     auto source = copySourceOf(st, entry.path);
-    if (file)
-        st.staged_part_files_by_path.emplace(new_path, std::move(file));
+    if (staged_payload)
+        st.staged_payloads_by_path.emplace(new_path, std::move(staged_payload));
     if (source)
         st.borrowed_blob_sources_by_path.emplace(new_path, std::move(source));
     st.borrowed_blob_sources_by_path.erase(entry.path);
-    st.staged_part_files_by_path.erase(entry.path);
+    st.staged_payloads_by_path.erase(entry.path);
     entry.path = std::move(new_path);
 }
 
@@ -384,7 +384,7 @@ void ContentAddressedTransaction::clearEntries(PartStaging & st)
 {
     st.entries.clear();
     st.borrowed_blob_sources_by_path.clear();
-    st.staged_part_files_by_path.clear();
+    st.staged_payloads_by_path.clear();
     st.has_finalized_file_write = false;
 }
 
@@ -513,13 +513,13 @@ void ContentAddressedTransaction::convertBlobEntryToInline(
 {
     chassert(entry.placement == Cas::EntryPlacement::Blob);
 
-    const auto & staged_file = part_staging.staged_part_files_by_path.at(entry.path);
+    const auto & staged_payload = part_staging.staged_payloads_by_path.at(entry.path);
 
-    if (staged_file->in_memory_payload)
-        entry.inline_bytes.assign(staged_file->in_memory_payload->view());
+    if (staged_payload->in_memory_payload)
+        entry.inline_bytes.assign(staged_payload->in_memory_payload->view());
     else
     {
-        auto input = openStagedPayload(staged_file, entry.blob_size, pool);
+        auto input = openStagedPayload(staged_payload, entry.blob_size, pool);
         String bytes(entry.blob_size, '\0');
 
         input->readStrict(bytes.data(), bytes.size());
@@ -532,7 +532,7 @@ void ContentAddressedTransaction::convertBlobEntryToInline(
     entry.placement = Cas::EntryPlacement::Inline;
     entry.blob_size = 0;
     /// The entry now owns its bytes. Hardlinks and open readers retain their own references to the staging source.
-    part_staging.staged_part_files_by_path.erase(entry.path);
+    part_staging.staged_payloads_by_path.erase(entry.path);
 }
 
 std::vector<Cas::BlobUploadRequest> ContentAddressedTransaction::applyManifestInlineBudget(
@@ -544,8 +544,8 @@ std::vector<Cas::BlobUploadRequest> ContentAddressedTransaction::applyManifestIn
 
     for (auto & entry : part_staging.entries)
     {
-        const auto staged_file = stagedFileOf(part_staging, entry.path);
-        if (entry.placement == Cas::EntryPlacement::Inline || (staged_file && staged_file->allow_inline_by_name && entry.blob_size <= Cas::kMaxManifestInlineEntryBytes))
+        const auto staged_payload = findStagedPayload(part_staging, entry.path);
+        if (entry.placement == Cas::EntryPlacement::Inline || (staged_payload && staged_payload->allow_inline_by_name && entry.blob_size <= Cas::kMaxManifestInlineEntryBytes))
         {
             inline_placement_candidates.push_back(&entry);
             inline_bytes_with_candidates += entry.size();
@@ -596,17 +596,17 @@ Cas::ManifestId ContentAddressedTransaction::precommitAndUpload(
     return id;
 }
 
-std::unique_ptr<ReadBuffer> ContentAddressedTransaction::openStagedPayload(const StagedPartFilePtr & file, uint64_t size, const Cas::PoolPtr & pool)
+std::unique_ptr<ReadBuffer> ContentAddressedTransaction::openStagedPayload(const StagedPartFilePayloadPtr & staged_payload, uint64_t size, const Cas::PoolPtr & pool)
 {
-    if (file->in_memory_payload)
-        return std::make_unique<ReaderWithStagedPayload<ReadBufferFromMemory>>(file, file->in_memory_payload->view());
-    if (!file->remote_storage)
-        return Cas::openLocalStagedBlobPayload(file->staging_path, size);
+    if (staged_payload->in_memory_payload)
+        return std::make_unique<ReaderWithStagedPayload<ReadBufferFromMemory>>(staged_payload, staged_payload->in_memory_payload->view());
+    if (!staged_payload->remote_storage)
+        return Cas::openLocalStagedBlobPayload(staged_payload->staging_path, size);
 
     auto op = pool->mountRequests().admit();
-    auto staged = op.stream(file->pool_staging_key, Cas::Retry::standard());
+    auto staged = op.stream(staged_payload->pool_staging_key, Cas::Retry::standard());
     if (!staged)
-        throw Exception(ErrorCodes::FILE_DOESNT_EXIST, "CAS staging object {} disappeared before publication", file->staging_path);
+        throw Exception(ErrorCodes::FILE_DOESNT_EXIST, "CAS staging object {} disappeared before publication", staged_payload->staging_path);
 
     const auto header_len = pool->poolMeta().blob_header_len;
     String header(header_len, '\0');
@@ -614,18 +614,18 @@ std::unique_ptr<ReadBuffer> ContentAddressedTransaction::openStagedPayload(const
     const auto decoded = Cas::decodeEnvelopeHeader(header, header_len + size, Cas::ObjectKind::Blob);
 
     if (decoded.header_len != header_len)
-        throw Exception(ErrorCodes::CORRUPTED_DATA, "Unexpected envelope length {} in staging object {}", decoded.header_len, file->staging_path);
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "Unexpected envelope length {} in staging object {}", decoded.header_len, staged_payload->staging_path);
     return staged;
 }
 
-Cas::BlobSource ContentAddressedTransaction::stagedUploadSource(const StagedPartFilePtr & file, uint64_t size) const
+Cas::BlobSource ContentAddressedTransaction::stagedUploadSource(const StagedPartFilePayloadPtr & staged_payload, uint64_t size) const
 {
     return {
         .size = size,
-        .open = [pool = metadata_storage.store(), file, size] { return openStagedPayload(file, size, pool); },
-        .server_side_copy_from = file->remote_storage ? std::optional(file->staging_path) : std::nullopt,
-        .publication_attempted = std::shared_ptr<std::atomic<bool>>(file, &file->publication_attempted),
-        .remote_throttler = file->remote_throttler,
+        .open = [pool = metadata_storage.store(), staged_payload, size] { return openStagedPayload(staged_payload, size, pool); },
+        .server_side_copy_from = staged_payload->remote_storage ? std::optional(staged_payload->staging_path) : std::nullopt,
+        .publication_attempted = std::shared_ptr<std::atomic<bool>>(staged_payload, &staged_payload->publication_attempted),
+        .remote_throttler = staged_payload->remote_throttler,
     };
 }
 
@@ -635,8 +635,8 @@ void ContentAddressedTransaction::appendStagedBlobUploads(const PartStaging & st
     {
         if (entry.placement != Cas::EntryPlacement::Blob)
             continue;
-        if (auto file = stagedFileOf(st, entry.path))
-            blob_upload_requests.push_back({entry.ref, stagedUploadSource(file, entry.blob_size), entry.blob_size});
+        if (auto staged_payload = findStagedPayload(st, entry.path))
+            blob_upload_requests.push_back({entry.ref, stagedUploadSource(staged_payload, entry.blob_size), entry.blob_size});
     }
 }
 
@@ -948,9 +948,9 @@ std::optional<StoredObjects> ContentAddressedTransaction::tryGetInFlightStorageO
         {
             /// A pending blob has not been uploaded yet — its storage object does not exist in
             /// the pool. Return empty so the caller reads the private staging file through tryReadFileInFlight.
-            if (auto file = stagedFileOf(it->second, entry->path))
+            if (auto staged_payload = findStagedPayload(it->second, entry->path))
             {
-                if (file->allow_inline_by_name && entry->blob_size <= Cas::kMaxManifestInlineEntryBytes)
+                if (staged_payload->allow_inline_by_name && entry->blob_size <= Cas::kMaxManifestInlineEntryBytes)
                     return StoredObjects{StoredObject("", path, entry->blob_size)};
                 return {};
             }
@@ -982,19 +982,19 @@ std::unique_ptr<ReadBufferFromFileBase> ContentAddressedTransaction::tryReadFile
             return std::make_unique<ReadBufferFromOwnMemoryFile>(path, entry->inline_bytes);
         if (entry->placement == Cas::EntryPlacement::Blob)
         {
-            if (auto file = stagedFileOf(it->second, entry->path))
+            if (auto staged_payload = findStagedPayload(it->second, entry->path))
             {
-                if (file->in_memory_payload)
+                if (staged_payload->in_memory_payload)
                     return std::make_unique<ReaderWithStagedPayload<ReadBufferFromMemoryFileBase>>(
-                        file, /*owns_memory=*/false, path, file->in_memory_payload->view());
-                if (file->remote_storage)
+                        staged_payload, /*owns_memory=*/false, path, staged_payload->in_memory_payload->view());
+                if (staged_payload->remote_storage)
                 {
                     const auto offset = metadata_storage.store()->poolMeta().blob_header_len;
                     const auto end = offset + entry->blob_size;
-                    auto input = file->remote_storage->readObject(StoredObject(file->staging_path, path, end), settings);
-                    return std::make_unique<ReaderWithStagedPayload<ReadBufferFromFileView>>(file, std::move(input), path, offset, end);
+                    auto input = staged_payload->remote_storage->readObject(StoredObject(staged_payload->staging_path, path, end), settings);
+                    return std::make_unique<ReaderWithStagedPayload<ReadBufferFromFileView>>(staged_payload, std::move(input), path, offset, end);
                 }
-                return std::make_unique<ReaderWithStagedPayload<ReadBufferFromFile>>(file, file->staging_path);
+                return std::make_unique<ReaderWithStagedPayload<ReadBufferFromFile>>(staged_payload, staged_payload->staging_path);
             }
             return metadata_storage.readBlobPayload(metadata_storage.store()->locate(*entry), path, settings);
         }
@@ -1073,7 +1073,7 @@ void ContentAddressedTransaction::createMetadataFile(const std::string &, const 
 }
 
 void ContentAddressedTransaction::registerFinalizedPartFile(
-    const ContentAddressedMetadataStorage::Route & route, const Cas::BlobRef & ref, size_t size, const std::shared_ptr<StagedPartFile> & staged_file)
+    const ContentAddressedMetadataStorage::Route & route, const Cas::BlobRef & ref, size_t size, const std::shared_ptr<StagedPartFilePayload> & staged_payload)
 {
     std::lock_guard lock(file_registration_mutex);
     auto & part_staging = stagingFor(route);
@@ -1081,19 +1081,22 @@ void ContentAddressedTransaction::registerFinalizedPartFile(
     buildFor(route, part_staging);
 
     SCOPE_EXIT({
-        if (!had_build && !staged_file->registered)
+        if (!had_build && !staged_payload->registered)
             part_staging.build.reset();
     });
 
     if (std::exchange(fail_next_file_registration, false))
         throw Exception(ErrorCodes::ABORTED, "Injected failure registering staged file {}", route.file);
 
-    staged_file->allow_inline_by_name = !Cas::partFileMustStayBlob(route.file);
+    staged_payload->allow_inline_by_name = !Cas::partFileMustStayBlob(route.file);
 
+    /// The `Blob` form records the hash and size while `staged_payload` owns the bytes, even when they are in RAM.
+    /// During `commit`, `applyManifestInlineBudget` converts eligible entries to `Inline` if they fit the manifest's
+    /// inline budget. The remaining entries keep their `Blob` placement.
     Cas::ManifestEntry entry{.path = route.file, .placement = Cas::EntryPlacement::Blob, .ref = ref, .blob_size = size, .inline_bytes = {}};
-    putEntryWithStagedFile(part_staging, std::move(entry), staged_file);
+    putEntryWithStagedPayload(part_staging, std::move(entry), staged_payload);
 
-    staged_file->registered = true;
+    staged_payload->registered = true;
     part_staging.has_finalized_file_write = true;
 }
 
@@ -1106,13 +1109,13 @@ void ContentAddressedTransaction::stageBlobPartFile(
     /// has already finalized the object, so this callback cleans it up on failure.
     try
     {
-        auto staged_file = std::make_shared<StagedPartFile>();
-        staged_file->staging_path = staging_key;
-        staged_file->remote_storage = remote_storage;
-        staged_file->pool_staging_key = pool_staging_key;
-        staged_file->remote_throttler = std::move(remote_throttler);
+        auto staged_payload = std::make_shared<StagedPartFilePayload>();
+        staged_payload->staging_path = staging_key;
+        staged_payload->remote_storage = remote_storage;
+        staged_payload->pool_staging_key = pool_staging_key;
+        staged_payload->remote_throttler = std::move(remote_throttler);
 
-        registerFinalizedPartFile(route, ref, size, staged_file);
+        registerFinalizedPartFile(route, ref, size, staged_payload);
     }
     catch (...)
     {
@@ -1351,11 +1354,12 @@ std::unique_ptr<WriteBufferFromFileBase> ContentAddressedTransaction::writeFile(
         {
             const auto bytes = payload->view();
             const auto ref = Cas::poolContentHash(hash_algo, bytes);
-            auto file = std::make_shared<StagedPartFile>();
-            file->in_memory_payload = std::move(payload);
-            file->remote_throttler = throttler;
 
-            registerFinalizedPartFile(route, ref, bytes.size(), file);
+            auto staged_payload = std::make_shared<StagedPartFilePayload>();
+            staged_payload->in_memory_payload = std::move(payload);
+            staged_payload->remote_throttler = throttler;
+
+            registerFinalizedPartFile(route, ref, bytes.size(), staged_payload);
         });
 }
 
@@ -1556,14 +1560,14 @@ void ContentAddressedTransaction::createHardLink(const std::string & path_from, 
         if (it != src_st->entries.end())
         {
             entry = *it;
-            auto file = stagedFileOf(*src_st, src->file);
+            auto staged_payload = findStagedPayload(*src_st, src->file);
             auto source = copySourceOf(*src_st, src->file);
             auto & build = buildFor(*dst, dst_st);
-            if (!file)
+            if (!staged_payload)
                 build.adoptEvidence(entry);
             entry.path = dst->file;
 
-            putEntryForHardLinkOrMove(dst_st, std::move(entry), std::move(source), std::move(file));
+            putEntryForHardLinkOrMove(dst_st, std::move(entry), std::move(source), std::move(staged_payload));
             return;
         }
     }
@@ -1755,8 +1759,8 @@ void ContentAddressedTransaction::moveDirectory(const std::string & path_from, c
                     const bool source_is_blob = entry.placement == Cas::EntryPlacement::Blob;
                     const auto & blob = source_is_blob ? entry : *existing;
                     const auto & inlined = source_is_blob ? *existing : entry;
-                    const auto staged = stagedFileOf(source_is_blob ? src_st : dst_st, blob.path);
-                    if (staged && staged->allow_inline_by_name && blob.blob_size <= Cas::kMaxManifestInlineEntryBytes
+                    const auto staged_payload = findStagedPayload(source_is_blob ? src_st : dst_st, blob.path);
+                    if (staged_payload && staged_payload->allow_inline_by_name && blob.blob_size <= Cas::kMaxManifestInlineEntryBytes
                         && Cas::poolContentHash(blob.ref.algo, inlined.inline_bytes) == blob.ref)
                         continue;
                 }
@@ -1768,8 +1772,8 @@ void ContentAddressedTransaction::moveDirectory(const std::string & path_from, c
             for (auto & entry : src_st.entries)
             {
                 auto source = copySourceOf(src_st, entry.path);
-                auto file = stagedFileOf(src_st, entry.path);
-                putEntryForHardLinkOrMove(dst_st, std::move(entry), std::move(source), std::move(file));
+                auto staged_payload = findStagedPayload(src_st, entry.path);
+                putEntryForHardLinkOrMove(dst_st, std::move(entry), std::move(source), std::move(staged_payload));
             }
             /// Carry any staged removal marks forward too — a re-key of the
             /// staging key must not silently drop them.
@@ -1787,7 +1791,7 @@ void ContentAddressedTransaction::moveDirectory(const std::string & path_from, c
                 /// time is unnecessary - entries staged via putBlob/adopt carry deps in the SOURCE
                 /// build... merge conservatively by abandoning nothing and re-observing):
                 for (const auto & entry : dst_st.entries)
-                    if (entry.placement == Cas::EntryPlacement::Blob && !stagedFileOf(dst_st, entry.path))
+                    if (entry.placement == Cas::EntryPlacement::Blob && !findStagedPayload(dst_st, entry.path))
                         dst_st.build->adoptEvidence(entry);
                 src_st.build->abandon();
             }
@@ -1956,17 +1960,17 @@ void ContentAddressedTransaction::moveFile(const std::string & path_from, const 
             return;
         auto entry = *it;
         auto source = copySourceOf(src_st, src->file);
-        auto file = stagedFileOf(src_st, src->file);
+        auto staged_payload = findStagedPayload(src_st, src->file);
         if (&src_st != &dst_st)
         {
             auto & build = buildFor(*dst, dst_st);
-            if (!file)
+            if (!staged_payload)
                 build.adoptEvidence(entry);
         }
         entry.path = dst->file;
         markVacatedInBase(*src, src_st, {src->file});
 
-        putEntryForHardLinkOrMove(dst_st, std::move(entry), std::move(source), std::move(file));
+        putEntryForHardLinkOrMove(dst_st, std::move(entry), std::move(source), std::move(staged_payload));
         eraseEntry(src_st, src->file);
         return;
     }
