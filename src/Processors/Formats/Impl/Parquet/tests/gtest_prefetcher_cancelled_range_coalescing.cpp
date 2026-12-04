@@ -180,4 +180,44 @@ TEST(ParquetPrefetcher, ManyOverlappingRangesDoNotExhaustTheStack)
     EXPECT_EQ(reads[0], (std::pair<size_t, size_t>{9 * MiB + MiB / 2, MiB}));
 }
 
+/// Many small contiguous ranges inside one guard window: the walk over them to the left is as long as the number of
+/// them, and it is not a nested decision, so it must not turn the cut off. The task is cut at the boundary.
+TEST(ParquetPrefetcher, ManyTinyContiguousRangesAreCutAtBoundary)
+{
+    const size_t chunk = 250;
+    const size_t before_count = (MiB + chunk - 1) / chunk + 2;
+    const size_t after_count = 100;
+
+    ReadOptions options;
+    options.min_bytes_for_seek = 4 * MiB;
+    options.bytes_per_read_task = 16 * MiB;
+    options.format.parquet.read_alignment_bytes = 10 * MiB;
+    options.format.parquet.read_alignment_min_bytes = 1 * MiB;
+
+    RecordingFile file(20 * MiB);
+    MemoryUsageDiff diff(ReadStage::ColumnData);
+    const size_t start = 10 * MiB - before_count * chunk;
+    {
+        Prefetcher prefetcher;
+        prefetcher.init(&file, options, /*parser_shared_resources_=*/ nullptr);
+
+        std::vector<PrefetchHandle> handles;
+        for (size_t i = 0; i < before_count + after_count; ++i)
+            handles.push_back(prefetcher.registerRange(start + i * chunk, chunk, /*likely_to_be_used=*/ true));
+        prefetcher.finalizeRanges();
+
+        prefetcher.startPrefetch({&handles[0]}, &diff);
+        EXPECT_EQ(prefetcher.getRangeData(handles[0]).size(), chunk);
+
+        for (auto & handle : handles)
+            handle.reset(&diff);
+    }
+    diff.finalized = true;
+
+    const auto reads = file.getReads();
+    ASSERT_EQ(reads.size(), 1u);
+    EXPECT_EQ(reads[0].first, start);
+    EXPECT_EQ(reads[0].first + reads[0].second, 10 * MiB);
+}
+
 #endif

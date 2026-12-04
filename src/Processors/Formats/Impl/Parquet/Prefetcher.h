@@ -235,17 +235,20 @@ private:
         size_t start;
         size_t end;
     };
-    /// Limits of one top-level decision of the read alignment (see pickRangesAndCreateTaskIfNotExists). The walks and
-    /// the decisions they need call each other, so the nesting is bounded by `max_depth`, and the number of steps of
-    /// all the walks of one decision by `max_steps`. When a limit is reached, the decision is abandoned and the task is
-    /// not cut at that boundary, so the read stays merged, as when the guard holds a merge. Without the limits, ranges
-    /// that overlap a lot make the recursion as deep as their number, and the walks as long.
+    /// Limits of the read alignment decisions of one pickRangesAndCreateTaskIfNotExists. The walks and the decisions
+    /// they need call each other, so the nesting is bounded by `max_depth`. The steps of all the walks of the pick are
+    /// bounded by `steps_per_range` times the number of ranges of the file: a walk over a guard window of small ranges
+    /// takes a step per range, so this is not a fixed count of steps. When a limit is reached, the pick stops making
+    /// cuts, so the read stays merged, as when the guard holds a merge. Without the limits, ranges that overlap a lot
+    /// make the recursion as deep as their number, and the walks as long.
     struct AlignmentWalkBudget
     {
-        static constexpr size_t max_steps = 4096;
+        static constexpr size_t steps_per_range = 16;
         static constexpr size_t max_depth = 64;
 
-        size_t steps_left = max_steps;
+        explicit AlignmentWalkBudget(size_t ranges_count) : steps_left(steps_per_range * ranges_count) {}
+
+        size_t steps_left;
         size_t depth = 0;
         bool exhausted = false;
     };

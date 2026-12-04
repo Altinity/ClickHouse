@@ -523,7 +523,9 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
     bool part_boundary_constrained = false;
     bool skipped_small = false;
     AlignmentDecisions alignment_decisions;
-    AlignmentWalkBudget alignment_budget;
+    /// Shared by the decisions of this pick, see AlignmentWalkBudget.
+    AlignmentWalkBudget alignment_budget(ranges.size());
+    bool walk_limited = false;
     /// Taken before the scans change start_offset and end_offset.
     const AlignmentInitialRange alignment_initial{range_idx, start_offset, end_offset};
 
@@ -531,14 +533,18 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
     {
         if (!alignment_active)
             return false;
-        /// Each decision has its own limits. An abandoned decision does not cut, as when the guard holds.
-        alignment_budget = AlignmentWalkBudget{};
+        /// Once the budget is exhausted, the pick does not cut any more, as when the guard holds.
+        if (alignment_budget.exhausted)
+        {
+            walk_limited = true;
+            return false;
+        }
         const bool cut = shouldCutForAlignment(
             ranges, alignment_initial, earlier_idx, earlier_start, earlier_end, later_start, later_end,
             &skipped_small, alignment_decisions, alignment_budget);
         if (alignment_budget.exhausted)
         {
-            ProfileEvents::increment(ProfileEvents::ParquetPrefetcherAlignmentWalkLimited);
+            walk_limited = true;
             return false;
         }
         if (!cut)
@@ -634,6 +640,8 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
         ProfileEvents::increment(ProfileEvents::ParquetPrefetcherPartAlignedTasks);
     if (skipped_small)
         ProfileEvents::increment(ProfileEvents::ParquetPrefetcherAlignmentSkippedSmall);
+    if (walk_limited)
+        ProfileEvents::increment(ProfileEvents::ParquetPrefetcherAlignmentWalkLimited);
 
     /// Create task.
     Task & task = tasks.emplace_back();
