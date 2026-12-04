@@ -270,6 +270,73 @@ TEST(ParquetPrefetcher, CancelledNonIncidentalRangeStopsAlignmentWalk)
     EXPECT_EQ(reads[0], (std::pair<size_t, size_t>{9400, 700}));
 }
 
+/// A split short range whose subrange starts after the neighbour that sorts after it: the neighbour `[8000, 9000)` starts
+/// before the subrange `[12000, 13000)`. The joint span `[8000, 13000)` crosses the multiple 10000, although neither
+/// requested range does. With no minimum the cut is made, so the subrange is read alone.
+TEST(ParquetPrefetcher, SplitSubrangeAfterNeighbourCutsAtBoundary)
+{
+    ReadOptions options;
+    options.min_bytes_for_seek = 20000;
+    options.bytes_per_read_task = 100000;
+    options.format.parquet.read_alignment_bytes = 10000;
+    options.format.parquet.read_alignment_min_bytes = 0;
+
+    RecordingFile file(20000);
+    MemoryUsageDiff diff(ReadStage::ColumnData);
+    {
+        Prefetcher prefetcher;
+        prefetcher.init(&file, options, /*parser_shared_resources_=*/ nullptr);
+        PrefetchHandle parent = prefetcher.registerRange(5000, 10000, /*likely_to_be_used=*/ true);
+        PrefetchHandle neighbour = prefetcher.registerRange(8000, 1000, /*likely_to_be_used=*/ true);
+        prefetcher.finalizeRanges();
+
+        auto children = prefetcher.splitRange(std::move(parent), {{12000, 1000}}, /*likely_to_be_used=*/ false);
+        ASSERT_EQ(children.size(), 1u);
+        EXPECT_EQ(prefetcher.getRangeData(children[0]).size(), 1000u);
+
+        children[0].reset(&diff);
+        neighbour.reset(&diff);
+    }
+    diff.finalized = true;
+
+    const auto reads = file.getReads();
+    ASSERT_EQ(reads.size(), 1u);
+    EXPECT_EQ(reads[0], (std::pair<size_t, size_t>{12000, 1000}));
+}
+
+/// The same layout with a minimum of 1000. The guard cannot measure the part before the boundary for this pair, so it does
+/// not cut, and the read stays merged across the boundary. This keeps the guard from leaving a fragment below the minimum.
+TEST(ParquetPrefetcher, SplitSubrangeAfterNeighbourStaysMergedWithMinimum)
+{
+    ReadOptions options;
+    options.min_bytes_for_seek = 20000;
+    options.bytes_per_read_task = 100000;
+    options.format.parquet.read_alignment_bytes = 10000;
+    options.format.parquet.read_alignment_min_bytes = 1000;
+
+    RecordingFile file(20000);
+    MemoryUsageDiff diff(ReadStage::ColumnData);
+    {
+        Prefetcher prefetcher;
+        prefetcher.init(&file, options, /*parser_shared_resources_=*/ nullptr);
+        PrefetchHandle parent = prefetcher.registerRange(5000, 10000, /*likely_to_be_used=*/ true);
+        PrefetchHandle neighbour = prefetcher.registerRange(8000, 1000, /*likely_to_be_used=*/ true);
+        prefetcher.finalizeRanges();
+
+        auto children = prefetcher.splitRange(std::move(parent), {{12000, 1000}}, /*likely_to_be_used=*/ false);
+        ASSERT_EQ(children.size(), 1u);
+        EXPECT_EQ(prefetcher.getRangeData(children[0]).size(), 1000u);
+
+        children[0].reset(&diff);
+        neighbour.reset(&diff);
+    }
+    diff.finalized = true;
+
+    const auto reads = file.getReads();
+    ASSERT_EQ(reads.size(), 1u);
+    EXPECT_EQ(reads[0], (std::pair<size_t, size_t>{8000, 5000}));
+}
+
 /// The same layout, but `B` allows incidental reads. The scan skips the cancelled `B` and includes `A`. The piece that
 /// the cut would leave is `[8500, 9600)`, 1100 bytes before the boundary, which is at least the minimum, so the cut is
 /// made and the task is `A`, `C`. The walk must skip `B` here as well. This checks that the barriers of a cancelled

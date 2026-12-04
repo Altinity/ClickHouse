@@ -315,14 +315,17 @@ static size_t extentEnd(size_t start, size_t end)
 
 /// The joint span [earlier_start, joint_end) of a pair crosses a multiple of the stride iff its first and last
 /// bytes are in different windows of the grid. This includes the case when one of the ranges crosses the multiple
-/// on its own. Returns the last multiple of the stride inside the joint span (it is after earlier_start), or
+/// on its own. Returns the last multiple of the stride inside the joint span (it is after the start of the joint span), or
 /// nullopt if the span does not cross any.
 static std::optional<size_t> lastCrossedBoundary(
     size_t stride, size_t earlier_start, size_t earlier_end, size_t later_start, size_t later_end)
 {
+    /// The later range can start before the earlier one, when the earlier one is a split subrange that starts after
+    /// the neighbour (see AlignmentInitialRange), so the joint span starts at the smaller of the two starts.
+    const size_t joint_start = std::min(earlier_start, later_start);
     const size_t joint_end = std::max(extentEnd(earlier_start, earlier_end), extentEnd(later_start, later_end));
     const size_t last_window = (joint_end - 1) / stride;
-    if (earlier_start / stride == last_window)
+    if (joint_start / stride == last_window)
         return std::nullopt;
     return last_window * stride;
 }
@@ -339,6 +342,13 @@ bool Prefetcher::shouldCutForAlignment(
 
     if (read_alignment_min_bytes == 0)
         return true;
+
+    /// When the later range starts before the earlier one, the earlier one is a split subrange that starts after the
+    /// neighbour. The piece below is measured from the earlier range, and the neighbour is not in it, so the guard
+    /// cannot measure the part before the boundary here. The read is kept merged: the guard skips the cut, as it does
+    /// when the part is small, so a cut never leaves a fragment below the minimum.
+    if (later_start < earlier_start)
+        return false;
 
     /// Cutting leaves the piece of neighbouring ranges that ends with the earlier range as a separate read.
     /// The part of the piece that the guard measures is the part inside one window of the grid, up to the
