@@ -1128,9 +1128,14 @@ std::optional<ObjectMetadata> S3ObjectStorage::tryGetObjectMetadataImpl(
     /// `getObjectMetadataImpl`, so it updates the cache the same way. Otherwise a read that looks at the
     /// object here first (the schema cache lookup, `s3_ignore_file_doesnt_exist`) and then takes the stale
     /// hit from the cache fails on the changed ETag, or sends the HEAD twice.
+    ///
+    /// A `NativeConditional` request is left out. On GCS the response adapter replaces its ETag with the
+    /// generation number, which `If-Match` of an ordinary read would reject with 412 and the response ETag
+    /// check would reject as a changed object. The cache holds ordinary ETags only, and a generation cannot be
+    /// compared with one, so the observation of an existing object neither stores an identity nor invalidates one.
     ObjectStorageIdentityCachePtr identity_cache;
     ObjectStorageIdentityCache::Read identity_read;
-    if (!with_tags)
+    if (!with_tags && request_mode == ObjectStorageRequestMode::Default)
     {
         if (auto global_context = Context::getGlobalContextInstance())
             identity_cache = global_context->getObjectStorageIdentityCache();
