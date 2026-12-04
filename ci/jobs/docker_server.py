@@ -10,7 +10,7 @@ import threading
 import traceback
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict,
 from urllib.parse import unquote, urlparse
 
 from ci.defs.job_configs import JobConfigs
@@ -354,7 +354,8 @@ def build_and_push_image(
                 version=version,
                 action_url=run_url,
                 sha=sha,
-                attest=push,
+                # NOTE (strtgbb): attestations not currently supported by our CI
+                attest=False,
             )
         )
         if not push:
