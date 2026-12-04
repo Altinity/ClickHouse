@@ -91,6 +91,7 @@ static struct InitFiu
     REGULAR(s3_read_inject_etag_mismatch) \
     PAUSEABLE_ONCE(object_storage_identity_cache_pause_before_store) \
     REGULAR(s3_head_omit_etag) \
+    REGULAR(object_storage_identity_cache_for_mutable_data) \
     REGULAR(azure_inject_forbidden_response) \
     ONCE(azure_inject_forbidden_response_once) \
     REGULAR(azure_inject_auth_failure_on_request) \

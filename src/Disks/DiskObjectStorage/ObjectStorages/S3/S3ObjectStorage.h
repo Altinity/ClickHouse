@@ -148,10 +148,9 @@ public:
     ObjectMetadata getObjectMetadata(const std::string & path, bool with_tags) const override;
 
     /// Declares that the objects behind this storage are never overwritten in place (a data lake writes a new object
-    /// for a change). Only then does `getObjectMetadata` use the identity cache for every query. Another storage
-    /// uses it only for a query that sets `object_storage_identity_cache_for_mutable_data`: for an object that an
-    /// external writer can overwrite, a hit makes the first read after the overwrite fail on the previous ETag.
-    /// Called once, before the storage is shared.
+    /// for a change). Only such a storage uses the identity cache. For an object that an external writer can
+    /// overwrite, a hit makes the first read after the overwrite fail on the previous ETag, and a HEAD per read
+    /// is what such a read costs without the cache. Called once, before the storage is shared.
     void markDataImmutable() { data_is_immutable = true; }
 
     ObjectMetadata getObjectMetadataIgnoringIdentityCache(const RelativePathWithMetadata & object, bool with_tags) const override
@@ -276,7 +275,7 @@ private:
     template <typename Fn>
     auto refreshAndRetryOnExpiredCredentials(Fn && fn) const;
 
-    /// Whether the identity cache may be used for this query: the storage holds immutable data, or the query asks for it.
+    /// Whether the identity cache may be used: only for a storage that holds immutable data.
     bool identityCacheAllowed() const;
 
     const S3::URI uri;

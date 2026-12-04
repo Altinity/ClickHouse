@@ -69,6 +69,7 @@ namespace DB::FailPoints
 {
     extern const char object_storage_force_refresh_callback_success[];
     extern const char object_storage_identity_cache_pause_before_store[];
+    extern const char object_storage_identity_cache_for_mutable_data[];
     extern const char s3_head_omit_etag[];
 }
 
@@ -124,7 +125,6 @@ namespace Setting
 {
     extern const SettingsBool s3_validate_request_settings;
     extern const SettingsBool s3_validate_etag_on_read;
-    extern const SettingsBool object_storage_identity_cache_for_mutable_data;
 }
 
 namespace S3RequestSetting
@@ -1183,9 +1183,10 @@ bool S3ObjectStorage::identityCacheAllowed() const
     if (data_is_immutable)
         return true;
 
-    /// A query that has no context (a background task) never uses the cache for mutable data.
-    const auto query_context = CurrentThread::tryGetQueryContext();
-    return query_context && query_context->getSettingsRef()[Setting::object_storage_identity_cache_for_mutable_data];
+    /// Lets the tests exercise the cache with the `s3` table function, which reads mutable objects.
+    fiu_do_on(FailPoints::object_storage_identity_cache_for_mutable_data, { return true; });
+
+    return false;
 }
 
 ObjectMetadata S3ObjectStorage::getObjectMetadata(const std::string & path, bool with_tags) const

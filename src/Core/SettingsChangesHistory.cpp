@@ -52,7 +52,6 @@ const VersionToSettingsChangesMap & getSettingsChangesHistory()
         });
         addSettingsChanges(settings_changes_history, "26.8.39.20001.altinityantalya",
         {
-            {"object_storage_identity_cache_for_mutable_data", false, false, "New setting to allow the object-storage identity cache for objects that can be overwritten in place. By default only the storages of data lakes use the cache."},
             {"export_merge_tree_part_check_destination_schema_staleness_ms", 0, 5000, "New setting: how stale the latest Iceberg destination metadata version may be when each part export task checks that the destination schema and partition spec did not change since the export was scheduled."},
             {"export_merge_tree_part_allow_lossy_cast", false, false, "The setting is obsolete. `EXPORT PART` and `EXPORT PARTITION` cast values the way `INSERT ... SELECT` does."},
         });
