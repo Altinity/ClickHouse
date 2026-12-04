@@ -14,7 +14,7 @@ TEST(Processors, ExecutingGraphManyInputPorts)
 {
     constexpr size_t num_sources = 200000;
 
-    Block header;
+    auto header = std::make_shared<const Block>();
     auto processors = std::make_shared<Processors>();
 
     auto resize = std::make_shared<ResizeProcessor>(header, num_sources, 1);
