@@ -229,4 +229,85 @@ TEST(ParquetPrefetcher, ManyTinyContiguousRangesAreCutAtBoundary)
     EXPECT_EQ(reads[0].first + reads[0].second, 10 * MiB);
 }
 
+/// Ranges in bytes, the same layout as in MiB with the stride 10, the minimum 1, the gap 0.5 and the task limit 2 (scaled by 1000):
+/// `A = [8500, 9000)` and `C = [9400, 9600)` are requested with `B = [8800, 9400)` cancelled between them, and `D = [9700, 10100)`
+/// follows `C` across the boundary at 10000. The scan to the left stops at `B`, because `B` does not allow incidental reads,
+/// so the cut between `C` and `D` leaves 200 bytes before the boundary, below the minimum. The alignment walk must stop at `B`
+/// as the scan does, and must not count `A` into the piece: then the guard does not cut, and `C` is read together with `D`.
+TEST(ParquetPrefetcher, CancelledNonIncidentalRangeStopsAlignmentWalk)
+{
+    ReadOptions options;
+    options.min_bytes_for_seek = 500;
+    options.bytes_per_read_task = 2000;
+    options.format.parquet.read_alignment_bytes = 10000;
+    options.format.parquet.read_alignment_min_bytes = 1000;
+
+    RecordingFile file(20000);
+    MemoryUsageDiff diff(ReadStage::ColumnData);
+    {
+        Prefetcher prefetcher;
+        prefetcher.init(&file, options, /*parser_shared_resources_=*/ nullptr);
+
+        PrefetchHandle a = prefetcher.registerRange(8500, 500, /*likely_to_be_used=*/ true);
+        PrefetchHandle b = prefetcher.registerRange(8800, 600, /*likely_to_be_used=*/ false);
+        PrefetchHandle c = prefetcher.registerRange(9400, 200, /*likely_to_be_used=*/ true);
+        PrefetchHandle d = prefetcher.registerRange(9700, 400, /*likely_to_be_used=*/ true);
+        prefetcher.finalizeRanges();
+        b.reset(&diff);
+
+        prefetcher.startPrefetch({&c}, &diff);
+        /// Waits for the task, which makes the read. The size is the requested range; the task is checked by the reads.
+        EXPECT_EQ(prefetcher.getRangeData(c).size(), 200u);
+
+        c.reset(&diff);
+        d.reset(&diff);
+        a.reset(&diff);
+    }
+    diff.finalized = true;
+
+    const auto reads = file.getReads();
+    ASSERT_EQ(reads.size(), 1u);
+    EXPECT_EQ(reads[0], (std::pair<size_t, size_t>{9400, 700}));
+}
+
+/// The same layout, but `B` allows incidental reads. The scan skips the cancelled `B` and includes `A`. The piece that
+/// the cut would leave is `[8500, 9600)`, 1100 bytes before the boundary, which is at least the minimum, so the cut is
+/// made and the task is `A`, `C`. The walk must skip `B` here as well. This checks that the barriers of a cancelled
+/// range do not stop the walk when they do not apply.
+TEST(ParquetPrefetcher, CancelledIncidentalRangeIsSkippedByAlignmentWalk)
+{
+    ReadOptions options;
+    options.min_bytes_for_seek = 500;
+    options.bytes_per_read_task = 2000;
+    options.format.parquet.read_alignment_bytes = 10000;
+    options.format.parquet.read_alignment_min_bytes = 1000;
+
+    RecordingFile file(20000);
+    MemoryUsageDiff diff(ReadStage::ColumnData);
+    {
+        Prefetcher prefetcher;
+        prefetcher.init(&file, options, /*parser_shared_resources_=*/ nullptr);
+
+        PrefetchHandle a = prefetcher.registerRange(8500, 500, /*likely_to_be_used=*/ true);
+        PrefetchHandle b = prefetcher.registerRange(8800, 600, /*likely_to_be_used=*/ true);
+        PrefetchHandle c = prefetcher.registerRange(9400, 200, /*likely_to_be_used=*/ true);
+        PrefetchHandle d = prefetcher.registerRange(9700, 400, /*likely_to_be_used=*/ true);
+        prefetcher.finalizeRanges();
+        b.reset(&diff);
+
+        prefetcher.startPrefetch({&c}, &diff);
+        /// Waits for the task, which makes the read. The size is the requested range; the task is checked by the reads.
+        EXPECT_EQ(prefetcher.getRangeData(c).size(), 200u);
+
+        c.reset(&diff);
+        d.reset(&diff);
+        a.reset(&diff);
+    }
+    diff.finalized = true;
+
+    const auto reads = file.getReads();
+    ASSERT_EQ(reads.size(), 1u);
+    EXPECT_EQ(reads[0], (std::pair<size_t, size_t>{8500, 1100}));
+}
+
 #endif

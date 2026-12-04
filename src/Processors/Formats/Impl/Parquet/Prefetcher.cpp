@@ -375,9 +375,10 @@ size_t Prefetcher::alignmentPieceStart(
     AlignmentDecisions & decisions, AlignmentWalkBudget & budget) const
 {
     /// Walk to the left over the ranges that the scan in pickRangesAndCreateTaskIfNotExists would join into one
-    /// task with the range `start`, with the same checks: skip the cancelled ranges, stop at a range that already
-    /// has a task, at a range that does not want to be read incidentally, at a gap of min_bytes_for_seek, and at a
-    /// pair that is cut. The scan also stops at the limit on the size of a task, measured from the range that
+    /// task with the range `start`, with the same checks in the same order: stop at a range that does not want to be
+    /// read incidentally, at a gap of min_bytes_for_seek, and at the size limit of a task, also when the range is
+    /// cancelled; skip a cancelled range that passes these; stop at a range that already has a task, and at a pair
+    /// that is cut. The scan also stops at the limit on the size of a task, measured from the range that
     /// starts the task: it does not take a range that starts at or before that range minus bytes_per_read_task.
     /// The walk applies the same limit measured from `start`. A scan that starts the task at a range before `start`
     /// takes at least the ranges that the walk takes, so the piece found here is never longer than the part that
@@ -398,6 +399,8 @@ size_t Prefetcher::alignmentPieceStart(
     {
         size_t earlier_idx = later_idx;
         RequestState::State s;
+        size_t earlier_start = 0;
+        size_t earlier_end = 0;
         do
         {
             if (earlier_idx == 0)
@@ -409,7 +412,23 @@ size_t Prefetcher::alignmentPieceStart(
                 return piece_start;
             }
             --budget.steps_left;
-            s = ranges[earlier_idx].request->state.load(std::memory_order_relaxed);
+
+            /// The initial range is read with its subrange, see AlignmentInitialRange.
+            const RangeState & earlier = ranges[earlier_idx];
+            const bool is_initial = earlier_idx == initial.idx;
+            earlier_start = is_initial ? initial.start : earlier.start;
+            earlier_end = is_initial ? initial.end : earlier.end;
+
+            /// The scans check these barriers before they look at the state of a range, so a cancelled range stops them
+            /// as well when it does not allow incidental reads or is too far. The walk checks them in the same order: if it
+            /// skipped a cancelled range first, it would go past a range that the scan stops at, and count bytes that the
+            /// task does not read.
+            if (!earlier.request->allow_incidental_read.load(std::memory_order_relaxed)
+                || earlier_end + min_bytes_for_seek <= piece_start
+                || earlier_start + bytes_per_read_task <= start)
+                return piece_start;
+
+            s = earlier.request->state.load(std::memory_order_relaxed);
         } while (s == RequestState::State::Cancelled);
         if (s != RequestState::State::HasRange)
             return piece_start;
@@ -418,15 +437,6 @@ size_t Prefetcher::alignmentPieceStart(
         /// always allows it (see startPrefetch), so a task never continues over it. Counting it into the piece
         /// would make the piece longer than the task that is left before the boundary, and the guard would let
         /// a cut leave a part smaller than read_alignment_min_bytes.
-        const RangeState & earlier = ranges[earlier_idx];
-        /// The initial range is read with its subrange, see AlignmentInitialRange.
-        const bool is_initial = earlier_idx == initial.idx;
-        const size_t earlier_start = is_initial ? initial.start : earlier.start;
-        const size_t earlier_end = is_initial ? initial.end : earlier.end;
-        if (!earlier.request->allow_incidental_read.load(std::memory_order_relaxed)
-            || earlier_end + min_bytes_for_seek <= piece_start
-            || earlier_start + bytes_per_read_task <= start)
-            return piece_start;
 
         const auto crossed_boundary = lastCrossedBoundary(read_alignment_stride, earlier_start, earlier_end, later_start, later_end);
 
