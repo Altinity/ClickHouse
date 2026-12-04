@@ -4,7 +4,6 @@ from pathlib import Path
 
 import pytest
 
-from ci.jobs import source_upload
 from ci.jobs.scripts import clickhouse_version
 from ci.jobs.scripts.clickhouse_version import CHVersion
 from ci.jobs.scripts.workflow_hooks import version_log
@@ -119,33 +118,59 @@ def test_pr_build_preserves_flavoured_tweak(monkeypatch):
     )
 
 
-def test_source_upload_prefers_pipeline_version(monkeypatch):
-    pipeline_version = CHVersion(
+def test_pr_build_still_pins_unflavoured_tweak(monkeypatch):
+    version = CHVersion(
         26,
         8,
         1,
         54513,
-        tweak=1,
-        githash="pr-sha",
-        version_type="testing",
+        tweak=42,
+        githash="file-sha",
+        version_type="lts",
     )
     monkeypatch.setattr(
-        CHVersion,
-        "get_current_version_from_ci_pipeline",
-        classmethod(lambda cls: pipeline_version),
+        CHVersion, "get_current_version", classmethod(lambda cls, **kwargs: version)
     )
+
+    assert version_log._build_version(FakeInfo()).string == "26.8.1.1"
+
+
+def test_version_log_mirrors_version_into_workflow_custom_data(monkeypatch):
+    stored = {}
+    config = type("Config", (), {"custom_data": {}, "dump": lambda self: self})()
+
+    class FakeRunConfig:
+        @classmethod
+        def from_fs(cls, workflow_name):
+            assert workflow_name == "PullRequest"
+            return config
+
+    class FakeCIDB:
+        def insert_json(self, table, json_str):
+            stored["cidb"] = (table, json_str)
+
+    class FakeVersion:
+        string = "26.8.1.10001.altinitytest"
+
+        def to_dict(self):
+            return {"string": self.string, "flavour": "altinitytest", "tweak": 10001}
+
+        def store_version_data_in_ci_pipeline(self):
+            stored["kv"] = self.to_dict()
+
+    monkeypatch.setattr(version_log, "Info", lambda: FakeInfo())
+    monkeypatch.setattr(version_log, "RunConfig", FakeRunConfig, raising=False)
+    monkeypatch.setattr(version_log, "CIDBCluster", FakeCIDB)
+    monkeypatch.setattr(version_log, "_build_version", lambda _info: FakeVersion())
+    monkeypatch.setattr(version_log.Shell, "check", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(
-        CHVersion,
-        "get_current_version",
-        classmethod(
-            lambda cls, **kwargs: (_ for _ in ()).throw(
-                AssertionError("repo fallback must not replace the pipeline version")
-            )
-        ),
+        version_log.Shell, "get_output", lambda *_args, **_kwargs: "parent-sha"
     )
 
-    assert source_upload.get_version().string == "26.8.1.1"
+    version_log._add_build_to_version_history()
 
+    assert stored["kv"] == config.custom_data["version"]
+    assert "cidb" not in stored
 
 @pytest.mark.parametrize(
     "tweak,prerelease,release",
