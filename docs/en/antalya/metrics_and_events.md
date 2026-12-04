@@ -28,6 +28,7 @@ or `Milliseconds` is accumulated time.
 SELECT event, value, description
 FROM system.events
 WHERE event LIKE 'CAS%'
+    OR event = 'DiskS3ConditionalDeleteObjects'
 ORDER BY event
 SETTINGS system_events_show_zero_values = 1
 ```
@@ -99,11 +100,12 @@ These counters cover the intra-part fan-out of unique blob uploads.
 
 #### Bulk delete {#cas-bulk-delete}
 
-This counter covers batch deletion of write-once keys.
+CAS uses batch deletion for write-once keys and conditional batch deletion for blobs on S3 disks.
 
 | Event | Type | Description |
 | --- | --- | --- |
 | `CASBulkDeleteRequests` | `Number` | Number of CAS batch delete requests: one DeleteObjects carrying up to 1000 write-once keys (manifest bodies, ref logs, ref snapshots). The per-key class counters (CASManifestDelete, CASRootDelete) say how many keys each request carried. |
+| `DiskS3ConditionalDeleteObjects` | `Number` | Number of signed multi-key S3 disk DeleteObjects attempts with per-key ETags, including retries and capability probes. |
 
 #### Manifest inline budget {#cas-manifest-inline-budget}
 
@@ -213,7 +215,7 @@ Day-to-day interpretation is on the [monitoring](/antalya/cas/operations/monitor
 | `CASGCRefWalkPlansBuilt` | `Number` | Number of complete catalog-authoritative CAS ref walk plans constructed by ordinary GC and rebuild. A regular or rebuilding invocation that reaches the post-LIST catalog cut increments this exactly once, including a round that later defers. |
 | `CASGCRetireReplaced` | `Number` | Number of CAS GC re-condemnations after a resurrected object replaced a retired incarnation. Growth indicates object-generation churn. |
 | `CASGCRetiredBodyDeleted` | `Number` | Number of CAS GC blob body deletes answered, each conditional on the token the GC observed. Growth indicates physical cleanup activity. |
-| `CASGCRetiredBodyDeleteFailed` | `Number` | Number of CAS GC pending blob deletes whose `HEAD` or exact-token `DELETE` failed. A non-zero value indicates object storage errors; the round fails and the affected blobs are retried in the next round. |
+| `CASGCRetiredBodyDeleteFailed` | `Number` | Counts each CAS GC pending row with a failed `HEAD` or body-delete job, plus one per refused job enqueue. A failure leaves the round uncommitted. |
 | `CASGCRetiredCondemned` | `Number` | Number of CAS GC entries newly condemned into the retired set. Growth indicates objects becoming eligible for later cleanup. |
 | `CASGCRetiredGraduated` | `Number` | The earlier name of `CASGCRetiredIntentConfirmed`, incremented together with it. |
 | `CASGCRetiredIntentConfirmed` | `Number` | Number of CAS GC rows committed `pending` after their deletion intent was confirmed. Growth indicates cleanup progress. |

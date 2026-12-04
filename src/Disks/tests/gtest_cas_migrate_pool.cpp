@@ -367,6 +367,7 @@ struct Fixture
     String prefix;
     Layout layout;
     bool skip_access_check = false;
+    bool probe_conditional_batch_delete = true;
     std::optional<uint64_t> request_window_ms;
 
     void body(uint64_t b) { writeBlobBody(*backend, layout, numberedBlobHash(b)); }
@@ -465,6 +466,7 @@ struct Fixture
     {
         PoolConfig config{.pool_prefix = prefix, .server_root_id = "migration-tool"};
         config.skip_access_check = skip_access_check;
+        config.probe_conditional_batch_delete = probe_conditional_batch_delete;
         if (request_window_ms)
             setCasRequestWindow(config.cas_request_budget, *request_window_ms);
         config.boot_ms_fn = clock.nowFn();
@@ -1878,7 +1880,8 @@ TEST(CASMigratePool, DeferredStartupSendsNoRequest)
         auto object_storage = makeLocalObjectStorageForTest();
         auto storage = std::make_shared<DB::ContentAddressedMetadataStorage>(object_storage, "pool", "srv1", "", nullptr, settings);
         storage->startup();
-        EXPECT_NE(storage->poolForTest(), nullptr);
+        ASSERT_NE(storage->poolForTest(), nullptr);
+        EXPECT_FALSE(storage->poolForTest()->poolConfig().probe_conditional_batch_delete);
         EXPECT_GT(count_files(object_storage), 0u);
     }
 }
@@ -2398,6 +2401,15 @@ TEST(CASMigratePool, PoolBelowTheWriteFloorIsAnUnknownFormat)
     EXPECT_NE(message.find(fmt::format("reader generation {} is below {}", G_WRITE_FLOOR - 1, G_WRITE_FLOOR)), String::npos)
         << message;
     EXPECT_FALSE(anyMutation(f.backend->journal()));
+}
+
+TEST(CASMigratePool, SingleKeyStorageLimitSkipsOnlyTheBatchProbe)
+{
+    Fixture f(3);
+    f.probe_conditional_batch_delete = false;
+    EXPECT_EQ(f.run().probes_run, 1u);
+    EXPECT_EQ(f.backend->deleteCountForKeysContaining(f.prefix + "/_probe/"), 2u);
+    EXPECT_EQ(f.backend->ioCountForKeysContaining("/batch-"), 0u);
 }
 
 /// `skip_access_check` skips the capability battery, not the rights on `blob-intents/` or the token form: the

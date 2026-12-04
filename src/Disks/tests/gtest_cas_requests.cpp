@@ -1410,7 +1410,8 @@ TEST(CASRequests, DeleteMarkerIsANamedException)
     const Etag inc = *orThrow(op.create("k", "v", Retry::standard()), "create");
 
     backend->setSimulateDeleteMarkers(true);
-    expectThrowsCode(DB::ErrorCodes::CAS_DELETE_MARKER, [&] { (void)op.remove("k", inc, Retry::standard()); });
+    expectThrowsCodeWithMessage(DB::ErrorCodes::CAS_DELETE_MARKER, "versioning is enabled or suspended",
+        [&] { (void)op.remove("k", inc, Retry::standard()); });
     EXPECT_TRUE(clock.sleeps.empty());   /// a versioned bucket answers this way every time
 }
 
