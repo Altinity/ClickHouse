@@ -94,6 +94,7 @@ constexpr std::string_view CAS_KEY_PREFIX = "cas_";
     DECLARE(UInt64, request_window_ms, 120000, "How long one failing request keeps starting attempts before it gives up with a retryable error, in milliseconds, measured from the start of that request. The same value bounds, on its own, the wait in the catalog queue and the time after which a copy-source confirm starts no new poll pass. The read that settles an unclear write has its own window. Loops are capped by count: a conditional update is decided at most 100 times, a catalog update submitted at most 100 times, a blob publication tried at most 8 times, and recovery of a table walks at most 8 times. Must exceed twice the attempt envelope for a writable disk and the envelope for a read-only one, or the disk refuses to open", 0) \
     DECLARE(UInt64, lease_safety_margin_ms, 2000, "Startup-only margin validated against the mount lease TTL: attempt envelope + this must be strictly less than the TTL, and renew period + 2 × envelope + this too", 0) \
     DECLARE(String, staging_backend, "local", "Blob staging backend (local | s3); s3 is opt-in", 0) \
+    DECLARE(Bool,   allow_versioning_suspended, false, "Allow mounting an S3 bucket whose versioning status is Suspended (never Enabled); requires an S3 lifecycle rule expiring null delete markers", 0) \
 
 DECLARE_SETTINGS_TRAITS(ContentAddressedSettingsTraits, LIST_OF_CONTENT_ADDRESSED_SETTINGS, CONTENT_ADDRESSED_SETTINGS_SUPPORTED_TYPES)
 
