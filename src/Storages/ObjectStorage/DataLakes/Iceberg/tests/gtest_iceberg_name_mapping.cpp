@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <Common/Exception.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/NameMapping.h>
 
 #include <Poco/JSON/Parser.h>
