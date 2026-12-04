@@ -32,6 +32,7 @@ namespace ProfileEvents
 
 namespace DB::ErrorCodes
 {
+    extern const int CAS_OWNERSHIP_CONFLICT;
     extern const int CORRUPTED_DATA;
     extern const int INCORRECT_DATA;
 }
@@ -379,6 +380,43 @@ TEST(CASInlineCapGaps, RepointCountsOnlyRetainedBasePaths)
     EXPECT_TRUE(readPartFile(*storage, dir + "/extra.idx") == payload(mib, 58));
 }
 
+TEST(CASInlineCapGaps, MoveStagedInlineFileIntoFreshPart)
+{
+    auto storage = openStorage();
+    const std::string src = table_dir + "all_1_1_0/source.idx";
+    const std::string dst_ref = "all_2_2_0";
+    const std::string dst = table_dir + dst_ref + "/moved.idx";
+
+    auto tx = storage->createTransaction();
+    writeFileTx(*tx, src, "m");
+    tx->moveFile(src, dst);
+    tx->commit(DB::NoCommitOptions{});
+
+    EXPECT_EQ(manifestOf(*storage, uuid, dst_ref).entries.size(), 1u);
+    EXPECT_EQ(storage->tryGetInManifestBytes(dst), "m");
+    EXPECT_FALSE(storage->existsFile(src));
+}
+
+TEST(CASInlineCapGaps, HardLinkCommittedInlineFileIntoFreshPart)
+{
+    auto storage = openStorage();
+    const std::string src = table_dir + "all_1_1_0/source.idx";
+    const std::string dst_ref = "all_2_2_0";
+    const std::string dst = table_dir + dst_ref + "/linked.idx";
+    auto tx = storage->createTransaction();
+    writeFileTx(*tx, src, "x");
+    tx->commit(DB::NoCommitOptions{});
+    ASSERT_EQ(storage->tryGetInManifestBytes(src), "x");
+
+    tx = storage->createTransaction();
+    tx->createHardLink(src, dst);
+    tx->commit(DB::NoCommitOptions{});
+
+    EXPECT_EQ(manifestOf(*storage, uuid, dst_ref).entries.size(), 1u);
+    EXPECT_EQ(storage->tryGetInManifestBytes(dst), "x");
+    EXPECT_EQ(storage->tryGetInManifestBytes(src), "x");
+}
+
 TEST(CASInlineCapGaps, SpillsCommittedHardlinkWithoutChangingItsSource)
 {
     auto storage = openStorage();
@@ -618,10 +656,10 @@ TEST(CASInlineCapGaps, RepointRefusesBaseChangedAfterSpillUpload)
             rival_committed = true;
         }
     });
-    const std::string failure = commitErrorOf(*tx);
+    DB::Cas::tests::expectThrowsCode(
+        DB::ErrorCodes::CAS_OWNERSHIP_CONFLICT, [&] { tx->commit(DB::NoCommitOptions{}); });
     storage->store()->setEventSink(nullptr);
     ASSERT_TRUE(rival_committed);
-    EXPECT_FALSE(failure.empty());
     tx.reset();
     EXPECT_EQ(readPartFile(*storage, dir + "/0.idx"), "winner");
     EXPECT_FALSE(storage->existsFile(dir + "/spill.idx"));
