@@ -1,0 +1,7 @@
+-- default settings: checksums are verified, so the optimization does not apply
+42000	1000
+-- verification disabled: the optimization applies
+42000	1000
+-- profile events
+1
+1

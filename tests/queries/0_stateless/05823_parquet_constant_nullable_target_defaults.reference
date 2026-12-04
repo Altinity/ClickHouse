@@ -1,0 +1,8 @@
+-- constant-column optimization 0
+300	150	0	32300	300	0	12600
+-- constant-column optimization 1
+300	150	0	32300	300	0	12600
+-- checksums are verified (normal decode), for comparison
+300	150	0	32300	300	0	12600
+-- the constant path is used
+1	1
