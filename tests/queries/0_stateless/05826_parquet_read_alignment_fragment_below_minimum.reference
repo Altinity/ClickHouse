@@ -1,0 +1,8 @@
+-- read alignment off
+5092685448548174848
+-- aligned, the minimum is 1: the cut is made and leaves a fragment
+5092685448548174848
+ok
+-- aligned, the minimum is 512 KiB: no cut leaves a fragment shorter than the minimum
+5092685448548174848
+ok

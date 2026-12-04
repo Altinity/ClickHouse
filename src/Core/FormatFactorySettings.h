@@ -236,6 +236,12 @@ When reading GeoParquet files, skip whole row groups and, together with `input_f
     DECLARE(Bool, input_format_parquet_use_offset_index, true, R"(
 Minor tweak to how pages are read from parquet file when no page filtering is used.
 )", 0) \
+    DECLARE(UInt64, input_format_parquet_read_alignment_bytes, 0, R"(
+Experimental. When the Parquet v3 reader merges neighbouring requested ranges (for example column chunks) into one read, do not merge across a multiple of this size. Set it to the writer's multipart part size (for example 10Mi for delta-rs, 64Mi for Spark/S3A) to avoid merged reads that span two parts of a multipart-uploaded object. Only the merging is limited: a single requested range that crosses a multiple of this size is still read as one request, and `input_format_parquet_read_alignment_min_bytes` can allow a merged read to cross it too. In a file whose ranges overlap so much that deciding the cuts would take more than a bounded amount of work, the reads of the task are left merged, and the profile event `ParquetPrefetcherAlignmentWalkLimited` counts such tasks. 0 disables.
+)", 0) \
+    DECLARE(UInt64, input_format_parquet_read_alignment_min_bytes, 1048576, R"(
+Experimental. Anti-fragmentation guard for `input_format_parquet_read_alignment_bytes`: do not cut a merge at a boundary when the part before the boundary of the run of neighbouring ranges that the cut would leave is smaller than this many bytes. The read then straddles the boundary instead of emitting a tiny extra request. The part is measured within one multiple of `input_format_parquet_read_alignment_bytes`, and it cannot be longer than the length of the range before the boundary plus four times the minimum seek distance of the reader (`input_format_parquet_local_file_min_bytes_for_seek` for local files, `remote_read_min_bytes_for_seek` for remote reads), because a read task takes only the ranges that start within that distance of the range that starts it. So if this value is larger than `input_format_parquet_read_alignment_bytes`, or than that bound for a boundary, no merge is cut at that boundary. 0 disables the guard. Default 1 MiB.
+)", 0) \
     DECLARE(Bool, input_format_parquet_verify_checksums, true, R"(
 Verify page checksums when reading parquet files.
 )", 0) \
