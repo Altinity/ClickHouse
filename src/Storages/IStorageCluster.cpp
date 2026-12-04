@@ -19,6 +19,7 @@
 #include <Interpreters/SelectQueryOptions.h>
 #include <Interpreters/InterpreterSelectQuery.h>
 #include <Interpreters/AddDefaultDatabaseVisitor.h>
+#include <Interpreters/QueryAliasesVisitor.h>
 #include <Interpreters/TranslateQualifiedNamesVisitor.h>
 #include <Interpreters/InterpreterSelectQueryAnalyzer.h>
 #include <Interpreters/formatWithPossiblyHidingSecrets.h>
@@ -655,54 +656,6 @@ void IStorageCluster::readFromRemoteInitiator(
 namespace
 {
 
-void collectIdentifierNames(const ASTPtr & ast, NameSet & names)
-{
-    if (const auto * identifier = ast->as<ASTIdentifier>())
-    {
-        names.insert(identifier->name());
-        if (!identifier->name_parts.empty())
-            names.insert(identifier->name_parts.front());
-    }
-
-    for (const auto & child : ast->children)
-        collectIdentifierNames(child, names);
-}
-
-void collectAliases(const ASTPtr & ast, const String & table_alias, NameSet & aliases)
-{
-    if (const auto * with_alias = dynamic_cast<const ASTWithAlias *>(ast.get()))
-    {
-        const auto alias = with_alias->tryGetAlias();
-        const auto * identifier = ast->as<ASTIdentifier>();
-        const auto is_identity_alias = identifier
-            && (identifier->name() == alias
-                || (!table_alias.empty() && identifier->name_parts.size() == 2 && identifier->name_parts[0] == table_alias
-                    && identifier->name_parts[1] == alias));
-        if (!alias.empty() && !is_identity_alias)
-            aliases.insert(alias);
-    }
-
-    if (ast->as<ASTSubquery>() || ast->as<ASTSelectWithUnionQuery>())
-        return;
-
-    for (const auto & child : ast->children)
-        collectAliases(child, table_alias, aliases);
-}
-
-bool selectHasArrayJoin(const ASTSelectQuery & select_query)
-{
-    const auto tables = select_query.tables();
-    if (!tables)
-        return false;
-
-    for (const auto & child : tables->children)
-    {
-        if (child->as<ASTTablesInSelectQueryElement &>().array_join)
-            return true;
-    }
-    return false;
-}
-
 void applyRowPolicyToQueryToSend(ASTPtr & query_to_send, const StorageID & storage_id, const ContextPtr & context)
 {
     if (!storage_id.hasDatabase())
@@ -725,20 +678,32 @@ void applyRowPolicyToQueryToSend(ASTPtr & query_to_send, const StorageID & stora
         }
     }
 
-    if (!select_query || select_query->hasJoin() || selectHasArrayJoin(*select_query))
+    if (!select_query || select_query->hasJoin() || select_query->arrayJoinExpressionList().first)
         throw Exception(
             ErrorCodes::NOT_IMPLEMENTED,
             "Row policies on {} cannot be applied to a query sent to cluster nodes that is not a single SELECT without JOIN or ARRAY JOIN",
             storage_id.getNameForLogs());
 
+    auto policy_identifiers = IdentifierNameSet{};
+    row_policy_filter->expression->collectIdentifierNames(policy_identifiers);
     auto policy_names = NameSet{};
-    collectIdentifierNames(row_policy_filter->expression, policy_names);
-    auto aliases = NameSet{};
-    const auto table_alias = DatabaseAndTableWithAlias(*getTableExpression(*select_query, 0)).alias;
-    collectAliases(query_to_send, table_alias, aliases);
-    for (const auto & alias : aliases)
+    for (const auto & identifier : policy_identifiers)
     {
-        if (policy_names.contains(alias))
+        policy_names.insert(identifier);
+        policy_names.insert(identifier.substr(0, identifier.find('.')));
+    }
+
+    const auto table_alias = DatabaseAndTableWithAlias(*getTableExpression(*select_query, 0)).alias;
+    auto aliases = Aliases{};
+    QueryAliasesNoSubqueriesVisitor(aliases).visit(select_query->clone());
+    for (const auto & [alias, alias_ast] : aliases)
+    {
+        const auto * identifier = alias_ast->as<ASTIdentifier>();
+        const auto is_identity_alias = identifier
+            && (identifier->name() == alias
+                || (!table_alias.empty() && identifier->name_parts.size() == 2 && identifier->name_parts[0] == table_alias
+                    && identifier->name_parts[1] == alias));
+        if (!is_identity_alias && policy_names.contains(alias))
             throw Exception(
                 ErrorCodes::NOT_IMPLEMENTED,
                 "Row policy on {} cannot be applied because the query defines the alias `{}` that shadows a column used by the policy",
