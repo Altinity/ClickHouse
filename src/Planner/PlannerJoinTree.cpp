@@ -815,11 +815,15 @@ JoinTreeQueryPlan buildQueryPlanForTableExpression(QueryTreeNodePtr table_expres
                 /// additional_table_filters step (applied on top) still needs, else that column is dropped
                 /// from the block (#111077). Mirror the columns_needed_by_other_filters pre-collect used for
                 /// PREWHERE above.
+                /// In 24.8 additional_filter_ast is only populated by buildAdditionalFiltersIfNeeded itself (below),
+                /// so check the setting directly. Pass no prewhere_info here: the real call below restores
+                /// the prewhere columns.
+                const auto & table_expression_alias = table_expression->getOriginalAlias();
                 NameSet row_policy_required_names;
-                if (table_expression_query_info.additional_filter_ast)
+                if (!settings.additional_table_filters.value.empty())
                 {
-                    if (auto additional_filters_info_temp
-                        = buildAdditionalFiltersIfNeeded(table_expression_query_info, prewhere_info, planner_context))
+                    if (auto additional_filters_info_temp = buildAdditionalFiltersIfNeeded(
+                            storage, table_expression_alias, table_expression_query_info, nullptr, planner_context))
                     {
                         for (const auto * input : additional_filters_info_temp->actions.getInputs())
                             row_policy_required_names.insert(input->result_name);
@@ -864,7 +868,6 @@ JoinTreeQueryPlan buildQueryPlanForTableExpression(QueryTreeNodePtr table_expres
                     }
                 }
 
-                const auto & table_expression_alias = table_expression->getOriginalAlias();
                 if (auto additional_filters_info = buildAdditionalFiltersIfNeeded(storage, table_expression_alias, table_expression_query_info, prewhere_info, planner_context))
                     where_filters.emplace_back(std::move(*additional_filters_info), "additional filter");
 
