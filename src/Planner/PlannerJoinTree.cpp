@@ -855,7 +855,6 @@ JoinTreeQueryPlan buildQueryPlanForTableExpression(QueryTreeNodePtr table_expres
 
                 updatePrewhereOutputsIfNeeded(table_expression_query_info, table_expression_data.getColumnNames(), storage_snapshot);
 
-<<<<<<< HEAD
                 std::vector<std::pair<FilterDAGInfo, std::string>> where_filters;
                 const auto add_filter = [&](FilterDAGInfo & filter_info, std::string description)
                 {
@@ -894,18 +893,15 @@ JoinTreeQueryPlan buildQueryPlanForTableExpression(QueryTreeNodePtr table_expres
                     }
                 };
 
-                auto row_policy_filter_info
-                    = buildRowPolicyFilterIfNeeded(storage, table_expression_query_info, planner_context, used_row_policies);
-=======
                 /// The row-level filter runs inside the reading step and must keep any column a later
                 /// additional_table_filters step (applied on top) still needs, else that column is dropped
                 /// from the block (#111077). Mirror the columns_needed_by_other_filters pre-collect used for
                 /// PREWHERE above.
                 NameSet row_policy_required_names;
-                if (table_expression_query_info.additional_filter_ast)
+                if (!settings[Setting::additional_table_filters].value.empty())
                 {
-                    if (auto additional_filters_info_temp
-                        = buildAdditionalFiltersIfNeeded(table_expression_query_info, prewhere_info, planner_context))
+                    if (auto additional_filters_info_temp = buildAdditionalFiltersIfNeeded(
+                            storage, table_expression->getOriginalAlias(), table_expression_query_info, planner_context))
                     {
                         for (const auto * input : additional_filters_info_temp->actions.getInputs())
                             row_policy_required_names.insert(input->result_name);
@@ -921,7 +917,6 @@ JoinTreeQueryPlan buildQueryPlanForTableExpression(QueryTreeNodePtr table_expres
 
                 auto row_policy_filter_info = buildRowPolicyFilterIfNeeded(
                     storage, table_expression_query_info, planner_context, used_row_policies, std::move(row_policy_required_names));
->>>>>>> 8531d9c1c336 (Merge pull request #111099 from groeneai/groeneai/fix-111077-row-policy-additional-table-filter-shared-column)
                 if (row_policy_filter_info)
                 {
                     table_expression_data.setRowLevelFilterActions(row_policy_filter_info->actions.clone());
