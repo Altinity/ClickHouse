@@ -137,7 +137,7 @@ def main():
         get_images_from_compose_files(COMPOSE_FILES), fetched_out=prefetched
     ):
         prefetch_failure_result().complete_job()
-    server_image = f"clickhouse/integration-test:{os.environ['DOCKER_BASE_TAG']}"
+    server_image = f"altinityinfra/integration-test:{os.environ['DOCKER_BASE_TAG']}"
     if server_image not in prefetched:
         prefetch_images([server_image], fetched_out=prefetched)
 

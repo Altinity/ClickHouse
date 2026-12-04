@@ -1786,7 +1786,7 @@ PERFORMANCE_REFERENCE_BUILD_JOBS = {
     "build_amd_release": f"{JobNames.BUILD} ({BuildTypes.AMD_RELEASE_PERFORMANCE_REFERENCE})",
     "build_arm_release": f"{JobNames.BUILD} ({BuildTypes.ARM_RELEASE_PERFORMANCE_REFERENCE})",
 }
-PERFORMANCE_REFERENCE_BUILD_IMAGE = "clickhouse/binary-builder"
+PERFORMANCE_REFERENCE_BUILD_IMAGE = "altinityinfra/binary-builder"
 
 
 def find_performance_reference_build(commits, build_type):

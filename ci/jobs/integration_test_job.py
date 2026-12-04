@@ -1434,8 +1434,6 @@ def merge_profraw_files(llvm_profdata_cmd: str, run_complete: bool):
         return None
 
 
-
-
 def get_parallel_sequential_tests_to_run(
     batch_num: int,
     total_batches: int,
@@ -2148,7 +2146,7 @@ tar -czf ./ci/tmp/logs.tar.gz \
     # A batch's compose files need not yield the default server image, but a project's own
     # enumeration can: it is the default instance image and Keeper's. So prefetch it separately, and
     # ignore the result: a failed fetch only leaves it out of the export, which turns the skip off.
-    server_image = f"clickhouse/integration-test:{os.environ['DOCKER_BASE_TAG']}"
+    server_image = f"altinityinfra/integration-test:{os.environ['DOCKER_BASE_TAG']}"
     if server_image not in prefetched:
         prefetch_images([server_image], fetched_out=prefetched)
 
