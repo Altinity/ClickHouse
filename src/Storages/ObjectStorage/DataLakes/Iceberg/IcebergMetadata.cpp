@@ -1975,24 +1975,18 @@ void IcebergMetadata::addDeleteTransformers(
         {
             /// get header of delete file
             Block delete_file_header;
-<<<<<<< HEAD
             auto [delete_storage_to_use, resolved_delete_key] = resolveObjectStorageForPath(
                 persistent_components.table_location, delete_file.file_path, object_storage, *external_storages, local_context,
                 persistent_components.path_resolver);
 
             RelativePathWithMetadata delete_file_object(resolved_delete_key);
-            {
-                auto schema_read_buffer = createReadBuffer(delete_file_object, delete_storage_to_use, local_context, log);
-=======
-            RelativePathWithMetadata delete_file_object(delete_file.file_path);
             /// Equality deletes may be Parquet/ORC/Avro; only the ones that will actually seek to a
             /// footer at the tail should skip the generic from-start prefetch.
             auto read_settings = local_context->getReadSettings();
             read_settings.remote_fs_settings.random_access
                 = FormatFactory::instance().checkIfFormatIsRandomAccessInput(delete_file.file_format, local_context);
             {
-                auto schema_read_buffer = createReadBuffer(delete_file_object, object_storage, local_context, log, read_settings);
->>>>>>> e80c21275ab0 (Merge pull request #115681 from UnamedRus/object-storage-random-access-prefetch-gating)
+                auto schema_read_buffer = createReadBuffer(delete_file_object, delete_storage_to_use, local_context, log, read_settings);
                 auto schema_reader = FormatFactory::instance().getSchemaReader(delete_file.file_format, *schema_read_buffer, local_context);
                 auto columns_with_names = schema_reader->readSchema();
                 ColumnsWithTypeAndName initial_header_data;
@@ -2019,11 +2013,7 @@ void IcebergMetadata::addDeleteTransformers(
             }
             /// Then we read the content of the delete file.
             auto mutable_columns_for_set = block_for_set.cloneEmptyColumns();
-<<<<<<< HEAD
-            std::unique_ptr<ReadBuffer> data_read_buffer = createReadBuffer(delete_file_object, delete_storage_to_use, local_context, log);
-=======
-            std::unique_ptr<ReadBuffer> data_read_buffer = createReadBuffer(delete_file_object, object_storage, local_context, log, read_settings);
->>>>>>> e80c21275ab0 (Merge pull request #115681 from UnamedRus/object-storage-random-access-prefetch-gating)
+            std::unique_ptr<ReadBuffer> data_read_buffer = createReadBuffer(delete_file_object, delete_storage_to_use, local_context, log, read_settings);
             CompressionMethod compression_method = chooseCompressionMethod(delete_file.file_path, "auto");
             auto delete_format = FormatFactory::instance().getInput(
                 delete_file.file_format,

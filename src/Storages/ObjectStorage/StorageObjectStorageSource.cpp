@@ -1471,12 +1471,8 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
             read_settings.remote_fs_settings.random_access
                 = FormatFactory::instance().checkIfFormatIsRandomAccessInput(format_name, context_, format_settings);
             read_buf = createReadBuffer(
-<<<<<<< HEAD
-                object_info->relative_path_with_metadata, object_info->getResolvedStorage(object_storage), context_, log, std::nullopt, !headers_requested);
-=======
-                object_info->relative_path_with_metadata, object_storage, context_, log,
+                object_info->relative_path_with_metadata, object_info->getResolvedStorage(object_storage), context_, log,
                 read_settings, !headers_requested);
->>>>>>> e80c21275ab0 (Merge pull request #115681 from UnamedRus/object-storage-random-access-prefetch-gating)
         }
 
         Block initial_header = read_from_format_info.format_header;
