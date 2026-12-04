@@ -5605,6 +5605,25 @@ def test_row_policy_not_overridden_by_additional_table_filters_with_object_stora
             select(f"{select_values} SETTINGS additional_table_filters = DEFAULT")
             == "a\nb\n"
         )
+
+        for clause in (
+            "additional_table_filters = {}, additional_table_filters = DEFAULT",
+            "additional_table_filters = DEFAULT, additional_table_filters = {}",
+            "additional_table_filters = {}, additional_table_filters = {}, additional_table_filters = {}",
+        ):
+            assert select(f"{select_values} SETTINGS {clause}") == "a\nb\n"
+
+        answer, error = node1.query_and_get_answer_with_error(
+            select_values,
+            user=user,
+            password=password,
+            settings={
+                **settings,
+                "additional_table_filters": "{'_table_function.icebergS3Cluster':'1) OR (1'}",
+            },
+        )
+        assert "SYNTAX_ERROR" in error
+        assert answer == ""
     finally:
         node1.query(f"DROP ROW POLICY IF EXISTS policy_{user} ON {table}")
         node1.query(f"DROP USER IF EXISTS {user}")

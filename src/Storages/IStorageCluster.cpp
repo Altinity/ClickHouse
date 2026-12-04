@@ -64,6 +64,8 @@
 #include <Access/Common/RowPolicyDefs.h>
 #include <Access/EnabledRowPolicies.h>
 #include <Parsers/makeASTForLogicalFunction.h>
+#include <Parsers/ExpressionListParsers.h>
+#include <Parsers/parseQuery.h>
 
 #include <algorithm>
 #include <memory>
@@ -81,6 +83,9 @@ namespace Setting
 {
     extern const SettingsBool allow_experimental_analyzer;
     extern const SettingsMap additional_table_filters;
+    extern const SettingsUInt64 max_parser_backtracks;
+    extern const SettingsUInt64 max_parser_depth;
+    extern const SettingsUInt64 max_query_size;
     extern const SettingsBool async_query_sending_for_remote;
     extern const SettingsBool async_socket_for_remote;
     extern const SettingsBool skip_unavailable_shards;
@@ -704,26 +709,42 @@ ContextPtr applyRowPolicyToQueryToSend(ASTPtr & query_to_send, const StorageID &
     const auto * function = table_function->as<ASTFunction>();
     const auto worker_table_name = fmt::format("_table_function.{}", function ? function->name : String{});
 
-    auto policy_expression = row_policy_filter->expression->formatWithSecretsOneLine();
-
     auto new_settings = Settings{context->getSettingsRef()};
+    auto conditions = ASTs{row_policy_filter->expression->clone()};
     auto filters = Map{};
     filters.push_back(Tuple{table_alias, String{}});
     for (const auto & filter : new_settings[Setting::additional_table_filters].value)
     {
         const auto & tuple = filter.safeGet<Tuple>();
         const auto & key = tuple.at(0).safeGet<String>();
-        if (key == table_alias || key == worker_table_name)
-            policy_expression = fmt::format("({}) AND ({})", policy_expression, tuple.at(1).safeGet<String>());
-        else
+        if (key != table_alias && key != worker_table_name)
+        {
             filters.push_back(filter);
+            continue;
+        }
+
+        const auto & client_filter = tuple.at(1).safeGet<String>();
+        auto parser = ParserExpression{};
+        conditions.push_back(parseQuery(
+            parser,
+            client_filter.data(),
+            client_filter.data() + client_filter.size(),
+            "additional filter",
+            new_settings[Setting::max_query_size],
+            new_settings[Setting::max_parser_depth],
+            new_settings[Setting::max_parser_backtracks]));
     }
-    filters.front() = Tuple{table_alias, std::move(policy_expression)};
+    filters.front() = Tuple{table_alias, makeASTForLogicalAnd(std::move(conditions))->formatWithSecretsOneLine()};
     new_settings[Setting::additional_table_filters] = filters;
 
     if (auto * settings_ast = select_query->settings() ? select_query->settings()->as<ASTSetQuery>() : nullptr)
     {
-        if (settings_ast->changes.removeSetting("additional_table_filters") || std::erase(settings_ast->default_settings, "additional_table_filters"))
+        auto has_assignment = false;
+        while (settings_ast->changes.removeSetting("additional_table_filters"))
+            has_assignment = true;
+        if (std::erase(settings_ast->default_settings, "additional_table_filters"))
+            has_assignment = true;
+        if (has_assignment)
             settings_ast->changes.setSetting("additional_table_filters", Field{filters});
     }
 
