@@ -1,7 +1,10 @@
 #include <IO/ParallelReadBuffer.h>
 #include <IO/SharedThreadPools.h>
+#include <Core/Defines.h>
 #include <Poco/Logger.h>
 #include <Common/logger_useful.h>
+
+#include <algorithm>
 
 namespace DB
 {
@@ -240,13 +243,22 @@ void ParallelReadBuffer::readerThreadFunction(ReadWorkerPtr read_worker)
 
     try
     {
-        auto on_progress = [&](size_t bytes_read) -> bool
+        /// Makes the data read so far available to the consumer. Unless `force`, data is published in pieces of
+        /// `DBMS_DEFAULT_BUFFER_SIZE` (or the whole segment, if it is smaller), so the consumer never gets a working
+        /// buffer of a few bytes: the input reports its first byte as soon as it arrives, and a buffer that short
+        /// can't be checked for a BOM or a `\N` at the start of the data.
+        auto publish = [&](size_t bytes_read, bool force) -> bool
         {
             if (emergency_stop || read_worker->cancel)
                 return true;
 
             std::lock_guard lock(read_worker->worker_mutex);
             if (bytes_read <= read_worker->bytes_produced)
+                return false;
+
+            const size_t piece = std::min<size_t>(DBMS_DEFAULT_BUFFER_SIZE, read_worker->segment.size());
+            const bool segment_done = bytes_read >= read_worker->segment.size();
+            if (!force && !segment_done && bytes_read - read_worker->bytes_produced < piece)
                 return false;
 
             bool need_notify = read_worker->bytes_produced == read_worker->bytes_consumed;
@@ -257,9 +269,12 @@ void ParallelReadBuffer::readerThreadFunction(ReadWorkerPtr read_worker)
             return false;
         };
 
+        auto on_progress = [&](size_t bytes_read) -> bool { return publish(bytes_read, /*force=*/ false); };
+
         size_t r = input.readBigAt(read_worker->segment.data(), read_worker->segment.size(), read_worker->start_offset, on_progress);
 
-        if (!on_progress(r) && r < read_worker->segment.size())
+        /// The data of a short read is published even if it is less than a piece: the error below follows it.
+        if (!publish(r, /*force=*/ true) && r < read_worker->segment.size())
             throw Exception(
                 ErrorCodes::UNEXPECTED_END_OF_FILE,
                 "Failed to read all the data from the reader at offset {}, got {}/{} bytes",

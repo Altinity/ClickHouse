@@ -55,6 +55,9 @@ const VersionToSettingsChangesMap & getSettingsChangesHistory()
             {"allow_aggregate_function_states_in_open_formats", false, false, "New setting allowing aggregate function states in Parquet files and Iceberg tables. With it disabled, the ClickHouse types recorded in them are not applied, a state column reads as `String`, and writing a state throws `SUPPORT_IS_DISABLED`."},
             {"export_merge_tree_part_check_destination_schema_staleness_ms", 0, 5000, "New setting: how stale the latest Iceberg destination metadata version may be when each part export task checks that the destination schema and partition spec did not change since the export was scheduled."},
             {"export_merge_tree_part_allow_lossy_cast", false, false, "The setting is obsolete. `EXPORT PART` and `EXPORT PARTITION` cast values the way `INSERT ... SELECT` does."},
+            {"input_format_parquet_hedged_read_max_bytes", 4194304, 4194304, "New experimental setting: only hedge Parquet reads no larger than this many bytes. Default 4 MiB."},
+            {"input_format_parquet_hedged_read_max_inflight", 4, 4, "New experimental setting: cap on concurrent hedged Parquet reads in a scan (across all the files it reads in parallel). 0 = no limit. Default 4."},
+            {"input_format_parquet_hedged_read_ttfb_threshold_ms", 0, 0, "New experimental setting: hedge a Parquet read when its first byte has not arrived within this many ms (for readers that do not report the first byte, when the read has not finished within them). Separates a stalled connection from a slow-but-progressing large transfer. 0 disables."},
         });
         addSettingsChanges(settings_changes_history, "26.8.35.20001.altinityantalya",
         {

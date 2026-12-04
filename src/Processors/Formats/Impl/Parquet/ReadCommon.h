@@ -41,6 +41,11 @@ struct SharedResourcesExt
     size_t total_memory_low_watermark = 0;
     size_t total_memory_high_watermark = 0;
 
+    /// The number of hedged reads running now in all the file readers that share these resources (one scan:
+    /// a table or a table function of the query). The cap on it (`hedged_read_max_inflight`) is for the scan,
+    /// not for a file: a scan reading many files in parallel must not multiply it.
+    std::atomic<size_t> hedges_inflight {0};
+
     struct Limits
     {
         size_t memory_low_watermark;
@@ -50,7 +55,6 @@ struct SharedResourcesExt
 
     static Limits getLimitsPerReader(const FormatParserSharedResources & parser_shared_resources, double memory_fraction, double thread_fraction);
 };
-
 
 /// Each column chunk goes through some subsequence of these stages, in order.
 ///
@@ -277,6 +281,8 @@ private:
 public:
     bool check() const;
     void wait();
+    /// Wait up to timeout_ms. Returns true if notified, false on timeout.
+    bool wait_for(UInt64 timeout_ms);
     void notify();
 };
 
@@ -292,6 +298,8 @@ private:
 public:
     bool check() const;
     void wait();
+    /// Wait up to timeout_ms. Returns true if notified, false on timeout.
+    bool wait_for(UInt64 timeout_ms);
     void notify();
 };
 

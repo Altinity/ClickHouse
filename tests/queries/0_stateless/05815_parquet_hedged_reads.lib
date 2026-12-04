@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# Helpers of the tests of the hedged reads of the Parquet reader that park reads with failpoints
+# (`05821_parquet_hedged_reads_race`, `05823_parquet_hedged_reads_ttfb`, `05824_parquet_hedged_reads_max_inflight`).
+#
+# The test that sources this file defines, before it calls anything here:
+#  - `failed` (0 or 1): set to 1 by the helpers when something is wrong, the test exits with it;
+#  - `Q`: the prefix of the query ids, and `ROWS`: the number of rows that the query reads;
+#  - `start_query NAME ...`: starts the query `${Q}NAME` in the background, and sets `QPID` to its pid. Its output goes
+#    to `${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}_NAME.out`.
+
+# Writes a Parquet file of $2 rows (with row groups of 10000 rows) as $1 to the S3 bucket `s3_conn` of the test.
+function write_parquet_file()
+{
+    ${CLICKHOUSE_CLIENT} -q "
+      INSERT INTO FUNCTION s3(s3_conn, filename = '$1', format = Parquet)
+      SELECT
+        number AS k,
+        number % 1000 AS a,
+        cityHash64(number) AS b,
+        toString(number) AS s1,
+        toString(number * 7) AS s2
+      FROM numbers($2)
+      SETTINGS s3_truncate_on_insert = 1, output_format_parquet_row_group_size = 10000,
+               output_format_parquet_compression_method = 'none'
+    "
+}
+
+# Fail loudly if a failpoint is not available: a run that proceeds un-armed proves nothing.
+function arm()
+{
+    if ! $CLICKHOUSE_CLIENT --query "SYSTEM ENABLE FAILPOINT $1"; then
+        echo "cannot arm failpoint $1"
+        failed=1
+        return 1
+    fi
+}
+
+# Waits until a thread is parked at the failpoint. `SYSTEM WAIT FAILPOINT` itself has no timeout, so it is
+# bounded here, and given up as soon as the query (`QPID`, started by start_query) is gone, or after 120
+# seconds: it must not hang the test until the test runner kills it. $2 is another limit, in seconds, that the
+# caller handles itself (see below).
+# Returns 0 when a thread is parked, 2 when the query has ended without reaching the failpoint (see
+# start_query_until_parked), 3 when the limit in $2 has passed (not reported), 1 for any other failure (reported).
+function wait_for_pause()
+{
+    $CLICKHOUSE_CLIENT --query "SYSTEM WAIT FAILPOINT $1 PAUSE" &
+    local waiter=$!
+    local deadline=$((SECONDS + ${2:-120}))
+    while kill -0 "$waiter" 2>/dev/null
+    do
+        if ! kill -0 "$QPID" 2>/dev/null
+        then
+            kill "$waiter" 2>/dev/null
+            wait "$waiter" 2>/dev/null ||:
+            return 2
+        fi
+        if [ "$SECONDS" -ge "$deadline" ]
+        then
+            kill "$waiter" 2>/dev/null
+            wait "$waiter" 2>/dev/null ||:
+            [ -n "$2" ] && return 3
+            echo "failpoint $1 was not reached in 120 seconds"
+            failed=1
+            return 1
+        fi
+        sleep 0.1
+    done
+    if ! wait "$waiter"
+    then
+        echo "wait for failpoint $1 failed"
+        failed=1
+        return 1
+    fi
+}
+
+# Like wait_for_pause, for a failpoint that must be reached by a query that has already been parked once.
+function wait_for_pause_or_fail()
+{
+    local rc
+    wait_for_pause "$1" && return 0
+    rc=$?
+    [ "$rc" -eq 2 ] && { echo "failpoint $1 was not reached: the query has ended"; failed=1; }
+    return "$rc"
+}
+
+# Waits until the query has read all the rows.
+function wait_for_all_rows()
+{
+    for _ in $(seq 1 300)
+    do
+        rows=$($CLICKHOUSE_CLIENT --query "SELECT sum(read_rows) FROM system.processes WHERE query_id = '$1'")
+        [ "$rows" = "$ROWS" ] && return 0
+        sleep 0.2
+    done
+    return 1
+}
+
+function hedged_reads_of_running_query()
+{
+    $CLICKHOUSE_CLIENT --query "SELECT sum(ProfileEvents['ParquetPrefetcherHedgedReads']) FROM system.processes WHERE query_id = '$1'"
+}
+
+function finish_query()
+{
+    wait "$QPID" || { echo "query $1 failed"; failed=1; }
+    cat "${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}_$1.out"
+    rm -f "${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}_$1.out"
+}
+
+# Starts the query (the arguments are the ones of start_query) and waits until it is parked at the failpoint $1.
+# A task that no IO thread has started yet is run by the consumer itself, in its own thread, which is not
+# the stalled read of the IO pool that the failpoint stands for. If the consumers win all the tasks of a query
+# (the IO pool has just started, the machine is busy), the query ends without reaching the failpoint, and
+# is started again.
+function start_query_until_parked()
+{
+    local failpoint=$1
+    shift
+    local name=$1
+    local rc
+    for _ in $(seq 1 30)
+    do
+        start_query "$@"
+        wait_for_pause "$failpoint" && return 0
+        rc=$?
+        [ "$rc" -ne 2 ] && return "$rc"
+        wait "$QPID" ||:
+    done
+    echo "failpoint $failpoint was not reached in 30 attempts, the last query said:"
+    cat "${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}_${name}.out"
+    rm -f "${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}_${name}.out"
+    failed=1
+    return 1
+}

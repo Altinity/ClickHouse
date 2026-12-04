@@ -7,7 +7,10 @@
 #include <IO/WithFileSize.h>
 #include <IO/WriteBufferFromVector.h>
 #include <Common/Exception.h>
+#include <Common/FailPoint.h>
 #include <Common/ProfileEvents.h>
+#include <Common/logger_useful.h>
+#include <base/scope_guard.h>
 
 #include <shared_mutex>
 
@@ -17,12 +20,25 @@ namespace DB::ErrorCodes
     extern const int LOGICAL_ERROR;
 }
 
+namespace DB::FailPoints
+{
+    extern const char parquet_prefetcher_primary_read_pause[];
+    extern const char parquet_prefetcher_primary_read_stall_pause[];
+    extern const char parquet_prefetcher_primary_after_first_byte_pause[];
+    extern const char parquet_prefetcher_hedge_job_pause[];
+    extern const char parquet_prefetcher_hedge_refused_pause[];
+    extern const char parquet_prefetcher_hedge_skipped_pause[];
+}
+
 namespace ProfileEvents
 {
     extern const Event ParquetFetchWaitTimeMicroseconds;
     extern const Event ParquetPrefetcherReadRandomRead;
     extern const Event ParquetPrefetcherReadSeekAndRead;
     extern const Event ParquetPrefetcherReadEntireFile;
+    extern const Event ParquetPrefetcherHedgedReads;
+    extern const Event ParquetPrefetcherHedgedWins;
+    extern const Event ParquetPrefetcherHedgedFailures;
 }
 
 namespace DB::Parquet
@@ -32,6 +48,9 @@ void Prefetcher::init(ReadBuffer * reader_, const ReadOptions & options, FormatP
 {
     min_bytes_for_seek = options.min_bytes_for_seek;
     bytes_per_read_task = options.bytes_per_read_task;
+    hedged_read_ttfb_threshold_ms = options.format.parquet.hedged_read_ttfb_threshold_ms;
+    hedged_read_max_bytes = options.format.parquet.hedged_read_max_bytes;
+    hedged_read_max_inflight = options.format.parquet.hedged_read_max_inflight;
     parser_shared_resources = parser_shared_resources_;
     determineReadModeAndFileSize(reader_, options);
     range_sets.resize(1);
@@ -67,6 +86,7 @@ void Prefetcher::determineReadModeAndFileSize(ReadBuffer * reader_, const ReadOp
             {
                 reader = seekable;
                 read_mode = ReadMode::RandomRead;
+                supports_retain_cells = seekable->supportsReadAtRetainCells();
             }
             else if (seekable->checkIfActuallySeekable())
             {
@@ -105,7 +125,7 @@ void Prefetcher::determineReadModeAndFileSize(ReadBuffer * reader_, const ReadOp
     }
 }
 
-void Prefetcher::readSync(char * to, size_t n, size_t offset)
+void Prefetcher::readSync(char * to, size_t n, size_t offset, const std::function<bool(size_t)> & progress_callback)
 {
     if (offset > file_size || n > file_size - offset)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "File read out of bounds: offset {}, length {}, file size {}", offset, n, file_size);
@@ -114,7 +134,7 @@ void Prefetcher::readSync(char * to, size_t n, size_t offset)
     switch (read_mode)
     {
         case ReadMode::RandomRead:
-            nread = reader->readBigAt(to, n, offset, /*progress_callback*/ nullptr);
+            nread = reader->readBigAt(to, n, offset, progress_callback);
             ProfileEvents::increment(ProfileEvents::ParquetPrefetcherReadRandomRead);
             break;
         case ReadMode::SeekAndRead:
@@ -436,6 +456,7 @@ void Prefetcher::decreaseTaskRefcount(Task * task, size_t amount)
     {
         task->buf = {};
         task->cached_region.reset();
+        task->hedge_buf = {}; // the hedge job (if any) holds a reference too, so it's over by now
     }
 }
 
@@ -447,8 +468,175 @@ void Prefetcher::scheduleTask(Task * task)
                 std::shared_lock shutdown_lock(*_shutdown, std::try_to_lock);
                 if (!shutdown_lock.owns_lock())
                     return;
-                runTask(task);
+                runTask(task, /*in_io_thread=*/ true);
             });
+}
+
+bool Prefetcher::canHedge(const Task * task) const
+{
+    /// The hedge runs in the IO thread pool, so it can't be started without one. In Manual mode
+    /// nobody would pick it up, and with no runner there's no concurrency at all.
+    /// Page-cache reads (`supports_retain_cells`) are excluded up front: checking
+    /// `task->cached_region` here would race with `runTask` writing it on the IO thread, and a
+    /// duplicate `readBigAt` through `PageCache::getOrSet` would block on the primary's insert
+    /// token instead of racing S3.
+    return hedged_read_ttfb_threshold_ms > 0
+        && read_mode == ReadMode::RandomRead && !supports_retain_cells
+        && parser_shared_resources && parser_shared_resources->io_runner.getMode() == ThreadPoolCallbackRunnerFast::Mode::ThreadPool
+        && parser_shared_resources->opaque
+        && task->length > 0
+        && (hedged_read_max_bytes == 0 || task->length <= hedged_read_max_bytes);
+}
+
+void Prefetcher::maybeStartHedge(Task * task)
+{
+    /// A task serves many ranges, so many consumers may come here. Only one of them hedges it, and the others
+    /// have nothing to do: they must not wait for the threshold once more.
+    if (task->hedge_state.load(std::memory_order_acquire) != Task::HedgeState::NotStarted)
+        return;
+
+    /// Wait for the primary's FIRST BYTE (`first_byte` is also notified on completion, so a finished primary releases
+    /// us too). This hedges a stalled connection without hedging a slow-but-progressing large transfer.
+    if (task->first_byte.wait_for(hedged_read_ttfb_threshold_ms))
+    {
+        /// The first byte has arrived, and the transfer goes on (or has stalled): this is a decision not to hedge.
+        /// It is visible from here on, so a test needs no wait to know that the decision was made.
+        if (task->primary_at_stall_point.load(std::memory_order_acquire))
+            FailPointInjection::pauseFailPoint(FailPoints::parquet_prefetcher_hedge_skipped_pause);
+        return;
+    }
+
+    /// Another consumer of the task may have started the hedge while we were waiting.
+    if (task->hedge_state.load(std::memory_order_acquire) != Task::HedgeState::NotStarted)
+        return;
+
+    /// Primary is slow. Only one consumer hedges a given task. (Checked above too, to avoid a useless job; this
+    /// is the check that decides, when two consumers get here together.)
+    /// The cost cap (`SharedResourcesExt::hedges_inflight`) is applied by the job, when it is about to read: a job that sits in the
+    /// queue behind other jobs, and finds that its primary has finished by the time it runs, must not hold
+    /// a slot meanwhile and make the hedges of other tasks wait for nothing.
+    auto expected = Task::HedgeState::NotStarted;
+    if (!task->hedge_state.compare_exchange_strong(expected, Task::HedgeState::Running))
+        return;
+
+    /// The job keeps the task alive. Taking the reference here is safe because the calling consumer
+    /// owns a PrefetchHandle for this task.
+    task->refcount.fetch_add(1, std::memory_order_acq_rel);
+
+    try
+    {
+        parser_shared_resources->io_runner([this, task, _shutdown = shutdown]
+            {
+                /// Skipped by the shutdown: the job returns without touching the task (see `Task::HedgeState`).
+                std::shared_lock shutdown_lock(*_shutdown, std::try_to_lock);
+                if (!shutdown_lock.owns_lock())
+                    return;
+                runHedge(task);
+            });
+    }
+    catch (...)
+    {
+        /// The job will never run. Undo everything, so that nobody waits for it, and let the error out.
+        task->hedge_state.store(Task::HedgeState::NoResult, std::memory_order_release);
+        task->hedge_state.notify_all();
+        decreaseTaskRefcount(task, 1);
+        throw;
+    }
+}
+
+void Prefetcher::runHedge(Task * task)
+{
+    bool ok = false;
+    /// The cap was reached while the primary was still running. Then no hedge runs, and the state goes back to
+    /// NotStarted, so that a consumer that asks later can start one.
+    bool refused_by_cap = false;
+    try
+    {
+        /// If the primary has succeeded while the job was waiting for a thread, there's nothing to hedge.
+        /// Cost cap: bound concurrent hedges so a slow region can't double all traffic. The cap is for all the
+        /// file readers that share the resources of the scan, 0 means no limit. The slot is held for as long as
+        /// the hedge reads, and released wherever this block is left. When the cap is reached, the primary read
+        /// is left to finish alone for now.
+        std::atomic<size_t> & inflight = static_cast<SharedResourcesExt *>(parser_shared_resources->opaque.get())->hedges_inflight;
+        bool slot = false;
+        SCOPE_EXIT(
+            if (slot)
+                inflight.fetch_sub(1, std::memory_order_acq_rel);
+        );
+        if (task->state.load(std::memory_order_acquire) != Task::State::Done)
+        {
+            /// Count first and check after, so that two concurrent jobs can't both take the last slot.
+            /// A job that is over the cap gives its count back at once.
+            const size_t previous = inflight.fetch_add(1, std::memory_order_acq_rel);
+            refused_by_cap = hedged_read_max_inflight > 0 && previous >= hedged_read_max_inflight;
+            if (refused_by_cap)
+                inflight.fetch_sub(1, std::memory_order_acq_rel);
+            else
+                slot = true;
+        }
+
+        if (slot)
+        {
+            ProfileEvents::increment(ProfileEvents::ParquetPrefetcherHedgedReads);
+
+            /// Stands for a hedge that is slow to start: it holds its slot, but has not read anything yet.
+            FailPointInjection::pauseFailPoint(FailPoints::parquet_prefetcher_hedge_job_pause);
+        }
+
+        /// (The primary may have succeeded while the hedge was paused.)
+        if (slot && task->state.load(std::memory_order_acquire) != Task::State::Done)
+        {
+            /// Memory: not charged to the reader's `MemoryUsageToken` (it belongs to a batch and can only be
+            /// charged by the thread that owns the batch, not from here). The cap limits the hedges that read at once,
+            /// not this buffer: it is kept until the task is released, which is after its last consumer. So the buffers
+            /// of the finished hedges of the tasks that are still alive are not bounded by the cap.
+            task->hedge_buf.resize(task->length);
+            /// Give up as soon as the primary succeeds, nobody needs this read anymore. (If the primary failed,
+            /// we are the only hope, so keep going. The state can't be Deallocated: we hold a reference.)
+            /// Give up when the reader is being shut down too: `shutdown` waits for this job, and nobody is
+            /// going to use the result.
+            readSync(task->hedge_buf.data(), task->length, task->offset, [this, task](size_t)
+                {
+                    return task->state.load(std::memory_order_acquire) == Task::State::Done || shutdown->shutdown_requested();
+                });
+            ok = true;
+        }
+    }
+    catch (...)
+    {
+        /// A hedge is best effort, the primary read decides how the task ends. It's expected to fail
+        /// when cancelled because the primary succeeded or the reader is shut down; that is not a failure.
+        /// Anything else is one, and it must be visible: count it, and log it.
+        if (task->state.load(std::memory_order_acquire) != Task::State::Done && !shutdown->shutdown_requested())
+        {
+            ProfileEvents::increment(ProfileEvents::ParquetPrefetcherHedgedFailures);
+            tryLogCurrentException(getLogger("ParquetPrefetcher"), "Hedged read failed, relying on the primary read");
+        }
+    }
+
+    if (ok)
+    {
+        /// (Whether the hedge was useful is not known yet: the primary may be finishing right now, and a
+        /// consumer that prefers its result never looks at `hedge_buf`. The win is counted in `getRangeData`,
+        /// where a consumer actually takes the hedge's data.)
+        task->hedge_state.store(Task::HedgeState::Succeeded, std::memory_order_release);
+        task->hedge_state.notify_all();
+        /// Wake the consumers that wait for the primary. If the primary has finished already, they
+        /// are awake and prefer its result; if it fails later, they'll find the hedge result.
+        task->completion.notify();
+    }
+    else
+    {
+        task->hedge_buf = {};
+        task->hedge_state.store(refused_by_cap ? Task::HedgeState::NotStarted : Task::HedgeState::NoResult, std::memory_order_release);
+        task->hedge_state.notify_all();
+        /// The refusal is visible from here on, so a test can start the next consumer at a known point.
+        if (refused_by_cap)
+            FailPointInjection::pauseFailPoint(FailPoints::parquet_prefetcher_hedge_refused_pause);
+    }
+
+    /// Must be the last access to the task. May free the buffers if all consumers are gone.
+    decreaseTaskRefcount(task, 1);
 }
 
 std::span<const char> Prefetcher::getRangeData(const PrefetchHandle & request)
@@ -469,21 +657,55 @@ std::span<const char> Prefetcher::getRangeData(const PrefetchHandle & request)
 
         if (s == Task::State::Running) // (not `else`, the runTask above may return Running)
         {
+            /// Hedging: if the primary read hasn't finished within the threshold, start a duplicate
+            /// read in the background to cut the S3 GET tail. We keep waiting for whichever read
+            /// finishes first, so a slow hedge can't hold us back once the primary is done.
+            if (canHedge(task))
+                maybeStartHedge(task);
+
             task->completion.wait();
-            s = task->state.load();
+            s = task->state.load(std::memory_order_acquire);
         }
 
         ProfileEvents::increment(ProfileEvents::ParquetFetchWaitTimeMicroseconds, wait_time.elapsedMicroseconds());
     }
-    if (s == Task::State::Exception)
-        rethrowException(task);
-    chassert(s == Task::State::Done);
+
+    /// The primary's result is preferred. Otherwise the hedge may have delivered the data: either the
+    /// primary is still running, or it has failed (then wait for the hedge, it's the last hope).
+    bool use_hedge = false;
+    if (s != Task::State::Done)
+    {
+        if (s == Task::State::Exception)
+        {
+            /// The primary failed, so a hedge that is running is the last hope: wait for its outcome. A hedge refused by
+            /// the cap goes back to NotStarted, which ends the wait too: there is no data to wait for then.
+            while (task->hedge_state.load(std::memory_order_acquire) == Task::HedgeState::Running)
+                task->hedge_state.wait(Task::HedgeState::Running, std::memory_order_acquire);
+        }
+        use_hedge = task->hedge_state.load(std::memory_order_acquire) == Task::HedgeState::Succeeded;
+        if (!use_hedge)
+        {
+            if (s == Task::State::Exception)
+                rethrowException(task);
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Read task [{}, {}) woke up its consumer in state {} without a result",
+                task->offset, task->offset + task->length, static_cast<int>(s));
+        }
+    }
 
     /// Both `buf` and `cached_region` below cover at least [task->offset, task->offset + task->length).
     /// Checked instead of asserted: handing out a span past the end would be a segfault in release builds.
     if (req->task_offset > task->length || req->length > task->length - req->task_offset)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Prefetched range [{}, {}) is outside its read task [{}, {})",
             task->offset + req->task_offset, task->offset + req->task_offset + req->length, task->offset, task->offset + task->length);
+
+    if (use_hedge)
+    {
+        chassert(task->hedge_buf.size() == task->length);
+        /// A win is a hedge whose data a consumer used. Once per task, however many ranges it serves.
+        if (!task->hedge_win_counted.exchange(true, std::memory_order_relaxed))
+            ProfileEvents::increment(ProfileEvents::ParquetPrefetcherHedgedWins);
+        return std::span(task->hedge_buf.data() + req->task_offset, req->length);
+    }
 
     if (task->cached_region.has_value())
     {
@@ -503,7 +725,7 @@ std::span<const char> Prefetcher::getRangeData(const PrefetchHandle & request)
     return std::span(task->buf.data() + req->task_offset, req->length);
 }
 
-Prefetcher::Task::State Prefetcher::runTask(Task * task)
+Prefetcher::Task::State Prefetcher::runTask(Task * task, bool in_io_thread)
 {
     auto s = Task::State::Scheduled;
     if (!task->state.compare_exchange_strong(s, Task::State::Running))
@@ -511,9 +733,22 @@ Prefetcher::Task::State Prefetcher::runTask(Task * task)
     auto final_state = Task::State::Done;
     try
     {
+        /// Stands for a stalled primary read. Not for the reads that a consumer runs inline: it would
+        /// block the consumer itself, and there would be nobody to hedge.
+        if (in_io_thread)
+        {
+            /// (The names are made once: the function takes a `String`, and this is called for every read.)
+            static const String pause_failpoint_name = FailPoints::parquet_prefetcher_primary_read_pause;
+            static const String stall_failpoint_name = FailPoints::parquet_prefetcher_primary_read_stall_pause;
+            FailPointInjection::pauseFailPoint(pause_failpoint_name);
+            /// The same, for every such read, not only for the first one: a test that needs several consumers to
+            /// want a hedge at once cannot count on the reads of the other files being slow by themselves.
+            FailPointInjection::pauseFailPoint(stall_failpoint_name);
+        }
+
         /// When the reader supports zero-copy cached reads, get retained cache cells
         /// instead of allocating a buffer and copying data into it.
-        if (read_mode == ReadMode::RandomRead && reader->supportsReadAtRetainCells() && task->length > 0)
+        if (supports_retain_cells && task->length > 0)
         {
             auto cached_regions = reader->readBigAtRetainCells(task->length, task->offset);
             chassert(!cached_regions.empty());
@@ -552,7 +787,39 @@ Prefetcher::Task::State Prefetcher::runTask(Task * task)
         else
         {
             task->buf.resize(task->length);
-            readSync(task->buf.data(), task->length, task->offset);
+            /// First-byte signal for TTFB-triggered hedging: the underlying read reports the first byte as
+            /// soon as it arrives (readers that don't report progress leave it to the end of the read).
+            /// notify() is idempotent, so firing on every progress step is fine.
+            /// The return value is a cancel flag: once a hedge has delivered the data, nobody needs this read, so it
+            /// stops at its next progress step (it is over with an exception then, which nobody sees: the consumers
+            /// use the hedge, and `Succeeded` is final). A read that is stalled before its first byte has no
+            /// progress step, and runs until the request ends.
+            /// Only a read that can be hedged needs it. For the others it would be a cost for nothing: a
+            /// reader that gets a callback splits off the first byte as a read of its own.
+            std::function<bool(size_t)> progress_callback;
+            if (canHedge(task))
+            {
+                progress_callback = [task, in_io_thread](size_t)
+                {
+                    /// Stands for a transfer that has started and then stalls. (The name is made once: the
+                    /// function takes a `String`, and this is called for every chunk of every read.)
+                    if (in_io_thread)
+                    {
+                        /// Set before the first byte is reported, so that a consumer released by it sees the flag.
+                        task->primary_at_stall_point.store(true, std::memory_order_release);
+                        task->first_byte.notify();
+                        static const String failpoint_name = FailPoints::parquet_prefetcher_primary_after_first_byte_pause;
+                        FailPointInjection::pauseFailPoint(failpoint_name);
+                        task->primary_at_stall_point.store(false, std::memory_order_release);
+                    }
+                    else
+                    {
+                        task->first_byte.notify();
+                    }
+                    return task->hedge_state.load(std::memory_order_acquire) == Task::HedgeState::Succeeded;
+                };
+            }
+            readSync(task->buf.data(), task->length, task->offset, progress_callback);
         }
     }
     catch (...)
@@ -572,8 +839,12 @@ Prefetcher::Task::State Prefetcher::runTask(Task * task)
         chassert(s == Task::State::Deallocated);
         task->buf = {};
         task->cached_region.reset();
+        task->hedge_buf = {};
     }
 
+    /// Release TTFB waiters too, in case the read produced no progress callback (or took the cached
+    /// / split path): a finished primary must never leave a hedge waiting on first_byte.
+    task->first_byte.notify();
     task->completion.notify();
 
     return s;

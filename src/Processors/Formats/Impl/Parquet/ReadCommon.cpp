@@ -3,8 +3,22 @@
 #include <Common/futex.h>
 #include <Formats/FormatParserSharedResources.h>
 
+#include <algorithm>
+#include <chrono>
+
 namespace DB::Parquet
 {
+
+namespace
+{
+
+/// `wait_for` takes a `UInt64`, and a setting can hold any value (for example, the maximum as a way to say
+/// "never"). Converting it to the signed milliseconds of `std::chrono` makes it negative, and adding it to
+/// the current time of the nanosecond clock overflows. Either way the deadline would land in the past, and
+/// the wait would end at once instead of never. A year is already "never" for a read.
+constexpr UInt64 MAX_WAIT_MS = 365ull * 24 * 3600 * 1000;
+
+}
 
 SharedResourcesExt::Limits SharedResourcesExt::getLimitsPerReader(const FormatParserSharedResources & parser_shared_resources, double memory_fraction, double thread_fraction)
 {
@@ -58,6 +72,35 @@ void CompletionNotification::notify()
         futexWake(&val, INT32_MAX);
 }
 
+bool CompletionNotification::wait_for(UInt64 timeout_ms)
+{
+    UInt32 n = val.load(std::memory_order_acquire);
+    if (n == NOTIFIED)
+        return true;
+    if (n == EMPTY)
+    {
+        if (!val.compare_exchange_strong(n, WAITING))
+        {
+            if (n == NOTIFIED)
+                return true;
+            chassert(n == WAITING);
+        }
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::min(timeout_ms, MAX_WAIT_MS));
+    while (true)
+    {
+        n = val.load();
+        if (n == NOTIFIED)
+            return true;
+        chassert(n == WAITING);
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline)
+            return false;
+        const UInt64 remaining_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count();
+        futexTimedWait(&val, WAITING, remaining_ns); // may wake spuriously / on partial timeout; loop re-checks
+    }
+}
+
 #else
 
 bool CompletionNotification::check() const
@@ -75,6 +118,13 @@ void CompletionNotification::notify()
 {
     if (!notified.exchange(true))
         promise.set_value();
+}
+
+bool CompletionNotification::wait_for(UInt64 timeout_ms)
+{
+    if (check())
+        return true;
+    return future.wait_for(std::chrono::milliseconds(std::min(timeout_ms, MAX_WAIT_MS))) == std::future_status::ready;
 }
 
 #endif
