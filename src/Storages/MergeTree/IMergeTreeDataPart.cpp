@@ -517,12 +517,11 @@ Block IMergeTreeDataPart::MinMaxIndex::getBlock(const MergeTreeData & data) cons
     Block block;
 
     const auto metadata_snapshot = data.getInMemoryMetadataPtr(data.getContext(), false);
-    const auto & partition_key = metadata_snapshot->getPartitionKey();
 
     /// The minmax index may also contain block number/offset columns at the end,
     /// they are not part of the partition key, so take only the partition key columns.
     const auto minmax_columns = MergeTreeData::getMinMaxColumns(
-        partition_key, data.getSettings(), MergeTreePartMinMaxIndexColumns::PARTITION_KEY_ONLY);
+        *metadata_snapshot, data.getSettings(), MergeTreePartMinMaxIndexColumns::PARTITION_KEY_ONLY);
 
     size_t i = 0;
     for (const auto & [column_name, data_type] : minmax_columns)

@@ -231,9 +231,8 @@ namespace ExportPartitionUtils
                 partition_id);
 
         const auto metadata_snapshot = storage.getInMemoryMetadataPtr(storage.getContext(), false);
-        const auto & partition_key = metadata_snapshot->getPartitionKey();
         const auto minmax_columns = MergeTreeData::getMinMaxColumns(
-            partition_key, storage.getSettings(), MergeTreePartMinMaxIndexColumns::PARTITION_KEY_ONLY);
+            *metadata_snapshot, storage.getSettings(), MergeTreePartMinMaxIndexColumns::PARTITION_KEY_ONLY);
 
         if (minmax.hyperrectangle.size() < minmax_columns.size())
             throw Exception(ErrorCodes::LOGICAL_ERROR,
@@ -860,12 +859,14 @@ namespace
     /// source partition key, because rows agreeing on the source key then agree on it as well; the remaining
     /// expressions have to be proven from the partition's min/max values.
     void verifyPartitionKeyCompatibility(
-        const KeyDescription & source_key,
+        const StorageInMemoryMetadata & source_metadata,
         const KeyDescription & destination_key,
         const MergeTreeData::DataPartsVector & parts,
         const String & partition_id,
         const ContextPtr & context)
     {
+        const auto & source_key = source_metadata.getPartitionKey();
+
         /// An unpartitioned destination holds everything in a single partition.
         if (destination_key.column_names.empty())
             return;
@@ -885,7 +886,7 @@ namespace
         const auto matches = matchTrees(source_dag.getOutputs(), destination_dag);
 
         const auto minmax_columns = MergeTreeData::getMinMaxColumns(
-            source_key, parts.front()->storage.getSettings(), MergeTreePartMinMaxIndexColumns::PARTITION_KEY_ONLY);
+            source_metadata, parts.front()->storage.getSettings(), MergeTreePartMinMaxIndexColumns::PARTITION_KEY_ONLY);
         const auto minmax_column_names = minmax_columns.getNames();
         const auto minmax_column_types = minmax_columns.getTypes();
 
@@ -1008,7 +1009,7 @@ namespace
             destination_metadata->getSampleBlockNonMaterialized().getNamesAndTypes());
 
         verifyPartitionKeyCompatibility(
-            source_metadata->getPartitionKey(),
+            *source_metadata,
             KeyDescription::getKeyFromAST(partition_key_ast, destination_columns, /*virtuals=*/ {}, context),
             parts, partition_id, context);
     }
@@ -1022,7 +1023,7 @@ namespace
         const ContextPtr & context)
     {
         verifyPartitionKeyCompatibility(
-            source_metadata->getPartitionKey(), destination_metadata->getPartitionKey(), parts, partition_id, context);
+            *source_metadata, destination_metadata->getPartitionKey(), parts, partition_id, context);
     }
 
     namespace
