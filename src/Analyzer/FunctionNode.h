@@ -204,6 +204,7 @@ public:
             wrap_with_nullable = true;
     }
 
+<<<<<<< HEAD
     /// Get settings changes passed to table function
     const SettingsChanges & getSettingsChanges() const
     {
@@ -215,6 +216,10 @@ public:
     {
         settings_changes = std::move(settings_changes_);
     }
+=======
+    /// Whether `convertToNullable` was called, also when the result type cannot be `Nullable` and did not change.
+    bool isConvertedToNullable() const { return wrap_with_nullable; }
+>>>>>>> v26.8.54.12-lts
 
     void dumpTreeImpl(WriteBuffer & buffer, FormatState & format_state, size_t indent) const override;
 
