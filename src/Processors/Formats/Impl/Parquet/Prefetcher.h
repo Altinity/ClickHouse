@@ -235,15 +235,29 @@ private:
         size_t start;
         size_t end;
     };
+    /// Limits of one top-level decision of the read alignment (see pickRangesAndCreateTaskIfNotExists). The walks and
+    /// the decisions they need call each other, so the nesting is bounded by `max_depth`, and the number of steps of
+    /// all the walks of one decision by `max_steps`. When a limit is reached, the decision is abandoned and the task is
+    /// not cut at that boundary, so the read stays merged, as when the guard holds a merge. Without the limits, ranges
+    /// that overlap a lot make the recursion as deep as their number, and the walks as long.
+    struct AlignmentWalkBudget
+    {
+        static constexpr size_t max_steps = 4096;
+        static constexpr size_t max_depth = 64;
+
+        size_t steps_left = max_steps;
+        size_t depth = 0;
+        bool exhausted = false;
+    };
     /// Whether the task has to be cut between a pair of neighbouring ranges, see
     /// pickRangesAndCreateTaskIfNotExists. `ranges` is the sorted range set, `earlier_idx` is the index of the
     /// earlier range of the pair. The extents of the pair are passed explicitly, because the range that starts
     /// a splitting task is smaller than its RangeState.
-    bool shouldCutForAlignment(const std::vector<RangeState> & ranges, const AlignmentInitialRange & initial, size_t earlier_idx, size_t earlier_start, size_t earlier_end, size_t later_start, size_t later_end, bool * skipped_small, AlignmentDecisions & decisions) const;
+    bool shouldCutForAlignment(const std::vector<RangeState> & ranges, const AlignmentInitialRange & initial, size_t earlier_idx, size_t earlier_start, size_t earlier_end, size_t later_start, size_t later_end, bool * skipped_small, AlignmentDecisions & decisions, AlignmentWalkBudget & budget) const;
     /// The start of the piece of neighbouring ranges that ends with the range `idx` and that would be one read
     /// if the pair after it was cut. The walk stops as soon as the start is at or before `lower_bound`, or when it
     /// meets a pair that is cut, or a range beyond the limit on the size of a task (see alignmentPieceStart in the .cpp).
-    size_t alignmentPieceStart(const std::vector<RangeState> & ranges, const AlignmentInitialRange & initial, size_t idx, size_t start, size_t end, size_t lower_bound, AlignmentDecisions & decisions) const;
+    size_t alignmentPieceStart(const std::vector<RangeState> & ranges, const AlignmentInitialRange & initial, size_t idx, size_t start, size_t end, size_t lower_bound, AlignmentDecisions & decisions, AlignmentWalkBudget & budget) const;
     static void decreaseTaskRefcount(Task * task, size_t amount);
     void scheduleTask(Task * task);
     Task::State runTask(Task * task);

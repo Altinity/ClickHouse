@@ -142,4 +142,42 @@ TEST(ParquetPrefetcher, SplitParentIsMeasuredFromSubrange)
     EXPECT_EQ(reads[0], (std::pair<size_t, size_t>{7300 * KiB, 1916 * KiB}));
 }
 
+/// Many ranges that all overlap make the walk over the neighbouring ranges as long as their number, and the nested
+/// decisions as deep. Both are limited, so this must neither overflow the stack nor take long. The walk gives up
+/// without a cut, so the requested range is read in one piece.
+TEST(ParquetPrefetcher, ManyOverlappingRangesDoNotExhaustTheStack)
+{
+    const size_t n = 200000;
+
+    ReadOptions options;
+    options.min_bytes_for_seek = 64 * KiB;
+    options.bytes_per_read_task = 4 * MiB;
+    options.format.parquet.read_alignment_bytes = 10 * MiB;
+    options.format.parquet.read_alignment_min_bytes = 1 * MiB;
+
+    RecordingFile file(20 * MiB);
+    MemoryUsageDiff diff(ReadStage::ColumnData);
+    {
+        Prefetcher prefetcher;
+        prefetcher.init(&file, options, /*parser_shared_resources_=*/ nullptr);
+
+        std::vector<PrefetchHandle> handles;
+        handles.reserve(n);
+        for (size_t i = 0; i < n; ++i)
+            handles.push_back(prefetcher.registerRange(9 * MiB + MiB / 2, MiB, /*likely_to_be_used=*/ true));
+        prefetcher.finalizeRanges();
+
+        prefetcher.startPrefetch({&handles.back()}, &diff);
+        EXPECT_EQ(prefetcher.getRangeData(handles.back()).size(), MiB);
+
+        for (auto & handle : handles)
+            handle.reset(&diff);
+    }
+    diff.finalized = true;
+
+    const auto reads = file.getReads();
+    ASSERT_EQ(reads.size(), 1u);
+    EXPECT_EQ(reads[0], (std::pair<size_t, size_t>{9 * MiB + MiB / 2, MiB}));
+}
+
 #endif

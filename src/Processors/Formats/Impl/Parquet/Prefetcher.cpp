@@ -27,6 +27,7 @@ namespace ProfileEvents
     extern const Event ParquetPrefetcherReadEntireFile;
     extern const Event ParquetPrefetcherPartAlignedTasks;
     extern const Event ParquetPrefetcherAlignmentSkippedSmall;
+    extern const Event ParquetPrefetcherAlignmentWalkLimited;
 }
 
 namespace DB::Parquet
@@ -328,7 +329,7 @@ static std::optional<size_t> lastCrossedBoundary(
 
 bool Prefetcher::shouldCutForAlignment(
     const std::vector<RangeState> & ranges, const AlignmentInitialRange & initial, size_t earlier_idx, size_t earlier_start, size_t earlier_end,
-    size_t later_start, size_t later_end, bool * skipped_small, AlignmentDecisions & decisions) const
+    size_t later_start, size_t later_end, bool * skipped_small, AlignmentDecisions & decisions, AlignmentWalkBudget & budget) const
 {
     chassert(read_alignment_stride > 0);
 
@@ -355,7 +356,9 @@ bool Prefetcher::shouldCutForAlignment(
     if (read_alignment_min_bytes <= read_alignment_stride)
     {
         const size_t lower_bound = part_end >= read_alignment_min_bytes ? part_end - read_alignment_min_bytes : 0;
-        const size_t piece_start = alignmentPieceStart(ranges, initial, earlier_idx, earlier_start, earlier_end, lower_bound, decisions);
+        const size_t piece_start = alignmentPieceStart(ranges, initial, earlier_idx, earlier_start, earlier_end, lower_bound, decisions, budget);
+        if (budget.exhausted)
+            return false;
         small = std::min(read_alignment_stride, part_end - piece_start) < read_alignment_min_bytes;
     }
     if (small)
@@ -369,7 +372,7 @@ bool Prefetcher::shouldCutForAlignment(
 
 size_t Prefetcher::alignmentPieceStart(
     const std::vector<RangeState> & ranges, const AlignmentInitialRange & initial, size_t idx, size_t start, size_t end, size_t lower_bound,
-    AlignmentDecisions & decisions) const
+    AlignmentDecisions & decisions, AlignmentWalkBudget & budget) const
 {
     /// Walk to the left over the ranges that the scan in pickRangesAndCreateTaskIfNotExists would join into one
     /// task with the range `start`, with the same checks: skip the cancelled ranges, stop at a range that already
@@ -384,6 +387,9 @@ size_t Prefetcher::alignmentPieceStart(
     /// depends only on the pair, so it is remembered in `decisions` for the whole scan: otherwise ranges that
     /// overlap (a malformed file) make the recursion exponential in their number.
     ///
+    /// The steps of the walk and the depth of the nested decisions are limited by `budget`. When a limit is reached,
+    /// the walk returns with `budget.exhausted` set, and the callers return without a decision.
+    ///
     size_t piece_start = start;
     size_t later_start = start;
     size_t later_end = end;
@@ -397,6 +403,12 @@ size_t Prefetcher::alignmentPieceStart(
             if (earlier_idx == 0)
                 return piece_start;
             --earlier_idx;
+            if (budget.steps_left == 0)
+            {
+                budget.exhausted = true;
+                return piece_start;
+            }
+            --budget.steps_left;
             s = ranges[earlier_idx].request->state.load(std::memory_order_relaxed);
         } while (s == RequestState::State::Cancelled);
         if (s != RequestState::State::HasRange)
@@ -425,8 +437,17 @@ size_t Prefetcher::alignmentPieceStart(
             auto it = decisions.find(key);
             if (it == decisions.end())
             {
+                if (budget.depth == AlignmentWalkBudget::max_depth)
+                {
+                    budget.exhausted = true;
+                    return piece_start;
+                }
+                ++budget.depth;
                 cut = shouldCutForAlignment(
-                    ranges, initial, earlier_idx, earlier_start, earlier_end, later_start, later_end, /*skipped_small=*/ nullptr, decisions);
+                    ranges, initial, earlier_idx, earlier_start, earlier_end, later_start, later_end, /*skipped_small=*/ nullptr, decisions, budget);
+                --budget.depth;
+                if (budget.exhausted)
+                    return piece_start;
                 decisions.emplace(key, cut);
             }
             else
@@ -502,6 +523,7 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
     bool part_boundary_constrained = false;
     bool skipped_small = false;
     AlignmentDecisions alignment_decisions;
+    AlignmentWalkBudget alignment_budget;
     /// Taken before the scans change start_offset and end_offset.
     const AlignmentInitialRange alignment_initial{range_idx, start_offset, end_offset};
 
@@ -509,7 +531,17 @@ void Prefetcher::pickRangesAndCreateTaskIfNotExists(RequestState * initial_req, 
     {
         if (!alignment_active)
             return false;
-        if (!shouldCutForAlignment(ranges, alignment_initial, earlier_idx, earlier_start, earlier_end, later_start, later_end, &skipped_small, alignment_decisions))
+        /// Each decision has its own limits. An abandoned decision does not cut, as when the guard holds.
+        alignment_budget = AlignmentWalkBudget{};
+        const bool cut = shouldCutForAlignment(
+            ranges, alignment_initial, earlier_idx, earlier_start, earlier_end, later_start, later_end,
+            &skipped_small, alignment_decisions, alignment_budget);
+        if (alignment_budget.exhausted)
+        {
+            ProfileEvents::increment(ProfileEvents::ParquetPrefetcherAlignmentWalkLimited);
+            return false;
+        }
+        if (!cut)
             return false;
         part_boundary_constrained = true;
         return true;
