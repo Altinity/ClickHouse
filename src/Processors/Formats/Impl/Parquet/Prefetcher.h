@@ -3,6 +3,8 @@
 #include <Common/PODArray.h>
 #include <Processors/Formats/Impl/Parquet/ReadCommon.h>
 
+#include <atomic>
+#include <chrono>
 #include <optional>
 #include <span>
 
@@ -67,6 +69,26 @@ public:
 
     size_t getFileSize() const { return file_size; }
     bool isLocalFile() const { return is_local_file; }
+
+    /// The throughput is reported as unknown until this many bytes were read by completed tasks and this
+    /// much time passed since init.
+    static constexpr size_t throughput_estimate_min_bytes = 1ul << 20;
+    static constexpr double throughput_estimate_min_seconds = 0.05;
+    /// While the throughput is still unknown, the prefetch stage admits no more row groups once it
+    /// buffers this many compressed bytes. Read back-pressure
+    /// (input_format_parquet_prefetch_bandwidth_hide_seconds) can't tell how much is too much before the
+    /// first estimate, but the memory limit alone would let the whole first scheduling pass (up to the
+    /// stage's memory budget, gigabytes by default) go out as one burst. This is a threshold checked
+    /// before admitting a row group, not a hard cap: a row group is always admitted when nothing is
+    /// buffered, whatever its size, and the last admitted one may overshoot. Must be larger than
+    /// throughput_estimate_min_bytes: the admitted reads are what produces the first estimate.
+    static constexpr size_t bootstrap_prefetch_bytes = 2 * throughput_estimate_min_bytes;
+    static_assert(bootstrap_prefetch_bytes > throughput_estimate_min_bytes);
+
+    /// Average completed-read throughput (bytes/sec) since init, or 0 if not enough has been read to
+    /// estimate (see throughput_estimate_min_bytes). Used for read back-pressure
+    /// (input_format_parquet_prefetch_bandwidth_hide_seconds).
+    double averageThroughputBytesPerSec() const;
 
 private:
     friend class PrefetchHandle;
@@ -184,6 +206,10 @@ private:
     bool is_local_file = false;
     size_t min_bytes_for_seek{};
     size_t bytes_per_read_task{};
+
+    /// Total bytes read by completed tasks, and when reading started, for throughput estimation.
+    std::atomic<size_t> total_bytes_read{0};
+    std::chrono::steady_clock::time_point read_start_time{};
 
     std::shared_ptr<ShutdownHelper> shutdown = std::make_shared<ShutdownHelper>();
 
