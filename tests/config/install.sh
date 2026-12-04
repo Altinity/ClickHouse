@@ -296,7 +296,12 @@ ln -sf $SRC_PATH/config.d/transactions.xml $DEST_SERVER_PATH/config.d/
 # `enable_silk_runtime` and the `silk` section first exist in 26.9, so an older server rejects
 # them as unknown config elements and refuses to start. Gate the drop-in on the installed
 # server's version to keep the upgrade check's previous-release server bootable.
-if check_clickhouse_version 26.9; then
+# NOTE (strtgbb): the fork's runners have no io_uring IORING_FEAT_CQE_SKIP
+# (added in Linux 6.6), and silk asserts on it at processor startup
+# (contrib/silk/src/fibers/fiber.cpp:401), aborting the server; keep the drop-in
+# out so the server keeps upstream's `enable_silk_runtime = false` default.
+# Re-enable once runner kernels support it or a silk with a feature probe lands.
+if false && check_clickhouse_version 26.9; then
     ln -sf $SRC_PATH/config.d/silk.xml $DEST_SERVER_PATH/config.d/
 fi
 
