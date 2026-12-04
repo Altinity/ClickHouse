@@ -70,7 +70,10 @@ void GcReadAhead::hint(Slots<T> & slots, const String & key, Request request, Re
         return;
 
     auto slot = std::make_shared<Slot<T>>();
+    slot->family = family;
     slots.emplace(key, slot);
+    if constexpr (std::is_same_v<T, Meta>)
+        ++head_slots_by_family[static_cast<size_t>(family)];
     try
     {
         /// The worker joins a manual round's query, so the query's stop vetoes the worker's retry of a failed request.
@@ -100,6 +103,8 @@ void GcReadAhead::hint(Slots<T> & slots, const String & key, Request request, Re
         /// Drop it and let the take read inline; the scheduling failure itself propagates to the
         /// hinting site, which is a round-thread site like any other.
         slots.erase(key);
+        if constexpr (std::is_same_v<T, Meta>)
+            --head_slots_by_family[static_cast<size_t>(family)];
         throw;
     }
     if (accounts(family))
@@ -123,6 +128,8 @@ std::optional<T> GcReadAhead::take(Slots<T> & slots, const String & key, Inline 
     {
         slot = std::move(it->second);
         slots.erase(it);
+        if constexpr (std::is_same_v<T, Meta>)
+            --head_slots_by_family[static_cast<size_t>(slot->family)];
         ProfileEvents::increment(ProfileEvents::CASGCReadAheadHit);
     }
     else
@@ -145,6 +152,7 @@ std::optional<T> GcReadAhead::take(Slots<T> & slots, const String & key, Inline 
     {
         ++family_stats->issued;
         ++family_stats->awaited;
+        ++family_stats->unhinted;
     }
     else
     {
@@ -181,33 +189,41 @@ void GcReadAhead::hintRead(const String & key, ReadFamily family)
         [](CasOperation & worker, const String & k) { return worker.read(k, Retry::standard()); }, family);
 }
 
-void GcReadAhead::hintHead(const String & key)
+void GcReadAhead::hintHead(const String & key, ReadFamily family)
 {
     hint<Meta>(heads, key,
-        [](CasOperation & worker, const String & k) { return worker.head(k, Retry::standard()); }, ReadFamily::Other);
+        [](CasOperation & worker, const String & k) { return worker.head(k, Retry::standard()); }, family);
 }
 
 template <typename T>
-void GcReadAhead::discard(Slots<T> & slots, const String & key)
+void GcReadAhead::discard(Slots<T> & slots, const String & key, ReadFamily family)
 {
     const auto it = slots.find(key);
     if (it == slots.end())
         return;
     std::shared_ptr<Slot<T>> slot = std::move(it->second);
     slots.erase(it);
+    if constexpr (std::is_same_v<T, Meta>)
+        --head_slots_by_family[static_cast<size_t>(slot->family)];
     /// `wait`, not `get`: the result and any exception belong to a request nobody wanted.
+    const bool timed = clock_ns != nullptr && std::is_same_v<T, Meta>;
+    const UInt64 wait_from_ns = timed ? steadyNowNs() : 0;
     slot->future.wait();
+    if (timed)
+        wait_stats.head_discard_wait_ns += steadyNowNs() - wait_from_ns;
     ProfileEvents::increment(ProfileEvents::CASGCReadAheadWasted);
+    if (accounts(family))
+        ++stats[static_cast<size_t>(family)].discarded;
 }
 
 void GcReadAhead::discardRead(const String & key)
 {
-    discard<Object>(reads, key);
+    discard<Object>(reads, key, ReadFamily::Other);
 }
 
-void GcReadAhead::discardHead(const String & key)
+void GcReadAhead::discardHead(const String & key, ReadFamily family)
 {
-    discard<Meta>(heads, key);
+    discard<Meta>(heads, key, family);
 }
 
 std::function<IntentCreateResult()> GcReadAhead::startCreate(std::function<IntentCreateResult(CasOperation &)> request)
@@ -268,6 +284,13 @@ std::function<IntentCreateResult()> GcReadAhead::startCreate(std::function<Inten
     {
         auto node = creates.extract(id);
         chassert(!node.empty());
+        if (clock_ns && node.mapped().wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+        {
+            const UInt64 wait_from_ns = steadyNowNs();
+            node.mapped().wait();
+            ++wait_stats.creates_awaited;
+            wait_stats.create_wait_ns += steadyNowNs() - wait_from_ns;
+        }
         return node.mapped().get();
     };
 }
@@ -278,10 +301,10 @@ std::optional<Object> GcReadAhead::takeRead(const String & key, ReadFamily famil
         [](CasOperation & inline_op, const String & k) { return inline_op.read(k, Retry::standard()); }, family);
 }
 
-std::optional<Meta> GcReadAhead::takeHead(const String & key)
+std::optional<Meta> GcReadAhead::takeHead(const String & key, ReadFamily family)
 {
     return take<Meta>(heads, key,
-        [](CasOperation & inline_op, const String & k) { return inline_op.head(k, Retry::standard()); }, ReadFamily::Other);
+        [](CasOperation & inline_op, const String & k) { return inline_op.head(k, Retry::standard()); }, family);
 }
 
 const Object * GcReadAhead::peekRead(const String & key) const

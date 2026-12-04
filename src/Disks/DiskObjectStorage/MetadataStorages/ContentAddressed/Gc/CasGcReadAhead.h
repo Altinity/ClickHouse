@@ -20,12 +20,18 @@
 namespace DB::Cas
 {
 
-/// The source a tagged read belongs to, for the fold's per-family intake accounting. `Other` is never counted.
+/// The source a tagged read belongs to, for the fold's per-family accounting. `Other` is never counted.
 enum class ReadFamily : uint8_t
 {
     RefCheckpoint,
     RefLog,
     Manifest,
+    /// The `HEAD` of a blob the reduce may bring to in-degree zero with no row.
+    CandidateHead,
+    /// The `HEAD` before the body delete of a pending row.
+    PendingHead,
+    /// The `HEAD` of a row whose blob gained a reference in this round.
+    SpareHead,
     Other,
 };
 
@@ -35,6 +41,8 @@ struct ReadFamilyStats
     UInt64 issued = 0;
     UInt64 takes = 0;
     UInt64 awaited = 0;
+    UInt64 unhinted = 0;
+    UInt64 discarded = 0;
     UInt64 wait_ns = 0;
     UInt64 apply_ns = 0;
 
@@ -81,10 +89,10 @@ public:
     GcReadAhead & operator=(const GcReadAhead &) = delete;
 
     void hintRead(const String & key, ReadFamily family = ReadFamily::Other);
-    void hintHead(const String & key);
+    void hintHead(const String & key, ReadFamily family = ReadFamily::Other);
 
     std::optional<Object> takeRead(const String & key, ReadFamily family = ReadFamily::Other);
-    std::optional<Meta> takeHead(const String & key);
+    std::optional<Meta> takeHead(const String & key, ReadFamily family = ReadFamily::Other);
 
     /// The body of a hinted read whose worker already answered present, without taking it. Null when `key` is not
     /// hinted, not answered yet, answered absent, or failed. Never blocks and counts nothing. Owner thread only; the
@@ -94,7 +102,8 @@ public:
     /// Starts counting tagged reads on this object; off until called, and then an untagged read is still
     /// not counted, polls nothing and reads no clock. Per family: `issued` counts accepted hints and inline
     /// takes; `takes` every take, absent or throwing included; `awaited` inline takes and hinted takes
-    /// whose result was not ready at one poll before `get`; `wait_ns` the time from the take's entry
+    /// whose result was not ready at one poll before `get`; `unhinted` the inline takes; `discarded` hinted
+    /// keys dropped by `discardHead`; `wait_ns` the time from the take's entry
     /// to its result (the whole read when inline); `apply_ns` the time from a take's return to the next tagged take
     /// or `closeApply`. Owner thread only; `clock` is the seam for a fake clock.
     void enableFamilyAccounting(UInt64 (*clock)() noexcept = &steadyNowNs);
@@ -102,13 +111,24 @@ public:
     void closeApply();
     const ReadFamilyStats & familyStats(ReadFamily family) const { return stats[static_cast<size_t>(family)]; }
 
+    /// Owner-thread waits outside the family counters, in nanoseconds of `steadyNowNs`; zero while accounting is off.
+    struct WaitStats
+    {
+        /// Creates whose answer was not ready when the fold took it, and the time it waited for them.
+        UInt64 creates_awaited = 0;
+        UInt64 create_wait_ns = 0;
+        /// Time spent waiting for hinted `HEAD`s the fold dropped unused.
+        UInt64 head_discard_wait_ns = 0;
+    };
+    const WaitStats & waitStats() const { return wait_stats; }
+
     /// Drops a hinted key the caller will never take. The request is already in flight or done; the
     /// wait is bounded by that one request, its result and its exception are dropped, and the slot is
     /// counted as wasted now rather than in the destructor. The exception is dropped because no
     /// sequential walk would have issued this request, so none could have failed on it; the fence and
     /// the budget are re-observed by the very next request anyway. A key nobody hinted is a no-op.
     void discardRead(const String & key);
-    void discardHead(const String & key);
+    void discardHead(const String & key, ReadFamily family = ReadFamily::Other);
 
     /// Runs one intent create on the pool, under the same admitted generation, and returns the function that
     /// waits for its answer or rethrows what it threw; call it once, on the owning thread, while this object lives.
@@ -124,6 +144,9 @@ public:
     size_t pending() const { return reads.size() + heads.size(); }
     /// Hinted HEADs not yet taken: the head hinting site throttles on its own count.
     size_t pendingHeads() const { return heads.size(); }
+    /// Hinted HEADs of one family not yet taken. Each family of the reduce throttles on its own count: with one
+    /// shared count the candidates and the pending rows take the window from each other in turn.
+    size_t pendingHeads(ReadFamily family) const { return head_slots_by_family[static_cast<size_t>(family)]; }
 
     /// How many requests a hinting site should keep in flight. Zero at concurrency 1, which is what
     /// makes every `while (pending() < window())` loop hint nothing at all on the sequential setting.
@@ -138,6 +161,7 @@ private:
         std::optional<T> result;
         std::promise<void> promise;
         std::future<void> future;
+        ReadFamily family = ReadFamily::Other;
         Slot() : future(promise.get_future()) {}
     };
 
@@ -154,7 +178,7 @@ private:
     void closeApplyAt(UInt64 now_ns);
 
     template <typename T>
-    void discard(Slots<T> & slots, const String & key);
+    void discard(Slots<T> & slots, const String & key, ReadFamily family);
 
     CasOperation & op;
     CasRequests & requests;
@@ -175,13 +199,15 @@ private:
 
     Slots<Object> reads;
     Slots<Meta> heads;
+    std::array<size_t, static_cast<size_t>(ReadFamily::Other) + 1> head_slots_by_family{};
     std::unordered_map<uint64_t, std::future<IntentCreateResult>> creates;
     uint64_t next_create = 0;
     const std::shared_ptr<CreateFailure> create_failure = std::make_shared<CreateFailure>();
 
     /// Null while accounting is off.
     UInt64 (*clock_ns)() noexcept = nullptr;
-    std::array<ReadFamilyStats, 4> stats{};
+    std::array<ReadFamilyStats, static_cast<size_t>(ReadFamily::Other) + 1> stats{};
+    WaitStats wait_stats;
     std::optional<ReadFamily> apply_family;
     UInt64 apply_since_ns = 0;
 };
