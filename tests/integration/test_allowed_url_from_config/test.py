@@ -121,17 +121,17 @@ def test_azure_host_filter_before_client_creation(start_cluster, query):
         (
             "storage_account_url = 'https://onelake.blob.fabric.microsoft.com', "
             "account_name = 'account', account_key = 'YQ=='",
-            "https://onelake.dfs.fabric.microsoft.com",
+            "onelake.dfs.fabric.microsoft.com:443",
         ),
         (
             "connection_string = 'BlobEndpoint=https://onelake.blob.fabric.microsoft.com/;"
             "DfsEndpoint=http://127.0.0.1:1;SharedAccessSignature=sv=2022&sig=c2FzY2FuYXJ5'",
-            "http://127.0.0.1:1",
+            "127.0.0.1:1",
         ),
         (
             "endpoint = 'BlobEndpoint=http://host:80/account/container', "
             "connection_string = 'BlobEndpoint=http://127.0.0.1:1'",
-            "http://127.0.0.1:1",
+            "127.0.0.1:1",
         ),
     ],
 )
@@ -147,7 +147,9 @@ def test_azure_disk_client_host(start_cluster, endpoint, rejected_url):
         f"SETTINGS disk = disk(type = azure_blob_storage, {endpoint}, container_name = 'container')",
         settings={"azure_sdk_max_retries": 0},
     )
+    # Only host:port is printed: the rest of the URL can carry secrets (SAS token).
     assert f'URL "{rejected_url}" is not allowed' in error
+    assert "c2FzY2FuYXJ5" not in error.split("(query:")[0]
     assert node2.query(container_requests) == before
 
 
