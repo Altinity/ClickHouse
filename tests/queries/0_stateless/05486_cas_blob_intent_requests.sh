@@ -20,7 +20,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$CUR_DIR"/../shell_config.sh
 
 DISK_NAME="${CLICKHOUSE_DATABASE}_05486_cas"
-POOL_DIR="${CLICKHOUSE_USER_FILES_UNIQUE}_05486"
+POOL_DIR="${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_TEST_UNIQUE_NAME}_05486"
 # The interval is long enough that no background round runs: only `SYSTEM CAS GC RUN` advances the pool.
 DISK="disk(type = object_storage, object_storage_type = local, metadata_type = cas, cas_unsafe_remount_no_delay = 1,
     cas_server_root_id = '${CLICKHOUSE_DATABASE}_05486',

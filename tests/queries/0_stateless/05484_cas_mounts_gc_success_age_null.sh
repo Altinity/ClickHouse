@@ -24,7 +24,7 @@ SETTINGS disk = disk(
     cas_unsafe_remount_no_delay = 1,
     cas_server_root_id = '${CLICKHOUSE_DATABASE}_05484',
     name = '${DISK}',
-    path = '${DISK}_pool/',
+    path = '${CLICKHOUSE_DISKS_FILES}/${DISK}_pool/',
     cas_gc_enabled = 1,
     cas_gc_interval_sec = 3600);
 

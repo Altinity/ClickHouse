@@ -18,7 +18,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
-POOL_DIR="${CLICKHOUSE_USER_FILES_UNIQUE}_04295_${RANDOM}"
+POOL_DIR="${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_TEST_UNIQUE_NAME}_04295_${RANDOM}"
 
 rm -rf "${POOL_DIR:?}"
 mkdir -p "${POOL_DIR}"

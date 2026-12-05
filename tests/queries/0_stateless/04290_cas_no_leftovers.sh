@@ -7,7 +7,7 @@
 # North-star "no S3 leftovers" oracle for the content-addressed pool, exercised over a `local`
 # object_storage backend so the pool is a plain directory the test shell can inspect directly.
 #
-# We put the pool under CLICKHOUSE_USER_FILES_UNIQUE (an absolute path both the server and this
+# We put the pool under CLICKHOUSE_DISKS_FILES (an absolute path both the server and this
 # shell can see on a local run) and enable the background reachability GC aggressively
 # (gc_enabled=1, grace=2s, interval=1s). We then:
 #   (1) record the baseline blobs+parts object count (~0),
@@ -27,7 +27,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
-POOL_DIR="${CLICKHOUSE_USER_FILES_UNIQUE}_04290_${RANDOM}"
+POOL_DIR="${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_TEST_UNIQUE_NAME}_04290_${RANDOM}"
 
 # Fresh pool dir for this run.
 rm -rf "${POOL_DIR:?}"
