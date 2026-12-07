@@ -2,6 +2,7 @@
 
 #include <Common/HTTPHeaderFilter.h>
 #include <Common/StringUtils.h>
+#include <Common/parseRemoteDescription.h>
 #include <Core/Settings.h>
 
 #include <DataTypes/DataTypeLowCardinality.h>
@@ -36,6 +37,7 @@ namespace ErrorCodes
 
 namespace Setting
 {
+    extern const SettingsBool enable_url_encoding;
     extern const SettingsUInt64 glob_expansion_max_elements;
     extern const SettingsBool use_hive_partitioning;
 }
@@ -152,8 +154,10 @@ public:
         const ActionsDAG::Node * predicate,
         const NamesAndTypesList & virtual_columns,
         const NamesAndTypesList & hive_partition_columns_to_read_from_file_path,
-        const ContextPtr & context)
-        : iterator(uri, max_addresses, predicate, virtual_columns, hive_partition_columns_to_read_from_file_path, context) {}
+        const ContextPtr & context_)
+        : iterator(uri, max_addresses, predicate, virtual_columns, hive_partition_columns_to_read_from_file_path, context_)
+        , context(context_)
+    {}
 
     ~UrlTaskIterator() override = default;
 
@@ -162,11 +166,21 @@ public:
         auto url = iterator.next();
         if (url.empty())
             return std::make_shared<ClusterFunctionReadTaskResponse>();
+
+        /// The workers check the credentials under their own configuration, which can differ from this one.
+        const auto & settings = context->getSettingsRef();
+        for (const auto & option : parseRemoteDescription(url, 0, url.size(), '|', settings[Setting::glob_expansion_max_elements]))
+        {
+            Poco::Net::HTTPBasicCredentials credentials;
+            setCredentialsFromURL(credentials, Poco::URI(option, settings[Setting::enable_url_encoding]), context->getHTTPHeaderFilter());
+        }
+
         return std::make_shared<ClusterFunctionReadTaskResponse>(std::move(url));
     }
 
 private:
     mutable StorageURLSource::DisclosedGlobIterator iterator;
+    ContextPtr context;
 };
 
 RemoteQueryExecutor::Extension StorageURLCluster::getTaskIteratorExtension(
