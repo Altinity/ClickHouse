@@ -52,7 +52,7 @@ hits_of()
 for i in 1 2
 do
     rows=$(${CLICKHOUSE_CLIENT} --query_id "idcache_iceberg_${i}_${CLICKHOUSE_DATABASE}" \
-        -q "SELECT sum(c0) FROM ${TABLE} SETTINGS max_threads = 1, use_query_condition_cache = 0, use_cache_for_count_from_files = 0, enable_filesystem_cache = 0, use_page_cache_for_object_storage = 0" 2>&1) \
+        -q "SELECT sum(c0) FROM ${TABLE} SETTINGS max_threads = 1, use_query_condition_cache = 0, use_cache_for_count_from_files = 0, enable_filesystem_cache = 0, use_page_cache_for_object_storage = 0, remote_filesystem_read_prefetch = 0, s3_validate_etag_on_read = 1, schema_inference_use_cache_for_s3 = 0" 2>&1) \
         || fail "read ${i} failed: ${rows}"
     [[ $rows == "6" ]] || fail "read ${i} returned '${rows}', expected 6"
 done
