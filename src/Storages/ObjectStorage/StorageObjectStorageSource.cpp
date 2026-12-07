@@ -1615,8 +1615,14 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
             /// main pass has put in the cache since then would make the gate true. An object replaced in
             /// between would then be read with the row numbers of the previous one. The unrefreshed ETag
             /// keeps the GET pinned to the main pass generation, so a replaced object fails the read.
+            ///
+            /// The cache lookup is the last condition: a read whose metadata is not from the identity cache (every read
+            /// of a non-lake user) has nothing to revalidate and must not take the global context and cache locks.
+            const bool identity_hit_before_read_buffer
+                = object_info->getObjectMetadata() && object_info->getObjectMetadata()->is_from_identity_cache;
             const bool revalidate_identity_for_parquet_metadata_cache =
-                context_->getSettingsRef()[Setting::use_parquet_metadata_cache]
+                identity_hit_before_read_buffer
+                && context_->getSettingsRef()[Setting::use_parquet_metadata_cache]
                 && Poco::toLower(format_name) == "parquet"
                 && !configuration->dataFilesAreImmutable()
                 && !object_info->rows_to_read
@@ -1624,8 +1630,6 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
             const String lower_format_name = Poco::toLower(format_name);
             const bool format_rejects_short_files
                 = lower_format_name == "parquet" || lower_format_name == "orc" || lower_format_name == "arrow";
-            const bool identity_hit_before_read_buffer
-                = object_info->getObjectMetadata() && object_info->getObjectMetadata()->is_from_identity_cache;
             read_buf = createReadBuffer(
                 object_info->relative_path_with_metadata,
                 object_info->getResolvedStorage(object_storage),
