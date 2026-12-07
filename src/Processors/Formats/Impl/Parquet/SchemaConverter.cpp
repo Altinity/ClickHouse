@@ -238,7 +238,13 @@ std::string_view SchemaConverter::useColumnMapperIfNeeded(
             mapping_node = parent_mapping_node->findField(element.name);
         if (!mapping_node)
             return element.name;
-        field_id = mapping_node->field_id;
+        if (!mapping_node->field_id)
+        {
+            /// The mapping lists the column without a field id: it is in the file but not in the Iceberg schema.
+            out_not_in_schema = true;
+            return element.name;
+        }
+        field_id = *mapping_node->field_id;
     }
     auto it = map.find(field_id);
     if (it == map.end())

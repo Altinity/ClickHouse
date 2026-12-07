@@ -2,6 +2,7 @@
 
 #include <exception>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 #include <mutex>
@@ -24,10 +25,11 @@ using FilterDAGInfoPtr = std::shared_ptr<FilterDAGInfo>;
 /// Iceberg name mapping (`schema.name-mapping.default`): maps column names found in a data file
 /// without field ids to field ids. A node is a mapped field; its `fields` are the mapped nested
 /// fields (struct fields, or `element` of a list, or `key` and `value` of a map).
-/// The root node has no field id (-1) and its `fields` are the top-level columns.
+/// The root node has no field id and its `fields` are the top-level columns.
 struct NameMappingNode
 {
-    Int64 field_id = -1;
+    /// Absent for a field of the data files that is not in the Iceberg schema (the field id is optional in the spec).
+    std::optional<Int64> field_id;
     std::vector<NameMappingNode> fields;
     /// Any name of a nested field -> index in `fields`.
     std::unordered_map<String, size_t> field_by_name;

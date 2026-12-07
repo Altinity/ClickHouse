@@ -55,6 +55,32 @@ bool hasName(const Poco::JSON::Array::Ptr & names, const String & name)
     return false;
 }
 
+/// `field-id` is optional: the fields of imported files that are not in the Iceberg schema have none.
+std::optional<Int64> getFieldId(const Poco::JSON::Object::Ptr & entry)
+{
+    if (!entry->has(name_mapping_field_id) || entry->isNull(name_mapping_field_id))
+        return std::nullopt;
+    return entry->getValue<Int64>(name_mapping_field_id);
+}
+
+/// Removes `name` from the names of `entry`. Returns whether it was there.
+bool removeName(const Poco::JSON::Object::Ptr & entry, const String & name)
+{
+    auto names = entry->getArray(name_mapping_names);
+    if (!names)
+        return false;
+    bool removed = false;
+    for (auto i = static_cast<unsigned>(names->size()); i > 0; --i)
+    {
+        if (names->getElement<String>(i - 1) == name)
+        {
+            names->remove(i - 1);
+            removed = true;
+        }
+    }
+    return removed;
+}
+
 /// Adds to `existing` what `desired` has and `existing` lacks. Returns whether `existing` changed.
 bool mergeMappingArrays(Poco::JSON::Array::Ptr existing, const Poco::JSON::Array::Ptr & desired)
 {
@@ -62,13 +88,13 @@ bool mergeMappingArrays(Poco::JSON::Array::Ptr existing, const Poco::JSON::Array
     for (unsigned d = 0; d < desired->size(); ++d)
     {
         auto desired_entry = desired->getObject(d);
-        const auto field_id = desired_entry->getValue<Int64>(name_mapping_field_id);
+        const auto field_id = getFieldId(desired_entry);
 
         Poco::JSON::Object::Ptr existing_entry;
         for (unsigned e = 0; e < existing->size(); ++e)
         {
             auto candidate = existing->getObject(e);
-            if (candidate->getValue<Int64>(name_mapping_field_id) == field_id)
+            if (getFieldId(candidate) == field_id)
             {
                 existing_entry = candidate;
                 break;
@@ -113,6 +139,25 @@ bool mergeMappingArrays(Poco::JSON::Array::Ptr existing, const Poco::JSON::Array
             }
         }
     }
+
+    /// A name belongs to one field of a level. A renamed or added field takes its name from the field that had it
+    /// before (e.g. a dropped column of that name), like `MappingUtil.update` of iceberg-java does: its readers
+    /// reject a mapping that lists a name twice in a level.
+    for (unsigned d = 0; d < desired->size(); ++d)
+    {
+        auto desired_entry = desired->getObject(d);
+        const auto field_id = getFieldId(desired_entry);
+        auto desired_names = desired_entry->getArray(name_mapping_names);
+        for (unsigned e = 0; e < existing->size(); ++e)
+        {
+            auto entry = existing->getObject(e);
+            if (getFieldId(entry) == field_id)
+                continue;
+            for (unsigned n = 0; n < desired_names->size(); ++n)
+                if (removeName(entry, desired_names->getElement<String>(n)))
+                    changed = true;
+        }
+    }
     return changed;
 }
 
@@ -131,7 +176,7 @@ void fillNameMappingNodes(const Poco::JSON::Array::Ptr & array, NameMappingNode 
     {
         auto entry = array->getObject(i);
         NameMappingNode & node = parent.fields.emplace_back();
-        node.field_id = entry->getValue<Int64>(name_mapping_field_id);
+        node.field_id = getFieldId(entry);
         if (auto nested = entry->getArray(name_mapping_fields))
             fillNameMappingNodes(nested, node);
     }

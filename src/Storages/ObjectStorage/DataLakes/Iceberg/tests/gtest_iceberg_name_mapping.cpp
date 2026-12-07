@@ -128,6 +128,75 @@ TEST(IcebergNameMapping, ParseFindsFieldsByEveryName)
     EXPECT_EQ(s->findField("x")->field_id, 3);
 }
 
+TEST(IcebergNameMapping, MergeMovesNameOfDroppedAndReaddedColumn)
+{
+    /// `b` (id 2) is dropped and added again (id 3): only the new field keeps the name.
+    const auto mapping = buildNameMapping(parseFields(schema_ab));
+    auto updated = mergeSchemaIntoNameMapping(mapping, parseFields(R"([
+        {"id": 1, "name": "a", "required": false, "type": "int"},
+        {"id": 3, "name": "b", "required": false, "type": "long"}
+    ])"));
+    ASSERT_TRUE(updated.has_value());
+    EXPECT_EQ(*updated, R"([{"field-id":1,"names":["a"]},{"field-id":2,"names":[]},{"field-id":3,"names":["b"]}])");
+}
+
+TEST(IcebergNameMapping, MergeMovesNameOfSwappedColumns)
+{
+    /// RENAME a TO tmp, then RENAME b TO a.
+    auto step1 = mergeSchemaIntoNameMapping(buildNameMapping(parseFields(schema_ab)), parseFields(R"([
+        {"id": 1, "name": "tmp", "required": false, "type": "int"},
+        {"id": 2, "name": "b", "required": false, "type": "string"}
+    ])"));
+    ASSERT_TRUE(step1.has_value());
+    auto step2 = mergeSchemaIntoNameMapping(*step1, parseFields(R"([
+        {"id": 1, "name": "tmp", "required": false, "type": "int"},
+        {"id": 2, "name": "a", "required": false, "type": "string"}
+    ])"));
+    ASSERT_TRUE(step2.has_value());
+    EXPECT_EQ(*step2, R"([{"field-id":1,"names":["tmp"]},{"field-id":2,"names":["b","a"]}])");
+}
+
+TEST(IcebergNameMapping, MergeMovesNestedName)
+{
+    auto before = parseFields(R"([
+        {"id": 1, "name": "s", "required": false, "type": {"type": "struct", "fields": [
+            {"id": 2, "name": "x", "required": false, "type": "int"}]}}
+    ])");
+    auto after = parseFields(R"([
+        {"id": 1, "name": "s", "required": false, "type": {"type": "struct", "fields": [
+            {"id": 3, "name": "x", "required": false, "type": "int"}]}}
+    ])");
+    auto updated = mergeSchemaIntoNameMapping(buildNameMapping(before), after);
+    ASSERT_TRUE(updated.has_value());
+    EXPECT_EQ(
+        *updated,
+        R"([{"field-id":1,"fields":[{"field-id":2,"names":[]},{"field-id":3,"names":["x"]}],"names":["s"]}])");
+}
+
+TEST(IcebergNameMapping, MergeKeepsEntriesWithoutFieldId)
+{
+    /// An entry without a field id maps a column of the files that is not in the schema. Adding a column
+    /// of that name takes the name from it.
+    auto updated = mergeSchemaIntoNameMapping(
+        R"([{"names":["x","y"]},{"field-id":1,"names":["a"]}])",
+        parseFields(R"([
+            {"id": 1, "name": "a", "required": false, "type": "int"},
+            {"id": 2, "name": "x", "required": false, "type": "int"}
+        ])"));
+    ASSERT_TRUE(updated.has_value());
+    EXPECT_EQ(*updated, R"([{"names":["y"]},{"field-id":1,"names":["a"]},{"field-id":2,"names":["x"]}])");
+}
+
+TEST(IcebergNameMapping, ParseEntryWithoutFieldId)
+{
+    auto mapping = parseNameMapping(R"([{"names":["ignored"]},{"field-id":1,"names":["a"]}])");
+    const auto * ignored = mapping->findField("ignored");
+    ASSERT_NE(ignored, nullptr);
+    EXPECT_FALSE(ignored->field_id.has_value());
+    ASSERT_NE(mapping->findField("a"), nullptr);
+    EXPECT_EQ(mapping->findField("a")->field_id, 1);
+}
+
 TEST(IcebergNameMapping, ParseRejectsNonArray)
 {
     EXPECT_THROW(parseNameMapping(R"({"field-id": 1})"), Exception);
