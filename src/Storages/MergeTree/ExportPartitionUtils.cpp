@@ -2,7 +2,6 @@
 #include <Access/Common/AccessFlags.h>
 #include <Access/Common/AccessType.h>
 #include <Access/ForwardedAuthToken.h>
-#include <Databases/DataLake/ICatalog.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ProfileEvents.h>
 #include <Common/FailPoint.h>
@@ -13,6 +12,7 @@
 #include <Storages/MergeTree/MergeTreeData.h>
 #include <Storages/MergeTree/MergeTreePartitionExportTask.h>
 #if USE_AVRO
+#include <Databases/DataLake/ICatalog.h>
 #include <Storages/ObjectStorage/StorageObjectStorage.h>
 #include <Storages/ObjectStorage/StorageObjectStorageCluster.h>
 #endif
@@ -342,6 +342,7 @@ namespace ExportPartitionUtils
 
     bool usesServiceIdentity(const StoragePtr & dest_storage)
     {
+#if USE_AVRO
         std::shared_ptr<DataLake::ICatalog> catalog;
         if (const auto * object_storage = dynamic_cast<const StorageObjectStorage *>(dest_storage.get()))
             catalog = object_storage->getCatalog();
@@ -349,6 +350,12 @@ namespace ExportPartitionUtils
             catalog = object_storage_cluster->getCatalog();
 
         return catalog && catalog->forwardsUserTokens() && catalog->hasServiceIdentity();
+#else
+        /// Exporting into a data lake needs Avro (see `getDestinationIcebergMetadataJsonIfDataLake`), so there is no
+        /// catalog destination to carve out in this build.
+        (void)dest_storage;
+        return false;
+#endif
     }
 
     void checkServiceIdentityAccess(const StoragePtr & dest_storage, const ContextPtr & query_context)
