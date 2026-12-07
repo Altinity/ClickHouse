@@ -1,8 +1,6 @@
 import shlex
 from pathlib import Path
 
-from ci.settings import altinity_overrides
-
 from ci.jobs.scripts.cidb_cluster import CIDBCluster
 from ci.jobs.scripts.clickhouse_proc import ClickHouseProc
 from ci.praktika.settings import Settings
@@ -42,18 +40,24 @@ class CoverageExporter:
         self.to_file = to_file
 
     def _query(self, query):
+        # `--param_cidb_password` carries the secret; do not echo the command.
+        # The SQL text uses `{cidb_password:String}` and does not.
+        param = ""
+        if self.dest.pwd:
+            param = f"--param_cidb_password={shlex.quote(self.dest.pwd)} "
         command = (
             f"cd {shlex.quote(self.src.run_path0)} && clickhouse local {self.LOGS_SAVER_CLIENT_OPTIONS} "
             "--only-system-tables --stacktrace --config-file=/etc/clickhouse-server/config.xml "
-            f"--path {shlex.quote(self.src.run_path0)} --query {shlex.quote(query)} "
+            f"--path {shlex.quote(self.src.run_path0)} {param}--query {shlex.quote(query)} "
             "-- --zookeeper.implementation=testkeeper"
         )
         rc, stdout, stderr = Shell.get_res_stdout_stderr(command, verbose=False)
         if rc:
-            # Remote insertion queries contain credentials; do not echo the command.
-            raise RuntimeError(
-                f"Coverage query failed (exit {rc}); inspect the local server log"
-            )
+            detail = stderr
+            if self.dest.pwd:
+                detail = detail.replace(self.dest.pwd, "SECRET[CLICKHOUSE_TEST_STAT_PASSWORD]")
+            head = " ".join(detail.split())[:500]
+            raise RuntimeError(f"Coverage query failed (exit {rc}): {head}")
         return stdout
 
     def do(self):
@@ -78,16 +82,14 @@ class CoverageExporter:
                 f"FROM {source} INTO OUTFILE {sql_string(str(directory / 'coverage_log.tsv'))} FORMAT TSVWithNamesAndTypes"
             )
         else:
-            # NOTE (strtgbb): the Altinity CI DB serves every maintained branch from
-            # one table: tag each row with its branch, and keep the password out of
-            # the printed query text by letting the server expand `${VAR}` from the
-            # job environment (the s3 sensitive-data scanner rejects uploads whose
-            # logs contain secret values).
+            # NOTE (strtgbb): one shared CIDB table, so tag rows with branch.
+            # Password is `{cidb_password:String}` via `--param_cidb_password`.
+            # `${VAR}` is not expanded in SQL, so that literal fails authentication.
             remote = (
                 f"remoteSecure({sql_string(self.dest.url.removeprefix('https://').split(':')[0])}, "
                 f"{sql_string(f'{Settings.CI_DB_DB_NAME}.checks_coverage_lines')}, "
                 f"{sql_string(self.dest.user)}, "
-                f"'${{{altinity_overrides.SECRET_CI_DB_PASSWORD}}}')"
+                "{cidb_password:String})"
             )
             # The legacy table already accepts second-resolution timestamps. Do
             # not round new exports to an hour or conflate different attempts.
