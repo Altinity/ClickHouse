@@ -6,22 +6,22 @@ on:
         # Inputs for manual run
         inputs:
             docker_image:
-                description: 'Docker image. If no tag, it will be determined by version_helper.py'
+                description: 'Docker image. Without a tag, the tag is the pull request number and the version.'
                 required: true
     workflow_call:
         # Inputs for workflow call
         inputs:
             docker_image:
-                description: 'Docker image. If no tag, it will be determined by version_helper.py'
+                description: 'Docker image. Without a tag, the tag is the pull request number and the version.'
                 required: true
                 type: string
             version:
-                description: 'Version tag. If no version, it will be determined by version_helper.py'
+                description: 'Version string version_log stored on the workflow config.'
                 required: false
                 type: string
                 default: ""
             tag-suffix:
-                description: 'Tag suffix. To be appended the version from version_helper.py'
+                description: 'Appended to the version in the image tag.'
                 required: false
                 type: string
                 default: ""
@@ -60,15 +60,14 @@ jobs:
           env:
             TAG_SUFFIX: ${{ inputs.tag-suffix }}
             SPECIFIED_VERSION: ${{ inputs.version }}
+            # docker_server.py tags the image `{pr_number}-{version}`. A run that is not a pull request uses 0.
+            PR_NUMBER: ${{ github.event.pull_request.number || 0 }}
           run: |
-            python3 ./tests/ci/version_helper.py | grep = | tee /tmp/version_info
-            source /tmp/version_info
             if [ -z "$SPECIFIED_VERSION" ]; then
-                VERSION=$CLICKHOUSE_VERSION_STRING
-            else
-                VERSION=$SPECIFIED_VERSION
+                echo "version input is empty" >&2
+                exit 1
             fi
-            echo "docker_image=${{ inputs.docker_image }}:$PR_NUMBER-$VERSION$TAG_SUFFIX" >> $GITHUB_OUTPUT
+            echo "docker_image=${{ inputs.docker_image }}:${PR_NUMBER}-${SPECIFIED_VERSION}${TAG_SUFFIX}" >> "$GITHUB_OUTPUT"
 
         - name: Run Grype Scan
           run: |
