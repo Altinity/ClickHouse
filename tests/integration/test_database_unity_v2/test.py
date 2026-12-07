@@ -164,7 +164,7 @@ def started_cluster():
         cluster.add_instance(
             "node1",
             main_configs=["configs/user_files_root.xml", "configs/display_secrets.xml"],
-            image="clickhouse/integration-test-with-unity-catalog",
+            image="altinityinfra/integration-test-with-unity-catalog",
             with_installed_binary=False,
             stay_alive=True,
             with_minio=True,
