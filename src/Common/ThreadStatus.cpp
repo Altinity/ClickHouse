@@ -282,11 +282,14 @@ ThreadStatus::QueryCancellationBlocker::~QueryCancellationBlocker()
     query_cancellation_blocked = previous;
 }
 
+<<<<<<< HEAD
 bool ThreadStatus::QueryCancellationBlocker::isActive()
 {
     return query_cancellation_blocked;
 }
 
+=======
+>>>>>>> v26.8.57.3-lts
 bool ThreadStatus::isQueryCanceled() const
 {
     if (!thread_group || query_cancellation_blocked)

@@ -342,9 +342,12 @@ public:
         QueryCancellationBlocker();
         ~QueryCancellationBlocker();
 
+<<<<<<< HEAD
         /// Whether a blocker is alive in the current thread. `ThreadPool` carries it into the jobs scheduled under it.
         static bool isActive();
 
+=======
+>>>>>>> v26.8.57.3-lts
     private:
         bool previous;
     };
