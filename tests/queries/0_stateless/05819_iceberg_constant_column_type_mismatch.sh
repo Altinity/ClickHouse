@@ -99,11 +99,18 @@ change_p_type "${PATH3}" '{"type": "struct", "fields": [{"id": 5, "name": "a", "
 for SETTINGS in \
     "allow_experimental_iceberg_read_optimization = 1" \
     "allow_experimental_iceberg_read_optimization = 0" \
-    "allow_experimental_parallel_reading_from_replicas = 1, automatic_parallel_replicas_mode = 0, max_parallel_replicas = 2, cluster_for_parallel_replicas = 'parallel_replicas', parallel_replicas_for_cluster_engines = 1"
+    "object_storage_cluster = 'parallel_replicas'"
 do
     ${CLICKHOUSE_CLIENT} --iceberg_metadata_staleness_ms=0 --query "SELECT * FROM ${TABLE3} SETTINGS ${SETTINGS}" 2>&1 \
         | grep -q -F "ICEBERG_SPECIFICATION_VIOLATION" && echo "rejected" || echo "NOT REJECTED: ${SETTINGS}"
 done
+
+# The last setting must really spread the read: the cluster runs a secondary query for the read, which is where the
+# reader fails when the initiator did not stop earlier.
+QUERY_ID3="${TABLE3}_cluster"
+${CLICKHOUSE_CLIENT} --iceberg_metadata_staleness_ms=0 --query_id "${QUERY_ID3}" --query "SELECT * FROM ${TABLE3} SETTINGS object_storage_cluster = 'parallel_replicas'" >/dev/null 2>&1
+${CLICKHOUSE_CLIENT} --query "SYSTEM FLUSH LOGS query_log"
+${CLICKHOUSE_CLIENT} --query "SELECT count() > 0 FROM system.query_log WHERE event_date >= yesterday() AND initial_query_id = '${QUERY_ID3}' AND NOT is_initial_query"
 
 ${CLICKHOUSE_CLIENT} --query "DROP TABLE IF EXISTS ${TABLE3}"
 rm -rf "${PATH3}" 2>/dev/null
