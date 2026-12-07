@@ -776,7 +776,9 @@ namespace
         /// The read-write fallback wrote the destination through its own helper. A check that fails after it returns
         /// (`checkObjectAfterUpload` runs with the source client) throws out of this helper, which has sent no creating
         /// request itself, so mark the destination as created or `performCopy` would skip `on_object_creation_failure`.
-        /// A throw of the fallback itself is reported by its own helper.
+        /// A throw of the fallback itself is reported by its own helper, and then again by this one when the copy
+        /// that handed over to the fallback has sent a request (a denied `CopyObject` or `CompleteMultipartUpload`),
+        /// so `on_object_creation_failure` can run twice and must be idempotent.
         void runFallbackMethod()
         {
             fallback_method();

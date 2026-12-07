@@ -25,6 +25,9 @@ using CreateReadBuffer = std::function<std::unique_ptr<SeekableReadBuffer>()>;
 /// `PutObject`, or `CompleteMultipartUpload` was sent. That request may have committed the
 /// destination. A failure before any of those requests does not call it. A successful copy does
 /// not call it either: the caller drops a cached identity after the function returns.
+/// It can be called more than once for one call: a copy that falls back to a read-write copy after
+/// `AccessDenied` runs the callback for the failure of the fallback and again for the failure of the copy
+/// that handed over to it. The callback must be idempotent.
 using OnObjectCreationFailure = std::function<void()>;
 
 /// Builds the S3 upload request body for the part [offset, offset + size) of the source.
