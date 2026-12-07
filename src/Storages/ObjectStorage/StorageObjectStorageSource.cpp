@@ -1184,6 +1184,21 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
 
         if (object_info->getPath().empty())
             return {};
+        /// An entry of an archive describes the archive in `_etag` and `_time`, and its bytes come from the archive
+        /// reader, which reads the archive object that the iterator has just listed or confirmed with a HEAD. Take the
+        /// metadata of that object. A lookup of the archive path in the identity cache could return a hit with
+        /// the ETag of the previous archive, and nothing in this read would reject it: no GET is pinned to it.
+        /// A read of the tags does not use the identity cache, so it fetches its own metadata below.
+        if (!object_info->getObjectMetadata()
+            && !read_from_format_info.requested_virtual_columns.contains("_tags"))
+        {
+            if (const auto * object_in_archive = dynamic_cast<const ArchiveIterator::ObjectInfoInArchive *>(object_info.get()))
+            {
+                if (const auto archive_metadata = object_in_archive->archive_object->getObjectMetadata())
+                    object_info->setObjectMetadata(*archive_metadata);
+            }
+        }
+
         if (!object_info->getObjectMetadata())
         {
             bool with_tags = read_from_format_info.requested_virtual_columns.contains("_tags");
