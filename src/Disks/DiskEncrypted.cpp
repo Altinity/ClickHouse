@@ -207,15 +207,21 @@ namespace
     void getDiskAndPathFromConfig(const Poco::Util::AbstractConfiguration & config, const String & config_prefix, const DisksMap & map,
                                   DiskPtr & out_disk, String & out_path)
     {
-        String disk_name = config.getString(config_prefix + ".disk", "");
+        const auto disk_name = config.getString(config_prefix + ".disk", "");
         if (disk_name.empty())
             throw Exception(
                 ErrorCodes::BAD_ARGUMENTS, "Name of the wrapped disk must not be empty. Encrypted disk is a wrapper over another disk");
 
-        auto disk_it = map.find(disk_name);
+        const auto disk_it = map.find(disk_name);
         if (disk_it == map.end())
             throw Exception(
                 ErrorCodes::BAD_ARGUMENTS, "The wrapped disk must have been announced earlier. No disk with name {}", disk_name);
+
+        if (disk_it->second->isContentAddressed())
+            throw Exception(
+                ErrorCodes::NOT_IMPLEMENTED,
+                "Encrypted disk cannot wrap a content-addressed disk ({}). Use server-side encryption of the object storage instead",
+                disk_name);
 
         out_disk = disk_it->second;
 
