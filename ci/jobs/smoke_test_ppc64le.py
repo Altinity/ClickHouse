@@ -55,6 +55,8 @@ SMOKE_CONFIG_OVERRIDE = f"""<clickhouse>
     <interserver_http_port remove="remove"/>
     <listen_host>127.0.0.1</listen_host>
     <mlock_executable>false</mlock_executable>
+    <!-- NOTE (strtgbb): qemu-user shows its own thread in /proc/self/task, and isolation requires a single thread. -->
+    <filesystem_isolation>disabled</filesystem_isolation>
 </clickhouse>
 """
 
