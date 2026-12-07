@@ -332,6 +332,9 @@ public:
 
     virtual bool isClusterSupported() const { return true; }
 
+    /// Set by `initialize` when the arguments come from a named collection.
+    bool initialized_from_named_collection = false;
+
 private:
     String format = "auto";
     String compression_method = "auto";
