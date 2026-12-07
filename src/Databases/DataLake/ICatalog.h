@@ -406,6 +406,11 @@ public:
     /// whether it was also given a service credential.
     virtual bool hasServiceIdentity() const { return true; }
 
+    /// Whether the catalog authenticates requests with the token of the user that makes them (`oauth_forward_user_token`).
+    /// Together with `hasServiceIdentity`, this tells when background work runs under a service identity that is a
+    /// carve-out from the per-user model, and not simply the credential every request uses.
+    virtual bool forwardsUserTokens() const { return false; }
+
     virtual void setVendedCredentialsCacheTTL(std::chrono::seconds /*ttl*/) {}
     virtual CredentialsRefreshCallback getWriteCredentialsConfigurationCallback(const DB::StorageID & /*storage_id*/)
     {

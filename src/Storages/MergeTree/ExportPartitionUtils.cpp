@@ -1,5 +1,8 @@
 #include <Storages/MergeTree/ExportPartitionUtils.h>
+#include <Access/Common/AccessFlags.h>
+#include <Access/Common/AccessType.h>
 #include <Access/ForwardedAuthToken.h>
+#include <Databases/DataLake/ICatalog.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ProfileEvents.h>
 #include <Common/FailPoint.h>
@@ -330,11 +333,34 @@ namespace ExportPartitionUtils
         return context_copy;
     }
 
+    ContextMutablePtr makeServiceIdentityContext(const ContextPtr & query_context, const String & initiator)
+    {
+        auto context = Context::createCopy(query_context);
+        context->setForwardedAuthToken(makeServiceIdentityAuthToken(initiator));
+        return context;
+    }
+
+    bool usesServiceIdentity(const StoragePtr & dest_storage)
+    {
+        std::shared_ptr<DataLake::ICatalog> catalog;
+        if (const auto * object_storage = dynamic_cast<const StorageObjectStorage *>(dest_storage.get()))
+            catalog = object_storage->getCatalog();
+        else if (const auto * object_storage_cluster = dynamic_cast<const StorageObjectStorageCluster *>(dest_storage.get()))
+            catalog = object_storage_cluster->getCatalog();
+
+        return catalog && catalog->forwardsUserTokens() && catalog->hasServiceIdentity();
+    }
+
+    void checkServiceIdentityAccess(const StoragePtr & dest_storage, const ContextPtr & query_context)
+    {
+        if (usesServiceIdentity(dest_storage))
+            query_context->checkAccess(AccessType::USE_SERVICE_IDENTITY, dest_storage->getStorageID());
+    }
+
     void verifyDestinationReachableInBackground(const StorageID & destination_storage_id, const ContextPtr & query_context)
     {
-        auto background_context = Context::createCopy(query_context);
-        background_context->setForwardedAuthToken(
-            makeServiceIdentityAuthToken("export partition request " + query_context->getCurrentQueryId()));
+        auto background_context = makeServiceIdentityContext(
+            query_context, "export request " + query_context->getCurrentQueryId());
 
         try
         {

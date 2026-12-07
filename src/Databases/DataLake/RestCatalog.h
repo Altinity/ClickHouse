@@ -160,6 +160,8 @@ public:
     /// did not turn off `oauth_background_service_identity` and holds `catalog_credential`.
     bool hasServiceIdentity() const override;
 
+    bool forwardsUserTokens() const override { return token_forwarding.forward_user_token; }
+
     void loadConfigIfNeeded(const DB::ForwardedAuthTokenPtr & auth_token) const override;
 
     void setVendedCredentialsCacheTTL(std::chrono::seconds ttl) override;

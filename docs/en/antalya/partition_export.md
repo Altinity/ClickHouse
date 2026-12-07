@@ -193,7 +193,13 @@ If the database has no service identity, or you set `oauth_background_service_id
 
 The service identity is used only by the export tasks. Ordinary queries without a user token still fail with `CATALOG_USER_TOKEN_NOT_AVAILABLE`.
 
-When the command is issued, the user's token is used to resolve the destination table, and the user needs the `ALTER EXPORT PARTITION` privilege on the source and `INSERT` on the destination. Then the destination is resolved once more with the service identity, so that a destination the background tasks cannot reach is rejected right away with an explicit error, instead of the export being accepted and failing repeatedly in the background. This check covers the catalog only: it does not verify that the service identity can write to the storage of the table.
+When the command is issued, the user's token is used to resolve the destination table, and the user needs the `ALTER EXPORT PARTITION` privilege on the source and `INSERT` on the destination. Because the export is then served by the service identity of the database, which the catalog never granted to that user, the user also needs the `USE SERVICE IDENTITY` privilege on the destination table:
+
+```sql
+GRANT USE SERVICE IDENTITY ON glue_db.* TO exporter_role;
+```
+
+The privilege is required only when the destination is a table of a catalog that forwards user tokens and has a service identity. It is not needed for other destinations, including catalogs that do not forward tokens, where every user with `INSERT` already writes with the credentials of the database. `GRANT ALL` includes it. Like the other privileges, it is checked only when the command is issued: revoking it later does not stop an export that was already accepted. Then the destination is resolved once more with the service identity, so that a destination the background tasks cannot reach is rejected right away with an explicit error, instead of the export being accepted and failing repeatedly in the background. This check covers the catalog only: it does not verify that the service identity can write to the storage of the table.
 
 Note that the tasks write to the destination with the permissions of the service identity, and the catalog sees the service identity, not the user, for this work. For Glue these are the permissions of `aws_role_arn`, which the users get as well. For Iceberg REST they can be broader than those of the user who issued the command.
 

@@ -320,6 +320,8 @@ enum class AccessType : uint16_t
     M(NAMED_COLLECTION_ADMIN, "NAMED COLLECTION CONTROL", NAMED_COLLECTION, ALL) \
     M(SHOW_HANDLERS, "SHOW HANDLER", GLOBAL, ALL) /* allows to see SQL-defined HTTP handlers in system.handlers */\
     M(SET_DEFINER, "", DEFINER, ALL) \
+    M(USE_SERVICE_IDENTITY, "", TABLE, ALL) /* allows EXPORT PARTITION or EXPORT PART into a table whose catalog forwards user tokens
+                                               to run as the service identity of the database */ \
     \
     M(TABLE_ENGINE, "TABLE ENGINE", TABLE_ENGINE, ALL) \
     \

@@ -61,6 +61,22 @@ namespace ExportPartitionUtils
     /// error instead of the export being accepted and then failing in the background.
     void verifyDestinationReachableInBackground(const StorageID & destination_storage_id, const ContextPtr & query_context);
 
+    /// Whether exporting into `dest_storage` makes the background work run under the service identity of its catalog as a
+    /// carve-out from the per-user model: the catalog forwards user tokens (so the tasks, which have no user session, cannot
+    /// use one) and has a service identity to use instead. For any other destination there is nothing to carve out: a
+    /// catalog that does not forward tokens always uses its own credentials for every user, and plain storage has no catalog.
+    bool usesServiceIdentity(const StoragePtr & dest_storage);
+
+    /// Checks that the user of `query_context` may export into `dest_storage` through the service identity of its catalog,
+    /// that is, holds the `USE SERVICE IDENTITY` privilege on it. Does nothing if `usesServiceIdentity` is false. Throws
+    /// `ACCESS_DENIED` otherwise. It is only checked when the export is requested: revoking the privilege later does not
+    /// stop an export that was already accepted.
+    void checkServiceIdentityAccess(const StoragePtr & dest_storage, const ContextPtr & query_context);
+
+    /// A copy of `query_context` whose catalog requests authenticate with the service identity of the catalog, instead of
+    /// the token of the user. `initiator` is only used for logging.
+    ContextMutablePtr makeServiceIdentityContext(const ContextPtr & query_context, const String & initiator);
+
 #if USE_AVRO
     /// The current metadata of the destination Iceberg table, the one an export is validated against and that the
     /// export manifest stores. Throws unless Iceberg writes are allowed.

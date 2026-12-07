@@ -1,5 +1,7 @@
 import logging
+import time
 import uuid
+from contextlib import contextmanager
 
 import jwt
 import pytest
@@ -46,7 +48,7 @@ def started_cluster():
 
         node = cluster.instances["node1"]
         node.query("CREATE ROLE IF NOT EXISTS token_users")
-        node.query("GRANT CHECK, DROP TABLE, INSERT, SELECT, SHOW, ALTER EXPORT PARTITION ON *.* TO token_users")
+        node.query("GRANT CHECK, DROP TABLE, INSERT, SELECT, SHOW, ALTER EXPORT PARTITION, ALTER EXPORT PART ON *.* TO token_users")
         node.query("GRANT S3 ON *.* TO token_users")
 
         yield cluster
@@ -233,6 +235,46 @@ def test_drop_table_reaches_the_catalog_as_the_querying_user(started_cluster):
 
 EXPORT_SETTINGS = {"allow_insert_into_iceberg": 1, "write_full_path_in_iceberg_metadata": 1}
 
+EXPORT_PART_SETTINGS = {**EXPORT_SETTINGS, "allow_experimental_export_merge_tree_part": 1}
+
+
+@contextmanager
+def service_identity_grant(node):
+    """The privilege that lets a user export through the service identity of a catalog that forwards user tokens."""
+    node.query("GRANT USE SERVICE IDENTITY ON *.* TO token_users")
+    try:
+        yield
+    finally:
+        node.query("REVOKE USE SERVICE IDENTITY ON *.* FROM token_users")
+
+
+def first_part(node, source):
+    return node.query(f"SELECT name FROM system.parts WHERE table = '{source}' AND active ORDER BY name LIMIT 1").strip()
+
+
+def wait_for_row_count(node, token, destination, expected, timeout=120):
+    deadline = time.time() + timeout
+    count = None
+    while time.time() < deadline:
+        count = int(query_with_token(node, token, f"SELECT count() FROM {destination}").strip())
+        if count == expected:
+            return
+        time.sleep(1)
+    raise TimeoutError(f"{destination} has {count} rows after {timeout}s, expected {expected}")
+
+
+def rejected_with_token(node, sql, params):
+    response = node.http_request(
+        "", method="POST", data=sql, headers={"Authorization": f"Bearer {make_token('exporter')}"}, params=params
+    )
+    assert response.status_code != 200
+    return response.text
+
+
+def assert_privilege_error(error):
+    assert "ACCESS_DENIED" in error and "USE SERVICE IDENTITY" in error, error
+
+
 
 def export_fixture(started_cluster, node, background_service_identity=True, without_settings=()):
     """An Iceberg table registered in the forwarding catalog and a replicated source table."""
@@ -265,12 +307,13 @@ def test_export_partition_uses_the_catalog_credential_in_the_background(started_
     token = make_token("exporter")
     service_tokens_before = event_value(node, "DataLakeRestCatalogAuthTokenRetrieve")
 
-    query_with_token(
-        node,
-        token,
-        f"ALTER TABLE {source} EXPORT PARTITION ID '{partition_id}' TO TABLE {destination}",
-        params=EXPORT_SETTINGS,
-    )
+    with service_identity_grant(node):
+        query_with_token(
+            node,
+            token,
+            f"ALTER TABLE {source} EXPORT PARTITION ID '{partition_id}' TO TABLE {destination}",
+            params=EXPORT_SETTINGS,
+        )
 
     # The background tasks have no user session, so without a service identity they fail with
     # `CATALOG_USER_TOKEN_NOT_AVAILABLE` and the export never completes.
@@ -293,6 +336,48 @@ def export_rejected(node, source, partition_id, destination):
     )
     assert response.status_code != 200
     return response.text
+
+
+def test_export_partition_requires_the_service_identity_privilege(started_cluster):
+    node = started_cluster.instances["node1"]
+    namespace, table, source, partition_id = export_fixture(started_cluster, node)
+
+    # The user may export and the database has a service identity, but the user may not use it.
+    error = export_rejected(node, source, partition_id, f"{CATALOG_NAME}.`{namespace}.{table}`")
+    assert_privilege_error(error)
+    assert node.query(f"SELECT count() FROM system.partition_exports WHERE source_table = '{source}'").strip() == "0"
+
+
+def test_export_part_uses_the_catalog_credential_in_the_background(started_cluster):
+    node = started_cluster.instances["node1"]
+    namespace, table, source, _ = export_fixture(started_cluster, node)
+    destination = f"{CATALOG_NAME}.`{namespace}.{table}`"
+    token = make_token("exporter")
+
+    # Unlike `EXPORT PARTITION`, a single part is committed to the catalog by its own background task.
+    with service_identity_grant(node):
+        query_with_token(
+            node,
+            token,
+            f"ALTER TABLE {source} EXPORT PART '{first_part(node, source)}' TO TABLE {destination}",
+            params=EXPORT_PART_SETTINGS,
+        )
+
+    wait_for_row_count(node, token, destination, 3)
+
+
+def test_export_part_requires_the_service_identity_privilege(started_cluster):
+    node = started_cluster.instances["node1"]
+    namespace, table, source, _ = export_fixture(started_cluster, node)
+    destination = f"{CATALOG_NAME}.`{namespace}.{table}`"
+
+    error = rejected_with_token(
+        node,
+        f"ALTER TABLE {source} EXPORT PART '{first_part(node, source)}' TO TABLE {destination}",
+        EXPORT_PART_SETTINGS,
+    )
+    assert_privilege_error(error)
+    assert query_with_token(node, make_token("exporter"), f"SELECT count() FROM {destination}").strip() == "0"
 
 
 def test_export_partition_is_rejected_when_the_database_turns_it_off(started_cluster):
