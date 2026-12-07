@@ -5,6 +5,11 @@
 
 # A data lake table on a disk reads through a storage that shares the S3 client of the disk. Creating or reading one more
 # table on the same disk must not build another client: the client is the one the disk and the other tables use.
+#
+# This test sees the regression only on a server whose disks have not been reloaded: a config reload rebuilds the client
+# of a disk and clears its restriction mode, after which a copy of the mode does not trigger a rebuild either.
+# The sharing of the learned `DeleteObjects` capability is covered by the gtest
+# `S3BulkDeleteFallback.ImmutableDataViewSharesLearnedBatchDeleteCapabilityWithTheDiskStorage`.
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
