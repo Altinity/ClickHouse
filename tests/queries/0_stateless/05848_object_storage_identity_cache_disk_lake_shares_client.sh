@@ -43,6 +43,12 @@ run_counting_clients()
     built=$(grep -c "Provider type" <<< "${output}")
 }
 
+# Positive control: a query on an S3 storage that is new builds a client, and the counter must see it. Without this a
+# changed log line would make every "built == 0" below true.
+control_url="http://localhost:11111/test/05848_shares_client/${CLICKHOUSE_TEST_UNIQUE_NAME}_control.csv"
+run_counting_clients "INSERT INTO FUNCTION s3('${control_url}', 'clickhouse', 'clickhouse', 'CSV', 'c0 Int32') SELECT 1"
+[[ $built -ge 1 ]] || fail "the control query on a new S3 storage built ${built} S3 clients, expected at least 1: the counter does not work"
+
 for disk in s3_disk s3_cache
 do
     table_path="05848_shares_client/${CLICKHOUSE_TEST_UNIQUE_NAME}_${disk}/"
