@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Tags: no-fasttest, no-parallel, no-replicated-database, no-encrypted-storage, no-cas-storage
+# Tags: no-fasttest, no-parallel, no-replicated-database, no-distributed-cache, no-encrypted-storage, no-cas-storage
 # Tag no-fasttest: uses the S3 disk through the mock S3 server
 # Tag no-parallel: the identity cache and the failpoint are process-global
-# Tag no-replicated-database: the backup is restored into the database of the test
+# Tag no-replicated-database, no-distributed-cache: the backup is restored into the database of the test
 # Tag no-encrypted-storage, no-cas-storage: the backup goes to a fixed plain S3 disk of the test config
 
 # The identity cache serves data lake files, which are immutable. The storage of a disk keeps mutable objects, so a
