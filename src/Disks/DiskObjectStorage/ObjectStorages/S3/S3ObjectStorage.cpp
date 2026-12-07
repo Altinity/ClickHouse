@@ -1298,6 +1298,10 @@ ObjectMetadata S3ObjectStorage::getObjectMetadataImpl(const std::string & path, 
                 invalidateCachedIdentity(path);
         };
 
+        /// Before the credentials refresh: the refresh calls a callback that can throw, and the failure of that
+        /// callback must not leave the identity of a missing object in the cache.
+        invalidate_if_not_found(e);
+
         bool updated = false;
         if (credentials_refresh_callback)
         {
@@ -1321,7 +1325,6 @@ ObjectMetadata S3ObjectStorage::getObjectMetadataImpl(const std::string & path, 
         }
         if (!updated)
         {
-            invalidate_if_not_found(e);
             e.addMessage("while reading '{}' in bucket '{}' on disk '{}'", path, uri.bucket, disk_name);
             throw;
         }
