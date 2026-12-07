@@ -28,7 +28,7 @@ SETTINGS assign_part_uuids = 1, disk = disk(
     cas_unsafe_remount_no_delay = 1,
     cas_server_root_id = '${CLICKHOUSE_DATABASE}_04282',
     name = '${CLICKHOUSE_DATABASE}_04282_cas',
-    path = '${CLICKHOUSE_DATABASE}_04282_cas_pool/');
+    path = '${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_04282_cas_pool/');
 
 CREATE TABLE t_ref_mut (a UInt64, s String)
 ENGINE = MergeTree ORDER BY a

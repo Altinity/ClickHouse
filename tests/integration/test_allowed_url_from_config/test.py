@@ -61,6 +61,37 @@ def test_config_with_hosts(start_cluster):
 
 
 @pytest.mark.parametrize(
+    "query, secret",
+    [
+        (
+            "SELECT * FROM url('http://leakuser:pw_userinfo_canary@host:123/', CSV, 'x UInt8')",
+            "pw_userinfo_canary",
+        ),
+        (
+            "SELECT * FROM url('http://host:123/v1/chat?access_token=pw_access_token_canary', CSV, 'x UInt8')",
+            "pw_access_token_canary",
+        ),
+        (
+            "SELECT * FROM url('http://host:123/pw_path_canary/f.csv', CSV, 'x UInt8')",
+            "pw_path_canary",
+        ),
+    ],
+    ids=["userinfo", "access_token", "secret_in_path"],
+)
+def test_rejected_url_credentials_masked(start_cluster, query, secret):
+    error = node1.query_and_get_error(query)
+    # The client echoes the submitted query after the exception, so only the exception line is checked.
+    rejections = [
+        line
+        for line in error.splitlines()
+        if "is not allowed in configuration file" in line
+    ]
+    assert len(rejections) == 1, error
+    assert 'URL "host:123"' in rejections[0], error
+    assert secret not in rejections[0], error
+
+
+@pytest.mark.parametrize(
     "query",
     [
         "CREATE TABLE azure_blocked_host (x UInt8) ENGINE = AzureBlobStorage("
@@ -90,17 +121,17 @@ def test_azure_host_filter_before_client_creation(start_cluster, query):
         (
             "storage_account_url = 'https://onelake.blob.fabric.microsoft.com', "
             "account_name = 'account', account_key = 'YQ=='",
-            "https://onelake.dfs.fabric.microsoft.com",
+            "onelake.dfs.fabric.microsoft.com:443",
         ),
         (
             "connection_string = 'BlobEndpoint=https://onelake.blob.fabric.microsoft.com/;"
             "DfsEndpoint=http://127.0.0.1:1;SharedAccessSignature=sv=2022&sig=c2FzY2FuYXJ5'",
-            "http://127.0.0.1:1",
+            "127.0.0.1:1",
         ),
         (
             "endpoint = 'BlobEndpoint=http://host:80/account/container', "
             "connection_string = 'BlobEndpoint=http://127.0.0.1:1'",
-            "http://127.0.0.1:1",
+            "127.0.0.1:1",
         ),
     ],
 )
