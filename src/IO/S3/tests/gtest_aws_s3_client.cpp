@@ -1960,7 +1960,7 @@ std::shared_ptr<DB::S3::Client> createTestS3Client(const DB::S3::URI & uri)
 
 DB::ReadBufferFromS3 makeReadBuffer(
     std::shared_ptr<const DB::S3::Client> client, const DB::S3::URI & uri, size_t file_size, const String & expected_etag,
-    const String & version_id = "")
+    const String & version_id = "", std::function<void()> on_identity_rejected = {})
 {
     DB::ReadSettings read_settings;
     DB::S3::S3RequestSettings request_settings;
@@ -1979,7 +1979,8 @@ DB::ReadBufferFromS3 makeReadBuffer(
         /* file_size= */ std::optional<size_t>(file_size),
         /* credentials_refresh_callback= */ [] { return nullptr; },
         /* blob_storage_log= */ {},
-        /* expected_etag= */ expected_etag);
+        /* expected_etag= */ expected_etag,
+        std::move(on_identity_rejected));
 }
 
 }
@@ -2140,6 +2141,88 @@ TEST(IOTestAwsS3Client, ReadKeepsRangeNotSatisfiablePastObservedSizeAsS3Error)
     catch (const DB::Exception & e)
     {
         EXPECT_NE(e.code(), DB::ErrorCodes::S3_OBJECT_CHANGED_DURING_READ) << e.message();
+    }
+}
+
+/// A read drops the cached identity of the object (`on_identity_rejected`) exactly when what it observed contradicts
+/// the identity: the object was replaced (412, response ETag drift), is gone, or the range starts inside the observed
+/// size and still is not satisfiable. A read past the observed size, a versioned read and a read of an unchanged
+/// object leave the entry alone, as a wrongly dropped entry costs a HEAD for every reader.
+TEST(IOTestAwsS3Client, ReadRejectsCachedIdentityOnlyWhenTheObjectContradictsIt)
+{
+    const std::string body(128, 'x');
+    const String listed_etag = "\"etag-at-listing\"";
+
+    auto read_until_eof = [](DB::ReadBufferFromS3 & read_buffer, size_t seek_to)
+    {
+        String content;
+        try
+        {
+            if (seek_to)
+                read_buffer.seek(seek_to, SEEK_SET);
+            DB::readStringUntilEOF(content, read_buffer);
+        }
+        catch (const DB::Exception &) /// NOLINT(bugprone-empty-catch)
+        {
+            /// The error code is checked by the tests above. Only the callback matters here.
+        }
+    };
+
+    {
+        IfMatchAwareServer server(body, "\"etag-after-overwrite\"");
+        DB::S3::URI uri(server.getUrl() + "/bucket/live/data.parquet");
+        auto client = createTestS3Client(uri);
+        size_t rejected = 0;
+        auto read_buffer = makeReadBuffer(client, uri, body.size(), listed_etag, "", [&] { ++rejected; });
+        read_until_eof(read_buffer, 0);
+        EXPECT_EQ(rejected, 1u) << "412 of a pinned read";
+    }
+    {
+        FixedETagServer server(body, "\"etag-after-overwrite\"");
+        DB::S3::URI uri(server.getUrl() + "/bucket/live/data.parquet");
+        auto client = createTestS3Client(uri);
+        size_t rejected = 0;
+        auto read_buffer = makeReadBuffer(client, uri, body.size(), listed_etag, "", [&] { ++rejected; });
+        read_until_eof(read_buffer, 0);
+        EXPECT_EQ(rejected, 1u) << "response ETag drift of a server that ignores If-Match";
+    }
+    {
+        FixedETagServer server(body, listed_etag);
+        DB::S3::URI uri(server.getUrl() + "/bucket/live/data.parquet");
+        auto client = createTestS3Client(uri);
+        size_t rejected = 0;
+        auto read_buffer = makeReadBuffer(client, uri, body.size(), listed_etag, "", [&] { ++rejected; });
+        read_until_eof(read_buffer, 0);
+        EXPECT_EQ(rejected, 0u) << "an unchanged object";
+    }
+    {
+        FixedETagServer server(body, "\"etag-of-requested-version\"");
+        DB::S3::URI uri(server.getUrl() + "/bucket/live/data.parquet");
+        auto client = createTestS3Client(uri);
+        size_t rejected = 0;
+        auto read_buffer = makeReadBuffer(client, uri, body.size(), "\"etag-of-current-version\"", "some-version-id", [&] { ++rejected; });
+        read_until_eof(read_buffer, 0);
+        EXPECT_EQ(rejected, 0u) << "a versioned read";
+    }
+    {
+        RangeNotSatisfiableServer server;
+        DB::S3::URI uri(server.getUrl() + "/bucket/live/data.parquet");
+        auto client = createTestS3Client(uri);
+        size_t rejected = 0;
+        auto read_buffer = makeReadBuffer(client, uri, 128, listed_etag, "", [&] { ++rejected; });
+        read_until_eof(read_buffer, 0);
+        EXPECT_EQ(rejected, 1u) << "416 of a pinned read that starts inside the observed size";
+    }
+    for (const size_t seek_to : {size_t(127), size_t(128), size_t(129)})
+    {
+        RangeNotSatisfiableServer server;
+        DB::S3::URI uri(server.getUrl() + "/bucket/live/data.parquet");
+        auto client = createTestS3Client(uri);
+        size_t rejected = 0;
+        auto read_buffer = makeReadBuffer(client, uri, 128, listed_etag, "", [&] { ++rejected; });
+        read_until_eof(read_buffer, seek_to);
+        /// 127 is the last byte of the observed object: the read starts inside it.
+        EXPECT_EQ(rejected, seek_to < 128 ? 1u : 0u) << "416 of a pinned read at offset " << seek_to << " of 128";
     }
 }
 
