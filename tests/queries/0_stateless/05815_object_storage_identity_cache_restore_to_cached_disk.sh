@@ -9,6 +9,8 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # RESTORE copies backup objects natively into the destination S3 disk. The `s3_cache` disk is a filesystem cache
 # layer over the `s3_disk`, so the destination object storage is wrapped. The restore must still use the native
 # copy and must not fail because the cache layer hides the S3 object storage.
+# The test does not check that the restore drops a cached identity of the destination: the disk writes every blob
+# under a newly generated key, so no earlier read can have cached an identity for it.
 
 set -e
 
