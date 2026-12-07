@@ -1178,6 +1178,31 @@ std::optional<ObjectMetadata> S3ObjectStorage::tryGetObjectMetadataImpl(
     return result;
 }
 
+S3ObjectStorage::S3ObjectStorage(const S3ObjectStorage & source)
+    : uri(source.uri)
+    , disk_name(source.disk_name)
+    , client_slot(source.client_slot)
+    , client(*client_slot)
+    , client_restricts_server_credentials(source.client_restricts_server_credentials.load())
+    , data_is_immutable(source.data_is_immutable.load())
+    , s3_settings_slot(source.s3_settings_slot)
+    , s3_settings(*s3_settings_slot)
+    , s3_capabilities(source.s3_capabilities)
+    , key_generator(source.key_generator)
+    , log(source.log)
+    , for_disk_s3(source.for_disk_s3)
+    , credentials_refresh_callback(source.credentials_refresh_callback)
+    , pinned_generation_dialect(source.pinned_generation_dialect.load())
+{
+}
+
+std::shared_ptr<IObjectStorage> S3ObjectStorage::withImmutableData() const
+{
+    auto storage = std::shared_ptr<S3ObjectStorage>(new S3ObjectStorage(*this));
+    storage->markDataImmutable();
+    return storage;
+}
+
 bool S3ObjectStorage::identityCacheAllowed() const
 {
     if (data_is_immutable)

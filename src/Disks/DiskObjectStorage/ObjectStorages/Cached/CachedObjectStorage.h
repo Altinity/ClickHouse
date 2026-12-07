@@ -29,6 +29,8 @@ public:
 
     std::string getDescription() const override { return object_storage->getDescription(); }
 
+    std::shared_ptr<IObjectStorage> withImmutableData() const override;
+
     bool exists(const StoredObject & object) const override;
 
     std::unique_ptr<ReadBufferFromFileBase> readObject( /// NOLINT

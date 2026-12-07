@@ -380,6 +380,11 @@ public:
         return getObjectMetadata(object, with_tags);
     }
 
+    /// A storage that shares the client and the settings with this one and uses the identity cache, as its objects
+    /// are never overwritten in place (see `S3ObjectStorage::markDataImmutable`). This storage is left as it is: the
+    /// storage of a disk is also used for objects that are overwritten. Null for a storage without the identity cache.
+    virtual std::shared_ptr<IObjectStorage> withImmutableData() const { return nullptr; }
+
     /// Same as getObjectMetadata(), but ignores if object does not exist.
     virtual std::optional<ObjectMetadata> tryGetObjectMetadata(const std::string & path, bool with_tags) const = 0;
     virtual std::optional<ObjectMetadata> tryGetObjectMetadata(const RelativePathWithMetadata & object, bool with_tags) const

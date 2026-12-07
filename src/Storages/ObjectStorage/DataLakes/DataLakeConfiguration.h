@@ -452,6 +452,9 @@ public:
         BaseStorageConfiguration::fromDisk(disk_name, args, context, with_structure);
         auto disk = context->getDisk(disk_name);
         ready_object_storage = disk->getObjectStorage();
+        /// The files of a data lake are never overwritten in place, see `dataFilesAreImmutable`.
+        if (auto immutable_storage = ready_object_storage->withImmutableData())
+            ready_object_storage = std::move(immutable_storage);
     }
 
     bool supportsPrewhere() const override

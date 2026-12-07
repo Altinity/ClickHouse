@@ -36,6 +36,14 @@ CachedObjectStorage::CachedObjectStorage(
     cache->initialize();
 }
 
+std::shared_ptr<IObjectStorage> CachedObjectStorage::withImmutableData() const
+{
+    auto immutable_storage = object_storage->withImmutableData();
+    if (!immutable_storage)
+        return nullptr;
+    return std::make_shared<CachedObjectStorage>(std::move(immutable_storage), cache, cache_settings, cache_config_name);
+}
+
 FileCache::Key CachedObjectStorage::getCacheKey(const std::string & path) const
 {
     return FileCacheKey::fromPath(path);

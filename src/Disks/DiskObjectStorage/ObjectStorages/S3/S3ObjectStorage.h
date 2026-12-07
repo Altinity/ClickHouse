@@ -51,7 +51,8 @@ private:
         , client_slot(std::make_shared<MultiVersion<S3::Client>>(std::move(client_)))
         , client(*client_slot)
         , client_restricts_server_credentials(client_restricts_server_credentials_)
-        , s3_settings(std::move(s3_settings_))
+        , s3_settings_slot(std::make_shared<MultiVersion<S3Settings>>(std::move(s3_settings_)))
+        , s3_settings(*s3_settings_slot)
         , s3_capabilities(s3_capabilities_)
         , key_generator(std::move(key_generator_))
         , log(getLogger(logger_name))
@@ -59,6 +60,10 @@ private:
         , credentials_refresh_callback(credentials_refresh_callback_)
     {
     }
+
+    /// Shares the client and the settings of `source`, so that a credential refresh or a reload through either
+    /// storage applies to both.
+    explicit S3ObjectStorage(const S3ObjectStorage & source);
 
 public:
     template <typename... Args>
@@ -152,6 +157,8 @@ public:
     /// overwrite, a hit makes the first read after the overwrite fail on the previous ETag, and a HEAD per read
     /// is what such a read costs without the cache. Called once, before the storage is shared.
     void markDataImmutable() { data_is_immutable = true; }
+
+    std::shared_ptr<IObjectStorage> withImmutableData() const override;
 
     ObjectMetadata getObjectMetadataIgnoringIdentityCache(const RelativePathWithMetadata & object, bool with_tags) const override
     {
@@ -301,7 +308,10 @@ private:
     mutable std::atomic<bool> client_restricts_server_credentials = true;
     /// See `markDataImmutable`.
     std::atomic<bool> data_is_immutable = false;
-    MultiVersion<S3Settings> s3_settings;
+    /// Shared with the storages from `withImmutableData`, so that a reload through any of them applies to all.
+    const std::shared_ptr<MultiVersion<S3Settings>> s3_settings_slot;
+    /// Reference into the slot above.
+    MultiVersion<S3Settings> & s3_settings;
     S3Capabilities s3_capabilities;
 
     const ObjectStorageKeyGeneratorPtr key_generator;
