@@ -1080,11 +1080,19 @@ Chunk StorageObjectStorageSource::generate()
 
         /// Do not cache filtered cardinality: filter DAG, PREWHERE, and row policies all
         /// reduce rows seen by generate(), while the cache key is file identity only.
+        /// The count is stored under the time of the store, and the lookup treats it as valid for every object not
+        /// modified since. A count of an object whose identity came from the identity cache may be of a version
+        /// replaced before that time, so it is stored only when the modification time was confirmed by the store,
+        /// the same condition as the lookup in `createReader`.
         if (reader.getInputFormat() && read_context->getSettingsRef()[Setting::use_cache_for_count_from_files]
             && format_filter_info && !format_filter_info->hasFilter()
             && canUseCountFromFilesCache(reader.getObjectInfo())
             && !reader.getObjectInfo()->rows_to_read)
-            addNumRowsToCache(reader.getObjectInfo(), total_rows_in_file);
+        {
+            const auto metadata = reader.getObjectInfo()->getObjectMetadata();
+            if (metadata && metadata->lastModifiedConfirmsUnchanged())
+                addNumRowsToCache(reader.getObjectInfo(), total_rows_in_file);
+        }
         total_rows_in_file = 0;
 
         chassert(reader_future.valid());
