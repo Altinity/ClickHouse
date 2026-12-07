@@ -25,13 +25,13 @@ cleanup()
 }
 trap cleanup EXIT
 
-READ_SETTINGS="max_threads = 1, use_query_condition_cache = 0, use_cache_for_count_from_files = 0, enable_filesystem_cache = 0, use_page_cache_for_object_storage = 0, remote_filesystem_read_prefetch = 0, s3_validate_etag_on_read = 1, schema_inference_use_cache_for_s3 = 0"
+READ_SETTINGS="max_threads = 1, use_query_condition_cache = 0, use_cache_for_count_from_files = 0, enable_filesystem_cache = 0, use_page_cache_for_object_storage = 0, remote_filesystem_read_prefetch = 0, use_parquet_metadata_cache = 1, s3_validate_etag_on_read = 1, schema_inference_use_cache_for_s3 = 0"
 
-hits_of()
+counter_of()
 {
     ${CLICKHOUSE_CLIENT} -q "SYSTEM FLUSH LOGS query_log" || fail "flush logs failed"
     ${CLICKHOUSE_CLIENT} -q "
-        SELECT ProfileEvents['ObjectStorageIdentityCacheHits']
+        SELECT ProfileEvents['$2']
         FROM system.query_log
         WHERE event_date >= yesterday()
             AND event_time >= now() - 600
@@ -70,8 +70,10 @@ do
             [[ $rows == "6" ]] || fail "${disk} ${arm}: read ${i} returned '${rows}', expected 6"
         done
 
-        hits=$(hits_of "idcache_iceberg_tf_${disk}_${arm}_2_${CLICKHOUSE_DATABASE}") || fail "${disk} ${arm}: query_log failed"
+        hits=$(counter_of "idcache_iceberg_tf_${disk}_${arm}_2_${CLICKHOUSE_DATABASE}" ObjectStorageIdentityCacheHits) || fail "${disk} ${arm}: query_log failed"
         [[ $hits -ge 1 ]] || fail "${disk} ${arm}: second read had ObjectStorageIdentityCacheHits=${hits}, expected >= 1"
+        heads=$(counter_of "idcache_iceberg_tf_${disk}_${arm}_2_${CLICKHOUSE_DATABASE}" S3HeadObject) || fail "${disk} ${arm}: query_log failed"
+        [[ $heads -eq 0 ]] || fail "${disk} ${arm}: second read sent S3HeadObject=${heads}, expected 0"
     done
 done
 
