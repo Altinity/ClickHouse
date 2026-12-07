@@ -3150,7 +3150,11 @@ try
 
                 global_context->updateUncompressedCacheConfiguration(config(), max_cache_size_in_bytes);
                 global_context->updateMarkCacheConfiguration(config(), max_cache_size_in_bytes);
-                global_context->updateObjectStorageIdentityCacheConfiguration(config(), max_cache_size_in_bytes);
+                global_context->updateObjectStorageIdentityCacheConfiguration(
+                    new_server_settings[ServerSetting::object_storage_identity_cache_policy],
+                    new_server_settings[ServerSetting::object_storage_identity_cache_size],
+                    new_server_settings[ServerSetting::object_storage_identity_cache_size_ratio],
+                    max_cache_size_in_bytes);
                 global_context->updateUniqueKeyIndexCacheConfiguration(config(), max_cache_size_in_bytes);
                 global_context->updateDeleteBitmapCacheConfiguration(config(), max_cache_size_in_bytes);
                 global_context->updatePrimaryIndexCacheConfiguration(config(), max_cache_size_in_bytes);

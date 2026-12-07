@@ -4754,7 +4754,8 @@ void Context::setObjectStorageIdentityCache(const String & cache_policy, size_t 
     shared->object_storage_identity_cache = std::make_shared<ObjectStorageIdentityCache>(cache_policy, max_size_in_bytes, size_ratio);
 }
 
-void Context::updateObjectStorageIdentityCacheConfiguration(const Poco::Util::AbstractConfiguration & config, size_t max_cache_size)
+void Context::updateObjectStorageIdentityCacheConfiguration(
+    const String & cache_policy, size_t max_size_in_bytes, double size_ratio, size_t max_cache_size)
 {
     /// The cache that a reload to 0 detaches. It is emptied after `shared->mutex` is released, as the other
     /// caches are, so freeing its entries does not stall the callers that wait for the mutex.
@@ -4763,7 +4764,7 @@ void Context::updateObjectStorageIdentityCacheConfiguration(const Poco::Util::Ab
     {
         std::lock_guard lock(shared->mutex);
 
-        size_t size = config.getUInt64("object_storage_identity_cache_size", 67108864);
+        size_t size = max_size_in_bytes;
         if (size > max_cache_size)
             size = max_cache_size;
 
@@ -4779,9 +4780,7 @@ void Context::updateObjectStorageIdentityCacheConfiguration(const Poco::Util::Ab
         {
             /// A reload that raises the size from 0 has to create the cache here: returning would keep every
             /// read uncached until the next process start.
-            const String policy = config.getString("object_storage_identity_cache_policy", "SLRU");
-            const double size_ratio = config.getDouble("object_storage_identity_cache_size_ratio", 0.5);
-            shared->object_storage_identity_cache = std::make_shared<ObjectStorageIdentityCache>(policy, size, size_ratio);
+            shared->object_storage_identity_cache = std::make_shared<ObjectStorageIdentityCache>(cache_policy, size, size_ratio);
         }
         else
         {
