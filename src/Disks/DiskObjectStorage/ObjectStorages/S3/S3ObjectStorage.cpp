@@ -1134,6 +1134,7 @@ std::optional<ObjectMetadata> S3ObjectStorage::tryGetObjectMetadataImpl(
     /// generation number, which `If-Match` of an ordinary read would reject with 412 and the response ETag
     /// check would reject as a changed object. The cache holds ordinary ETags only, and a generation cannot be
     /// compared with one, so the observation of an existing object neither stores an identity nor invalidates one.
+    /// A missing object invalidates in every mode: it is gone whatever the request mode.
     ObjectStorageIdentityCachePtr identity_cache;
     ObjectStorageIdentityCache::Read identity_read;
     if (!with_tags && request_mode == ObjectStorageRequestMode::Default && identityCacheAllowed())
@@ -1297,9 +1298,8 @@ ObjectMetadata S3ObjectStorage::getObjectMetadataImpl(const std::string & path, 
 
     auto fetch = [&](const S3::Client & c) -> S3::ObjectInfo
     {
-        /// A plain HEAD returns size, ETag and Last-Modified, which is everything the identity cache stores.
-        if (identity_only)
-            return S3::getObjectInfo(c, uri.bucket, path, /*version_id=*/ {}, /*with_metadata=*/ false, /*with_tags=*/ false);
+        /// The user metadata comes with the same HEAD response, so it is returned with or without the identity
+        /// cache, as `tryGetObjectMetadataImpl` does. The tags cost another request and are fetched only on demand.
         return S3::getObjectInfo(c, uri.bucket, path, /*version_id=*/ {}, /*with_metadata=*/ true, /*with_tags=*/ with_tags);
     };
 
