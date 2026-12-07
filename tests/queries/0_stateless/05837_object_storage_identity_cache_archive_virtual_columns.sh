@@ -54,6 +54,26 @@ current_etag()
     ${CLICKHOUSE_CLIENT} -q "SELECT _etag FROM s3('${ARCHIVE_URL}', 'test', 'testtest', 'One') SETTINGS ${READ_SETTINGS}"
 }
 
+# $1 query id, $2 label
+check_cache_hit()
+{
+    local hits
+    ${CLICKHOUSE_CLIENT} -q "SYSTEM FLUSH LOGS query_log" || fail "$2: flush logs failed"
+    hits=$(${CLICKHOUSE_CLIENT} -q "
+        SELECT ProfileEvents['ObjectStorageIdentityCacheHits']
+        FROM system.query_log
+        WHERE event_date >= yesterday()
+            AND event_time >= now() - 600
+            AND type IN ('QueryFinish', 'ExceptionBeforeStart', 'ExceptionWhileProcessing')
+            AND query_id = '$1'
+            AND current_database = currentDatabase()
+        ORDER BY event_time_microseconds DESC
+        LIMIT 1
+        FORMAT TabSeparated") || fail "$2: query_log failed"
+    [[ -n $hits ]] || fail "$2: no query_log row"
+    [[ $hits -ge 1 ]] || fail "$2: ObjectStorageIdentityCacheHits=${hits}, expected >= 1"
+}
+
 read_entry()
 {
     ${CLICKHOUSE_CLIENT} -q "
@@ -66,12 +86,19 @@ ${CLICKHOUSE_CLIENT} -q "SYSTEM CLEAR OBJECT STORAGE IDENTITY CACHE" || fail "cl
 put_archive 1
 etag1=$(current_etag) || fail "etag of the first archive failed"
 
-# Two reads: the first one stores the identity of the archive, the second one finds it.
 for i in 1 2
 do
     row=$(read_entry) || fail "read ${i} failed"
     [[ $row == $'1\t'"${etag1}" ]] || fail "read ${i} returned '${row}', expected the row 1 and the etag ${etag1}"
 done
+
+# A read of the archive object itself finds its identity in the cache. Without that identity in the cache there is no
+# stale identity for the read after the replace to ignore, and the test would pass whatever that read does.
+probe_qid="${CLICKHOUSE_TEST_UNIQUE_NAME}_probe"
+probe=$(${CLICKHOUSE_CLIENT} --query_id "$probe_qid" -q "
+    SELECT _etag FROM s3('${ARCHIVE_URL}', 'test', 'testtest', 'RawBLOB') SETTINGS ${READ_SETTINGS}") || fail "probe failed"
+[[ $probe == "$etag1" ]] || fail "probe returned the etag '${probe}', expected ${etag1}"
+check_cache_hit "$probe_qid" "probe"
 
 put_archive 2
 
