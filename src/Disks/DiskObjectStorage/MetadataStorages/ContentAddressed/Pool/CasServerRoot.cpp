@@ -2005,7 +2005,7 @@ Observation MountLeaseRenewer::readUntilObserved(
     uint64_t pause_ms = Retry::pauseAfterAttempt(*policy.attempt_spacing_ms, write_started_boot_ms, boot_clock());
     while (op.admitted())
     {
-        op.pause(pause_ms);
+        op.sleepFor(pause_ms);
         try
         {
             std::optional<Object> got = op.read(key, policy);
@@ -2117,7 +2117,7 @@ MountRenewResult MountLeaseRenewer::renewOn(
             {
                 break;
             }
-            op.pause(pause_ms);
+            op.sleepFor(pause_ms);
             written = op.replace(key, body, expected, policy);
         }
     }
@@ -2213,6 +2213,8 @@ MountRenewResult MountLeaseRenewer::renewOn(
             case GaveUp::Why::Unresolved:
                 classification = MountRenewTerminalClassification::Unresolved;
                 break;
+            case GaveUp::Why::Attempts:
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "A mount renewal write is never capped by a decision count");
         }
         markMountRenewTermination(classification);
         result.failure = makeCasWriteRetryLaterExceptionPtr(fmt::format(

@@ -1,0 +1,9 @@
+<clickhouse>
+    <storage_configuration>
+        <policies>
+            <fetch_target>
+                <volumes><main><disk>default</disk></main></volumes>
+            </fetch_target>
+        </policies>
+    </storage_configuration>
+</clickhouse>

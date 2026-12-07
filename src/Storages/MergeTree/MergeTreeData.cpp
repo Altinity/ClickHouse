@@ -4,12 +4,15 @@
 #include <Disks/DiskObjectStorage/DiskObjectStorage.h>
 #include <Interpreters/MergeTreeTransaction/VersionMetadata.h>
 #include <Storages/ColumnsDescription.h>
+#include <Storages/MergeTree/BackgroundOperationCancellation.h>
 #include <Storages/MergeTree/ConditionTemplate.h>
 #include <Storages/MergeTree/Compaction/MergeSelectors/ManualMergeSelector.h>
 #include <Storages/StorageProxy.h>
 #include <Storages/MergeTree/MergeTreeData.h>
 #include <Storages/PartitionCommands.h>
 #include <Common/CurrentThread.h>
+#include <Common/ThreadGroupSwitcher.h>
+#include <Common/setThreadName.h>
 #include <Common/threadPoolCallbackRunner.h>
 
 #include <Storages/MergeTree/ExportList.h>
@@ -156,6 +159,7 @@
 #include <Common/Stopwatch.h>
 #include <Common/StringUtils.h>
 #include <Common/ThreadFuzzer.h>
+#include <Common/ThreadStatus.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/escapeForFileName.h>
 #include <Common/logger_useful.h>
@@ -10807,6 +10811,11 @@ void MergeTreeData::Transaction::rollback(DataPartsLock * acquired_lock)
 {
     if (!isEmpty())
     {
+        /// The rollback of a cancelled merge or mutation must not be interrupted by its own cancellation:
+        /// otherwise reading the version metadata in `setAndStoreCreationCSN` may throw, and the rolled back part
+        /// stays without `RolledBackCSN`, which prevents merges of the neighbouring parts until the part is removed.
+        ThreadStatus::QueryCancellationBlocker cancellation_blocker;
+
         for (const auto & part : precommitted_parts)
             part->version->setAndStoreCreationCSN(Tx::RolledBackCSN);
 
@@ -12337,6 +12346,28 @@ MovePartsOutcome MergeTreeData::moveParts(const CurrentlyMovingPartsTaggerPtr & 
             moving_part.reserved_space->getDisk()->getPath(),
             moving_part.part->getBytesOnDisk());
 
+        /// The move runs in its own thread group, so that a stop (`SYSTEM STOP MOVES`, server shutdown, a killed
+        /// parent query) reaches the writes of the clone and not only the checks between its steps.
+        auto thread_group = ThreadGroup::createForBackgroundOperation(getContext(), CurrentThread::getGroup());
+        installCancellationPredicates(
+            *thread_group,
+            (*moves_list_entry)->is_cancelled,
+            {parts_mover.moves_blocker, getContext()->getMovesList().getShutdownBlocker()},
+            "Cancelled moving parts.");
+
+        /// An owned copy, for the hook of `clonePart` (called inside the group) and for the checks made after
+        /// `clone_in_group` returned, when the group is no longer current.
+        /// `thread_group` is held because the copy calls the predicates the group inherited. Those can borrow
+        /// state the group does not own (a merge's list entry), which the enclosing task keeps alive.
+        const auto throw_if_cancelled = getThrowingCancellationPredicate(*thread_group);
+
+        auto clone_in_group = [&]
+        {
+            ThreadGroupSwitcher group_switcher(thread_group, getThreadName(), /*allow_existing_group=*/ true);
+            checkAttachedTo(thread_group);
+            return parts_mover.clonePart(moving_part, read_settings, write_settings, throw_if_cancelled);
+        };
+
         try
         {
             /// If zero-copy replication enabled than replicas shouldn't try to
@@ -12381,12 +12412,12 @@ MovePartsOutcome MergeTreeData::moveParts(const CurrentlyMovingPartsTaggerPtr & 
 
                     if (lock->isLocked())
                     {
-                        cloned_part = parts_mover.clonePart(moving_part, read_settings, write_settings);
+                        cloned_part = clone_in_group();
                         /// Cloning part can take a long time.
                         /// Recheck if the lock (and keeper session expirity) is OK
                         if (lock->isLocked())
                         {
-                            parts_mover.swapClonedPart(cloned_part);
+                            parts_mover.swapClonedPart(cloned_part, throw_if_cancelled);
                             break; /// Successfully moved
                         }
                         else
@@ -12414,8 +12445,8 @@ MovePartsOutcome MergeTreeData::moveParts(const CurrentlyMovingPartsTaggerPtr & 
             }
             else /// Ordinary move as it should be
             {
-                cloned_part = parts_mover.clonePart(moving_part, read_settings, write_settings);
-                parts_mover.swapClonedPart(cloned_part);
+                cloned_part = clone_in_group();
+                parts_mover.swapClonedPart(cloned_part, throw_if_cancelled);
             }
             write_part_log({});
         }
