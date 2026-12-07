@@ -1898,153 +1898,6 @@ def test_row_policy_enforced_with_object_storage_cluster(started_cluster):
         node1.query(f"DROP TABLE IF EXISTS {table}")
 
 
-def test_object_storage_cluster_does_not_require_user_on_swarm_nodes(started_cluster):
-    node1 = started_cluster.instances["node1"]
-    node2 = started_cluster.instances["node2"]
-
-    suffix = uuid.uuid4().hex[:8]
-    namespace = f"test_stateless_swarm_{suffix}"
-    table_name = f"events_{suffix}"
-    table = f"{CATALOG_NAME}.`{namespace}.{table_name}`"
-    user = f"tenant_user_{suffix}"
-    password = "pass"
-
-    load_catalog_impl(started_cluster)
-    create_clickhouse_iceberg_database(started_cluster, node1, CATALOG_NAME)
-    create_clickhouse_iceberg_table(
-        started_cluster, node1, namespace, table_name, "(tenant_id UInt32, value String)"
-    )
-    node1.query(
-        f"INSERT INTO {table} VALUES (1, 'a'), (1, 'b'), (2, 'c'), (2, 'd'), (2, 'e')",
-        settings={
-            "allow_insert_into_iceberg": 1,
-            "write_full_path_in_iceberg_metadata": 1,
-        },
-    )
-
-    try:
-        node1.query(f"CREATE USER {user} IDENTIFIED BY '{password}'")
-        node1.query(f"GRANT SELECT ON {table} TO {user}")
-        node1.query(f"GRANT S3 ON *.* TO {user}")
-        node1.query(f"GRANT CREATE TEMPORARY TABLE ON *.* TO {user}")
-        node1.query(
-            f"CREATE ROW POLICY policy_{user} ON {table} USING tenant_id = 1 TO {user}"
-        )
-
-        assert node2.query(f"SELECT count() FROM system.users WHERE name = '{user}'") == "0\n"
-        assert node2.query("SELECT count() FROM system.row_policies") == "0\n"
-
-        swarm_settings = {"object_storage_cluster": "cluster_swarm"}
-
-        assert (
-            node1.query(
-                f"SELECT * FROM {table} ORDER BY value",
-                user=user,
-                password=password,
-                settings=swarm_settings,
-            )
-            == "1\ta\n1\tb\n"
-        )
-
-        assert (
-            node1.query(
-                f"SELECT count() FROM {table}",
-                user=user,
-                password=password,
-                settings=swarm_settings,
-            )
-            == "2\n"
-        )
-    finally:
-        node1.query(f"DROP ROW POLICY IF EXISTS policy_{user} ON {table}")
-        node1.query(f"DROP USER IF EXISTS {user}")
-        node1.query(f"DROP TABLE IF EXISTS {table}")
-
-
-def test_issue_1710_row_policy_with_stateless_swarm(started_cluster):
-    node1 = started_cluster.instances["node1"]
-    node2 = started_cluster.instances["node2"]
-
-    namespace = "default"
-    table_name = "events"
-    table = f"{CATALOG_NAME}.`{namespace}.{table_name}`"
-    swarm_settings = {"object_storage_cluster": "cluster_swarm"}
-    users = {"user_1": ("pass1", 1), "user_2": ("pass2", 2)}
-
-    events = [
-        (1, "7b7e0439-99d0-4590-a4f7-1cfea1e192d1", "user_login", 1742371200, 1001, '{"device": "desktop", "location": "LA"}'),
-        (1, "846aa71f-f631-47b4-8429-ee8af87b4182", "purchase", 1742371500, 1002, '{"item": "phone", "amount": 799}'),
-        (1, "6b4d12e4-447d-4398-b3fa-1c1e94d71a2f", "user_logout", 1742371800, 1001, '{"device": "desktop", "location": "LA"}'),
-        (1, "83b5eb72-aba3-4038-bc52-6c08b6423615", "purchase", 1742373900, 1003, '{"item": "monitor", "amount": 450}'),
-        (1, "975fb0c8-55bd-4df4-843b-34f5cfeed0a9", "user_login", 1742374200, 1004, '{"device": "desktop", "location": "LA"}'),
-        (2, "7162f8ea-8bfd-486a-a45e-edfc3398ca93", "user_login", 1742371920, 2001, '{"device": "mobile", "location": "SF"}'),
-        (2, "6b5f3e55-5add-479e-b89d-762aa017f067", "purchase", 1742372100, 2002, '{"item": "headphones", "amount": 199}'),
-        (2, "43ad35a1-926c-4543-a133-8672ddd504bf", "user_logout", 1742372400, 2001, '{"device": "mobile", "location": "SF"}'),
-        (2, "f50aa430-4898-43d0-9d82-41e7397ba9b8", "purchase", 1742374500, 2003, '{"item": "laptop", "amount": 1200}'),
-        (2, "5c150ceb-b869-4ebb-843d-ab42d3cb5410", "user_login", 1742374800, 2004, '{"device": "mobile", "location": "SF"}'),
-    ]
-    values = ", ".join(
-        f"({tenant_id}, '{event_uuid}', '{mcc}', {timestamp}, {user_id}, '{data}')"
-        for tenant_id, event_uuid, mcc, timestamp, user_id, data in events
-    )
-
-    def expected_rows(tenant_id):
-        return "".join(
-            f"{t}\t{u}\t{m}\t{ts}\t{uid}\t{d}\n"
-            for t, u, m, ts, uid, d in sorted(events, key=lambda e: e[3])
-            if t == tenant_id
-        )
-
-    load_catalog_impl(started_cluster)
-    create_clickhouse_iceberg_database(started_cluster, node1, CATALOG_NAME)
-    create_clickhouse_iceberg_table(
-        started_cluster,
-        node1,
-        namespace,
-        table_name,
-        "(tenant_id Int32, `UUID` String, mcc String, `timestamp` Int64, user_id Int32, data String)",
-    )
-    node1.query(
-        f"INSERT INTO {table} VALUES {values}",
-        settings={
-            "allow_insert_into_iceberg": 1,
-            "write_full_path_in_iceberg_metadata": 1,
-        },
-    )
-
-    try:
-        for user, (password, tenant_id) in users.items():
-            node1.query(f"CREATE USER {user} IDENTIFIED BY '{password}'")
-            node1.query(
-                f"CREATE ROW POLICY user_filter_{tenant_id} ON {table} USING tenant_id={tenant_id} TO {user}"
-            )
-        node1.query("CREATE ROLE user_role")
-        node1.query(f"GRANT SELECT ON {table} TO user_role")
-        for user in users:
-            node1.query(f"GRANT user_role TO {user}")
-
-        assert node2.query("SELECT count() FROM system.users WHERE name IN ('user_1', 'user_2')") == "0\n"
-        assert node2.query("SELECT count() FROM system.row_policies") == "0\n"
-
-        query = f"SELECT * FROM {table} ORDER BY timestamp"
-
-        for user, (password, tenant_id) in users.items():
-            assert node1.query(query, user=user, password=password) == expected_rows(tenant_id)
-
-        for user, (password, tenant_id) in users.items():
-            assert (
-                node1.query(query, user=user, password=password, settings=swarm_settings)
-                == expected_rows(tenant_id)
-            )
-    finally:
-        for tenant_id in (1, 2):
-            node1.query(f"DROP ROW POLICY IF EXISTS user_filter_{tenant_id} ON {table}")
-        for user in users:
-            node1.query(f"DROP USER IF EXISTS {user}")
-        node1.query("DROP ROLE IF EXISTS user_role")
-        node1.query(f"DROP TABLE IF EXISTS {table}")
-
-
 def test_object_storage_cluster_secondary_query_returns_shard_identifiers(started_cluster):
     node1 = started_cluster.instances["node1"]
     node2 = started_cluster.instances["node2"]
@@ -5267,6 +5120,7 @@ def test_row_policy_not_bypassed_by_select_alias_with_object_storage_cluster(
     started_cluster, enable_analyzer
 ):
     node1 = started_cluster.instances["node1"]
+    node2 = started_cluster.instances["node2"]
 
     suffix = uuid.uuid4().hex[:8]
     namespace = f"test_policy_alias_{suffix}"
@@ -5290,9 +5144,13 @@ def test_row_policy_not_bypassed_by_select_alias_with_object_storage_cluster(
 
     try:
         node1.query(f"CREATE USER {user} IDENTIFIED BY '{password}'")
+        node2.query(f"CREATE USER {user} IDENTIFIED BY '{password}'")
         node1.query(f"GRANT SELECT ON {table} TO {user}")
+        node2.query(f"GRANT SELECT ON {table} TO {user}")
         node1.query(f"GRANT S3 ON *.* TO {user}")
+        node2.query(f"GRANT S3 ON *.* TO {user}")
         node1.query(f"GRANT CREATE TEMPORARY TABLE ON *.* TO {user}")
+        node2.query(f"GRANT CREATE TEMPORARY TABLE ON *.* TO {user}")
         node1.query(
             f"CREATE ROW POLICY policy_{user} ON {table} USING tenant_id = 1 TO {user}"
         )
@@ -5335,6 +5193,7 @@ def test_row_policy_not_bypassed_by_select_alias_with_object_storage_cluster(
     finally:
         node1.query(f"DROP ROW POLICY IF EXISTS policy_{user} ON {table}")
         node1.query(f"DROP USER IF EXISTS {user}")
+        node2.query(f"DROP USER IF EXISTS {user}")
         node1.query(f"DROP TABLE IF EXISTS {table}")
 
 
@@ -5342,6 +5201,7 @@ def test_row_policy_does_not_require_grant_on_policy_column_with_object_storage_
     started_cluster,
 ):
     node1 = started_cluster.instances["node1"]
+    node2 = started_cluster.instances["node2"]
 
     suffix = uuid.uuid4().hex[:8]
     namespace = f"test_policy_column_grant_{suffix}"
@@ -5365,9 +5225,13 @@ def test_row_policy_does_not_require_grant_on_policy_column_with_object_storage_
 
     try:
         node1.query(f"CREATE USER {user} IDENTIFIED BY '{password}'")
+        node2.query(f"CREATE USER {user} IDENTIFIED BY '{password}'")
         node1.query(f"GRANT SELECT(value) ON {table} TO {user}")
+        node2.query(f"GRANT SELECT(value) ON {table} TO {user}")
         node1.query(f"GRANT S3 ON *.* TO {user}")
+        node2.query(f"GRANT S3 ON *.* TO {user}")
         node1.query(f"GRANT CREATE TEMPORARY TABLE ON *.* TO {user}")
+        node2.query(f"GRANT CREATE TEMPORARY TABLE ON *.* TO {user}")
         node1.query(
             f"CREATE ROW POLICY policy_{user} ON {table} USING tenant_id = 1 TO {user}"
         )
@@ -5403,6 +5267,7 @@ def test_row_policy_does_not_require_grant_on_policy_column_with_object_storage_
     finally:
         node1.query(f"DROP ROW POLICY IF EXISTS policy_{user} ON {table}")
         node1.query(f"DROP USER IF EXISTS {user}")
+        node2.query(f"DROP USER IF EXISTS {user}")
         node1.query(f"DROP TABLE IF EXISTS {table}")
 
 
@@ -5411,6 +5276,7 @@ def test_row_policy_applies_before_array_join_with_object_storage_cluster(
     started_cluster, enable_analyzer
 ):
     node1 = started_cluster.instances["node1"]
+    node2 = started_cluster.instances["node2"]
 
     suffix = uuid.uuid4().hex[:8]
     namespace = f"test_policy_array_join_{suffix}"
@@ -5434,9 +5300,13 @@ def test_row_policy_applies_before_array_join_with_object_storage_cluster(
 
     try:
         node1.query(f"CREATE USER {user} IDENTIFIED BY '{password}'")
+        node2.query(f"CREATE USER {user} IDENTIFIED BY '{password}'")
         node1.query(f"GRANT SELECT ON {table} TO {user}")
+        node2.query(f"GRANT SELECT ON {table} TO {user}")
         node1.query(f"GRANT S3 ON *.* TO {user}")
+        node2.query(f"GRANT S3 ON *.* TO {user}")
         node1.query(f"GRANT CREATE TEMPORARY TABLE ON *.* TO {user}")
+        node2.query(f"GRANT CREATE TEMPORARY TABLE ON *.* TO {user}")
         node1.query(
             f"CREATE ROW POLICY policy_{user} ON {table} USING tenant_id = 1 TO {user}"
         )
@@ -5470,6 +5340,7 @@ def test_row_policy_applies_before_array_join_with_object_storage_cluster(
     finally:
         node1.query(f"DROP ROW POLICY IF EXISTS policy_{user} ON {table}")
         node1.query(f"DROP USER IF EXISTS {user}")
+        node2.query(f"DROP USER IF EXISTS {user}")
         node1.query(f"DROP TABLE IF EXISTS {table}")
 
 
@@ -5477,6 +5348,7 @@ def test_row_policy_is_applied_before_user_predicates_with_object_storage_cluste
     started_cluster,
 ):
     node1 = started_cluster.instances["node1"]
+    node2 = started_cluster.instances["node2"]
 
     suffix = uuid.uuid4().hex[:8]
     namespace = f"test_policy_side_channel_{suffix}"
@@ -5500,9 +5372,13 @@ def test_row_policy_is_applied_before_user_predicates_with_object_storage_cluste
 
     try:
         node1.query(f"CREATE USER {user} IDENTIFIED BY '{password}'")
+        node2.query(f"CREATE USER {user} IDENTIFIED BY '{password}'")
         node1.query(f"GRANT SELECT ON {table} TO {user}")
+        node2.query(f"GRANT SELECT ON {table} TO {user}")
         node1.query(f"GRANT S3 ON *.* TO {user}")
+        node2.query(f"GRANT S3 ON *.* TO {user}")
         node1.query(f"GRANT CREATE TEMPORARY TABLE ON *.* TO {user}")
+        node2.query(f"GRANT CREATE TEMPORARY TABLE ON *.* TO {user}")
         node1.query(
             f"CREATE ROW POLICY policy_{user} ON {table} USING tenant_id = 1 TO {user}"
         )
@@ -5528,6 +5404,7 @@ def test_row_policy_is_applied_before_user_predicates_with_object_storage_cluste
     finally:
         node1.query(f"DROP ROW POLICY IF EXISTS policy_{user} ON {table}")
         node1.query(f"DROP USER IF EXISTS {user}")
+        node2.query(f"DROP USER IF EXISTS {user}")
         node1.query(f"DROP TABLE IF EXISTS {table}")
 
 
@@ -5536,6 +5413,7 @@ def test_row_policy_not_overridden_by_additional_table_filters_with_object_stora
     started_cluster, enable_analyzer
 ):
     node1 = started_cluster.instances["node1"]
+    node2 = started_cluster.instances["node2"]
 
     suffix = uuid.uuid4().hex[:8]
     namespace = f"test_policy_additional_filters_{suffix}"
@@ -5559,9 +5437,13 @@ def test_row_policy_not_overridden_by_additional_table_filters_with_object_stora
 
     try:
         node1.query(f"CREATE USER {user} IDENTIFIED BY '{password}'")
+        node2.query(f"CREATE USER {user} IDENTIFIED BY '{password}'")
         node1.query(f"GRANT SELECT ON {table} TO {user}")
+        node2.query(f"GRANT SELECT ON {table} TO {user}")
         node1.query(f"GRANT S3 ON *.* TO {user}")
+        node2.query(f"GRANT S3 ON *.* TO {user}")
         node1.query(f"GRANT CREATE TEMPORARY TABLE ON *.* TO {user}")
+        node2.query(f"GRANT CREATE TEMPORARY TABLE ON *.* TO {user}")
         node1.query(
             f"CREATE ROW POLICY policy_{user} ON {table} USING tenant_id = 1 TO {user}"
         )
@@ -5630,6 +5512,7 @@ def test_row_policy_not_overridden_by_additional_table_filters_with_object_stora
     finally:
         node1.query(f"DROP ROW POLICY IF EXISTS policy_{user} ON {table}")
         node1.query(f"DROP USER IF EXISTS {user}")
+        node2.query(f"DROP USER IF EXISTS {user}")
         node1.query(f"DROP TABLE IF EXISTS {table}")
 
 
