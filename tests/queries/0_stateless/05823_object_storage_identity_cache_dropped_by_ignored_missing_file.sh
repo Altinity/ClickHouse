@@ -31,6 +31,27 @@ fail()
     exit 1
 }
 
+# $1 query id, $2 what was read. The read must have found the object in the identity cache. Without this check the test
+# passes also when the cache is off and the scenario does not run at all.
+check_cache_hit()
+{
+    local hits
+    ${CLICKHOUSE_CLIENT} -q "SYSTEM FLUSH LOGS query_log" || fail "$2: flush logs failed"
+    hits=$(${CLICKHOUSE_CLIENT} -q "
+        SELECT ProfileEvents['ObjectStorageIdentityCacheHits']
+        FROM system.query_log
+        WHERE event_date >= yesterday()
+            AND event_time >= now() - 600
+            AND type IN ('QueryFinish', 'ExceptionBeforeStart', 'ExceptionWhileProcessing')
+            AND query_id = '$1'
+            AND current_database = currentDatabase()
+        ORDER BY event_time_microseconds DESC
+        LIMIT 1
+        FORMAT TabSeparated") || fail "$2: query_log failed"
+    [[ -n $hits ]] || fail "$2: no query_log row"
+    [[ $hits -ge 1 ]] || fail "$2: ObjectStorageIdentityCacheHits=${hits}, expected >= 1"
+}
+
 ${CLICKHOUSE_CLIENT} -q "SYSTEM CLEAR OBJECT STORAGE IDENTITY CACHE" || fail "clear identity cache failed"
 
 curl -fsS -X PUT "$URL" --data-binary $'1\n2\n3\n' >/dev/null || fail "put failed"
@@ -43,7 +64,7 @@ read_query()
 # The first read stores the identity, the second one is a hit.
 for i in 1 2
 do
-    rows=$(${CLICKHOUSE_CLIENT} -q "$(read_query '')") || fail "read ${i} failed"
+    rows=$(${CLICKHOUSE_CLIENT} --query_id "idcache_ignored_missing_read${i}_${CLICKHOUSE_DATABASE}" -q "$(read_query '')") || fail "read ${i} failed"
     [[ $rows == "3" ]] || fail "read ${i} returned '${rows}', expected 3"
 done
 
@@ -73,5 +94,8 @@ hits=$(${CLICKHOUSE_CLIENT} -q "
     FORMAT TabSeparated") || fail "query_log failed"
 [[ -n $hits ]] || fail "no query_log row"
 [[ $hits == "0" ]] || fail "the read of a deleted object hit the identity cache ${hits} times, expected 0"
+
+# The zero above means something only if the identity was in the cache before.
+check_cache_hit "idcache_ignored_missing_read2_${CLICKHOUSE_DATABASE}" "second read"
 
 echo OK

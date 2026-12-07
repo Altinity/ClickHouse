@@ -27,9 +27,31 @@ fail()
     exit 1
 }
 
+# $1 query id, $2 what was read. The read must have found the object in the identity cache. Without this check the test
+# passes also when the cache is off and the scenario does not run at all.
+check_cache_hit()
+{
+    local hits
+    ${CLICKHOUSE_CLIENT} -q "SYSTEM FLUSH LOGS query_log" || fail "$2: flush logs failed"
+    hits=$(${CLICKHOUSE_CLIENT} -q "
+        SELECT ProfileEvents['ObjectStorageIdentityCacheHits']
+        FROM system.query_log
+        WHERE event_date >= yesterday()
+            AND event_time >= now() - 600
+            AND type IN ('QueryFinish', 'ExceptionBeforeStart', 'ExceptionWhileProcessing')
+            AND query_id = '$1'
+            AND current_database = currentDatabase()
+        ORDER BY event_time_microseconds DESC
+        LIMIT 1
+        FORMAT TabSeparated") || fail "$2: query_log failed"
+    [[ -n $hits ]] || fail "$2: no query_log row"
+    [[ $hits -ge 1 ]] || fail "$2: ObjectStorageIdentityCacheHits=${hits}, expected >= 1"
+}
+
+# $1 query id
 read_size()
 {
-    ${CLICKHOUSE_CLIENT} -q "
+    ${CLICKHOUSE_CLIENT} --query_id "$1" -q "
         SELECT _size FROM s3('${URL}', 'test', 'testtest', 'One')
         SETTINGS ${READ_SETTINGS}"
 }
@@ -38,27 +60,29 @@ ${CLICKHOUSE_CLIENT} -q "SYSTEM CLEAR OBJECT STORAGE IDENTITY CACHE" || fail "cl
 
 curl -fsS -X PUT "$URL" --data-binary 'abc' >/dev/null || fail "first put failed"
 
-size1=$(read_size) || fail "first read failed"
+size1=$(read_size "idcache_one_1_${CLICKHOUSE_DATABASE}") || fail "first read failed"
 [[ $size1 == "3" ]] || fail "first size '${size1}', expected 3"
 
 # The second read hits the identity cache. It must still be correct.
-size2=$(read_size) || fail "second read failed"
+size2=$(read_size "idcache_one_2_${CLICKHOUSE_DATABASE}") || fail "second read failed"
 [[ $size2 == "3" ]] || fail "second size '${size2}', expected 3"
+check_cache_hit "idcache_one_2_${CLICKHOUSE_DATABASE}" "second read"
 
 curl -fsS -X PUT "$URL" --data-binary 'abcdefghij' >/dev/null || fail "external put failed"
 
-size3=$(read_size) || fail "replaced read failed"
+size3=$(read_size "idcache_one_3_${CLICKHOUSE_DATABASE}") || fail "replaced read failed"
 [[ $size3 == "10" ]] || fail "replaced size '${size3}', expected 10"
+check_cache_hit "idcache_one_3_${CLICKHOUSE_DATABASE}" "replaced read"
 
 curl -fsS -X DELETE "$URL" >/dev/null || fail "external delete failed"
 
-if deleted=$(read_size 2>/dev/null); then
+if deleted=$(read_size "idcache_one_deleted_${CLICKHOUSE_DATABASE}" 2>/dev/null); then
     fail "read of a deleted object returned '${deleted}' instead of failing"
 fi
 
 # A new object under the same key must be read again.
 curl -fsS -X PUT "$URL" --data-binary 'xy' >/dev/null || fail "recreate put failed"
-size4=$(read_size) || fail "recreated read failed"
+size4=$(read_size "idcache_one_4_${CLICKHOUSE_DATABASE}") || fail "recreated read failed"
 [[ $size4 == "2" ]] || fail "recreated size '${size4}', expected 2"
 
 echo OK

@@ -30,7 +30,7 @@ fail()
     exit 1
 }
 
-# $1 label, $2 expected rows, $3 head mode, $4 get mode, $5 cache-read mode
+# $1 label, $2 expected rows, $3 head mode, $4 get mode, $5 cache-read mode, $6 identity cache hits mode (eq0|ge1)
 read_and_check()
 {
     local label=$1
@@ -38,8 +38,9 @@ read_and_check()
     local head_mode=$3
     local get_mode=$4
     local cache_mode=$5
+    local hits_mode=$6
     local qid="idcache_fscache_${label}_${CLICKHOUSE_DATABASE}"
-    local data row head gets cache_bytes
+    local data row head gets cache_bytes hits
 
     data=$(${CLICKHOUSE_CLIENT} --query_id "$qid" -q \
         "SELECT n FROM s3('${URL}', 'test', 'testtest', 'TSV', 'n UInt64') ORDER BY n SETTINGS ${READ_SETTINGS} FORMAT TabSeparated") \
@@ -51,7 +52,8 @@ read_and_check()
         SELECT
             ProfileEvents['S3HeadObject'],
             ProfileEvents['S3GetObject'],
-            ProfileEvents['CachedReadBufferReadFromCacheBytes']
+            ProfileEvents['CachedReadBufferReadFromCacheBytes'],
+            ProfileEvents['ObjectStorageIdentityCacheHits']
         FROM system.query_log
         WHERE event_date >= yesterday()
             AND event_time >= now() - 600
@@ -63,7 +65,7 @@ read_and_check()
         FORMAT TabSeparated") || fail "${label}: query_log failed"
     [[ -n $row ]] || fail "${label}: no query_log row"
 
-    IFS=$'\t' read -r head gets cache_bytes <<< "$row"
+    IFS=$'\t' read -r head gets cache_bytes hits <<< "$row"
     case "$head_mode" in
         ge1) [[ $head -ge 1 ]] || fail "${label}: S3HeadObject=${head}, expected >= 1" ;;
         *) fail "${label}: bad head mode ${head_mode}" ;;
@@ -78,6 +80,11 @@ read_and_check()
         any) ;;
         *) fail "${label}: bad cache mode ${cache_mode}" ;;
     esac
+    case "$hits_mode" in
+        eq0) [[ $hits == "0" ]] || fail "${label}: ObjectStorageIdentityCacheHits=${hits}, expected 0" ;;
+        ge1) [[ $hits -ge 1 ]] || fail "${label}: ObjectStorageIdentityCacheHits=${hits}, expected >= 1" ;;
+        *) fail "${label}: bad hits mode ${hits_mode}" ;;
+    esac
 }
 
 ${CLICKHOUSE_CLIENT} -q "SYSTEM CLEAR OBJECT STORAGE IDENTITY CACHE" || fail "clear identity cache failed"
@@ -90,13 +97,13 @@ ${CLICKHOUSE_CLIENT} -q "
 
 ${CLICKHOUSE_CLIENT} -q "SYSTEM CLEAR OBJECT STORAGE IDENTITY CACHE" || fail "clear identity cache after insert failed"
 
-read_and_check cold $'1' ge1 ge1 any
-read_and_check cached $'1' ge1 eq0 ge1
+read_and_check cold $'1' ge1 ge1 any eq0
+read_and_check cached $'1' ge1 eq0 ge1 ge1
 
 payload="${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}.tsv"
 printf '10\n20\n30\n' > "$payload"
 curl -fsS -X PUT "$URL" --upload-file "$payload" >/dev/null || fail "external put failed"
 
-read_and_check replaced $'10\n20\n30' ge1 ge1 any
+read_and_check replaced $'10\n20\n30' ge1 ge1 any ge1
 
 echo OK

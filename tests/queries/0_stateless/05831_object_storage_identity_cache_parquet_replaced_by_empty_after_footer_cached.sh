@@ -32,6 +32,27 @@ fail()
     exit 1
 }
 
+# $1 query id, $2 what was read. The read must have found the object in the identity cache. Without this check the test
+# passes also when the cache is off and the scenario does not run at all.
+check_cache_hit()
+{
+    local hits
+    ${CLICKHOUSE_CLIENT} -q "SYSTEM FLUSH LOGS query_log" || fail "$2: flush logs failed"
+    hits=$(${CLICKHOUSE_CLIENT} -q "
+        SELECT ProfileEvents['ObjectStorageIdentityCacheHits']
+        FROM system.query_log
+        WHERE event_date >= yesterday()
+            AND event_time >= now() - 600
+            AND type IN ('QueryFinish', 'ExceptionBeforeStart', 'ExceptionWhileProcessing')
+            AND query_id = '$1'
+            AND current_database = currentDatabase()
+        ORDER BY event_time_microseconds DESC
+        LIMIT 1
+        FORMAT TabSeparated") || fail "$2: query_log failed"
+    [[ -n $hits ]] || fail "$2: no query_log row"
+    [[ $hits -ge 1 ]] || fail "$2: ObjectStorageIdentityCacheHits=${hits}, expected >= 1"
+}
+
 ${CLICKHOUSE_CLIENT} -q "SYSTEM CLEAR OBJECT STORAGE IDENTITY CACHE" || fail "clear identity cache failed"
 ${CLICKHOUSE_CLIENT} -q "SYSTEM DROP PARQUET METADATA CACHE" || fail "drop parquet metadata cache failed"
 
@@ -48,13 +69,16 @@ read_query()
 # The first read stores the identity and the footer, the second one is a hit.
 for i in 1 2
 do
-    rows=$(${CLICKHOUSE_CLIENT} -q "$(read_query)") || fail "read ${i} failed"
+    rows=$(${CLICKHOUSE_CLIENT} --query_id "idcache_footer_read${i}_${CLICKHOUSE_DATABASE}" -q "$(read_query)") || fail "read ${i} failed"
     [[ $rows == "3" ]] || fail "read ${i} returned '${rows}', expected 3"
 done
 
 curl -fsS -X PUT "$URL" --data-binary '' >/dev/null || fail "external overwrite with an empty object failed"
 
-rows=$(${CLICKHOUSE_CLIENT} -q "$(read_query)" 2>&1) || fail "read of the object replaced by an empty one failed: ${rows}"
+rows=$(${CLICKHOUSE_CLIENT} --query_id "idcache_footer_replaced_${CLICKHOUSE_DATABASE}" -q "$(read_query)" 2>&1) || fail "read of the object replaced by an empty one failed: ${rows}"
 [[ $rows == "0" ]] || fail "read of the object replaced by an empty one returned '${rows}', expected 0"
+
+check_cache_hit "idcache_footer_read2_${CLICKHOUSE_DATABASE}" "second read"
+check_cache_hit "idcache_footer_replaced_${CLICKHOUSE_DATABASE}" "read of the object replaced by an empty one"
 
 echo OK

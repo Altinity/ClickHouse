@@ -30,6 +30,27 @@ fail()
     exit 1
 }
 
+# $1 query id, $2 what was read. The read must have found the object in the identity cache. Without this check the test
+# passes also when the cache is off and the scenario does not run at all.
+check_cache_hit()
+{
+    local hits
+    ${CLICKHOUSE_CLIENT} -q "SYSTEM FLUSH LOGS query_log" || fail "$2: flush logs failed"
+    hits=$(${CLICKHOUSE_CLIENT} -q "
+        SELECT ProfileEvents['ObjectStorageIdentityCacheHits']
+        FROM system.query_log
+        WHERE event_date >= yesterday()
+            AND event_time >= now() - 600
+            AND type IN ('QueryFinish', 'ExceptionBeforeStart', 'ExceptionWhileProcessing')
+            AND query_id = '$1'
+            AND current_database = currentDatabase()
+        ORDER BY event_time_microseconds DESC
+        LIMIT 1
+        FORMAT TabSeparated") || fail "$2: query_log failed"
+    [[ -n $hits ]] || fail "$2: no query_log row"
+    [[ $hits -ge 1 ]] || fail "$2: ObjectStorageIdentityCacheHits=${hits}, expected >= 1"
+}
+
 ${CLICKHOUSE_CLIENT} -q "SYSTEM CLEAR OBJECT STORAGE IDENTITY CACHE" || fail "clear identity cache failed"
 ${CLICKHOUSE_CLIENT} -q "SYSTEM DROP PARQUET METADATA CACHE" || fail "drop parquet metadata cache failed"
 
@@ -66,5 +87,6 @@ heads=$(${CLICKHOUSE_CLIENT} -q "
     LIMIT 1
     FORMAT TabSeparated") || fail "query_log failed"
 [[ $heads -ge 1 ]] || fail "replaced count did not HEAD (S3HeadObject=${heads})"
+check_cache_hit "$replaced_qid" "replaced count"
 
 echo OK

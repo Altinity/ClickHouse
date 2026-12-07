@@ -34,6 +34,27 @@ fail()
     exit 1
 }
 
+# $1 query id, $2 what was read. The read must have found the object in the identity cache. Without this check the test
+# passes also when the cache is off and the scenario does not run at all.
+check_cache_hit()
+{
+    local hits
+    ${CLICKHOUSE_CLIENT} -q "SYSTEM FLUSH LOGS query_log" || fail "$2: flush logs failed"
+    hits=$(${CLICKHOUSE_CLIENT} -q "
+        SELECT ProfileEvents['ObjectStorageIdentityCacheHits']
+        FROM system.query_log
+        WHERE event_date >= yesterday()
+            AND event_time >= now() - 600
+            AND type IN ('QueryFinish', 'ExceptionBeforeStart', 'ExceptionWhileProcessing')
+            AND query_id = '$1'
+            AND current_database = currentDatabase()
+        ORDER BY event_time_microseconds DESC
+        LIMIT 1
+        FORMAT TabSeparated") || fail "$2: query_log failed"
+    [[ -n $hits ]] || fail "$2: no query_log row"
+    [[ $hits -ge 1 ]] || fail "$2: ObjectStorageIdentityCacheHits=${hits}, expected >= 1"
+}
+
 read_query()
 {
     echo "SELECT sum(n) FROM s3('${URL}', 'test', 'testtest', 'Parquet', 'n UInt64') SETTINGS ${READ_SETTINGS}"
@@ -47,7 +68,7 @@ curl -fsS -X PUT "$URL" --data-binary 'abcd' >/dev/null || fail "put of the tiny
 # Both reads fail: the object is not a Parquet file. The first one stores the identity, the second one is a hit.
 for i in 1 2
 do
-    if ${CLICKHOUSE_CLIENT} -q "$(read_query)" >/dev/null 2>&1
+    if ${CLICKHOUSE_CLIENT} --query_id "idcache_tiny_read${i}_${CLICKHOUSE_DATABASE}" -q "$(read_query)" >/dev/null 2>&1
     then
         fail "read ${i} of a tiny object that is not a Parquet file succeeded"
     fi
@@ -56,7 +77,10 @@ done
 ${CLICKHOUSE_CLIENT} -q "SELECT toUInt64(number + 1) AS n FROM numbers(3) FORMAT Parquet" > "$PAYLOAD" || fail "local parquet failed"
 curl -fsS -X PUT "$URL" --upload-file "$PAYLOAD" >/dev/null || fail "external overwrite failed"
 
-rows=$(${CLICKHOUSE_CLIENT} -q "$(read_query)") || fail "read after the overwrite failed"
+rows=$(${CLICKHOUSE_CLIENT} --query_id "idcache_tiny_replaced_${CLICKHOUSE_DATABASE}" -q "$(read_query)") || fail "read after the overwrite failed"
 [[ $rows == "6" ]] || fail "read after the overwrite returned '${rows}', expected 6"
+
+check_cache_hit "idcache_tiny_read2_${CLICKHOUSE_DATABASE}" "second read"
+check_cache_hit "idcache_tiny_replaced_${CLICKHOUSE_DATABASE}" "read after the overwrite"
 
 echo OK

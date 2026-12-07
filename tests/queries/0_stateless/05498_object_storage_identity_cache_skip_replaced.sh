@@ -25,6 +25,27 @@ fail()
     exit 1
 }
 
+# $1 query id, $2 what was read. The read must have found the object in the identity cache. Without this check the test
+# passes also when the cache is off and the scenario does not run at all.
+check_cache_hit()
+{
+    local hits
+    ${CLICKHOUSE_CLIENT} -q "SYSTEM FLUSH LOGS query_log" || fail "$2: flush logs failed"
+    hits=$(${CLICKHOUSE_CLIENT} -q "
+        SELECT ProfileEvents['ObjectStorageIdentityCacheHits']
+        FROM system.query_log
+        WHERE event_date >= yesterday()
+            AND event_time >= now() - 600
+            AND type IN ('QueryFinish', 'ExceptionBeforeStart', 'ExceptionWhileProcessing')
+            AND query_id = '$1'
+            AND current_database = currentDatabase()
+        ORDER BY event_time_microseconds DESC
+        LIMIT 1
+        FORMAT TabSeparated") || fail "$2: query_log failed"
+    [[ -n $hits ]] || fail "$2: no query_log row"
+    [[ $hits -ge 1 ]] || fail "$2: ObjectStorageIdentityCacheHits=${hits}, expected >= 1"
+}
+
 READ_SETTINGS="max_threads = 1, use_hive_partitioning = 0, parallel_replicas_for_cluster_engines = 0, enable_filesystem_cache = 0, use_page_cache_for_object_storage = 0, s3_validate_etag_on_read = 1, use_object_storage_list_objects_cache = 0, s3_skip_empty_files = 1"
 
 # --- A cached empty object must not hide a later non-empty replace. ---
@@ -68,6 +89,7 @@ empty_heads=$(${CLICKHOUSE_CLIENT} -q "
     LIMIT 1
     FORMAT TabSeparated") || fail "empty query_log failed"
 [[ $empty_heads -ge 1 ]] || fail "empty replaced did not HEAD (S3HeadObject=${empty_heads})"
+check_cache_hit "$replaced_qid" "empty replaced"
 
 # --- A query-condition-cache hit on the previous ETag must not drop the replaced file. ---
 
@@ -134,6 +156,7 @@ qcc_heads=$(${CLICKHOUSE_CLIENT} -q "
     LIMIT 1
     FORMAT TabSeparated") || fail "qcc replaced query_log failed"
 [[ $qcc_heads -ge 1 ]] || fail "qcc replaced did not HEAD (S3HeadObject=${qcc_heads})"
+check_cache_hit "$qcc_replaced_qid" "qcc replaced"
 
 ${CLICKHOUSE_CLIENT} -q "DROP TABLE ${TABLE}" || fail "drop table at end failed"
 
@@ -197,6 +220,7 @@ empty_qcc_heads=$(${CLICKHOUSE_CLIENT} -q "
     LIMIT 1
     FORMAT TabSeparated") || fail "empty parquet replaced query_log failed"
 [[ $empty_qcc_heads -ge 1 ]] || fail "empty parquet replaced did not HEAD (S3HeadObject=${empty_qcc_heads})"
+check_cache_hit "$empty_qcc_replaced_qid" "empty parquet replaced"
 
 ${CLICKHOUSE_CLIENT} -q "DROP TABLE ${EMPTY_TABLE}" || fail "drop empty parquet table at end failed"
 
