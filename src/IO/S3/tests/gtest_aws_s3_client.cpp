@@ -1924,6 +1924,50 @@ private:
     std::unique_ptr<Poco::Net::HTTPServer> server;
 };
 
+/// Answers every GET with 404 NoSuchKey, as a store does for an object that was deleted after its identity was observed.
+class NotFoundHandler : public Poco::Net::HTTPRequestHandler
+{
+public:
+    void handleRequest(Poco::Net::HTTPServerRequest &, Poco::Net::HTTPServerResponse & response) override
+    {
+        const std::string error_body =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+            "<Error><Code>NoSuchKey</Code>"
+            "<Message>The specified key does not exist.</Message></Error>";
+        response.setContentType("application/xml");
+        response.setStatus(Poco::Net::HTTPResponse::HTTP_NOT_FOUND);
+        response.setContentLength(static_cast<std::streamsize>(error_body.size()));
+        auto & os = response.send();
+        os << error_body;
+        os.flush();
+    }
+};
+
+class NotFoundHandlerFactory : public Poco::Net::HTTPRequestHandlerFactory
+{
+public:
+    Poco::Net::HTTPRequestHandler * createRequestHandler(const Poco::Net::HTTPServerRequest &) override
+    {
+        return new NotFoundHandler();
+    }
+};
+
+class NotFoundServer
+{
+public:
+    NotFoundServer()
+        : server_socket(std::make_unique<Poco::Net::ServerSocket>(0))
+        , server(std::make_unique<Poco::Net::HTTPServer>(new NotFoundHandlerFactory(), *server_socket, makeMockServerParams()))
+    {
+        server->start();
+    }
+    ~NotFoundServer() { server->stop(); }
+    std::string getUrl() const { return "http://" + server_socket->address().toString(); }
+private:
+    std::unique_ptr<Poco::Net::ServerSocket> server_socket;
+    std::unique_ptr<Poco::Net::HTTPServer> server;
+};
+
 std::shared_ptr<DB::S3::Client> createTestS3Client(const DB::S3::URI & uri)
 {
     DB::RemoteHostFilter remote_host_filter;
@@ -1959,7 +2003,7 @@ std::shared_ptr<DB::S3::Client> createTestS3Client(const DB::S3::URI & uri)
 }
 
 DB::ReadBufferFromS3 makeReadBuffer(
-    std::shared_ptr<const DB::S3::Client> client, const DB::S3::URI & uri, size_t file_size, const String & expected_etag,
+    std::shared_ptr<const DB::S3::Client> client, const DB::S3::URI & uri, std::optional<size_t> file_size, const String & expected_etag,
     const String & version_id = "", std::function<void()> on_identity_rejected = {})
 {
     DB::ReadSettings read_settings;
@@ -1976,7 +2020,7 @@ DB::ReadBufferFromS3 makeReadBuffer(
         /* offset= */ 0,
         /* read_until_position= */ 0,
         /* restricted_seek= */ false,
-        /* file_size= */ std::optional<size_t>(file_size),
+        /* file_size= */ file_size,
         /* credentials_refresh_callback= */ [] { return nullptr; },
         /* blob_storage_log= */ {},
         /* expected_etag= */ expected_etag,
@@ -2223,6 +2267,52 @@ TEST(IOTestAwsS3Client, ReadRejectsCachedIdentityOnlyWhenTheObjectContradictsIt)
         read_until_eof(read_buffer, seek_to);
         /// 127 is the last byte of the observed object: the read starts inside it.
         EXPECT_EQ(rejected, seek_to < 128 ? 1u : 0u) << "416 of a pinned read at offset " << seek_to << " of 128";
+    }
+    {
+        RangeNotSatisfiableServer server;
+        DB::S3::URI uri(server.getUrl() + "/bucket/live/data.parquet");
+        auto client = createTestS3Client(uri);
+        size_t rejected = 0;
+        auto read_buffer = makeReadBuffer(client, uri, 128, listed_etag, "some-version-id", [&] { ++rejected; });
+        read_until_eof(read_buffer, 127);
+        EXPECT_EQ(rejected, 0u) << "416 of a versioned read";
+    }
+    {
+        RangeNotSatisfiableServer server;
+        DB::S3::URI uri(server.getUrl() + "/bucket/live/data.parquet");
+        auto client = createTestS3Client(uri);
+        size_t rejected = 0;
+        auto read_buffer = makeReadBuffer(client, uri, std::nullopt, listed_etag, "", [&] { ++rejected; });
+        read_until_eof(read_buffer, 127);
+        EXPECT_EQ(rejected, 0u) << "416 of a read of an unknown size, which has no observed size to contradict";
+    }
+    {
+        RangeNotSatisfiableServer server;
+        DB::S3::URI uri(server.getUrl() + "/bucket/live/data.parquet");
+        auto client = createTestS3Client(uri);
+        size_t rejected = 0;
+        auto read_buffer = makeReadBuffer(client, uri, 128, "", "", [&] { ++rejected; });
+        read_until_eof(read_buffer, 127);
+        EXPECT_GT(rejected, 0u) << "416 of an unpinned read that starts inside the observed size";
+    }
+    for (const String & etag : {String(), listed_etag})
+    {
+        NotFoundServer server;
+        DB::S3::URI uri(server.getUrl() + "/bucket/live/data.parquet");
+        auto client = createTestS3Client(uri);
+        size_t rejected = 0;
+        auto read_buffer = makeReadBuffer(client, uri, body.size(), etag, "", [&] { ++rejected; });
+        read_until_eof(read_buffer, 0);
+        EXPECT_GT(rejected, 0u) << "404 of a read with etag '" << etag << "'";
+    }
+    {
+        NotFoundServer server;
+        DB::S3::URI uri(server.getUrl() + "/bucket/live/data.parquet");
+        auto client = createTestS3Client(uri);
+        size_t rejected = 0;
+        auto read_buffer = makeReadBuffer(client, uri, body.size(), listed_etag, "some-version-id", [&] { ++rejected; });
+        read_until_eof(read_buffer, 0);
+        EXPECT_EQ(rejected, 0u) << "404 of a versioned read";
     }
 }
 
