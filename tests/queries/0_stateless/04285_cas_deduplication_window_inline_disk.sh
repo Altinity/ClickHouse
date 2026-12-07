@@ -24,7 +24,7 @@ SETTINGS non_replicated_deduplication_window = 100, disk = disk(
     cas_unsafe_remount_no_delay = 1,
     cas_server_root_id = '${CLICKHOUSE_DATABASE}_04285',
     name = '${CLICKHOUSE_DATABASE}_04285_cas_deduplication',
-    path = '${CLICKHOUSE_DATABASE}_04285_cas_deduplication_pool/');
+    path = '${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_04285_cas_deduplication_pool/');
 
 -- Identical inserts are deduplicated; each insert also writes a record to the on-disk log (the write
 -- that used to fail closed with a null writer on a cas disk).

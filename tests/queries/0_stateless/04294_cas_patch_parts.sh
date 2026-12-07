@@ -25,7 +25,7 @@ DISK_CA="disk(
     cas_unsafe_remount_no_delay = 1,
     cas_server_root_id = '${CLICKHOUSE_DATABASE}_04294',
     name = '${CLICKHOUSE_DATABASE}_04294_cas_patch',
-    path = '${CLICKHOUSE_DATABASE}_04294_cas_patch_pool/')"
+    path = '${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_04294_cas_patch_pool/')"
 
 $CLICKHOUSE_CLIENT --query "DROP TABLE IF EXISTS t_ca    SYNC"
 $CLICKHOUSE_CLIENT --query "DROP TABLE IF EXISTS t_plain SYNC"

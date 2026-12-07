@@ -5514,6 +5514,12 @@ std::shared_ptr<PuffinFilesCache> Context::getPuffinFilesCache() const
     return shared->puffin_files_cache;
 }
 
+std::shared_ptr<PuffinFilesCache> Context::tryGetPuffinFilesCache() const
+{
+    SharedLockGuard lock(shared->mutex);
+    return shared->puffin_files_cache;
+}
+
 void Context::clearPuffinFilesCache() const
 {
     auto cache = getPuffinFilesCache();
