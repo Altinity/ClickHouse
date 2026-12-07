@@ -38,12 +38,9 @@
 
 #include <Functions/FunctionHelpers.h>
 #include <Functions/FunctionFactory.h>
-<<<<<<< HEAD
 #include <Functions/identity.h>
-=======
 #include <Functions/UserDefined/UserDefinedExecutableFunctionFactory.h>
 #include <Functions/UserDefined/UserDefinedWebAssembly.h>
->>>>>>> v26.8.57.3-lts
 
 #include <Storages/IStorage.h>
 
