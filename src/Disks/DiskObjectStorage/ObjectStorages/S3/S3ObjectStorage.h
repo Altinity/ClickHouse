@@ -50,19 +50,24 @@ private:
         , disk_name(disk_name_)
         , client_slot(std::make_shared<MultiVersion<S3::Client>>(std::move(client_)))
         , client(*client_slot)
-        , client_restricts_server_credentials(client_restricts_server_credentials_)
+        , client_restricts_slot(std::make_shared<std::atomic<bool>>(client_restricts_server_credentials_))
+        , client_restricts_server_credentials(*client_restricts_slot)
         , s3_settings_slot(std::make_shared<MultiVersion<S3Settings>>(std::move(s3_settings_)))
         , s3_settings(*s3_settings_slot)
-        , s3_capabilities(s3_capabilities_)
+        , s3_capabilities_slot(std::make_shared<S3Capabilities>(s3_capabilities_))
+        , s3_capabilities(*s3_capabilities_slot)
         , key_generator(std::move(key_generator_))
         , log(getLogger(logger_name))
         , for_disk_s3(for_disk_s3_)
         , credentials_refresh_callback(credentials_refresh_callback_)
+        , pinned_generation_dialect_slot(std::make_shared<std::atomic<int8_t>>(-1))
+        , pinned_generation_dialect(*pinned_generation_dialect_slot)
     {
     }
 
-    /// Shares the client and the settings of `source`, so that a credential refresh or a reload through either
-    /// storage applies to both.
+    /// Shares the client of `source` and everything that describes it (the settings, the restriction mode it was built
+    /// under, the learned capabilities, the pinned dialect), so that a credential refresh or a reload through either
+    /// storage applies to both and neither rebuilds a client that the other has just built.
     explicit S3ObjectStorage(const S3ObjectStorage & source);
 
 public:
@@ -305,14 +310,18 @@ private:
     /// the storage, so a restricted session never reuses a credentialed client built for an opt-in session (and
     /// vice versa). Defaults to restricted (the server default) for callers that do not pass an explicit value.
     /// Atomic: `applyNewSettings` can run concurrently on a shared storage.
-    mutable std::atomic<bool> client_restricts_server_credentials = true;
+    /// Shared with the storages from `withImmutableData`, which share the client this mode describes.
+    const std::shared_ptr<std::atomic<bool>> client_restricts_slot;
+    std::atomic<bool> & client_restricts_server_credentials;
     /// See `markDataImmutable`.
     std::atomic<bool> data_is_immutable = false;
     /// Shared with the storages from `withImmutableData`, so that a reload through any of them applies to all.
     const std::shared_ptr<MultiVersion<S3Settings>> s3_settings_slot;
     /// Reference into the slot above.
     MultiVersion<S3Settings> & s3_settings;
-    S3Capabilities s3_capabilities;
+    /// Shared with the storages from `withImmutableData`: what one learns about the store (batch delete) holds for all.
+    const std::shared_ptr<S3Capabilities> s3_capabilities_slot;
+    S3Capabilities & s3_capabilities;
 
     const ObjectStorageKeyGeneratorPtr key_generator;
 
@@ -324,7 +333,9 @@ private:
     /// Set once by a caller that has derived persistent state from the conditional-ops dialect (see
     /// `pinConditionalOpsGenerationDialect`). Once set, `applyNewSettings` refuses a reload whose
     /// effective `http_client` would flip the dialect, and keeps the working client.
-    std::atomic<int8_t> pinned_generation_dialect{-1};   /// -1 unpinned, 0 pinned ETag, 1 pinned generation
+    /// Shared with the storages from `withImmutableData`, which share the client whose dialect is pinned.
+    const std::shared_ptr<std::atomic<int8_t>> pinned_generation_dialect_slot;
+    std::atomic<int8_t> & pinned_generation_dialect;   /// -1 unpinned, 0 pinned ETag, 1 pinned generation
 
     mutable std::mutex single_attempt_client_mutex;
     /// One clone per (requested timeout, connect cap, adaptive timeouts disabled) key: the verbs of one
