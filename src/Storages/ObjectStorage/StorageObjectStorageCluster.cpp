@@ -896,9 +896,11 @@ bool StorageObjectStorageCluster::appliesRowLevelFilterInRead(ContextPtr context
 
 bool StorageObjectStorageCluster::forwardsRowPolicyInRemoteRead(ContextPtr context) const
 {
+    const auto & settings = context->getSettingsRef();
     return isClusterSupported()
         && !getClusterName(context).empty()
-        && context->getSettingsRef()[Setting::object_storage_remote_initiator_cluster].value.empty();
+        && !settings[Setting::object_storage_remote_initiator]
+        && settings[Setting::object_storage_remote_initiator_cluster].value.empty();
 }
 
 SinkToStoragePtr StorageObjectStorageCluster::write(

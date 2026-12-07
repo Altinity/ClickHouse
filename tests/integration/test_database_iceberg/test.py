@@ -5631,3 +5631,61 @@ def test_row_policy_not_overridden_by_additional_table_filters_with_object_stora
         node1.query(f"DROP ROW POLICY IF EXISTS policy_{user} ON {table}")
         node1.query(f"DROP USER IF EXISTS {user}")
         node1.query(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(
+    "remote_initiator_settings",
+    [
+        {"object_storage_remote_initiator": 1},
+        {"object_storage_remote_initiator_cluster": "cluster_swarm"},
+    ],
+)
+def test_row_policy_fails_closed_with_object_storage_remote_initiator(
+    started_cluster, remote_initiator_settings
+):
+    node1 = started_cluster.instances["node1"]
+
+    suffix = uuid.uuid4().hex[:8]
+    namespace = f"test_row_policy_remote_initiator_{suffix}"
+    table_name = f"events_{suffix}"
+    table = f"{CATALOG_NAME}.`{namespace}.{table_name}`"
+    user = f"tenant_user_{suffix}"
+    password = "pass"
+
+    load_catalog_impl(started_cluster)
+    create_clickhouse_iceberg_database(started_cluster, node1, CATALOG_NAME)
+    create_clickhouse_iceberg_table(
+        started_cluster, node1, namespace, table_name, "(tenant_id UInt32, value String)"
+    )
+    node1.query(
+        f"INSERT INTO {table} VALUES (1, 'a'), (2, 'b')",
+        settings={
+            "allow_insert_into_iceberg": 1,
+            "write_full_path_in_iceberg_metadata": 1,
+        },
+    )
+
+    try:
+        node1.query(f"CREATE USER {user} IDENTIFIED BY '{password}'")
+        node1.query(f"GRANT SELECT ON {table} TO {user}")
+        node1.query(f"GRANT S3 ON *.* TO {user}")
+        node1.query(f"GRANT CREATE TEMPORARY TABLE ON *.* TO {user}")
+        node1.query(
+            f"CREATE ROW POLICY policy_{user} ON {table} USING tenant_id = 1 TO {user}"
+        )
+
+        answer, error = node1.query_and_get_answer_with_error(
+            f"SELECT * FROM {table} ORDER BY value",
+            user=user,
+            password=password,
+            settings={
+                "object_storage_cluster": "cluster_swarm",
+                **remote_initiator_settings,
+            },
+        )
+        assert "ILLEGAL_PREWHERE" in error
+        assert answer == ""
+    finally:
+        node1.query(f"DROP ROW POLICY IF EXISTS policy_{user} ON {table}")
+        node1.query(f"DROP USER IF EXISTS {user}")
+        node1.query(f"DROP TABLE IF EXISTS {table}")
