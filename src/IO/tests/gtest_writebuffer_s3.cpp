@@ -1128,22 +1128,27 @@ TEST_P(SyncAsync, ExceptionOnPutWithOneInflightPartRunsUploadCallback) {
       }, DB::S3Exception);
     EXPECT_EQ(callbacks_in_finalize, 1u);
 
+    /// The buffer outlives the `try`, so the count is read while it is alive: its destructor and `cancel` also run the
+    /// callback, and would hide a `preFinalize` that does not.
     size_t callbacks_in_prefinalize = 0;
+    auto buffer = getWriteBuffer("exception_on_put_one_inflight_prefinalize", {}, [&]() { ++callbacks_in_prefinalize; });
+    buffer->write('A');
+    getAsyncPolicy().setAutoExecute(true);
     EXPECT_THROW({
         try {
-            auto buffer = getWriteBuffer("exception_on_put_one_inflight_prefinalize", {}, [&]() { ++callbacks_in_prefinalize; });
-            buffer->write('A');
-
-            getAsyncPolicy().setAutoExecute(true);
             buffer->preFinalize();
         }
         catch(const DB::Exception & e)
         {
+            EXPECT_EQ(callbacks_in_prefinalize, 1u) << "`preFinalize` must run the callback before it propagates";
             ASSERT_EQ(ErrorCodes::S3_ERROR, e.code());
             EXPECT_THAT(e.what(), testing::HasSubstr("PutObjectFailIngection"));
             throw;
         }
       }, DB::S3Exception);
+
+    /// Destroying the buffer must not run the callback a second time.
+    buffer.reset();
     EXPECT_EQ(callbacks_in_prefinalize, 1u);
 }
 
