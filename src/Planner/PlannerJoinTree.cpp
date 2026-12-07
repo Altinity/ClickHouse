@@ -2254,7 +2254,7 @@ JoinTreeQueryPlan buildQueryPlanForTableExpression(TableExpressionNodePtr table_
                     else
                     {
                         where_filters.emplace_back(std::move(*row_policy_filter_info), makeDescription("Row-level security filter"));
-                        row_policy_filter_not_pushed = true;
+                        row_policy_filter_not_pushed = !storage->forwardsRowPolicyInRemoteRead(query_context);
                     }
                 }
 
