@@ -35,6 +35,13 @@ TOOL_CONFIG = "tool_disk.xml"
 
 MAX_ROUNDS = 40
 
+# The tables of the shared pool. The duplicate insert of the current image must reproduce the bytes of the part the
+# 26.6.4 image wrote, so no file of the part may depend on the build's compressors: the output of `lz4` and `zstd`
+# changes between their versions (e.g. `lz4` 1.10 -> 1.11). The columns, the marks and the primary index are stored
+# uncompressed.
+TABLE_COLUMNS = "(a UInt64 CODEC(NONE), s String CODEC(NONE))"
+TABLE_SETTINGS = "storage_policy = 'cas_shared', compress_marks = 0, compress_primary_key = 0"
+
 # A bounded wait on the background GC loop of the upgraded server, which takes the stopped server's lease over.
 GC_TAKEOVER_RETRIES = 120
 GC_TAKEOVER_SLEEP = 1.0
@@ -153,8 +160,9 @@ def condemned_pool():
 
     for table, offset in (("t_keep", 0), ("t_a", 1000000), ("t_b", 2000000)):
         old.query(
-            "CREATE TABLE {} (a UInt64, s String) ENGINE = MergeTree ORDER BY a "
-            "SETTINGS storage_policy = 'cas_shared'".format(table)
+            "CREATE TABLE {} {} ENGINE = MergeTree ORDER BY a SETTINGS {}".format(
+                table, TABLE_COLUMNS, TABLE_SETTINGS
+            )
         )
         old.query(
             "INSERT INTO {} SELECT number + {}, toString(number) FROM numbers(1000)".format(
@@ -286,8 +294,9 @@ def upgraded_new_server(condemned_pool, migrated_pool):
     new.start_clickhouse()
     # The server root of the old image: the table of the old image keeps its namespace.
     new.query(
-        "ATTACH TABLE t_keep UUID '{}' (a UInt64, s String) ENGINE = MergeTree ORDER BY a "
-        "SETTINGS storage_policy = 'cas_shared'".format(condemned_pool["keep_uuid"])
+        "ATTACH TABLE t_keep UUID '{}' {} ENGINE = MergeTree ORDER BY a SETTINGS {}".format(
+            condemned_pool["keep_uuid"], TABLE_COLUMNS, TABLE_SETTINGS
+        )
     )
     return new
 
@@ -322,8 +331,7 @@ def duplicate_inserts(upgraded_new_server, migrated_pool):
     """The rows of `t_keep`, which the old image wrote, inserted twice into a new table."""
     new = upgraded_new_server
     new.query(
-        "CREATE TABLE t_dup (a UInt64, s String) ENGINE = MergeTree ORDER BY a "
-        "SETTINGS storage_policy = 'cas_shared'"
+        "CREATE TABLE t_dup {} ENGINE = MergeTree ORDER BY a SETTINGS {}".format(TABLE_COLUMNS, TABLE_SETTINGS)
     )
     insert = "INSERT INTO t_dup SELECT number, toString(number) FROM numbers(1000)"
     new.query(insert, query_id="dup_first")
