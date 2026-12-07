@@ -14,9 +14,6 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
-# The identity cache is used only for immutable data. The failpoint makes the `s3` table function use it too.
-${CLICKHOUSE_CLIENT} -q "SYSTEM ENABLE FAILPOINT object_storage_identity_cache_for_mutable_data"
-
 URL="http://localhost:11111/test/${CLICKHOUSE_TEST_UNIQUE_NAME}.tsv"
 OTHER_URL="http://localhost:11111/test/${CLICKHOUSE_TEST_UNIQUE_NAME}_other.tsv"
 READ_SETTINGS="max_threads = 1, use_hive_partitioning = 0, parallel_replicas_for_cluster_engines = 0, enable_filesystem_cache = 0, use_page_cache_for_object_storage = 0, s3_validate_etag_on_read = 1, use_object_storage_list_objects_cache = 0"
@@ -28,11 +25,11 @@ fail()
     exit 1
 }
 
-cleanup()
-{
-    ${CLICKHOUSE_CLIENT} -q "SYSTEM DISABLE FAILPOINT ${FAILPOINT}" >/dev/null 2>&1 || true
-}
-trap 'cleanup; ${CLICKHOUSE_CLIENT} -q "SYSTEM DISABLE FAILPOINT object_storage_identity_cache_for_mutable_data" >/dev/null 2>&1' EXIT
+# The failpoint is server-global. The trap comes first and disables it before anything else, so that no exit path
+# leaves it enabled for the tests that run after this one.
+trap '${CLICKHOUSE_CLIENT} -q "SYSTEM DISABLE FAILPOINT ${FAILPOINT}; SYSTEM DISABLE FAILPOINT object_storage_identity_cache_for_mutable_data" >/dev/null 2>&1' EXIT
+# The identity cache is used only for immutable data. The failpoint makes the `s3` table function use it too.
+${CLICKHOUSE_CLIENT} -q "SYSTEM ENABLE FAILPOINT object_storage_identity_cache_for_mutable_data"
 
 check_count()
 {
@@ -69,7 +66,7 @@ ${CLICKHOUSE_CLIENT} -q \
     >/dev/null &
 reader_pid=$!
 
-${CLICKHOUSE_CLIENT} -q "SYSTEM WAIT FAILPOINT ${FAILPOINT} PAUSE" || fail "wait for pause failed"
+timeout 60 ${CLICKHOUSE_CLIENT} -q "SYSTEM WAIT FAILPOINT ${FAILPOINT} PAUSE" || fail "the read did not reach the pause failpoint"
 
 # Overwrite another object while the read is paused.
 insert_value "$OTHER_URL"
