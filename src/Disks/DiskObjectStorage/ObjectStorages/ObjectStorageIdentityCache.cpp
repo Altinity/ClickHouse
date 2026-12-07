@@ -77,11 +77,15 @@ void ObjectStorageIdentityCache::setIfNotInvalidated(const String & key, ObjectS
     UInt64 & barrier = slot_barrier[slotOf(key)];
     if (read.seq < barrier)
         return;
-    barrier = read.seq;
     /// The cache policy holds a copy of the key in the hashmap and another one in its queue list.
     identity.key_memory = 2 * key.capacity();
+    auto mapped = std::make_shared<ObjectStorageIdentity>(std::move(identity));
     /// `Base::set` takes the cache mutex after `order_mutex`, the same order as `remove` and `clear`.
-    Base::set(key, std::make_shared<ObjectStorageIdentity>(std::move(identity)));
+    Base::set(key, mapped);
+    /// The barrier moves only after the entry is stored. The allocation above and `Base::set` can throw under a memory
+    /// limit. If the barrier had moved first, the fetches that began earlier, whose result is still valid, would lose
+    /// their store because of a store that did not happen.
+    barrier = read.seq;
 }
 
 void ObjectStorageIdentityCache::invalidate(const String & key)

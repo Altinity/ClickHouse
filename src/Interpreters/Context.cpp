@@ -4789,11 +4789,15 @@ void Context::updateObjectStorageIdentityCacheConfiguration(const Poco::Util::Ab
         }
     }
 
-    /// A read that still holds the detached cache can store into it until it ends, but the entries that the
-    /// cache had are released now, and its metrics go to 0, as a `SYSTEM CLEAR OBJECT STORAGE IDENTITY CACHE`
-    /// can no longer reach it.
+    /// A read that still holds the detached cache can call `setIfNotInvalidated` on it until it ends. The entries that
+    /// the cache had are released now, and its metrics go to 0, as a `SYSTEM CLEAR OBJECT STORAGE IDENTITY CACHE` can
+    /// no longer reach it. A limit of 0 makes it accept no entries, so such a store does not bring the metrics back
+    /// above 0 or keep memory that nothing can free.
     if (detached_cache)
+    {
+        detached_cache->setMaxSizeInBytes(0);
         detached_cache->clear();
+    }
 }
 
 std::shared_ptr<ObjectStorageIdentityCache> Context::getObjectStorageIdentityCache() const
