@@ -99,7 +99,7 @@ change_p_type "${PATH3}" '{"type": "struct", "fields": [{"id": 5, "name": "a", "
 for SETTINGS in \
     "allow_experimental_iceberg_read_optimization = 1" \
     "allow_experimental_iceberg_read_optimization = 0" \
-    "allow_experimental_parallel_reading_from_replicas = 1, max_parallel_replicas = 2, cluster_for_parallel_replicas = 'parallel_replicas', parallel_replicas_for_cluster_engines = 1"
+    "allow_experimental_parallel_reading_from_replicas = 1, automatic_parallel_replicas_mode = 0, max_parallel_replicas = 2, cluster_for_parallel_replicas = 'parallel_replicas', parallel_replicas_for_cluster_engines = 1"
 do
     ${CLICKHOUSE_CLIENT} --iceberg_metadata_staleness_ms=0 --query "SELECT * FROM ${TABLE3} SETTINGS ${SETTINGS}" 2>&1 \
         | grep -q -F "ICEBERG_SPECIFICATION_VIOLATION" && echo "rejected" || echo "NOT REJECTED: ${SETTINGS}"
