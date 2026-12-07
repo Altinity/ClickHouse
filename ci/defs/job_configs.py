@@ -285,8 +285,17 @@ common_ft_job_config = Job.Config(
 common_unit_test_job_config = Job.Config(
     name=JobNames.UNITTEST,
     runs_on=[],  # from parametrize()
-    # Silk fiber tests abort on runners without io_uring CQE_SKIP / invariant TSC.
-    command="python3 ./ci/jobs/unit_tests_job.py --gtest_filter=-FunctionsStress.*:Silk*",
+    # Silk's scheduler aborts, and the run writes no gtest.json, when io_uring lacks
+    # IORING_FEAT_CQE_SKIP. Silk* is the silk suites. The other names start that scheduler too.
+    command=(
+        "python3 ./ci/jobs/unit_tests_job.py --gtest_filter=-FunctionsStress.*:Silk*"
+        ":ConnectionPoolTest.TransportsDoNotShareConnectionsButShareGroupMetrics"
+        ":ConnectionPoolTest.FiberAwareHTTPSThroughTunnelingProxyIsRejected"
+        ":IOTestAwsS3Client.RequestsFromConcurrentFibersDoNotBlockSchedulerThreads"
+        ":GCPOAuthInFibers.ConcurrentFibersWaitForOneTokenRefresh"
+        ":QueryCancellationBlocker.BlockersOfConcurrentFibersDoNotMix"
+        ":HTTPConnectionInfo.ScopesOfConcurrentFibersDoNotMix"
+    ),
     run_in_docker="altinityinfra/test-base+--privileged",
     digest_config=Job.CacheDigestConfig(
         include_paths=[
