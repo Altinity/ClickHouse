@@ -2119,6 +2119,30 @@ TEST(IOTestAwsS3Client, ReadKeepsRangeNotSatisfiableOfUnpinnedReadAsS3Error)
     }
 }
 
+/// A pinned read that starts past the observed size of the object gets a 416 from an unchanged object too, so it is not
+/// reported as a replacement.
+TEST(IOTestAwsS3Client, ReadKeepsRangeNotSatisfiablePastObservedSizeAsS3Error)
+{
+    RangeNotSatisfiableServer server;
+    DB::S3::URI uri(server.getUrl() + "/bucket/live/data.parquet");
+    auto client = createTestS3Client(uri);
+    ASSERT_TRUE(client);
+
+    auto read_buffer = makeReadBuffer(client, uri, /* file_size= */ 128, /* expected_etag= */ "\"etag-at-listing\"");
+    read_buffer.seek(128, SEEK_SET);
+
+    String content;
+    try
+    {
+        DB::readStringUntilEOF(content, read_buffer);
+        FAIL() << "Expected an S3 error, but the read succeeded";
+    }
+    catch (const DB::Exception & e)
+    {
+        EXPECT_NE(e.code(), DB::ErrorCodes::S3_OBJECT_CHANGED_DURING_READ) << e.message();
+    }
+}
+
 /// When the conditional GET's If-Match matches the current ETag, the If-Match-honoring server returns
 /// the body normally - no spurious failure.
 TEST(IOTestAwsS3Client, ReadWithMatchingIfMatchSucceeds)
