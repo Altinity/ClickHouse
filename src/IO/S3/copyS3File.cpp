@@ -742,7 +742,7 @@ namespace
                     src_key,
                     multipart_copy_available,
                     src_object_size);
-                fallback_method();
+                runFallbackMethod();
                 return;
             }
 
@@ -772,6 +772,16 @@ namespace
         const ReadSettings read_settings;
         std::function<void()> fallback_method;
         const bool allow_fallback;
+
+        /// The read-write fallback wrote the destination through its own helper. A check that fails after it returns
+        /// (`checkObjectAfterUpload` runs with the source client) throws out of this helper, which has sent no creating
+        /// request itself, so mark the destination as created or `performCopy` would skip `on_object_creation_failure`.
+        /// A throw of the fallback itself is reported by its own helper.
+        void runFallbackMethod()
+        {
+            fallback_method();
+            object_creation_request_sent = true;
+        }
 
         void performSingleOperationCopy()
         {
@@ -845,7 +855,7 @@ namespace
                             dest_bucket,
                             dest_key,
                             size);
-                        fallback_method();
+                        runFallbackMethod();
                         break;
                     }
 
@@ -902,7 +912,7 @@ namespace
                     throw;
 
                 tryLogCurrentException(log, "Multi part copy failed, trying with regular upload");
-                fallback_method();
+                runFallbackMethod();
             }
         }
 

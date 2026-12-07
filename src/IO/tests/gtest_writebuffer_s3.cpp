@@ -59,6 +59,7 @@ namespace Setting
 {
     extern const SettingsBool s3_check_objects_after_upload;
     extern const SettingsUInt64 s3_max_inflight_parts_for_one_file;
+    extern const SettingsUInt64 s3_max_single_operation_copy_size;
     extern const SettingsUInt64 s3_max_single_part_upload_size;
     extern const SettingsUInt64 s3_max_upload_part_size;
     extern const SettingsUInt64 s3_min_upload_part_size;
@@ -1396,6 +1397,71 @@ TEST_F(WBS3Test, CopyDataToS3FileSkipsCallbackWhenPartUploadFails)
         }
     }, DB::S3Exception);
     EXPECT_EQ(callbacks, 0u);
+}
+
+namespace
+{
+/// `CreateMultipartUpload` of the source client is denied, and so is its `HeadObject`, which is the check after the upload.
+struct CopyDeniedAndHeadFailingInjection : MockS3::InjectionModel
+{
+    std::optional<Aws::S3::Model::CreateMultipartUploadOutcome> call(
+        const Aws::S3::Model::CreateMultipartUploadRequest & /*request*/) override
+    {
+        return Aws::Client::AWSError<Aws::S3::S3Errors>(Aws::S3::S3Errors::ACCESS_DENIED, "AccessDenied", "access denied", false);
+    }
+
+    std::optional<Aws::S3::Model::HeadObjectOutcome> call(const Aws::S3::Model::HeadObjectRequest & /*request*/) override
+    {
+        return Aws::Client::AWSError<Aws::Client::CoreErrors>(
+            Aws::Client::CoreErrors::VALIDATION, "FailInjection", "HeadObjectFailIngection", false);
+    }
+};
+}
+
+/// The multipart native copy is denied before `CompleteMultipartUpload`, so the read-write fallback overwrites the
+/// destination. The check after the upload then fails with the source client. The destination has been replaced, so the
+/// failure callback must run. A single-operation copy has sent `CopyObject` by then and is not affected.
+TEST_F(WBS3Test, CopyS3FileRunsCallbackWhenCheckAfterFallbackFails)
+{
+    const String payload = "copy_fallback_check_fail_payload";
+    client->store->GetBucketStore(bucket).PutObject("src", payload);
+    client->store->GetBucketStore(bucket).PutObject("dst", "previous");
+    client->setInjectionModel(std::make_shared<CopyDeniedAndHeadFailingInjection>());
+    auto dest_client = std::make_shared<MockS3::Client>(client->store);
+
+    getSettings()[Setting::s3_check_objects_after_upload] = true;
+    getSettings()[Setting::s3_max_single_operation_copy_size] = 0;
+    S3::S3RequestSettings request_settings;
+    request_settings.updateFromSettings(settings, /* if_changed */ true, /* validate_settings */ false);
+
+    auto create_read_buffer = [&]() -> std::unique_ptr<SeekableReadBuffer>
+    {
+        return std::make_unique<ReadBufferFromOwnString>(payload);
+    };
+
+    size_t callbacks = 0;
+    EXPECT_THROW(
+        copyS3File(
+            client,
+            bucket,
+            "src",
+            payload.size(),
+            dest_client,
+            bucket,
+            "dst",
+            request_settings,
+            ReadSettings{},
+            /* blob_storage_log= */ nullptr,
+            /* schedule= */ {},
+            create_read_buffer,
+            /* object_metadata= */ std::nullopt,
+            ObjectStorageCopyMode::Default,
+            /* object_creation_client= */ nullptr,
+            [&]() { ++callbacks; }),
+        DB::S3Exception);
+
+    EXPECT_EQ(client->store->GetBucketStore(bucket).objects["dst"], payload);
+    EXPECT_EQ(callbacks, 1u);
 }
 
 /// copyS3File routing between whole-object CopyObject and ranged UploadPartCopy. A small copy would take
