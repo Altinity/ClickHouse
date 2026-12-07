@@ -62,6 +62,7 @@ namespace DB
 namespace ErrorCodes
 {
 extern const int ICEBERG_SPECIFICATION_VIOLATION;
+extern const int NOT_IMPLEMENTED;
 }
 
 namespace FailPoints
@@ -266,6 +267,18 @@ ManifestFileCacheKeys getManifestList(
             manifest_list_buf = std::make_unique<ReadBufferFromOwnMemoryFile>(
                 filename.serialize(), decryptAesGcmStream(encrypted, *manifest_list_key_metadata, filename.serialize()));
         }
+        else
+        {
+            /// Only the reads of a table snapshot pass the key. Other operations (e.g. compaction, mutations, expiring
+            /// snapshots) do not support encrypted tables, as they would write files without encryption.
+            static constexpr std::string_view encrypted_stream_magic = "AGS1";
+            if (!manifest_list_buf->eof() && manifest_list_buf->available() >= encrypted_stream_magic.size()
+                && std::string_view(manifest_list_buf->position(), encrypted_stream_magic.size()) == encrypted_stream_magic)
+                throw Exception(
+                    ErrorCodes::NOT_IMPLEMENTED,
+                    "The manifest list {} is encrypted. Only reading encrypted Iceberg tables is supported, not this operation",
+                    filename.serialize());
+        }
         AvroForIcebergDeserializer manifest_list_deserializer(std::move(manifest_list_buf), filename, getFormatSettings(local_context));
 
         /// The manifest list's own Avro metadata governs how it is parsed. A table whose
@@ -387,8 +400,14 @@ ManifestFileCacheKeys getManifestList(
 
     ManifestFileCacheKeys manifest_file_cache_keys;
     if (use_iceberg_metadata_cache && persistent_table_components.table_uuid.has_value())
-        manifest_file_cache_keys = persistent_table_components.metadata_cache->getOrSetManifestFileCacheKeys(
-            IcebergMetadataFilesCache::getKey(persistent_table_components.table_uuid.value(), filename.serialize()), create_fn);
+    {
+        /// A decrypted manifest list is cached apart, so that a read without the key does not find it in the cache:
+        /// such a read fails the same way whether the cache has the manifest list or not.
+        String cache_key = IcebergMetadataFilesCache::getKey(persistent_table_components.table_uuid.value(), filename.serialize());
+        if (manifest_list_key_metadata.has_value())
+            cache_key += ":decrypted";
+        manifest_file_cache_keys = persistent_table_components.metadata_cache->getOrSetManifestFileCacheKeys(cache_key, create_fn);
+    }
     else
         manifest_file_cache_keys = create_fn();
     return manifest_file_cache_keys;

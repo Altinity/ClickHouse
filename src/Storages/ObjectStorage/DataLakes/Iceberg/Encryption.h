@@ -23,6 +23,11 @@ namespace DB::Iceberg
 ///
 /// The KMS is the server configuration: the master keys are the base64 values of
 /// `<iceberg_encryption_master_keys><key id="...">...</key></iceberg_encryption_master_keys>`.
+/// A KEK must be wrapped with AES GCM under the master key, without AAD, as the in-memory KMS of iceberg-java does.
+/// Tables whose KEKs are wrapped by an external KMS (e.g. AWS KMS) are not supported.
+///
+/// Only reading is supported, and of the metadata only: encrypted data and delete files cannot be read, and the
+/// operations that write (e.g. compaction, mutations, expiring snapshots) reject encrypted tables.
 
 /// The serialized `StandardKeyMetadata` of the manifest list of `snapshot`, or nullopt if the manifest list is not encrypted.
 std::optional<String> getManifestListKeyMetadata(

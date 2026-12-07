@@ -138,10 +138,16 @@ struct ParsedManifestFileEntry : boost::noncopyable
     std::optional<Int64> content_offset;
     std::optional<Int64> content_size_in_bytes;
 
+    /// The file has `key_metadata`: it is encrypted, and reading it is not supported.
+    bool encrypted = false;
+
     bool isDeletionVector() const
     {
         return content_offset.has_value() && content_size_in_bytes.has_value();
     }
+
+    /// Throws if the file is encrypted. Called before the file is read.
+    void checkNotEncrypted() const;
 
     ParsedManifestFileEntry(
         FileContentType content_type_,
@@ -163,7 +169,8 @@ struct ParsedManifestFileEntry : boost::noncopyable
         Int64 record_count_,
         Int64 file_size_in_bytes_,
         std::optional<Int64> content_offset_ = std::nullopt,
-        std::optional<Int64> content_size_in_bytes_ = std::nullopt)
+        std::optional<Int64> content_size_in_bytes_ = std::nullopt,
+        bool encrypted_ = false)
         : content_type(content_type_)
         , file_path_key(std::move(file_path_key_))
         , row_number(row_number_)
@@ -184,6 +191,7 @@ struct ParsedManifestFileEntry : boost::noncopyable
         , file_size_in_bytes(file_size_in_bytes_)
         , content_offset(content_offset_)
         , content_size_in_bytes(content_size_in_bytes_)
+        , encrypted(encrypted_)
     {
     }
 };

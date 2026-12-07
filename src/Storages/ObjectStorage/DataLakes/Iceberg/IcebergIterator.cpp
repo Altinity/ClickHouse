@@ -344,6 +344,7 @@ void IcebergIterator::ensureDeletesReady()
             {
                 for (auto & delete_file : delete_files)
                 {
+                    delete_file->parsed_entry->checkNotEncrypted();
                     if (delete_file->parsed_entry->equality_ids.has_value())
                         equality_deletes_files.emplace_back(std::move(delete_file));
                     else if (delete_file->parsed_entry->isDeletionVector())
@@ -468,6 +469,7 @@ ObjectInfoPtr IcebergIterator::next(size_t)
     ensureDeletesReady();
     if (auto manifest_file_entry = nextDataFileEntry())
     {
+        manifest_file_entry->parsed_entry->checkNotEncrypted();
         const auto & raw_metadata_path = manifest_file_entry->parsed_entry->file_path_key.serialize();
         auto [storage_to_use, resolved_key] = resolveObjectStorageForPath(
             persistent_components.table_location, raw_metadata_path,

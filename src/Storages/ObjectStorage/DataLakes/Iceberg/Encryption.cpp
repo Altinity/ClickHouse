@@ -47,8 +47,8 @@ constexpr std::string_view stream_magic = "AGS1";
 constexpr size_t stream_header_length = 8;
 constexpr char key_metadata_version = 1;
 
-/// Decrypts `nonce | ciphertext | tag`, the layout of the AES GCM ciphers of Iceberg.
-String decryptAesGcm(std::string_view key, std::string_view ciphertext, std::string_view aad)
+/// Decrypts `nonce | ciphertext | tag`, the layout of the AES GCM ciphers of Iceberg. `what` names the data in errors.
+String decryptAesGcm(std::string_view key, std::string_view ciphertext, std::string_view aad, const String & what)
 {
 #if USE_SSL
     const EVP_CIPHER * cipher = nullptr;
@@ -58,13 +58,14 @@ String decryptAesGcm(std::string_view key, std::string_view ciphertext, std::str
         case 24: cipher = EVP_aes_192_gcm(); break;
         case 32: cipher = EVP_aes_256_gcm(); break;
         default:
-            throw Exception(ErrorCodes::INCORRECT_DATA, "Invalid AES key length {}: must be 16, 24 or 32 bytes", key.size());
+            throw Exception(
+                ErrorCodes::INCORRECT_DATA, "Cannot decrypt {}: invalid AES key length {}, must be 16, 24 or 32 bytes", what, key.size());
     }
     if (ciphertext.size() < nonce_length + tag_length)
         throw Exception(
-            ErrorCodes::INCORRECT_DATA, "Cannot decrypt {} bytes with AES GCM: shorter than the nonce and the tag", ciphertext.size());
+            ErrorCodes::INCORRECT_DATA, "Cannot decrypt {}: {} bytes are shorter than the AES GCM nonce and tag", what, ciphertext.size());
     if (ciphertext.size() > static_cast<size_t>(std::numeric_limits<int>::max()) || aad.size() > static_cast<size_t>(std::numeric_limits<int>::max()))
-        throw Exception(ErrorCodes::INCORRECT_DATA, "Cannot decrypt {} bytes with AES GCM: too large", ciphertext.size());
+        throw Exception(ErrorCodes::INCORRECT_DATA, "Cannot decrypt {}: {} bytes are too large", what, ciphertext.size());
 
     const auto * nonce = reinterpret_cast<const unsigned char *>(ciphertext.data());
     const auto data = ciphertext.substr(nonce_length, ciphertext.size() - nonce_length - tag_length);
@@ -85,10 +86,10 @@ String decryptAesGcm(std::string_view key, std::string_view ciphertext, std::str
         && EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_TAG, static_cast<int>(tag_length), tag.data()) == 1
         && EVP_DecryptFinal_ex(ctx.get(), out + data.size(), &len) == 1;
     if (!decrypted)
-        throw Exception(ErrorCodes::INCORRECT_DATA, "AES GCM decryption failed: the key is wrong, or the data is corrupted");
+        throw Exception(ErrorCodes::INCORRECT_DATA, "Cannot decrypt {} with AES GCM: the key is wrong, or the data is corrupted", what);
     return plaintext;
 #else
-    UNUSED(key, ciphertext, aad);
+    UNUSED(key, ciphertext, aad, what);
     throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Reading encrypted Iceberg tables requires a build with SSL");
 #endif
 }
@@ -235,10 +236,23 @@ std::optional<String> getManifestListKeyMetadata(
     if (timestamp.empty())
         throw Exception(ErrorCodes::ICEBERG_SPECIFICATION_VIOLATION, "The key encryption key `{}` has no `{}`", kek_id, key_timestamp_property);
 
-    /// The KMS wraps a KEK with AES GCM under the master key. The KEK timestamp is the AAD of the key metadata,
-    /// so that the timestamp cannot be changed.
-    const String kek = decryptAesGcm(getMasterKey(config, table_key_id), base64Decode(kek_entry->getValue<String>(encrypted_key_metadata_field)), "");
-    return decryptAesGcm(kek, base64Decode(manifest_list_key->getValue<String>(encrypted_key_metadata_field)), timestamp);
+    /// The KEK is unwrapped like the in-memory KMS of iceberg-java does: AES GCM under the master key, without AAD.
+    /// A KMS that wraps keys its own way (e.g. AWS KMS) is not supported. The KEK timestamp is the AAD of the key
+    /// metadata, so that the timestamp cannot be changed.
+    const String kek = decryptAesGcm(
+        getMasterKey(config, table_key_id),
+        base64Decode(kek_entry->getValue<String>(encrypted_key_metadata_field)),
+        "",
+        fmt::format(
+            "the key encryption key `{}` with the master key `{}` (only master keys that wrap with AES GCM, like the "
+            "in-memory KMS of iceberg-java, are supported)",
+            kek_id,
+            table_key_id));
+    return decryptAesGcm(
+        kek,
+        base64Decode(manifest_list_key->getValue<String>(encrypted_key_metadata_field)),
+        timestamp,
+        fmt::format("the manifest list key `{}` with the key encryption key `{}`", manifest_list_key_id, kek_id));
 }
 
 String decryptAesGcmStream(const String & encrypted, const String & key_metadata, const String & file_path)
@@ -275,7 +289,8 @@ String decryptAesGcmStream(const String & encrypted, const String & key_metadata
         String aad = key.aad_prefix;
         for (size_t i = 0; i < 4; ++i)
             aad.push_back(static_cast<char>((block_index >> (8 * i)) & 0xFF));
-        result += decryptAesGcm(key.encryption_key, stream.substr(offset, cipher_block_size), aad);
+        result += decryptAesGcm(
+            key.encryption_key, stream.substr(offset, cipher_block_size), aad, fmt::format("block {} of the file {}", block_index, file_path));
     }
     return result;
 }
