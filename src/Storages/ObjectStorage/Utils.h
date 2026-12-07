@@ -41,6 +41,9 @@ void revalidateIdentityCachedObjectMetadata(ObjectInfo & object_info, const Obje
 /// `pin_to_metadata_etag` pins the read to `object_info.metadata->etag` even when the backend's
 /// `validate_etag_on_read` setting is off. The Puffin deletion-vector cache uses it so bytes stored
 /// under a listed etag cannot come from a later in-place overwrite.
+/// `object_is_immutable` is set by a caller that reads a data file of a data lake: the object is never overwritten
+/// in place, so an ETag from the identity cache is a valid key of the filesystem and page caches and needs no HEAD.
+/// A caller that reads a file which a writer may replace (a version hint, a checkpoint pointer) must not set it.
 std::unique_ptr<ReadBufferFromFileBase> createReadBuffer(
     RelativePathWithMetadata & object_info,
     const ObjectStoragePtr & object_storage,
@@ -50,7 +53,8 @@ std::unique_ptr<ReadBufferFromFileBase> createReadBuffer(
     bool allow_page_cache = true,
     bool pin_to_metadata_etag = false,
     bool revalidate_identity_for_parquet_metadata_cache = false,
-    bool revalidate_short_identity_hit = false);
+    bool revalidate_short_identity_hit = false,
+    bool object_is_immutable = false);
 
 ASTs::iterator getFirstKeyValueArgument(ASTs & args);
 std::unordered_map<std::string, Field> parseKeyValueArguments(const ASTs & function_args, ContextPtr context);

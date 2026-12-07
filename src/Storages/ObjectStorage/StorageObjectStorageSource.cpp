@@ -1612,7 +1612,8 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
                 /*allow_page_cache=*/ !headers_requested,
                 /*pin_to_metadata_etag=*/ false,
                 revalidate_identity_for_parquet_metadata_cache,
-                /*revalidate_short_identity_hit=*/ format_rejects_short_files);
+                /*revalidate_short_identity_hit=*/ format_rejects_short_files,
+                /*object_is_immutable=*/ configuration->dataFilesAreImmutable());
 
             /// `createReadBuffer` confirms a hit with a HEAD in cases that the empty-file check before the loop
             /// does not know about (a content cache, a tiny size). An object that was replaced by an empty one
@@ -2130,7 +2131,8 @@ std::unique_ptr<ReadBufferFromFileBase> createReadBuffer(
     bool allow_page_cache,
     bool pin_to_metadata_etag,
     bool revalidate_identity_for_parquet_metadata_cache,
-    bool revalidate_short_identity_hit)
+    bool revalidate_short_identity_hit,
+    bool object_is_immutable)
 {
     const auto & settings = context_->getSettingsRef();
     const auto & effective_read_settings = read_settings.has_value() ? read_settings.value() : context_->getReadSettings();
@@ -2206,9 +2208,13 @@ std::unique_ptr<ReadBufferFromFileBase> createReadBuffer(
     /// their magic and footer) fails on the previous object's size with `INCORRECT_DATA` before any GET, and with
     /// the prefetch off no GET rejects the hit, so every retry fails the same way. The caller sets
     /// `revalidate_short_identity_hit` for such a format. For other formats a GET follows, and `If-Match` rejects it.
+    ///
+    /// The first re-read does not apply to an immutable object (a data file of a data lake): it is never replaced
+    /// under the same path, so the ETag of the hit cannot be stale and keys the caches correctly.
     constexpr uint64_t max_size_rejected_before_reading = 32;
     const bool identity_from_cache = object_info.metadata && object_info.metadata->is_from_identity_cache;
     const bool revalidate_for_content_cache = identity_from_cache
+        && !object_is_immutable
         && (use_filesystem_cache || use_page_cache || revalidate_identity_for_parquet_metadata_cache)
         && object_info.metadata->is_size_known
         && object_info.metadata->isEtagUsableAsCacheKey();
