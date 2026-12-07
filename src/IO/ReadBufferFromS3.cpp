@@ -777,7 +777,19 @@ Aws::S3::Model::GetObjectResult ReadBufferFromS3::sendRequest(size_t attempt, si
     /// a read bounded by the size of a cached identity this way when the object was replaced by a shorter one. The
     /// size is then wrong and would fail the same way on every retry.
     if (version_id.empty() && error.GetResponseCode() == Aws::Http::HttpResponseCode::REQUESTED_RANGE_NOT_SATISFIABLE)
+    {
         rejectCachedIdentity();
+
+        /// A read pinned to an ETag that gets this answer has the same fault as one that gets the 412 above: the
+        /// object is not the one that was observed. Report it with the same non-retryable code, as a generic
+        /// S3 error would be retried by `processException` and fail the same way.
+        if (!expected_etag.empty())
+            throw Exception(
+                ErrorCodes::S3_OBJECT_CHANGED_DURING_READ,
+                "S3 object {}/{} was replaced during read (the range is outside the object, whose etag was {} when it was "
+                "observed); retry the query, or set s3_validate_etag_on_read=0 to disable this check",
+                bucket, key, expected_etag);
+    }
 
     throw S3Exception(error.GetMessage(), error.GetErrorType());
 }

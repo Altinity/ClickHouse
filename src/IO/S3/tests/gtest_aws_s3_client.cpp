@@ -1878,6 +1878,52 @@ private:
     std::unique_ptr<Poco::Net::HTTPServer> server;
 };
 
+/// Answers every GET with 416 Range Not Satisfiable, as a store that ignores `If-Match` does when the object was
+/// replaced by a shorter one and the read is bounded by the size of the previous object.
+class RangeNotSatisfiableHandler : public Poco::Net::HTTPRequestHandler
+{
+public:
+    void handleRequest(Poco::Net::HTTPServerRequest &, Poco::Net::HTTPServerResponse & response) override
+    {
+        const std::string error_body =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+            "<Error><Code>InvalidRange</Code>"
+            "<Message>The requested range is not satisfiable</Message></Error>";
+        response.setContentType("application/xml");
+        response.setStatus(Poco::Net::HTTPResponse::HTTP_REQUESTED_RANGE_NOT_SATISFIABLE);
+        response.setContentLength(static_cast<std::streamsize>(error_body.size()));
+        auto & os = response.send();
+        os << error_body;
+        os.flush();
+    }
+};
+
+class RangeNotSatisfiableHandlerFactory : public Poco::Net::HTTPRequestHandlerFactory
+{
+public:
+    Poco::Net::HTTPRequestHandler * createRequestHandler(const Poco::Net::HTTPServerRequest &) override
+    {
+        return new RangeNotSatisfiableHandler();
+    }
+};
+
+class RangeNotSatisfiableServer
+{
+public:
+    RangeNotSatisfiableServer()
+        : server_socket(std::make_unique<Poco::Net::ServerSocket>(0))
+        , server(std::make_unique<Poco::Net::HTTPServer>(
+              new RangeNotSatisfiableHandlerFactory(), *server_socket, makeMockServerParams()))
+    {
+        server->start();
+    }
+    ~RangeNotSatisfiableServer() { server->stop(); }
+    std::string getUrl() const { return "http://" + server_socket->address().toString(); }
+private:
+    std::unique_ptr<Poco::Net::ServerSocket> server_socket;
+    std::unique_ptr<Poco::Net::HTTPServer> server;
+};
+
 std::shared_ptr<DB::S3::Client> createTestS3Client(const DB::S3::URI & uri)
 {
     DB::RemoteHostFilter remote_host_filter;
@@ -2025,6 +2071,51 @@ TEST(IOTestAwsS3Client, ReadMapsIfMatchPreconditionFailedToObjectChanged)
     catch (const DB::Exception & e)
     {
         EXPECT_EQ(e.code(), DB::ErrorCodes::S3_OBJECT_CHANGED_DURING_READ) << e.message();
+    }
+}
+
+/// A read pinned to an ETag that the store answers with 416 has the same fault as one answered with 412: the object is
+/// not the one that was observed. Both must give the same non-retryable error code.
+TEST(IOTestAwsS3Client, ReadMapsRangeNotSatisfiableOfPinnedReadToObjectChanged)
+{
+    RangeNotSatisfiableServer server;
+    DB::S3::URI uri(server.getUrl() + "/bucket/live/data.parquet");
+    auto client = createTestS3Client(uri);
+    ASSERT_TRUE(client);
+
+    auto read_buffer = makeReadBuffer(client, uri, /* file_size= */ 128, /* expected_etag= */ "\"etag-at-listing\"");
+
+    String content;
+    try
+    {
+        DB::readStringUntilEOF(content, read_buffer);
+        FAIL() << "Expected S3_OBJECT_CHANGED_DURING_READ, but the read succeeded";
+    }
+    catch (const DB::Exception & e)
+    {
+        EXPECT_EQ(e.code(), DB::ErrorCodes::S3_OBJECT_CHANGED_DURING_READ) << e.message();
+    }
+}
+
+/// Without a pinned ETag nothing says that the object was replaced, so a 416 stays a generic S3 error.
+TEST(IOTestAwsS3Client, ReadKeepsRangeNotSatisfiableOfUnpinnedReadAsS3Error)
+{
+    RangeNotSatisfiableServer server;
+    DB::S3::URI uri(server.getUrl() + "/bucket/live/data.parquet");
+    auto client = createTestS3Client(uri);
+    ASSERT_TRUE(client);
+
+    auto read_buffer = makeReadBuffer(client, uri, /* file_size= */ 128, /* expected_etag= */ "");
+
+    String content;
+    try
+    {
+        DB::readStringUntilEOF(content, read_buffer);
+        FAIL() << "Expected an S3 error, but the read succeeded";
+    }
+    catch (const DB::Exception & e)
+    {
+        EXPECT_NE(e.code(), DB::ErrorCodes::S3_OBJECT_CHANGED_DURING_READ) << e.message();
     }
 }
 
