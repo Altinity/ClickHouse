@@ -10,7 +10,7 @@ import threading
 import traceback
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Dict,
+from typing import Dict, List
 from urllib.parse import unquote, urlparse
 
 from ci.defs.job_configs import JobConfigs
