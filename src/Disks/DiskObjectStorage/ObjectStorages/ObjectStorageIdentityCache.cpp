@@ -81,10 +81,22 @@ void ObjectStorageIdentityCache::setIfNotInvalidated(const String & key, ObjectS
     identity.key_memory = 2 * key.capacity();
     auto mapped = std::make_shared<ObjectStorageIdentity>(std::move(identity));
     /// `Base::set` takes the cache mutex after `order_mutex`, the same order as `remove` and `clear`.
-    Base::set(key, mapped);
-    /// The barrier moves only after the entry is stored. The allocation above and `Base::set` can throw under a memory
-    /// limit. If the barrier had moved first, the fetches that began earlier, whose result is still valid, would lose
-    /// their store because of a store that did not happen.
+    try
+    {
+        Base::set(key, mapped);
+    }
+    catch (...)
+    {
+        /// `Base::set` stores the entry first and then evicts, and the eviction allocates, so it can throw under a
+        /// memory limit with the entry already in the cache. The entry then holds the identity of this fetch, and an
+        /// older fetch must not replace it. The skip of a fetch that began earlier costs it one HEAD at most, if the
+        /// throw came before the entry was stored.
+        barrier = read.seq;
+        throw;
+    }
+    /// The barrier moves only after the entry is stored, or when storing it may have partly happened. The allocation
+    /// above can throw under a memory limit before anything is stored. If the barrier had moved first, the fetches that
+    /// began earlier, whose result is still valid, would lose their store because of a store that did not happen.
     barrier = read.seq;
 }
 
