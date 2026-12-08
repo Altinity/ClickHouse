@@ -1242,11 +1242,14 @@ ASTPtr StorageS3Configuration::createArgsWithAccessData() const
         arguments->children.push_back(make_intrusive<ASTLiteral>(s3_settings->auth_settings[S3AuthSetting::secret_access_key].value));
         if (!s3_settings->auth_settings[S3AuthSetting::session_token].value.empty())
             arguments->children.push_back(make_intrusive<ASTLiteral>(s3_settings->auth_settings[S3AuthSetting::session_token].value));
-        if (getFormat() != "auto")
-            arguments->children.push_back(make_intrusive<ASTLiteral>(getFormat()));
-        if (!getCompressionMethod().empty())
-            arguments->children.push_back(make_intrusive<ASTLiteral>(getCompressionMethod()));
     }
+
+    const bool has_format = getFormat() != "auto";
+    const bool has_compression = !getCompressionMethod().empty() && getCompressionMethod() != "auto";
+    if (has_format || has_compression)
+        arguments->children.push_back(make_intrusive<ASTLiteral>(getFormat()));
+    if (has_compression)
+        arguments->children.push_back(make_intrusive<ASTLiteral>(getCompressionMethod()));
 
     return arguments;
 }

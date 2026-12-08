@@ -455,6 +455,7 @@ void ReadFromObjectStorageStep::serialize(Serialization & ctx) const
         writeStringBinary(column, ctx.out);
 
     auto prewhere_info = getPrewhereInfo();
+    const bool has_columns_desc = storage_snapshot && storage_snapshot->metadata && !storage_snapshot->metadata->columns.empty();
 
     UInt8 flags = 0;
     if (need_only_count)
@@ -463,11 +464,16 @@ void ReadFromObjectStorageStep::serialize(Serialization & ctx) const
         flags |= 2;
     if (prewhere_info)
         flags |= 4;
+    if (has_columns_desc)
+        flags |= 8;
     writeIntBinary(flags, ctx.out);
 
     writeVarUInt(max_block_size, ctx.out);
     writeVarUInt(num_streams, ctx.out);
     writeVarUInt(distributed_read_bucket_count, ctx.out);
+
+    if (has_columns_desc)
+        writeStringBinary(storage_snapshot->metadata->columns.toString(), ctx.out);
 
     if (filter_actions_dag)
         filter_actions_dag->serialize(ctx.out, ctx.registry);
@@ -501,6 +507,7 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
     const bool step_need_only_count = flags & 1;
     const bool has_filter = flags & 2;
     const bool has_prewhere = flags & 4;
+    const bool has_columns_desc = flags & 8;
 
     size_t step_max_block_size = 0;
     size_t step_num_streams = 0;
@@ -508,6 +515,10 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
     readVarUInt(step_max_block_size, ctx.in);
     readVarUInt(step_num_streams, ctx.in);
     readVarUInt(bucket_count, ctx.in);
+
+    String columns_desc_str;
+    if (has_columns_desc)
+        readStringBinary(columns_desc_str, ctx.in);
 
     std::optional<ActionsDAG> filter_dag;
     if (has_filter)
@@ -526,7 +537,9 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
         "object storage table function", /*max_query_size=*/ 0, /*max_parser_depth=*/ 0, /*max_parser_backtracks=*/ 0);
 
     auto table_function = TableFunctionFactory::instance().get(func_ast, ctx.context);
-    auto columns_desc = table_function->getActualTableStructureWithAccess(ctx.context, /*is_insert_query=*/ false);
+    ColumnsDescription columns_desc = has_columns_desc
+        ? ColumnsDescription::parse(columns_desc_str)
+        : table_function->getActualTableStructureWithAccess(ctx.context, /*is_insert_query=*/ false);
     StoragePtr storage = table_function->execute(func_ast, ctx.context, table_function->getName(), std::move(columns_desc));
 
     /// Table functions return the real storage wrapped in a lazy StorageTableFunctionProxy; unwrap it.
