@@ -30,6 +30,8 @@
 #include <Disks/WriteMode.h>
 #include <IO/ReadBufferFromFileBase.h>
 #include <IO/S3Common.h>
+#include <Disks/tests/cas_killable_query.h>
+#include <Common/CurrentThread.h>
 #include <chrono>
 #include <filesystem>
 #include <map>
@@ -1417,6 +1419,52 @@ TEST(CASS3Signal, FinalizeClassifierMapsPreconditionLossExactly)
 
     ThrowOnFinalizeBuffer clean;
     EXPECT_EQ(finalizeConditionalWrite(clean), DB::Cas::detail::ConditionalWriteOutcome::Applied);
+}
+
+TEST(CASObjectStorageBackend, ConditionalWriteSettingsDeclareConditionFailures)
+{
+    auto backend = std::make_shared<ObjectStorageBackend>(
+        tests::makeLocalObjectStorageForTest(), ObjectStorageBackend::Mode::Native);
+    EXPECT_TRUE(backend->conditionalWriteSettingsForTest().object_storage_write_condition_failure_is_expected);
+}
+
+namespace
+{
+
+/// Finalize runs the query check, as the S3 client does after a failed answer.
+class CancellationCheckingBuffer final : public DB::WriteBuffer
+{
+public:
+    CancellationCheckingBuffer() : DB::WriteBuffer(nullptr, 0) {}
+
+private:
+    void nextImpl() override {}
+    void finalizeImpl() override { DB::CurrentThread::checkIfNotCancelled(); }
+};
+
+}
+
+/// A stopped query's stored cause says nothing about the write, even when it is a `412`.
+TEST(CASS3Signal, StoredCause412IsRethrown)
+{
+    DB::Cas::tests::onKillableQueryThread([](DB::Cas::tests::CasKillableQuery & query)
+    {
+        query.kill(std::make_exception_ptr(
+            DB::S3Exception("the query's stored cause", Aws::S3::S3Errors::UNKNOWN, "PreconditionFailed")));
+
+        CancellationCheckingBuffer buf;
+        std::exception_ptr thrown;
+        try
+        {
+            DB::Cas::detail::finalizeConditionalWrite(buf);
+        }
+        catch (...)
+        {
+            thrown = std::current_exception();
+        }
+        ASSERT_TRUE(thrown) << "the stored 412 was mapped to an outcome";
+        EXPECT_TRUE(DB::Cas::isQueryStoredCause(thrown));
+    });
 }
 
 namespace

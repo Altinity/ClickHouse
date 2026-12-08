@@ -847,6 +847,7 @@ WriteSettings ObjectStorageBackend::conditionalWriteSettings(size_t attempt_no) 
 {
     WriteSettings ws;
     ws.object_storage_request_mode = ObjectStorageRequestMode::NativeConditional;
+    ws.object_storage_write_condition_failure_is_expected = true;
     if (native_token_type == Dialect::Generation)
         ws.s3_force_single_part_upload = true;
     ws.s3_check_objects_after_upload_override = false;
