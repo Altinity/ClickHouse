@@ -18,6 +18,7 @@
 #include <IO/HTTPHeaderEntries.h>
 #include <IO/S3/Client.h>
 #include <IO/S3/Requests.h>
+#include <IO/WriteSettings.h>
 
 
 namespace DB
@@ -48,6 +49,22 @@ bool isTransientCompleteMultipartUploadError(const Aws::S3::S3Error & error)
     return error.GetErrorType() == Aws::S3::S3Errors::NO_SUCH_KEY
         || error.GetExceptionName() == "InvalidPart"
         || error.GetExceptionName() == "InvalidPartOrder";
+}
+
+namespace S3
+{
+
+bool isDeclaredWriteAnswer(const Aws::S3::S3Error & error, const WriteSettings & settings)
+{
+    if (!settings.object_storage_write_condition_failure_is_expected)
+        return false;
+    if (settings.object_storage_write_if_match.empty() && settings.object_storage_write_if_none_match.empty())
+        return false;
+    if (error.GetExceptionName() == "PreconditionFailed" || error.GetMessage().find("PreconditionFailed") != std::string::npos)
+        return true;
+    return error.GetErrorType() == Aws::S3::S3Errors::NO_SUCH_KEY && !settings.object_storage_write_if_match.empty();
+}
+
 }
 
 bool S3Exception::isPreconditionFailed() const

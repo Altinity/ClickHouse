@@ -40,6 +40,10 @@
 #include <IO/S3/PocoHTTPClient.h>
 #include <IO/S3/Requests.h>
 #include <IO/S3Common.h>
+#include <IO/S3RequestSettings.h>
+#include <IO/WriteBufferFromS3.h>
+#include <IO/WriteSettings.h>
+#include <Core/Defines.h>
 
 namespace ProfileEvents
 {
@@ -55,6 +59,12 @@ namespace DB::ErrorCodes
 {
     extern const int S3_ERROR;
     extern const int S3_OBJECT_CHANGED_DURING_READ;
+}
+
+namespace DB::S3RequestSetting
+{
+    extern const S3RequestSettingsUInt64 max_single_part_upload_size;
+    extern const S3RequestSettingsUInt64 max_unexpected_write_error_retries;
 }
 
 namespace
@@ -503,6 +513,276 @@ TEST(S3ExpectedAnswers, ConditionFromExtraHeadersIsSeen)
             EXPECT_EQ(outcome.GetError().GetResponseCode(), Aws::Http::HttpResponseCode::PRECONDITION_FAILED);
         },
         DB::HTTPHeaderEntries{{"If-None-Match", "*"}});
+}
+
+namespace
+{
+
+const std::string no_such_key_body
+    = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>NoSuchKey</Code>"
+      "<Message>The specified key does not exist.</Message></Error>";
+
+const std::string invalid_part_body
+    = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>InvalidPart</Code>"
+      "<Message>One or more of the specified parts could not be found.</Message></Error>";
+
+const ScriptedAnswer precondition_failed{412, precondition_failed_body, {}};
+const ScriptedAnswer no_such_key{404, no_such_key_body, {}};
+const ScriptedAnswer invalid_part{400, invalid_part_body, {}};
+const ScriptedAnswer internal_error{500, internal_error_body, {}};
+
+/// A multipart upload of a one-part body: create, upload the part, the completion answers, abort after the failure.
+std::vector<ScriptedAnswer> multipartScript(const std::vector<ScriptedAnswer> & completion_answers)
+{
+    std::vector<ScriptedAnswer> script{
+        {200,
+         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><InitiateMultipartUploadResult><Bucket>" + bucket + "</Bucket><Key>" + key
+             + "</Key><UploadId>upload-id</UploadId></InitiateMultipartUploadResult>",
+         {}},
+        {200, "", {{"ETag", "\"part-etag\""}}},
+    };
+    script.insert(script.end(), completion_answers.begin(), completion_answers.end());
+    script.push_back({204, "", {}});
+    return script;
+}
+
+enum class Condition : uint8_t
+{
+    None,
+    IfNoneMatch,
+    IfMatch,
+};
+
+DB::WriteSettings writeSettings(Condition condition, bool failure_is_expected)
+{
+    DB::WriteSettings settings;
+    if (condition == Condition::IfNoneMatch)
+        settings.object_storage_write_if_none_match = "*";
+    if (condition == Condition::IfMatch)
+        settings.object_storage_write_if_match = "\"etag\"";
+    settings.object_storage_write_condition_failure_is_expected = failure_is_expected;
+    return settings;
+}
+
+struct BufferWrite
+{
+    DB::WriteSettings write_settings;
+    unsigned sdk_retries = 0;
+    UInt64 write_retries = 1;
+    bool multipart = false;
+    bool under_expect_404_scope = false;
+};
+
+struct BufferWriteResult
+{
+    UInt64 request_write = 0;
+    UInt64 buffer_write = 0;
+    UInt64 s3_error = 0;
+    std::optional<std::pair<int, std::string>> thrown;
+};
+
+/// Writes a small body through `WriteBufferFromS3` against `server`; `finalize` sends the upload.
+BufferWriteResult writeThroughBuffer(const ScriptedS3Server & server, const BufferWrite & write)
+{
+    auto client = makeExpectedAnswersClient(server.getUrl(), /*for_disk_s3=*/false, write.sdk_retries);
+
+    DB::S3::S3RequestSettings request_settings;
+    request_settings[DB::S3RequestSetting::max_unexpected_write_error_retries] = write.write_retries;
+    if (write.multipart)
+        request_settings[DB::S3RequestSetting::max_single_part_upload_size] = 1;
+
+    const std::string payload = "payload";
+    BufferWriteResult result;
+    const auto before = snapshotS3ErrorCounters();
+    {
+        DB::WriteBufferFromS3 buffer(
+            client,
+            bucket,
+            key,
+            DB::DBMS_DEFAULT_BUFFER_SIZE,
+            request_settings,
+            /*blob_log_=*/nullptr,
+            /*object_metadata_=*/std::nullopt,
+            /*schedule_=*/{},
+            write.write_settings);
+        buffer.write(payload.data(), payload.size());
+
+        std::optional<DB::Expect404ResponseScope> scope;
+        if (write.under_expect_404_scope)
+            scope.emplace();
+        try
+        {
+            buffer.finalize();
+        }
+        catch (const DB::S3Exception & e)
+        {
+            /// `S3Exception::code` is the AWS error type and hides `Exception::code`.
+            const DB::Exception & exception = e;
+            result.thrown.emplace(exception.code(), exception.message());
+        }
+    }
+    const auto after = snapshotS3ErrorCounters();
+    result.request_write = after.request_write - before.request_write;
+    result.buffer_write = after.buffer_write - before.buffer_write;
+    result.s3_error = after.s3_error - before.s3_error;
+    return result;
+}
+
+void expectS3ErrorThrown(const BufferWriteResult & result)
+{
+    ASSERT_TRUE(result.thrown.has_value()) << "finalize did not throw an S3Exception";
+    EXPECT_EQ(result.thrown->first, DB::ErrorCodes::S3_ERROR);
+}
+
+void expectPreconditionFailedThrown(const BufferWriteResult & result)
+{
+    expectS3ErrorThrown(result);
+    if (result.thrown)
+        EXPECT_TRUE(result.thrown->second.contains("PreconditionFailed")) << result.thrown->second;
+}
+
+const std::vector<std::string> single_put{"PUT"};
+
+}
+
+TEST(S3ExpectedAnswers, DeclaredSinglePartPreconditionFailedIsSilent)
+{
+    ScriptedS3Server server({precondition_failed});
+    const auto result = writeThroughBuffer(server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true)});
+    EXPECT_EQ(result.request_write, 0u);
+    EXPECT_EQ(result.buffer_write, 0u);
+    EXPECT_EQ(result.s3_error, 0u);
+    expectPreconditionFailedThrown(result);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), single_put);
+}
+
+TEST(S3ExpectedAnswers, DeclaredIfMatchNoSuchKeyIsSilent)
+{
+    ScriptedS3Server server({no_such_key});
+    const auto result = writeThroughBuffer(
+        server, {.write_settings = writeSettings(Condition::IfMatch, /*failure_is_expected=*/true), .write_retries = 1, .under_expect_404_scope = true});
+    EXPECT_EQ(result.request_write, 0u);
+    EXPECT_EQ(result.buffer_write, 0u);
+    EXPECT_EQ(result.s3_error, 0u);
+    expectS3ErrorThrown(result);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), single_put);
+}
+
+TEST(S3ExpectedAnswers, UndeclaredSinglePartPreconditionFailedCounts)
+{
+    ScriptedS3Server server({precondition_failed});
+    const auto result = writeThroughBuffer(server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/false)});
+    EXPECT_EQ(result.request_write, 0u);
+    EXPECT_EQ(result.buffer_write, 1u);
+    EXPECT_EQ(result.s3_error, 1u);
+    expectPreconditionFailedThrown(result);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+}
+
+TEST(S3ExpectedAnswers, UnconditionalPutAnswered412CountsEverywhere)
+{
+    ScriptedS3Server server({precondition_failed});
+    const auto result = writeThroughBuffer(server, {.write_settings = writeSettings(Condition::None, /*failure_is_expected=*/true)});
+    EXPECT_EQ(result.request_write, 1u);
+    EXPECT_EQ(result.buffer_write, 1u);
+    EXPECT_EQ(result.s3_error, 1u);
+    expectPreconditionFailedThrown(result);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+}
+
+TEST(S3ExpectedAnswers, SinglePartServerErrorCounts)
+{
+    ScriptedS3Server server({internal_error, internal_error, internal_error});
+    const auto result = writeThroughBuffer(
+        server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true), .sdk_retries = 2, .write_retries = 4});
+    EXPECT_EQ(result.request_write, 3u);
+    EXPECT_EQ(result.buffer_write, 1u);
+    EXPECT_EQ(result.s3_error, 1u);
+    expectS3ErrorThrown(result);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+}
+
+TEST(S3ExpectedAnswers, DeclaredMultipartCompletionPreconditionFailedIsSilent)
+{
+    ScriptedS3Server server(multipartScript({precondition_failed}));
+    const auto result = writeThroughBuffer(
+        server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true), .write_retries = 3, .multipart = true});
+    EXPECT_EQ(result.request_write, 0u);
+    EXPECT_EQ(result.buffer_write, 0u);
+    EXPECT_EQ(result.s3_error, 0u);
+    expectPreconditionFailedThrown(result);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), (std::vector<std::string>{"POST", "PUT", "POST", "DELETE"}));
+}
+
+TEST(S3ExpectedAnswers, SdkRetried500ThenDeclared412IsSilentAtTheOperationLayer)
+{
+    ScriptedS3Server server({internal_error, precondition_failed});
+    const auto result = writeThroughBuffer(server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true), .sdk_retries = 2});
+    EXPECT_EQ(result.request_write, 1u);
+    EXPECT_EQ(result.buffer_write, 0u);
+    EXPECT_EQ(result.s3_error, 0u);
+    expectPreconditionFailedThrown(result);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), (std::vector<std::string>{"PUT", "PUT"}));
+}
+
+TEST(S3ExpectedAnswers, Unparsable412BodyCounts)
+{
+    ScriptedS3Server server({{412, "the condition did not hold", {}}});
+    const auto result = writeThroughBuffer(server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true)});
+    EXPECT_EQ(result.request_write, 0u);
+    EXPECT_EQ(result.buffer_write, 1u);
+    EXPECT_EQ(result.s3_error, 1u);
+    expectS3ErrorThrown(result);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+}
+
+TEST(S3ExpectedAnswers, CompletionExhaustedOnTransientErrorsCounts)
+{
+    ScriptedS3Server server(multipartScript({no_such_key, invalid_part, invalid_part}));
+    const auto result = writeThroughBuffer(
+        server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true), .write_retries = 3, .multipart = true});
+    EXPECT_EQ(result.buffer_write, 3u);
+    EXPECT_EQ(result.s3_error, 1u);
+    expectS3ErrorThrown(result);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+}
+
+TEST(S3ExpectedAnswers, CompletionDeclaredThenRealFailureCounts)
+{
+    ScriptedS3Server server(multipartScript({no_such_key, invalid_part, invalid_part}));
+    const auto result = writeThroughBuffer(
+        server, {.write_settings = writeSettings(Condition::IfMatch, /*failure_is_expected=*/true), .write_retries = 3, .multipart = true});
+    EXPECT_EQ(result.buffer_write, 2u);
+    EXPECT_EQ(result.s3_error, 1u);
+    expectS3ErrorThrown(result);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+}
+
+TEST(S3ExpectedAnswers, CompletionExhaustedOnDeclaredNoSuchKeyIsSilent)
+{
+    ScriptedS3Server server(multipartScript({no_such_key, no_such_key, no_such_key}));
+    const auto result = writeThroughBuffer(
+        server, {.write_settings = writeSettings(Condition::IfMatch, /*failure_is_expected=*/true), .write_retries = 3, .multipart = true});
+    EXPECT_EQ(result.buffer_write, 0u);
+    EXPECT_EQ(result.s3_error, 0u);
+    expectS3ErrorThrown(result);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+}
+
+TEST(S3ExpectedAnswers, CompletionTransientThenDeclared412IsSilent)
+{
+    ScriptedS3Server server(multipartScript({invalid_part, precondition_failed}));
+    const auto result = writeThroughBuffer(
+        server, {.write_settings = writeSettings(Condition::IfMatch, /*failure_is_expected=*/true), .write_retries = 3, .multipart = true});
+    EXPECT_EQ(result.request_write, 1u);
+    EXPECT_EQ(result.buffer_write, 1u);
+    EXPECT_EQ(result.s3_error, 0u);
+    expectPreconditionFailedThrown(result);
+    EXPECT_TRUE(server.scriptConsumedExactly());
 }
 
 #endif

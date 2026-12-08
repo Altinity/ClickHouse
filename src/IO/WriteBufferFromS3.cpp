@@ -702,6 +702,7 @@ bool WriteBufferFromS3::completeMultipartUpload()
     size_t max_retry = std::max<UInt64>(request_settings[S3RequestSetting::max_unexpected_write_error_retries].value, 1UL);
     Aws::S3::S3Errors last_error_type = Aws::S3::S3Errors::NO_SUCH_KEY;
     String last_error_details;
+    bool last_answer_declared = false;
     for (size_t i = 0; i < max_retry; ++i)
     {
         ProfileEvents::increment(ProfileEvents::S3CompleteMultipartUpload);
@@ -726,9 +727,11 @@ bool WriteBufferFromS3::completeMultipartUpload()
             return true;
         }
 
-        ProfileEvents::increment(ProfileEvents::WriteBufferFromS3RequestsErrors, 1);
-
         const auto & error = outcome.GetError();
+        last_answer_declared = S3::isDeclaredWriteAnswer(error, write_settings);
+        if (!last_answer_declared)
+            ProfileEvents::increment(ProfileEvents::WriteBufferFromS3RequestsErrors, 1);
+
         if (isTransientCompleteMultipartUploadError(error))
         {
             last_error_type = error.GetErrorType();
@@ -740,18 +743,30 @@ bool WriteBufferFromS3::completeMultipartUpload()
         {
             /// Pass the canonical S3 error name: a conditional-write 412 is UNMODELED for the SDK
             /// (the error type is UNKNOWN), so the name is the caller's only typed signal.
-            throw S3Exception(
-                PreformattedMessage::create("Message: {}, Key: {}, Bucket: {}, Tags: {}",
-                    error.GetMessage(), key, bucket, fmt::join(multipart_tags.begin(), multipart_tags.end(), " ")),
-                error.GetErrorType(),
-                error.GetExceptionName());
+            auto make = [&]
+            {
+                return S3Exception(
+                    PreformattedMessage::create("Message: {}, Key: {}, Bucket: {}, Tags: {}",
+                        error.GetMessage(), key, bucket, fmt::join(multipart_tags.begin(), multipart_tags.end(), " ")),
+                    error.GetErrorType(),
+                    error.GetExceptionName());
+            };
+            if (last_answer_declared)
+                throw S3::constructNotCounted(make);
+            throw make();
         }
     }
 
-    throw S3Exception(
-        last_error_type,
-        "Message: Multipart upload failed with a transient error ({}), retries {}, Key: {}, Bucket: {}",
-        last_error_details, max_retry, key, bucket);
+    auto make = [&]
+    {
+        return S3Exception(
+            last_error_type,
+            "Message: Multipart upload failed with a transient error ({}), retries {}, Key: {}, Bucket: {}",
+            last_error_details, max_retry, key, bucket);
+    };
+    if (last_answer_declared)
+        throw S3::constructNotCounted(make);
+    throw make();
 }
 
 S3::PutObjectRequest WriteBufferFromS3::getPutRequest(PartData & data)
@@ -805,6 +820,7 @@ void WriteBufferFromS3::makeSinglepartUpload(WriteBufferFromS3::PartData && data
         size_t content_length = request.GetContentLength();
 
         size_t max_retry = std::max<UInt64>(request_settings[S3RequestSetting::max_unexpected_write_error_retries].value, 1UL);
+        bool last_answer_declared = false;
         for (size_t i = 0; i < max_retry; ++i)
         {
             ProfileEvents::increment(ProfileEvents::S3PutObject);
@@ -831,7 +847,9 @@ void WriteBufferFromS3::makeSinglepartUpload(WriteBufferFromS3::PartData && data
                 return;
             }
 
-            ProfileEvents::increment(ProfileEvents::WriteBufferFromS3RequestsErrors, 1);
+            last_answer_declared = S3::isDeclaredWriteAnswer(outcome.GetError(), write_settings);
+            if (!last_answer_declared)
+                ProfileEvents::increment(ProfileEvents::WriteBufferFromS3RequestsErrors, 1);
 
             if (outcome.GetError().GetErrorType() == Aws::S3::S3Errors::NO_SUCH_KEY)
             {
@@ -857,18 +875,30 @@ void WriteBufferFromS3::makeSinglepartUpload(WriteBufferFromS3::PartData && data
                               outcome.GetError().GetExceptionName(), outcome.GetError().GetMessage(), bucket, key, content_length);
                 /// Pass the canonical S3 error name: a conditional-write 412 is UNMODELED for the SDK
                 /// (the error type is UNKNOWN), so the name is the caller's only typed signal.
-                throw S3Exception(
-                    PreformattedMessage::create("Message: {}, bucket {}, key {}, object size {}",
-                        outcome.GetError().GetMessage(), bucket, key, content_length),
-                    outcome.GetError().GetErrorType(),
-                    outcome.GetError().GetExceptionName());
+                auto make = [&]
+                {
+                    return S3Exception(
+                        PreformattedMessage::create("Message: {}, bucket {}, key {}, object size {}",
+                            outcome.GetError().GetMessage(), bucket, key, content_length),
+                        outcome.GetError().GetErrorType(),
+                        outcome.GetError().GetExceptionName());
+                };
+                if (last_answer_declared)
+                    throw S3::constructNotCounted(make);
+                throw make();
             }
         }
 
-        throw S3Exception(
-            Aws::S3::S3Errors::NO_SUCH_KEY,
-            "Message: Single part upload failed with NO_SUCH_KEY error, retries {}, Key: {}, Bucket: {}",
-            max_retry, key, bucket);
+        auto make = [&]
+        {
+            return S3Exception(
+                Aws::S3::S3Errors::NO_SUCH_KEY,
+                "Message: Single part upload failed with NO_SUCH_KEY error, retries {}, Key: {}, Bucket: {}",
+                max_retry, key, bucket);
+        };
+        if (last_answer_declared)
+            throw S3::constructNotCounted(make);
+        throw make();
     };
 
     task_tracker->add(std::move(upload_worker));
