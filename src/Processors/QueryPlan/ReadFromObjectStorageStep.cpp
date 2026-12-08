@@ -456,6 +456,7 @@ void ReadFromObjectStorageStep::serialize(Serialization & ctx) const
 
     auto prewhere_info = getPrewhereInfo();
     const bool has_columns_desc = storage_snapshot && storage_snapshot->metadata && !storage_snapshot->metadata->columns.empty();
+    const bool has_hive_columns = !info.hive_partition_columns_to_read_from_file_path.empty();
 
     UInt8 flags = 0;
     if (need_only_count)
@@ -466,6 +467,8 @@ void ReadFromObjectStorageStep::serialize(Serialization & ctx) const
         flags |= 4;
     if (has_columns_desc)
         flags |= 8;
+    if (has_hive_columns)
+        flags |= 16;
     writeIntBinary(flags, ctx.out);
 
     writeVarUInt(max_block_size, ctx.out);
@@ -474,6 +477,9 @@ void ReadFromObjectStorageStep::serialize(Serialization & ctx) const
 
     if (has_columns_desc)
         writeStringBinary(storage_snapshot->metadata->columns.toString(), ctx.out);
+
+    if (has_hive_columns)
+        info.hive_partition_columns_to_read_from_file_path.writeTextWithNamesInStorage(ctx.out);
 
     if (filter_actions_dag)
         filter_actions_dag->serialize(ctx.out, ctx.registry);
@@ -508,6 +514,7 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
     const bool has_filter = flags & 2;
     const bool has_prewhere = flags & 4;
     const bool has_columns_desc = flags & 8;
+    const bool has_hive_columns = flags & 16;
 
     size_t step_max_block_size = 0;
     size_t step_num_streams = 0;
@@ -519,6 +526,10 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
     String columns_desc_str;
     if (has_columns_desc)
         readStringBinary(columns_desc_str, ctx.in);
+
+    NamesAndTypesList hive_partition_columns;
+    if (has_hive_columns)
+        hive_partition_columns.readTextWithNamesInStorage(ctx.in);
 
     std::optional<ActionsDAG> filter_dag;
     if (has_filter)
@@ -566,10 +577,21 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
     auto virtual_columns = metadata->virtuals.getSampleBlock(
         VirtualsKind::All, VirtualsMaterializationPlace::Reader).getNamesAndTypesList();
 
+    PrepareReadingFromFormatHiveParams hive_params;
+    if (!hive_partition_columns.empty())
+    {
+        hive_params.hive_partition_columns_to_read_from_file_path_map = hive_partition_columns.getNameToTypeMap();
+        for (const auto & col : metadata->getColumns().getAllPhysical())
+        {
+            if (!hive_params.hive_partition_columns_to_read_from_file_path_map.contains(col.name))
+                hive_params.file_columns.push_back(col);
+        }
+    }
+
     auto read_from_format_info = configuration->prepareReadingFromFormat(
         object_storage, column_names, storage_snapshot,
         object_storage_table->supportsSubsetOfColumns(ctx.context),
-        /*supports_tuple_elements=*/ true, ctx.context, PrepareReadingFromFormatHiveParams{});
+        /*supports_tuple_elements=*/ true, ctx.context, hive_params);
 
     FormatSettings worker_format_settings = getFormatSettings(ctx.context);
     configuration->modifyFormatSettings(worker_format_settings, *ctx.context);
