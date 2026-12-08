@@ -657,8 +657,15 @@ void ReadManager::scheduleTasksIfNeeded(ReadStage stage_idx)
         /// Row groups whose headers are already in that buffer add no memory. Scheduling only the
         /// privileged row group would deliver the file one row group at a time until the charge drops.
         bool charge_already_taken = false;
+        bool claimed = false;
         if (!can_schedule && !is_privileged && stage_idx == ReadStage::BloomFilterHeader)
         {
+            if (!stage.schedulable_row_groups.unset(row_group_idx, std::memory_order_acquire))
+            {
+                LOG_TEST(getLogger("ParquetReadManager"), "scheduleTasksIfNeeded: another thread got row group {}", row_group_idx);
+                continue; // another thread picked up this row group while we were checking limits
+            }
+            claimed = true;
             const auto & queued = stage.row_group_tasks_to_schedule[row_group_idx];
             charge_already_taken = !queued.empty();
             const RowGroup & queued_group = reader.row_groups[row_group_idx];
@@ -673,6 +680,12 @@ void ReadManager::scheduleTasksIfNeeded(ReadStage stage_idx)
                     break;
                 }
             }
+            if (!charge_already_taken)
+            {
+                bool restored = stage.schedulable_row_groups.set(row_group_idx, std::memory_order_release);
+                chassert(restored);
+                (void)restored;
+            }
         }
         LOG_TEST(getLogger("ParquetReadManager"), "scheduleTasksIfNeeded: stage={} rg={} can_schedule={} is_privileged={} charge_already_taken={}",
                   magic_enum::enum_name(stage_idx), row_group_idx, can_schedule, is_privileged, charge_already_taken);
@@ -680,7 +693,7 @@ void ReadManager::scheduleTasksIfNeeded(ReadStage stage_idx)
         if (!can_schedule && !is_privileged && !charge_already_taken)
             break;
 
-        if (!stage.schedulable_row_groups.unset(row_group_idx, std::memory_order_acquire))
+        if (!claimed && !stage.schedulable_row_groups.unset(row_group_idx, std::memory_order_acquire))
         {
             LOG_TEST(getLogger("ParquetReadManager"), "scheduleTasksIfNeeded: another thread got row group {}", row_group_idx);
             continue; // another thread picked up this row group while we were checking limits
