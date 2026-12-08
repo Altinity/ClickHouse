@@ -203,38 +203,26 @@ public:
     }
 };
 
-/// The configuration API differs between this tree and upstream: the connection kind is `bool for_disk_s3`
-/// here and `HTTPConnectionGroupType group` upstream, and the extra headers have different types.
-/// The template picks whichever form `Configuration` has, so the file builds in both trees.
-template <typename Configuration = DB::S3::PocoHTTPClientConfiguration>
+/// Upstream takes `HTTPConnectionGroupType` instead of `bool for_disk_s3` and `NormalizedHTTPHeaderEntries` instead of `HTTPHeaderEntries`.
 std::shared_ptr<DB::S3::Client> makeExpectedAnswersClient(
     const std::string & url, bool for_disk_s3, unsigned sdk_retries, const DB::HTTPHeaderEntries & extra_headers = {})
 {
-    auto connection_kind = [&]
-    {
-        if constexpr (requires (Configuration & configuration) { configuration.group; })
-            return for_disk_s3 ? DB::HTTPConnectionGroupType::DISK : DB::HTTPConnectionGroupType::STORAGE;
-        else
-            return for_disk_s3;
-    }();
-
     static DB::RemoteHostFilter remote_host_filter;
-    Configuration configuration = DB::S3::ClientFactory::instance().createClientConfiguration(
+    DB::S3::PocoHTTPClientConfiguration configuration = DB::S3::ClientFactory::instance().createClientConfiguration(
         "us-east-1",
         remote_host_filter,
         /*s3_max_redirects=*/10,
-        typename Configuration::RetryStrategy{.max_retries = sdk_retries},
+        DB::S3::PocoHTTPClientConfiguration::RetryStrategy{.max_retries = sdk_retries},
         /*s3_slow_all_threads_after_network_error=*/false,
         /*s3_slow_all_threads_after_retryable_error=*/false,
         /*enable_s3_requests_logging=*/false,
-        connection_kind,
+        for_disk_s3,
         /*opt_disk_name=*/{},
         /*request_throttler=*/{},
         "http");
     configuration.endpointOverride = url;
     configuration.http_keep_alive_timeout = 0;
 
-    decltype(Configuration::extra_headers) headers(extra_headers);
     return DB::S3::ClientFactory::instance().create(
         configuration,
         DB::S3::ClientSettings{.use_virtual_addressing = false},
@@ -242,7 +230,7 @@ std::shared_ptr<DB::S3::Client> makeExpectedAnswersClient(
         "SECRET_ACCESS_KEY",
         /*server_side_encryption_customer_key_base64=*/"",
         DB::S3::ServerSideEncryptionKMSConfig(),
-        std::move(headers),
+        extra_headers,
         DB::S3::CredentialsConfiguration{.use_environment_credentials = false, .use_insecure_imds_request = false});
 }
 
