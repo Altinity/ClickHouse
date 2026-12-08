@@ -65,6 +65,9 @@ namespace ExportPartitionUtils
     /// carve-out from the per-user model: the catalog forwards user tokens (so the tasks, which have no user session, cannot
     /// use one) and has a service identity to use instead. For any other destination there is nothing to carve out: a
     /// catalog that does not forward tokens always uses its own credentials for every user, and plain storage has no catalog.
+    ///
+    /// Do not use it to decide whether to call `verifyDestinationReachableInBackground`: that has to run for every export,
+    /// since it is what rejects a catalog that forwards tokens and has no service identity.
     bool usesServiceIdentity(const StoragePtr & dest_storage);
 
     /// Checks that the user of `query_context` may export into `dest_storage` through the service identity of its catalog,

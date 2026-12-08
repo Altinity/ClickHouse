@@ -415,6 +415,14 @@ def test_export_partition_is_rejected_when_the_database_turns_it_off(started_clu
     assert response.status_code != 200
     assert "oauth_background_service_identity = 1" in response.text, response.text
     assert node.query(f"SELECT count() FROM system.partition_exports WHERE source_table = '{source}'").strip() == "0"
+
+    # `EXPORT PART` is refused the same way, instead of being accepted and then failing in the background.
+    error = rejected_with_token(
+        node,
+        f"ALTER TABLE {source} EXPORT PART '{first_part(node, source)}' TO TABLE {database}.`{namespace}.{table}`",
+        EXPORT_PART_SETTINGS,
+    )
+    assert "CATALOG_USER_TOKEN_NOT_AVAILABLE" in error and "oauth_background_service_identity = 1" in error, error
     # The service credentials were never needed, so no `AssumeRole` call was made.
     assert sts_assume_role_requests(started_cluster) == []
 

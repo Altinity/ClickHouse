@@ -391,6 +391,22 @@ def test_export_partition_is_rejected_when_the_database_turns_it_off(started_clu
     assert node.query(f"SELECT count() FROM system.partition_exports WHERE source_table = '{source}'").strip() == "0"
 
 
+def test_export_part_is_rejected_when_the_database_turns_it_off(started_cluster):
+    node = started_cluster.instances["node1"]
+    namespace, table, source, _ = export_fixture(started_cluster, node, background_service_identity=False)
+    destination = f"{CATALOG_NAME}.`{namespace}.{table}`"
+
+    # Refused while the initiator is waiting, like `EXPORT PARTITION`, instead of being accepted and then failing in the
+    # background with `CATALOG_USER_TOKEN_NOT_AVAILABLE`.
+    error = rejected_with_token(
+        node,
+        f"ALTER TABLE {source} EXPORT PART '{first_part(node, source)}' TO TABLE {destination}",
+        EXPORT_PART_SETTINGS,
+    )
+    assert "CATALOG_USER_TOKEN_NOT_AVAILABLE" in error and "oauth_background_service_identity = 1" in error, error
+    assert query_with_token(node, make_token("exporter"), f"SELECT count() FROM {destination}").strip() == "0"
+
+
 def test_export_partition_is_rejected_without_a_catalog_credential(started_cluster):
     node = started_cluster.instances["node1"]
     # Passthrough forwarding without `catalog_credential` is a valid database, but it has no service identity.
