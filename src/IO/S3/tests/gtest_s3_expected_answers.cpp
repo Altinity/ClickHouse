@@ -15,6 +15,7 @@
 #include <vector>
 
 #include <Poco/AutoPtr.h>
+#include <Poco/Exception.h>
 #include <Poco/NullStream.h>
 #include <Poco/SharedPtr.h>
 #include <Poco/StreamCopier.h>
@@ -78,6 +79,7 @@ class ScriptedS3Server
         size_t next = 0;
         size_t head_requests = 0;
         bool overran = false;
+        std::string accept_error;
         std::vector<std::string> methods;
     };
 
@@ -143,6 +145,26 @@ class ScriptedS3Server
         std::shared_ptr<State> state;
     };
 
+    static std::string getExceptionText()
+    {
+        try
+        {
+            throw;
+        }
+        catch (const Poco::Exception & e)
+        {
+            return e.displayText();
+        }
+        catch (const std::exception & e)
+        {
+            return e.what();
+        }
+        catch (...)
+        {
+            return "unknown exception";
+        }
+    }
+
     void serve()
     {
         while (true)
@@ -154,6 +176,11 @@ class ScriptedS3Server
             }
             catch (...)
             {
+                if (!stopping)
+                {
+                    std::lock_guard lock(state->mutex);
+                    state->accept_error = getExceptionText();
+                }
                 return;
             }
             if (stopping)
@@ -226,10 +253,16 @@ public:
     }
 
     /// Every scripted answer was served and no request came after them.
-    bool scriptConsumedExactly() const
+    ::testing::AssertionResult scriptConsumedExactly() const
     {
         std::lock_guard lock(state->mutex);
-        return !state->overran && state->next == state->script.size();
+        if (!state->accept_error.empty())
+            return ::testing::AssertionFailure() << "the server stopped accepting connections: " << state->accept_error;
+        if (state->overran)
+            return ::testing::AssertionFailure() << "a request came after the end of the script";
+        if (state->next != state->script.size())
+            return ::testing::AssertionFailure() << "served " << state->next << " of " << state->script.size() << " scripted answers";
+        return ::testing::AssertionSuccess();
     }
 };
 
