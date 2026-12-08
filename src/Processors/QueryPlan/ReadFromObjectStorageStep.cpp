@@ -200,6 +200,18 @@ void ReadFromObjectStorageStep::updatePrewhereInfo(const PrewhereInfoPtr & prewh
 
 void ReadFromObjectStorageStep::initializePipeline(QueryPipelineBuilder & pipeline, const BuildQueryPipelineSettings & build_settings)
 {
+    /// When this step was deserialized on a worker, SetsSerialization populates ColumnSet
+    /// FutureSets after step deserialization completes. Build any eager sets now (idempotent).
+    if (filter_actions_dag)
+    {
+        if (boost::iequals(configuration->getFormat(), "Parquet") || boost::iequals(configuration->getFormat(), "ORC"))
+            prepareEagerKeyConditionSets(
+                filter_actions_dag,
+                storage_snapshot, info.source_header,
+                query_info.prewhere_info, query_info.row_level_filter, getContext());
+        VirtualColumnUtils::buildSetsForDAGExcludingGlobalIn(*filter_actions_dag, getContext());
+    }
+
     createIterator();
 
     /// When this step is part of a distributed query plan, each worker task is given a 'bucket_id'
@@ -632,12 +644,14 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
         step_max_block_size,
         step_num_streams);
 
-    /// Re-attach PREWHERE before applyFilters so prepareEagerKeyConditionSets observes
-    /// query_info.prewhere_info and the post-PREWHERE source_header.
+    /// Re-attach PREWHERE and move the deserialized filter DAG directly without calling
+    /// applyFilters: SetsSerialization populates ColumnSet FutureSets only after all steps
+    /// finish deserializing, so touching FutureSets here would dereference null pointers.
+    /// Eager set building runs in initializePipeline instead.
     if (prewhere_info)
         step->updatePrewhereInfo(prewhere_info);
     if (filter_dag)
-        step->applyFilters(ActionDAGNodes{.nodes = filter_dag->getOutputs()});
+        step->filter_actions_dag = std::make_shared<const ActionsDAG>(std::move(*filter_dag));
     if (bucket_count)
         step->setDistributedRead(bucket_count);
 
