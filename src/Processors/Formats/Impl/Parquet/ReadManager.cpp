@@ -658,7 +658,8 @@ void ReadManager::scheduleTasksIfNeeded(ReadStage stage_idx)
         /// privileged row group would deliver the file one row group at a time until the charge drops.
         bool charge_already_taken = false;
         bool claimed = false;
-        if (!can_schedule && !is_privileged && stage_idx == ReadStage::BloomFilterHeader)
+        const bool within_thread_limit = tasks.empty() ? (batches_in_progress < limits.parsing_threads) : (tasks.size() < limits.parsing_threads);
+        if (!can_schedule && !is_privileged && within_thread_limit && stage_idx == ReadStage::BloomFilterHeader)
         {
             if (!stage.schedulable_row_groups.unset(row_group_idx, std::memory_order_acquire))
             {
