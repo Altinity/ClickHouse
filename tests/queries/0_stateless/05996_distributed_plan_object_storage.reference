@@ -29,3 +29,5 @@
 2026	10	145
 -- 8. PREWHERE IN + WHERE on Parquet s3() (3 buckets)
 29	4371
+-- 9. Tuple subcolumn on Parquet v2 (supports_tuple_elements = false, 3 buckets)
+40	780

@@ -142,3 +142,20 @@ ${CLICKHOUSE_CLIENT} "${DIST_SETTINGS[@]}" --query "
     PREWHERE grp IN (1, 3)
     WHERE id >= 100 AND id < 200;
 "
+
+echo "-- 9. Tuple subcolumn on Parquet v2 (supports_tuple_elements = false, 3 buckets)"
+${CLICKHOUSE_CLIENT} --query "
+    INSERT INTO FUNCTION s3('${URL}/tuple_1.parquet', ${AUTH}, 'Parquet')
+    SELECT tuple(number, number * 2)::Tuple(a UInt64, b UInt64) AS t
+    FROM numbers(0, 20)
+    SETTINGS s3_truncate_on_insert = 1;
+
+    INSERT INTO FUNCTION s3('${URL}/tuple_2.parquet', ${AUTH}, 'Parquet')
+    SELECT tuple(number, number * 2)::Tuple(a UInt64, b UInt64) AS t
+    FROM numbers(20, 20)
+    SETTINGS s3_truncate_on_insert = 1;
+"
+${CLICKHOUSE_CLIENT} "${DIST_SETTINGS[@]}" --input_format_parquet_use_native_reader_v3=0 --query "
+    SELECT count(), sum(t.a)
+    FROM s3('${URL}/tuple_{1,2}.parquet', ${AUTH}, 'Parquet');
+"
