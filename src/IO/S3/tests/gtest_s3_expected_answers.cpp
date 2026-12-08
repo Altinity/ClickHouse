@@ -60,6 +60,7 @@ namespace ProfileEvents
 
 namespace DB::ErrorCodes
 {
+    extern const int BAD_ARGUMENTS;
     extern const int S3_ERROR;
     extern const int S3_OBJECT_CHANGED_DURING_READ;
 }
@@ -111,21 +112,24 @@ class ScriptedS3Server
             ScriptedAnswer answer;
             {
                 std::lock_guard lock(state->mutex);
-                state->methods.push_back(request.getMethod());
                 if (request.getMethod() == Poco::Net::HTTPRequest::HTTP_HEAD)
                 {
                     ++state->head_requests;
                     answer.status = Poco::Net::HTTPResponse::HTTP_NOT_FOUND;
                 }
-                else if (state->next < state->script.size())
-                {
-                    answer = state->script[state->next++];
-                }
                 else
                 {
-                    state->overran = true;
-                    answer.status = Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR;
-                    answer.body = "<Error><Code>InternalError</Code><Message>request past the end of the script</Message></Error>";
+                    state->methods.push_back(request.getMethod());
+                    if (state->next < state->script.size())
+                    {
+                        answer = state->script[state->next++];
+                    }
+                    else
+                    {
+                        state->overran = true;
+                        answer.status = Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR;
+                        answer.body = "<Error><Code>InternalError</Code><Message>request past the end of the script</Message></Error>";
+                    }
                 }
             }
 
@@ -250,7 +254,7 @@ public:
     size_t requestCount() const
     {
         std::lock_guard lock(state->mutex);
-        return state->methods.size() - state->head_requests;
+        return state->methods.size();
     }
 
     size_t headRequestCount() const
@@ -259,7 +263,8 @@ public:
         return state->head_requests;
     }
 
-    /// Every request's method, in arrival order.
+    /// The methods of non-HEAD requests, in arrival order. A client may probe with HEAD after a failed write;
+    /// `headRequestCount` counts those probes.
     std::vector<std::string> methods() const
     {
         std::lock_guard lock(state->mutex);
@@ -462,7 +467,7 @@ void checkHead404(bool scoped, UInt64 read)
         expectRequestErrorDeltas(before, after, for_disk_s3, read, /*write=*/0);
         EXPECT_TRUE(server.scriptConsumedExactly());
         EXPECT_EQ(server.headRequestCount(), 1u);
-        EXPECT_EQ(server.methods(), std::vector<std::string>{"HEAD"});
+        EXPECT_TRUE(server.methods().empty());
     }
 }
 
@@ -572,6 +577,7 @@ struct BufferWrite
 {
     DB::WriteSettings write_settings;
     unsigned sdk_retries = 0;
+    bool for_disk_s3 = false;
     UInt64 write_retries = 1;
     bool multipart = false;
     bool under_expect_404_scope = false;
@@ -580,6 +586,7 @@ struct BufferWrite
 struct BufferWriteResult
 {
     UInt64 request_write = 0;
+    UInt64 disk_write = 0;
     UInt64 buffer_write = 0;
     UInt64 s3_error = 0;
     std::optional<std::pair<int, std::string>> thrown;
@@ -588,7 +595,7 @@ struct BufferWriteResult
 /// Writes a small body through `WriteBufferFromS3` against `server`; `finalize` sends the upload.
 BufferWriteResult writeThroughBuffer(const ScriptedS3Server & server, const BufferWrite & write)
 {
-    auto client = makeExpectedAnswersClient(server.getUrl(), /*for_disk_s3=*/false, write.sdk_retries);
+    auto client = makeExpectedAnswersClient(server.getUrl(), write.for_disk_s3, write.sdk_retries);
 
     DB::S3::S3RequestSettings request_settings;
     request_settings[DB::S3RequestSetting::max_unexpected_write_error_retries] = write.write_retries;
@@ -627,6 +634,7 @@ BufferWriteResult writeThroughBuffer(const ScriptedS3Server & server, const Buff
     }
     const auto after = snapshotS3ErrorCounters();
     result.request_write = after.request_write - before.request_write;
+    result.disk_write = after.disk_write - before.disk_write;
     result.buffer_write = after.buffer_write - before.buffer_write;
     result.s3_error = after.s3_error - before.s3_error;
     return result;
@@ -654,6 +662,21 @@ TEST(S3ExpectedAnswers, DeclaredSinglePartPreconditionFailedIsSilent)
     ScriptedS3Server server({precondition_failed});
     const auto result = writeThroughBuffer(server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true)});
     EXPECT_EQ(result.request_write, 0u);
+    EXPECT_EQ(result.buffer_write, 0u);
+    EXPECT_EQ(result.s3_error, 0u);
+    expectPreconditionFailedThrown(result);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), single_put);
+}
+
+/// The disk client rewrites the error message of a failed outcome; the declared answer must still be recognized.
+TEST(S3ExpectedAnswers, DeclaredSinglePartPreconditionFailedIsSilentWithTheDiskClient)
+{
+    ScriptedS3Server server({precondition_failed});
+    const auto result = writeThroughBuffer(
+        server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true), .for_disk_s3 = true});
+    EXPECT_EQ(result.request_write, 0u);
+    EXPECT_EQ(result.disk_write, 0u);
     EXPECT_EQ(result.buffer_write, 0u);
     EXPECT_EQ(result.s3_error, 0u);
     expectPreconditionFailedThrown(result);
@@ -974,7 +997,66 @@ TEST(S3ExpectedAnswers, MissingBucketHeadProbeIsInvisible)
     EXPECT_EQ(after.buffer_read - before.buffer_read, 0u);
     EXPECT_EQ(after.s3_error - before.s3_error, 0u);
     EXPECT_TRUE(server.scriptConsumedExactly());
-    EXPECT_EQ(server.methods(), std::vector<std::string>{"HEAD"});
+    EXPECT_EQ(server.headRequestCount(), 1u);
+    EXPECT_TRUE(server.methods().empty());
+}
+
+/// A DELETE 404 is not counted, whatever the body names.
+TEST(S3ExpectedAnswers, MissingBucketDeleteIsInvisible)
+{
+    checkOneAnswer({404, no_such_bucket_body, {}}, "DELETE", /*read=*/0, /*write=*/0, [](const DB::S3::Client & client)
+    {
+        DB::S3::DeleteObjectRequest request;
+        request.SetBucket(bucket);
+        request.SetKey(key);
+        auto outcome = client.DeleteObject(request);
+        ASSERT_FALSE(outcome.IsSuccess());
+        EXPECT_EQ(outcome.GetError().GetErrorType(), Aws::S3::S3Errors::NO_SUCH_BUCKET);
+    });
+}
+
+namespace
+{
+
+UInt64 errorCount(int code)
+{
+    return DB::ErrorCodes::values[code].get().local.count;
+}
+
+}
+
+TEST(S3ExpectedAnswers, ConstructNotCountedLeavesTheReturnedExceptionUncounted)
+{
+    const auto before = errorCount(DB::ErrorCodes::S3_ERROR);
+    const auto exception = DB::S3::constructNotCounted(
+        [] { return DB::S3Exception("412", Aws::S3::S3Errors::UNKNOWN, "PreconditionFailed"); });
+    EXPECT_TRUE(exception.isPreconditionFailed());
+    EXPECT_EQ(errorCount(DB::ErrorCodes::S3_ERROR) - before, 0u);
+}
+
+/// An exception from the factory is a failure of its own, not the expected answer, so it counts.
+TEST(S3ExpectedAnswers, ConstructNotCountedCountsAnExceptionFromTheFactory)
+{
+    const auto bad_arguments_before = errorCount(DB::ErrorCodes::BAD_ARGUMENTS);
+    const auto s3_error_before = errorCount(DB::ErrorCodes::S3_ERROR);
+    std::optional<DB::Exception> thrown;
+    try
+    {
+        DB::S3::constructNotCounted([]() -> DB::S3Exception { throw DB::Exception(DB::ErrorCodes::BAD_ARGUMENTS, "the factory failed"); });
+    }
+    catch (const DB::S3Exception &)
+    {
+        FAIL() << "the factory's exception was replaced by an S3Exception";
+    }
+    catch (const DB::Exception & e)
+    {
+        thrown.emplace(e);
+    }
+    ASSERT_TRUE(thrown.has_value()) << "the factory's exception did not propagate";
+    EXPECT_EQ(thrown->code(), DB::ErrorCodes::BAD_ARGUMENTS);
+    EXPECT_EQ(thrown->message(), "the factory failed");
+    EXPECT_EQ(errorCount(DB::ErrorCodes::BAD_ARGUMENTS) - bad_arguments_before, 1u);
+    EXPECT_EQ(errorCount(DB::ErrorCodes::S3_ERROR) - s3_error_before, 0u);
 }
 
 #endif

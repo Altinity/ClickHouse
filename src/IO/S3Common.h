@@ -91,21 +91,32 @@ private:
     String exception_name;
 };
 
-struct WriteSettings;
-
 namespace S3
 {
 
-/// True when `settings` declare that the caller handles a failed condition of this write and `error` is such a
-/// failure: `PreconditionFailed` (by name or in the message), or `NoSuchKey` to an `If-Match` write.
-/// A 412 whose body names neither is not declared.
-bool isDeclaredWriteAnswer(const Aws::S3::S3Error & error, const WriteSettings & settings);
-
-/// Returns `make()` without recording it in `system.errors`. `make` must not suspend: the scope is per thread.
+/// Returns `make()` without recording it in `system.errors`. An `Exception` thrown by `make` itself is recorded,
+/// because it is a failure of its own, not the expected answer. `make` must not suspend: the scope is per thread.
 template <typename Make>
 S3Exception constructNotCounted(Make && make)
 {
-    Exception::SuppressErrorCodesScope scope;
+    try
+    {
+        Exception::SuppressErrorCodesScope scope;
+        return std::forward<Make>(make)();
+    }
+    catch (Exception & e)
+    {
+        e.recordToSystemErrors();
+        throw;
+    }
+}
+
+/// `constructNotCounted(make)` when `expected`, otherwise `make()`.
+template <typename Make>
+S3Exception constructRecordedUnless(bool expected, Make && make)
+{
+    if (expected)
+        return constructNotCounted(std::forward<Make>(make));
     return std::forward<Make>(make)();
 }
 

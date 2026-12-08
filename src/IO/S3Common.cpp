@@ -18,7 +18,6 @@
 #include <IO/HTTPHeaderEntries.h>
 #include <IO/S3/Client.h>
 #include <IO/S3/Requests.h>
-#include <IO/WriteSettings.h>
 
 
 namespace DB
@@ -42,22 +41,6 @@ bool S3Exception::isRetryableError() const
 bool S3Exception::isAccessTokenExpiredError() const
 {
     return code == Aws::S3::S3Errors::INVALID_ACCESS_KEY_ID || code == Aws::S3::S3Errors::ACCESS_DENIED || code == Aws::S3::S3Errors::INVALID_SIGNATURE || code == Aws::S3::S3Errors::UNKNOWN;
-}
-
-namespace S3
-{
-
-bool isDeclaredWriteAnswer(const Aws::S3::S3Error & error, const WriteSettings & settings)
-{
-    if (!settings.object_storage_write_condition_failure_is_expected)
-        return false;
-    if (settings.object_storage_write_if_match.empty() && settings.object_storage_write_if_none_match.empty())
-        return false;
-    if (error.GetExceptionName() == "PreconditionFailed" || error.GetMessage().find("PreconditionFailed") != std::string::npos)
-        return true;
-    return error.GetErrorType() == Aws::S3::S3Errors::NO_SUCH_KEY && !settings.object_storage_write_if_match.empty();
-}
-
 }
 
 bool isTransientCompleteMultipartUploadError(const Aws::S3::S3Error & error)
