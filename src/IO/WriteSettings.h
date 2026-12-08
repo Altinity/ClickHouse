@@ -61,8 +61,13 @@ struct WriteSettings
     std::string object_storage_write_if_none_match;
     std::string object_storage_write_if_match;
 
-    /// `WriteBufferFromS3` records a `PreconditionFailed` answer, or a `NoSuchKey` answer to an `If-Match` write,
-    /// in neither `system.errors` nor `WriteBufferFromS3RequestsErrors`. The exception is still thrown.
+    /// The caller handles a failed condition of this write. `WriteBufferFromS3` still throws, but these answers
+    /// count in neither `system.errors` (`S3_ERROR`) nor `WriteBufferFromS3RequestsErrors`:
+    /// - `PreconditionFailed`;
+    /// - `NoSuchKey` to an `If-Match` write.
+    /// Every other answer still counts there, including a 412 whose body names no `PreconditionFailed`, a `NoSuchKey`
+    /// to an `If-None-Match` write, and any answer to a write without this flag.
+    /// `S3WriteRequestsErrors` and `DiskS3WriteRequestsErrors` do not depend on this flag.
     bool object_storage_write_condition_failure_is_expected = false;
 
     /// Store a file of at most this many bytes inline in its metadata instead of uploading a blob.
