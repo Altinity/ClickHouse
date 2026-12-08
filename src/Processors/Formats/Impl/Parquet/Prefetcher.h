@@ -49,6 +49,8 @@ public:
     /// `for_all_ranges` puts every range into that group, so later column reads reuse the same buffer.
     void configureCoalescing(size_t span_limit, bool across_gaps, bool for_all_ranges)
     {
+        if (read_mode == ReadMode::EntireFileIsInMemory)
+            return;
         coalesce_group_span_limit = span_limit;
         coalesce_group_across_gaps = across_gaps;
         coalesce_group_for_all_ranges = for_all_ranges ? 1 : 0;
