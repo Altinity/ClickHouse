@@ -60,6 +60,7 @@ static std::string objectStorageEngineToTableFunction(const StorageObjectStorage
             case ObjectStorageType::S3: engine = "IcebergS3"; break;
             case ObjectStorageType::Azure: engine = "IcebergAzure"; break;
             case ObjectStorageType::HDFS: engine = "IcebergHDFS"; break;
+            case ObjectStorageType::Local: engine = "IcebergLocal"; break;
             default:
                 throw Exception(ErrorCodes::LOGICAL_ERROR, "Can't find table function for engine {}", engine);
         }
@@ -204,7 +205,7 @@ void ReadFromObjectStorageStep::initializePipeline(QueryPipelineBuilder & pipeli
     /// When this step is part of a distributed query plan, each worker task is given a 'bucket_id'
     /// and 'total_buckets' parameter; keep only the files that hash to this bucket so the workers
     /// together read every file exactly once. See BucketFilterObjectIterator.
-    if (distributed_read_bucket_count > 0 && build_settings.parameter_lookup)
+    if (distributed_read_bucket_count > 1 && build_settings.parameter_lookup)
     {
         const size_t bucket_id = parse<UInt64>(build_settings.parameter_lookup->getParameter("bucket_id").safeGet<String>());
         const size_t num_buckets = build_settings.parameter_lookup->getParameter("total_buckets").safeGet<UInt64>();
@@ -355,11 +356,9 @@ bool ReadFromObjectStorageStep::canUseLazyMaterialization() const
     if (!configuration->dataFilesAreImmutable() && !reread_is_generation_pinned)
         return false;
 
-#if CLICKHOUSE_CLOUD
     /// The transformed plan is not serializable.
     if (distributed_read_bucket_count)
         return false;
-#endif
 
     return true;
 }
@@ -413,6 +412,13 @@ InputOrderInfoPtr ReadFromObjectStorageStep::getDataOrder() const
     return convertSortingKeyToInputOrder(storage_snapshot->metadata->getSortingKey());
 }
 
+bool ReadFromObjectStorageStep::isSerializable() const
+{
+    if (query_info.row_level_filter || lazy_row_index_registry)
+        return false;
+    return true;
+}
+
 void ReadFromObjectStorageStep::setDistributedRead(size_t bucket_count)
 {
     distributed_read_bucket_count = bucket_count;
@@ -420,8 +426,14 @@ void ReadFromObjectStorageStep::setDistributedRead(size_t bucket_count)
 
 Strings ReadFromObjectStorageStep::getShardsForDistributedRead() const
 {
-    /// TODO(distributed_plan): return the shard list the coordinator's task iterator distributes to.
-    return {};
+    if (distributed_read_bucket_count == 0)
+        return {"0"};
+
+    Strings list_of_shards;
+    list_of_shards.reserve(distributed_read_bucket_count);
+    for (size_t i = 0; i < distributed_read_bucket_count; ++i)
+        list_of_shards.push_back(std::to_string(i));
+    return list_of_shards;
 }
 
 void ReadFromObjectStorageStep::serialize(Serialization & ctx) const
@@ -434,9 +446,12 @@ void ReadFromObjectStorageStep::serialize(Serialization & ctx) const
     auto args = configuration->createArgsWithAccessData();
     writeStringBinary(args->formatWithSecretsOneLine(), ctx.out);
 
-    auto column_names = getOutputHeader()->getNames();
-    writeVarUInt(column_names.size(), ctx.out);
-    for (const auto & column : column_names)
+    /// Serialize `required_source_columns` (the pre-PREWHERE read set passed to
+    /// `prepareReadingFromFormat`), not `getOutputHeader()->getNames()`, because
+    /// `updatePrewhereInfo` on the worker expects PREWHERE input columns to still be
+    /// present in `format_header` and prunes them when `remove_prewhere_column` is set.
+    writeVarUInt(required_source_columns.size(), ctx.out);
+    for (const auto & column : required_source_columns)
         writeStringBinary(column, ctx.out);
 
     auto prewhere_info = getPrewhereInfo();

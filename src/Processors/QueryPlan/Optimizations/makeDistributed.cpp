@@ -809,6 +809,8 @@ void tryMakeDistributedRead(QueryPlan::Node & node, QueryPlan::Nodes & nodes, co
     }
     else if (read_from_object_storage_step)
     {
+        if (!read_from_object_storage_step->isSerializable() || bucket_count == 0)
+            return;
         /// TODO: skip distribution for small tables once a row-count estimate (totalRows) is available
         /// in the OSS build; for now always distribute object-storage reads.
         read_from_object_storage_step->setDistributedRead(bucket_count);
@@ -1192,11 +1194,9 @@ Strings makeListOfShardsForReadStep(const IQueryPlanStep * read_step)
     if (read_from_mt)
         return read_from_mt->getShardsForDistributedRead();
 
-#if CLICKHOUSE_CLOUD
     const auto * read_from_object_storage = dynamic_cast<const ReadFromObjectStorageStep *>(read_step);
     if (read_from_object_storage)
         return read_from_object_storage->getShardsForDistributedRead();
-#endif
 
     return {"0"};   /// One shard by default if read step is not distributed
 }

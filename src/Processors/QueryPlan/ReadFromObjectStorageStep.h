@@ -47,7 +47,7 @@ public:
     void setDistributedRead(size_t bucket_count);
     Strings getShardsForDistributedRead() const;
 
-    bool isSerializable() const override { return true; }
+    bool isSerializable() const override;
     void serialize(Serialization & ctx) const override;
     static std::unique_ptr<IQueryPlanStep> deserialize(Deserialization & ctx);
 
@@ -88,9 +88,6 @@ private:
     /// This is set when this step is part of a distributed query plan and it will be executed in a distributed manner.
     /// "bucket_id" task parameter will be used to determine what part of the data to read.
     size_t distributed_read_bucket_count = 0;
-
-    std::optional<size_t> total_buckets;
-    std::optional<size_t> our_bucket;
 
     void createIterator();
 };
