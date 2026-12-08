@@ -60,6 +60,7 @@ struct WriteSettings
     /// express the condition must refuse the write, never perform it unconditionally.
     std::string object_storage_write_if_none_match;
     std::string object_storage_write_if_match;
+
     /// The caller handles a failed `If-Match` / `If-None-Match`: such an answer does not count as an error.
     bool object_storage_write_condition_failure_is_expected = false;
 

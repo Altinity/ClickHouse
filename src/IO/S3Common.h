@@ -101,8 +101,7 @@ namespace S3
 /// A 412 whose body names neither is not declared.
 bool isDeclaredWriteAnswer(const Aws::S3::S3Error & error, const WriteSettings & settings);
 
-/// Returns `make()` without recording it in `system.errors`. The scope covers only the construction,
-/// so nothing inside it can suspend.
+/// Returns `make()` without recording it in `system.errors`. `make` must not suspend: the scope is per thread.
 template <typename Make>
 S3Exception constructNotCounted(Make && make)
 {

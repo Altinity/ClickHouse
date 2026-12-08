@@ -745,6 +745,7 @@ TEST(S3ExpectedAnswers, CompletionExhaustedOnTransientErrorsCounts)
     ScriptedS3Server server(multipartScript({no_such_key, invalid_part, invalid_part}));
     const auto result = writeThroughBuffer(
         server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true), .write_retries = 3, .multipart = true});
+    EXPECT_EQ(result.request_write, 3u);
     EXPECT_EQ(result.buffer_write, 3u);
     EXPECT_EQ(result.s3_error, 1u);
     expectS3ErrorThrown(result);
@@ -756,6 +757,7 @@ TEST(S3ExpectedAnswers, CompletionDeclaredThenRealFailureCounts)
     ScriptedS3Server server(multipartScript({no_such_key, invalid_part, invalid_part}));
     const auto result = writeThroughBuffer(
         server, {.write_settings = writeSettings(Condition::IfMatch, /*failure_is_expected=*/true), .write_retries = 3, .multipart = true});
+    EXPECT_EQ(result.request_write, 3u);
     EXPECT_EQ(result.buffer_write, 2u);
     EXPECT_EQ(result.s3_error, 1u);
     expectS3ErrorThrown(result);
@@ -767,6 +769,7 @@ TEST(S3ExpectedAnswers, CompletionExhaustedOnDeclaredNoSuchKeyIsSilent)
     ScriptedS3Server server(multipartScript({no_such_key, no_such_key, no_such_key}));
     const auto result = writeThroughBuffer(
         server, {.write_settings = writeSettings(Condition::IfMatch, /*failure_is_expected=*/true), .write_retries = 3, .multipart = true});
+    EXPECT_EQ(result.request_write, 3u);
     EXPECT_EQ(result.buffer_write, 0u);
     EXPECT_EQ(result.s3_error, 0u);
     expectS3ErrorThrown(result);

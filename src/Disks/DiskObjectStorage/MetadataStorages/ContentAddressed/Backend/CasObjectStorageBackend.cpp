@@ -284,6 +284,7 @@ detail::ConditionalWriteOutcome detail::finalizeConditionalWrite(WriteBuffer & b
         /// A stopped query's stored cause can be a `412` and says nothing about the write; any other `412` is the store's.
         if (isQueryStoredCause(std::current_exception()))
             throw;
+        /// Every answer `S3::isDeclaredWriteAnswer` accepts must map here: it was built uncounted.
         if (e.isPreconditionFailed()
             || e.getExceptionName() == "NoSuchKey"
             || e.getS3ErrorCode() == Aws::S3::S3Errors::NO_SUCH_KEY)
@@ -341,8 +342,9 @@ std::expected<String, Backend::RawConflict> ObjectStorageBackend::nativeConditio
 
     /// An `If-Match` write of a key that was deleted meanwhile answers 404, which
     /// `finalizeConditionalWrite` maps to a lost precondition: an ordinary answer, as for the GET in
-    /// `readUnder`. Without the scope the HTTP client logs it at Error, and a stateless test whose
-    /// stderr is checked fails on the log line alone. The request runs on this thread:
+    /// `readUnder`. Without the scope the HTTP client logs it at Error and counts it in
+    /// `S3WriteRequestsErrors`, and a stateless test whose stderr is checked fails on the log line alone.
+    /// The request runs on this thread:
     /// `conditionalWriteSettings` turns the parallel part upload off. An `If-None-Match` write names
     /// no existing object, so a 404 there stays loud.
     std::optional<Expect404ResponseScope> absent_key_is_a_lost_precondition;
