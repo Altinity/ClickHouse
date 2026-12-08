@@ -3,7 +3,7 @@
 
 # Selective Parquet read from S3. Bloom filters for many row groups must not cost one GET each.
 # A small object is otherwise prefetched in one request, which hides the per-range GETs.
-# max_download_buffer_size keeps that prefetch off. remote_read_min_bytes_for_seek is what the
+# remote_filesystem_read_prefetch = 0 keeps that prefetch off. remote_read_min_bytes_for_seek is what the
 # Parquet reader uses as the gap it will still merge, so 1 byte leaves merging to bloom-filter coalescing.
 # Dictionary-filter pushdown is off: each dictionary page is its own GET and is not part of the bloom-filter read.
 
@@ -39,7 +39,7 @@ s3_gets()
             enable_filesystem_cache = 0,
             use_page_cache_for_object_storage = 0,
             read_through_distributed_cache = 0,
-            max_download_buffer_size = 1,
+            remote_filesystem_read_prefetch = 0,
             remote_read_min_bytes_for_seek = ${min_seek},
             input_format_parquet_filter_push_down = 1,
             input_format_parquet_bloom_filter_push_down = 1,
