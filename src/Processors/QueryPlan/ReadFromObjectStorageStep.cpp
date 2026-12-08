@@ -544,7 +544,7 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
 
     std::optional<ActionsDAG> filter_dag;
     if (has_filter)
-        filter_dag = ActionsDAG::deserialize(ctx.in, ctx.registry, ctx.context);
+        filter_dag = ActionsDAG::deserialize(ctx.in, ctx.registry, ctx.context, ctx.max_type_complexity);
 
     PrewhereInfoPtr prewhere_info;
     if (has_prewhere)
@@ -632,12 +632,12 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
         step_max_block_size,
         step_num_streams);
 
-    if (filter_dag)
-        step->applyFilters(ActionDAGNodes{.nodes = filter_dag->getOutputs()});
-    /// Re-attach PREWHERE via updatePrewhereInfo so updateFormatPrewhereInfo pulls the prewhere
-    /// input columns back into the read set (the serialized output columns exclude them).
+    /// Re-attach PREWHERE before applyFilters so prepareEagerKeyConditionSets observes
+    /// query_info.prewhere_info and the post-PREWHERE source_header.
     if (prewhere_info)
         step->updatePrewhereInfo(prewhere_info);
+    if (filter_dag)
+        step->applyFilters(ActionDAGNodes{.nodes = filter_dag->getOutputs()});
     if (bucket_count)
         step->setDistributedRead(bucket_count);
 
