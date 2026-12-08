@@ -8654,10 +8654,6 @@ void MergeTreeData::exportPartToTable(const PartitionCommand & command, ContextP
         /// The export runs in the background with no user session, so a catalog that forwards user tokens serves it with
         /// its service identity: the user must be allowed to use it, the identity must be able to reach the table, and the
         /// export is resolved and run with it, so that its data writes and its commit use the same identity.
-        ///
-        /// Like `EXPORT PARTITION`, always check that the background tasks can reach the destination: a catalog that
-        /// forwards tokens and has no service identity cannot serve them, and is rejected here instead of the export being
-        /// accepted and failing in the background.
         ExportPartitionUtils::checkServiceIdentityAccess(dest_storage, query_context);
         ExportPartitionUtils::verifyDestinationReachableInBackground(destination_storage_id, query_context);
 
