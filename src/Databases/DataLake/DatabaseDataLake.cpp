@@ -958,7 +958,9 @@ StoragePtr DatabaseDataLake::tryGetTableImpl(const String & name, ContextPtr con
     /// listing with a null storage object instead of aborting the whole scan.
     fiu_do_on(FailPoints::datalake_try_get_table_throw,
     {
-        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Injected metadata resolution failure for table '{}'", name);
+        /// A catalog error, as a catalog that is unavailable would raise. In particular it is retryable for an export
+        /// (unlike `BAD_ARGUMENTS`), which is what tests of the export exercise.
+        throw Exception(ErrorCodes::DATALAKE_DATABASE_ERROR, "Injected metadata resolution failure for table '{}'", name);
     });
 
     const bool with_vended_credentials = settings[DatabaseDataLakeSetting::vended_credentials].value;

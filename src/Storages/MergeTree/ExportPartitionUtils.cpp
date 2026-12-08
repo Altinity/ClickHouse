@@ -74,6 +74,10 @@ namespace ErrorCodes
     extern const int BAD_ARGUMENTS;
     extern const int NO_SUCH_DATA_PART;
     extern const int UNKNOWN_TABLE;
+    extern const int MEMORY_LIMIT_EXCEEDED;
+    extern const int QUERY_WAS_CANCELLED;
+    extern const int ABORTED;
+    extern const int CATALOG_USER_TOKEN_NOT_AVAILABLE;
     extern const int CORRUPTED_DATA;
     extern const int NETWORK_ERROR;
     extern const int LOGICAL_ERROR;
@@ -175,9 +179,13 @@ namespace ExportPartitionUtils
 
     bool isNonRetryablePlainExportError(int code)
     {
+        /// There is a single server, so an unusable service identity of a catalog destination will not become usable
+        /// on another replica. Failing the task tells the user right away. The replicated export keeps it retryable,
+        /// because a peer replica may be set up differently.
         return isNonRetryableExportError(code)
             || code == ErrorCodes::UNKNOWN_TABLE
-            || code == ErrorCodes::NO_SUCH_DATA_PART;
+            || code == ErrorCodes::NO_SUCH_DATA_PART
+            || code == ErrorCodes::CATALOG_USER_TOKEN_NOT_AVAILABLE;
     }
 
     size_t computeRetryBackoffSeconds(size_t retry_count, size_t initial_backoff_seconds, size_t max_backoff_seconds)
@@ -730,6 +738,40 @@ namespace ExportPartitionUtils
             non_retryable ? ", task transitioned to FAILED (non-retryable)" : ", will retry until task timeout");
 
         return non_retryable;
+    }
+
+    StoragePtr tryResolveDestinationForExport(
+        const StorageID & destination_storage_id,
+        const ContextPtr & context,
+        const zkutil::ZooKeeperPtr & zk,
+        const std::string & entry_path,
+        const std::string & replica_name,
+        const LoggerPtr & log)
+    {
+        try
+        {
+            return DatabaseCatalog::instance().tryGetTable(destination_storage_id, context);
+        }
+        catch (...)
+        {
+            const int code = getCurrentExceptionCode();
+
+            /// These say nothing about this export: stop the pass and let the owning task log it and reschedule,
+            /// instead of going on with the next entries while the memory tracker is firing or the server is shutting down.
+            if (code == ErrorCodes::MEMORY_LIMIT_EXCEEDED || code == ErrorCodes::QUERY_WAS_CANCELLED || code == ErrorCodes::ABORTED)
+                throw;
+
+            const auto message = getCurrentExceptionMessage(/*with_stacktrace=*/ false);
+            LOG_WARNING(log,
+                "ExportPartition: Failed to resolve destination storage {} of export {}: {}",
+                destination_storage_id.getNameForLogs(), entry_path, message);
+
+            /// A failure here (catalog unavailable, service identity rejected, ...) is not necessarily permanent and may be
+            /// specific to this replica, so it is recorded to be visible and the export stays PENDING unless the code is
+            /// non-retryable, exactly like a commit failure.
+            handleCommitFailure(zk, entry_path, code, replica_name, message, log);
+            return nullptr;
+        }
     }
 
     void appendExceptionOps(

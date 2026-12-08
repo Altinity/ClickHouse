@@ -126,6 +126,7 @@ namespace ExportPartitionUtils
 
     /// Handles a commit-phase failure for a replicated partition export:
     ///  - records the exception via appendExceptionOps in the same multi
+    ///    (also used for a destination that could not be resolved, see tryResolveDestinationForExport)
     ///  - if `exception_code` is non-retryable (see isNonRetryableExportError), sets
     ///    <entry_path>/status to FAILED (version-checked against the PENDING read)
     ///  - otherwise leaves the task PENDING so the commit is retried (by the next
@@ -141,6 +142,21 @@ namespace ExportPartitionUtils
         int exception_code,
         const std::string & replica_name,
         const std::string & exception_message,
+        const LoggerPtr & log);
+
+    /// Resolves the destination table of a replicated export in a background task. Returns `nullptr` if the table does not
+    /// exist, or if resolving it failed: resolving a catalog destination can throw (the catalog is unavailable, the service
+    /// identity was rejected, ...), and that must only hold back this export, not the other entries of the pass.
+    ///
+    /// A failure is recorded in `<entry_path>/last_exception` by `handleCommitFailure`, so the export stays PENDING and is
+    /// retried (until the task timeout) unless the error code is non-retryable. `MEMORY_LIMIT_EXCEEDED`,
+    /// `QUERY_WAS_CANCELLED` and `ABORTED` are not recorded: they are rethrown, to stop the pass.
+    StoragePtr tryResolveDestinationForExport(
+        const StorageID & destination_storage_id,
+        const ContextPtr & context,
+        const zkutil::ZooKeeperPtr & zk,
+        const std::string & entry_path,
+        const std::string & replica_name,
         const LoggerPtr & log);
 
     /// Appends a single ZK op to `ops` that writes the per-replica leaf

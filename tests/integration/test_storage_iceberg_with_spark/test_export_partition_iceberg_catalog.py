@@ -400,6 +400,8 @@ def test_catalog_lookup_failure_does_not_stall_younger_exports(catalog_export_cl
     The older export goes to a catalog table whose lookup is made to throw (failpoint), the younger one
     to a plain Iceberg table that does not involve the catalog. Verifies:
     - The younger export completes while the older one is still PENDING.
+    - The failure is recorded in `last_exception`, instead of the older export silently staying PENDING
+      until its timeout reports a timeout.
     - Once the catalog works again, the older export completes too.
     """
     node = catalog_export_cluster.instances["node1"]
@@ -444,6 +446,21 @@ def test_catalog_lookup_failure_does_not_stall_younger_exports(catalog_export_cl
             f" WHERE source_table = '{source}' AND partition_id = '{pid_eu}'"
         ).strip()
         assert status_eu == "PENDING", f"Expected the older export to still be PENDING, got {status_eu!r}"
+
+        # A catalog error is retryable, so the export is not failed, but the reason is visible. The system table is
+        # served from a mirror that is refreshed on the next poll of the manifests, so allow a few cycles.
+        recorded = ""
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            recorded = node.query(
+                f"SELECT arrayStringConcat(arrayMap(x -> x.message, last_exception_per_replica), '; ')"
+                f" FROM system.replicated_partition_exports"
+                f" WHERE source_table = '{source}' AND partition_id = '{pid_eu}'"
+            ).strip()
+            if "Injected metadata resolution failure" in recorded:
+                break
+            time.sleep(1)
+        assert "Injected metadata resolution failure" in recorded, f"The lookup failure was not recorded: {recorded!r}"
     finally:
         node.query("SYSTEM DISABLE FAILPOINT datalake_try_get_table_throw")
         node.query(f"SYSTEM START MOVES {source}")
