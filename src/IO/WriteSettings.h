@@ -61,7 +61,8 @@ struct WriteSettings
     std::string object_storage_write_if_none_match;
     std::string object_storage_write_if_match;
 
-    /// The caller handles a failed `If-Match` / `If-None-Match`: such an answer does not count as an error.
+    /// `WriteBufferFromS3` records a `PreconditionFailed` answer, or a `NoSuchKey` answer to an `If-Match` write,
+    /// in neither `system.errors` nor `WriteBufferFromS3RequestsErrors`. The exception is still thrown.
     bool object_storage_write_condition_failure_is_expected = false;
 
     /// Store a file of at most this many bytes inline in its metadata instead of uploading a blob.
