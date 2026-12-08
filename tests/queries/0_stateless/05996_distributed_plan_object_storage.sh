@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Tags: no-fasttest, no-old-analyzer
+# - no-fasttest: reads Parquet files from Minio
+# - no-old-analyzer: make_distributed_plan requires the analyzer
+
+CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=../shell_config.sh
+. "$CUR_DIR"/../shell_config.sh
+
+URL="http://localhost:11111/test/${CLICKHOUSE_DATABASE}_distplan_objstorage"
+AUTH="'test', 'testtest'"
+
+# Create 4 Parquet files so multi-bucket partitioning (bucket_count=3) distributes files across buckets.
+${CLICKHOUSE_CLIENT} --query "
+    INSERT INTO FUNCTION s3('${URL}/part_1.parquet', ${AUTH}, 'Parquet')
+    SELECT number AS id, number % 7 AS grp, concat('v_', toString(number)) AS val
+    FROM numbers(0, 100)
+    SETTINGS s3_truncate_on_insert = 1;
+
+    INSERT INTO FUNCTION s3('${URL}/part_2.parquet', ${AUTH}, 'Parquet')
+    SELECT number AS id, number % 7 AS grp, concat('v_', toString(number)) AS val
+    FROM numbers(100, 100)
+    SETTINGS s3_truncate_on_insert = 1;
+
+    INSERT INTO FUNCTION s3('${URL}/part_3.parquet', ${AUTH}, 'Parquet')
+    SELECT number AS id, number % 7 AS grp, concat('v_', toString(number)) AS val
+    FROM numbers(200, 100)
+    SETTINGS s3_truncate_on_insert = 1;
+
+    INSERT INTO FUNCTION s3('${URL}/part_4.parquet', ${AUTH}, 'Parquet')
+    SELECT number AS id, number % 7 AS grp, concat('v_', toString(number)) AS val
+    FROM numbers(300, 100)
+    SETTINGS s3_truncate_on_insert = 1;
+"
+
+TABLE_FN="s3('${URL}/part_{1,2,3,4}.parquet', ${AUTH}, 'Parquet')"
+
+DIST_SETTINGS=(
+    --enable_analyzer=1
+    --enable_parallel_replicas=0
+    --automatic_parallel_replicas_mode=0
+    --make_distributed_plan=1
+    --distributed_plan_execute_locally=1
+    --distributed_plan_default_reader_bucket_count=3
+    --distributed_plan_default_shuffle_join_bucket_count=3
+    --max_rows_to_group_by=0
+)
+
+echo "-- 1. s3() count(), WHERE, PREWHERE, GROUP BY, ORDER BY LIMIT (3 buckets)"
+${CLICKHOUSE_CLIENT} "${DIST_SETTINGS[@]}" --query "
+    SELECT count(), sum(id) FROM ${TABLE_FN};
+"
+${CLICKHOUSE_CLIENT} "${DIST_SETTINGS[@]}" --query "
+    SELECT count(), sum(id) FROM ${TABLE_FN} WHERE id >= 150 AND id < 250;
+"
+${CLICKHOUSE_CLIENT} "${DIST_SETTINGS[@]}" --query "
+    SELECT count(), sum(id) FROM ${TABLE_FN} PREWHERE grp = 3 WHERE id >= 50;
+"
+${CLICKHOUSE_CLIENT} "${DIST_SETTINGS[@]}" --query "
+    SELECT grp, count(), sum(id) FROM ${TABLE_FN} GROUP BY grp ORDER BY grp;
+"
+${CLICKHOUSE_CLIENT} "${DIST_SETTINGS[@]}" --query "
+    SELECT id, val FROM ${TABLE_FN} WHERE grp = 0 ORDER BY id DESC LIMIT 5;
+"
+
+echo "-- 2. s3() self-join with distributed plan (3 buckets)"
+${CLICKHOUSE_CLIENT} "${DIST_SETTINGS[@]}" --query "
+    SELECT count(), sum(a.id)
+    FROM ${TABLE_FN} AS a
+    INNER JOIN ${TABLE_FN} AS b ON a.id = b.id
+    WHERE a.grp = 1;
+"
+
+echo "-- 3. EXPLAIN distributed = 1 shows GatherExchange over ReadFromObjectStorage"
+${CLICKHOUSE_CLIENT} --enable_analyzer=1 --enable_parallel_replicas=0 --automatic_parallel_replicas_mode=0 --max_rows_to_group_by=0 \
+    --query "
+        SELECT countIf(explain LIKE '%ReadFromObjectStorage%') >= 1,
+               countIf(explain LIKE '%GatherExchange%') >= 1
+        FROM (
+            EXPLAIN distributed = 1
+            SELECT count() FROM ${TABLE_FN}
+            SETTINGS make_distributed_plan = 1, distributed_plan_default_reader_bucket_count = 3, enable_parallel_replicas = 0, max_rows_to_group_by = 0
+        );
+    "
+
+echo "-- 4. StorageS3 table engine with distributed plan"
+${CLICKHOUSE_CLIENT} --query "
+    DROP TABLE IF EXISTS s3_distplan_tbl;
+    CREATE TABLE s3_distplan_tbl (id UInt64, grp UInt64, val String)
+    ENGINE = S3('${URL}/part_{1,2,3,4}.parquet', ${AUTH}, 'Parquet');
+"
+${CLICKHOUSE_CLIENT} "${DIST_SETTINGS[@]}" --query "
+    SELECT count(), sum(id) FROM s3_distplan_tbl WHERE id < 200;
+"
+${CLICKHOUSE_CLIENT} --query "DROP TABLE s3_distplan_tbl;"
+
+echo "-- 5. clickhouse-local with make_distributed_plan = 1"
+${CLICKHOUSE_LOCAL} --enable_analyzer=1 --enable_parallel_replicas=0 \
+    --make_distributed_plan=1 --distributed_plan_execute_locally=1 \
+    --distributed_plan_default_reader_bucket_count=3 \
+    --query "SELECT count(), sum(id) FROM ${TABLE_FN} WHERE grp = 2;"

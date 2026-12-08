@@ -1,0 +1,24 @@
+-- 1. s3() count(), WHERE, PREWHERE, GROUP BY, ORDER BY LIMIT (3 buckets)
+400	79800
+100	19950
+50	11175
+0	58	11571
+1	57	11229
+2	57	11286
+3	57	11343
+4	57	11400
+5	57	11457
+6	57	11514
+399	v_399
+392	v_392
+385	v_385
+378	v_378
+371	v_371
+-- 2. s3() self-join with distributed plan (3 buckets)
+57	11229
+-- 3. EXPLAIN distributed = 1 shows GatherExchange over ReadFromObjectStorage
+1	1
+-- 4. StorageS3 table engine with distributed plan
+200	19900
+-- 5. clickhouse-local with make_distributed_plan = 1
+57	11286
