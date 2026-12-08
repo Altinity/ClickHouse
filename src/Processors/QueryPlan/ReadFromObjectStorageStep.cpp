@@ -578,11 +578,31 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
 
     /// Reconstruct the StorageObjectStorage from the serialized table-function form
     /// (engine + createArgsWithAccessData args) — the same faithful config object_storage_cluster
-    /// ships to workers.
+    /// ships to workers. Use tryParseQuery so any parse failure never echoes plaintext credentials
+    /// from args_str into exception messages or server logs.
     const String func_sql = engine_name + "(" + args_str + ")";
     ParserFunction parser(/*allow_function_parameters_=*/ false);
-    ASTPtr func_ast = parseQuery(parser, func_sql.data(), func_sql.data() + func_sql.size(),
-        "object storage table function", /*max_query_size=*/ 0, /*max_parser_depth=*/ 0, /*max_parser_backtracks=*/ 0);
+    const char * pos = func_sql.data();
+    const char * end = func_sql.data() + func_sql.size();
+    String parse_error;
+    ASTPtr func_ast = tryParseQuery(
+        parser,
+        pos,
+        end,
+        parse_error,
+        /*hilite=*/ false,
+        "object storage table function",
+        /*allow_multi_statements=*/ false,
+        /*max_query_size=*/ 0,
+        /*max_parser_depth=*/ 0,
+        /*max_parser_backtracks=*/ 0,
+        /*skip_insignificant=*/ true);
+    if (!func_ast)
+        throw Exception(
+            ErrorCodes::LOGICAL_ERROR,
+            "Failed to parse serialized object storage table function '{}' for step {}",
+            engine_name,
+            STEP_NAME);
 
     auto table_function = TableFunctionFactory::instance().get(func_ast, ctx.context);
     ColumnsDescription columns_desc = has_columns_desc
