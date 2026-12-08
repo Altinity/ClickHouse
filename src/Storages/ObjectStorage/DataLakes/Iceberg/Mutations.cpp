@@ -110,7 +110,7 @@ static Int32 getHighestFieldIdFromType(const Poco::Dynamic::Var & type_var)
 /// unknown: the catalog may have applied the update and still reported a failure, in which case
 /// re-applying the same command on the refreshed metadata would fail with "Column already exists"
 /// or "Not found column" for an ALTER that actually succeeded.
-static bool alterAlreadyApplied(const MetadataGenerator & generator, const AlterCommand & command)
+static bool alterAlreadyApplied(const MetadataGenerator & generator, const AlterCommand & command, bool allow_aggregate_function_states)
 {
     switch (command.type)
     {
@@ -121,7 +121,8 @@ static bool alterAlreadyApplied(const MetadataGenerator & generator, const Alter
         case AlterCommand::Type::RENAME_COLUMN:
             return generator.isRenameColumnApplied(command.column_name, command.rename_to);
         case AlterCommand::Type::MODIFY_COLUMN:
-            return generator.isModifyColumnApplied(command.column_name, command.data_type, command.first, command.after_column);
+            return generator.isModifyColumnApplied(
+                command.column_name, command.data_type, command.first, command.after_column, allow_aggregate_function_states);
         default:
             return false;
     }
@@ -354,6 +355,8 @@ static std::optional<WriteDataFilesResult> writeDataFiles(
                         path_resolver.resolve(delete_data_result[partition_key].path), /*with_tags=*/ false).size_bytes;
                 delete_data_result[partition_key].total_bytes = static_cast<Int32>(delete_bytes);
             }
+            delete_data_writers[partition_key].reset();
+            delete_data_write_buffers[partition_key].reset();
         }
     }
 
@@ -428,6 +431,8 @@ static std::optional<WriteDataFilesResult> writeDataFiles(
                         path_resolver.resolve(update_data_result[partition_key].path), /*with_tags=*/ false).size_bytes;
                 update_data_result[partition_key].total_bytes = static_cast<Int32>(update_bytes);
             }
+            update_data_writers[partition_key].reset();
+            update_data_write_buffers[partition_key].reset();
         }
     }
 
@@ -790,7 +795,7 @@ void mutate(
         filename_generator.setVersion(last_version + 1);
         filename_generator.setCompressionMethod(compression_method);
 
-        auto metadata = getMetadataJSONObject(metadata_path, object_storage, persistent_table_components.metadata_cache, context, log, compression_method, persistent_table_components.table_uuid);
+        auto metadata = deepCopy(getMetadataJSONObject(metadata_path, object_storage, persistent_table_components.metadata_cache, context, log, compression_method, persistent_table_components.table_uuid));
         auto previous_metadata_path = persistent_table_components.path_resolver.reverseResolve(metadata_path);
 
         /// Iceberg v3 writers must not add new position-delete files; row-level deletes require
@@ -830,6 +835,9 @@ void mutate(
                 current_schema = schemas->getObject(static_cast<UInt32>(i));
             }
         }
+
+        /// Register the metadata.json schemas before the manifest headers carry copies of them without the type annotations.
+        addIcebergTableSchemasFromMetadata(metadata, *persistent_table_components.schema_processor, context);
 
         /// Validate against the freshly-fetched snapshot. Bound to this exact
         /// metadata version, so a concurrent writer that commits non-Parquet
@@ -936,13 +944,17 @@ void alter(
         filename_generator.setVersion(last_version + 1);
         filename_generator.setCompressionMethod(compression_method);
 
-        auto metadata = getMetadataJSONObject(metadata_path, object_storage, persistent_table_components.metadata_cache, context, log, compression_method, persistent_table_components.table_uuid);
+        auto metadata = deepCopy(getMetadataJSONObject(metadata_path, object_storage, persistent_table_components.metadata_cache, context, log, compression_method, persistent_table_components.table_uuid));
 
         const auto previous_schema_id = metadata->getValue<Int32>(Iceberg::f_current_schema_id);
+        Poco::JSON::Object::Ptr previous_properties = metadata->has(Iceberg::f_properties)
+            ? new Poco::JSON::Object(*metadata->getObject(Iceberg::f_properties))
+            : new Poco::JSON::Object;
 
         auto metadata_json_generator = MetadataGenerator(metadata);
 
-        if (commit_attempted && alterAlreadyApplied(metadata_json_generator, params[0]))
+        if (commit_attempted && alterAlreadyApplied(
+                metadata_json_generator, params[0], persistent_table_components.schema_processor->useClickHouseTypeAnnotations()))
         {
             LOG_WARNING(
                 log,
@@ -956,23 +968,36 @@ void alter(
         switch (params[0].type)
         {
             case AlterCommand::Type::ADD_COLUMN:
-                metadata_json_generator.generateAddColumnMetadata(params[0].column_name, params[0].data_type, params[0].first, params[0].after_column);
+                metadata_json_generator.generateAddColumnMetadata(
+                    params[0].column_name,
+                    params[0].data_type,
+                    params[0].first,
+                    params[0].after_column,
+                    persistent_table_components.schema_processor->useClickHouseTypeAnnotations());
                 break;
             case AlterCommand::Type::DROP_COLUMN:
                 if (params[0].clear)
                     throw Exception(ErrorCodes::BAD_ARGUMENTS, "Clear column is not supported for iceberg. Please use UPDATE instead");
-                metadata_json_generator.generateDropColumnMetadata(params[0].column_name);
+                metadata_json_generator.generateDropColumnMetadata(
+                    params[0].column_name, persistent_table_components.schema_processor->useClickHouseTypeAnnotations());
                 break;
             case AlterCommand::Type::MODIFY_COLUMN:
             {
-                if (!metadata_json_generator.generateModifyColumnMetadata(params[0].column_name, params[0].data_type, context, params[0].first, params[0].after_column))
+                if (!metadata_json_generator.generateModifyColumnMetadata(
+                        params[0].column_name,
+                        params[0].data_type,
+                        context,
+                        params[0].first,
+                        params[0].after_column,
+                        persistent_table_components.schema_processor->useClickHouseTypeAnnotations()))
                 {
                     succeeded = true;
                 }
                 break;
             }
             case AlterCommand::Type::RENAME_COLUMN:
-                metadata_json_generator.generateRenameColumnMetadata(params[0].column_name, params[0].rename_to);
+                metadata_json_generator.generateRenameColumnMetadata(
+                    params[0].column_name, params[0].rename_to, persistent_table_components.schema_processor->useClickHouseTypeAnnotations());
                 break;
             default:
                 throw Exception(ErrorCodes::LOGICAL_ERROR, "Unknown type of alter {}", params[0].type);
@@ -1030,7 +1055,9 @@ void alter(
                 metadata->getValue<Int32>(Iceberg::f_last_column_id),
                 getHighestFieldId(new_schema));
             commit_attempted = true;
-            if (!catalog->updateSchema(namespace_name, table_name, catalog_filename, new_schema, previous_schema_id, new_last_column_id, metadata, context->getForwardedAuthToken()))
+            if (!catalog->updateSchema(
+                    namespace_name, table_name, catalog_filename, new_schema, previous_schema_id, new_last_column_id, metadata,
+                    previous_properties, context->getForwardedAuthToken()))
             {
                 ++i;
                 continue;

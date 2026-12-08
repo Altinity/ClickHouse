@@ -3,7 +3,9 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasInMemoryBackend.h>
 #include <Disks/tests/cas_test_helpers.h>
+#include <Common/MemoryTracker.h>
 #include <Common/ProfileEvents.h>
+#include <Poco/Exception.h>
 
 #include <atomic>
 #include <chrono>
@@ -15,12 +17,18 @@
 #include <stdexcept>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 using namespace DB::Cas;
 
 namespace ProfileEvents
 {
 extern const Event CASDetachedWorkDrainTimeouts;
+}
+
+namespace DB::ErrorCodes
+{
+extern const int ABORTED;
 }
 
 namespace
@@ -93,17 +101,16 @@ private:
     std::atomic<bool> armed{false};
 };
 
-/// Identifies recovery's final authority read without changing the recovery implementation: after the
-/// recovered-frontier CAS, its first checkpoint read verifies that contribution and its second is the
-/// final authority read immediately preceding materialization.
+/// Identifies recovery's final authority read without changing the recovery implementation: once armed,
+/// recovery's first checkpoint read samples the base and its second is the final authority read
+/// immediately preceding materialization.
 class FinalAuthorityBackend : public DB::Cas::tests::OrderedFaultBackend
 {
 public:
     void armFinalAuthorityRead(String checkpoint_key_)
     {
         checkpoint_key = std::move(checkpoint_key_);
-        checkpoint_cas_committed.store(false);
-        gets_after_checkpoint_cas.store(0);
+        checkpoint_gets.store(0);
         final_authority_returned.store(false);
         armed.store(true);
     }
@@ -111,20 +118,8 @@ public:
     std::optional<Raw> read(const String & key, TransportAccess & access) override
     {
         auto result = DB::Cas::tests::OrderedFaultBackend::read(key, access);
-        if (armed.load() && checkpoint_cas_committed.load() && key == checkpoint_key
-            && gets_after_checkpoint_cas.fetch_add(1) + 1 == 2)
+        if (armed.load() && key == checkpoint_key && checkpoint_gets.fetch_add(1) + 1 == 2)
             final_authority_returned.store(true);
-        return result;
-    }
-
-    std::expected<String, RawConflict> write(const String & key, const String & bytes,
-                                             const std::optional<String> & expected_value,
-                                             TransportAccess & access) override
-    {
-        auto result = DB::Cas::tests::OrderedFaultBackend::write(key, bytes, expected_value, access);
-        /// A value is the store's committed incarnation; a `RawConflict` is a refused precondition.
-        if (armed.load() && key == checkpoint_key && result.has_value())
-            checkpoint_cas_committed.store(true);
         return result;
     }
 
@@ -133,8 +128,7 @@ public:
 private:
     String checkpoint_key;
     std::atomic<bool> armed{false};
-    std::atomic<bool> checkpoint_cas_committed{false};
-    std::atomic<uint64_t> gets_after_checkpoint_cas{0};
+    std::atomic<uint64_t> checkpoint_gets{0};
     std::atomic<bool> final_authority_returned{false};
 };
 
@@ -169,6 +163,7 @@ public:
               oneAttemptBudget(),
               "test",
               [] { return uint64_t{1}; },
+              [] { return LiveEpochPair{1, 0}; },
               [] { return true; },
               [] { return uint64_t{1}; },
               [] { return uint64_t{0}; },
@@ -337,6 +332,22 @@ RefTxnId publishRef(CasRefLedger & ledger, const RootNamespace & ns, const Strin
         RootMutationOrigin::Writer, RootMutationKind::Publish);
 }
 
+/// The next ref-log install throws after its log is durable, which leaves the lane `NeedsRecovery`.
+/// Re-allowing allocations for the throw: the install region denies them in debug builds.
+template <typename Target>
+void armOneShotInstallFailure(Target & target)
+{
+    auto planned = std::make_exception_ptr(std::runtime_error("injected install failure"));
+    auto fired = std::make_shared<std::atomic<bool>>(false);
+    target.setInstallRegionProbeForTest([planned, fired]
+    {
+        if (fired->exchange(true))
+            return;
+        ALLOW_ALLOCATIONS_IN_SCOPE;
+        std::rethrow_exception(planned);
+    });
+}
+
 /// Leaves the runtime in `NeedsRecovery` while its first background publisher is held after capture.
 /// Releasing that publisher meets the latched snapshot failure; zero backoff then makes settlement
 /// redispatch the real token-carrying publisher, whose first action is recovery of this exact runtime.
@@ -375,10 +386,10 @@ void preparePendingRecoveryPublisher(
     ASSERT_TRUE(life);
     ckpt_key = store->layout().refCkptKey(*life);
 
-    /// The log lands before the checkpoint conflict, leaving a real unfrontiered durable transaction.
-    backend->armLatchedWriteConflict(ckpt_key);
+    /// The log lands before the install fails, leaving a durable unacknowledged transaction.
+    armOneShotInstallFailure(*store);
     EXPECT_ANY_THROW(store->dropRef(ns, "ref_1"));
-    backend->armLatchedWriteConflict({});
+    store->setInstallRegionProbeForTest(nullptr);
     ASSERT_EQ(store->laneStateForTest(ns), RefLaneState::NeedsRecovery);
 }
 
@@ -431,7 +442,7 @@ TEST(CASDetachedWork, DrainDoesNotReturnWhileWorkIsInFlight)
                             [&store] { return store->stopAndDrainDetachedWork(/*deadline_ms=*/60000); });
 
     awaitStopLatched(store);
-    EXPECT_EQ(drain.wait_for(std::chrono::seconds(2)), std::future_status::timeout)
+    EXPECT_EQ(drain.wait_for(std::chrono::milliseconds(300)), std::future_status::timeout)
         << "the drain returned while a tracked task was still in flight";
 
     release->open();
@@ -456,7 +467,7 @@ TEST(CASDetachedWork, ShutdownDoesNotReturnWhileWorkIsInFlight)
 
     auto done = std::async(std::launch::async, [&storage] { storage->shutdown(); });
     awaitStopLatched(pool);
-    EXPECT_EQ(done.wait_for(std::chrono::seconds(2)), std::future_status::timeout)
+    EXPECT_EQ(done.wait_for(std::chrono::milliseconds(300)), std::future_status::timeout)
         << "shutdown returned while tracked detached work was still in flight";
 
     release->open();
@@ -797,10 +808,10 @@ TEST(CASDetachedWork, StopWakesRecoveryBackoffSleep)
                 std::this_thread::yield();
         });
 
-    /// Exhaust one checkpoint publication inside recovery so the outer retry loop enters backoff.
-    /// Latched: the publication must meet the refusal on every reissue, or it commits and recovery
-    /// never reaches its backoff.
-    backend->armLatchedWriteConflict(ckpt_key);
+    /// Fail recovery's `_ckpt` read on every reissue of its first attempt, so the outer retry loop enters
+    /// backoff.
+    for (int i = 0; i < 1000; ++i)
+        backend->failNextReadWith(ckpt_key, std::make_exception_ptr(Poco::TimeoutException("injected `_ckpt` read timeout")));
     release_first_publisher->open();
     sleeping->wait("sleeping");
 
@@ -998,11 +1009,9 @@ TEST(CASDetachedWork, StopAfterRecoveryMaterializationPreventsFinalInstall)
     CasOperation catalog_op = catalog_requests.admit();
     const NamespaceLifeId life = CasRefCatalog::lifeIfCataloged(catalog_op, fixture.layout, ns).value();
     const String ckpt_key = fixture.layout.refCkptKey(life);
-    /// Latched: the checkpoint write is reissued until its retry window closes, so a counted refusal
-    /// the reissues outlive would let this drop commit and leave the lane Ready.
-    fixture.backend->armLatchedWriteConflict(ckpt_key);
+    armOneShotInstallFailure(fixture.ledger);
     EXPECT_ANY_THROW(fixture.ledger.dropRef(ns, "ref_1"));
-    fixture.backend->armLatchedWriteConflict({});
+    fixture.ledger.setInstallRegionProbeForTest(nullptr);
     ASSERT_EQ(fixture.ledger.laneStateForTest(ns), RefLaneState::NeedsRecovery);
 
     auto detached_publisher = fixture.takeDetachedTask();
@@ -1025,4 +1034,90 @@ TEST(CASDetachedWork, StopAfterRecoveryMaterializationPreventsFinalInstall)
     EXPECT_EQ(fixture.ledger.recoveryInstallCountForTest(), installs_before)
         << "recovery installed a materialized result after detached stop was latched";
     EXPECT_EQ(fixture.ledger.laneStateForTest(ns), RefLaneState::NeedsRecovery);
+}
+
+namespace
+{
+
+/// Parks the first read of the armed key, then loses its reply, so the read's reissue meets whatever
+/// was latched while it was parked.
+class ParkThenLoseReadBackend : public DB::Cas::tests::OrderedFaultBackend
+{
+public:
+    void arm(String key_, std::shared_ptr<Gate> parked_, std::shared_ptr<Gate> release_)
+    {
+        key = std::move(key_);
+        parked = std::move(parked_);
+        release = std::move(release_);
+        armed.store(true);
+    }
+
+    std::optional<Raw> read(const String & read_key, TransportAccess & access) override
+    {
+        if (read_key == key && armed.exchange(false))
+        {
+            parked->open();
+            release->wait("release_parked_read");
+            throw Poco::TimeoutException("test: the read's reply is lost");
+        }
+        return DB::Cas::tests::OrderedFaultBackend::read(read_key, access);
+    }
+
+private:
+    String key;
+    std::shared_ptr<Gate> parked;
+    std::shared_ptr<Gate> release;
+    std::atomic<bool> armed{false};
+};
+
+struct PublishErrorCodes
+{
+    std::mutex mutex;
+    std::vector<int> codes;
+};
+
+}
+
+/// Teardown during a detached recovery walk ends the recovery with `ABORTED`, not with the error of the
+/// request that teardown refused.
+TEST(CASRefWriterRecoveryRetry, TeardownDuringWalkThrowsAborted)
+{
+    auto backend = std::make_shared<ParkThenLoseReadBackend>();
+    auto errors = std::make_shared<PublishErrorCodes>();
+    PoolConfig config;
+    config.snapshot_publish_backoff_initial_ms = 0;
+    config.snapshot_publish_backoff_max_ms = 0;
+    config.publish_error_hook_for_test = [errors]
+    {
+        std::lock_guard lock(errors->mutex);
+        errors->codes.push_back(DB::getCurrentExceptionCode());
+    };
+    auto store = openPublishingPool(backend, config);
+    const RootNamespace ns{"srv1/teardown_during_walk"};
+
+    auto first_publisher_captured = std::make_shared<Gate>();
+    auto release_first_publisher = std::make_shared<Gate>();
+    String ckpt_key;
+    preparePendingRecoveryPublisher(
+        store, backend, ns, first_publisher_captured, release_first_publisher, ckpt_key);
+
+    auto read_parked = std::make_shared<Gate>();
+    auto release_read = std::make_shared<Gate>();
+    backend->arm(ckpt_key, read_parked, release_read);
+    {
+        std::lock_guard lock(errors->mutex);
+        errors->codes.clear();
+    }
+    release_first_publisher->open();
+    GateOpenedOnExit read_released{*release_read};
+    read_parked->wait("read_parked");
+
+    auto drain = std::async(std::launch::async, [&store] { return store->stopAndDrainDetachedWork(/*deadline_ms=*/5000); });
+    awaitStopLatched(store);
+    release_read->open();
+    EXPECT_TRUE(drain.get());
+    store->waitForSnapshotPublishSettleForTest(ns);
+
+    std::lock_guard lock(errors->mutex);
+    EXPECT_EQ(errors->codes, std::vector<int>{DB::ErrorCodes::ABORTED});
 }

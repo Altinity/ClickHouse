@@ -47,8 +47,7 @@ timestamp); clean decommission of a permanently departed pool member
 
 **Backends.** AWS S3 (`ETag`-based conditional dialect) is validated. Google Cloud Storage's
 generation-token implementation and deterministic tests are complete, but its credentialed
-[real-GCS release gate](/superpowers/cas/unconditional-blob-publication-live-results) has not run. A
-capability probe runs at every writable mount and refuses a backend that does not enforce the
+real-GCS release gate has not run. A capability probe runs when a writable disk starts and refuses a backend that does not enforce the
 conditions CAS depends on.
 
 **Operability.** `system.cas_log`, `system.cas_gc_log`, and `system.cas_mounts` for introspection;
@@ -84,9 +83,8 @@ positioning.
 - **Other S3-compatible object stores qualify only if they pass the capability probe** — a store
   that silently ignores conditional writes is refused at mount time rather than trusted. Bucket
   versioning must be off; it is not required to be on.
-- **An `encrypted` disk wrapping a `CAS` disk is not supported yet** — `CREATE TABLE` on such a
-  disk succeeds, but the first `INSERT` fails (`Autocommit writes are not supported for content part
-  files on a content-addressed disk`). Layering a `cache` disk in front of `CAS` is the supported
+- **An `encrypted` disk wrapping a `CAS` disk is not supported yet** — the disk is rejected when it
+  is created (`Encrypted disk cannot wrap a content-addressed disk`). Layering a `cache` disk in front of `CAS` is the supported
   wrapper shape (see [configuration](/antalya/cas/configuration)); encryption at rest currently has
   to come from the object store side. Enabling `cas_allow_packed_parts` does not change this
   limitation.
@@ -118,7 +116,6 @@ A short pointer list; the reasons and the counterexamples that drove each decisi
 - An integer in-degree refcount instead of a folded edge set.
 - A persistent, append-only namespace registry for GC discovery.
 - Per-incarnation body keys as an alternative to an in-body incarnation tag.
-- Using a blob's freshness metadata as the authority for its lifecycle instead of an advisory hint.
 - A separate all-shard fence-and-recheck phase per GC round.
 - A sparse ref-id allocator with a certificate stack bolted on to prove completeness.
 - Extending zero-copy replication instead of building a new mechanism — CAS is an alternative to

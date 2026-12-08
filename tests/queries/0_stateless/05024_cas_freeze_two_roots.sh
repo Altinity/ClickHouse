@@ -26,7 +26,7 @@ SHARED_BACKUP='shared_05024'
 B_BACKUP='own_b_05024'
 DISK_A="${CLICKHOUSE_DATABASE}_05024_cas_freeze_a"
 DISK_B="${CLICKHOUSE_DATABASE}_05024_cas_freeze_b"
-POOL_PATH="${CLICKHOUSE_DATABASE}_05024_cas_freeze_pool/"
+POOL_PATH="${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_05024_cas_freeze_pool/"
 UNFREEZE_STRUCTURE='command_type String, partition_id String, part_name String, backup_name String, backup_path String, part_backup_path String'
 
 # `ALTER ... UNFREEZE` returns rows only under `alter_partition_verbose_result=1`; the default is off.
@@ -46,6 +46,7 @@ create_on_root() {
         type = object_storage,
         object_storage_type = local,
         metadata_type = cas,
+        cas_unsafe_remount_no_delay = 1,
         cas_server_root_id = '$2',
         name = '$3',
         path = '${POOL_PATH}',
@@ -79,6 +80,7 @@ SETTINGS disk = disk(
     type = object_storage,
     object_storage_type = local,
     metadata_type = cas,
+    cas_unsafe_remount_no_delay = 1,
     cas_server_root_id = '${CLICKHOUSE_DATABASE}_05024_root_b',
     name = '${DISK_B}',
     path = '${POOL_PATH}',

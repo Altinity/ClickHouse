@@ -60,6 +60,8 @@ struct BaseSettingsHelpers
     [[noreturn]] static void throwValuelessSettingIsNotBool(std::string_view name);
     [[noreturn]] static void throwValuelessSettingHasValue(std::string_view name);
     static void warningSettingNotFound(std::string_view name);
+    /// Returns true (and logs a warning) if `e` is `BAD_ARGUMENTS` or a parse error (`isParseError`); other errors are not skipped.
+    static bool skipInvalidSettingValue(std::string_view name, const Exception & e);
     static void flushWarnings();
 
     /// Serialization helpers
@@ -306,8 +308,9 @@ public:
     /// Write all settings (or only changed ones depending on format)
     void write(WriteBuffer & out, SettingsWriteFormat format = SettingsWriteFormat::DEFAULT) const;
 
-    /// Read settings from a buffer
-    void read(ReadBuffer & in, SettingsWriteFormat format = SettingsWriteFormat::DEFAULT);
+    /// Read settings from a buffer.
+    /// With `skip_invalid_values`, a non-important setting whose value is rejected keeps its default instead of failing the read.
+    void read(ReadBuffer & in, SettingsWriteFormat format = SettingsWriteFormat::DEFAULT, bool skip_invalid_values = false);
 
     /// Write only changed settings in binary format
     void writeChangedBinary(WriteBuffer & out) const;
@@ -497,17 +500,17 @@ SettingsChanges BaseSettings<TTraits>::changes() const
 template <typename TTraits>
 void BaseSettings<TTraits>::checkShorthandChange(const SettingChange & change) const
 {
-    /// `SET name` without a value means `SET name = true`, which only makes sense for a Bool
-    /// setting. This is where the settings schema is known, so this is where it is checked.
+    /// `SET name` without a value means `SET name = true`, which only makes sense for a Bool*
+    /// settings. This is where the settings schema is known, so this is where it is checked.
     if (!change.shorthand)
         return;
 
-    if (std::string_view type = getTypeName(change.name); type != "Bool")
+    if (std::string_view type = getTypeName(change.name); !type.starts_with("Bool"))
         BaseSettingsHelpers::throwValuelessSettingIsNotBool(change.name, type);
 
-    /// The type alone is not enough. The parser writes Bool `true` for the valueless form, but a
+    /// The type alone is not enough. The parser writes `Bool` `true` for the valueless form, but a
     /// `SettingChange` can also arrive from the AST JSON dialect, which is free to pair the flag
-    /// with any other value - and for a `Bool` setting the check above lets that through. Such a
+    /// with any other value - and for a `Bool*` setting the check above lets that through. Such a
     /// change would execute with the carried value while `ASTSetQuery::formatImpl` renders the bare
     /// name, so `system.query_log` and every other formatter would under-report what ran. This is
     /// the first point after deserialization where an exception is logged with the AST masked
@@ -773,7 +776,7 @@ void BaseSettings<TTraits>::readBinary(ReadBuffer & in)
 }
 
 template <typename TTraits>
-void BaseSettings<TTraits>::read(ReadBuffer & in, SettingsWriteFormat format)
+void BaseSettings<TTraits>::read(ReadBuffer & in, SettingsWriteFormat format, bool skip_invalid_values)
 {
     resetToDefault();
     const auto & accessor = Traits::Accessor::instance();
@@ -810,7 +813,20 @@ void BaseSettings<TTraits>::read(ReadBuffer & in, SettingsWriteFormat format)
                 accessor.setValue(*this, index, static_cast<Field>(temp));
             }
             else if (format >= SettingsWriteFormat::STRINGS_WITH_FLAGS)
-                accessor.setValueString(*this, index, BaseSettingsHelpers::readString(in));
+            {
+                String value = BaseSettingsHelpers::readString(in);
+                try
+                {
+                    accessor.setValueString(*this, index, value);
+                }
+                catch (const Exception & e)
+                {
+                    if (!skip_invalid_values || is_important || !BaseSettingsHelpers::skipInvalidSettingValue(name, e))
+                        throw;
+                    /// A failed parse may have assigned the field already.
+                    accessor.resetValueToDefault(*this, index);
+                }
+            }
             else
                 accessor.readBinary(*this, index, in);
         }

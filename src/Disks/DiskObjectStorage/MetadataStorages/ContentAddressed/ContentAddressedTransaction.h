@@ -1,11 +1,13 @@
 #pragma once
 #include <Disks/DiskObjectStorage/MetadataStorages/IMetadataStorage.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/ContentAddressedMetadataStorage.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Parts/PartFolderAccess.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasMountRuntime.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPartWriteTxn.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasBlobHashingWriteBuffer.h>
 #include <Disks/WriteMode.h>
 #include <Common/ThreadPool_fwd.h>
+#include <atomic>
 #include <span>
 #include <Core/Defines.h>
 #include <IO/WriteBufferFromFile.h>
@@ -31,10 +33,10 @@ namespace DB
 /// `Cas::PartWriteTxn`, created lazily before the first staged dependency, so the durable manifest
 /// edge is established before the pool observes or uploads a new blob.
 ///
-/// Content blobs are first represented by local or S3 staging objects and are uploaded only during
-/// publication. Inline entries remain in the manifest tree when they fit `INLINE_CAP`. The
-/// destructor removes private local staging, leaves aborted S3 staging for the mount-lease sweeper,
-/// and abandons any open part builds; it never publishes an uncommitted ref.
+/// File writes stage blobs locally or on S3. During publication the transaction also moves
+/// excess inline entries into blobs, uploading them directly from their buffered bytes. The
+/// destructor removes the transaction's local and S3 staging and abandons any open part builds;
+/// it never publishes an uncommitted ref.
 class ContentAddressedTransaction : public IMetadataTransaction
 {
 public:
@@ -84,8 +86,8 @@ public:
         const std::string & path, size_t buf_size, WriteMode mode,
         const WriteSettings & settings, bool autocommit) override;
 
-    /// Creates the inner buffer for a content-addressed path. Part blobs are hashed while being
-    /// staged, small metadata files are accumulated in memory and classified at finalize, and
+    /// Creates the inner buffer for a content-addressed path. Inline candidates that outgrow
+    /// the per-file limit stream to local staging. Part blobs are hashed as they are written, and
     /// verbatim namespace or mountpoint files are read-modify-written when append is requested.
     std::unique_ptr<WriteBufferFromFileBase> writeFile(
         const std::string & path,
@@ -122,6 +124,12 @@ public:
     /// Truncation is not representable without rewriting the content and is unsupported.
     void truncateFile(const std::string & path, size_t size) override;
 
+    /// Test-only: stages the part file `path` as a blob entry naming `ref` with no pending upload and no copy
+    /// source, a shape no operation produces.
+    void stageUnprovenBlobEntryForTest(const std::string & path, const Cas::BlobRef & ref, uint64_t size);
+    /// Test-only: the copy source shared by this transaction's borrows from the committed part `part_path`, or null.
+    std::shared_ptr<const Cas::CopySource> borrowedSourceForTest(const std::string & part_path) const;
+
     /// Abandons open builds and cleans owned staging without publishing an uncommitted ref.
     ~ContentAddressedTransaction() override;
 
@@ -137,6 +145,12 @@ private:
         /// Created lazily when a staged blob, inline entry, or adopted entry first needs publication.
         Cas::PartWriteTxnPtr build;
         std::vector<Cas::ManifestEntry> entries;   /// staged manifest entries (uploads + adoptions)
+        /// The committed source of each entry in `entries` adopted without reading its body, keyed by entry path.
+        /// It follows the entry through staged copies and renames; `confirmCopySources` checks it before promote.
+        /// Written only by `putEntry`, `eraseEntry`, `rekeyEntry` and `clearEntries`, which keep it in step with `entries`,
+        /// until a successful `commit` clears it.
+        /// Entries borrowed from one source share one handle (`copy_sources_by_part`).
+        std::map<std::string, std::shared_ptr<Cas::CopySource>> copy_sources;
         /// The committed manifest this transaction found under the part's name when it first staged a
         /// write to it; a later commit requires exactly that binding. Empty for a part the transaction
         /// creates (`tmp_*`), where a committed row at commit time is somebody else's part, not ours,
@@ -150,16 +164,30 @@ private:
                                                    /// loop is idempotent (never re-publishes a staging).
 
         /// `staging_key` is either a private local temp path or an S3 staging object key returned by
-        /// `CaContentWriteBuffer` at finalize. The backend selects cleanup and read-your-writes:
-        /// local files are removed by this transaction, whereas aborted S3 objects must remain
-        /// available to the mount-lease sweeper and to recovery of the promote source.
-        struct PendingBlob { Cas::BlobRef ref; std::string staging_key; uint64_t size = 0; Cas::StagingBackend backend = Cas::StagingBackend::Local; };
+        /// `CaContentWriteBuffer` at finalize. The backend selects the read-your-writes source; both
+        /// kinds are removed by this transaction on commit and on abort.
+        struct PendingBlob
+        {
+            Cas::BlobRef ref;
+            std::string staging_key;
+            uint64_t size = 0;
+            Cas::StagingBackend backend = Cas::StagingBackend::Local;
+            /// The once-only verbatim-copy privilege of the staging object. A hardlink copies this
+            /// record into another part, and the copy shares the flag, so the parts together copy
+            /// the staged envelope at most once.
+            std::shared_ptr<std::atomic<bool>> publication_attempted = std::make_shared<std::atomic<bool>>(false);
+            /// The `remote_throttler` of the settings the file was written with; a hardlink or a move keeps it.
+            ThrottlerPtr remote_throttler;
+        };
         std::vector<PendingBlob> pending_blobs;    /// Staged blobs uploaded after the manifest edge is precommitted.
     };
 
     /// Keyed by (namespace string, ref name) — the routed identity, so live/detached/shadow
     /// stagings never collide.
     std::map<std::pair<std::string, std::string>, PartStaging> parts;
+    /// The handle of each committed part this transaction borrowed entries from, keyed by `PartRefKey::cacheKey`.
+    /// A later borrow of the same manifest shares it, so one confirmation covers every borrower.
+    std::unordered_map<String, std::shared_ptr<Cas::CopySource>> copy_sources_by_part;
     bool committed = false;
     bool failed = false;
 
@@ -176,17 +204,43 @@ private:
     /// (Local or S3-staging, `backend` says which) and the always-Local inline-cap fallback.
     void stageBlobPartFile(const ContentAddressedMetadataStorage::Route & route,
                            const Cas::BlobRef & ref, size_t size, const std::string & staging_key,
-                           Cas::StagingBackend backend);
+                           Cas::StagingBackend backend, ThrottlerPtr remote_throttler);
 
     /// Builds the fixed-length CABL envelope header for a staging blob, with a fresh `incarnation_tag`,
     /// so the S3 staging object holds `[header][payload]` and the promote
     /// stays a verbatim server-side copy. `build_id` is left 0 (not known at stream time; diagnostic-only).
     std::string buildS3StagingBlobHeader(const ContentAddressedMetadataStorage::Route & route) const;
 
+    /// Replaces the staged entry at `entry.path`; `source` is its committed source when it was adopted from
+    /// another part without its bytes, and nullopt when this transaction uploads or inlines the bytes.
+    static void putEntry(PartStaging & st, Cas::ManifestEntry entry, std::shared_ptr<Cas::CopySource> source);
+    static void eraseEntry(PartStaging & st, const std::string & path);
+    /// Renames `entry`, an element of `st.entries`, in place; `new_path` must not be staged.
+    static void rekeyEntry(PartStaging & st, Cas::ManifestEntry & entry, std::string new_path);
+    static void clearEntries(PartStaging & st);
+    /// Records each of `files` removed when the part's committed base may hold it, after a staged entry left that path.
+    /// Reads the base manifest once.
+    void markVacatedInBase(const ContentAddressedMetadataStorage::Route & r, PartStaging & st, const std::vector<std::string> & files);
+    static std::shared_ptr<Cas::CopySource> copySourceOf(const PartStaging & st, const std::string & path);
+    /// The refs of `st`'s pending uploads, collected once per publication.
+    using PendingRefs = std::unordered_set<Cas::BlobRef, Cas::BlobRefHash>;
+    /// Confirms each distinct committed source of `st`'s adopted entries, skipping entries whose ref is in
+    /// `blob_refs_with_upload_requests`. Runs after the precommit of `st.build` is durable and before its promote; on a refusal it
+    /// abandons the build and throws `NO_REPLICA_HAS_PART`, and on a failed read it abandons the build and rethrows.
+    void confirmCopySources(const Cas::RootNamespace & ns, const std::string & ref, PartStaging & st, const PendingRefs & blob_refs_with_upload_requests);
+    /// After this transaction renamed `from` to `to`, points the borrow of `from` at `to`, when the rename moved the
+    /// manifest the borrow read and `to` still commits the manifest the rename produced. Any other borrow keeps its
+    /// source, and its confirmation refuses it.
+    void retargetCopySource(const Cas::PartRefKey & from, const Cas::PartRefKey & to, const Cas::RefRename & renamed);
+
     /// Returns (and, when necessary, creates) the staging state for a routed namespace/ref.
     PartStaging & stagingFor(const ContentAddressedMetadataStorage::Route & r);
     /// Finds existing staging state without creating an entry; returns nullptr when untouched.
     PartStaging * findStaging(const ContentAddressedMetadataStorage::Route & r);
+    /// A whole-part removal supersedes what this transaction staged for the same ref: files written,
+    /// per-file removal marks and an open build. Without the discard the commit would publish a part the
+    /// caller just removed, or chase a ref that is already dropped.
+    void discardStagingOf(const ContentAddressedMetadataStorage::Route & r);
     /// Finds the staged manifest entry for a routed file without consulting committed storage.
     const Cas::ManifestEntry * findStagedEntry(const ContentAddressedMetadataStorage::Route & r) const;
     /// Returns the pending (staged but not yet uploaded) blob for `ref`, or nullptr when it has
@@ -197,14 +251,16 @@ private:
     /// Parses a disk path and maps a part-file path to its namespace/ref/file route.
     std::optional<ContentAddressedMetadataStorage::Route> routeOf(const std::string & path) const;
 
-    /// Removes local staging files after commit or abort. On a successful commit it also removes
-    /// S3 staging objects; aborted S3 objects are intentionally retained for lease-scoped cleanup.
+    /// Removes the transaction's staging after commit or abort: local files and S3 staging objects
+    /// alike. S3 deletes are best-effort; a lost delete leaves debris for the mount-start sweep.
     void cleanupPendingTempFiles() noexcept;
 
-    /// Uploads through `st.build` only the pending blobs still referenced by `st.entries`. An entry
-    /// removed by `unlinkFile` or `replaceFile` is skipped, but its staging resource is still cleaned
-    /// by `cleanupPendingTempFiles`. Used for both new refs and committed-ref repoints.
-    void uploadPendingBlobs(PartStaging & st);
+    /// Append sources from local or S3 staging only for blob refs still named by the staged entries.
+    void appendStagedBlobUploads(const PartStaging & st, std::vector<Cas::BlobUploadRequest> & blob_upload_requests) const;
+
+    /// Stage the manifest and precommit its blob refs before confirming copied files and uploading payloads.
+    Cas::ManifestId precommitAndUpload(const Cas::RootNamespace & ns, const std::string & ref, PartStaging & st,
+                                       const PendingRefs & blob_refs_with_upload_requests, const std::vector<Cas::BlobUploadRequest> & blob_upload_requests);
 
     /// Adopts a manifest entry into another part while preserving its storage state. For a pending
     /// blob, `copy_pending` controls whether the staging record is copied (hardlink semantics) or
@@ -244,11 +300,15 @@ namespace DB::Cas
 /// Part files that must NOT be inlined into the tree: per-column data (`.bin`) and marks (`.mrk*`/
 /// `.cmrk*`) — inlining them would force a full-part fetch and destroy column-read selectivity — plus
 /// `primary.idx`, which can be large (a size-threshold inlining of small primary.idx is a follow-up).
-/// Everything else (the small eager metadata files) is an inline candidate, subject to INLINE_CAP.
+/// Other files are inline candidates, subject to the per-entry and total manifest byte limits.
 bool partFileMustStayBlob(std::string_view file_name);
 
+/// Opens a locally staged blob payload of `payload_size` bytes for upload, with a read buffer no larger
+/// than the payload.
+std::unique_ptr<ReadBuffer> openLocalStagedBlobPayload(const std::string & path, uint64_t payload_size);
+
 /// Test-only fault-injection seams for the intra-part blob-upload fan-out. Inert in production
-/// (`ContentAddressedTransaction::uploadPendingBlobs` passes `nullptr`).
+/// (`ContentAddressedTransaction::precommitAndUpload` passes `nullptr`).
 struct BlobUploadFanoutHooksForTest
 {
     /// Invoked ONCE per DISPATCHED task, on the calling (dispatch) thread, immediately before the task
@@ -396,10 +456,7 @@ private:
     std::function<void()> check_fence_before_finalize;
 };
 
-/// Write buffer for bytes that live INSIDE pool metadata (a small inline part file staged into the
-/// manifest tree, or a verbatim namespace file PUT on finalize). Accumulates in memory (the bytes are
-/// tiny) and hands them to the callback at finalize; the callback decides where they go and whether
-/// they are durable immediately (verbatim) or at commit (staged into the part's manifest entries).
+/// Accumulates a verbatim namespace or mountpoint file for the write performed at finalize.
 class CaInlineWriteBuffer : public WriteBufferFromFileBase
 {
 public:
@@ -414,8 +471,7 @@ public:
 private:
     /// Appends bytes to the in-memory payload under the base write-buffer contract.
     void nextImpl() override;
-    /// Hands the complete inline payload to the callback; the callback decides whether it is staged
-    /// in a manifest or written immediately as a verbatim file.
+    /// Passes the complete verbatim payload to the callback.
     void finalizeImpl() override;
 
     OnInlined on_inlined;

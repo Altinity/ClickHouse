@@ -7,11 +7,13 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequests.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRetry.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasWriteResult.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Tools/CasToolDeadline.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasFence.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasInMemoryBackend.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasThrottlingBackend.h>
 #include "cas_test_helpers.h"
 #include <Common/ProfileEvents.h>
+#include <Common/thread_local_rng.h>
 #include <Common/RemoteHostFilter.h>
 
 #include <IO/ReadHelpers.h>
@@ -34,6 +36,7 @@
 
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <functional>
@@ -50,9 +53,11 @@ namespace DB::ErrorCodes
 {
 extern const int ABORTED;
 extern const int BAD_ARGUMENTS;
+extern const int CANNOT_ALLOCATE_MEMORY;
 extern const int CAS_DELETE_MARKER;
 extern const int CORRUPTED_DATA;
 extern const int LOGICAL_ERROR;
+extern const int MEMORY_LIMIT_EXCEEDED;
 extern const int S3_ERROR;
 extern const int NETWORK_ERROR;
 }
@@ -72,15 +77,20 @@ using DB::Cas::tests::FakeClock;
 using DB::Cas::tests::expectBytes;
 using DB::Cas::tests::expectThrowsCode;
 using DB::Cas::tests::expectThrowsCodeWithMessage;
+using DB::Cas::tests::JournalVerb;
+using DB::Cas::tests::messageOf;
 
 namespace
 {
+
+/// The window of the request plane every engine test runs on, and the one it binds a policy with.
+constexpr uint64_t kEngineTestWindowMs = 90'000;
 
 /// Every engine test drives `CasRequests` on an injected clock, so a ninety-second policy is exercised
 /// in no wall-clock time and the retry schedule itself becomes an assertion.
 CasRequests makeRequests(BackendPtr backend, FakeClock & clock, Fence fence = Fence::open())
 {
-    return CasRequests(std::move(backend), std::move(fence), clock.nowFn(), clock.sleepFn());
+    return CasRequests(std::move(backend), std::move(fence), clock.nowFn(), clock.sleepFn(), nullptr, kEngineTestWindowMs);
 }
 
 }
@@ -106,8 +116,36 @@ TEST(CASIncarnation, GrammarRefusesTheNineWays)
     EXPECT_FALSE(isIncarnationValue(Dialect::Emulated, ""));
 }
 
+TEST(CASRetry, TheConflictPauseGrowsToItsCeilingWithUpToAQuarterOfJitter)
+{
+    thread_local_rng.seed(2026);   /// a fixed sequence, so the spread checks below cannot fail on an unlucky draw
+    EXPECT_EQ(Retry::conflictBackoff(1), 0u) << "the first loss is retried at once";
+    const std::vector<uint64_t> bases{0, 40, 80, 120, 160, 400, 720, 750, 750, 750};
+    const std::vector<uint32_t> losses{1, 2, 3, 4, 5, 11, 19, 20, 21, 100};
+    for (size_t step = 1; step < losses.size(); ++step)
+    {
+        const uint32_t loss = losses[step];
+        const uint64_t base = bases[step];
+        uint64_t low = std::numeric_limits<uint64_t>::max();
+        uint64_t high = 0;
+        for (int i = 0; i < 1000; ++i)
+        {
+            const uint64_t pause = Retry::conflictBackoff(loss);
+            ASSERT_GE(pause, base) << "loss " << loss;
+            ASSERT_LE(pause, base + base / 4) << "loss " << loss;
+            low = std::min(low, pause);
+            high = std::max(high, pause);
+        }
+        /// The bounds alone cannot tell jitter from a constant, so the spread is asserted too.
+        EXPECT_LT(low, base + base / 16) << "loss " << loss;
+        EXPECT_GT(high, base + base * 3 / 16) << "loss " << loss;
+    }
+    EXPECT_LE(Retry::conflictBackoff(std::numeric_limits<uint32_t>::max()), 750u + 750u / 4) << "the ceiling holds for any count";
+}
+
 TEST(CASRetry, BackoffIsFullJitterUnderTheCap)
 {
+    thread_local_rng.seed(2026);   /// a fixed sequence, so the spread checks below cannot fail on an unlucky draw
     for (uint32_t attempt = 1; attempt <= 12; ++attempt)
     {
         const uint64_t ceiling = std::min<uint64_t>(5000, 200ull << (attempt - 1));
@@ -138,42 +176,116 @@ TEST(CASRetry, BackoffIsFullJitterUnderTheCap)
 TEST(CASRetry, PoliciesAreShapedAsSpecified)
 {
     const uint64_t now = 1'000'000;
-    EXPECT_EQ(Retry::standard().bind(now).deadline_ms, now + 90'000);
-    EXPECT_FALSE(Retry::standard().bind(now).lease_bound);
+    EXPECT_EQ(Retry::standard().bind(now, kEngineTestWindowMs).deadline_ms, now + 90'000);
+    EXPECT_NE(Retry::standard().bind(now, kEngineTestWindowMs).source, Retry::Bound::Source::Lease);
     EXPECT_FALSE(Retry::standard().single_attempt);
     EXPECT_TRUE(Retry::once().single_attempt);
-    const Retry::Bound lease = Retry::untilLeaseSafe(now + 10'000, 2'000).bind(now);
+    const Retry::Bound lease = Retry::untilLeaseSafe(now + 10'000, 2'000).bind(now, kEngineTestWindowMs);
     EXPECT_EQ(lease.deadline_ms, now + 8'000);
-    EXPECT_TRUE(lease.lease_bound);
-    EXPECT_EQ(Retry::within(1'000).bind(now).deadline_ms, now + 1'000);
+    EXPECT_EQ(lease.source, Retry::Bound::Source::Lease);
+    EXPECT_EQ(Retry::within(1'000).bind(now, kEngineTestWindowMs).deadline_ms, now + 1'000);
 }
 
-/// A frozen policy is ONE absolute deadline: time passing does not buy a later one, freezing again
-/// cannot extend it, and the lease bound still wins when it is the smaller of the two -- which is what
-/// keeps `GaveUp::Source` able to say which bound refused.
-TEST(CASRetry, AFrozenPolicyIsOneDeadlineAndTheLeaseStillWins)
+/// A cap later than the request's own window leaves the window.
+TEST(CASRetry, AnOutsideCapLaterThanTheWindowLeavesTheWindow)
+{
+    const uint64_t now = 1'000'000;
+    EXPECT_EQ(Retry::standard().cappedAt(now + 3'600'000).bind(now, kEngineTestWindowMs).deadline_ms, now + 90'000);
+    EXPECT_EQ(Retry::within(5'000).cappedAt(now + 60'000).bind(now, kEngineTestWindowMs).deadline_ms, now + 5'000);
+}
+
+/// An earlier cap or an earlier lease bound wins, and the lease bound still says so when it is the one that won.
+TEST(CASRetry, AnEarlierOutsideCapAndAnEarlierLeaseBothWin)
+{
+    const uint64_t now = 1'000'000;
+    const Retry::Bound capped = Retry::standard().cappedAt(now + 10'000).bind(now, kEngineTestWindowMs);
+    EXPECT_EQ(capped.deadline_ms, now + 10'000);
+    EXPECT_NE(capped.source, Retry::Bound::Source::Lease);
+
+    Retry both = Retry::untilLeaseSafe(now + 10'000, 2'000).cappedAt(now + 20'000);
+    EXPECT_EQ(both.bind(now, kEngineTestWindowMs).deadline_ms, now + 8'000);
+    EXPECT_EQ(both.bind(now, kEngineTestWindowMs).source, Retry::Bound::Source::Lease);
+
+    both = Retry::untilLeaseSafe(now + 10'000, 2'000).cappedAt(now + 3'000);
+    EXPECT_EQ(both.bind(now, kEngineTestWindowMs).deadline_ms, now + 3'000);
+    EXPECT_NE(both.bind(now, kEngineTestWindowMs).source, Retry::Bound::Source::Lease);
+
+    EXPECT_EQ(Retry::standard().cappedAt(now + 20'000).cappedAt(now + 5'000).bind(now, kEngineTestWindowMs).deadline_ms, now + 5'000);
+    EXPECT_EQ(Retry::standard().cappedAt(now + 60'000).bind(now + 50'000, kEngineTestWindowMs).deadline_ms, now + 60'000);
+    EXPECT_EQ(Retry::standard().cappedAt(now + 5'000).cappedAt(now + 20'000).bind(now, kEngineTestWindowMs).deadline_ms, now + 5'000);
+}
+
+/// A bound names the bound that set its deadline; a tie goes to the request window, then to the outside cap.
+TEST(CASRetry, BindNamesTheExactSourceOfItsDeadline)
+{
+    using Source = Retry::Bound::Source;
+    const uint64_t now = 1'000'000;
+    EXPECT_EQ(Retry::standard().bind(now, kEngineTestWindowMs).source, Source::RequestWindow);
+    EXPECT_EQ(Retry::standard().cappedAt(now + 10'000).bind(now, kEngineTestWindowMs).source, Source::OutsideCap);
+    EXPECT_EQ(Retry::untilLeaseSafe(now + 10'000, 2'000).bind(now, kEngineTestWindowMs).source, Source::Lease);
+
+    const Retry::Bound all_equal
+        = Retry::untilLeaseSafe(now + 92'000, 2'000).cappedAt(now + 90'000).bind(now, kEngineTestWindowMs);
+    EXPECT_EQ(all_equal.deadline_ms, now + 90'000);
+    EXPECT_EQ(all_equal.source, Source::RequestWindow);
+
+    const Retry::Bound cap_equals_lease
+        = Retry::untilLeaseSafe(now + 12'000, 2'000).cappedAt(now + 10'000).bind(now, kEngineTestWindowMs);
+    EXPECT_EQ(cap_equals_lease.deadline_ms, now + 10'000);
+    EXPECT_EQ(cap_equals_lease.source, Source::OutsideCap);
+}
+
+TEST(CASRetry, BindSaturatesWhenTheWindowOverflows)
+{
+    const uint64_t now = std::numeric_limits<uint64_t>::max() - 10;
+    EXPECT_EQ(Retry::within(1'000).bind(now, kEngineTestWindowMs).deadline_ms, std::numeric_limits<uint64_t>::max());
+}
+
+/// The tool's preflight checks the bound the engine will apply, so a plane window too short for one attempt
+/// is the tool's timeout even when the tool's own deadline is far away.
+TEST(CASRequests, ToolDeadlinePreflightChecksTheWindowNotOnlyTheCap)
 {
     FakeClock clock;
     auto backend = std::make_shared<InMemoryBackend>();
-    auto requests = makeRequests(backend, clock);
+    CasRequests requests(backend, Fence::open(), clock.nowFn(), clock.sleepFn(), nullptr, 1'000);
+    requests.setAttemptReservationForTest(5'000);
+    const ToolDeadline deadline(requests, std::chrono::hours(1), "tool", "raise --timeout");
+    auto op = requests.admit();
+    EXPECT_THROW(deadline.bound(op, "phase"), DB::Exception);
+}
+
+/// A policy that names no window takes the window of the plane it runs on; one that names its own keeps it.
+TEST(CASRequests, StandardPolicyUsesThePlaneRequestWindow)
+{
+    constexpr uint64_t plane_window_ms = 7'000;
+    FakeClock clock;
+    auto throttled = std::make_shared<ThrottlingBackend>(
+        std::make_shared<InMemoryBackend>(), ThrottlingBackend::Mode::EveryNth, 1, 429);
+    CasRequests requests(throttled, Fence::open(), clock.nowFn(), clock.sleepFn(), nullptr, plane_window_ms);
     auto op = requests.admit();
 
-    const uint64_t start = clock.now;
-    const Retry frozen = op.freeze(Retry::standard());
-    ASSERT_TRUE(frozen.policy_deadline_ms.has_value());
-    EXPECT_EQ(frozen.bind(start).deadline_ms, start + 90'000);
-    EXPECT_EQ(frozen.bind(start + 50'000).deadline_ms, start + 90'000);
-    EXPECT_FALSE(frozen.bind(start + 50'000).lease_bound);
-    /// The single-attempt view of a frozen policy keeps the deadline rather than starting a window.
-    EXPECT_EQ(frozen.asSingleAttempt().policy_deadline_ms, frozen.policy_deadline_ms);
-    EXPECT_TRUE(frozen.asSingleAttempt().single_attempt);
+    const auto elapsedUntilGiveUp = [&](const Retry & policy)
+    {
+        const uint64_t start = clock.now;
+        const WriteResult result = op.create("k", "v", policy);
+        EXPECT_TRUE(std::holds_alternative<GaveUp>(result));
+        return clock.now - start;
+    };
 
-    clock.now += 50'000;
-    EXPECT_EQ(op.freeze(frozen).policy_deadline_ms, frozen.policy_deadline_ms);
+    const uint64_t standard_ms = elapsedUntilGiveUp(Retry::standard());
+    EXPECT_LE(standard_ms, plane_window_ms);
+    EXPECT_GE(standard_ms, plane_window_ms - 5'000);
 
-    const Retry::Bound leashed = op.freeze(Retry::untilLeaseSafe(start + 10'000, 2'000)).bind(clock.now);
-    EXPECT_EQ(leashed.deadline_ms, start + 8'000);
-    EXPECT_TRUE(leashed.lease_bound);
+    const uint64_t lease_ms = elapsedUntilGiveUp(Retry::untilLeaseSafe(clock.now + 1'000'000, 2'000));
+    EXPECT_LE(lease_ms, plane_window_ms) << "the plane window is the tighter bound";
+    EXPECT_GE(lease_ms, plane_window_ms - 5'000);
+
+    EXPECT_LE(elapsedUntilGiveUp(Retry::within(1'000)), 1'000u) << "an explicit window is kept";
+
+    const WriteResult once = op.create("k", "v", Retry::once());
+    const auto * gave_up = std::get_if<GaveUp>(&once);
+    ASSERT_NE(gave_up, nullptr);
+    EXPECT_EQ(gave_up->attempts_sent, 1u);
 }
 
 /// Freezing belongs to a loop. A single verb still gets a full window from where it is called, however
@@ -205,7 +317,7 @@ TEST(CASWriteResult, OrThrowMapsEveryAlternative)
     const Etag landed = std::get<Committed>(committed).etag;
     const auto returned = orThrow(std::move(committed), "create");
     ASSERT_TRUE(returned.has_value());
-    EXPECT_EQ(*returned, landed);
+    EXPECT_EQ(tokenText(*returned), tokenText(landed));
     EXPECT_FALSE(orThrow(WriteResult{Declined{ProvenAbsent{}}}, "declined").has_value());
 
     expectThrowsCode(DB::ErrorCodes::ABORTED, [&] { orThrow(WriteResult{Conflict{ProvenAbsent{}}}, "t"); });
@@ -223,6 +335,241 @@ TEST(CASWriteResult, OrThrowMapsEveryAlternative)
         .sent_any = false, .last_seen = NotObserved{}};
     for (const GaveUp & gave_up : {deadline, unresolved, fence_lost})
         expectThrowsCode(DB::ErrorCodes::NETWORK_ERROR, [&] { orThrow(WriteResult{gave_up}, "t"); });
+
+    GaveUp unsent_unresolved = unresolved;
+    unsent_unresolved.sent_any = false;
+    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::NETWORK_ERROR, "no write was sent",
+        [&] { orThrow(WriteResult{unsent_unresolved}, "t"); });
+    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::NETWORK_ERROR, "the write is unresolved (sent",
+        [&] { orThrow(WriteResult{unresolved}, "t"); });
+}
+
+TEST(CASRequests, GaveUpAttemptsThrowsRetryLaterWithTheDecisionCount)
+{
+    const GaveUp capped{
+        .why = GaveUp::Why::Attempts, .deadline_source = GaveUp::Source::Policy,
+        .sent_any = true, .last_seen = NotObserved{}};
+    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::NETWORK_ERROR, "did not converge after 100 decisions",
+        [&] { orThrow(WriteResult{capped}, "t"); });
+}
+
+TEST(CASRequests, ThrowDidNotConvergeNamesItsUnit)
+{
+    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::NETWORK_ERROR, "casUpdate: did not converge after 7 submissions",
+        [&] { throwDidNotConverge("casUpdate", 7, "submissions"); });
+}
+
+TEST(CASRequests, PauseBeforeRedecideSleepsWithTheSmallestValidWindow)
+{
+    FakeClock clock;
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto requests = makeRequests(backend, clock);
+    auto op = requests.admit();
+    const GaveUp unresolved{
+        .why = GaveUp::Why::Unresolved, .deadline_source = GaveUp::Source::Policy,
+        .sent_any = true, .last_seen = NotObserved{}};
+    /// Two envelopes plus 1 ms is the smallest window a write accepts; a 2 ms pause must not need more.
+    const Retry policy = Retry::within(2 * requests.attemptReservationMs() + 1);
+
+    EXPECT_FALSE(op.pauseAfterUnresolvedWrite(2, unresolved, policy).has_value());
+    ASSERT_EQ(clock.sleeps.size(), 1u);
+    EXPECT_EQ(clock.sleeps.front(), 2u);
+}
+
+namespace
+{
+
+GaveUp unresolvedAfterOneSend()
+{
+    return GaveUp{.why = GaveUp::Why::Unresolved, .deadline_source = GaveUp::Source::Policy,
+                  .sent_any = true, .last_seen = NotObserved{}, .attempts_sent = 1};
+}
+
+/// The give-up `pauseAfterUnresolvedWrite` returned for a 2 ms pause, which must not have slept.
+GaveUp refusedPause(CasOperation & op, FakeClock & clock, const Retry & policy)
+{
+    const std::optional<WriteResult> given_up = op.pauseAfterUnresolvedWrite(2, unresolvedAfterOneSend(), policy);
+    EXPECT_TRUE(clock.sleeps.empty());
+    if (!given_up || !std::holds_alternative<GaveUp>(*given_up))
+    {
+        ADD_FAILURE() << "the pause was not refused";
+        return unresolvedAfterOneSend();
+    }
+    return std::get<GaveUp>(*given_up);
+}
+
+}
+
+TEST(CASRequests, PauseBeforeRedecideRefusesAPauseThatEndsAfterTheOutsideCap)
+{
+    FakeClock clock;
+    auto requests = makeRequests(std::make_shared<InMemoryBackend>(), clock);
+    auto op = requests.admit();
+
+    const GaveUp gave_up = refusedPause(op, clock, Retry::standard().cappedAt(clock.now + 1));
+    EXPECT_EQ(gave_up.why, GaveUp::Why::Deadline);
+    EXPECT_EQ(gave_up.deadline_source, GaveUp::Source::Policy);
+    EXPECT_EQ(gave_up.attempts_sent, 1u);
+}
+
+TEST(CASRequests, PauseBeforeRedecideRefusesAPauseThatEndsAfterTheExplicitLease)
+{
+    FakeClock clock;
+    auto requests = makeRequests(std::make_shared<InMemoryBackend>(), clock);
+    auto op = requests.admit();
+
+    const GaveUp gave_up = refusedPause(op, clock, Retry::untilLeaseSafe(clock.now + 1, /*margin=*/0));
+    EXPECT_EQ(gave_up.why, GaveUp::Why::Deadline);
+    EXPECT_EQ(gave_up.deadline_source, GaveUp::Source::Lease);
+}
+
+/// A lost fence names the bound a request would be given now, as every request does: the lease only
+/// when it ends before the window.
+TEST(CASRequests, PauseBeforeRedecideRefusesAfterAFenceLossAndNamesTheBoundARequestWouldGet)
+{
+    FakeClock clock;
+    Fence lost{
+        [] { return uint64_t(1); },
+        [](uint64_t, uint64_t) { return Fence::Admit::LostOrRearmed; },
+        [](uint64_t) {}};
+    auto requests = makeRequests(std::make_shared<InMemoryBackend>(), clock, lost);
+    auto op = requests.admit();
+
+    const GaveUp under_window = refusedPause(op, clock, Retry::standard());
+    EXPECT_EQ(under_window.why, GaveUp::Why::FenceLost);
+    EXPECT_EQ(under_window.deadline_source, GaveUp::Source::Policy);
+
+    const GaveUp under_near_lease = refusedPause(op, clock, Retry::untilLeaseSafe(clock.now + 1'000, /*margin=*/0));
+    EXPECT_EQ(under_near_lease.why, GaveUp::Why::FenceLost);
+    EXPECT_EQ(under_near_lease.deadline_source, GaveUp::Source::Lease);
+
+    const GaveUp under_far_lease = refusedPause(op, clock, Retry::untilLeaseSafe(clock.now + 10 * kEngineTestWindowMs, /*margin=*/0));
+    EXPECT_EQ(under_far_lease.why, GaveUp::Why::FenceLost);
+    EXPECT_EQ(under_far_lease.deadline_source, GaveUp::Source::Policy);
+}
+
+/// The mount lease has less time left than the pause: the call ends unslept and names the lease. A
+/// shorter pause still sleeps.
+TEST(CASRequests, PauseBeforeRedecideRefusesAPauseLongerThanTheMountLeaseLeft)
+{
+    FakeClock clock;
+    const uint64_t lease_left_ms = 1'000;
+    Fence short_lease{
+        [] { return uint64_t{0}; },
+        [&](uint64_t, uint64_t needed_ms) { return needed_ms >= lease_left_ms ? Fence::Admit::NoBudget : Fence::Admit::Ok; },
+        [](uint64_t) {}};
+    auto requests = makeRequests(std::make_shared<InMemoryBackend>(), clock, short_lease);
+    auto op = requests.admit();
+
+    const std::optional<WriteResult> given_up = op.pauseAfterUnresolvedWrite(lease_left_ms, unresolvedAfterOneSend(), Retry::standard());
+    EXPECT_TRUE(clock.sleeps.empty());
+    ASSERT_TRUE(given_up.has_value());
+    const auto * gave_up = std::get_if<GaveUp>(&*given_up);
+    ASSERT_NE(gave_up, nullptr);
+    EXPECT_EQ(gave_up->why, GaveUp::Why::Deadline);
+    EXPECT_EQ(gave_up->deadline_source, GaveUp::Source::Lease);
+    EXPECT_EQ(gave_up->attempts_sent, 1u);
+
+    EXPECT_FALSE(op.pauseAfterUnresolvedWrite(lease_left_ms - 1, unresolvedAfterOneSend(), Retry::standard()).has_value());
+    EXPECT_EQ(clock.sleeps, std::vector<uint64_t>{lease_left_ms - 1});
+}
+
+/// A pause that fits exactly ends on the limit, and the call ends there instead of deciding again.
+TEST(CASRequests, PauseBeforeRedecideEndingOnTheOutsideCapEndsTheCall)
+{
+    FakeClock clock;
+    auto requests = makeRequests(std::make_shared<InMemoryBackend>(), clock);
+    auto op = requests.admit();
+
+    const std::optional<WriteResult> given_up
+        = op.pauseAfterUnresolvedWrite(50, unresolvedAfterOneSend(), Retry::standard().cappedAt(clock.now + 50));
+    EXPECT_EQ(clock.sleeps.size(), 1u);
+    ASSERT_TRUE(given_up.has_value());
+    const auto * gave_up = std::get_if<GaveUp>(&*given_up);
+    ASSERT_NE(gave_up, nullptr);
+    EXPECT_EQ(gave_up->why, GaveUp::Why::Deadline);
+    EXPECT_EQ(gave_up->deadline_source, GaveUp::Source::Policy);
+}
+
+TEST(CASRequests, PauseBeforeRedecideEndingOnTheExplicitLeaseEndsTheCall)
+{
+    FakeClock clock;
+    auto requests = makeRequests(std::make_shared<InMemoryBackend>(), clock);
+    auto op = requests.admit();
+
+    const std::optional<WriteResult> given_up
+        = op.pauseAfterUnresolvedWrite(50, unresolvedAfterOneSend(), Retry::untilLeaseSafe(clock.now + 50, /*margin=*/0));
+    EXPECT_EQ(clock.sleeps.size(), 1u);
+    ASSERT_TRUE(given_up.has_value());
+    const auto * gave_up = std::get_if<GaveUp>(&*given_up);
+    ASSERT_NE(gave_up, nullptr);
+    EXPECT_EQ(gave_up->why, GaveUp::Why::Deadline);
+    EXPECT_EQ(gave_up->deadline_source, GaveUp::Source::Lease);
+}
+
+namespace
+{
+
+/// Two lost races, the first retried at once, then a pause that sleeps 10 s past what it asked for. `policy_ending_at` builds the
+/// policy from the instant the room for one write and one conflict pause ends. Returns the result and
+/// how many times `decide` ran.
+std::pair<WriteResult, int> raceThenOversleep(const std::function<Retry(uint64_t)> & policy_ending_at)
+{
+    FakeClock clock;
+    auto backend = std::make_shared<CountingBackend>();
+    auto requests = makeRequests(backend, clock);
+    auto rival_requests = makeRequests(backend, clock);
+    auto rival = rival_requests.admit();
+    requests.setSleepFnForTest([&](uint64_t ms) { clock.sleepFn()(ms + 10'000); });
+    /// The rival wins the first two races: the first is retried at once, the second pauses.
+    int staged = 0;
+    bool staging = false;
+    backend->onBeforeWrite("k", [&]
+    {
+        if (staging || staged >= 2)
+            return;
+        staging = true;
+        if (const auto current = rival.read("k", Retry::once()))
+            orThrow(rival.replace("k", "theirs again", current->etag, Retry::once()), "rival");
+        else
+            orThrow(rival.create("k", "theirs", Retry::once()), "rival");
+        ++staged;
+        staging = false;
+    });
+
+    int decisions = 0;
+    auto op = requests.admit();
+    const Retry policy = policy_ending_at(clock.now + 2 * requests.attemptReservationMs() + 1'000);
+    WriteResult result = op.readModifyWrite("k",
+        [&](const std::optional<Object> &) -> std::optional<String>
+        {
+            ++decisions;
+            return String("mine");
+        },
+        policy);
+    return {std::move(result), decisions};
+}
+
+}
+
+TEST(CASRequests, ReadModifyWriteWakingPastTheOutsideCapRunsNoSecondDecide)
+{
+    const auto [result, decisions] = raceThenOversleep([](uint64_t end) { return Retry::standard().cappedAt(end); });
+    EXPECT_EQ(decisions, 2);
+    const auto * gave_up = std::get_if<GaveUp>(&result);
+    ASSERT_NE(gave_up, nullptr);
+    EXPECT_EQ(gave_up->why, GaveUp::Why::Deadline);
+    EXPECT_EQ(gave_up->deadline_source, GaveUp::Source::Policy);
+}
+
+TEST(CASRequests, ReadModifyWriteWakingPastTheExplicitLeaseRunsNoSecondDecide)
+{
+    const auto [result, decisions] = raceThenOversleep([](uint64_t end) { return Retry::untilLeaseSafe(end, /*margin=*/0); });
+    EXPECT_EQ(decisions, 2);
+    const auto * gave_up = std::get_if<GaveUp>(&result);
+    ASSERT_NE(gave_up, nullptr);
+    EXPECT_EQ(gave_up->why, GaveUp::Why::Deadline);
+    EXPECT_EQ(gave_up->deadline_source, GaveUp::Source::Lease);
 }
 
 TEST(CASFence, OpenFenceAdmitsEverythingAndNeverMoves)
@@ -249,17 +596,17 @@ TEST(CASBackendPrimitives, InMemoryWriteReadRemoveRoundTripThroughOneOperation)
     const std::optional<Object> r = op.read("k", Retry::once());
     ASSERT_TRUE(r);
     EXPECT_EQ(r->bytes, "v1");
-    EXPECT_EQ(r->etag, *w1);
+    EXPECT_EQ(tokenText(r->etag), tokenText(*w1));
 
     const std::optional<Meta> h = op.head("k", Retry::once());
     ASSERT_TRUE(h);
     EXPECT_EQ(h->size, 2u);
-    EXPECT_EQ(h->etag, *w1);
+    EXPECT_EQ(tokenText(h->etag), tokenText(*w1));
 
     EXPECT_TRUE(std::holds_alternative<Conflict>(op.create("k", "v2", Retry::once())));   /// must be absent
     const std::optional<Etag> w3 = orThrow(op.replace("k", "v2", *w1, Retry::once()), "replace");
     ASSERT_TRUE(w3);
-    EXPECT_NE(*w3, *w1);                                  /// incarnations never repeat
+    EXPECT_NE(tokenText(*w3), tokenText(*w1));                                  /// incarnations never repeat
 
     EXPECT_EQ(op.remove("k", *w1, Retry::once()), Removal::Mismatch);
     EXPECT_EQ(op.remove("k", *w3, Retry::once()), Removal::Removed);
@@ -284,7 +631,7 @@ TEST(CASBackendPrimitives, ListSurfacesTheIncarnationAndPaginates)
     EXPECT_EQ(page.keys[0].key, "p/a");
     EXPECT_EQ(page.keys[0].size, 10u);
     ASSERT_TRUE(page.keys[0].etag.has_value());
-    EXPECT_EQ(*page.keys[0].etag, *a);
+    EXPECT_EQ(tokenText(*page.keys[0].etag), tokenText(*a));
     EXPECT_TRUE(page.next_cursor.empty());
 
     const ListPage first = op.list("p/", "", 1, Retry::once());
@@ -594,20 +941,65 @@ TEST(CASRetry, BindSaturatesAndLeavesAnEqualLeaseOffTheLeaseSource)
 {
     constexpr uint64_t largest = std::numeric_limits<uint64_t>::max();
     /// A window one short of the whole range, so any `now` above 1 overflows a naive addition.
-    EXPECT_EQ(Retry::within(largest - 1).bind(2).deadline_ms, largest);
-    EXPECT_EQ(Retry::within(largest - 1).bind(1).deadline_ms, largest);
-    EXPECT_FALSE(Retry::within(largest - 1).bind(2).lease_bound);
+    EXPECT_EQ(Retry::within(largest - 1).bind(2, kEngineTestWindowMs).deadline_ms, largest);
+    EXPECT_EQ(Retry::within(largest - 1).bind(1, kEngineTestWindowMs).deadline_ms, largest);
+    EXPECT_NE(Retry::within(largest - 1).bind(2, kEngineTestWindowMs).source, Retry::Bound::Source::Lease);
 
     const uint64_t now = 1'000'000;
     /// The lease bound lands exactly on the policy deadline. The lease is taken only when it is
     /// STRICTLY smaller, so the tie belongs to the policy and `GaveUp` will not name the lease.
-    const Retry::Bound tie = Retry::untilLeaseSafe(now + 92'000, 2'000).bind(now);
+    const Retry::Bound tie = Retry::untilLeaseSafe(now + 92'000, 2'000).bind(now, kEngineTestWindowMs);
     EXPECT_EQ(tie.deadline_ms, now + 90'000);
-    EXPECT_FALSE(tie.lease_bound);
+    EXPECT_NE(tie.source, Retry::Bound::Source::Lease);
 
-    const Retry::Bound lease = Retry::untilLeaseSafe(now + 91'999, 2'000).bind(now);
+    const Retry::Bound lease = Retry::untilLeaseSafe(now + 91'999, 2'000).bind(now, kEngineTestWindowMs);
     EXPECT_EQ(lease.deadline_ms, now + 89'999);
-    EXPECT_TRUE(lease.lease_bound);
+    EXPECT_EQ(lease.source, Retry::Bound::Source::Lease);
+}
+
+TEST(CASRetrySpacing, UntilDefinitiveHasNoDeadlineAndSpacesItsAttempts)
+{
+    constexpr uint64_t largest = std::numeric_limits<uint64_t>::max();
+    const Retry policy = Retry::untilDefinitive();
+    EXPECT_FALSE(policy.lease_deadline_ms.has_value());
+    EXPECT_FALSE(policy.single_attempt);
+    EXPECT_EQ(policy.attempt_spacing_ms, std::optional<uint64_t>(1'000));
+    for (const uint64_t now : {uint64_t{0}, uint64_t{1'000'000}, largest - 1, largest})
+    {
+        const Retry::Bound bound = policy.bind(now, kEngineTestWindowMs);
+        EXPECT_EQ(bound.deadline_ms, largest) << "now " << now;
+        EXPECT_NE(bound.source, Retry::Bound::Source::Lease) << "now " << now;
+    }
+    EXPECT_FALSE(Retry::standard().attempt_spacing_ms.has_value());
+    EXPECT_FALSE(Retry::untilLeaseSafe(2'000'000, 2'000).attempt_spacing_ms.has_value());
+}
+
+TEST(CASRetrySpacing, SpacedPauseWaitsOutTheRestOfTheDraw)
+{
+    EXPECT_EQ(Retry::spacedPause(1'000, 5'000, 5'000), 1'000u);
+    EXPECT_EQ(Retry::spacedPause(1'000, 5'000, 5'300), 700u);
+    EXPECT_EQ(Retry::spacedPause(1'000, 5'000, 6'000), 0u);
+    EXPECT_EQ(Retry::spacedPause(1'000, 5'000, 10'000), 0u);
+    EXPECT_EQ(Retry::spacedPause(1'000, 5'000, 4'000), 1'000u);
+}
+
+TEST(CASRetrySpacing, DrawIsWithinAFifthOfTheSpacing)
+{
+    bool low = false;
+    bool high = false;
+    for (int i = 0; i < 2'000; ++i)
+    {
+        const uint64_t draw = Retry::drawSpacing(1'000);
+        ASSERT_GE(draw, 800u);
+        ASSERT_LE(draw, 1'200u);
+        low = low || draw < 850;
+        high = high || draw > 1'150;
+    }
+    /// The bounds alone cannot tell a draw from a constant.
+    EXPECT_TRUE(low);
+    EXPECT_TRUE(high);
+    constexpr uint64_t largest = std::numeric_limits<uint64_t>::max();
+    EXPECT_GE(Retry::drawSpacing(largest), largest - largest / 5) << "the top of the range must not wrap";
 }
 
 TEST(CASRequests, CreateThenReplaceThenRemove)
@@ -621,10 +1013,10 @@ TEST(CASRequests, CreateThenReplaceThenRemove)
     const auto seen = op.read("k", Retry::standard());
     ASSERT_TRUE(seen.has_value());
     EXPECT_EQ(seen->bytes, "v1");
-    EXPECT_EQ(seen->etag, first);
+    EXPECT_EQ(tokenText(seen->etag), tokenText(first));
 
     const Etag second = *orThrow(op.replace("k", "v2", first, Retry::standard()), "replace");
-    EXPECT_NE(second, first);
+    EXPECT_NE(tokenText(second), tokenText(first));
 
     EXPECT_EQ(op.remove("k", first, Retry::standard()), Removal::Mismatch);    /// the incarnation is stale
     EXPECT_EQ(op.remove("k", second, Retry::standard()), Removal::Removed);
@@ -659,7 +1051,7 @@ TEST(CASRequestsDeathTest, KeyBindingThrowsBeforeAnyRequest)
     auto op = requests.admit();
     const Etag of_a = *orThrow(op.create("a", "v", Retry::standard()), "create");
 
-    EXPECT_DEATH({ (void)op.replace("b", "w", of_a, Retry::standard()); }, "");
+    CAS_EXPECT_DEATH({ (void)op.replace("b", "w", of_a, Retry::standard()); }, "");
 }
 #endif
 
@@ -721,6 +1113,155 @@ TEST(CASRequests, AmbiguousCreateThatNeverLandedIsReissued)
     EXPECT_EQ(committed->attempts_sent, 2u);
     EXPECT_EQ(backend->getTotal(), 1u);     /// the resolve proved absence, and only then did a reissue follow
     EXPECT_EQ(clock.sleeps.size(), 1u);
+}
+
+namespace
+{
+Retry neverResendUnresolved()
+{
+    Retry policy = Retry::standard();
+    policy.resend_unresolved = false;
+    return policy;
+}
+}
+
+TEST(CASRequests, AnUnresolvedWriteIsNotResentWhenThePolicyForbidsIt)
+{
+    FakeClock clock;
+    auto backend = std::make_shared<CountingBackend>();
+    backend->injectAmbiguousWrite("k");   /// the attempt's outcome is lost and the store is untouched
+    auto requests = makeRequests(backend, clock);
+    auto op = requests.admit();
+
+    WriteResult result = op.create("k", "v", neverResendUnresolved());
+    const auto * gave_up = std::get_if<GaveUp>(&result);
+    ASSERT_NE(gave_up, nullptr);
+    EXPECT_EQ(gave_up->why, GaveUp::Why::Unresolved);
+    EXPECT_TRUE(gave_up->sent_any);
+    EXPECT_EQ(gave_up->attempts_sent, 1u);
+    EXPECT_EQ(backend->writeCount("k"), 1u);
+    EXPECT_EQ(backend->getTotal(), 1u);   /// the resolve read still runs: it is what proves nothing landed
+    EXPECT_TRUE(clock.sleeps.empty());
+}
+
+TEST(CASRequests, AnUnresolvedWriteThatLandedIsStillCommittedByTheReadWhenThePolicyForbidsResending)
+{
+    FakeClock clock;
+    auto backend = std::make_shared<CountingBackend>();
+    backend->injectAmbiguousLandedWrite("k");
+    auto requests = makeRequests(backend, clock);
+    auto op = requests.admit();
+
+    WriteResult result = op.create("k", "v", neverResendUnresolved());
+    const auto * committed = std::get_if<Committed>(&result);
+    ASSERT_NE(committed, nullptr);
+    EXPECT_TRUE(committed->resolved_by_read);
+    EXPECT_EQ(committed->attempts_sent, 1u);
+    EXPECT_EQ(backend->writeCount("k"), 1u);
+}
+
+namespace
+{
+
+/// Each guarded write takes `write_ms` on the injected clock and, while `failing` is positive, throws a
+/// transport timeout after it.
+class SlowFailingWrites final : public CountingBackend
+{
+public:
+    explicit SlowFailingWrites(FakeClock & clock_) : clock(clock_) {}
+
+    std::expected<String, Backend::RawConflict> write(const String & key, const String & bytes,
+        const std::optional<String> & expected_value, TransportAccess & access) override
+    {
+        if (expected_value)
+        {
+            clock.now += write_ms;
+            if (failing > 0)
+            {
+                --failing;
+                throw Poco::TimeoutException("injected write timeout");
+            }
+        }
+        return CountingBackend::write(key, bytes, expected_value, access);
+    }
+
+    uint64_t write_ms = 0;
+    int failing = 0;
+
+private:
+    FakeClock & clock;
+};
+
+}
+
+/// Unclear writes are reissued past the standard 90 s window, each a spacing draw after the previous
+/// attempt started, and the read that settles each one is sent at once.
+TEST(CASRequestsSpacing, UnclearWritesAreReissuedPastAnyWindowOneSpacingApart)
+{
+    FakeClock clock;
+    auto backend = std::make_shared<SlowFailingWrites>(clock);
+    auto requests = makeRequests(backend, clock);
+    auto op = requests.admit();
+    const Etag seen = *orThrow(op.create("k", "v1", Retry::standard()), "seed");
+    constexpr int failures = 120;
+    backend->write_ms = 300;
+    backend->failing = failures;
+    const uint64_t gets_before = backend->getTotal();
+    const uint64_t start = clock.now;
+
+    const WriteResult result = op.replace("k", "v2", seen, Retry::untilDefinitive());
+
+    const auto * committed = std::get_if<Committed>(&result);
+    ASSERT_NE(committed, nullptr);
+    EXPECT_EQ(committed->attempts_sent, failures + 1u);
+    EXPECT_GT(clock.now - start, 90'000u);
+    ASSERT_EQ(clock.sleeps.size(), static_cast<size_t>(failures));
+    for (const uint64_t pause : clock.sleeps)
+    {
+        EXPECT_GE(pause, 500u);
+        EXPECT_LE(pause, 900u);
+    }
+    EXPECT_EQ(backend->getTotal() - gets_before, static_cast<uint64_t>(failures)) << "one settling read per unclear attempt";
+}
+
+TEST(CASRequestsSpacing, ReadRetriesAreSpaced)
+{
+    FakeClock clock;
+    auto backend = std::make_shared<CountingBackend>();
+    auto requests = makeRequests(backend, clock);
+    auto op = requests.admit();
+    (void)orThrow(op.create("k", "v", Retry::standard()), "seed");
+    backend->failNextReadWith("k", std::make_exception_ptr(Poco::TimeoutException("injected read failure")));
+    backend->failNextReadWith("k", std::make_exception_ptr(Poco::TimeoutException("injected read failure")));
+
+    const auto object = op.read("k", Retry::untilDefinitive());
+
+    ASSERT_TRUE(object.has_value());
+    ASSERT_EQ(clock.sleeps.size(), 2u);
+    for (const uint64_t pause : clock.sleeps)
+    {
+        EXPECT_GE(pause, 800u);
+        EXPECT_LE(pause, 1'200u);
+    }
+}
+
+/// Golden: a policy without spacing keeps the growing backoff.
+TEST(CASRequestsSpacing, AStandardPolicyKeepsItsGrowingBackoff)
+{
+    FakeClock clock;
+    auto backend = std::make_shared<SlowFailingWrites>(clock);
+    auto requests = makeRequests(backend, clock);
+    auto op = requests.admit();
+    const Etag seen = *orThrow(op.create("k", "v1", Retry::standard()), "seed");
+    backend->failing = 3;
+
+    const WriteResult result = op.replace("k", "v2", seen, Retry::standard());
+
+    ASSERT_TRUE(std::holds_alternative<Committed>(result));
+    ASSERT_EQ(clock.sleeps.size(), 3u);
+    EXPECT_LE(clock.sleeps[0], 200u);
+    EXPECT_LE(clock.sleeps[1], 400u);
+    EXPECT_LE(clock.sleeps[2], 800u);
 }
 
 /// The engine's own attempt number reaches the transport through `TransportAccess::attemptNo()`, for
@@ -836,7 +1377,7 @@ TEST(CASRequests, OnPresenceSettlesARefusedPreconditionWithAHead)
     ASSERT_TRUE(std::holds_alternative<Committed>(result));
     /// A refused precondition needs only to know WHAT is at the key, so this loop never fetches a body.
     EXPECT_EQ(backend->getTotal(), 0u);
-    EXPECT_EQ(backend->headTotal(), 2u);
+    EXPECT_EQ(backend->headTotal(), 2u) << "the base and the read after the pause; the refusal itself is not settled";
     EXPECT_EQ(backend->writeTotal(), 2u);
 }
 
@@ -883,11 +1424,11 @@ TEST(CASRequests, RemoveCurrentReObservesAMismatchAndRefusesUnderOnce)
         orThrow(op.create("k", "v", Retry::standard()), "create");
 
         EXPECT_EQ(op.removeCurrent("k", Retry::standard()), Removal::Removed);
-        /// Another incarnation became current between the observation and the delete: observe again,
-        /// paced like every other reissue, and delete what the second look saw.
+        /// Another incarnation became current between the observation and the delete: a lost race, the first of
+        /// the call, so it observes again at once and deletes what the second look saw.
         EXPECT_EQ(backend->heads, 2u);
         EXPECT_EQ(backend->removes, 2u);
-        EXPECT_EQ(clock.sleeps.size(), 1u);
+        EXPECT_TRUE(clock.sleeps.empty());
     }
     {
         FakeClock clock;
@@ -1262,9 +1803,111 @@ TEST(CASRequests, OnPresenceReportsMetaEvenWhenItHadToFetchTheBody)
     ASSERT_TRUE(rival_etag.has_value());
     const auto * meta_seen = std::get_if<Meta>(&conflict->seen);
     ASSERT_NE(meta_seen, nullptr);
-    EXPECT_EQ(meta_seen->etag, *rival_etag);
+    EXPECT_EQ(tokenText(meta_seen->etag), tokenText(*rival_etag));
     EXPECT_EQ(meta_seen->size, String("theirs").size());
     EXPECT_EQ(backend->getTotal(), 1u);
+}
+
+TEST(CASRequests, AFenceLostDuringThePauseRunsNoSecondDecide)
+{
+    FakeClock clock;
+    auto backend = std::make_shared<CountingBackend>();
+    bool lost = false;
+    Fence fence{
+        [] { return uint64_t(1); },
+        [&](uint64_t, uint64_t) { return lost ? Fence::Admit::LostOrRearmed : Fence::Admit::Ok; },
+        [&](uint64_t) {}};
+    auto requests = makeRequests(backend, clock, fence);
+    auto rival_requests = makeRequests(backend, clock);
+    auto rival = rival_requests.admit();
+    requests.setSleepFnForTest([&](uint64_t ms)
+    {
+        clock.sleepFn()(ms);
+        lost = true;
+    });
+
+    /// The rival wins the first two races: the first is retried at once, the second pauses.
+    int staged = 0;
+    bool staging = false;
+    backend->onBeforeWrite("k", [&]
+    {
+        if (staging || staged >= 2)
+            return;
+        staging = true;
+        if (const auto current = rival.read("k", Retry::once()))
+            orThrow(rival.replace("k", "theirs again", current->etag, Retry::once()), "rival");
+        else
+            orThrow(rival.create("k", "theirs", Retry::once()), "rival");
+        ++staged;
+        staging = false;
+    });
+
+    int decisions = 0;
+    auto op = requests.admit();
+    WriteResult result = op.readModifyWrite("k",
+        [&](const std::optional<Object> &) -> std::optional<String>
+        {
+            ++decisions;
+            return String("mine");
+        },
+        Retry::standard());
+
+    /// The conflicts were informative, so the loop would decide again; the fence moved in the pause after the second.
+    EXPECT_EQ(decisions, 2);
+    const auto * gave_up = std::get_if<GaveUp>(&result);
+    ASSERT_NE(gave_up, nullptr);
+    EXPECT_EQ(gave_up->why, GaveUp::Why::FenceLost);
+}
+
+TEST(CASRequests, AFenceLostDuringThePauseRunsNoSecondDecideOnPresence)
+{
+    FakeClock clock;
+    auto backend = std::make_shared<CountingBackend>();
+    bool lost = false;
+    Fence fence{
+        [] { return uint64_t(1); },
+        [&](uint64_t, uint64_t) { return lost ? Fence::Admit::LostOrRearmed : Fence::Admit::Ok; },
+        [&](uint64_t) {}};
+    auto requests = makeRequests(backend, clock, fence);
+    auto rival_requests = makeRequests(backend, clock);
+    auto rival = rival_requests.admit();
+    requests.setSleepFnForTest([&](uint64_t ms)
+    {
+        clock.sleepFn()(ms);
+        lost = true;
+    });
+
+    /// The rival wins the first two races: the first is retried at once, the second pauses.
+    int staged = 0;
+    bool staging = false;
+    backend->onBeforeWrite("k", [&]
+    {
+        if (staging || staged >= 2)
+            return;
+        staging = true;
+        if (const auto current = rival.read("k", Retry::once()))
+            orThrow(rival.replace("k", "theirs again", current->etag, Retry::once()), "rival");
+        else
+            orThrow(rival.create("k", "theirs", Retry::once()), "rival");
+        ++staged;
+        staging = false;
+    });
+
+    int decisions = 0;
+    auto op = requests.admit();
+    WriteResult result = op.readModifyWriteOnPresence("k",
+        [&](const std::optional<Meta> &) -> std::optional<String>
+        {
+            ++decisions;
+            return String("mine");
+        },
+        Retry::standard());
+
+    /// The conflicts were informative, so the loop would decide again; the fence moved in the pause after the second.
+    EXPECT_EQ(decisions, 2);
+    const auto * gave_up = std::get_if<GaveUp>(&result);
+    ASSERT_NE(gave_up, nullptr);
+    EXPECT_EQ(gave_up->why, GaveUp::Why::FenceLost);
 }
 
 TEST(CASRequests, AmbiguousReplaceWhoseResolveShowsThePreconditionUnchangedIsReissued)
@@ -1289,6 +1932,51 @@ TEST(CASRequests, AmbiguousReplaceWhoseResolveShowsThePreconditionUnchangedIsRei
     EXPECT_EQ(clock.sleeps.size(), 1u);
 }
 
+namespace
+{
+
+/// Quotes the token in every write's answer, as a store may quote an ETag in a write's answer and not in a read's; a
+/// precondition spelled that way reaches the store unquoted.
+class QuotedWriteAnswersBackend : public CountingBackend
+{
+public:
+    std::expected<String, RawConflict> write(const String & key, const String & bytes,
+                                             const std::optional<String> & expected_value, TransportAccess & access) override
+    {
+        std::optional<String> sent = expected_value;
+        if (sent && sent->size() >= 2 && sent->front() == '"' && sent->back() == '"')
+            sent = sent->substr(1, sent->size() - 2);
+        auto answer = CountingBackend::write(key, bytes, sent, access);
+        if (answer)
+            answer = "\"" + *answer + "\"";
+        return answer;
+    }
+};
+
+}
+
+/// The resolve read spells the precondition's version without the quotes of the write's answer: the version is
+/// unchanged, so the write is reissued, not reported as a conflict.
+TEST(CASRequests, AmbiguousReplaceWhoseResolveSpellsThePreconditionUnquotedIsReissued)
+{
+    FakeClock clock;
+    auto backend = std::make_shared<QuotedWriteAnswersBackend>();
+    auto requests = makeRequests(backend, clock);
+    auto op = requests.admit();
+    const Etag seen = *orThrow(op.create("k", "v1", Retry::standard()), "create");
+    ASSERT_NE(tokenText(seen), tokenText(op.head("k", Retry::standard())->etag))
+        << "fixture: the write's answer and the read's spell the token differently";
+    backend->resetCounts();
+
+    backend->failNextWriteWith("k", std::make_exception_ptr(Poco::TimeoutException("the write timed out")));
+    WriteResult result = op.replace("k", "v2", seen, Retry::standard());
+    const auto * committed = std::get_if<Committed>(&result);
+    ASSERT_NE(committed, nullptr) << "the resolve read was taken for another writer's version";
+    EXPECT_EQ(committed->attempts_sent, 2u);
+    EXPECT_EQ(backend->writeTotal(), 2u);
+    EXPECT_EQ(backend->getTotal(), 1u);
+}
+
 TEST(CASRequests, AmbiguousReplaceOfIdenticalBytesIsReissuedNotClaimedByByteEquality)
 {
     /// The key already holds exactly the bytes we are about to write, so byte equality alone can never
@@ -1311,7 +1999,7 @@ TEST(CASRequests, AmbiguousReplaceOfIdenticalBytesIsReissuedNotClaimedByByteEqua
         /// never made; the reissue is what actually put these bytes there under a new incarnation.
         EXPECT_EQ(committed->attempts_sent, 2u);
         EXPECT_FALSE(committed->resolved_by_read);
-        EXPECT_NE(committed->etag, seen);
+        EXPECT_NE(tokenText(committed->etag), tokenText(seen));
         EXPECT_EQ(backend->writeTotal(), 2u);
         EXPECT_EQ(backend->getTotal(), 1u);
         EXPECT_EQ(clock.sleeps.size(), 1u);
@@ -1355,7 +2043,7 @@ TEST(CASRequests, AmbiguousReplaceWhoseResolveShowsAnotherIncarnationIsAConflict
     const auto * occupant = std::get_if<Object>(&conflict->seen);
     ASSERT_NE(occupant, nullptr);
     EXPECT_EQ(occupant->bytes, "theirs");
-    EXPECT_NE(occupant->etag, stale);
+    EXPECT_NE(tokenText(occupant->etag), tokenText(stale));
     EXPECT_EQ(backend->writeTotal(), 1u);
     EXPECT_EQ(backend->getTotal(), 1u);
     /// The count the conflict reports is the count the transport saw, not a constant that happens to
@@ -1523,7 +2211,7 @@ TEST(CASRequests, ReadModifyWriteLosesNoIncrementUnderContentionAndBoundsAHotKey
 
     /// The real clock and the real sleep: two threads share this engine, and a `FakeClock` would be a
     /// data race on both of its fields.
-    CasRequests contended(backend, Fence::open());
+    CasRequests contended(backend, Fence::open(), {}, {}, nullptr, DB::Cas::kDefaultRequestWindowMs);
     {
         auto seed = contended.admit();
         orThrow(seed.create("ctr", "0", Retry::standard()), "create");
@@ -1544,7 +2232,7 @@ TEST(CASRequests, ReadModifyWriteLosesNoIncrementUnderContentionAndBoundsAHotKey
     ASSERT_TRUE(counted.has_value());
     EXPECT_EQ(counted->bytes, "100");   /// every conflict re-decided against what the resolve read saw
 
-    /// A key rewritten under EVERY attempt is bounded by the deadline instead of looping forever.
+    /// A key rewritten under EVERY attempt is bounded by the decision cap instead of looping forever.
     FakeClock clock;
     auto hot = makeRequests(backend, clock);
     auto competitor = makeRequests(backend, clock);
@@ -1564,7 +2252,7 @@ TEST(CASRequests, ReadModifyWriteLosesNoIncrementUnderContentionAndBoundsAHotKey
     WriteResult result = op.readModifyWrite("ctr", increment, Retry::standard());
     const auto * gave_up = std::get_if<GaveUp>(&result);
     ASSERT_NE(gave_up, nullptr);
-    EXPECT_EQ(gave_up->why, GaveUp::Why::Deadline);
+    EXPECT_EQ(gave_up->why, GaveUp::Why::Attempts);
     EXPECT_TRUE(gave_up->sent_any);
     EXPECT_FALSE(clock.sleeps.empty());   /// it paced its retries rather than spinning
 }
@@ -1617,7 +2305,7 @@ DecideOnObject appendX()
 
 }
 
-TEST(CASRequests, CleanConflictsArePacedFlatAndDoNotAdvanceTheReissueCounter)
+TEST(CASRequests, CleanConflictsArePacedByTheirLossCountAndDoNotAdvanceTheReissueCounter)
 {
     FakeClock clock;
     auto backend = std::make_shared<CountingBackend>();
@@ -1632,12 +2320,21 @@ TEST(CASRequests, CleanConflictsArePacedFlatAndDoNotAdvanceTheReissueCounter)
     WriteResult result = op.readModifyWrite("k", appendX(), Retry::standard());
 
     ASSERT_TRUE(std::holds_alternative<Committed>(result));
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRequestConflictPause] - pauses_before, K);
+    /// The first loss is retried at once: no pause is slept or counted for it.
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRequestConflictPause] - pauses_before, K - 1);
     EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRequestReissue] - reissues_before, 0u);
-    ASSERT_EQ(clock.sleeps.size(), static_cast<size_t>(K));
-    for (uint64_t s : clock.sleeps)
-        EXPECT_LE(s, 200u);   /// flat: every pause is one `backoff(1)` draw, whatever the loss count
+    ASSERT_EQ(clock.sleeps.size(), static_cast<size_t>(K - 1));
+    for (size_t i = 0; i < clock.sleeps.size(); ++i)
+        EXPECT_TRUE(DB::Cas::tests::isConflictPause(clock.sleeps[i], static_cast<uint32_t>(i + 2)));
     EXPECT_EQ(backend->writeCount("k"), 1u + K + 1u + K);   /// seed, K refused, K rival moves, the one that landed
+
+    /// A new call starts its own count.
+    clock.sleeps.clear();
+    RaceMaker again(backend, clock, "k", 3, /*ambiguous=*/false);
+    ASSERT_TRUE(std::holds_alternative<Committed>(op.readModifyWrite("k", appendX(), Retry::standard())));
+    ASSERT_EQ(clock.sleeps.size(), 2u);
+    EXPECT_TRUE(DB::Cas::tests::isConflictPause(clock.sleeps[0], 2));
+    EXPECT_TRUE(DB::Cas::tests::isConflictPause(clock.sleeps[1], 3));
 }
 
 TEST(CASRequests, AConflictThatSettledAFaultKeepsTheGrowingSchedule)
@@ -1660,6 +2357,183 @@ TEST(CASRequests, AConflictThatSettledAFaultKeepsTheGrowingSchedule)
     ASSERT_EQ(clock.sleeps.size(), static_cast<size_t>(K));
     for (size_t i = 0; i < clock.sleeps.size(); ++i)
         EXPECT_LE(clock.sleeps[i], std::min<uint64_t>(5000, 200ull << i)) << "reissue " << i;
+}
+
+namespace
+{
+
+/// Another writer of `key` that commits on demand. Its requests are bracketed by marks, so
+/// `renderOwnRequests` shows only the caller's own requests.
+struct MarkedRival
+{
+    MarkedRival(std::shared_ptr<CountingBackend> backend_, FakeClock & clock, String key_)
+        : backend(std::move(backend_)), key(std::move(key_))
+        , rival_requests(makeRequests(backend, clock)), rival(rival_requests.admit())
+    {
+    }
+
+    void commit()
+    {
+        inside = true;
+        backend->mark("rival{");
+        const auto current = rival.read(key, Retry::once());
+        (void)orThrow(rival.replace(key, current->bytes + "r", current->etag, Retry::once()), "rival");
+        backend->mark("}rival");
+        ++commits;
+        inside = false;
+    }
+
+    std::shared_ptr<CountingBackend> backend;
+    String key;
+    int commits = 0;
+    bool inside = false;
+    CasRequests rival_requests;
+    CasOperation rival;
+};
+
+String repeated(std::string_view unit, size_t times)
+{
+    String out;
+    for (size_t i = 0; i < times; ++i)
+        out += unit;
+    return out;
+}
+
+}
+
+/// A conflict that settled a transport fault ends the run of clean losses: the clean loss after it starts a new run and
+/// is retried at once, so only the fault-settled conflict pauses.
+TEST(CASRequests, AFaultSettledConflictRestartsTheCleanLossCount)
+{
+    FakeClock clock;
+    auto backend = std::make_shared<CountingBackend>();
+    auto requests = makeRequests(backend, clock);
+    auto op = requests.admit();
+    (void)orThrow(op.create("k", "v", Retry::standard()), "seed");
+    MarkedRival rival(backend, clock, "k");
+    int moves = 0;
+    backend->onBeforeWrite("k", [&]
+    {
+        if (rival.inside || moves >= 3)
+            return;
+        ++moves;
+        rival.commit();
+        if (moves == 2)
+            backend->injectAmbiguousWrite("k");
+    });
+
+    ASSERT_TRUE(std::holds_alternative<Committed>(op.readModifyWrite("k", appendX(), Retry::standard())));
+    EXPECT_EQ(moves, 3) << "premise: clean, fault-settled, clean";
+    EXPECT_EQ(clock.sleeps.size(), 1u) << "the clean losses around the fault are each the first of their run";
+}
+
+/// The rival lands right before the first two writes and during every pause. The first loss is retried at once; the
+/// write after the pause that follows the second is decided on a read taken after it, so it lands.
+TEST(CASRequests, AReadModifyWriteIsNotStarvedByAWriterThatCommitsDuringEveryPause)
+{
+    FakeClock clock;
+    auto backend = std::make_shared<CountingBackend>();
+    auto requests = makeRequests(backend, clock);
+    auto op = requests.admit();
+    (void)orThrow(op.create("k", "v", Retry::standard()), "seed");
+    MarkedRival rival(backend, clock, "k");
+    int collisions = 0;
+    backend->onBeforeWrite("k", [&]
+    {
+        if (rival.inside || collisions >= 2)
+            return;
+        ++collisions;
+        rival.commit();
+    });
+    auto sleep = clock.sleepFn();
+    requests.setSleepFnForTest([&](uint64_t ms)
+    {
+        sleep(ms);
+        backend->mark("pause");
+        rival.commit();
+    });
+    backend->clearJournal();
+
+    WriteResult result = op.readModifyWrite("k", appendX(), Retry::standard());
+
+    ASSERT_TRUE(std::holds_alternative<Committed>(result));
+    EXPECT_EQ(DB::Cas::tests::renderOwnRequests(*backend, "k"), "RWRWPRW")
+        << "read, refused write, read, refused write, pause, read, the write on it";
+    EXPECT_EQ(clock.sleeps.size(), 1u);
+    EXPECT_EQ(rival.commits, 3);
+    expectBytes(*backend, "k", "vrrrx");
+}
+
+TEST(CASRequests, AnOnPresenceWriteIsNotStarvedByAWriterThatCommitsDuringEveryPause)
+{
+    FakeClock clock;
+    auto backend = std::make_shared<CountingBackend>();
+    auto requests = makeRequests(backend, clock);
+    auto op = requests.admit();
+    (void)orThrow(op.create("k", "v", Retry::standard()), "seed");
+    MarkedRival rival(backend, clock, "k");
+    int collisions = 0;
+    backend->onBeforeWrite("k", [&]
+    {
+        if (rival.inside || collisions >= 2)
+            return;
+        ++collisions;
+        rival.commit();
+    });
+    auto sleep = clock.sleepFn();
+    requests.setSleepFnForTest([&](uint64_t ms)
+    {
+        sleep(ms);
+        backend->mark("pause");
+        rival.commit();
+    });
+    backend->clearJournal();
+
+    WriteResult result = op.readModifyWriteOnPresence("k",
+        [](const std::optional<Meta> &) -> std::optional<String> { return String("w"); }, Retry::standard());
+
+    ASSERT_TRUE(std::holds_alternative<Committed>(result));
+    EXPECT_EQ(DB::Cas::tests::renderOwnRequests(*backend, "k"), "HWHWPHW");
+    EXPECT_EQ(clock.sleeps.size(), 1u);
+    expectBytes(*backend, "k", "w");
+}
+
+/// A rival that lands between every read and the write on it still ends the loop on the decision
+/// cap, and every write after the first is decided on a read taken after its pause.
+TEST(CASRequests, AReadModifyWriteAgainstAWriterBeforeEveryWriteEndsOnTheCount)
+{
+    FakeClock clock;
+    auto backend = std::make_shared<CountingBackend>();
+    auto requests = makeRequests(backend, clock);
+    auto op = requests.admit();
+    (void)orThrow(op.create("k", "v", Retry::standard()), "seed");
+    MarkedRival rival(backend, clock, "k");
+    backend->onBeforeWrite("k", [&]
+    {
+        if (!rival.inside)
+            rival.commit();
+    });
+    auto sleep = clock.sleepFn();
+    requests.setSleepFnForTest([&](uint64_t ms)
+    {
+        sleep(ms);
+        backend->mark("pause");
+    });
+    backend->clearJournal();
+
+    WriteResult result = op.readModifyWrite("k", appendX(), Retry::standard());
+
+    const auto * gave_up = std::get_if<GaveUp>(&result);
+    ASSERT_NE(gave_up, nullptr);
+    EXPECT_EQ(gave_up->why, GaveUp::Why::Attempts);
+    EXPECT_EQ(clock.sleeps.size(), kCasMaxDecisions - 2) << "no pause after the first refusal, retried at once, nor the last";
+    for (size_t i = 0; i < clock.sleeps.size(); ++i)
+        EXPECT_TRUE(DB::Cas::tests::isConflictPause(clock.sleeps[i], static_cast<uint32_t>(i + 2)));
+    /// Only the last refusal is settled: no decision follows it, and its read is what the give-up reports.
+    EXPECT_EQ(DB::Cas::tests::renderOwnRequests(*backend, "k"), "RWRW" + repeated("PRW", kCasMaxDecisions - 3) + "PRWR");
+    const auto * seen = std::get_if<Object>(&gave_up->last_seen);
+    ASSERT_NE(seen, nullptr);
+    expectBytes(*backend, "k", seen->bytes);
 }
 
 TEST(CASRequests, ReplaceReportsWhetherAConflictSettledAFault)
@@ -1741,8 +2615,9 @@ TEST(CASRequests, CleanConflictsBeforeAFaultDoNotInflateTheFaultsFirstBackoff)
     WriteResult result = op.readModifyWrite("k", appendX(), Retry::standard());
 
     ASSERT_TRUE(std::holds_alternative<Committed>(result));
-    ASSERT_EQ(clock.sleeps.size(), static_cast<size_t>(K + 1));
-    EXPECT_LE(clock.sleeps[K], 200u) << "the first transport reissue sleeps within backoff(1)";
+    /// The first clean loss is retried at once, so K - 1 conflict pauses precede the reissue's.
+    ASSERT_EQ(clock.sleeps.size(), static_cast<size_t>(K));
+    EXPECT_LE(clock.sleeps[K - 1], 200u) << "the first transport reissue sleeps within backoff(1)";
 }
 
 TEST(CASRequests, ADeterministicLocalFailureSurfacesUnchangedWithoutAReissue)
@@ -1758,6 +2633,107 @@ TEST(CASRequests, ADeterministicLocalFailureSurfacesUnchangedWithoutAReissue)
     expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { (void)op.read("k", Retry::standard()); });
     EXPECT_EQ(backend->getTotal(), 1u);
     EXPECT_TRUE(clock.sleeps.empty());
+}
+
+namespace
+{
+
+std::exception_ptr memoryLimitFault()
+{
+    return std::make_exception_ptr(DB::Exception(
+        DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED, "Query memory limit exceeded: would use 1.22 MiB"));
+}
+
+}
+
+TEST(CASRequests, AReadThatAsksPropagatesTheMemoryLimitWithoutAnotherAttempt)
+{
+    FakeClock clock;
+    auto backend = std::make_shared<CountingBackend>();
+    auto requests = makeRequests(backend, clock);
+    auto op = requests.admit();
+    orThrow(op.create("k", "v", Retry::standard()), "create");
+    backend->resetCounts();
+    backend->failNextReadWith("k", memoryLimitFault());
+    const auto reissues_before = ProfileEvents::global_counters[ProfileEvents::CASRequestReissue];
+
+    const String message = messageOf(DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED, [&]
+    {
+        (void)op.read("k", Retry::standard(), OnMemoryLimit::Propagate);
+    });
+
+    EXPECT_EQ(message, "Query memory limit exceeded: would use 1.22 MiB");
+    EXPECT_EQ(backend->getTotal(), 1u);
+    EXPECT_TRUE(clock.sleeps.empty());
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRequestReissue] - reissues_before, 0u);
+}
+
+TEST(CASRequests, AReadThatDoesNotAskStillReissuesTheMemoryLimit)
+{
+    FakeClock clock;
+    auto backend = std::make_shared<CountingBackend>();
+    auto requests = makeRequests(backend, clock);
+    auto op = requests.admit();
+    orThrow(op.create("k", "v", Retry::standard()), "create");
+    backend->resetCounts();
+    backend->failNextReadWith("k", memoryLimitFault());
+
+    const auto seen = op.read("k", Retry::standard());
+
+    ASSERT_TRUE(seen.has_value());
+    EXPECT_EQ(seen->bytes, "v");
+    EXPECT_EQ(backend->getTotal(), 2u);
+    EXPECT_EQ(clock.sleeps.size(), 1u);
+}
+
+TEST(CASRequests, AReadThatAsksStillReissuesEveryOtherFault)
+{
+    const std::vector<std::exception_ptr> faults{
+        std::make_exception_ptr(Poco::TimeoutException("the read timed out")),
+        std::make_exception_ptr(DB::Exception(DB::ErrorCodes::CANNOT_ALLOCATE_MEMORY, "mmap failed")),
+    };
+    for (const auto & fault : faults)
+    {
+        FakeClock clock;
+        auto backend = std::make_shared<CountingBackend>();
+        auto requests = makeRequests(backend, clock);
+        auto op = requests.admit();
+        orThrow(op.create("k", "v", Retry::standard()), "create");
+        backend->resetCounts();
+        backend->failNextReadWith("k", fault);
+
+        const auto seen = op.read("k", Retry::standard(), OnMemoryLimit::Propagate);
+
+        ASSERT_TRUE(seen.has_value());
+        EXPECT_EQ(seen->bytes, "v");
+        EXPECT_EQ(backend->getTotal(), 2u);
+        EXPECT_EQ(clock.sleeps.size(), 1u);
+    }
+}
+
+/// A write settles a refused precondition by reading the occupant; that read keeps reissuing.
+TEST(CASRequests, ASettlingReadThatRunsOutOfMemoryStillReadsTheOccupant)
+{
+    FakeClock clock;
+    auto backend = std::make_shared<CountingBackend>();
+    auto requests = makeRequests(backend, clock);
+    auto op = requests.admit();
+    orThrow(op.create("k", "old", Retry::standard()), "create");
+    backend->clearJournal();
+    backend->failNextReadWith("k", memoryLimitFault());
+
+    WriteResult result = op.create("k", "new", Retry::standard());
+
+    const auto * conflict = std::get_if<Conflict>(&result);
+    ASSERT_NE(conflict, nullptr);
+    const auto * occupant = std::get_if<Object>(&conflict->seen);
+    ASSERT_NE(occupant, nullptr);
+    EXPECT_EQ(occupant->bytes, "old");
+    const auto journal = backend->journal();
+    ASSERT_EQ(journal.size(), 3u);
+    EXPECT_EQ(journal[0].verb, JournalVerb::Write);
+    EXPECT_EQ(journal[1].verb, JournalVerb::Read);
+    EXPECT_EQ(journal[2].verb, JournalVerb::Read);
 }
 
 TEST(CASRequests, ATransportTimeoutIsReissuedAndALocalFailureIsNot)
@@ -1991,6 +2967,27 @@ TEST(CASRequests, AnExpiredTokenARefreshFixesIsResentWithoutAResolveRead)
     EXPECT_EQ(clock.sleeps.size(), 1u);
 }
 
+/// A credential answer is given before the store applies anything, so resending it is not resending an
+/// unresolved write, whatever the policy says about those.
+TEST(CASRequests, AnExpiredTokenARefreshFixesIsResentEvenWhenThePolicyForbidsResendingUnresolvedWrites)
+{
+    FakeClock clock;
+    auto backend = std::make_shared<CountingBackend>();
+    backend->setRefreshCredentialsResult(true);
+    backend->failNextWriteWith("k", s3Error(Aws::S3::S3Errors::INVALID_CLIENT_TOKEN_ID, "ExpiredToken"));
+    auto requests = makeRequests(backend, clock);
+    auto op = requests.admit();
+
+    WriteResult result = op.create("k", "v", neverResendUnresolved());
+    const auto * committed = std::get_if<Committed>(&result);
+    ASSERT_NE(committed, nullptr);
+    EXPECT_EQ(committed->attempts_sent, 2u);
+    EXPECT_FALSE(committed->resolved_by_read);
+    EXPECT_EQ(backend->writeCount("k"), 2u);
+    EXPECT_EQ(backend->getTotal(), 0u);
+    EXPECT_EQ(backend->refreshCredentialsCalls(), 1u);
+}
+
 TEST(CASRequests, AnExpiredTokenNoRefreshCanFixIsRefusedRatherThanRiddenToTheDeadline)
 {
     FakeClock clock;
@@ -2027,7 +3024,7 @@ TEST(CASRequests, ANameOnlyAccessDenialOnAReadPropagatesWhenNoRefreshIsAvailable
     EXPECT_TRUE(clock.sleeps.empty());
 }
 
-TEST(CASRequests, ReadModifyWriteWhoseResolveAndFreshObservationBothFailGivesUpUnresolved)
+TEST(CASRequests, ReadModifyWriteWhoseReadAfterTheConflictPauseFailsGivesUpUnresolved)
 {
     FakeClock clock;
     auto backend = std::make_shared<CountingBackend>();
@@ -2036,9 +3033,10 @@ TEST(CASRequests, ReadModifyWriteWhoseResolveAndFreshObservationBothFailGivesUpU
     orThrow(op.create("k", "v0", Retry::standard()), "create");
     backend->resetCounts();
 
-    /// The store refuses the precondition, and both reads that would settle what happened answer with
-    /// a store refusal the read loop surfaces at once rather than reissuing. They are armed from inside
-    /// the write so the loop's OWN first read still succeeds and `decide` sees the object.
+    /// The store refuses the precondition, and the read after the conflict pause answers with a store
+    /// refusal the read loop surfaces at once rather than reissuing; the refusal itself is not settled, as
+    /// that read replaces what settling it would see. Armed from inside the write so the loop's OWN first
+    /// read still succeeds and `decide` sees the object.
     backend->refuseNextWrite("k");
     bool armed = false;
     backend->onBeforeWrite("k", [&]
@@ -2047,14 +3045,13 @@ TEST(CASRequests, ReadModifyWriteWhoseResolveAndFreshObservationBothFailGivesUpU
             return;
         armed = true;
         backend->failNextReadWith("k", s3Error(Aws::S3::S3Errors::UNKNOWN, "MalformedXML"));
-        backend->failNextReadWith("k", s3Error(Aws::S3::S3Errors::UNKNOWN, "MalformedXML"));
     });
 
     WriteResult result = op.readModifyWrite("k",
         [](const std::optional<Object> &) -> std::optional<String> { return String("v1"); }, Retry::standard());
     const auto * gave_up = std::get_if<GaveUp>(&result);
     ASSERT_NE(gave_up, nullptr);
-    /// No BOUND refused either read -- the reads themselves failed -- so naming a deadline the clock
+    /// No BOUND refused the read -- the read itself failed -- so naming a deadline the clock
     /// never reached would send its reader to widen the wrong thing, and nothing was observed to
     /// report as a conflict.
     EXPECT_EQ(gave_up->why, GaveUp::Why::Unresolved);
@@ -2062,8 +3059,8 @@ TEST(CASRequests, ReadModifyWriteWhoseResolveAndFreshObservationBothFailGivesUpU
     EXPECT_TRUE(std::holds_alternative<NotObserved>(gave_up->last_seen));
     /// The write count is unchanged after the first attempt: nothing ever said another one was safe.
     EXPECT_EQ(backend->writeTotal(), 1u);
-    EXPECT_EQ(backend->getTotal(), 3u);
-    EXPECT_EQ(clock.sleeps.size(), 1u);
+    EXPECT_EQ(backend->getTotal(), 2u);
+    EXPECT_TRUE(clock.sleeps.empty()) << "the first conflict is retried at once";
 }
 
 /// A missing bucket is an ANSWER the store gave, but not an answer about the object: an S3-compatible
@@ -2082,6 +3079,108 @@ TEST(CASRequests, AMissingBucketOnAReadIsReissuedToTheDeadline)
     expectThrowsCode(DB::ErrorCodes::NETWORK_ERROR, [&] { (void)op.read("k", Retry::standard()); });
     EXPECT_GT(backend->getTotal(), 1u) << "the read ended on its first attempt instead of reissuing";
     EXPECT_GE(clock.now - start, 85'000u) << "the policy's own deadline is what must end this read";
+}
+
+namespace
+{
+
+/// The message of the exception `f` throws; fails the test when it does not throw `NETWORK_ERROR`.
+template <typename F>
+String retryLaterMessageOf(F && f)
+{
+    try
+    {
+        f();
+    }
+    catch (const DB::Exception & e)
+    {
+        EXPECT_EQ(e.code(), DB::ErrorCodes::NETWORK_ERROR) << e.message();
+        return e.message();
+    }
+    ADD_FAILURE() << "no exception";
+    return {};
+}
+
+}
+
+/// A read that gives up says it was a read: no write was involved, and the code stays `NETWORK_ERROR`.
+TEST(CASRequests, AReadThatGivesUpIsReportedAsAReadNotAWrite)
+{
+    FakeClock clock;
+    auto backend = std::make_shared<AlwaysFailingReadBackend>(
+        s3Error(Aws::S3::S3Errors::NO_SUCH_BUCKET, "NoSuchBucket"));
+    auto requests = makeRequests(backend, clock);
+    auto op = requests.admit();
+
+    const String message = retryLaterMessageOf([&] { (void)op.read("k", Retry::standard()); });
+
+    EXPECT_NE(message.find("read of 'k'"), String::npos) << message;
+    EXPECT_NE(message.find("gave up at the policy deadline after "), String::npos) << message;
+    EXPECT_NE(message.find("retrying later"), String::npos) << message;
+    EXPECT_EQ(message.find("write"), String::npos) << message;
+    EXPECT_GT(backend->getTotal(), 1u) << "positive control: the read was reissued before it gave up";
+}
+
+/// The same give-up for a request that is not a read names its own verb: a delete never claims to be a read.
+TEST(CASRequests, ARequestThatGivesUpNamesItsOwnVerb)
+{
+    FakeClock clock;
+    auto backend = std::make_shared<IndeterminateProbeBackend>();
+    auto requests = makeRequests(backend, clock);
+    requests.setAttemptReservationForTest(0);
+    auto op = requests.admit();
+
+    const String message = retryLaterMessageOf([&] { (void)op.probeSentinel("k", Retry::within(0)); });
+
+    EXPECT_NE(message.find("probeSentinel of 'k'"), String::npos) << message;
+    EXPECT_EQ(message.find("write"), String::npos) << message;
+    EXPECT_EQ(message.find("read of"), String::npos) << message;
+}
+
+/// A write that gives up keeps its wording.
+TEST(CASRequests, AWriteThatGivesUpKeepsItsWriteWording)
+{
+    FakeClock clock;
+    auto backend = std::make_shared<CountingBackend>();
+    auto requests = makeRequests(backend, clock);
+    requests.setAttemptReservationForTest(0);
+    auto op = requests.admit();
+
+    const String message = retryLaterMessageOf([&] { (void)orThrow(op.create("k", "v", Retry::within(0)), "create"); });
+
+    EXPECT_EQ(message, "CAS write could not be committed (create: gave up at the policy deadline after zero attempt(s)); retrying later");
+}
+
+/// A read refused for lack of lease budget names the lease and does not claim a write.
+TEST(CASRequests, AReadRefusedForLackOfLeaseBudgetIsNotReportedAsAWrite)
+{
+    FakeClock clock;
+    auto backend = std::make_shared<CountingBackend>();
+    Fence fence{[] { return uint64_t{0}; }, [](uint64_t, uint64_t) { return Fence::Admit::NoBudget; }, [](uint64_t) {}};
+    auto requests = makeRequests(backend, clock, fence);
+    auto op = requests.admit();
+
+    const String message = retryLaterMessageOf([&] { (void)op.read("k", Retry::standard()); });
+
+    EXPECT_NE(message.find("no lease budget"), String::npos) << message;
+    EXPECT_NE(message.find("read of 'k'"), String::npos) << message;
+    EXPECT_EQ(message.find("write"), String::npos) << message;
+    EXPECT_EQ(backend->getTotal(), 0u) << "positive control: the refusal came before any request";
+}
+
+/// The same refusal of a write keeps the write wording and the lease deadline.
+TEST(CASRequests, AWriteRefusedForLackOfLeaseBudgetKeepsItsWriteWording)
+{
+    FakeClock clock;
+    auto backend = std::make_shared<CountingBackend>();
+    Fence fence{[] { return uint64_t{0}; }, [](uint64_t, uint64_t) { return Fence::Admit::NoBudget; }, [](uint64_t) {}};
+    auto requests = makeRequests(backend, clock, fence);
+    auto op = requests.admit();
+
+    const String message = retryLaterMessageOf([&] { (void)orThrow(op.create("k", "v", Retry::standard()), "create"); });
+
+    EXPECT_NE(message.find("CAS write could not be committed"), String::npos) << message;
+    EXPECT_NE(message.find("gave up at the lease deadline"), String::npos) << message;
 }
 
 /// The kept half of the same classification: a key miss IS an answer about the object, so reissuing it
@@ -2545,6 +3644,23 @@ TEST(CASRequestsConnectHint, OnceKeepsOneWriteAndOneRead)
     EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRequestConnectFailureHint] - hints_before, 1u);
 }
 
+TEST(CASRequestsConnectHint, NotResentWhenThePolicyForbidsResendingUnresolved)
+{
+    FakeClock clock;
+    auto backend = std::make_shared<CountingBackend>();
+    backend->failNextWriteWith("k", connectHint());
+    auto requests = makeRequests(backend, clock);
+    auto op = requests.admit();
+
+    WriteResult result = op.create("k", "v", neverResendUnresolved());
+    const auto * gave_up = std::get_if<GaveUp>(&result);
+    ASSERT_NE(gave_up, nullptr);
+    EXPECT_EQ(gave_up->why, GaveUp::Why::Unresolved);
+    EXPECT_TRUE(gave_up->sent_any);
+    EXPECT_EQ(backend->writeTotal(), 1u) << "a connect-failure hint must not reissue under a no-resend policy";
+    EXPECT_TRUE(clock.sleeps.empty());
+}
+
 TEST(CASRequestsConnectHint, EarlierAmbiguityStillSettlesByRead)
 {
     FakeClock clock;
@@ -2870,6 +3986,28 @@ TEST(CASRequestsFuse, FirstAttemptTimeoutReissuesWithoutSleep)
     }
 }
 
+/// The adaptive first-attempt timeout belongs to the call's first physical attempt only. A re-decided
+/// write continues the attempt numbering, so the same text there is an ordinary failure: settled by a
+/// read and reissued after a pause.
+TEST(CASRequestsFuse, AFirstTimeoutOfAContinuedAttemptSequenceIsNotAFuse)
+{
+    FakeClock clock;
+    auto backend = std::make_shared<CountingBackend>();
+    backend->failNextWriteWith("k", fuseTimeout());
+    auto requests = makeRequests(backend, clock);
+    auto op = requests.admit();
+    Retry policy = Retry::standard();
+    policy.attempts_already_sent = 1;
+    const auto fuses_before = ProfileEvents::global_counters[ProfileEvents::CASRequestFirstAttemptFuse];
+
+    WriteResult result = op.create("k", "v", policy);
+    const auto * committed = std::get_if<Committed>(&result);
+    ASSERT_NE(committed, nullptr);
+    EXPECT_EQ(committed->attempts_sent, 2u);
+    EXPECT_EQ(clock.sleeps.size(), 1u);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRequestFirstAttemptFuse] - fuses_before, 0u);
+}
+
 TEST(CASRequestsFuse, GatesRefuseTheZeroPauseReissue)
 {
     /// `setAttemptReservationForTest(1'000)`: the write's own admission reserves two envelopes
@@ -3073,6 +4211,26 @@ TEST(CASRequestBudget, EnvelopeIsValidatedNotTheBareAttempt)
     });
 }
 
+TEST(CASRequestBudget, BudgetLogLineNamesReserveAndSlack)
+{
+    const CasRequestBudget budget;
+    {
+        DB::Cas::tests::ScopedLogCapture capture("CasRequestBudget", "information");
+        validateCasRequestBudget(budget, 120000, 10000, /*background_renewal=*/true);
+        const String log = capture.captured();
+        EXPECT_THAT(log, testing::HasSubstr("write_reserve_ms=16000")) << log;
+        EXPECT_THAT(log, testing::HasSubstr("renewal_slack_ms=94000")) << log;
+        EXPECT_THAT(log, testing::HasSubstr("request_window_ms=120000")) << log;
+    }
+    {
+        DB::Cas::tests::ScopedLogCapture capture("CasRequestBudget", "information");
+        validateCasRequestBudget(budget, 120000, 10000, /*background_renewal=*/false);
+        const String log = capture.captured();
+        EXPECT_THAT(log, testing::HasSubstr("write_reserve_ms=16000")) << log;
+        EXPECT_THAT(log, testing::Not(testing::HasSubstr("renewal_slack_ms"))) << log;
+    }
+}
+
 TEST(CASRequests, ReservationIsTheEnvelope)
 {
     struct EnvelopeBackend : InMemoryBackend
@@ -3106,7 +4264,7 @@ TEST(CASRequests, ReservationIsTheEnvelopeThroughInstrumentedBackend)
     };
     FakeClock clock;
     auto inner = std::make_shared<EnvelopeBackend>();
-    auto wrapped = std::make_shared<InstrumentedBackend>(inner);
+    auto wrapped = std::make_shared<InstrumentedBackend>(inner, "p");
     ASSERT_EQ(wrapped->attemptTimeoutMs(), 5000u);
     ASSERT_EQ(wrapped->attemptEnvelopeMs(), 7000u) << "InstrumentedBackend must forward the envelope, not fall back to the bare attempt timeout";
     auto requests = makeRequests(wrapped, clock);

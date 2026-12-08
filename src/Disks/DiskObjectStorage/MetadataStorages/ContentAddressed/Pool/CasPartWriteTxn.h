@@ -2,12 +2,12 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasTypes.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasPartManifestFormat.h>
+#include <Common/IThrottler.h>
 #include <atomic>
 #include <functional>
 #include <map>
 #include <memory>
 #include <optional>
-#include <set>
 #include <span>
 #include <vector>
 
@@ -16,13 +16,17 @@ namespace DB { class WriteBuffer; }
 namespace DB::Cas
 {
 
+inline constexpr uint64_t kMaxManifestInlineEntryBytes = 1ULL << 20;  /// 1 MiB
+inline constexpr uint64_t kMaxManifestInlineBytesTotal = 16ULL << 20; /// 16 MiB
+
 /// Re-readable source for one content-addressed blob upload.
 ///
 /// `open` returns a fresh reader over exactly `size` logical bytes and may be called more than once.
 /// `server_side_copy_from` names an already-verified complete staged object that may be copied verbatim
 /// only on this logical source's first publication after an absent observation. Every copy and move of
 /// the source shares `publication_attempted`, so ambiguity or fan-out wrapping cannot re-enable that
-/// staged envelope. Later publications use `open` to stream the same payload under a new envelope.
+/// staged envelope. Sources built separately over one staging object must share one flag too.
+/// Later publications use `open` to stream the same payload under a new envelope.
 struct BlobSource
 {
     uint64_t size = 0;
@@ -30,6 +34,8 @@ struct BlobSource
     std::optional<String> server_side_copy_from;
     std::shared_ptr<std::atomic<bool>> publication_attempted
         = std::make_shared<std::atomic<bool>>(false);
+    /// The bandwidth limit of the writer that produced the bytes; null for none.
+    ThrottlerPtr remote_throttler;
 
     /// Atomically consume the logical source's first-publication privilege -- the verbatim staged copy
     /// is available to exactly one physical publication of this source, whichever one gets here first.
@@ -86,7 +92,8 @@ enum class BlobMaterializationAction : uint8_t
 enum class BlobPublicationReason : uint8_t
 {
     Absent,
-    Condemned,
+    IntentPresent,    /// the body's incarnation has a deletion intent
+    TokenRejected,    /// the body's token names no incarnation, so it cannot be adopted
 };
 
 enum class BlobPublicationTransport : uint8_t
@@ -127,6 +134,9 @@ struct BlobUploadResult
 /// `BlobRef` identity. The algorithm travels with the digest; callers must not reconstruct a blob identity from
 /// a bare digest or from an independently supplied digest width.
 BlobRef poolContentHash(BlobHashAlgo algo, std::string_view payload);
+
+/// The outcome clause of a `stageManifest` give-up: whether the body may have landed, and why.
+String describeManifestPutGiveUp(const GaveUp & gave_up);
 
 /// Coordinates one part write from manifest staging through blob admission and ref publication. The transaction
 /// owns the in-memory dependency set and the identities of manifests staged by this build; `Pool` owns the
@@ -173,18 +183,21 @@ public:
     /// `BlobRef` must carry an identical dep record; a conflict -- most
     /// commonly a conflicting size -- means the fan-out's one-task-per-unique-ref invariant was
     /// violated) -- BEFORE any result is applied. Application then runs against a COPY of `deps` (a
-    /// "build"), so a mid-application exception (including one raised by `setMergeHookForTest`'s hook, or
+    /// "build"), so a mid-application exception (including one raised by `setAdoptionHookForTest`'s hook, or
     /// a `bad_alloc` from map-node allocation) never touches the live `deps`; the copy is committed by a
     /// single no-throw `swap` only after every result has applied. The build is therefore either fully
     /// merged or byte-for-byte untouched -- never partially merged.
     void mergeBlobUploadResults(std::span<const BlobUploadResult> results);
 
-    /// Test-only fault-injection seam (inert in production): invoked after each result has applied to
-    /// the in-progress merge copy, with the count of results applied so far (1-based). A hook that
-    /// throws (e.g. to model a `bad_alloc` mid-merge) aborts `mergeBlobUploadResults` before its final
-    /// swap, so the live `deps` stays untouched -- the seam exists to prove that all-or-nothing property
-    /// under injected failure at every application point, not just the first or the last.
-    void setMergeHookForTest(std::function<void(size_t applied_so_far)> hook) { merge_hook_for_test = std::move(hook); }
+    /// Test-only fault-injection seam (inert in production), run before results are adopted into `deps`
+    /// with the count prepared so far (1-based): in `mergeBlobUploadResults` after each result has applied
+    /// to the merge copy, and in `putBlob` once after the upload. A hook that throws mid-merge aborts
+    /// `mergeBlobUploadResults` before its final swap, so the live `deps` stays untouched -- the seam
+    /// exists to prove that all-or-nothing property at every application point.
+    void setAdoptionHookForTest(std::function<void(size_t prepared)> hook) { adoption_hook_for_test = std::move(hook); }
+
+    /// Test-only: runs in `promote` after its liveness checks and before its append. Set before `promote`.
+    void setPromoteBeforeAppendHookForTest(std::function<void()> hook) { promote_before_append_hook_for_test = std::move(hook); }
 
     /// Test-only DEEP snapshot of this build's recorded deps, keyed by `BlobRef`. A plain copy of the
     /// private `deps` map -- lets a test assert the whole build is byte-for-byte untouched after a
@@ -196,24 +209,30 @@ public:
     std::optional<BlobDependencyProof> dependencyProof(const BlobRef & ref) const;
 
     /// Record `TrustedManifest` directly from a `ManifestEntry` — no HEAD or backend call. Inline
-    /// entries record nothing.
+    /// entries record nothing. The caller keeps the source reference live until this build's precommit
+    /// is durable.
     void adoptEvidence(const ManifestEntry & entry);
 
     /// Mint a root-local part `ManifestId`, write its body under
     /// `cas/manifests/<ns>/<writer_epoch>/<build_sequence>/000001.zst` via the pool's shared request
     /// controller. It uses budgeted attempts with resolve-before-reissue and performs no preliminary HEAD,
-    /// because `manifest_ordinal` is monotone within this build. It enforces manifest-size caps before the body
-    /// write returns and therefore before any owner transition is published. The body is not retained after a
-    /// successful write; on retry the caller re-stages from source. Every call uses a fresh manifest ordinal.
-    /// The id is recorded for best-effort `abandon` cleanup.
+    /// because `manifest_ordinal` is monotone within this build. It enforces manifest-size caps before the
+    /// body write returns and therefore before any owner transition is published. `encodePartManifest`
+    /// refuses a bad or duplicate entry path, which no writer builds (`LOGICAL_ERROR`), and a line over the
+    /// line cap, which an oversized legal input can produce (`LIMIT_EXCEEDED`). Before the `PUT` it still
+    /// decodes the sealed bytes as every reader does: a body no reader accepts throws `CORRUPTED_DATA` and
+    /// nothing is written. It records the blob leaves of the body for `promote`; the body itself is not
+    /// retained after a successful write, and on retry the caller re-stages from source. Every call uses a
+    /// fresh manifest ordinal. The id is recorded for best-effort `abandon` cleanup.
     ManifestId stageManifest(std::vector<ManifestEntry> entries);
 
     /// Add this transaction's precommit owner intent; there is no `_precommits` namespace. One
     /// `appendRefOps` call appending an OwnerTransition `RefOp` (new_binding = {Precommit,
     /// final_ref_name, id.ref}) to final_ref_name's ref-log entry, so the later promote is an atomic
-    /// owner move over that same entry. Needs NO body-exists HEAD as a safety authority: GC and
-    /// promotion handle a missing precommit manifest body by failing closed (a missing-body precommit
-    /// is a non-activating, non-promotable intent).
+    /// owner move over that same entry. Needs NO body-exists HEAD: a fresh id comes only from this
+    /// transaction's `stageManifest`, which returns it only after the body's create landed (or met these
+    /// exact bytes). A body deleted later is noticed by GC only while it folds the precommit edge, and
+    /// afterwards by readers and fsck.
     ///
     /// A3 mint-tightening: `id` must either be one THIS transaction minted via `stageManifest`, or
     /// already be `final_ref_name`'s current committed manifest (the idempotent re-drive -- see the
@@ -228,16 +247,15 @@ public:
     /// ref-log entry.
     ///  1. `Materialized` leaves are already protected by the durable precommit edge, so no writer-side retired-view
     ///     refresh is needed;
-    ///  2. stream-read the precommit manifest body; validate RefMatchesBody / ManifestNamespaceMatches;
-    ///  3. `TrustedManifest` leaves use the durable source-manifest edge with no per-file HEAD/loadMeta
+    ///  2. no manifest request: the blob leaves are the ones `stageManifest` recorded;
+    ///  3. `TrustedManifest` leaves use the durable source-manifest edge with no per-file HEAD
     ///     probe; a genuinely absent trusted blob is an invariant violation caught by fsck, not here;
-    ///  4. a body-absent precommit or lost owner-liveness ⇒ ABORTED; a missing dependency proof ⇒
-    ///     LOGICAL_ERROR (fail closed);
+    ///  4. lost owner liveness ⇒ retry later (`NETWORK_ERROR`); a missing dependency proof, or a manifest this
+    ///     transaction did not stage and the ref does not commit ⇒ `LOGICAL_ERROR` (fail closed);
     ///  5. atomically replace precommit(build_id) owner with committed(final_ref_name) owner by appending
     ///     ONE pure-move `RefOp` (old_binding={Precommit,final_ref_name,T}, new_binding={Committed,final_ref_name,T},
     ///     same manifest_ref T) and setting refs[final_ref_name];
-    ///  6. promotion never emits blob deltas. A missing-body precommit
-    ///     is non-activating and was rejected at step 4 (the writer re-stages with a fresh ManifestId).
+    ///  6. promotion never emits blob deltas.
     ///
     /// PROCESS-RESTART INVARIANT: a `PartWriteTxn` is a plain in-memory C++ object owned by the wiring's
     /// `ContentAddressedTransaction` — it is NEVER persisted and NEVER resumed across a process
@@ -319,8 +337,8 @@ public:
     /// that definitely did not commit to "fetch the bytes from the same source instead", and doing that
     /// after a commit that actually landed would publish the same part twice.
     ///
-    ///   `NotAttempted` -- promote failed (or was never called) strictly BEFORE its append: a rejected
-    ///                     validation, an absent body, a lost owner liveness. Proof of the negative.
+    ///   `NotAttempted` -- promote failed (or was never called) strictly BEFORE its append: `requireAlive`
+    ///                     or the namespace check refused it. Proof of the negative.
     ///   `Uncertain`    -- the append was attempted and its outcome is unknown. Conservative: the ref
     ///                     lane collapses `DefiniteFailure` and a pre-attempt refusal into the same
     ///                     retry-later class as a genuinely ambiguous `PUT`, so both are reported here
@@ -328,6 +346,9 @@ public:
     ///   `Durable`      -- the append returned; the ref is committed.
     enum class CommitState : uint8_t { NotAttempted, Uncertain, Durable };
     CommitState commitState() const { return commit_state; }
+    /// Whether the last `promote` was refused because its ref already commits another manifest. The refusal keeps
+    /// the retry-later code every caller sees; this tells an occupied destination from a failed append.
+    bool promoteFoundDestinationOccupied() const { return destination_occupied; }
 
 private:
     /// Keyed on the full `BlobRef` pair (algorithm + digest), because a bare digest is not a blob identity.
@@ -347,6 +368,9 @@ private:
     /// Reject operations after `abandon`, namespace cancellation, or writer-epoch fencing. These checks happen
     /// before backend work so a stale transaction cannot publish a new owner or stage more debris.
     void requireAlive() const;
+    /// Before an upload result enters `deps`: the build is alive, its owner has not stopped, and the mount
+    /// still admits the generation the build began under.
+    void requireAdoptable(std::string_view where) const;
     /// Best-effort exact-token delete of THIS build's staged `_manifests` debris; the precommit body (if
     /// any) is SKIPPED -- left for GC's delete-after-sealed-decrements. Never throws (the namespace-scoped orphan
     /// sweep is the durable backstop). Shared by the normal and the namespace-removal-cancelled `abandon`
@@ -371,6 +395,7 @@ private:
     std::atomic<bool> cancelled{false};
     PrecommitState precommit_state = PrecommitState::NotAttempted;
     CommitState commit_state = CommitState::NotAttempted;
+    bool destination_occupied = false;
 
     /// The precommit's target, recorded by `precommitAdd` BEFORE its append and never cleared
     /// afterwards. Two consumers with different lifetimes read them: `abandon` needs them while the
@@ -384,17 +409,19 @@ private:
 
     std::vector<ManifestId> staged_manifests;             /// for best-effort abandon cleanup
 
-    /// Every `ManifestId` this transaction has minted via `stageManifest`, checked by `precommitAdd`:
-    /// an unowned id may enter ownership only from the transaction that freshly staged it. Kept separate from
-    /// `staged_manifests` above -- that vector's role (best-effort abandon cleanup) is unrelated and
-    /// could change independently; this set exists purely as the ABA barrier's identity check, so it
-    /// stays correct even if the cleanup vector's contents or lifetime ever change.
-    std::set<ManifestId> staged_manifest_ids;
+    /// The `BlobRef` of every `Blob` entry of each manifest this transaction staged, in the body's canonical order.
+    /// Its keys are the ABA barrier of `precommitAdd` and `promote`: an unowned id may enter ownership only from
+    /// the transaction that freshly staged it. Kept separate from `staged_manifests`, whose role (best-effort
+    /// abandon cleanup) is unrelated and could change independently. Shared and immutable, so the `promote`
+    /// closure holds the leaves itself rather than a pointer into this map.
+    std::map<ManifestId, std::shared_ptr<const std::vector<BlobRef>>> staged_manifest_leaves;
 
     std::map<DepKey, BlobDepRecord> deps;                 /// dependencies recorded by this build (blobs only)
 
-    /// Backing state for `setMergeHookForTest`; empty (no-op) in production.
-    std::function<void(size_t)> merge_hook_for_test;
+    /// Backing state for `setAdoptionHookForTest`; empty (no-op) in production.
+    std::function<void(size_t)> adoption_hook_for_test;
+    /// Backing state for `setPromoteBeforeAppendHookForTest`; empty in production.
+    std::function<void()> promote_before_append_hook_for_test;
 };
 
 }

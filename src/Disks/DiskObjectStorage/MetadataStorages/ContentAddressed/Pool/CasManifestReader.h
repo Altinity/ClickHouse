@@ -49,7 +49,9 @@ public:
 
     /// Reads a manifest like `readManifest` but returns the immutable shared decode. This preserves
     /// the cache's value on the part-folder path and avoids copying all manifest entries on success.
-    std::shared_ptr<const PartManifest> readManifestShared(const ManifestId & id);
+    /// `OnMemoryLimit::Propagate` fails a cold read at once when its GET hits the memory limit.
+    std::shared_ptr<const PartManifest> readManifestShared(
+        const ManifestId & id, OnMemoryLimit on_memory_limit = OnMemoryLimit::Reissue);
 
     /// Computes the object key and payload window for a `Blob` entry without performing I/O. An
     /// `Inline` entry, or any unsupported placement value, throws `BAD_ARGUMENTS` because it has no
@@ -68,10 +70,7 @@ private:
         /// Returns the approximate bytes retained for one decoded manifest by the cache.
         size_t operator()(const PartManifest & m) const
         {
-            size_t bytes = 256;
-            for (const auto & e : m.entries)
-                bytes += e.path.size() + e.inline_bytes.size() + 96;
-            return bytes;
+            return decodedPartManifestWeight(m);
         }
     };
     using ManifestDecodeCache = CacheBase<ManifestId, PartManifest, std::hash<ManifestId>, PartManifestWeight>;

@@ -1,4 +1,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/ContentAddressedTransaction.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasOwner.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasBackend.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasUploadGuard.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPartWriteTxn.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasBlobEnvelopeFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasTypes.h>
@@ -15,6 +18,8 @@
 #include <algorithm>
 #include <filesystem>
 #include <unordered_set>
+#include <Common/CurrentMetrics.h>
+#include <Common/CurrentThread.h>
 #include <Common/Exception.h>
 #include <Common/HashTable/Hash.h>
 #include <Common/getRandomASCIIString.h>
@@ -28,6 +33,7 @@
 #include <base/scope_guard.h>
 #include <ctime>
 #include <map>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -35,6 +41,12 @@ namespace ProfileEvents
 {
     extern const Event CASBlobUploadFanoutBatches;
     extern const Event CASBlobUploadFanoutTasks;
+    extern const Event CASManifestInlineEntriesSelectedForBlob;
+}
+
+namespace CurrentMetrics
+{
+    extern const Metric IsServerShuttingDown;
 }
 
 namespace fs = std::filesystem;
@@ -47,6 +59,7 @@ namespace ErrorCodes
     extern const int CORRUPTED_DATA;
     extern const int FILE_DOESNT_EXIST;
     extern const int LOGICAL_ERROR;
+    extern const int LIMIT_EXCEEDED;
     extern const int NOT_IMPLEMENTED;
 }
 }
@@ -62,6 +75,18 @@ bool hasSuffix(std::string_view s, std::string_view suffix)
     return s.size() >= suffix.size() && s.substr(s.size() - suffix.size()) == suffix;
 }
 
+/// True when the removal is retried after a restart, so server shutdown may stop it: today only the catalog's drop
+/// worker removes an `Atomic` table directory without a query. A new such caller must requeue a failed removal.
+bool tableRemovalResumesAfterRestart(const std::string & path)
+{
+    return endsWithTableUuidPair(path) && !CurrentThread::tryGetQueryContext();
+}
+
+}
+
+std::unique_ptr<ReadBuffer> openLocalStagedBlobPayload(const std::string & path, uint64_t payload_size)
+{
+    return std::make_unique<ReadBufferFromFile>(path, blob_publication_detail::blobTransferBufferSize(payload_size));
 }
 
 bool partFileMustStayBlob(std::string_view file_name)
@@ -100,22 +125,10 @@ namespace
         "content-addressed write path.", op);
 }
 
-/// Inline candidates above this size spill to a blob instead of riding the tree object — a tuning
-/// knob (could become a disk setting later). Keeps the tree object bounded against an unexpectedly
-/// large eager file.
-constexpr size_t INLINE_CAP = 1024 * 1024;   /// 1 MiB
-
 bool hasTopLevelFile(const std::vector<Cas::ManifestEntry> & entries)
 {
     return std::any_of(entries.begin(), entries.end(),
         [](const Cas::ManifestEntry & e) { return e.path.find('/') == std::string::npos; });
-}
-
-/// A committed manifest with no top-level file is not a part: it is the scratch of a sub-storage nested
-/// under the part's directory (`createTemporaryTextIndexStorage`), committed at the part's own name.
-bool isNestedScratchManifest(const std::vector<Cas::ManifestEntry> & entries)
-{
-    return !hasTopLevelFile(entries);
 }
 
 }
@@ -127,9 +140,8 @@ ContentAddressedTransaction::ContentAddressedTransaction(ContentAddressedMetadat
 
 ContentAddressedTransaction::~ContentAddressedTransaction()
 {
-    /// Always clean up pending staging (whether committed or not). On the success path
-    /// cleanupPendingTempFiles was already called at the end of commit(); this call is the defensive
-    /// backstop for aborted/exception-unwound transactions whose publishStaging never ran.
+    /// On abort this is the cleanup of local and S3 staging. After a commit it finds nothing left,
+    /// except when the commit published some parts and then threw.
     cleanupPendingTempFiles();
 
     /// An uncommitted transaction's uploads become min_active_build_sequence-spared debris: abandon every
@@ -209,37 +221,20 @@ void ContentAddressedTransaction::cleanupPendingTempFiles() noexcept
                 std::error_code ec;
                 std::filesystem::remove(pb.staging_key, ec);
             }
-            else if (committed)
+            else
             {
-                /// A successful commit deletes the S3 staging object
-                /// HERE — `committed` is only ever true when EVERY part's `publishStaging` ran to
-                /// completion (commit() sets it right before this call), which means every referenced
-                /// pending blob was already materialized (`PartWriteTxn::putBlob` → `publishBlob`)
-                /// or, for an orphaned pending blob (its entry removed by `unlinkFile`/`replaceFile`
-                /// before commit), was never going to be promoted at all — either way the staging object
-                /// is no longer needed as a re-readable publication source, so it is safe to reclaim now.
-                ///
-                /// An ABORTED/exception-unwound transaction (`committed == false`, including a partial
-                /// multi-part commit failure where an EARLIER part's blobs were already promoted) leaves
-                /// its S3 staging objects in place — `staging_key` is a remote object-storage key, never a
-                /// bare `fs::remove` target, and is reclaimed by the mount-lease-scoped sweeper
-                /// (`Cas::sweepOwnMountStaging`), never here. This mirrors the local path's own asymmetry:
-                /// `Local` staging is a private per-transaction scratch file removed unconditionally on
-                /// both commit and abort (nobody else can ever read it), whereas an `S3` staging object
-                /// is the sanctioned re-readable source for publication and must outlive an aborted
-                /// transaction so a later attempt (or the sweeper) can still account for it.
+                /// The S3 staging object is private to this transaction and nothing reads
+                /// `pending_blobs` after this call, so commit and abort delete it alike. An object that
+                /// outlived an abort would stay until the next mount of this `server_root_id`.
                 try
                 {
                     metadata_storage.objectStorage()->removeObjectIfExists(StoredObject(pb.staging_key));
                 }
                 catch (...) // NOLINT(bugprone-empty-catch)
                 {
-                    /// Best-effort (noexcept context): a stubborn delete just leaves debris for the
-                    /// mount-lease sweeper to reclaim on a later mount.
+                    /// Best-effort (noexcept context): a stubborn delete leaves debris for the mount-start sweep.
                 }
             }
-            /// else: an S3-mode pending blob of an ABORTED transaction — intentionally left in place
-            /// (see above); the mount-lease sweeper (`Cas::sweepOwnMountStaging`) is its reclaimer.
         }
         st.pending_blobs.clear();
     }
@@ -254,6 +249,132 @@ ContentAddressedTransaction::findPendingBlob(const PartStaging & st, const Cas::
         if (pb.ref == ref)
             return &pb;
     return nullptr;
+}
+
+void ContentAddressedTransaction::putEntry(PartStaging & st, Cas::ManifestEntry entry, std::shared_ptr<Cas::CopySource> source)
+{
+    eraseEntry(st, entry.path);
+    if (source)
+        st.copy_sources.insert_or_assign(entry.path, std::move(source));
+    st.entries.push_back(std::move(entry));
+}
+
+void ContentAddressedTransaction::eraseEntry(PartStaging & st, const std::string & path)
+{
+    std::erase_if(st.entries, [&](const Cas::ManifestEntry & e) { return e.path == path; });
+    st.copy_sources.erase(path);
+}
+
+void ContentAddressedTransaction::rekeyEntry(PartStaging & st, Cas::ManifestEntry & entry, std::string new_path)
+{
+    if (auto node = st.copy_sources.extract(entry.path))
+    {
+        node.key() = new_path;
+        st.copy_sources.insert(std::move(node));
+    }
+    entry.path = std::move(new_path);
+}
+
+void ContentAddressedTransaction::clearEntries(PartStaging & st)
+{
+    st.entries.clear();
+    st.copy_sources.clear();
+}
+
+void ContentAddressedTransaction::markVacatedInBase(
+    const ContentAddressedMetadataStorage::Route & r, PartStaging & st, const std::vector<std::string> & files)
+{
+    if (!st.base_manifest_ref || files.empty())
+        return;
+    /// The base manifest is immutable, so it answers exactly whatever another writer did to the part since.
+    const auto base = metadata_storage.store()->readManifestShared(Cas::ManifestId{r.ns, *st.base_manifest_ref});
+    for (const auto & file : files)
+        if (Cas::findEntry(base->entries, file))
+            st.content_removed.insert(file);
+}
+
+std::shared_ptr<Cas::CopySource> ContentAddressedTransaction::copySourceOf(const PartStaging & st, const std::string & path)
+{
+    const auto it = st.copy_sources.find(path);
+    if (it == st.copy_sources.end())
+        return nullptr;
+    return it->second;
+}
+
+void ContentAddressedTransaction::confirmCopySources(const Cas::RootNamespace & ns, const std::string & ref, PartStaging & st,
+                                                     const PendingRefs & blob_refs_with_upload_requests)
+{
+    /// An entry whose bytes this transaction uploads is protected by its own precommit, whatever it was copied from.
+    std::vector<std::shared_ptr<Cas::CopySource>> sources;
+    const auto listed = [&](const Cas::CopySource & source)
+    {
+        return std::any_of(sources.begin(), sources.end(), [&](const auto & s)
+            { return s->part == source.part && s->manifest_ref == source.manifest_ref; });
+    };
+    for (const auto & entry : st.entries)
+        if (auto source = copySourceOf(st, entry.path); source && !blob_refs_with_upload_requests.contains(entry.ref) && !listed(*source))
+            sources.push_back(std::move(source));
+
+    /// A source this transaction changes before it publishes the copy no longer commits the manifest the copy
+    /// read, so it is refused too. `commit` publishes in `(ns, ref)` order, so that is any source sorting first.
+    /// The caller hears the refusal or the failed read, not a failed abandon; the transaction's destructor abandons
+    /// a build that is still open.
+    const auto abandon_logging_failure = [&]
+    {
+        try
+        {
+            st.build->abandon();
+            st.build.reset();
+        }
+        catch (...)
+        {
+            tryLogCurrentException(getLogger("ContentAddressedTransaction"),
+                fmt::format("while abandoning the build of {}/{} after its copy source was not confirmed", ns.string(), ref));
+        }
+    };
+    const auto access = metadata_storage.partAccess();
+    for (const auto & source : sources)
+    {
+        Cas::ConfirmAnswer answer = Cas::ConfirmAnswer::Unknown;
+        try
+        {
+            answer = access->confirmCopySource(*source);
+        }
+        catch (...)
+        {
+            abandon_logging_failure();
+            throw;
+        }
+        if (answer == Cas::ConfirmAnswer::Yes)
+            continue;
+        abandon_logging_failure();
+        Cas::throwCopySourceUnconfirmed(*source, {ns, ref}, answer);
+    }
+}
+
+void ContentAddressedTransaction::retargetCopySource(const Cas::PartRefKey & from, const Cas::PartRefKey & to, const Cas::RefRename & renamed)
+{
+    const auto it = copy_sources_by_part.find(from.cacheKey());
+    if (it == copy_sources_by_part.end())
+        return;
+    const std::shared_ptr<Cas::CopySource> borrow = it->second;
+    copy_sources_by_part.erase(it);
+    if (!(borrow->manifest_ref == renamed.source))
+        return;
+    /// A move inside one table keeps the manifest and the table runtime, so the borrow reads nothing after the
+    /// durable rename.
+    const bool moved_in_place = from.ns.string() == to.ns.string() && renamed.destination == renamed.source;
+    if (!moved_in_place)
+    {
+        auto moved = metadata_storage.partAccess()->resolveCopySource(to);
+        if (!moved || !(moved->manifest_ref == renamed.destination))
+            return;
+        borrow->manifest = std::move(moved->manifest);
+        borrow->table = std::move(moved->table);
+    }
+    borrow->part = to;
+    borrow->manifest_ref = renamed.destination;
+    copy_sources_by_part.try_emplace(to.cacheKey(), borrow);
 }
 
 void ContentAddressedTransaction::adoptStagedBlob(
@@ -288,8 +409,76 @@ ContentAddressedTransaction::routeOf(const std::string & path) const
     return metadata_storage.route(*p);
 }
 
-void ContentAddressedTransaction::uploadPendingBlobs(PartStaging & st)
+namespace
 {
+
+/// Only entries supplied by this transaction may change placement. The caller has already
+/// excluded shadowed and removed paths from the retained base.
+std::vector<Cas::BlobUploadRequest> applyManifestInlineBudget(
+    std::vector<Cas::ManifestEntry> & entries_to_add_or_replace, uint64_t inline_bytes_from_unchanged_base_entries, Cas::BlobHashAlgo algo)
+{
+    uint64_t total_inline_bytes = inline_bytes_from_unchanged_base_entries;
+    for (const auto & entry : entries_to_add_or_replace)
+        if (entry.placement == Cas::EntryPlacement::Inline)
+            total_inline_bytes += entry.inline_bytes.size();
+
+    if (total_inline_bytes <= Cas::kMaxManifestInlineBytesTotal)
+        return {};
+
+    std::vector<Cas::ManifestEntry *> candidates;
+    for (auto & entry : entries_to_add_or_replace)
+        if (entry.placement == Cas::EntryPlacement::Inline && !entry.inline_bytes.empty())
+            candidates.push_back(&entry);
+
+    std::sort(candidates.begin(), candidates.end(), [](const auto * lhs, const auto * rhs)
+    {
+        if (lhs->inline_bytes.size() != rhs->inline_bytes.size())
+            return lhs->inline_bytes.size() > rhs->inline_bytes.size();
+        return lhs->path < rhs->path;
+    });
+
+    std::vector<Cas::BlobUploadRequest> blob_upload_requests;
+    for (auto * entry : candidates)
+    {
+        /// Decoded Inline entries borrowed from a committed manifest have no serialized BlobRef.
+        const size_t size = entry->inline_bytes.size();
+        entry->ref = Cas::poolContentHash(algo, entry->inline_bytes);
+
+        blob_upload_requests.push_back({entry->ref, Cas::BlobSource::fromString(std::exchange(entry->inline_bytes, {})), size});
+
+        entry->blob_size = size;
+        entry->placement = Cas::EntryPlacement::Blob;
+        total_inline_bytes -= size;
+
+        if (total_inline_bytes <= Cas::kMaxManifestInlineBytesTotal)
+            break;
+    }
+    ProfileEvents::increment(ProfileEvents::CASManifestInlineEntriesSelectedForBlob, blob_upload_requests.size());
+    return blob_upload_requests;
+}
+
+}
+
+Cas::ManifestId ContentAddressedTransaction::precommitAndUpload(
+    const Cas::RootNamespace & ns, const std::string & ref, PartStaging & st, const PendingRefs & blob_refs_with_upload_requests,
+    const std::vector<Cas::BlobUploadRequest> & blob_upload_requests)
+{
+    /// Edge before observe: the precommit names every blob before the pool observes it.
+    const Cas::ManifestId id = st.build->stageManifest(st.entries);
+    st.build->precommitAdd(ns, ref, id);
+    confirmCopySources(ns, ref, st, blob_refs_with_upload_requests);
+
+    if (!blob_upload_requests.empty())
+        Cas::fanOutBlobUploads(*st.build, blob_upload_requests, Cas::blobUploadPool());
+
+    return id;
+}
+
+void ContentAddressedTransaction::appendStagedBlobUploads(const PartStaging & st, std::vector<Cas::BlobUploadRequest> & blob_upload_requests) const
+{
+    if (st.pending_blobs.empty())
+        return;
+
     /// Build the set of blob hashes actually referenced by the staged manifest. Only Blob
     /// entries represent pending content uploads — Inline are not pending blobs. A pending_blob whose
     /// hash is NOT in this set had its entry removed by unlinkFile/replaceFile and must not be uploaded
@@ -299,21 +488,23 @@ void ContentAddressedTransaction::uploadPendingBlobs(PartStaging & st)
         if (entry.placement == Cas::EntryPlacement::Blob)
             referenced_hashes.insert(entry.ref);
 
-    /// Build one upload request per referenced pending blob. Duplicate refs (staged-hardlink copies push
+    /// Build one blob upload request per referenced pending blob. Duplicate refs (staged-hardlink copies push
     /// a copy of the record) are collapsed by `fanOutBlobUploads`' grouping, which SUBSUMES the former
     /// duplicate-membership filter here — the fan-out launches one task per unique ref and merges one
     /// dep. Local staging re-opens the payload file directly. S3 staging owns a complete
-    /// `[envelope][payload]` object: the first publication after an absent destination may copy that
-    /// object verbatim, while every other publication re-opens it, validates and skips its fixed
-    /// envelope, and streams only the payload under a fresh envelope.
-    std::vector<Cas::BlobUploadRequest> requests;
-    requests.reserve(st.pending_blobs.size());
+    /// `[envelope][payload]` object. A record and its hardlink copies in other parts share one
+    /// `publication_attempted` flag, so at most one publication across all of them copies that object
+    /// verbatim: the first one, and only after an absent destination. Every other publication re-opens
+    /// it, validates and skips its fixed envelope, and streams only the payload under a fresh envelope.
+    blob_upload_requests.reserve(blob_upload_requests.size() + st.pending_blobs.size());
     for (const auto & pb : st.pending_blobs)
     {
         if (!referenced_hashes.contains(pb.ref))
             continue;   /// The entry was removed by unlinkFile/replaceFile; skip this orphan.
         Cas::BlobSource source;
         source.size = pb.size;
+        source.publication_attempted = pb.publication_attempted;
+        source.remote_throttler = pb.remote_throttler;
         if (pb.backend == Cas::StagingBackend::S3)
         {
             source.server_side_copy_from = pb.staging_key;
@@ -350,23 +541,16 @@ void ContentAddressedTransaction::uploadPendingBlobs(PartStaging & st)
         else
         {
             const std::string staging_key = pb.staging_key;
-            source.open = [staging_key]() -> std::unique_ptr<ReadBuffer>
+            const uint64_t payload_size = pb.size;
+            source.open = [staging_key, payload_size]() -> std::unique_ptr<ReadBuffer>
             {
-                return std::make_unique<ReadBufferFromFile>(staging_key);
+                return Cas::openLocalStagedBlobPayload(staging_key, payload_size);
             };
         }
         /// `declared_size` mirrors `source.size` (both are `pb.size`); the fan-out fail-closes if they
         /// ever diverge, so build them together from the one authority.
-        requests.push_back(Cas::BlobUploadRequest{pb.ref, std::move(source), pb.size});
+        blob_upload_requests.push_back(Cas::BlobUploadRequest{pb.ref, std::move(source), pb.size});
     }
-
-    if (requests.empty())
-        return;
-
-    /// Fan out the uploads on the server-wide pool (spec §1). The fan-out enforces
-    /// one-task-per-unique-ref grouping, the merge-nothing failure contract, and merges every result
-    /// into `st.build`'s dep set on THIS (the owning writer) thread after the join.
-    Cas::fanOutBlobUploads(*st.build, requests, Cas::blobUploadPool());
 }
 
 void ContentAddressedTransaction::publishStaging(const Cas::RootNamespace & ns, const std::string & ref, PartStaging & st,
@@ -384,110 +568,134 @@ void ContentAddressedTransaction::publishStaging(const Cas::RootNamespace & ns, 
         return;
     }
 
-    /// For committed-ref standalone writes and removal marks, `st.entries` holds only the
-    /// CHANGED/ADDED entries (see stageBlobPartFile / the inline writeFile path) — never the whole
-    /// part once the ref already exists; `st.content_removed` holds paths a same-transaction
-    /// unlinkFile staged for removal (§6). Carry every OTHER committed entry forward (minus any
-    /// content_removed path) and republish once via the repoint path, rather than letting the
-    /// PartWriteTxn path below replace the manifest with just the delta. That would either reject a
-    /// genuine content change or silently drop untouched files. This handles both sub-cases the
-    /// interface allows: entries staged
-    /// WITH a PartWriteTxn (this transaction uploaded new content) and WITHOUT one (a former mutable
-    /// per-part file that is now an ordinary tree entry, or a marks-only removal with no writes).
-    if (!st.entries.empty() || !st.content_removed.empty())
+    /// Every write staged into this committed part was moved out or removed again, so its committed manifest is already
+    /// the result. The build never precommitted, so abandoning it sends nothing.
+    if (st.build && st.entries.empty() && st.content_removed.empty() && st.base_manifest_ref)
     {
-        auto view = metadata_storage.partAccess()->getView({ns, ref}, Cas::Freshness::ForceFresh);
-        /// A build that stages the part's own top-level files replaces a nested scratch manifest at the
-        /// same name instead of merging into it.
-        if (view && st.build && (!st.base_manifest_ref || *st.base_manifest_ref == view->manifestId().ref)
-            && isNestedScratchManifest(view->manifest()->entries) && hasTopLevelFile(st.entries))
+        st.build->abandon();
+        st.build.reset();
+        st.published = true;
+        return;
+    }
+
+    std::shared_ptr<const Cas::PartFolderView> existing_ref_view;
+    if (!st.entries.empty() || !st.content_removed.empty())
+        existing_ref_view = metadata_storage.partAccess()->getView({ns, ref}, Cas::Freshness::ForceFresh);
+
+    /// A merge can use two disk transactions under `tmp_merge_<part>`. The first publishes the `text_index_tmp/` segments.
+    /// Once the merge has read them and written the final index files, the part transaction can drop the ref to the
+    /// segment manifest and publish the complete part manifest under the same name.
+    /// Check `st.build` before `buildFor` below so a staged move that needs a build only for uploads keeps its base manifest.
+    const bool should_drop_existing_ref = existing_ref_view && st.build
+        && (!st.base_manifest_ref || *st.base_manifest_ref == existing_ref_view->manifestId().ref)
+        && !hasTopLevelFile(existing_ref_view->manifest()->entries)
+        && hasTopLevelFile(st.entries);
+
+    /// A rewrite requires the ref to still point to its base manifest.
+    /// A write with no base expects the name to be free unless it can replace the temporary segment ref described above.
+    if (st.base_manifest_ref && (!existing_ref_view || existing_ref_view->manifestId().ref != *st.base_manifest_ref))
+        Cas::throwCasOwnershipConflict("ContentAddressedTransaction: committed part {}/{} was moved, dropped or repointed while its rewrite was staged; "
+            "the operation must be re-resolved", ns.string(), ref);
+    if (!st.base_manifest_ref && existing_ref_view && !should_drop_existing_ref)
+        Cas::throwCasOwnershipConflict("ContentAddressedTransaction: {}/{} was published by another writer while this transaction was staging it", ns.string(), ref);
+
+    std::vector<Cas::ManifestEntry> merged_manifest_entries;
+    uint64_t inline_bytes_from_unchanged_base_entries = 0;
+
+    /// After `BEGIN TRANSACTION`, an `INSERT` can publish part `all_1_1_0` in CAS while the SQL transaction is still open.
+    /// At `COMMIT`, `MergeTree` rewrites `txn_version.txt` to record the assigned commit sequence number. That disk transaction
+    /// stages only the new `txn_version.txt`. Carry forward the base entries for `data.bin` and the other untouched files,
+    /// including their inline bytes in the budget for the new manifest.
+    if (existing_ref_view && !should_drop_existing_ref)
+    {
+        std::unordered_set<std::string_view> staged_entry_paths;
+        for (const auto & entry : st.entries)
+            staged_entry_paths.insert(entry.path);
+        for (const auto & entry : existing_ref_view->manifest()->entries)
         {
-            if (metadata_storage.partAccess()->dropRefExact({ns, ref}, view->manifestId().ref)
-                == Cas::Removal::Mismatch)
-                Cas::throwCasOwnershipConflict("ContentAddressedTransaction: scratch ref {}/{} was repointed while this transaction was staging the part",
-                    ns.string(), ref);
-            st.base_manifest_ref.reset();
-            view.reset();
+            if (st.content_removed.contains(entry.path) || staged_entry_paths.contains(entry.path))
+                continue;
+            if (entry.placement == Cas::EntryPlacement::Inline)
+                inline_bytes_from_unchanged_base_entries += entry.inline_bytes.size();
+            merged_manifest_entries.push_back(entry);
         }
-        if (st.base_manifest_ref && (!view || !(view->manifestId().ref == *st.base_manifest_ref)))
-            Cas::throwCasOwnershipConflict("ContentAddressedTransaction: committed part {}/{} was moved, dropped or repointed while its rewrite was staged; "
-                "the operation must be re-resolved", ns.string(), ref);
-        if (!st.base_manifest_ref && view)
-            Cas::throwCasOwnershipConflict("ContentAddressedTransaction: {}/{} was published by another writer while this transaction was staging it", ns.string(), ref);
-        if (view)
+        if (inline_bytes_from_unchanged_base_entries > Cas::kMaxManifestInlineBytesTotal)
+            throw Exception(ErrorCodes::LIMIT_EXCEEDED,
+                "Unchanged manifest entries for {}/{} contain {} inline bytes, exceeding the cap of {}",
+                ns.string(), ref, inline_bytes_from_unchanged_base_entries, Cas::kMaxManifestInlineBytesTotal);
+    }
+
+    auto blob_upload_requests = applyManifestInlineBudget(st.entries, inline_bytes_from_unchanged_base_entries, metadata_storage.store()->writeAlgo());
+    if (!blob_upload_requests.empty() && !st.build)
+        buildFor({.ns = ns, .ref = ref, .file = {}}, st);
+
+    appendStagedBlobUploads(st, blob_upload_requests);
+
+    PendingRefs blob_refs_with_upload_requests;
+
+    for (const auto & blob_upload_request : blob_upload_requests)
+        blob_refs_with_upload_requests.insert(blob_upload_request.ref);
+
+    for (const auto & entry : st.entries)
+        if (entry.placement == Cas::EntryPlacement::Blob && !blob_refs_with_upload_requests.contains(entry.ref) && !copySourceOf(st, entry.path))
+            throw Exception(ErrorCodes::LOGICAL_ERROR,
+                "ContentAddressedTransaction: staged blob '{}' of {}/{} has neither a pending upload nor a copy source",
+                entry.path, ns.string(), ref);
+
+    if (should_drop_existing_ref)
+    {
+        if (metadata_storage.partAccess()->dropRefExact({ns, ref}, existing_ref_view->manifestId().ref) == Cas::Removal::Mismatch)
+            Cas::throwCasOwnershipConflict("ContentAddressedTransaction: scratch ref {}/{} was repointed while this transaction was staging the part",
+                ns.string(), ref);
+
+        st.base_manifest_ref.reset();
+        existing_ref_view.reset();
+    }
+    else if (existing_ref_view)
+    {
+        /// The scratch precommit protects new blobs until repointRef publishes the merged manifest.
+        if (st.build)
+            (void)precommitAndUpload(ns, ref, st, blob_refs_with_upload_requests, blob_upload_requests);
+
+        for (auto & entry : st.entries)
+            merged_manifest_entries.push_back(std::move(entry));
+
+        /// Test-only fault seam (Task 3 TDD): simulate a promote-time backend failure for `ref`
+        /// right before the durable repoint call. A no-op in production (nothing ever arms it).
+        if (metadata_storage.shouldFailPromoteForTest({ns, ref}))
+            throw Exception(ErrorCodes::ABORTED,
+                "ContentAddressedTransaction: test-injected promote failure for {}/{}", ns.string(), ref);
+
+        /// Capture the exact `CommitOutcome` IMMEDIATELY -- into the caller-provided slot, before
+        /// the scratch-build `abandon()` below (which can itself throw), and before the test-only
+        /// after-promote hook (which can run arbitrary test code) -- so a later throw in either
+        /// cannot lose it (publish before any throwable post-commit work).
+        const Cas::CommitOutcome oc = metadata_storage.partAccess()->repointRef({ns, ref}, std::move(merged_manifest_entries), Cas::ProvenanceOp::Other, *st.base_manifest_ref);
+        out_slot = oc;   /// always created=false here: this block only runs once `existing_ref_view` already resolved
+        /// Test-only: models a concurrent writer racing in right after this transaction's own
+        /// confirm (e.g. repointing `ref` again). A no-op in production.
+        metadata_storage.runAfterPromoteHookForTest({ns, ref});
+
+        if (st.build)
         {
-            if (st.build)
-            {
-                /// EDGE-BEFORE-OBSERVE is still load-
-                /// bearing here: a fresh blob's hash must be durably NAMED by a live precommit's
-                /// manifest body before `putBlob` makes its first backend observation. `repointRef`
-                /// below promotes through its OWN internal build (`adoptEvidence`, no `putBlob`) — it
-                /// protects entries whose content ALREADY exists (the carried-forward ones, and this
-                /// transaction's uploads once they land), but cannot itself protect a brand-new upload
-                /// made mid-repoint. So THIS build stages+precommits a SCRATCH manifest over
-                /// `st.entries` (BEFORE it is merged/moved below) — exactly the same closure the normal
-                /// (non-repoint) path further down establishes with `st.build->stageManifest(st.entries)`
-                /// + `precommitAdd`, which already names every hash this transaction is about to upload
-                /// — purely to hold that edge across the upload loop. Once `repointRef`'s own promote
-                /// makes the real (merged) manifest live, this scratch precommit is abandoned; it never
-                /// gets promoted. A marks-only removal never enters this sub-block (`st.build` is null).
-                const Cas::ManifestId scratch_id = st.build->stageManifest(st.entries);
-                st.build->precommitAdd(ns, ref, scratch_id);
-                uploadPendingBlobs(st);
-            }
-
-            std::vector<Cas::ManifestEntry> merged;
-            for (const auto & e : view->manifest()->entries)
-                if (!st.content_removed.contains(e.path)
-                    && std::none_of(st.entries.begin(), st.entries.end(),
-                                     [&](const Cas::ManifestEntry & s) { return s.path == e.path; }))
-                    merged.push_back(e);
-            for (auto & s : st.entries)
-                merged.push_back(std::move(s));
-
-            /// Test-only fault seam (Task 3 TDD): simulate a promote-time backend failure for `ref`
-            /// right before the durable repoint call. A no-op in production (nothing ever arms it).
-            if (metadata_storage.shouldFailPromoteForTest({ns, ref}))
-                throw Exception(ErrorCodes::ABORTED,
-                    "ContentAddressedTransaction: test-injected promote failure for {}/{}", ns.string(), ref);
-
-            /// Capture the exact `CommitOutcome` IMMEDIATELY -- into the caller-provided slot, before
-            /// the scratch-build `abandon()` below (which can itself throw), and before the test-only
-            /// after-promote hook (which can run arbitrary test code) -- so a later throw in either
-            /// cannot lose it (publish before any throwable post-commit work).
-            const Cas::CommitOutcome oc = metadata_storage.partAccess()->repointRef({ns, ref}, std::move(merged), Cas::ProvenanceOp::Other, *st.base_manifest_ref);
-            out_slot = oc;   /// always created=false here: this block only runs once `view` already resolved
-            /// Test-only: models a concurrent writer racing in right after this transaction's own
-            /// confirm (e.g. repointing `ref` again). A no-op in production.
-            metadata_storage.runAfterPromoteHookForTest({ns, ref});
-            if (st.build)
-            {
-                st.build->abandon();   /// scratch precommit's protecting job is done; the real manifest is live
-                st.build.reset();      /// never re-abandon this build from the destructor
-            }
-            st.published = true;
-            return;
+            st.build->abandon();   /// scratch precommit's protecting job is done; the real manifest is live
+            st.build.reset();      /// never re-abandon this build from the destructor
         }
+        st.published = true;
+        return;
     }
 
     if (!st.build)
         throw Exception(ErrorCodes::LOGICAL_ERROR,
             "ContentAddressedTransaction: staged entries or removal marks for {}/{} without a Build", ns.string(), ref);
 
-    /// Write path (rev. 15): stage the part manifest body (mints a ManifestId), precommitAdd a
-    /// build-intent owner (closure now protected by reachability), upload the pending blobs, then
-    /// promote — an atomic owner move that validates every blob dependency proof fail-closed.
-    ///
-    /// ORDERING IS LOAD-BEARING (EDGE-BEFORE-OBSERVE):
-    /// precommitAdd's durable closure names EVERY blob hash BEFORE putBlob makes the first backend
-    /// observation. This is what lets promote skip re-validating `Materialized` leaves (a condemnation in the
-    /// putBlob→promote window cannot graduate — the next fold sees the edge). Moving putBlob before
-    /// precommitAdd would adopt an incarnation with no protecting edge and
-    /// trips the durable-precommit guard in `PartWriteTxn::ensureBlobPresent`; the TLA+ order
-    /// sabotage (Gate A) is the formal guard.
-    const Cas::ManifestId id = st.build->stageManifest(st.entries);
-    st.build->precommitAdd(ns, ref, id);
-    uploadPendingBlobs(st);
+    /// Promote is an atomic owner move that validates every blob dependency proof. Only the uploads of a new build may
+    /// be stopped: nothing names it yet, and the promote itself must not be cut.
+    const Cas::ManifestId manifest_id = [&]
+    {
+        Cas::UploadStopScope upload_stop(Cas::uploadStopCheck());
+        return precommitAndUpload(ns, ref, st, blob_refs_with_upload_requests, blob_upload_requests);
+    }();
 
     /// Test-only fault seam (Task 3 TDD): simulate a promote-time backend failure for `ref` right
     /// before the durable promote call. A no-op in production (nothing ever arms it).
@@ -500,7 +708,7 @@ void ContentAddressedTransaction::publishStaging(const Cas::RootNamespace & ns, 
     /// before the promote's own append confirms). Captured into `out_slot` IMMEDIATELY -- before the
     /// test-only after-promote hook below (which can run arbitrary test code) or `st.build.reset()`
     /// -- so a later throw there cannot lose it.
-    const Cas::CommitOutcome oc = metadata_storage.partAccess()->promoteBuild(*st.build, {ns, ref}, st.build->buildId(), id);
+    const Cas::CommitOutcome oc = metadata_storage.partAccess()->promoteBuild(*st.build, {ns, ref}, st.build->buildId(), manifest_id);
     out_slot = oc;
     /// Test-only: models a concurrent writer racing in right after this transaction's own confirm. A
     /// no-op in production.
@@ -575,6 +783,8 @@ void ContentAddressedTransaction::commit(const TransactionCommitOptionsVariant &
     }
     catch (...)
     {
+        /// Publication may already have moved inline bytes out of staged entries into blob upload requests.
+        /// Retrying requires a new transaction with fresh entries.
         failed = true;
         /// Compensating rollback. Best-effort: a ref we cannot unpublish becomes unreferenced debris
         /// (GC-reclaimed); never mask the original failure with a rollback failure. Only a slot whose
@@ -583,12 +793,18 @@ void ContentAddressedTransaction::commit(const TransactionCommitOptionsVariant &
         /// dropped. `dropRefIfMatches` additionally guards against a concurrent repoint of the SAME ref
         /// since this call's own publish: it removes the ref only if it still names the exact
         /// `manifest_ref` this commit bound, leaving a newer binding untouched.
+        /// Owed to the failed commit: a stopped owner must not leave a ref of that commit live.
+        const auto owed = Cas::OwnerScope::owed();
         for (const auto & oc : part_outcomes)
             if (oc && oc->created)
                 metadata_storage.partAccess()->dropRefIfMatches({oc->ns, oc->ref}, oc->manifest_ref);
         throw;
     }
     committed = true;
+    /// A projection of the new part keeps this transaction for the part's life; the sources were needed only to publish.
+    copy_sources_by_part.clear();
+    for (auto & [key, st] : parts)
+        st.copy_sources.clear();
     /// All pending blobs have been uploaded in publishStaging; remove their staging resources now.
     cleanupPendingTempFiles();
     /// This transaction's unlinkFile ForceFresh-proof memoization is scoped to this transaction only;
@@ -778,14 +994,16 @@ void ContentAddressedTransaction::createMetadataFile(const std::string &, const 
 
 void ContentAddressedTransaction::stageBlobPartFile(
     const ContentAddressedMetadataStorage::Route & route,
-    const Cas::BlobRef & ref, size_t size, const std::string & staging_key, Cas::StagingBackend backend)
+    const Cas::BlobRef & ref, size_t size, const std::string & staging_key, Cas::StagingBackend backend,
+    ThrottlerPtr remote_throttler)
 {
     /// Do not upload here. Record the pending blob for post-precommit publication; dependency state
     /// remains absent until the upload succeeds and its result is merged.
     /// The staging bytes are kept (the transaction owns them) — a local temp file for
     /// `Cas::StagingBackend::Local`, or an S3 staging object for `Cas::StagingBackend::S3`.
     auto & st = stagingFor(route);
-    st.pending_blobs.push_back({ref, staging_key, size, backend});
+    st.pending_blobs.push_back(
+        {ref, staging_key, size, backend, std::make_shared<std::atomic<bool>>(false), std::move(remote_throttler)});
     (void)buildFor(route, st);
 
     Cas::ManifestEntry entry;
@@ -793,8 +1011,31 @@ void ContentAddressedTransaction::stageBlobPartFile(
     entry.placement = Cas::EntryPlacement::Blob;
     entry.ref = ref;
     entry.blob_size = size;
-    std::erase_if(st.entries, [&](const Cas::ManifestEntry & e) { return e.path == entry.path; });
-    st.entries.push_back(std::move(entry));
+    putEntry(st, std::move(entry), nullptr);
+}
+
+void ContentAddressedTransaction::stageUnprovenBlobEntryForTest(const std::string & path, const Cas::BlobRef & ref, uint64_t size)
+{
+    const auto route = routeOf(path);
+    if (!route || route->file.empty())
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "ContentAddressed: {} is not a part file", path);
+    auto & st = stagingFor(*route);
+    (void)buildFor(*route, st);
+    Cas::ManifestEntry entry;
+    entry.path = route->file;
+    entry.placement = Cas::EntryPlacement::Blob;
+    entry.ref = ref;
+    entry.blob_size = size;
+    putEntry(st, std::move(entry), nullptr);
+}
+
+std::shared_ptr<const Cas::CopySource> ContentAddressedTransaction::borrowedSourceForTest(const std::string & part_path) const
+{
+    const auto route = routeOf(part_path);
+    if (!route || route->ref.empty() || !route->file.empty())
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "ContentAddressed: {} is not a part directory", part_path);
+    const auto it = copy_sources_by_part.find(route->refKey().cacheKey());
+    return it == copy_sources_by_part.end() ? nullptr : it->second;
 }
 
 std::string ContentAddressedTransaction::buildS3StagingBlobHeader(
@@ -930,130 +1171,90 @@ std::unique_ptr<WriteBufferFromFileBase> ContentAddressedTransaction::writeFile(
     /// filename left to special-case. During part build these files land in the initial manifest with
     /// every other staged file; a standalone write on an already-committed part repoints.
 
-    /// A CONTENT part file that must stay a blob (per-column data/marks, primary.idx): spill + hash,
-    /// then stage the blob as PENDING (precommit-first). The blob is NOT uploaded/promoted here;
-    /// `publishStaging` uploads it (Local) or promotes the S3 staging object post-precommit.
-    /// Staging records no dependency proof and performs no pool operation; successful post-precommit
-    /// publication records `Materialized`.
-    if (Cas::partFileMustStayBlob(r->file))
-    {
-        /// When this disk explicitly opts in to `staging_backend=s3`, `startup` has already required
-        /// provider-native same-store copy, so stream directly to a fresh per-mount staging object
-        /// while hashing. The default `local` setting keeps the existing local-temp-file path below.
-        /// Hash with this pool's node-local write algorithm rather than a hardcoded city hash;
-        /// `PoolMeta` no longer records a single pool-wide algorithm --
-        /// mixed-algo pools track `algos_used`; `writeAlgo()` is the write-mint accessor now).
-        const auto hash_algo = metadata_storage.store()->writeAlgo();
-        /// `hash_hex` is rendered by the streaming write buffer at `hash_algo`'s own width —
-        /// parse it back at that SAME width via `Cas::codecFor(hash_algo)` (never a pool-wide
-        /// `DigestCodec`, which no longer exists) into a full `BlobRef` pair.
+    const bool must_stay_blob = Cas::partFileMustStayBlob(r->file);
+    const auto hash_algo = metadata_storage.store()->writeAlgo();
 
-        if (metadata_storage.stagingBackend() == Cas::StagingBackend::S3)
-        {
-            const std::string staging_key = metadata_storage.stagingKeyPrefix() + "/" + getRandomASCIIString(32) + ".tmp";
-            auto object_sink = metadata_storage.objectStorage()->writeObject(StoredObject(staging_key), WriteMode::Rewrite);
-            /// Build the fixed-length CABL envelope header now (before
-            /// the payload is streamed) so the staging object holds `[header][payload]` and the promote
-            /// stays a verbatim server-side copy. The header carries a FRESH `incarnation_tag`; `build_id`
-            /// is left 0 (not known at stream time — diagnostic-only, not read by GC/read paths). The
-            /// buffer writes this header first, UNHASHED and excluded from the reported size, so the
-            /// content key stays the pool's hash of `payload` and `blob_size` stays the payload size.
-            std::string envelope_header = buildS3StagingBlobHeader(*r);
-            /// The staged upload becomes durable in `sink->finalize()`, outside this request contract by
-            /// design, so its admission is re-checked there through the callback below, against the
-            /// generation captured HERE. `admit().generation()` reads a plain value off a temporary
-            /// `CasOperation` that does not outlive this statement -- it names the fence generation at
-            /// THIS instant, not a live operation the two calls share.
-            const Cas::PoolPtr pool = metadata_storage.store();
-            const uint64_t admitted_generation = pool->mountRequests().admit().generation();
-            return std::make_unique<Cas::CaContentWriteBuffer>(
-                std::move(object_sink),
-                staging_key,
-                std::move(envelope_header),
-                hash_algo,
-                buf_size,
-                settings.use_adaptive_write_buffer,
-                settings.adaptive_write_buffer_initial_size,
-                [this, route = *r, hash_algo](const std::string & hash_hex, size_t size, const std::string & key)
-                {
-                    const Cas::BlobRef ref{hash_algo, Cas::codecFor(hash_algo).fromHex(hash_hex)};
-                    stageBlobPartFile(route, ref, size, key, Cas::StagingBackend::S3);
-                },
-                [pool, admitted_generation] { pool->checkFenceOrThrow(admitted_generation); });
-        }
+    if (must_stay_blob && metadata_storage.stagingBackend() == Cas::StagingBackend::S3)
+    {
+        /// Build the fixed-length CABL envelope header now (before
+        /// the payload is streamed) so the staging object holds `[header][payload]` and the promote
+        /// stays a verbatim server-side copy. The header carries a FRESH `incarnation_tag`; `build_id`
+        /// is left 0 (not known at stream time — diagnostic-only, not read by GC/read paths). The
+        /// buffer writes this header first, UNHASHED and excluded from the reported size, so the
+        /// content key stays the pool's hash of `payload` and `blob_size` stays the payload size.
+        std::string envelope_header = buildS3StagingBlobHeader(*r);
+        /// The staged upload becomes durable in `sink->finalize()`, outside this request contract by
+        /// design, so its admission is re-checked there through the callback below, against the
+        /// generation captured HERE. The epoch in the key and the generation the finalize rechecks are
+        /// one capture, so a remount between them cannot stage new-generation bytes under an old epoch.
+        const Cas::PoolPtr pool = metadata_storage.store();
+        const Cas::MountIncarnation incarnation = pool->captureMountIncarnation();
+        const std::string staging_key = metadata_storage.stagingKey(incarnation.writer_epoch, getRandomASCIIString(32) + ".tmp");
+        /// Only the throttler travels: the caller's other settings describe its own buffer, not this upload.
+        WriteSettings sink_settings;
+        sink_settings.remote_throttler = Cas::makeUploadGuard(settings.remote_throttler, Cas::uploadStopCheck());
+        auto object_sink = metadata_storage.objectStorage()->writeObject(
+            StoredObject(staging_key), WriteMode::Rewrite, /*attributes=*/std::nullopt, DBMS_DEFAULT_BUFFER_SIZE, sink_settings);
 
         return std::make_unique<Cas::CaContentWriteBuffer>(
-            metadata_storage.scratchPath(),
+            std::move(object_sink),
+            staging_key,
+            std::move(envelope_header),
             hash_algo,
             buf_size,
             settings.use_adaptive_write_buffer,
             settings.adaptive_write_buffer_initial_size,
-            [this, route = *r, hash_algo](const std::string & hash_hex, size_t size, const std::string & temp_path)
+            [this, route = *r, hash_algo, throttler = settings.remote_throttler](
+                const std::string & hash_hex, size_t size, const std::string & key)
             {
                 const Cas::BlobRef ref{hash_algo, Cas::codecFor(hash_algo).fromHex(hash_hex)};
-                stageBlobPartFile(route, ref, size, temp_path, Cas::StagingBackend::Local);
-            });
+                stageBlobPartFile(route, ref, size, key, Cas::StagingBackend::S3, throttler);
+            },
+            [pool, generation = incarnation.fence_generation] { pool->checkFenceOrThrow(generation); });
     }
 
-    /// Inline candidate (small eager metadata): buffer in memory, decide at finalize. <= INLINE_CAP
-    /// rides the single tree object as an Inline entry (one-GET part open); an oversized
-    /// candidate spills to a blob (the safety net).
-    return std::make_unique<Cas::CaInlineWriteBuffer>(
-        [this, route = *r](std::string bytes)
+    /// Oversized inline candidates use local staging even on disks with S3 staging enabled.
+    auto create_local_blob_writer = [this, route = *r, hash_algo, buf_size, throttler = settings.remote_throttler,
+                                     adaptive = settings.use_adaptive_write_buffer, initial_size = settings.adaptive_write_buffer_initial_size]
+    {
+        return std::make_unique<Cas::CaContentWriteBuffer>(
+            metadata_storage.scratchPath(),
+            hash_algo,
+            buf_size,
+            adaptive,
+            initial_size,
+            [this, route, hash_algo, throttler](const std::string & hash_hex, size_t size, const std::string & temp_path)
+            {
+                const Cas::BlobRef ref{hash_algo, Cas::codecFor(hash_algo).fromHex(hash_hex)};
+                stageBlobPartFile(route, ref, size, temp_path, Cas::StagingBackend::Local, throttler);
+            });
+    };
+
+    if (must_stay_blob)
+        return create_local_blob_writer();
+
+    return std::make_unique<WriteBufferInlineOrBlob>(
+        path, Cas::kMaxManifestInlineEntryBytes, /*create_blob_if_empty=*/false, std::move(create_local_blob_writer),
+        [this, route = std::move(*r), hash_algo](FinalizeResult && result)
         {
-            /// Mint via the one write hash function, `Cas::poolContentHash` (algorithm, payload) -> BlobRef
-            /// (`CasPartWriteTxn.h`) -- the SAME mint the streaming blob path's callers use, so an inline file
-            /// and a standalone blob of identical content get the same ref (same content hash identity)
-            /// under EVERY algo, including sha256.
-            const auto hash_algo = metadata_storage.store()->writeAlgo();
-            const Cas::BlobRef ref = Cas::poolContentHash(hash_algo, bytes);
-            if (bytes.size() <= INLINE_CAP)
-            {
-                auto & st = stagingFor(route);
-                /// An inline (no-blob) entry still requires a PartWriteTxn. `publishStaging` stages the
-                /// manifest body, precommits, and promotes the ref even for a part with NO blob uploads;
-                /// it asserts `st.build != nullptr` whenever `st.entries` is non-empty. Without this, a
-                /// part whose files are ALL inline (a tiny/empty merge output, every file <= INLINE_CAP)
-                /// reaches `publishStaging` with entries but no PartWriteTxn -> LOGICAL_ERROR "staged entries
-                /// without a PartWriteTxn" -> a logical-error exception under abort_on_logical_error
-                /// since the inline-files feature). The blob path already establishes the PartWriteTxn via
-                /// `buildFor`; the inline path must do the same.
-                buildFor(route, st);
-                Cas::ManifestEntry entry;
-                entry.path = route.file;
-                entry.placement = Cas::EntryPlacement::Inline;
-                entry.ref = ref;   /// content hash identity (same for inline and blob of same content)
-                /// `blob_size` stays 0 (its default) for an Inline entry — matching decode, which never
-                /// fills it for Inline. `entry.size()` is the logical size, derived from `inline_bytes`.
-                entry.inline_bytes = std::move(bytes);
-                std::erase_if(st.entries, [&](const Cas::ManifestEntry & e) { return e.path == entry.path; });
-                st.entries.push_back(std::move(entry));
-            }
-            else
-            {
-                /// Safety fallback: an unexpectedly large candidate spills to a blob (preserves the
-                /// invariant that big files are not held inline). Write the buffered bytes to a unique
-                /// local temp file (same scratchPath + random-name scheme as CaContentWriteBuffer), then
-                /// stage exactly like a streaming blob.
-                std::filesystem::create_directories(metadata_storage.scratchPath());
-                const std::string temp_path =
-                    metadata_storage.scratchPath() + "/inline_overflow_" + getRandomASCIIString(32) + ".tmp";
-                {
-                    WriteBufferFromFile tmp(temp_path);
-                    tmp.write(bytes.data(), bytes.size());
-                    tmp.finalize();
-                }
-                /// Until stageBlobPartFile takes ownership, WE own the temp file — mirror the blob path,
-                /// where CaContentWriteBuffer's dtor removes it unless the callback succeeded. If
-                /// stageBlobPartFile throws, drop the orphan instead of leaking it into scratch. This
-                /// fallback is always `Cas::StagingBackend::Local` — an oversized inline candidate is rare
-                /// enough (a safety net, not a hot path) that S3-staging mode does not cover it.
-                bool staged = false;
-                SCOPE_EXIT({ if (!staged) { std::error_code ec; std::filesystem::remove(temp_path, ec); } });
-                stageBlobPartFile(route, ref, bytes.size(), temp_path, Cas::StagingBackend::Local);
-                staged = true;
-            }
-        });
+            auto * inlined = std::get_if<InlineData>(&result);
+            if (!inlined)
+                return; /// The local writer already registered the pending blob.
+
+            auto & st = stagingFor(route);
+            buildFor(route, st);
+            Cas::ManifestEntry entry;
+            entry.path = route.file;
+            entry.placement = Cas::EntryPlacement::Inline;
+            entry.ref = Cas::poolContentHash(hash_algo, inlined->data);
+            /// Closed inline candidates keep their string allocations until commit. With 64 KiB writes,
+            /// a 600 KiB file can retain about 1 MiB of capacity. Trimming 64 such files saves about
+            /// 26.5 MiB of unused capacity across the transaction.
+            inlined->data.shrink_to_fit();
+            entry.inline_bytes = std::move(inlined->data);
+            putEntry(st, std::move(entry), nullptr);
+        },
+        buf_size);
 }
 
 void ContentAddressedTransaction::createDirectory(const std::string &)
@@ -1067,6 +1268,21 @@ void ContentAddressedTransaction::createDirectory(const std::string &)
 void ContentAddressedTransaction::createDirectoryRecursive(const std::string &)
 {
     metadata_storage.checkOpAdmitted(CasOpClass::Write);
+}
+
+void ContentAddressedTransaction::discardStagingOf(const ContentAddressedMetadataStorage::Route & r)
+{
+    auto * st = findStaging(r);
+    if (!st)
+        return;
+    st->content_removed.clear();
+    clearEntries(*st);
+    st->base_manifest_ref.reset();
+    if (st->build)
+    {
+        st->build->abandon();
+        st->build.reset();
+    }
 }
 
 void ContentAddressedTransaction::removeDirectory(const std::string & path)
@@ -1091,22 +1307,7 @@ void ContentAddressedTransaction::removeDirectory(const std::string & path)
     if (auto r = routeOf(path); r && !r->ref.empty() && r->file.empty())
     {
         metadata_storage.partAccess()->dropRefIfPresent(r->refKey());
-        /// This transaction's staged removal marks for the same ref (content_removed, populated by
-        /// unlinkFile's per-file unlinks that the MergeTree fast-removal path issues right before this
-        /// call) are superseded by the whole-part ref-drop just performed above — discard them so
-        /// publishStaging's committed-ref repoint branch never chases an already-dropped ref, and the
-        /// dominant removal path pays zero repoints (one ref-drop only).
-        if (auto * st = findStaging(*r))
-        {
-            st->content_removed.clear();
-            st->entries.clear();
-            st->base_manifest_ref.reset();
-            if (st->build)
-            {
-                st->build->abandon();
-                st->build.reset();
-            }
-        }
+        discardStagingOf(*r);
         return;
     }
 }
@@ -1168,6 +1369,13 @@ void ContentAddressedTransaction::removeRecursive(const std::string & path, cons
     /// file go in one dropNamespace.
     if (auto uuid = Cas::parseTableUuid(path))
     {
+        std::optional<Cas::OwnerScope> shutdown_owner;
+        if (Cas::tableRemovalResumesAfterRestart(path))
+            shutdown_owner.emplace(Cas::OwnerScope::background([]
+            {
+                if (CurrentMetrics::get(CurrentMetrics::IsServerShuttingDown))
+                    throw Exception(ErrorCodes::ABORTED, "CAS table namespace removal stopped by server shutdown");
+            }));
         metadata_storage.partAccess()->dropNamespace(metadata_storage.liveNamespace(*uuid));
         return;
     }
@@ -1195,6 +1403,7 @@ void ContentAddressedTransaction::removeRecursive(const std::string & path, cons
         if (r && !r->ref.empty() && r->file.empty())
         {
             metadata_storage.partAccess()->dropRefIfPresent(r->refKey());
+            discardStagingOf(*r);
             return;
         }
         /// A projection subdir: virtual (nested in the parent tree) - removal is a no-op; the
@@ -1245,42 +1454,47 @@ void ContentAddressedTransaction::createHardLink(const std::string & path_from, 
         if (it != src_st->entries.end())
         {
             entry = *it;
+            /// A copy of an adopted entry confirms the committed part the entry came from.
+            std::shared_ptr<Cas::CopySource> source;
             if (entry.placement == Cas::EntryPlacement::Blob)
             {
                 /// Unified adopt dispatch. copy_pending=(&dst_st != src_st) so the pending
                 /// blob record is copied into dst_st only when the destination is a different part
                 /// (hardlink = copy semantics; same-part is a self-ref that shouldn't duplicate the record).
                 const auto * pb = findPendingBlob(*src_st, entry.ref);
+                if (!pb)
+                    source = copySourceOf(*src_st, src->file);
                 adoptStagedBlob(pb, entry, dst_st, buildFor(*dst, dst_st), /*copy_pending=*/(&dst_st != src_st));
             }
             else if (entry.placement != Cas::EntryPlacement::Inline)
                 throw Exception(ErrorCodes::LOGICAL_ERROR,
                     "ContentAddressed: staged hardlink of unsupported placement for {}", path_from);
             entry.path = dst->file;
-            std::erase_if(dst_st.entries, [&](const Cas::ManifestEntry & e) { return e.path == entry.path; });
-            dst_st.entries.push_back(std::move(entry));
+            putEntry(dst_st, std::move(entry), std::move(source));
             return;
         }
     }
 
-    /// Carry forward from the COMMITTED source part: read the source manifest, find the named entry,
-    /// record a TOKENLESS W-EVIDENCE dep for its blob (no HEAD before precommit; promote re-proves it).
-    /// ForceFresh getView == resolveRef(allow_stale=false) + readManifestShared; the decode is served
-    /// from the manifest cache when warm, so a burst of hardlinks from one source part costs no
+    /// Carry forward from the COMMITTED source part: resolve it fresh, find the named entry, record a
+    /// TOKENLESS W-EVIDENCE dep for its blob (no HEAD before precommit; promote re-proves it). The decode is
+    /// served from the manifest cache when warm, so a burst of hardlinks from one source part costs no
     /// manifest request after the first.
-    auto view = metadata_storage.partAccess()->getView(src->refKey(), Cas::Freshness::ForceFresh);
-    if (!view)
+    auto resolved = metadata_storage.partAccess()->resolveCopySource(src->refKey());
+    if (!resolved)
         throw Exception(ErrorCodes::FILE_DOESNT_EXIST,
             "ContentAddressed: createHardLink source part missing: {}", path_from);
-    const auto * src_entry = view->findFile(src->file);
+    auto & borrowed = copy_sources_by_part[src->refKey().cacheKey()];
+    if (!borrowed || !(borrowed->manifest_ref == resolved->manifest_ref))
+        borrowed = std::make_shared<Cas::CopySource>(std::move(*resolved));
+    const auto * src_entry = Cas::findEntry(borrowed->manifest->entries, src->file);
     if (!src_entry)
         throw Exception(ErrorCodes::FILE_DOESNT_EXIST,
             "ContentAddressed: createHardLink source file missing in manifest: {}", path_from);
     buildFor(*dst, dst_st).adoptEvidence(*src_entry);
     entry = *src_entry;
     entry.path = dst->file;
-    std::erase_if(dst_st.entries, [&](const Cas::ManifestEntry & e) { return e.path == entry.path; });
-    dst_st.entries.push_back(std::move(entry));
+    auto source = entry.placement == Cas::EntryPlacement::Blob ? borrowed : nullptr;
+    putEntry(dst_st, std::move(entry), std::move(source));
 }
 
 void ContentAddressedTransaction::setLastModified(const std::string &, const Poco::Timestamp &)
@@ -1337,7 +1551,8 @@ void ContentAddressedTransaction::moveDirectory(const std::string & path_from, c
             try
             {
                 for (const auto & [ref, _] : metadata_storage.store()->listRefs(from_ns))
-                    metadata_storage.partAccess()->republishRef({from_ns, ref}, {to_ns, ref});
+                    if (const auto renamed = metadata_storage.partAccess()->republishRef({from_ns, ref}, {to_ns, ref}))
+                        retargetCopySource({from_ns, ref}, {to_ns, ref}, *renamed);
                 /// Asymmetric by necessity: the SOURCE is read, so it resolves readably and contributes
                 /// nothing when it has no life; the DESTINATION is written, so it resolves the minting way
                 /// and is born here if the rename is what first creates it. Resolved only once the source
@@ -1383,9 +1598,20 @@ void ContentAddressedTransaction::moveDirectory(const std::string & path_from, c
         {
             const std::string old_prefix = src->file + "/";
             const std::string new_prefix = dst->file + "/";
+            /// Re-keying entry by entry onto a staged `.proj` would merge the two directories, not replace one.
+            if (std::any_of(st->entries.begin(), st->entries.end(),
+                    [&](const Cas::ManifestEntry & e) { return e.path.starts_with(new_prefix); }))
+                throw Exception(ErrorCodes::LOGICAL_ERROR,
+                    "ContentAddressed: moveDirectory {} -> {}: the destination projection directory is already staged",
+                    path_from, path_to);
+            std::vector<std::string> vacated;
+            for (const auto & entry : st->entries)
+                if (entry.path.starts_with(old_prefix))
+                    vacated.push_back(entry.path);
+            markVacatedInBase(*src, *st, vacated);
             for (auto & entry : st->entries)
                 if (entry.path.starts_with(old_prefix))
-                    entry.path = new_prefix + entry.path.substr(old_prefix.size());
+                    rekeyEntry(*st, entry, new_prefix + entry.path.substr(old_prefix.size()));
             return;
         }
     }
@@ -1434,8 +1660,8 @@ void ContentAddressedTransaction::moveDirectory(const std::string & path_from, c
                         "ContentAddressed: moveDirectory file collision on '{}' ({} -> {}): "
                         "source and destination staged different bytes for the same file",
                         entry.path, src->ref, dst->ref);
-                std::erase_if(dst_st.entries, [&](const Cas::ManifestEntry & e) { return e.path == entry.path; });
-                dst_st.entries.push_back(std::move(entry));
+                auto source = copySourceOf(src_st, entry.path);
+                putEntry(dst_st, std::move(entry), std::move(source));
             }
             /// Carry any staged removal marks forward too — a re-key of the
             /// staging key must not silently drop them.
@@ -1491,7 +1717,7 @@ void ContentAddressedTransaction::moveDirectory(const std::string & path_from, c
                 const Cas::ManifestRef committed_ref = committed_at_src->manifestId().ref;
                 const auto & base_entries = committed_at_src->manifest()->entries;
                 const bool ours = staged_source_base && *staged_source_base == committed_ref;
-                if (!ours && !isNestedScratchManifest(base_entries))
+                if (!ours && hasTopLevelFile(base_entries))
                     Cas::throwCasOwnershipConflict("ContentAddressedTransaction: {} was published as a part by another writer while a staged part is renamed from it",
                         path_from);
                 /// Our staged edits ride on their base: rename the committed ref now (durable at this call, like
@@ -1499,12 +1725,13 @@ void ContentAddressedTransaction::moveDirectory(const std::string & path_from, c
                 /// `publishStaging` merges the delta into it under the new name the way it does for an edit in
                 /// place; files neither removed nor rewritten survive. The rename is conditional on the manifest
                 /// the ownership check read.
-                if (ours && !isNestedScratchManifest(base_entries))
+                if (ours && hasTopLevelFile(base_entries))
                 {
                     const auto renamed = metadata_storage.partAccess()->renameCommittedRef(src->refKey(), dst->refKey(), committed_ref);
                     if (!renamed)
                         Cas::throwCasOwnershipConflict("ContentAddressedTransaction: {} was dropped while a staged part was renamed from it", path_from);
-                    parts[dst_key].base_manifest_ref = *renamed;
+                    parts[dst_key].base_manifest_ref = renamed->destination;
+                    retargetCopySource(src->refKey(), dst->refKey(), *renamed);
                     return;
                 }
                 if (metadata_storage.partAccess()->dropRefExact(src->refKey(), committed_ref) == Cas::Removal::Mismatch)
@@ -1517,7 +1744,8 @@ void ContentAddressedTransaction::moveDirectory(const std::string & path_from, c
         /// delete_tmp_ rename, an early-committed child ref being renamed away). Absent = a pure
         /// staged/tmp move, or a rename of a part whose publish never happened (a rollback's delete_tmp_
         /// rename of an unpublished part) - nothing durable to touch. The facade picks the mechanism.
-        metadata_storage.partAccess()->renameCommittedRef(src->refKey(), dst->refKey());
+        if (const auto renamed = metadata_storage.partAccess()->renameCommittedRef(src->refKey(), dst->refKey()))
+            retargetCopySource(src->refKey(), dst->refKey(), *renamed);
         return;
     }
 
@@ -1600,6 +1828,8 @@ void ContentAddressedTransaction::moveFile(const std::string & path_from, const 
     /// attach via moveFile): delegate to moveDirectory, which owns directory shapes.
     if (src && dst && !src->ref.empty() && src->file.empty() && !dst->ref.empty() && dst->file.empty())
     {
+        /// Owed to the reserved name: only the undo reaches here, and SQL rejects a part left under it.
+        const auto owed = Cas::OwnerScope::owed();
         moveDirectory(path_from, path_to);
         return;
     }
@@ -1621,25 +1851,28 @@ void ContentAddressedTransaction::moveFile(const std::string & path_from, const 
         [&](const Cas::ManifestEntry & e) { return e.path == src->file; });
     if (it != src_st.entries.end())
     {
-        auto entry = std::move(*it);
-        src_st.entries.erase(it);
+        auto entry = *it;
+        auto source = copySourceOf(src_st, src->file);
+        markVacatedInBase(*src, src_st, {src->file});
+        eraseEntry(src_st, src->file);
         entry.path = dst->file;
         if (&src_st != &dst_st && entry.placement == Cas::EntryPlacement::Blob)
         {
-            /// Unified adopt dispatch. MOVE semantics — physically move the pending blob
-            /// record from src_st to dst_st FIRST (so dst_st owns the upload), then call adoptStagedBlob
-            /// with copy_pending=false (the record is already in dst_st; no additional copy needed).
+            /// The record of a pending upload follows the entry. A hardlink left in the source still names the blob,
+            /// so the source keeps a copy: each part publishes every body it names, and may publish first.
             auto pb_it = std::find_if(src_st.pending_blobs.begin(), src_st.pending_blobs.end(),
                 [&](const PartStaging::PendingBlob & pb) { return pb.ref == entry.ref; });
             if (pb_it != src_st.pending_blobs.end())
             {
-                dst_st.pending_blobs.push_back(std::move(*pb_it));
-                src_st.pending_blobs.erase(pb_it);
+                const bool still_named_in_source = std::any_of(src_st.entries.begin(), src_st.entries.end(),
+                    [&](const Cas::ManifestEntry & e) { return e.placement == Cas::EntryPlacement::Blob && e.ref == entry.ref; });
+                dst_st.pending_blobs.push_back(*pb_it);
+                if (!still_named_in_source)
+                    src_st.pending_blobs.erase(pb_it);
             }
             adoptStagedBlob(findPendingBlob(dst_st, entry.ref), entry, dst_st, buildFor(*dst, dst_st), /*copy_pending=*/false);
         }
-        std::erase_if(dst_st.entries, [&](const Cas::ManifestEntry & e) { return e.path == entry.path; });
-        dst_st.entries.push_back(std::move(entry));
+        putEntry(dst_st, std::move(entry), std::move(source));
         return;
     }
     /// Source not staged in this transaction: this would cover a standalone one-shot rename of a
@@ -1663,7 +1896,7 @@ void ContentAddressedTransaction::replaceFile(const std::string & path_from, con
         /// cleanupPendingTempFiles at commit end, and the orphaned record is filtered out of the
         /// publish upload by the staged-tree-hash check in publishStaging. We do NOT purge it
         /// eagerly because the same hash may still be referenced by another staged entry.
-        std::erase_if(dst_st.entries, [&](const Cas::ManifestEntry & e) { return e.path == dst->file; });
+        eraseEntry(dst_st, dst->file);
     }
     moveFile(path_from, path_to);
 }
@@ -1672,7 +1905,7 @@ void ContentAddressedTransaction::unlinkFile(const std::string & path, bool if_e
 {
     /// Part file. Two sub-cases:
     ///   1. A file STAGED in this transaction (content entry or legacy mutable bytes): drop the
-    ///      staged state so it never reaches the published tree.
+    ///      staged state so it never reaches the published tree; a committed file it rewrote also gets the mark of 2.
     ///   2. A COMMITTED CONTENT file (not staged here): stage a REMOVAL MARK
     ///      (`content_removed`). The mark is resolved at publish (`publishStaging`): a repoint
     ///      republishes the manifest minus the removed paths, UNLESS this same transaction also
@@ -1705,7 +1938,9 @@ void ContentAddressedTransaction::unlinkFile(const std::string & path, bool if_e
         /// cleanupPendingTempFiles at commit end, and the orphaned record is filtered out of the
         /// publish upload by the staged-tree-hash check in publishStaging. We do NOT purge it
         /// eagerly because the same hash may still be referenced by another staged entry.
-        std::erase_if(st.entries, [&](const Cas::ManifestEntry & e) { return e.path == r->file; });
+        if (staged_here)
+            markVacatedInBase(*r, st, {r->file});
+        eraseEntry(st, r->file);
         if (!staged_here)
         {
             /// One fresh resolve per (transaction, ref), not per file: the MergeTree fast-removal path
@@ -1868,9 +2103,13 @@ void fanOutBlobUploads(
         /// `waitForAllToFinish` only waits (never throws), so it is safe on the unwinding path (the B90
         /// lesson, `threadPoolCallbackRunner.h:68`).
         SCOPE_EXIT_SAFE({ ThreadPoolCallbackRunnerLocal<void>::waitForAllToFinish(handles); });
+        /// Read on the publishing thread, so every worker is stopped, or not, as its publisher would be.
+        const std::function<void()> upload_stop = UploadStopScope::current();
         size_t idx = 0;
         for (const auto & [ref, req] : grouped)
         {
+            /// The drain guard still joins the tasks already dispatched.
+            throwIfBackgroundStopped();
             std::optional<BlobUploadResult> * slot = &result_slots[idx++];
             BlobUploadRequest task_req = req;
             const BlobUploadFanoutHooksForTest * task_hooks = hooks;
@@ -1879,8 +2118,11 @@ void fanOutBlobUploads(
             /// Schedule and track in ONE no-throw step: `enqueueAndGiveOwnership` returns the handle (the
             /// task is now runnable) and the pre-reserved `emplace_back` records it without allocating, so
             /// there is no window in which a scheduled task is untracked.
-            handles.emplace_back(runner.enqueueAndGiveOwnership([slot, txn, req_by_value = std::move(task_req), task_hooks]
+            handles.emplace_back(runner.enqueueAndGiveOwnership([slot, txn, req_by_value = std::move(task_req), task_hooks,
+                                                                 group = CurrentThread::getGroup(), upload_stop]
             {
+                UploadStopScope adopted_stop(upload_stop);
+                throwUnlessInThreadGroup(group, "CAS blob upload worker");
                 if (task_hooks && task_hooks->in_task)
                     task_hooks->in_task(req_by_value.ref);
                 *slot = txn->uploadBlobDetached(req_by_value);

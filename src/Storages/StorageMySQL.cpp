@@ -250,7 +250,11 @@ public:
         sqlbuf << backQuoteMySQL(remote_table_name);
         sqlbuf << " (" << dumpNamesWithBackQuote(block) << ") VALUES ";
 
-        auto writer = FormatFactory::instance().getOutputFormat("Values", sqlbuf, metadata_snapshot->getSampleBlock(), storage.getContext());
+        /// Quotes escaped with quotes leave backslashes as is, and MySQL would read `\'` as an escaped quote.
+        auto format_settings = getFormatSettings(storage.getContext());
+        format_settings.values.escape_quote_with_quote = false;
+        auto writer = FormatFactory::instance().getOutputFormat(
+            "Values", sqlbuf, metadata_snapshot->getSampleBlock(), storage.getContext(), format_settings);
         writer->write(block);
 
         if (!storage.on_duplicate_clause.empty())
@@ -682,7 +686,7 @@ The table structure can differ from the original MySQL table structure:
 
 **Engine Parameters**
 
-- `host:port` — MySQL server address.
+- `host:port` — MySQL server address. The host must be a plain host name or IP address and is reached over TCP at the given port, also for `localhost`: Unix sockets are not supported. Other host syntax of the MySQL client library, such as connection strings or comma-separated host lists, is rejected.
 - `database` — Remote database name.
 - `table` — Remote table name, or a query passed to MySQL as is (see [Passing a query instead of a table name](#passing-a-query)).
 - `user` — MySQL user.

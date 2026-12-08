@@ -1,4 +1,5 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasRefCatalog.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasOwner.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasHotKeys.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequests.h>
 #include <Common/Exception.h>
@@ -137,69 +138,161 @@ struct CatalogFenceMovedMarker : std::exception {};
 struct CatalogEntryMismatchMarker : std::exception {};
 struct CatalogCreatorStillLiveMarker : std::exception {};
 
-/// Live-lock brake for the ONE loop below that is written by hand rather than driven by the engine:
-/// the catalog is a single object mutated by every lifecycle transition of every namespace in the
-/// pool, so persistent contention is a real, not theoretical, exit condition to plan for.
-///
-/// It bounds ATTEMPTS, and is the SECONDARY bound: the loop freezes one `Retry` before it starts and
-/// every verb of every iteration shares that absolute deadline, so wall-clock time is already bounded
-/// by one standard window. This cap exists so a call that somehow converges on neither still ends.
-constexpr size_t kMaxCatalogCasAttempts = 100;
+/// Proven absence of the catalog, for a caller that takes it as an answer rather than as corruption.
+struct CatalogAbsentMarker : std::exception {};
+
+/// What `decide` threw, which `casUpdateImpl` delivers unchanged: a decision is not a sent write.
+struct CatalogDecisionFailure : std::exception
+{
+    explicit CatalogDecisionFailure(std::exception_ptr error_) : error(std::move(error_)) {}
+    std::exception_ptr error;
+};
 
 /// Shared body of `casUpdate`/`casAdmitEntry`. `encode` turns a freshly `mutate`d candidate into the
 /// bytes to write: the plain path just grammar-checks (`encodeRefCatalog`), the admitting path also
 /// runs both admission predicates (`checkCatalogAdmission`) first. A refused precondition re-runs
-/// `mutate` against the resolve read's fresh body -- the one the pool's hot-key lane remembers and
-/// the next hold starts from -- never re-encoding the stale candidate.
+/// `mutate` against a fresh read, never re-encoding the stale candidate.
 RefCatalog casUpdateImpl(
     CasOperation & op, const Layout & layout,
     const std::function<RefCatalog(const RefCatalog &)> & mutate,
     const std::function<String(const RefCatalog &)> & encode,
-    const Retry & policy = Retry::standard())
+    const Retry & policy = Retry::standard(), bool absence_is_an_answer = false)
 {
     const String key = layout.refCatalogKey();
+    const String what = fmt::format("CAS ref catalog '{}' update", key);
     /// The candidate the LAST `decide` produced, which is the one the engine wrote: every earlier one
     /// belongs to an attempt whose precondition was refused.
     std::optional<RefCatalog> written;
 
     const auto decide = [&](const std::optional<Object> & current) -> std::optional<String>
     {
-        /// Absence of the mandatory catalog is corruption, not a fresh bootstrap. Refusing here is
-        /// what stops any mutation from replacing every other namespace with a one-update catalog.
-        if (!current)
-            throwMandatoryCatalogAbsent(key);
-        const RefCatalog durable = decodeRefCatalog(current->bytes);
-        CatalogLifeIndex(durable).throwIfAmbiguous("CAS ref catalog mutation");
-        RefCatalog candidate = mutate(durable);
-        String bytes = encode(candidate);
-        written = std::move(candidate);
-        return bytes;
+        try
+        {
+            /// Absence of the mandatory catalog is corruption, not a fresh bootstrap. Refusing here is
+            /// what stops any mutation from replacing every other namespace with a one-update catalog.
+            if (!current)
+            {
+                if (absence_is_an_answer)
+                    throw CatalogAbsentMarker{};
+                throwMandatoryCatalogAbsent(key);
+            }
+            const RefCatalog durable = decodeRefCatalog(current->bytes);
+            CatalogLifeIndex(durable).throwIfAmbiguous("CAS ref catalog mutation");
+            RefCatalog candidate = mutate(durable);
+            String bytes = encode(candidate);
+            written = std::move(candidate);
+            return bytes;
+        }
+        catch (...)
+        {
+            throw CatalogDecisionFailure(std::current_exception());
+        }
     };
 
-    /// One hold at a time per pool on this key, from the pool's last known catalog when the lane holds
-    /// one. The loop is this function's: a `Conflict` is a lost race against another server (the lane
-    /// never conflicts with itself), repaid after the flat jitter, or after the growing schedule when
-    /// the conflict settled a transport fault. Under a single-attempt policy the first `Conflict` is
-    /// the answer, as the engine's own verb answers it.
-    const Retry frozen = op.freeze(policy);
-    uint32_t settled_faults = 0;
-    for (;;)
+    /// Set once a submission sent a write whose outcome stayed unresolved. That write can still land, so every exit
+    /// below but a commit, the typed outcomes, a failed decision and a local fault reports it.
+    bool sent_unresolved = false;
+    try
     {
-        WriteResult result = op.hotKeys().submit(key, op, frozen, decide);
-        if (const auto * conflict = std::get_if<Conflict>(&result); conflict && !frozen.single_attempt)
+        /// One hold at a time per pool on this key, from the pool's last known catalog when the lane holds
+        /// one; the lane itself retries a clean loss on that cached catalog at once. The loop is this
+        /// function's: a `Conflict` is a lost race against another server (the lane never conflicts with
+        /// itself), repaid after `Retry::conflictBackoff` of the run of consecutive clean losses, or after the fault
+        /// schedule when the conflict settled a transport fault; the next submission reads after the pause.
+        /// Under a single-attempt policy the first `Conflict` is the answer, as the engine's own verb answers
+        /// it. Each request binds its own window, so the count of submissions is what ends a loop that keeps
+        /// losing; one submission may run `decide` twice on a cached catalog, so `decide` calls are not counted.
+        ///
+        /// Under `resend_unresolved = false` the engine returns an attempt whose fate is unknown instead of
+        /// resending its bytes, and this loop decides again on a fresh read. Attempt numbering continues,
+        /// so the next write is not a first attempt with the adaptive timeout again.
+        Retry attempt_policy = policy;
+        uint32_t settled_faults = 0;
+        uint32_t clean_losses = 0;
+        for (uint32_t submissions = 1;; ++submissions)
         {
-            op.pause(conflict->any_ambiguous ? Retry::backoff(++settled_faults) : Retry::conflictBackoff());
-            continue;
+            /// Every submission after the first follows a pause, so it reads rather than start from a body
+            /// another holder of this pool remembered during that pause.
+            if (submissions > 1)
+                throwIfBackgroundStopped();
+            WriteResult result = op.hotKeys().submit(key, op, attempt_policy, decide,
+                submissions > 1 ? CasHotKeys::Start::Read : CasHotKeys::Start::CacheOrRead,
+                submissions < kCasMaxDecisions ? CasHotKeys::OnLoss::SubmitAgain : CasHotKeys::OnLoss::End);
+            if (std::holds_alternative<Committed>(result))
+                return std::move(*written);
+
+            /// Every other final outcome ends the call here, so the cap below never meets an operation that must end.
+            const auto * conflict = std::get_if<Conflict>(&result);
+            const auto * gave_up = std::get_if<GaveUp>(&result);
+            /// A write decided on a cached body can be refused by a deletion; its settling read already proved it.
+            if (absence_is_an_answer && conflict && std::holds_alternative<ProvenAbsent>(conflict->seen))
+                throw CatalogAbsentMarker{};
+            /// The fence can be lost in two places and both mean the same to a lifecycle caller: inside
+            /// `decide`, which throws the marker itself, and between two attempts, where the engine
+            /// notices it first and no further `decide` runs. Normalising the second onto the first is
+            /// what keeps "the fence moved" a returned outcome rather than an exception.
+            if (gave_up && gave_up->why == GaveUp::Why::FenceLost)
+                throw CatalogFenceMovedMarker{};
+
+            /// The only two reasons to submit again: another writer won the race, or the policy decides again
+            /// after a write whose outcome is unknown.
+            const bool lost_race = conflict && !conflict->observed_stop && !policy.single_attempt;
+            const bool decide_again_on_unresolved = gave_up && gave_up->why == GaveUp::Why::Unresolved
+                && gave_up->sent_any && !policy.resend_unresolved && !policy.single_attempt;
+            if (!lost_race && !decide_again_on_unresolved)
+                throwCatalogWriteFailure(std::move(result), what);
+            sent_unresolved = sent_unresolved || decide_again_on_unresolved;
+
+            if (submissions == kCasMaxDecisions)
+            {
+                const std::optional<CasOperation::AdmissionLoss> lost = op.lostAdmission();
+                if (!lost)
+                    throwDidNotConverge(what, kCasMaxDecisions, "submissions");
+                if (*lost == CasOperation::AdmissionLoss::Fence)
+                    throw CatalogFenceMovedMarker{};
+                throwCasWriteRetryLater(fmt::format("{}: gave up at the lease deadline after {} submissions", what, kCasMaxDecisions));
+            }
+            if (lost_race)
+            {
+                /// The pause follows the run of consecutive clean losses; a settled fault ends that run.
+                if (conflict->any_ambiguous)
+                {
+                    clean_losses = 0;
+                    op.sleepFor(Retry::backoff(++settled_faults));
+                }
+                else if (const uint64_t pause_ms = Retry::conflictBackoff(++clean_losses); pause_ms > 0)
+                    op.sleepFor(pause_ms);
+                continue;
+            }
+            clean_losses = 0;
+            attempt_policy.attempts_already_sent += gave_up->attempts_sent;
+            std::optional<GaveUp> stopped = op.pauseAfterUnresolvedWrite(Retry::backoff(++settled_faults), *gave_up, policy);
+            if (!stopped)
+                continue;
+            if (stopped->why == GaveUp::Why::FenceLost)
+                throw CatalogFenceMovedMarker{};
+            throwCatalogWriteFailure(std::move(*stopped), what);
         }
-        /// The fence can be lost in two places and both mean the same to a lifecycle caller: inside
-        /// `decide`, which throws the marker itself, and between two attempts, where the engine
-        /// notices it first and no further `decide` runs. Normalising the second onto the first is
-        /// what keeps "the fence moved" a returned outcome rather than an exception.
-        if (const auto * gave_up = std::get_if<GaveUp>(&result); gave_up && gave_up->why == GaveUp::Why::FenceLost)
-            throw CatalogFenceMovedMarker{};
-        if (!std::holds_alternative<Committed>(result))
-            throwCatalogWriteFailure(std::move(result), fmt::format("CAS ref catalog '{}' update", key));
-        return std::move(*written);
+    }
+    catch (const CatalogDecisionFailure & failure)
+    {
+        std::rethrow_exception(failure.error);
+    }
+    catch (const CatalogFenceMovedMarker &)
+    {
+        throw;
+    }
+    catch (const CatalogAbsentMarker &)
+    {
+        throw;
+    }
+    catch (...)
+    {
+        if (!sent_unresolved || isLocalFault(std::current_exception()))
+            throw;
+        throwCasWriteRetryLater(fmt::format("{}: a sent write's outcome is unresolved; the call ended with: {}", what,
+            getCurrentExceptionMessage(/*with_stacktrace=*/false, /*check_embedded_stacktrace=*/false,
+                /*with_extra_info=*/false, /*with_version=*/false)));
     }
 }
 
@@ -214,7 +307,7 @@ std::function<RefCatalog(const RefCatalog &)> identityPreserving(
         if (candidate.entries.size() != current.entries.size())
             throw Exception(ErrorCodes::LOGICAL_ERROR,
                 "CasRefCatalog::casUpdate cannot add or delete catalog entries -- use casAdmitEntry, "
-                "deleteCompletedRemoving, or cancelStalledCreating");
+                "deleteCompletedRemovingAtSnapshot, or cancelStalledCreating");
         for (size_t i = 0; i < current.entries.size(); ++i)
         {
             if (candidate.entries[i].ns != current.entries[i].ns
@@ -284,9 +377,16 @@ std::function<void()> create_namespace_pre_check_hook_for_test;
 /// loop would blindly insert a second row for the same namespace and let `encodeRefCatalog`'s
 /// canonical-order/no-duplicate grammar check abort the process with `LOGICAL_ERROR` for what is, at
 /// this call site only, an ordinary race outcome.
-RefCatalog createNamespaceStep1(
-    CasOperation & op, const Layout & layout, uint64_t gc_shards, const CatalogEntry & entry,
-    const Retry & policy)
+///
+/// Each decision mints a fresh incarnation, and an attempt whose fate is unknown is decided again
+/// rather than resent (`resend_unresolved = false`). The catalog has no revision field: cancelling an
+/// added row restores the old bytes and ETag, so a late copy of a resent row could revive a cancelled
+/// life. This removes resends only; a late first attempt still relies on the store applying one
+/// conditional write at most once. The ETag is restored only when it is content-derived; a minted one
+/// never repeats. Returns the row that landed.
+CatalogEntry createNamespaceStep1(
+    CasOperation & op, const Layout & layout, uint64_t gc_shards, const RootNamespace & ns,
+    const CreatorFence & creator, const Retry & policy)
 {
     /// Moved into a local before invoking, not called on the global directly: a hook that reassigns
     /// `create_namespace_step1_pre_read_hook_for_test` from inside its own body (a test driving a
@@ -300,22 +400,32 @@ RefCatalog createNamespaceStep1(
         hook_to_run();
     }
 
-    const auto mutate = [&entry](const RefCatalog & cur) -> RefCatalog
+    const auto mutate = [&ns, &creator](const RefCatalog & cur) -> RefCatalog
     {
-        if (findEntry(cur, entry.ns) != cur.entries.end())
+        if (findEntry(cur, ns) != cur.entries.end())
             throw CatalogEntryAlreadyPresentMarker{};
+        const CatalogEntry entry{.ns = ns, .state = NsState::Creating,
+                                  .incarnation = mintFreshIncarnation(), .creator = creator};
         RefCatalog next = cur;
         const auto it = std::lower_bound(next.entries.begin(), next.entries.end(), entry,
             [](const CatalogEntry & a, const CatalogEntry & b) { return a.ns.string() < b.ns.string(); });
         next.entries.insert(it, entry);
         return next;
     };
-    return casUpdateImpl(op, layout, mutate,
-        [&entry, gc_shards, &layout](const RefCatalog & c)
+    Retry step1_policy = policy;
+    step1_policy.resend_unresolved = false;
+    const RefCatalog landed = casUpdateImpl(op, layout, mutate,
+        [&ns, gc_shards, &layout](const RefCatalog & c)
         {
-            return checkCatalogAdmission(c, gc_shards, layout, entry.ns);
+            return checkCatalogAdmission(c, gc_shards, layout, ns);
         },
-        policy);
+        step1_policy);
+    const auto row = findEntry(landed, ns);
+    if (row == landed.entries.end())
+        throw Exception(ErrorCodes::LOGICAL_ERROR,
+            "CAS ref catalog '{}': namespace '{}' is absent from the catalog its step 1 write landed",
+            layout.refCatalogKey(), ns.string());
+    return *row;
 }
 
 }
@@ -381,7 +491,7 @@ RefCatalog CasRefCatalog::casAdmitEntry(
 
 CasRefCatalog::BeginRemovingOutcome CasRefCatalog::beginRemoving(
     CasOperation & op, const Layout & layout, const CatalogEntry & observed,
-    uint64_t removal_started_round)
+    uint64_t removal_started_round, const Retry & policy)
 {
     if (observed.state != NsState::Live || observed.creator || observed.removal_started_round)
         throw Exception(ErrorCodes::LOGICAL_ERROR,
@@ -406,7 +516,7 @@ CasRefCatalog::BeginRemovingOutcome CasRefCatalog::beginRemoving(
 
     try
     {
-        casUpdateImpl(op, layout, mutate, [](const RefCatalog & c) { return encodeRefCatalog(c); });
+        casUpdateImpl(op, layout, mutate, [](const RefCatalog & c) { return encodeRefCatalog(c); }, policy);
     }
     catch (const CatalogFenceMovedMarker &)
     {
@@ -414,7 +524,7 @@ CasRefCatalog::BeginRemovingOutcome CasRefCatalog::beginRemoving(
     }
     catch (const CatalogEntryMismatchMarker &)
     {
-        const Snapshot current = read(op, layout);
+        const Snapshot current = read(op, layout, policy);
         const auto it = findEntry(current.catalog, observed.ns);
         if (it != current.catalog.entries.end()
             && it->incarnation == observed.incarnation
@@ -425,34 +535,12 @@ CasRefCatalog::BeginRemovingOutcome CasRefCatalog::beginRemoving(
     return BeginRemovingOutcome::Transitioned;
 }
 
-CasRefCatalog::CompletedRemovingDeleteResult CasRefCatalog::deleteCompletedRemoving(
-    CasOperation & op, const Layout & layout, const CatalogEntry & observed,
-    const CasFoldSeal & authoritative_parent,
-    const std::function<void()> & refresh_authority)
-{
-    if (observed.state != NsState::Removing || !observed.removal_started_round)
-        return {
-            .outcome = CompletedRemovingDeleteOutcome::ProofRefused,
-            .invalidated_life = std::nullopt,
-            .catalog_snapshot = std::nullopt};
-
-    const auto parent_it = authoritative_parent.ref_lives.find(observed.incarnation);
-    if (parent_it == authoritative_parent.ref_lives.end()
-        || !parent_it->second.cleanup_evidence
-        || parent_it->second.coverage.hold)
-        return {
-            .outcome = CompletedRemovingDeleteOutcome::ProofRefused,
-            .invalidated_life = std::nullopt,
-            .catalog_snapshot = std::nullopt};
-
-    return deleteCompletedRemovingAtSnapshot(
-        op, layout, read(op, layout), observed, authoritative_parent, refresh_authority);
-}
-
 CasRefCatalog::CompletedRemovingDeleteResult CasRefCatalog::deleteCompletedRemovingAtSnapshot(
     CasOperation & op, const Layout & layout, Snapshot catalog_snapshot,
     const CatalogEntry & observed, const CasFoldSeal & authoritative_parent,
-    const std::function<void()> & refresh_authority)
+    const std::function<void()> & refresh_authority,
+    const std::function<void(const NamespaceLifeId &)> & before_erase,
+    const std::function<void(const NamespaceLifeId &)> & erase_acknowledged)
 {
     if (observed.state != NsState::Removing || !observed.removal_started_round)
         return {
@@ -484,18 +572,16 @@ CasRefCatalog::CompletedRemovingDeleteResult CasRefCatalog::deleteCompletedRemov
             .catalog_snapshot = std::move(catalog_snapshot)};
     };
 
-    /// ONE bound for the whole loop, frozen before the first iteration: every erase and every
-    /// resolution read below shares this deadline, so a permanently contended catalog gives up
-    /// retry-later within one standard window rather than spending a fresh window per verb per
-    /// iteration. The paced retry at the end of the loop is a bare sleep that does not consult the
-    /// deadline, so the loop can sleep one backoff (at most 5 s) past it before the next erase refuses
-    /// to start.
-    const Retry policy = op.freeze(Retry::standard());
+    const Retry policy = Retry::standard();
 
-    for (size_t attempt = 0; attempt < kMaxCatalogCasAttempts; ++attempt)
+    bool retirement_announced = false;
+    uint32_t clean_losses = 0;
+    /// Each request binds its own window, so only the count ends a loop that keeps losing the catalog.
+    for (uint32_t attempt = 0; attempt < kCasMaxDecisions; ++attempt)
     {
-        /// So the admission consulted below is not one reading taken before the first attempt.
-        if (refresh_authority)
+        /// So the admission consulted below is not one reading taken before the first attempt. A later
+        /// attempt refreshes right after its pause, below.
+        if (refresh_authority && attempt == 0)
             refresh_authority();
 
         catalog_snapshot.life_index.throwIfAmbiguous("CAS completed-removal deletion");
@@ -511,10 +597,40 @@ CasRefCatalog::CompletedRemovingDeleteResult CasRefCatalog::deleteCompletedRemov
         if (!op.admitted())
             return resolved_result(CompletedRemovingDeleteOutcome::FencedOut);
 
+        if (before_erase && !retirement_announced)
+        {
+            before_erase(old_life);
+            retirement_announced = true;
+        }
+
         RefCatalog candidate = catalog_snapshot.catalog;
         candidate.entries.erase(candidate.entries.begin() + (observed_it - catalog_snapshot.catalog.entries.begin()));
         WriteResult erase = op.replace(layout.refCatalogKey(), encodeRefCatalog(candidate),
                                        *catalog_snapshot.etag, policy);
+        if (erase_acknowledged && std::holds_alternative<Committed>(erase))
+            erase_acknowledged(old_life);
+
+        /// The erase saw its query stop on a failure: no further erase follows it.
+        const auto * conflict = std::get_if<Conflict>(&erase);
+        const bool erase_again = conflict && !conflict->observed_stop;
+        /// Pause before the read: that read is the snapshot the next erase is conditioned on, and a
+        /// write landing during a pause taken after it would refuse that erase every time.
+        /// A clean refusal is paced by the run of consecutive clean ones, which a refusal that settled a transport
+        /// fault ends; that one is paced by the fault schedule. No erase follows the last attempt, so nothing waits for it.
+        /// The next attempt's refresh follows the pause and precedes the read, so no request sits between
+        /// that read and the erase on it. A stopped background owner makes no next attempt, so it skips it.
+        if (erase_again && attempt + 1 < kCasMaxDecisions)
+        {
+            if (conflict->any_ambiguous)
+            {
+                clean_losses = 0;
+                op.sleepFor(Retry::backoff(attempt + 1));
+            }
+            else if (const uint64_t pause_ms = Retry::conflictBackoff(++clean_losses); pause_ms > 0)
+                op.sleepFor(pause_ms);
+            if (refresh_authority && !backgroundStopRequested())
+                refresh_authority();
+        }
 
         /// An operation whose admission is gone cannot issue the resolution read either, so the call
         /// ends HERE and reports the cut it was given rather than a fresh one. There is nothing further
@@ -525,7 +641,23 @@ CasRefCatalog::CompletedRemovingDeleteResult CasRefCatalog::deleteCompletedRemov
         /// The response to a conditional erase is not authority for what became durable. Resolve every
         /// attempted erase through one complete catalog read. This snapshot is also the next
         /// retry/selection cut, so no second read separates them.
-        catalog_snapshot = read(op, layout, policy);
+        try
+        {
+            /// Owed to the attempted erase: a landed erase must be observed.
+            const auto owed = OwnerScope::owed();
+            catalog_snapshot = read(op, layout, policy);
+        }
+        catch (...)
+        {
+            /// The erase may still land, so a stopped owner's failed read keeps its "outcome unknown" exit. A local
+            /// fault says nothing about the erase and propagates unchanged.
+            const auto * gave_up = std::get_if<GaveUp>(&erase);
+            if (gave_up && gave_up->why == GaveUp::Why::Unresolved && gave_up->sent_any && ownerStopRequested()
+                && !isLocalFault(std::current_exception()))
+                throwCatalogWriteFailure(std::move(erase), fmt::format(
+                    "CAS ref catalog erase for namespace '{}'", observed.ns.string()));
+            throw;
+        }
 
         const auto current_it = findEntry(catalog_snapshot.catalog, observed.ns);
         const bool old_life_still_cataloged = current_it != catalog_snapshot.catalog.entries.end()
@@ -538,7 +670,7 @@ CasRefCatalog::CompletedRemovingDeleteResult CasRefCatalog::deleteCompletedRemov
         /// The row survived the attempt. Only a refused precondition may be tried again against the
         /// mandatory resolution snapshot above; every other alternative is terminal for this call, and
         /// a commit the resolution read contradicts is reported rather than believed.
-        if (!std::holds_alternative<Conflict>(erase))
+        if (!erase_again)
         {
             if (std::holds_alternative<Committed>(erase))
                 throwCasWriteRetryLater(fmt::format(
@@ -548,22 +680,16 @@ CasRefCatalog::CompletedRemovingDeleteResult CasRefCatalog::deleteCompletedRemov
             throwCatalogWriteFailure(std::move(erase), fmt::format(
                 "CAS ref catalog erase for namespace '{}'", observed.ns.string()));
         }
-
-        /// Only a refused precondition reaches here, so this pause paces one contended key's retries.
-        /// The argument is the number of reissues so far, which is one more than the zero-based
-        /// iteration: `backoff(0)` is no wait at all, and the first retry is the one most likely to
-        /// collide with the writer that just won.
-        op.pause(Retry::backoff(static_cast<uint32_t>(attempt) + 1));
+        throwIfBackgroundStopped();
     }
 
-    throwCasWriteRetryLater(fmt::format(
-        "CAS ref catalog erase for namespace '{}' did not converge after {} attempts",
-        observed.ns.string(), kMaxCatalogCasAttempts));
+    throwDidNotConverge(fmt::format("CAS ref catalog erase for namespace '{}'", observed.ns.string()), kCasMaxDecisions, "attempts");
 }
 
 CasRefCatalog::StalledCreatingCancelOutcome CasRefCatalog::cancelStalledCreating(
     CasOperation & op, const Layout & layout, const CatalogEntry & observed,
-    const std::function<bool(const CreatorFence &)> & is_creator_fence_terminal)
+    const std::function<bool(const CreatorFence &)> & is_creator_fence_terminal,
+    const std::function<void(const Retry &)> & refresh_authority, const Retry & policy, bool * catalog_absent)
 {
     if (observed.state != NsState::Creating || !observed.creator)
         throw Exception(ErrorCodes::LOGICAL_ERROR,
@@ -573,6 +699,8 @@ CasRefCatalog::StalledCreatingCancelOutcome CasRefCatalog::cancelStalledCreating
 
     const auto mutate = [&](const RefCatalog & cur) -> RefCatalog
     {
+        /// Inside the lane: a leader deposed while it queued must not write on a reading taken before.
+        refresh_authority(policy);
         if (!op.admitted())
             throw CatalogFenceMovedMarker{};
 
@@ -587,9 +715,17 @@ CasRefCatalog::StalledCreatingCancelOutcome CasRefCatalog::cancelStalledCreating
         return next;
     };
 
+    /// A resend after the lease is lost is harmless: it lands only on the unchanged catalog, so on this same, still
+    /// unfinished life.
     try
     {
-        casUpdateImpl(op, layout, mutate, [](const RefCatalog & c) { return encodeRefCatalog(c); });
+        casUpdateImpl(op, layout, mutate, [](const RefCatalog & c) { return encodeRefCatalog(c); }, policy,
+                      /*absence_is_an_answer=*/catalog_absent != nullptr);
+    }
+    catch (const CatalogAbsentMarker &)
+    {
+        *catalog_absent = true;
+        return StalledCreatingCancelOutcome::EntryChanged;
     }
     catch (const CatalogFenceMovedMarker &) { return StalledCreatingCancelOutcome::FencedOut; }
     catch (const CatalogEntryMismatchMarker &) { return StalledCreatingCancelOutcome::EntryChanged; }
@@ -605,20 +741,15 @@ CasRefCatalog::NamespaceCreationOutcome CasRefCatalog::completeCreation(
             "CasRefCatalog::completeCreation: namespace '{}' is not a Creating entry with a creator "
             "fence -- steps 2/3 only ever run over one of those", observed.ns.string());
 
-    /// Step 2 (spec §3): INV-4's first `_ckpt` writer for this incarnation, and the only writer that
-    /// will ever know its genesis epoch -- see `Pool/CasRefCkpt.h`'s `publishCkpt` doc for the merge
-    /// discipline this rides on unchanged. `FencedOut` here ends the attempt without step 3; the
-    /// `_ckpt` itself may or may not have become durable, which is why the entry is left `Creating`
-    /// for whichever actor next reconciles it rather than cleaned up here.
-    const RefCkpt contribution{.life_epoch = std::optional<uint64_t>{observed.creator->writer_epoch},
-                                .committed_through = std::nullopt,
-                                .checkpoint_snapshot_id = std::nullopt, .last_epoch_seal = std::nullopt};
-    if (publishCkpt(op, layout, NamespaceLifeId::fromCatalogEntry(observed.ns, observed.incarnation),
-                     contribution, policy) == CkptPublishOutcome::FencedOut)
+    /// Step 2: the only writer that creates `_ckpt`, and so the one that sets `life_epoch`. A resumed
+    /// creation meets the body an earlier attempt created and keeps its `life_epoch`. `FencedOut` ends
+    /// the attempt without step 3 and leaves the entry `Creating` for whichever actor reconciles it next.
+    if (!ckptPublicationDurable(createCkptAtCreation(op, layout,
+            NamespaceLifeId::fromCatalogEntry(observed.ns, observed.incarnation), observed.creator->writer_epoch, policy)))
         return NamespaceCreationOutcome::FencedOut;
 
     /// Step 3. `mutate` is the fence re-check point `casUpdate`'s header doc names -- checked FIRST,
-    /// mirroring `publishCkpt`'s own "after the read, before the CAS, on every attempt" placement, so a
+    /// after the read and before the CAS on every attempt, so a
     /// caller stale on BOTH axes between step 2 and here is reported `FencedOut`, never `Superseded`
     /// (both are truthful refusals of a CAS that was never sent; this is only which one speaks first).
     const auto mutate = [&](const RefCatalog & cur) -> RefCatalog
@@ -652,7 +783,7 @@ CasRefCatalog::NamespaceCreationOutcome CasRefCatalog::createNamespace(
     CasOperation & op, const Layout & layout, uint64_t gc_shards,
     const RootNamespace & ns, const CreatorFence & creator, const Retry & policy)
 {
-    /// Read-first, per the Task 2 review's own note on `casAdmitEntry`: a namespace that already
+    /// Read-first: a namespace that already
     /// carries an entry is THIS function's job to notice and report `Superseded` for, not
     /// `casAdmitEntry`'s duplicate-namespace grammar refusal (which would report a `LOGICAL_ERROR` about
     /// canonical order -- true, but useless to a caller whose create merely lost a race). A concurrent
@@ -684,8 +815,6 @@ CasRefCatalog::NamespaceCreationOutcome CasRefCatalog::createNamespace(
         return NamespaceCreationOutcome::Superseded;
     }
 
-    const CatalogEntry entry{.ns = ns, .state = NsState::Creating,
-                              .incarnation = mintFreshIncarnation(), .creator = creator};
     /// The read above is a snapshot in time, not a lock: a sibling opener of the SAME namespace that
     /// also observed "no entry" can land its own step 1 between that read and this one. `casAdmitEntry`
     /// itself cannot be the backstop for that shape -- it retries its own `Conflict`s by blindly
@@ -693,9 +822,10 @@ CasRefCatalog::NamespaceCreationOutcome CasRefCatalog::createNamespace(
     /// `encodeRefCatalog`'s grammar check as an unconditional `LOGICAL_ERROR` abort. `createNamespaceStep1`
     /// is the same admission, but rechecks presence on every read this loop performs (not just the one
     /// above) and reports the race as `Superseded` instead.
+    CatalogEntry entry;
     try
     {
-        createNamespaceStep1(op, layout, gc_shards, entry, policy);   /// step 1
+        entry = createNamespaceStep1(op, layout, gc_shards, ns, creator, policy);   /// step 1
     }
     catch (const CatalogEntryAlreadyPresentMarker &)
     {

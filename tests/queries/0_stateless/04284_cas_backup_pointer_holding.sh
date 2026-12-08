@@ -30,9 +30,10 @@ SETTINGS disk = disk(
     type = object_storage,
     object_storage_type = local,
     metadata_type = cas,
+    cas_unsafe_remount_no_delay = 1,
     cas_server_root_id = '${CLICKHOUSE_DATABASE}_04284',
     name = '${CLICKHOUSE_DATABASE}_04284_cas_backup',
-    path = '${CLICKHOUSE_DATABASE}_04284_cas_backup_pool/');
+    path = '${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_04284_cas_backup_pool/');
 
 INSERT INTO t_cas_backup SELECT number, toString(number % 7) FROM numbers(1000);
 SELECT 'before', count(), sum(a), uniqExact(s) FROM t_cas_backup;

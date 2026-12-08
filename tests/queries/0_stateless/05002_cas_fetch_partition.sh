@@ -26,9 +26,10 @@ SETTINGS disk = disk(
     type = object_storage,
     object_storage_type = local,
     metadata_type = cas,
+    cas_unsafe_remount_no_delay = 1,
     cas_server_root_id = '${CLICKHOUSE_DATABASE}_05002',
     name = '${CLICKHOUSE_DATABASE}_05002_cas_fetch',
-    path = '${CLICKHOUSE_DATABASE}_05002_cas_fetch_pool/');
+    path = '${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_05002_cas_fetch_pool/');
 
 CREATE TABLE t_cas_fetch_dst (key Int, s String)
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{database}/t_cas_fetch_dst', 'r1')
@@ -37,9 +38,10 @@ SETTINGS disk = disk(
     type = object_storage,
     object_storage_type = local,
     metadata_type = cas,
+    cas_unsafe_remount_no_delay = 1,
     cas_server_root_id = '${CLICKHOUSE_DATABASE}_05002',
     name = '${CLICKHOUSE_DATABASE}_05002_cas_fetch',
-    path = '${CLICKHOUSE_DATABASE}_05002_cas_fetch_pool/');
+    path = '${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_05002_cas_fetch_pool/');
 
 INSERT INTO t_cas_fetch_src VALUES (0, 'a'), (2, 'b'), (4, 'c');
 SELECT 'src_parts', count() FROM system.parts WHERE database = currentDatabase() AND table = 't_cas_fetch_src' AND active AND partition = '0';

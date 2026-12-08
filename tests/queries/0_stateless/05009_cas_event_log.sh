@@ -22,9 +22,10 @@ SETTINGS disk = disk(
     type = object_storage,
     object_storage_type = local,
     metadata_type = cas,
+    cas_unsafe_remount_no_delay = 1,
     cas_server_root_id = '${CLICKHOUSE_DATABASE}_05009',
     name = '${CLICKHOUSE_DATABASE}_05009_cas_event_log',
-    path = '${CLICKHOUSE_DATABASE}_05009_cas_event_log_pool/');
+    path = '${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_05009_cas_event_log_pool/');
 
 -- Exercise the content-addressed write/merge path: this is exactly the work that emits put/ref events.
 INSERT INTO t_cas_event_log SELECT number, toString(number % 7) FROM numbers(1000);

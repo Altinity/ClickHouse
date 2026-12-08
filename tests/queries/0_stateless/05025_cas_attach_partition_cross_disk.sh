@@ -47,9 +47,10 @@ SETTINGS disk = disk(
     type = object_storage,
     object_storage_type = local,
     metadata_type = cas,
+    cas_unsafe_remount_no_delay = 1,
     cas_server_root_id = '${CLICKHOUSE_DATABASE}_05025_dst',
     name = '${CLICKHOUSE_DATABASE}_05025_cas_dst',
-    path = '${CLICKHOUSE_DATABASE}_05025_cas_dst_pool/');"
+    path = '${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_05025_cas_dst_pool/');"
 
 ${CLICKHOUSE_CLIENT} --query "INSERT INTO src_plain SELECT number % 2, toString(number) FROM numbers(64);"
 
@@ -73,9 +74,10 @@ SETTINGS disk = disk(
     type = object_storage,
     object_storage_type = local,
     metadata_type = cas,
+    cas_unsafe_remount_no_delay = 1,
     cas_server_root_id = '${CLICKHOUSE_DATABASE}_05025_shared_a',
     name = '${CLICKHOUSE_DATABASE}_05025_cas_shared_a',
-    path = '${CLICKHOUSE_DATABASE}_05025_cas_shared_pool/');"
+    path = '${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_05025_cas_shared_pool/');"
 
 ${CLICKHOUSE_CLIENT} --query "
 CREATE TABLE dst_cas_same_pool (k UInt32, v String)
@@ -84,9 +86,10 @@ SETTINGS disk = disk(
     type = object_storage,
     object_storage_type = local,
     metadata_type = cas,
+    cas_unsafe_remount_no_delay = 1,
     cas_server_root_id = '${CLICKHOUSE_DATABASE}_05025_shared_b',
     name = '${CLICKHOUSE_DATABASE}_05025_cas_shared_b',
-    path = '${CLICKHOUSE_DATABASE}_05025_cas_shared_pool/');"
+    path = '${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_05025_cas_shared_pool/');"
 
 ${CLICKHOUSE_CLIENT} --query "INSERT INTO src_cas SELECT number % 2, toString(number) FROM numbers(64);"
 
@@ -119,9 +122,10 @@ SETTINGS disk = disk(
     type = object_storage,
     object_storage_type = local,
     metadata_type = cas,
+    cas_unsafe_remount_no_delay = 1,
     cas_server_root_id = '${CLICKHOUSE_DATABASE}_05025_dst_repl',
     name = '${CLICKHOUSE_DATABASE}_05025_cas_dst_repl',
-    path = '${CLICKHOUSE_DATABASE}_05025_cas_dst_repl_pool/');"
+    path = '${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_05025_cas_dst_repl_pool/');"
 
 ${CLICKHOUSE_CLIENT} --query "INSERT INTO src_plain_repl SELECT number % 2, toString(number) FROM numbers(64);"
 ${CLICKHOUSE_CLIENT} --query "ALTER TABLE dst_cas_repl ATTACH PARTITION 1 FROM src_plain_repl;"

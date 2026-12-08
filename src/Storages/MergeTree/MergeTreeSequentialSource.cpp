@@ -22,7 +22,9 @@
 #include <Processors/Merges/Algorithms/MergeTreeReadInfo.h>
 #include <Storages/MergeTree/MergedPartOffsets.h>
 #include <Storages/MergeTree/checkDataPart.h>
+#include <Common/FailPoint.h>
 #include <Common/ThrottlerArray.h>
+#include <base/sleep.h>
 
 namespace DB
 {
@@ -30,6 +32,11 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int LOGICAL_ERROR;
+}
+
+namespace FailPoints
+{
+    extern const char merge_tree_sequential_source_sleep_before_read[];
 }
 
 namespace Setting
@@ -162,8 +169,18 @@ MergeTreeSequentialSource::MergeTreeSequentialSource(
     /// It does not make sense to use pthread_threadpool for background merges/mutations
     /// And also to preserve backward compatibility
     read_settings.local_fs_settings.method = LocalFSReadMethod::pread;
-    if (read_with_direct_io)
+
+    if (type == Export)
+    {
+        /// `read_with_direct_io` already encodes the export task's `min_bytes_to_use_direct_io` decision
+        /// for this part. Do not let the server-level value from `storage.getContext()` override it:
+        /// force the threshold in both directions.
+        read_settings.local_fs_settings.direct_io_threshold = read_with_direct_io ? 1 : 0;
+    }
+    else if (read_with_direct_io)
+    {
         read_settings.local_fs_settings.direct_io_threshold = 1;
+    }
 
     /// Configure throttling
     switch (type)
@@ -228,6 +245,10 @@ try
 
     if (isCancelled())
         return {};
+
+    /// Used in tests to emulate a merge whose single reading step is very slow
+    /// (e.g. applying huge patch parts), to check that shutdown does not wait for it.
+    fiu_do_on(FailPoints::merge_tree_sequential_source_sleep_before_read, { sleepForSeconds(10); });
 
     auto read_result = readers_chain.read(current_rows_to_read, mark_ranges, patch_ranges);
     if (!read_result.num_rows)
@@ -298,7 +319,7 @@ try
 catch (...)
 {
     /// Suspicion of the broken part. A part is added to the queue for verification.
-    if (!isRetryableException(std::current_exception()))
+    if (!isRetryableException(std::current_exception()) && !isQueryCancellation(std::current_exception()))
         read_task_info->data_part_info->reportBroken();
     throw;
 }

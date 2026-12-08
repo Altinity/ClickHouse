@@ -15,6 +15,7 @@
 #include <Poco/JSON/Object.h>
 
 #include <functional>
+#include <map>
 #include <string_view>
 #include <unordered_map>
 
@@ -333,12 +334,38 @@ public:
     /// Updates metadata in catalog.
     virtual bool updateMetadata(const String & namespace_name, const String & table_name, const String & new_metadata_path, Poco::JSON::Object::Ptr new_snapshot, const DB::ForwardedAuthTokenPtr & auth_token) const;
 
+    /// Like `updateMetadata`, and also sets the table properties `properties_to_set` in the same commit.
+    /// A non-transactional catalog only stores a pointer to `new_metadata_path`, which already holds the
+    /// properties, so the default implementation delegates to `updateMetadata` for it. A transactional
+    /// catalog applies the updates itself and must override this to send the properties.
+    virtual bool updateMetadataAndProperties(
+        const String & namespace_name,
+        const String & table_name,
+        const String & new_metadata_path,
+        Poco::JSON::Object::Ptr new_snapshot,
+        const std::map<String, String> & properties_to_set,
+        const DB::ForwardedAuthTokenPtr & auth_token) const;
+
+    /// Like `updateMetadata`, but the update must only take effect if the catalog still points at
+    /// `expected_metadata_location`, the metadata file the new snapshot was built on. It is the value the
+    /// catalog reported in `DataLakeSpecificProperties::iceberg_metadata_file_location`, unmodified.
+    /// Returns false if the catalog moved on in the meantime. A catalog that is itself a compare-and-swap
+    /// (REST) enforces the base through the update requirements and uses this default, which ignores it.
+    virtual bool updateMetadataIfCurrent(
+        const String & namespace_name,
+        const String & table_name,
+        const String & new_metadata_path,
+        Poco::JSON::Object::Ptr new_snapshot,
+        const String & expected_metadata_location,
+        const DB::ForwardedAuthTokenPtr & auth_token) const;
+
     /// Commit a schema evolution (ADD/DROP/MODIFY/RENAME COLUMN) to the catalog.
     /// `new_metadata_path` is the path of the freshly written `vN.metadata.json`; it is used by
     /// non-transactional catalogs (e.g. Glue) that only store a pointer to the metadata file.
     /// `new_schema` is the full new schema object and `previous_schema_id` is the schema id that the
     /// catalog is expected to currently have - used to build the optimistic-concurrency requirement
     /// (`assert-current-schema-id`) on transactional catalogs (e.g. Iceberg REST).
+    /// `previous_properties` are the table properties before the change.
     /// Returns `false` on a recoverable conflict so the caller can retry, throws otherwise.
     virtual bool updateSchema(
         const String & namespace_name,
@@ -348,6 +375,7 @@ public:
         Int32 previous_schema_id,
         Int32 new_last_column_id,
         Poco::JSON::Object::Ptr metadata,
+        Poco::JSON::Object::Ptr previous_properties,
         const DB::ForwardedAuthTokenPtr & auth_token) const;
 
     /// Drop table from catalog.

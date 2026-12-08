@@ -183,7 +183,7 @@ public:
     virtual void modifyFormatSettings(FormatSettings &, const Context &) const {}
 
     static bool supportsTotalRows(ContextPtr, ObjectStorageType) { return false; }
-    virtual std::optional<size_t> totalRows(ContextPtr) const { return {}; }
+    virtual std::optional<size_t> totalRows(ContextPtr, const std::optional<DataLakeTableStateSnapshot> &) const { return {}; }
     static bool supportsTotalBytes(ContextPtr, ObjectStorageType) { return false; }
     virtual std::optional<size_t> totalBytes(ContextPtr) const { return {}; }
 
@@ -219,6 +219,21 @@ public:
     virtual bool supportsImport(ContextPtr) const
     {
         return false;
+    }
+
+    /// The columns of the table schema in `iceberg_metadata_json_string`, the table metadata an export was validated
+    /// against, as a reader derives them.
+    virtual NamesAndTypesList getExportDestinationColumns(
+        const std::string & /* iceberg_metadata_json_string */, ContextPtr /* context */) const
+    {
+        throwNotImplemented("getExportDestinationColumns");
+    }
+
+    /// Throws `METADATA_MISMATCH` if the schema or the partition spec of the table are not the ones of
+    /// `iceberg_metadata_json_string`, the table metadata an export was validated against.
+    virtual void checkExportDestinationUnchanged(const std::string & /* iceberg_metadata_json_string */, ContextPtr /* context */) const
+    {
+        throwNotImplemented("checkExportDestinationUnchanged");
     }
 
     virtual SinkToStoragePtr import(

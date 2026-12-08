@@ -1,15 +1,27 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Parts/PartFolderAccess.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasOwner.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/ContentAddressedMetadataStorage.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPartWriteTxn.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasPoolMetaFormat.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasServerRootFormats.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasEvent.h>
+#include <Disks/tests/cas_killable_query.h>
 #include <Disks/tests/cas_test_helpers.h>
+#include <Common/MemoryTracker.h>
+#include <Common/ThreadStatus.h>
+#include <Common/tests/gtest_global_context.h>
 #include <Common/ProfileEvents.h>
+#include <base/scope_guard.h>
 #include <Poco/Exception.h>
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <functional>
+#include <utility>
+#include <future>
 #include <latch>
+#include <optional>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -24,6 +36,9 @@ namespace DB::ErrorCodes
     extern const int LOGICAL_ERROR;
     extern const int MEMORY_LIMIT_EXCEEDED;
     extern const int NETWORK_ERROR;
+    extern const int NO_REPLICA_HAS_PART;
+    extern const int QUERY_WAS_CANCELLED;
+    extern const int TIMEOUT_EXCEEDED;
 }
 
 namespace ProfileEvents
@@ -31,6 +46,8 @@ namespace ProfileEvents
 extern const Event CASRefRollbackBestEffortDropFailed;
 extern const Event CASOwnershipConflict;
 extern const Event CASRefMove;
+extern const Event CASRelinkConfirmRefusedStateLockBusy;
+extern const Event CASRelinkConfirmRefusedSlotUnreadable;
 }
 
 using namespace DB;
@@ -61,6 +78,13 @@ Cas::ManifestId publishPart(const Cas::PoolPtr & store, const Cas::RootNamespace
     build->precommitAdd(ns, ref, id);
     build->promote(ns, ref, build->buildId(), id);
     return id;
+}
+
+/// The manifest `key` commits now, or nullopt when it commits none.
+std::optional<Cas::ManifestId> committedManifest(const Cas::CachedPartFolderAccess & access, const Cas::PartRefKey & key)
+{
+    const auto resolved = access.resolve(key, Cas::Freshness::ForceFresh);
+    return resolved ? std::optional<Cas::ManifestId>(resolved->manifest_id) : std::nullopt;
 }
 
 Cas::CachedPartFolderAccess::CacheParams cacheOn()
@@ -273,7 +297,7 @@ TEST(CASPartFolderAccess, GetViewFailsClosedOnMissingBody)
     const auto id = publishPart(store, ns, "part_1", {inlineEntry("checksums.txt", "cs")});
 
     /// Physically delete the live manifest body (a protocol violation). Retention is off and the
-    /// decode cache is cold (promote reads the body through the backend, not the reader), so every
+    /// decode cache is cold (publishing reads nothing through the reader), so every
     /// getView mode reaches the reader's miss path: one GET, no HEAD, FILE_DOESNT_EXIST.
     deleteManifestBody(*backend, layout, id);
     backend->resetCounts();
@@ -419,7 +443,7 @@ TEST(CASPartFolderAccess, DropRefExactDistinguishesRemovedGoneMismatch)
     EXPECT_EQ(access.dropRefExact({ns, "p"}, m2), Cas::Removal::Gone);
 }
 
-TEST(CASPartFolderAccess, RepublishRefAbortsAndCompensatesWhenSourceRepointedAfterPublish)
+TEST(CASPartFolderAccess, RepublishRefKeepsItsDestinationWhenSourceRepointedAfterPublish)
 {
     auto backend = std::make_shared<CountingBackend>();
     auto store = openPoolForTest(backend);
@@ -427,18 +451,21 @@ TEST(CASPartFolderAccess, RepublishRefAbortsAndCompensatesWhenSourceRepointedAft
     Cas::CachedPartFolderAccess access(store);
 
     publishPart(store, ns, "src", {inlineEntry("f", "same")});
+    std::optional<Cas::ManifestId> dst_committed;
     access.setHookForTest(Cas::CachedPartFolderAccess::TestHook::BeforeSourceDrop, [&]
     {
+        dst_committed = committedManifest(access, {ns, "dst"});
         access.repointRef({ns, "src"}, {inlineEntry("f", "newer")}, Cas::ProvenanceOp::Other, access.resolve({ns, "src"}, Cas::Freshness::ForceFresh)->manifest_id.ref);
     });
     expectThrowsCode(DB::ErrorCodes::CAS_OWNERSHIP_CONFLICT, [&] { access.republishRef({ns, "src"}, {ns, "dst"}); });
     access.setHookForTest(Cas::CachedPartFolderAccess::TestHook::BeforeSourceDrop, nullptr);
 
-    EXPECT_FALSE(access.existsRef({ns, "dst"}, Cas::Freshness::ForceFresh)) << "the destination this call created must be compensated";
+    ASSERT_TRUE(dst_committed.has_value());
+    EXPECT_EQ(committedManifest(access, {ns, "dst"}), dst_committed);
     EXPECT_EQ(access.getView({ns, "src"}, Cas::Freshness::ForceFresh)->inlineBytes("f"), std::optional<String>("newer"));
 }
 
-TEST(CASPartFolderAccess, RepublishRefCompensatesPreexistingEqualDestinationOnMismatch)
+TEST(CASPartFolderAccess, RepublishRefKeepsAPreexistingEqualDestinationOnMismatch)
 {
     auto backend = std::make_shared<CountingBackend>();
     auto store = openPoolForTest(backend);
@@ -446,7 +473,7 @@ TEST(CASPartFolderAccess, RepublishRefCompensatesPreexistingEqualDestinationOnMi
     Cas::CachedPartFolderAccess access(store);
 
     publishPart(store, ns, "src", {inlineEntry("f", "same")});
-    publishPart(store, ns, "dst", {inlineEntry("f", "same")});   /// a previous attempt already promoted dst
+    const Cas::ManifestId dst_committed = publishPart(store, ns, "dst", {inlineEntry("f", "same")});
     access.setHookForTest(Cas::CachedPartFolderAccess::TestHook::BeforeSourceDrop, [&]
     {
         access.repointRef({ns, "src"}, {inlineEntry("f", "newer")}, Cas::ProvenanceOp::Other, access.resolve({ns, "src"}, Cas::Freshness::ForceFresh)->manifest_id.ref);
@@ -454,9 +481,72 @@ TEST(CASPartFolderAccess, RepublishRefCompensatesPreexistingEqualDestinationOnMi
     expectThrowsCode(DB::ErrorCodes::CAS_OWNERSHIP_CONFLICT, [&] { access.republishRef({ns, "src"}, {ns, "dst"}); });
     access.setHookForTest(Cas::CachedPartFolderAccess::TestHook::BeforeSourceDrop, nullptr);
 
-    EXPECT_FALSE(access.existsRef({ns, "dst"}, Cas::Freshness::ForceFresh))
-        << "a content-equal destination is stale once the source was repointed, whoever created it";
+    EXPECT_EQ(committedManifest(access, {ns, "dst"}), dst_committed);
     EXPECT_EQ(access.getView({ns, "src"}, Cas::Freshness::ForceFresh)->inlineBytes("f"), std::optional<String>("newer"));
+}
+
+/// Rename A commits `dst`, rename B completes the move over that equal `dst` and drops `src`, and a third writer
+/// binds the name `src` again. A then finds `src` naming another manifest: the conflict must leave B's result.
+TEST(CASPartFolderAccess, RepublishRefNeverDropsADestinationAnotherRenameCompletedOver)
+{
+    for (const auto hook : {Cas::CachedPartFolderAccess::TestHook::BeforeSourceDrop,
+                            Cas::CachedPartFolderAccess::TestHook::BeforeDestinationPublish})
+    {
+        const bool after_promote = hook == Cas::CachedPartFolderAccess::TestHook::BeforeSourceDrop;
+        SCOPED_TRACE(after_promote ? "A promoted dst itself" : "B committed dst before A's precommit");
+        auto backend = std::make_shared<CountingBackend>();
+        auto store = openPoolForTest(backend);
+        const Cas::RootNamespace from{"srv/t1"};
+        const Cas::RootNamespace to{"srv/t2"};
+        Cas::CachedPartFolderAccess a(store);
+        Cas::CachedPartFolderAccess b(store);
+        publishPart(store, from, "src", {inlineEntry("f", "same")});
+
+        std::optional<Cas::ManifestId> dst_committed;
+        a.setHookForTest(hook, [&]
+        {
+            EXPECT_TRUE(b.republishRef({from, "src"}, {to, "dst"}));
+            dst_committed = committedManifest(a, {to, "dst"});
+            publishPart(store, from, "src", {inlineEntry("f", "reused")});
+        });
+        expectThrowsCode(DB::ErrorCodes::CAS_OWNERSHIP_CONFLICT, [&] { a.republishRef({from, "src"}, {to, "dst"}); });
+        a.setHookForTest(hook, nullptr);
+
+        ASSERT_TRUE(dst_committed.has_value());
+        EXPECT_EQ(committedManifest(a, {to, "dst"}), dst_committed);
+        EXPECT_EQ(a.getView({from, "src"}, Cas::Freshness::ForceFresh)->inlineBytes("f"), std::optional<String>("reused"));
+        EXPECT_TRUE(store->livePrecommitsForTest(to).empty());
+    }
+}
+
+/// A rename that failed after committing its destination is driven again by its caller: the second call meets that
+/// destination, completes the move over it and mints no second manifest.
+TEST(CASPartFolderAccess, RenameDrivenAgainAfterAFailedSourceDropCompletesOverItsOwnDestination)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto store = openPoolForTest(backend);
+    const Cas::RootNamespace from{"srv/t1"};
+    const Cas::RootNamespace to{"srv/t2"};
+    Cas::CachedPartFolderAccess access(store);
+    publishPart(store, from, "src", {inlineEntry("f", "same")});
+
+    std::optional<Cas::ManifestId> dst_committed;
+    access.setHookForTest(Cas::CachedPartFolderAccess::TestHook::BeforeSourceDrop, [&]
+    {
+        dst_committed = committedManifest(access, {to, "dst"});
+        throw Exception(ErrorCodes::NETWORK_ERROR, "injected failure of the source drop");
+    });
+    expectThrowsCode(ErrorCodes::NETWORK_ERROR, [&] { access.renameCommittedRef({from, "src"}, {to, "dst"}); });
+    access.setHookForTest(Cas::CachedPartFolderAccess::TestHook::BeforeSourceDrop, nullptr);
+    ASSERT_TRUE(dst_committed.has_value());
+    EXPECT_EQ(committedManifest(access, {to, "dst"}), dst_committed);
+    EXPECT_TRUE(access.existsRef({from, "src"}, Cas::Freshness::ForceFresh));
+
+    const auto renamed = access.renameCommittedRef({from, "src"}, {to, "dst"});
+    ASSERT_TRUE(renamed.has_value());
+    EXPECT_TRUE(renamed->destination == dst_committed->ref);
+    EXPECT_EQ(committedManifest(access, {to, "dst"}), dst_committed);
+    EXPECT_FALSE(access.existsRef({from, "src"}, Cas::Freshness::ForceFresh));
 }
 
 /// With no destination to complete, the retry-later exception reaches the caller unchanged.
@@ -560,6 +650,509 @@ TEST(CASPartFolderAccess, RepublishRefCompletesWhenIdenticalRenameTakesDestinati
 
     EXPECT_EQ(access.getView({ns, "dst"}, Cas::Freshness::ForceFresh)->inlineBytes("f"), std::optional<String>("same"));
     EXPECT_FALSE(access.existsRef({ns, "src"}, Cas::Freshness::ForceFresh));
+}
+
+/// The source is confirmed once, after the destination's precommit is durable and before its promote; also when
+/// source and destination share a namespace, where the confirm must not deadlock on the table this call writes.
+TEST(CASPartFolderAccess, RepublishRefConfirmsItsSourceBetweenPrecommitAndPromote)
+{
+    for (const bool same_namespace : {false, true})
+    {
+        SCOPED_TRACE(same_namespace ? "same namespace" : "another namespace");
+        auto backend = std::make_shared<CountingBackend>();
+        auto store = openPoolForTest(backend);
+        const Cas::RootNamespace from{"srv/t1"};
+        const Cas::RootNamespace to{same_namespace ? "srv/t1" : "srv/t2"};
+        Cas::CachedPartFolderAccess access(store);
+        publishPart(store, from, "src", {inlineEntry("f", "same")});
+
+        size_t confirmations = 0;
+        bool precommit_live = false;
+        bool committed = true;
+        store->setConfirmAfterOwnershipCaptureHookForTest([&]
+        {
+            ++confirmations;
+            for (const auto & [ref, manifest] : store->livePrecommitsForTest(to))
+                precommit_live |= ref == "dst";
+            committed = store->resolveRef(to, "dst").has_value();
+        });
+        SCOPE_EXIT({ store->setConfirmAfterOwnershipCaptureHookForTest(nullptr); });
+
+        EXPECT_TRUE(access.republishRef({from, "src"}, {to, "dst"}));
+        EXPECT_EQ(confirmations, 1u);
+        EXPECT_TRUE(precommit_live) << "the confirmation ran before the destination precommit was durable";
+        EXPECT_FALSE(committed) << "the confirmation ran after the destination promote";
+        EXPECT_TRUE(access.existsRef({to, "dst"}, Cas::Freshness::ForceFresh));
+        EXPECT_FALSE(access.existsRef({from, "src"}, Cas::Freshness::ForceFresh));
+    }
+}
+
+/// A destination an identical move already committed gets no new source edge, so nothing is confirmed.
+TEST(CASPartFolderAccess, RepublishRefOverAnEqualCommittedDestinationConfirmsNothing)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto store = openPoolForTest(backend);
+    const Cas::RootNamespace ns{"srv/t1"};
+    Cas::CachedPartFolderAccess access(store);
+    publishPart(store, ns, "src", {inlineEntry("f", "same")});
+    publishPart(store, ns, "dst", {inlineEntry("f", "same")});
+
+    size_t confirmations = 0;
+    store->setConfirmAfterOwnershipCaptureHookForTest([&] { ++confirmations; });
+    SCOPE_EXIT({ store->setConfirmAfterOwnershipCaptureHookForTest(nullptr); });
+
+    EXPECT_TRUE(access.republishRef({ns, "src"}, {ns, "dst"}));
+    EXPECT_EQ(confirmations, 0u);
+    EXPECT_FALSE(access.existsRef({ns, "src"}, Cas::Freshness::ForceFresh));
+}
+
+/// A source repointed before the destination publish no longer names the manifest that was copied: the call
+/// fails, takes back its precommit and leaves the source as the other writer made it.
+TEST(CASPartFolderAccess, RepublishRefRefusesASourceRepointedBeforeThePromote)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto store = openPoolForTest(backend);
+    const Cas::RootNamespace from{"srv/t1"};
+    const Cas::RootNamespace to{"srv/t2"};
+    Cas::CachedPartFolderAccess access(store);
+    publishPart(store, from, "src", {inlineEntry("f", "mine")});
+
+    /// Heap-owned: a background publish can keep the pool, and so the sink, alive past this frame.
+    auto seen = std::make_shared<SharedEventLog>();
+    store->setEventSink([seen](const Cas::CasEvent & e) { seen->push(e); });
+    SCOPE_EXIT({ store->setEventSink(nullptr); });
+    const auto dst_events = [&](Cas::CasEventType type)
+    {
+        const std::vector<Cas::CasEvent> observed = seen->snapshot();
+        return std::count_if(observed.begin(), observed.end(), [&](const Cas::CasEvent & e)
+            { return e.type == type && e.namespace_ == to.string() && e.ref_name == "dst"; });
+    };
+
+    access.setHookForTest(Cas::CachedPartFolderAccess::TestHook::BeforeDestinationPublish, [&]
+    {
+        access.repointRef({from, "src"}, {inlineEntry("f", "newer")}, Cas::ProvenanceOp::Other,
+            access.resolve({from, "src"}, Cas::Freshness::ForceFresh)->manifest_id.ref);
+    });
+    expectThrowsCode(DB::ErrorCodes::NO_REPLICA_HAS_PART, [&] { access.republishRef({from, "src"}, {to, "dst"}); });
+    access.setHookForTest(Cas::CachedPartFolderAccess::TestHook::BeforeDestinationPublish, nullptr);
+
+    EXPECT_EQ(dst_events(Cas::CasEventType::Precommit), 1) << "positive control: the destination was precommitted";
+    EXPECT_EQ(dst_events(Cas::CasEventType::BuildPublish), 0) << "the destination was promoted, if only for a while";
+    EXPECT_EQ(dst_events(Cas::CasEventType::PrecommitRemoved), 1) << "the precommit was not abandoned";
+    EXPECT_FALSE(access.existsRef({to, "dst"}, Cas::Freshness::ForceFresh));
+    EXPECT_TRUE(store->livePrecommitsForTest(to).empty()) << "the refused republish left its precommit";
+    EXPECT_EQ(access.getView({from, "src"}, Cas::Freshness::ForceFresh)->inlineBytes("f"), std::optional<String>("newer"));
+}
+
+/// A confirmation that fails to read is not a refusal. With an equal destination already committed, the refusal path
+/// would complete the move and drop the source; the failure instead propagates, and neither ref is touched.
+TEST(CASPartFolderAccess, RepublishRefPropagatesAFailedSourceConfirmationAndDropsNothing)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto store = openPoolForTest(backend);
+    const Cas::RootNamespace from{"srv/t1"};
+    const Cas::RootNamespace to{"srv/t2"};
+    Cas::CachedPartFolderAccess access(store);
+    publishPart(store, from, "src", {inlineEntry("f", "same")});
+
+    access.setHookForTest(Cas::CachedPartFolderAccess::TestHook::BeforeDestinationPublish, [&]
+    {
+        publishPart(store, to, "dst", {inlineEntry("f", "same")});
+    });
+    SCOPE_EXIT({ access.setHookForTest(Cas::CachedPartFolderAccess::TestHook::BeforeDestinationPublish, nullptr); });
+    size_t confirmations = 0;
+    store->setConfirmAfterOwnershipCaptureHookForTest([&]
+    {
+        ++confirmations;
+        throw Exception(ErrorCodes::NETWORK_ERROR, "injected failure of the source confirmation");
+    });
+    SCOPE_EXIT({ store->setConfirmAfterOwnershipCaptureHookForTest(nullptr); });
+
+    expectThrowsCode(ErrorCodes::NETWORK_ERROR, [&] { access.republishRef({from, "src"}, {to, "dst"}); });
+    EXPECT_EQ(confirmations, 1u) << "positive control: the confirmation ran";
+    EXPECT_TRUE(access.existsRef({from, "src"}, Cas::Freshness::ForceFresh)) << "a failed confirmation dropped the source";
+    EXPECT_EQ(access.getView({to, "dst"}, Cas::Freshness::ForceFresh)->inlineBytes("f"), std::optional<String>("same"));
+    EXPECT_TRUE(store->livePrecommitsForTest(to).empty()) << "the failed republish left its precommit";
+}
+
+/// An abort that fails after a refusal does not replace the refusal; the handle's destructor takes the precommit back.
+TEST(CASPartFolderAccess, RepublishRefRefusalSurvivesAFailedAbort)
+{
+    auto backend = std::make_shared<PromoteDefiniteFailureBackend>();
+    auto store = Cas::Pool::open(backend, Cas::PoolConfig{.pool_prefix = "p", .server_root_id = "test"});
+    const Cas::RootNamespace from{"srv/t1"};
+    const Cas::RootNamespace to{"srv/t2"};
+    DB::Cas::tests::casAdmitRecoverableEntry(*backend, store->layout(), to, store->liveWriterEpoch());
+    Cas::CachedPartFolderAccess access(store);
+    publishPart(store, from, "src", {inlineEntry("f", "mine")});
+    /// The destination's table is open before the fault is armed, so its next append is the precommit.
+    publishPart(store, to, "seed", {inlineEntry("f", "seed")});
+
+    access.setHookForTest(Cas::CachedPartFolderAccess::TestHook::BeforeDestinationPublish, [&]
+    {
+        access.repointRef({from, "src"}, {inlineEntry("f", "newer")}, Cas::ProvenanceOp::Other,
+            access.resolve({from, "src"}, Cas::Freshness::ForceFresh)->manifest_id.ref);
+    });
+    SCOPE_EXIT({ access.setHookForTest(Cas::CachedPartFolderAccess::TestHook::BeforeDestinationPublish, nullptr); });
+    backend->fault_key_substr = store->layout().namespaceStreamPrefix(fixture::fixtureLife(to)) + "_log/";
+    backend->skip = 1;         /// the destination precommit lands
+    backend->fault_count = 1;  /// the abort's append fails
+    const int attempts_before = backend->matching_put_attempts;
+
+    expectThrowsCode(ErrorCodes::NO_REPLICA_HAS_PART, [&] { access.republishRef({from, "src"}, {to, "dst"}); });
+    EXPECT_GE(backend->matching_put_attempts - attempts_before, 2) << "positive control: the abort's append was sent";
+    EXPECT_FALSE(access.existsRef({to, "dst"}, Cas::Freshness::ForceFresh));
+    EXPECT_TRUE(store->livePrecommitsForTest(to).empty()) << "nothing took the precommit back";
+}
+
+/// The confirm reads only the table its source resolution pinned, so a live source whose table was evicted is loaded
+/// when it is resolved, and its confirmation costs only the mount-slot read.
+TEST(CASPartFolderAccess, CopySourceOfAnEvictedTableIsLoadedWhenResolved)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto store = Cas::Pool::open(backend,
+        Cas::PoolConfig{.pool_prefix = "p", .server_root_id = "test", .ref_table_cache_bytes = 1});
+    const Cas::RootNamespace from{"srv/t1"};
+    const Cas::RootNamespace other{"srv/t2"};
+    Cas::CachedPartFolderAccess access(store);
+    const Cas::ManifestId id = publishPart(store, from, "src", {inlineEntry("f", "live")});
+    const auto requests = [&]
+    {
+        return backend->headTotal() + backend->getTotal() + backend->getStreamTotal() + backend->writeTotal()
+            + backend->listTotal() + backend->deleteTotal() + backend->publishTotal();
+    };
+    /// A 1-byte budget is below one table's weight, so touching another table evicts the idle one.
+    const auto evict_source = [&](const String & other_ref)
+    {
+        publishPart(store, other, other_ref, {inlineEntry("f", "other")});
+        ASSERT_FALSE(store->refTableCachedForTest(from)) << "the source table was not evicted";
+    };
+
+    evict_source("y1");
+    backend->resetCounts();
+    ASSERT_TRUE(store->resolveRef(from, "src").has_value());
+    const uint64_t load_requests = requests();
+    ASSERT_GT(load_requests, 0u) << "positive control: loading an evicted table reads the store";
+
+    evict_source("y2");
+    backend->resetCounts();
+    auto source = access.resolveCopySource({from, "src"});
+    ASSERT_TRUE(source.has_value());
+    EXPECT_TRUE(source->manifest_ref == id.ref);
+    EXPECT_EQ(requests(), load_requests + 1) << "an evicted source is loaded, and its manifest read, when it is resolved";
+    ASSERT_TRUE(store->refTableCachedForTest(from));
+
+    backend->resetCounts();
+    EXPECT_EQ(access.confirmCopySource(*source), Cas::ConfirmAnswer::Yes);
+    EXPECT_EQ(requests(), 1u) << "a resolved source costs only the mount-slot read";
+    source->manifest_ref = Cas::ManifestRef{id.ref.writer_epoch, id.ref.build_sequence, id.ref.manifest_ordinal + 1};
+    EXPECT_EQ(access.confirmCopySource(*source), Cas::ConfirmAnswer::No)
+        << "a loaded table still refuses a manifest the source does not commit";
+}
+
+/// The confirm a copy uses meets the source table's state lock held by a commit: it does not refuse, and it waits for
+/// the lock with no ledger lock held, so an append to another table completes meanwhile.
+TEST(CASPartFolderAccess, CopyConfirmWaitsForAHeldStateLockOutsideThePoolLock)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto store = openPoolForTest(backend);
+    const Cas::RootNamespace ns{"srv/t1"};
+    const Cas::RootNamespace other{"srv/t2"};
+    Cas::CachedPartFolderAccess access(store);
+    publishPart(store, ns, "src", {inlineEntry("f", "live")});
+    publishPart(store, other, "seed", {inlineEntry("f", "seed")});
+    const auto source = access.resolveCopySource({ns, "src"});
+    ASSERT_TRUE(source.has_value());
+
+    std::promise<void> waiting;
+    auto waiting_future = waiting.get_future();
+    std::atomic<size_t> waits{0};
+    store->setConfirmBeforeStateLockWaitHookForTest([&]
+    {
+        if (waits++ == 0)
+            waiting.set_value();
+    });
+    SCOPE_EXIT({ store->setConfirmBeforeStateLockWaitHookForTest(nullptr); });
+
+    std::promise<Cas::ConfirmAnswer> confirmed;
+    auto confirmed_future = confirmed.get_future();
+    std::promise<void> appended;
+    auto appended_future = appended.get_future();
+    std::thread confirmer;
+    std::thread appender;
+    SCOPE_EXIT({
+        if (confirmer.joinable())
+            confirmer.join();
+        if (appender.joinable())
+            appender.join();
+    });
+    bool parked = false;
+    bool other_append_done = false;
+    uint64_t busy_refusals = 0;
+    auto fired = std::make_shared<std::atomic<bool>>(false);
+    store->setInstallRegionProbeForTest([&, fired]
+    {
+        if (fired->exchange(true))
+            return;
+        ALLOW_ALLOCATIONS_IN_SCOPE;
+        const uint64_t before = ProfileEvents::global_counters[ProfileEvents::CASRelinkConfirmRefusedStateLockBusy];
+        confirmer = std::thread([&] { confirmed.set_value(access.confirmCopySource(*source)); });
+        /// Bounded so that a confirm that never waits, or an append stuck behind it, fails the assertions below
+        /// instead of hanging this commit.
+        parked = waiting_future.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+        if (parked)
+        {
+            appender = std::thread([&]
+            {
+                publishPart(store, other, "next", {inlineEntry("f", "next")});
+                appended.set_value();
+            });
+            other_append_done = appended_future.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+        }
+        busy_refusals = ProfileEvents::global_counters[ProfileEvents::CASRelinkConfirmRefusedStateLockBusy] - before;
+    });
+    SCOPE_EXIT({ store->setInstallRegionProbeForTest(nullptr); });
+
+    publishPart(store, ns, "y", {inlineEntry("f", "y")});
+    ASSERT_TRUE(fired->load()) << "the install region never ran";
+    ASSERT_TRUE(parked) << "the confirm did not find the state lock held";
+    EXPECT_TRUE(other_append_done) << "an append to another table waited for the confirm";
+    confirmer.join();
+    EXPECT_EQ(confirmed_future.get(), Cas::ConfirmAnswer::Yes) << "the copy confirm refused a live source whose state lock was released";
+    EXPECT_EQ(busy_refusals, 0u);
+}
+
+/// After the wait for the source table's state lock, the copy confirm still holds the table its source resolution
+/// pinned, so an eviction before the next pass cannot turn a live source into a refusal.
+TEST(CASPartFolderAccess, CopyConfirmKeepsTheSourceTableBetweenTheWaitAndTheNextPass)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    /// A 1-byte budget is below one table's weight, so touching another table evicts every idle one.
+    auto store = Cas::Pool::open(backend,
+        Cas::PoolConfig{.pool_prefix = "p", .server_root_id = "test", .ref_table_cache_bytes = 1});
+    const Cas::RootNamespace ns{"srv/t1"};
+    const Cas::RootNamespace other{"srv/t2"};
+    Cas::CachedPartFolderAccess access(store);
+    publishPart(store, ns, "src", {inlineEntry("f", "live")});
+    const auto source = access.resolveCopySource({ns, "src"});
+    ASSERT_TRUE(source.has_value());
+
+    std::promise<void> waiting;
+    auto waiting_future = waiting.get_future();
+    std::atomic<size_t> waits{0};
+    store->setConfirmBeforeStateLockWaitHookForTest([&]
+    {
+        if (waits++ == 0)
+            waiting.set_value();
+    });
+    SCOPE_EXIT({ store->setConfirmBeforeStateLockWaitHookForTest(nullptr); });
+
+    std::promise<void> publish_returned;
+    auto publish_returned_future = publish_returned.get_future();
+    std::atomic<size_t> passes_after_wait{0};
+    bool publisher_released = false;
+    bool evicted = false;
+    store->setConfirmAfterStateLockWaitHookForTest([&]
+    {
+        if (passes_after_wait++ != 0)
+            return;
+        /// Once the commit that held the lock has returned, the confirm is the only possible holder of the table.
+        publisher_released = publish_returned_future.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+        publishPart(store, other, "evictor", {inlineEntry("f", "other")});
+        evicted = !store->refTableCachedForTest(ns);
+    });
+    SCOPE_EXIT({ store->setConfirmAfterStateLockWaitHookForTest(nullptr); });
+
+    std::promise<Cas::ConfirmAnswer> confirmed;
+    auto confirmed_future = confirmed.get_future();
+    std::thread confirmer;
+    SCOPE_EXIT({
+        if (confirmer.joinable())
+            confirmer.join();
+    });
+    bool parked = false;
+    auto fired = std::make_shared<std::atomic<bool>>(false);
+    store->setInstallRegionProbeForTest([&, fired]
+    {
+        if (fired->exchange(true))
+            return;
+        ALLOW_ALLOCATIONS_IN_SCOPE;
+        confirmer = std::thread([&] { confirmed.set_value(access.confirmCopySource(*source)); });
+        parked = waiting_future.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    });
+    SCOPE_EXIT({ store->setInstallRegionProbeForTest(nullptr); });
+
+    publishPart(store, ns, "y", {inlineEntry("f", "y")});
+    publish_returned.set_value();
+    ASSERT_TRUE(fired->load()) << "the install region never ran";
+    ASSERT_TRUE(parked) << "the confirm did not find the state lock held";
+    confirmer.join();
+    EXPECT_TRUE(publisher_released) << "the commit holding the lock did not return";
+    EXPECT_EQ(passes_after_wait.load(), 1u);
+    EXPECT_FALSE(evicted) << "the source table was evicted between the wait and the next pass";
+    EXPECT_EQ(confirmed_future.get(), Cas::ConfirmAnswer::Yes) << "the copy confirm refused a live source";
+}
+
+/// Cache pressure between the capture of a copy source and its first confirmation does not evict the source table:
+/// the confirmation finds it resident and costs only the mount-slot read.
+TEST(CASPartFolderAccess, CopySourceSurvivesCachePressureBeforeItsConfirmation)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    /// A 1-byte budget is below one table's weight, so touching another table evicts every idle one.
+    auto store = Cas::Pool::open(backend,
+        Cas::PoolConfig{.pool_prefix = "p", .server_root_id = "test", .ref_table_cache_bytes = 1});
+    const Cas::RootNamespace from{"srv/t1"};
+    const Cas::RootNamespace other{"srv/t2"};
+    Cas::CachedPartFolderAccess access(store);
+    publishPart(store, from, "src", {inlineEntry("f", "live")});
+    const auto source = access.resolveCopySource({from, "src"});
+    ASSERT_TRUE(source.has_value());
+
+    publishPart(store, other, "pressure", {inlineEntry("f", "other")});
+    const Cas::RootNamespace third{"srv/t3"};
+    publishPart(store, third, "pressure", {inlineEntry("f", "third")});
+    ASSERT_FALSE(store->refTableCachedForTest(other)) << "positive control: the budget evicts an idle table";
+    EXPECT_TRUE(store->refTableCachedForTest(from));
+
+    backend->resetCounts();
+    EXPECT_EQ(access.confirmCopySource(*source), Cas::ConfirmAnswer::Yes);
+    EXPECT_EQ(backend->headTotal() + backend->getTotal() + backend->getStreamTotal() + backend->writeTotal()
+            + backend->listTotal() + backend->deleteTotal() + backend->publishTotal(), 1u);
+}
+
+/// The request deadline passes while the copy confirm waits for a source table's state lock held by a commit: once
+/// the lock is free the confirm refuses at the deadline instead of answering from a later pass.
+TEST(CASPartFolderAccess, CopyConfirmRefusesWhenItsDeadlinePassesDuringTheStateLockWait)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto boot_ms = std::make_shared<std::atomic<uint64_t>>(1'000'000);
+    Cas::PoolConfig config{.pool_prefix = "p", .server_root_id = "test"};
+    config.boot_ms_fn = [boot_ms] { return boot_ms->load(); };
+    /// Long enough that passing the request deadline leaves the mount fence open.
+    config.mount_lease_ttl_ms = std::chrono::milliseconds(600'000);
+    auto store = Cas::Pool::open(backend, std::move(config));
+    const Cas::RootNamespace ns{"srv/t1"};
+    Cas::CachedPartFolderAccess access(store);
+    publishPart(store, ns, "src", {inlineEntry("f", "live")});
+    const auto source = access.resolveCopySource({ns, "src"});
+    ASSERT_TRUE(source.has_value());
+    const uint64_t window_ms = store->poolConfig().cas_request_budget.request_window_ms;
+
+    std::promise<void> waiting;
+    auto waiting_future = waiting.get_future();
+    std::atomic<size_t> waits{0};
+    store->setConfirmBeforeStateLockWaitHookForTest([&]
+    {
+        if (waits++ == 0)
+            waiting.set_value();
+    });
+    SCOPE_EXIT({ store->setConfirmBeforeStateLockWaitHookForTest(nullptr); });
+
+    std::promise<Cas::ConfirmAnswer> confirmed;
+    auto confirmed_future = confirmed.get_future();
+    std::thread confirmer;
+    SCOPE_EXIT({
+        if (confirmer.joinable())
+            confirmer.join();
+    });
+    bool parked = false;
+    uint64_t busy_before = 0;
+    auto fired = std::make_shared<std::atomic<bool>>(false);
+    store->setInstallRegionProbeForTest([&, fired]
+    {
+        if (fired->exchange(true))
+            return;
+        ALLOW_ALLOCATIONS_IN_SCOPE;
+        busy_before = ProfileEvents::global_counters[ProfileEvents::CASRelinkConfirmRefusedStateLockBusy];
+        confirmer = std::thread([&]
+        {
+            try
+            {
+                confirmed.set_value(access.confirmCopySource(*source));
+            }
+            catch (...)
+            {
+                confirmed.set_exception(std::current_exception());
+            }
+        });
+        parked = waiting_future.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+        boot_ms->fetch_add(window_ms);
+    });
+    SCOPE_EXIT({ store->setInstallRegionProbeForTest(nullptr); });
+
+    publishPart(store, ns, "y", {inlineEntry("f", "y")});
+    ASSERT_TRUE(fired->load()) << "the install region never ran";
+    ASSERT_TRUE(parked) << "the confirm did not find the state lock held";
+    confirmer.join();
+    EXPECT_EQ(confirmed_future.get(), Cas::ConfirmAnswer::Unknown);
+    EXPECT_EQ(waits.load(), 1u);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRelinkConfirmRefusedStateLockBusy] - busy_before, 1u);
+}
+
+/// The request deadline has passed when the copy confirm first finds the source table's state lock held: it refuses
+/// without waiting for the lock.
+TEST(CASPartFolderAccess, CopyConfirmRefusesWithoutWaitingWhenItsDeadlinePassedBeforeTheStateLockWait)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto boot_ms = std::make_shared<std::atomic<uint64_t>>(1'000'000);
+    Cas::PoolConfig config{.pool_prefix = "p", .server_root_id = "test"};
+    config.boot_ms_fn = [boot_ms] { return boot_ms->load(); };
+    /// Long enough that passing the request deadline leaves the mount fence open.
+    config.mount_lease_ttl_ms = std::chrono::milliseconds(600'000);
+    auto store = Cas::Pool::open(backend, std::move(config));
+    const Cas::RootNamespace ns{"srv/t1"};
+    Cas::CachedPartFolderAccess access(store);
+    publishPart(store, ns, "src", {inlineEntry("f", "live")});
+    const auto source = access.resolveCopySource({ns, "src"});
+    ASSERT_TRUE(source.has_value());
+    const uint64_t window_ms = store->poolConfig().cas_request_budget.request_window_ms;
+
+    std::atomic<size_t> waits{0};
+    store->setConfirmBeforeStateLockWaitHookForTest([&] { ++waits; });
+    SCOPE_EXIT({ store->setConfirmBeforeStateLockWaitHookForTest(nullptr); });
+    /// Runs after the confirm froze its deadline and before it tries the state lock.
+    store->setConfirmAfterOwnershipCaptureHookForTest([&] { boot_ms->fetch_add(window_ms); });
+    SCOPE_EXIT({ store->setConfirmAfterOwnershipCaptureHookForTest(nullptr); });
+
+    std::promise<Cas::ConfirmAnswer> confirmed;
+    auto confirmed_future = confirmed.get_future();
+    std::thread confirmer;
+    SCOPE_EXIT({
+        if (confirmer.joinable())
+            confirmer.join();
+    });
+    bool answered_under_the_lock = false;
+    uint64_t busy_before = 0;
+    auto fired = std::make_shared<std::atomic<bool>>(false);
+    store->setInstallRegionProbeForTest([&, fired]
+    {
+        if (fired->exchange(true))
+            return;
+        ALLOW_ALLOCATIONS_IN_SCOPE;
+        busy_before = ProfileEvents::global_counters[ProfileEvents::CASRelinkConfirmRefusedStateLockBusy];
+        confirmer = std::thread([&]
+        {
+            try
+            {
+                confirmed.set_value(access.confirmCopySource(*source));
+            }
+            catch (...)
+            {
+                confirmed.set_exception(std::current_exception());
+            }
+        });
+        /// Bounded so that a confirm that waits for this held lock fails the assertions below instead of hanging.
+        answered_under_the_lock = confirmed_future.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    });
+    SCOPE_EXIT({ store->setInstallRegionProbeForTest(nullptr); });
+
+    publishPart(store, ns, "y", {inlineEntry("f", "y")});
+    ASSERT_TRUE(fired->load()) << "the install region never ran";
+    confirmer.join();
+    EXPECT_TRUE(answered_under_the_lock) << "the confirm waited for the state lock after its deadline";
+    EXPECT_EQ(confirmed_future.get(), Cas::ConfirmAnswer::Unknown);
+    EXPECT_EQ(waits.load(), 0u);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRelinkConfirmRefusedStateLockBusy] - busy_before, 1u);
 }
 
 /// Task 7: `publishEntries`'s `catch (...) { build->abandon(); throw; }` must leave no live-epoch
@@ -761,6 +1354,32 @@ TEST(CASPartFolderAccess, PrepareThenAbortAppendsThePrecommitRemoval)
     }
 }
 
+/// A killed query's abort on a healthy store does its whole cleanup on its own thread: when the call returns, the
+/// precommit binding is gone, the build floor has advanced and no cleanup duty is left for another caller.
+TEST(CASPartFolderAccess, KilledQueryAbandonOnSameThreadRemovesPrecommit)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto store = openPoolForTest(backend);
+    const Cas::RootNamespace ns{"srv/t1"};
+    Cas::CachedPartFolderAccess access(store, cacheOn());
+
+    std::thread killed([&]
+    {
+        ThreadStatus thread_status;
+        Cas::tests::CasKillableQuery query(getContext().context);
+        auto prepared = access.prepareEntries({ns, "part_1"}, {inlineEntry("f", "one")}, Cas::ProvenanceOp::Insert);
+        ASSERT_TRUE(store->livePrecommitsForTest(ns).contains({"part_1", prepared.manifestId().ref}));
+        const uint64_t floor_before = store->minActive();
+        query.kill();
+
+        EXPECT_NO_THROW(prepared.abort());
+        EXPECT_FALSE(store->writerCleanupDutiesPendingForTest()) << "the abort left its removal to a later caller";
+        EXPECT_GT(store->minActive(), floor_before) << "the aborted build still holds the floor";
+        EXPECT_TRUE(store->livePrecommitsForTest(ns).empty()) << "the precommit binding stayed live";
+    });
+    killed.join();
+}
+
 /// A forgotten terminal must be impossible, not merely discouraged: `~PartWriteTxn` only retires the
 /// build sequence, so the handle's own destructor is the last-resort owner of the precommit removal.
 TEST(CASPartFolderAccess, DestroyingAnUnfinishedPreparedPartWriteAborts)
@@ -826,14 +1445,14 @@ TEST(CASPartFolderAccessDeathTest, PreparedPartWriteRejectsASecondTerminalAborts
     auto promoted = access.prepareEntries({ns, "promoted"}, {inlineEntry("f", "one")}, Cas::ProvenanceOp::Insert);
     promoted.promote();
     EXPECT_TRUE(promoted.isTerminal());
-    EXPECT_DEATH(promoted.promote(), "owes exactly one terminal operation");
-    EXPECT_DEATH(promoted.abort(), "owes exactly one terminal operation");
+    CAS_EXPECT_DEATH(promoted.promote(), "owes exactly one terminal operation");
+    CAS_EXPECT_DEATH(promoted.abort(), "owes exactly one terminal operation");
 
     auto aborted = access.prepareEntries({ns, "aborted"}, {inlineEntry("f", "one")}, Cas::ProvenanceOp::Insert);
     aborted.abort();
     EXPECT_TRUE(aborted.isTerminal());
-    EXPECT_DEATH(aborted.abort(), "owes exactly one terminal operation");
-    EXPECT_DEATH(aborted.promote(), "owes exactly one terminal operation");
+    CAS_EXPECT_DEATH(aborted.abort(), "owes exactly one terminal operation");
+    CAS_EXPECT_DEATH(aborted.promote(), "owes exactly one terminal operation");
 
     EXPECT_TRUE(access.existsRef({ns, "promoted"}, Cas::Freshness::ForceFresh));
     EXPECT_FALSE(access.existsRef({ns, "aborted"}, Cas::Freshness::ForceFresh));
@@ -865,7 +1484,7 @@ TEST(CASPartFolderAccess, PreparedPartWriteMoveTransfersTheTerminalDuty)
 #else
         /// LOGICAL_ERROR aborts the process in debug/sanitizer builds; EXPECT_DEATH forks, so the
         /// parent's state (and the rest of this test) is unaffected.
-        EXPECT_DEATH(source.abort(), "owes exactly one terminal operation");
+        CAS_EXPECT_DEATH(source.abort(), "owes exactly one terminal operation");
 #endif
         EXPECT_TRUE(store->livePrecommitsForTest(ns).contains({"part_1", id.ref}))
             << "the moved-from handle must not have aborted the transaction it handed over";
@@ -1187,6 +1806,636 @@ TEST(CASPartFolderAccess, SingleFlightColdBuild)
     EXPECT_EQ(backend->getCount(manifest_key), 1u);   /// single-flight: ONE body GET for the burst
 }
 
+namespace
+{
+
+/// A pool whose manifest decode cache is off, so every view build reaches the manifest GET.
+Cas::PoolPtr openPoolWithoutDecodeCache(Cas::BackendPtr backend)
+{
+    return Cas::Pool::open(backend,
+        Cas::PoolConfig{.pool_prefix = "p", .server_root_id = "test", .manifest_decode_cache_bytes = 0});
+}
+
+}
+
+TEST(CASPartFolderAccess, AColdViewBuildFailsAtOnceOnTheQueryMemoryLimit)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto store = openPoolWithoutDecodeCache(backend);
+    const Cas::Layout layout("p");
+    const Cas::RootNamespace ns{"srv/t1"};
+    Cas::CachedPartFolderAccess access(store, cacheOn());
+    const auto id = publishPart(store, ns, "part_1", {inlineEntry("f", "x")});
+    const Cas::PartRefKey key{ns, "part_1"};
+    const String manifest_key = layout.manifestKey(id);
+    backend->resetCounts();
+    backend->failNextReadWith(manifest_key, std::make_exception_ptr(
+        Exception(ErrorCodes::MEMORY_LIMIT_EXCEEDED, "Query memory limit exceeded: would use 1.22 MiB")));
+
+    const String message = messageOf(ErrorCodes::MEMORY_LIMIT_EXCEEDED, [&]
+    {
+        (void)access.getView(key, Cas::Freshness::CachedForLoad);
+    });
+
+    EXPECT_EQ(message, "Query memory limit exceeded: would use 1.22 MiB");
+    EXPECT_EQ(backend->getCount(manifest_key), 1u);
+    ASSERT_NE(access.getView(key, Cas::Freshness::CachedForLoad), nullptr);   /// nothing failed was cached
+    EXPECT_EQ(backend->getCount(manifest_key), 2u);
+}
+
+/// Opting in must not turn off the transport retries of the same GET.
+TEST(CASPartFolderAccess, AColdViewBuildStillReissuesATransportFault)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto store = openPoolWithoutDecodeCache(backend);
+    const Cas::Layout layout("p");
+    const Cas::RootNamespace ns{"srv/t1"};
+    Cas::CachedPartFolderAccess access(store, cacheOn());
+    const auto id = publishPart(store, ns, "part_1", {inlineEntry("f", "x")});
+    const Cas::PartRefKey key{ns, "part_1"};
+    const String manifest_key = layout.manifestKey(id);
+    backend->resetCounts();
+    backend->failNextReadWith(manifest_key, std::make_exception_ptr(Poco::TimeoutException("the read timed out")));
+
+    ASSERT_NE(access.getView(key, Cas::Freshness::CachedForLoad), nullptr);
+
+    EXPECT_EQ(backend->getCount(manifest_key), 2u);
+}
+
+/// Only the cold `CachedForLoad` build opts in; the fresh modes serve write-side callers.
+TEST(CASPartFolderAccess, AFreshViewBuildStillReissuesTheQueryMemoryLimit)
+{
+    for (const auto freshness : {Cas::Freshness::ForceFresh, Cas::Freshness::StrictValidate})
+    {
+        auto backend = std::make_shared<CountingBackend>();
+        auto store = openPoolWithoutDecodeCache(backend);
+        const Cas::Layout layout("p");
+        const Cas::RootNamespace ns{"srv/t1"};
+        Cas::CachedPartFolderAccess access(store);   /// retention off: every mode reaches the reader
+        const auto id = publishPart(store, ns, "part_1", {inlineEntry("f", "x")});
+        const Cas::PartRefKey key{ns, "part_1"};
+        const String manifest_key = layout.manifestKey(id);
+        backend->resetCounts();
+        backend->failNextReadWith(manifest_key, std::make_exception_ptr(
+            Exception(ErrorCodes::MEMORY_LIMIT_EXCEEDED, "Query memory limit exceeded")));
+
+        ASSERT_NE(access.getView(key, freshness), nullptr);
+
+        EXPECT_EQ(backend->getCount(manifest_key), 2u);
+    }
+}
+
+namespace
+{
+
+/// Holds the first GET of `park_key` until the test releases it, so a second reader can join the build.
+class ParkFirstReadBackend final : public CountingBackend
+{
+public:
+    String park_key;
+    std::promise<void> parked;
+    std::shared_future<void> release;
+
+    std::optional<Cas::Backend::Raw> read(const String & key, Cas::TransportAccess & access) override
+    {
+        if (key == park_key && !park_taken.exchange(true))
+        {
+            parked.set_value();
+            release.wait();
+        }
+        return CountingBackend::read(key, access);
+    }
+
+private:
+    std::atomic<bool> park_taken{false};
+};
+
+struct ReaderOutcome
+{
+    std::shared_ptr<const Cas::PartFolderView> view;
+    int code = 0;
+    String message;
+};
+
+ReaderOutcome readColdView(const Cas::CachedPartFolderAccess & access, const Cas::PartRefKey & key)
+{
+    try
+    {
+        return {access.getView(key, Cas::Freshness::CachedForLoad), 0, {}};
+    }
+    catch (const Exception & e)
+    {
+        return {nullptr, e.code(), e.message()};
+    }
+}
+
+/// Bounds every rendezvous below, so a regression fails the test instead of hanging the binary.
+constexpr auto kRendezvousTimeout = std::chrono::minutes(1);
+
+struct LeaderAndFollower
+{
+    ReaderOutcome leader;
+    ReaderOutcome follower;
+    bool leader_parked = false;
+    bool follower_arrived = false;
+    bool follower_joined = false;
+};
+
+/// Readers that run inside a registered query. An empty function leaves that reader outside any query.
+struct ReaderQueries
+{
+    /// Runs while the leader is parked, with the leader's query.
+    std::function<void(Cas::tests::CasKillableQuery &)> leader_parked;
+    /// Runs on the follower's thread, with the follower's query, before it reads.
+    std::function<void(Cas::tests::CasKillableQuery &)> follower_before_read;
+};
+
+/// Runs `read` on the current raw thread, inside a registered query when `in_query` is set.
+ReaderOutcome readInQuery(bool in_query, const std::function<void(Cas::tests::CasKillableQuery &)> & with_query,
+                          const std::function<ReaderOutcome()> & read)
+{
+    if (!in_query)
+        return read();
+    ThreadStatus thread_status;
+    Cas::tests::CasKillableQuery query(getContext().context);
+    with_query(query);
+    return read();
+}
+
+/// One reader leads the cold build of `key` and is held in its manifest GET; `while_parked` runs, then a
+/// second reader starts and the GET is released once that reader has joined the build or returned.
+LeaderAndFollower leaderAndFollower(
+    ParkFirstReadBackend & backend, Cas::CachedPartFolderAccess & access, const Cas::PartRefKey & key,
+    const std::function<void()> & while_parked = {}, const ReaderQueries & queries = {})
+{
+    std::promise<void> release;
+    backend.release = release.get_future().share();
+    std::promise<void> arrived;
+    std::atomic<bool> arrived_once{false};
+    std::atomic<bool> joined{false};
+    const auto arrive = [&]
+    {
+        if (!arrived_once.exchange(true))
+            arrived.set_value();
+    };
+    access.setHookForTest(Cas::CachedPartFolderAccess::TestHook::FollowerJoined, [&]
+    {
+        joined = true;
+        arrive();
+    });
+
+    LeaderAndFollower run;
+    std::optional<std::thread> leader_thread;
+    std::optional<std::thread> follower_thread;
+    bool finished = false;
+    const auto finish = [&]
+    {
+        if (finished)
+            return;
+        finished = true;
+        release.set_value();
+        if (leader_thread)
+            leader_thread->join();
+        if (follower_thread)
+            follower_thread->join();
+        access.setHookForTest(Cas::CachedPartFolderAccess::TestHook::FollowerJoined, nullptr);
+    };
+    SCOPE_EXIT({ finish(); });
+
+    /// Published by the leader's thread before its read parks; used only while it is parked.
+    Cas::tests::CasKillableQuery * leader_query = nullptr;
+    leader_thread.emplace([&]
+    {
+        run.leader = readInQuery(bool(queries.leader_parked), [&](Cas::tests::CasKillableQuery & query) { leader_query = &query; },
+                                 [&] { return readColdView(access, key); });
+    });
+    run.leader_parked = backend.parked.get_future().wait_for(kRendezvousTimeout) == std::future_status::ready;
+    if (run.leader_parked)
+    {
+        if (while_parked)
+            while_parked();
+        if (queries.leader_parked)
+            queries.leader_parked(*leader_query);
+        follower_thread.emplace([&]
+        {
+            run.follower = readInQuery(bool(queries.follower_before_read), queries.follower_before_read,
+                                       [&] { return readColdView(access, key); });
+            arrive();
+        });
+        run.follower_arrived = arrived.get_future().wait_for(kRendezvousTimeout) == std::future_status::ready;
+    }
+    finish();
+    run.follower_joined = joined;
+    return run;
+}
+
+}
+
+/// A query waiting for another query's build of the same part must not inherit that query's memory limit.
+TEST(CASPartFolderAccess, AFollowerRebuildsAColdViewAfterTheLeadersMemoryLimit)
+{
+    auto backend = std::make_shared<ParkFirstReadBackend>();
+    auto store = openPoolWithoutDecodeCache(backend);
+    const Cas::Layout layout("p");
+    const Cas::RootNamespace ns{"srv/t1"};
+    Cas::CachedPartFolderAccess access(store, cacheOn());
+    const auto id = publishPart(store, ns, "part_1", {inlineEntry("f", "x")});
+    const Cas::PartRefKey key{ns, "part_1"};
+    const String manifest_key = layout.manifestKey(id);
+    backend->resetCounts();
+    backend->park_key = manifest_key;
+    backend->failNextReadWith(manifest_key, std::make_exception_ptr(
+        Exception(ErrorCodes::MEMORY_LIMIT_EXCEEDED, "Query memory limit exceeded: the leader's")));
+
+    const auto [leader, follower, leader_parked, follower_arrived, follower_joined] = leaderAndFollower(*backend, access, key);
+    ASSERT_TRUE(leader_parked && follower_arrived && follower_joined);
+
+    EXPECT_EQ(leader.code, ErrorCodes::MEMORY_LIMIT_EXCEEDED);
+    EXPECT_EQ(leader.message, "Query memory limit exceeded: the leader's");
+    EXPECT_EQ(follower.code, 0) << follower.message;
+    EXPECT_NE(follower.view, nullptr);
+    EXPECT_EQ(backend->getCount(manifest_key), 2u);
+}
+
+/// Every other failure of the leader is the follower's outcome too, with no read of its own.
+TEST(CASPartFolderAccess, AFollowerSharesALeadersFailureOtherThanTheMemoryLimit)
+{
+    auto backend = std::make_shared<ParkFirstReadBackend>();
+    auto store = openPoolWithoutDecodeCache(backend);
+    const Cas::Layout layout("p");
+    const Cas::RootNamespace ns{"srv/t1"};
+    Cas::CachedPartFolderAccess access(store, cacheOn());
+    const auto id = publishPart(store, ns, "part_1", {inlineEntry("f", "x")});
+    const Cas::PartRefKey key{ns, "part_1"};
+    const String manifest_key = layout.manifestKey(id);
+    backend->resetCounts();
+    backend->park_key = manifest_key;
+    backend->failNextReadWith(manifest_key, std::make_exception_ptr(
+        Exception(ErrorCodes::CORRUPTED_DATA, "the manifest body is damaged")));
+
+    const auto [leader, follower, leader_parked, follower_arrived, follower_joined] = leaderAndFollower(*backend, access, key);
+    ASSERT_TRUE(leader_parked && follower_arrived && follower_joined);
+
+    EXPECT_EQ(leader.code, ErrorCodes::CORRUPTED_DATA);
+    EXPECT_EQ(follower.code, ErrorCodes::CORRUPTED_DATA);
+    EXPECT_EQ(follower.message, "the manifest body is damaged");
+    EXPECT_EQ(backend->getCount(manifest_key), 1u);
+}
+
+/// The follower's own build is final: its own memory limit is reported, after exactly one read of its own.
+TEST(CASPartFolderAccess, AFollowersOwnMemoryLimitIsFinal)
+{
+    auto backend = std::make_shared<ParkFirstReadBackend>();
+    auto store = openPoolWithoutDecodeCache(backend);
+    const Cas::Layout layout("p");
+    const Cas::RootNamespace ns{"srv/t1"};
+    Cas::CachedPartFolderAccess access(store, cacheOn());
+    const auto id = publishPart(store, ns, "part_1", {inlineEntry("f", "x")});
+    const Cas::PartRefKey key{ns, "part_1"};
+    const String manifest_key = layout.manifestKey(id);
+    backend->resetCounts();
+    backend->park_key = manifest_key;
+    backend->failNextReadWith(manifest_key, std::make_exception_ptr(
+        Exception(ErrorCodes::MEMORY_LIMIT_EXCEEDED, "Query memory limit exceeded: the leader's")));
+    backend->failNextReadWith(manifest_key, std::make_exception_ptr(
+        Exception(ErrorCodes::MEMORY_LIMIT_EXCEEDED, "Query memory limit exceeded: the follower's")));
+
+    const auto [leader, follower, leader_parked, follower_arrived, follower_joined] = leaderAndFollower(*backend, access, key);
+    ASSERT_TRUE(leader_parked && follower_arrived && follower_joined);
+
+    EXPECT_EQ(leader.message, "Query memory limit exceeded: the leader's");
+    EXPECT_EQ(follower.code, ErrorCodes::MEMORY_LIMIT_EXCEEDED);
+    EXPECT_EQ(follower.message, "Query memory limit exceeded: the follower's");
+    EXPECT_EQ(backend->getCount(manifest_key), 2u);
+}
+
+namespace
+{
+
+struct ColdBuildFixture
+{
+    std::shared_ptr<ParkFirstReadBackend> backend = std::make_shared<ParkFirstReadBackend>();
+    Cas::PoolPtr store = openPoolWithoutDecodeCache(std::make_shared<Cas::tests::CasClientLikeBackend>(backend));
+    const Cas::RootNamespace ns{"srv/t1"};
+    Cas::CachedPartFolderAccess access{store, cacheOn()};
+    const Cas::ManifestId id = publishPart(store, ns, "part_1", {inlineEntry("f", "x")});
+    const Cas::PartRefKey key{ns, "part_1"};
+    const String manifest_key = Cas::Layout("p").manifestKey(id);
+
+    ColdBuildFixture()
+    {
+        backend->resetCounts();
+        backend->park_key = manifest_key;
+    }
+};
+
+}
+
+/// A leader whose query stopped hands its followers no verdict of its own: a live follower rebuilds the
+/// same manifest, and the leader reports its own stop.
+TEST(CASPartFolderAccess, StoppedLeaderLetsLiveFollowerRebuild)
+{
+    struct Arm
+    {
+        const char * name;
+        std::exception_ptr cause;
+        int code;
+    };
+    for (const auto & arm : {Arm{"kill", nullptr, ErrorCodes::QUERY_WAS_CANCELLED},
+                             Arm{"timeout", std::make_exception_ptr(Exception(ErrorCodes::TIMEOUT_EXCEEDED, "the query timed out")),
+                                 ErrorCodes::TIMEOUT_EXCEEDED}})
+    {
+        SCOPED_TRACE(arm.name);
+        ColdBuildFixture fx;
+        fx.backend->failNextReadWith(fx.manifest_key, std::make_exception_ptr(Poco::TimeoutException("the manifest read timed out")));
+
+        ReaderQueries queries;
+        queries.leader_parked = [&](Cas::tests::CasKillableQuery & query) { query.kill(arm.cause); };
+        const auto run = leaderAndFollower(*fx.backend, fx.access, fx.key, {}, queries);
+        ASSERT_TRUE(run.leader_parked && run.follower_arrived && run.follower_joined);
+
+        EXPECT_EQ(run.leader.code, arm.code) << run.leader.message;
+        EXPECT_EQ(run.leader.view, nullptr);
+        EXPECT_EQ(run.follower.code, 0) << run.follower.message;
+        ASSERT_NE(run.follower.view, nullptr);
+        EXPECT_EQ(run.follower.view->manifestId(), fx.id) << "the follower rebuilt the same manifest";
+        EXPECT_EQ(fx.backend->getCount(fx.manifest_key), 2u) << "the leader's failed read and the follower's rebuild";
+    }
+}
+
+/// A follower takes a successful shared build even when its own query was killed: a read-only follower
+/// has no owner check.
+TEST(CASPartFolderAccess, KilledReaderConsumesSuccessfulSharedBuild)
+{
+    ColdBuildFixture fx;
+
+    ReaderQueries queries;
+    queries.follower_before_read = [](Cas::tests::CasKillableQuery & query) { query.kill(); };
+    const auto run = leaderAndFollower(*fx.backend, fx.access, fx.key, {}, queries);
+    ASSERT_TRUE(run.leader_parked && run.follower_arrived && run.follower_joined);
+
+    EXPECT_EQ(run.leader.code, 0) << run.leader.message;
+    EXPECT_EQ(run.follower.code, 0) << run.follower.message;
+    ASSERT_NE(run.follower.view, nullptr);
+    EXPECT_EQ(run.follower.view, run.leader.view) << "the follower consumed the leader's build";
+    EXPECT_EQ(fx.backend->getCount(fx.manifest_key), 1u);
+}
+
+/// A live leader's transport timeout is the leader's to reissue; its follower does not take the build over.
+TEST(CASPartFolderAccess, LiveLeadersTransportTimeoutIsNotFollowerTakeover)
+{
+    ColdBuildFixture fx;
+    fx.backend->failNextReadWith(fx.manifest_key, std::make_exception_ptr(
+        Exception(ErrorCodes::TIMEOUT_EXCEEDED, "the manifest read timed out")));
+
+    const auto run = leaderAndFollower(*fx.backend, fx.access, fx.key);
+    ASSERT_TRUE(run.leader_parked && run.follower_arrived && run.follower_joined);
+
+    EXPECT_EQ(run.leader.code, 0) << run.leader.message;
+    ASSERT_NE(run.leader.view, nullptr);
+    EXPECT_EQ(run.follower.view, run.leader.view) << "the follower consumed the leader's reissued build";
+    EXPECT_EQ(fx.backend->getCount(fx.manifest_key), 2u) << "both reads were the leader's";
+}
+
+namespace
+{
+
+/// `dropRefIfPresent` on a raw thread whose query was killed with a stored `FILE_DOESNT_EXIST`.
+int dropRefIfPresentWithStoredMiss(Cas::CachedPartFolderAccess & access, const Cas::PartRefKey & key)
+{
+    int code = 0;
+    std::thread dropper([&]
+    {
+        ThreadStatus thread_status;
+        Cas::tests::CasKillableQuery query(getContext().context);
+        query.kill(std::make_exception_ptr(Exception(ErrorCodes::FILE_DOESNT_EXIST, "the query's stored cause")));
+        try
+        {
+            access.dropRefIfPresent(key);
+        }
+        catch (const Exception & e)
+        {
+            code = e.code();
+        }
+    });
+    dropper.join();
+    return code;
+}
+
+}
+
+/// A stopped owner's stored `FILE_DOESNT_EXIST` is not "the ref raced away": on an unsuccessful read of a cold
+/// table, which the client-like backend answers with the stored cause, `dropRefIfPresent` throws it and the ref
+/// stays live.
+TEST(CASPartFolderAccess, StoppedOwnersStoredMissOnAColdTableKeepsTheRefLive)
+{
+    const Cas::RootNamespace ns{"srv/t1"};
+    const Cas::PartRefKey key{ns, "part_1"};
+    auto backend = std::make_shared<CountingBackend>();
+    auto client_like = std::make_shared<Cas::tests::CasClientLikeBackend>(backend);
+    publishPart(openPoolForTest(client_like), ns, "part_1", {inlineEntry("f", "x")});
+    auto store = openPoolForTest(client_like);
+    Cas::CachedPartFolderAccess access(store);
+    ASSERT_FALSE(store->refTableRecoveredForTest(ns));
+
+    EXPECT_EQ(dropRefIfPresentWithStoredMiss(access, key), ErrorCodes::FILE_DOESNT_EXIST);
+    EXPECT_FALSE(store->refTableRecoveredForTest(ns)) << "the verdict came from the cold table's read";
+    EXPECT_TRUE(access.existsRef(key, Cas::Freshness::ForceFresh)) << "the ref stays live";
+}
+
+/// On a warm table every request succeeds, so a killed query's drop is sent and lands.
+TEST(CASPartFolderAccess, KilledQuerysDropOnAWarmTableLands)
+{
+    const Cas::RootNamespace ns{"srv/t1"};
+    const Cas::PartRefKey key{ns, "part_1"};
+    auto backend = std::make_shared<CountingBackend>();
+    auto store = openPoolForTest(std::make_shared<Cas::tests::CasClientLikeBackend>(backend));
+    Cas::CachedPartFolderAccess access(store);
+    publishPart(store, ns, "part_1", {inlineEntry("f", "x")});
+
+    EXPECT_EQ(dropRefIfPresentWithStoredMiss(access, key), 0) << "a healthy drop of a killed query is sent";
+    EXPECT_FALSE(access.existsRef(key, Cas::Freshness::ForceFresh)) << "the drop landed";
+}
+
+/// A reader that resolved a newer manifest of the same ref must not receive the build of the older one.
+TEST(CASPartFolderAccess, ReadersOfDifferentManifestsOfOneRefDoNotShareABuild)
+{
+    auto backend = std::make_shared<ParkFirstReadBackend>();
+    auto store = openPoolWithoutDecodeCache(backend);
+    const Cas::Layout layout("p");
+    const Cas::RootNamespace ns{"srv/t1"};
+    Cas::CachedPartFolderAccess access(store, cacheOn());
+    const auto old_id = publishPart(store, ns, "part_1", {inlineEntry("f", "old")});
+    const Cas::PartRefKey key{ns, "part_1"};
+    backend->park_key = layout.manifestKey(old_id);
+    std::optional<Cas::ManifestId> new_id;
+
+    const auto run = leaderAndFollower(*backend, access, key, [&]
+    {
+        access.repointRef(key, {inlineEntry("f", "new")}, Cas::ProvenanceOp::Other, old_id.ref);
+        new_id = access.resolve(key, Cas::Freshness::ForceFresh)->manifest_id;
+    });
+
+    ASSERT_TRUE(run.leader_parked);
+    ASSERT_TRUE(run.follower_arrived);
+    ASSERT_TRUE(new_id);
+    ASSERT_NE(*new_id, old_id);
+    ASSERT_NE(run.leader.view, nullptr) << run.leader.message;
+    ASSERT_NE(run.follower.view, nullptr) << run.follower.message;
+    EXPECT_EQ(run.leader.view->manifestId(), old_id);
+    EXPECT_EQ(run.follower.view->manifestId(), *new_id);
+    EXPECT_FALSE(run.follower_joined);
+}
+
+/// A follower that wakes after another follower's rebuild has been retained takes that view without a read.
+TEST(CASPartFolderAccess, ALateFollowerTakesTheViewAnotherFollowerRebuilt)
+{
+    auto backend = std::make_shared<ParkFirstReadBackend>();
+    auto store = openPoolWithoutDecodeCache(backend);
+    const Cas::Layout layout("p");
+    const Cas::RootNamespace ns{"srv/t1"};
+    Cas::CachedPartFolderAccess access(store, cacheOn());
+    const auto id = publishPart(store, ns, "part_1", {inlineEntry("f", "x")});
+    const Cas::PartRefKey key{ns, "part_1"};
+    const String manifest_key = layout.manifestKey(id);
+    backend->resetCounts();
+    backend->park_key = manifest_key;
+    backend->failNextReadWith(manifest_key, std::make_exception_ptr(
+        Exception(ErrorCodes::MEMORY_LIMIT_EXCEEDED, "Query memory limit exceeded: the leader's")));
+    std::promise<void> release;
+    backend->release = release.get_future().share();
+
+    /// The first follower to join rebuilds; the second waits in its join until the first has returned.
+    std::promise<void> first_joined;
+    std::promise<void> second_joined;
+    std::promise<void> first_done;
+    std::shared_future<void> first_done_future = first_done.get_future().share();
+    std::atomic<int> joins{0};
+    access.setHookForTest(Cas::CachedPartFolderAccess::TestHook::FollowerJoined, [&]
+    {
+        const int join = ++joins;
+        if (join == 1)
+            first_joined.set_value();
+        else if (join == 2)
+        {
+            second_joined.set_value();
+            first_done_future.wait_for(kRendezvousTimeout);
+        }
+    });
+    SCOPE_EXIT({ access.setHookForTest(Cas::CachedPartFolderAccess::TestHook::FollowerJoined, nullptr); });
+
+    ReaderOutcome leader;
+    ReaderOutcome first;
+    ReaderOutcome second;
+    std::thread leader_thread([&] { leader = readColdView(access, key); });
+    const bool leader_parked = backend->parked.get_future().wait_for(kRendezvousTimeout) == std::future_status::ready;
+    std::thread first_thread([&] { first = readColdView(access, key); });
+    const bool first_arrived = first_joined.get_future().wait_for(kRendezvousTimeout) == std::future_status::ready;
+    std::thread second_thread([&] { second = readColdView(access, key); });
+    const bool second_arrived = second_joined.get_future().wait_for(kRendezvousTimeout) == std::future_status::ready;
+    release.set_value();
+    leader_thread.join();
+    first_thread.join();
+    const size_t reads_before_second_resumes = backend->getCount(manifest_key);
+    first_done.set_value();
+    second_thread.join();
+
+    ASSERT_TRUE(leader_parked && first_arrived && second_arrived);
+    EXPECT_EQ(leader.code, ErrorCodes::MEMORY_LIMIT_EXCEEDED);
+    ASSERT_NE(first.view, nullptr) << first.message;
+    ASSERT_NE(second.view, nullptr) << second.message;
+    EXPECT_EQ(reads_before_second_resumes, 2u);
+    EXPECT_EQ(backend->getCount(manifest_key), 2u) << "the late follower read the manifest again";
+    EXPECT_EQ(second.view, first.view);
+}
+
+/// Followers of one failed cold build each rethrow their own copy of the leader's failure, of the same type, code and
+/// message: callers annotate what they catch, and two query threads must not append to one message.
+TEST(CASPartFolderAccess, FollowersOfAFailedBuildRethrowTheirOwnCopy)
+{
+    auto backend = std::make_shared<ParkFirstReadBackend>();
+    auto store = openPoolWithoutDecodeCache(backend);
+    const Cas::Layout layout("p");
+    const Cas::RootNamespace ns{"srv/t1"};
+    Cas::CachedPartFolderAccess access(store, cacheOn());
+    const auto id = publishPart(store, ns, "part_1", {inlineEntry("f", "x")});
+    const Cas::PartRefKey key{ns, "part_1"};
+    const String manifest_key = layout.manifestKey(id);
+    backend->park_key = manifest_key;
+    backend->failNextReadWith(manifest_key, std::make_exception_ptr(
+        Exception(ErrorCodes::CORRUPTED_DATA, "the leader's read failed")));
+    std::promise<void> release;
+    backend->release = release.get_future().share();
+
+    std::atomic<int> joins{0};
+    std::promise<void> both_joined;
+    access.setHookForTest(Cas::CachedPartFolderAccess::TestHook::FollowerJoined, [&]
+    {
+        if (++joins == 2)
+            both_joined.set_value();
+    });
+    SCOPE_EXIT({ access.setHookForTest(Cas::CachedPartFolderAccess::TestHook::FollowerJoined, nullptr); });
+
+    const auto cold_read = [&](std::exception_ptr & failure)
+    {
+        try
+        {
+            (void)access.getView(key, Cas::Freshness::CachedForLoad);
+        }
+        catch (...)
+        {
+            failure = std::current_exception();
+        }
+    };
+    std::exception_ptr leader_failure;
+    std::exception_ptr first_failure;
+    std::exception_ptr second_failure;
+    std::thread leader_thread([&] { cold_read(leader_failure); });
+    const bool leader_parked = backend->parked.get_future().wait_for(kRendezvousTimeout) == std::future_status::ready;
+    std::thread first_thread([&] { cold_read(first_failure); });
+    std::thread second_thread([&] { cold_read(second_failure); });
+    const bool followers_joined = both_joined.get_future().wait_for(kRendezvousTimeout) == std::future_status::ready;
+    release.set_value();
+    leader_thread.join();
+    first_thread.join();
+    second_thread.join();
+    ASSERT_TRUE(leader_parked && followers_joined);
+
+    const auto object_of = [](const std::exception_ptr & failure) -> Exception *
+    {
+        if (!failure)
+            return nullptr;
+        try
+        {
+            std::rethrow_exception(failure);
+        }
+        catch (Exception & e)
+        {
+            return &e;
+        }
+        catch (...)
+        {
+            return nullptr;
+        }
+    };
+    Exception * leader = object_of(leader_failure);
+    Exception * first = object_of(first_failure);
+    Exception * second = object_of(second_failure);
+    ASSERT_TRUE(leader && first && second);
+    EXPECT_NE(first, second) << "two followers hold one exception object";
+    EXPECT_NE(first, leader);
+    EXPECT_NE(second, leader);
+    for (const Exception * follower : {first, second})
+    {
+        EXPECT_EQ(follower->code(), ErrorCodes::CORRUPTED_DATA);
+        EXPECT_EQ(follower->message(), leader->message());
+    }
+    const String second_before = second->message();
+    first->addMessage("annotated by the first follower");
+    EXPECT_EQ(second->message(), second_before);
+    EXPECT_EQ(leader->message().find("annotated"), String::npos);
+}
+
 TEST(CASPartFolderAccess, DropNamespaceErasesAllViews)
 {
     auto backend = std::make_shared<CountingBackend>();
@@ -1476,7 +2725,7 @@ TEST(CASPartFolderAccess, RenameCommittedRefConflictsWhenSourceNamesAnotherManif
     /// With the manifest the source really names the rename is one Move and returns that manifest.
     const auto renamed = access.renameCommittedRef({ns, "src"}, {ns, "dst"}, m_src);
     ASSERT_TRUE(renamed.has_value());
-    EXPECT_TRUE(*renamed == m_src);
+    EXPECT_TRUE(renamed->destination == m_src);
     EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRefMove], moves_before + 1);
 }
 
@@ -1611,4 +2860,389 @@ TEST(CASPartFolderAccess, MoveRetryAfterAmbiguousAppendIsIdempotent)
     EXPECT_FALSE(access.moveRefExact({ns, "tmp_a"}, {ns, "a"}, expected.ref)) << "the landed move is not repeated";
     EXPECT_FALSE(access.existsRef({ns, "tmp_a"}, Cas::Freshness::ForceFresh));
     EXPECT_EQ(access.resolve({ns, "a"}, Cas::Freshness::ForceFresh)->manifest_id, expected);
+}
+
+namespace
+{
+
+/// A pool whose copy-confirm poll runs on a virtual clock. `moveSlot` makes a pass answer `Unknown`: the mount
+/// slot then shows a lease that is not this mount's. `on_snapshot` runs once, after the first ledger snapshot.
+/// Every pause runs `on_pause`, then advances the clock.
+struct CopyConfirmPollFixture
+{
+    std::shared_ptr<CountingBackend> backend = std::make_shared<CountingBackend>();
+    std::shared_ptr<std::atomic<uint64_t>> boot_ms = std::make_shared<std::atomic<uint64_t>>(1'000'000);
+    std::shared_ptr<Cas::Pool> store;
+    Cas::RootNamespace ns{"srv/t1"};
+    std::unique_ptr<Cas::CachedPartFolderAccess> access;
+    std::optional<Cas::CopySource> source;
+    uint64_t window_ms = 0;
+    std::atomic<size_t> pauses{0};
+    std::atomic<uint64_t> pause_advance_ms{0};
+    std::function<void()> on_pause;
+    std::function<void()> on_snapshot;
+
+    CopyConfirmPollFixture()
+    {
+        Cas::PoolConfig config{.pool_prefix = "p", .server_root_id = "test"};
+        config.boot_ms_fn = [clock = boot_ms] { return clock->load(); };
+        config.mount_lease_ttl_ms = std::chrono::milliseconds(600'000);
+        store = Cas::Pool::open(std::make_shared<Cas::tests::CasClientLikeBackend>(backend), std::move(config));
+        access = std::make_unique<Cas::CachedPartFolderAccess>(store);
+        publishPart(store, ns, "src", {inlineEntry("f", "live")});
+        source = access->resolveCopySource({ns, "src"});
+        window_ms = store->poolConfig().cas_request_budget.request_window_ms;
+        store->setCasRetrySleepForTest([this](uint64_t ms)
+        {
+            ++pauses;
+            if (on_pause)
+                on_pause();
+            boot_ms->fetch_add(ms + pause_advance_ms);
+        });
+        store->setConfirmAfterLedgerSnapshotHookForTest([this]
+        {
+            auto once = std::move(on_snapshot);
+            on_snapshot = nullptr;
+            if (once)
+                once();
+        });
+    }
+
+    ~CopyConfirmPollFixture()
+    {
+        store->setConfirmAfterLedgerSnapshotHookForTest(nullptr);
+        store->setCasRetrySleepForTest(nullptr);
+    }
+
+    String slotKey() const { return store->layout().mountKey("test"); }
+
+    void moveSlot()
+    {
+        rewriteSlot([](Cas::MountLease & lease) { lease.server_uuid += 1; });
+    }
+
+    void rewriteSlot(const std::function<void(Cas::MountLease &)> & change)
+    {
+        Cas::CasRequests requests = DB::Cas::tests::openRequestsForTest(*backend);
+        Cas::CasOperation op = requests.admit();
+        const auto current = op.read(slotKey(), Cas::Retry::standard());
+        ASSERT_TRUE(current.has_value());
+        Cas::MountLease lease = Cas::decodeMountLease(current->bytes);
+        change(lease);
+        ASSERT_TRUE(std::holds_alternative<Cas::Committed>(
+            op.replace(slotKey(), Cas::encodeMountLease(lease), current->etag, Cas::Retry::standard())));
+    }
+
+    void moveSlotOnce()
+    {
+        on_snapshot = [this] { moveSlot(); };
+    }
+};
+
+/// Runs `body` on a raw thread inside a registered query and returns the error code it threw (0 for none).
+int inQueryThrownCode(const std::function<void(Cas::tests::CasKillableQuery &)> & body)
+{
+    int code = 0;
+    std::thread worker([&]
+    {
+        ThreadStatus thread_status;
+        Cas::tests::CasKillableQuery query(getContext().context);
+        try
+        {
+            body(query);
+        }
+        catch (const Exception & e)
+        {
+            code = e.code();
+        }
+    });
+    worker.join();
+    return code;
+}
+
+struct StopArm
+{
+    const char * name;
+    /// No stop at all: the outcome a stopped query must also get.
+    bool live = false;
+    bool background = false;
+    std::exception_ptr cause;
+};
+
+std::vector<StopArm> backgroundStopArms()
+{
+    return {StopArm{.name = "background", .live = false, .background = true, .cause = nullptr}};
+}
+
+/// The live arm comes first: the stopped query arms compare against its outcome.
+std::vector<StopArm> queryStopArms()
+{
+    return {StopArm{.name = "live", .live = true, .background = false, .cause = nullptr},
+            StopArm{.name = "kill", .live = false, .background = false, .cause = nullptr},
+            StopArm{.name = "timeout", .live = false, .background = false,
+                    .cause = std::make_exception_ptr(Exception(ErrorCodes::TIMEOUT_EXCEEDED, "the query timed out"))}};
+}
+
+/// Runs `body` inside a registered query with a background owner; the `stop` it gets stops the arm's owner.
+int inQueryStoppedBy(const StopArm & arm, const std::function<void(const std::function<void()> & stop)> & body)
+{
+    return inQueryThrownCode([&](Cas::tests::CasKillableQuery & query)
+    {
+        auto background_stopped = std::make_shared<std::atomic<bool>>(false);
+        const auto background = backgroundOwnerStoppedBy(background_stopped);
+        body([&arm, &query, background_stopped]
+        {
+            if (arm.live)
+                return;
+            if (arm.background)
+                *background_stopped = true;
+            else
+                query.kill(arm.cause);
+        });
+    });
+}
+
+/// Stops each arm's owner before the first confirm pause, during it with the deadline reached, or during it with time
+/// left for another pass.
+void expectStopDuringConfirmPause(const std::vector<StopArm> & arms)
+{
+    enum class Where { BeforePause, InPauseAtDeadline, InPauseWithTimeLeft };
+    for (const Where where : {Where::BeforePause, Where::InPauseAtDeadline, Where::InPauseWithTimeLeft})
+    {
+        std::optional<Cas::ConfirmAnswer> live_answer;
+        for (const auto & arm : arms)
+        {
+            SCOPED_TRACE(String(arm.name) + "/" + std::to_string(static_cast<int>(where)));
+            CopyConfirmPollFixture fx;
+            ASSERT_TRUE(fx.source.has_value());
+            std::function<void()> stop;
+            if (where == Where::BeforePause)
+            {
+                fx.on_snapshot = [&]
+                {
+                    fx.moveSlot();
+                    stop();
+                };
+                fx.pause_advance_ms = fx.window_ms;
+            }
+            else
+            {
+                fx.moveSlotOnce();
+                fx.on_pause = [&]
+                {
+                    if (auto once = std::exchange(stop, nullptr))
+                        once();
+                };
+                fx.pause_advance_ms = where == Where::InPauseAtDeadline ? fx.window_ms : 0;
+            }
+
+            std::optional<Cas::ConfirmAnswer> answer;
+            const int code = inQueryStoppedBy(arm, [&](const std::function<void()> & stop_owner)
+            {
+                stop = stop_owner;
+                answer = fx.access->confirmCopySource(*fx.source);
+            });
+
+            if (arm.background)
+            {
+                EXPECT_EQ(code, ErrorCodes::ABORTED) << "the poll answered a stopped background owner";
+                EXPECT_EQ(fx.pauses.load(), where == Where::BeforePause ? 0u : 1u);
+                continue;
+            }
+            EXPECT_EQ(code, 0);
+            ASSERT_TRUE(answer.has_value());
+            if (arm.live)
+            {
+                EXPECT_NE(*answer, Cas::ConfirmAnswer::Yes) << "positive control: the slot moved";
+                live_answer = answer;
+                continue;
+            }
+            EXPECT_EQ(answer, live_answer) << "a stopped query gets the live owner's answer";
+            EXPECT_GE(fx.pauses.load(), 1u) << "the poll went on past the stop";
+        }
+    }
+}
+
+}
+
+/// A stopped background owner never receives `Unknown` from the poll, wherever the stop lands.
+TEST(CASPartFolderAccess, BackgroundStopDuringConfirmPauseThrowsNotUnknown)
+{
+    expectStopDuringConfirmPause(backgroundStopArms());
+}
+
+/// The confirm poll is no safe point for a query: a killed or timed-out query gets what a live owner gets.
+TEST(CASPartFolderAccess, KilledQuerysConfirmPollGetsTheLiveAnswer)
+{
+    expectStopDuringConfirmPause(queryStopArms());
+}
+
+namespace
+{
+
+/// A source pinned to a table a remount replaced: its `Unknown` is one-way.
+void expectOneWayUnknownForStoppedOwner(const std::vector<StopArm> & arms)
+{
+    for (const auto & arm : arms)
+    {
+        SCOPED_TRACE(arm.name);
+        CopyConfirmPollFixture fx;
+        ASSERT_TRUE(fx.source.has_value());
+        fx.rewriteSlot([](Cas::MountLease & lease)
+        {
+            lease.gc_fenced = true;
+            lease.seq += 1;
+        });
+        ASSERT_TRUE(fx.store->tryRemountOnce());
+        Cas::ConfirmAnswer answer = Cas::ConfirmAnswer::Yes;
+
+        const int code = inQueryStoppedBy(arm, [&](const std::function<void()> & stop)
+        {
+            stop();
+            answer = fx.access->confirmCopySource(*fx.source);
+        });
+
+        EXPECT_EQ(code, arm.background ? ErrorCodes::ABORTED : 0);
+        if (!arm.background)
+            EXPECT_EQ(answer, Cas::ConfirmAnswer::Unknown) << "the pinned table is retired";
+        EXPECT_EQ(fx.pauses.load(), 0u);
+    }
+}
+
+}
+
+/// A one-way `Unknown` is not handed to a stopped background owner.
+TEST(CASPartFolderAccess, BackgroundStoppedOwnerIsNotHandedAOneWayUnknown)
+{
+    expectOneWayUnknownForStoppedOwner(backgroundStopArms());
+}
+
+/// A live owner and a killed or timed-out query get the one-way `Unknown`.
+TEST(CASPartFolderAccess, KilledQueryIsHandedTheOneWayUnknown)
+{
+    expectOneWayUnknownForStoppedOwner(queryStopArms());
+}
+
+namespace
+{
+
+/// A rename whose copy confirm meets a moved slot; each arm's owner stops in the confirm pause.
+void expectStoppedRenameOutcome(const std::vector<StopArm> & arms)
+{
+    std::optional<int> live_code;
+    std::optional<bool> live_source_kept;
+    for (const auto & arm : arms)
+    {
+        SCOPED_TRACE(arm.name);
+        CopyConfirmPollFixture fx;
+        ASSERT_TRUE(fx.source.has_value());
+        const Cas::RootNamespace to{"srv/t2"};
+        fx.access->setHookForTest(Cas::CachedPartFolderAccess::TestHook::BeforeDestinationPublish, [&]
+        {
+            publishPart(fx.store, to, "dst", {inlineEntry("f", "live")});
+        });
+        SCOPE_EXIT({ fx.access->setHookForTest(Cas::CachedPartFolderAccess::TestHook::BeforeDestinationPublish, nullptr); });
+        fx.moveSlotOnce();
+        fx.pause_advance_ms = fx.window_ms;
+        std::function<void()> stop;
+        size_t journal_at_stop = 0;
+        fx.on_pause = [&]
+        {
+            journal_at_stop = fx.backend->journal().size();
+            if (auto once = std::exchange(stop, nullptr))
+                once();
+        };
+
+        const int code = inQueryStoppedBy(arm, [&](const std::function<void()> & stop_owner)
+        {
+            stop = stop_owner;
+            fx.access->republishRef({fx.ns, "src"}, {to, "dst"});
+        });
+        const auto journal = fx.backend->journal();
+        size_t destination_reads_after_stop = 0;
+        for (size_t i = journal_at_stop; i < journal.size(); ++i)
+            for (const String & key : journal[i].keys)
+                destination_reads_after_stop += journal[i].verb == JournalVerb::Read && key.contains("/manifests/" + to.string() + "/");
+        const bool source_kept = fx.access->existsRef({fx.ns, "src"}, Cas::Freshness::ForceFresh);
+
+        if (arm.background)
+        {
+            EXPECT_EQ(code, ErrorCodes::ABORTED) << "the rename was settled for a stopped background owner";
+            EXPECT_EQ(destination_reads_after_stop, 0u) << "the destination was read again after the stop";
+            EXPECT_TRUE(source_kept) << "the source was dropped";
+            continue;
+        }
+        if (arm.live)
+        {
+            EXPECT_GT(destination_reads_after_stop, 0u) << "positive control: the live owner reads the destination again";
+            EXPECT_EQ(code, 0) << "positive control: the live owner takes the equal committed destination";
+            EXPECT_FALSE(source_kept) << "positive control: the live owner's rename drops the source";
+            live_code = code;
+            live_source_kept = source_kept;
+            continue;
+        }
+        ASSERT_TRUE(live_code.has_value()) << "the live arm runs first";
+        EXPECT_EQ(code, *live_code) << "a stopped query's rename ends as a live owner's";
+        EXPECT_EQ(source_kept, *live_source_kept);
+        EXPECT_GT(destination_reads_after_stop, 0u);
+    }
+}
+
+}
+
+/// A stopped background owner leaves the destination unread and the source in place: an `Unknown` answer would
+/// send `republishRef` to read the destination again and take an equal committed one as the result.
+TEST(CASPartFolderAccess, BackgroundStoppedRenameDoesNotReadDestinationAgainOrDropSource)
+{
+    expectStoppedRenameOutcome(backgroundStopArms());
+}
+
+/// A killed or timed-out query's rename reads the destination again and ends as a live owner's does.
+TEST(CASPartFolderAccess, KilledQuerysRenameEndsAsALiveOwnersDoes)
+{
+    expectStoppedRenameOutcome(queryStopArms());
+}
+
+/// A stopped owner's first pass still sends its slot read: only a pass after the first is refused.
+TEST(CASPartFolderAccess, StoppedOwnersFirstConfirmPassStillReadsTheSlot)
+{
+    CopyConfirmPollFixture fx;
+    ASSERT_TRUE(fx.source.has_value());
+    const uint64_t reads_before = fx.backend->getCount(fx.slotKey());
+    Cas::ConfirmAnswer answer = Cas::ConfirmAnswer::Unknown;
+
+    const int code = inQueryThrownCode([&](Cas::tests::CasKillableQuery & query)
+    {
+        query.kill();
+        answer = fx.access->confirmCopySource(*fx.source);
+    });
+
+    EXPECT_EQ(code, 0);
+    EXPECT_EQ(answer, Cas::ConfirmAnswer::Yes);
+    EXPECT_EQ(fx.backend->getCount(fx.slotKey()) - reads_before, 1u) << "the first pass did not read the slot";
+}
+
+/// A slot read that fails with the owner's verdict is not an unreadable slot: it is not counted as a refusal.
+TEST(CASPartFolderAccess, StoppedOwnersFailedSlotReadIsNotCountedAsUnreadable)
+{
+    CopyConfirmPollFixture fx;
+    ASSERT_TRUE(fx.source.has_value());
+    Cas::tests::CasKillableQuery * running = nullptr;
+    fx.on_snapshot = [&]
+    {
+        Cas::CasRequests requests = DB::Cas::tests::openRequestsForTest(*fx.backend);
+        Cas::CasOperation op = requests.admit();
+        ASSERT_EQ(op.removeCurrent(fx.slotKey(), Cas::Retry::standard()), Cas::Removal::Removed);
+        running->kill();
+    };
+    const uint64_t before = ProfileEvents::global_counters[ProfileEvents::CASRelinkConfirmRefusedSlotUnreadable];
+
+    const int code = inQueryThrownCode([&](Cas::tests::CasKillableQuery & query)
+    {
+        running = &query;
+        fx.access->confirmCopySource(*fx.source);
+    });
+
+    EXPECT_EQ(code, ErrorCodes::QUERY_WAS_CANCELLED);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRelinkConfirmRefusedSlotUnreadable] - before, 0u);
 }

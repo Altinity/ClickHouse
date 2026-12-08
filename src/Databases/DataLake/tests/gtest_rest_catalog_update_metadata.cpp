@@ -131,6 +131,28 @@ TEST(RestCatalogUpdateMetadataBody, SnapshotUpdateParentMinusOneNoRequirement)
     EXPECT_FALSE(req->has("snapshot-id"));
 }
 
+TEST(RestCatalogUpdateMetadataBody, PropertiesAreSetInTheSameCommit)
+{
+    Poco::JSON::Object::Ptr snapshot = new Poco::JSON::Object;
+    snapshot->set("snapshot-id", static_cast<Int64>(7));
+
+    auto without_properties = DataLake::buildUpdateMetadataRequestBody("ns", "t", snapshot);
+    ASSERT_TRUE(without_properties);
+    EXPECT_FALSE(findUpdateByAction(without_properties->getArray("updates"), "set-properties"));
+
+    auto body = DataLake::buildUpdateMetadataRequestBody(
+        "ns", "t", snapshot, {{"schema.name-mapping.default", R"([{"field-id":1,"names":["a"]}])"}});
+    ASSERT_TRUE(body);
+    auto updates = body->getArray("updates");
+    ASSERT_TRUE(findUpdateByAction(updates, "add-snapshot"));
+    ASSERT_TRUE(findUpdateByAction(updates, "set-snapshot-ref"));
+    auto set_properties = findUpdateByAction(updates, "set-properties");
+    ASSERT_TRUE(set_properties);
+    EXPECT_EQ(
+        set_properties->getObject("updates")->getValue<std::string>("schema.name-mapping.default"),
+        R"([{"field-id":1,"names":["a"]}])");
+}
+
 TEST(RestCatalogUpdateSchemaBody, EquivalentSchemaDeduplicates)
 {
     Poco::JSON::Object::Ptr metadata = new Poco::JSON::Object;
@@ -226,6 +248,28 @@ TEST(RestCatalogUpdateSchemaBody, NonEmptyIdentifierFieldIdsPreventDeduplication
     auto set_schema = findUpdateByAction(updates, "set-current-schema");
     ASSERT_TRUE(set_schema);
     EXPECT_EQ(set_schema->getValue<Int32>("schema-id"), -1);
+}
+
+TEST(RestCatalogUpdateSchemaBody, UnchangedSchemaSendsOnlyThePropertyChanges)
+{
+    /// A `MODIFY COLUMN` that changes only the ClickHouse type annotation keeps the current schema.
+    auto schema = makeSingleColumnSchema(0, std::nullopt);
+    auto metadata = makeMetadataWithSchemas({schema});
+    Poco::JSON::Object::Ptr properties = new Poco::JSON::Object;
+    properties->set("clickhouse.type.1.0", "SimpleAggregateFunction(max, Int32)");
+    metadata->set(Iceberg::f_properties, properties);
+    Poco::JSON::Object::Ptr previous_properties = new Poco::JSON::Object;
+    previous_properties->set("clickhouse.type.1.0", "SimpleAggregateFunction(sum, Int32)");
+
+    auto body = DataLake::buildUpdateSchemaRequestBody("ns", "t", metadata, schema, 0, 1, previous_properties);
+    ASSERT_TRUE(body);
+
+    auto updates = body->getArray("updates");
+    ASSERT_EQ(updates->size(), 1u);
+    auto set_properties = findUpdateByAction(updates, "set-properties");
+    ASSERT_TRUE(set_properties);
+    EXPECT_EQ(
+        set_properties->getObject("updates")->getValue<std::string>("clickhouse.type.1.0"), "SimpleAggregateFunction(max, Int32)");
 }
 
 TEST(RestCatalogUpdateSchemaBody, NormalPathEmitsAddSchema)

@@ -1,6 +1,13 @@
 #include "cas_test_helpers.h"
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasNamespaceJanitor.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcMaintenanceState.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Tools/CasFsck.h>
+#include <Disks/tests/cas_killable_query.h>
+#include <Common/ThreadStatus.h>
+#include <Poco/Exception.h>
+
+#include <set>
+#include <thread>
 
 using namespace DB::Cas;
 using namespace DB::Cas::tests;
@@ -8,6 +15,7 @@ using namespace DB::Cas::tests;
 namespace DB::ErrorCodes
 {
     extern const int NETWORK_ERROR;
+    extern const int READONLY;
 }
 
 namespace
@@ -39,6 +47,20 @@ public:
         if (key.ends_with("/cas/ref_catalog"))
             events.push_back("catalog");
         return CountingBackend::read(key, access);
+    }
+};
+
+/// Records the page size every `list` asks the store for, per prefix.
+class ListLimitRecordingBackend : public CountingBackend
+{
+public:
+    std::vector<std::pair<String, size_t>> list_limits;
+
+    DB::Cas::Backend::RawListPage list(const String & prefix, const String & cursor, size_t limit,
+                                       DB::Cas::TransportAccess & access) override
+    {
+        list_limits.emplace_back(prefix, limit);
+        return CountingBackend::list(prefix, cursor, limit, access);
     }
 };
 
@@ -261,7 +283,7 @@ NamespaceLifeId life(const char * name, uint64_t id)
 TEST(CASNamespaceJanitor, DeletesDeadFilesAndCheckpointFromOnePostListCatalogCut)
 {
     auto backend = std::make_shared<CountingBackend>();
-    CasRequests requests(backend, Fence::open());
+    CasRequests requests(backend, Fence::open(), {}, {}, nullptr, DB::Cas::kDefaultRequestWindowMs);
     const Layout layout("p");
     seedCatalog(*backend, layout);
     const auto dead = life("dead", 41);
@@ -287,7 +309,7 @@ TEST(CASNamespaceJanitor, DeletesDeadFilesAndCheckpointFromOnePostListCatalogCut
 TEST(CASNamespaceJanitor, RetainsEveryCurrentLifecycleAndSuppressesAmbiguousCut)
 {
     auto backend = std::make_shared<CountingBackend>();
-    CasRequests requests(backend, Fence::open());
+    CasRequests requests(backend, Fence::open(), {}, {}, nullptr, DB::Cas::kDefaultRequestWindowMs);
     const Layout layout("p");
     RefCatalog catalog;
     CatalogEntry creating{.ns = RootNamespace{"creating"}, .state = NsState::Creating, .incarnation = UInt128{51},
@@ -310,7 +332,7 @@ TEST(CASNamespaceJanitor, RetainsEveryCurrentLifecycleAndSuppressesAmbiguousCut)
 TEST(CASNamespaceJanitor, CatalogFirstCreatingRetainsEveryObjectOfTheNewLife)
 {
     auto backend = std::make_shared<CountingBackend>();
-    CasRequests requests(backend, Fence::open());
+    CasRequests requests(backend, Fence::open(), {}, {}, nullptr, DB::Cas::kDefaultRequestWindowMs);
     const Layout layout("p");
     const CatalogEntry creating{
         .ns = RootNamespace{"catalog-first"},
@@ -341,7 +363,7 @@ TEST(CASNamespaceJanitor, CatalogFirstCreatingRetainsEveryObjectOfTheNewLife)
 TEST(CASNamespaceJanitor, CancelledCreatingCheckpointIsReclaimedThroughPublicLifecycle)
 {
     auto backend = std::make_shared<CountingBackend>();
-    CasRequests requests(backend, Fence::open());
+    CasRequests requests(backend, Fence::open(), {}, {}, nullptr, DB::Cas::kDefaultRequestWindowMs);
     const Layout layout("p");
     const CatalogEntry creating{
         .ns = RootNamespace{"cancelled"},
@@ -355,7 +377,7 @@ TEST(CASNamespaceJanitor, CancelledCreatingCheckpointIsReclaimedThroughPublicLif
 
     auto cancel_op = requests.admit();
     ASSERT_EQ(CasRefCatalog::cancelStalledCreating(
-        cancel_op, layout, creating, [](const CreatorFence &) { return true; }),
+        cancel_op, layout, creating, [](const CreatorFence &) { return true; }, [](const Retry &) {}),
         CasRefCatalog::StalledCreatingCancelOutcome::Cancelled);
     auto read_op = requests.admit();
     EXPECT_TRUE(CasRefCatalog::read(read_op, layout).catalog.entries.empty());
@@ -369,7 +391,7 @@ TEST(CASNamespaceJanitor, CancelledCreatingCheckpointIsReclaimedThroughPublicLif
 TEST(CASNamespaceJanitor, SuppressionAndFenceLossDeleteNothing)
 {
     auto backend = std::make_shared<CountingBackend>();
-    CasRequests requests(backend, Fence::open());
+    CasRequests requests(backend, Fence::open(), {}, {}, nullptr, DB::Cas::kDefaultRequestWindowMs);
     const Layout layout("p");
     seedCatalog(*backend, layout);
     const String first = layout.refCkptKey(life("dead-a", 61));
@@ -402,7 +424,7 @@ TEST(CASNamespaceJanitor, SuppressionAndFenceLossDeleteNothing)
 TEST(CASNamespaceJanitor, FenceLossOnRetainedOnlyPageDoesNotAdvanceCursor)
 {
     auto backend = std::make_shared<CountingBackend>();
-    CasRequests requests(backend, Fence::open());
+    CasRequests requests(backend, Fence::open(), {}, {}, nullptr, DB::Cas::kDefaultRequestWindowMs);
     const Layout layout("p");
     const CatalogEntry current{
         .ns = RootNamespace{"current"}, .state = NsState::Live, .incarnation = UInt128{63}};
@@ -429,7 +451,7 @@ TEST(CASNamespaceJanitor, FenceLossOnRetainedOnlyPageDoesNotAdvanceCursor)
 TEST(CASNamespaceJanitor, FenceLossAfterLastDeleteRetainsCursorWithoutRollingBackDelete)
 {
     auto backend = std::make_shared<FlipAfterFirstDeleteBackend>();
-    CasRequests requests(backend, Fence::open());
+    CasRequests requests(backend, Fence::open(), {}, {}, nullptr, DB::Cas::kDefaultRequestWindowMs);
     const Layout layout("p");
     seedCatalog(*backend, layout);
     const String dead = layout.refCkptKey(life("dead-after-delete", 64));
@@ -448,7 +470,7 @@ TEST(CASNamespaceJanitor, FenceLossAfterLastDeleteRetainsCursorWithoutRollingBac
 TEST(CASNamespaceJanitor, CursorResumesThenResetsAtEnd)
 {
     auto backend = std::make_shared<CountingBackend>();
-    CasRequests requests(backend, Fence::open());
+    CasRequests requests(backend, Fence::open(), {}, {}, nullptr, DB::Cas::kDefaultRequestWindowMs);
     const Layout layout("p");
     seedCatalog(*backend, layout);
     const auto dead = life("dead", 71);
@@ -469,7 +491,7 @@ TEST(CASNamespaceJanitor, CursorResumesThenResetsAtEnd)
 TEST(CASNamespaceJanitor, TakesOneCatalogCutAfterListingAndContinuesPastMalformedKey)
 {
     auto backend = std::make_shared<OrderedJanitorBackend>();
-    CasRequests requests(backend, Fence::open());
+    CasRequests requests(backend, Fence::open(), {}, {}, nullptr, DB::Cas::kDefaultRequestWindowMs);
     const Layout layout("p");
     seedCatalog(*backend, layout);
     const auto dead = life("dead", 81);
@@ -496,7 +518,7 @@ TEST(CASNamespaceJanitor, TakesOneCatalogCutAfterListingAndContinuesPastMalforme
 TEST(CASNamespaceJanitor, MalformedKeyIsFinalAndAdvancesCursor)
 {
     auto backend = std::make_shared<CountingBackend>();
-    CasRequests requests(backend, Fence::open());
+    CasRequests requests(backend, Fence::open(), {}, {}, nullptr, DB::Cas::kDefaultRequestWindowMs);
     const Layout layout("p");
     seedCatalog(*backend, layout);
     const String first = layout.namespaceStreamRootPrefix() + "bad-a/_log/1-1.zst";
@@ -521,7 +543,7 @@ TEST(CASNamespaceJanitor, MalformedKeyIsFinalAndAdvancesCursor)
 TEST(CASNamespaceJanitor, DuplicateCurrentLifeSuppressesWholePage)
 {
     auto backend = std::make_shared<CountingBackend>();
-    CasRequests requests(backend, Fence::open());
+    CasRequests requests(backend, Fence::open(), {}, {}, nullptr, DB::Cas::kDefaultRequestWindowMs);
     const Layout layout("p");
     RefCatalog catalog;
     catalog.entries = {
@@ -544,7 +566,7 @@ TEST(CASNamespaceJanitor, DuplicateCurrentLifeSuppressesWholePage)
 TEST(CASNamespaceJanitor, CorruptProgressResetsWithoutDeletingAndFilesOnlyOmittedCycleRetries)
 {
     auto backend = std::make_shared<OmitFirstNamespacePageBackend>();
-    CasRequests requests(backend, Fence::open());
+    CasRequests requests(backend, Fence::open(), {}, {}, nullptr, DB::Cas::kDefaultRequestWindowMs);
     const Layout layout("p");
     seedCatalog(*backend, layout);
     const String dead = layout.namespaceFilesPrefix(life("dead", 101)) + "only-residue";
@@ -562,7 +584,7 @@ TEST(CASNamespaceJanitor, CorruptProgressResetsWithoutDeletingAndFilesOnlyOmitte
 TEST(CASNamespaceJanitor, ExactTokenMismatchRetainsConcurrentReplacement)
 {
     auto backend = std::make_shared<ReplaceBeforeJanitorDeleteBackend>();
-    CasRequests requests(backend, Fence::open());
+    CasRequests requests(backend, Fence::open(), {}, {}, nullptr, DB::Cas::kDefaultRequestWindowMs);
     const Layout layout("p");
     seedCatalog(*backend, layout);
     const String dead = layout.refCkptKey(life("dead-a", 111));
@@ -584,7 +606,7 @@ TEST(CASNamespaceJanitor, ExactTokenMismatchRetainsConcurrentReplacement)
 TEST(CASNamespaceJanitor, TokenlessListHeadsDeadKeysAndRetainsConcurrentReplacement)
 {
     auto backend = std::make_shared<TokenlessListBackend>();
-    CasRequests requests(backend, Fence::open());
+    CasRequests requests(backend, Fence::open(), {}, {}, nullptr, DB::Cas::kDefaultRequestWindowMs);
     const Layout layout("p");
     const CatalogEntry current{
         .ns = RootNamespace{"current"}, .state = NsState::Live, .incarnation = UInt128{161}};
@@ -616,7 +638,7 @@ TEST(CASNamespaceJanitor, TokenlessListHeadsDeadKeysAndRetainsConcurrentReplacem
 TEST(CASNamespaceJanitor, TokenlessListRechecksFenceAfterHeadBeforeDelete)
 {
     auto backend = std::make_shared<FenceLossDuringHeadBackend>();
-    CasRequests requests(backend, Fence::open());
+    CasRequests requests(backend, Fence::open(), {}, {}, nullptr, DB::Cas::kDefaultRequestWindowMs);
     const Layout layout("p");
     seedCatalog(*backend, layout);
     const String dead_key = layout.refCkptKey(life("dead", 164));
@@ -636,7 +658,7 @@ TEST(CASNamespaceJanitor, PostListCatalogCutProtectsConcurrentCreationWithOneGet
 {
     const auto created = life("created", 121);
     auto backend = std::make_shared<CatalogAfterListBackend>(created);
-    CasRequests requests(backend, Fence::open());
+    CasRequests requests(backend, Fence::open(), {}, {}, nullptr, DB::Cas::kDefaultRequestWindowMs);
     const Layout layout("p");
     seedCatalog(*backend, layout);
     const String first = layout.refCkptKey(created);
@@ -655,7 +677,7 @@ TEST(CASNamespaceJanitor, PostListCatalogCutProtectsConcurrentCreationWithOneGet
 TEST(CASNamespaceJanitor, BackendRejectedCursorResetsExactlyAndDeletesNothing)
 {
     auto backend = std::make_shared<RejectCursorBackend>();
-    CasRequests requests(backend, Fence::open());
+    CasRequests requests(backend, Fence::open(), {}, {}, nullptr, DB::Cas::kDefaultRequestWindowMs);
     const Layout layout("p");
     seedCatalog(*backend, layout);
     const String dead = layout.refCkptKey(life("dead", 131));
@@ -671,7 +693,7 @@ TEST(CASNamespaceJanitor, BackendRejectedCursorResetsExactlyAndDeletesNothing)
 TEST(CASNamespaceJanitor, CursorPublicationFailureIsLeakOnly)
 {
     auto backend = std::make_shared<FailMaintenancePublicationBackend>();
-    CasRequests requests(backend, Fence::open());
+    CasRequests requests(backend, Fence::open(), {}, {}, nullptr, DB::Cas::kDefaultRequestWindowMs);
     const Layout layout("p");
     seedCatalog(*backend, layout);
     const String dead = layout.refCkptKey(life("dead", 141));
@@ -683,10 +705,98 @@ TEST(CASNamespaceJanitor, CursorPublicationFailureIsLeakOnly)
     EXPECT_FALSE(readObj(*backend, dead).has_value());
 }
 
+namespace
+{
+
+/// The first cursor write loses its reply without landing; `on_settle` runs in the read that settles it.
+class LostCursorWriteBackend : public CountingBackend
+{
+public:
+    std::function<void()> on_settle;
+    bool write_failed = false;
+
+    std::expected<String, DB::Cas::Backend::RawConflict> write(const String & key, const String & bytes,
+                                                               const std::optional<String> & expected_value,
+                                                               DB::Cas::TransportAccess & access) override
+    {
+        if (key.ends_with("/gc/maintenance_state") && !write_failed)
+        {
+            write_failed = true;
+            throw Poco::TimeoutException("LostCursorWriteBackend: the cursor write timed out");
+        }
+        return CountingBackend::write(key, bytes, expected_value, access);
+    }
+
+    std::optional<Raw> read(const String & key, DB::Cas::TransportAccess & access) override
+    {
+        if (key.ends_with("/gc/maintenance_state") && write_failed && on_settle)
+            std::exchange(on_settle, nullptr)();
+        return CountingBackend::read(key, access);
+    }
+};
+
+}
+
+/// A cursor write whose outcome stays unknown because the query stopped in its settling read ends the page with the
+/// unresolved 210 instead of an anomaly. A live owner resends the cursor and publishes it.
+TEST(CASNamespaceJanitor, UnresolvedCursorWriteOfAStoppedQueryPropagates)
+{
+    for (const bool kill : {true, false})
+    {
+        SCOPED_TRACE(kill ? "killed in the settling read" : "live");
+        auto backend = std::make_shared<LostCursorWriteBackend>();
+        CasRequests requests(backend, Fence::open(), {}, [](uint64_t) {}, nullptr, DB::Cas::kDefaultRequestWindowMs);
+        const Layout layout("p");
+        seedCatalog(*backend, layout);
+        const String dead = layout.refCkptKey(life("dead", 145));
+        createObj(*backend, dead, "bytes");
+
+        int code = 0;
+        String message;
+        std::optional<NamespaceJanitorResult> result;
+        std::thread caller([&]
+        {
+            DB::ThreadStatus thread_status;
+            CasKillableQuery query(::getContext().context);
+            if (kill)
+                backend->on_settle = [&query]
+                {
+                    query.kill();
+                    throw Poco::TimeoutException("LostCursorWriteBackend: the settling read timed out");
+                };
+            try
+            {
+                result = NamespaceJanitor(requests, layout, 100).runOnePage(false, [] { return true; });
+            }
+            catch (const DB::Exception & e)
+            {
+                code = e.code();
+                message = e.message();
+            }
+        });
+        caller.join();
+
+        EXPECT_FALSE(readObj(*backend, dead).has_value());
+        if (kill)
+        {
+            EXPECT_EQ(code, DB::ErrorCodes::NETWORK_ERROR) << message;
+            EXPECT_NE(message.find("unresolved"), String::npos) << message;
+            EXPECT_FALSE(result.has_value());
+        }
+        else
+        {
+            EXPECT_EQ(code, 0) << message;
+            ASSERT_TRUE(result.has_value());
+            EXPECT_TRUE(result->anomalies.empty());
+            EXPECT_TRUE(readState(requests, layout).state.has_value()) << "the resent cursor was published";
+        }
+    }
+}
+
 /// The write inside `catch (...)` (the reset after a LIST failure) is admitted `once`: an unmodeled,
 /// unresolvable write attempt must give up after its one exact resolve read rather than looping through
 /// `Retry::standard()`'s backoff. `write_attempts == 1` is the discriminator: under `standard`, the same
-/// unresolvable write would keep reissuing until the ninety-second policy window (the LIST failure is
+/// unresolvable write would keep reissuing until the request window (the LIST failure is
 /// itself a genuine `NETWORK_ERROR`, which the read engine retries to its OWN deadline before this catch
 /// path is even entered -- so a raw sleep count is not a usable signal here, it is dirtied by the LIST's
 /// unrelated retries regardless of which policy the catch-path write uses; the injected clock exists only
@@ -695,13 +805,160 @@ TEST(CASGcMaintenanceState, CatchPathWriteIsOnce)
 {
     auto backend = std::make_shared<ThrowingListAndAmbiguousWriteBackend>();
     FakeClock clock;
-    CasRequests requests(backend, Fence::open(), clock.nowFn(), clock.sleepFn());
+    CasRequests requests(backend, Fence::open(), clock.nowFn(), clock.sleepFn(), nullptr, DB::Cas::kDefaultRequestWindowMs);
     const Layout layout("p");
 
     DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::NETWORK_ERROR,
         [&] { (void)NamespaceJanitor(requests, layout, 100).runOnePage(false, [] { return true; }); });
     EXPECT_EQ(backend->write_attempts, 1u)
         << "the catch-path reset settles by its one resolve read and gives up rather than reissuing";
+}
+
+namespace
+{
+
+/// Every `LIST` runs `on_list`, then fails with a transport error.
+class FailingListBackend : public CountingBackend
+{
+public:
+    std::function<void()> on_list;
+
+    DB::Cas::Backend::RawListPage list(const String &, const String &, size_t, DB::Cas::TransportAccess &) override
+    {
+        if (on_list)
+            on_list();
+        throw DB::Exception(DB::ErrorCodes::NETWORK_ERROR, "list failed");
+    }
+};
+
+}
+
+/// A stopped query's failed first `LIST` ends the page with that failure and keeps the scan's cursor: the stop vetoed
+/// the optional reset. A live owner's failed first `LIST` resets the cursor.
+TEST(CASNamespaceJanitor, StoppedQuerysFailedListKeepsTheCursor)
+{
+    for (const bool kill : {true, false})
+    {
+        SCOPED_TRACE(kill ? "killed in the LIST" : "live");
+        auto backend = std::make_shared<FailingListBackend>();
+        FakeClock clock;
+        CasRequests requests(backend, Fence::open(), clock.nowFn(), clock.sleepFn(), nullptr, DB::Cas::kDefaultRequestWindowMs);
+        const Layout layout("p");
+        createObj(*backend, layout.gcMaintenanceStateKey(), encodeGcMaintenanceState({.janitor_cursor = "kept"}));
+        const uint64_t writes_before = backend->writeCount(layout.gcMaintenanceStateKey());
+
+        int code = 0;
+        String message;
+        onKillableQueryThread([&](CasKillableQuery & query)
+        {
+            if (kill)
+                backend->on_list = [&query] { query.kill(); };
+            try
+            {
+                (void)NamespaceJanitor(requests, layout, 100).runOnePage(false, [] { return true; }, /*first_page_of_pass=*/true);
+            }
+            catch (const DB::Exception & e)
+            {
+                code = e.code();
+                message = e.message();
+            }
+        });
+
+        EXPECT_NE(code, 0);
+        if (kill)
+        {
+            EXPECT_EQ(backend->writeCount(layout.gcMaintenanceStateKey()), writes_before) << "a reset was sent: " << message;
+            EXPECT_EQ(readState(requests, layout).state->janitor_cursor, "kept");
+        }
+        else
+        {
+            EXPECT_EQ(code, DB::ErrorCodes::NETWORK_ERROR) << message;
+            EXPECT_TRUE(readState(requests, layout).state->janitor_cursor.empty()) << "the live owner reset the cursor";
+        }
+    }
+}
+
+/// A cursor reset after a failed `LIST` that may still land is what the caller learns, not the listing error.
+TEST(CASNamespaceJanitor, AnUnresolvedResetAfterAFailedListIsReported)
+{
+    auto backend = std::make_shared<ThrowingListAndAmbiguousWriteBackend>();
+    FakeClock clock;
+    CasRequests requests(backend, Fence::open(), clock.nowFn(), clock.sleepFn(), nullptr, DB::Cas::kDefaultRequestWindowMs);
+    const Layout layout("p");
+
+    const String message = DB::Cas::tests::messageOf(DB::ErrorCodes::NETWORK_ERROR,
+        [&] { (void)NamespaceJanitor(requests, layout, 100).runOnePage(false, [] { return true; }, /*first_page_of_pass=*/true); });
+    EXPECT_NE(message.find("cursor reset after a failed LIST: the write is unresolved"), String::npos) << message;
+}
+
+namespace
+{
+
+/// The janitor's cursor write: refused as `READONLY`, after killing the query when `kill`.
+struct RefusedCursorRound
+{
+    int code = 0;
+    String message;
+    std::set<String> phases;
+};
+
+RefusedCursorRound runRoundWithARefusedCursorWrite(bool kill)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds=*/0);
+    const Layout & layout = store->layout();
+    const RootNamespace live_namespace{"00/live@cas@"};
+    fixture::admitLive(*backend, layout, live_namespace);
+    createObj(*backend, layout.refCkptKey(fixture::fixtureLife(live_namespace)),
+        encodeRefCkptAtGeneration(RefCkpt{.life_epoch = std::optional<uint64_t>{1},
+                              .checkpoint_snapshot_id = std::nullopt, .last_epoch_seal = std::nullopt}, 1));
+    createObj(*backend, layout.refCkptKey(life("dead", 153)), "checkpoint");
+
+    RefusedCursorRound out;
+    Gc gc(store, UInt128{154});
+    gc.setPhaseSink([&](const GcPhaseRecord & record) { out.phases.insert(record.phase); });
+    onKillableQueryThread([&](CasKillableQuery & query)
+    {
+        backend->onBeforeWrite(layout.gcMaintenanceStateKey(), [&query, kill]
+        {
+            if (kill)
+                query.kill();
+            throw DB::Exception(DB::ErrorCodes::READONLY, "the store is read-only");
+        });
+        try
+        {
+            (void)runRegularRoundReclaiming(gc);
+        }
+        catch (const DB::Exception & e)
+        {
+            out.code = e.code();
+            out.message = e.message();
+        }
+    });
+    gc.setPhaseSink({});
+    return out;
+}
+
+}
+
+/// A stopped query's refused cursor write ends the round with the refusal, before ref cleanup starts. A live owner
+/// records an anomaly and goes on to ref cleanup.
+TEST(CASNamespaceJanitorIntegration, RefusedCursorWriteOfAStoppedQueryEndsTheRound)
+{
+    {
+        SCOPED_TRACE("killed in the cursor write");
+        const auto out = runRoundWithARefusedCursorWrite(/*kill=*/true);
+        EXPECT_EQ(out.code, DB::ErrorCodes::READONLY) << out.message;
+        EXPECT_NE(out.message.find("the store is read-only"), String::npos) << out.message;
+        EXPECT_TRUE(out.phases.contains("namespace_cleanup"));
+        EXPECT_FALSE(out.phases.contains("ref_object_cleanup")) << "ref cleanup started";
+    }
+    {
+        SCOPED_TRACE("live");
+        const auto out = runRoundWithARefusedCursorWrite(/*kill=*/false);
+        EXPECT_EQ(out.code, 0) << out.message;
+        EXPECT_TRUE(out.phases.contains("ref_object_cleanup"));
+    }
 }
 
 TEST(CASNamespaceJanitorIntegration, RegularGcRoundDeletesDeadNamespaceBytes)
@@ -712,8 +969,8 @@ TEST(CASNamespaceJanitorIntegration, RegularGcRoundDeletesDeadNamespaceBytes)
     const RootNamespace live_namespace{"00/live@cas@"};
     fixture::admitLive(*backend, layout, live_namespace);
     createObj(*backend, layout.refCkptKey(fixture::fixtureLife(live_namespace)),
-        encodeRefCkpt(RefCkpt{.life_epoch = std::optional<uint64_t>{1},
-                              .checkpoint_snapshot_id = std::nullopt, .last_epoch_seal = std::nullopt}));
+        encodeRefCkptAtGeneration(RefCkpt{.life_epoch = std::optional<uint64_t>{1},
+                              .checkpoint_snapshot_id = std::nullopt, .last_epoch_seal = std::nullopt}, 1));
     const String dead = layout.refCkptKey(life("dead", 151));
     createObj(*backend, dead, "checkpoint");
 
@@ -733,4 +990,39 @@ TEST(CASNamespaceJanitorIntegration, RegularGcRoundDeletesDeadNamespaceBytes)
     EXPECT_EQ(namespace_cleanup["janitor_pages"], 1u);
     EXPECT_GE(namespace_cleanup["janitor_keys"], 1u);
     EXPECT_EQ(namespace_cleanup["janitor_deleted"], 1u);
+}
+
+/// A page of 1000 keys needs a second store request for its sentinel; the janitor and every GC walk must
+/// ask for the page size that fits one response. A regular round, `rebuildBaseline` and the fsck scan are
+/// driven; every recorded limit is a probe (1 or 32) or the one-response page. The orphan-manifest sweep
+/// and the intent sweep take a configured budget and are left out.
+TEST(CASNamespaceJanitorIntegration, GcRoundListsEveryWalkWithTheOneResponsePageSize)
+{
+    auto backend = std::make_shared<ListLimitRecordingBackend>();
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds=*/0);
+    const Layout & layout = store->layout();
+    const RootNamespace live_namespace{"00/live@cas@"};
+    fixture::admitLive(*backend, layout, live_namespace);
+    createObj(*backend, layout.refCkptKey(fixture::fixtureLife(live_namespace)),
+        encodeRefCkptAtGeneration(RefCkpt{.life_epoch = std::optional<uint64_t>{1},
+                              .checkpoint_snapshot_id = std::nullopt, .last_epoch_seal = std::nullopt}, 1));
+    Gc gc(store, UInt128{152});
+    const RoundReport report = runRegularRoundReclaiming(gc);
+    ASSERT_TRUE(report.acquired_lease);
+    (void)gc.rebuildBaseline(/*force=*/true);
+    (void)runFsck(*store, /*detail=*/false);
+
+    bool namespace_root_listed = false;
+    for (const auto & [prefix, limit] : backend->list_limits)
+    {
+        if (prefix == layout.casManifestsPrefix())
+            continue;
+        if (prefix == layout.blobIntentsPrefix() && limit == store->poolConfig().intent_sweep_list_budget_keys)
+            continue;
+        if (prefix == layout.namespaceRootPrefix())
+            namespace_root_listed = true;
+        EXPECT_TRUE(limit == 1 || limit == 32 || limit == CasOperation::kCasListPageKeys)
+            << "a walk of '" << prefix << "' asks for a page of " << limit << " keys";
+    }
+    EXPECT_TRUE(namespace_root_listed);
 }

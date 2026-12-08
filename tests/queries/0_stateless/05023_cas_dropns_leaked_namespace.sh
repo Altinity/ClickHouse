@@ -20,7 +20,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
-POOL_DIR="${CLICKHOUSE_USER_FILES_UNIQUE}_05023_${RANDOM}"
+POOL_DIR="${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_TEST_UNIQUE_NAME}_05023_${RANDOM}"
 DISK_NAME="ca_05023_${CLICKHOUSE_TEST_UNIQUE_NAME}_${RANDOM}"
 SERVER_ROOT_ID="${CLICKHOUSE_DATABASE}_dropns05023"
 
@@ -66,6 +66,7 @@ DISK_DEF="disk(
     type = object_storage,
     object_storage_type = local,
     metadata_type = cas,
+    cas_unsafe_remount_no_delay = 1,
     cas_server_root_id = '${SERVER_ROOT_ID}',
     name = '${DISK_NAME}',
     path = '${POOL_DIR}/',
