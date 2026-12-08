@@ -7,6 +7,8 @@ namespace DB
 
 /// Inside the scope, a 404 answer of remote storage is expected on the current thread:
 /// `PocoHTTPClient` writes no error log for it and does not count it as a request error.
+/// A `ReadBufferFromS3` GET answered 404 throws an exception not recorded in `system.errors`;
+/// a caller that rethrows it as a failure must call `recordToSystemErrors`.
 class Expect404ResponseScope
 {
 public:

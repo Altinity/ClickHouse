@@ -1583,6 +1583,7 @@ std::shared_ptr<const PackedFilesReader> DataPartStorageOnDiskBase::getSkipIndic
         {
             if (disk->existsFile(packed_path))
             {
+                /// A 404 under the scope is not recorded; rethrown as a failure, it must be (see `Expect404ResponseScope`).
                 e.recordToSystemErrors();
                 throw;
             }

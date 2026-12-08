@@ -34,18 +34,19 @@ using namespace DB;
 namespace fs = std::filesystem;
 
 /// Fails reads of one path with the exception `ReadBufferFromS3` throws for a 404 inside `Expect404ResponseScope`.
-/// The file stays on disk, so the caller's existence recheck finds it.
+/// The file stays on disk unless `remove_before_throw` is set, which models an archive removed by another replica.
 class DiskFailingReads : public DiskLocal
 {
 public:
     DiskFailingReads(const String & name_, const String & path_) : DiskLocal(name_, path_) {}
 
     /// Reads of `path` fail from the `from_read`-th one on, counting from 1.
-    void failReadsOf(const String & path, size_t from_read)
+    void failReadsOf(const String & path, size_t from_read, bool remove_before_throw_ = false)
     {
         std::lock_guard lock(mutex);
         failing_path = path;
         failing_from_read = from_read;
+        remove_before_throw = remove_before_throw_;
     }
 
     size_t readsOf(const String & path) const
@@ -58,11 +59,15 @@ public:
     void prepareRead(const String & path, const ReadSettings & settings, std::optional<size_t> read_hint, ReadPipeline & pipeline) const override
     {
         bool fail = false;
+        bool remove = false;
         {
             std::lock_guard lock(mutex);
             const size_t read_number = ++reads[path];
             fail = path == failing_path && read_number >= failing_from_read;
+            remove = fail && remove_before_throw;
         }
+        if (remove)
+            fs::remove(fs::path(getPath()) / path);
         if (fail)
             throw S3::constructNotCounted([] { return S3Exception("The specified key does not exist.", Aws::S3::S3Errors::NO_SUCH_KEY); });
         DiskLocal::prepareRead(path, settings, read_hint, pipeline);
@@ -73,6 +78,7 @@ private:
     mutable std::map<String, size_t> reads;
     String failing_path;
     size_t failing_from_read = 0;
+    bool remove_before_throw = false;
 };
 
 UInt64 s3ErrorCount()
@@ -119,6 +125,14 @@ UInt64 probeExpectingRethrow(const DataPartStorageOnDiskBase & storage)
     return s3ErrorCount() - before;
 }
 
+/// Probes the archive after its read failed and the archive is gone; returns the `S3_ERROR` delta.
+UInt64 probeExpectingMiss(const DataPartStorageOnDiskBase & storage)
+{
+    const auto before = s3ErrorCount();
+    EXPECT_FALSE(storage.hasSkipIndicesPackedArchive());
+    return s3ErrorCount() - before;
+}
+
 }
 
 TEST(SkipIndicesArchiveRethrowFull, RethrownArchive404CountsOnce)
@@ -158,6 +172,46 @@ TEST(SkipIndicesArchiveRethrowPacked, RethrownArchive404CountsOnce)
     EXPECT_EQ(fx.disk->readsOf(data_path), reads_before + 1);
     EXPECT_EQ(probeExpectingRethrow(*storage), 1u);
     EXPECT_EQ(fx.disk->readsOf(data_path), reads_before + 2);
+}
+
+TEST(SkipIndicesArchiveRethrowFull, RemovedArchive404IsNotCounted)
+{
+    FailingDiskFixture fx;
+    const String archive_path = "part/skp_idx.packed";
+    {
+        auto out = fx.disk->writeFile(archive_path, DBMS_DEFAULT_BUFFER_SIZE, WriteMode::Rewrite, WriteSettings{});
+        writeString("archive", *out);
+        out->finalize();
+    }
+    fx.disk->failReadsOf(archive_path, /*from_read=*/1, /*remove_before_throw_=*/true);
+
+    auto storage = std::make_shared<DataPartStorageOnDiskFull>(fx.volume, /*root_path=*/"", "part");
+    EXPECT_EQ(probeExpectingMiss(*storage), 0u);
+    EXPECT_EQ(fx.disk->readsOf(archive_path), 1u);
+    EXPECT_FALSE(fx.disk->existsFile(archive_path));
+}
+
+TEST(SkipIndicesArchiveRethrowPacked, RemovedArchive404IsNotCounted)
+{
+    FailingDiskFixture fx;
+    {
+        auto writer = std::make_shared<DataPartStorageOnDiskPacked>(fx.volume, /*root_path=*/"", "part", ReadSettings{}, false);
+        writer->beginTransaction();
+        auto out = writer->writeFile("skp_idx.packed", 4096, WriteMode::Rewrite, WriteSettings{});
+        writeString("archive", *out);
+        out->finalize();
+        writer->commitTransaction();
+    }
+
+    const String data_path = "part/data.packed";
+    const size_t reads_before = fx.disk->readsOf(data_path);
+    fx.disk->failReadsOf(data_path, reads_before + 2, /*remove_before_throw_=*/true);
+
+    auto storage = std::make_shared<DataPartStorageOnDiskPacked>(fx.volume, /*root_path=*/"", "part", ReadSettings{}, true);
+    EXPECT_EQ(fx.disk->readsOf(data_path), reads_before + 1);
+    EXPECT_EQ(probeExpectingMiss(*storage), 0u);
+    EXPECT_EQ(fx.disk->readsOf(data_path), reads_before + 2);
+    EXPECT_FALSE(fx.disk->existsFile(data_path));
 }
 
 #endif
