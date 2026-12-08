@@ -727,11 +727,11 @@ bool WriteBufferFromS3::completeMultipartUpload()
             return true;
         }
 
-        const auto & error = outcome.GetError();
-        last_answer_declared = S3::isDeclaredWriteAnswer(error, write_settings);
+        last_answer_declared = S3::isDeclaredWriteAnswer(outcome.GetError(), write_settings);
         if (!last_answer_declared)
             ProfileEvents::increment(ProfileEvents::WriteBufferFromS3RequestsErrors, 1);
 
+        const auto & error = outcome.GetError();
         if (isTransientCompleteMultipartUploadError(error))
         {
             last_error_type = error.GetErrorType();
