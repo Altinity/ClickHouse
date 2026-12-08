@@ -828,12 +828,8 @@ bool DDLWorker::tryExecuteQueryOnSingleReplica(
     String shard_path = task.getShardNodePath();
     String is_executed_path = fs::path(shard_path) / "executed";
     String tries_to_execute_path = fs::path(shard_path) / "tries_to_execute";
-<<<<<<< HEAD
-    assert(shard_path.starts_with(String(fs::path(task.entry_path) / "shards" / "")));
-=======
     String max_tries_exceeded_path = fs::path(shard_path) / "max_tries_exceeded";
-    chassert(shard_path.starts_with(String(fs::path(task.entry_path) / "shards" / "")));
->>>>>>> 1b9d9e187451 (Merge pull request #108505 from ahaanlimaye/ahaanlimaye/ddl-retry-terminal)
+    assert(shard_path.starts_with(String(fs::path(task.entry_path) / "shards" / "")));
     zookeeper->createIfNotExists(fs::path(task.entry_path) / "shards", "");
     zookeeper->createIfNotExists(shard_path, "");
 
