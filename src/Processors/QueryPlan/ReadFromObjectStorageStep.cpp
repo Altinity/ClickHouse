@@ -49,9 +49,13 @@ namespace ErrorCodes
 
 /// Map a storage engine name to the equivalent table-function name (mirrors
 /// StorageObjectStorageCluster::updateQueryForDistributedEngineIfNeeded) so the worker can
-/// reconstruct the reader from the serialized args.
-static std::string objectStorageEngineToTableFunction(const StorageObjectStorageConfigurationPtr & configuration)
+/// reconstruct the reader from the serialized args. Returns std::nullopt when the engine/storage
+/// cannot be reconstructed via a table function + createArgsWithAccessData.
+static std::optional<std::string> tryObjectStorageEngineToTableFunction(const StorageObjectStorageConfigurationPtr & configuration)
 {
+    if (!configuration || configuration->getType() == ObjectStorageType::Web)
+        return std::nullopt;
+
     auto engine = configuration->getEngineName();
     if (engine == "Iceberg")
     {
@@ -62,7 +66,7 @@ static std::string objectStorageEngineToTableFunction(const StorageObjectStorage
             case ObjectStorageType::HDFS: engine = "IcebergHDFS"; break;
             case ObjectStorageType::Local: engine = "IcebergLocal"; break;
             default:
-                throw Exception(ErrorCodes::LOGICAL_ERROR, "Can't find table function for engine {}", engine);
+                return std::nullopt;
         }
     }
 
@@ -76,8 +80,18 @@ static std::string objectStorageEngineToTableFunction(const StorageObjectStorage
     };
     auto it = engine_to_function.find(engine);
     if (it == engine_to_function.end())
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "Can't find table function for engine {}", engine);
+        return std::nullopt;
     return it->second;
+}
+
+static std::string objectStorageEngineToTableFunction(const StorageObjectStorageConfigurationPtr & configuration)
+{
+    if (auto table_function = tryObjectStorageEngineToTableFunction(configuration))
+        return *table_function;
+    throw Exception(
+        ErrorCodes::LOGICAL_ERROR,
+        "Can't find table function for engine {}",
+        configuration ? configuration->getEngineName() : "null");
 }
 
 namespace Setting
@@ -426,9 +440,9 @@ InputOrderInfoPtr ReadFromObjectStorageStep::getDataOrder() const
 
 bool ReadFromObjectStorageStep::isSerializable() const
 {
-    if (query_info.row_level_filter || lazy_row_index_registry)
+    if (distributed_processing || query_info.row_level_filter || lazy_row_index_registry)
         return false;
-    return true;
+    return tryObjectStorageEngineToTableFunction(configuration).has_value();
 }
 
 void ReadFromObjectStorageStep::setDistributedRead(size_t bucket_count)
