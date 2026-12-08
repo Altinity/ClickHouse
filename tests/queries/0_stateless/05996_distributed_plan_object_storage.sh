@@ -159,3 +159,18 @@ ${CLICKHOUSE_CLIENT} "${DIST_SETTINGS[@]}" --input_format_parquet_use_native_rea
     SELECT count(), sum(t.a)
     FROM s3('${URL}/tuple_{1,2}.parquet', ${AUTH}, 'Parquet');
 "
+
+echo "-- 10. Hive-partitioned CSV selecting only non-partition column (3 buckets)"
+${CLICKHOUSE_CLIENT} --query "
+    INSERT INTO FUNCTION s3('${URL}/hive_csv/year=2025/part_1.csv', ${AUTH}, 'CSV')
+    SELECT number AS v FROM numbers(0, 10)
+    SETTINGS s3_truncate_on_insert = 1;
+
+    INSERT INTO FUNCTION s3('${URL}/hive_csv/year=2026/part_2.csv', ${AUTH}, 'CSV')
+    SELECT number AS v FROM numbers(10, 10)
+    SETTINGS s3_truncate_on_insert = 1;
+"
+${CLICKHOUSE_CLIENT} "${DIST_SETTINGS[@]}" --use_hive_partitioning=1 --query "
+    SELECT count(), sum(c1)
+    FROM s3('${URL}/hive_csv/year=*/part_*.csv', ${AUTH}, 'CSV');
+"

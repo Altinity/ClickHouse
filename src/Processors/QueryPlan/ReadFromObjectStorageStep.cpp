@@ -484,6 +484,12 @@ void ReadFromObjectStorageStep::serialize(Serialization & ctx) const
     const bool has_columns_desc = storage_snapshot && storage_snapshot->metadata && !storage_snapshot->metadata->columns.empty();
     const bool has_hive_columns = !info.hive_partition_columns_to_read_from_file_path.empty();
     const bool has_datalake_state = storage_snapshot && storage_snapshot->metadata && storage_snapshot->metadata->datalake_table_state.has_value();
+    /// For formats that do not support reading a subset of columns (e.g. CSV/TSV),
+    /// unrequested Hive partition columns are absent from `info.hive_partition_columns_to_read_from_file_path`
+    /// but still present in `metadata->columns`. Ship `info.format_header` as `file_columns` so
+    /// `prepareReadingFromFormat` on the worker does not expect them in the physical data file.
+    const bool has_file_columns = !prewhere_info && has_columns_desc && !info.format_header.empty()
+        && info.format_header.columns() < storage_snapshot->metadata->getColumns().getAllPhysical().size();
 
     UInt8 flags = 0;
     if (need_only_count)
@@ -498,6 +504,8 @@ void ReadFromObjectStorageStep::serialize(Serialization & ctx) const
         flags |= 16;
     if (has_datalake_state)
         flags |= 32;
+    if (has_file_columns)
+        flags |= 64;
     writeIntBinary(flags, ctx.out);
 
     writeVarUInt(max_block_size, ctx.out);
@@ -512,6 +520,9 @@ void ReadFromObjectStorageStep::serialize(Serialization & ctx) const
 
     if (has_datalake_state)
         serializeDataLakeTableStateSnapshot(*storage_snapshot->metadata->datalake_table_state, ctx.out);
+
+    if (has_file_columns)
+        info.format_header.getNamesAndTypesList().writeTextWithNamesInStorage(ctx.out);
 
     if (filter_actions_dag)
         filter_actions_dag->serialize(ctx.out, ctx.registry);
@@ -548,6 +559,7 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
     const bool has_columns_desc = flags & 8;
     const bool has_hive_columns = flags & 16;
     const bool has_datalake_state = flags & 32;
+    const bool has_file_columns = flags & 64;
 
     size_t step_max_block_size = 0;
     size_t step_num_streams = 0;
@@ -567,6 +579,10 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
     std::optional<DataLakeTableStateSnapshot> datalake_state;
     if (has_datalake_state)
         datalake_state = deserializeDataLakeTableStateSnapshot(ctx.in);
+
+    NamesAndTypesList file_columns;
+    if (has_file_columns)
+        file_columns.readTextWithNamesInStorage(ctx.in);
 
     std::optional<ActionsDAG> filter_dag;
     if (has_filter)
@@ -656,8 +672,14 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
 
     PrepareReadingFromFormatHiveParams hive_params;
     if (!hive_partition_columns.empty())
-    {
         hive_params.hive_partition_columns_to_read_from_file_path_map = hive_partition_columns.getNameToTypeMap();
+
+    if (!file_columns.empty())
+    {
+        hive_params.file_columns = std::move(file_columns);
+    }
+    else if (!hive_partition_columns.empty())
+    {
         for (const auto & col : metadata->getColumns().getAllPhysical())
         {
             if (!hive_params.hive_partition_columns_to_read_from_file_path_map.contains(col.name))
