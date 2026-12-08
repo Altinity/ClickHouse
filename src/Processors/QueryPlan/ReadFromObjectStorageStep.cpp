@@ -479,7 +479,7 @@ void ReadFromObjectStorageStep::serialize(Serialization & ctx) const
     writeVarUInt(distributed_read_bucket_count, ctx.out);
 
     if (has_columns_desc)
-        writeStringBinary(storage_snapshot->metadata->columns.toString(), ctx.out);
+        writeStringBinary(storage_snapshot->metadata->columns.toString(/*include_comments=*/ false), ctx.out);
 
     if (has_hive_columns)
         info.hive_partition_columns_to_read_from_file_path.writeTextWithNamesInStorage(ctx.out);
@@ -613,7 +613,7 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
         object_storage_table->supportsSubsetOfColumns(ctx.context),
         /*supports_tuple_elements=*/ true, ctx.context, hive_params);
 
-    FormatSettings worker_format_settings = getFormatSettings(ctx.context);
+    DB::FormatSettings worker_format_settings = getFormatSettings(ctx.context);
     configuration->modifyFormatSettings(worker_format_settings, *ctx.context);
 
     auto step = std::make_unique<ReadFromObjectStorageStep>(
