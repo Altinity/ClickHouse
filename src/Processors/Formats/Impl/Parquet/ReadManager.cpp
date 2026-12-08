@@ -683,9 +683,19 @@ void ReadManager::scheduleTasksIfNeeded(ReadStage stage_idx)
             }
             if (!charge_already_taken)
             {
-                bool restored = stage.schedulable_row_groups.set(row_group_idx, std::memory_order_release);
+                bool restored = stage.schedulable_row_groups.set(row_group_idx, std::memory_order_seq_cst);
                 chassert(restored);
                 (void)restored;
+                /// Another thread may have advanced `first_incomplete_row_group` or freed memory/batches
+                /// while we temporarily held the bit and saw `findFirst()` return empty. Re-check so we
+                /// do not lose that wakeup.
+                memory_usage = stage.memory_usage.load(std::memory_order_seq_cst);
+                batches_in_progress = stage.batches_in_progress.load(std::memory_order_seq_cst);
+                if (is_privileged_task(row_group_idx)
+                    || checkTaskSchedulingLimits(
+                        memory_usage, size_t(diff.by_stage[size_t(stage_idx)]),
+                        batches_in_progress, tasks.size(), limits))
+                    continue;
             }
         }
         LOG_TEST(getLogger("ParquetReadManager"), "scheduleTasksIfNeeded: stage={} rg={} can_schedule={} is_privileged={} charge_already_taken={}",
