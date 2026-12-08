@@ -5,9 +5,8 @@
 namespace DB
 {
 
-// Inside the inner scope
-// Remote storage response with PATH_NOT_FOUND error is considered as expected
-// No error logs are written, no profile events about errors are incremented
+/// Inside the scope, a 404 answer of remote storage is expected on the current thread:
+/// `PocoHTTPClient` writes no error log for it and does not count it as a request error.
 class Expect404ResponseScope
 {
 public:

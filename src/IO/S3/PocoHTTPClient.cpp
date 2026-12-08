@@ -307,6 +307,24 @@ namespace
 
         return false;
     }
+
+    /// Answers the caller asked for, so they are not request errors:
+    /// - 404 inside `Expect404ResponseScope`;
+    /// - 412 to a conditional write; the condition may come from the SDK request or from the configured extra headers.
+    bool isExpectedErrorAnswer(int status_code, const Poco::Net::HTTPRequest & poco_request)
+    {
+        if (status_code == Poco::Net::HTTPResponse::HTTP_NOT_FOUND)
+            return Expect404ResponseScope::is404Expected();
+
+        if (status_code != Poco::Net::HTTPResponse::HTTP_PRECONDITION_FAILED)
+            return false;
+
+        const auto & method = poco_request.getMethod();
+        const bool is_write = method == Poco::Net::HTTPRequest::HTTP_PUT || method == Poco::Net::HTTPRequest::HTTP_POST
+            || method == Poco::Net::HTTPRequest::HTTP_DELETE;
+        return is_write
+            && (poco_request.has("if-match") || poco_request.has("if-none-match") || poco_request.has("x-goog-if-generation-match"));
+    }
 }
 
 PocoHTTPClient::S3MetricKind PocoHTTPClient::getMetricKind(const Aws::Http::HttpRequest & request)
@@ -829,7 +847,8 @@ void PocoHTTPClient::makeRequestInternalImpl(
                 }
                 else if (status_code >= 300)
                 {
-                    addMetric(request, S3MetricType::Errors);
+                    if (!isExpectedErrorAnswer(status_code, poco_request))
+                        addMetric(request, S3MetricType::Errors);
                     if (status_code >= 500 && error_report)
                         error_report(proxy_configuration);
                 }
