@@ -14,7 +14,7 @@
 #     so that the `compatibility` setting keeps working.
 #   * Aliases and obsolete settings are ignored.
 #   * Antalya adds a second snapshot, taken from the previous Antalya release
-#     (03999_settings_26_6_2_20001_antalya.tsv), checked the same two ways. It keeps
+#     (03999_settings_26_8_39_20001_antalya.tsv), checked the same two ways. It keeps
 #     `compatibility` working for an upgrade from that release, which the upstream
 #     snapshot alone cannot guarantee.
 #
@@ -31,17 +31,17 @@ BASELINE="${CUR_DIR}/03999_settings_history_baseline.tsv"
 # recorded). This list may only SHRINK: each name should be fixed in the history and removed.
 VALUE_DRIFT_IGNORE="${CUR_DIR}/03999_settings_value_drift_ignore.txt"
 # Antalya counterpart of the frozen baseline: the settings of the previous Antalya release
-# (v26.6.2.20001.altinityantalya). A setting missing from it, or whose default differs from
+# (v26.8.39.20001.altinityantalya). A setting missing from it, or whose default differs from
 # it, must have a history record in its `DECLARE` so that `compatibility` set to that
 # release restores the value the release had. The upstream baseline cannot catch a default
 # that Antalya overrode and later dropped, because that default is back to the OSS value.
 # Regenerated on a rebase onto a newer upstream release, from the previous Antalya build:
 #   docker run --rm --entrypoint clickhouse \
-#     altinity/clickhouse-server:26.6.2.20001.altinityantalya local \
+#     altinity/clickhouse-server:26.8.39.20001.altinityantalya local \
 #     -q "select name, default from system.settings order by name format TSV" \
-#     > 03999_settings_26_6_2_20001_antalya.tsv
+#     > 03999_settings_26_8_39_20001_antalya.tsv
 # An empty file disables the Antalya-side checks.
-ANTALYA_BASELINE="${CUR_DIR}/03999_settings_26_6_2_20001_antalya.tsv"
+ANTALYA_BASELINE="${CUR_DIR}/03999_settings_26_8_39_20001_antalya.tsv"
 
 $CLICKHOUSE_LOCAL --query "
     WITH
