@@ -1244,12 +1244,16 @@ ASTPtr StorageS3Configuration::createArgsWithAccessData() const
             arguments->children.push_back(make_intrusive<ASTLiteral>(s3_settings->auth_settings[S3AuthSetting::session_token].value));
     }
 
-    const bool has_format = getFormat() != "auto";
-    const bool has_compression = !getCompressionMethod().empty() && getCompressionMethod() != "auto";
-    if (has_format || has_compression)
+    if (getFormat() != "auto")
         arguments->children.push_back(make_intrusive<ASTLiteral>(getFormat()));
-    if (has_compression)
-        arguments->children.push_back(make_intrusive<ASTLiteral>(getCompressionMethod()));
+    if (!getCompressionMethod().empty() && getCompressionMethod() != "auto")
+    {
+        ASTs compression_args = {
+            make_intrusive<ASTIdentifier>("compression_method"),
+            make_intrusive<ASTLiteral>(getCompressionMethod()),
+        };
+        arguments->children.push_back(makeASTOperator("equals", std::move(compression_args)));
+    }
 
     return arguments;
 }

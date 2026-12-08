@@ -174,3 +174,18 @@ ${CLICKHOUSE_CLIENT} "${DIST_SETTINGS[@]}" --use_hive_partitioning=1 --query "
     SELECT count(), sum(c1)
     FROM s3('${URL}/hive_csv/year=*/part_*.csv', ${AUTH}, 'CSV');
 "
+
+echo "-- 11. Explicit gzip compression on extensionless S3 keys (3 buckets)"
+${CLICKHOUSE_CLIENT} --query "
+    INSERT INTO FUNCTION s3('${URL}/comp_no_ext_1.dat', ${AUTH}, 'CSV', 'k UInt64', 'gzip')
+    SELECT number FROM numbers(0, 10)
+    SETTINGS s3_truncate_on_insert = 1;
+
+    INSERT INTO FUNCTION s3('${URL}/comp_no_ext_2.dat', ${AUTH}, 'CSV', 'k UInt64', 'gzip')
+    SELECT number FROM numbers(10, 10)
+    SETTINGS s3_truncate_on_insert = 1;
+"
+${CLICKHOUSE_CLIENT} "${DIST_SETTINGS[@]}" --query "
+    SELECT count(), sum(k)
+    FROM s3('${URL}/comp_no_ext_{1,2}.dat', ${AUTH}, 'CSV', 'k UInt64', 'gzip');
+"
