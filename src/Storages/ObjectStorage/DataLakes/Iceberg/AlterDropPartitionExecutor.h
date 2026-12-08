@@ -34,6 +34,8 @@ namespace DB
 class FileNamesGenerator;
 class IcebergMetadata;
 struct ExternalStorageCache;
+class ReadBuffer;
+class WriteBuffer;
 
 namespace Iceberg
 {
@@ -45,6 +47,24 @@ struct PartitionTerm
 };
 
 using PartitionSpecSignature = std::vector<PartitionTerm>;
+
+struct ManifestRewriteResult
+{
+    Int32 surviving_entries = 0;
+    Int64 surviving_rows = 0;
+    Int64 removed_entries = 0;
+    Int64 min_sequence_number = 0;
+};
+
+/// Copy a manifest file without the entries whose `data_file.file_path` is in `excluded_file_paths`, nor the deletion
+/// vectors whose `referenced_data_file` is in `excluded_deletion_vector_data_files`. The kept entries become EXISTING.
+ManifestRewriteResult rewriteManifestFileExcludingFiles(
+    ReadBuffer & source,
+    const std::unordered_set<String> & excluded_file_paths,
+    Int64 inherited_sequence_number,
+    Int64 inherited_snapshot_id,
+    WriteBuffer & out,
+    const std::unordered_set<String> & excluded_deletion_vector_data_files = {});
 
 class AlterDropPartitionExecutor
 {

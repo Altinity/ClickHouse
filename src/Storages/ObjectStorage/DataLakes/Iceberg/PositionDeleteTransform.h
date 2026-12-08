@@ -99,6 +99,9 @@ public:
 
     void transform(Chunk & chunk) override;
 
+    /// The positions of the data file that its position delete files delete.
+    const ExcludedRows & getDeletedPositions() const { return bitmap; }
+
 private:
     void initialize();
     ExcludedRows bitmap;
