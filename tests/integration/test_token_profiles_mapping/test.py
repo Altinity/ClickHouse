@@ -2,8 +2,8 @@
 Tests for `<profiles_mapping>` in the `token` user directory: settings profiles assigned
 directly to externally defined users by their IdP groups.
 
-Profiles are assigned to the user itself, so they override profiles carried by roles;
-mapped profiles are assigned after `default_profile`, in config order. The profile settings
+Mapped profiles are given to the session of the token, after `default_profile` (which is assigned to
+the user itself), in config order, so they override profiles carried by roles. The profile settings
 must reach other nodes of a cluster, which have neither the user's groups nor the profiles.
 """
 
@@ -108,3 +108,26 @@ def test_mapped_profile_settings_reach_other_nodes():
         "max_query_size\t300004",
         "max_query_size\t300004",
     ]
+
+
+def test_mapped_profiles_belong_to_session():
+    """A login with another token of the same user does not change the profiles of a session,
+    and the mapped profiles are not stored in the user."""
+    session = {"session_id": "test_mapped_profiles_belong_to_session"}
+    token = jwt.encode({"sub": "user_session", "groups": ["g_analysts"]}, SECRET, algorithm="HS256")
+
+    def default_profiles_in_session():
+        resp = instance1.http_request(
+            "",
+            method="POST",
+            params=session,
+            data="SELECT defaultProfiles() FORMAT TabSeparated",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        resp.raise_for_status()
+        return resp.text.strip()
+
+    assert default_profiles_in_session() == "['p_default','p_analysts']"
+    assert get_settings("user_session", ["g_fast"]) == ["1004", "2002", "300004"]
+    assert default_profiles_in_session() == "['p_default','p_analysts']"
+    assert instance1.query("SHOW CREATE USER user_session").strip().endswith("SETTINGS PROFILE `p_default`")

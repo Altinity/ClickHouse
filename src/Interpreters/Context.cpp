@@ -1465,6 +1465,7 @@ ContextData::ContextData(const ContextData &o) :
     user_id(o.user_id),
     current_roles(o.current_roles),
     external_roles(o.external_roles),
+    session_roles_and_profiles(o.session_roles_and_profiles),
     settings_constraints_and_current_profiles(o.settings_constraints_and_current_profiles),
     access(o.access),
     need_recalculate_access(o.need_recalculate_access),
@@ -2259,7 +2260,10 @@ ConfigurationPtr Context::getUsersConfig()
     return shared->users_config;
 }
 
-void Context::setUser(const UUID & user_id_, const std::vector<UUID> & external_roles_)
+void Context::setUser(
+    const UUID & user_id_,
+    const std::vector<UUID> & external_roles_,
+    const std::shared_ptr<const SessionRolesAndProfiles> & session_roles_and_profiles_)
 {
     /// Prepare lists of user's profiles, constraints, settings, roles.
     /// NOTE: AccessControl::read<User>() and other AccessControl's functions may require some IO work,
@@ -2267,6 +2271,8 @@ void Context::setUser(const UUID & user_id_, const std::vector<UUID> & external_
 
     auto & access_control = getAccessControl();
     auto user = access_control.read<User>(user_id_);
+    if (session_roles_and_profiles_)
+        user = session_roles_and_profiles_->applyTo(user);
 
     auto default_roles = user->granted_roles.findGranted(user->default_roles);
     auto enabled_roles = access_control.getEnabledRolesInfo(default_roles, {});
@@ -2286,6 +2292,8 @@ void Context::setUser(const UUID & user_id_, const std::vector<UUID> & external_
 
     setCurrentRolesWithLock(default_roles, lock);
     setExternalRolesWithLock(external_roles_, lock);
+    /// Replaced unconditionally, like the external roles, so that switching the principal does not carry them over.
+    session_roles_and_profiles = session_roles_and_profiles_;
 
     /// It's optional to specify the DEFAULT DATABASE in the user's definition.
     if (!database.empty())
@@ -2318,6 +2326,12 @@ std::optional<UUID> Context::getUserID() const
 {
     SharedLockGuard lock(mutex);
     return user_id;
+}
+
+std::shared_ptr<const SessionRolesAndProfiles> Context::getSessionRolesAndProfiles() const
+{
+    SharedLockGuard lock(mutex);
+    return session_roles_and_profiles;
 }
 
 void Context::setCurrentRolesWithLock(const std::vector<UUID> & new_current_roles, const std::lock_guard<ContextSharedMutex> &)
@@ -2466,7 +2480,7 @@ std::shared_ptr<const ContextAccessWrapper> Context::getAccess() const
             initial_user_id = getAccessControl().find<User>(client_info.initial_user);
 
         return ContextAccessParams{
-            user_id, full_access, /* use_default_roles= */ false, current_roles, external_roles, *settings, current_database, client_info, initial_user_id};
+            user_id, full_access, /* use_default_roles= */ false, current_roles, external_roles, session_roles_and_profiles, *settings, current_database, client_info, initial_user_id};
     };
 
     /// Check if the current access rights are still valid, otherwise get parameters for recalculating access rights.

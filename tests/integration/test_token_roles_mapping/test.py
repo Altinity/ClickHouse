@@ -87,3 +87,42 @@ def test_only_unmapped_guids_yield_no_roles():
     assert current_roles("dave", [GUID_UNMAPPED]) == []
     token = make_jwt("dave", [GUID_UNMAPPED])
     assert query_with_token(token, "SELECT currentUser() FORMAT TabSeparated").strip() == "dave"
+
+
+def test_mapped_roles_belong_to_session():
+    """Mapped roles are given to the session of the token, not stored in the user: a login with another token
+    of the same user does not change them, `SET ROLE` narrows them within the session, and a named session
+    can't be reused with a token that gives other roles."""
+    session = {"session_id": "test_mapped_roles_belong_to_session"}
+    both_token = make_jwt("erin", [GUID_ADMIN, GUID_ANALYST])
+    analyst_token = make_jwt("erin", [GUID_ANALYST])
+    roles_query = "SELECT role_name FROM system.current_roles ORDER BY role_name FORMAT TabSeparated"
+
+    def query_in_session(sql):
+        resp = node.http_request(
+            "", method="POST", params=session, data=sql, headers={"Authorization": f"Bearer {both_token}"}
+        )
+        resp.raise_for_status()
+        return resp.text.split()
+
+    assert query_in_session(roles_query) == ["ch_admin", "ch_analyst"]
+    assert current_roles("erin", [GUID_ANALYST]) == ["ch_analyst"]
+    assert query_in_session(roles_query) == ["ch_admin", "ch_analyst"]
+
+    query_in_session("SET ROLE ch_analyst")
+    assert query_in_session(roles_query) == ["ch_analyst"]
+    query_in_session("SET ROLE DEFAULT")
+    assert query_in_session(roles_query) == ["ch_admin", "ch_analyst"]
+
+    resp = node.http_request(
+        "", method="POST", data="SET ROLE ch_admin", headers={"Authorization": f"Bearer {analyst_token}"}
+    )
+    assert "SET_NON_GRANTED_ROLE" in resp.text
+
+    assert query_with_token(analyst_token, "SHOW GRANTS FORMAT TabSeparated").strip() == "GRANT ch_analyst TO erin"
+    assert node.query("SHOW GRANTS FOR erin") == ""
+
+    resp = node.http_request(
+        "", method="POST", params=session, data="SELECT 1", headers={"Authorization": f"Bearer {analyst_token}"}
+    )
+    assert "ACCESS_DENIED" in resp.text
