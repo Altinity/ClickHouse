@@ -753,7 +753,7 @@ bool CachedPartFolderAccess::moveRefExact(const PartRefKey & src, const PartRefK
 }
 
 Cas::CommitOutcome CachedPartFolderAccess::repointRef(const PartRefKey & key, std::vector<Cas::ManifestEntry> entries, Cas::ProvenanceOp op,
-    const Cas::ManifestRef & expected)
+    const Cas::ManifestRef & expected, std::optional<Cas::ManifestRef> protecting_precommit)
 {
     /// Compare the candidate `entries` against the currently committed manifest's
     /// decoded entries. This must NOT stage a candidate manifest first: `stageManifest` mints a
@@ -788,7 +788,9 @@ Cas::CommitOutcome CachedPartFolderAccess::repointRef(const PartRefKey & key, st
     /// `publishEntries` takes `entries` by const reference, so the caller-owned vector remains valid.
     /// Capture the exact outcome IMMEDIATELY -- before the ProfileEvent/logging below -- so it is
     /// published ahead of any further (even if non-throwing in practice) post-commit work.
-    const Cas::CommitOutcome oc = publishEntries(key, entries, op, Cas::PublishPolicy::replaceIfCurrent(expected));
+    auto policy = Cas::PublishPolicy::replaceIfCurrent(expected);
+    policy.protecting_precommit = std::move(protecting_precommit);
+    const Cas::CommitOutcome oc = publishEntries(key, entries, op, std::move(policy));
     ProfileEvents::increment(ProfileEvents::CASRefRepoint);
     /// Repoint is the normal mechanism for effective standalone writes/removes on committed parts,
     /// so this routine event is logged at debug level while the counter remains an operator-facing signal.

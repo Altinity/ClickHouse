@@ -4,6 +4,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/ContentAddressedMetadataStorage.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/ContentAddressedTransaction.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPartWriteTxn.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasEvent.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Tools/CasFsck.h>
@@ -1033,6 +1034,143 @@ TEST(CASTransactionSourceLiveness, HardLinkWhoseSourceBodyWasReclaimedIsNotPromo
 
     DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::NO_REPLICA_HAS_PART, [&] { copy_tx->commit(DB::NoCommitOptions{}); });
     EXPECT_FALSE(storage->existsDirectory(table + "tmp_clone_all_74_74_0"));
+    const DB::Cas::FsckReport report = storage->runFsckNow(/*detail=*/true);
+    EXPECT_EQ(report.dangling, 0u) << DB::Cas::formatFsckSummary(report);
+}
+
+TEST(CASTransactionRepoint, RemountAfterSpillUploadDoesNotPublishAReclaimedBlob)
+{
+    auto storage = openTxStorage();
+    const auto store = storage->store();
+    const auto backend = store->poolBackendPtr();
+    const auto ns = storage->liveNamespace(kLivenessUuid);
+    const auto & layout = store->layout();
+    const std::string part = "all_1_1_0";
+    const std::string dir = kLivenessTable + "/" + part + "/";
+    const std::string source = dir + "0.idx";
+    const std::string spill = dir + "spill.idx";
+    const std::string bytes(DB::Cas::kMaxManifestInlineEntryBytes, 'x');
+    const auto hash = DB::Cas::tests::u128Of(bytes);
+
+    auto tx = storage->createTransaction();
+    for (size_t total = 0, i = 0; total < DB::Cas::kMaxManifestInlineBytesTotal; total += bytes.size(), ++i)
+        writeFileTx(*tx, dir + std::to_string(i) + ".idx", bytes);
+    tx->commit(DB::NoCommitOptions{});
+    const auto base = store->resolveRef(ns, part);
+    ASSERT_TRUE(base);
+    ASSERT_TRUE(storage->tryGetInManifestBytes(source) == bytes);
+    ASSERT_TRUE(DB::Cas::tests::blobAbsent(*backend, layout, hash));
+
+    /// The unchanged files fill the inline budget. The hardlink carries inline bytes from
+    /// the committed manifest, so its new path needs a blob uploaded by the scratch build.
+    tx = storage->createTransaction();
+    tx->createHardLink(source, spill);
+    const auto epoch = store->liveWriterEpoch();
+    bool interposed = false;
+    bool reclaimed = false;
+    /// The first resolve that sees the new blob is repointRef's base check. The upload has
+    /// joined, but the replacement build has not yet precommitted the merged manifest.
+    store->setReadBeforeStateLockHookForTest([&]
+    {
+        if (interposed || DB::Cas::tests::blobAbsent(*backend, layout, hash))
+            return;
+        interposed = true;
+        const auto precommits = store->livePrecommitsForTest(ns);
+        ASSERT_EQ(precommits.size(), 1u);
+        ASSERT_EQ(precommits.begin()->first, part);
+        ASSERT_EQ(precommits.begin()->second.writer_epoch, epoch);
+
+        DB::Cas::tests::fenceOutMountForTest(*backend, layout.mountKey(storage->serverRootId()));
+        ASSERT_TRUE(store->tryRemountOnce());
+        ASSERT_GT(store->liveWriterEpoch(), epoch);
+        /// Recover the ref table on the new mount and sweep the scratch precommit.
+        const auto recovered = store->resolveRef(ns, part);
+        ASSERT_TRUE(recovered);
+        ASSERT_EQ(recovered->manifest_id, base->manifest_id);
+        ASSERT_TRUE(store->livePrecommitsForTest(ns).empty());
+
+        DB::Cas::Gc gc(store, DB::UInt128{193});
+        reclaimed = DB::Cas::tests::runRoundsUntilAbsent(store, gc, *backend, layout, hash, /*max_rounds=*/60);
+    });
+    SCOPE_EXIT({ store->setReadBeforeStateLockHookForTest(nullptr); });
+
+    bool committed = false;
+    try
+    {
+        tx->commit(DB::NoCommitOptions{});
+        committed = true;
+    }
+    catch (const DB::Exception & e)
+    {
+        SCOPED_TRACE(e.message());
+        const auto after = store->resolveRef(ns, part);
+        ASSERT_TRUE(after);
+        EXPECT_EQ(after->manifest_id, base->manifest_id) << "a failed rewrite changed the committed ref";
+    }
+    ASSERT_TRUE(interposed);
+    ASSERT_TRUE(reclaimed) << "GC must delete the uploaded blob before the writer resumes";
+
+    const auto view = storage->partAccess()->getView({ns, part}, DB::Cas::Freshness::ForceFresh);
+    ASSERT_NE(view, nullptr);
+    EXPECT_TRUE(storage->tryGetInManifestBytes(source) == bytes);
+    const auto * entry = view->findFile("spill.idx");
+    EXPECT_EQ(entry != nullptr, committed);
+    if (entry)
+    {
+        ASSERT_EQ(entry->placement, DB::Cas::EntryPlacement::Blob);
+        std::string actual;
+        auto reader = storage->readBlobPayload(store->locate(*entry), spill, DB::ReadSettings{});
+        DB::readStringUntilEOF(actual, *reader);
+        EXPECT_TRUE(actual == bytes);
+    }
+}
+
+TEST(CASTransactionRepoint, RemountAfterRepointPublishDoesNotFailTheCommit)
+{
+    auto storage = openTxStorage();
+    const auto store = storage->store();
+    const auto backend = store->poolBackendPtr();
+    const auto ns = storage->liveNamespace(kLivenessUuid);
+    const auto & layout = store->layout();
+    const std::string part = "all_2_2_0";
+    const std::string dir = kLivenessTable + "/" + part + "/";
+    const std::string source = dir + "0.idx";
+    const std::string spill = dir + "spill.idx";
+    const std::string bytes(DB::Cas::kMaxManifestInlineEntryBytes, 'y');
+
+    auto tx = storage->createTransaction();
+    for (size_t total = 0, i = 0; total < DB::Cas::kMaxManifestInlineBytesTotal; total += bytes.size(), ++i)
+        writeFileTx(*tx, dir + std::to_string(i) + ".idx", bytes);
+    tx->commit(DB::NoCommitOptions{});
+    const auto base = store->resolveRef(ns, part);
+    ASSERT_TRUE(base);
+
+    tx = storage->createTransaction();
+    tx->createHardLink(source, spill);
+    const auto epoch = store->liveWriterEpoch();
+    bool remounted = false;
+    storage->setAfterPromoteHookForTest({ns, part}, [&]
+    {
+        DB::Cas::tests::fenceOutMountForTest(*backend, layout.mountKey(storage->serverRootId()));
+        remounted = store->tryRemountOnce();
+    });
+
+    ASSERT_NO_THROW(tx->commit(DB::NoCommitOptions{}));
+    ASSERT_TRUE(remounted);
+    ASSERT_GT(store->liveWriterEpoch(), epoch);
+
+    const auto published = store->resolveRef(ns, part);
+    ASSERT_TRUE(published);
+    EXPECT_FALSE(published->manifest_id.ref == base->manifest_id.ref);
+    const auto view = storage->partAccess()->getView({ns, part}, DB::Cas::Freshness::ForceFresh);
+    ASSERT_NE(view, nullptr);
+    const auto * entry = view->findFile("spill.idx");
+    ASSERT_NE(entry, nullptr);
+    ASSERT_EQ(entry->placement, DB::Cas::EntryPlacement::Blob);
+    std::string actual;
+    auto reader = storage->readBlobPayload(store->locate(*entry), spill, DB::ReadSettings{});
+    DB::readStringUntilEOF(actual, *reader);
+    EXPECT_TRUE(actual == bytes);
     const DB::Cas::FsckReport report = storage->runFsckNow(/*detail=*/true);
     EXPECT_EQ(report.dangling, 0u) << DB::Cas::formatFsckSummary(report);
 }

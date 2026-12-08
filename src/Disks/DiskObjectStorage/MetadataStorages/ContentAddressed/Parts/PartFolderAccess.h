@@ -361,7 +361,7 @@ public:
     /// `created` is false on both paths, and on the no-op path `manifest_ref` names the manifest already
     /// committed, unchanged.
     CommitOutcome repointRef(const PartRefKey & key, std::vector<Cas::ManifestEntry> entries, Cas::ProvenanceOp op,
-                             const Cas::ManifestRef & expected);
+                             const Cas::ManifestRef & expected, std::optional<Cas::ManifestRef> protecting_precommit = std::nullopt);
     /// Drops a committed ref and invalidates its retained view after the drop succeeds.
     void dropRef(const PartRefKey & key);
     /// Idempotent removal: absent ref is success; a drop racing between resolve and the shard
