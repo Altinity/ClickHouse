@@ -442,9 +442,10 @@ def test_row_id_clickhouse_is_not_affected_by_filter_pushdown(
 
 
 @pytest.mark.parametrize("storage_type", ["s3"])
-def test_row_id_clickhouse_v3_delete_rejected(started_cluster_iceberg_with_spark, storage_type):
+def test_row_id_clickhouse_v3_delete(started_cluster_iceberg_with_spark, storage_type):
     instance = started_cluster_iceberg_with_spark.instances["node1"]
-    TABLE_NAME = "test_row_id_clickhouse_v3_delete_rejected_" + storage_type + "_" + get_uuid_str()
+    spark = started_cluster_iceberg_with_spark.spark_session
+    TABLE_NAME = "test_row_id_clickhouse_v3_delete_" + storage_type + "_" + get_uuid_str()
 
     _create_clickhouse_table(
         started_cluster_iceberg_with_spark, storage_type, TABLE_NAME, "(id Int32, s String)"
@@ -454,15 +455,16 @@ def test_row_id_clickhouse_v3_delete_rejected(started_cluster_iceberg_with_spark
         f"INSERT INTO {TABLE_NAME} SELECT number, 'a' FROM numbers(4)", settings=INSERT_SETTINGS
     )
 
-    # Iceberg v3 forbids new position-delete files and ClickHouse cannot write deletion vectors yet,
-    # so the mutation must fail before writing anything and leave the rows and their ids as they were.
-    error = instance.query_and_get_error(
-        f"ALTER TABLE {TABLE_NAME} DELETE WHERE id = 1", settings=INSERT_SETTINGS
+    # The DELETE writes a deletion vector and leaves the data file, so the other rows keep their ids.
+    instance.query(
+        f"ALTER TABLE {TABLE_NAME} DELETE WHERE id = 1", settings={**INSERT_SETTINGS, "mutations_sync": 1}
     )
-    assert "SUPPORT_IS_DISABLED" in error
 
-    assert int(instance.query(f"SELECT count() FROM {TABLE_NAME}")) == 4
-    assert _row_ids(_clickhouse_lineage(instance, TABLE_NAME)) == {k: k for k in range(4)}
+    expected = {k: k for k in (0, 2, 3)}
+    assert _row_ids(_clickhouse_lineage(instance, TABLE_NAME)) == expected
+
+    _fetch(started_cluster_iceberg_with_spark, storage_type, TABLE_NAME)
+    assert _row_ids(_spark_lineage(spark, TABLE_NAME)) == expected
 
 
 @pytest.mark.parametrize("storage_type", ["s3"])
