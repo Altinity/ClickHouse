@@ -571,6 +571,9 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
         object_storage_table->supportsSubsetOfColumns(ctx.context),
         /*supports_tuple_elements=*/ true, ctx.context, PrepareReadingFromFormatHiveParams{});
 
+    FormatSettings worker_format_settings = getFormatSettings(ctx.context);
+    configuration->modifyFormatSettings(worker_format_settings, *ctx.context);
+
     auto step = std::make_unique<ReadFromObjectStorageStep>(
         object_storage_table->getStorageID(),
         object_storage,
@@ -579,7 +582,7 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
         virtual_columns,
         query_info,
         storage_snapshot,
-        std::nullopt,
+        std::move(worker_format_settings),
         /*distributed_processing=*/ false,
         std::move(read_from_format_info),
         step_need_only_count,
