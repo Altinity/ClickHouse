@@ -750,10 +750,13 @@ std::shared_ptr<const PackedFilesReader> DataPartStorageOnDiskPacked::getSkipInd
             }
             seedSkipIndicesPackedReader(index ? *index : PackedFilesIO::Index{});
         }
-        catch (const Exception &)
+        catch (Exception & e)
         {
             if (existsFileInTransactionOrDisk(data_path))
+            {
+                e.recordToSystemErrors();
                 throw;
+            }
         }
     }
     else

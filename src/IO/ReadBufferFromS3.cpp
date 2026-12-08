@@ -10,6 +10,7 @@
 #include <IO/WriteHelpers.h>
 #include <IO/S3/getObjectInfo.h>
 #include <IO/S3/Requests.h>
+#include <IO/Expect404ResponseScope.h>
 
 #include <aws/core/http/HttpResponse.h>
 
@@ -72,6 +73,12 @@ namespace ErrorCodes
 
 namespace
 {
+
+bool isDeclared404(Aws::S3::S3Errors error_type)
+{
+    return (error_type == Aws::S3::S3Errors::NO_SUCH_KEY || error_type == Aws::S3::S3Errors::RESOURCE_NOT_FOUND)
+        && Expect404ResponseScope::is404Expected();
+}
 
 /// Diagnostic predicate for the bounds-corruption class of bug tracked in
 /// `https://github.com/ClickHouse/ClickHouse/issues/104692`. Validates that
@@ -392,7 +399,9 @@ size_t ReadBufferFromS3::readBigAt(char * to, size_t n, size_t range_begin, cons
 
 bool ReadBufferFromS3::processException(size_t read_offset, size_t attempt) const
 {
-    ProfileEvents::increment(ProfileEvents::ReadBufferFromS3RequestsErrors, 1);
+    const auto * thrown_s3_exception = current_exception_cast<const S3Exception *>();
+    if (!thrown_s3_exception || !isDeclared404(thrown_s3_exception->getS3ErrorCode()))
+        ProfileEvents::increment(ProfileEvents::ReadBufferFromS3RequestsErrors, 1);
 
     LOG_DEBUG(
         log,
@@ -763,6 +772,9 @@ Aws::S3::Model::GetObjectResult ReadBufferFromS3::sendRequest(size_t attempt, si
             "S3 object {}/{} was replaced during read (If-Match on etag {} failed); "
             "retry the query, or set s3_validate_etag_on_read=0 to disable this check",
             bucket, key, expected_etag);
+
+    if (isDeclared404(error.GetErrorType()))
+        throw S3::constructNotCounted([&] { return S3Exception(error.GetMessage(), error.GetErrorType()); });
 
     throw S3Exception(error.GetMessage(), error.GetErrorType());
 }

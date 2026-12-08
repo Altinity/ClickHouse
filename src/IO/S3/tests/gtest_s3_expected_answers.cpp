@@ -35,10 +35,13 @@
 #include <Common/RemoteHostFilter.h>
 #include <IO/Expect404ResponseScope.h>
 #include <IO/HTTPHeaderEntries.h>
+#include <IO/ReadBufferFromS3.h>
+#include <IO/ReadSettings.h>
 #include <IO/S3/Client.h>
 #include <IO/S3/Credentials.h>
 #include <IO/S3/PocoHTTPClient.h>
 #include <IO/S3/Requests.h>
+#include <IO/S3/getObjectInfo.h>
 #include <IO/S3Common.h>
 #include <IO/S3RequestSettings.h>
 #include <IO/WriteBufferFromS3.h>
@@ -64,6 +67,7 @@ namespace DB::ErrorCodes
 namespace DB::S3RequestSetting
 {
     extern const S3RequestSettingsUInt64 max_single_part_upload_size;
+    extern const S3RequestSettingsUInt64 max_single_read_retries;
     extern const S3RequestSettingsUInt64 max_unexpected_write_error_retries;
 }
 
@@ -786,6 +790,191 @@ TEST(S3ExpectedAnswers, CompletionTransientThenDeclared412IsSilent)
     EXPECT_EQ(result.s3_error, 0u);
     expectPreconditionFailedThrown(result);
     EXPECT_TRUE(server.scriptConsumedExactly());
+}
+
+namespace
+{
+
+const std::string no_such_bucket_body
+    = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>NoSuchBucket</Code>"
+      "<Message>The specified bucket does not exist.</Message></Error>";
+
+/// A 404 without an error document: the SDK has no `<Code>` to parse.
+const ScriptedAnswer bare_not_found{404, "", {}};
+
+struct BufferRead
+{
+    UInt64 read_retries = 1;
+    bool under_expect_404_scope = false;
+    std::string expected_etag = {};
+};
+
+struct BufferReadResult
+{
+    UInt64 request_read = 0;
+    UInt64 buffer_read = 0;
+    UInt64 s3_error = 0;
+    UInt64 changed_during_read = 0;
+    std::optional<std::pair<int, std::string>> thrown;
+    std::optional<Aws::S3::S3Errors> thrown_s3_error_type;
+};
+
+/// Reads the object through `ReadBufferFromS3` against `server`; the first `eof` sends the GET.
+BufferReadResult readThroughBuffer(const ScriptedS3Server & server, const BufferRead & read)
+{
+    auto client = makeExpectedAnswersClient(server.getUrl(), /*for_disk_s3=*/false, /*sdk_retries=*/0);
+
+    DB::S3::S3RequestSettings request_settings;
+    request_settings[DB::S3RequestSetting::max_single_read_retries] = read.read_retries;
+
+    BufferReadResult result;
+    const auto before = snapshotS3ErrorCounters();
+    {
+        DB::ReadBufferFromS3 buffer(
+            client,
+            bucket,
+            key,
+            /*version_id_=*/"",
+            request_settings,
+            DB::ReadSettings{},
+            /*use_external_buffer=*/false,
+            /*offset_=*/0,
+            /*read_until_position_=*/0,
+            /*restricted_seek_=*/false,
+            /*file_size=*/std::nullopt,
+            /*credentials_refresh_callback_=*/[] { return std::unique_ptr<const DB::S3::Client>{}; },
+            /*blob_storage_log_=*/{},
+            read.expected_etag);
+
+        std::optional<DB::Expect404ResponseScope> scope;
+        if (read.under_expect_404_scope)
+            scope.emplace();
+        try
+        {
+            buffer.eof();
+        }
+        catch (const DB::S3Exception & e)
+        {
+            /// `S3Exception::code` is the AWS error type and hides `Exception::code`.
+            const DB::Exception & exception = e;
+            result.thrown.emplace(exception.code(), exception.message());
+            result.thrown_s3_error_type = e.getS3ErrorCode();
+        }
+        catch (const DB::Exception & e)
+        {
+            result.thrown.emplace(e.code(), e.message());
+        }
+    }
+    const auto after = snapshotS3ErrorCounters();
+    result.request_read = after.request_read - before.request_read;
+    result.buffer_read = after.buffer_read - before.buffer_read;
+    result.s3_error = after.s3_error - before.s3_error;
+    result.changed_during_read = after.changed_during_read - before.changed_during_read;
+    return result;
+}
+
+void expectS3ErrorThrown(const BufferReadResult & result, Aws::S3::S3Errors error_type)
+{
+    ASSERT_TRUE(result.thrown.has_value()) << "the read did not throw";
+    EXPECT_EQ(result.thrown->first, DB::ErrorCodes::S3_ERROR);
+    ASSERT_TRUE(result.thrown_s3_error_type.has_value()) << "the read threw something other than an S3Exception";
+    EXPECT_EQ(*result.thrown_s3_error_type, error_type);
+}
+
+const std::vector<std::string> single_get{"GET"};
+
+}
+
+TEST(S3ExpectedAnswers, Scoped404ReadIsSilent)
+{
+    ScriptedS3Server server({no_such_key});
+    const auto result = readThroughBuffer(server, {.read_retries = 4, .under_expect_404_scope = true});
+    EXPECT_EQ(result.request_read, 0u);
+    EXPECT_EQ(result.buffer_read, 0u);
+    EXPECT_EQ(result.s3_error, 0u);
+    expectS3ErrorThrown(result, Aws::S3::S3Errors::NO_SUCH_KEY);
+    /// `NO_SUCH_KEY` is not retried even though the limit allows four attempts.
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), single_get);
+}
+
+TEST(S3ExpectedAnswers, Unscoped404ReadCounts)
+{
+    ScriptedS3Server server({no_such_key});
+    const auto result = readThroughBuffer(server, {.read_retries = 4});
+    EXPECT_EQ(result.request_read, 1u);
+    EXPECT_EQ(result.buffer_read, 1u);
+    EXPECT_EQ(result.s3_error, 1u);
+    expectS3ErrorThrown(result, Aws::S3::S3Errors::NO_SUCH_KEY);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), single_get);
+}
+
+TEST(S3ExpectedAnswers, ScopedResourceNotFoundReadIsSilent)
+{
+    ScriptedS3Server server({bare_not_found});
+    const auto result = readThroughBuffer(server, {.read_retries = 1, .under_expect_404_scope = true});
+    EXPECT_EQ(result.request_read, 0u);
+    EXPECT_EQ(result.buffer_read, 0u);
+    EXPECT_EQ(result.s3_error, 0u);
+    expectS3ErrorThrown(result, Aws::S3::S3Errors::RESOURCE_NOT_FOUND);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), single_get);
+}
+
+TEST(S3ExpectedAnswers, UnscopedResourceNotFoundReadCounts)
+{
+    ScriptedS3Server server({bare_not_found});
+    const auto result = readThroughBuffer(server, {.read_retries = 1});
+    EXPECT_EQ(result.request_read, 1u);
+    EXPECT_EQ(result.buffer_read, 1u);
+    EXPECT_EQ(result.s3_error, 1u);
+    expectS3ErrorThrown(result, Aws::S3::S3Errors::RESOURCE_NOT_FOUND);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), single_get);
+}
+
+TEST(S3ExpectedAnswers, ConditionalGet412Counts)
+{
+    ScriptedS3Server server({precondition_failed});
+    const auto result = readThroughBuffer(server, {.read_retries = 4, .expected_etag = "\"etag\""});
+    EXPECT_EQ(result.request_read, 1u);
+    EXPECT_EQ(result.buffer_read, 1u);
+    EXPECT_EQ(result.changed_during_read, 1u);
+    EXPECT_EQ(result.s3_error, 0u);
+    ASSERT_TRUE(result.thrown.has_value()) << "the read did not throw";
+    EXPECT_EQ(result.thrown->first, DB::ErrorCodes::S3_OBJECT_CHANGED_DURING_READ);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), single_get);
+}
+
+TEST(S3ExpectedAnswers, ScopedNoSuchBucketReadCounts)
+{
+    ScriptedS3Server server({{404, no_such_bucket_body, {}}});
+    const auto result = readThroughBuffer(server, {.read_retries = 4, .under_expect_404_scope = true});
+    EXPECT_EQ(result.request_read, 0u);
+    EXPECT_EQ(result.buffer_read, 1u);
+    EXPECT_EQ(result.s3_error, 1u);
+    expectS3ErrorThrown(result, Aws::S3::S3Errors::NO_SUCH_BUCKET);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), single_get);
+}
+
+/// A HEAD answer has no body, so a missing bucket looks like a missing key and is not counted anywhere.
+TEST(S3ExpectedAnswers, MissingBucketHeadProbeIsInvisible)
+{
+    ScriptedS3Server server(std::vector<ScriptedAnswer>{});
+    auto client = makeExpectedAnswersClient(server.getUrl(), /*for_disk_s3=*/false, /*sdk_retries=*/0);
+
+    const auto before = snapshotS3ErrorCounters();
+    EXPECT_FALSE(DB::S3::objectExists(*client, "missing-bucket", key));
+    const auto after = snapshotS3ErrorCounters();
+
+    expectRequestErrorDeltas(before, after, /*for_disk_s3=*/false, /*read=*/0, /*write=*/0);
+    EXPECT_EQ(after.buffer_read - before.buffer_read, 0u);
+    EXPECT_EQ(after.s3_error - before.s3_error, 0u);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), std::vector<std::string>{"HEAD"});
 }
 
 #endif

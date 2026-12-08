@@ -1,0 +1,163 @@
+#include <gtest/gtest.h>
+
+#include "config.h"
+
+#if USE_AWS_S3
+
+#include <Common/ErrorCodes.h>
+#include <Core/Defines.h>
+#include <Disks/DiskLocal.h>
+#include <Disks/SingleDiskVolume.h>
+#include <IO/ReadSettings.h>
+#include <IO/S3Common.h>
+#include <IO/WriteBufferFromFileBase.h>
+#include <IO/WriteHelpers.h>
+#include <IO/WriteSettings.h>
+#include <Storages/MergeTree/DataPartStorageOnDiskFull.h>
+#include <Storages/MergeTree/DataPartStorageOnDiskPacked.h>
+
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unistd.h>
+
+namespace DB::ErrorCodes
+{
+extern const int S3_ERROR;
+}
+
+namespace
+{
+using namespace DB;
+namespace fs = std::filesystem;
+
+/// Fails reads of one path with the exception `ReadBufferFromS3` throws for a 404 inside `Expect404ResponseScope`.
+/// The file stays on disk, so the caller's existence recheck finds it.
+class DiskFailingReads : public DiskLocal
+{
+public:
+    DiskFailingReads(const String & name_, const String & path_) : DiskLocal(name_, path_) {}
+
+    /// Reads of `path` fail from the `from_read`-th one on, counting from 1.
+    void failReadsOf(const String & path, size_t from_read)
+    {
+        std::lock_guard lock(mutex);
+        failing_path = path;
+        failing_from_read = from_read;
+    }
+
+    size_t readsOf(const String & path) const
+    {
+        std::lock_guard lock(mutex);
+        auto it = reads.find(path);
+        return it == reads.end() ? 0 : it->second;
+    }
+
+    void prepareRead(const String & path, const ReadSettings & settings, std::optional<size_t> read_hint, ReadPipeline & pipeline) const override
+    {
+        bool fail = false;
+        {
+            std::lock_guard lock(mutex);
+            const size_t read_number = ++reads[path];
+            fail = path == failing_path && read_number >= failing_from_read;
+        }
+        if (fail)
+            throw S3::constructNotCounted([] { return S3Exception("The specified key does not exist.", Aws::S3::S3Errors::NO_SUCH_KEY); });
+        DiskLocal::prepareRead(path, settings, read_hint, pipeline);
+    }
+
+private:
+    mutable std::mutex mutex;
+    mutable std::map<String, size_t> reads;
+    String failing_path;
+    size_t failing_from_read = 0;
+};
+
+UInt64 s3ErrorCount()
+{
+    return static_cast<UInt64>(ErrorCodes::values[ErrorCodes::S3_ERROR].get().local.count);
+}
+
+struct FailingDiskFixture
+{
+    fs::path base_path;
+    std::shared_ptr<DiskFailingReads> disk;
+    VolumePtr volume;
+
+    FailingDiskFixture()
+    {
+        const auto unique = std::to_string(::getpid()) + "_" + std::to_string(reinterpret_cast<uintptr_t>(this));
+        base_path = fs::temp_directory_path() / ("skip_indices_archive_rethrow_" + unique);
+        fs::create_directories(base_path / "part");
+        disk = std::make_shared<DiskFailingReads>("test_disk_" + unique, base_path.string());
+        volume = std::make_shared<SingleDiskVolume>("test_volume", disk);
+    }
+
+    ~FailingDiskFixture()
+    {
+        std::error_code ec;
+        fs::remove_all(base_path, ec);
+    }
+};
+
+/// Probes the archive, expecting the not-counted read failure to propagate; returns the `S3_ERROR` delta.
+UInt64 probeExpectingRethrow(const DataPartStorageOnDiskBase & storage)
+{
+    const auto before = s3ErrorCount();
+    try
+    {
+        storage.hasSkipIndicesPackedArchive();
+        ADD_FAILURE() << "the archive probe did not throw";
+    }
+    catch (const Exception & e)
+    {
+        EXPECT_EQ(e.code(), ErrorCodes::S3_ERROR);
+        EXPECT_TRUE(e.message().contains("The specified key does not exist.")) << e.message();
+    }
+    return s3ErrorCount() - before;
+}
+
+}
+
+TEST(SkipIndicesArchiveRethrowFull, RethrownArchive404CountsOnce)
+{
+    FailingDiskFixture fx;
+    const String archive_path = "part/skp_idx.packed";
+    {
+        auto out = fx.disk->writeFile(archive_path, DBMS_DEFAULT_BUFFER_SIZE, WriteMode::Rewrite, WriteSettings{});
+        writeString("archive", *out);
+        out->finalize();
+    }
+    fx.disk->failReadsOf(archive_path, /*from_read=*/1);
+
+    auto storage = std::make_shared<DataPartStorageOnDiskFull>(fx.volume, /*root_path=*/"", "part");
+    EXPECT_EQ(probeExpectingRethrow(*storage), 1u);
+    EXPECT_EQ(fx.disk->readsOf(archive_path), 1u);
+}
+
+TEST(SkipIndicesArchiveRethrowPacked, RethrownArchive404CountsOnce)
+{
+    FailingDiskFixture fx;
+    {
+        auto writer = std::make_shared<DataPartStorageOnDiskPacked>(fx.volume, /*root_path=*/"", "part", ReadSettings{}, false);
+        writer->beginTransaction();
+        auto out = writer->writeFile("skp_idx.packed", 4096, WriteMode::Rewrite, WriteSettings{});
+        writeString("archive", *out);
+        out->finalize();
+        writer->commitTransaction();
+    }
+
+    /// The first read of `data.packed` loads the outer index; the second opens the inner archive and fails.
+    const String data_path = "part/data.packed";
+    const size_t reads_before = fx.disk->readsOf(data_path);
+    fx.disk->failReadsOf(data_path, reads_before + 2);
+
+    auto storage = std::make_shared<DataPartStorageOnDiskPacked>(fx.volume, /*root_path=*/"", "part", ReadSettings{}, true);
+    EXPECT_EQ(fx.disk->readsOf(data_path), reads_before + 1);
+    EXPECT_EQ(probeExpectingRethrow(*storage), 1u);
+    EXPECT_EQ(fx.disk->readsOf(data_path), reads_before + 2);
+}
+
+#endif
