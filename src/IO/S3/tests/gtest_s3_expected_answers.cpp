@@ -4,11 +4,13 @@
 
 #if USE_AWS_S3
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -16,14 +18,15 @@
 #include <Poco/NullStream.h>
 #include <Poco/SharedPtr.h>
 #include <Poco/StreamCopier.h>
-#include <Poco/ThreadPool.h>
 #include <Poco/Net/HTTPRequestHandler.h>
 #include <Poco/Net/HTTPRequestHandlerFactory.h>
-#include <Poco/Net/HTTPServer.h>
+#include <Poco/Net/HTTPServerConnection.h>
 #include <Poco/Net/HTTPServerParams.h>
 #include <Poco/Net/HTTPServerRequest.h>
 #include <Poco/Net/HTTPServerResponse.h>
 #include <Poco/Net/ServerSocket.h>
+#include <Poco/Net/SocketAddress.h>
+#include <Poco/Net/StreamSocket.h>
 
 #include <Common/ErrorCodes.h>
 #include <Common/HTTPConnectionPool.h>
@@ -65,7 +68,7 @@ struct ScriptedAnswer
 
 /// Answers non-HEAD requests from a fixed script, in order. HEAD requests are not scripted: they get 404,
 /// so a probe for an object (upstream's idempotency-id check after a `PreconditionFailed`) finds nothing.
-/// Built only on Poco, so this file compiles unchanged against upstream.
+/// One thread accepts and serves connections one at a time; keep-alive is off, so each carries one request.
 class ScriptedS3Server
 {
     struct State
@@ -140,37 +143,64 @@ class ScriptedS3Server
         std::shared_ptr<State> state;
     };
 
-    static Poco::AutoPtr<Poco::Net::HTTPServerParams> makeParams()
+    void serve()
     {
-        Poco::AutoPtr<Poco::Net::HTTPServerParams> params(new Poco::Net::HTTPServerParams());
-        /// A handler thread exits right after its answer, so teardown needs no abort of live connections.
-        params->setKeepAlive(false);
-        return params;
+        while (true)
+        {
+            Poco::Net::StreamSocket connection;
+            try
+            {
+                connection = socket.acceptConnection();
+            }
+            catch (...)
+            {
+                return;
+            }
+            if (stopping)
+                return;
+            try
+            {
+                Poco::Net::HTTPServerConnection(connection, params, factory).run();
+            }
+            catch (...) // NOLINT(bugprone-empty-catch): a broken client connection must not stop the server
+            {
+            }
+        }
     }
 
     std::shared_ptr<State> state;
     Poco::Net::ServerSocket socket;
-    /// A dedicated pool: the default one is shared with every other local server in the test binary.
-    Poco::ThreadPool thread_pool;
-    std::unique_ptr<Poco::Net::HTTPServer> server;
+    Poco::Net::HTTPServerParams::Ptr params;
+    Poco::Net::HTTPRequestHandlerFactory::Ptr factory;
+    std::atomic<bool> stopping = false;
+    std::thread acceptor;
 
 public:
     explicit ScriptedS3Server(std::vector<ScriptedAnswer> script)
         : state(std::make_shared<State>())
         , socket(0)
-        , thread_pool("ScriptedS3")
+        , params(new Poco::Net::HTTPServerParams())
+        , factory(new HandlerFactory(state))
     {
         state->script = std::move(script);
-        server = std::make_unique<Poco::Net::HTTPServer>(
-            Poco::Net::HTTPRequestHandlerFactory::Ptr(new HandlerFactory(state)), thread_pool, socket, makeParams());
-        server->start();
+        params->setKeepAlive(false);
+        acceptor = std::thread([this] { serve(); });
     }
 
+    /// The wake-up connection releases the acceptor from `acceptConnection`.
     ~ScriptedS3Server()
     {
         DB::HTTPConnectionPools::instance().dropCache();
-        server->stop();
-        thread_pool.joinAll();
+        stopping = true;
+        try
+        {
+            Poco::Net::StreamSocket wake_up;
+            wake_up.connect(Poco::Net::SocketAddress("127.0.0.1", socket.address().port()));
+        }
+        catch (...) // NOLINT(bugprone-empty-catch): the acceptor may have exited already
+        {
+        }
+        acceptor.join();
     }
 
     std::string getUrl() const { return "http://127.0.0.1:" + std::to_string(socket.address().port()); }
