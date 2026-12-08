@@ -22,3 +22,10 @@
 200	19900
 -- 5. clickhouse-local with make_distributed_plan = 1
 57	11286
+-- 6. Explicit schema on headerless CSV s3() (3 buckets)
+80	3960	s_10	s_89
+-- 7. Hive partitioning on s3() (3 buckets)
+2025	10	45
+2026	10	145
+-- 8. PREWHERE IN + WHERE on Parquet s3() (3 buckets)
+29	4371

@@ -99,3 +99,46 @@ ${CLICKHOUSE_LOCAL} --enable_analyzer=1 --enable_parallel_replicas=0 \
     --make_distributed_plan=1 --distributed_plan_execute_locally=1 \
     --distributed_plan_default_reader_bucket_count=3 \
     --query "SELECT count(), sum(id) FROM ${TABLE_FN} WHERE grp = 2;"
+
+echo "-- 6. Explicit schema on headerless CSV s3() (3 buckets)"
+${CLICKHOUSE_CLIENT} --query "
+    INSERT INTO FUNCTION s3('${URL}/csv_1.csv', ${AUTH}, 'CSV')
+    SELECT number AS a, concat('s_', toString(number)) AS b
+    FROM numbers(0, 50)
+    SETTINGS s3_truncate_on_insert = 1;
+
+    INSERT INTO FUNCTION s3('${URL}/csv_2.csv', ${AUTH}, 'CSV')
+    SELECT number AS a, concat('s_', toString(number)) AS b
+    FROM numbers(50, 50)
+    SETTINGS s3_truncate_on_insert = 1;
+"
+${CLICKHOUSE_CLIENT} "${DIST_SETTINGS[@]}" --query "
+    SELECT count(), sum(a), min(b), max(b)
+    FROM s3('${URL}/csv_{1,2}.csv', ${AUTH}, 'CSV', 'a UInt32, b String')
+    WHERE a >= 10 AND a < 90;
+"
+
+echo "-- 7. Hive partitioning on s3() (3 buckets)"
+${CLICKHOUSE_CLIENT} --query "
+    INSERT INTO FUNCTION s3('${URL}/hive/year=2025/part_1.parquet', ${AUTH}, 'Parquet')
+    SELECT number AS v FROM numbers(0, 10)
+    SETTINGS s3_truncate_on_insert = 1;
+
+    INSERT INTO FUNCTION s3('${URL}/hive/year=2026/part_2.parquet', ${AUTH}, 'Parquet')
+    SELECT number AS v FROM numbers(10, 10)
+    SETTINGS s3_truncate_on_insert = 1;
+"
+${CLICKHOUSE_CLIENT} "${DIST_SETTINGS[@]}" --use_hive_partitioning=1 --query "
+    SELECT year, count(), sum(v)
+    FROM s3('${URL}/hive/year=*/part_*.parquet', ${AUTH}, 'Parquet')
+    GROUP BY year
+    ORDER BY year;
+"
+
+echo "-- 8. PREWHERE IN + WHERE on Parquet s3() (3 buckets)"
+${CLICKHOUSE_CLIENT} "${DIST_SETTINGS[@]}" --query "
+    SELECT count(), sum(id)
+    FROM ${TABLE_FN}
+    PREWHERE grp IN (1, 3)
+    WHERE id >= 100 AND id < 200;
+"
