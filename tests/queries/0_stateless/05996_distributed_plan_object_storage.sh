@@ -189,3 +189,23 @@ ${CLICKHOUSE_CLIENT} "${DIST_SETTINGS[@]}" --query "
     SELECT count(), sum(k)
     FROM s3('${URL}/comp_no_ext_{1,2}.dat', ${AUTH}, 'CSV', 'k UInt64', 'gzip');
 "
+
+echo "-- 12. StorageS3 table-level SETTINGS (format_csv_delimiter = ';', 3 buckets)"
+${CLICKHOUSE_CLIENT} --query "
+    INSERT INTO FUNCTION s3('${URL}/semi_1.csv', ${AUTH}, 'CSV')
+    SELECT number AS a, number * 10 AS b FROM numbers(0, 10)
+    SETTINGS s3_truncate_on_insert = 1, format_csv_delimiter = ';';
+
+    INSERT INTO FUNCTION s3('${URL}/semi_2.csv', ${AUTH}, 'CSV')
+    SELECT number AS a, number * 10 AS b FROM numbers(10, 10)
+    SETTINGS s3_truncate_on_insert = 1, format_csv_delimiter = ';';
+
+    DROP TABLE IF EXISTS test_s3_semi;
+    CREATE TABLE test_s3_semi (a UInt64, b UInt64)
+    ENGINE = S3('${URL}/semi_{1,2}.csv', ${AUTH}, 'CSV')
+    SETTINGS format_csv_delimiter = ';';
+"
+${CLICKHOUSE_CLIENT} "${DIST_SETTINGS[@]}" --query "
+    SELECT count(), sum(a), sum(b) FROM test_s3_semi;
+"
+${CLICKHOUSE_CLIENT} --query "DROP TABLE IF EXISTS test_s3_semi;"

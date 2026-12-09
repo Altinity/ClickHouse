@@ -490,6 +490,7 @@ void ReadFromObjectStorageStep::serialize(Serialization & ctx) const
     /// `prepareReadingFromFormat` on the worker does not expect them in the physical data file.
     const bool has_file_columns = !prewhere_info && has_columns_desc && !info.format_header.empty()
         && info.format_header.columns() < storage_snapshot->metadata->getColumns().getAllPhysical().size();
+    const bool has_table_format_settings = !configuration->table_format_settings_changes.empty();
 
     UInt8 flags = 0;
     if (need_only_count)
@@ -506,6 +507,8 @@ void ReadFromObjectStorageStep::serialize(Serialization & ctx) const
         flags |= 32;
     if (has_file_columns)
         flags |= 64;
+    if (has_table_format_settings)
+        flags |= 128;
     writeIntBinary(flags, ctx.out);
 
     writeVarUInt(max_block_size, ctx.out);
@@ -523,6 +526,13 @@ void ReadFromObjectStorageStep::serialize(Serialization & ctx) const
 
     if (has_file_columns)
         info.format_header.getNamesAndTypesList().writeTextWithNamesInStorage(ctx.out);
+
+    if (has_table_format_settings)
+    {
+        Settings table_settings;
+        table_settings.applyChanges(configuration->table_format_settings_changes);
+        table_settings.write(ctx.out);
+    }
 
     if (filter_actions_dag)
         filter_actions_dag->serialize(ctx.out, ctx.registry);
@@ -560,6 +570,7 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
     const bool has_hive_columns = flags & 16;
     const bool has_datalake_state = flags & 32;
     const bool has_file_columns = flags & 64;
+    const bool has_table_format_settings = flags & 128;
 
     size_t step_max_block_size = 0;
     size_t step_num_streams = 0;
@@ -583,6 +594,13 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
     NamesAndTypesList file_columns;
     if (has_file_columns)
         file_columns.readTextWithNamesInStorage(ctx.in);
+
+    std::optional<Settings> table_settings;
+    if (has_table_format_settings)
+    {
+        table_settings.emplace(ctx.context->getGlobalContext()->getSettingsCopy());
+        table_settings->read(ctx.in);
+    }
 
     std::optional<ActionsDAG> filter_dag;
     if (has_filter)
@@ -687,7 +705,9 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
         }
     }
 
-    DB::FormatSettings worker_format_settings = getFormatSettings(ctx.context);
+    DB::FormatSettings worker_format_settings = table_settings.has_value()
+        ? getFormatSettings(ctx.context, *table_settings)
+        : getFormatSettings(ctx.context);
     configuration->modifyFormatSettings(worker_format_settings, *ctx.context);
 
     const bool supports_tuple_elements = FormatFactory::instance().checkIfFormatSupportsPrewhere(

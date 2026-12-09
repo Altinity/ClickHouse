@@ -35,3 +35,5 @@
 20	190
 -- 11. Explicit gzip compression on extensionless S3 keys (3 buckets)
 20	190
+-- 12. StorageS3 table-level SETTINGS (format_csv_delimiter = ';', 3 buckets)
+20	190	1900
