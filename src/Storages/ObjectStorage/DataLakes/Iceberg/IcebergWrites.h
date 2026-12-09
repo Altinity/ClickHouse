@@ -72,6 +72,14 @@ struct DataFileEntryLineage
     std::optional<Iceberg::ManifestEntryStatus> status_override;
 };
 
+/// The blob of a deletion vector in a Puffin file, and the data file whose rows it deletes.
+struct DeletionVectorLocation
+{
+    Iceberg::IcebergPathFromMetadata referenced_data_file;
+    Int64 content_offset = 0;
+    Int64 content_size_in_bytes = 0;
+};
+
 /// Read a data-file sidecar and return its contents in Iceberg wire format.
 /// The returned struct carries the row count, byte size, and per-column statistics.
 IcebergSerializedFileStats readDataFileSidecar(
@@ -140,7 +148,9 @@ void generateManifestFile(
     const std::vector<const DataFileStatistics *> * per_file_fresh_statistics = nullptr,
     /// Optional per-file pre-serialized statistics (export-commit path). When non-empty each entry
     /// overrides both the record count / file size AND the column statistics for the corresponding file.
-    const std::vector<IcebergSerializedFileStats> & per_file_stats = {});
+    const std::vector<IcebergSerializedFileStats> & per_file_stats = {},
+    /// Optional per-file deletion vectors parallel to `data_file_names` (format version 3 delete manifests).
+    const std::vector<DeletionVectorLocation> & per_file_deletion_vectors = {});
 
 /// Per manifest-list entry file/row counts and lineage for a rewrite; the caller supplies counts matching the entry statuses it wrote.
 struct ManifestListEntryCounts
@@ -189,7 +199,9 @@ void generateManifestList(
     const std::vector<Int64> & entry_partition_spec_ids = {},
     const std::vector<std::vector<std::pair<Field, DataTypePtr>>> & entry_partition_summaries = {},
     const PreviousManifestActions & previous_manifest_actions = {},
-    const std::vector<Int64> & entry_row_counts = {});
+    const std::vector<Int64> & entry_row_counts = {},
+    /// Optional number of added files of each new manifest; when empty each new manifest has one.
+    const std::vector<Int64> & entry_file_counts = {});
 
 std::string getIcebergExportPartSidecarStoragePath(const String & data_file_storage_path);
 

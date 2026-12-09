@@ -157,6 +157,10 @@ In case a table function is used as the destination, the schema can be omitted a
 
   The destination column types of an export always come from the table metadata saved when the export was scheduled, whatever this setting is.
 
+## Exporting to a catalog that forwards user tokens {#catalog-token-forwarding}
+
+`EXPORT PART` to an Apache Iceberg table of a [`DataLakeCatalog`](/engines/database-engines/datalakecatalog) database with `oauth_forward_user_token = 1` works like `EXPORT PARTITION` described in [Exporting to a catalog that forwards user tokens](/docs/en/antalya/partition_export.md#catalog-token-forwarding): the task runs in the background with no user session, so it writes and commits with the service identity of the database (`oauth_background_service_identity`, on by default). Besides `ALTER EXPORT PART` on the source and `INSERT` on the destination, the user needs the `USE SERVICE IDENTITY` privilege on the destination table. If the database has no service identity, or turned it off, the command is rejected right away.
+
 ## Examples
 
 ### Basic Export to S3

@@ -81,6 +81,7 @@ namespace DatabaseDataLakeSetting
     extern const DatabaseDataLakeSettingsString oauth_server_uri;
     extern const DatabaseDataLakeSettingsBool oauth_server_use_request_body;
     extern const DatabaseDataLakeSettingsBool oauth_forward_user_token;
+    extern const DatabaseDataLakeSettingsBool oauth_background_service_identity;
     extern const DatabaseDataLakeSettingsString oauth_token_exchange_uri;
     extern const DatabaseDataLakeSettingsString oauth_subject_token_type;
     extern const DatabaseDataLakeSettingsString oauth_requested_token_type;
@@ -290,6 +291,12 @@ void DatabaseDataLake::validateTokenForwardingSettings() const
             throw Exception(
                 ErrorCodes::BAD_ARGUMENTS,
                 "`oauth_forward_actor_token` requires `oauth_forward_user_token = 1`");
+        /// It defaults to true, so only an explicitly set value is an error.
+        if (settings[DatabaseDataLakeSetting::oauth_background_service_identity].changed)
+            throw Exception(
+                ErrorCodes::BAD_ARGUMENTS,
+                "`oauth_background_service_identity` has no effect without `oauth_forward_user_token = 1`: "
+                "a database that does not forward user tokens always uses its own credentials");
         return;
     }
 
@@ -322,6 +329,16 @@ void DatabaseDataLake::validateTokenForwardingSettings() const
         throw Exception(
             ErrorCodes::BAD_ARGUMENTS,
             "`oauth_forward_actor_token` requires a non-empty `oauth_token_exchange_uri`");
+
+    /// Without `catalog_credential` the database simply has no service identity, which is the normal passthrough setup.
+    /// Only an explicit request for one is an error.
+    if (settings[DatabaseDataLakeSetting::oauth_background_service_identity].changed
+        && settings[DatabaseDataLakeSetting::oauth_background_service_identity].value
+        && settings[DatabaseDataLakeSetting::catalog_credential].value.empty())
+        throw Exception(
+            ErrorCodes::BAD_ARGUMENTS,
+            "`oauth_background_service_identity` requires a non-empty `catalog_credential` for an Iceberg REST catalog: "
+            "background work authenticates with it");
 
     static const std::array<std::string_view, 6> valid_token_types = {
         "urn:ietf:params:oauth:token-type:access_token",
@@ -358,12 +375,27 @@ void DatabaseDataLake::validateGlueTokenForwardingSettings(const DatabaseDataLak
             ErrorCodes::BAD_ARGUMENTS,
             "`oauth_forward_user_token` requires a non-empty `aws_role_arn` for a Glue catalog");
 
-    if (!settings[DatabaseDataLakeSetting::aws_access_key_id].value.empty()
-        || !settings[DatabaseDataLakeSetting::aws_secret_access_key].value.empty())
-        throw Exception(
-            ErrorCodes::BAD_ARGUMENTS,
-            "`oauth_forward_user_token` cannot be combined with `aws_access_key_id` / "
-            "`aws_secret_access_key` for a Glue catalog");
+    const bool has_keys = !settings[DatabaseDataLakeSetting::aws_access_key_id].value.empty()
+        || !settings[DatabaseDataLakeSetting::aws_secret_access_key].value.empty();
+
+    if (has_keys)
+    {
+        /// The keys never authenticate a user: user queries use their own token. They are the base credentials with which
+        /// ClickHouse itself assumes `aws_role_arn` for background work that has no user session (e.g. export partition),
+        /// so they are pointless, and rejected, when the database turned that off.
+        if (!settings[DatabaseDataLakeSetting::oauth_background_service_identity].value)
+            throw Exception(
+                ErrorCodes::BAD_ARGUMENTS,
+                "`oauth_forward_user_token` cannot be combined with `aws_access_key_id` / `aws_secret_access_key` for a Glue "
+                "catalog when `oauth_background_service_identity = 0`: user queries authenticate with their own token "
+                "and never use the keys");
+
+        if (settings[DatabaseDataLakeSetting::aws_access_key_id].value.empty()
+            || settings[DatabaseDataLakeSetting::aws_secret_access_key].value.empty())
+            throw Exception(
+                ErrorCodes::BAD_ARGUMENTS,
+                "`aws_access_key_id` and `aws_secret_access_key` must be set together for a Glue catalog");
+    }
 
     if (!settings[DatabaseDataLakeSetting::oauth_token_exchange_uri].value.empty())
         throw Exception(
@@ -397,6 +429,7 @@ void DatabaseDataLake::initialize() const
         .aws_external_id = settings[DatabaseDataLakeSetting::aws_external_id].value,
         .aws_sts_endpoint = settings[DatabaseDataLakeSetting::aws_sts_endpoint].value,
         .forward_user_token = settings[DatabaseDataLakeSetting::oauth_forward_user_token].value,
+        .background_service_identity = settings[DatabaseDataLakeSetting::oauth_background_service_identity].value,
     };
 
     switch (settings[DatabaseDataLakeSetting::catalog_type].value)
@@ -421,6 +454,7 @@ void DatabaseDataLake::initialize() const
                     .requested_token_type = settings[DatabaseDataLakeSetting::oauth_requested_token_type].value,
                     .forward_actor_token = settings[DatabaseDataLakeSetting::oauth_forward_actor_token].value,
                     .user_token_cache_ttl = settings[DatabaseDataLakeSetting::oauth_user_token_cache_ttl].value,
+                    .background_service_identity = settings[DatabaseDataLakeSetting::oauth_background_service_identity].value,
                 });
             break;
         }
@@ -924,7 +958,9 @@ StoragePtr DatabaseDataLake::tryGetTableImpl(const String & name, ContextPtr con
     /// listing with a null storage object instead of aborting the whole scan.
     fiu_do_on(FailPoints::datalake_try_get_table_throw,
     {
-        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Injected metadata resolution failure for table '{}'", name);
+        /// A catalog error, as a catalog that is unavailable would raise. In particular it is retryable for an export
+        /// (unlike `BAD_ARGUMENTS`), which is what tests of the export exercise.
+        throw Exception(ErrorCodes::DATALAKE_DATABASE_ERROR, "Injected metadata resolution failure for table '{}'", name);
     });
 
     const bool with_vended_credentials = settings[DatabaseDataLakeSetting::vended_credentials].value;
@@ -1046,6 +1082,10 @@ StoragePtr DatabaseDataLake::tryGetTableImpl(const String & name, ContextPtr con
     }
 
     const auto configuration = getConfiguration(storage_type, storage_settings, table_metadata.getTableFormat());
+
+    if (const auto table_specific_properties = table_metadata.getDataLakeSpecificProperties();
+        table_specific_properties && !table_specific_properties->iceberg_metadata_file_location.empty())
+        configuration->catalog_iceberg_table_uuid = table_specific_properties->iceberg_table_uuid;
 
     /// HACK: Hacky-hack to enable lazy load
     ContextMutablePtr context_copy = Context::createCopy(context_);
