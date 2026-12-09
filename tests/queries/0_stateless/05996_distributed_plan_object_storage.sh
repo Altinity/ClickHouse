@@ -278,5 +278,5 @@ ${CLICKHOUSE_CLIENT} --query "DROP TABLE IF EXISTS test_s3_table_id;"
 
 echo "-- 17. s3() with explicit headers(...) (3 buckets)"
 ${CLICKHOUSE_CLIENT} "${DIST_SETTINGS[@]}" --query "
-    SELECT count(), sum(a) FROM s3('${URL}/part_{1,2}.parquet', ${AUTH}, 'Parquet', headers('X-Custom-Header' = 'test-value'));
+    SELECT count(), sum(id) FROM s3('${URL}/part_{1,2}.parquet', ${AUTH}, 'Parquet', headers('X-Custom-Header' = 'test-value'));
 "
