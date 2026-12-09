@@ -565,6 +565,16 @@ void ReadFromObjectStorageStep::serialize(Serialization & ctx) const
 
 std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deserialization & ctx)
 {
+    /// `ReadFromObjectStorageStep` carries resolved object-storage credentials, paths,
+    /// schema, DataLake snapshot state, and table-level settings intended only for trusted
+    /// internal distributed-plan workers. Reject client-supplied `QueryPlan` packets up front
+    /// (client-serialized plans use `ReadFromTableStep` / `ReadFromTableFunctionStep` instead).
+    if (ctx.from_untrusted_client)
+        throw Exception(
+            ErrorCodes::ACCESS_DENIED,
+            "Step {} cannot be deserialized from a client-supplied query plan",
+            STEP_NAME);
+
     String engine_name;
     readStringBinary(engine_name, ctx.in);
     String args_str;
@@ -678,9 +688,6 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
     /// Trusted internal distributed-plan workers skip redundant CREATE TEMPORARY TABLE and
     /// source-level grants because the initiator already authorized access to the source
     /// table/table-function (e.g. a user with only SELECT on a StorageS3 table).
-    /// Client-supplied query plans (process_query_plan_packet) are untrusted and must still
-    /// enforce full source-access and temporary-table authorization.
-    const bool check_access = ctx.from_untrusted_client;
     StoragePtr storage = table_function->execute(
         func_ast,
         ctx.context,
@@ -688,8 +695,8 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
         std::move(columns_desc),
         /*use_global_context=*/ false,
         /*is_insert_query=*/ false,
-        /*check_create_temporary_table=*/ check_access,
-        /*check_source_access=*/ check_access);
+        /*check_create_temporary_table=*/ false,
+        /*check_source_access=*/ false);
 
     /// Table functions return the real storage wrapped in a lazy StorageTableFunctionProxy; unwrap it.
     StoragePtr nested = storage;
@@ -707,26 +714,6 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
     if (configuration->isDataLakeConfiguration())
     {
         configuration->lazyInitializeIfNeeded(object_storage, ctx.context);
-    }
-    else if (ctx.from_untrusted_client)
-    {
-        /// Do not allow an untrusted client QueryPlan packet to override the object paths
-        /// beyond the URL that was just authorized by `table_function->execute`.
-        const auto & authorized_paths = configuration->getPaths();
-        bool paths_match = serialized_paths.empty()
-            || (serialized_paths.size() == authorized_paths.size()
-                && std::equal(
-                    serialized_paths.begin(),
-                    serialized_paths.end(),
-                    authorized_paths.begin(),
-                    [](const auto & a, const auto & b) { return a.path == b.path; }));
-        bool read_path_matches = serialized_read_path.empty()
-            || serialized_read_path == configuration->getPathForRead().path;
-        if (!paths_match || !read_path_matches)
-            throw Exception(
-                ErrorCodes::ACCESS_DENIED,
-                "Cannot override object storage paths in a client-supplied query plan for step {}",
-                STEP_NAME);
     }
     else
     {
