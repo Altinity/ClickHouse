@@ -43,6 +43,9 @@ static struct InitFiu
     REGULAR(rmt_dedup_conflict_part_name_missing) \
     REGULAR(smt_dedup_conflict_part_name_missing) \
     REGULAR(merge_tree_sink_on_start_random_sleep) \
+    REGULAR(merge_tree_sequential_source_sleep_before_read) \
+    REGULAR(replicated_sends_sleep_before_file_send) \
+    PAUSEABLE_ONCE(replicated_fetch_pause_after_projections) \
     REGULAR(use_delayed_remote_source) \
     ONCE(remote_query_executor_cancel_before_send) \
     PAUSEABLE_ONCE(remote_query_executor_receive_packet_pause) \
@@ -288,6 +291,7 @@ static struct InitFiu
     ONCE(backup_fail_before_writing_metadata) \
     ONCE(backup_fail_after_writing_encryption_config) \
     ONCE(backup_fail_lock_file_removal) \
+    ONCE(backup_coordination_finish_zk_fail_before_op) \
     PAUSEABLE_ONCE(backup_pause_before_lock_file_creation) \
     PAUSEABLE(backup_from_snapshot_pause_holding_admin_lock) \
     PAUSEABLE(backup_from_snapshot_pause_after_admin_lock_release) \
@@ -323,6 +327,8 @@ static struct InitFiu
     REGULAR(rmt_merge_selecting_task_max_part_size) \
     REGULAR(merge_tree_load_statistics_throw) \
     REGULAR(merge_tree_load_outdated_parts_retryable_error) \
+    REGULAR(merge_tree_load_outdated_parts_schedule_error) \
+    PAUSEABLE_ONCE(mt_pause_before_loading_outdated_part) \
     PAUSEABLE(merge_tree_load_outdated_parts_pause) \
     PAUSEABLE(smt_mutate_task_pause_in_prepare) \
     PAUSEABLE(smt_merge_selecting_task_pause_when_scheduled) \
@@ -405,6 +411,7 @@ static struct InitFiu
     REGULAR(smt_takeover_fake_hardware_error_after_set) \
     REGULAR(cas_relink_receiver_force_mechanism_failure) \
     PAUSEABLE_ONCE(cas_relink_receiver_pause_before_confirm) \
+    REGULAR(cas_relink_receiver_cancel_fetches_in_preparation) \
     REGULAR(cas_relink_sender_omit_pool_cookie) \
     REGULAR(cas_relink_receiver_drop_forced_disk) \
     ONCE(cas_gc_scheduler_fail_before_heartbeat_worker_start) \

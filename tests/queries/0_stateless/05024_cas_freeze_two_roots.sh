@@ -26,7 +26,7 @@ SHARED_BACKUP='shared_05024'
 B_BACKUP='own_b_05024'
 DISK_A="${CLICKHOUSE_DATABASE}_05024_cas_freeze_a"
 DISK_B="${CLICKHOUSE_DATABASE}_05024_cas_freeze_b"
-POOL_PATH="${CLICKHOUSE_DATABASE}_05024_cas_freeze_pool/"
+POOL_PATH="${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_05024_cas_freeze_pool/"
 UNFREEZE_STRUCTURE='command_type String, partition_id String, part_name String, backup_name String, backup_path String, part_backup_path String'
 
 # `ALTER ... UNFREEZE` returns rows only under `alter_partition_verbose_result=1`; the default is off.

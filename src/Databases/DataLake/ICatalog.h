@@ -64,6 +64,10 @@ enum class DataLakeTableFormat : uint8_t
 struct DataLakeSpecificProperties
 {
     std::string iceberg_metadata_file_location;
+    /// The `table-uuid` of the Iceberg metadata file at that location, empty if the catalog does not report it.
+    /// Unlike `TableMetadata::getTableUUID`, which is whatever identifier the catalog uses for the table
+    /// (Unity returns its own table id there), this is the uuid inside the metadata file.
+    std::string iceberg_table_uuid = {};
 };
 
 /// A class representing table metadata,
@@ -365,6 +369,7 @@ public:
     /// `new_schema` is the full new schema object and `previous_schema_id` is the schema id that the
     /// catalog is expected to currently have - used to build the optimistic-concurrency requirement
     /// (`assert-current-schema-id`) on transactional catalogs (e.g. Iceberg REST).
+    /// `previous_properties` are the table properties before the change.
     /// Returns `false` on a recoverable conflict so the caller can retry, throws otherwise.
     virtual bool updateSchema(
         const String & namespace_name,
@@ -374,6 +379,7 @@ public:
         Int32 previous_schema_id,
         Int32 new_last_column_id,
         Poco::JSON::Object::Ptr metadata,
+        Poco::JSON::Object::Ptr previous_properties,
         const DB::ForwardedAuthTokenPtr & auth_token) const;
 
     /// Drop table from catalog.
