@@ -386,6 +386,7 @@ struct FormatSettings
         size_t footer_read_size = 0;
         bool page_filter_push_down = true;
         bool use_offset_index = true;
+        double prefetch_bandwidth_hide_seconds = 0;
 
         bool enable_json_parsing = true;
         bool preserve_order = false;

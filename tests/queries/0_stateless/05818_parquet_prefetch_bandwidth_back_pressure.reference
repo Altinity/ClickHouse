@@ -1,0 +1,7 @@
+-- back-pressure disabled (default)
+124999750000	10434925257862044929	500000
+-- back-pressure with a tiny target: same result, no hang
+124999750000	10434925257862044929	500000
+-- back-pressure engages only when enabled
+1
+1
