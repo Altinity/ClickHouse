@@ -5572,3 +5572,113 @@ def test_row_policy_fails_closed_with_object_storage_remote_initiator(
         node1.query(f"DROP ROW POLICY IF EXISTS policy_{user} ON {table}")
         node1.query(f"DROP USER IF EXISTS {user}")
         node1.query(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(
+    "worker_user_settings",
+    ["readonly = 0", "readonly = 1", "additional_table_filters CONST", "additional_table_filters CHANGEABLE_IN_READONLY, readonly = 1"],
+)
+def test_row_policy_not_dropped_for_readonly_user_with_object_storage_cluster(
+    started_cluster, worker_user_settings
+):
+    node1 = started_cluster.instances["node1"]
+    node2 = started_cluster.instances["node2"]
+
+    suffix = uuid.uuid4().hex[:8]
+    namespace = f"test_row_policy_readonly_{suffix}"
+    table_name = f"events_{suffix}"
+    table = f"{CATALOG_NAME}.`{namespace}.{table_name}`"
+    user = f"tenant_user_{suffix}"
+    password = "pass"
+
+    load_catalog_impl(started_cluster)
+    create_clickhouse_iceberg_database(started_cluster, node1, CATALOG_NAME)
+    create_clickhouse_iceberg_database(started_cluster, node2, CATALOG_NAME)
+    create_clickhouse_iceberg_table(
+        started_cluster, node1, namespace, table_name, "(tenant_id UInt32, value String)"
+    )
+    node1.query(
+        f"INSERT INTO {table} VALUES (1, 'a'), (1, 'b'), (2, 'c'), (2, 'd'), (2, 'e')",
+        settings={
+            "allow_insert_into_iceberg": 1,
+            "write_full_path_in_iceberg_metadata": 1,
+        },
+    )
+
+    try:
+        for node in (node1, node2):
+            user_settings = f" SETTINGS {worker_user_settings}" if node is node2 else ""
+            node.query(f"CREATE USER {user} IDENTIFIED BY '{password}'{user_settings}")
+            node.query(f"GRANT SELECT ON {table} TO {user}")
+            node.query(f"GRANT S3 ON *.* TO {user}")
+            node.query(f"GRANT CREATE TEMPORARY TABLE ON *.* TO {user}")
+            node.query(
+                f"CREATE ROW POLICY policy_{user} ON {table} USING tenant_id = 1 TO {user}"
+            )
+
+        answer, error = node1.query_and_get_answer_with_error(
+            f"SELECT * FROM {table} ORDER BY value",
+            user=user,
+            password=password,
+            settings={"object_storage_cluster": "cluster_swarm"},
+        )
+        assert answer in ("", "1\ta\n1\tb\n"), answer
+        if answer == "":
+            assert error
+    finally:
+        for node in (node1, node2):
+            node.query(f"DROP ROW POLICY IF EXISTS policy_{user} ON {table}")
+            node.query(f"DROP USER IF EXISTS {user}")
+        node1.query(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_row_policy_applied_on_local_fallback_of_object_storage_cluster(
+    started_cluster,
+):
+    node1 = started_cluster.instances["node1"]
+
+    suffix = uuid.uuid4().hex[:8]
+    namespace = f"test_row_policy_local_fallback_{suffix}"
+    table_name = f"events_{suffix}"
+    table = f"{CATALOG_NAME}.`{namespace}.{table_name}`"
+    user = f"tenant_user_{suffix}"
+    password = "pass"
+
+    load_catalog_impl(started_cluster)
+    create_clickhouse_iceberg_database(started_cluster, node1, CATALOG_NAME)
+    create_clickhouse_iceberg_table(
+        started_cluster, node1, namespace, table_name, "(tenant_id UInt32, value String)"
+    )
+    node1.query(
+        f"INSERT INTO {table} VALUES (1, 'a'), (1, 'b'), (2, 'c'), (2, 'd'), (2, 'e')",
+        settings={
+            "allow_insert_into_iceberg": 1,
+            "write_full_path_in_iceberg_metadata": 1,
+        },
+    )
+
+    try:
+        node1.query(f"CREATE USER {user} IDENTIFIED BY '{password}'")
+        node1.query(f"GRANT SELECT ON {table} TO {user}")
+        node1.query(f"GRANT S3 ON *.* TO {user}")
+        node1.query(f"GRANT CREATE TEMPORARY TABLE ON *.* TO {user}")
+        node1.query(
+            f"CREATE ROW POLICY policy_{user} ON {table} USING tenant_id = 1 TO {user}"
+        )
+
+        assert (
+            node1.query(
+                f"SELECT * FROM {table} ORDER BY value",
+                user=user,
+                password=password,
+                settings={
+                    "object_storage_cluster": "cluster_that_does_not_exist",
+                    "object_storage_cluster_fallback_to_local_if_empty": 1,
+                },
+            )
+            == "1\ta\n1\tb\n"
+        )
+    finally:
+        node1.query(f"DROP ROW POLICY IF EXISTS policy_{user} ON {table}")
+        node1.query(f"DROP USER IF EXISTS {user}")
+        node1.query(f"DROP TABLE IF EXISTS {table}")

@@ -56,7 +56,6 @@
 #include <Parsers/ASTSelectWithUnionQuery.h>
 #include <Parsers/ASTSubquery.h>
 #include <Parsers/ASTTablesInSelectQuery.h>
-#include <Parsers/ASTSetQuery.h>
 #include <Parsers/stripQuerySettings.h>
 #include <Parsers/ASTWithAlias.h>
 
@@ -532,6 +531,14 @@ bool IStorageCluster::shouldReadLocallyOnFallbackToPure(const ResolvedClusterRea
         "Setting 'object_storage_remote_initiator' can be used only with 'object_storage_remote_initiator_cluster', 'object_storage_cluster', or cluster name in arguments");
 }
 
+bool IStorageCluster::forwardsRowPolicyToCluster(const ResolvedClusterRead & resolved, ContextPtr context) const
+{
+    const auto & settings = context->getSettingsRef();
+    return !resolved.fallback_to_pure
+        && !settings[Setting::object_storage_remote_initiator]
+        && settings[Setting::object_storage_remote_initiator_cluster].value.empty();
+}
+
 IStorageCluster::ResolvedClusterRead IStorageCluster::resolveClusterRead(ContextPtr context) const
 {
     /// Decision matrix for object_storage_cluster_fallback_to_local_if_empty / remote initiator:
@@ -662,14 +669,23 @@ void IStorageCluster::readFromRemoteInitiator(
 namespace
 {
 
-ContextPtr applyRowPolicyToQueryToSend(ASTPtr & query_to_send, const StorageID & storage_id, const ContextPtr & context)
+RowPolicyFilterPtr getNonTrivialRowPolicyFilter(const StorageID & storage_id, const ContextPtr & context)
 {
     if (!storage_id.hasDatabase())
-        return context;
+        return nullptr;
 
-    const auto row_policy_filter
+    auto row_policy_filter
         = context->getRowPolicyFilter(storage_id.getDatabaseName(), storage_id.getTableName(), RowPolicyFilterType::SELECT_FILTER);
     if (!row_policy_filter || row_policy_filter->isAlwaysTrue())
+        return nullptr;
+
+    return row_policy_filter;
+}
+
+ContextPtr applyRowPolicyToQueryToSend(ASTPtr & query_to_send, const StorageID & storage_id, const ContextPtr & context)
+{
+    const auto row_policy_filter = getNonTrivialRowPolicyFilter(storage_id, context);
+    if (!row_policy_filter)
         return context;
 
     query_to_send = query_to_send->clone();
@@ -737,16 +753,19 @@ ContextPtr applyRowPolicyToQueryToSend(ASTPtr & query_to_send, const StorageID &
     filters.front() = Tuple{table_alias, makeASTForLogicalAnd(std::move(conditions))->formatWithSecretsOneLine()};
     new_settings[Setting::additional_table_filters] = filters;
 
-    if (auto * settings_ast = select_query->settings() ? select_query->settings()->as<ASTSetQuery>() : nullptr)
+    if (!select_query->settings())
     {
-        auto has_assignment = false;
-        while (settings_ast->changes.removeSetting("additional_table_filters"))
-            has_assignment = true;
-        if (std::erase(settings_ast->default_settings, "additional_table_filters"))
-            has_assignment = true;
-        if (has_assignment)
-            settings_ast->changes.setSetting("additional_table_filters", Field{filters});
+        auto new_settings_ast = make_intrusive<ASTSetQuery>();
+        new_settings_ast->is_standalone = false;
+        select_query->setExpression(ASTSelectQuery::Expression::SETTINGS, std::move(new_settings_ast));
     }
+
+    auto & settings_ast = select_query->settings()->as<ASTSetQuery &>();
+    while (settings_ast.changes.removeSetting("additional_table_filters"))
+    {
+    }
+    std::erase(settings_ast.default_settings, "additional_table_filters");
+    settings_ast.changes.setSetting("additional_table_filters", Field{filters});
 
     auto new_context = Context::createCopy(context);
     new_context->setSettings(new_settings);
@@ -795,6 +814,12 @@ void IStorageCluster::read(
         }
 
         auto remote_initiator_cluster_name = settings[Setting::object_storage_remote_initiator_cluster].value;
+
+        if (getNonTrivialRowPolicyFilter(getStorageID(), context))
+            throw Exception(
+                ErrorCodes::LOGICAL_ERROR,
+                "Row policy of {} would not be applied to a read sent to a remote initiator",
+                getStorageID().getNameForLogs());
 
         /// Send remote('host', s3(...)) with object_storage_cluster in query SETTINGS (not s3Cluster).
         /// The remote may resolve OSC, fall back locally, or use its own OSC when local OSC is empty.
@@ -888,6 +913,12 @@ void IStorageCluster::read(
 
     updateQueryToSendIfNeeded(
         query_to_send, storage_snapshot, context, /*make_cluster_function=*/true, /*add_structure_and_format=*/true);
+
+    if (!forwardsRowPolicyToCluster(resolved, context) && getNonTrivialRowPolicyFilter(getStorageID(), context))
+        throw Exception(
+            ErrorCodes::LOGICAL_ERROR,
+            "Row policy of {} would not be applied to a read sent to cluster nodes",
+            getStorageID().getNameForLogs());
 
     const auto worker_context = applyRowPolicyToQueryToSend(query_to_send, getStorageID(), context);
 
