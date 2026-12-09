@@ -26,6 +26,7 @@ namespace ErrorCodes
     extern const int UNKNOWN_TABLE;
     extern const int BAD_ARGUMENTS;
     extern const int NETWORK_ERROR;
+    extern const int CATALOG_USER_TOKEN_NOT_AVAILABLE;
 }
 
 namespace
@@ -307,6 +308,13 @@ TEST(ExportPartitionRetryClassification, MissingPartIsFatalOnlyOnPlainPath)
 
     EXPECT_FALSE(ExportPartitionUtils::isNonRetryableExportError(ErrorCodes::NETWORK_ERROR));
     EXPECT_FALSE(ExportPartitionUtils::isNonRetryablePlainExportError(ErrorCodes::NETWORK_ERROR));
+}
+
+TEST(ExportPartitionRetryClassification, UnusableServiceIdentityIsFatalOnlyOnPlainPath)
+{
+    /// A peer replica of a replicated export may be set up differently, so the failure is only recorded there.
+    EXPECT_FALSE(ExportPartitionUtils::isNonRetryableExportError(ErrorCodes::CATALOG_USER_TOKEN_NOT_AVAILABLE));
+    EXPECT_TRUE(ExportPartitionUtils::isNonRetryablePlainExportError(ErrorCodes::CATALOG_USER_TOKEN_NOT_AVAILABLE));
 }
 
 }

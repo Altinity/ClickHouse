@@ -10,6 +10,8 @@ Test coverage:
     test_catalog_basic_export      — single partition exported; catalog shows new snapshot
     test_catalog_concurrent_export — two partitions exported in parallel; both commits succeed
     test_catalog_idempotent_retry  — crash after catalog commit; restart; no data duplication
+    test_catalog_lookup_failure_does_not_stall_younger_exports — an older export whose catalog lookup throws
+                                     does not hold back a younger export of the same table
 """
 
 import logging
@@ -28,6 +30,7 @@ from pyiceberg.types import LongType, NestedField, StringType
 from helpers.cluster import ClickHouseCluster
 from helpers.config_cluster import minio_access_key, minio_secret_key
 from helpers.export_partition_helpers import (
+    make_iceberg_s3,
     make_rmt,
     wait_for_export_status,
 )
@@ -386,6 +389,86 @@ def test_catalog_idempotent_retry(catalog_export_cluster):
     assert committed_metadata_file == "<committed in a previous run, paths unavailable>", (
         f"Expected already-committed sentinel after idempotent retry, got: {committed_metadata_file!r}"
     )
+
+
+def test_catalog_lookup_failure_does_not_stall_younger_exports(catalog_export_cluster):
+    """
+    The scheduler walks the pending exports of a table from the oldest. Resolving the destination of
+    an export in a catalog can throw (catalog unavailable, credentials rejected, ...), and that must
+    only hold back that export, not the younger ones of the same table, whatever their destination.
+
+    The older export goes to a catalog table whose lookup is made to throw (failpoint), the younger one
+    to a plain Iceberg table that does not involve the catalog. Verifies:
+    - The younger export completes while the older one is still PENDING.
+    - The failure is recorded in `last_exception`, instead of the older export silently staying PENDING
+      until its timeout reports a timeout.
+    - Once the catalog works again, the older export completes too.
+    """
+    node = catalog_export_cluster.instances["node1"]
+    catalog = connect_catalog(catalog_export_cluster)
+
+    ns = f"ns_stall_{uuid.uuid4().hex[:8]}"
+    tbl = f"tbl_stall_{uuid.uuid4().hex[:8]}"
+    source = f"rmt_stall_{uuid.uuid4().hex[:8]}"
+    plain = f"plain_stall_{uuid.uuid4().hex[:8]}"
+
+    catalog.create_namespace((ns,))
+    create_catalog_iceberg_table(catalog, ns, tbl)
+    setup_ch_catalog_db(node)
+    create_catalog_rmt(node, source)
+    make_iceberg_s3(node, plain, "id Int64, region String", partition_by="region")
+
+    node.query(f"INSERT INTO {source} VALUES (1, 'EU'), (2, 'EU')")
+    node.query(f"INSERT INTO {source} VALUES (3, 'US'), (4, 'US')")
+
+    pid_eu = partition_id_for(node, source, "EU")
+    pid_us = partition_id_for(node, source, "US")
+    catalog_dest = f"`{CH_CATALOG_DB}`.`{ns}.{tbl}`"
+    settings = {"write_full_path_in_iceberg_metadata": 1, "allow_insert_into_iceberg": 1}
+
+    # Hold the scheduler while both exports are registered, so that it looks at both on its first pass.
+    node.query(f"SYSTEM STOP MOVES {source}")
+    try:
+        node.query(
+            f"ALTER TABLE {source} EXPORT PARTITION ID '{pid_eu}' TO TABLE {catalog_dest}", settings=settings
+        )
+        # The creation time of an export has a resolution of one second, and it orders the scheduler's walk.
+        time.sleep(2)
+        node.query(f"ALTER TABLE {source} EXPORT PARTITION ID '{pid_us}' TO TABLE {plain}", settings=settings)
+
+        node.query("SYSTEM ENABLE FAILPOINT datalake_try_get_table_throw")
+        node.query(f"SYSTEM START MOVES {source}")
+
+        wait_for_export_status(node, source, plain, pid_us, timeout=120)
+
+        status_eu = node.query(
+            f"SELECT status FROM system.partition_exports"
+            f" WHERE source_table = '{source}' AND partition_id = '{pid_eu}'"
+        ).strip()
+        assert status_eu == "PENDING", f"Expected the older export to still be PENDING, got {status_eu!r}"
+
+        # A catalog error is retryable, so the export is not failed, but the reason is visible. The system table is
+        # served from a mirror that is refreshed on the next poll of the manifests, so allow a few cycles.
+        recorded = ""
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            recorded = node.query(
+                f"SELECT arrayStringConcat(arrayMap(x -> x.message, last_exception_per_replica), '; ')"
+                f" FROM system.replicated_partition_exports"
+                f" WHERE source_table = '{source}' AND partition_id = '{pid_eu}'"
+            ).strip()
+            if "Injected metadata resolution failure" in recorded:
+                break
+            time.sleep(1)
+        assert "Injected metadata resolution failure" in recorded, f"The lookup failure was not recorded: {recorded!r}"
+    finally:
+        node.query("SYSTEM DISABLE FAILPOINT datalake_try_get_table_throw")
+        node.query(f"SYSTEM START MOVES {source}")
+
+    wait_for_export_status(node, source, None, pid_eu, timeout=120)
+
+    count = int(node.query(f"SELECT count() FROM {catalog_dest}").strip())
+    assert count == 2, f"Expected 2 rows in the catalog table, got {count}"
 
 
 # ---------------------------------------------------------------------------

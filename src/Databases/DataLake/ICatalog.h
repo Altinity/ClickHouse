@@ -64,6 +64,10 @@ enum class DataLakeTableFormat : uint8_t
 struct DataLakeSpecificProperties
 {
     std::string iceberg_metadata_file_location;
+    /// The `table-uuid` of the Iceberg metadata file at that location, empty if the catalog does not report it.
+    /// Unlike `TableMetadata::getTableUUID`, which is whatever identifier the catalog uses for the table
+    /// (Unity returns its own table id there), this is the uuid inside the metadata file.
+    std::string iceberg_table_uuid = {};
 };
 
 /// A class representing table metadata,
@@ -228,6 +232,8 @@ struct CatalogSettings
     String aws_external_id;
     String aws_sts_endpoint;
     bool forward_user_token = false;
+    /// With `forward_user_token`: background work without a user session may use the service credential.
+    bool background_service_identity = true;
 
     DB::SettingsChanges allChanged() const;
 };
@@ -398,6 +404,17 @@ public:
 
     virtual void onTokenForwardingDisabled() const {}
 
+    /// Whether the catalog can authenticate without a user token, for background work that has
+    /// no user session (e.g. export partition). Catalogs that do not forward user tokens always
+    /// use their own credentials. A catalog that forwards user tokens overrides this to report
+    /// whether it was also given a service credential.
+    virtual bool hasServiceIdentity() const { return true; }
+
+    /// Whether the catalog authenticates requests with the token of the user that makes them (`oauth_forward_user_token`).
+    /// Together with `hasServiceIdentity`, this tells when background work runs under a service identity that is a
+    /// carve-out from the per-user model, and not simply the credential every request uses.
+    virtual bool forwardsUserTokens() const { return false; }
+
     virtual void setVendedCredentialsCacheTTL(std::chrono::seconds /*ttl*/) {}
     virtual CredentialsRefreshCallback getWriteCredentialsConfigurationCallback(const DB::StorageID & /*storage_id*/)
     {
@@ -428,10 +445,17 @@ public:
     }
 
 protected:
+    /// Checks a forwarded user token: token forwarding must still be enabled on the server and the token must be present.
+    /// Throws `CATALOG_USER_TOKEN_NOT_AVAILABLE` otherwise.
     void validateForwardedToken(
         const DB::ContextPtr & context,
         const DB::ForwardedAuthTokenPtr & auth_token,
         const std::string & catalog_description) const;
+
+    /// For background work that carries the service-identity marker (no user session, so no token to check): checks that
+    /// the database is set up to serve it, that is, `hasServiceIdentity`. Throws `CATALOG_USER_TOKEN_NOT_AVAILABLE` otherwise.
+    /// It does not depend on token forwarding being enabled on the server.
+    void requireServiceIdentity(const std::string & catalog_description) const;
 
     /// List tables directly in `namespace_name` (non-recursive), as fully-qualified
     /// `namespace.table` entries carrying an `is_readable` flag like getTables().
