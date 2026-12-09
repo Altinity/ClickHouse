@@ -185,7 +185,6 @@ private:
     bool processSubtreeArrayInner(TraversalNode & node);
     void processSubtreeTuple(TraversalNode & node);
     bool processSubtreeDynamic(TraversalNode & node);
-<<<<<<< HEAD
 
     /// The sizes of an array are stored only in the leaves under it. Adds a primitive column with
     /// PrimitiveColumnInfo::levels_only_arrays = `arrays` and no output, for one of the leaves
@@ -195,8 +194,6 @@ private:
     /// If the requested column at `pos` is `arr.missing`, where `arr` is in tuples_in_arrays and has
     /// no element `missing`, outputs it as arrays of defaults sized like `arr` and returns true.
     bool addMissingElementOfTupleInArray(size_t pos);
-=======
->>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
 
     void processPrimitiveColumn(
         const parq::SchemaElement & element, DataTypePtr type_hint, bool time_as_stored_integer,

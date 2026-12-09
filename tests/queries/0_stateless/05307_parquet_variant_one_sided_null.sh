@@ -1,9 +1,4 @@
 #!/usr/bin/env bash
-<<<<<<< HEAD
-=======
-# Tags: no-fasttest
-# no-fasttest: needs the Parquet format, which is not built in fasttest.
->>>>>>> 08370bad95c (Merge pull request #2666 from Altinity/backports/antalya-26.8/117106)
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
