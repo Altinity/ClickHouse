@@ -291,6 +291,7 @@ static struct InitFiu
     ONCE(backup_fail_before_writing_metadata) \
     ONCE(backup_fail_after_writing_encryption_config) \
     ONCE(backup_fail_lock_file_removal) \
+    ONCE(backup_coordination_finish_zk_fail_before_op) \
     PAUSEABLE_ONCE(backup_pause_before_lock_file_creation) \
     PAUSEABLE(backup_from_snapshot_pause_holding_admin_lock) \
     PAUSEABLE(backup_from_snapshot_pause_after_admin_lock_release) \
@@ -326,6 +327,8 @@ static struct InitFiu
     REGULAR(rmt_merge_selecting_task_max_part_size) \
     REGULAR(merge_tree_load_statistics_throw) \
     REGULAR(merge_tree_load_outdated_parts_retryable_error) \
+    REGULAR(merge_tree_load_outdated_parts_schedule_error) \
+    PAUSEABLE_ONCE(mt_pause_before_loading_outdated_part) \
     PAUSEABLE(merge_tree_load_outdated_parts_pause) \
     PAUSEABLE(smt_mutate_task_pause_in_prepare) \
     PAUSEABLE(smt_merge_selecting_task_pause_when_scheduled) \

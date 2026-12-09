@@ -1513,6 +1513,7 @@ ContextData::ContextData(const ContextData &o) :
     is_view_inner_query(o.is_view_inner_query),
     positional_arguments_already_resolved(o.positional_arguments_already_resolved),
     join_analyze_mode(o.join_analyze_mode),
+    allow_expressions_in_input_data(o.allow_expressions_in_input_data),
     temp_data_on_disk(o.temp_data_on_disk),
     classifier(o.classifier),
     prepared_sets_cache(o.prepared_sets_cache),
@@ -5511,6 +5512,12 @@ std::shared_ptr<PuffinFilesCache> Context::getPuffinFilesCache() const
 
     if (!shared->puffin_files_cache)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Puffin files cache was not created yet.");
+    return shared->puffin_files_cache;
+}
+
+std::shared_ptr<PuffinFilesCache> Context::tryGetPuffinFilesCache() const
+{
+    SharedLockGuard lock(shared->mutex);
     return shared->puffin_files_cache;
 }
 

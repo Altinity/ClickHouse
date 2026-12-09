@@ -138,9 +138,10 @@ bool PartFolderView::hasDirectory(const String & dir_prefix) const
 
 size_t PartFolderView::estimatedBytes() const
 {
-    /// Conservative cache weight: fixed overhead plus `manifest_size`. This deliberately over-counts
-    /// the shared decode, which is safe because eviction should happen before the budget is exceeded.
-    return 256 + manifest_size;
+    /// Conservative cache weight: the larger of fixed overhead plus `manifest_size` and the
+    /// retained decoded-manifest weight (which accounts for inlined entry payloads when
+    /// `manifest_size` is 0 on a ref resolve).
+    return std::max<size_t>(256 + manifest_size, decodedPartManifestWeight(*manifest_body));
 }
 
 CachedPartFolderAccess::CachedPartFolderAccess(Cas::PoolPtr store_)
