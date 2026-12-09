@@ -224,3 +224,23 @@ ${CLICKHOUSE_CLIENT} "${DIST_SETTINGS[@]}" --query "
     SELECT count(), sum(a) FROM test_s3_multipath;
 "
 ${CLICKHOUSE_CLIENT} --query "DROP TABLE IF EXISTS test_s3_multipath;"
+
+echo "-- 14. StorageS3 with partition_strategy = 'hive' and root path (3 buckets)"
+${CLICKHOUSE_CLIENT} --query "
+    INSERT INTO FUNCTION s3('${URL}/hive_strat/year=2025/part_1.parquet', ${AUTH}, 'Parquet')
+    SELECT number AS a FROM numbers(0, 10)
+    SETTINGS s3_truncate_on_insert = 1;
+
+    INSERT INTO FUNCTION s3('${URL}/hive_strat/year=2026/part_2.parquet', ${AUTH}, 'Parquet')
+    SELECT number AS a FROM numbers(10, 10)
+    SETTINGS s3_truncate_on_insert = 1;
+
+    DROP TABLE IF EXISTS test_s3_hive_strat;
+    CREATE TABLE test_s3_hive_strat (a UInt64, year UInt32)
+    ENGINE = S3('${URL}/hive_strat', ${AUTH}, 'Parquet', 'auto', 'hive')
+    PARTITION BY (year);
+"
+${CLICKHOUSE_CLIENT} "${DIST_SETTINGS[@]}" --use_hive_partitioning=1 --query "
+    SELECT year, count(), sum(a) FROM test_s3_hive_strat GROUP BY year ORDER BY year;
+"
+${CLICKHOUSE_CLIENT} --query "DROP TABLE IF EXISTS test_s3_hive_strat;"
