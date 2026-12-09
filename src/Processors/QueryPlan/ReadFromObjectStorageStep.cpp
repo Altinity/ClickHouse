@@ -555,6 +555,10 @@ void ReadFromObjectStorageStep::serialize(Serialization & ctx) const
     writeVarUInt(num_streams, ctx.out);
     writeVarUInt(distributed_read_bucket_count, ctx.out);
 
+    writeStringBinary(storage_id.database_name, ctx.out);
+    writeStringBinary(storage_id.table_name, ctx.out);
+    writeBinary(storage_id.uuid, ctx.out);
+
     if (has_columns_desc)
         writeStringBinary(storage_snapshot->metadata->columns.toString(/*include_comments=*/ false), ctx.out);
 
@@ -645,6 +649,14 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
     readVarUInt(step_max_block_size, ctx.in);
     readVarUInt(step_num_streams, ctx.in);
     readVarUInt(bucket_count, ctx.in);
+
+    String storage_database_name;
+    String storage_table_name;
+    UUID storage_uuid = UUIDHelpers::Nil;
+    readStringBinary(storage_database_name, ctx.in);
+    readStringBinary(storage_table_name, ctx.in);
+    readBinary(storage_uuid, ctx.in);
+    StorageID step_storage_id(storage_database_name, storage_table_name, storage_uuid);
 
     const auto & worker_settings = ctx.context->getSettingsRef();
     const size_t max_allowed_streams = std::max<size_t>(worker_settings[Setting::max_threads], 1);
@@ -805,7 +817,7 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
         supports_tuple_elements, ctx.context, hive_params);
 
     auto step = std::make_unique<ReadFromObjectStorageStep>(
-        object_storage_table->getStorageID(),
+        step_storage_id,
         object_storage,
         configuration,
         column_names,

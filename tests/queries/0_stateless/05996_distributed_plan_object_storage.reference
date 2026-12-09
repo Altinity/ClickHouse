@@ -44,3 +44,5 @@
 2026	10	145
 -- 15. StorageS3 CSVWithNames with input_format_with_names_use_header = 0 selecting subset (3 buckets)
 20	1900
+-- 16. StorageS3 preserves original _table virtual column on workers (3 buckets)
+test_s3_table_id	200

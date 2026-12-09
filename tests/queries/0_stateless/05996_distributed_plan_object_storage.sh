@@ -264,3 +264,14 @@ ${CLICKHOUSE_CLIENT} "${DIST_SETTINGS[@]}" --query "
     SELECT count(), sum(b) FROM test_s3_csv_no_header;
 "
 ${CLICKHOUSE_CLIENT} --query "DROP TABLE IF EXISTS test_s3_csv_no_header;"
+
+echo "-- 16. StorageS3 preserves original _table virtual column on workers (3 buckets)"
+${CLICKHOUSE_CLIENT} --query "
+    DROP TABLE IF EXISTS test_s3_table_id;
+    CREATE TABLE test_s3_table_id (a UInt64, b String)
+    ENGINE = S3('${URL}/part_{1,2}.parquet', ${AUTH}, 'Parquet');
+"
+${CLICKHOUSE_CLIENT} "${DIST_SETTINGS[@]}" --query "
+    SELECT _table, count() FROM test_s3_table_id GROUP BY _table;
+"
+${CLICKHOUSE_CLIENT} --query "DROP TABLE IF EXISTS test_s3_table_id;"
