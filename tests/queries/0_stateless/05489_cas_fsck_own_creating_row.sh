@@ -14,8 +14,9 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 DISK_NAME="ca_own_creating_${CLICKHOUSE_TEST_UNIQUE_NAME}_${RANDOM}"
 ROOT_ID="${CLICKHOUSE_DATABASE}_05489"
 # Fresh directories: a leftover pool of an earlier run may still be mounted by the server and is never touched.
-POOL_DIR=$(mktemp -d "${CLICKHOUSE_USER_FILES_UNIQUE}_own_creating_XXXXXX") || { echo "mktemp failed"; exit 1; }
-COPY_DIR=$(mktemp -d "${CLICKHOUSE_USER_FILES_UNIQUE}_own_creating_copy_XXXXXX") || { echo "mktemp failed"; exit 1; }
+mkdir -p "${CLICKHOUSE_DISKS_FILES}"
+POOL_DIR=$(mktemp -d "${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_TEST_UNIQUE_NAME}_own_creating_XXXXXX") || { echo "mktemp failed"; exit 1; }
+COPY_DIR=$(mktemp -d "${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_TEST_UNIQUE_NAME}_own_creating_copy_XXXXXX") || { echo "mktemp failed"; exit 1; }
 chmod 755 "${POOL_DIR}" "${COPY_DIR}"
 OUT="${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}_fsck.out"
 trap 'rm -rf "$OUT" "${COPY_DIR:?}"' EXIT

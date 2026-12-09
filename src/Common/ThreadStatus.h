@@ -92,6 +92,10 @@ public:
     const ContextWeakPtr query_context;
     const ContextWeakPtr global_context;
 
+    /// False for a group from `createWithoutQueryContext` and the groups nested in it: attaching them does not set up
+    /// query profilers, so detaching keeps the profilers of the thread (e.g. the global profiler of a pool thread).
+    const bool with_query_context = true;
+
     const FatalErrorCallback fatal_error_callback;
 
     const Int32 os_threads_nice_value;
@@ -119,12 +123,15 @@ public:
         ThrowIfQueryCanceledPredicate throw_if_query_canceled_predicate = {};
     };
 
-    SharedData getSharedData()
+    SharedData getSharedData() const
     {
         /// Critical section for making the copy of shared_data
         std::lock_guard lock(mutex);
         return shared_data;
     }
+
+    /// Must be called before any thread attaches to the group: threads copy the predicates on attach.
+    void setQueryCancellationPredicates(QueryIsCanceledPredicate is_canceled, ThrowIfQueryCanceledPredicate throw_if_canceled);
 
     /// Mutation shared data
     void attachInternalTextLogsQueue(const InternalTextLogsQueuePtr & logs_queue, LogsLevel logs_level);
@@ -151,6 +158,16 @@ public:
     static ThreadGroupPtr createForMaterializedView(ContextPtr context);
     static ThreadGroupPtr createForFlushAsyncInsertQueue(ContextPtr context, ThreadGroupPtr parent_thread_group);
     static ThreadGroupPtr createForExplainAnalyze(ThreadGroupPtr parent_thread_group);
+
+    /// For background work outside of any query (e.g. a system log flush): the threads of the group share its memory
+    /// tracker, but get no query context and so none of the query settings (e.g. the profilers).
+    static ThreadGroupPtr createWithoutQueryContext(ContextPtr global_context_);
+
+    /// For a background operation that owns its cancellation (e.g. a replication fetch or a part move): the group of
+    /// its own, nested in `parent` if there is one (it inherits the predicates of the parent), else without a query
+    /// context. It is not `createForMergeMutate`: the memory of a fetch or move must not count against the merges and
+/// mutations tracker, unless `parent` is a merge's group.
+    static ThreadGroupPtr createForBackgroundOperation(ContextPtr global_context_, ThreadGroupPtr parent_thread_group);
 
     std::vector<UInt64> getInvolvedThreadIds() const;
     size_t getPeakThreadsUsage() const;
@@ -181,6 +198,7 @@ private:
 
     explicit ThreadGroup(ThreadGroupPtr parent_thread_group);
     ThreadGroup(ContextPtr query_context_, ThreadGroupPtr parent_thread_group);
+    explicit ThreadGroup(const ContextWeakPtr & global_context_);
 };
 
 /** Encapsulates all per-thread info (ProfileEvents, MemoryTracker, query_id, query context, etc.).
@@ -315,6 +333,21 @@ public:
 
     /// Throws the real cancellation cause if the query has been cancelled. No-op if not attached to a query.
     void throwIfQueryCanceled() const;
+
+    /// While alive, `isQueryCanceled` returns false and `throwIfQueryCanceled` does nothing in the current thread.
+    /// For code that must not be interrupted, like the finalization of a committed transaction.
+    class QueryCancellationBlocker : private boost::noncopyable
+    {
+    public:
+        QueryCancellationBlocker();
+        ~QueryCancellationBlocker();
+
+        /// Whether a blocker is alive in the current thread. `ThreadPool` carries it into the jobs scheduled under it.
+        static bool isActive();
+
+    private:
+        bool previous;
+    };
 
     /// Proper cal for fatal_error_callback
     void onFatalError();

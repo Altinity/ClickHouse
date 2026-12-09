@@ -593,6 +593,37 @@ On write, top-level columns of type `Point`, `MultiPoint`, `LineString`, `Polygo
 
 Geometry columns must appear at the root of the schema or nested inside `Tuple` (`struct`); nesting them inside `Array` or `Map` is not supported. `Nullable` is not supported for geo columns either.
 
+## Aggregate function states {#aggregate-function-states}
+
+Parquet has no aggregate-state type. ClickHouse writes an [`AggregateFunction`](/reference/data-types/aggregatefunction) column as `BYTE_ARRAY` without a logical type, holding the serialized state (the bytes the `-State` combinator produces). A [`SimpleAggregateFunction(f, T)`](/reference/data-types/simpleaggregatefunction) column is written as a plain value of type `T`.
+
+To restore both types on read, ClickHouse records them in the file-level key-value metadata under `clickhouse.column_types`, as JSON `{"version": 1, "columns": {"<column>": "<type>"}}`. A recorded state type without an explicit version reads as version 0. Other query engines ignore the key.
+
+```sql
+SET allow_aggregate_function_states_in_open_formats = 1;
+
+INSERT INTO FUNCTION file('states.parquet')
+SELECT k, uniqState(v) AS u, sumSimpleState(v) AS s FROM source GROUP BY k;
+
+DESCRIBE file('states.parquet');
+-- k  UInt64
+-- u  AggregateFunction(uniq, UInt64)
+-- s  SimpleAggregateFunction(sum, UInt64)
+
+SELECT k, uniqMerge(u), sum(s) FROM file('states.parquet') GROUP BY k;
+```
+
+The recorded types are applied only with [`allow_aggregate_function_states_in_open_formats`](/reference/settings/formats/other#allow_aggregate_function_states_in_open_formats), disabled by default. The recorded type chooses the deserializer for the stored bytes, so enable the setting only for files from trusted sources. When it is disabled, schema inference ignores the `clickhouse.column_types` key, so a state column reads as `String` and a `SimpleAggregateFunction(f, T)` column as `T`, and writing a state throws `SUPPORT_IS_DISABLED`. `SimpleAggregateFunction` types are recorded on write either way. Files without the key read as before. A table, such as one with the `File`, `URL` or `S3` engine, takes the value from its `SETTINGS` clause, or the server's value (from the server settings profile) without one; the query's value applies only to table functions.
+
+An explicit structure overrides the recorded types, whatever the setting:
+
+```sql
+SELECT uniqMerge(CAST(u AS AggregateFunction(uniq, UInt64)))
+FROM file('states.parquet', Parquet, 'u String');
+```
+
+Reading fails if a recorded type does not match the column's Parquet type. State columns are written without statistics, column index or bloom filter.
+
 ## Example usage {#example-usage}
 
 ### Inserting data {#inserting-data}
@@ -653,6 +684,7 @@ To exchange data with Hadoop, you can use the [`HDFS table engine`](/reference/e
 | `input_format_parquet_filter_push_down`                                        | When reading Parquet files, skip whole row groups based on the WHERE/PREWHERE expressions and min/max statistics in the Parquet metadata.                                                                                          | `1`         |
 | `input_format_parquet_bloom_filter_push_down`                                  | When reading Parquet files, skip whole row groups based on the WHERE expressions and bloom filter in the Parquet metadata.                                                                                                          | `0`         |
 | `input_format_parquet_dictionary_filter_push_down`                             | When reading Parquet files (with reader v3), skip whole row groups based on the WHERE/PREWHERE expressions and the dictionary page contents, for equality and `IN` conditions, when all data pages of a column chunk are dictionary-encoded. The value is the maximum dictionary page size (in bytes) for which this optimization is applied; set to `0` to disable. Takes precedence over the bloom filter when both are available. | `1048576`   |
+| `input_format_parquet_bloom_filter_coalesce_max_bytes`                         | Max bytes of one read when loading Parquet bloom filters. Contiguous filters are read together. A file not larger than this, with many filters, is read once. `0` keeps one read per bloom filter. Separate from `remote_read_min_bytes_for_seek`; see [Bloom filter reads](#bloom-filter-reads). | `67108864`  |
 | `input_format_parquet_allow_missing_columns`                                   | Allow missing columns while reading Parquet input formats                                                                                                                                                                          | `1`         |
 | `input_format_parquet_local_file_min_bytes_for_seek`                           | Min bytes required for local read (file) to do seek, instead of read with ignore in Parquet input format                                                                                                                          | `8192`      |
 | `input_format_parquet_enable_row_group_prefetch`                               | Enable row group prefetching during parquet parsing. Currently, only single-threaded parsing can prefetch.                                                                                                                          | `1`         |
@@ -674,6 +706,19 @@ To exchange data with Hadoop, you can use the [`HDFS table engine`](/reference/e
 | `output_format_parquet_geometadata`                                            | Write GeoParquet `geo` metadata into the Parquet file footer and encode top-level ClickHouse geo columns ([`Point`](/reference/data-types/geo#point), [`MultiPoint`](/reference/data-types/geo#multipoint), [`LineString`](/reference/data-types/geo#linestring), [`Polygon`](/reference/data-types/geo#polygon), [`MultiLineString`](/reference/data-types/geo#multilinestring), [`MultiPolygon`](/reference/data-types/geo#multipolygon)) as WKB. If `0`, those columns are written using their native underlying representation (e.g. `Point` as `Tuple(Float64, Float64)`) and no GeoParquet metadata is emitted.                                                                                                                                                                          | `1`         |
 | `input_format_parquet_import_nested`                                           | Obsolete setting, does nothing.                                                                                                                                                                                                   | `0`         |
 | `input_format_parquet_local_time_as_utc` | true | Determines the data type used by schema inference for Parquet timestamps with isAdjustedToUTC=false. If true: DateTime64(..., 'UTC'), if false: DateTime64(...). Neither behavior is fully correct as ClickHouse doesn't have a data type for local wall-clock time. Counterintuitively, 'true' is probably the less incorrect option, because formatting the 'UTC' timestamp as String will produce representation of the correct local time. |
+
+## Bloom filter reads {#bloom-filter-reads}
+
+`input_format_parquet_bloom_filter_coalesce_max_bytes` is the maximum size of one read that loads Parquet bloom filters. ClickHouse writes those filters back-to-back, after the row-group data, so nothing sits between neighboring filters. Filters in that block are read together, up to this many bytes. If the file itself is not larger than this value and it has enough filters that separate reads would cost more than one read of the file, the whole file is read once and later column reads reuse that buffer. `0` keeps one read per bloom filter.
+
+`remote_read_min_bytes_for_seek` can already merge the small filters, because they are adjacent and shorter than a large seek threshold. It is a different control, and so is `input_format_parquet_local_file_min_bytes_for_seek` for a local file:
+
+- `remote_read_min_bytes_for_seek` merges a neighboring range only when that range is shorter than the seek threshold. A bloom filter longer than the threshold stays its own read.
+- Raising that threshold far enough to cover a large bloom filter also applies to dictionary pages, indexes, and column data, so unrelated bytes are read with the filters.
+- An ordinary coalesced read may grow to four times the seek threshold. `input_format_parquet_bloom_filter_coalesce_max_bytes` is its own cap, and it applies only to bloom-filter ranges.
+- Enough filters in a file no larger than this setting select one read of the whole file. The seek threshold has no such rule.
+
+A bloom body kept only as a fallback for the dictionary filter is not part of this read. Its header is still read.
 )DOCS_MD"});
 }
 
@@ -698,13 +743,15 @@ void registerParquetSchemaReader(FormatFactory & factory)
             return fmt::format(
                 "schema_inference_make_columns_nullable={};schema_inference_make_json_columns_nullable={};"
                 "enable_json_parsing={};max_parser_depth={};"
-                "local_time_as_utc={};allow_geoparquet_parser={};skip_columns_with_unsupported_types={}",
+                "local_time_as_utc={};allow_geoparquet_parser={};allow_aggregate_function_states={};"
+                "skip_columns_with_unsupported_types={}",
                 settings.schema_inference_make_columns_nullable,
                 settings.schema_inference_make_json_columns_nullable,
                 settings.parquet.enable_json_parsing,
                 settings.max_parser_depth,
                 settings.parquet.local_time_as_utc,
                 settings.parquet.allow_geoparquet_parser,
+                settings.parquet.allow_aggregate_function_states,
                 settings.parquet.skip_columns_with_unsupported_types_in_schema_inference);
         });
 }

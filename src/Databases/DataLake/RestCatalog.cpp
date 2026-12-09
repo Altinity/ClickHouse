@@ -87,6 +87,7 @@ namespace DB::ErrorCodes
 namespace DB::Setting
 {
     extern const SettingsBool allow_experimental_geo_types_in_iceberg;
+    extern const SettingsBool allow_aggregate_function_states_in_open_formats;
 }
 
 namespace DB::FailPoints
@@ -356,7 +357,8 @@ Poco::JSON::Object::Ptr buildUpdateSchemaRequestBody(
     Poco::JSON::Object::Ptr metadata,
     Poco::JSON::Object::Ptr new_schema,
     Int32 previous_schema_id,
-    Int32 new_last_column_id)
+    Int32 new_last_column_id,
+    Poco::JSON::Object::Ptr previous_properties)
 {
     Poco::JSON::Object::Ptr request_body = new Poco::JSON::Object;
     {
@@ -384,11 +386,14 @@ Poco::JSON::Object::Ptr buildUpdateSchemaRequestBody(
         schema_for_rest->set(IDENTIFIER_FIELD_IDS, empty_identifier_field_ids);
     }
 
+    const auto new_schema_id = new_schema->getValue<Int32>(DB::Iceberg::f_schema_id);
+    /// The change keeps the current schema and touches only the table properties.
+    const bool schema_unchanged = new_schema_id == previous_schema_id;
+
     std::optional<Int32> existing_equivalent_schema_id;
-    if (metadata && metadata->has(DB::Iceberg::f_schemas))
+    if (!schema_unchanged && metadata && metadata->has(DB::Iceberg::f_schemas))
     {
         auto schemas = metadata->getArray(DB::Iceberg::f_schemas);
-        auto new_schema_id = new_schema->getValue<Int32>(DB::Iceberg::f_schema_id);
         for (UInt32 i = 0; i < schemas->size(); ++i)
         {
             auto existing_schema = schemas->getObject(i);
@@ -402,6 +407,36 @@ Poco::JSON::Object::Ptr buildUpdateSchemaRequestBody(
         }
     }
 
+    /// The catalog keeps the id of the equivalent schema, so the ClickHouse type annotations recorded for the new id
+    /// are not sent and the ones in effect for the equivalent schema must already be the same.
+    std::unordered_set<String> skipped_properties;
+    if (existing_equivalent_schema_id.has_value())
+    {
+        const auto fields = DB::Iceberg::IcebergSchemaProcessor::traverseSchema(new_schema->getArray(DB::Iceberg::f_fields));
+        const auto existing_annotations = DB::Iceberg::getClickHouseTypeAnnotations(metadata, *existing_equivalent_schema_id);
+        const auto new_annotations = DB::Iceberg::getClickHouseTypeAnnotations(metadata, new_schema_id);
+        for (const auto & [name, field_id] : fields)
+        {
+            const auto existing_it = existing_annotations.find(static_cast<Int32>(field_id));
+            const auto new_it = new_annotations.find(static_cast<Int32>(field_id));
+            const String existing_annotation = existing_it == existing_annotations.end() ? String{} : existing_it->second.type_name;
+            const String new_annotation = new_it == new_annotations.end() ? String{} : new_it->second.type_name;
+            if (existing_annotation != new_annotation)
+                throw DB::Exception(
+                    DB::ErrorCodes::NOT_IMPLEMENTED,
+                    "Cannot commit schema {} of table {}.{}: the catalog reuses the equivalent schema {} for it, "
+                    "where column '{}' has ClickHouse type annotation '{}' instead of '{}'",
+                    new_schema_id,
+                    namespace_name,
+                    table_name,
+                    *existing_equivalent_schema_id,
+                    name,
+                    existing_annotation,
+                    new_annotation);
+            skipped_properties.insert(DB::Iceberg::getClickHouseTypePropertyKey(static_cast<Int32>(field_id), new_schema_id));
+        }
+    }
+
     Poco::JSON::Array::Ptr updates = new Poco::JSON::Array;
     if (existing_equivalent_schema_id.has_value())
     {
@@ -410,7 +445,7 @@ Poco::JSON::Object::Ptr buildUpdateSchemaRequestBody(
         set_current_schema->set("schema-id", *existing_equivalent_schema_id);
         updates->add(set_current_schema);
     }
-    else
+    else if (!schema_unchanged)
     {
         {
             Poco::JSON::Object::Ptr add_schema = new Poco::JSON::Object;
@@ -424,6 +459,45 @@ Poco::JSON::Object::Ptr buildUpdateSchemaRequestBody(
             set_current_schema->set("action", "set-current-schema");
             set_current_schema->set("schema-id", -1);
             updates->add(set_current_schema);
+        }
+    }
+
+    if (previous_properties && metadata)
+    {
+        Poco::JSON::Object::Ptr properties
+            = metadata->has(DB::Iceberg::f_properties) ? metadata->getObject(DB::Iceberg::f_properties) : nullptr;
+
+        Poco::JSON::Object::Ptr changed = new Poco::JSON::Object;
+        if (properties)
+        {
+            for (const auto & [key, value] : *properties)
+            {
+                if (skipped_properties.contains(key))
+                    continue;
+                if (!previous_properties->has(key) || previous_properties->get(key).toString() != value.toString())
+                    changed->set(key, value);
+            }
+        }
+        if (changed->size() > 0)
+        {
+            Poco::JSON::Object::Ptr set_properties = new Poco::JSON::Object;
+            set_properties->set("action", "set-properties");
+            set_properties->set("updates", changed);
+            updates->add(set_properties);
+        }
+
+        Poco::JSON::Array::Ptr removed = new Poco::JSON::Array;
+        for (const auto & [key, value] : *previous_properties)
+        {
+            if (!properties || !properties->has(key))
+                removed->add(key);
+        }
+        if (removed->size() > 0)
+        {
+            Poco::JSON::Object::Ptr remove_properties = new Poco::JSON::Object;
+            remove_properties->set("action", "remove-properties");
+            remove_properties->set("removals", removed);
+            updates->add(remove_properties);
         }
     }
 
@@ -691,12 +765,22 @@ DB::HTTPHeaderEntries RestCatalog::getAuthHeaders(const AuthContext & auth_conte
 
     if (token_forwarding.forward_user_token)
     {
-        DB::HTTPHeaderEntries headers;
-        headers.emplace_back(
-            "Authorization",
-            "Bearer "
-                + getForwardedToken(catalog_state, auth_context.generation, auth_context.auth_token, auth_context.update_token));
-        return headers;
+        /// Background work without a user session (e.g. export partition) authenticates with the service
+        /// credential below, but only if the database has one. This is never chosen implicitly: a missing user
+        /// token on an ordinary query still fails in `getForwardedToken`.
+        if (DB::isServiceIdentityAuthToken(auth_context.auth_token))
+        {
+            requireServiceIdentity(warehouse);
+        }
+        else
+        {
+            DB::HTTPHeaderEntries headers;
+            headers.emplace_back(
+                "Authorization",
+                "Bearer "
+                    + getForwardedToken(catalog_state, auth_context.generation, auth_context.auth_token, auth_context.update_token));
+            return headers;
+        }
     }
 
     /// Option 2: user provided grant_type and client credentials for OAuthClientCredentialsRequest.
@@ -741,6 +825,18 @@ MultiVersion<AccessToken>::Version RestCatalog::publishServiceToken(AccessToken 
 void RestCatalog::validateForwardedToken(const DB::ForwardedAuthTokenPtr & auth_token) const
 {
     ICatalog::validateForwardedToken(getContext(), auth_token, warehouse);
+}
+
+bool RestCatalog::hasServiceIdentity() const
+{
+    if (!token_forwarding.forward_user_token)
+        return true;
+
+    if (!token_forwarding.background_service_identity)
+        return false;
+
+    const auto catalog_state = getStateSnapshot();
+    return !catalog_state->client_id.empty() || !catalog_state->client_secret.empty();
 }
 
 String RestCatalog::getForwardedToken(
@@ -934,6 +1030,12 @@ struct RestCatalog::PreparedAuthChanges : ICatalog::PreparedSettingsChanges
 {
     std::unique_ptr<const CatalogState> new_state;
     std::unique_ptr<AccessToken> new_access_token;
+
+    /// The catalog credential changed but no token was minted with the new one (a catalog that forwards user tokens
+    /// does not mint one, unless it also forwards an actor token). The cached service token was minted with the old
+    /// credential, and as long as the catalog still accepts it the refresh on 401/403 never runs, so drop it: the next
+    /// background call mints a token with the new credential.
+    bool drop_cached_service_token = false;
 };
 
 ICatalog::PreparedSettingsChangesPtr RestCatalog::prepareSettingsChanges(
@@ -947,6 +1049,9 @@ ICatalog::PreparedSettingsChangesPtr RestCatalog::prepareSettingsChanges(
     auto prepared = std::make_unique<PreparedAuthChanges>();
     std::optional<DB::HTTPHeaderEntries> new_auth_headers;
     applySettingsChangesToState(changes, *old_state, new_state, new_auth_headers, prepared->new_access_token);
+
+    prepared->drop_cached_service_token = !prepared->new_access_token
+        && (new_state.client_id != old_state->client_id || new_state.client_secret != old_state->client_secret);
 
     if (token_forwarding.forward_user_token)
     {
@@ -981,6 +1086,8 @@ void RestCatalog::commitSettingsChanges(ICatalog::PreparedSettingsChangesPtr pre
         state.set(std::move(prepared_auth->new_state));
         if (prepared_auth->new_access_token)
             access_token.set(std::move(prepared_auth->new_access_token));
+        else if (prepared_auth->drop_cached_service_token)
+            access_token.set(std::unique_ptr<const AccessToken>{});
 
         /// Publish the state before its generation; readers load them in the opposite order.
         auth_generation.fetch_add(1, std::memory_order_release);
@@ -1786,7 +1893,7 @@ DB::ReadWriteBufferFromHTTPPtr RestCatalog::createReadBuffer(
     catch (const DB::HTTPException & e)
     {
         const auto status = e.getHTTPStatus();
-        if (!shouldRetryWithFreshToken(status))
+        if (!shouldRetryWithFreshToken(status, auth_token))
             throw;
 
         ProfileEvents::increment(ProfileEvents::DataLakeRestCatalogUnauthorized);
@@ -1795,9 +1902,11 @@ DB::ReadWriteBufferFromHTTPPtr RestCatalog::createReadBuffer(
     }
 }
 
-bool RestCatalog::shouldRetryWithFreshToken(Poco::Net::HTTPResponse::HTTPStatus status) const
+bool RestCatalog::shouldRetryWithFreshToken(
+    Poco::Net::HTTPResponse::HTTPStatus status, const DB::ForwardedAuthTokenPtr & auth_token) const
 {
-    if (token_forwarding.forward_user_token)
+    /// The service identity uses the client-credentials token, which is refreshed like in a non-forwarding catalog.
+    if (token_forwarding.forward_user_token && !DB::isServiceIdentityAuthToken(auth_token))
         return token_forwarding.exchangeEnabled() && status == Poco::Net::HTTPResponse::HTTPStatus::HTTP_UNAUTHORIZED;
 
     return update_token_if_expired
@@ -2490,7 +2599,8 @@ bool RestCatalog::getTableMetadataImpl(
     {
         const bool allow_geo_parser
             = getContext()->getSettingsRef()[DB::Setting::allow_experimental_geo_types_in_iceberg].value;
-        auto schema_processor = DB::Iceberg::IcebergSchemaProcessor(context_, allow_geo_parser);
+        auto schema_processor = DB::Iceberg::IcebergSchemaProcessor(
+            context_, allow_geo_parser, context_->getSettingsRef()[DB::Setting::allow_aggregate_function_states_in_open_formats].value);
         auto id = DB::IcebergMetadata::parseTableSchema(metadata_object, schema_processor, context_, log);
         auto schema = schema_processor.getClickHouseTableSchemaById(id);
         result.setSchema(*schema);
@@ -2539,7 +2649,8 @@ bool RestCatalog::getTableMetadataImpl(
         if (object->has("metadata-location") && !object->get("metadata-location").isEmpty())
         {
             auto metadata_location = object->get("metadata-location").extract<String>();
-            result.setDataLakeSpecificProperties(DataLakeSpecificProperties{ .iceberg_metadata_file_location = metadata_location });
+            result.setDataLakeSpecificProperties(DataLakeSpecificProperties{
+                .iceberg_metadata_file_location = metadata_location, .iceberg_table_uuid = table_uuid});
         }
     }
 
@@ -2627,7 +2738,7 @@ void RestCatalog::sendRequest(
     }
     catch (const DB::HTTPException & e)
     {
-        if (!shouldRetryWithFreshToken(e.getHTTPStatus()))
+        if (!shouldRetryWithFreshToken(e.getHTTPStatus(), auth_token))
             throw;
 
         ProfileEvents::increment(ProfileEvents::DataLakeRestCatalogUnauthorized);
@@ -2746,6 +2857,12 @@ bool RestCatalog::createTable(
     if (metadata_content->has("format-version"))
         properties->set("format-version", std::to_string(metadata_content->getValue<int>("format-version")));
 
+    if (metadata_content->has(DB::Iceberg::f_properties))
+    {
+        for (const auto & [key, value] : *metadata_content->getObject(DB::Iceberg::f_properties))
+            properties->set(key, value);
+    }
+
     request_body->set("properties", properties);
 
     try
@@ -2846,6 +2963,7 @@ bool RestCatalog::updateSchema(
     Int32 previous_schema_id,
     Int32 new_last_column_id,
     Poco::JSON::Object::Ptr metadata,
+    Poco::JSON::Object::Ptr previous_properties,
     const DB::ForwardedAuthTokenPtr & auth_token) const
 {
     fiu_do_on(DB::FailPoints::iceberg_alter_catalog_update_schema_fail, { return false; });
@@ -2856,7 +2974,7 @@ bool RestCatalog::updateSchema(
     const std::string endpoint = (base_url / state_snapshot->config.prefix / NAMESPACES_ENDPOINT / encodeNamespaceForURI(namespace_name) / "tables" / table_name).generic_string();
 
     auto request_body = buildUpdateSchemaRequestBody(
-        namespace_name, table_name, metadata, new_schema, previous_schema_id, new_last_column_id);
+        namespace_name, table_name, metadata, new_schema, previous_schema_id, new_last_column_id, previous_properties);
 
     try
     {
