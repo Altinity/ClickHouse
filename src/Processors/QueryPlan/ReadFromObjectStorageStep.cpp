@@ -100,6 +100,8 @@ namespace Setting
     extern const SettingsBool parallelize_output_from_storages;
     extern const SettingsBool s3_validate_etag_on_read;
     extern const SettingsBool azure_validate_etag_on_read;
+    extern const SettingsMaxThreads max_threads;
+    extern const SettingsUInt64 max_block_size;
 }
 
 /// Wraps a file iterator so that a distributed_plan worker reads only the files that belong to its
@@ -608,6 +610,12 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
     readVarUInt(step_max_block_size, ctx.in);
     readVarUInt(step_num_streams, ctx.in);
     readVarUInt(bucket_count, ctx.in);
+
+    const auto & worker_settings = ctx.context->getSettingsRef();
+    const size_t max_allowed_streams = std::max<size_t>(worker_settings[Setting::max_threads], 1);
+    const size_t max_allowed_block_size = std::max<size_t>(worker_settings[Setting::max_block_size], 1);
+    step_num_streams = std::clamp<size_t>(step_num_streams, 1, max_allowed_streams);
+    step_max_block_size = std::clamp<size_t>(step_max_block_size, 1, max_allowed_block_size);
 
     String columns_desc_str;
     if (has_columns_desc)
