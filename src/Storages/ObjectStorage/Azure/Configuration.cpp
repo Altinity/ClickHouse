@@ -958,7 +958,17 @@ ASTPtr StorageAzureConfiguration::createArgsWithAccessData() const
 {
     auto arguments = make_intrusive<ASTExpressionList>();
 
-    arguments->children.push_back(make_intrusive<ASTLiteral>(connection_params.endpoint.storage_account_url));
+    String storage_account_url = connection_params.endpoint.storage_account_url;
+    if (!connection_params.endpoint.sas_auth.empty() && !account_name && !account_key && storage_account_url.find('?') == std::string::npos)
+    {
+        const auto & sas_auth = connection_params.endpoint.sas_auth;
+        if (sas_auth.front() == '?')
+            storage_account_url += sas_auth;
+        else
+            storage_account_url += "?" + sas_auth;
+    }
+
+    arguments->children.push_back(make_intrusive<ASTLiteral>(storage_account_url));
     arguments->children.push_back(make_intrusive<ASTLiteral>(connection_params.endpoint.container_name));
     arguments->children.push_back(make_intrusive<ASTLiteral>(blob_path.path));
     if (account_name && account_key)
