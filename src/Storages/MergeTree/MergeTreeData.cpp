@@ -8689,7 +8689,30 @@ void MergeTreeData::exportPartToTable(const PartitionCommand & command, ContextP
     if (!command.to_table_function)
     {
         const auto database_name = query_context->resolveDatabase(command.to_database);
-        exportPartToTable(part_name, StorageID{database_name, command.to_table}, generateSnowflakeIDString(), query_context);
+        const StorageID destination_storage_id{database_name, command.to_table};
+
+        /// Resolved with the user's own identity first, so that a catalog that forwards user tokens only lets the user
+        /// export into a table it can load.
+        auto dest_storage = DatabaseCatalog::instance().getTable(destination_storage_id, query_context);
+
+        if (destination_storage_id == this->getStorageID())
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Exporting to the same table is not allowed");
+
+        /// The export runs in the background with no user session, so a catalog that forwards user tokens serves it with
+        /// its service identity: the user must be allowed to use it, the identity must be able to reach the table, and the
+        /// export is resolved and run with it, so that its data writes and its commit use the same identity.
+        ExportPartitionUtils::checkServiceIdentityAccess(dest_storage, query_context);
+        ExportPartitionUtils::verifyDestinationReachableInBackground(destination_storage_id, query_context);
+
+        ContextPtr task_context = query_context;
+        if (ExportPartitionUtils::usesServiceIdentity(dest_storage))
+        {
+            task_context = ExportPartitionUtils::makeServiceIdentityContext(
+                query_context, "export part request " + query_context->getCurrentQueryId());
+            dest_storage = DatabaseCatalog::instance().getTable(destination_storage_id, task_context);
+        }
+
+        exportPartToTable(part_name, dest_storage, generateSnowflakeIDString(), task_context);
 
         return;
     }
