@@ -42,3 +42,5 @@
 -- 14. StorageS3 with partition_strategy = 'hive' and root path (3 buckets)
 2025	10	45
 2026	10	145
+-- 15. StorageS3 CSVWithNames with input_format_with_names_use_header = 0 selecting subset (3 buckets)
+20	1900

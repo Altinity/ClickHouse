@@ -244,3 +244,23 @@ ${CLICKHOUSE_CLIENT} "${DIST_SETTINGS[@]}" --use_hive_partitioning=1 --query "
     SELECT year, count(), sum(a) FROM test_s3_hive_strat GROUP BY year ORDER BY year;
 "
 ${CLICKHOUSE_CLIENT} --query "DROP TABLE IF EXISTS test_s3_hive_strat;"
+
+echo "-- 15. StorageS3 CSVWithNames with input_format_with_names_use_header = 0 selecting subset (3 buckets)"
+${CLICKHOUSE_CLIENT} --query "
+    INSERT INTO FUNCTION s3('${URL}/csv_no_hdr_1.csv', ${AUTH}, 'CSVWithNames')
+    SELECT number AS a, number * 10 AS b FROM numbers(0, 10)
+    SETTINGS s3_truncate_on_insert = 1;
+
+    INSERT INTO FUNCTION s3('${URL}/csv_no_hdr_2.csv', ${AUTH}, 'CSVWithNames')
+    SELECT number AS a, number * 10 AS b FROM numbers(10, 10)
+    SETTINGS s3_truncate_on_insert = 1;
+
+    DROP TABLE IF EXISTS test_s3_csv_no_header;
+    CREATE TABLE test_s3_csv_no_header (a UInt64, b UInt64)
+    ENGINE = S3('${URL}/csv_no_hdr_{1,2}.csv', ${AUTH}, 'CSVWithNames')
+    SETTINGS input_format_with_names_use_header = 0;
+"
+${CLICKHOUSE_CLIENT} "${DIST_SETTINGS[@]}" --query "
+    SELECT count(), sum(b) FROM test_s3_csv_no_header;
+"
+${CLICKHOUSE_CLIENT} --query "DROP TABLE IF EXISTS test_s3_csv_no_header;"

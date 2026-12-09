@@ -782,12 +782,14 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
         }
     }
 
+    const bool supports_subset_of_columns = FormatFactory::instance().checkIfFormatSupportsSubsetOfColumns(
+        configuration->getFormat(), ctx.context, worker_format_settings);
     const bool supports_tuple_elements = FormatFactory::instance().checkIfFormatSupportsPrewhere(
         configuration->getFormat(), ctx.context, worker_format_settings);
 
     auto read_from_format_info = configuration->prepareReadingFromFormat(
         object_storage, column_names, storage_snapshot,
-        object_storage_table->supportsSubsetOfColumns(ctx.context),
+        supports_subset_of_columns,
         supports_tuple_elements, ctx.context, hive_params);
 
     auto step = std::make_unique<ReadFromObjectStorageStep>(
