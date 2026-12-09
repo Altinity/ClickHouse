@@ -1105,15 +1105,12 @@ std::pair<Poco::Dynamic::Var, bool> getIcebergType(DataTypePtr type, Int32 & ite
         case TypeIndex::DateTime:
         case TypeIndex::DateTime64:
             return {"timestamp", true};
-<<<<<<< HEAD
-=======
         case TypeIndex::Time:
             return {"time", true};
         case TypeIndex::Time64:
             if (getDecimalScale(*type) <= 6)
                 return {"time", true};
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "Unsupported type for iceberg {}", type->getName());
->>>>>>> 2e1280e2267 (Merge pull request #2369 from Altinity/feature/antalya-26.8/pr-2129)
         case TypeIndex::String:
             return {"string", true};
         case TypeIndex::UUID:

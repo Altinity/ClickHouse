@@ -2455,7 +2455,7 @@ void writeColumnChunkBody(
         }
         case TypeIndex::Int32:
             if (s.type->getTypeId() == TypeIndex::Time)
-                writeColumnImpl<parquet::Int64Type>(s, options, out, ConverterTime(s.primitive_column, s.datetime_multiplier));
+                writeColumnImpl<Int64Type>(s, options, out, ConverterTime(s.primitive_column, s.datetime_multiplier));
             else
                 N(Int32,  Int32Type);
             break;
@@ -2559,11 +2559,11 @@ void writeColumnChunkBody(
 
         case TypeIndex::Time64:
             if (s.datetime_multiplier == 1)
-                writeColumnImpl<parquet::Int64Type>(
+                writeColumnImpl<Int64Type>(
                     s, options, out, ConverterNumeric<ColumnDecimal<Time64>, Int64, Int64>(
                         s.primitive_column));
             else
-                writeColumnImpl<parquet::Int64Type>(
+                writeColumnImpl<Int64Type>(
                     s, options, out, ConverterTime64WithMultiplier(
                         s.primitive_column, s.datetime_multiplier));
             break;
