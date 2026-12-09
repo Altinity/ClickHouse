@@ -534,18 +534,21 @@ void ReadFromObjectStorageStep::serialize(Serialization & ctx) const
         table_settings.write(ctx.out);
     }
 
-    /// Preserve the effective object path list for non-DataLake configurations (e.g. tables with
-    /// multiple generated files from `s3_create_new_file_on_insert = 1`).
+    /// Preserve the effective object path list and read_path for non-DataLake configurations
+    /// (e.g. tables with multiple generated files from `s3_create_new_file_on_insert = 1`,
+    /// or `partition_strategy = 'hive'` whose `read_path` has the recursive `/**.<ext>` glob).
     if (!configuration->isDataLakeConfiguration())
     {
         const auto & paths = configuration->getPaths();
         writeVarUInt(paths.size(), ctx.out);
         for (const auto & p : paths)
             writeStringBinary(p.path, ctx.out);
+        writeStringBinary(configuration->getPathForRead().path, ctx.out);
     }
     else
     {
         writeVarUInt(0, ctx.out);
+        writeStringBinary("", ctx.out);
     }
 
     if (filter_actions_dag)
@@ -626,6 +629,8 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
         readStringBinary(p, ctx.in);
         serialized_paths.emplace_back(std::move(p));
     }
+    String serialized_read_path;
+    readStringBinary(serialized_read_path, ctx.in);
 
     std::optional<ActionsDAG> filter_dag;
     if (has_filter)
@@ -697,9 +702,16 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
     auto object_storage = object_storage_table->getObjectStorage();
     auto configuration = object_storage_table->getObjectStorageConfiguration();
     if (configuration->isDataLakeConfiguration())
+    {
         configuration->lazyInitializeIfNeeded(object_storage, ctx.context);
-    else if (!serialized_paths.empty())
-        configuration->setPaths(serialized_paths);
+    }
+    else
+    {
+        if (!serialized_paths.empty())
+            configuration->setPaths(serialized_paths);
+        if (!serialized_read_path.empty())
+            configuration->setPathForRead(serialized_read_path);
+    }
 
     DB::FormatSettings worker_format_settings = table_settings.has_value()
         ? getFormatSettings(ctx.context, *table_settings)

@@ -973,19 +973,6 @@ ASTPtr StorageAzureConfiguration::createArgsWithAccessData() const
         arguments->children.push_back(make_intrusive<ASTLiteral>(getFormat()));
     if (has_compression)
         arguments->children.push_back(make_intrusive<ASTLiteral>(getCompressionMethod()));
-    if (partition_strategy_type != PartitionStrategyFactory::StrategyType::NONE)
-    {
-        ASTs strategy_args = {
-            make_intrusive<ASTIdentifier>("partition_strategy"),
-            make_intrusive<ASTLiteral>(String(magic_enum::enum_name(partition_strategy_type))),
-        };
-        arguments->children.push_back(makeASTOperator("equals", std::move(strategy_args)));
-        ASTs in_file_args = {
-            make_intrusive<ASTIdentifier>("partition_columns_in_data_file"),
-            make_intrusive<ASTLiteral>(partition_columns_in_data_file),
-        };
-        arguments->children.push_back(makeASTOperator("equals", std::move(in_file_args)));
-    }
 
     return arguments;
 }
