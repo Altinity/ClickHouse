@@ -12,6 +12,7 @@
 #include <Interpreters/Context.h>
 #include <Interpreters/DatabaseCatalog.h>
 #include <Storages/AlterCommands.h>
+#include <Storages/ObjectStorage/DataLakes/DataLakeStorageSettings.h>
 #include <Storages/ObjectStorage/DataLakes/IDataLakeMetadata.h>
 #include <TableFunctions/TableFunctionFactory.h>
 
@@ -58,6 +59,12 @@ namespace Setting
     extern const SettingsUInt64 lock_object_storage_task_distribution_ms;
     extern const SettingsUInt64 object_storage_cluster_local_read_max_tasks;
     extern const SettingsUInt64 object_storage_cluster_local_read_probe_ms;
+    extern const SettingsBool allow_aggregate_function_states_in_open_formats;
+}
+
+namespace DataLakeStorageSetting
+{
+    extern const DataLakeStorageSettingsBool allow_aggregate_function_states_in_open_formats;
 }
 
 namespace ErrorCodes
@@ -197,7 +204,7 @@ StorageObjectStorageCluster::StorageObjectStorageCluster(
 
     std::string sample_path;
     if (need_resolve_columns_or_format)
-        resolveSchemaAndFormat(columns, object_storage, configuration, {}, sample_path, context_);
+        resolveSchemaAndFormat(columns, object_storage, configuration, format_settings_, sample_path, context_);
     else
         validateSupportedColumns(columns, *configuration);
 
@@ -438,6 +445,26 @@ bool StorageObjectStorageCluster::updateQueryForDistributedEngineIfNeeded(ASTPtr
     function_ast->name = table_function_name;
 
     function_ast->arguments = configuration->createArgsWithAccessData();
+
+    /// The table function on the other nodes is passed the table's `allow_aggregate_function_states_in_open_formats` only
+    /// when it is enabled, and takes the query's value otherwise, so the query has to carry a disabled one.
+    if (configuration->isDataLakeConfiguration() && context->getSettingsRef()[Setting::allow_aggregate_function_states_in_open_formats])
+    {
+        const auto & table_allow
+            = configuration->getDataLakeSettings()[DataLakeStorageSetting::allow_aggregate_function_states_in_open_formats];
+        if (table_allow.changed && !table_allow.value)
+        {
+            if (auto settings = select_query->settings())
+                settings->as<ASTSetQuery &>().changes.setSetting("allow_aggregate_function_states_in_open_formats", false);
+            else
+            {
+                auto settings_ast = make_intrusive<ASTSetQuery>();
+                settings_ast->is_standalone = false;
+                settings_ast->changes.setSetting("allow_aggregate_function_states_in_open_formats", false);
+                select_query->setExpression(ASTSelectQuery::Expression::SETTINGS, std::move(settings_ast));
+            }
+        }
+    }
     function_ast->children.push_back(function_ast->arguments);
     function_ast->setAlias(table_alias);
 
@@ -1395,6 +1422,25 @@ IStorage::ImportResult StorageObjectStorageCluster::import(
         iceberg_metadata_json_string,
         format_settings_,
         context);
+}
+
+StorageMetadataHandle StorageObjectStorageCluster::getExportDestinationMetadata(
+    const std::optional<std::string> & iceberg_metadata_json,
+    ContextPtr context) const
+{
+    if (pure_storage)
+        return pure_storage->getExportDestinationMetadata(iceberg_metadata_json, context);
+    return IStorageCluster::getExportDestinationMetadata(iceberg_metadata_json, context);
+}
+
+void StorageObjectStorageCluster::checkExportDestinationUnchanged(
+    const std::optional<std::string> & iceberg_metadata_json,
+    ContextPtr context) const
+{
+    if (pure_storage)
+        pure_storage->checkExportDestinationUnchanged(iceberg_metadata_json, context);
+    else
+        IStorageCluster::checkExportDestinationUnchanged(iceberg_metadata_json, context);
 }
 
 IStorage::ExportPartitionCommitInfo StorageObjectStorageCluster::commitExportPartitionTransaction(

@@ -1,4 +1,5 @@
 import http.server
+import json
 import random
 import socket
 import socketserver
@@ -70,8 +71,59 @@ class MockControl:
     def setup_at_listing(self, **kwargs):
         self.setup_action("at_listing", **kwargs)
 
+    def setup_at_object_get(self, **kwargs):
+        self.setup_action("at_object_get", **kwargs)
+
     def setup_at_create_multi_part_upload(self, **kwargs):
         self.setup_action("at_create_multi_part_upload", **kwargs)
+
+    def setup_key_rule(
+        self, name, prefix, target="put", contains=None, excludes=None, **kwargs
+    ):
+        """Fault the requests of kind `target` whose path starts with `prefix`, independently of
+        the other rules. `target` is one of: put (object and part uploads), object, part, delete,
+        delete_objects. `contains` and `excludes` narrow the path by a substring. `kwargs` are
+        those of `setup_action`: count, after, action, action_args."""
+        url = (
+            f"http://localhost:{self._port}/mock_settings/key_rule"
+            f"?name={urllib.parse.quote(name)}"
+            f"&prefix={urllib.parse.quote(prefix)}&target={target}"
+        )
+        if contains is not None:
+            url += f"&contains={urllib.parse.quote(contains)}"
+        if excludes is not None:
+            url += f"&excludes={urllib.parse.quote(excludes)}"
+        for key in ("count", "after", "action"):
+            if kwargs.get(key) is not None:
+                url += f"&{key}={kwargs[key]}"
+        for arg in kwargs.get("action_args") or []:
+            url += f"&action_args={arg}"
+        self._apply(url)
+
+    def remove_key_rule(self, name):
+        """Stops the rule from faulting; its counters stay readable until `reset`."""
+        self._apply(
+            f"http://localhost:{self._port}/mock_settings/key_rule_remove"
+            f"?name={urllib.parse.quote(name)}"
+        )
+
+    def key_rule_stats(self, name):
+        """Returns {"seen", "hits", "max_hits_per_url", "retried_urls"}: the requests that matched
+        the rule, those it faulted, the largest number of faults answered to one URL, and the
+        number of URLs faulted at least twice (a retry shows as >= 2)."""
+        response = self._cluster.exec_in_container(
+            self._cluster.get_container_id(self._container),
+            [
+                "curl",
+                "-s",
+                "--max-time",
+                "5",
+                f"http://localhost:{self._port}/mock_settings/key_rule_stats"
+                f"?name={urllib.parse.quote(name)}",
+            ],
+            nothrow=True,
+        )
+        return json.loads(response)
 
     def setup_fake_puts(self, part_length):
         self._apply(
@@ -260,6 +312,9 @@ class _ServerRuntime:
                 request_handler.write_error(404, data)
 
     class SlowDownAction:
+        def __init__(self, http_code="429"):
+            self.http_code = int(http_code)
+
         def inject_error(self, request_handler):
             data = (
                 '<?xml version="1.0" encoding="UTF-8"?>'
@@ -269,7 +324,7 @@ class _ServerRuntime:
                 "<RequestId>txfbd566d03042474888193-00608d7537</RequestId>"
                 "</Error>"
             )
-            request_handler.write_error(429, data)
+            request_handler.write_error(self.http_code, data)
 
     # make sure that Alibaba errors (QpsLimitExceeded, TotalQpsLimitExceededAction) are retriable
     # we patched contrib/aws to achive it: https://github.com/ClickHouse/aws-sdk-cpp/pull/22 https://github.com/ClickHouse/aws-sdk-cpp/pull/23
@@ -458,8 +513,60 @@ class _ServerRuntime:
         def inject_error(self, request_handler):
             self.error_handler.inject_error(request_handler)
 
+    class KeyRule:
+        def __init__(self, lock, prefix, target, counter, contains=None, excludes=None):
+            self.lock = lock
+            self.prefix = prefix
+            self.contains = contains
+            self.excludes = excludes
+            self.target = target
+            self.counter = counter
+            self.active = True
+            self.seen = 0
+            self.hits = 0
+            self.hits_per_url = dict()
+
+        def matches(self, kind, path):
+            if not path.startswith(self.prefix):
+                return False
+            if self.contains is not None and self.contains not in path:
+                return False
+            if self.excludes is not None and self.excludes in path:
+                return False
+            if self.target == "put":
+                return kind in ("object", "part")
+            return kind == self.target
+
+        def try_inject(self, request_handler, kind, url):
+            with self.lock:
+                if not self.active or not self.matches(
+                    kind, urllib.parse.urlsplit(url).path
+                ):
+                    return False
+                self.seen += 1
+            if not self.counter.has_effect():
+                return False
+            with self.lock:
+                self.hits += 1
+                self.hits_per_url[url] = self.hits_per_url.get(url, 0) + 1
+            request_handler.log_message("key rule %s hit %s", self.target, url)
+            self.counter.inject_error(request_handler)
+            return True
+
+        def stats(self):
+            with self.lock:
+                return {
+                    "seen": self.seen,
+                    "hits": self.hits,
+                    "max_hits_per_url": max(self.hits_per_url.values(), default=0),
+                    "retried_urls": sum(
+                        1 for count in self.hits_per_url.values() if count >= 2
+                    ),
+                }
+
     def __init__(self):
         self.lock = threading.Lock()
+        self.key_rules = dict()
         self.at_part_upload = None
         self.at_object_upload = None
         self.fake_put_when_length_bigger = None
@@ -468,6 +575,8 @@ class _ServerRuntime:
         self.slow_get = None
         self.fake_multipart_upload = None
         self.at_create_multi_part_upload = None
+        self.at_listing = None
+        self.at_object_get = None
 
     def register_fake_upload(self, upload_id, key):
         with self.lock:
@@ -479,8 +588,14 @@ class _ServerRuntime:
                 return self.fake_uploads[upload_id] == key
         return False
 
+    def inject_by_key_rules(self, request_handler, kind, url):
+        with self.lock:
+            rules = list(self.key_rules.values())
+        return any(rule.try_inject(request_handler, kind, url) for rule in rules)
+
     def reset(self):
         with self.lock:
+            self.key_rules = dict()
             self.at_part_upload = None
             self.at_object_upload = None
             self.fake_put_when_length_bigger = None
@@ -490,6 +605,7 @@ class _ServerRuntime:
             self.fake_multipart_upload = None
             self.at_create_multi_part_upload = None
             self.at_listing = None
+            self.at_object_get = None
 
 
 _runtime = _ServerRuntime()
@@ -685,6 +801,58 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
             self.log_message("set at_listing %s", _runtime.at_listing)
             return self._ok()
 
+        if path[1] == "at_object_get":
+            params = urllib.parse.parse_qs(parts.query, keep_blank_values=False)
+            _runtime.at_object_get = _ServerRuntime.CountAfter.from_cgi_params(
+                _runtime.lock, params
+            )
+            self.log_message("set at_object_get %s", _runtime.at_object_get)
+            return self._ok()
+
+        if path[1] == "key_rule":
+            params = urllib.parse.parse_qs(parts.query, keep_blank_values=False)
+            rule = _ServerRuntime.KeyRule(
+                _runtime.lock,
+                params["prefix"][0],
+                params.get("target", ["put"])[0],
+                _ServerRuntime.CountAfter.from_cgi_params(_runtime.lock, params),
+                params.get("contains", [None])[0],
+                params.get("excludes", [None])[0],
+            )
+            with _runtime.lock:
+                _runtime.key_rules[params["name"][0]] = rule
+            self.log_message(
+                "set key_rule %s %s %s", params["name"][0], rule.target, rule.prefix
+            )
+            return self._ok()
+
+        if path[1] == "key_rule_remove":
+            params = urllib.parse.parse_qs(parts.query, keep_blank_values=False)
+            with _runtime.lock:
+                rule = _runtime.key_rules.get(params["name"][0])
+            if rule is not None:
+                with rule.lock:
+                    rule.active = False
+            self.log_message("remove key_rule %s", params["name"][0])
+            return self._ok()
+
+        if path[1] == "key_rule_stats":
+            params = urllib.parse.parse_qs(parts.query, keep_blank_values=False)
+            with _runtime.lock:
+                rule = _runtime.key_rules.get(params["name"][0])
+            stats = (
+                rule.stats()
+                if rule is not None
+                else {"seen": 0, "hits": 0, "max_hits_per_url": 0, "retried_urls": 0}
+            )
+            data = json.dumps(stats)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(bytes(data, "UTF-8"))
+            return
+
         if path[1] == "reset":
             _runtime.reset()
             self.log_message("reset")
@@ -707,6 +875,11 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
             if _runtime.at_listing.has_effect():
                 return _runtime.at_listing.inject_error(self)
 
+        if not is_listing and _runtime.at_object_get is not None:
+            if _runtime.at_object_get.has_effect():
+                self.log_message("get at_object_get %s", _runtime.at_object_get)
+                return _runtime.at_object_get.inject_error(self)
+
         if not is_listing and _runtime.slow_get is not None:
             timeout = _runtime.slow_get.get_timeout()
             if timeout is not None:
@@ -728,6 +901,11 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
         parts = urllib.parse.urlsplit(self.path)
         params = urllib.parse.parse_qs(parts.query, keep_blank_values=False)
         upload_id = params.get("uploadId", [None])[0]
+
+        if _runtime.inject_by_key_rules(
+            self, "object" if upload_id is None else "part", self.path
+        ):
+            return
 
         if upload_id is not None:
             if _runtime.at_part_upload is not None:
@@ -771,6 +949,11 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         parts = urllib.parse.urlsplit(self.path)
         params = urllib.parse.parse_qs(parts.query, keep_blank_values=True)
+        if "delete" in params and _runtime.inject_by_key_rules(
+            self, "delete_objects", self.path
+        ):
+            return
+
         uploads = params.get("uploads", [None])[0]
         if uploads is not None:
             if _runtime.at_create_multi_part_upload is not None:
@@ -797,6 +980,8 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
         self.redirect()
 
     def do_DELETE(self):
+        if _runtime.inject_by_key_rules(self, "delete", self.path):
+            return
         self.redirect()
 
 

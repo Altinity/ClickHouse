@@ -1,3 +1,4 @@
+#include <filesystem>
 #include <limits>
 #include <optional>
 #include <string>
@@ -8,6 +9,7 @@
 #include <Disks/DiskObjectStorage/ObjectStorages/StoredObject.h>
 #include <Formats/FormatFactory.h>
 #include <Databases/DataLake/Common.h>
+#include <Databases/DataLake/ICatalog.h>
 #include <Formats/FormatParserSharedResources.h>
 #include <IO/CompressionMethod.h>
 #include <Interpreters/FileCache/FileSegment.h>
@@ -249,6 +251,9 @@ static Plan getPlan(
     plan.initial_metadata_object = initial_metadata_object;
     plan.initial_metadata_path = metadata_file_path;
 
+    /// Register the metadata.json schemas before the manifest headers carry copies of them without the type annotations.
+    addIcebergTableSchemasFromMetadata(initial_metadata_object, *persistent_table_components.schema_processor, context);
+
     std::vector<ProcessedManifestFileEntryPtr> all_positional_delete_files;
     std::unordered_map<Iceberg::IcebergPathFromMetadata, std::shared_ptr<ManifestFilePlan>> manifest_files;
     std::unordered_set<Iceberg::IcebergPathFromMetadata> referenced_file_paths;
@@ -402,7 +407,12 @@ static void writeDataFiles(
 
         ObjectStoragePtr storage_to_use = data_file->data_object_info->getResolvedStorage(object_storage);
         RelativePathWithMetadata relative_path(data_file->data_object_info->getPath());
-        auto read_buffer = createReadBuffer(relative_path, storage_to_use, context, getLogger("IcebergCompaction"));
+        /// A data file may be Parquet/ORC/Avro; only the ones that will actually seek to a footer at
+        /// the tail should skip the generic from-start prefetch.
+        auto read_settings = context->getReadSettings();
+        read_settings.remote_fs_settings.random_access = FormatFactory::instance().checkIfFormatIsRandomAccessInput(
+            data_file->data_object_info->getFileFormat().value_or(write_format), context);
+        auto read_buffer = createReadBuffer(relative_path, storage_to_use, context, getLogger("IcebergCompaction"), read_settings);
 
         const Settings & settings = context->getSettingsRef();
         auto parser_shared_resources = std::make_shared<FormatParserSharedResources>(
@@ -484,6 +494,7 @@ static bool writeConsolidatedManifestFile(
     const DataLakeStorageSettings & data_lake_settings,
     std::shared_ptr<DataLake::ICatalog> catalog,
     const StorageID & table_id,
+    const String & raw_catalog_metadata_location,
     ExternalStorageCache & external_storages)
 {
     auto log = getLogger("IcebergManifestConsolidation");
@@ -543,6 +554,10 @@ static bool writeConsolidatedManifestFile(
             "Iceberg metadata does not contain a schema entry matching current-schema-id {}",
             current_schema_id);
 
+    /// Register the metadata.json schemas before the manifest headers carry copies of them without the type annotations,
+    /// and so that the partition spec resolution below can query any of them by id.
+    addIcebergTableSchemasFromMetadata(metadata_object, *persistent_table_components.schema_processor, context);
+
     auto partitions_specs = metadata_object->getArray(f_partition_specs);
 
     /// After partition evolution each manifest must be rewritten under the spec its source files used; resolve and cache spec info per spec-id.
@@ -588,10 +603,7 @@ static bool writeConsolidatedManifestFile(
             source_ids.push_back(spec_field->getValue<Int32>(Iceberg::f_source_id));
         }
 
-        /// Derive partition value types from a schema that defines every source column the spec references, preferring the current schema then any historical one; register all schemas first so they can be queried by id.
-        for (UInt32 i = 0; i < schemas->size(); ++i)
-            persistent_table_components.schema_processor->addIcebergTableSchema(schemas->getObject(i), context);
-
+        /// Derive partition value types from a schema that defines every source column the spec references, preferring the current schema then any historical one.
         auto build_sample_block = [&](Int32 schema_id) -> std::optional<Block>
         {
             auto fields_characteristics
@@ -816,9 +828,21 @@ static bool writeConsolidatedManifestFile(
     /// Parallel to consolidated_manifest_paths: each manifest's partition fields (value + type), used to recompute the manifest-list `partitions` summary.
     std::vector<std::vector<std::pair<Field, DataTypePtr>>> entry_partition_summaries;
 
+    /// Whether the new snapshot may be visible to readers: through the metadata file and version hint
+    /// in storage, or through the catalog pointer. From then on the new manifests and manifest list may be
+    /// referenced by the current snapshot, so they must never be deleted: an orphaned file is harmless,
+    /// a deleted live one makes the table unreadable.
+    bool published = false;
+
     /// Cleanup for both commit conflict and exceptions; paths are tracked before writeObject so partially-created objects are removed (removeObjectIfExists tolerates missing objects).
     auto cleanup = [&]()
     {
+        if (published)
+        {
+            LOG_INFO(log, "Not removing the new manifest files: the new snapshot may already be visible");
+            return;
+        }
+
         for (const auto & mp : consolidated_manifest_paths)
         {
             try
@@ -991,15 +1015,30 @@ static bool writeConsolidatedManifestFile(
                 return false;
             }
 
+            /// From here on the new snapshot may be live: through the metadata file and version hint in storage,
+            /// or through a catalog request that may have landed even if it is reported as failed.
+            published = true;
+
             /// Advance the catalog pointer to the new metadata so catalog-based readers see the compacted snapshot.
+            /// `updateMetadataIfCurrent` applies the update only if the catalog still points at the base:
+            /// REST through the update requirements, Glue by comparing the location and sending `UpdateTable`
+            /// with the `VersionId` of that same read.
             if (catalog)
             {
                 auto catalog_filename = path_resolver.resolveForCatalog(generated_metadata_info.path);
                 const auto & [namespace_name, table_name] = DataLake::parseTableName(table_id.getTableName());
-                if (!catalog->updateMetadata(namespace_name, table_name, catalog_filename, new_snapshot.snapshot, context->getForwardedAuthToken()))
+                if (!catalog->updateMetadataIfCurrent(
+                        namespace_name, table_name, catalog_filename, new_snapshot.snapshot, raw_catalog_metadata_location,
+                        context->getForwardedAuthToken()))
                 {
-                    LOG_INFO(log, "Metadata commit conflict detected via catalog, cleaning up temporary files");
-                    cleanup();
+                    /// A catalog reports both a lost race and a request whose outcome is unknown (a timeout or
+                    /// a 5xx response) as a rejection, so the snapshot may still be live: the files stay.
+                    /// The retry reads the current metadata from the catalog: if this commit landed, there is
+                    /// nothing left to compact, otherwise it compacts again on top of the current snapshot.
+                    LOG_WARNING(
+                        log,
+                        "Catalog did not accept manifest compaction snapshot {}; files written by this attempt were left in place",
+                        new_snapshot.snapshot->getValue<Int64>(Iceberg::f_metadata_snapshot_id));
                     return false;
                 }
             }
@@ -1518,26 +1557,12 @@ void compactIcebergManifests(
         if (attempt > 0)
             LOG_INFO(log, "Retrying manifest compaction (attempt {}/{})", attempt + 1, MAX_COMPACTION_RETRIES);
 
-        const auto [metadata_version, metadata_file_path, _] = getLatestOrExplicitMetadataFileAndVersion(
-            object_storage_,
-            persistent_table_components.table_path,
-            data_lake_settings,
-            persistent_table_components.metadata_cache,
-            context_,
-            log.get(),
-            persistent_table_components.table_uuid,
-            persistent_table_components.metadata_compression_method,
-            /* force_fetch_latest_metadata */ true,
-            /* ignore_explicit_metadata_file_path */ true);
-
-        auto metadata_object = deepCopy(getMetadataJSONObject(
-            metadata_file_path,
-            object_storage_,
-            persistent_table_components.metadata_cache,
-            context_,
-            log,
-            persistent_table_components.metadata_compression_method,
-            persistent_table_components.table_uuid));
+        /// With a catalog, the catalog names the current metadata file. Listing the storage instead may pick the
+        /// metadata of another table that shares the location, or miss a commit that is visible only in the catalog.
+        /// The new version is above every file in the directory, so a file left by an attempt whose catalog
+        /// update was rejected does not make every later attempt collide with it.
+        const auto [metadata_version, metadata_object, catalog_metadata_location, raw_catalog_metadata_location, metadata_file_path]
+            = readLatestMetadata(persistent_table_components, object_storage_, data_lake_settings, context_, catalog, table_id, log);
 
         /// Validate the format version on the freshly-fetched metadata (before the threshold early-return), since the table may have been upgraded to v3 by another writer after this table object was created.
         const Int32 format_version = metadata_object->getValue<Int32>(Iceberg::f_format_version);
@@ -1573,6 +1598,7 @@ void compactIcebergManifests(
                 data_lake_settings,
                 catalog,
                 table_id,
+                raw_catalog_metadata_location,
                 external_storages))
         {
             // Invalidate metadata cache so the next reader picks up the new state

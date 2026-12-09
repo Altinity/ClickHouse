@@ -992,6 +992,232 @@ def test_optimize_manifest_with_catalog(started_cluster):
     assert rows_after == rows_before
 
 
+def _split_object_path(path):
+    """Split `s3://bucket/key` or `http://host:port/bucket/key` into (bucket, key)."""
+    if path.startswith("s3://"):
+        return path[len("s3://"):].split("/", 1)
+    match = re.match(r"^https?://[^/]+/([^/]+)/(.+)$", path)
+    assert match, f"unexpected object path {path}"
+    return match.group(1), match.group(2)
+
+
+def _read_avro_records(minio_client, path):
+    # pyiceberg rejects the manifest lists written by ClickHouse (no field-ids), so read them directly.
+    import avro.datafile
+    import avro.io
+
+    bucket, key = _split_object_path(path)
+    data = minio_client.get_object(bucket, key).read()
+    with avro.datafile.DataFileReader(io.BytesIO(data), avro.io.DatumReader()) as reader:
+        return list(reader)
+
+
+def _create_table_for_manifest_compaction(
+    started_cluster, node, test_ref, num_inserts=5, table_suffix="table", location=None
+):
+    table_name = f"{test_ref}_{table_suffix}"
+    root_namespace = f"{test_ref}_namespace"
+
+    catalog = load_catalog_impl(started_cluster)
+    if (root_namespace,) not in catalog.list_namespaces():
+        catalog.create_namespace(root_namespace)
+    # Unpartitioned table, so every per-insert data manifest can consolidate into a single one.
+    # Own location by default: `create_table` puts every table at the same location, so files of other tests
+    # would be mixed with the files of this table.
+    catalog.create_table(
+        identifier=f"{root_namespace}.{table_name}",
+        schema=DEFAULT_SCHEMA,
+        location=location or f"s3://warehouse-rest/{table_name}",
+        partition_spec=PartitionSpec(),
+        sort_order=DEFAULT_SORT_ORDER,
+    )
+    create_clickhouse_iceberg_database(started_cluster, node, CATALOG_NAME)
+
+    table_ref = f"{CATALOG_NAME}.`{root_namespace}.{table_name}`"
+    for i in range(num_inserts):
+        node.query(
+            f"INSERT INTO {table_ref} VALUES (NULL, 'sym{i}', {100 + i}, {200 + i}, tuple('bot'));",
+            settings={"allow_insert_into_iceberg": 1, "write_full_path_in_iceberg_metadata": 1},
+        )
+    return catalog, f"{root_namespace}.{table_name}", table_ref
+
+
+def _optimize_manifest_with_failpoint(node, table_ref, failpoint):
+    node.query(f"SYSTEM ENABLE FAILPOINT {failpoint}")
+    try:
+        node.query(
+            f"OPTIMIZE TABLE {table_ref} MANIFEST",
+            settings={
+                "allow_experimental_iceberg_compaction": 1,
+                "iceberg_manifest_min_count_to_compact": 2,
+                "allow_insert_into_iceberg": 1,
+                "write_full_path_in_iceberg_metadata": 1,
+            },
+        )
+    finally:
+        node.query(f"SYSTEM DISABLE FAILPOINT {failpoint}")
+
+
+def _check_current_snapshot_files_exist(started_cluster, catalog, table_identifier, num_inserts):
+    """Every manifest and the manifest list named by the current snapshot must still exist."""
+    minio_client = started_cluster.minio_client
+    metadata = catalog.load_table(table_identifier).metadata
+    manifest_list = metadata.snapshot_by_id(metadata.current_snapshot_id).manifest_list
+    manifests = [record["manifest_path"] for record in _read_avro_records(minio_client, manifest_list)]
+    assert 0 < len(manifests) < num_inserts, f"expected consolidated manifests, got {manifests}"
+    for manifest in manifests:
+        minio_client.stat_object(*_split_object_path(manifest))
+
+
+def test_optimize_manifest_commit_state_unknown(started_cluster):
+    """`OPTIMIZE TABLE ... MANIFEST` must not delete the files of a snapshot the catalog has applied.
+
+    The failpoint makes the REST catalog apply the update and then report a retryable failure
+    (commit state unknown, e.g. a proxy turning the response into a 5xx). The compaction must
+    notice that its snapshot is current instead of removing the manifests it names.
+    https://github.com/Altinity/ClickHouse/issues/2416
+    """
+    node = started_cluster.instances["node1"]
+    num_inserts = 5
+    catalog, table_identifier, table_ref = _create_table_for_manifest_compaction(
+        started_cluster, node, f"test_optimize_manifest_unknown_{uuid.uuid4()}", num_inserts
+    )
+
+    metadata_before = catalog.load_table(table_identifier).metadata
+    rows_before = node.query(f"SELECT symbol, bid, ask FROM {table_ref} ORDER BY ALL")
+
+    _optimize_manifest_with_failpoint(node, table_ref, "iceberg_catalog_update_metadata_reported_as_failed")
+
+    metadata_after = catalog.load_table(table_identifier).metadata
+    assert metadata_after.current_snapshot_id != metadata_before.current_snapshot_id
+    # The applied commit is detected, so there is no second `replace` snapshot from a retry.
+    assert len(metadata_after.snapshots) == len(metadata_before.snapshots) + 1
+
+    _check_current_snapshot_files_exist(started_cluster, catalog, table_identifier, num_inserts)
+
+    node.query("SYSTEM DROP ICEBERG METADATA CACHE")
+    assert node.query(f"SELECT symbol, bid, ask FROM {table_ref} ORDER BY ALL") == rows_before
+
+
+def test_optimize_manifest_catalog_rejection_retries(started_cluster):
+    """When the catalog rejects the update without applying it, the compaction retries and commits once.
+
+    A rejection may also mean an unknown outcome, so the files of the rejected attempt are left in place.
+    https://github.com/Altinity/ClickHouse/issues/2416
+    """
+    node = started_cluster.instances["node1"]
+    num_inserts = 5
+    catalog, table_identifier, table_ref = _create_table_for_manifest_compaction(
+        started_cluster, node, f"test_optimize_manifest_rejection_{uuid.uuid4()}", num_inserts
+    )
+
+    metadata_before = catalog.load_table(table_identifier).metadata
+    rows_before = node.query(f"SELECT symbol, bid, ask FROM {table_ref} ORDER BY ALL")
+
+    _optimize_manifest_with_failpoint(node, table_ref, "iceberg_catalog_update_metadata_fail")
+
+    metadata_after = catalog.load_table(table_identifier).metadata
+    assert metadata_after.current_snapshot_id != metadata_before.current_snapshot_id
+    assert len(metadata_after.snapshots) == len(metadata_before.snapshots) + 1
+
+    _check_current_snapshot_files_exist(started_cluster, catalog, table_identifier, num_inserts)
+
+    node.query("SYSTEM DROP ICEBERG METADATA CACHE")
+    assert node.query(f"SELECT symbol, bid, ask FROM {table_ref} ORDER BY ALL") == rows_before
+
+
+def test_optimize_manifest_catalog_throws_after_apply(started_cluster):
+    """`OPTIMIZE TABLE ... MANIFEST` must not delete the files of a snapshot the catalog applied before an error.
+
+    The failpoint makes the REST catalog apply the update and then throw, as for a lost response.
+    https://github.com/Altinity/ClickHouse/issues/2416
+    """
+    node = started_cluster.instances["node1"]
+    num_inserts = 5
+    catalog, table_identifier, table_ref = _create_table_for_manifest_compaction(
+        started_cluster, node, f"test_optimize_manifest_throw_{uuid.uuid4()}", num_inserts
+    )
+
+    metadata_before = catalog.load_table(table_identifier).metadata
+    rows_before = node.query(f"SELECT symbol, bid, ask FROM {table_ref} ORDER BY ALL")
+
+    failpoint = "iceberg_catalog_update_metadata_throw_after_apply"
+    node.query(f"SYSTEM ENABLE FAILPOINT {failpoint}")
+    try:
+        error = node.query_and_get_error(
+            f"OPTIMIZE TABLE {table_ref} MANIFEST",
+            settings={
+                "allow_experimental_iceberg_compaction": 1,
+                "iceberg_manifest_min_count_to_compact": 2,
+                "allow_insert_into_iceberg": 1,
+                "write_full_path_in_iceberg_metadata": 1,
+            },
+        )
+    finally:
+        node.query(f"SYSTEM DISABLE FAILPOINT {failpoint}")
+    assert "Injected failure after the catalog applied the update" in error, error
+
+    metadata_after = catalog.load_table(table_identifier).metadata
+    assert metadata_after.current_snapshot_id != metadata_before.current_snapshot_id
+    assert len(metadata_after.snapshots) == len(metadata_before.snapshots) + 1
+
+    _check_current_snapshot_files_exist(started_cluster, catalog, table_identifier, num_inserts)
+
+    node.query("SYSTEM DROP ICEBERG METADATA CACHE")
+    assert node.query(f"SELECT symbol, bid, ask FROM {table_ref} ORDER BY ALL") == rows_before
+
+
+def test_optimize_manifest_uses_catalog_metadata(started_cluster):
+    """`OPTIMIZE TABLE ... MANIFEST` must compact the metadata the catalog names for the table.
+
+    Two tables share one location. The other table has more metadata versions, so the latest metadata file
+    found by listing the storage belongs to it. Compacting the first table must not pick that file.
+    https://github.com/Altinity/ClickHouse/issues/2416
+    """
+    node = started_cluster.instances["node1"]
+    test_ref = f"test_optimize_manifest_shared_location_{uuid.uuid4()}"
+    location = f"s3://warehouse-rest/{test_ref}"
+    num_inserts = 5
+    catalog, table_identifier, table_ref = _create_table_for_manifest_compaction(
+        started_cluster, node, test_ref, num_inserts, table_suffix="table", location=location
+    )
+    _, other_identifier, other_ref = _create_table_for_manifest_compaction(
+        started_cluster, node, test_ref, num_inserts + 3, table_suffix="other", location=location
+    )
+
+    metadata_before = catalog.load_table(table_identifier).metadata
+    other_metadata_before = catalog.load_table(other_identifier).metadata
+    rows_before = node.query(f"SELECT symbol, bid, ask FROM {table_ref} ORDER BY ALL")
+    other_rows_before = node.query(f"SELECT symbol, bid, ask FROM {other_ref} ORDER BY ALL")
+
+    node.query(
+        f"OPTIMIZE TABLE {table_ref} MANIFEST",
+        settings={
+            "allow_experimental_iceberg_compaction": 1,
+            "iceberg_manifest_min_count_to_compact": 2,
+            "allow_insert_into_iceberg": 1,
+            "write_full_path_in_iceberg_metadata": 1,
+        },
+    )
+
+    metadata_after = catalog.load_table(table_identifier).metadata
+    assert metadata_after.current_snapshot_id != metadata_before.current_snapshot_id
+    assert len(metadata_after.snapshots) == len(metadata_before.snapshots) + 1
+    # The new snapshot must descend from this table's own history, not from the other table's.
+    assert (
+        metadata_after.snapshot_by_id(metadata_after.current_snapshot_id).parent_snapshot_id
+        == metadata_before.current_snapshot_id
+    )
+    _check_current_snapshot_files_exist(started_cluster, catalog, table_identifier, num_inserts)
+
+    other_metadata_after = catalog.load_table(other_identifier).metadata
+    assert other_metadata_after.current_snapshot_id == other_metadata_before.current_snapshot_id
+
+    node.query("SYSTEM DROP ICEBERG METADATA CACHE")
+    assert node.query(f"SELECT symbol, bid, ask FROM {table_ref} ORDER BY ALL") == rows_before
+    assert node.query(f"SELECT symbol, bid, ask FROM {other_ref} ORDER BY ALL") == other_rows_before
+
+
 @pytest.mark.parametrize(
     "fields_to_remove",
     [
@@ -2606,7 +2832,7 @@ def test_create_table_as_rejects_source_storage_clauses(
     )
     primary_key = "PRIMARY KEY id" if source_property == "primary_key" else ""
     node.query(
-        f"CREATE TABLE default.{src_table} (id UInt64, name String{index}) "
+        f"CREATE TABLE default.{src_table} (id Int64, name String{index}) "
         f"ENGINE = MergeTree {primary_key} ORDER BY (id, name)"
     )
     engine = (
@@ -3028,7 +3254,7 @@ def test_show_create_table_round_trip_partition_and_sort_order(started_cluster):
     target_table = f"{CATALOG_NAME}.`{namespace}.{target_table_name}`"
     node.query(
         f"""
-        CREATE TABLE {source_table} (id UInt64, dt Date, name String)
+        CREATE TABLE {source_table} (id Int64, dt Date, name String)
         PARTITION BY (toYearNumSinceEpoch(dt), icebergBucket(8, id))
         ORDER BY (id, name DESC)
         """,
@@ -4485,7 +4711,7 @@ def test_catalog_commit_conflict_reaches_caller_at_once(started_cluster):
 
     create_clickhouse_iceberg_database(started_cluster, node, CATALOG_NAME)
     create_clickhouse_iceberg_table(
-        started_cluster, node, root_namespace, table_name, "(x UInt64)"
+        started_cluster, node, root_namespace, table_name, "(x Int64)"
     )
 
     # Every sink reads the branch tip in its constructor, and all `max_insert_threads` sinks are
@@ -4745,3 +4971,67 @@ def test_datalake_catalog_wrapper_object_storage_cluster(started_cluster, engine
             node2.query(f"DROP DATABASE IF EXISTS {catalog_db}")
         if cluster_mode == "database":
             node.query(f"DROP DATABASE IF EXISTS {cluster_catalog_name}")
+
+
+def test_clickhouse_type_annotation_survives_catalog(started_cluster):
+    node = started_cluster.instances["node1"]
+    ns, tbl = f"ann_{uuid.uuid4().hex}", "t"
+    create_clickhouse_iceberg_database(started_cluster, node, CATALOG_NAME)
+    node.query(
+        f"""
+CREATE TABLE {CATALOG_NAME}.`{ns}.{tbl}` (id Int64, s SimpleAggregateFunction(sum, Int64))
+ENGINE = IcebergS3('http://minio1:9001/warehouse-rest/{ns}/', '{minio_access_key}', '{minio_secret_key}')
+    """,
+        settings={
+            "allow_experimental_database_iceberg": 1,
+            "write_full_path_in_iceberg_metadata": 1,
+        },
+    )
+    catalog = load_catalog_impl(started_cluster)
+
+    def metadata():
+        loc = catalog.load_table(f"{ns}.{tbl}").metadata_location
+        bucket, key = loc[len("s3://"):].split("/", 1)
+        return json.loads(get_file_contents(started_cluster.minio_client, bucket, key))
+
+    def annotations(schema_id=None):
+        # The `clickhouse.type.<field-id>.<schema-id>` entry with the greatest schema id not above `schema_id` is in effect.
+        # A field without an entry is `None`, and an empty entry records that the field has no ClickHouse type any more.
+        meta = metadata()
+        if schema_id is None:
+            schema_id = meta["current-schema-id"]
+        schema = next(s for s in meta["schemas"] if s["schema-id"] == schema_id)
+        entries = {}
+        for key, value in meta.get("properties", {}).items():
+            parts = key.split(".")
+            if len(parts) == 4 and parts[:2] == ["clickhouse", "type"] and parts[2].isdigit() and parts[3].isdigit():
+                field_id, entry_schema_id = int(parts[2]), int(parts[3])
+                if entry_schema_id <= schema_id and entry_schema_id >= entries.get(field_id, (-1, None))[0]:
+                    entries[field_id] = (entry_schema_id, value)
+        return {f["name"]: entries.get(f["id"], (None, None))[1] for f in schema["fields"]}
+
+    # 1. Survives CREATE through the REST catalog?
+    assert annotations()["s"] == "SimpleAggregateFunction(sum, Int64)"
+    # 2. Survives a commit by another engine?
+    arrow_schema = pa.schema([pa.field("id", pa.int64(), nullable=False),
+                              pa.field("s", pa.int64(), nullable=False)])
+    catalog.load_table(f"{ns}.{tbl}").append(
+        pa.Table.from_pylist([{"id": 1, "s": 2}], schema=arrow_schema))
+    assert annotations()["s"] == "SimpleAggregateFunction(sum, Int64)"
+    # 3. ClickHouse still sees the type. A catalog table applies it with the query's setting.
+    states = {"allow_aggregate_function_states_in_open_formats": 1}
+    assert "SimpleAggregateFunction" in node.query(f"DESCRIBE {CATALOG_NAME}.`{ns}.{tbl}`", settings=states)
+    # 4. ALTER through the catalog records the annotation and clears it
+    alter_settings = {"allow_insert_into_iceberg": 1, **states}
+    node.query(
+        f"ALTER TABLE {CATALOG_NAME}.`{ns}.{tbl}` ADD COLUMN m SimpleAggregateFunction(max, Nullable(Int64))",
+        settings=alter_settings)
+    assert annotations()["m"] == "SimpleAggregateFunction(max, Nullable(Int64))"
+    schema_id_before_modify = metadata()["current-schema-id"]
+    node.query(f"ALTER TABLE {CATALOG_NAME}.`{ns}.{tbl}` MODIFY COLUMN s Int64", settings=alter_settings)
+    # Only the annotation changes, so the catalog keeps the current schema.
+    assert metadata()["current-schema-id"] == schema_id_before_modify
+    assert annotations() == {"id": None, "s": "", "m": "SimpleAggregateFunction(max, Nullable(Int64))"}
+    # The schema the first rows were written with keeps its annotation.
+    assert annotations(0) == {"id": None, "s": "SimpleAggregateFunction(sum, Int64)"}
+    assert node.query(f"SELECT id, s, toTypeName(s) FROM {CATALOG_NAME}.`{ns}.{tbl}`") == "1\t2\tInt64\n"

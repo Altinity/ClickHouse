@@ -16,6 +16,24 @@
 #include <Poco/JSON/Parser.h>
 
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
+#include <DataTypes/IDataType_fwd.h>
+
+namespace DB::Iceberg
+{
+
+/// Maps a ClickHouse type to an Iceberg JSON type. `timestamp_ns` / `timestamptz_ns`
+/// require `format_version` >= 3; lower versions throw instead of writing v3 types
+/// into v1/v2 metadata.
+std::pair<Poco::Dynamic::Var, bool> getIcebergType(DataTypePtr type, Int32 & iter, UInt64 format_version);
+
+/// Whether two Iceberg type descriptors denote the same type, ignoring the ids of nested fields.
+bool icebergTypesEqualIgnoringIds(Poco::Dynamic::Var old_type, Poco::Dynamic::Var new_type);
+
+/// Whether a ClickHouse type annotation of type `annotated_type` is valid for a field of Iceberg type `iceberg_type`:
+/// ClickHouse writes that Iceberg type for it.
+bool clickHouseTypeAnnotationFitsField(const DataTypePtr & annotated_type, const Poco::Dynamic::Var & iceberg_type, bool required);
+
+}
 
 #if USE_AVRO
 
@@ -126,14 +144,24 @@ Poco::JSON::Object::Ptr parseMetadataJSONString(const String & metadata_json_str
 Poco::JSON::Object::Ptr deepCopy(const Poco::JSON::Object::Ptr & object);
 
 
-/// Maps a ClickHouse type to an Iceberg JSON type. `timestamp_ns` / `timestamptz_ns`
-/// require `format_version` >= 3; lower versions throw instead of writing v3 types
-/// into v1/v2 metadata.
-std::pair<Poco::Dynamic::Var, bool> getIcebergType(DataTypePtr type, Int32 & iter, UInt64 format_version);
-
 /// Throws if `type` contains `Nothing` at any depth (the Iceberg `unknown` type) and
 /// `format_version` is below 3, the first format version that defines `unknown`.
 void checkUnknownTypeAllowed(const String & column_name, const DataTypePtr & type, Int64 format_version);
+
+/// Table property `clickhouse.type.<field-id>.<schema-id>` records a type Iceberg cannot express for the field,
+/// effective from that schema id until the next property of the field. An empty value records no type.
+String getClickHouseTypePropertyKey(Int32 field_id, Int32 schema_id);
+
+/// The annotations in effect for schema `schema_id`: per field, the property with the greatest schema id not above it.
+ClickHouseTypeAnnotations getClickHouseTypeAnnotations(const Poco::JSON::Object::Ptr & metadata_object, Int32 schema_id);
+
+/// Records `annotation` (empty for none) for `field_id` from schema `schema_id` on. The property is removed
+/// when the field inherits the same annotation from a lower schema id.
+void setClickHouseTypeAnnotation(Poco::JSON::Object::Ptr metadata_object, Int32 field_id, Int32 schema_id, const String & annotation);
+
+/// Registers every schema of the table metadata with the ClickHouse type annotations in effect for it.
+void addIcebergTableSchemasFromMetadata(
+    const Poco::JSON::Object::Ptr & metadata_object, IcebergSchemaProcessor & schema_processor, ContextPtr context);
 
 Poco::Dynamic::Var getAvroType(DataTypePtr type, Int32 field_id);
 Poco::Dynamic::Var getAvroLogicalType(DataTypePtr type);
@@ -155,6 +183,10 @@ std::pair<Poco::JSON::Object::Ptr, String> createEmptyMetadataFile(
     ContextPtr context,
     UInt64 format_version = 2,
     bool is_catalog_table = false);
+
+/// The table's `allow_aggregate_function_states_in_open_formats`. A table function or a `DataLakeCatalog` table has none
+/// and takes the query's (`context`).
+bool getTableAllowAggregateFunctionStates(const DataLakeStorageSettings & data_lake_settings, const ContextPtr & context);
 
 MetadataFileWithInfo getLatestOrExplicitMetadataFileAndVersion(
     const ObjectStoragePtr & object_storage,
@@ -185,6 +217,35 @@ MetadataFileWithInfo getLatestMetadataFileAndVersionWithCatalog(
 /// regardless of the version hint, the metadata cache, and which file is current.
 /// Returns `std::nullopt` if the directory has no metadata files.
 std::optional<Int32> getMaxMetadataFileVersionInDirectory(const ObjectStoragePtr & object_storage, const String & table_path);
+
+/// The current metadata a writer builds its commit on.
+struct LatestMetadata
+{
+    /// The new metadata file gets version `version + 1`.
+    Int32 version;
+    Poco::JSON::Object::Ptr object;
+    /// The catalog's metadata location the commit is based on; empty without a catalog.
+    String catalog_metadata_location;
+    /// The same location exactly as the catalog reports it, which is what `updateMetadataIfCurrent` compares.
+    String raw_catalog_metadata_location;
+    /// The storage path of the metadata file `object` was read from.
+    String path;
+};
+
+/// The storage-relative metadata location the catalog currently names for the table.
+String getCatalogMetadataLocation(const DataLake::ICatalog & catalog, const StorageID & storage_id, ContextPtr context);
+
+/// With a catalog, reads the metadata the catalog names, and picks a version above every metadata file in the
+/// directory, so the new file never reuses the name of a file left by a commit that failed to update the catalog.
+/// Without a catalog, reads the latest metadata in storage.
+LatestMetadata readLatestMetadata(
+    const PersistentTableComponents & persistent_table_components,
+    ObjectStoragePtr object_storage,
+    const DataLakeStorageSettings & data_lake_settings,
+    ContextPtr context,
+    const std::shared_ptr<DataLake::ICatalog> & catalog,
+    const StorageID & storage_id,
+    LoggerPtr log);
 
 std::pair<Poco::JSON::Object::Ptr, Int32> parseTableSchemaV1Method(const Poco::JSON::Object::Ptr & metadata_object);
 std::pair<Poco::JSON::Object::Ptr, Int32> parseTableSchemaV2Method(const Poco::JSON::Object::Ptr & metadata_object);

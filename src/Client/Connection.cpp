@@ -37,6 +37,7 @@
 #include <Interpreters/ClientInfo.h>
 #include <Interpreters/OpenTelemetrySpanLog.h>
 #include <Interpreters/ClusterFunctionReadTask.h>
+#include <Interpreters/ProfileEventsExt.h>
 #include <Compression/CompressionFactory.h>
 #include <QueryPipeline/Pipe.h>
 #include <QueryPipeline/QueryPipelineBuilder.h>
@@ -84,10 +85,13 @@ namespace FailPoints
 {
     extern const char receive_timeout_on_table_status_response[];
     extern const char unexpected_packet_in_table_status_response[];
+    extern const char unresponsive_pooled_connection[];
+    extern const char pooled_connection_ping_timeout[];
 }
 
 namespace ErrorCodes
 {
+    extern const int AUTHENTICATION_FAILED;
     extern const int NETWORK_ERROR;
     extern const int SOCKET_TIMEOUT;
     extern const int UNEXPECTED_PACKET_FROM_SERVER;
@@ -752,7 +756,8 @@ void Connection::receiveHello()
         if (server_revision >= DBMS_MIN_REVISION_WITH_SERVER_SETTINGS)
         {
             Settings settings;
-            settings.read(*in, SettingsWriteFormat::STRINGS_WITH_FLAGS);
+            /// A server of another version may send values that this version rejects.
+            settings.read(*in, SettingsWriteFormat::STRINGS_WITH_FLAGS, /* skip_invalid_values= */ true);
             settings_from_server = settings.changes();
         }
 
@@ -913,8 +918,22 @@ void Connection::sendClusterNameAndSalt()
 }
 #endif
 
-bool Connection::ping(const ConnectionTimeouts & timeouts)
+bool Connection::ping(const ConnectionTimeouts & timeouts, bool rethrow_on_timeout)
 {
+    /// For tests: a pooled socket the server has already closed. `disconnect` matches the failure
+    /// path below, so the caller reconnects instead of reusing this socket.
+    fiu_do_on(FailPoints::unresponsive_pooled_connection, {
+        disconnect();
+        return false;
+    });
+
+    /// For tests: a peer that keeps the socket open and sends no `Pong`. The establisher
+    /// reconnects once, and caps that handshake by `sync_request_timeout`.
+    fiu_do_on(FailPoints::pooled_connection_ping_timeout, {
+        disconnect();
+        throw Exception(ErrorCodes::SOCKET_TIMEOUT, "Injected ping timeout");
+    });
+
     try
     {
         TimeoutSetter timeout_setter(*socket, timeouts.sync_request_timeout, true);
@@ -942,6 +961,20 @@ bool Connection::ping(const ConnectionTimeouts & timeouts)
 
         if (pong != Protocol::Server::Pong)
             throwUnexpectedPacket(pong, "Pong", &timeout_setter);
+    }
+    catch (const Exception & e)
+    {
+        /// `Exception` extends `Poco::Exception`, so this arm has to come first. A read or write
+        /// that reaches `sync_request_timeout` is `SOCKET_TIMEOUT`. With `rethrow_on_timeout` that
+        /// timeout is rethrown: the cluster-read caller reconnects once and caps that handshake by
+        /// `sync_request_timeout`. The replica is skipped only if the reconnect fails. Every other
+        /// failure still returns false, and `checkConnected` keeps its old contract.
+        const bool timed_out = rethrow_on_timeout && e.code() == ErrorCodes::SOCKET_TIMEOUT;
+        disconnect();
+        LOG_TRACE(log_wrapper.get(), fmt::runtime(e.displayText()));
+        if (timed_out)
+            throw;
+        return false;
     }
     catch (const Poco::Exception & e)
     {
@@ -1106,6 +1139,20 @@ void Connection::sendQuery(
         if (!completed)
             disconnect();
     });
+
+    /// Over the cluster secret a shard authenticates as `initial_user` without a password, so forward
+    /// only an `initial_user` equal to the authenticated `current_user`. Skip the check when
+    /// `current_user` is empty -- server-internal paths (async `Distributed` insert, buffer flush) have none.
+    if (!cluster_secret.empty() && client_info && !client_info->current_user.empty()
+        && client_info->initial_user != client_info->current_user)
+    {
+        /// A mismatch means a forged SECONDARY_QUERY impersonating another user -- including an empty
+        /// initial_user, which the shard would otherwise run with full access -- so refuse it.
+        throw Exception(ErrorCodes::AUTHENTICATION_FAILED,
+            "Refusing to forward a query over the cluster secret: its initial_user '{}' differs "
+            "from the authenticated user '{}'.",
+            client_info->initial_user, client_info->current_user);
+    }
 
     writeVarUInt(Protocol::Client::Query, *out);
     writeStringBinary(query_id, *out);
@@ -1719,7 +1766,16 @@ Block Connection::receiveDataImpl(NativeReader & reader)
 Block Connection::receiveProfileEvents()
 {
     initBlockProfileEventsInput();
-    return receiveDataImpl(*block_profile_events_in);
+    Block block = receiveDataImpl(*block_profile_events_in);
+
+    /// The servers before this revision report the counters in another form (total values instead of
+    /// increments, in a block of another structure), which nothing reads: what they have sent is skipped.
+    if (server_revision < DBMS_MIN_PROTOCOL_VERSION_WITH_INCREMENTAL_PROFILE_EVENTS)
+        return ProfileEvents::getSampleBlock();
+
+    /// The structure of the block is chosen by the server, and the consumers of the packet rely on it.
+    ProfileEvents::checkBlockStructure(block);
+    return block;
 }
 
 

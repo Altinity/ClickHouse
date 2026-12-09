@@ -34,11 +34,13 @@ namespace Setting
 {
     extern const SettingsBool write_full_path_in_iceberg_metadata;
     extern const SettingsBool allow_experimental_paimon_storage_engine;
+    extern const SettingsBool allow_aggregate_function_states_in_open_formats;
 }
 
 namespace DataLakeStorageSetting
 {
     extern const DataLakeStorageSettingsString disk;
+    extern const DataLakeStorageSettingsBool allow_aggregate_function_states_in_open_formats;
 }
 
 namespace
@@ -79,6 +81,9 @@ createStorageObjectStorage(const StorageFactory::Arguments & args, StorageObject
     {
         format_settings = getFormatSettings(context);
     }
+
+    setTableAllowAggregateFunctionStates(
+        *format_settings, args.storage_def->settings ? &args.storage_def->settings->changes : nullptr, args.getContext());
 
     ASTPtr partition_by;
     if (args.storage_def->partition_by)
@@ -1095,6 +1100,11 @@ void registerStorageObjectStorage(StorageFactory & factory)
     auto storage_settings = std::make_shared<DataLakeStorageSettings>();
     if (storage_def.settings)
         storage_settings->loadFromQuery(*storage_def.settings);
+    /// A table has the value from its own `SETTINGS`, or the server's without one, and never the query's.
+    auto & allow_aggregate_function_states = (*storage_settings)[DataLakeStorageSetting::allow_aggregate_function_states_in_open_formats];
+    if (!allow_aggregate_function_states.changed)
+        allow_aggregate_function_states
+            = Context::getGlobalContextInstance()->getSettingsRef()[Setting::allow_aggregate_function_states_in_open_formats].value;
     return storage_settings;
 }
 
@@ -1257,11 +1267,62 @@ Writes use the inverse mapping: `DateTime64(9)` is stored as `timestamp_ns`, and
 | `map` | `Map` |
 | `struct` | `Tuple` |
 
+### Aggregate function states {#aggregate-function-states}
+
+Iceberg has no aggregate-state type. ClickHouse stores these types as plain Iceberg values and records the
+ClickHouse type in the table property `clickhouse.type.<field-id>.<schema-id>`:
+
+| ClickHouse type | Iceberg type | Stored as |
+|---|---|---|
+| `AggregateFunction(f, T...)` | `binary` | The serialized state, the bytes the `-State` combinator produces |
+| `SimpleAggregateFunction(f, T)` | the type `T` maps to | A plain value of type `T` |
+
+A property applies from schema `<schema-id>` until the next property of the same field; an empty value means no type.
+If another engine later changes the field's type, for example promotes `int` to `long` or makes the field optional,
+the type no longer applies to the new schemas, and the field reads as its Iceberg type. Other query engines ignore
+these properties.
+
+```sql
+CREATE TABLE agg (k UInt32, u AggregateFunction(uniq, UInt64), s SimpleAggregateFunction(sum, UInt64))
+ENGINE = IcebergLocal('/path/to/table/')
+PARTITION BY k
+SETTINGS allow_aggregate_function_states_in_open_formats = 1;
+
+SELECT k, uniqMerge(u), sum(s) FROM agg GROUP BY k;
+```
+
+The recorded types are applied only with
+[`allow_aggregate_function_states_in_open_formats`](/reference/settings/formats/other#allow_aggregate_function_states_in_open_formats),
+disabled by default. The table metadata chooses the deserializer for the stored bytes, so enable the setting only for
+tables from trusted sources. When it is disabled, the `clickhouse.type` properties are not applied, so a
+`SimpleAggregateFunction(f, T)` column reads as `T` and a state column as `String`, the serialized state. Creating or
+adding an `AggregateFunction` column throws `SUPPORT_IS_DISABLED`. `SimpleAggregateFunction` types are recorded either
+way, and `MODIFY COLUMN` to a type without one keeps the recorded type of the column.
+
+A table takes the value from its `SETTINGS` clause, or the server's value (from the server settings profile) without
+one; the query's value does not change it. The query's value applies to table functions such as `icebergS3` and to
+tables of a `DataLakeCatalog` database. On a cluster (`object_storage_cluster`), a table that enables the setting sends
+it to the other nodes, so all of them must know the setting.
+
+`ALTER TABLE ... EXPORT PART` and `ALTER TABLE ... EXPORT PARTITION` move states from an `AggregatingMergeTree` table
+into such a table without finalizing them. The destination table uses its own value. For a table function or a
+`DataLakeCatalog` table the query's value applies, and `EXPORT PARTITION` records it with the task, so every replica that
+executes it uses that value.
+
+```sql
+ALTER TABLE mt EXPORT PART 'all_1_1_0' TO TABLE agg;
+ALTER TABLE rmt EXPORT PARTITION ID '1' TO TABLE agg;
+```
+
+Data files also record the types in their Parquet metadata, see
+[aggregate function states in Parquet](/reference/formats/Parquet/Parquet#aggregate-function-states).
+
 ## Schema and write compatibility limitations {#schema-and-write-compatibility-limitations}
 
 The data type mappings above apply to reads. The following limitations apply when ClickHouse creates or evolves Iceberg schemas and writes data:
 
 - ClickHouse cannot create an Iceberg schema containing `Bool`, `Decimal`, `FixedString`, `Int8`, `UInt8`, `Int16`, or `UInt16`, or add or modify a column to one of these types. The operation fails with an unsupported-type exception. This does not prevent inserting `Bool` or `Decimal` values into existing Iceberg columns.
+- ClickHouse cannot create an Iceberg schema containing `UInt64` either: the widest Iceberg integer type is the signed 64-bit `long`, which cannot represent every `UInt64` value. Use `Int64` or `Decimal(20, 0)`. Creating a table with a `UInt64` column, including a nested one such as `Array(UInt64)`, fails with an exception even if the Iceberg table already exists at the path. A `UInt32` column is widened to Iceberg `long` for the same reason, and is therefore read back as `Int64`.
 - When ClickHouse creates or evolves an Iceberg schema, `DateTime` and `DateTime64` with scale 6 or less map to Iceberg `timestamp`. `DateTime64(9)` maps to `timestamp_ns`, and `DateTime64(9)` with an explicit timezone maps to `timestamptz_ns`, but only when `iceberg_format_version` is 3 or higher. Format versions 1 and 2 reject `DateTime64` scale 9. Microsecond `timestamptz` is still not generated.
 - ClickHouse cannot write to an Iceberg table that uses a `decimal` or `fixed` column as a direct partition field. The operation fails with an unsupported-type exception.
 - For data files containing types whose bounds ClickHouse cannot serialize, including `Bool` and `Decimal`, ClickHouse omits all lower and upper column bounds from the Iceberg manifest entry. Column sizes and null counts are still included, and the data remains correct, but readers cannot use manifest-level min-max pruning for those files.

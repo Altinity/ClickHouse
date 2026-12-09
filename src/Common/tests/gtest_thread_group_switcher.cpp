@@ -130,4 +130,49 @@ TEST(ThreadGroupSwitcher, RestoresBorrowedThreadName)
     t.join();
 }
 
+/// A group without a query context, and a child of it, attach and detach like any other group:
+/// the original group and name come back.
+TEST(ThreadGroupSwitcher, WithoutQueryContextRestoresGroupAndName)
+{
+    std::thread t([&]
+    {
+        ThreadStatus ts;
+        auto context = getContext().context;
+        auto G0 = std::make_shared<ThreadGroup>(context, 0);
+        auto contextless = ThreadGroup::createWithoutQueryContext(context);
+        auto child = ThreadGroup::createForExplainAnalyze(contextless);
+
+        EXPECT_TRUE(G0->with_query_context);
+        EXPECT_FALSE(contextless->with_query_context);
+        EXPECT_FALSE(child->with_query_context);
+        EXPECT_TRUE(ThreadGroup::createForExplainAnalyze(G0)->with_query_context);
+
+        /// Starting detached.
+        for (const auto & group : {contextless, child})
+        {
+            {
+                ThreadGroupSwitcher switcher(group, ThreadName::MERGE_MUTATE);
+                EXPECT_EQ(getCurrentThreadGroup(), group);
+            }
+            EXPECT_EQ(getCurrentThreadGroup(), nullptr);
+        }
+
+        /// Starting attached to G0 and named.
+        setThreadName(ThreadName::TCP_HANDLER);
+        CurrentThread::attachToGroupIfDetached(G0);
+        for (const auto & group : {contextless, child})
+        {
+            {
+                ThreadGroupSwitcher switcher(group, ThreadName::MERGE_MUTATE, /*allow_existing_group*/ true);
+                EXPECT_EQ(getCurrentThreadGroup(), group);
+                EXPECT_EQ(getThreadName(), ThreadName::MERGE_MUTATE);
+            }
+            EXPECT_EQ(getCurrentThreadGroup(), G0);
+            EXPECT_EQ(getThreadName(), ThreadName::TCP_HANDLER);
+        }
+        CurrentThread::detachFromGroupIfNotDetached();
+    });
+    t.join();
+}
+
 } // namespace DB

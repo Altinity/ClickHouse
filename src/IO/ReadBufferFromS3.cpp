@@ -401,6 +401,9 @@ bool ReadBufferFromS3::processException(size_t read_offset, size_t attempt) cons
         bucket, key, version_id.empty() ? "Latest" : version_id, read_offset, attempt, request_settings[S3RequestSetting::max_single_read_retries].value,
         getCurrentExceptionMessage(/* with_stacktrace = */ false));
 
+    /// Throws the cancellation cause, and is a no-op off-query, so an ordinary network error still retries.
+    CurrentThread::checkIfNotCancelled();
+
     /// A cancelled query must not keep retrying a transient read error (the SDK's RetryStrategy applies the same rule).
     if (CurrentThread::isInitialized() && CurrentThread::get().isQueryCanceled())
         return false;

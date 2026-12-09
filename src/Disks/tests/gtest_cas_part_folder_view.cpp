@@ -102,3 +102,21 @@ TEST(CASPartFolderView, ProjectionDirPrefixRecognizer)
     EXPECT_EQ(V::projectionDirPrefix("data.bin"), std::nullopt);
     EXPECT_EQ(V::projectionDirPrefix(""), std::nullopt);
 }
+
+TEST(CASPartFolderView, EstimatedBytesReusesDecodedManifestWeightWhenManifestSizeZero)
+{
+    auto manifest = std::make_shared<Cas::PartManifest>();
+    Cas::ManifestEntry e;
+    e.path = "primary.idx";
+    e.placement = Cas::EntryPlacement::Inline;
+    e.inline_bytes = String(4096, 'x');
+    manifest->entries.push_back(e);
+
+    auto v = std::make_shared<const Cas::PartFolderView>(
+        Cas::PartRefKey{Cas::RootNamespace{"srv/t"}, "part_1"},
+        Cas::ManifestId{Cas::RootNamespace{"srv/t"}, Cas::ManifestRef{1, 2, 3}},
+        /*manifest_size=*/0, manifest);
+
+    EXPECT_EQ(v->estimatedBytes(), Cas::decodedPartManifestWeight(*manifest));
+    EXPECT_GT(v->estimatedBytes(), 4096u);
+}
