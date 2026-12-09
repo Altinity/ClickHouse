@@ -45,6 +45,7 @@ namespace ErrorCodes
 {
     extern const int NOT_IMPLEMENTED;
     extern const int LOGICAL_ERROR;
+    extern const int ACCESS_DENIED;
 }
 
 /// Map a storage engine name to the equivalent table-function name (mirrors
@@ -706,6 +707,26 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
     if (configuration->isDataLakeConfiguration())
     {
         configuration->lazyInitializeIfNeeded(object_storage, ctx.context);
+    }
+    else if (ctx.from_untrusted_client)
+    {
+        /// Do not allow an untrusted client QueryPlan packet to override the object paths
+        /// beyond the URL that was just authorized by `table_function->execute`.
+        const auto & authorized_paths = configuration->getPaths();
+        bool paths_match = serialized_paths.empty()
+            || (serialized_paths.size() == authorized_paths.size()
+                && std::equal(
+                    serialized_paths.begin(),
+                    serialized_paths.end(),
+                    authorized_paths.begin(),
+                    [](const auto & a, const auto & b) { return a.path == b.path; }));
+        bool read_path_matches = serialized_read_path.empty()
+            || serialized_read_path == configuration->getPathForRead().path;
+        if (!paths_match || !read_path_matches)
+            throw Exception(
+                ErrorCodes::ACCESS_DENIED,
+                "Cannot override object storage paths in a client-supplied query plan for step {}",
+                STEP_NAME);
     }
     else
     {
