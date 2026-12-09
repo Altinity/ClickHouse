@@ -46,3 +46,5 @@
 20	1900
 -- 16. StorageS3 preserves original _table virtual column on workers (3 buckets)
 test_s3_table_id	200
+-- 17. s3() with explicit headers(...) (3 buckets)
+200	19900

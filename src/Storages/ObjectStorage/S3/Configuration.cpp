@@ -1254,6 +1254,19 @@ ASTPtr StorageS3Configuration::createArgsWithAccessData() const
         };
         arguments->children.push_back(makeASTOperator("equals", std::move(compression_args)));
     }
+    if (!headers_from_ast.empty())
+    {
+        ASTs header_args;
+        header_args.reserve(headers_from_ast.size());
+        for (const auto & header : headers_from_ast)
+        {
+            header_args.push_back(makeASTOperator(
+                "equals",
+                make_intrusive<ASTLiteral>(header.name),
+                make_intrusive<ASTLiteral>(header.value)));
+        }
+        arguments->children.push_back(makeASTFunction("headers", std::move(header_args)));
+    }
 
     return arguments;
 }
