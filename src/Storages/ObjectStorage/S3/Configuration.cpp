@@ -1271,6 +1271,30 @@ ASTPtr StorageS3Configuration::createArgsWithAccessData() const
         arguments->children.push_back(makeASTFunction("headers", std::move(header_args)));
     }
 
+    const auto & role_arn = s3_settings->auth_settings[S3AuthSetting::role_arn].value;
+    const auto & role_session_name = s3_settings->auth_settings[S3AuthSetting::role_session_name].value;
+    const auto & external_id = s3_settings->auth_settings[S3AuthSetting::external_id].value;
+    if (!role_arn.empty() || !role_session_name.empty() || !external_id.empty())
+    {
+        ASTs extra_creds_args;
+        if (!role_arn.empty())
+            extra_creds_args.push_back(makeASTOperator(
+                "equals",
+                make_intrusive<ASTIdentifier>("role_arn"),
+                make_intrusive<ASTLiteral>(role_arn)));
+        if (!role_session_name.empty())
+            extra_creds_args.push_back(makeASTOperator(
+                "equals",
+                make_intrusive<ASTIdentifier>("role_session_name"),
+                make_intrusive<ASTLiteral>(role_session_name)));
+        if (!external_id.empty())
+            extra_creds_args.push_back(makeASTOperator(
+                "equals",
+                make_intrusive<ASTIdentifier>("external_id"),
+                make_intrusive<ASTLiteral>(external_id)));
+        arguments->children.push_back(makeASTFunction("extra_credentials", std::move(extra_creds_args)));
+    }
+
     return arguments;
 }
 
