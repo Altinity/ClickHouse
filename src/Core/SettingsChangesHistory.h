@@ -52,6 +52,9 @@ void addSettingChangesHistory(
     std::string_view setting_name,
     std::initializer_list<SettingsChangesHistory::SettingChangeRecord> records);
 
+/// Adds the records of Antalya-specific settings to the session settings `history`.
+void addAntalyaSettingsChangesHistory(VersionToSettingsChangesMap & history);
+
 /// Both return a reference to a static map that is filled once and never changes afterwards, so a
 /// pointer to a change, or to one of its values, stays valid for the lifetime of the process.
 const VersionToSettingsChangesMap & getSettingsChangesHistory();

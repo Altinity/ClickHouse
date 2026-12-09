@@ -12464,6 +12464,7 @@ const VersionToSettingsChangesMap & getSettingsChangesHistory()
         LIST_OF_SETTINGS(SETTING_HISTORY_, SETTING_HISTORY_WITH_ALIAS_)
 #undef SETTING_HISTORY_
 #undef SETTING_HISTORY_WITH_ALIAS_
+        addAntalyaSettingsChangesHistory(result);
         return result;
     }();
     return history;
