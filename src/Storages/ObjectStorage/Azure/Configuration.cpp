@@ -967,6 +967,13 @@ ASTPtr StorageAzureConfiguration::createArgsWithAccessData() const
         arguments->children.push_back(make_intrusive<ASTLiteral>(*account_key));
     }
 
+    const bool has_format = getFormat() != "auto";
+    const bool has_compression = !getCompressionMethod().empty() && getCompressionMethod() != "auto";
+    if (has_format || has_compression)
+        arguments->children.push_back(make_intrusive<ASTLiteral>(getFormat()));
+    if (has_compression)
+        arguments->children.push_back(make_intrusive<ASTLiteral>(getCompressionMethod()));
+
     return arguments;
 }
 
