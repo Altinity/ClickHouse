@@ -279,5 +279,5 @@ ${CLICKHOUSE_CLIENT} --query "DROP TABLE IF EXISTS test_s3_table_id;"
 echo "-- 17. s3() with explicit headers(...) and explicit gzip compression (3 buckets)"
 ${CLICKHOUSE_CLIENT} "${DIST_SETTINGS[@]}" --query "
     SELECT count(), sum(id) FROM s3('${URL}/part_{1,2}.parquet', ${AUTH}, 'Parquet', headers('X-Custom-Header' = 'test-value'));
-    SELECT count(), sum(a) FROM s3('${URL}/gzip_extless_{1,2}', ${AUTH}, 'CSV', 'a UInt64', 'gzip', headers('X-Custom-Header' = 'test-value'));
+    SELECT count(), sum(k) FROM s3('${URL}/comp_no_ext_{1,2}.dat', ${AUTH}, 'CSV', 'k UInt64', 'gzip', headers('X-Custom-Header' = 'test-value'));
 "
