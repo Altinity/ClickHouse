@@ -573,7 +573,7 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
     Names column_names;
     size_t num_columns = 0;
     readVarUInt(num_columns, ctx.in);
-    column_names.reserve(num_columns);
+    column_names.reserve(std::min<size_t>(num_columns, 1024));
     for (size_t i = 0; i < num_columns; ++i)
     {
         String column;
@@ -625,7 +625,7 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
     StorageObjectStorageConfiguration::Paths serialized_paths;
     size_t num_paths = 0;
     readVarUInt(num_paths, ctx.in);
-    serialized_paths.reserve(num_paths);
+    serialized_paths.reserve(std::min<size_t>(num_paths, 1024));
     for (size_t i = 0; i < num_paths; ++i)
     {
         String p;
