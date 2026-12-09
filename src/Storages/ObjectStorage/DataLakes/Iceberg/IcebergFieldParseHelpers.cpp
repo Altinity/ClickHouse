@@ -25,27 +25,6 @@ extern const int BAD_ARGUMENTS;
 namespace Iceberg
 {
 
-<<<<<<< HEAD
-=======
-namespace
-{
-
-/// Iceberg timestamps are 8-byte little-endian (spec Appendix D). `DateTime64(6)` (`timestamp` /
-/// `timestamptz`) bounds are microseconds and `DateTime64(9)` (`timestamp_ns` / `timestamptz_ns`)
-/// bounds are nanoseconds. Both are returned as stored.
-std::optional<Field> deserializeDateTime64FromBinaryRepr(const std::string & str, const IDataType & type, bool /*lower_bound*/)
-{
-    if (str.size() != sizeof(Int64))
-        return std::nullopt;
-
-    const Int64 unscaled = unalignedLoadLittleEndian<Int64>(str.data());
-    const UInt32 scale = getDecimalScale(type);
-    return DecimalField<DateTime64>(DateTime64(unscaled), scale);
-}
-
-}
-
->>>>>>> 8ac03d37e5a (Merge pull request #2777 from Altinity/bugfix/antalya-26.8/iceberg-timestamp-type-scale)
 Int64 fieldToInt64(const Field & value, std::string_view context, std::string_view arg_name)
 {
     if (value.getType() == Field::Types::Int64)
