@@ -671,11 +671,28 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
     if (configuration->isDataLakeConfiguration())
         configuration->lazyInitializeIfNeeded(object_storage, ctx.context);
 
+    DB::FormatSettings worker_format_settings = table_settings.has_value()
+        ? getFormatSettings(ctx.context, *table_settings)
+        : getFormatSettings(ctx.context);
+    configuration->modifyFormatSettings(worker_format_settings, *ctx.context);
+
     auto metadata = object_storage_table->getInMemoryMetadataPtr(ctx.context, /*bypass_metadata_cache=*/ false);
     if (datalake_state.has_value())
     {
         StorageInMemoryMetadata pinned = *metadata;
         pinned.setDataLakeTableState(*datalake_state);
+        /// Reload columns, sorting key, and virtuals from the pinned snapshot so a concurrent
+        /// schema evolution commit between planning and worker execution cannot diverge from
+        /// the pinned snapshot state (mirrors StorageObjectStorage::read).
+        if (configuration->shouldReloadSchemaForConsistency(ctx.context))
+        {
+            if (auto rebuilt = configuration->buildStorageMetadataFromState(*datalake_state, ctx.context))
+            {
+                pinned = rebuilt->withVirtuals(VirtualColumnUtils::getVirtualsForFileLikeStorage(
+                    rebuilt->columns, ctx.context, worker_format_settings, configuration->partition_strategy_type));
+                pinned.setDataLakeTableState(*datalake_state);
+            }
+        }
         metadata = std::make_shared<StorageInMemoryMetadata>(std::move(pinned));
     }
     auto storage_snapshot = object_storage_table->getStorageSnapshot(metadata, ctx.context);
@@ -704,11 +721,6 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
                 hive_params.file_columns.push_back(col);
         }
     }
-
-    DB::FormatSettings worker_format_settings = table_settings.has_value()
-        ? getFormatSettings(ctx.context, *table_settings)
-        : getFormatSettings(ctx.context);
-    configuration->modifyFormatSettings(worker_format_settings, *ctx.context);
 
     const bool supports_tuple_elements = FormatFactory::instance().checkIfFormatSupportsPrewhere(
         configuration->getFormat(), ctx.context, worker_format_settings);
