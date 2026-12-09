@@ -140,7 +140,6 @@ public:
         ContextPtr local_context) const;
 
     static bool supportsTotalRows(ContextPtr, ObjectStorageType) { return true; }
-    std::optional<size_t> totalRows(ContextPtr Local_context) const override;
 
     /// Live DATA files with identity partition values (including SQL NULL) and `record_count`.
     /// Resolved from `datalake_table_state` on `storage_metadata`, the snapshot pinned at analysis.
