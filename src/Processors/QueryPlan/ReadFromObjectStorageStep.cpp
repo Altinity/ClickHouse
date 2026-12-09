@@ -130,7 +130,9 @@ public:
     size_t estimatedKeysCount() override
     {
         const size_t total = iterator->estimatedKeysCount();
-        return (total + total_buckets - 1) / total_buckets;
+        if (total == 0 || total == std::numeric_limits<size_t>::max())
+            return total;
+        return (total - 1) / total_buckets + 1;
     }
 
     std::optional<UInt64> getSnapshotVersion() const override { return iterator->getSnapshotVersion(); }
