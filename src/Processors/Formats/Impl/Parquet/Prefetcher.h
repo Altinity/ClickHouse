@@ -1,10 +1,13 @@
 #pragma once
 
+#include <Common/Logger.h>
 #include <Common/PODArray.h>
 #include <Processors/Formats/Impl/Parquet/ReadCommon.h>
 
+#include <map>
 #include <optional>
 #include <span>
+#include <tuple>
 
 namespace DB
 {
@@ -185,6 +188,16 @@ private:
     size_t min_bytes_for_seek{};
     size_t bytes_per_read_task{};
 
+    /// Read alignment: ranges are not merged into one task across a multiple of read_alignment_stride
+    /// (0 = off), unless the piece of neighbouring ranges that the cut would leave before the last
+    /// multiple inside the merge is smaller than read_alignment_min_bytes. A single requested range that crosses a
+    /// multiple is still read as one task. Set in init(), read-only after.
+    size_t read_alignment_stride = 0;
+    size_t read_alignment_min_bytes = 0;
+
+    /// Looking a logger up by name takes a global lock, so it is done once, not for each task.
+    LoggerPtr log = getLogger("ParquetPrefetcher");
+
     std::shared_ptr<ShutdownHelper> shutdown = std::make_shared<ShutdownHelper>();
 
     /// Locked when creating a Task.
@@ -206,6 +219,49 @@ private:
     /// If splitting, the request is being cancelled and replaced by a smaller range
     /// (splitAndPrefetchRange), and only subrange [subrange_start, subrange_end) needs to be read.
     void pickRangesAndCreateTaskIfNotExists(RequestState *, const PrefetchHandle &, bool splitting, size_t start_offset, size_t end_offset, std::unique_lock<std::mutex> lock);
+    /// Read alignment, called with the mutex held.
+    ///
+    /// The results of shouldCutForAlignment for the pairs met by the walks in alignmentPieceStart, during one
+    /// pickRangesAndCreateTaskIfNotExists. The key is the earlier range and the extent of the later one
+    /// (the extent of the later one is not always its RangeState, because the range that starts a splitting
+    /// task is smaller than its RangeState).
+    using AlignmentDecisionKey = std::tuple<size_t, size_t, size_t>;
+    using AlignmentDecisions = std::map<AlignmentDecisionKey, bool>;
+    /// The range that starts the task, with the extents it is read with: the subrange when splitting, which is
+    /// smaller than its RangeState. The read alignment has to measure the initial range with these extents.
+    struct AlignmentInitialRange
+    {
+        size_t idx;
+        size_t start;
+        size_t end;
+    };
+    /// Limits of the read alignment decisions of one pickRangesAndCreateTaskIfNotExists. The walks and the decisions
+    /// they need call each other, so the nesting is bounded by `max_depth`. The steps of all the walks of the pick are
+    /// bounded by `steps_per_range` times the number of ranges of the range set that the pick works on (all the
+    /// ranges of the file, or the subranges of one split): a walk over a guard window of small ranges takes a step per
+    /// range, so this is not a fixed count of steps. When a limit is reached, the pick stops making
+    /// cuts, so the read stays merged, as when the guard holds a merge. Without the limits, ranges that overlap a lot
+    /// make the recursion as deep as their number, and the walks as long.
+    struct AlignmentWalkBudget
+    {
+        static constexpr size_t steps_per_range = 16;
+        static constexpr size_t max_depth = 64;
+
+        explicit AlignmentWalkBudget(size_t ranges_count) : steps_left(steps_per_range * ranges_count) {}
+
+        size_t steps_left;
+        size_t depth = 0;
+        bool exhausted = false;
+    };
+    /// Whether the task has to be cut between a pair of neighbouring ranges, see
+    /// pickRangesAndCreateTaskIfNotExists. `ranges` is the sorted range set, `earlier_idx` is the index of the
+    /// earlier range of the pair. The extents of the pair are passed explicitly, because the range that starts
+    /// a splitting task is smaller than its RangeState.
+    bool shouldCutForAlignment(const std::vector<RangeState> & ranges, const AlignmentInitialRange & initial, size_t earlier_idx, size_t earlier_start, size_t earlier_end, size_t later_start, size_t later_end, bool * skipped_small, AlignmentDecisions & decisions, AlignmentWalkBudget & budget) const;
+    /// The start of the piece of neighbouring ranges that ends with the range `idx` and that would be one read
+    /// if the pair after it was cut. The walk stops as soon as the start is at or before `lower_bound`, or when it
+    /// meets a pair that is cut, or a range beyond the limit on the size of a task (see alignmentPieceStart in the .cpp).
+    size_t alignmentPieceStart(const std::vector<RangeState> & ranges, const AlignmentInitialRange & initial, size_t idx, size_t start, size_t end, size_t lower_bound, AlignmentDecisions & decisions, AlignmentWalkBudget & budget) const;
     static void decreaseTaskRefcount(Task * task, size_t amount);
     void scheduleTask(Task * task);
     Task::State runTask(Task * task);

@@ -1,0 +1,21 @@
+-- read alignment off (default)
+19999900000	99900000	17371400341328084350	1088890	1241267	6666566667	3879894	2666646666700000
+-- aligned to a fixed grid: same result
+19999900000	99900000	17371400341328084350	1088890	1241267	6666566667	3879894	2666646666700000
+-- aligned with a minimum that lets a short part straddle: same result
+19999900000	99900000	17371400341328084350	1088890	1241267	6666566667	3879894	2666646666700000
+-- aligned, but the part before the boundary is smaller than the minimum: same result
+19999900000	99900000	17371400341328084350	1088890	1241267	6666566667	3879894	2666646666700000
+-- read alignment engages only when enabled, and the minimum size guard skips it
+aligned	1
+guarded	1
+off	1
+small	1
+-- off: coalescing happens and crosses the grid
+ok
+-- aligned: coalescing still happens, no coalesced task crosses the grid
+ok
+-- aligned: the cuts leave fragments shorter than the minimum
+ok
+-- guarded: no cut leaves a fragment shorter than the minimum
+ok
