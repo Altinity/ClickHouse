@@ -181,6 +181,7 @@ TEST(CASContentAddressedSettings, RetiredGcSettingsStillLoad)
     EXPECT_EQ(configured.gc_round_intent_create_budget, defaults.gc_round_intent_create_budget);
     EXPECT_EQ(configured.gc_round_redelete_budget, defaults.gc_round_redelete_budget);
     EXPECT_EQ(configured.gc_io_concurrency, defaults.gc_io_concurrency);
+    EXPECT_EQ(Cas::PoolConfig{}.gc_io_concurrency, 48u);
 }
 
 TEST(CASContentAddressedSettings, RetiredCreateBudgetAppliesWhenTheNewOneIsNotSet)

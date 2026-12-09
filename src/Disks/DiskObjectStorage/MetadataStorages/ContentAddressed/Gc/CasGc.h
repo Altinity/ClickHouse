@@ -665,6 +665,11 @@ private:
     /// before it returns. A failed job leaks the keys it did not delete, and so does a job the pool refused.
     void removeWriteOnceOnIoPool(CasOperation & op, const std::vector<WriteOnceKey> & keys, NamespaceJanitorResult & out);
 
+    /// The intent create of one blob on an admitted worker operation. Logs a failure and counts the outcome
+    /// (`CASGCIntentCreated`, `CASGCIntentConfirmedExisting`, `CASGCIntentUnconfirmedCarry`) on the calling thread.
+    IntentCreateResult createIntentOnWorker(CasOperation & worker, const Layout & layout, const BlobRef & ref,
+                                            const CanonicalIdentity & identity) const;
+
     void reportStuckRemovals(const RefPlan & plan, uint64_t current_round);
 
     /// What one fold produced. The blob deltas are sealed
@@ -1186,7 +1191,7 @@ private:
     std::optional<std::pair<SweepRetainClass, uint64_t>> last_retain_rollup;
     uint64_t retain_rollup_passes_since_report = 0;
 
-    /// The GC I/O pool: the fold's and rebuild's read-ahead, the orphan-manifest sweep planning reads,
+    /// The GC I/O pool: the fold's and rebuild's read-ahead, the fold's jobs, the orphan-manifest sweep planning reads,
     /// the `pending_deletes` fan-out and the namespace janitor's batch deletes, sized by `gc_io_concurrency`. A
     /// `unique_ptr` because the size comes from `store->poolConfig()`, which may only be read after the
     /// constructor body has validated `store`.

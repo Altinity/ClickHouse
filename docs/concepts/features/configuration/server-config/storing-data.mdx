@@ -549,18 +549,24 @@ disk-level and server-level settings surface.
   that sets it still loads; the server logs a warning at start when it is set to a value other than the default.
 - `cas_gc_io_concurrency` — `48` by default. Bounded thread-pool size for the GC object-storage requests
   that run in parallel. It covers:
-  - the fold's read-ahead of checkpoints, ref logs, manifest bodies and zero-candidate `HEAD`s;
+  - the fold's read-ahead of checkpoints, ref logs, manifest bodies, and the `HEAD`s of untouched `pending` rows at zero and of spared rows;
   - the planning reads of the orphan-manifest sweep and the read-ahead of `SYSTEM CAS GC REBUILD`;
   - the `pending_deletes` phase, which runs one `HEAD` and one conditional `DELETE` (`If-Match`) per blob;
-  - the conditional `PUT` that creates each deletion intent of a round, which runs inside the fold.
+  - the `HEAD` and the conditional `PUT` that creates the deletion intent of each blob that reached zero and has no row, which run as one job inside the fold;
+  - the conditional `PUT` that creates the deletion intent of a row whose decision is a create, also a job inside the fold;
+  - the namespace janitor's batch deletes of dead ref logs and snapshots.
 
   It does not cover any other GC request
-  (`LIST`, `gc/state` updates, manifest and ref-object batch deletes, generation pruning, the namespace
-  janitor, orphan-manifest deletes): those run on the round thread. Decisions, outcomes, events and the
-  audit log stay on the round thread in their original order; only the requests overlap. An entry is
+  (`LIST`, `gc/state` updates, manifest and ref-object batch deletes, generation pruning, the rest of the
+  namespace janitor, orphan-manifest deletes): those run on the round thread. Outcomes, events and the audit
+  log are written on the round thread. One decision runs in a job: the job of a blob that reached zero
+  and has no row decides from its own `HEAD`, and the round thread applies the answers in the order
+  the jobs were sent. Above `1`, up to four times this value of jobs are sent and not yet applied; at most this
+  value of them run at once; the round thread adds its open stream of the previous run and one inline request. Each
+  `content_addressed` disk keeps its own pool of up to this many threads, and `SYSTEM CAS GC REBUILD` uses a second pool of the same size while it runs. Events of one blob keep their order. Events of different blobs have no fixed order: an
+  event of a later blob can precede the `IndegZero` event of an earlier blob whose job has not answered. An entry is
   recorded as deleted only if its own `HEAD` and `DELETE` ran; entries whose request failed, or that were
-  not submitted, stay pending and are retried in the next round. `1` runs all covered requests
-  sequentially on the round thread.
+  not submitted, stay pending and are retried in the next round. `1` runs the covered requests one at a time.
   `cas_gc_read_concurrency` is rejected without an alias; use `cas_gc_io_concurrency` instead.
 - `skip_access_check` — `false` by default. Skips the disk's `CAS` capability probe ("start now,
   fix later"). The server-level `skip_access_check` flag skips the generic disk access check;
