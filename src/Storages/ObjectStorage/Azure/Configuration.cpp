@@ -984,6 +984,20 @@ ASTPtr StorageAzureConfiguration::createArgsWithAccessData() const
     if (has_compression)
         arguments->children.push_back(make_intrusive<ASTLiteral>(getCompressionMethod()));
 
+    if (client_id && tenant_id)
+    {
+        ASTs extra_creds_args;
+        extra_creds_args.push_back(makeASTOperator(
+            "equals",
+            make_intrusive<ASTIdentifier>("client_id"),
+            make_intrusive<ASTLiteral>(*client_id)));
+        extra_creds_args.push_back(makeASTOperator(
+            "equals",
+            make_intrusive<ASTIdentifier>("tenant_id"),
+            make_intrusive<ASTLiteral>(*tenant_id)));
+        arguments->children.push_back(makeASTFunction("extra_credentials", std::move(extra_creds_args)));
+    }
+
     return arguments;
 }
 
