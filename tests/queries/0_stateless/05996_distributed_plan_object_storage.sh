@@ -237,7 +237,7 @@ ${CLICKHOUSE_CLIENT} --query "
 
     DROP TABLE IF EXISTS test_s3_hive_strat;
     CREATE TABLE test_s3_hive_strat (a UInt64, year UInt32)
-    ENGINE = S3('${URL}/hive_strat', ${AUTH}, 'Parquet', 'auto', 'hive')
+    ENGINE = S3('${URL}/hive_strat', ${AUTH}, 'Parquet', partition_strategy = 'hive')
     PARTITION BY (year);
 "
 ${CLICKHOUSE_CLIENT} "${DIST_SETTINGS[@]}" --use_hive_partitioning=1 --query "
