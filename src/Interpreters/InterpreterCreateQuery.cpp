@@ -38,6 +38,7 @@
 #include <Parsers/ASTColumnsMatcher.h>
 #include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ASTDataType.h>
+#include <Parsers/ASTFunctionWithKeyValueArguments.h>
 #include <Parsers/ASTIdentifier.h>
 #include <Parsers/ASTLiteral.h>
 #include <Parsers/ASTIndexDeclaration.h>
@@ -53,7 +54,9 @@
 #include <Storages/IndicesDescription.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/StorageAlias.h>
+#include <Storages/StorageDictionary.h>
 #include <Storages/StorageFactory.h>
+#include <Storages/checkAndGetLiteralArgument.h>
 #include <Storages/StorageProxy.h>
 #include <Storages/StorageInMemoryMetadata.h>
 #include <Storages/StorageMaterializedView.h>
@@ -64,6 +67,8 @@
 
 #include <Interpreters/Context.h>
 #include <Interpreters/DatabaseCatalog.h>
+#include <Interpreters/ExternalDictionariesLoader.h>
+#include <Interpreters/evaluateConstantExpression.h>
 #include <Interpreters/ProcessList.h>
 #include <Interpreters/executeDDLQueryOnCluster.h>
 #include <Interpreters/executeQuery.h>
@@ -208,6 +213,41 @@ namespace ErrorCodes
 }
 
 namespace fs = std::filesystem;
+
+namespace
+{
+
+/// Returns the named collection that the source of a dictionary refers to with the key `name`, if any.
+/// The constant expressions of the source must be already evaluated.
+std::optional<String> getNamedCollectionOfDictionarySource(const ASTCreateQuery & create)
+{
+    if (!create.dictionary || !create.dictionary->source || !create.dictionary->source->elements)
+        return {};
+
+    for (const auto & child : create.dictionary->source->elements->children)
+    {
+        const auto * pair = child->as<ASTPair>();
+        if (!pair || Poco::toLower(pair->first) != "name")
+            continue;
+
+        String name;
+        if (const auto * identifier = pair->second->as<ASTIdentifier>())
+            name = identifier->name();
+        else if (const auto * literal = pair->second->as<ASTLiteral>(); literal && literal->value.getType() == Field::Types::String)
+            name = literal->value.safeGet<String>();
+        else
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "The name of a named collection in a dictionary source must be a string");
+
+        /// The source reads the name from the dictionary configuration, which expands `${...}` with other values of the
+        /// definition (`${dictionary.comment}`), so the authorized name would not be the one used.
+        if (name.contains("${"))
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "The name of a named collection in a dictionary source cannot contain `${{`: {}", name);
+        return name;
+    }
+    return {};
+}
+
+}
 
 InterpreterCreateQuery::InterpreterCreateQuery(const ASTPtr & query_ptr_, ContextMutablePtr context_)
     : WithMutableContext(context_), query_ptr(query_ptr_)
@@ -1127,6 +1167,22 @@ void InterpreterCreateQuery::validateTableStructure(const ASTCreateQuery & creat
     }
 }
 
+SharedHeader InterpreterCreateQuery::getMaterializedViewSampleBlock(const ASTCreateQuery & create) const
+{
+    /// We should treat SELECT as an initial query in order to properly analyze it.
+    auto context = Context::createCopy(getContext());
+    context->setQueryKindInitial();
+
+    /// For refreshable materialized views, use the MV's database as context.
+    /// This ensures unqualified references resolve in the MV's database, not session's database.
+    if (create.refresh_strategy)
+        context->setCurrentDatabaseUnchecked(create.getDatabase());
+
+    return InterpreterSelectQueryAnalyzer::getSampleBlock(create.select->clone(),
+        context,
+        SelectQueryOptions{}.analyze().createView().checkSubqueryTableAccess());
+}
+
 void InterpreterCreateQuery::validateMaterializedViewColumnsAndEngine(const ASTCreateQuery & create, const TableProperties & properties, const DatabasePtr & database)
 {
     /// This is not strict validation, just catches common errors that would make the view not work.
@@ -1181,20 +1237,7 @@ void InterpreterCreateQuery::validateMaterializedViewColumnsAndEngine(const ASTC
         try
         {
             if (getContext()->getSettingsRef()[Setting::allow_experimental_analyzer])
-            {
-                /// We should treat SELECT as an initial query in order to properly analyze it.
-                auto context = Context::createCopy(getContext());
-                context->setQueryKindInitial();
-
-                /// For refreshable materialized views, use the MV's database as context.
-                /// This ensures unqualified references resolve in the MV's database, not session's database.
-                if (create.refresh_strategy)
-                    context->setCurrentDatabaseUnchecked(create.getDatabase());
-
-                input_block = InterpreterSelectQueryAnalyzer::getSampleBlock(create.select->clone(),
-                    context,
-                    SelectQueryOptions{}.analyze().createView().checkSubqueryTableAccess());
-            }
+                input_block = getMaterializedViewSampleBlock(create);
             else
             {
                 /// For refreshable materialized views with old analyzer, use MV's database context.
@@ -2033,7 +2076,10 @@ BlockIO InterpreterCreateQuery::createTable(ASTCreateQuery & create)
     /// Only here is an engine inherited through `AS` known, and nothing is enqueued or created yet.
     /// A replay of a stored definition was checked when it was created.
     if (isFreshTableDefinition(mode, create.attach_short_syntax))
+    {
         checkExportAccess(create);
+        checkDictionaryEngineAccess(create);
+    }
 
     DatabasePtr database;
     bool need_add_to_database = !create.isTemporary();
@@ -2041,13 +2087,39 @@ BlockIO InterpreterCreateQuery::createTable(ASTCreateQuery & create)
     if (need_add_to_database)
         database = DatabaseCatalog::instance().tryGetDatabase(database_name);
 
-    /// Check type compatible for materialized dest table and select columns
-    if (create.select && create.is_materialized_view && mode <= LoadingStrictnessLevel::CREATE)
+    /// Check type compatible for materialized dest table and select columns.
+    /// A full-definition `ATTACH` by a user is validated like `CREATE`, unlike a replayed one: a follower replica
+    /// gets `ATTACH` (not `SECONDARY_CREATE`), and the initiator has already validated it before enqueueing.
+    const bool is_user_full_attach = !internal && mode == LoadingStrictnessLevel::ATTACH && !create.attach_short_syntax
+        && !is_secondary_query && !is_restore_from_backup && !getContext()->isRecoveryFromStoredMetadata();
+    if (create.select && create.is_materialized_view && (mode <= LoadingStrictnessLevel::CREATE || is_user_full_attach))
     {
         // An MV with a flattened nested column in an inner table can never be filled
-        if (create.is_materialized_view_with_inner_table())
+        if (mode <= LoadingStrictnessLevel::CREATE && create.is_materialized_view_with_inner_table())
             getContext()->setSetting("flatten_nested", false);
         validateMaterializedViewColumnsAndEngine(create, properties, database);
+    }
+    else if (create.select && create.is_materialized_view && is_restore_from_backup && !is_secondary_query)
+    {
+        /// A restore does not validate the view, but checks the rights for the tables that its query reads, as `CREATE` does.
+        try
+        {
+            (void)getMaterializedViewSampleBlock(create);
+        }
+        catch (Exception & e)
+        {
+            if (e.code() == ErrorCodes::ACCESS_DENIED)
+                throw;
+
+            /// The query cannot be analyzed, for example a table or a named collection is missing. Then the rights are checked
+            /// for every table that it names. A table function checks its rights when the view runs.
+            const auto dependencies = getDependenciesFromCreateQuery(
+                getContext()->getGlobalContext(), {create.getDatabase(), create.getTable()}, query_ptr, getContext()->getCurrentDatabase());
+            for (const auto & table : dependencies.dependencies)
+                getContext()->checkAccess(AccessType::SELECT, table.database, table.table);
+            if (dependencies.mv_from_dependency)
+                getContext()->checkAccess(AccessType::SELECT, *dependencies.mv_from_dependency);
+        }
     }
 
     bool is_storage_replicated = false;
@@ -3828,6 +3900,16 @@ BlockIO InterpreterCreateQuery::execute()
     create.if_not_exists |= getContext()->getSettingsRef()[Setting::create_if_not_exists];
 
     bool is_create_database = create.database && !create.table;
+
+    /// `getRequiredAccess` must authorize the named collection that is stored and sent to other hosts, so the constant
+    /// expressions of the source of a dictionary are evaluated once, here: one can return a new value at each evaluation
+    /// (`randConstant()`). The later evaluation in `getTablePropertiesAndNormalizeCreateQuery` does not change literals.
+    if (create.is_dictionary && create.dictionary && create.dictionary->source)
+    {
+        NormalizeAndEvaluateConstantsVisitor::Data visitor_data{getContext()};
+        NormalizeAndEvaluateConstantsVisitor(visitor_data).visit(create.dictionary->source->ptr());
+    }
+
     if (!create.cluster.empty() && !maybeRemoveOnCluster(query_ptr, getContext()))
     {
         if (create.attach_as_replicated.has_value())
@@ -3843,6 +3925,9 @@ BlockIO InterpreterCreateQuery::execute()
             if (is_create_database && create.storage && create.storage->engine
                 && create.storage->engine->name == "Backup" && create.storage->engine->arguments)
                 DatabaseBackup::parseAndAuthorizeLocator(create.storage->engine->arguments->children, getContext());
+
+            if (!is_create_database)
+                checkDictionaryEngineAccess(create);
 
             /// this branch returns before setEngine, and the worker builds AS src with no user, so
             /// check the inherited definition here, on a copy of the query
@@ -3883,6 +3968,7 @@ BlockIO InterpreterCreateQuery::execute()
 
                 /// the worker inherits the move destination of the source too, and runs with no user
                 checkExportAccess(inherited);
+                checkDictionaryEngineAccess(inherited);
 
                 /// A worker copies the source's indices with no user, so declare their transforms here.
                 if (inherited.storage && inherited.storage->engine && endsWith(inherited.storage->engine->name, "MergeTree"))
@@ -3945,6 +4031,11 @@ AccessRightsElements InterpreterCreateQuery::getRequiredAccess() const
     else if (create.is_dictionary)
     {
         required_access.emplace_back(AccessType::CREATE_DICTIONARY, create.getDatabase(), create.getTable());
+
+        /// The dictionary is loaded with the global context, which has access to every named collection.
+        /// So the privilege to use the collection of its source, required by table engines and table functions, is required here.
+        if (auto collection_name = getNamedCollectionOfDictionarySource(create))
+            required_access.emplace_back(AccessType::NAMED_COLLECTION, *collection_name);
     }
     else if (create.isView())
     {
@@ -4016,6 +4107,67 @@ void InterpreterCreateQuery::checkExportAccess(const ASTCreateQuery & create) co
         return;
 
     getContext()->checkAccess(StorageFactory::instance().getExportAccess(create));
+}
+
+void InterpreterCreateQuery::checkDictionaryEngineAccess(ASTCreateQuery & create) const
+{
+    /// Internal queries (initiated by the server itself) always have access to everything. A replay of `ON CLUSTER` or of a
+    /// `Replicated` database was checked before it was enqueued, while it still ran as the user, and runs without the user.
+    if (internal || getContext()->isDDLOrOnClusterInternal())
+        return;
+
+    /// An unqualified dictionary name is resolved against the current database of the query that creates the storage
+    /// and loads the dictionary, so check the dictionary that this query resolves to.
+    const String & server_default_database = getContext()->getGlobalContext()->getCurrentDatabase();
+    String execution_database;
+    if (!create.cluster.empty())
+    {
+        /// A replay of `ON CLUSTER` runs in the default database of the server.
+        execution_database = server_default_database;
+    }
+    else
+    {
+        String database_name = getContext()->resolveDatabase(create.getDatabase());
+        auto database = DatabaseCatalog::instance().tryGetDatabase(database_name);
+        /// A replay in a `Replicated` database runs in that database.
+        execution_database = database && database->shouldReplicateQuery(getContext(), query_ptr) ? database_name : getContext()->getCurrentDatabase();
+    }
+
+    auto check = [&](ASTs & arguments, const String & current_database)
+    {
+        /// A wrong number of arguments is reported when the storage is created.
+        if (arguments.size() != 1)
+            return;
+
+        /// Keep the name that is checked in the query, so that a replica executing it does not evaluate the argument
+        /// to another dictionary.
+        arguments[0] = evaluateConstantExpressionOrIdentifierAsLiteral(arguments[0], getContext());
+        auto dictionary_name = checkAndGetLiteralArgument<String>(arguments[0], "dictionary_name");
+        const auto & external_loader = getContext()->getExternalDictionariesLoader();
+        StorageDictionary::checkDictionaryAccess(external_loader.resolveDictionary(dictionary_name, current_database, getContext()).id, getContext());
+    };
+
+    auto check_engine = [&](ASTStorage & storage)
+    {
+        if (storage.engine && storage.engine->name == "Dictionary" && storage.engine->arguments)
+            check(storage.engine->arguments->children, execution_database);
+    };
+
+    if (create.storage)
+        check_engine(*create.storage);
+    if (create.targets)
+    {
+        for (ASTStorage * inner_engine : create.targets->getInnerEngines())
+            check_engine(*inner_engine);
+    }
+
+    /// `CREATE TABLE ... AS dictionary(...)` creates the storage with the global context, see `doCreateTable`.
+    if (create.as_table_function)
+    {
+        auto & function = create.as_table_function->as<ASTFunction &>();
+        if (function.name == "dictionary" && function.arguments)
+            check(function.arguments->children, server_default_database);
+    }
 }
 
 void InterpreterCreateQuery::extendQueryLogElemImpl(QueryLogElement & elem, const ASTPtr &, ContextPtr) const
@@ -4139,6 +4291,17 @@ void InterpreterCreateQuery::convertMergeTreeTableIfPossible(ASTCreateQuery & cr
     else if (!to_replicated)
        throw Exception(ErrorCodes::INCORRECT_QUERY, "Can not attach table as not replicated, table is already not replicated");
 
+    /// A short `ATTACH` carries no engine of its own, so `getRequiredAccess` requires no `TABLE ENGINE` grant for it, and
+    /// `getTablePropertiesAndNormalizeCreateQuery` checks the grant for the converted engine only after the side effects
+    /// below, which cannot be rolled back. So the converted engine is checked here, before them, as a `CREATE` with that
+    /// engine would be checked. A converted engine that is not registered is refused first: a grant such as
+    /// `TABLE ENGINE ON *` would cover it, and the rewritten definition could not be attached.
+    const String converted_engine_name = DatabaseOrdinary::getConvertedMergeTreeEngineName(engine_name, to_replicated);
+    if (!StorageFactory::instance().getAllStorages().contains(converted_engine_name))
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+            "Table engine conversion is not supported for {}: there is no table engine {}", engine_name, converted_engine_name);
+    getContext()->checkAccess(AccessType::TABLE_ENGINE, converted_engine_name);
+
     /// Must precede every side effect below: neither the transaction metadata removal nor the
     /// metadata rewrite can be rolled back. The other direction takes no Keeper path at all.
     if (to_replicated)
@@ -4173,6 +4336,7 @@ void InterpreterCreateQuery::convertMergeTreeTableIfPossible(ASTCreateQuery & cr
 
     /// Set new engine
     DatabaseOrdinary::setMergeTreeEngine(create, getContext(), to_replicated);
+    chassert(create.storage->engine->name == converted_engine_name);
 
     /// Save new metadata
     auto db_disk = database->getDisk();

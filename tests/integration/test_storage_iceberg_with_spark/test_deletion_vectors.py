@@ -1,10 +1,12 @@
 import json
 import os
+import re
 import uuid
 
 import pytest
 
 from helpers.iceberg_utils import (
+    default_download_directory,
     default_upload_directory,
     get_uuid_str,
     get_creation_expression,
@@ -1129,15 +1131,15 @@ def test_deletion_vectors_puffin_files_cache(started_cluster_iceberg_with_spark,
 
 
 @pytest.mark.parametrize("storage_type", ["s3", "azure", "local"])
-def test_deletion_vectors_reject_mutations(started_cluster_iceberg_with_spark, storage_type):
-    """DELETE/UPDATE must fail closed on tables that already contain deletion vectors.
+def test_deletion_vectors_mutations(started_cluster_iceberg_with_spark, storage_type):
+    """DELETE/UPDATE of a table with deletion vectors written by Spark.
 
-    ClickHouse mutations write parquet position-delete files, which Iceberg readers ignore for
-    data files that have a matching DV — so a successful mutation would silently leave rows.
+    A data file has at most one deletion vector, so the new vector of a ClickHouse mutation must
+    include the rows of the vector Spark wrote, which it replaces. Otherwise those rows come back.
     """
     instance = started_cluster_iceberg_with_spark.instances["node1"]
     spark = started_cluster_iceberg_with_spark.spark_session
-    table_name = "test_deletion_vectors_reject_mutations_" + storage_type + "_" + get_uuid_str()
+    table_name = "test_deletion_vectors_mutations_" + storage_type + "_" + get_uuid_str()
 
     spark.sql(
         f"""
@@ -1166,23 +1168,32 @@ def test_deletion_vectors_reject_mutations(started_cluster_iceberg_with_spark, s
 
     assert int(instance.query(f"SELECT count() FROM {table_name}")) == 17
 
-    delete_error = instance.query_and_get_error(
+    instance.query(
         f"ALTER TABLE {table_name} DELETE WHERE id = 4",
-        settings={"allow_insert_into_iceberg": 1},
+        settings={"allow_insert_into_iceberg": 1, "mutations_sync": 1},
     )
-    assert "deletion vectors" in delete_error.lower()
-
-    update_error = instance.query_and_get_error(
-        f"ALTER TABLE {table_name} UPDATE id = 0 WHERE id = 4",
-        settings={"allow_insert_into_iceberg": 1},
+    instance.query(
+        f"ALTER TABLE {table_name} UPDATE id = 100 WHERE id = 5",
+        settings={"allow_insert_into_iceberg": 1, "mutations_sync": 1},
     )
-    assert "deletion vectors" in update_error.lower()
 
-    # Rows must be unchanged after rejected mutations.
-    assert int(instance.query(f"SELECT count() FROM {table_name}")) == 17
-    assert get_array(instance.query(f"SELECT id FROM {table_name}")) == [
-        x for x in range(20) if x not in (1, 2, 3)
-    ]
+    expected = sorted([x for x in range(20) if x not in (1, 2, 3, 4, 5)] + [100])
+    assert get_array(instance.query(f"SELECT id FROM {table_name}")) == expected
+
+    # Spark reads the deletion vectors ClickHouse wrote. There is no downloader for Azure.
+    if storage_type != "azure":
+        local_dir = f"/var/lib/clickhouse/user_files/iceberg_data/default/{table_name}/"
+        default_download_directory(started_cluster_iceberg_with_spark, storage_type, local_dir, local_dir)
+        metadata_dir = os.path.join(local_dir, "metadata")
+        versions = [
+            int(match.group(1))
+            for match in (re.match(r"v(\d+)(?:[-.].*)?\.metadata\.json$", name) for name in os.listdir(metadata_dir))
+            if match
+        ]
+        with open(os.path.join(metadata_dir, "version-hint.text"), "w") as hint:
+            hint.write(str(max(versions)))
+        spark_ids = sorted(int(row["id"]) for row in spark.read.format("iceberg").load(local_dir).select("id").collect())
+        assert spark_ids == expected
 
 
 @pytest.mark.parametrize("run_on_cluster", [False, True])

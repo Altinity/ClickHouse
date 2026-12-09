@@ -428,6 +428,19 @@ std::string_view ICatalog::getTableEngineName(const TableMetadata & table_metada
     }
 }
 
+void ICatalog::requireServiceIdentity(const std::string & catalog_description) const
+{
+    if (!hasServiceIdentity())
+        throw DB::Exception(
+            DB::ErrorCodes::CATALOG_USER_TOKEN_NOT_AVAILABLE,
+            "Catalog `{}` forwards user tokens and has no service identity for background work that has no user session, "
+            "such as export partition or export part. That needs `oauth_background_service_identity = 1` (the default) and a service "
+            "credential: `catalog_credential` for an Iceberg REST catalog, or `aws_role_arn` (which is mandatory with "
+            "forwarding) for a Glue catalog, assumed with `aws_access_key_id` and `aws_secret_access_key` or with the "
+            "server's own AWS identity.",
+            catalog_description);
+}
+
 void ICatalog::validateForwardedToken(
     const DB::ContextPtr & context, const DB::ForwardedAuthTokenPtr & auth_token, const std::string & catalog_description) const
 {
@@ -556,6 +569,7 @@ bool ICatalog::updateSchema(
     Int32 /*previous_schema_id*/,
     Int32 /*new_last_column_id*/,
     Poco::JSON::Object::Ptr /*metadata*/,
+    Poco::JSON::Object::Ptr /*previous_properties*/,
     const DB::ForwardedAuthTokenPtr & /*auth_token*/) const
 {
     throw DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "updateSchema is not implemented");

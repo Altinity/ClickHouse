@@ -254,6 +254,7 @@ public:
     bool supportsChmod() const override { return false; }
     bool supportsStat() const override { return false; }
     bool isReadOnly() const override { return read_only; }
+    bool isRemote() const override { return object_storage->isRemote(); }
     bool isContentAddressed() const override { return true; }
     bool allowsPackedParts() const override { return allow_packed_parts; }
 

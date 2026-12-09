@@ -105,6 +105,12 @@ This counter covers batch deletion of write-once keys.
 | --- | --- | --- |
 | `CASBulkDeleteRequests` | `Number` | Number of CAS batch delete requests: one DeleteObjects carrying up to 1000 write-once keys (manifest bodies, ref logs, ref snapshots). The per-key class counters (CASManifestDelete, CASRootDelete) say how many keys each request carried. |
 
+#### Manifest inline budget {#cas-manifest-inline-budget}
+
+| Event | Type | Description |
+| --- | --- | --- |
+| `CASManifestInlineEntriesSelectedForBlob` | `Number` | Number of staged CAS file entries selected for blob placement because their manifest exceeded the total inline byte budget. |
+
 #### Manifest requests {#cas-manifest-requests}
 
 These counters total object-store requests for manifest keys.

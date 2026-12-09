@@ -46,21 +46,38 @@ def create_table(policy):
     )
 
 
-def test_insert_into_encrypted_cas_is_rejected():
-    create_table("cas_encrypted")
-
-    error = node.query_and_get_error(INSERT)
+def test_create_table_on_inline_encrypted_cas_disk_is_rejected():
+    error = node.query_and_get_error(
+        f"""
+        CREATE TABLE {TABLE} (id UInt64, data String)
+        ENGINE = MergeTree
+        ORDER BY id
+        SETTINGS disk = disk(
+            type = encrypted,
+            disk = disk(
+                type = object_storage,
+                object_storage_type = s3,
+                metadata_type = cas,
+                cas_server_root_id = 'itest-cas-encrypted-inline',
+                endpoint = 'http://rustfs1:11121/test/cas_encrypted_inline/',
+                access_key_id = 'clickhouse',
+                secret_access_key = 'clickhouse'
+            ),
+            key = '1234567812345678',
+            path = 'encrypted/'
+        )
+        """
+    )
 
     assert "NOT_IMPLEMENTED" in error, error
+    assert "Encrypted disk cannot wrap a content-addressed disk" in error, error
     assert (
-        "Writing content part files through an encrypted content-addressed disk is not supported"
-        in error
-    ), error
-    assert node.query(f"SELECT count() FROM {TABLE}") == "0\n"
-    assert node.query(
-        f"SELECT count() FROM system.parts "
-        f"WHERE database = currentDatabase() AND table = '{TABLE}' AND active"
-    ) == "0\n"
+        node.query(
+            f"SELECT count() FROM system.tables "
+            f"WHERE database = currentDatabase() AND name = '{TABLE}'"
+        )
+        == "0\n"
+    )
 
 
 @pytest.mark.parametrize("policy", ["cas", "s3_encrypted"])

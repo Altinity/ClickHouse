@@ -811,6 +811,52 @@ TEST(CASTransactionRemove, CreateThenDirDropDoesNotPublish)
     EXPECT_FALSE(storage->existsDirectory("b08/b08b08b0-0808-4808-8808-080808080808/all_1_1_0"));
 }
 
+/// The stopped-fetch cleanup (`DataPartsExchange`, `ABORTED` branch) removes a half-downloaded
+/// `tmp-fetch_*` part with `removeSharedRecursive` and then commits the SAME transaction that staged
+/// its files. The removal must leave nothing behind, whichever removal call the storage issues.
+namespace
+{
+
+void stageHalfFetchedPartThenRemoveAndCommit(
+    DB::ContentAddressedMetadataStorage & storage,
+    const std::string & table_dir,
+    const std::function<void(DB::IMetadataTransaction &, const std::string &)> & remove)
+{
+    const std::string part_dir = table_dir + "/tmp-fetch_all_1_1_0";
+    auto tx = storage.createTransaction();
+    writeFileTx(*tx, part_dir + "/checksums.txt", "cs-bytes");
+    writeFileTx(*tx, part_dir + "/data.bin", "half-downloaded");
+    remove(*tx, part_dir);
+    tx->commit(DB::NoCommitOptions{});
+}
+
+}
+
+TEST(CASTransactionRemove, FetchCleanupWithRemoveDirectoryLeavesNothing)
+{
+    auto storage = openTxStorage();
+    const std::string table_dir = "b10/b10b10b0-1010-4010-8010-101010101010";
+    stageHalfFetchedPartThenRemoveAndCommit(
+        *storage, table_dir, [](DB::IMetadataTransaction & tx, const std::string & dir) { tx.removeDirectory(dir); });
+
+    EXPECT_FALSE(storage->existsDirectory(table_dir + "/tmp-fetch_all_1_1_0"));
+    EXPECT_FALSE(storage->existsFile(table_dir + "/tmp-fetch_all_1_1_0/data.bin"));
+}
+
+TEST(CASTransactionRemove, FetchCleanupWithRemoveRecursiveLeavesNothing)
+{
+    auto storage = openTxStorage();
+    const std::string table_dir = "b11/b11b11b0-1111-4111-8111-111111111111";
+    stageHalfFetchedPartThenRemoveAndCommit(
+        *storage,
+        table_dir,
+        [](DB::IMetadataTransaction & tx, const std::string & dir) { tx.removeRecursive(dir, /*should_remove_objects=*/nullptr); });
+
+    EXPECT_FALSE(storage->existsDirectory(table_dir + "/tmp-fetch_all_1_1_0"))
+        << "removeRecursive on a part directory dropped the committed ref only; the staged files were published by commit";
+    EXPECT_FALSE(storage->existsFile(table_dir + "/tmp-fetch_all_1_1_0/data.bin"));
+}
+
 /// [Task 3] `startup()` publishes `cas_store`/`part_access`/`gc_scheduler` (and sets
 /// `pool_uuid`) atomically as its LAST action. Everything
 /// before that point -- opening the pool, building the part-folder facade, the capability probe,

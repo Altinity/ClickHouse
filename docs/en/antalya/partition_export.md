@@ -67,7 +67,7 @@ TO TABLE [destination_database.]destination_table
 
 ## Requirements
 
-`EXPORT PARTITION` exports each part via the same mechanism as [`EXPORT PART`](/docs/en/antalya/part_export.md#requirements), so the source and destination tables must satisfy the same compatibility requirements. Columns are matched by position by default, or by their exact, case-sensitive name if `export_merge_tree_part_schema_match_mode = 'NAME'` is set, and column types may differ as long as they are safely castable (or `export_merge_tree_part_allow_lossy_cast = 1` is set). Beyond that, the following requirements apply:
+`EXPORT PARTITION` exports each part via the same mechanism as [`EXPORT PART`](/docs/en/antalya/part_export.md#requirements), so the source and destination tables must satisfy the same compatibility requirements. Columns are matched by position by default, or by their exact, case-sensitive name if `export_merge_tree_part_schema_match_mode = 'NAME'` is set, and column types may differ: values are cast the way `INSERT ... SELECT` casts them, so a narrowing cast (for example `Int64` to `Int32`) wraps out-of-range values instead of failing. For an Apache Iceberg destination, the destination column types are those of the Iceberg schema (for example `int` is `Int32` and `date` is `Date32`), not the ones the destination table was declared with. When exporting to Apache Iceberg, the partition value written to the metadata is derived from the source partition columns by casting them to the destination partition-field types and applying the destination partition transform, the same computation the exported data files use, so the metadata stays consistent with the data files. Beyond that, the following requirements apply:
 
 1. **Column count** - by default, every source column must have a corresponding destination column, and vice versa; a mismatch throws `NUMBER_OF_COLUMNS_DOESNT_MATCH`. Which source column corresponds to which destination column is determined by `export_merge_tree_part_schema_match_mode`. Set `export_merge_tree_part_ignore_extra_source_columns = 1` to relax this in one direction: a source column without a corresponding destination column is dropped and not exported, instead of throwing. The destination having a column absent from the source is always rejected, regardless of this setting.
 2. **`PARTITION BY` expressions** - the whole source partition must land in a single destination partition. Identical expressions always satisfy this; otherwise the destination expression has to be computable from the values the source partition key pins, or be proven single-valued over the partition's min/max range. The same requirement applies to the partition fields and transforms of an Apache Iceberg destination. See [Source partition key compatibility](#source-partition-key-compatibility).
@@ -140,16 +140,6 @@ When the timeout is exceeded the task transitions to KILLED (same terminal state
 Notes:
 - Enforcement is best-effort: actual kill latency is bounded by one manifest-updater poll cycle (~30s) plus ZooKeeper watch propagation.
 
-### `export_merge_tree_part_allow_lossy_cast` (Optional)
-
-- **Type**: `Bool`
-- **Default**: `false`
-- **Description**: Allow `EXPORT PART`/`EXPORT PARTITION` to apply lossy (non-value-preserving) casts when the source and destination column types differ. When disabled, an export that would require a lossy cast throws instead.
-
-  When exporting to Apache Iceberg, the partition value written to the metadata is derived from the source partition columns by casting them to the destination partition-field types and applying the destination partition transform — the same computation the exported data files use. This keeps the Iceberg metadata consistent with the data files.
-
-  **Warning:** A lossy cast on a partition column remains semantically truncating. For example, if a table is partitioned by an `Int64` column and some partition values do not fit into a destination `Int32` partition column, both the data files and the Iceberg metadata will contain the truncated `Int32` value (they agree with each other, but the original `Int64` value is lost). Such casts require `export_merge_tree_part_allow_lossy_cast = 1`.
-
 ### `export_merge_tree_part_schema_match_mode` (Optional)
 
 - **Type**: `MergeTreePartExportSchemaMatchMode`
@@ -168,7 +158,50 @@ Notes:
   - `false` (default) - such a source column is rejected: the source and destination must match exactly. A mismatch throws `NUMBER_OF_COLUMNS_DOESNT_MATCH`.
   - `true` - a source column without a corresponding destination column is dropped and not exported, instead of throwing. The destination having a column absent from the source is still always rejected.
 
-  Extra source columns are still read and evaluated (including `MATERIALIZED`/`ALIAS` columns, and any column another kept column's `ALIAS`/`MATERIALIZED` expression depends on) before being dropped, so this setting only changes which columns end up in the destination, not what is computed while reading the part. Type conversion and `export_merge_tree_part_allow_lossy_cast` are applied after columns are matched.
+  Extra source columns are still read and evaluated (including `MATERIALIZED`/`ALIAS` columns, and any column another kept column's `ALIAS`/`MATERIALIZED` expression depends on) before being dropped, so this setting only changes which columns end up in the destination, not what is computed while reading the part. Type conversion is applied after columns are matched.
+
+### `export_merge_tree_part_check_destination_schema_staleness_ms` (Optional)
+
+- **Type**: `UInt64` (milliseconds)
+- **Default**: `5000`
+- **Description**: How stale the latest metadata version of an Apache Iceberg destination may be when each part export task checks, before it reads or writes anything, that the destination's schema and partition spec are still the ones the export was scheduled against. If they changed, the task fails with `METADATA_MISMATCH`.
+  - `0` - the latest version is fetched from the object storage for every part.
+  - a larger value - fewer requests, because the latest version is looked up through the Iceberg metadata files cache, shared by all part tasks of the table on a node, so a node lists the table at most once per window however many parts it exports. A change of the destination schema or partition spec can go unnoticed by this check for up to that long. The commit then notices it, after the data files were written, and the files are left behind.
+
+  The destination column types of an export always come from the table metadata saved when the export was scheduled, whatever this setting is.
+
+## Exporting to a catalog that forwards user tokens {#catalog-token-forwarding}
+
+When the destination is a table of a [`DataLakeCatalog`](/engines/database-engines/datalakecatalog) database with `oauth_forward_user_token = 1`, catalog calls normally authenticate as the querying user. An export outlives that query: its tasks run in the background, possibly on another replica and after the user's session and token are gone, and the token is never stored in Keeper. So the export tasks authenticate to the catalog with the **service identity** of the database instead. This is controlled by the database setting `oauth_background_service_identity`, which is on by default:
+
+```sql
+CREATE DATABASE demo
+ENGINE = DataLakeCatalog('http://lakekeeper:8181/catalog')
+SETTINGS
+    catalog_type = 'rest',
+    warehouse = 'demo',
+    catalog_credential = 'clickhouse:<client-secret>',
+    oauth_forward_user_token = 1;
+```
+
+The service identity is:
+
+- **Iceberg REST**: the `catalog_credential` of the database. ClickHouse requests a token with the client-credentials grant and renews it as it expires. A database in passthrough mode without `catalog_credential` has no service identity.
+- **Glue**: `aws_role_arn` (already required for forwarding), assumed with the base credentials of the database. These are `aws_access_key_id` and `aws_secret_access_key` if given (user queries never use them), or else the server's own AWS identity. Assuming a role is not blocked by the restriction on server credentials in user queries (`s3_allow_server_credentials_in_user_queries`): only the credentials of the assumed role are used, and the role's trust policy is what controls access. It must trust the identity ClickHouse signs the `AssumeRole` call with (the owner of the keys, or the server's own identity) in addition to the web identity of the users. Anyone who can create such a database can use it to reach any role that trusts that identity.
+
+If the database has no service identity, or you set `oauth_background_service_identity = 0` on it, `ALTER TABLE ... EXPORT PARTITION` to its tables is rejected right away. Turn it off when every catalog request must be made as a user: the catalog and AWS then never see a service identity for this database. The setting cannot be changed after the database is created, and with it set to `0` the Glue keys are rejected.
+
+The service identity is used only by the export tasks. Ordinary queries without a user token still fail with `CATALOG_USER_TOKEN_NOT_AVAILABLE`.
+
+When the command is issued, the user's token is used to resolve the destination table, and the user needs the `ALTER EXPORT PARTITION` privilege on the source and `INSERT` on the destination. Because the export is then served by the service identity of the database, which the catalog never granted to that user, the user also needs the `USE SERVICE IDENTITY` privilege on the destination table:
+
+```sql
+GRANT USE SERVICE IDENTITY ON glue_db.* TO exporter_role;
+```
+
+The privilege is required only when the destination is a table of a catalog that forwards user tokens and has a service identity. It is not needed for other destinations, including catalogs that do not forward tokens, where every user with `INSERT` already writes with the credentials of the database. `GRANT ALL` includes it. Like the other privileges, it is checked only when the command is issued: revoking it later does not stop an export that was already accepted. Then the destination is resolved once more with the service identity, so that a destination the background tasks cannot reach is rejected right away with an explicit error, instead of the export being accepted and failing repeatedly in the background. This check covers the catalog only: it does not verify that the service identity can write to the storage of the table.
+
+Note that the tasks write to the destination with the permissions of the service identity, and the catalog sees the service identity, not the user, for this work. For Glue these are the permissions of `aws_role_arn`, which the users get as well. For Iceberg REST they can be broader than those of the user who issued the command.
 
 ## Examples
 
