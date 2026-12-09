@@ -1,0 +1,5 @@
+-- ttfb threshold: the transfer stalls after the first byte, no hedge
+hedged reads while the transfer is stalled: 0
+799980000	19980000	8939407425391640837	188890	224125
+-- hedged reads in the finished queries
+ttfb	1

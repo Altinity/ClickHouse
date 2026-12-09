@@ -1,0 +1,8 @@
+-- direct page-cache read (cold then warm): zero hedged reads
+799980000	19980000	8939407425391640837	188890	224125
+799980000	19980000	8939407425391640837	188890	224125
+1	0
+-- async-prefetch wrapper over page cache (cold then warm): zero hedged reads
+1999000	9144
+1999000	9144
+1	0

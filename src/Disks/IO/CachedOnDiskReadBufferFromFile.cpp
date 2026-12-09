@@ -2013,8 +2013,9 @@ size_t CachedOnDiskReadBufferFromFile::readBigAt(
                 offset, range_begin, read_bytes, n);
         }
 
+        /// The progress is cumulative for the whole read, as `SeekableReadBuffer::readBigAt` requires.
         if (progress_callback)
-            cancelled = progress_callback(size);
+            cancelled = progress_callback(read_bytes);
     }
 
     return read_bytes;

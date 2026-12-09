@@ -477,15 +477,12 @@ void AsynchronousBoundedReadBuffer::resetPrefetch(FilesystemPrefetchState state)
     }
 }
 
-size_t AsynchronousBoundedReadBuffer::readBigAt(char * to, size_t n, size_t range_begin, const std::function<bool(size_t)> & progress_callback) const
+void AsynchronousBoundedReadBuffer::consumePendingPrefetchForRandomRead() const
 {
-    if (!impl->supportsReadAt())
-        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Method readBigAt() is not implemented for a given implementation");
-
-    /// An in-flight prefetch must be consumed before reading from impl. Concurrent readBigAt
-    /// callers race on this, hence the mutex; the atomic makes the already-consumed case lock-free.
-    /// The prefetched data is retained in prefetch_result, so all subsequent readBigAt calls
-    /// (not only the consuming one) serve their range from it when covered.
+    /// An in-flight prefetch must be consumed before reading from impl. Concurrent readBigAt /
+    /// readBigAtRetainCells callers race on this, hence the mutex; the atomic makes the
+    /// already-consumed case lock-free. The prefetched data is retained in prefetch_result, so all
+    /// subsequent readBigAt calls (not only the consuming one) serve their range from it when covered.
     if (prefetch_pending.load(std::memory_order_acquire))
     {
         std::lock_guard lock(prefetch_future_mutex);
@@ -502,6 +499,14 @@ size_t AsynchronousBoundedReadBuffer::readBigAt(char * to, size_t n, size_t rang
             prefetch_pending.store(false, std::memory_order_release);
         }
     }
+}
+
+size_t AsynchronousBoundedReadBuffer::readBigAt(char * to, size_t n, size_t range_begin, const std::function<bool(size_t)> & progress_callback) const
+{
+    if (!impl->supportsReadAt())
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Method readBigAt() is not implemented for a given implementation");
+
+    consumePendingPrefetchForRandomRead();
 
     if (prefetch_result)
     {
@@ -539,6 +544,19 @@ size_t AsynchronousBoundedReadBuffer::readBigAt(char * to, size_t n, size_t rang
     }
 
     return impl->readBigAt(to, n, range_begin, progress_callback);
+}
+
+VectorWithMemoryTracking<SeekableReadBuffer::CachedRegion> AsynchronousBoundedReadBuffer::readBigAtRetainCells(size_t n, size_t offset) const
+{
+    if (!impl->supportsReadAtRetainCells())
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Method readBigAtRetainCells() is not implemented for a given implementation");
+
+    /// Drain any pending initial prefetch so it cannot touch `impl` concurrently; for page-cache
+    /// readers that prefetch already populated the cache cell, so `impl->readBigAtRetainCells`
+    /// hits the cache directly.
+    consumePendingPrefetchForRandomRead();
+
+    return impl->readBigAtRetainCells(n, offset);
 }
 
 std::optional<Field> AsynchronousBoundedReadBuffer::getMetadata(const String & name) const

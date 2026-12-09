@@ -1,0 +1,13 @@
+-- hedging off (default)
+799980000	19980000	8939407425391640837	188890	224125
+-- hedge when the first byte does not arrive in time (it usually arrives in time here): same result
+799980000	19980000	8939407425391640837	188890	224125
+-- reads larger than the size cap are not hedged: same result
+799980000	19980000	8939407425391640837	188890	224125
+-- no limit on concurrent hedges (max_inflight = 0): same result
+799980000	19980000	8939407425391640837	188890	224125
+-- hedged reads are not issued when off or over the size cap, and a hedge never wins more often than it is issued
+capped	1
+off	1
+ttfb	1
+unlimited	1

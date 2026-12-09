@@ -62,6 +62,10 @@ public:
     /// concurrently with it) and its data is retained: readBigAt calls serve from it when covered.
     bool supportsReadAt() override { return impl->supportsReadAt(); }
 
+    /// Forward zero-copy page-cache reads to `impl` once any pending initial prefetch is drained.
+    bool supportsReadAtRetainCells() const override { return impl->supportsReadAtRetainCells(); }
+    VectorWithMemoryTracking<CachedRegion> readBigAtRetainCells(size_t n, size_t offset) const override;
+
     /// Reads into `memory` (or prefetch_buffer), not into the pointer set via `ReadBuffer::set`.
     /// Same reasoning as `AsynchronousReadBufferFromFileDescriptor::supportsExternalBufferMode`.
     bool supportsExternalBufferMode() const override { return false; }
@@ -134,6 +138,8 @@ private:
     IAsynchronousReader::Result readSync(char * data, size_t size);
 
     void resetPrefetch(FilesystemPrefetchState state);
+
+    void consumePendingPrefetchForRandomRead() const;
 };
 
 }

@@ -571,7 +571,13 @@ size_t ReadWriteBufferFromHTTP::readBigAt(char * to, size_t n, size_t offset, co
                     explanation);
             }
 
-            copyFromIStreamWithProgressCallback(*result.response_stream, to, n, progress_callback, &bytes_copied, &is_canceled);
+            /// The bytes of the previous attempts are already in the buffer, so the progress of this attempt is
+            /// shifted by them: the progress reported for the whole read is cumulative.
+            std::function<bool(size_t)> attempt_progress_callback;
+            if (progress_callback)
+                attempt_progress_callback = [&](size_t copied) { return progress_callback(total_bytes_copied + copied); };
+
+            copyFromIStreamWithProgressCallback(*result.response_stream, to, n, attempt_progress_callback, &bytes_copied, &is_canceled);
 
             ProfileEvents::increment(ProfileEvents::ReadWriteBufferFromHTTPBytes, bytes_copied);
 

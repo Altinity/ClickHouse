@@ -75,6 +75,9 @@ public:
     /// `progress_callback` may be called periodically during the read, reporting that to[0..m-1]
     /// has been filled. If it returns true, reading is stopped, and readBigAt() returns bytes read
     /// so far. Called only from inside readBigAt(), from the same thread, with increasing m.
+    /// Implementations on top of a stream (S3, HTTP) report the first byte as soon as it arrives
+    /// (m = 1), which is how a consumer can tell time-to-first-byte from the total read time.
+    /// Implementations that don't report progress (e.g. local files, Azure) never call it.
     ///
     /// Stops either after n bytes, or at end of file, or on exception. Returns number of bytes read.
     /// If offset is past the end of file, may return 0 or throw exception.
@@ -135,6 +138,7 @@ std::unique_ptr<SeekableReadBuffer> wrapSeekableReadBufferPointer(SeekableReadBu
 
 /// Helper for implementing readBigAt().
 /// Updates *out_bytes_copied after each call to the callback, as well as at the end.
+/// The callback is called with 1 as soon as the first byte arrives (if n > 1), then after each chunk.
 void copyFromIStreamWithProgressCallback(std::istream & istr, char * to, size_t n, const std::function<bool(size_t)> & progress_callback, size_t * out_bytes_copied, bool * out_cancelled = nullptr);
 
 }
