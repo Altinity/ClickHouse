@@ -209,3 +209,18 @@ ${CLICKHOUSE_CLIENT} "${DIST_SETTINGS[@]}" --query "
     SELECT count(), sum(a), sum(b) FROM test_s3_semi;
 "
 ${CLICKHOUSE_CLIENT} --query "DROP TABLE IF EXISTS test_s3_semi;"
+
+echo "-- 13. StorageS3 multi-path table with s3_create_new_file_on_insert = 1 (3 buckets)"
+${CLICKHOUSE_CLIENT} --query "
+    DROP TABLE IF EXISTS test_s3_multipath;
+    CREATE TABLE test_s3_multipath (a UInt64)
+    ENGINE = S3('${URL}/multipath.parquet', ${AUTH}, 'Parquet');
+
+    INSERT INTO test_s3_multipath SELECT number FROM numbers(0, 10) SETTINGS s3_truncate_on_insert = 1;
+    INSERT INTO test_s3_multipath SELECT number FROM numbers(10, 10) SETTINGS s3_create_new_file_on_insert = 1;
+    INSERT INTO test_s3_multipath SELECT number FROM numbers(20, 10) SETTINGS s3_create_new_file_on_insert = 1;
+"
+${CLICKHOUSE_CLIENT} "${DIST_SETTINGS[@]}" --query "
+    SELECT count(), sum(a) FROM test_s3_multipath;
+"
+${CLICKHOUSE_CLIENT} --query "DROP TABLE IF EXISTS test_s3_multipath;"

@@ -534,6 +534,20 @@ void ReadFromObjectStorageStep::serialize(Serialization & ctx) const
         table_settings.write(ctx.out);
     }
 
+    /// Preserve the effective object path list for non-DataLake configurations (e.g. tables with
+    /// multiple generated files from `s3_create_new_file_on_insert = 1`).
+    if (!configuration->isDataLakeConfiguration())
+    {
+        const auto & paths = configuration->getPaths();
+        writeVarUInt(paths.size(), ctx.out);
+        for (const auto & p : paths)
+            writeStringBinary(p.path, ctx.out);
+    }
+    else
+    {
+        writeVarUInt(0, ctx.out);
+    }
+
     if (filter_actions_dag)
         filter_actions_dag->serialize(ctx.out, ctx.registry);
 
@@ -600,6 +614,17 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
     {
         table_settings.emplace(ctx.context->getGlobalContext()->getSettingsCopy());
         table_settings->read(ctx.in);
+    }
+
+    StorageObjectStorageConfiguration::Paths serialized_paths;
+    size_t num_paths = 0;
+    readVarUInt(num_paths, ctx.in);
+    serialized_paths.reserve(num_paths);
+    for (size_t i = 0; i < num_paths; ++i)
+    {
+        String p;
+        readStringBinary(p, ctx.in);
+        serialized_paths.emplace_back(std::move(p));
     }
 
     std::optional<ActionsDAG> filter_dag;
@@ -673,6 +698,8 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
     auto configuration = object_storage_table->getObjectStorageConfiguration();
     if (configuration->isDataLakeConfiguration())
         configuration->lazyInitializeIfNeeded(object_storage, ctx.context);
+    else if (!serialized_paths.empty())
+        configuration->setPaths(serialized_paths);
 
     DB::FormatSettings worker_format_settings = table_settings.has_value()
         ? getFormatSettings(ctx.context, *table_settings)
