@@ -12,7 +12,8 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # FORGET is terminal for a disk name, so each run takes its own name and pool directory.
 DISK="${CLICKHOUSE_DATABASE}_05487_${CLICKHOUSE_TEST_UNIQUE_NAME}_${RANDOM}"
 # A fresh directory: a leftover pool of an earlier run may still be mounted by the server and is never touched.
-POOL_DIR=$(mktemp -d "${CLICKHOUSE_USER_FILES_UNIQUE}_05487_XXXXXX") || { echo "mktemp failed"; exit 1; }
+mkdir -p "${CLICKHOUSE_DISKS_FILES}"
+POOL_DIR=$(mktemp -d "${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_TEST_UNIQUE_NAME}_05487_XXXXXX") || { echo "mktemp failed"; exit 1; }
 chmod 755 "${POOL_DIR}"
 
 ${CLICKHOUSE_CLIENT} --multiline -q """
