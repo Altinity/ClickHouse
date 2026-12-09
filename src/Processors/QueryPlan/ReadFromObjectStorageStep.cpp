@@ -530,7 +530,7 @@ void ReadFromObjectStorageStep::serialize(Serialization & ctx) const
     /// `prepareReadingFromFormat` on the worker does not expect them in the physical data file.
     const bool has_file_columns = !prewhere_info && has_columns_desc && !info.format_header.empty()
         && info.format_header.columns() < storage_snapshot->metadata->getColumns().getAllPhysical().size();
-    const bool has_table_format_settings = !configuration->table_format_settings_changes.empty();
+    const bool has_table_format_settings = configuration->table_format_settings_changes.has_value();
 
     UInt32 flags = 0;
     if (need_only_count)
@@ -574,7 +574,7 @@ void ReadFromObjectStorageStep::serialize(Serialization & ctx) const
     if (has_table_format_settings)
     {
         Settings table_settings;
-        table_settings.applyChanges(configuration->table_format_settings_changes);
+        table_settings.applyChanges(*configuration->table_format_settings_changes);
         table_settings.write(ctx.out);
     }
 

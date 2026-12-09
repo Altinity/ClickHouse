@@ -49,3 +49,5 @@ test_s3_table_id	200
 -- 17. s3() with explicit headers(...) and explicit gzip compression (3 buckets)
 200	19900
 20	190
+-- 18. StorageS3 without SETTINGS clause ignores query-level format_csv_delimiter (3 buckets)
+20	190	1900

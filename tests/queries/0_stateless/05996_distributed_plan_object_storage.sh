@@ -281,3 +281,22 @@ ${CLICKHOUSE_CLIENT} "${DIST_SETTINGS[@]}" --query "
     SELECT count(), sum(id) FROM s3('${URL}/part_{1,2}.parquet', ${AUTH}, 'Parquet', headers('X-Custom-Header' = 'test-value'));
     SELECT count(), sum(k) FROM s3('${URL}/comp_no_ext_{1,2}.dat', ${AUTH}, 'CSV', 'k UInt64', 'gzip', headers('X-Custom-Header' = 'test-value'));
 "
+
+echo "-- 18. StorageS3 without SETTINGS clause ignores query-level format_csv_delimiter (3 buckets)"
+${CLICKHOUSE_CLIENT} --query "
+    INSERT INTO FUNCTION s3('${URL}/csv_def_delim_1.csv', ${AUTH}, 'CSV')
+    SELECT number AS a, number * 10 AS b FROM numbers(0, 10)
+    SETTINGS s3_truncate_on_insert = 1;
+
+    INSERT INTO FUNCTION s3('${URL}/csv_def_delim_2.csv', ${AUTH}, 'CSV')
+    SELECT number AS a, number * 10 AS b FROM numbers(10, 10)
+    SETTINGS s3_truncate_on_insert = 1;
+
+    DROP TABLE IF EXISTS test_s3_csv_def_delim;
+    CREATE TABLE test_s3_csv_def_delim (a UInt64, b UInt64)
+    ENGINE = S3('${URL}/csv_def_delim_{1,2}.csv', ${AUTH}, 'CSV');
+"
+${CLICKHOUSE_CLIENT} "${DIST_SETTINGS[@]}" --query "
+    SELECT count(), sum(a), sum(b) FROM test_s3_csv_def_delim SETTINGS format_csv_delimiter = ';';
+"
+${CLICKHOUSE_CLIENT} --query "DROP TABLE IF EXISTS test_s3_csv_def_delim;"

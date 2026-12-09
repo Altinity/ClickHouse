@@ -81,6 +81,7 @@ createStorageObjectStorage(const StorageFactory::Arguments & args, StorageObject
     else
     {
         format_settings = getFormatSettings(context);
+        configuration->table_format_settings_changes.emplace();
     }
 
     setTableAllowAggregateFunctionStates(
