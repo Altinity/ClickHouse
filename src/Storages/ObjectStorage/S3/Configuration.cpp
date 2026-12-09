@@ -469,11 +469,14 @@ void S3StorageParsedArguments::fromAST(ASTs & args, ContextPtr context, bool wit
 
     size_t count = StorageURL::evalArgsAndCollectHeaders(args, headers_from_ast, context);
 
+    /// `evalArgsAndCollectHeaders` rotates any `headers(...)` argument to the end of `args`
+    /// and returns the prefix length without it. Scan only that prefix for key-value arguments.
+    ASTs args_without_headers(args.begin(), args.begin() + count);
     ASTs key_value_asts;
-    if (auto first_key_value_arg_it = getFirstKeyValueArgument(args);
-        first_key_value_arg_it != args.end())
+    if (auto first_key_value_arg_it = getFirstKeyValueArgument(args_without_headers);
+        first_key_value_arg_it != args_without_headers.end())
     {
-        key_value_asts = ASTs(first_key_value_arg_it, args.end());
+        key_value_asts = ASTs(first_key_value_arg_it, args_without_headers.end());
         count -= key_value_asts.size();
     }
 
