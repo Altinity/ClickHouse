@@ -85,15 +85,47 @@ static std::optional<std::string> tryObjectStorageEngineToTableFunction(const St
     return it->second;
 }
 
-static std::string objectStorageEngineToTableFunction(const StorageObjectStorageConfigurationPtr & configuration)
+/// Parse `engine_name(args_str)` using `tryParseQuery` so any parse failure never echoes
+/// plaintext credentials from `args_str` into exception messages or server logs.
+static ASTPtr parseObjectStorageTableFunction(const String & engine_name, const String & args_str)
 {
-    if (auto table_function = tryObjectStorageEngineToTableFunction(configuration))
-        return *table_function;
-    throw Exception(
-        ErrorCodes::LOGICAL_ERROR,
-        "Can't find table function for engine {}",
-        configuration ? configuration->getEngineName() : "null");
+    const String func_sql = engine_name + "(" + args_str + ")";
+    ParserFunction parser(/*allow_function_parameters_=*/ false);
+    const char * pos = func_sql.data();
+    const char * end = func_sql.data() + func_sql.size();
+    String parse_error;
+    ASTPtr func_ast = tryParseQuery(
+        parser,
+        pos,
+        end,
+        parse_error,
+        /*hilite=*/ false,
+        "object storage table function",
+        /*allow_multi_statements=*/ false,
+        /*max_query_size=*/ 0,
+        /*max_parser_depth=*/ 0,
+        /*max_parser_backtracks=*/ 0,
+        /*skip_insignificant=*/ true);
+    if (!func_ast)
+        throw Exception(
+            ErrorCodes::LOGICAL_ERROR,
+            "Failed to parse serialized object storage table function '{}' for step {}",
+            engine_name,
+            ReadFromObjectStorageStep::STEP_NAME);
+    return func_ast;
 }
+
+enum SerializationFlag : UInt32
+{
+    FLAG_NEED_ONLY_COUNT = 1u << 0,
+    FLAG_HAS_FILTER = 1u << 1,
+    FLAG_HAS_PREWHERE = 1u << 2,
+    FLAG_HAS_COLUMNS_DESC = 1u << 3,
+    FLAG_HAS_HIVE_COLUMNS = 1u << 4,
+    FLAG_HAS_DATALAKE_STATE = 1u << 5,
+    FLAG_HAS_FILE_COLUMNS = 1u << 6,
+    FLAG_HAS_TABLE_FORMAT_SETTINGS = 1u << 7,
+};
 
 namespace Setting
 {
@@ -189,9 +221,8 @@ QueryPlanStepPtr ReadFromObjectStorageStep::clone() const
     return std::make_unique<ReadFromObjectStorageStep>(*this);
 }
 
-void ReadFromObjectStorageStep::applyFilters(ActionDAGNodes added_filter_nodes)
+void ReadFromObjectStorageStep::buildFilterSets()
 {
-    SourceStepWithFilter::applyFilters(std::move(added_filter_nodes));
     if (!filter_actions_dag)
         return;
 
@@ -210,6 +241,12 @@ void ReadFromObjectStorageStep::applyFilters(ActionDAGNodes added_filter_nodes)
     VirtualColumnUtils::buildSetsForDAGExcludingGlobalIn(*filter_actions_dag, getContext());
 }
 
+void ReadFromObjectStorageStep::applyFilters(ActionDAGNodes added_filter_nodes)
+{
+    SourceStepWithFilter::applyFilters(std::move(added_filter_nodes));
+    buildFilterSets();
+}
+
 void ReadFromObjectStorageStep::updatePrewhereInfo(const PrewhereInfoPtr & prewhere_info_value)
 {
     info = updateFormatPrewhereInfo(info, query_info.row_level_filter, prewhere_info_value);
@@ -221,15 +258,7 @@ void ReadFromObjectStorageStep::initializePipeline(QueryPipelineBuilder & pipeli
 {
     /// When this step was deserialized on a worker, SetsSerialization populates ColumnSet
     /// FutureSets after step deserialization completes. Build any eager sets now (idempotent).
-    if (filter_actions_dag)
-    {
-        if (boost::iequals(configuration->getFormat(), "Parquet") || boost::iequals(configuration->getFormat(), "ORC"))
-            prepareEagerKeyConditionSets(
-                filter_actions_dag,
-                storage_snapshot, info.source_header,
-                query_info.prewhere_info, query_info.row_level_filter, getContext());
-        VirtualColumnUtils::buildSetsForDAGExcludingGlobalIn(*filter_actions_dag, getContext());
-    }
+    buildFilterSets();
 
     createIterator();
 
@@ -472,7 +501,13 @@ void ReadFromObjectStorageStep::serialize(Serialization & ctx) const
     /// Serialize the object-storage source config faithfully by reusing the table-function args
     /// (endpoint / credentials / format / schema / iceberg metadata pointer) that
     /// object_storage_cluster already ships to workers. The worker reconstructs the reader from these.
-    writeStringBinary(objectStorageEngineToTableFunction(configuration), ctx.out);
+    auto table_function_name = tryObjectStorageEngineToTableFunction(configuration);
+    if (!table_function_name)
+        throw Exception(
+            ErrorCodes::LOGICAL_ERROR,
+            "Can't find table function for engine {}",
+            configuration ? configuration->getEngineName() : "null");
+    writeStringBinary(*table_function_name, ctx.out);
 
     auto args = configuration->createArgsWithAccessData();
     writeStringBinary(args->formatWithSecretsOneLine(), ctx.out);
@@ -497,24 +532,24 @@ void ReadFromObjectStorageStep::serialize(Serialization & ctx) const
         && info.format_header.columns() < storage_snapshot->metadata->getColumns().getAllPhysical().size();
     const bool has_table_format_settings = !configuration->table_format_settings_changes.empty();
 
-    UInt8 flags = 0;
+    UInt32 flags = 0;
     if (need_only_count)
-        flags |= 1;
+        flags |= FLAG_NEED_ONLY_COUNT;
     if (filter_actions_dag)
-        flags |= 2;
+        flags |= FLAG_HAS_FILTER;
     if (prewhere_info)
-        flags |= 4;
+        flags |= FLAG_HAS_PREWHERE;
     if (has_columns_desc)
-        flags |= 8;
+        flags |= FLAG_HAS_COLUMNS_DESC;
     if (has_hive_columns)
-        flags |= 16;
+        flags |= FLAG_HAS_HIVE_COLUMNS;
     if (has_datalake_state)
-        flags |= 32;
+        flags |= FLAG_HAS_DATALAKE_STATE;
     if (has_file_columns)
-        flags |= 64;
+        flags |= FLAG_HAS_FILE_COLUMNS;
     if (has_table_format_settings)
-        flags |= 128;
-    writeIntBinary(flags, ctx.out);
+        flags |= FLAG_HAS_TABLE_FORMAT_SETTINGS;
+    writeVarUInt(flags, ctx.out);
 
     writeVarUInt(max_block_size, ctx.out);
     writeVarUInt(num_streams, ctx.out);
@@ -593,16 +628,16 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
         column_names.push_back(std::move(column));
     }
 
-    UInt8 flags = 0;
-    readIntBinary(flags, ctx.in);
-    const bool step_need_only_count = flags & 1;
-    const bool has_filter = flags & 2;
-    const bool has_prewhere = flags & 4;
-    const bool has_columns_desc = flags & 8;
-    const bool has_hive_columns = flags & 16;
-    const bool has_datalake_state = flags & 32;
-    const bool has_file_columns = flags & 64;
-    const bool has_table_format_settings = flags & 128;
+    UInt32 flags = 0;
+    readVarUInt(flags, ctx.in);
+    const bool step_need_only_count = flags & FLAG_NEED_ONLY_COUNT;
+    const bool has_filter = flags & FLAG_HAS_FILTER;
+    const bool has_prewhere = flags & FLAG_HAS_PREWHERE;
+    const bool has_columns_desc = flags & FLAG_HAS_COLUMNS_DESC;
+    const bool has_hive_columns = flags & FLAG_HAS_HIVE_COLUMNS;
+    const bool has_datalake_state = flags & FLAG_HAS_DATALAKE_STATE;
+    const bool has_file_columns = flags & FLAG_HAS_FILE_COLUMNS;
+    const bool has_table_format_settings = flags & FLAG_HAS_TABLE_FORMAT_SETTINGS;
 
     size_t step_max_block_size = 0;
     size_t step_num_streams = 0;
@@ -663,31 +698,8 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
 
     /// Reconstruct the StorageObjectStorage from the serialized table-function form
     /// (engine + createArgsWithAccessData args) — the same faithful config object_storage_cluster
-    /// ships to workers. Use tryParseQuery so any parse failure never echoes plaintext credentials
-    /// from args_str into exception messages or server logs.
-    const String func_sql = engine_name + "(" + args_str + ")";
-    ParserFunction parser(/*allow_function_parameters_=*/ false);
-    const char * pos = func_sql.data();
-    const char * end = func_sql.data() + func_sql.size();
-    String parse_error;
-    ASTPtr func_ast = tryParseQuery(
-        parser,
-        pos,
-        end,
-        parse_error,
-        /*hilite=*/ false,
-        "object storage table function",
-        /*allow_multi_statements=*/ false,
-        /*max_query_size=*/ 0,
-        /*max_parser_depth=*/ 0,
-        /*max_parser_backtracks=*/ 0,
-        /*skip_insignificant=*/ true);
-    if (!func_ast)
-        throw Exception(
-            ErrorCodes::LOGICAL_ERROR,
-            "Failed to parse serialized object storage table function '{}' for step {}",
-            engine_name,
-            STEP_NAME);
+    /// ships to workers.
+    ASTPtr func_ast = parseObjectStorageTableFunction(engine_name, args_str);
 
     auto table_function = TableFunctionFactory::instance().get(func_ast, ctx.context);
     ColumnsDescription columns_desc = has_columns_desc

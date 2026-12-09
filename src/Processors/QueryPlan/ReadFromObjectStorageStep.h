@@ -90,6 +90,7 @@ private:
     size_t distributed_read_bucket_count = 0;
 
     void createIterator();
+    void buildFilterSets();
 };
 
 }
