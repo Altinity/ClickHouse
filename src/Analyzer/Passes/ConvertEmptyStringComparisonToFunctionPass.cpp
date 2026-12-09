@@ -6,7 +6,6 @@
 #include <Analyzer/InDepthQueryTreeVisitor.h>
 #include <Analyzer/Utils.h>
 #include <Core/Settings.h>
-#include <DataTypes/DataTypeLowCardinality.h>
 #include <DataTypes/DataTypeString.h>
 #include <DataTypes/DataTypeLowCardinality.h>
 #include <DataTypes/DataTypeNullable.h>
@@ -79,7 +78,6 @@ public:
         /// are neither read from a subcolumn nor analyzed by the primary key.
         /// For the same reason, LowCardinality is supported only over String and Nullable(String).
         const auto expr_type = expr_node->getResultType();
-<<<<<<< HEAD
         if (!expr_type)
             return;
 
@@ -89,9 +87,6 @@ public:
                 return;
         }
         else if (expr_type->isNullable() ? !isString(removeNullable(expr_type)) : !isStringOrFixedString(expr_type))
-=======
-        if (!expr_type || !isStringOrFixedString(removeLowCardinality(expr_type)))
->>>>>>> 5474a436940 (Merge pull request #2611 from Altinity/bugfix/antalya-26.8/empty-string-low-cardinality)
             return;
 
         const String replacement_func = (func_name == "equals") ? "empty" : "notEmpty";
