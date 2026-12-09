@@ -476,6 +476,14 @@ bool ReadFromObjectStorageStep::isSerializable() const
 {
     if (distributed_processing || query_info.row_level_filter || lazy_row_index_registry)
         return false;
+    /// DataLake sources must have a pinned snapshot (e.g. Iceberg or delta-kernel-rs DeltaLake)
+    /// so every worker reads the same consistent file list; reject native DeltaLake (`allow_delta_kernel_rs = 0`)
+    /// or any DataLake configuration without a reproducible snapshot state.
+    if (configuration && configuration->isDataLakeConfiguration())
+    {
+        if (!storage_snapshot || !storage_snapshot->metadata || !storage_snapshot->metadata->datalake_table_state.has_value())
+            return false;
+    }
     return tryObjectStorageEngineToTableFunction(configuration).has_value();
 }
 
