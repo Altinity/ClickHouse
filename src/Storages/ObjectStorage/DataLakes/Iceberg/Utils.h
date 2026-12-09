@@ -129,21 +129,12 @@ void validateTableMetadata(const Poco::JSON::Object & metadata, const String & m
 Poco::JSON::Object::Ptr deepCopy(const Poco::JSON::Object::Ptr & object);
 
 
-<<<<<<< HEAD
-std::pair<Poco::Dynamic::Var, bool> getIcebergType(DataTypePtr type, Int32 & iter);
-bool isIcebergVariantType(const DataTypePtr & type);
-void checkIcebergTypeSupportedByFormatVersion(const Poco::Dynamic::Var & type, Int64 format_version, const String & column_name);
-=======
 /// Maps a ClickHouse type to an Iceberg JSON type. `timestamp_ns` / `timestamptz_ns`
 /// require `format_version` >= 3; lower versions throw instead of writing v3 types
 /// into v1/v2 metadata.
 std::pair<Poco::Dynamic::Var, bool> getIcebergType(DataTypePtr type, Int32 & iter, UInt64 format_version);
-
-/// Throws if `type` contains `Nothing` at any depth (the Iceberg `unknown` type) and
-/// `format_version` is below 3, the first format version that defines `unknown`.
-void checkUnknownTypeAllowed(const String & column_name, const DataTypePtr & type, Int64 format_version);
-
->>>>>>> 16bf984e9a9 (Merge pull request #2610 from Altinity/bugfix/antalya-26.8/iceberg-partition-pruning-by-nanoseconds)
+bool isIcebergVariantType(const DataTypePtr & type);
+void checkIcebergTypeSupportedByFormatVersion(const Poco::Dynamic::Var & type, Int64 format_version, const String & column_name);
 Poco::Dynamic::Var getAvroType(DataTypePtr type, Int32 field_id);
 
 /// Spec: https://iceberg.apache.org/spec/?h=metadata.json#table-metadata-fields

@@ -8,10 +8,12 @@
 #include <DataTypes/DataTypesNumber.h>
 #include <DataTypes/IDataType.h>
 #include <Interpreters/ActionsDAG.h>
+#include <Interpreters/Context.h>
 #include <Interpreters/ExpressionActions.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/SchemaProcessor.h>
 #include <Common/Exception.h>
 #include <Common/FieldVisitorToString.h>
+#include <Common/tests/gtest_global_context.h>
 
 #include <Poco/JSON/Object.h>
 #include <Poco/JSON/Parser.h>
@@ -103,9 +105,7 @@ TEST(IcebergSchemaProcessor, GetSimpleTypeTimestamptzNs)
     auto type = IcebergSchemaProcessor::getSimpleType("timestamptz_ns");
     EXPECT_EQ(type->getName(), "DateTime64(9, 'UTC')");
 
-    auto context = DB::Context::createCopy(getContext().context);
-    context->setSetting("iceberg_timezone_for_timestamptz", String("Europe/Berlin"));
-    type = IcebergSchemaProcessor::getSimpleType("timestamptz_ns", context);
+    type = IcebergSchemaProcessor::getSimpleType("timestamptz_ns", true, "Europe/Berlin");
     EXPECT_EQ(type->getName(), "DateTime64(9, 'Europe/Berlin')");
 }
 

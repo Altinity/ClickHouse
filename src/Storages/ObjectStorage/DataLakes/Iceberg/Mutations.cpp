@@ -369,11 +369,7 @@ static std::optional<WriteDataFilesResult> writeDataFiles(
                     ColumnMapperPtr data_column_mapper = createColumnMapper(data_schema);
                     FormatFilterInfoPtr data_format_filter_info = std::make_shared<FormatFilterInfo>(nullptr, context, data_column_mapper, nullptr, nullptr);
                     auto data_output_format = FormatFactory::instance().getOutputFormat(
-<<<<<<< HEAD
-                        write_format, *data_write_buffer, partition_block, context, format_settings, data_format_filter_info);
-=======
-                        write_format, *data_write_buffer, data_block, context, iceberg_format_settings, data_format_filter_info);
->>>>>>> 16bf984e9a9 (Merge pull request #2610 from Altinity/bugfix/antalya-26.8/iceberg-partition-pruning-by-nanoseconds)
+                        write_format, *data_write_buffer, partition_block, context, iceberg_format_settings, data_format_filter_info);
 
                     update_data_write_buffers[partition_key] = std::move(data_write_buffer);
                     it = update_data_writers.emplace(partition_key, std::move(data_output_format)).first;

@@ -464,17 +464,11 @@ void preparePrimitiveColumn(ColumnPtr column, DataTypePtr type, const std::strin
             }
 
             parq::TimestampType tt;
-<<<<<<< HEAD
-            /// (Shouldn't we check the DateTime64's timezone parameter here? No, the actual number
-            /// in DateTime64 column is always in UTC, regardless of the timezone parameter.)
-            tt.__set_isAdjustedToUTC(adjusted_to_utc);
-=======
             /// ClickHouse ticks are always UTC. By default keep isAdjustedToUTC=true. Iceberg
             /// sets output_timestamp_adjusted_to_utc_from_timezone so timestamp(_ns) is
             /// TIMESTAMP(*, false) and timestamptz(_ns) is TIMESTAMP(*, true).
             tt.__set_isAdjustedToUTC(
-                options.output_timestamp_adjusted_to_utc_from_timezone ? dt.hasExplicitTimeZone() : true);
->>>>>>> 16bf984e9a9 (Merge pull request #2610 from Altinity/bugfix/antalya-26.8/iceberg-partition-pruning-by-nanoseconds)
+                options.output_timestamp_adjusted_to_utc_from_timezone ? dt.hasExplicitTimeZone() : adjusted_to_utc);
             tt.__set_unit(unit);
             parq::LogicalType t;
             t.__set_TIMESTAMP(tt);

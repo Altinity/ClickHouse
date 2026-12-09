@@ -31,11 +31,8 @@ struct WriteOptions
     bool output_datetime_as_uint32 = false;
     bool output_date_as_uint16 = false;
     bool output_enum_as_byte_array = false;
-<<<<<<< HEAD
-    VariantSettings variant_settings;
-=======
     bool output_timestamp_adjusted_to_utc_from_timezone = false;
->>>>>>> 16bf984e9a9 (Merge pull request #2610 from Altinity/bugfix/antalya-26.8/iceberg-partition-pruning-by-nanoseconds)
+    VariantSettings variant_settings;
 
     /// Note: the meaning of some compression methods here is different from
     /// wrapReadBufferWithCompressionMethod:

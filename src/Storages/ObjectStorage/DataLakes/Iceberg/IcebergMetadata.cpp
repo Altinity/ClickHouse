@@ -437,7 +437,6 @@ Int32 IcebergMetadata::parseTableSchema(const Poco::JSON::Object::Ptr & metadata
 {
     const auto format_version = metadata_object->getValue<Int32>(f_format_version);
 
-<<<<<<< HEAD
     if (format_version > 3)
         throw Exception(
             ErrorCodes::NOT_IMPLEMENTED,
@@ -446,11 +445,6 @@ Int32 IcebergMetadata::parseTableSchema(const Poco::JSON::Object::Ptr & metadata
 
     /// `schema` is deprecated and may be stale (a writer that evolved the schema only via `schemas`), so `schemas` wins when present.
     if (format_version >= 2 || metadata_object->has(f_schemas))
-=======
-    /// v2 and v3 (and later) store schemas in the `schemas` array. Only v1 has a top-level `schema`.
-    /// Using the v1 parser first for v3 looks like a spec violation and logs a false warning.
-    if (format_version >= 2)
->>>>>>> 16bf984e9a9 (Merge pull request #2610 from Altinity/bugfix/antalya-26.8/iceberg-partition-pruning-by-nanoseconds)
     {
         auto [schema, current_schema_id] = parseTableSchemaV2Method(metadata_object);
         schema_processor.addIcebergTableSchema(schema);

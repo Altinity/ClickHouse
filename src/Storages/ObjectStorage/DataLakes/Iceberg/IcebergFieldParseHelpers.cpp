@@ -6,11 +6,6 @@
 
 #include <base/arithmeticOverflow.h>
 #include <base/unaligned.h>
-<<<<<<< HEAD
-=======
-#include <Columns/IColumn.h>
-#include <Core/DecimalFunctions.h>
->>>>>>> 16bf984e9a9 (Merge pull request #2610 from Altinity/bugfix/antalya-26.8/iceberg-partition-pruning-by-nanoseconds)
 #include <Common/Exception.h>
 #include <Core/UUID.h>
 #include <Core/DecimalFunctions.h>
@@ -284,13 +279,9 @@ std::optional<Field> deserializeFieldFromBinaryRepr(
     const String & str, const DataTypePtr & expected_type, bool lower_bound, bool compensate_rounding)
 {
     auto non_nullable_type = removeNullable(expected_type);
-<<<<<<< HEAD
-=======
     if (WhichDataType(non_nullable_type).isDateTime64())
         return deserializeDateTime64FromBinaryRepr(str, *non_nullable_type, lower_bound);
 
-    auto column = non_nullable_type->createColumn();
->>>>>>> 16bf984e9a9 (Merge pull request #2610 from Altinity/bugfix/antalya-26.8/iceberg-partition-pruning-by-nanoseconds)
     if (WhichDataType(non_nullable_type).isDecimal())
         return deserializeDecimalFromBinaryRepr(str, *non_nullable_type, lower_bound, compensate_rounding);
     if (non_nullable_type->getTypeId() == TypeIndex::Variant || non_nullable_type->getTypeId() == TypeIndex::Dynamic)

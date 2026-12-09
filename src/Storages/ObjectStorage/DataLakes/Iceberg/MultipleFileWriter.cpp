@@ -101,13 +101,12 @@ void MultipleFileWriter::startNewFile()
     buffer = object_storage->writeObject(
         StoredObject(storage_path), WriteMode::Rewrite, std::nullopt, DBMS_DEFAULT_BUFFER_SIZE, context->getWriteSettings());
 
-<<<<<<< HEAD
-    if (format_settings)
-    {
-        format_settings->parquet.write_page_index = true;
-        format_settings->parquet.bloom_filter_push_down = true;
-        format_settings->parquet.filter_push_down = true;
-    }
+    if (!format_settings)
+        format_settings = getFormatSettings(context);
+    format_settings->parquet.write_page_index = true;
+    format_settings->parquet.bloom_filter_push_down = true;
+    format_settings->parquet.filter_push_down = true;
+    format_settings->parquet.output_timestamp_adjusted_to_utc_from_timezone = true;
 
     /// The Parquet writer writes a row group to the file only when the row group is complete, so the size of the file,
     /// which `consume` compares with the limit, does not grow until then. A row group bigger than the limit would make
@@ -116,14 +115,6 @@ void MultipleFileWriter::startNewFile()
     FormatSettings file_format_settings = format_settings ? *format_settings : getFormatSettings(context);
     file_format_settings.parquet.row_group_bytes = std::min(file_format_settings.parquet.row_group_bytes, max_data_file_num_bytes);
 
-=======
-    if (!format_settings)
-        format_settings = getFormatSettings(context);
-    format_settings->parquet.write_page_index = true;
-    format_settings->parquet.bloom_filter_push_down = true;
-    format_settings->parquet.filter_push_down = true;
-    format_settings->parquet.output_timestamp_adjusted_to_utc_from_timezone = true;
->>>>>>> 16bf984e9a9 (Merge pull request #2610 from Altinity/bugfix/antalya-26.8/iceberg-partition-pruning-by-nanoseconds)
     /// The ORC String/FixedString logical-type handling lives in ORCBlockOutputFormat, keyed on
     /// the column mapper, so it covers the compaction/mutation rewrite paths too.
     FormatFilterInfoPtr format_filter_info = std::make_shared<FormatFilterInfo>(nullptr, context, column_mapper, nullptr, nullptr);

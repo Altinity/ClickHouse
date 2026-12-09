@@ -1104,8 +1104,6 @@ std::pair<Poco::Dynamic::Var, bool> getIcebergType(DataTypePtr type, Int32 & ite
             return {"date", true};
         case TypeIndex::DateTime:
             return {"timestamp", true};
-<<<<<<< HEAD
-=======
         case TypeIndex::DateTime64:
         {
             /// Iceberg `timestamp` is microseconds; `timestamp_ns` is nanoseconds and is
@@ -1129,13 +1127,6 @@ std::pair<Poco::Dynamic::Var, bool> getIcebergType(DataTypePtr type, Int32 & ite
                 return {Iceberg::f_timestamp, true};
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "Unsupported type for iceberg {}", type->getName());
         }
-        case TypeIndex::Time:
-            return {"time", true};
-        case TypeIndex::Time64:
-            if (getDecimalScale(*type) <= 6)
-                return {"time", true};
-            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Unsupported type for iceberg {}", type->getName());
->>>>>>> 16bf984e9a9 (Merge pull request #2610 from Altinity/bugfix/antalya-26.8/iceberg-partition-pruning-by-nanoseconds)
         case TypeIndex::String:
             return {"string", true};
         case TypeIndex::UUID:
@@ -1177,12 +1168,7 @@ std::pair<Poco::Dynamic::Var, bool> getIcebergType(DataTypePtr type, Int32 & ite
 
             field->set(Iceberg::f_type, "list");
             field->set(Iceberg::f_element_id, ++iter);
-<<<<<<< HEAD
-            auto child_type = getIcebergType(type_array->getNestedType(), iter);
-=======
             auto child_type = getIcebergType(type_array->getNestedType(), iter, format_version);
-            field->set(Iceberg::f_required, false);
->>>>>>> 16bf984e9a9 (Merge pull request #2610 from Altinity/bugfix/antalya-26.8/iceberg-partition-pruning-by-nanoseconds)
             field->set(Iceberg::f_element, child_type.first);
             field->set(Iceberg::f_element_required, child_type.second);
             return {field, true};
@@ -1674,12 +1660,8 @@ std::pair<Poco::JSON::Object::Ptr, String> createEmptyMetadataFile(
         Poco::JSON::Object::Ptr field = new Poco::JSON::Object;
         field->set(Iceberg::f_id, ++iter_for_initial_columns);
         field->set(Iceberg::f_name, column.name);
-<<<<<<< HEAD
-        auto type = getIcebergType(column.type, iter);
-        checkIcebergTypeSupportedByFormatVersion(type.first, format_version, column.name);
-=======
         auto type = getIcebergType(column.type, iter, format_version);
->>>>>>> 16bf984e9a9 (Merge pull request #2610 from Altinity/bugfix/antalya-26.8/iceberg-partition-pruning-by-nanoseconds)
+        checkIcebergTypeSupportedByFormatVersion(type.first, format_version, column.name);
         field->set(Iceberg::f_required, type.second);
         field->set(Iceberg::f_type, type.first);
         column_name_to_source_id[column.name] = iter_for_initial_columns;
@@ -2731,35 +2713,8 @@ PartitionColumnValues getIdentityPartitionColumnValues(
         if (!name_and_type.has_value())
             continue;
 
-<<<<<<< HEAD
         Field value = convertFieldToTypeOrThrow(
             normalizePartitionValue(partition_key_value[partition_field.tuple_index], name_and_type->type), *name_and_type->type);
-=======
-        const Field & raw_value = partition_key_value[partition_field.tuple_index];
-        /// Avro has no `timestamp-nanos` logical type, so `timestamp_ns` / `timestamptz_ns` (and
-        /// similarly `Time64`) identity partition values arrive as a raw Int64 of ticks at the
-        /// column's scale. `convertFieldToType` would treat that integer as whole seconds and
-        /// overflow while rescaling, so wrap the ticks directly instead (mirrors the pruning path).
-        Field value;
-        if (!raw_value.isNull() && raw_value.getType() == Field::Types::Int64)
-        {
-            auto target_type = removeNullable(name_and_type->type);
-            WhichDataType which(target_type);
-            if (which.isDateTime64())
-                value = DecimalField<DateTime64>(DateTime64(raw_value.safeGet<Int64>()), getDecimalScale(*target_type));
-            else if (which.isTime64())
-                value = DecimalField<Time64>(Time64(raw_value.safeGet<Int64>()), getDecimalScale(*target_type));
-            else
-                value = convertFieldToTypeOrThrow(raw_value, *name_and_type->type);
-        }
-        else
-        {
-            value = convertFieldToTypeOrThrow(raw_value, *name_and_type->type);
-        }
-        if (value.isNull())
-            continue;
-
->>>>>>> 16bf984e9a9 (Merge pull request #2610 from Altinity/bugfix/antalya-26.8/iceberg-partition-pruning-by-nanoseconds)
         result.emplace_back(name_and_type->name, std::move(value));
     }
 

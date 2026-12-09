@@ -158,120 +158,6 @@ Int64 MetadataGenerator::getMaxSequenceNumber()
     return max_seq_number;
 }
 
-<<<<<<< HEAD
-=======
-Poco::JSON::Object::Ptr MetadataGenerator::findCurrentSchema() const
-{
-    auto current_schema_id = metadata_object->getValue<Int32>(Iceberg::f_current_schema_id);
-    auto schemas = metadata_object->getArray(Iceberg::f_schemas);
-    for (UInt32 i = 0; i < schemas->size(); ++i)
-    {
-        if (schemas->getObject(i)->getValue<Int32>(Iceberg::f_schema_id) == current_schema_id)
-            return schemas->getObject(i);
-    }
-    return nullptr;
-}
-
-Poco::JSON::Object::Ptr MetadataGenerator::getCurrentSchema() const
-{
-    auto current_schema = findCurrentSchema();
-    if (!current_schema)
-        throw Exception(
-            ErrorCodes::BAD_ARGUMENTS,
-            "Not found schema with id {}",
-            metadata_object->getValue<Int32>(Iceberg::f_current_schema_id));
-    return current_schema;
-}
-
-bool MetadataGenerator::isAddColumnApplied(const String & column_name, DataTypePtr type, bool first, const String & after_column) const
-{
-    auto current_schema = findCurrentSchema();
-    if (!current_schema)
-        return false;
-
-    Int32 unused_field_id = metadata_object->getValue<Int32>(Iceberg::f_last_column_id);
-    auto format_version = metadata_object->getValue<UInt64>(Iceberg::f_format_version);
-    auto expected_type = Iceberg::getIcebergType(type, unused_field_id, format_version);
-
-    auto fields = current_schema->getArray(Iceberg::f_fields);
-    for (UInt32 i = 0; i < fields->size(); ++i)
-    {
-        auto field = fields->getObject(i);
-        if (field->getValue<String>(Iceberg::f_name) != column_name)
-            continue;
-        /// The stored descriptor was produced from a lower `last-column-id` than the one we
-        /// just used, so the ids of nested elements differ even for the very same type.
-        return field->getValue<bool>(Iceberg::f_required) == expected_type.second
-            && icebergTypesEqualIgnoringIds(field->get(Iceberg::f_type), expected_type.first)
-            && isFieldAtRequestedPosition(fields, i, column_name, first, after_column);
-    }
-    return false;
-}
-
-bool MetadataGenerator::isDropColumnApplied(const String & column_name) const
-{
-    auto current_schema = findCurrentSchema();
-    if (!current_schema)
-        return false;
-
-    auto fields = current_schema->getArray(Iceberg::f_fields);
-    for (UInt32 i = 0; i < fields->size(); ++i)
-    {
-        if (fields->getObject(i)->getValue<String>(Iceberg::f_name) == column_name)
-            return false;
-    }
-    return true;
-}
-
-bool MetadataGenerator::isRenameColumnApplied(const String & column_name, const String & new_column_name) const
-{
-    auto current_schema = findCurrentSchema();
-    if (!current_schema)
-        return false;
-
-    bool found_new_name = false;
-    auto fields = current_schema->getArray(Iceberg::f_fields);
-    for (UInt32 i = 0; i < fields->size(); ++i)
-    {
-        auto name = fields->getObject(i)->getValue<String>(Iceberg::f_name);
-        if (name == column_name)
-            return false;
-        if (name == new_column_name)
-            found_new_name = true;
-    }
-    return found_new_name;
-}
-
-bool MetadataGenerator::isModifyColumnApplied(const String & column_name, DataTypePtr type, bool first, const String & after_column) const
-{
-    auto current_schema = findCurrentSchema();
-    if (!current_schema)
-        return false;
-
-    auto fields = current_schema->getArray(Iceberg::f_fields);
-    for (UInt32 i = 0; i < fields->size(); ++i)
-    {
-        auto field = fields->getObject(i);
-        if (field->getValue<String>(Iceberg::f_name) != column_name)
-            continue;
-
-        /// A position-only `MODIFY COLUMN c FIRST` carries no type.
-        if (type)
-        {
-            Int32 unused_field_id = metadata_object->getValue<Int32>(Iceberg::f_last_column_id);
-            auto format_version = metadata_object->getValue<UInt64>(Iceberg::f_format_version);
-            auto expected_type = Iceberg::getIcebergType(type, unused_field_id, format_version);
-            if (field->getValue<bool>(Iceberg::f_required) != expected_type.second
-                || !icebergTypesEqualIgnoringIds(field->get(Iceberg::f_type), expected_type.first))
-                return false;
-        }
-
-        return isFieldAtRequestedPosition(fields, i, column_name, first, after_column);
-    }
-    return false;
-}
-
->>>>>>> 16bf984e9a9 (Merge pull request #2610 from Altinity/bugfix/antalya-26.8/iceberg-partition-pruning-by-nanoseconds)
 Poco::JSON::Object::Ptr MetadataGenerator::getParentSnapshot(Int64 parent_snapshot_id)
 {
     auto snapshots = metadata_object->get(Iceberg::f_snapshots).extract<Poco::JSON::Array::Ptr>();
@@ -626,13 +512,9 @@ void MetadataGenerator::generateAddColumnMetadata(const String & column_name, Da
     /// last-column-id must record so every added child gets a globally unique id.
     Int32 new_field_id = getLastAssignedFieldId(metadata_object) + 1;
     Int32 iter = new_field_id;
-<<<<<<< HEAD
-    auto new_type = Iceberg::getIcebergType(type, iter);
-    Iceberg::checkIcebergTypeSupportedByFormatVersion(new_type.first, metadata_object->getValue<Int32>(Iceberg::f_format_version), column_name);
-=======
     auto format_version = metadata_object->getValue<UInt64>(Iceberg::f_format_version);
     auto new_type = Iceberg::getIcebergType(type, iter, format_version);
->>>>>>> 16bf984e9a9 (Merge pull request #2610 from Altinity/bugfix/antalya-26.8/iceberg-partition-pruning-by-nanoseconds)
+    Iceberg::checkIcebergTypeSupportedByFormatVersion(new_type.first, metadata_object->getValue<Int32>(Iceberg::f_format_version), column_name);
     metadata_object->set(Iceberg::f_last_column_id, iter);
     Poco::JSON::Object::Ptr new_field = new Poco::JSON::Object;
     new_field->set(Iceberg::f_id, new_field_id);
@@ -665,67 +547,13 @@ void MetadataGenerator::generateModifyColumnMetadata(const String & column_name,
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Not found schema with id {}", current_schema_id);
     current_schema = Iceberg::deepCopy(current_schema);
     auto last_column_id = metadata_object->getValue<Int32>(Iceberg::f_last_column_id);
-<<<<<<< HEAD
 
-    auto new_type = Iceberg::getIcebergType(type, last_column_id);
+    auto format_version = metadata_object->getValue<UInt64>(Iceberg::f_format_version);
+    auto new_type = Iceberg::getIcebergType(type, last_column_id, format_version);
     Iceberg::checkIcebergTypeSupportedByFormatVersion(new_type.first, metadata_object->getValue<Int32>(Iceberg::f_format_version), column_name);
     auto schema_fields = current_schema->getArray(Iceberg::f_fields);
 
     bool found = false;
-=======
-    auto format_version = metadata_object->getValue<UInt64>(Iceberg::f_format_version);
-    auto schema_fields = current_schema->getArray(Iceberg::f_fields);
-
-    /// `AFTER` the column itself keeps its position, as in `ColumnsDescription::modifyColumnOrder`.
-    bool needs_reposition = first || (!after_column.empty() && after_column != column_name);
-    bool type_changed = false;
-
-    if (type)
-    {
-        auto new_type = Iceberg::getIcebergType(type, last_column_id, format_version);
-
-        for (UInt32 i = 0; i < schema_fields->size(); ++i)
-        {
-            auto current_field = schema_fields->getObject(i);
-            if (current_field->getValue<String>(Iceberg::f_name) != column_name)
-                continue;
-
-            if (current_field->getValue<bool>(Iceberg::f_required) == new_type.second
-                && icebergTypesEqualIgnoringIds(current_field->get(Iceberg::f_type), new_type.first))
-            {
-                Iceberg::IcebergSchemaProcessor schema_processor(
-                    context, context->getSettingsRef()[Setting::allow_experimental_geo_types_in_iceberg]);
-                auto current_ch_type = schema_processor.getClickHouseFieldType(current_field, context);
-
-                if (!current_ch_type->equals(*type))
-                    throw Exception(
-                        ErrorCodes::BAD_ARGUMENTS,
-                        "Cannot MODIFY COLUMN '{}' from {} to {}: both map to the same Iceberg type '{}' "
-                        "so the change cannot be recorded in the Iceberg schema",
-                        column_name,
-                        current_ch_type->getName(),
-                        type->getName(),
-                        current_field->get(Iceberg::f_type).toString());
-
-                if (!needs_reposition)
-                    return false;
-            }
-            else
-            {
-                if (!checkValidSchemaEvolution(current_field->get(Iceberg::f_type), new_type.first))
-                    throw Exception(ErrorCodes::BAD_ARGUMENTS, "Iceberg spec doesn't allow schema evolution to type {}", type->getPrettyName());
-
-                if (!current_field->getValue<bool>(Iceberg::f_required) && !type->isNullable())
-                    throw Exception(ErrorCodes::BAD_ARGUMENTS, "Iceberg spec doesn't allow change type from nullable to non-nullable {}", type->getPrettyName());
-
-                type_changed = true;
-            }
-            break;
-        }
-    }
-
-    UInt32 target_index = static_cast<UInt32>(schema_fields->size());
->>>>>>> 16bf984e9a9 (Merge pull request #2610 from Altinity/bugfix/antalya-26.8/iceberg-partition-pruning-by-nanoseconds)
     for (UInt32 i = 0; i < schema_fields->size(); ++i)
     {
         auto current_field = schema_fields->getObject(i);
@@ -760,56 +588,7 @@ void MetadataGenerator::generateModifyColumnMetadata(const String & column_name,
     if (!found)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Not found column {}", column_name);
 
-<<<<<<< HEAD
     current_schema->set(Iceberg::f_schema_id, current_schema_id + 1);
-=======
-    const auto next_schema_id = getNextSchemaId(metadata_object);
-    current_schema = deepCopy(current_schema);
-    schema_fields = current_schema->getArray(Iceberg::f_fields);
-    auto target_field = schema_fields->getObject(target_index);
-
-    if (type_changed)
-    {
-        auto new_type = Iceberg::getIcebergType(type, last_column_id, format_version);
-        target_field->set(Iceberg::f_type, new_type.first);
-        target_field->set(Iceberg::f_required, new_type.second);
-    }
-
-    if (needs_reposition)
-    {
-        Poco::JSON::Array::Ptr new_fields = new Poco::JSON::Array;
-        if (first)
-        {
-            new_fields->add(schema_fields->get(target_index));
-            for (UInt32 i = 0; i < schema_fields->size(); ++i)
-            {
-                if (i != target_index)
-                    new_fields->add(schema_fields->get(i));
-            }
-        }
-        else
-        {
-            bool inserted = false;
-            for (UInt32 i = 0; i < schema_fields->size(); ++i)
-            {
-                if (i == target_index)
-                    continue;
-                new_fields->add(schema_fields->get(i));
-                if (schema_fields->getObject(i)->getValue<String>(Iceberg::f_name) == after_column)
-                {
-                    new_fields->add(schema_fields->get(target_index));
-                    inserted = true;
-                }
-            }
-            if (!inserted)
-                throw Exception(ErrorCodes::BAD_ARGUMENTS, "Column {} not found for AFTER positioning", after_column);
-        }
-        current_schema->set(Iceberg::f_fields, new_fields);
-    }
-
-    metadata_object->set(Iceberg::f_current_schema_id, next_schema_id);
-    current_schema->set(Iceberg::f_schema_id, next_schema_id);
->>>>>>> 16bf984e9a9 (Merge pull request #2610 from Altinity/bugfix/antalya-26.8/iceberg-partition-pruning-by-nanoseconds)
     metadata_object->getArray(Iceberg::f_schemas)->add(current_schema);
 }
 

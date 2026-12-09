@@ -7,7 +7,6 @@
 #    include <DataTypes/DataTypesNumber.h>
 #    include <IO/WriteBufferFromFile.h>
 #    include <Processors/Executors/CompletedPipelineExecutor.h>
-#    include <Processors/Executors/PipelineExecutor.h>
 #    include <DataTypes/DataTypeDateTime64.h>
 #    include <Processors/Formats/Impl/Parquet/Write.h>
 #    include <Processors/Formats/Impl/ParquetBlockOutputFormat.h>

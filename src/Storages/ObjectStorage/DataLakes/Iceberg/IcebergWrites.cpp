@@ -281,48 +281,6 @@ avro::GenericDatum makeDecimalFixedDatum(const Field & field, const avro::NodePt
     return datum;
 }
 
-<<<<<<< HEAD
-=======
-DataTypePtr getTimeTypeOrNull(DataTypePtr type)
-{
-    if (type->isNullable())
-        return getTimeTypeOrNull(assert_cast<const DataTypeNullable *>(type.get())->getNestedType());
-
-    const WhichDataType which(type);
-    if (which.isTime() || which.isTime64())
-        return type;
-
-    return nullptr;
-}
-
-Int64 getTimeValueInMicroseconds(const Field & field, DataTypePtr type)
-{
-    if (type->isNullable())
-        return getTimeValueInMicroseconds(field, assert_cast<const DataTypeNullable *>(type.get())->getNestedType());
-
-    const WhichDataType which(type);
-    if (which.isTime())
-    {
-        if (field.getType() == Field::Types::Int64)
-            return field.safeGet<Int64>() * 1'000'000;
-        if (field.getType() == Field::Types::UInt64)
-            return static_cast<Int64>(field.safeGet<UInt64>()) * 1'000'000;
-        return static_cast<Int64>(field.safeGet<Int32>()) * 1'000'000;
-    }
-
-    if (which.isTime64())
-    {
-        const auto scale = getDecimalScale(*type);
-        if (scale > 6)
-            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Unsupported type for iceberg {}", type->getName());
-
-        const auto value = field.safeGet<Decimal64>().getValue().value;
-        return value * DataTypeTime64::getScaleMultiplier(6 - scale).value;
-    }
-
-    throw Exception(ErrorCodes::LOGICAL_ERROR, "Expected Time or Time64, got {}", type->getName());
-}
-
 Int64 getDateTime64ValueForIcebergBounds(const Field & field, DataTypePtr type)
 {
     if (type->isNullable())
@@ -348,7 +306,6 @@ Int64 getDateTime64ValueForIcebergBounds(const Field & field, DataTypePtr type)
     return value * DataTypeDateTime64::getScaleMultiplier(6 - scale).value;
 }
 
->>>>>>> 16bf984e9a9 (Merge pull request #2610 from Altinity/bugfix/antalya-26.8/iceberg-partition-pruning-by-nanoseconds)
 std::vector<uint8_t> dumpFieldToBytes(const Field & field, DataTypePtr type)
 {
     switch (type->getTypeId())
