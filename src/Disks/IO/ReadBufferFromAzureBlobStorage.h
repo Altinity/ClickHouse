@@ -39,13 +39,13 @@ public:
         std::optional<size_t> read_until_position_ = {},
         BlobStorageLogWriterPtr blob_storage_log_ = {},
         String container_for_logging_ = {},
-<<<<<<< HEAD
         String expected_etag_ = {},
         /// The size of the blob as the caller knows it, when the caller knows it. It is reported by
         /// `tryGetFileSize` instead of the size a live `GetProperties` request would return, so that
         /// a wrapper that sizes itself by `getFileSize` (the page cache, for one) sees the very size
         /// the read is bounded by, rather than that of a generation the caller has never seen.
-        std::optional<size_t> file_size_ = {});
+        std::optional<size_t> file_size_ = {},
+        AzureClientRefreshCallback credentials_refresh_callback_ = {});
 
     /// The `ETag` of one generation of a blob arrives in two spellings: quoted in HTTP headers
     /// (`ETag: "0x8DA..."`), as RFC 9110 requires, and unquoted in the XML body of a blob listing
@@ -53,9 +53,6 @@ public:
     /// so that `If-Match` carries the spelling the HTTP specification prescribes. An empty `ETag`
     /// stays empty.
     static String quotedETag(String etag);
-=======
-        AzureClientRefreshCallback credentials_refresh_callback_ = {});
->>>>>>> b0a8a7e8b9e (Merge pull request #2382 from Altinity/feature/antalya-26.8/ClickHouse-ClickHouse-pr-107960)
 
     off_t seek(off_t off, int whence) override;
 
@@ -93,7 +90,6 @@ private:
     void initialize(size_t attempt);
     void setMetadataFromResponse(const Azure::Storage::Blobs::Models::DownloadBlobDetails & details, size_t blob_size) const;
 
-<<<<<<< HEAD
     /// The offset just past the last byte that the current download is allowed to deliver.
     /// `reported_length` is the length of the response body as reported by the remote endpoint,
     /// and is not trusted: it is bounded by `read_until_position_`, which is set locally.
@@ -119,18 +115,14 @@ private:
     ContainerClientPtr blob_container_client;
     mutable BlobClientPtr blob_client;
     mutable std::once_flag blob_client_created;
-=======
+
     std::pair<ContainerClientPtr, BlobClientPtr> tryGetRefreshedClient(const Azure::Core::RequestFailedException & e) const;
 
     /// Sequential reads only; refreshes at most once per buffer.
     bool tryRefreshCredentials(const Azure::Core::RequestFailedException & e);
 
-    std::unique_ptr<Azure::Core::IO::BodyStream> data_stream;
-    ContainerClientPtr blob_container_client;
-    BlobClientPtr blob_client;
     const AzureClientRefreshCallback credentials_refresh_callback;
     bool credentials_refreshed = false;
->>>>>>> b0a8a7e8b9e (Merge pull request #2382 from Altinity/feature/antalya-26.8/ClickHouse-ClickHouse-pr-107960)
 
     const String path;
     size_t max_single_read_retries;

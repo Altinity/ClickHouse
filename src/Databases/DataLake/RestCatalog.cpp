@@ -129,7 +129,6 @@ DB::HTTPHeaderEntry parseAuthHeader(std::string_view auth_header)
 namespace
 {
 
-<<<<<<< HEAD
 /// The container (or bucket) and the object path of a location URI, which is all that
 /// identifies the object across the scheme and authority spellings the same storage has:
 /// ClickHouse writes `azure://container/path`, OneLake reports it back as
@@ -154,8 +153,6 @@ std::pair<std::string_view, std::string_view> splitLocationURI(std::string_view 
     return {authority, path};
 }
 
-std::pair<std::string, DB::SecretString> parseCatalogCredential(std::string_view catalog_credential)
-=======
 String parseTableUuid(const Poco::JSON::Object::Ptr & metadata_object)
 {
     if (metadata_object && metadata_object->has("table-uuid"))
@@ -163,8 +160,7 @@ String parseTableUuid(const Poco::JSON::Object::Ptr & metadata_object)
     return {};
 }
 
-std::pair<std::string, std::string> parseCatalogCredential(const std::string & catalog_credential)
->>>>>>> b0a8a7e8b9e (Merge pull request #2382 from Altinity/feature/antalya-26.8/ClickHouse-ClickHouse-pr-107960)
+std::pair<std::string, DB::SecretString> parseCatalogCredential(std::string_view catalog_credential)
 {
     /// Parse a string of format "<client_id>:<client_secret>"
     /// into separare strings client_id and client_secret.
@@ -1914,13 +1910,8 @@ Poco::JSON::Object::Ptr effectiveVendedConfig(const Poco::JSON::Object::Ptr & lo
 bool RestCatalog::getTableMetadataImpl(
     const std::string & namespace_name,
     const std::string & table_name,
-<<<<<<< HEAD
-    TableMetadata & result) const
-=======
-    DB::ContextPtr context_,
     TableMetadata & result,
     bool allow_credentials_cache) const
->>>>>>> b0a8a7e8b9e (Merge pull request #2382 from Altinity/feature/antalya-26.8/ClickHouse-ClickHouse-pr-107960)
 {
     LOG_DEBUG(log, "Checking table {} in namespace {}", table_name, namespace_name);
 
@@ -2008,7 +1999,7 @@ bool RestCatalog::getTableMetadataImpl(
                     std::lock_guard lock(credentials_cache_mutex);
                     credentials_cache.erase({namespace_name, table_name});
                 }
-                return getTableMetadataImpl(namespace_name, table_name, context_, result, /* allow_credentials_cache */ false);
+                return getTableMetadataImpl(namespace_name, table_name, result, /* allow_credentials_cache */ false);
             }
             ProfileEvents::increment(ProfileEvents::DataLakeRestCatalogCredentialsCacheHits);
             result.setStorageCredentials(cached_credentials->credentials);

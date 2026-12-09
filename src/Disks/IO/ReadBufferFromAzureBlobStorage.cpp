@@ -79,12 +79,9 @@ ReadBufferFromAzureBlobStorage::ReadBufferFromAzureBlobStorage(
     std::optional<size_t> read_until_position_,
     BlobStorageLogWriterPtr blob_storage_log_,
     String container_for_logging_,
-<<<<<<< HEAD
     String expected_etag_,
-    std::optional<size_t> file_size_)
-=======
+    std::optional<size_t> file_size_,
     AzureClientRefreshCallback credentials_refresh_callback_)
->>>>>>> b0a8a7e8b9e (Merge pull request #2382 from Altinity/feature/antalya-26.8/ClickHouse-ClickHouse-pr-107960)
     : ReadBufferFromFileBase()
     , blob_container_client(blob_container_client_)
     , credentials_refresh_callback(std::move(credentials_refresh_callback_))
@@ -134,6 +131,8 @@ bool ReadBufferFromAzureBlobStorage::tryRefreshCredentials(const Azure::Core::Re
     if (!new_container)
         return false;
 
+    /// Mark the lazy `blob_client` as created, so that `getBlobClient` keeps the refreshed one.
+    std::call_once(blob_client_created, [] {});
     blob_container_client = std::move(new_container);
     blob_client = std::move(new_blob);
     credentials_refreshed = true;
@@ -461,16 +460,14 @@ void ReadBufferFromAzureBlobStorage::initialize(size_t attempt)
             ProfileEvents::increment(ProfileEvents::ReadBufferFromAzureRequestsErrors);
             LOG_DEBUG(log, "Exception caught during Azure Download for file {} at offset {} at attempt {}/{}: {}", path, offset, i + 1, max_single_download_retries, e.Message);
 
-<<<<<<< HEAD
             rethrowIfGenerationChanged(e);
-=======
+
             if (tryRefreshCredentials(e))
             {
                 --i; /// Don't count the refreshed retry against the budget (refresh happens at most once).
                 continue;
             }
 
->>>>>>> b0a8a7e8b9e (Merge pull request #2382 from Altinity/feature/antalya-26.8/ClickHouse-ClickHouse-pr-107960)
             if (i + 1 == max_single_download_retries || !isRetryableAzureException(e))
                 throw;
 
@@ -579,23 +576,14 @@ void ReadBufferFromAzureBlobStorage::rethrowIfGenerationChanged(const Azure::Cor
 
 std::optional<size_t> ReadBufferFromAzureBlobStorage::tryGetFileSize()
 {
-<<<<<<< HEAD
-    if (!file_size)
-        file_size = getBlobClient().GetProperties().Value.BlobSize;
-
-    return file_size;
-=======
     if (file_size)
         return file_size;
-
-    if (!blob_client)
-        blob_client = std::make_unique<Azure::Storage::Blobs::BlobClient>(blob_container_client->GetBlobClient(path));
 
     for (size_t attempt = 0; ; ++attempt)
     {
         try
         {
-            file_size = blob_client->GetProperties().Value.BlobSize;
+            file_size = getBlobClient().GetProperties().Value.BlobSize;
             return file_size;
         }
         catch (const Azure::Core::RequestFailedException & e)
@@ -605,7 +593,6 @@ std::optional<size_t> ReadBufferFromAzureBlobStorage::tryGetFileSize()
             throw;
         }
     }
->>>>>>> b0a8a7e8b9e (Merge pull request #2382 from Altinity/feature/antalya-26.8/ClickHouse-ClickHouse-pr-107960)
 }
 
 std::optional<RemoteFileMetadata> ReadBufferFromAzureBlobStorage::getRemoteFileMetadata() const
@@ -662,7 +649,7 @@ size_t ReadBufferFromAzureBlobStorage::readBigAt(char * to, size_t n, size_t ran
 
     ContainerClientPtr refreshed_container_client;
     BlobClientPtr refreshed_blob_client;
-    const AzureBlobStorage::BlobClient * current_blob_client = blob_client.get();
+    const AzureBlobStorage::BlobClient * current_blob_client = &getBlobClient();
     bool credentials_refreshed_locally = false;
 
     for (size_t i = 0; i < max_single_download_retries && n > 0; ++i)
@@ -682,8 +669,7 @@ size_t ReadBufferFromAzureBlobStorage::readBigAt(char * to, size_t n, size_t ran
             setAccessConditions(download_options);
             Azure::Core::Context azure_context = Azure::Core::Context().WithValue(PocoAzureHTTPClient::getSDKContextKeyForBufferRetry(), size_t{0});
 
-<<<<<<< HEAD
-            auto download_response = getBlobClient().Download(download_options, azure_context);
+            auto download_response = current_blob_client->Download(download_options, azure_context);
             checkReturnedRange(download_response.Value, range_begin, path);
             checkReturnedGeneration(download_response.Value.Details);
 
@@ -705,9 +691,6 @@ size_t ReadBufferFromAzureBlobStorage::readBigAt(char * to, size_t n, size_t ran
             /// `Read` row: either this one, or the error row below if the body transfer or the throttler
             /// throws. Otherwise the success row would take the connection info and the error row of the
             /// same request would have none.
-=======
-            auto download_response = current_blob_client->Download(download_options, azure_context);
->>>>>>> b0a8a7e8b9e (Merge pull request #2382 from Altinity/feature/antalya-26.8/ClickHouse-ClickHouse-pr-107960)
             if (blob_storage_log)
             {
                 blob_storage_log->addEvent(
@@ -733,9 +716,8 @@ size_t ReadBufferFromAzureBlobStorage::readBigAt(char * to, size_t n, size_t ran
             ProfileEvents::increment(ProfileEvents::ReadBufferFromAzureRequestsErrors);
             LOG_DEBUG(log, "Exception caught during Azure Download for file {} at offset {} at attempt {}/{}: {}", path, offset, i + 1, max_single_download_retries, e.Message);
 
-<<<<<<< HEAD
             rethrowIfGenerationChanged(e);
-=======
+
             if (!credentials_refreshed_locally)
             {
                 if (auto [new_container, new_blob] = tryGetRefreshedClient(e); new_container)
@@ -750,7 +732,6 @@ size_t ReadBufferFromAzureBlobStorage::readBigAt(char * to, size_t n, size_t ran
                 }
             }
 
->>>>>>> b0a8a7e8b9e (Merge pull request #2382 from Altinity/feature/antalya-26.8/ClickHouse-ClickHouse-pr-107960)
             if (i + 1 == max_single_download_retries || !isRetryableAzureException(e))
                 throw;
 

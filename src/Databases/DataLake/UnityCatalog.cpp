@@ -590,13 +590,8 @@ UnityCatalog::UnityCatalog(
 {
 }
 
-<<<<<<< HEAD
-/// getCredentialsConfigurationCallback method is supported only for S3 storage
 ICatalog::CredentialsRefreshCallback UnityCatalog::getCredentialsConfigurationCallback(
     const DB::StorageID & table_id, const TableMetadata & table_metadata)
-=======
-ICatalog::CredentialsRefreshCallback UnityCatalog::getCredentialsConfigurationCallback(const DB::StorageID & table_id)
->>>>>>> b0a8a7e8b9e (Merge pull request #2382 from Altinity/feature/antalya-26.8/ClickHouse-ClickHouse-pr-107960)
 {
     const auto table_uuid = table_metadata.getTableUUID();
     if (!table_uuid)
@@ -608,7 +603,6 @@ ICatalog::CredentialsRefreshCallback UnityCatalog::getCredentialsConfigurationCa
     return getCredentialsCallbackForOperation(*table_uuid, "READ");
 }
 
-<<<<<<< HEAD
 /// `StorageID::uuid` of a `DataLakeCatalog` table is the `table_id` returned by Unity.
 ICatalog::CredentialsRefreshCallback UnityCatalog::getWriteCredentialsConfigurationCallback(const DB::StorageID & table_id)
 {
@@ -627,17 +621,10 @@ ICatalog::CredentialsRefreshCallback UnityCatalog::getCredentialsCallbackForOper
     {
         LOG_DEBUG(log, "Update {} credentials in the catalog", operation);
 
-        return parseS3Credentials(requestCredentials(unity_table_id, operation));
-=======
-    return [this, unity_table_id] () -> std::shared_ptr<IStorageCredentials>
-    {
-        LOG_DEBUG(log, "Update credentials in the catalog");
-
-        auto response = requestReadCredentials(unity_table_id);
+        auto response = requestCredentials(unity_table_id, operation);
         if (hasValueAndItsNotNone("azure_user_delegation_sas", response))
             return parseAzureCredentials(response);
         return parseS3Credentials(response);
->>>>>>> b0a8a7e8b9e (Merge pull request #2382 from Altinity/feature/antalya-26.8/ClickHouse-ClickHouse-pr-107960)
     };
 }
 

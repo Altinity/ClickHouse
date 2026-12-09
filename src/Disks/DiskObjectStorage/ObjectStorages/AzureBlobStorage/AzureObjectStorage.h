@@ -180,14 +180,8 @@ private:
     tryRefreshDataLakeFileClient(const Azure::Core::RequestFailedException & e, const String & blob_path) const;
 
     const String name;
-<<<<<<< HEAD
-    /// client used to access the files in the Blob Storage cloud
-    MultiVersion<AzureBlobStorage::ContainerClient> client;
-=======
-    AzureBlobStorage::AuthMethod auth_method;
     /// Client used to access the files in the Blob Storage cloud.
     mutable MultiVersion<AzureBlobStorage::ContainerClient> client;
->>>>>>> b0a8a7e8b9e (Merge pull request #2382 from Altinity/feature/antalya-26.8/ClickHouse-ClickHouse-pr-107960)
     MultiVersion<AzureBlobStorage::RequestSettings> settings;
     const String object_namespace; /// container + prefix
 

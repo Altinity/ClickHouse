@@ -138,7 +138,7 @@ ObjectStoragePtr StorageAzureConfiguration::createObjectStorage(ContextPtr conte
                 return {};
 
             auto new_params = params;
-            std::string sas = azure_credentials->getToken();
+            std::string sas(azure_credentials->getToken());
             if (!sas.empty() && sas.front() == '?')
                 sas.erase(0, 1);
             new_params.endpoint.sas_auth = std::move(sas);

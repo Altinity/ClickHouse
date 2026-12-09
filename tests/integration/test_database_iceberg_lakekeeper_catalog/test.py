@@ -558,7 +558,6 @@ def test_namespace_writes(started_cluster, depth):
         assert "data" in catalog.load_table(identifier).schema().column_names
         node.query(f"INSERT INTO {table} VALUES (2, 'new')", settings=settings)
 
-<<<<<<< HEAD
         metadata = catalog.load_table(identifier).metadata
         assert len(metadata.snapshots) == 2
         current = metadata.current_snapshot_id
@@ -574,7 +573,7 @@ def test_namespace_writes(started_cluster, depth):
         assert identifier not in catalog.list_tables(namespace)
     finally:
         node.query(f"DROP DATABASE {db}")
-=======
+
 
 def get_credentials_profile_events(node, query_id):
     node.query("SYSTEM FLUSH LOGS")
@@ -696,5 +695,3 @@ def test_vended_credentials_cache_cleared_on_auth_change(started_cluster):
     assert vended >= 1
 
     node.query(f"DROP DATABASE IF EXISTS {db_name}")
-
->>>>>>> b0a8a7e8b9e (Merge pull request #2382 from Altinity/feature/antalya-26.8/ClickHouse-ClickHouse-pr-107960)

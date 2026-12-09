@@ -198,28 +198,6 @@ protected:
     const DB::DatabaseDataLakeSnapshotLoadingMode snapshot_loading_mode;
     mutable MultiVersion<AccessToken> access_token;
 
-<<<<<<< HEAD
-=======
-public:
-    class AllowedNamespaces
-    {
-    public:
-        AllowedNamespaces() {}
-        explicit AllowedNamespaces(const std::string & namespaces_);
-
-        /// Check if nested namespaces (nested=true) or tables (nested=false) are allowed in namespace
-        bool isNamespaceAllowed(const std::string & namespace_, bool nested) const;
-
-    private:
-        /// List of allowed nested namespaces
-        std::unordered_map<std::string, AllowedNamespaces> nested_namespaces;
-        /// Tables from current level are allowed
-        bool allow_tables = false;
-    };
-
-protected:
-    AllowedNamespaces allowed_namespaces;
-
     static constexpr size_t credentials_cache_cleanup_threshold = 1000;
 
     static constexpr std::chrono::seconds credentials_expiry_safety_window{60};
@@ -229,7 +207,6 @@ protected:
     mutable std::map<std::pair<std::string, std::string>, VendedStorageCredentials> credentials_cache
         TSA_GUARDED_BY(credentials_cache_mutex);
 
->>>>>>> b0a8a7e8b9e (Merge pull request #2382 from Altinity/feature/antalya-26.8/ClickHouse-ClickHouse-pr-107960)
     Poco::Net::HTTPBasicCredentials credentials{};
 
     /// `catalog_state` is the snapshot the caller derived the endpoint from, so that one
@@ -280,13 +257,8 @@ protected:
     bool getTableMetadataImpl(
         const std::string & namespace_name,
         const std::string & table_name,
-<<<<<<< HEAD
-        TableMetadata & result) const;
-=======
-        DB::ContextPtr context_,
         TableMetadata & result,
         bool allow_credentials_cache = true) const;
->>>>>>> b0a8a7e8b9e (Merge pull request #2382 from Altinity/feature/antalya-26.8/ClickHouse-ClickHouse-pr-107960)
 
     /// Load catalog config (special http handler) utilizing information from catalog_state and auth_headers.
     Config loadConfig(const CatalogState & catalog_state, const std::optional<DB::HTTPHeaderEntries> & auth_headers = std::nullopt);
