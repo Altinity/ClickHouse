@@ -642,9 +642,12 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
     ColumnsDescription columns_desc = has_columns_desc
         ? ColumnsDescription::parse(columns_desc_str)
         : table_function->getActualTableStructureWithAccess(ctx.context, /*is_insert_query=*/ false);
-    /// The initiator already authorized access to the source table/table-function before
-    /// serializing the distributed plan, so skip redundant CREATE TEMPORARY TABLE and
-    /// source-level grants on the worker (e.g. a user with only SELECT on a StorageS3 table).
+    /// Trusted internal distributed-plan workers skip redundant CREATE TEMPORARY TABLE and
+    /// source-level grants because the initiator already authorized access to the source
+    /// table/table-function (e.g. a user with only SELECT on a StorageS3 table).
+    /// Client-supplied query plans (process_query_plan_packet) are untrusted and must still
+    /// enforce full source-access and temporary-table authorization.
+    const bool check_access = ctx.from_untrusted_client;
     StoragePtr storage = table_function->execute(
         func_ast,
         ctx.context,
@@ -652,8 +655,8 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
         std::move(columns_desc),
         /*use_global_context=*/ false,
         /*is_insert_query=*/ false,
-        /*check_create_temporary_table=*/ false,
-        /*check_source_access=*/ false);
+        /*check_create_temporary_table=*/ check_access,
+        /*check_source_access=*/ check_access);
 
     /// Table functions return the real storage wrapped in a lazy StorageTableFunctionProxy; unwrap it.
     StoragePtr nested = storage;

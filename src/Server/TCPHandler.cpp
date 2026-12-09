@@ -2951,8 +2951,10 @@ bool TCPHandler::receiveQueryPlan(QueryState & state)
 
     const auto & context = state.query_context;
 
-    /// Query plans can be sent by a client here, so guard type decoding with the effective input limit.
-    auto plan_and_sets = QueryPlan::deserialize(*in, context, getBinaryTypeDecodingComplexityLimit(context));
+    /// Query plans can be sent by a client here, so guard type decoding with the effective input limit
+    /// and mark the plan as coming from an untrusted client so steps enforce full source authorization.
+    auto plan_and_sets = QueryPlan::deserialize(
+        *in, context, getBinaryTypeDecodingComplexityLimit(context), /*skip_data=*/ false, /*from_untrusted_client=*/ true);
     state.at_packet_boundary = true;
     LOG_TRACE(log, "Received query plan");
 
