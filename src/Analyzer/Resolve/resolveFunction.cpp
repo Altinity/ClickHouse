@@ -3370,18 +3370,8 @@ ProjectionNames QueryAnalyzer::resolveFunction(QueryTreeNodePtr & node, Identifi
         /// the hash still covers: `randConstant(1)` and `randConstant(2)` keep their own values, and that
         /// is the documented way to ask for two different constants in one query.
         ///
-<<<<<<< HEAD
-        /// Server-constant functions (`hostName`, `tcpPort`, `serverUUID`, ...) capture
-        /// `context->isDistributed()` when they are built, and it decides whether they are folded to a
-        /// constant (see `FunctionConstantBase::isSuitableForConstantFolding`). A sub-SELECT over
-        /// `clusterAllReplicas` and the outer query disagree on it, so a base shared between them makes
-        /// the shard query and the local plan disagree on the header. Hence for them the flag is a part
-        /// of the key. Other functions (`randConstant`, `now64`, ...) do not depend on it and must keep
-        /// a single value for the whole query, so they are shared regardless of the flag.
-=======
         /// Server constants (`hostName`, `serverUUID`, ...) capture `Context::isDistributed` when built.
         /// A local `UNION` branch and a later cluster branch must not share that instance.
->>>>>>> 50ea4fb90b3 (Merge pull request #2515 from Altinity/feature/antalya-26.8/pr-2471)
         if (function && !function->isDeterministic() && !function->isStateful()
             && function->isDeterministicInScopeOfQuery()
             && !function->isServerConstant())
