@@ -1527,15 +1527,9 @@ private:
             if (removed_indices.contains(idx.name))
                 continue;
 
-<<<<<<< HEAD
-=======
-            if (ctx->indices_to_drop_names.contains(idx.name))
-                continue;
-
             /// For packed part we need to recalculate all indices because they are stored inside packed parts format
             /// For compact parts we need to recalculate indices because rewrite of compact part may produce a little bit different data part
             /// with different number of marks.
->>>>>>> 1a6de6f7d4f5 (Merge pull request #91980 from ClickHouse/fix_bug_with_ttl)
             bool need_recalculate =
                 ctx->materialized_indices.contains(idx.name)
                 || (!is_full_wide_part && ctx->source_part->hasSecondaryIndex(idx.name));
