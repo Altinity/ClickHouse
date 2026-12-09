@@ -179,7 +179,7 @@ Iceberg::ManifestFileCacheableInfo getManifestFile(
     if (use_iceberg_metadata_cache && persistent_table_components.table_uuid.has_value())
     {
         auto manifest_file = persistent_table_components.metadata_cache->getOrSetManifestFile(
-            IcebergMetadataFilesCache::getKey(persistent_table_components.table_uuid.value(), filename.serialize()), create_fn);
+            IcebergMetadataFilesCache::getKey(*object_storage, persistent_table_components.table_uuid.value(), filename.serialize()), create_fn);
         return manifest_file;
     }
     return create_fn();
@@ -403,7 +403,7 @@ ManifestFileCacheKeys getManifestList(
     {
         /// A decrypted manifest list is cached apart, so that a read without the key does not find it in the cache:
         /// such a read fails the same way whether the cache has the manifest list or not.
-        String cache_key = IcebergMetadataFilesCache::getKey(persistent_table_components.table_uuid.value(), filename.serialize());
+        String cache_key = IcebergMetadataFilesCache::getKey(*object_storage, persistent_table_components.table_uuid.value(), filename.serialize());
         if (manifest_list_key_metadata.has_value())
             cache_key += ":decrypted";
         manifest_file_cache_keys = persistent_table_components.metadata_cache->getOrSetManifestFileCacheKeys(cache_key, create_fn);
@@ -483,7 +483,7 @@ void ManifestFilesPrefetcher::fill()
         std::optional<ManifestFileCacheableInfo> cached;
         if (use_metadata_cache)
             cached = persistent_table_components.metadata_cache->tryGetManifestFile(
-                IcebergMetadataFilesCache::getKey(*persistent_table_components.table_uuid, manifest.manifest_file_path.serialize()));
+                IcebergMetadataFilesCache::getKey(*object_storage, *persistent_table_components.table_uuid, manifest.manifest_file_path.serialize()));
 
         const size_t bytes = cached ? 0 : manifest.manifest_file_byte_size;
         if (bytes != 0 && leased_bytes != 0 && leased_bytes + bytes > max_manifest_bytes_in_flight)
