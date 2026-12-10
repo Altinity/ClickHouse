@@ -1,10 +1,5 @@
 #!/usr/bin/env bash
-<<<<<<< HEAD
 # Random settings limits: input_format_parquet_memory_high_watermark=(67108864, None)
-=======
-# Tags: no-fasttest
-# no-fasttest: needs the Parquet format which is not built in fasttest.
->>>>>>> c185499b4ef (Merge pull request #2735 from Altinity/backports/antalya-26.8/115744)
 
 # `IN` sets larger than the bloom filter's set-size cap (`bloom_filter_max_set_size`, 100) are hashed
 # only for the exact dictionary filter of the native Parquet reader, so `findAnyHash` gets thousands of
