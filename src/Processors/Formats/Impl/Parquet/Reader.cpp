@@ -3561,7 +3561,6 @@ double Reader::estimateColumnMemoryBytesPerRow(const ColumnChunk & column, const
     return res;
 }
 
-<<<<<<< HEAD
 bool Reader::decodedSizeIsUnknown(const ColumnChunk & column, const PrimitiveColumnInfo & column_info) const
 {
     const auto & meta = column.meta->meta_data;
@@ -3600,10 +3599,7 @@ static constexpr size_t max_gap_bytes_to_coalesce = 128;
 /// Wider values cost more to copy again when dropping the gap than the skip saves.
 static constexpr size_t max_coalesced_value_bytes = 8;
 
-void Reader::decodePrimitiveColumn(ColumnChunk & column, const PrimitiveColumnInfo & column_info, ColumnSubchunk & subchunk, RowGroup & row_group, RowSubgroup & row_subgroup)
-=======
-void Reader::decodePrimitiveColumn(ColumnChunk & column, const PrimitiveColumnInfo & column_info, ColumnSubchunk & subchunk, const RowGroup & row_group, RowSubgroup & row_subgroup, MemoryUsageDiff & diff)
->>>>>>> fbe84302a88 (Merge pull request #2380 from Altinity/feature/antalya-26.8/pr-2235)
+void Reader::decodePrimitiveColumn(ColumnChunk & column, const PrimitiveColumnInfo & column_info, ColumnSubchunk & subchunk, RowGroup & row_group, RowSubgroup & row_subgroup, MemoryUsageDiff & diff)
 {
     /// Allocate columns for values, null map, and array offsets.
     /// Size hints from the metadata are trusted only if their reserves stay below the allocator's size limit.
@@ -3862,15 +3858,6 @@ void Reader::decodePrimitiveColumn(ColumnChunk & column, const PrimitiveColumnIn
 
     chassert(subchunk.column->getDataType() == column_info.output_type->getColumnType());
 
-<<<<<<< HEAD
-    if (column_info.levels_only_arrays)
-    {
-        /// Nothing takes the values, and the row subgroup keeps its columns until the end of the read.
-        subchunk.column.reset();
-        subchunk.null_map.reset();
-        subchunk.arrays_offsets.resize(column_info.levels_only_arrays);
-    }
-=======
     /// The scheduleTask charge was an estimate; reconcile up to the actual decoded footprint here,
     /// before formOutputColumn (below) moves `subchunk.column`, so the scheduler stops decoding ahead
     /// before real RAM exceeds the cap. Grow-only (fail-closed).
@@ -3883,7 +3870,14 @@ void Reader::decodePrimitiveColumn(ColumnChunk & column, const PrimitiveColumnIn
     size_t already_charged = subchunk.column_and_offsets_memory.charged();
     if (actual_bytes > already_charged)
         subchunk.column_and_offsets_memory.add(actual_bytes - already_charged, &diff);
->>>>>>> fbe84302a88 (Merge pull request #2380 from Altinity/feature/antalya-26.8/pr-2235)
+
+    if (column_info.levels_only_arrays)
+    {
+        /// Nothing takes the values, and the row subgroup keeps its columns until the end of the read.
+        subchunk.column.reset();
+        subchunk.null_map.reset();
+        subchunk.arrays_offsets.resize(column_info.levels_only_arrays);
+    }
 
     OutputColumnState & state = row_subgroup.output.at(column_info.idx_in_output_block);
     chassert(!state.column);

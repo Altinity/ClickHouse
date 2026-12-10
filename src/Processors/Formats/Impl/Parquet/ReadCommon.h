@@ -97,12 +97,8 @@ struct SharedResourcesExt
         size_t parsing_threads;
     };
 
-<<<<<<< HEAD
-    static Limits getLimitsPerReader(const FormatParserSharedResources & parser_shared_resources, double fraction);
-    static double getMemoryFractionPerReader(const FormatParserSharedResources & parser_shared_resources, double fraction);
-=======
     static Limits getLimitsPerReader(const FormatParserSharedResources & parser_shared_resources, double memory_fraction, double thread_fraction);
->>>>>>> fbe84302a88 (Merge pull request #2380 from Altinity/feature/antalya-26.8/pr-2235)
+    static double getMemoryFractionPerReader(const FormatParserSharedResources & parser_shared_resources, double fraction);
 };
 
 

@@ -12,11 +12,7 @@
 #include <Core/TypeId.h>
 #include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/DataTypeString.h>
-<<<<<<< HEAD
-=======
-#include <DataTypes/DataTypeTime64.h>
 #include <DataTypes/DataTypesDecimal.h>
->>>>>>> fbe84302a88 (Merge pull request #2380 from Altinity/feature/antalya-26.8/pr-2235)
 #include <DataTypes/DataTypesNumber.h>
 #include <DataTypes/IDataType.h>
 #include <Databases/DataLake/Common.h>

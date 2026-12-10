@@ -21,11 +21,8 @@
 
 namespace DB::ErrorCodes
 {
-<<<<<<< HEAD
-    extern const int INCORRECT_DATA;
-=======
     extern const int BAD_ARGUMENTS;
->>>>>>> fbe84302a88 (Merge pull request #2380 from Altinity/feature/antalya-26.8/pr-2235)
+    extern const int INCORRECT_DATA;
     extern const int LOGICAL_ERROR;
     extern const int QUERY_WAS_CANCELLED;
 }
@@ -135,24 +132,6 @@ void ReadManager::init(
     column_data_read_ahead_row_groups.resize(num_row_groups);
     column_data_read_ahead_run_slots.assign(num_row_groups, 0);
 
-<<<<<<< HEAD
-    /// Distribute memory budget among stages.
-    /// The distribution is static to make sure no stage gets starved if others eat all the memory.
-    /// E.g. if the budget was shared among all stages, maybe PrewhereData could run far ahead and
-    /// The distribution is static to make sure no stage gets starved if others eat all the memory.
-    double sum = 0;
-    stages[size_t(ReadStage::NotStarted)].memory_target_fraction = 0;
-    stages[size_t(ReadStage::Deliver)].memory_target_fraction = 0;
-    /// `BloomFilterHeader` and `BloomFilterBlocks` share one stage's worth of budget: reading the
-    /// bloom filter used to be a single stage together with the dictionary page, and both halves hold
-    /// almost nothing (a header of at most a few hundred bytes and one 32-byte block per queried value
-    /// per column chunk). Splitting the budget between them instead of handing each a full share keeps
-    /// the stages that do hold memory - `Dictionary`, the index stages and `ColumnData` - on exactly
-    /// the share they had when there were five of them, so `input_format_parquet_memory_high_watermark`
-    /// means the same thing for the dictionary-pruning path as before.
-    stages[size_t(ReadStage::BloomFilterHeader)].memory_target_fraction = 0.5;
-    stages[size_t(ReadStage::BloomFilterBlocks)].memory_target_fraction = 0.5;
-=======
     /// Per-stage memory/thread budgets (each resource sums to 1) so no stage starves the others.
     /// Prefetch holds small compressed pages -> most memory (keep reads outstanding, hide latency);
     /// decode holds large columns -> bounded memory but most threads (only CPU-bound stage);
@@ -174,10 +153,11 @@ void ReadManager::init(
         stages[size_t(s)].thread_target_fraction = thread_fraction;
     };
     const double data_memory_fraction = 0.75;                                        // index/bloom take the remaining 0.25
-    const double issuer_thread_fraction = (1.0 - decode_thread_fraction) / 5.0;      // five read-issuing stages split the rest
+    const double issuer_thread_fraction = (1.0 - decode_thread_fraction) / 6.0;      // six read-issuing stages split the rest
     set_fractions(ReadStage::NotStarted, 0, 0);
     set_fractions(ReadStage::BloomFilterHeader, 0.05, issuer_thread_fraction);
-    set_fractions(ReadStage::BloomFilterBlocksOrDictionary, 0.10, issuer_thread_fraction);
+    set_fractions(ReadStage::BloomFilterBlocks, 0.05, issuer_thread_fraction);
+    set_fractions(ReadStage::Dictionary, 0.05, issuer_thread_fraction);
     set_fractions(ReadStage::ColumnIndexAndOffsetIndex, 0.05, issuer_thread_fraction);
     set_fractions(ReadStage::OffsetIndex, 0.05, issuer_thread_fraction);
     set_fractions(ReadStage::ColumnDataPrefetch, data_memory_fraction * prefetch_memory_fraction, issuer_thread_fraction);
@@ -187,7 +167,6 @@ void ReadManager::init(
     /// Normalize (defensive: the fractions already sum to 1 within each resource).
     double memory_sum = 0;
     double thread_sum = 0;
->>>>>>> fbe84302a88 (Merge pull request #2380 from Altinity/feature/antalya-26.8/pr-2235)
     for (const Stage & stage : stages)
     {
         memory_sum += stage.memory_target_fraction;
@@ -202,7 +181,7 @@ void ReadManager::init(
     MemoryUsageDiff diff(ReadStage::NotStarted);
     if (reader.row_groups_ordered_by_top_k)
     {
-        top_k_admission.min_outstanding = SharedResourcesExt::getLimitsPerReader(*parser_shared_resources, 1.).parsing_threads;
+        top_k_admission.min_outstanding = SharedResourcesExt::getLimitsPerReader(*parser_shared_resources, 1., 1.).parsing_threads;
         admitTopKRowGroups(diff);
     }
     else
@@ -584,7 +563,6 @@ void ReadManager::addTasksToReadColumns(size_t row_group_idx, size_t row_subgrou
             }
             else
             {
-<<<<<<< HEAD
                 /// Only columns whose data is read are checked.
                 const auto & column_meta = c.meta->meta_data;
                 const auto & size_statistics = column_meta.size_statistics;
@@ -597,11 +575,8 @@ void ReadManager::addTasksToReadColumns(size_t row_group_idx, size_t row_subgrou
                         reader.primitive_columns[i].name, row_group.row_group_idx, column_meta.num_values, column_meta.total_uncompressed_size,
                         size_statistics.unencoded_byte_array_data_bytes);
 
-                LOG_TEST(getLog(), "addTasksToReadColumns: added ColumnData: i={} step_idx={} row_group_idx={} row_subgroup_idx={}", i, step_idx, row_group_idx, row_subgroup_idx);
-=======
                 /// `stage` is ColumnDataPrefetch (issue reads) or ColumnData (decode).
-                LOG_TEST(getLogger("ParquetReadManager"), "addTasksToReadColumns: added {}: i={} step_idx={} row_group_idx={} row_subgroup_idx={}", magic_enum::enum_name(stage), i, step_idx, row_group_idx, row_subgroup_idx);
->>>>>>> fbe84302a88 (Merge pull request #2380 from Altinity/feature/antalya-26.8/pr-2235)
+                LOG_TEST(getLog(), "addTasksToReadColumns: added {}: i={} step_idx={} row_group_idx={} row_subgroup_idx={}", magic_enum::enum_name(stage), i, step_idx, row_group_idx, row_subgroup_idx);
                 add_tasks.push_back(Task {
                     .stage = stage,
                     .step_idx = step_idx,
@@ -1027,7 +1002,7 @@ void ReadManager::readAheadColumnData()
 {
     size_t depth = parser_shared_resources->getIOThreadsPerReader();
     Stage & stage = stages[size_t(ReadStage::ColumnData)];
-    auto limits = SharedResourcesExt::getLimitsPerReader(*parser_shared_resources, stage.memory_target_fraction);
+    auto limits = SharedResourcesExt::getLimitsPerReader(*parser_shared_resources, stage.memory_target_fraction, stage.thread_target_fraction);
     if (depth <= limits.parsing_threads)
         return;
 
@@ -1255,30 +1230,10 @@ void ReadManager::scheduleTask(Task task, bool is_first_in_group, MemoryUsageDif
                 RowSubgroup & row_subgroup = row_group.subgroups.at(task.row_subgroup_idx);
                 if (row_subgroup.filter.rows_pass == 0)
                     break;
-<<<<<<< HEAD
-                addColumnDataPrefetches(task, prefetches);
-
-                subchunk.column_and_offsets_memory = reserveOutputColumnMemory(task.column_idx, row_group, row_subgroup, diff);
-=======
                 /// Queue this subgroup's data-page reads; startPrefetch (below) issues them and charges
                 /// compressed bytes to the ColumnDataPrefetch budget, separate from the decode budget,
                 /// so many row groups prefetch ahead while only a few decode at once.
-                reader.determinePagesToPrefetch(column, row_subgroup, row_group, prefetches);
-
-                /// Side note: would be nice to avoid reading the dictionary if all dictionary-encoded
-                /// pages were filtered out (e.g. if it's a 100 MB column chunk with unique long strings,
-                /// typically only the first ~1 MB would be dictionary-encoded; if we only need a few
-                /// rows, we likely won't hit that 1 MB). But AFAICT parquet metadata doesn't have
-                /// enough information for that (there's no page encoding in offset/column indexes).
-                if (!column.dictionary.isInitialized() && column.dictionary_page_prefetch)
-                {
-                    prefetches.push_back(&column.dictionary_page_prefetch);
-                }
-
-                if (column.data_pages.empty())
-                {
-                    prefetches.push_back(&column.data_pages_prefetch);
-                }
+                addColumnDataPrefetches(task, prefetches);
                 break;
             }
             case ReadStage::ColumnData:
@@ -1289,10 +1244,7 @@ void ReadManager::scheduleTask(Task task, bool is_first_in_group, MemoryUsageDif
                     break;
                 /// Reads already issued in ColumnDataPrefetch; here just reserve estimated decoded-output
                 /// memory against the ColumnData budget (runTask decodes from those buffers).
-                double bytes_per_row = reader.estimateColumnMemoryBytesPerRow(column, row_group, reader.primitive_columns.at(task.column_idx));
-                size_t column_memory = static_cast<size_t>(bytes_per_row * static_cast<double>(row_subgroup.filter.rows_pass));
-                subchunk.column_and_offsets_memory = MemoryUsageToken(column_memory, &diff);
->>>>>>> fbe84302a88 (Merge pull request #2380 from Altinity/feature/antalya-26.8/pr-2235)
+                subchunk.column_and_offsets_memory = reserveOutputColumnMemory(task.column_idx, row_group, row_subgroup, diff);
                 break;
             }
             case ReadStage::NotStarted:

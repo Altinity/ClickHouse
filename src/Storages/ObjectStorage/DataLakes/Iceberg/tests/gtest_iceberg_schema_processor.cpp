@@ -76,13 +76,8 @@ TEST(IcebergSchemaProcessor, GetSimpleTypeDate)
 
 TEST(IcebergSchemaProcessor, GetSimpleTypeTime)
 {
-<<<<<<< HEAD
     auto type = IcebergSchemaProcessor::getSimpleType("time");
     EXPECT_EQ(type->getName(), "Int64");
-=======
-    auto type = IcebergSchemaProcessor::getSimpleType("time", getContext().context);
-    EXPECT_EQ(type->getName(), "Time64(6)");
->>>>>>> fbe84302a88 (Merge pull request #2380 from Altinity/feature/antalya-26.8/pr-2235)
 }
 
 TEST(IcebergSchemaProcessor, GetSimpleTypeTimestamp)

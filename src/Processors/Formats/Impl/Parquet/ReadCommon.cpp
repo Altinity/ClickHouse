@@ -9,14 +9,9 @@ namespace DB::Parquet
 SharedResourcesExt::Limits SharedResourcesExt::getLimitsPerReader(const FormatParserSharedResources & parser_shared_resources, double memory_fraction, double thread_fraction)
 {
     const SharedResourcesExt & ext = *static_cast<const SharedResourcesExt *>(parser_shared_resources.opaque.get());
-<<<<<<< HEAD
-    fraction = getMemoryFractionPerReader(parser_shared_resources, fraction);
-=======
-    size_t n = parser_shared_resources.num_streams.load(std::memory_order_relaxed);
     /// Split each budget across the files read in parallel.
-    memory_fraction /= static_cast<double>(std::max(n, size_t(1)));
-    thread_fraction /= static_cast<double>(std::max(n, size_t(1)));
->>>>>>> fbe84302a88 (Merge pull request #2380 from Altinity/feature/antalya-26.8/pr-2235)
+    memory_fraction = getMemoryFractionPerReader(parser_shared_resources, memory_fraction);
+    thread_fraction = getMemoryFractionPerReader(parser_shared_resources, thread_fraction);
     return Limits {
         .memory_low_watermark = size_t(ext.total_memory_low_watermark * memory_fraction),
         .memory_high_watermark = size_t(ext.total_memory_high_watermark * memory_fraction),
