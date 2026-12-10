@@ -1630,6 +1630,9 @@ TEST_F(ConnectionPoolTest, LatencyAwareSlowPooledConnectionIsSkippedAndCounted)
 
 TEST_F(ConnectionPoolTest, PreservingConnectionSurvivesAllocationFailureWhileCachingResolvedIp)
 {
+#if defined(SANITIZER)
+    GTEST_SKIP() << "operator new is not charged to the memory tracker under sanitizers";
+#else
     /// Regression test: `atConnectionDestroy` is `noexcept` and wraps the preparation of the
     /// connection to store in `try`/`catch`, which resets the connection and logs. An allocation
     /// failure there (`assign`, caching the resolved IP) must be handled by that `catch`, and the
@@ -1671,6 +1674,7 @@ TEST_F(ConnectionPoolTest, PreservingConnectionSurvivesAllocationFailureWhileCac
     ASSERT_EQ(reset_before + 1, DB::CurrentThread::getProfileEvents()[metrics.reset]);
     ASSERT_EQ(preserved_before, DB::CurrentThread::getProfileEvents()[metrics.preserved]);
     ASSERT_EQ(0, CurrentMetrics::get(metrics.stored_count));
+#endif
 }
 
 TEST_F(ConnectionPoolTest, PreservingConnectionDoesNotChargeTheQueryMemoryLimit)

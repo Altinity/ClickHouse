@@ -1229,6 +1229,9 @@ TEST_F(ResolvePoolTest, ReportLatencyDoesNotAllocateOrThrowUnderMemoryLimit)
 
 TEST_F(ResolvePoolTest, LatencySnapshotHoldsOnlyItsEntryBuffer)
 {
+#if defined(SANITIZER)
+    GTEST_SKIP() << "operator new is not charged to the memory tracker under sanitizers";
+#else
     /// Regression test: `getLatencySnapshot` runs on every borrow, under the resolver mutex shared
     /// with `reportLatency`. Storing `Poco::Net::IPAddress` copies in the snapshot cost one extra
     /// heap allocation per address (the implementation object), so a snapshot of `R` addresses made
@@ -1258,6 +1261,7 @@ TEST_F(ResolvePoolTest, LatencySnapshotHoldsOnlyItsEntryBuffer)
     ASSERT_EQ(size_t(3), snapshot.entries.size());
     using Entry = decltype(snapshot.entries)::value_type;
     ASSERT_EQ(static_cast<Int64>(snapshot.entries.capacity() * sizeof(Entry)), held);
+#endif
 }
 
 TEST_F(ResolvePoolTest, DestroyingResolverReleasesItsStateUnderTheTotalTracker)
@@ -1317,6 +1321,9 @@ TEST_F(ResolvePoolTest, DestroyingResolverReleasesItsStateUnderTheTotalTracker)
 
 TEST_F(ResolvePoolTest, FailedUpdateLeavesMetricsAndStateUnchanged)
 {
+#if defined(SANITIZER)
+    GTEST_SKIP() << "operator new is not charged to the memory tracker under sanitizers";
+#else
     /// Regression test: `updateImpl` used to change the address metrics (and `last_resolve_time`)
     /// while merging, and only then do the allocation that can still throw (the scratch buffer
     /// reserve). A failure there left `records` unchanged but the metrics already moved, so the next
@@ -1423,6 +1430,7 @@ TEST_F(ResolvePoolTest, FailedUpdateLeavesMetricsAndStateUnchanged)
     ASSERT_EQ(active_before + 2, CurrentMetrics::get(metrics.active_count));
     ASSERT_EQ(expired_before + 1, DB::CurrentThread::getProfileEvents()[metrics.expired]);
     ASSERT_EQ(discovered_before + 3, DB::CurrentThread::getProfileEvents()[metrics.discovered]);
+#endif
 }
 
 TEST_F(ResolvePoolTest, ConcurrentGetResolverForColdHostRunsDnsOnce)
