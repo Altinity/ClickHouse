@@ -884,13 +884,15 @@ DataLakeMetadataPtr DeltaLakeMetadata::createFromTableStateSnapshot(
 {
     const auto * native_state = std::get_if<DeltaLakeNativeTableStateSnapshot>(&state);
     if (!native_state)
-        return create(object_storage, configuration, local_context);
+        return nullptr;
 
 #if USE_DELTA_KERNEL_RS
     if (isDeltaKernelEnabled(local_context, configuration.lock()->getType()))
         throw Exception(
             ErrorCodes::BAD_ARGUMENTS,
             "Pinned native DeltaLake table state cannot be used when DeltaKernel is enabled");
+#else
+    UNUSED(configuration, local_context);
 #endif
     return std::make_unique<DeltaLakeMetadata>(object_storage, *native_state);
 }
@@ -926,9 +928,14 @@ ObjectIterator DeltaLakeMetadata::iterate(
     const ActionsDAG * filter_dag,
     FileProgressCallback callback,
     size_t /* list_batch_size */,
-    StorageMetadataPtr /*storage_metadata_snapshot*/,
+    StorageMetadataPtr storage_metadata_snapshot,
     ContextPtr /*context*/) const
 {
+    if (storage_metadata_snapshot && storage_metadata_snapshot->datalake_table_state.has_value())
+    {
+        if (const auto * native_state = std::get_if<DeltaLakeNativeTableStateSnapshot>(&*storage_metadata_snapshot->datalake_table_state))
+            return createKeysIterator(Strings(native_state->data_files), object_storage, callback);
+    }
     return createKeysIterator(getDataFiles(filter_dag), object_storage, callback);
 }
 

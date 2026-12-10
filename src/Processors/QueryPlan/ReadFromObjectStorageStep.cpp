@@ -753,10 +753,11 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
     auto configuration = object_storage_table->getObjectStorageConfiguration();
     if (configuration->isDataLakeConfiguration())
     {
-        /// Pin the table to the snapshot chosen by the initiator, so that the worker lists the same
-        /// files (and partition values) instead of replaying the table log on its own.
+        /// Pin the table to the snapshot chosen by the initiator (replacing any metadata
+        /// already populated during `table_function->execute`), so that the worker lists the
+        /// same files and partition values instead of replaying the table log on its own.
         if (datalake_state.has_value())
-            configuration->lazyInitializeFromTableStateIfNeeded(object_storage, ctx.context, *datalake_state);
+            configuration->initializeFromTableState(object_storage, ctx.context, *datalake_state);
         else
             configuration->lazyInitializeIfNeeded(object_storage, ctx.context);
     }

@@ -71,7 +71,7 @@ public:
         ContextPtr local_context);
 
     /// Creates metadata pinned to `state` when it is a native state, so that the worker reads
-    /// the same files and partition values as the initiator. Other states are handled by `create`.
+    /// the same files and partition values as the initiator. Returns nullptr for non-native states.
     static DataLakeMetadataPtr createFromTableStateSnapshot(
         ObjectStoragePtr object_storage,
         StorageObjectStorageConfigurationWeakPtr configuration,
