@@ -245,7 +245,6 @@ void Prefetcher::startPrefetch(const VectorWithMemoryTracking<PrefetchHandle *> 
     }
 }
 
-<<<<<<< HEAD
 std::optional<size_t> Prefetcher::startPrefetchWithinLimit(
     const VectorWithMemoryTracking<PrefetchHandle *> & requests_to_start, MemoryUsageDiff * diff, size_t max_memory,
     VectorWithMemoryTracking<size_t> * created_task_first_handle)
@@ -365,9 +364,6 @@ std::optional<Prefetcher::AdjacentRanges> Prefetcher::getAdjacentRanges(const Ve
     return res;
 }
 
-VectorWithMemoryTracking<PrefetchHandle> Prefetcher::splitRange(
-    PrefetchHandle request, const VectorWithMemoryTracking<std::pair</*global_offset*/ size_t, /*length*/ size_t>> & subranges, bool likely_to_be_used)
-=======
 bool Prefetcher::prefetchChargeIsCovered(const PrefetchHandle & handle) const
 {
     if (!handle.request || handle.memory)
@@ -381,9 +377,8 @@ bool Prefetcher::prefetchChargeIsCovered(const PrefetchHandle & handle) const
     return task->coalesce_memory_state.load(std::memory_order_acquire) == 1;
 }
 
-std::vector<PrefetchHandle> Prefetcher::splitRange(
-    PrefetchHandle request, const std::vector<std::pair</*global_offset*/ size_t, /*length*/ size_t>> & subranges, bool likely_to_be_used)
->>>>>>> 221a51233c0 (Merge pull request #2588 from Altinity/feature/antalya-26.8/parquet-bloom-filter-coalesce)
+VectorWithMemoryTracking<PrefetchHandle> Prefetcher::splitRange(
+    PrefetchHandle request, const VectorWithMemoryTracking<std::pair</*global_offset*/ size_t, /*length*/ size_t>> & subranges, bool likely_to_be_used)
 {
     chassert(ranges_finalized.load(std::memory_order_relaxed));
     chassert(std::is_sorted(subranges.begin(), subranges.end()));
@@ -551,11 +546,6 @@ Prefetcher::Task * Prefetcher::pickRangesAndCreateTaskLocked(RequestState * init
     for (size_t idx = range_idx; idx > 0; --idx)
     {
         const RangeState & r = ranges[idx - 1];
-<<<<<<< HEAD
-        if (r.end + min_bytes_for_seek <= start_offset || // short gap
-            r.start + bytes_per_read_task <= initial_offset || // task not too big
-            !may_coalesce(r.request)) // range wants to be coalesced
-=======
         const bool same_group = initial_req->coalesce_group != 0 && r.request->coalesce_group == initial_req->coalesce_group;
         /// A bloom-filter group stays inside itself. Column data must not merge with a filter, whichever range starts the read.
         /// `across_gaps` is the small-file path: one read covers the whole object.
@@ -576,8 +566,7 @@ Prefetcher::Task * Prefetcher::pickRangesAndCreateTaskLocked(RequestState * init
             /// `end_past_cap` is the same-group cap. This addition wraps when the cap is `UInt64` max.
             (!same_group && r.start + span_limit <= initial_offset) || // task not too big
             end_past_cap ||
-            (!same_group && !r.request->allow_incidental_read.load(std::memory_order_relaxed))) // range wants to be coalesced
->>>>>>> 221a51233c0 (Merge pull request #2588 from Altinity/feature/antalya-26.8/parquet-bloom-filter-coalesce)
+            (!same_group && !may_coalesce(r.request))) // range wants to be coalesced
             break;
 
         const auto s = r.request->state.load(std::memory_order_relaxed);
@@ -610,11 +599,6 @@ Prefetcher::Task * Prefetcher::pickRangesAndCreateTaskLocked(RequestState * init
     for (size_t idx = range_idx + 1; idx < ranges.size(); ++idx)
     {
         const RangeState & r = ranges[end_idx];
-<<<<<<< HEAD
-        if (end_offset + min_bytes_for_seek <= r.start ||
-            initial_offset + bytes_per_read_task <= r.end ||
-            !may_coalesce(r.request))
-=======
         const bool same_group = initial_req->coalesce_group != 0 && r.request->coalesce_group == initial_req->coalesce_group;
         const size_t gap_limit = (same_group && coalesce_group_across_gaps) ? coalesce_group_span_limit : min_bytes_for_seek;
         const size_t span_limit = same_group ? coalesce_group_span_limit : bytes_per_read_task;
@@ -630,8 +614,7 @@ Prefetcher::Task * Prefetcher::pickRangesAndCreateTaskLocked(RequestState * init
             (positive_gap && end_offset + gap_limit <= r.start) ||
             (!same_group && initial_offset + span_limit <= r.end) ||
             end_past_cap ||
-            (!same_group && !r.request->allow_incidental_read.load(std::memory_order_relaxed)))
->>>>>>> 221a51233c0 (Merge pull request #2588 from Altinity/feature/antalya-26.8/parquet-bloom-filter-coalesce)
+            (!same_group && !may_coalesce(r.request)))
             break;
 
         const auto s = r.request->state.load(std::memory_order_relaxed);

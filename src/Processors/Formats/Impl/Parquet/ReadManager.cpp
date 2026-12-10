@@ -866,10 +866,6 @@ void ReadManager::scheduleTasksIfNeeded(ReadStage stage_idx)
                 memory_usage, size_t(diff.by_stage[size_t(stage_idx)]),
                 batches_in_progress, tasks.size(), limits);
         bool is_privileged = is_privileged_task(row_group_idx);
-<<<<<<< HEAD
-        LOG_TEST(getLog(), "scheduleTasksIfNeeded: stage={} rg={} can_schedule={} is_privileged={}",
-                  magic_enum::enum_name(stage_idx), row_group_idx, can_schedule, is_privileged);
-=======
         /// A coalesced bloom read is charged once, on this stage, for as long as any row group still
         /// pins the buffer. That charge can exceed the stage budget (it is 5% of the watermark, split
         /// across files, while the read can be as large as `input_format_parquet_bloom_filter_coalesce_max_bytes`).
@@ -882,7 +878,7 @@ void ReadManager::scheduleTasksIfNeeded(ReadStage stage_idx)
         {
             if (!stage.schedulable_row_groups.unset(row_group_idx, std::memory_order_acquire))
             {
-                LOG_TEST(getLogger("ParquetReadManager"), "scheduleTasksIfNeeded: another thread got row group {}", row_group_idx);
+                LOG_TEST(getLog(), "scheduleTasksIfNeeded: another thread got row group {}", row_group_idx);
                 continue; // another thread picked up this row group while we were checking limits
             }
             claimed = true;
@@ -917,9 +913,8 @@ void ReadManager::scheduleTasksIfNeeded(ReadStage stage_idx)
                     continue;
             }
         }
-        LOG_TEST(getLogger("ParquetReadManager"), "scheduleTasksIfNeeded: stage={} rg={} can_schedule={} is_privileged={} charge_already_taken={}",
+        LOG_TEST(getLog(), "scheduleTasksIfNeeded: stage={} rg={} can_schedule={} is_privileged={} charge_already_taken={}",
                   magic_enum::enum_name(stage_idx), row_group_idx, can_schedule, is_privileged, charge_already_taken);
->>>>>>> 221a51233c0 (Merge pull request #2588 from Altinity/feature/antalya-26.8/parquet-bloom-filter-coalesce)
 
         if (!can_schedule && !is_privileged && !charge_already_taken)
             break;
