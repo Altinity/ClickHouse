@@ -120,14 +120,11 @@ public:
         return nested_function->getName();
     }
 
-<<<<<<< HEAD
-    [[nodiscard]] bool canMergeStateFromDifferentVariant(const IAggregateFunction & rhs) const override
-=======
-    DataTypePtr getStateType() const override
+    [[nodiscard]] DataTypePtr getStateType() const override
     {
         if (hasStateOfNestedFunction())
             return getNestedStateType();
-        return IAggregateFunction::getStateType();
+        return this->getStateTypeWithVersionOf(*nested_function);
     }
 
     DataTypePtr getNormalizedStateType() const override
@@ -137,8 +134,7 @@ public:
         return IAggregateFunction::getNormalizedStateType();
     }
 
-    bool canMergeStateFromDifferentVariant(const IAggregateFunction & rhs) const override
->>>>>>> 7ddb48212c0 (Merge pull request #2507 from Altinity/feature/antalya-26.8/pr-2398)
+    [[nodiscard]] bool canMergeStateFromDifferentVariant(const IAggregateFunction & rhs) const override
     {
         if (!this->haveSameDefinition(rhs))
             return false;
@@ -397,11 +393,6 @@ public:
     [[nodiscard]] size_t getDefaultVersion() const override
     {
         return nested_function->getDefaultVersion();
-    }
-
-    [[nodiscard]] DataTypePtr getStateType() const override
-    {
-        return this->getStateTypeWithVersionOf(*nested_function);
     }
 
     [[nodiscard]] AggregateFunctionPtr getNestedFunction() const override { return nested_function; }
