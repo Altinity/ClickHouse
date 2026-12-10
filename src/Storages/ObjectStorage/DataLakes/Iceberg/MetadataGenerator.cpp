@@ -189,12 +189,9 @@ MetadataGenerator::NextMetadataResult MetadataGenerator::generateNextMetadata(
     std::optional<Int64> user_defined_snapshot_id,
     std::optional<Int64> user_defined_timestamp,
     SnapshotOperation operation,
-<<<<<<< HEAD
     const std::optional<String> & refresh_cursor,
-    const SnapshotRemovals & removals)
-=======
+    const SnapshotRemovals & removals,
     bool is_truncate)
->>>>>>> 640494377eb (Merge pull request #2374 from Altinity/feature/antalya-26.8/pr-2125)
 {
     int format_version = metadata_object->getValue<Int32>(Iceberg::f_format_version);
 
@@ -267,7 +264,6 @@ MetadataGenerator::NextMetadataResult MetadataGenerator::generateNextMetadata(
         summary->set(Iceberg::f_added_position_deletes, std::to_string(num_deleted_rows));
     }
 
-<<<<<<< HEAD
     if (removals.data_files != 0)
     {
         summary->set(Iceberg::f_deleted_data_files, std::to_string(removals.data_files));
@@ -281,16 +277,6 @@ MetadataGenerator::NextMetadataResult MetadataGenerator::generateNextMetadata(
         summary->set(Iceberg::f_removed_position_deletes, std::to_string(removals.position_deletes));
     }
 
-    setSnapshotTotals(
-        summary,
-        parent_snapshot,
-        /*added_records=*/added_records - removals.records,
-        /*added_files_size=*/added_files_size - removals.files_size,
-        /*added_data_files=*/added_files - removals.data_files,
-        /*added_delete_files=*/added_delete_files - removals.position_delete_files,
-        /*added_position_deletes=*/num_deleted_rows - removals.position_deletes,
-        /*added_equality_deletes=*/0);
-=======
     if (is_truncate)
     {
         summary->set(Iceberg::f_total_records, std::to_string(0));
@@ -304,13 +290,12 @@ MetadataGenerator::NextMetadataResult MetadataGenerator::generateNextMetadata(
         setSnapshotTotals(
             summary,
             parent_snapshot,
-            /*added_records=*/added_records,
-            /*added_files_size=*/added_files_size,
-            /*added_data_files=*/added_files,
-            /*added_delete_files=*/added_delete_files,
-            /*added_position_deletes=*/num_deleted_rows,
+            /*added_records=*/added_records - removals.records,
+            /*added_files_size=*/added_files_size - removals.files_size,
+            /*added_data_files=*/added_files - removals.data_files,
+            /*added_delete_files=*/added_delete_files - removals.position_delete_files,
+            /*added_position_deletes=*/num_deleted_rows - removals.position_deletes,
             /*added_equality_deletes=*/0);
->>>>>>> 640494377eb (Merge pull request #2374 from Altinity/feature/antalya-26.8/pr-2125)
     new_snapshot->set(Iceberg::f_summary, summary);
 
     new_snapshot->set(Iceberg::f_schema_id, metadata_object->getValue<Int32>(Iceberg::f_current_schema_id));

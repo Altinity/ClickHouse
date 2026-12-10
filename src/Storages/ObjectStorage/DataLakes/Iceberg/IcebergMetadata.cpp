@@ -76,12 +76,9 @@
 #include <Storages/ObjectStorage/DataLakes/Iceberg/IcebergMetadata.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/IcebergTableStateSnapshot.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/IcebergWrites.h>
-<<<<<<< HEAD
 #include <Storages/ObjectStorage/DataLakes/Iceberg/AlterDropPartitionExecutor.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/ManifestColumnStatistics.h>
-=======
 #include <Storages/ObjectStorage/DataLakes/Iceberg/MetadataGenerator.h>
->>>>>>> 640494377eb (Merge pull request #2374 from Altinity/feature/antalya-26.8/pr-2125)
 #include <Storages/ObjectStorage/DataLakes/Iceberg/ManifestFile.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/Compaction.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/ManifestFilesPruning.h>
@@ -420,8 +417,7 @@ void IcebergMetadata::backgroundMetadataPrefetcherThread()
                 /// second, we fetch, parse and cache each manifest file
                 auto manifest_file_ptr = Iceberg::getManifestFile(
                     object_storage, persistent_components, ctx, log,
-                    entry.manifest_file_path,
-                    entry.manifest_file_byte_size);
+                    entry.manifest_file_path);
             }
         }
 
@@ -844,7 +840,27 @@ void IcebergMetadata::truncate(ContextPtr context, std::shared_ptr<DataLake::ICa
             ErrorCodes::SUPPORT_IS_DISABLED,
             "Iceberg truncate requires the allow_insert_into_iceberg setting to be enabled.");
 
-    auto [actual_data_snapshot, actual_table_state_snapshot] = getRelevantState(context);
+    std::optional<MetadataFileWithInfo> catalog_metadata_file;
+    String base_catalog_metadata_location;
+    if (catalog)
+    {
+        catalog_metadata_file = getLatestMetadataFileAndVersionWithCatalog(
+            object_storage,
+            catalog,
+            storage_id.getTableName(),
+            persistent_components.table_path,
+            *data_lake_settings,
+            persistent_components.metadata_cache,
+            context,
+            log.get(),
+            persistent_components.table_uuid,
+            persistent_components.metadata_compression_method);
+        base_catalog_metadata_location = catalog_metadata_file->catalog_metadata_location;
+    }
+
+    auto [actual_data_snapshot, actual_table_state_snapshot] = catalog_metadata_file
+        ? getRelevantState(context, *catalog_metadata_file)
+        : getRelevantState(context);
     auto metadata_object = getMetadataJSONObject(
         actual_table_state_snapshot.metadata_file_path,
         object_storage,
@@ -883,7 +899,8 @@ void IcebergMetadata::truncate(ContextPtr context, std::shared_ptr<DataLake::ICa
         filename_generator, metadata_info.path, parent_snapshot_id,
         /* added_files */ 0, /* added_records */ 0, /* added_files_size */ 0,
         /* num_partitions */ 0, /* added_delete_files */ 0, /* num_deleted_rows */ 0,
-        std::nullopt, std::nullopt, MetadataGenerator::SnapshotOperation::Append, /*is_truncate=*/true);
+        std::nullopt, std::nullopt, MetadataGenerator::SnapshotOperation::Append,
+        /*refresh_cursor=*/std::nullopt, /*removals=*/{}, /*is_truncate=*/true);
 
     auto storage_manifest_list_name = resolver.resolve(manifest_list_path);
 
@@ -908,7 +925,7 @@ void IcebergMetadata::truncate(ContextPtr context, std::shared_ptr<DataLake::ICa
         String catalog_filename = resolver.resolveForCatalog(metadata_info.path);
 
         const auto & [namespace_name, table_name] = DataLake::parseTableName(storage_id.getTableName());
-        if (!catalog->updateMetadata(namespace_name, table_name, catalog_filename, new_snapshot))
+        if (!catalog->updateMetadata(namespace_name, table_name, catalog_filename, base_catalog_metadata_location, new_snapshot, metadata_object))
             throw Exception(ErrorCodes::INCORRECT_DATA,
                 "Failed to commit Iceberg truncate update to catalog.");
     }
