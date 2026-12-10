@@ -22,7 +22,7 @@ SETTINGS disk = disk(
     cas_unsafe_remount_no_delay = 1,
     cas_server_root_id = '${CLICKHOUSE_DATABASE}_04299',
     name = '${CLICKHOUSE_DATABASE}_04299_cas_projection',
-    path = '${CLICKHOUSE_DATABASE}_04299_cas_projection_pool/'),
+    path = '${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_04299_cas_projection_pool/'),
     -- The normal projection p_by_b is asserted with force_optimize_projection below; a merge
     -- re-granulates the base part but rebuilds the projection at the source parts' boundaries, so a
     -- randomized index_granularity (703 in CI) can leave the projection with more marks than the

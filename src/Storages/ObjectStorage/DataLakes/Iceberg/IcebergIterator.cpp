@@ -103,6 +103,8 @@ std::shared_ptr<const ActionsDAG> makeManifestFilterDag(const ActionsDAG * filte
     return std::make_shared<ActionsDAG>(filter_dag->clone());
 }
 
+}
+
 std::span<const ProcessedManifestFileEntryPtr> defineDeletesSpan(
     ProcessedManifestFileEntryPtr data_object_,
     const std::vector<ProcessedManifestFileEntryPtr> & deletes_objects,
@@ -169,8 +171,6 @@ std::span<const ProcessedManifestFileEntryPtr> defineDeletesSpan(
             data_object_->dumpDeletesMatchingInfo());
     }
     return {beg_it, end_it};
-}
-
 }
 
 IcebergIterator::IcebergIterator(

@@ -10,7 +10,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$CUR_DIR"/../shell_config.sh
 
 D="${CLICKHOUSE_DATABASE}_mp1"
-DISK="disk(type = object_storage, object_storage_type = local, metadata_type = cas, cas_unsafe_remount_no_delay = 1, cas_server_root_id = '${D}', name = '${D}', path = '${CLICKHOUSE_USER_FILES_UNIQUE}_mp1/', cas_gc_enabled = 0)"
+DISK="disk(type = object_storage, object_storage_type = local, metadata_type = cas, cas_unsafe_remount_no_delay = 1, cas_server_root_id = '${D}', name = '${D}', path = '${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_TEST_UNIQUE_NAME}_mp1/', cas_gc_enabled = 0)"
 
 # Event totals for the disk so far; a step's cost is the delta.
 totals() {
@@ -47,4 +47,4 @@ ${CLICKHOUSE_CLIENT} -q "SELECT 'p1', count(), sum(s) FROM (SELECT v % 10 AS k, 
 ${CLICKHOUSE_CLIENT} -q "SELECT 'p4', count(), sum(m) FROM (SELECT v % 3 AS k, max(a) AS m FROM t_mp1 GROUP BY k) SETTINGS force_optimize_projection = 1"
 ${CLICKHOUSE_CLIENT} -q "DROP TABLE t_mp1 SYNC"
 ${CLICKHOUSE_CLIENT} --allow_repeated_settings --send_logs_level=fatal -q "SYSTEM CAS FORGET '${D}'"
-rm -rf "${CLICKHOUSE_USER_FILES_UNIQUE:?}_mp1"
+rm -rf "${CLICKHOUSE_DISKS_FILES:?}/${CLICKHOUSE_TEST_UNIQUE_NAME:?}_mp1"

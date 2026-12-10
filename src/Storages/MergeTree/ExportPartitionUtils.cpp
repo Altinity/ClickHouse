@@ -1,4 +1,7 @@
 #include <Storages/MergeTree/ExportPartitionUtils.h>
+#include <Access/Common/AccessFlags.h>
+#include <Access/Common/AccessType.h>
+#include <Access/ForwardedAuthToken.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ProfileEvents.h>
 #include <Common/FailPoint.h>
@@ -9,6 +12,7 @@
 #include <Storages/MergeTree/MergeTreeData.h>
 #include <Storages/MergeTree/MergeTreePartitionExportTask.h>
 #if USE_AVRO
+#include <Databases/DataLake/ICatalog.h>
 #include <Storages/ObjectStorage/StorageObjectStorage.h>
 #include <Storages/ObjectStorage/StorageObjectStorageCluster.h>
 #endif
@@ -30,6 +34,7 @@
 #include <Functions/FunctionHelpers.h>
 #include <Interpreters/ActionsDAG.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/DatabaseCatalog.h>
 #include <Interpreters/ExpressionActions.h>
 #include <Processors/QueryPlan/Optimizations/actionsDAGUtils.h>
 #include <Storages/ColumnsDescription.h>
@@ -69,6 +74,10 @@ namespace ErrorCodes
     extern const int BAD_ARGUMENTS;
     extern const int NO_SUCH_DATA_PART;
     extern const int UNKNOWN_TABLE;
+    extern const int MEMORY_LIMIT_EXCEEDED;
+    extern const int QUERY_WAS_CANCELLED;
+    extern const int ABORTED;
+    extern const int CATALOG_USER_TOKEN_NOT_AVAILABLE;
     extern const int CORRUPTED_DATA;
     extern const int NETWORK_ERROR;
     extern const int LOGICAL_ERROR;
@@ -170,9 +179,13 @@ namespace ExportPartitionUtils
 
     bool isNonRetryablePlainExportError(int code)
     {
+        /// There is a single server, so an unusable service identity of a catalog destination will not become usable
+        /// on another replica. Failing the task tells the user right away. The replicated export keeps it retryable,
+        /// because a peer replica may be set up differently.
         return isNonRetryableExportError(code)
             || code == ErrorCodes::UNKNOWN_TABLE
-            || code == ErrorCodes::NO_SUCH_DATA_PART;
+            || code == ErrorCodes::NO_SUCH_DATA_PART
+            || code == ErrorCodes::CATALOG_USER_TOKEN_NOT_AVAILABLE;
     }
 
     size_t computeRetryBackoffSeconds(size_t retry_count, size_t initial_backoff_seconds, size_t max_backoff_seconds)
@@ -231,9 +244,8 @@ namespace ExportPartitionUtils
                 partition_id);
 
         const auto metadata_snapshot = storage.getInMemoryMetadataPtr(storage.getContext(), false);
-        const auto & partition_key = metadata_snapshot->getPartitionKey();
         const auto minmax_columns = MergeTreeData::getMinMaxColumns(
-            partition_key, storage.getSettings(), MergeTreePartMinMaxIndexColumns::PARTITION_KEY_ONLY);
+            *metadata_snapshot, storage.getSettings(), MergeTreePartMinMaxIndexColumns::PARTITION_KEY_ONLY);
 
         if (minmax.hyperrectangle.size() < minmax_columns.size())
             throw Exception(ErrorCodes::LOGICAL_ERROR,
@@ -262,6 +274,13 @@ namespace ExportPartitionUtils
         auto context_copy = Context::createCopy(context);
         context_copy->makeQueryContextForExportPart();
         context_copy->setCurrentQueryId(manifest.query_id);
+
+        /// The task runs in the background, possibly on another replica and long after the initiator's session and its
+        /// token have gone, and the token is deliberately not stored in the manifest. So any catalog call made with this
+        /// context (resolving the destination, loading its metadata, committing) authenticates with the catalog's own
+        /// service identity. A catalog that forwards user tokens and has no service credential fails with an explicit error.
+        context_copy->setForwardedAuthToken(makeServiceIdentityAuthToken("export partition task " + manifest.query_id));
+
         context_copy->setSetting("output_format_parallel_formatting", manifest.parallel_formatting);
         context_copy->setSetting("output_format_parquet_parallel_encoding", manifest.parquet_parallel_encoding);
 
@@ -319,6 +338,55 @@ namespace ExportPartitionUtils
             context_copy->setSetting("min_bytes_to_use_direct_io", *manifest.min_bytes_to_use_direct_io);
 
         return context_copy;
+    }
+
+    ContextMutablePtr makeServiceIdentityContext(const ContextPtr & query_context, const String & initiator)
+    {
+        auto context = Context::createCopy(query_context);
+        context->setForwardedAuthToken(makeServiceIdentityAuthToken(initiator));
+        return context;
+    }
+
+    bool usesServiceIdentity(const StoragePtr & dest_storage)
+    {
+#if USE_AVRO
+        std::shared_ptr<DataLake::ICatalog> catalog;
+        if (const auto * object_storage = dynamic_cast<const StorageObjectStorage *>(dest_storage.get()))
+            catalog = object_storage->getCatalog();
+        else if (const auto * object_storage_cluster = dynamic_cast<const StorageObjectStorageCluster *>(dest_storage.get()))
+            catalog = object_storage_cluster->getCatalog();
+
+        return catalog && catalog->forwardsUserTokens() && catalog->hasServiceIdentity();
+#else
+        /// Exporting into a data lake needs Avro (see `getDestinationIcebergMetadataJsonIfDataLake`), so there is no
+        /// catalog destination to carve out in this build.
+        (void)dest_storage;
+        return false;
+#endif
+    }
+
+    void checkServiceIdentityAccess(const StoragePtr & dest_storage, const ContextPtr & query_context)
+    {
+        if (usesServiceIdentity(dest_storage))
+            query_context->checkAccess(AccessType::USE_SERVICE_IDENTITY, dest_storage->getStorageID());
+    }
+
+    void verifyDestinationReachableInBackground(const StorageID & destination_storage_id, const ContextPtr & query_context)
+    {
+        auto background_context = makeServiceIdentityContext(
+            query_context, "export request " + query_context->getCurrentQueryId());
+
+        try
+        {
+            DatabaseCatalog::instance().getTable(destination_storage_id, background_context);
+        }
+        catch (Exception & e)
+        {
+            e.addMessage(
+                "while checking that the background export tasks, which have no user session, can reach the destination table {}",
+                destination_storage_id.getNameForLogs());
+            throw;
+        }
     }
 
     template ContextPtr getContextCopyWithTaskSettings<ExportReplicatedMergeTreePartitionManifest>(
@@ -671,6 +739,40 @@ namespace ExportPartitionUtils
         return non_retryable;
     }
 
+    StoragePtr tryResolveDestinationForExport(
+        const StorageID & destination_storage_id,
+        const ContextPtr & context,
+        const zkutil::ZooKeeperPtr & zk,
+        const std::string & entry_path,
+        const std::string & replica_name,
+        const LoggerPtr & log)
+    {
+        try
+        {
+            return DatabaseCatalog::instance().tryGetTable(destination_storage_id, context);
+        }
+        catch (...)
+        {
+            const int code = getCurrentExceptionCode();
+
+            /// These say nothing about this export: stop the pass and let the owning task log it and reschedule,
+            /// instead of going on with the next entries while the memory tracker is firing or the server is shutting down.
+            if (code == ErrorCodes::MEMORY_LIMIT_EXCEEDED || code == ErrorCodes::QUERY_WAS_CANCELLED || code == ErrorCodes::ABORTED)
+                throw;
+
+            const auto message = getCurrentExceptionMessage(/*with_stacktrace=*/ false);
+            LOG_WARNING(log,
+                "ExportPartition: Failed to resolve destination storage {} of export {}: {}",
+                destination_storage_id.getNameForLogs(), entry_path, message);
+
+            /// A failure here (catalog unavailable, service identity rejected, ...) is not necessarily permanent and may be
+            /// specific to this replica, so it is recorded to be visible and the export stays PENDING unless the code is
+            /// non-retryable, exactly like a commit failure.
+            handleCommitFailure(zk, entry_path, code, replica_name, message, log);
+            return nullptr;
+        }
+    }
+
     void appendExceptionOps(
         Coordination::Requests & ops,
         const zkutil::ZooKeeperPtr & zk,
@@ -860,12 +962,14 @@ namespace
     /// source partition key, because rows agreeing on the source key then agree on it as well; the remaining
     /// expressions have to be proven from the partition's min/max values.
     void verifyPartitionKeyCompatibility(
-        const KeyDescription & source_key,
+        const StorageInMemoryMetadata & source_metadata,
         const KeyDescription & destination_key,
         const MergeTreeData::DataPartsVector & parts,
         const String & partition_id,
         const ContextPtr & context)
     {
+        const auto & source_key = source_metadata.getPartitionKey();
+
         /// An unpartitioned destination holds everything in a single partition.
         if (destination_key.column_names.empty())
             return;
@@ -885,7 +989,7 @@ namespace
         const auto matches = matchTrees(source_dag.getOutputs(), destination_dag);
 
         const auto minmax_columns = MergeTreeData::getMinMaxColumns(
-            source_key, parts.front()->storage.getSettings(), MergeTreePartMinMaxIndexColumns::PARTITION_KEY_ONLY);
+            source_metadata, parts.front()->storage.getSettings(), MergeTreePartMinMaxIndexColumns::PARTITION_KEY_ONLY);
         const auto minmax_column_names = minmax_columns.getNames();
         const auto minmax_column_types = minmax_columns.getTypes();
 
@@ -1008,7 +1112,7 @@ namespace
             destination_metadata->getSampleBlockNonMaterialized().getNamesAndTypes());
 
         verifyPartitionKeyCompatibility(
-            source_metadata->getPartitionKey(),
+            *source_metadata,
             KeyDescription::getKeyFromAST(partition_key_ast, destination_columns, /*virtuals=*/ {}, context),
             parts, partition_id, context);
     }
@@ -1022,7 +1126,7 @@ namespace
         const ContextPtr & context)
     {
         verifyPartitionKeyCompatibility(
-            source_metadata->getPartitionKey(), destination_metadata->getPartitionKey(), parts, partition_id, context);
+            *source_metadata, destination_metadata->getPartitionKey(), parts, partition_id, context);
     }
 
     namespace
