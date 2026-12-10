@@ -2,6 +2,7 @@ DROP TABLE IF EXISTS default_conversion_dependencies_wide;
 DROP TABLE IF EXISTS default_conversion_dependencies_compact;
 DROP TABLE IF EXISTS default_conversion_dependencies_chain;
 DROP TABLE IF EXISTS default_input_missing_in_part;
+DROP TABLE IF EXISTS default_missing_input_uses_converted;
 
 CREATE TABLE default_conversion_dependencies_wide
 (
@@ -118,7 +119,36 @@ SELECT x
 FROM default_input_missing_in_part
 ORDER BY x;
 
+CREATE TABLE default_missing_input_uses_converted
+(
+    a Nullable(UInt32),
+    x Nullable(UInt32)
+)
+ENGINE = MergeTree
+ORDER BY tuple();
+
+SYSTEM STOP MERGES default_missing_input_uses_converted;
+
+INSERT INTO default_missing_input_uses_converted VALUES (NULL, NULL), (2, 7);
+
+ALTER TABLE default_missing_input_uses_converted ADD COLUMN y UInt32 DEFAULT coalesce(a, 0);
+
+-- y isn't in the part, so it has to be computed from a after a's own conversion, giving 5 and not 0
+ALTER TABLE default_missing_input_uses_converted
+    MODIFY COLUMN a UInt32 DEFAULT 5,
+    MODIFY COLUMN x UInt32 DEFAULT y + 1
+    SETTINGS mutations_sync = 0, alter_sync = 0;
+
+SELECT a, x, y
+FROM default_missing_input_uses_converted
+ORDER BY a;
+
+SELECT x
+FROM default_missing_input_uses_converted
+ORDER BY x;
+
 DROP TABLE default_conversion_dependencies_wide;
 DROP TABLE default_conversion_dependencies_compact;
 DROP TABLE default_conversion_dependencies_chain;
 DROP TABLE default_input_missing_in_part;
+DROP TABLE default_missing_input_uses_converted;

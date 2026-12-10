@@ -326,6 +326,7 @@ void IMergeTreeReader::performRequiredConversions(Columns & res_columns, const B
         /// Start with columns whose types need conversion, collecting any DEFAULT dependencies.
         Block copy_block;
         NameSet default_dependencies;
+        std::unordered_map<String, NameSet> default_dependencies_by_column;
         auto name_and_type = required_columns.begin();
         for (size_t pos = 0; pos < num_columns; ++pos, ++name_and_type)
         {
@@ -347,6 +348,7 @@ void IMergeTreeReader::performRequiredConversions(Columns & res_columns, const B
                     RequiredSourceColumnsVisitor(columns_context).visit(column_default->expression);
                     auto dependencies = columns_context.requiredColumns();
                     default_dependencies.insert(dependencies.begin(), dependencies.end());
+                    default_dependencies_by_column.emplace(name_and_type->name, std::move(dependencies));
                 }
             }
         }
@@ -393,7 +395,18 @@ void IMergeTreeReader::performRequiredConversions(Columns & res_columns, const B
                         copy_block.insert(column);
                 }
 
+                NamesAndTypesList columns_to_convert_first;
+                for (const auto & column : required_columns)
+                {
+                    auto iter = default_dependencies_by_column.find(column.name);
+                    if (iter == default_dependencies_by_column.end()
+                        || std::ranges::all_of(iter->second, [&](const auto & name) { return copy_block.has(name); }))
+                        columns_to_convert_first.push_back(column);
+                }
+
                 const auto & context = data_part_info_for_read->getContext();
+                DB::performRequiredConversions(copy_block, columns_to_convert_first, context, storage_columns.getDefaults());
+
                 if (auto dag = DB::evaluateMissingDefaults(copy_block, missing_dependencies, storage_columns, context))
                 {
                     auto actions = std::make_shared<ExpressionActions>(std::move(*dag), ExpressionActionsSettings::fromContext(context));
