@@ -349,7 +349,7 @@ def test_get_changed_tests_issues_no_cidb_query(monkeypatch):
 
 COVERAGE_BUILD_JOB = "Build (amd_llvm_coverage_per_test)"
 COVERAGE_TEST_JOB = (
-    "Stateless tests (amd_llvm_coverage_per_test, per_test_coverage, 1/8)"
+    "Stateless tests (amd_llvm_coverage_per_test, per_test_coverage, 1/12)"
 )
 COVERAGE_SKIP_REASON = "Skipped: coverage is not collected on tag pushes"
 

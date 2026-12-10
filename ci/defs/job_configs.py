@@ -1059,7 +1059,10 @@ class JobConfigs:
                 requires=[ArtifactNames.CH_AMD_PER_TEST_COVERAGE_BUILD],
                 timeout=3600 * 5,
             )
-            for total_batches in (8,)
+            # Twelve batches: tests run one at a time (--jobs 1) for per-test coverage, and
+            # with eight batches shards reached the 5h timeout on slow runners
+            # (stable-26.8 run 48440555210, antalya-26.8 on 2026-12-02 and 2026-12-03).
+            for total_batches in (12,)
             for batch in range(1, total_batches + 1)
         ]
     )
