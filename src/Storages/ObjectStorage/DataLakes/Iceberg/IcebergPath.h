@@ -117,11 +117,7 @@ public:
             return IcebergPathFromMetadata::deserialize(storage_path);
         if (storage_path.size() > table_root.size()
             && storage_path.starts_with(table_root))
-        {
-            auto relative_path = storage_path.substr(table_root.size());
-            /// A table at the storage root has an empty `table_root`, so there is no separator to inherit from it.
-            return IcebergPathFromMetadata::deserialize(table_location + (relative_path.starts_with('/') ? "" : "/") + relative_path);
-        }
+            return IcebergPathFromMetadata::deserialize(table_location + storage_path.substr(table_root.size()));
         return IcebergPathFromMetadata::deserialize(table_location + storage_path);
     }
 
