@@ -11,11 +11,8 @@
 #include <Compression/CompressedReadBuffer.h>
 #include <Compression/CompressedWriteBuffer.h>
 #include <Compression/CompressionFactory.h>
-<<<<<<< HEAD
 #include <Compression/chooseNetworkCompressionCodec.h>
-=======
 #include <Core/AntalyaProtocol.h>
->>>>>>> 0d8f0107562 (Merge pull request #2487 from Altinity/feature/antalya-26.8/auto-grp-pr-2378)
 #include <Core/Block.h>
 #include <Core/ProtocolDefines.h>
 #include <Core/ServerSettings.h>
