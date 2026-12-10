@@ -71,7 +71,9 @@ public:
         ContextPtr local_context);
 
     /// Creates metadata pinned to `state` when it is a native state, so that the worker reads
-    /// the same files and partition values as the initiator. Returns nullptr for non-native states.
+    /// the same files and partition values as the initiator. Returns nullptr for DeltaKernel
+    /// snapshots when DeltaKernel is enabled (caller uses `lazyInitializeIfNeeded`), and throws
+    /// if DeltaKernel is disabled or `state` is not a DeltaLake snapshot.
     static DataLakeMetadataPtr createFromTableStateSnapshot(
         ObjectStoragePtr object_storage,
         StorageObjectStorageConfigurationWeakPtr configuration,

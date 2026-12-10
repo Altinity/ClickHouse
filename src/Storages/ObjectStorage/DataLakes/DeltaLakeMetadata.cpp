@@ -882,19 +882,23 @@ DataLakeMetadataPtr DeltaLakeMetadata::createFromTableStateSnapshot(
     ContextPtr local_context,
     const DataLakeTableStateSnapshot & state)
 {
-    const auto * native_state = std::get_if<DeltaLakeNativeTableStateSnapshot>(&state);
-    if (!native_state)
-        return nullptr;
+    if (const auto * native_state = std::get_if<DeltaLakeNativeTableStateSnapshot>(&state))
+        return std::make_unique<DeltaLakeMetadata>(object_storage, *native_state);
 
 #if USE_DELTA_KERNEL_RS
-    if (isDeltaKernelEnabled(local_context, configuration.lock()->getType()))
-        throw Exception(
-            ErrorCodes::BAD_ARGUMENTS,
-            "Pinned native DeltaLake table state cannot be used when DeltaKernel is enabled");
+    if (std::holds_alternative<DeltaLake::TableStateSnapshot>(state))
+    {
+        if (!isDeltaKernelEnabled(local_context, configuration.lock()->getType()))
+            throw Exception(
+                ErrorCodes::BAD_ARGUMENTS,
+                "Pinned DeltaKernel table state cannot be used when DeltaKernel is disabled");
+        return nullptr;
+    }
 #else
     UNUSED(configuration, local_context);
 #endif
-    return std::make_unique<DeltaLakeMetadata>(object_storage, *native_state);
+
+    throw Exception(ErrorCodes::LOGICAL_ERROR, "Unexpected DataLake table state snapshot type for DeltaLake");
 }
 
 std::optional<DataLakeTableStateSnapshot> DeltaLakeMetadata::getTableStateSnapshot(ContextPtr) const
