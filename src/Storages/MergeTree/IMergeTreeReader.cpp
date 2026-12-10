@@ -395,12 +395,27 @@ void IMergeTreeReader::performRequiredConversions(Columns & res_columns, const B
                         copy_block.insert(column);
                 }
 
+                NameSet deferred_columns;
+                bool deferred_columns_changed = true;
+                while (deferred_columns_changed)
+                {
+                    deferred_columns_changed = false;
+                    for (const auto & [column_name, dependencies] : default_dependencies_by_column)
+                    {
+                        if (deferred_columns.contains(column_name))
+                            continue;
+                        if (std::ranges::any_of(dependencies, [&](const auto & name) { return !copy_block.has(name) || deferred_columns.contains(name); }))
+                        {
+                            deferred_columns.insert(column_name);
+                            deferred_columns_changed = true;
+                        }
+                    }
+                }
+
                 NamesAndTypesList columns_to_convert_first;
                 for (const auto & column : required_columns)
                 {
-                    auto iter = default_dependencies_by_column.find(column.name);
-                    if (iter == default_dependencies_by_column.end()
-                        || std::ranges::all_of(iter->second, [&](const auto & name) { return copy_block.has(name); }))
+                    if (!deferred_columns.contains(column.name))
                         columns_to_convert_first.push_back(column);
                 }
 
