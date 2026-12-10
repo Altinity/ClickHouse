@@ -1131,6 +1131,9 @@ TEST_F(ResolvePoolTest, LatencyReportDoesNotUnbanAddressDuringFailRefresh)
 
 TEST_F(ResolvePoolTest, ReportLatencyDoesNotAllocateOrThrowUnderMemoryLimit)
 {
+#if defined(SANITIZER)
+    GTEST_SKIP() << "operator new is not charged to the memory tracker under sanitizers";
+#else
     /// Regression test: `PocoHTTPClient` calls `reportLatency` after `receiveResponse` has already
     /// read the HTTP response headers, and `reportLatency` runs under `HostResolver::mutex`.
     /// Previously `reportLatency` called `updateWeightsImpl` on every sample, which allocated a
@@ -1225,6 +1228,7 @@ TEST_F(ResolvePoolTest, ReportLatencyDoesNotAllocateOrThrowUnderMemoryLimit)
         entry.setUnused();
     }
     ASSERT_GT(fast_picks, trials * 8 / 10);
+#endif
 }
 
 TEST_F(ResolvePoolTest, LatencySnapshotHoldsOnlyItsEntryBuffer)
@@ -1266,6 +1270,9 @@ TEST_F(ResolvePoolTest, LatencySnapshotHoldsOnlyItsEntryBuffer)
 
 TEST_F(ResolvePoolTest, DestroyingResolverReleasesItsStateUnderTheTotalTracker)
 {
+#if defined(SANITIZER)
+    GTEST_SKIP() << "operator new is not charged to the memory tracker under sanitizers";
+#else
     /// Regression test: the `records` and `measured_latencies_scratch` buffers and the
     /// `IPAddress` implementations of every record are allocated by `update` under
     /// `total_memory_tracker` (the resolver is global, not charged to a query), but the thread that
@@ -1317,6 +1324,7 @@ TEST_F(ResolvePoolTest, DestroyingResolverReleasesItsStateUnderTheTotalTracker)
     /// The resolver object and its control block were allocated before the "query" existed, so a
     /// few hundred bytes of slack are expected; the 200 records and their addresses are tens of KiB.
     ASSERT_GE(delta, -1024) << "resolver state freed against the query tracker";
+#endif
 }
 
 TEST_F(ResolvePoolTest, FailedUpdateLeavesMetricsAndStateUnchanged)
@@ -1580,6 +1588,9 @@ TEST_F(ResolvePoolTest, ConcurrentGetResolverForColdHostSharesFailedLookup)
 
 TEST_F(ResolvePoolTest, LeaderQueryMemoryLimitDoesNotFailGetResolverOrWaiter)
 {
+#if defined(SANITIZER)
+    GTEST_SKIP() << "operator new is not charged to the memory tracker under sanitizers";
+#else
     /// Regression test: `HostResolversPool` is global, so the `PendingResolver` slot, the
     /// `HostResolver` object, and the map nodes allocated during a cold-host `getResolver` belong
     /// to `total_memory_tracker`, not to the query whose thread happened to arrive first (and must
@@ -1702,6 +1713,7 @@ TEST_F(ResolvePoolTest, LeaderQueryMemoryLimitDoesNotFailGetResolverOrWaiter)
     main_thread_tracker->setParent(prev_parent);
 
     ASSERT_EQ(Int64(0), drop_delta) << "dropCache credited the caller's query tracker";
+#endif
 }
 
 TEST_F(ResolvePoolTest, DropCacheDuringColdHostLookupDoesNotCacheTheStaleResult)

@@ -1471,6 +1471,9 @@ TEST_F(ConnectionPoolTest, LatencyAwareDispatchSkipsStaleNonTopConnection)
 
 TEST_F(ConnectionPoolTest, LatencyAwareSnapshotIsReleasedUnderTheTrackerItWasAllocatedUnder)
 {
+#if defined(SANITIZER)
+    GTEST_SKIP() << "operator new is not charged to the memory tracker under sanitizers";
+#else
     /// Regression test: `getConnection` captures the resolver latency snapshot under
     /// `total_memory_tracker` (the pool is global, not charged to a query). Previously the snapshot
     /// was destroyed at scope exit, after the `MemoryTrackerSwitcher` was gone, so its buffer was
@@ -1542,6 +1545,7 @@ TEST_F(ConnectionPoolTest, LatencyAwareSnapshotIsReleasedUnderTheTrackerItWasAll
     /// The snapshot was charged to `total_memory_tracker`, so it must be released there too:
     /// nothing may be credited back to the query tracker.
     ASSERT_GE(delta, 0) << "latency snapshot freed against the query tracker";
+#endif
 }
 
 TEST_F(ConnectionPoolTest, LatencyAwareSlowPooledConnectionIsSkippedAndCounted)
@@ -1679,6 +1683,9 @@ TEST_F(ConnectionPoolTest, PreservingConnectionSurvivesAllocationFailureWhileCac
 
 TEST_F(ConnectionPoolTest, PreservingConnectionDoesNotChargeTheQueryMemoryLimit)
 {
+#if defined(SANITIZER)
+    GTEST_SKIP() << "operator new is not charged to the memory tracker under sanitizers";
+#else
     /// Regression test: the pool is global, so everything `atConnectionDestroy` allocates to keep
     /// a connection (`assign`, the cached resolved IP) belongs to `total_memory_tracker`, like the
     /// `create` and `push` it already switched for. Part of it used to be allocated under the
@@ -1723,4 +1730,5 @@ TEST_F(ConnectionPoolTest, PreservingConnectionDoesNotChargeTheQueryMemoryLimit)
     ASSERT_EQ(reset_before, DB::CurrentThread::getProfileEvents()[metrics.reset]);
     ASSERT_EQ(preserved_before + 1, DB::CurrentThread::getProfileEvents()[metrics.preserved]);
     ASSERT_EQ(1, CurrentMetrics::get(metrics.stored_count));
+#endif
 }
