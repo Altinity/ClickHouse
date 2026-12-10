@@ -58,7 +58,6 @@
 #include <Common/threadPoolCallbackRunner.h>
 #include <Storages/ObjectStorage/DataLakes/DataLakeConfiguration.h>
 #include <Storages/ObjectStorage/DataLakes/DataLakeStorageSettings.h>
-#include <Storages/ObjectStorage/DataLakes/Iceberg/IcebergMetadata.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/SchemaProcessor.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/Utils.h>
 #include <Common/ProxyConfigurationResolverProvider.h>
@@ -78,11 +77,6 @@ namespace DB::FailPoints
 
 namespace DB::Setting
 {
-<<<<<<< HEAD
-=======
-    extern const SettingsBool allow_experimental_geo_types_in_iceberg;
-    extern const SettingsUInt64 s3_max_connections;
->>>>>>> aaf0e48b7af (Merge pull request #2467 from Altinity/feature/antalya-26.8/pr-2272)
     extern const SettingsUInt64 s3_max_redirects;
     extern const SettingsUInt64 s3_retry_attempts;
     extern const SettingsBool s3_slow_all_threads_after_network_error;
@@ -98,114 +92,6 @@ namespace DB::ServerSetting
     extern const ServerSettingsUInt64 s3_retry_attempts;
 }
 
-<<<<<<< HEAD
-=======
-namespace ProfileEvents
-{
-    extern const Event DataLakeGlueCatalogGetDatabases;
-    extern const Event DataLakeGlueCatalogGetDatabasesMicroseconds;
-    extern const Event DataLakeGlueCatalogGetTables;
-    extern const Event DataLakeGlueCatalogGetTablesMicroseconds;
-    extern const Event DataLakeGlueCatalogGetTable;
-    extern const Event DataLakeGlueCatalogGetTableMicroseconds;
-    extern const Event DataLakeGlueCatalogCreateDatabase;
-    extern const Event DataLakeGlueCatalogCreateDatabaseMicroseconds;
-    extern const Event DataLakeGlueCatalogCreateTable;
-    extern const Event DataLakeGlueCatalogCreateTableMicroseconds;
-    extern const Event DataLakeGlueCatalogUpdateTable;
-    extern const Event DataLakeGlueCatalogUpdateTableMicroseconds;
-    extern const Event DataLakeGlueCatalogDropTable;
-    extern const Event DataLakeGlueCatalogDropTableMicroseconds;
-}
-
-namespace CurrentMetrics
-{
-    extern const Metric MarkCacheBytes;
-    extern const Metric MarkCacheFiles;
-}
-
-namespace
-{
-
-/// Convert an Iceberg JSON type (string or object) to the Glue type string.
-String icebergTypeToGlueType(const Poco::Dynamic::Var & type_value)
-{
-    if (type_value.isString())
-    {
-        String type = type_value.toString();
-        if (type == "timestamptz")
-            return "timestamp";
-        if (type == "timestamp_ns" || type == "timestamptz_ns")
-            return "timestamp_nano";
-        return type;
-    }
-
-    auto obj = type_value.extract<Poco::JSON::Object::Ptr>();
-    String complex_type = obj->getValue<String>(DB::Iceberg::f_type);
-
-    if (complex_type == DB::Iceberg::f_list)
-    {
-        return "array<" + icebergTypeToGlueType(obj->get(DB::Iceberg::f_element)) + ">";
-    }
-    if (complex_type == DB::Iceberg::f_map)
-    {
-        return "map<" + icebergTypeToGlueType(obj->get(DB::Iceberg::f_key)) + ", "
-             + icebergTypeToGlueType(obj->get(DB::Iceberg::f_value)) + ">";
-    }
-    if (complex_type == DB::Iceberg::f_struct)
-    {
-        auto fields = obj->getArray(DB::Iceberg::f_fields);
-        String result = "struct<";
-        for (UInt32 i = 0; i < fields->size(); ++i)
-        {
-            if (i > 0)
-                result += ", ";
-            auto field = fields->getObject(i);
-            result += field->getValue<String>(DB::Iceberg::f_name) + ":" + icebergTypeToGlueType(field->get(DB::Iceberg::f_type));
-        }
-        result += ">";
-        return result;
-    }
-
-    throw DB::Exception(DB::ErrorCodes::BAD_ARGUMENTS, "Unknown Iceberg complex type: {}", complex_type);
-}
-
-/// Build Glue Column objects from an Iceberg schema JSON object
-/// (which has "type": "struct", "fields": [...]).
-std::vector<Aws::Glue::Model::Column> icebergSchemaToGlueColumns(const Poco::JSON::Object::Ptr & schema)
-{
-    std::vector<Aws::Glue::Model::Column> glue_columns;
-    auto fields = schema->getArray(DB::Iceberg::f_fields);
-
-    for (UInt32 i = 0; i < fields->size(); ++i)
-    {
-        auto field = fields->getObject(i);
-        Aws::Glue::Model::Column col;
-        col.SetName(field->getValue<String>(DB::Iceberg::f_name));
-        col.SetType(icebergTypeToGlueType(field->get(DB::Iceberg::f_type)));
-
-        Aws::Map<Aws::String, Aws::String> params;
-        params["iceberg.field.id"] = std::to_string(field->getValue<Int32>(DB::Iceberg::f_id));
-        params["iceberg.field.optional"] = field->getValue<bool>(DB::Iceberg::f_required) ? "false" : "true";
-        params["iceberg.field.current"] = "true";
-        col.SetParameters(params);
-
-        glue_columns.push_back(std::move(col));
-    }
-
-    return glue_columns;
-}
-
-/// Extract the current schema object from full Iceberg metadata JSON.
-Poco::JSON::Object::Ptr getCurrentSchemaFromMetadata(const Poco::JSON::Object::Ptr & metadata)
-{
-    auto [schema, _] = DB::Iceberg::parseTableSchemaV2Method(metadata);
-    return schema;
-}
-
-}
-
->>>>>>> aaf0e48b7af (Merge pull request #2467 from Altinity/feature/antalya-26.8/pr-2272)
 namespace DataLake
 {
 
@@ -478,10 +364,6 @@ bool GlueCatalog::existsTable(const std::string & database_name, const std::stri
 bool GlueCatalog::tryGetTableMetadata(
     const std::string & database_name,
     const std::string & table_name,
-<<<<<<< HEAD
-=======
-    DB::ContextPtr context_,
->>>>>>> aaf0e48b7af (Merge pull request #2467 from Altinity/feature/antalya-26.8/pr-2272)
     TableMetadata & result) const
 {
     Aws::Glue::Model::GetTableRequest request;
@@ -585,9 +467,8 @@ bool GlueCatalog::tryGetTableMetadata(
 
             DB::NamesAndTypesList schema;
             auto columns = table_outcome.GetStorageDescriptor().GetColumns();
-            if (!columns.empty())
+            for (const auto & column : columns)
             {
-<<<<<<< HEAD
                 const auto column_params = column.GetParameters();
                 bool can_be_nullable = column_params.contains("iceberg.field.optional") && column_params.at("iceberg.field.optional") == "true";
 
@@ -602,50 +483,6 @@ bool GlueCatalog::tryGetTableMetadata(
                     column_type = DB::Iceberg::f_timestamp_ns;
 
                 schema.push_back({String(column.GetName()), getType(column_type, can_be_nullable)});
-=======
-                for (const auto & column : columns)
-                {
-                    const auto column_params = column.GetParameters();
-                    bool can_be_nullable = column_params.contains("iceberg.field.optional") && column_params.at("iceberg.field.optional") == "true";
-
-                    /// Skip field if it's not "current" (for example Renamed). No idea how someone can utilize "non current fields" but for some reason
-                    /// they are returned by Glue API. So if you do "RENAME COLUMN a to new_a" glue will return two fields: a and new_a.
-                    /// And a will be marked as "non current" field.
-                    if (column_params.contains("iceberg.field.current") && column_params.at("iceberg.field.current") == "false")
-                        continue;
-
-                    String column_type = column.GetType();
-                    if (column_type == "timestamp" || column_type == "timestamp_nano")
-                    {
-                        if (!result.requiresDataLakeSpecificProperties())
-                            setup_specific_properties();
-                        column_type = getActualTimestampType(column.GetName(), result, column_type);
-                    }
-
-                    schema.push_back({column.GetName(), getType(column_type, can_be_nullable, getContext())});
-                }
-            }
-            else
-            {
-                /// StorageDescriptor has no columns (e.g. table was created via ClickHouse DDL
-                /// which only sets metadata_location). Fall back to parsing the Iceberg metadata
-                /// file directly, same approach as the REST catalog.
-                if (!result.requiresDataLakeSpecificProperties())
-                    setup_specific_properties();
-
-                auto table_specific_properties = result.getDataLakeSpecificProperties();
-                if (table_specific_properties.has_value() && !table_specific_properties->iceberg_metadata_file_location.empty())
-                {
-                    auto metadata_object = getOrFetchMetadataObject(table_specific_properties->iceberg_metadata_file_location, result);
-                    const bool allow_geo_parser
-                        = getContext()->getSettingsRef()[DB::Setting::allow_experimental_geo_types_in_iceberg].value;
-                    auto schema_processor = DB::Iceberg::IcebergSchemaProcessor(context_, allow_geo_parser);
-                    auto id = DB::IcebergMetadata::parseTableSchema(metadata_object, schema_processor, context_, log);
-                    auto parsed_schema = schema_processor.getClickHouseTableSchemaById(id);
-                    if (parsed_schema)
-                        schema = *parsed_schema;
-                }
->>>>>>> aaf0e48b7af (Merge pull request #2467 from Altinity/feature/antalya-26.8/pr-2272)
             }
             result.setSchema(schema);
         }
@@ -728,57 +565,6 @@ bool GlueCatalog::empty() const
     return true;
 }
 
-<<<<<<< HEAD
-=======
-Poco::JSON::Object::Ptr GlueCatalog::getOrFetchMetadataObject(const String & metadata_uri, const TableMetadata & table_metadata) const
-{
-    auto [value, _] = metadata_objects.getOrSet(metadata_uri, [&]()
-    {
-        auto [object_storage, bucket_name, metadata_path] = createObjectStorageForEarlyTableAccess(metadata_uri, table_metadata);
-        auto compression_method = DB::Iceberg::getCompressionMethodFromMetadataFile(metadata_uri);
-        auto metadata_object = DB::Iceberg::getMetadataJSONObject(
-            metadata_path, object_storage, nullptr, getContext(), log, compression_method, std::nullopt);
-        return std::make_shared<Poco::JSON::Object::Ptr>(metadata_object);
-    });
-    return *value;
-}
-
-String GlueCatalog::getActualTimestampType(const String & column_name, const TableMetadata & table_metadata, const String & glue_column_type) const
-{
-    auto table_specific_properties = table_metadata.getDataLakeSpecificProperties();
-    if (!table_specific_properties.has_value())
-        throw DB::Exception(DB::ErrorCodes::BAD_ARGUMENTS, "Failed to read table metadata, reason why table is unreadable: {}", table_metadata.getReasonWhyTableIsUnreadable());
-
-    auto metadata_object = getOrFetchMetadataObject(table_specific_properties->iceberg_metadata_file_location, table_metadata);
-    return resolveTimestampTypeFromMetadata(metadata_object, column_name, glue_column_type);
-}
-
-String GlueCatalog::resolveTimestampTypeFromMetadata(
-    const Poco::JSON::Object::Ptr & metadata_object,
-    const String & column_name,
-    const String & glue_column_type)
-{
-    auto current_schema_id = metadata_object->getValue<Int64>("current-schema-id");
-    auto schemas = metadata_object->getArray(DB::Iceberg::f_schemas);
-    for (size_t i = 0; i < schemas->size(); ++i)
-    {
-        auto schema = schemas->getObject(static_cast<UInt32>(i));
-        if (schema->getValue<Int64>("schema-id") == current_schema_id)
-        {
-            auto fields = schema->getArray(DB::Iceberg::f_fields);
-            for (size_t j = 0; j < fields->size(); ++j)
-            {
-                auto field = fields->getObject(static_cast<UInt32>(j));
-                if (field->getValue<String>(DB::Iceberg::f_name) == column_name)
-                    return field->getValue<String>(DB::Iceberg::f_type);
-            }
-        }
-    }
-
-    return glue_column_type == "timestamp_nano" ? "timestamp_ns" : "timestamp";
-}
-
->>>>>>> aaf0e48b7af (Merge pull request #2467 from Altinity/feature/antalya-26.8/pr-2272)
 GlueCatalog::ObjectStorageWithPath GlueCatalog::createObjectStorageForEarlyTableAccess(const String & s3_location, const TableMetadata & table_metadata) const
 {
     auto table_engine_definition_ast = DB::parseDatabaseEngineDefinition(table_engine_definition);
@@ -879,13 +665,9 @@ void GlueCatalog::createNamespaceIfNotExists(const String & namespace_name) cons
     }
 }
 
-<<<<<<< HEAD
 std::optional<std::string> GlueCatalog::getDefaultTableLocation(
     const std::string & namespace_name,
     const std::string & table_name) const
-=======
-void GlueCatalog::createTable(const String & namespace_name, const String & table_name, const String & new_metadata_path, Poco::JSON::Object::Ptr metadata_content) const
->>>>>>> aaf0e48b7af (Merge pull request #2467 from Altinity/feature/antalya-26.8/pr-2272)
 {
     Aws::Glue::Model::GetDatabaseRequest request;
     request.SetName(namespace_name);
@@ -1040,12 +822,6 @@ void GlueCatalog::createTable(const String & namespace_name, const String & tabl
     /// Athena cannot read a Glue table without columns in its storage descriptor.
     sd.SetColumns(glueColumnsFromIcebergSchema(getCurrentSchema(metadata_content)));
 
-    if (metadata_content)
-    {
-        auto schema = getCurrentSchemaFromMetadata(metadata_content);
-        sd.SetColumns(icebergSchemaToGlueColumns(schema));
-    }
-
     table_input.SetStorageDescriptor(sd);
     table_input.SetTableType("ICEBERG");
 
@@ -1063,19 +839,11 @@ void GlueCatalog::createTable(const String & namespace_name, const String & tabl
         throw DB::Exception(DB::ErrorCodes::DATALAKE_DATABASE_ERROR, "Can not create metadata in glue catalog: {}", response.GetError().GetMessage());
 }
 
-<<<<<<< HEAD
 Aws::Glue::Model::TableInput GlueCatalog::buildUpdatedTableInput(
     const Aws::Glue::Model::Table & existing,
     const String & new_metadata_path,
     const Poco::JSON::Object::Ptr & new_schema,
     const Poco::JSON::Object::Ptr & new_metadata)
-=======
-bool GlueCatalog::updateTableInGlue(
-    const String & namespace_name,
-    const String & table_name,
-    const String & new_metadata_path,
-    const std::vector<Aws::Glue::Model::Column> & columns) const
->>>>>>> aaf0e48b7af (Merge pull request #2467 from Altinity/feature/antalya-26.8/pr-2272)
 {
     Aws::Glue::Model::TableInput table_input;
     table_input.SetName(existing.GetName());
@@ -1096,17 +864,11 @@ bool GlueCatalog::updateTableInGlue(
     if (auto it = parameters.find("metadata_location"); it != parameters.end() && !it->second.empty())
         parameters["previous_metadata_location"] = it->second;
 
-<<<<<<< HEAD
     sd.SetLocation(tableLocationFromMetadataPath(new_metadata_path));
     auto schema = new_schema ? new_schema : getCurrentSchema(new_metadata);
     if (!schema || !schema->has(DB::Iceberg::f_fields))
         throw DB::Exception(DB::ErrorCodes::DATALAKE_DATABASE_ERROR, "No current Iceberg schema in {}", new_metadata_path);
     sd.SetColumns(glueColumnsFromIcebergSchema(schema));
-=======
-    if (!columns.empty())
-        sd.SetColumns(columns);
-
->>>>>>> aaf0e48b7af (Merge pull request #2467 from Altinity/feature/antalya-26.8/pr-2272)
     table_input.SetStorageDescriptor(sd);
 
     parameters["metadata_location"] = new_metadata_path;
@@ -1216,30 +978,15 @@ bool GlueCatalog::updateMetadata(
     return commitTableUpdate(namespace_name, table_name, new_metadata_path, base_catalog_metadata_location, nullptr, new_metadata);
 }
 
-bool GlueCatalog::updateMetadata(const String & namespace_name, const String & table_name, const String & new_metadata_path, Poco::JSON::Object::Ptr /*new_snapshot*/) const
-{
-    return updateTableInGlue(namespace_name, table_name, new_metadata_path);
-}
-
 bool GlueCatalog::updateSchema(
     const String & namespace_name,
     const String & table_name,
     const String & new_metadata_path,
-<<<<<<< HEAD
     const String & base_catalog_metadata_location,
     Poco::JSON::Object::Ptr new_schema,
     Int32 /*previous_schema_id*/) const
 {
     return commitTableUpdate(namespace_name, table_name, new_metadata_path, base_catalog_metadata_location, new_schema, nullptr);
-=======
-    Poco::JSON::Object::Ptr new_schema,
-    Int32 /*previous_schema_id*/) const
-{
-    std::vector<Aws::Glue::Model::Column> columns;
-    if (new_schema)
-        columns = icebergSchemaToGlueColumns(new_schema);
-    return updateTableInGlue(namespace_name, table_name, new_metadata_path, columns);
->>>>>>> aaf0e48b7af (Merge pull request #2467 from Altinity/feature/antalya-26.8/pr-2272)
 }
 
 void GlueCatalog::dropTable(const String & namespace_name, const String & table_name, bool /*delete_data*/) const
