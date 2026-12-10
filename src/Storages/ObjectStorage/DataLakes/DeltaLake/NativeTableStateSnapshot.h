@@ -13,6 +13,7 @@
 #include <IO/WriteBuffer.h>
 #include <IO/WriteHelpers.h>
 
+#include <algorithm>
 #include <unordered_map>
 #include <vector>
 
@@ -69,7 +70,7 @@ struct DeltaLakeNativeTableStateSnapshot
 
         size_t data_files_count = 0;
         readVarUInt(data_files_count, in);
-        result.data_files.reserve(data_files_count);
+        result.data_files.reserve(std::min<size_t>(data_files_count, 1024));
         for (size_t i = 0; i < data_files_count; ++i)
         {
             String data_file;
@@ -81,7 +82,7 @@ struct DeltaLakeNativeTableStateSnapshot
 
         size_t partition_files_count = 0;
         readVarUInt(partition_files_count, in);
-        result.partition_columns.reserve(partition_files_count);
+        result.partition_columns.reserve(std::min<size_t>(partition_files_count, 1024));
         for (size_t i = 0; i < partition_files_count; ++i)
         {
             String data_file;
@@ -90,7 +91,7 @@ struct DeltaLakeNativeTableStateSnapshot
             size_t columns_count = 0;
             readVarUInt(columns_count, in);
             std::vector<DeltaLakePartitionColumn> columns;
-            columns.reserve(columns_count);
+            columns.reserve(std::min<size_t>(columns_count, 1024));
             for (size_t j = 0; j < columns_count; ++j)
             {
                 String name;
