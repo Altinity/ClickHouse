@@ -1400,71 +1400,8 @@ StoragePtr DatabaseDataLake::tryGetTableImpl(
         explicit_metadata_location = metadata_location;
     }
 
-<<<<<<< HEAD
     const auto catalog_uuid = table_metadata.getTableUUID();
     const UUID table_uuid = catalog_uuid ? parseFromString<UUID>(*catalog_uuid) : UUIDHelpers::Nil;
-=======
-    const auto configuration = getConfiguration(storage_type, storage_settings, table_metadata.getTableFormat());
-
-    if (const auto table_specific_properties = table_metadata.getDataLakeSpecificProperties();
-        table_specific_properties && !table_specific_properties->iceberg_metadata_file_location.empty())
-        configuration->catalog_iceberg_table_uuid = table_specific_properties->iceberg_table_uuid;
-
-    /// HACK: Hacky-hack to enable lazy load
-    ContextMutablePtr context_copy = Context::createCopy(context_);
-    Settings settings_copy = context_copy->getSettingsCopy();
-    settings_copy[Setting::use_hive_partitioning] = false;
-    context_copy->setSettings(settings_copy);
-
-    if (catalog->getCatalogType() == DatabaseDataLakeCatalogType::ICEBERG_ONELAKE)
-    {
-#if USE_AZURE_BLOB_STORAGE
-        auto azure_configuration = std::static_pointer_cast<StorageAzureIcebergConfiguration>(configuration);
-        if (!azure_configuration)
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Configuration is not azure type for one lake catalog");
-        auto rest_catalog = std::static_pointer_cast<DataLake::OneLakeCatalog>(catalog);
-        if (!rest_catalog)
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Catalog is not equals to one lake");
-        const auto auth = rest_catalog->getStateSnapshot();
-        /// In refresh-token mode the storage layer asks the catalog client for a valid
-        /// access token on every request; the catalog renews it transparently.
-        AzureBlobStorage::TokenProviderCredential::TokenProvider access_token_provider;
-        if (!auth->refresh_token.empty())
-            access_token_provider = [onelake_catalog = rest_catalog] { return onelake_catalog->getCurrentAccessToken(); };
-        azure_configuration->setInitializationAsOneLake(
-            auth->client_id,
-            auth->client_secret,
-            auth->tenant_id,
-            auth->bearer_token,
-            std::move(access_token_provider),
-            settings[DatabaseDataLakeSetting::onelake_use_blob_endpoint].value
-        );
-#else
-        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Server does not contain support for storage type Azure for Iceberg OneLake catalog");
-#endif
-    }
-
-    if (catalog->getCatalogType() == DatabaseDataLakeCatalogType::ICEBERG_BIGLAKE)
-    {
-#if USE_AWS_S3
-        auto s3_configuration = std::dynamic_pointer_cast<StorageS3Configuration>(configuration);
-        if (!s3_configuration)
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Configuration is not S3 type for BigLake catalog");
-        auto biglake_catalog = std::static_pointer_cast<DataLake::BigLakeCatalog>(catalog);
-        s3_configuration->setInitializationAsBigLake(
-            biglake_catalog->getGoogleADCClientId(),
-            biglake_catalog->getGoogleADCClientSecret(),
-            biglake_catalog->getGoogleADCRefreshToken()
-        );
-#else
-        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Server does not contain support for storage type S3 for Iceberg BigLake catalog");
-#endif
-    }
-
-    /// with_table_structure = false: because there will be
-    /// no table structure in table definition AST.
-    configuration->initialize(args, context_copy, /* with_table_structure */false);
->>>>>>> 462d6458048 (Merge pull request #2947 from Altinity/feature/antalya-26.8/iceberg-first-read-cache-identity)
 
     const auto & query_settings = context_->getSettingsRef();
 
@@ -1501,6 +1438,10 @@ StoragePtr DatabaseDataLake::tryGetTableImpl(
         evictStatefulTable(name);
     }
     const auto configuration = getConfiguration(storage_type, storage_settings, table_metadata.getTableFormat());
+
+    if (const auto table_specific_properties = table_metadata.getDataLakeSpecificProperties();
+        table_specific_properties && !table_specific_properties->iceberg_metadata_file_location.empty())
+        configuration->catalog_iceberg_table_uuid = table_specific_properties->iceberg_table_uuid;
 
     /// HACK: Hacky-hack to enable lazy load
     ContextMutablePtr context_copy = Context::createCopy(want_stateful ? Context::getGlobalContextInstance() : context_);

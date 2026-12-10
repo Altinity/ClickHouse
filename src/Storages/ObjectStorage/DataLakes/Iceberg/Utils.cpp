@@ -1032,7 +1032,7 @@ static Poco::JSON::Object::Ptr getMetadataJSONObjectImpl(
             IcebergSchemaProcessor::checkTableSchemas(metadata);
         };
     return metadata_cache->getOrSetTableMetadata(
-        IcebergMetadataFilesCache::getKey(*table_uuid, metadata_file_path),
+        IcebergMetadataFilesCache::getKey(*object_storage, *table_uuid, metadata_file_path),
         [&]()
         {
             auto metadata_json_str = read_fn();
@@ -1051,26 +1051,8 @@ Poco::JSON::Object::Ptr getMetadataJSONObject(
     CompressionMethod compression_method,
     const std::optional<String> & table_uuid)
 {
-<<<<<<< HEAD
     return getMetadataJSONObjectImpl(
         metadata_file_path, object_storage, metadata_cache, local_context, log, compression_method, table_uuid, /* validate = */ true);
-=======
-    auto read_fn = [&]()
-    {
-        return readMetadataJSONString(metadata_file_path, object_storage, metadata_cache != nullptr, local_context, log, compression_method);
-    };
-
-    if (!metadata_cache || !table_uuid.has_value())
-        return parseMetadataJSONString(read_fn());
-
-    return metadata_cache->getOrSetTableMetadata(
-        IcebergMetadataFilesCache::getKey(*object_storage, *table_uuid, metadata_file_path),
-        [&]()
-        {
-            auto metadata_json_str = read_fn();
-            return std::make_shared<IcebergMetadataFilesCacheCell>(parseMetadataJSONString(metadata_json_str), metadata_json_str.size());
-        });
->>>>>>> 462d6458048 (Merge pull request #2947 from Altinity/feature/antalya-26.8/iceberg-first-read-cache-identity)
 }
 
 /// Iceberg stores a decimal as its unscaled value in two's-complement big-endian form, in the

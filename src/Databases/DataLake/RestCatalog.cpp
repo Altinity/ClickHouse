@@ -1889,6 +1889,9 @@ bool RestCatalog::getTableMetadataImpl(
         if (object->has("metadata-location") && !object->get("metadata-location").isEmpty())
         {
             auto metadata_location = object->get("metadata-location").extract<String>();
+            std::string table_uuid;
+            if (metadata_object->has("table-uuid"))
+                table_uuid = metadata_object->get("table-uuid").extract<String>();
             result.setDataLakeSpecificProperties(DataLakeSpecificProperties{
                 .iceberg_metadata_file_location = metadata_location, .iceberg_table_uuid = table_uuid});
         }
