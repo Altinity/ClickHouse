@@ -1,6 +1,7 @@
 DROP TABLE IF EXISTS default_conversion_dependencies_wide;
 DROP TABLE IF EXISTS default_conversion_dependencies_compact;
 DROP TABLE IF EXISTS default_conversion_dependencies_chain;
+DROP TABLE IF EXISTS default_input_missing_in_part;
 
 CREATE TABLE default_conversion_dependencies_wide
 (
@@ -88,6 +89,36 @@ SELECT outer_value
 FROM default_conversion_dependencies_chain
 ORDER BY outer_value;
 
+CREATE TABLE default_input_missing_in_part
+(
+    a UInt32,
+    x Nullable(UInt32)
+)
+ENGINE = MergeTree
+ORDER BY tuple();
+
+SYSTEM STOP MERGES default_input_missing_in_part;
+
+INSERT INTO default_input_missing_in_part VALUES (1, NULL), (2, 7);
+
+-- Adding y only changes metadata, so the existing part doesn't have it
+ALTER TABLE default_input_missing_in_part ADD COLUMN y UInt32 DEFAULT 100;
+
+-- The conversion of x needs a, which is in the part, and y, which isn't
+ALTER TABLE default_input_missing_in_part
+    MODIFY COLUMN x UInt32 DEFAULT y + a
+    SETTINGS mutations_sync = 0, alter_sync = 0;
+
+SELECT a, x, y
+FROM default_input_missing_in_part
+ORDER BY a;
+
+-- Neither of the inputs is selected here
+SELECT x
+FROM default_input_missing_in_part
+ORDER BY x;
+
 DROP TABLE default_conversion_dependencies_wide;
 DROP TABLE default_conversion_dependencies_compact;
 DROP TABLE default_conversion_dependencies_chain;
+DROP TABLE default_input_missing_in_part;

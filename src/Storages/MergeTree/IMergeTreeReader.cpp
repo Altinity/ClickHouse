@@ -367,10 +367,38 @@ void IMergeTreeReader::performRequiredConversions(Columns & res_columns, const B
             }
 
             /// Inputs read by previous PREWHERE steps are already converted, so they keep their current type
+            NamesAndTypesList missing_dependencies;
             for (const auto & dependency : default_dependencies)
             {
-                if (!copy_block.has(dependency) && additional_columns.has(dependency))
+                if (copy_block.has(dependency))
+                    continue;
+                if (additional_columns.has(dependency))
                     copy_block.insert(additional_columns.getByName(dependency));
+                else if (auto column = storage_columns.tryGetPhysical(dependency))
+                    missing_dependencies.push_back(*column);
+            }
+
+            if (!missing_dependencies.empty())
+            {
+                name_and_type = required_columns.begin();
+                for (size_t pos = 0; pos < num_columns; ++pos, ++name_and_type)
+                {
+                    if (res_columns[pos] && !copy_block.has(name_and_type->name))
+                        copy_block.insert({res_columns[pos], getColumnInPart(*name_and_type).type, name_and_type->name});
+                }
+
+                for (const auto & column : additional_columns)
+                {
+                    if (!copy_block.has(column.name))
+                        copy_block.insert(column);
+                }
+
+                const auto & context = data_part_info_for_read->getContext();
+                if (auto dag = DB::evaluateMissingDefaults(copy_block, missing_dependencies, storage_columns, context))
+                {
+                    auto actions = std::make_shared<ExpressionActions>(std::move(*dag), ExpressionActionsSettings::fromContext(context));
+                    actions->execute(copy_block);
+                }
             }
         }
 
