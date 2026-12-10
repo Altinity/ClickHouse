@@ -476,9 +476,9 @@ bool ReadFromObjectStorageStep::isSerializable() const
 {
     if (distributed_processing || query_info.row_level_filter || lazy_row_index_registry)
         return false;
-    /// DataLake sources must have a pinned snapshot (e.g. Iceberg or delta-kernel-rs DeltaLake)
-    /// so every worker reads the same consistent file list; reject native DeltaLake (`allow_delta_kernel_rs = 0`)
-    /// or any DataLake configuration without a reproducible snapshot state.
+    /// DataLake sources must have a pinned snapshot (e.g. Iceberg, delta-kernel-rs or native DeltaLake)
+    /// so every worker reads the same consistent file list; reject any DataLake configuration without
+    /// a reproducible snapshot state.
     if (configuration && configuration->isDataLakeConfiguration())
     {
         if (!storage_snapshot || !storage_snapshot->metadata || !storage_snapshot->metadata->datalake_table_state.has_value())
@@ -753,7 +753,12 @@ std::unique_ptr<IQueryPlanStep> ReadFromObjectStorageStep::deserialize(Deseriali
     auto configuration = object_storage_table->getObjectStorageConfiguration();
     if (configuration->isDataLakeConfiguration())
     {
-        configuration->lazyInitializeIfNeeded(object_storage, ctx.context);
+        /// Pin the table to the snapshot chosen by the initiator, so that the worker lists the same
+        /// files (and partition values) instead of replaying the table log on its own.
+        if (datalake_state.has_value())
+            configuration->lazyInitializeFromTableStateIfNeeded(object_storage, ctx.context, *datalake_state);
+        else
+            configuration->lazyInitializeIfNeeded(object_storage, ctx.context);
     }
     else
     {

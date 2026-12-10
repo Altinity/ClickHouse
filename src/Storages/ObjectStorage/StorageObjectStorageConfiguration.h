@@ -217,6 +217,14 @@ public:
     virtual void update(ObjectStoragePtr object_storage, ContextPtr local_context);
     virtual void lazyInitializeIfNeeded(ObjectStoragePtr object_storage, ContextPtr local_context);
 
+    /// Like `lazyInitializeIfNeeded`, but the metadata is created from the pinned `state` when the
+    /// format supports it, so that the table is read exactly as it was pinned on the initiator.
+    virtual void lazyInitializeFromTableStateIfNeeded(
+        ObjectStoragePtr object_storage, ContextPtr local_context, const DataLakeTableStateSnapshot & /*state*/)
+    {
+        lazyInitializeIfNeeded(object_storage, local_context);
+    }
+
     virtual void create(
         ObjectStoragePtr object_storage,
         ContextPtr local_context,

@@ -142,19 +142,32 @@ public:
 
     void lazyInitializeIfNeeded(ObjectStoragePtr object_storage, ContextPtr local_context) override
     {
-        if (tryGetMetadata())
-            return;
-        BaseStorageConfiguration::update(object_storage, local_context);
-        assertLocalPathCorrect(object_storage, local_context);
-        auto fresh = DataLakeMetadata::create(object_storage, weak_from_this(), local_context);
-        std::shared_ptr<IDataLakeMetadata> displaced;
+        publishMetadataIfNeeded(object_storage, local_context, [&]
         {
-            std::lock_guard lock(metadata_mutex);
-            /// Compare-and-set: another thread may have published fresher metadata meanwhile.
-            if (!current_metadata)
-                current_metadata = std::move(fresh);
-            else
-                displaced = std::move(fresh);
+            return DataLakeMetadata::create(object_storage, weak_from_this(), local_context);
+        });
+    }
+
+    void lazyInitializeFromTableStateIfNeeded(
+        ObjectStoragePtr object_storage, ContextPtr local_context, const DataLakeTableStateSnapshot & state) override
+    {
+        if constexpr (requires
+            {
+                DataLakeMetadata::createFromTableStateSnapshot(
+                    std::declval<ObjectStoragePtr>(),
+                    std::declval<StorageObjectStorageConfigurationWeakPtr>(),
+                    std::declval<ContextPtr>(),
+                    std::declval<const DataLakeTableStateSnapshot &>());
+            })
+        {
+            publishMetadataIfNeeded(object_storage, local_context, [&]
+            {
+                return DataLakeMetadata::createFromTableStateSnapshot(object_storage, weak_from_this(), local_context, state);
+            });
+        }
+        else
+        {
+            lazyInitializeIfNeeded(object_storage, local_context);
         }
     }
 
@@ -550,6 +563,26 @@ private:
     {
         std::lock_guard lock(metadata_mutex);
         return current_metadata;
+    }
+
+    /// Publishes metadata produced by `make_metadata` unless some metadata is already published.
+    template <typename MakeMetadata>
+    void publishMetadataIfNeeded(ObjectStoragePtr object_storage, ContextPtr local_context, MakeMetadata && make_metadata)
+    {
+        if (tryGetMetadata())
+            return;
+        BaseStorageConfiguration::update(object_storage, local_context);
+        assertLocalPathCorrect(object_storage, local_context);
+        auto fresh = make_metadata();
+        std::shared_ptr<IDataLakeMetadata> displaced;
+        {
+            std::lock_guard lock(metadata_mutex);
+            /// Compare-and-set: another thread may have published fresher metadata meanwhile.
+            if (!current_metadata)
+                current_metadata = std::move(fresh);
+            else
+                displaced = std::move(fresh);
+        }
     }
 
     std::shared_ptr<IDataLakeMetadata> getMetadata() const
