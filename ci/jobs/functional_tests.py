@@ -181,6 +181,7 @@ OPTIONS_TO_TEST_RUNNER_ARGUMENTS = {
     "amd_debug": " --timeout 1200", # NOTE (carlosfelipeor): debug jobs hit network-latency tails on Altinity infra
     "arm_binary": " --timeout 1200", # NOTE (carlosfelipeor): binary jobs hit network-latency tails on Altinity infra
     "amd_binary": " --timeout 1200", # NOTE (carlosfelipeor): binary jobs hit network-latency tails on Altinity infra
+    "arm_asan_ubsan": " --skip wasm", # NOTE (carlosfelipeor): a WASM trap aborts ASan on aarch64 with wasmtime v50; remove once ClickHouse#132813 is backported, see #3062
     "flaky check": "--flaky-check",
     "targeted": "--flaky-check --no-self-parallel",
 }
