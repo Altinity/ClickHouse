@@ -39,17 +39,6 @@ namespace ClusterProxy
 
 /// select query has database, table and table function names as AST pointers
 /// Creates a copy of query, changes database, table and table function names.
-<<<<<<< HEAD
-=======
-ASTPtr rewriteSelectQuery(
-    ContextPtr context,
-    const ASTPtr & query,
-    const std::string & remote_database,
-    const std::string & remote_table,
-    ASTPtr table_function_ptr = nullptr,
-    ASTPtr additional_filter = nullptr);
-
->>>>>>> a87b65bce22 (Merge pull request #2372 from Altinity/feature/antalya-26.8/pr-2144)
 using ColumnsDescriptionByShardNum = std::unordered_map<UInt32, ColumnsDescription>;
 using AdditionalShardFilterGenerator = std::function<ASTPtr(uint64_t)>;
 

@@ -148,13 +148,7 @@
 
 #include <memory>
 #include <filesystem>
-<<<<<<< HEAD
-=======
-#include <boost/algorithm/string/find_iterator.hpp>
-#include <boost/algorithm/string/finder.hpp>
 #include <fmt/ranges.h>
-
->>>>>>> a87b65bce22 (Merge pull request #2372 from Altinity/feature/antalya-26.8/pr-2144)
 
 namespace fs = std::filesystem;
 
@@ -237,12 +231,9 @@ namespace Setting
     extern const SettingsBool prefer_global_in_and_join;
     extern const SettingsBool skip_unavailable_shards;
     extern const SettingsBool enable_global_with_statement;
-<<<<<<< HEAD
     extern const SettingsMap additional_table_filters;
-=======
     extern const SettingsBool allow_experimental_hybrid_table;
     extern const SettingsBool enable_alias_marker;
->>>>>>> a87b65bce22 (Merge pull request #2372 from Altinity/feature/antalya-26.8/pr-2144)
 }
 
 namespace DistributedSetting
@@ -279,11 +270,8 @@ namespace ErrorCodes
     extern const int TOO_LARGE_DISTRIBUTED_DEPTH;
     extern const int ALL_CONNECTION_TRIES_FAILED;
     extern const int ACCESS_DENIED;
-<<<<<<< HEAD
     extern const int ILLEGAL_COLUMN;
-=======
     extern const int SUPPORT_IS_DISABLED;
->>>>>>> a87b65bce22 (Merge pull request #2372 from Altinity/feature/antalya-26.8/pr-2144)
 }
 
 namespace ActionLocks
@@ -757,8 +745,27 @@ QueryProcessingStage::Enum StorageDistributed::getQueryProcessingStage(
         }
     }
 
-<<<<<<< HEAD
-    const auto stage = chooseQueryProcessingStage(to_stage, settings, nodes, query_info);
+    /// Hybrid segment pruning: mirror the per-shard pruning above, but at the segment level.
+    /// When a segment's predicate is provably unsatisfiable with the user query, drop it from
+    /// the plan. The base segment is signalled to `read()` by emptying `optimized_cluster` —
+    /// the same idiom `optimize_skip_unused_shards` uses for empty shard sets — and `nodes` is
+    /// recomputed automatically from the empty cluster. The verdict is recomputed in `read()`
+    /// for per-segment skipping; both calls read the watermark snapshot frozen on
+    /// `storage_snapshot` (see `HybridSnapshotData`), so the two verdicts agree even under a
+    /// concurrent `ALTER MODIFY SETTING hybrid_watermark_*`.
+    HybridPruningVerdict pruning_verdict;
+    if (!segments.empty() || base_segment_predicate)
+    {
+        pruning_verdict = computeHybridPruningVerdict(query_info, storage_snapshot, local_context);
+        if (pruning_verdict.base_pruned)
+        {
+            query_info.optimized_cluster = cluster->getClusterWithMultipleShards({});
+            cluster = query_info.optimized_cluster;
+            nodes = getClusterQueriedNodes(local_context, cluster);
+        }
+    }
+
+    const auto stage = chooseQueryProcessingStage(to_stage, settings, nodes, query_info, pruning_verdict);
 
     /// The query was analyzed against the columns declared here, but a shard resolves the remote
     /// table's own columns and sorts by those. `read` casts the shard's result to the declared types
@@ -790,30 +797,9 @@ QueryProcessingStage::Enum StorageDistributed::getQueryProcessingStage(
 }
 
 QueryProcessingStage::Enum StorageDistributed::chooseQueryProcessingStage(
-    QueryProcessingStage::Enum to_stage, const Settings & settings, size_t nodes, const SelectQueryInfo & query_info) const
+    QueryProcessingStage::Enum to_stage, const Settings & settings, size_t nodes, const SelectQueryInfo & query_info,
+    const HybridPruningVerdict & pruning_verdict) const
 {
-=======
-    /// Hybrid segment pruning: mirror the per-shard pruning above, but at the segment level.
-    /// When a segment's predicate is provably unsatisfiable with the user query, drop it from
-    /// the plan. The base segment is signalled to `read()` by emptying `optimized_cluster` —
-    /// the same idiom `optimize_skip_unused_shards` uses for empty shard sets — and `nodes` is
-    /// recomputed automatically from the empty cluster. The verdict is recomputed in `read()`
-    /// for per-segment skipping; both calls read the watermark snapshot frozen on
-    /// `storage_snapshot` (see `HybridSnapshotData`), so the two verdicts agree even under a
-    /// concurrent `ALTER MODIFY SETTING hybrid_watermark_*`.
-    HybridPruningVerdict pruning_verdict;
-    if (!segments.empty() || base_segment_predicate)
-    {
-        pruning_verdict = computeHybridPruningVerdict(query_info, storage_snapshot, local_context);
-        if (pruning_verdict.base_pruned)
-        {
-            query_info.optimized_cluster = cluster->getClusterWithMultipleShards({});
-            cluster = query_info.optimized_cluster;
-            nodes = getClusterQueriedNodes(settings, cluster);
-        }
-    }
-
->>>>>>> a87b65bce22 (Merge pull request #2372 from Altinity/feature/antalya-26.8/pr-2144)
     if (settings[Setting::distributed_group_by_no_merge])
     {
         if (settings[Setting::distributed_group_by_no_merge] == DISTRIBUTED_GROUP_BY_NO_MERGE_AFTER_AGGREGATION)
@@ -1055,96 +1041,8 @@ std::optional<QueryProcessingStage::Enum> StorageDistributed::getOptimizedQueryP
 
     // LIMIT
     // OFFSET
-<<<<<<< HEAD
     // LIMIT AFTER/UNTIL (the no-count forms leave hasLimit() false but must still be applied once on the initiator)
     if (query_node.hasLimit() || query_node.hasOffset() || query_node.hasLimitAfter() || query_node.hasLimitUntil())
-=======
-    if (query_node.hasLimit() || query_node.hasOffset())
-        return default_stage;
-
-    // Only simple SELECT FROM GROUP BY sharding_key can use Complete state.
-    return QueryProcessingStage::Complete;
-}
-
-// TODO: support additional segments
-std::optional<QueryProcessingStage::Enum> StorageDistributed::getOptimizedQueryProcessingStage(const SelectQueryInfo & query_info, const Settings & settings) const
-{
-    bool optimize_sharding_key_aggregation = settings[Setting::optimize_skip_unused_shards] && settings[Setting::optimize_distributed_group_by_sharding_key]
-        && hasShardingKeyForReads() && (settings[Setting::allow_nondeterministic_optimize_skip_unused_shards] || sharding_key_is_deterministic);
-
-    QueryProcessingStage::Enum default_stage = QueryProcessingStage::WithMergeableStateAfterAggregation;
-    if (settings[Setting::distributed_push_down_limit])
-        default_stage = QueryProcessingStage::WithMergeableStateAfterAggregationAndLimit;
-
-    const auto & select = query_info.query->as<ASTSelectQuery &>();
-
-    auto expr_contains_sharding_key = [&](const auto & exprs) -> bool
-    {
-        std::unordered_set<std::string> expr_columns;
-        for (auto & expr : exprs)
-        {
-            auto id = expr->template as<ASTIdentifier>();
-            if (!id)
-                continue;
-            expr_columns.emplace(id->name());
-        }
-
-        for (const auto & column : sharding_key_expr->getRequiredColumns())
-        {
-            if (!expr_columns.contains(column))
-                return false;
-        }
-
-        return true;
-    };
-
-    // GROUP BY qualifiers
-    // - TODO: WITH TOTALS can be implemented
-    // - TODO: WITH ROLLUP can be implemented (I guess)
-    if (select.group_by_with_totals || select.group_by_with_rollup || select.group_by_with_cube)
-        return {};
-    // Window functions are not supported.
-    if (query_info.has_window)
-        return {};
-    // TODO: extremes support can be implemented
-    if (settings[Setting::extremes])
-        return {};
-
-    // DISTINCT
-    if (select.distinct)
-    {
-        if (!optimize_sharding_key_aggregation || !expr_contains_sharding_key(select.select()->children))
-            return {};
-    }
-
-    // GROUP BY
-    const ASTPtr group_by = select.groupBy();
-
-    bool has_aggregates = query_info.has_aggregates;
-    if (query_info.syntax_analyzer_result)
-        has_aggregates = !query_info.syntax_analyzer_result->aggregates.empty();
-
-    if (has_aggregates || group_by)
-    {
-        if (!optimize_sharding_key_aggregation || !group_by || !expr_contains_sharding_key(group_by->children))
-            return {};
-    }
-
-    // LIMIT BY
-    if (const ASTPtr limit_by = select.limitBy())
-    {
-        if (!optimize_sharding_key_aggregation || !expr_contains_sharding_key(limit_by->children))
-            return {};
-    }
-
-    // ORDER BY
-    if (const ASTPtr order_by = select.orderBy())
-        return default_stage;
-
-    // LIMIT
-    // OFFSET
-    if (select.limitLength() || select.limitOffset())
->>>>>>> a87b65bce22 (Merge pull request #2372 from Altinity/feature/antalya-26.8/pr-2144)
         return default_stage;
 
     // Only simple SELECT FROM GROUP BY sharding_key can use Complete state.
@@ -1170,7 +1068,6 @@ StorageSnapshotPtr StorageDistributed::getStorageSnapshot(const StorageMetadataP
 namespace
 {
 
-<<<<<<< HEAD
 class RewriteInToGlobalInVisitor : public InDepthQueryTreeVisitorWithContext<RewriteInToGlobalInVisitor>
 {
 public:
@@ -1215,7 +1112,8 @@ public:
 
         return true;
     }
-=======
+};
+
 using ColumnNameToColumnNodeMap = std::unordered_map<std::string, ColumnNodePtr>;
 
 ColumnNameToColumnNodeMap buildColumnNodesForTableExpression(const TableExpressionNodePtr & table_expression_node, const ContextPtr & context)
@@ -1307,7 +1205,6 @@ private:
     TableExpressionNodePtr from;
     TableExpressionNodePtr to;
     const ColumnNameToColumnNodeMap & column_name_to_node;
->>>>>>> a87b65bce22 (Merge pull request #2372 from Altinity/feature/antalya-26.8/pr-2144)
 };
 
 bool rewriteJoinToGlobalJoinIfNeeded(QueryTreeNodePtr join_tree)
@@ -1642,11 +1539,8 @@ void StorageDistributed::read(
 
     SelectQueryInfo modified_query_info = query_info;
 
-<<<<<<< HEAD
-=======
     std::vector<SelectQueryInfo> additional_query_infos;
 
-    const auto & settings = local_context->getSettingsRef();
     auto metadata_ptr = getInMemoryMetadataPtr(local_context, false);
 
     auto describe_segment_target = [&](const HybridSegment & segment) -> String
@@ -1695,8 +1589,6 @@ void StorageDistributed::read(
     if (pruning_verdict.base_pruned)
         LOG_TRACE(log, "Hybrid segment pruned (target: {})", base_target);
 
-    if (settings[Setting::allow_experimental_analyzer])
->>>>>>> a87b65bce22 (Merge pull request #2372 from Altinity/feature/antalya-26.8/pr-2144)
     {
         StorageID remote_storage_id = StorageID::createEmpty();
         if (!remote_table_function_ptr)
@@ -1728,10 +1620,6 @@ void StorageDistributed::read(
         modified_query_info.query_tree = std::move(query_tree_distributed);
         log_rewritten_query(base_target, modified_query_info.query);
 
-<<<<<<< HEAD
-        /// Return directly (with correct header) if no shard to query.
-        if (modified_query_info.getCluster()->getShardsInfo().empty())
-=======
         if (!segments.empty())
         {
             for (size_t segment_idx = 0; segment_idx < segments.size(); ++segment_idx)
@@ -1766,60 +1654,11 @@ void StorageDistributed::read(
         /// when `optimize_skip_unused_shards` filters every shard. For Hybrid this is the
         /// "all segments pruned" case (base pruned via empty `optimized_cluster`, every
         /// additional pruned via the segments loop above).
-        if (modified_query_info.getCluster()->getShardsInfo().empty() && additional_query_infos.empty())
-            return;
-    }
-    else
-    {
-        header = InterpreterSelectQuery(modified_query_info.query, local_context, SelectQueryOptions(processed_stage).analyze()).getSampleBlock();
-
-        modified_query_info.query = ClusterProxy::rewriteSelectQuery(
-            local_context, modified_query_info.query,
-            remote_database, remote_table, remote_table_function_ptr,
-            substituteHybridWatermarks(base_segment_predicate, watermark_snapshot));
-        log_rewritten_query(base_target, modified_query_info.query);
-
-        if (!segments.empty())
-        {
-            for (size_t segment_idx = 0; segment_idx < segments.size(); ++segment_idx)
-            {
-                const auto & segment = segments[segment_idx];
-                if (pruning_verdict.segments_pruned[segment_idx])
-                {
-                    LOG_TRACE(log, "Hybrid segment pruned (target: {})", describe_segment_target(segment));
-                    continue;
-                }
-
-                ASTPtr resolved_predicate = substituteHybridWatermarks(segment.predicate_ast, watermark_snapshot);
-                SelectQueryInfo additional_query_info = query_info;
-
-                if (segment.storage_id)
-                {
-                    additional_query_info.query = ClusterProxy::rewriteSelectQuery(
-                        local_context, additional_query_info.query,
-                        segment.storage_id->database_name, segment.storage_id->table_name,
-                        nullptr,
-                        resolved_predicate);
-                }
-                else
-                {
-                    additional_query_info.query = ClusterProxy::rewriteSelectQuery(
-                        local_context, additional_query_info.query,
-                        "", "", segment.table_function_ast,
-                        resolved_predicate);
-                }
-
-                log_rewritten_query(describe_segment_target(segment), additional_query_info.query);
-                additional_query_infos.push_back(std::move(additional_query_info));
-            }
-        }
-
         /// Empty cluster + nothing else to plan: take the same path Distributed already uses
         /// when `optimize_skip_unused_shards` filters every shard. For Hybrid this is the
         /// "all segments pruned" case (base pruned via empty `optimized_cluster`, every
         /// additional pruned via the segments loop above).
         if (modified_query_info.getCluster()->getShardsInfo().empty() && additional_query_infos.empty())
->>>>>>> a87b65bce22 (Merge pull request #2372 from Altinity/feature/antalya-26.8/pr-2144)
         {
             /// At `FetchColumns` the planner builds the empty source from the table columns itself.
             if (processed_stage != QueryProcessingStage::FetchColumns)
@@ -1844,7 +1683,7 @@ void StorageDistributed::read(
     if (modified_query_info.getCluster()->getShardsInfo().empty() && !additional_query_infos.empty())
     {
         const Block & header_block = *header;
-        std::vector<QueryPlanPtr> plans;
+        QueryPlanPtrs plans;
         plans.reserve(additional_query_infos.size());
         for (const auto & additional_query_info : additional_query_infos)
         {
@@ -2537,7 +2376,7 @@ void StorageDistributed::alter(const AlterCommands & params, ContextPtr local_co
     if (getName() == "Hybrid" && new_metadata.settings_changes)
     {
         SettingsChanges changes_copy =
-            new_metadata.settings_changes->as<ASTSetQuery &>().changes;
+            new_metadata.getSettingsChanges()->as<ASTSetQuery &>().changes;
         loadHybridWatermarkParams(changes_copy);
     }
 
@@ -3243,7 +3082,6 @@ static void finalizeDistributedSettings(DistributedSettings & distributed_settin
             = context->getSettingsRef()[Setting::distributed_background_insert_max_sleep_time_ms];
 }
 
-<<<<<<< HEAD
 namespace
 {
 
@@ -3351,7 +3189,7 @@ SecretArgumentsSpec remoteSecretArguments()
     /// keeps the password in a positional slot, so the walk in `custom` has to run for it too.
     return {.secret_keys = {"password"}, .custom = findRemoteFunctionSecretArguments};
 }
-=======
+
 void StorageDistributed::setHybridLayout(std::vector<HybridSegment> segments_)
 {
     segments = std::move(segments_);
@@ -3387,8 +3225,6 @@ ColumnsDescription StorageDistributed::getColumnsToCast() const
 {
     return cached_columns_to_cast;
 }
-
->>>>>>> a87b65bce22 (Merge pull request #2372 from Altinity/feature/antalya-26.8/pr-2144)
 
 void registerStorageDistributed(StorageFactory & factory);
 void registerStorageDistributed(StorageFactory & factory)
@@ -4391,6 +4227,7 @@ void registerStorageHybrid(StorageFactory & factory)
 
         return distributed_storage;
     },
+    SecretArgumentsSpec{},
     {
         .supports_settings = true,
         .supports_parallel_insert = true,

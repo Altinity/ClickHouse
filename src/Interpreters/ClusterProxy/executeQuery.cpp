@@ -641,16 +641,12 @@ void executeQuery(
         }
     }
 
-<<<<<<< HEAD
+    const bool has_additional_query_infos = !additional_query_infos.empty();
+
     /// All shards share the query tree, so that the query is planned once, unless it is rewritten for the shard.
     const auto query_for_all_shards = query_info.query_tree->clone();
 
     for (size_t i = 0, s = cluster->getShardsInfo().size(); i < s; ++i)
-=======
-    const bool has_additional_query_infos = !additional_query_infos.empty();
-
-    if (context->getSettingsRef()[Setting::allow_experimental_analyzer])
->>>>>>> a87b65bce22 (Merge pull request #2372 from Altinity/feature/antalya-26.8/pr-2144)
     {
         const auto & shard_info = cluster->getShardsInfo()[i];
 

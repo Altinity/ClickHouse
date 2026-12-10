@@ -11130,7 +11130,6 @@ implementation.
         {"26.8", "auto", "auto", "New setting: selects the UNIQUE KEY probe implementation (currently only the simple baseline exists)"}) \
     DECLARE_WITH_ALIAS(Bool, enable_unique_key, false, R"(
 Allows creation of tables with the `UNIQUE KEY` clause on MergeTree-family engines.
-<<<<<<< HEAD
 )", EXPERIMENTAL, allow_experimental_unique_key, \
         {"26.9", false, false, "Added an alias for setting `allow_experimental_unique_key`."}, \
         {"26.5", false, false, "New setting to gate the experimental UNIQUE KEY clause on MergeTree-family tables. At the time the setting was named `allow_experimental_unique_key`, which is now an alias of it."}) \
@@ -11138,21 +11137,12 @@ Allows creation of tables with the `UNIQUE KEY` clause on MergeTree-family engin
 Enables the `PCO` compression codec.
 )", BETA, \
         {"26.10", false, false, "New setting to enable the beta `PCO` compression codec."}) \
-=======
-)", EXPERIMENTAL) \
     DECLARE(Bool, allow_experimental_hybrid_table, false, R"(
 Allows creation of tables with the [Hybrid](../../engines/table-engines/special/hybrid.md) table engine.
 )", EXPERIMENTAL) \
     DECLARE(Bool, hybrid_table_auto_cast_columns, true, R"(
 Automatically cast columns to the schema defined in Hybrid tables when remote segments expose different physical types. Works only with analyzer. Enabled by default, does nothing if (experimental) Hybrid tables are disabled; disable it if it causes issues. Segment schemas are cached when the Hybrid table is created or attached; if a segment schema changes later, detach/attach or recreate the Hybrid table so the cached headers stay in sync.
 )", 0) \
-    DECLARE(Bool, allow_experimental_codecs, false, R"(
-If it is set to true, allow to specify any experimental compression codec.
-)", EXPERIMENTAL) \
-    DECLARE(Bool, enable_alp_codec, false, R"(
-Allows using the experimental `ALP` compression codec.
-)", EXPERIMENTAL) \
->>>>>>> a87b65bce22 (Merge pull request #2372 from Altinity/feature/antalya-26.8/pr-2144)
     DECLARE(Bool, enable_quantized_codec, false, R"(
 Enables the `Quantized` compression codec.
 )", EXPERIMENTAL, \

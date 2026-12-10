@@ -332,7 +332,8 @@ private:
 
     /// The stage `getQueryProcessingStage` returns, chosen after the shards to query are known.
     QueryProcessingStage::Enum chooseQueryProcessingStage(
-        QueryProcessingStage::Enum to_stage, const Settings & settings, size_t nodes, const SelectQueryInfo & query_info) const;
+        QueryProcessingStage::Enum to_stage, const Settings & settings, size_t nodes, const SelectQueryInfo & query_info,
+        const HybridPruningVerdict & pruning_verdict) const;
 
     bool isShardingKeySuitsQueryTreeNodeExpression(const QueryTreeNodePtr & expr, const SelectQueryInfo & query_info) const;
 
