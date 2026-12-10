@@ -567,7 +567,9 @@ String removeAllSlashes(const String & input)
 ColumnPtr redactKeyMetadata(const ColumnPtr & column, const DataTypePtr & type)
 {
     const auto * tuple_type = typeid_cast<const DataTypeTuple *>(type.get());
-    if (!tuple_type || !tuple_type->hasExplicitNames())
+    /// A tuple without elements (e.g. the `partition` of an unpartitioned table) has nothing to redact,
+    /// and `ColumnTuple::create` cannot build it from an empty list of columns.
+    if (!tuple_type || !tuple_type->hasExplicitNames() || tuple_type->getElements().empty())
         return column;
 
     Columns elements = assert_cast<const ColumnTuple &>(*column).getColumnsCopy();
