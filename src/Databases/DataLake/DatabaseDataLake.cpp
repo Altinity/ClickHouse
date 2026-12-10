@@ -125,20 +125,12 @@ namespace DatabaseDataLakeSetting
 
 namespace Setting
 {
-<<<<<<< HEAD
     extern const SettingsBool allow_database_iceberg;
     extern const SettingsBool allow_database_unity_catalog;
     extern const SettingsBool allow_database_glue_catalog;
     extern const SettingsBool enable_database_hms_catalog;
     extern const SettingsBool enable_database_paimon_rest_catalog;
-=======
-    extern const SettingsBool allow_experimental_database_iceberg;
-    extern const SettingsBool allow_experimental_database_unity_catalog;
-    extern const SettingsBool allow_experimental_database_glue_catalog;
-    extern const SettingsBool allow_experimental_database_hms_catalog;
-    extern const SettingsBool allow_experimental_database_paimon_rest_catalog;
     extern const SettingsBool allow_experimental_database_s3_tables;
->>>>>>> 24db9b37ea4 (Merge pull request #2376 from Altinity/feature/antalya-26.8/auto-grp-pr-2184)
     extern const SettingsBool use_hive_partitioning;
     extern const SettingsBool iceberg_list_only_v_prefixed_metadata_files;
     extern const SettingsBool log_queries;
@@ -2323,11 +2315,7 @@ void registerDatabaseDataLake(DatabaseFactory & factory)
             case DatabaseDataLakeCatalogType::S3_TABLES:
             {
                 if (!args.create_query.attach
-<<<<<<< HEAD
-                    && !args.context->getSettingsRef()[Setting::allow_database_iceberg])
-=======
                     && !args.context->getSettingsRef()[Setting::allow_experimental_database_s3_tables])
->>>>>>> 24db9b37ea4 (Merge pull request #2376 from Altinity/feature/antalya-26.8/auto-grp-pr-2184)
                 {
                     throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
                                     "DatabaseDataLake with S3 Tables catalog is experimental. "

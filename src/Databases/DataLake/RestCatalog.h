@@ -242,13 +242,9 @@ protected:
         bool * used_cached_oauth_token) const;
 
     void validateAuthHeaders(const DB::HTTPHeaderEntry & header) const;
-<<<<<<< HEAD
+
     static void parseCatalogConfigurationSettings(
         const Poco::JSON::Object::Ptr & object, Config & result, std::string & snapshot_loading_mode);
-=======
-
-    static void parseCatalogConfigurationSettings(const Poco::JSON::Object::Ptr & object, Config & result);
->>>>>>> 24db9b37ea4 (Merge pull request #2376 from Altinity/feature/antalya-26.8/auto-grp-pr-2184)
 
     /// Returns the body of the response, empty with `ignore_result`.
     virtual String sendRequest(
@@ -326,18 +322,14 @@ public:
         return DB::DatabaseDataLakeCatalogType::ICEBERG_ONELAKE;
     }
 
-<<<<<<< HEAD
     std::optional<std::string> getDefaultTableLocation(
         const std::string & namespace_name,
         const std::string & table_name) const override;
 
-    DB::HTTPHeaderEntries getAuthHeaders(const CatalogState & catalog_state, bool update_token) const override;
-=======
     DB::HTTPHeaderEntries getAuthHeaders(
         const CatalogState & catalog_state,
         bool update_token,
         bool * used_cached_oauth_token) const override;
->>>>>>> 24db9b37ea4 (Merge pull request #2376 from Altinity/feature/antalya-26.8/auto-grp-pr-2184)
 
     static void validateSettingsChanges(const DB::SettingsChanges & changes, AuthMode auth_mode);
 

@@ -636,7 +636,6 @@ void RestCatalog::applySettingsChangesToState(
     }
 }
 
-<<<<<<< HEAD
 /// OneLake can report a namespace location without a scheme, as `<workspace>/<path>`. The workspace is the
 /// container, and the account is the first label of the catalog host (`onelake` for `onelake.table.fabric.microsoft.com`).
 std::optional<std::string> OneLakeCatalog::getDefaultTableLocation(
@@ -668,13 +667,10 @@ std::optional<std::string> OneLakeCatalog::getDefaultTableLocation(
         relative_location.substr(container_end + 1));
 }
 
-DB::HTTPHeaderEntries OneLakeCatalog::getAuthHeaders(const CatalogState & catalog_state, bool update_token) const
-=======
 DB::HTTPHeaderEntries OneLakeCatalog::getAuthHeaders(
     const CatalogState & catalog_state,
     bool update_token,
     bool * used_cached_oauth_token) const
->>>>>>> 24db9b37ea4 (Merge pull request #2376 from Altinity/feature/antalya-26.8/auto-grp-pr-2184)
 {
     DB::HTTPHeaderEntries headers;
     if (!catalog_state.refresh_token.empty())
@@ -1347,15 +1343,9 @@ DB::ReadWriteBufferFromHTTPPtr RestCatalog::createReadBuffer(
     if (!params.empty())
         url.setQueryParameters(params);
 
-<<<<<<< HEAD
-    auto create_buffer = [&](bool force_refresh)
+    auto create_buffer = [&](bool force_refresh, bool & used_cached_oauth_token)
     {
-        auto result_headers = auth_headers ? *auth_headers : getAuthHeaders(catalog_state, force_refresh);
-=======
-    auto create_buffer = [&](bool update_token, bool & used_cached_oauth_token)
-    {
-        auto result_headers = auth_headers ? *auth_headers : getAuthHeaders(catalog_state, update_token, &used_cached_oauth_token);
->>>>>>> 24db9b37ea4 (Merge pull request #2376 from Altinity/feature/antalya-26.8/auto-grp-pr-2184)
+        auto result_headers = auth_headers ? *auth_headers : getAuthHeaders(catalog_state, force_refresh, &used_cached_oauth_token);
         std::move(headers.begin(), headers.end(), std::back_inserter(result_headers));
         /// The auth headers may carry a token from the OAuth server or values from the database settings.
         context->getGlobalContext()->getHTTPHeaderFilter().checkHeaders(result_headers);
@@ -1373,31 +1363,17 @@ DB::ReadWriteBufferFromHTTPPtr RestCatalog::createReadBuffer(
 
     LOG_DEBUG(log, "Requesting: {}", url.toString());
 
-<<<<<<< HEAD
-    return requestWithTokenRefresh(update_token_if_expired, create_buffer);
-=======
-    try
+    return requestWithTokenRefresh(update_token_if_expired, [&](bool force_refresh)
     {
+        /// `force_refresh` is set only to retry a request rejected with 401/403.
+        if (force_refresh)
+            ProfileEvents::increment(ProfileEvents::DataLakeRestCatalogUnauthorized);
         bool used_cached_oauth_token = false;
-        auto buf = create_buffer(false, used_cached_oauth_token);
+        auto buf = create_buffer(force_refresh, used_cached_oauth_token);
         if (used_cached_oauth_token)
             ProfileEvents::increment(ProfileEvents::DataLakeRestCatalogAuthTokenCachedValid);
         return buf;
-    }
-    catch (const DB::HTTPException & e)
-    {
-        const auto status = e.getHTTPStatus();
-        if (update_token_if_expired &&
-            (status == Poco::Net::HTTPResponse::HTTPStatus::HTTP_UNAUTHORIZED
-             || status == Poco::Net::HTTPResponse::HTTPStatus::HTTP_FORBIDDEN))
-        {
-            ProfileEvents::increment(ProfileEvents::DataLakeRestCatalogUnauthorized);
-            bool used_cached_oauth_token_on_retry = false;
-            return create_buffer(true, used_cached_oauth_token_on_retry);
-        }
-        throw;
-    }
->>>>>>> 24db9b37ea4 (Merge pull request #2376 from Altinity/feature/antalya-26.8/auto-grp-pr-2184)
+    });
 }
 
 bool RestCatalog::empty() const
@@ -1756,15 +1732,10 @@ DB::Names RestCatalog::listTablesInNamespace(const std::string & base_namespace,
             if (!page_token.empty())
                 params.push_back({"pageToken", page_token});
 
-<<<<<<< HEAD
+            ProfileEvents::increment(ProfileEvents::DataLakeRestCatalogGetTables);
+            auto timer = DB::CurrentThread::getProfileEvents().timer(ProfileEvents::DataLakeRestCatalogGetTablesMicroseconds);
             auto buf = createReadBuffer(
                 *state_snapshot, state_snapshot->config.prefix / endpoint, params, /* headers */ {}, /* auth_headers */ std::nullopt);
-=======
-        ProfileEvents::increment(ProfileEvents::DataLakeRestCatalogGetTables);
-        auto timer = DB::CurrentThread::getProfileEvents().timer(ProfileEvents::DataLakeRestCatalogGetTablesMicroseconds);
-        auto buf = createReadBuffer(
-            *state_snapshot, state_snapshot->config.prefix / endpoint, params, /* headers */ {}, /* auth_headers */ std::nullopt);
->>>>>>> 24db9b37ea4 (Merge pull request #2376 from Altinity/feature/antalya-26.8/auto-grp-pr-2184)
 
             /// Pass through the remaining limit so that single-page short-circuiting still works
             /// when the caller is in `empty()` (limit=1) and the first page already contains a row.
@@ -1921,24 +1892,13 @@ bool RestCatalog::getTableMetadataImpl(
 
     const auto state_snapshot = state.get();
     const std::string endpoint = std::filesystem::path(NAMESPACES_ENDPOINT) / encodeNamespaceForURI(namespace_name) / "tables" / table_name;
-<<<<<<< HEAD
-    auto buf = createReadBuffer(*state_snapshot, state_snapshot->config.prefix / endpoint, getLoadTableParams(state_snapshot->config), headers, /* auth_headers */ std::nullopt);
-
-    if (buf->eof())
-    {
-        LOG_DEBUG(log, "Table doesn't exist (endpoint: {})", endpoint);
-        return false;
-    }
-
-=======
->>>>>>> 24db9b37ea4 (Merge pull request #2376 from Altinity/feature/antalya-26.8/auto-grp-pr-2184)
     String json_str;
 
     {
         ProfileEvents::increment(ProfileEvents::DataLakeRestCatalogGetTableMetadata);
         auto timer = DB::CurrentThread::getProfileEvents().timer(ProfileEvents::DataLakeRestCatalogGetTableMetadataMicroseconds);
         auto buf = createReadBuffer(
-            *state_snapshot, state_snapshot->config.prefix / endpoint, /* params */ {}, headers, /* auth_headers */ std::nullopt);
+            *state_snapshot, state_snapshot->config.prefix / endpoint, getLoadTableParams(state_snapshot->config), headers, /* auth_headers */ std::nullopt);
 
         if (buf->eof())
         {
@@ -2026,7 +1986,6 @@ String RestCatalog::sendRequest(const CatalogState & catalog_state, const String
     LOG_TEST(log, "REST catalog {} {} body ({} bytes): {}", method, endpoint, body_str.size(), body_str);
 
     const auto & context = getContext();
-    context->getGlobalContext()->getHTTPHeaderFilter().checkHeaders(headers);
 
     DB::ReadWriteBufferFromHTTP::OutStreamCallback out_stream_callback;
     if (!body_str.empty())
@@ -2045,6 +2004,7 @@ String RestCatalog::sendRequest(const CatalogState & catalog_state, const String
         DB::HTTPHeaderEntries headers = getAuthHeaders(catalog_state, update_token, &used_cached_oauth_token);
         headers.emplace_back("Content-Type", "application/json");
         headers.emplace_back("X-Iceberg-Access-Delegation", "vended-credentials");
+        context->getGlobalContext()->getHTTPHeaderFilter().checkHeaders(headers);
         return DB::BuilderRWBufferFromHTTP(url)
             .withConnectionGroup(DB::HTTPConnectionGroupType::HTTP)
             .withMethod(method)
@@ -2060,18 +2020,13 @@ String RestCatalog::sendRequest(const CatalogState & catalog_state, const String
             .create(credentials);
     };
 
-<<<<<<< HEAD
-    String response_str;
-    if (!ignore_result)
-        readJSONObjectPossiblyInvalid(response_str, *wb);
-    else
-        wb->ignoreAll();
-    return response_str;
-=======
-    try
+    return requestWithTokenRefresh(update_token_if_expired, [&](bool force_refresh) -> String
     {
+        /// `force_refresh` is set only to retry a request rejected with 401/403.
+        if (force_refresh)
+            ProfileEvents::increment(ProfileEvents::DataLakeRestCatalogUnauthorized);
         bool used_cached_oauth_token = false;
-        auto wb = create_buffer(false, used_cached_oauth_token);
+        auto wb = create_buffer(force_refresh, used_cached_oauth_token);
 
         String response_str;
         if (!ignore_result)
@@ -2081,30 +2036,8 @@ String RestCatalog::sendRequest(const CatalogState & catalog_state, const String
 
         if (used_cached_oauth_token)
             ProfileEvents::increment(ProfileEvents::DataLakeRestCatalogAuthTokenCachedValid);
-    }
-    catch (const DB::HTTPException & e)
-    {
-        const auto status = e.getHTTPStatus();
-        if (update_token_if_expired &&
-            (status == Poco::Net::HTTPResponse::HTTPStatus::HTTP_UNAUTHORIZED
-             || status == Poco::Net::HTTPResponse::HTTPStatus::HTTP_FORBIDDEN))
-        {
-            ProfileEvents::increment(ProfileEvents::DataLakeRestCatalogUnauthorized);
-            bool used_cached_oauth_token_on_retry = false;
-            auto wb = create_buffer(true, used_cached_oauth_token_on_retry);
-
-            String response_str;
-            if (!ignore_result)
-                readJSONObjectPossiblyInvalid(response_str, *wb);
-            else
-                wb->ignoreAll();
-        }
-        else
-        {
-            throw;
-        }
-    }
->>>>>>> 24db9b37ea4 (Merge pull request #2376 from Altinity/feature/antalya-26.8/auto-grp-pr-2184)
+        return response_str;
+    });
 }
 
 void RestCatalog::createNamespaceIfNotExists(const String & namespace_name) const
@@ -2665,24 +2598,13 @@ ICatalog::CredentialsRefreshCallback RestCatalog::getCredentialsConfigurationCal
         const auto & table = storage_id.getTableName();
         auto [namespace_name, table_name] = DataLake::parseTableName(table);
         const std::string endpoint = std::filesystem::path(NAMESPACES_ENDPOINT) / encodeNamespaceForURI(namespace_name) / "tables" / table_name;
-<<<<<<< HEAD
-        auto buf = createReadBuffer(*state_snapshot, state_snapshot->config.prefix / endpoint, getLoadTableParams(state_snapshot->config), headers, /* auth_headers */ std::nullopt);
-
-        if (buf->eof())
-        {
-            LOG_DEBUG(log, "Table doesn't exist (endpoint: {})", endpoint);
-            return nullptr;
-        }
-
-=======
->>>>>>> 24db9b37ea4 (Merge pull request #2376 from Altinity/feature/antalya-26.8/auto-grp-pr-2184)
         String json_str;
 
         {
             ProfileEvents::increment(ProfileEvents::DataLakeRestCatalogGetCredentials);
             auto timer = DB::CurrentThread::getProfileEvents().timer(ProfileEvents::DataLakeRestCatalogGetCredentialsMicroseconds);
             auto buf = createReadBuffer(
-                *state_snapshot, state_snapshot->config.prefix / endpoint, /* params */ {}, headers, /* auth_headers */ std::nullopt);
+                *state_snapshot, state_snapshot->config.prefix / endpoint, getLoadTableParams(state_snapshot->config), headers, /* auth_headers */ std::nullopt);
 
             if (buf->eof())
             {

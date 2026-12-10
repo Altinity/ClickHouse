@@ -9,11 +9,8 @@
 #include <Poco/JSON/Array.h>
 #include <Poco/JSON/Parser.h>
 #include <Common/checkStackSize.h>
-<<<<<<< HEAD
 #include <IO/HTTPCommon.h>
-=======
 #include <Common/CurrentThread.h>
->>>>>>> 24db9b37ea4 (Merge pull request #2376 from Altinity/feature/antalya-26.8/auto-grp-pr-2184)
 #include <IO/ReadHelpers.h>
 #include <IO/WriteHelpers.h>
 #include <IO/Operators.h>
@@ -164,15 +161,11 @@ Poco::JSON::Object::Ptr UnityCatalog::requestCredentials(const String & table_id
     request_body.set("table_id", table_id);
     request_body.set("operation", operation);
 
-<<<<<<< HEAD
     std::ostringstream request_body_str; // STYLE_CHECK_ALLOW_STD_STRING_STREAM
     request_body_str.exceptions(std::ios::failbit);
     request_body.stringify(request_body_str);
 
     auto callback = [body = request_body_str.str()](DB::WriteBuffer & out) { DB::writeString(body, out); };
-    auto [json, _] = postJSONRequest(TEMPORARY_CREDENTIALS_ENDPOINT, callback);
-=======
-    auto callback = [&request_body] (std::ostream & os) { request_body.stringify(os); };
 
     Poco::Dynamic::Var json;
     {
@@ -181,7 +174,6 @@ Poco::JSON::Object::Ptr UnityCatalog::requestCredentials(const String & table_id
         std::string _;
         std::tie(json, _) = postJSONRequest(TEMPORARY_CREDENTIALS_ENDPOINT, callback);
     }
->>>>>>> 24db9b37ea4 (Merge pull request #2376 from Altinity/feature/antalya-26.8/auto-grp-pr-2184)
     return json.extract<Poco::JSON::Object::Ptr>();
 }
 

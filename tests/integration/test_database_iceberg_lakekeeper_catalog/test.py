@@ -531,7 +531,6 @@ def test_invalid_auth_header_format(started_cluster):
     assert "Invalid auth header format" in str(err.value)
 
 
-<<<<<<< HEAD
 @pytest.mark.parametrize("depth", [1, 2])
 def test_namespace_writes(started_cluster, depth):
     node = started_cluster.instances["node1"]
@@ -576,7 +575,8 @@ def test_namespace_writes(started_cluster, depth):
         assert identifier not in catalog.list_tables(namespace)
     finally:
         node.query(f"DROP DATABASE {db}")
-=======
+
+
 def get_auth_token_profile_events(node, query_id):
     node.query("SYSTEM FLUSH LOGS")
     refreshed = int(node.query(
@@ -646,5 +646,3 @@ def test_auth_token_profile_events(started_cluster):
     node.query(f"SHOW TABLES FROM {db_name}", query_id=qid2)
     refreshed, cache_hits = get_auth_token_profile_events(node, qid2)
     assert refreshed == 0 and cache_hits >= 1
-
->>>>>>> 24db9b37ea4 (Merge pull request #2376 from Altinity/feature/antalya-26.8/auto-grp-pr-2184)

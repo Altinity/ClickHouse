@@ -351,7 +351,6 @@ TEST_F(AzureAbfssParsingTest, TableMetadataS3EndpointAlreadyEndsWithBucketForceA
     EXPECT_EQ(metadata.getLocation(), "http://minio:9000/warehouse-rest/warehouse-rest/data/testns/testtable/");
 }
 
-<<<<<<< HEAD
 TEST_F(AzureAbfssParsingTest, TableMetadataAbfssContainerIsPrefixOfAccountHost)
 {
     TableMetadata metadata;
@@ -380,7 +379,8 @@ TEST_F(AzureAbfssParsingTest, TableMetadataAbfssContainerMatchesWholeEndpointPat
     in_endpoint.setLocation("abfss://mycontainer@devstoreaccount1.dfs.core.windows.net/t");
     EXPECT_EQ(in_endpoint.getLocationWithEndpoint("http://azurite1:10000/devstoreaccount1/mycontainer"),
               "http://azurite1:10000/devstoreaccount1/mycontainer/t/");
-=======
+}
+
 TEST_F(AzureAbfssParsingTest, TableMetadataGetMetadataLocationS3TablesWithAwsEndpoint)
 {
     TableMetadata metadata;
@@ -406,7 +406,6 @@ TEST_F(AzureAbfssParsingTest, TableMetadataGetMetadataLocationS3TablesEmptyPathW
 
     const std::string metadata_file = "s3://bucket/metadata/v1.metadata.json";
     EXPECT_EQ(metadata.getMetadataLocation(metadata_file), "metadata/v1.metadata.json");
->>>>>>> 24db9b37ea4 (Merge pull request #2376 from Altinity/feature/antalya-26.8/auto-grp-pr-2184)
 }
 
 }

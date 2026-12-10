@@ -24,13 +24,8 @@
 #include <aws/core/http/HttpResponse.h>
 
 #include <Common/Exception.h>
-<<<<<<< HEAD
 #include <Common/CurrentThread.h>
 #include <Common/ThreadStatus.h>
-=======
-#include <Common/CurrentMetrics.h>
-#include <Common/CurrentThread.h>
->>>>>>> 24db9b37ea4 (Merge pull request #2376 from Altinity/feature/antalya-26.8/auto-grp-pr-2184)
 #include <Core/Settings.h>
 #include <Interpreters/Context.h>
 
@@ -97,8 +92,6 @@ namespace DB::ServerSetting
     extern const ServerSettingsUInt64 s3_retry_attempts;
 }
 
-<<<<<<< HEAD
-=======
 namespace ProfileEvents
 {
     extern const Event DataLakeGlueCatalogGetDatabases;
@@ -117,13 +110,6 @@ namespace ProfileEvents
     extern const Event DataLakeGlueCatalogDropTableMicroseconds;
 }
 
-namespace CurrentMetrics
-{
-    extern const Metric MarkCacheBytes;
-    extern const Metric MarkCacheFiles;
-}
-
->>>>>>> 24db9b37ea4 (Merge pull request #2376 from Altinity/feature/antalya-26.8/auto-grp-pr-2184)
 namespace DataLake
 {
 
@@ -935,7 +921,6 @@ Aws::Glue::Model::TableInput GlueCatalog::buildUpdatedTableInput(
     return table_input;
 }
 
-<<<<<<< HEAD
 bool GlueCatalog::commitTableUpdate(
     const String & namespace_name,
     const String & table_name,
@@ -956,15 +941,6 @@ bool GlueCatalog::commitTableUpdate(
                 DB::ErrorCodes::DATALAKE_DATABASE_ERROR,
                 "Exception calling GetTable for table {}.{}: {}",
                 namespace_name, table_name, get_outcome.GetError().GetMessage());
-=======
-    Aws::Glue::Model::UpdateTableOutcome response;
-
-    {
-        ProfileEvents::increment(ProfileEvents::DataLakeGlueCatalogUpdateTable);
-        auto timer = DB::CurrentThread::getProfileEvents().timer(ProfileEvents::DataLakeGlueCatalogUpdateTableMicroseconds);
-        response = glue_client->UpdateTable(request);
-    }
->>>>>>> 24db9b37ea4 (Merge pull request #2376 from Altinity/feature/antalya-26.8/auto-grp-pr-2184)
 
         const auto & existing = get_outcome.GetResult().GetTable();
         const auto & parameters = existing.GetParameters();
@@ -1013,7 +989,12 @@ bool GlueCatalog::commitTableUpdate(
         bool request_retried = false;
         request.SetRequestRetryHandler([&request_retried](const Aws::AmazonWebServiceRequest &) { request_retried = true; });
 
-        auto response = glue_client->UpdateTable(request);
+        Aws::Glue::Model::UpdateTableOutcome response;
+        {
+            ProfileEvents::increment(ProfileEvents::DataLakeGlueCatalogUpdateTable);
+            auto timer = DB::CurrentThread::getProfileEvents().timer(ProfileEvents::DataLakeGlueCatalogUpdateTableMicroseconds);
+            response = glue_client->UpdateTable(request);
+        }
         if (response.IsSuccess())
             return true;
 
