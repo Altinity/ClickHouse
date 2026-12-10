@@ -213,7 +213,8 @@ def create_delta_table(
                     CREATE TABLE {table_name}
                     ENGINE=DeltaLake(s3, filename = '{table_name}/', format={format}, url = 'http://minio1:9001/{bucket}/')
                     SETTINGS allow_experimental_delta_kernel_rs={use_delta_kernel}"""
-                    + allow_dynamic_metadata_for_datalakes_suffix
+                    + allow_dynamic_metadata_for_datalakes_suffix,
+                    settings={"allow_delta_kernel_rs": int(use_delta_kernel)},
                 )
     else:
         raise Exception(f"Unknown delta lake storage type: {storage_type}")
@@ -293,7 +294,11 @@ def test_single_log_file(started_cluster, use_delta_kernel, storage_type):
 
     # A bare `count()` is answered by the trivial-count optimization from `DeltaLake` metadata
     # without reading any data, so disable it to force a real read through the distributed plan.
+    # Pass `allow_delta_kernel_rs` as a query setting as well (`CREATE TABLE ... SETTINGS
+    # allow_experimental_delta_kernel_rs` is an obsolete storage setting), so `[0-s3]` actually
+    # exercises native `DeltaLakeMetadata` and `DeltaLakeNativeTableStateSnapshot`.
     distributed_settings = {
+        "allow_delta_kernel_rs": int(use_delta_kernel),
         "make_distributed_plan": 1,
         "distributed_plan_max_rows_to_broadcast": 0,
         "optimize_trivial_count_query": 0,
@@ -308,7 +313,11 @@ def test_single_log_file(started_cluster, use_delta_kernel, storage_type):
 
     assert instance.query(
         f"SELECT * FROM {TABLE_NAME}",
-        settings={"make_distributed_plan": 1, "distributed_plan_max_rows_to_broadcast": 0},
+        settings={
+            "allow_delta_kernel_rs": int(use_delta_kernel),
+            "make_distributed_plan": 1,
+            "distributed_plan_max_rows_to_broadcast": 0,
+        },
     ) == instance.query(inserted_data)
 
 @pytest.mark.parametrize(
