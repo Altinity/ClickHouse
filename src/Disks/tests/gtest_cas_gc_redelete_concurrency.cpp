@@ -3191,12 +3191,54 @@ bool blobSetAbsent(Backend & backend, const Pool & store, const BlobSet & set)
 /// so a request's measured time is its own cost however many requests run at once.
 thread_local uint64_t requests_us_on_this_thread = 0;
 
+/// The kind of the chunk this worker thread took last, so the store knows which request it answers.
+thread_local BlobChunkSize::Kind chunk_kind_on_this_thread = BlobChunkSize::Kind::Regular;
+
+/// Counts trial chunks taken and not yet ended. With `hold_others`, every other request waits at the store while there is
+/// one. Otherwise a worker descheduled after taking a trial chunk lets the others send thousands of requests before it,
+/// though the virtual clock times it as fast, and the round outlives the wave.
+class TrialRequestGate
+{
+public:
+    std::atomic<bool> hold_others{false};
+
+    void onChunk(const BlobChunkSize::Chunk & chunk, bool ended)
+    {
+        if (!ended)
+            chunk_kind_on_this_thread = chunk.kind;
+        if (!chunk.trial())
+            return;
+        std::lock_guard lock(mutex);
+        if (ended)
+            --open;
+        else
+            ++open;
+        changed.notify_all();
+    }
+
+    void admit()
+    {
+        using enum BlobChunkSize::Kind;
+        if (!hold_others || chunk_kind_on_this_thread == TrialLarger || chunk_kind_on_this_thread == TrialSingle)
+            return;
+        std::unique_lock lock(mutex);
+        if (!changed.wait_for(lock, std::chrono::seconds(60), [&] { return open == 0; }))
+            ADD_FAILURE() << "a trial request stayed open for 60 seconds";
+    }
+
+private:
+    std::mutex mutex;
+    std::condition_variable changed;
+    size_t open = 0;
+};
+
 /// Records every conditional delete request in arrival order. `on_request` runs before the store answers; it may throw
 /// to fail the request. Each request takes `request_us` on the sending thread's clock first, also when it fails.
 /// `reply`, when set, answers instead of the store.
 class ChunkSizeRecordingBackend : public InMemoryBackend
 {
 public:
+    TrialRequestGate gate;
     std::function<void(size_t keys)> on_request;
     /// The same time for any number of keys, so a larger request always costs less per key.
     std::function<uint64_t(size_t keys)> request_us = [](size_t) { return 1000; };
@@ -3224,6 +3266,7 @@ public:
     std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
         const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
     {
+        gate.admit();
         const size_t keys = removals.size();
         {
             std::lock_guard lock(mutex);
@@ -3284,6 +3327,8 @@ struct ChunkSizeFixture
         VirtualRetryClock::installOn(store);
         gc = std::make_unique<Gc>(store, kGc, std::function<uint64_t()>{}, [clock = mono_us] { return clock->load() / 1000; });
         gc->setBlobDeleteClockForTest([clock = mono_us] { return clock->load() + requests_us_on_this_thread; });
+        gc->setBlobChunkHookForTest([gate = std::shared_ptr<TrialRequestGate>(backend, &backend->gate)](
+                                        const BlobChunkSize::Chunk & chunk, bool ended) { gate->onChunk(chunk, ended); });
     }
 
     BlobSet publish(const String & name, uint64_t first, uint64_t count)
@@ -3905,6 +3950,7 @@ TEST(CASGCRedeleteConcurrency, StoreWhereBatchesCostMoreEndsALargeWaveAtOneKey)
     const BlobSet set = publishNext(fixture, "f1", next_blob, 10'000);
     ASSERT_NO_FATAL_FAILURE(fixture.settle());
     fixture.backend->request_us = [](size_t keys) { return keys == 1 ? uint64_t{10'000} : uint64_t{20'000} * keys; };
+    fixture.backend->gate.hold_others = true;
     auto rows = std::make_shared<PendingDeletesRows>();
     fixture.gc->setPhaseSink(recordPendingDeletes(rows));
 
@@ -3924,6 +3970,7 @@ TEST(CASGCRedeleteConcurrency, S3LikeStoreEndsALargeWaveAt64Keys)
     const BlobSet set = publishNext(fixture, "f2", next_blob, 30'000);
     ASSERT_NO_FATAL_FAILURE(fixture.settle());
     fixture.backend->request_us = s3LikeRequestUs;
+    fixture.backend->gate.hold_others = true;
     auto rows = std::make_shared<PendingDeletesRows>();
     fixture.gc->setPhaseSink(recordPendingDeletes(rows));
 
@@ -3949,6 +3996,7 @@ TEST(CASGCRedeleteConcurrency, SizeRefusedOnceEveryWorkerSendsItFallsBackAndTheW
     const BlobSet set = publishNext(fixture, "f4", next_blob, 30'000);
     ASSERT_NO_FATAL_FAILURE(fixture.settle());
     fixture.backend->request_us = s3LikeRequestUs;
+    fixture.backend->gate.hold_others = true;
     std::mutex mutex;
     std::deque<size_t> last_pass;
     size_t last_pass_keys = 0;
@@ -3988,9 +4036,9 @@ TEST(CASGCRedeleteConcurrency, SizeRefusedOnceEveryWorkerSendsItFallsBackAndTheW
     EXPECT_EQ(rows->total("jobs_failed"), 0u);
 }
 
-/// Eight workers and a wave large enough for a trial round. The first one-key request, a trial of single deletes, times
-/// out on every attempt: its key fails for this round as before, and the failure is a bad answer that ends the round
-/// with a ceiling of one key.
+/// Eight workers and a wave large enough for a trial round. The first trial request of single deletes times out on
+/// every attempt: its key fails for this round as before, and the failure is a bad answer that ends the round with a
+/// ceiling of one key. The store answers it only after every other key, so the hold it starts outlasts the wave.
 TEST(CASGCRedeleteConcurrency, OneKeyTrialRequestThatRunsOutOfRetriesSetsACeilingOfOneKey)
 {
     ChunkSizeFixture fixture(/*concurrency=*/8);
@@ -3998,18 +4046,28 @@ TEST(CASGCRedeleteConcurrency, OneKeyTrialRequestThatRunsOutOfRetriesSetsACeilin
     const BlobSet set = publishNext(fixture, "t1", next_blob, 640);
     ASSERT_NO_FATAL_FAILURE(fixture.settle());
     std::mutex mutex;
+    std::condition_variable answered_changed;
+    size_t answered = 0;
     std::optional<String> doomed;
     fixture.backend->reply = [&](const std::vector<Backend::RawConditionalRemove> & removals, TransportAccess & access)
     {
-        if (removals.size() == 1)
+        if (chunk_kind_on_this_thread == BlobChunkSize::Kind::TrialSingle)
         {
-            std::lock_guard lock(mutex);
+            std::unique_lock lock(mutex);
             if (!doomed)
                 doomed = removals.front().key;
             if (removals.front().key == *doomed)
+            {
+                if (!answered_changed.wait_for(lock, std::chrono::seconds(60), [&] { return answered == set.count - 1; }))
+                    ADD_FAILURE() << "the other keys were not answered while the trial request was in flight";
                 throw Poco::TimeoutException("lost conditional delete response");
+            }
         }
-        return fixture.backend->InMemoryBackend::removeManyIfTokensMatch(removals, access);
+        auto out = fixture.backend->InMemoryBackend::removeManyIfTokensMatch(removals, access);
+        std::lock_guard lock(mutex);
+        answered += removals.size();
+        answered_changed.notify_all();
+        return out;
     };
     auto rows = std::make_shared<PendingDeletesRows>();
     fixture.gc->setPhaseSink(recordPendingDeletes(rows));
@@ -4094,6 +4152,7 @@ TEST(CASGCRedeleteConcurrency, TrialRequestsThatFailForGoodOrStopTheWaveFreeThei
         const BlobSet set = publishNext(fixture, "s1", next_blob, 2000);
         ASSERT_NO_FATAL_FAILURE(fixture.settle());
         fixture.backend->request_us = [](size_t keys) { return 1000 * keys; };
+        fixture.backend->gate.hold_others = true;
         std::mutex mutex;
         std::condition_variable changed;
         size_t trials = 0;

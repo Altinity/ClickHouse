@@ -1275,6 +1275,8 @@ void Gc::redeleteBlobs(
                     queue.pop_front();
                 ++in_flight;
                 ++chunks_sent;
+                if (blob_chunk_hook)
+                    blob_chunk_hook(chunk, false);
             }
 
             /// A worker that throws past its chunk stops the wave, so no other worker waits for that chunk forever. The
@@ -1289,6 +1291,8 @@ void Gc::redeleteBlobs(
                     --in_flight;
                     if (!released)
                         blob_chunk_size.onAbandoned(chunk);
+                    if (blob_chunk_hook)
+                        blob_chunk_hook(chunk, true);
                     stopped = true;
                 }
                 queue_changed.notify_all();
@@ -1419,6 +1423,8 @@ void Gc::redeleteBlobs(
                     first_ceiling_lowering = fmt::format("a {} of {} keys {}; the ceiling is {} keys for {} answered requests",
                         requestKindName(chunk), chunk.keys, answer_text, ceiling_after, blob_chunk_size.ceilingHold());
                 }
+                if (blob_chunk_hook)
+                    blob_chunk_hook(chunk, true);
                 --in_flight;
                 settled = true;
             }

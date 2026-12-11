@@ -747,6 +747,12 @@ public:
     }
     /// TEST SEAM: the monotonic microsecond clock that times blob delete requests and their wave. Called by every worker.
     void setBlobDeleteClockForTest(std::function<uint64_t()> mono_us_fn_) { mono_us_fn = std::move(mono_us_fn_); }
+    /// TEST SEAM: called under the wave's lock, on the worker's thread, when the worker takes a chunk (`ended` false) and
+    /// when the chunk ends (`ended` true). Must not throw.
+    void setBlobChunkHookForTest(std::function<void(const BlobChunkSize::Chunk &, bool ended)> hook)
+    {
+        blob_chunk_hook = std::move(hook);
+    }
 
     /// Deletes intent keys in requests of `bulkDeleteChunkKeys` keys, one by one on a store without batch
     /// delete. An absent key is success; a refused or unanswered request throws naming a key of its chunk.
@@ -1321,6 +1327,7 @@ private:
     std::function<uint64_t()> mono_ms_fn;
     /// Times blob delete requests, which a store can answer in well under a millisecond.
     std::function<uint64_t()> mono_us_fn;
+    std::function<void(const BlobChunkSize::Chunk &, bool ended)> blob_chunk_hook;
 
     /// The successor of a fold cursor, remembered from this process's own fold that ended at an absent
     /// key. In-process only: nothing is persisted and `cas_fold_seal` does not change.
