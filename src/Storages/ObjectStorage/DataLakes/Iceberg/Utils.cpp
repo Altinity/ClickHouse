@@ -318,7 +318,9 @@ bool clickHouseTypeAnnotationFitsField(const DataTypePtr & annotated_type, const
 {
     Int32 unused_field_id = 0;
     const auto [annotated_iceberg_type, annotated_required] = getIcebergType(annotated_type, unused_field_id, /*format_version=*/ 3);
-    return annotated_required == required && icebergTypesEqualIgnoringIds(iceberg_type, annotated_iceberg_type);
+    /// An optional struct, list or map is read as a required one, so another engine may make it optional.
+    return (annotated_required == required || (annotated_required && !required && !iceberg_type.isString()))
+        && icebergTypesEqualIgnoringIds(iceberg_type, annotated_iceberg_type);
 }
 
 }

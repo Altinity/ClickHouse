@@ -441,6 +441,18 @@ bool StorageObjectStorageCluster::updateQueryForDistributedEngineIfNeeded(ASTPtr
 
     function_ast->arguments = configuration->createArgsWithAccessData();
 
+    /// The `SETTINGS` of the query sent to the other nodes, added if it has none.
+    auto select_query_settings = [&]() -> SettingsChanges &
+    {
+        if (!select_query->settings())
+        {
+            auto settings_ast = make_intrusive<ASTSetQuery>();
+            settings_ast->is_standalone = false;
+            select_query->setExpression(ASTSelectQuery::Expression::SETTINGS, std::move(settings_ast));
+        }
+        return select_query->settings()->as<ASTSetQuery &>().changes;
+    };
+
     /// The table function on the other nodes is passed the table's `allow_aggregate_function_states_in_open_formats` only
     /// when it is enabled, and takes the query's value otherwise, so the query has to carry a disabled one.
     if (configuration->isDataLakeConfiguration() && context->getSettingsRef()[Setting::allow_aggregate_function_states_in_open_formats])
@@ -448,17 +460,7 @@ bool StorageObjectStorageCluster::updateQueryForDistributedEngineIfNeeded(ASTPtr
         const auto & table_allow
             = configuration->getDataLakeSettings()[DataLakeStorageSetting::allow_aggregate_function_states_in_open_formats];
         if (table_allow.changed && !table_allow.value)
-        {
-            if (auto settings = select_query->settings())
-                settings->as<ASTSetQuery &>().changes.setSetting("allow_aggregate_function_states_in_open_formats", false);
-            else
-            {
-                auto settings_ast = make_intrusive<ASTSetQuery>();
-                settings_ast->is_standalone = false;
-                settings_ast->changes.setSetting("allow_aggregate_function_states_in_open_formats", false);
-                select_query->setExpression(ASTSelectQuery::Expression::SETTINGS, std::move(settings_ast));
-            }
-        }
+            select_query_settings().setSetting("allow_aggregate_function_states_in_open_formats", false);
     }
     function_ast->children.push_back(function_ast->arguments);
     function_ast->setAlias(table_alias);
@@ -486,19 +488,7 @@ bool StorageObjectStorageCluster::updateQueryForDistributedEngineIfNeeded(ASTPtr
 
     /// Inject OSC into SELECT SETTINGS (query setting, not a table-function argument).
     /// On the pure remote-initiator path this preserves ENGINE OSC so the remote can distribute or fall back.
-    auto settings = select_query->settings();
-    if (settings)
-    {
-        auto & settings_ast = settings->as<ASTSetQuery &>();
-        settings_ast.changes.insertSetting("object_storage_cluster", cluster_name);
-    }
-    else
-    {
-        auto settings_ast_ptr = make_intrusive<ASTSetQuery>();
-        settings_ast_ptr->is_standalone = false;
-        settings_ast_ptr->changes.setSetting("object_storage_cluster", cluster_name);
-        select_query->setExpression(ASTSelectQuery::Expression::SETTINGS, std::move(settings_ast_ptr));
-    }
+    select_query_settings().insertSetting("object_storage_cluster", cluster_name);
 
     return true;
 }
