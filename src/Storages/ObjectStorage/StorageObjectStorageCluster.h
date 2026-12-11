@@ -194,6 +194,7 @@ public:
     ColumnSizeByName getColumnSizes() const override;
 
     bool appliesRowLevelFilterInRead(ContextPtr context) const override;
+    bool forwardsRowPolicyInRemoteRead(ContextPtr context) const override;
 
     bool parallelizeOutputAfterReading(ContextPtr context) const override;
 

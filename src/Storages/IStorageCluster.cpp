@@ -52,13 +52,19 @@
 #include <Parsers/ASTIdentifier.h>
 #include <Parsers/ASTLiteral.h>
 #include <Parsers/ASTSelectQuery.h>
+#include <Parsers/ASTSetQuery.h>
 #include <Parsers/ASTSelectWithUnionQuery.h>
 #include <Parsers/ASTSubquery.h>
 #include <Parsers/ASTTablesInSelectQuery.h>
-#include <Parsers/ASTSetQuery.h>
 #include <Parsers/stripQuerySettings.h>
+#include <Parsers/ASTWithAlias.h>
 
 #include <Common/ProfileEvents.h>
+#include <Access/Common/RowPolicyDefs.h>
+#include <Access/EnabledRowPolicies.h>
+#include <Parsers/makeASTForLogicalFunction.h>
+#include <Parsers/ExpressionListParsers.h>
+#include <Parsers/parseQuery.h>
 
 #include <algorithm>
 #include <memory>
@@ -75,6 +81,10 @@ namespace DB
 namespace Setting
 {
     extern const SettingsBool allow_experimental_analyzer;
+    extern const SettingsMap additional_table_filters;
+    extern const SettingsUInt64 max_parser_backtracks;
+    extern const SettingsUInt64 max_parser_depth;
+    extern const SettingsUInt64 max_query_size;
     extern const SettingsBool async_query_sending_for_remote;
     extern const SettingsBool async_socket_for_remote;
     extern const SettingsBool skip_unavailable_shards;
@@ -521,6 +531,14 @@ bool IStorageCluster::shouldReadLocallyOnFallbackToPure(const ResolvedClusterRea
         "Setting 'object_storage_remote_initiator' can be used only with 'object_storage_remote_initiator_cluster', 'object_storage_cluster', or cluster name in arguments");
 }
 
+bool IStorageCluster::forwardsRowPolicyToCluster(const ResolvedClusterRead & resolved, ContextPtr context) const
+{
+    const auto & settings = context->getSettingsRef();
+    return !resolved.fallback_to_pure
+        && !settings[Setting::object_storage_remote_initiator]
+        && settings[Setting::object_storage_remote_initiator_cluster].value.empty();
+}
+
 IStorageCluster::ResolvedClusterRead IStorageCluster::resolveClusterRead(ContextPtr context) const
 {
     /// Decision matrix for object_storage_cluster_fallback_to_local_if_empty / remote initiator:
@@ -648,6 +666,114 @@ void IStorageCluster::readFromRemoteInitiator(
         query_plan, column_names, new_storage_snapshot, modified_query_info, storage_and_context.context, processed_stage, max_block_size, num_streams);
 }
 
+namespace
+{
+
+RowPolicyFilterPtr getNonTrivialRowPolicyFilter(const StorageID & storage_id, const ContextPtr & context)
+{
+    if (!storage_id.hasDatabase())
+        return nullptr;
+
+    auto row_policy_filter
+        = context->getRowPolicyFilter(storage_id.getDatabaseName(), storage_id.getTableName(), RowPolicyFilterType::SELECT_FILTER);
+    if (!row_policy_filter || row_policy_filter->isAlwaysTrue())
+        return nullptr;
+
+    return row_policy_filter;
+}
+
+ContextPtr applyRowPolicyToQueryToSend(ASTPtr & query_to_send, const StorageID & storage_id, const ContextPtr & context)
+{
+    const auto row_policy_filter = getNonTrivialRowPolicyFilter(storage_id, context);
+    if (!row_policy_filter)
+        return context;
+
+    query_to_send = query_to_send->clone();
+
+    auto * select_query = query_to_send->as<ASTSelectQuery>();
+    if (!select_query)
+    {
+        if (auto * union_query = query_to_send->as<ASTSelectWithUnionQuery>();
+            union_query && union_query->list_of_selects && union_query->list_of_selects->children.size() == 1)
+        {
+            select_query = union_query->list_of_selects->children[0]->as<ASTSelectQuery>();
+        }
+    }
+
+    if (!select_query || select_query->hasJoin())
+        throw Exception(
+            ErrorCodes::NOT_IMPLEMENTED,
+            "Row policies on {} cannot be applied to a query sent to cluster nodes that is not a single SELECT without JOIN",
+            storage_id.getNameForLogs());
+
+    auto * table_function = getTableExpression(*select_query, 0)->table_function.get();
+    auto * table_function_with_alias = dynamic_cast<ASTWithAlias *>(table_function);
+    if (!table_function_with_alias)
+        throw Exception(
+            ErrorCodes::LOGICAL_ERROR,
+            "Expected a table function in the query sent to cluster nodes for {}, got '{}'",
+            storage_id.getNameForLogs(),
+            query_to_send->formatForErrorMessage());
+
+    auto table_alias = table_function_with_alias->tryGetAlias();
+    if (table_alias.empty())
+    {
+        table_alias = "__row_policy_table";
+        table_function_with_alias->setAlias(table_alias);
+    }
+
+    const auto * function = table_function->as<ASTFunction>();
+    const auto worker_table_name = fmt::format("_table_function.{}", function ? function->name : String{});
+
+    auto new_settings = Settings{context->getSettingsRef()};
+    auto conditions = ASTs{row_policy_filter->expression->clone()};
+    auto filters = Map{};
+    filters.push_back(Tuple{table_alias, String{}});
+    for (const auto & filter : new_settings[Setting::additional_table_filters].value)
+    {
+        const auto & tuple = filter.safeGet<Tuple>();
+        const auto & key = tuple.at(0).safeGet<String>();
+        if (key != table_alias && key != worker_table_name)
+        {
+            filters.push_back(filter);
+            continue;
+        }
+
+        const auto & client_filter = tuple.at(1).safeGet<String>();
+        auto parser = ParserExpression{};
+        conditions.push_back(parseQuery(
+            parser,
+            client_filter.data(),
+            client_filter.data() + client_filter.size(),
+            "additional filter",
+            new_settings[Setting::max_query_size],
+            new_settings[Setting::max_parser_depth],
+            new_settings[Setting::max_parser_backtracks]));
+    }
+    filters.front() = Tuple{table_alias, makeASTForLogicalAnd(std::move(conditions))->formatWithSecretsOneLine()};
+    new_settings[Setting::additional_table_filters] = filters;
+
+    if (!select_query->settings())
+    {
+        auto new_settings_ast = make_intrusive<ASTSetQuery>();
+        new_settings_ast->is_standalone = false;
+        select_query->setExpression(ASTSelectQuery::Expression::SETTINGS, std::move(new_settings_ast));
+    }
+
+    auto & settings_ast = select_query->settings()->as<ASTSetQuery &>();
+    while (settings_ast.changes.removeSetting("additional_table_filters"))
+    {
+    }
+    std::erase(settings_ast.default_settings, "additional_table_filters");
+    settings_ast.changes.setSetting("additional_table_filters", Field{filters});
+
+    auto new_context = Context::createCopy(context);
+    new_context->setSettings(new_settings);
+    return new_context;
+}
+
+}
+
 /// The code executes on initiator
 void IStorageCluster::read(
     QueryPlan & query_plan,
@@ -688,6 +814,12 @@ void IStorageCluster::read(
         }
 
         auto remote_initiator_cluster_name = settings[Setting::object_storage_remote_initiator_cluster].value;
+
+        if (getNonTrivialRowPolicyFilter(getStorageID(), context))
+            throw Exception(
+                ErrorCodes::LOGICAL_ERROR,
+                "Row policy of {} would not be applied to a read sent to a remote initiator",
+                getStorageID().getNameForLogs());
 
         /// Send remote('host', s3(...)) with object_storage_cluster in query SETTINGS (not s3Cluster).
         /// The remote may resolve OSC, fall back locally, or use its own OSC when local OSC is empty.
@@ -782,6 +914,14 @@ void IStorageCluster::read(
     updateQueryToSendIfNeeded(
         query_to_send, storage_snapshot, context, /*make_cluster_function=*/true, /*add_structure_and_format=*/true);
 
+    if (!forwardsRowPolicyToCluster(resolved, context) && getNonTrivialRowPolicyFilter(getStorageID(), context))
+        throw Exception(
+            ErrorCodes::LOGICAL_ERROR,
+            "Row policy of {} would not be applied to a read sent to cluster nodes",
+            getStorageID().getNameForLogs());
+
+    const auto worker_context = applyRowPolicyToQueryToSend(query_to_send, getStorageID(), context);
+
     /// In case the current node is not supposed to initiate the clustered query
     /// Sends this query to a remote initiator using the `remote` table function
     if (settings[Setting::object_storage_remote_initiator])
@@ -805,7 +945,7 @@ void IStorageCluster::read(
             column_names,
             storage_snapshot,
             query_info,
-            context,
+            worker_context,
             processed_stage,
             max_block_size,
             num_streams,
@@ -846,7 +986,7 @@ void IStorageCluster::read(
         column_names,
         query_info,
         storage_snapshot,
-        context,
+        worker_context,
         sample_block,
         std::move(this_ptr),
         std::move(query_to_send),

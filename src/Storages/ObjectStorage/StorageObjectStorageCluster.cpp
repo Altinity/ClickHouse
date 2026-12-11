@@ -894,6 +894,11 @@ bool StorageObjectStorageCluster::appliesRowLevelFilterInRead(ContextPtr context
     return pure_storage && readsFromPureStorage(context);
 }
 
+bool StorageObjectStorageCluster::forwardsRowPolicyInRemoteRead(ContextPtr context) const
+{
+    return forwardsRowPolicyToCluster(resolveClusterRead(context), context);
+}
+
 SinkToStoragePtr StorageObjectStorageCluster::write(
     const ASTPtr & query,
     const StorageMetadataPtr & metadata_snapshot,

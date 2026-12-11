@@ -980,8 +980,11 @@ void prepareBuildQueryPlanForTableExpression(const QueryTreeNodePtr & table_expr
     if (table_node)
     {
         const auto & column_names_with_aliases = table_expression_data.getSelectedColumnsNames();
-        columns_names_allowed_to_select = checkAccessRights(
-            table_node->getStorage(), table_node->getStorageID(), table_node->getStorageSnapshot(), column_names_with_aliases, query_context);
+        const auto is_access_already_checked
+            = select_query_options.ignore_access_check && select_query_options.only_analyze && !column_names_with_aliases.empty();
+        if (!is_access_already_checked)
+            columns_names_allowed_to_select = checkAccessRights(
+                table_node->getStorage(), table_node->getStorageID(), table_node->getStorageSnapshot(), column_names_with_aliases, query_context);
 
         checkAccessRightsForColumnsResolvedAway(*table_node, table_expression_data, query_context);
     }
@@ -2252,7 +2255,7 @@ JoinTreeQueryPlan buildQueryPlanForTableExpression(TableExpressionNodePtr table_
                     else
                     {
                         where_filters.emplace_back(std::move(*row_policy_filter_info), makeDescription("Row-level security filter"));
-                        row_policy_filter_not_pushed = true;
+                        row_policy_filter_not_pushed = !storage->forwardsRowPolicyInRemoteRead(query_context);
                     }
                 }
 
@@ -3191,7 +3194,7 @@ JoinTreeQueryPlan buildQueryPlanForTableExpression(TableExpressionNodePtr table_
         /// Trivial count already emits the column with the aggregate's action-node name
         /// (see `applyTrivialCountIfPossible`), so the structure matches the expected
         /// header by construction and we can skip the recursive planner entirely.
-        SelectQueryOptions analyze_query_options = SelectQueryOptions(till_stage).analyze();
+        SelectQueryOptions analyze_query_options = SelectQueryOptions(till_stage).analyze().ignoreAccessCheck();
         Planner planner(select_query_info.query_tree,
             analyze_query_options,
             select_query_info.planner_context);

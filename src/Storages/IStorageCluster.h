@@ -186,6 +186,8 @@ protected:
     /// Shared by read() and getQueryProcessingStage: local pure path vs throw vs remote pure send.
     bool shouldReadLocallyOnFallbackToPure(const ResolvedClusterRead & resolved, ContextPtr context) const;
 
+    bool forwardsRowPolicyToCluster(const ResolvedClusterRead & resolved, ContextPtr context) const;
+
     void readFromRemoteInitiator(
         QueryPlan & query_plan,
         const Names & column_names,
