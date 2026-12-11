@@ -4039,10 +4039,10 @@ TEST(CASGCRedeleteConcurrency, EndOfAHoldSendsOneRequestOfTheConfiguredSize)
     const BlobSet set = publishNext(fixture, "z1", next_blob, 2000);
     ASSERT_NO_FATAL_FAILURE(fixture.settle());
 
-    bool lowered = false;
+    std::atomic<bool> lowered{false};
     fixture.backend->on_request = [&](size_t keys)
     {
-        if (keys == 8 && !std::exchange(lowered, true))
+        if (keys == 8 && !lowered.exchange(true))
             throw Poco::TimeoutException("lost conditional delete response");
     };
     fixture.reclaim(lowering_set);
