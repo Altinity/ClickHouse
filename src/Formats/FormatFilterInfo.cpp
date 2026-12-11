@@ -4,25 +4,19 @@
 #include <Storages/MergeTree/KeyCondition.h>
 #include <Storages/VirtualColumnUtils.h>
 #include <Interpreters/ExpressionActions.h>
-<<<<<<< HEAD
-=======
 #include <Interpreters/Cache/QueryConditionCache.h>
 #include <Common/FieldVisitorHash.h>
 #include <Common/SipHash.h>
 #include <Formats/FormatSettings.h>
 #include <boost/functional/hash.hpp>
->>>>>>> 396cfed96d7f (Merge pull request #130101 from groeneai/iceberg-initial-default-129992)
 
 #include <DataTypes/DataTypeTuple.h>
 #include <DataTypes/DataTypeArray.h>
 #include <DataTypes/DataTypeMap.h>
-<<<<<<< HEAD
-=======
 #include <DataTypes/DataTypeNullable.h>
 #include <Interpreters/convertFieldToType.h>
 #include <Common/typeid_cast.h>
 #include <DataTypes/DataTypeLowCardinality.h>
->>>>>>> 396cfed96d7f (Merge pull request #130101 from groeneai/iceberg-initial-default-129992)
 #include <Columns/IColumn.h>
 #include <Core/TypeId.h>
 
@@ -35,11 +29,8 @@ namespace ErrorCodes
 {
     extern const int LOGICAL_ERROR;
     extern const int ICEBERG_SPECIFICATION_VIOLATION;
-<<<<<<< HEAD
-=======
     extern const int TYPE_MISMATCH;
     extern const int INCORRECT_DATA;
->>>>>>> 396cfed96d7f (Merge pull request #130101 from groeneai/iceberg-initial-default-129992)
 }
 
 namespace Setting
@@ -56,10 +47,6 @@ void ColumnMapper::setStorageColumnEncoding(std::unordered_map<String, Int64> &&
             throw Exception(ErrorCodes::ICEBERG_SPECIFICATION_VIOLATION, "Duplicate field id {}", field_id);
 }
 
-<<<<<<< HEAD
-std::pair<std::unordered_map<String, String>, std::unordered_map<String, String>> ColumnMapper::makeMapping(
-    const std::unordered_map<Int64, String> & format_encoding) const
-=======
 String ColumnMapper::getIcebergParentPath(const String & path) const
 {
     if (const String * struct_path = getIcebergStructPath(path))
@@ -191,9 +178,8 @@ std::optional<Field> ColumnMapper::getIcebergInitialDefault(const String & field
     return projectIcebergInitialDefault((*subcolumn)[0], subcolumn_type, type);
 }
 
-std::pair<ColumnNameMap, ColumnNameMap> ColumnMapper::makeMapping(
-    const FieldIdToColumnName & format_encoding) const
->>>>>>> 396cfed96d7f (Merge pull request #130101 from groeneai/iceberg-initial-default-129992)
+std::pair<std::unordered_map<String, String>, std::unordered_map<String, String>> ColumnMapper::makeMapping(
+    const std::unordered_map<Int64, String> & format_encoding) const
 {
     std::unordered_map<String, String> clickhouse_to_parquet_names;
     std::unordered_map<String, String> parquet_names_to_clickhouse;

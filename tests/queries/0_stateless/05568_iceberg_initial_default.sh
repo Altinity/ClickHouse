@@ -4,8 +4,7 @@
 
 # An Iceberg field added with an `initial-default` reads as that default in the data files written before it was added,
 # both when such a file is read under its own older schema and when it is read under the schema that has the field.
-# Tables written by other engines: `data_iceberg/impala` (Apache Impala test data at e35eb8f3582449d736e74ce32f1138f5f5dc085b,
-# Apache-2.0) and `data_iceberg/duckdb` (DuckDB Iceberg extension tests at b57f45c2c78965c71f699aa23ae73c292923668e, MIT).
+# Tables written by other engines: `data_iceberg/duckdb` (DuckDB Iceberg extension tests at b57f45c2c78965c71f699aa23ae73c292923668e, MIT).
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
@@ -280,25 +279,6 @@ schema_ids()
 }
 
 # Each test case runs in few processes: one `clickhouse-local` is much slower to start than a query.
-impala_queries()
-{
-    local dir=$1
-    ${LOCAL} -q "
-        SELECT '${dir}';
-        $(schema_ids "${dir}/iceberg_v3_default_value" schema_ids)
-        SELECT * FROM icebergLocal('${dir}/iceberg_v3_default_value') ORDER BY i;
-        SELECT i FROM icebergLocal('${dir}/iceberg_v3_default_value') WHERE j = -1 SETTINGS optimize_move_to_prewhere = 1;
-        SELECT i FROM icebergLocal('${dir}/iceberg_v3_default_value') WHERE j = -1 SETTINGS optimize_move_to_prewhere = 0;
-        SELECT i FROM icebergLocal('${dir}/iceberg_v3_default_value') WHERE j IS NULL;
-        SELECT min(j), max(j) FROM icebergLocal('${dir}/iceberg_v3_default_value');
-        SELECT * FROM icebergLocal('${dir}/iceberg_v3_default_value_orc') ORDER BY i;
-        SELECT i FROM icebergLocal('${dir}/iceberg_v3_default_value_orc') WHERE j = -1;
-        SELECT * FROM icebergLocal('${dir}/iceberg_v3_default_value_avro') ORDER BY i;
-        SELECT i FROM icebergLocal('${dir}/iceberg_v3_default_value_avro') WHERE j = -1;
-        $2
-    "
-}
-
 duckdb_queries()
 {
     ${LOCAL} -q "
@@ -315,34 +295,12 @@ duckdb_queries()
 }
 
 # Tables of other engines, as written: the older data files are read under their own schema.
-cd "${CUR_DIR}/data_iceberg/impala" || exit 1
-impala_queries iceberg_v3 "
-    SELECT 'all_types';
-    SELECT id, col_boolean, col_int, col_bigint, col_float, col_double, col_decimal, col_string, col_date, col_timestamp,
-        hex(col_binary), col_timestamp_epoch, col_timestamp_iso
-    FROM icebergLocal('iceberg_v3/iceberg_v3_all_types') ORDER BY id;
-    SELECT 'complex_default';
-    SELECT i, j, ts_tz FROM icebergLocal('iceberg_v3/test_complex_default') ORDER BY i;
-    SELECT 'default_part';
-    SELECT * FROM icebergLocal('iceberg_v3/test_default_part') ORDER BY i;
-    SELECT i FROM icebergLocal('iceberg_v3/test_default_part') WHERE j = -1 ORDER BY i;
-    SELECT i FROM icebergLocal('iceberg_v3/test_default_part') WHERE j = 5;
-    SELECT j, count() FROM icebergLocal('iceberg_v3/test_default_part') GROUP BY j ORDER BY j;
-    SELECT 'time travel';
-    SELECT * FROM icebergLocal('iceberg_v3/iceberg_v3_default_value') SETTINGS iceberg_snapshot_id = 7752776210164022855;
-"
 cd "${CUR_DIR}/data_iceberg/duckdb" || exit 1
 duckdb_queries "SELECT 'duckdb';"
 
 # The same tables with the older data files read under the current schema. A local path must be inside the current
 # directory, so the copies are referred to by relative paths.
 cd "${TMP_DIR}" || exit 1
-mkdir -p impala
-for table in iceberg_v3_default_value iceberg_v3_default_value_orc iceberg_v3_default_value_avro; do
-    cp -rp "${CUR_DIR}/data_iceberg/impala/iceberg_v3/${table}" impala/
-done
-bind_to_current_schema impala/iceberg_v3_default_value impala/iceberg_v3_default_value_orc impala/iceberg_v3_default_value_avro
-impala_queries impala
 for table in add_columns_with_defaults add_columns_with_defaults_in_struct; do
     mkdir -p "duckdb/data/persistent/${table}"
     cp -rp "${CUR_DIR}/data_iceberg/duckdb/data/persistent/${table}/default.db" "duckdb/data/persistent/${table}/"
@@ -368,31 +326,13 @@ duckdb_queries "
     SELECT id FROM ${MIXED} WHERE region = 'unknown-region' AND address.country = 'unknown-country' ORDER BY id;
 "
 
-# The defaults are a part of the identity of the cached data: the same files read through metadata without them first.
-table="data/persistent/add_columns_with_defaults_in_struct/default.db/add_columns_with_defaults_in_struct"
-metadata=$(basename "$(ls "${table}"/metadata/00003-*.metadata.json)")
-copy_without_defaults "${table}" 00004-no-defaults.metadata.json
-${LOCAL} -q "
-    SET use_columns_cache = 1;
-    SELECT 'columns cache', x.col1, x.col_integer
-    FROM (SELECT a AS x FROM icebergLocal('${table}', SETTINGS iceberg_metadata_file_path = 'metadata/00004-no-defaults.metadata.json')) ORDER BY ALL;
-    SELECT 'columns cache', x.col1, x.col_integer
-    FROM (SELECT a AS x FROM icebergLocal('${table}', SETTINGS iceberg_metadata_file_path = 'metadata/${metadata}')) ORDER BY ALL;
-"
 cd "${TMP_DIR}" || exit 1
-copy_without_defaults impala/iceberg_v3_default_value v5.metadata.json
-for metadata in v5 v4; do
-    ${CLICKHOUSE_CLIENT} -q "
-        SELECT 'query condition cache, ${metadata}', i
-        FROM icebergLocal('${TMP_DIR}/impala/iceberg_v3_default_value', SETTINGS iceberg_metadata_file_path = 'metadata/${metadata}.metadata.json')
-        WHERE j = -1 SETTINGS use_query_condition_cache = 1, optimize_move_to_prewhere = 1;
-    "
-done
 
 # Tables written by ClickHouse, evolved by another engine: defaults of nested fields, of a required field, of structs and of
 # a list with a NULL element. All tables of a format are written by one process, and their queries run in two more: before
 # and after the files are bound to the current schema.
-for format in Parquet ORC Avro; do
+# This backport reads `initial-default` from Parquet files only: ORC and Avro files still read absent fields as NULL.
+for format in Parquet; do
     create=""
     evolve=()
     bind=()
@@ -579,25 +519,7 @@ for format in Parquet ORC Avro; do
                 SELECT 'dotted element', ${optimize}, tupleElement(t, 'd.e'), t.\`d.e\`.f FROM icebergLocal('${table}/') SETTINGS optimize_functions_to_subcolumns = ${optimize};"
         done
 
-        # Neither is an element `s.j` next to a scalar, struct, list or map `s`, in the file or added after it.
-        table="${format}_dotted_sibling"
-        create+="
-            CREATE TABLE t_dotted_sibling (t Tuple(s Nullable(Int32), \`s.j\` Nullable(Int32), k Nullable(Int32)))
-            ENGINE = IcebergLocal('${table}/', '${format}');
-            INSERT INTO t_dotted_sibling VALUES ((11, 100, 7));"
-        after+="
-            SELECT 'dotted sibling', t FROM icebergLocal('${table}/');
-            SELECT 'dotted sibling', t.\`s.j\`, t.k FROM icebergLocal('${table}/');
-            SELECT 'dotted sibling', count() FROM icebergLocal('${table}/') WHERE t.\`s.j\` = 100;"
-        table="${format}_dotted_struct_sibling"
-        create+="
-            CREATE TABLE t_dotted_struct_sibling (t Tuple(s Tuple(x Nullable(Int32)), \`s.j\` Nullable(Int32), k Nullable(Int32)))
-            ENGINE = IcebergLocal('${table}/', '${format}');
-            INSERT INTO t_dotted_struct_sibling VALUES (((11), 100, 7));"
-        after+="
-            SELECT 'dotted struct sibling', t FROM icebergLocal('${table}/');
-            SELECT 'dotted struct sibling', t.\`s.j\`, t.k FROM icebergLocal('${table}/');
-            SELECT 'dotted struct sibling', count() FROM icebergLocal('${table}/') WHERE t.\`s.j\` = 100;"
+        # An element `s.j` without an element `s`: 26.8 cannot read the subcolumn `s.j` of a struct that also has `s`, even without Iceberg.
         table="${format}_dotted_prefix"
         create+="
             CREATE TABLE t_dotted_prefix (t Tuple(\`s.j\` Nullable(Int32), k Nullable(Int32))) ENGINE = IcebergLocal('${table}/', '${format}');
@@ -607,17 +529,6 @@ for format in Parquet ORC Avro; do
         after+="
             SELECT 'dotted prefix', t FROM icebergLocal('${table}/');
             SELECT 'dotted prefix', t.\`s.j\`, t.k FROM icebergLocal('${table}/');"
-        table="${format}_dotted_container_sibling"
-        create+="
-            CREATE TABLE t_dotted_container_sibling (t Tuple(s Array(Tuple(x Nullable(Int32))), m Map(String, Nullable(Int32)), k Nullable(Int32)))
-            ENGINE = IcebergLocal('${table}/', '${format}');
-            INSERT INTO t_dotted_container_sibling VALUES (([(11)], {'a': 11}, 7));"
-        evolve+=("${table}" dotted_container_sibling)
-        bind+=("${table}")
-        after+="
-            SELECT 'dotted container sibling', t FROM icebergLocal('${table}/');
-            SELECT 'dotted container sibling', t.\`s.j\`, t.\`m.j\`, t.k FROM icebergLocal('${table}/');
-            SELECT 'dotted container sibling', count() FROM icebergLocal('${table}/') WHERE t.\`s.j\` = 9;"
     fi
 
     # A struct that is NULL in a row of the file reads its added fields' defaults there.
@@ -735,52 +646,6 @@ for format in Parquet ORC Avro; do
     bind_to_current_schema "${bind[@]}"
     ${LOCAL} -q "${after}"
 done
-
-# A field stored without a field id in an Avro file whose top-level fields have ids is not proven absent: it is read, not
-# replaced by its default. The field id is replaced by spaces in the schema, keeping the size of the file.
-${LOCAL} --allow_insert_into_iceberg=1 -q "
-    CREATE TABLE t_unidentified_member (k Int32, n Tuple(x Nullable(Int32))) ENGINE = IcebergLocal('unidentified_member/', 'Avro');
-    INSERT INTO t_unidentified_member VALUES (1, (100));"
-python3 - unidentified_member/data/*.avro <<'PY'
-import re, sys
-with open(sys.argv[1], "rb") as f:
-    data = f.read()
-data, count = re.subn(rb',"field-id":\d+(?=}\]},"field-id")', lambda m: b" " * len(m.group(0)), data)
-assert count == 1
-with open(sys.argv[1], "wb") as f:
-    f.write(data)
-PY
-add_fields unidentified_member unidentified_member
-bind_to_current_schema unidentified_member
-${LOCAL} -q "
-    SELECT 'unidentified member', n FROM icebergLocal('unidentified_member/');
-    SELECT 'unidentified member', n.x FROM icebergLocal('unidentified_member/');
-    SELECT 'unidentified member', count() FROM icebergLocal('unidentified_member/') WHERE n.x = 100;"
-
-# The fields of a struct in an ORC file are matched by name if one of them has no field id, also when only the fields with an id
-# are read: `t.k` has no field id, so `t.j` is read from the field `j`, not from the default of the `j` added again. The fields of
-# `u.s` all have one, so `u.s.j` reads the default of the `j` added again, also in a filter pushed down to the file.
-${LOCAL} --allow_insert_into_iceberg=1 -q "
-    CREATE TABLE t_partially_identified (t Tuple(j Nullable(Int32), k Nullable(Int32)), u Tuple(s Tuple(j Nullable(Int32)), k Nullable(Int32)))
-        ENGINE = IcebergLocal('partially_identified/', 'ORC');
-    INSERT INTO t_partially_identified VALUES ((100, 7), ((100), 7));"
-python3 - partially_identified/data/*.orc <<'PY'
-import sys
-import pyarrow as pa, pyarrow.orc as orc
-data = orc.ORCFile(sys.argv[1]).read()
-def without_k_id(t):
-    return pa.field(t.name, pa.struct([f.remove_metadata() if f.name == "k" else f for f in t.type]), t.nullable, t.metadata)
-orc.write_table(pa.Table.from_pylist(data.to_pylist(), schema=pa.schema([without_k_id(t) for t in data.schema])), sys.argv[1])
-PY
-add_fields partially_identified partially_identified
-bind_to_current_schema partially_identified
-${LOCAL} -q "
-    SELECT 'partially identified', t FROM icebergLocal('partially_identified/');
-    SELECT 'partially identified', t.j FROM icebergLocal('partially_identified/');
-    SELECT 'partially identified', count() FROM icebergLocal('partially_identified/') WHERE t.j = 100;
-    SELECT 'partially identified', u FROM icebergLocal('partially_identified/');
-    SELECT 'partially identified', count() FROM icebergLocal('partially_identified/') WHERE u.s.j = 9 SETTINGS input_format_orc_filter_push_down = 0;
-    SELECT 'partially identified', count() FROM icebergLocal('partially_identified/') WHERE u.s.j = 9 SETTINGS input_format_orc_filter_push_down = 1;"
 
 # Malformed defaults.
 create=""

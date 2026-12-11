@@ -1,16 +1,11 @@
 #include <gtest/gtest.h>
 
-<<<<<<< HEAD
 #include <Common/tests/gtest_global_context.h>
 #include <Common/tests/gtest_global_register.h>
-=======
-#include <Columns/IColumn.h>
 #include <Core/Block.h>
-#include <Core/Field.h>
-#include <DataTypes/DataTypeFactory.h>
 #include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/DataTypesNumber.h>
->>>>>>> 396cfed96d7f (Merge pull request #130101 from groeneai/iceberg-initial-default-129992)
+#include <Interpreters/ExpressionActions.h>
 #include <DataTypes/IDataType.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/SchemaProcessor.h>
 #include <Common/Exception.h>
@@ -564,26 +559,24 @@ TEST(IcebergSchemaProcessor, GetSimpleTypeDecimalSignOnlyScaleThrows)
     EXPECT_THROW(IcebergSchemaProcessor::getSimpleType("decimal(20,+)", getContext().context), DB::Exception);
 }
 
-<<<<<<< HEAD
-TEST(IcebergSchemaProcessor, ChangedAnnotationReparsesIdenticalSchema)
-=======
 /// A copy of a schema in a manifest header carries no `initial-default`: the identical metadata.json copy replaces it,
 /// so a field added with a default reads as that default even if the manifest header copy was registered first.
 TEST(IcebergSchemaProcessor, MetadataSchemaWithInitialDefaultReplacesIdenticalManifestHeader)
 {
+    auto context = getContext().context;
     auto old_schema = parseSchema(R"json({"schema-id":0,"fields":[{"id":1,"name":"i","required":false,"type":"int"}]})json");
     auto from_manifest = parseSchema(R"json({"schema-id":1,"fields":[{"id":1,"name":"i","required":false,"type":"int"},
         {"id":2,"name":"j","required":false,"type":"int"}]})json");
     auto from_metadata = parseSchema(R"json({"schema-id":1,"fields":[{"id":1,"name":"i","required":false,"type":"int"},
         {"id":2,"name":"j","required":false,"type":"int","initial-default":-1}]})json");
-    IcebergSchemaProcessor processor;
-    processor.addIcebergTableSchema(old_schema);
+    IcebergSchemaProcessor processor(context);
+    processor.addIcebergTableSchema(old_schema, context, {});
     processor.addIcebergTableSchema(
-        from_manifest, IcebergSchemaProcessor::SchemaSource::ManifestFile, /*tolerate_conflicting_manifest_schemas=*/true);
-    auto stale_dag = processor.getSchemaTransformationDagByIds(0, 1);
-    processor.addIcebergTableSchema(from_metadata);
+        from_manifest, context, {}, IcebergSchemaProcessor::SchemaSource::ManifestFile, /*tolerate_conflicting_manifest_schemas=*/true);
+    auto stale_dag = processor.getSchemaTransformationDagByIds(context, 0, 1);
+    processor.addIcebergTableSchema(from_metadata, context, {});
 
-    auto dag = processor.getSchemaTransformationDagByIds(0, 1);
+    auto dag = processor.getSchemaTransformationDagByIds(context, 0, 1);
     ASSERT_NE(dag, nullptr);
     EXPECT_NE(dag.get(), stale_dag.get());
 
@@ -595,8 +588,7 @@ TEST(IcebergSchemaProcessor, MetadataSchemaWithInitialDefaultReplacesIdenticalMa
     EXPECT_EQ((*block.getByName("j").column)[0].dump(), DB::Field(-1).dump());
 }
 
-TEST(IcebergSchemaProcessor, GetSimpleTypeRejectsInvalidGeoParameters)
->>>>>>> 396cfed96d7f (Merge pull request #130101 from groeneai/iceberg-initial-default-129992)
+TEST(IcebergSchemaProcessor, ChangedAnnotationReparsesIdenticalSchema)
 {
     tryRegisterAggregateFunctions();
     const std::string schema_json = R"json({"schema-id":0,"fields":[{"id":1,"name":"s","required":true,"type":"long"}]})json";

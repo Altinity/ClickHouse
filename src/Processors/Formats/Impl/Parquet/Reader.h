@@ -234,13 +234,8 @@ struct Reader
         bool is_primitive = false;
         /// Column not in the file, fill it with default values.
         bool is_missing_column = false;
-<<<<<<< HEAD
-=======
         /// If set, the value of the missing column (the data lake default of a field absent from the file).
         std::optional<Field> missing_column_default;
-        /// Not in the file but sized like an array of the file; set in block missing values so that its DEFAULT applies.
-        bool report_as_missing = false;
->>>>>>> 396cfed96d7f (Merge pull request #130101 from groeneai/iceberg-initial-default-129992)
         bool needs_cast = false; // if output_type is different from input_type
 
         /// If set, the assembled column (a ColumnTuple) is wrapped in ColumnNullable using the group

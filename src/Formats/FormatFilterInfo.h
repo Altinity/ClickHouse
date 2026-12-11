@@ -111,14 +111,9 @@ private:
     bool has_iceberg_string_info = false;
     std::unordered_set<String> iceberg_optional_paths;
     bool has_iceberg_required_info = false;
-<<<<<<< HEAD
     std::optional<Int64> last_assigned_field_id;
-=======
-    std::unordered_set<String> local_timestamp_paths;
-    std::unordered_set<Int64> iceberg_time_field_ids;
     std::unordered_map<String, IcebergInitialDefault> iceberg_initial_defaults;
     std::unordered_map<String, String> iceberg_struct_paths;
->>>>>>> 396cfed96d7f (Merge pull request #130101 from groeneai/iceberg-initial-default-129992)
 };
 
 using ColumnMapperPtr = std::shared_ptr<ColumnMapper>;

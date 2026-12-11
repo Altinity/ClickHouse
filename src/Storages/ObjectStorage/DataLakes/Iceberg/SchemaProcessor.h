@@ -29,7 +29,6 @@ ColumnMapperPtr createColumnMapperFromFields(Poco::JSON::Array::Ptr fields);
 
 ColumnMapperPtr createColumnMapper(Poco::JSON::Object::Ptr schema_object);
 
-<<<<<<< HEAD
 /// A ClickHouse type name recorded in a `clickhouse.type.<field-id>.<schema-id>` table property.
 struct ClickHouseTypeAnnotation
 {
@@ -43,11 +42,10 @@ struct ClickHouseTypeAnnotation
 
 /// ClickHouse type annotations in effect for the fields of a schema, by field id.
 using ClickHouseTypeAnnotations = std::map<Int32, ClickHouseTypeAnnotation>;
-=======
+
 /// The `initial-default` of the schema field `field` as a value of its ClickHouse type `type`, or nullopt if the field
 /// has none. Throws ICEBERG_SPECIFICATION_VIOLATION if the default is malformed.
 std::optional<Field> getIcebergInitialDefault(const Poco::JSON::Object::Ptr & field, const DataTypePtr & type);
->>>>>>> 396cfed96d7f (Merge pull request #130101 from groeneai/iceberg-initial-default-129992)
 
 /**
  * Iceberg supports the following data types (see https://iceberg.apache.org/spec/#schemas-and-data-types):
@@ -154,16 +152,8 @@ public:
     DataTypePtr getClickHouseFieldType(
         const Poco::JSON::Object::Ptr & field, const ClickHouseTypeAnnotations & clickhouse_type_annotations, ContextPtr context_);
 
-<<<<<<< HEAD
-    static std::unordered_map<String, Int64> traverseSchema(Poco::JSON::Array::Ptr schema);
-=======
-    /// Throws ICEBERG_SPECIFICATION_VIOLATION for the first invalid schema of a metadata.json: an entry of `schemas`,
-    /// or the legacy `schema` when there is no `schemas`.
-    static void checkTableSchemas(const Poco::JSON::Object & metadata);
-
     /// With `struct_paths`, also the paths of `ColumnMapper::getIcebergStructPath`.
-    static ColumnNameToFieldId traverseSchema(Poco::JSON::Array::Ptr schema, std::unordered_map<String, String> * struct_paths = nullptr);
->>>>>>> 396cfed96d7f (Merge pull request #130101 from groeneai/iceberg-initial-default-129992)
+    static std::unordered_map<String, Int64> traverseSchema(Poco::JSON::Array::Ptr schema, std::unordered_map<String, String> * struct_paths = nullptr);
 
     /// The largest field id in `schema`, nested ids included.
     static Int64 getMaxFieldId(Poco::JSON::Array::Ptr schema);
@@ -175,15 +165,9 @@ public:
     /// Nullable in the ClickHouse type, so a writer emitting Iceberg `required` must consult this.
     static std::unordered_set<String> collectIcebergOptionalPaths(Poco::JSON::Array::Ptr schema);
 
-<<<<<<< HEAD
-=======
-    /// Field ids (including nested ones) whose Iceberg type is `time`.
-    static std::unordered_set<Int64> collectIcebergTimeFieldIds(Poco::JSON::Array::Ptr schema);
-
     /// The effective `initial-default` of the fields (including nested ones) that have one, by the paths of `traverseSchema`.
     static std::unordered_map<String, ColumnMapper::IcebergInitialDefault> collectIcebergInitialDefaults(Poco::JSON::Array::Ptr schema);
 
->>>>>>> 396cfed96d7f (Merge pull request #130101 from groeneai/iceberg-initial-default-129992)
     void registerSnapshotWithSchemaId(Int64 snapshot_id, Int32 schema_id);
     Int32 getSchemaIdForSnapshot(Int64 snapshot_id) const;
     std::optional<Int32> tryGetSchemaIdForSnapshot(Int64 snapshot_id) const;

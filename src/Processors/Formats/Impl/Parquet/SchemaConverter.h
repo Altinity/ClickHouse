@@ -1,12 +1,9 @@
 #pragma once
 
 #include <Processors/Formats/Impl/Parquet/Reader.h>
-<<<<<<< HEAD
-=======
 #include <Common/VectorWithMemoryTracking.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>
 #include <Common/UnorderedSetWithMemoryTracking.h>
->>>>>>> 396cfed96d7f (Merge pull request #130101 from groeneai/iceberg-initial-default-129992)
 
 namespace DB
 {

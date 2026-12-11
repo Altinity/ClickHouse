@@ -167,18 +167,11 @@ void SchemaConverter::prepareForReading()
     {
         if (found_columns[i])
             continue;
-<<<<<<< HEAD
-        if (!options.format.parquet.allow_missing_columns)
-            throw Exception(ErrorCodes::THERE_IS_NO_COLUMN, "Column {} was not found in parquet schema", sample_block->getByPosition(i).name);
-=======
         const auto & missing_column = sample_block->getByPosition(i);
         const String field = column_mapper ? column_mapper->getIcebergFieldPath(missing_column.name) : String{};
         auto missing_column_default = getAbsentFieldDefault(field, missing_column.name, missing_column.type);
         if (!options.format.parquet.allow_missing_columns && !missing_column_default)
             throw Exception(ErrorCodes::THERE_IS_NO_COLUMN, "Column {} was not found in parquet schema", missing_column.name);
-        if (!missing_column_default && addMissingElementOfTupleInArray(i))
-            continue;
->>>>>>> 396cfed96d7f (Merge pull request #130101 from groeneai/iceberg-initial-default-129992)
 
         OutputColumnInfo & missing_output = output_columns.emplace_back();
         missing_output.idx_in_output_block = i;
@@ -1038,12 +1031,8 @@ void SchemaConverter::processSubtreeTuple(TraversalNode & node)
     size_t primitive_start = primitive_columns.size();
     size_t output_start = output_columns.size();
     size_t skipped_unsupported_columns = 0;
-<<<<<<< HEAD
     std::vector<String> element_names_in_file;
-=======
-    VectorWithMemoryTracking<String> element_names_in_file;
     std::optional<UnorderedSetWithMemoryTracking<Int64>> element_field_ids{std::in_place};
->>>>>>> 396cfed96d7f (Merge pull request #130101 from groeneai/iceberg-initial-default-129992)
     for (size_t i = 0; i < size_t(node.element->num_children); ++i)
     {
         if (!file_metadata.schema.at(schema_idx).__isset.field_id)

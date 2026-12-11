@@ -30,54 +30,6 @@ QueryConditionCache::Key QueryConditionCache::makeKey(const UUID & table_id, con
     return hash.get128();
 }
 
-<<<<<<< HEAD
-=======
-UUID QueryConditionCache::getTableIdForFileEntries(
-    const UUID & table_uuid,
-    std::string_view format,
-    std::string_view compression_method,
-    const ColumnsDescription & columns,
-    const ColumnMapper * column_mapper,
-    const FormatSettings * format_settings)
-{
-    if (table_uuid != UUIDHelpers::Nil)
-        return table_uuid;
-    /// Each string is preceded by its length, so the boundaries between them are unambiguous.
-    const String structure = columns.toString(/*include_comments=*/false);
-    SipHash hash;
-    hash.update(format.size());
-    hash.update(format);
-    hash.update(compression_method.size());
-    hash.update(compression_method);
-    hash.update(structure.size());
-    hash.update(structure);
-    if (column_mapper)
-    {
-        /// Sorted, because the order of an `unordered_map` is not stable.
-        const auto & encoding = column_mapper->getStorageColumnEncoding();
-        std::vector<std::pair<std::string_view, Int64>> sorted_encoding(encoding.begin(), encoding.end());
-        std::sort(sorted_encoding.begin(), sorted_encoding.end());
-        hash.update(sorted_encoding.size());
-        for (const auto & [name, field_id] : sorted_encoding)
-        {
-            hash.update(name.size());
-            hash.update(name);
-            hash.update(field_id);
-        }
-        /// The value read for a field absent from the file.
-        hash.update(column_mapper->getIcebergInitialDefaultsHash());
-    }
-    hash.update(format_settings != nullptr);
-    if (format_settings)
-        hash.update(fileFormatPruningSettingsSalt(*format_settings));
-    UInt128 table_id = hash.get128();
-    /// A `Nil` id would disable the cache.
-    if (table_id == 0)
-        table_id = 1;
-    return UUID(table_id);
-}
-
->>>>>>> 396cfed96d7f (Merge pull request #130101 from groeneai/iceberg-initial-default-129992)
 String QueryConditionCache::makeFilePartName(const String & path, std::string_view version_token)
 {
     /// NUL cannot occur in a file path or in a version token, so it is an unambiguous separator.

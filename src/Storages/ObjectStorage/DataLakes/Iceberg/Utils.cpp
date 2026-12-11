@@ -2616,7 +2616,6 @@ PartitionColumnValues getIdentityPartitionColumnValues(
         if (!name_and_type.has_value())
             continue;
 
-<<<<<<< HEAD
         const Field & raw_value = partition_key_value[partition_field.tuple_index];
         /// Avro has no `timestamp-nanos` logical type, so `timestamp_ns` / `timestamptz_ns` (and
         /// similarly `Time64`) identity partition values arrive as a raw Int64 of ticks at the
@@ -2638,13 +2637,6 @@ PartitionColumnValues getIdentityPartitionColumnValues(
         {
             value = convertFieldToTypeOrThrow(raw_value, *name_and_type->type);
         }
-        if (value.isNull())
-            continue;
-
-=======
-        Field value = convertFieldToTypeOrThrow(
-            normalizePartitionValue(partition_key_value[partition_field.tuple_index], name_and_type->type), *name_and_type->type);
->>>>>>> 396cfed96d7f (Merge pull request #130101 from groeneai/iceberg-initial-default-129992)
         result.emplace_back(name_and_type->name, std::move(value));
     }
 

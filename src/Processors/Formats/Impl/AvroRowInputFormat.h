@@ -53,22 +53,7 @@ private:
 class AvroDeserializer
 {
 public:
-<<<<<<< HEAD
     AvroDeserializer(const Block & header, avro::ValidSchema schema, bool allow_missing_fields, bool null_as_default_, const FormatSettings & settings_);
-=======
-    /// `absent_columns` are known to be missing from the file and get defaults even if `allow_missing_fields` is false:
-    /// their `initial-default` from `column_mapper` if any (not for `absent_columns_without_default`), else the type default.
-    /// No field of the file is read into them.
-    AvroDeserializer(
-        const Block & header,
-        avro::ValidSchema schema,
-        bool allow_missing_fields,
-        bool null_as_default_,
-        const FormatSettings & settings_,
-        const NameSet & absent_columns_ = {},
-        const NameSet & absent_columns_without_default = {},
-        const ColumnMapper * column_mapper = nullptr);
->>>>>>> 396cfed96d7f (Merge pull request #130101 from groeneai/iceberg-initial-default-129992)
     AvroDeserializer(DataTypePtr data_type, const std::string & column_name, avro::ValidSchema schema, bool allow_missing_fields, bool null_as_default_, const FormatSettings & settings_);
 
     /// Not movable: stored closures capture `this` and references into `symbolic_skip_fn_map`.
@@ -168,14 +153,7 @@ private:
     AvroDeserializer::Action createAction(const Block & header, const avro::NodePtr & node, const std::string & current_path = "");
 
     /// Bitmap of columns found in Avro schema
-<<<<<<< HEAD
     std::vector<bool> column_found;
-=======
-    VectorWithMemoryTracking<bool> column_found;
-    NameSet absent_columns;
-    /// By column position.
-    VectorWithMemoryTracking<std::optional<Field>> absent_column_defaults;
->>>>>>> 396cfed96d7f (Merge pull request #130101 from groeneai/iceberg-initial-default-129992)
     /// Deserialize/Skip actions for a row
     Action row_action;
     /// Map from name of named Avro type (record, enum, fixed) to SkipFn.

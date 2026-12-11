@@ -1369,6 +1369,11 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
                             || (format_filter_info->row_level_filter && column_name == format_filter_info->row_level_filter->column_name)))
                         continue;
 
+                    /// A column absent from the file reads as its Iceberg `initial-default`, not as NULL.
+                    if (format_filter_info && format_filter_info->column_mapper
+                        && format_filter_info->column_mapper->getIcebergInitialDefault(column_name))
+                        continue;
+
                     /// Column is nullable and absent in file
                     constant_columns_with_values[column.second.first] =
                         ConstColumnWithValue{
@@ -1590,36 +1595,37 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
                 }
             }
 
-<<<<<<< HEAD
-=======
-            /// There is no shared mapper when the table's configured format is not Parquet, but its
-            /// Parquet data files still have to be resolved by field id.
+            /// An identity partition value of the file, even NULL, comes before the `initial-default` of the column: the
+            /// mapper of the schema of the file has the defaults of the fields absent from that schema only.
             ColumnMapperPtr column_mapper = format_filter_info->column_mapper;
-            if (!column_mapper)
-                column_mapper = configuration->getColumnMapperForObject(object_info);
-            else if (std::any_of(
-                         identity_partition_columns.begin(),
-                         identity_partition_columns.end(),
-                         [&](const auto & column) { return column_mapper->getIcebergInitialDefault(column.first) != nullptr; }))
+            if (column_mapper
+                && std::any_of(
+                    identity_partition_columns.begin(),
+                    identity_partition_columns.end(),
+                    [&](const auto & column) { return column_mapper->getIcebergInitialDefault(column.first) != nullptr; }))
             {
                 if (auto per_file_mapper = configuration->getColumnMapperForObject(object_info))
                     column_mapper = per_file_mapper;
             }
 
->>>>>>> 396cfed96d7f (Merge pull request #130101 from groeneai/iceberg-initial-default-129992)
             if (!format_supports_prewhere)
                 return std::make_shared<FormatFilterInfo>(
                     format_filter_info->filter_actions_dag,
                     format_filter_info->context.lock(),
-                    format_filter_info->column_mapper,
+                    column_mapper,
                     nullptr, nullptr);
 
-            if (filters_substituted)
-                return std::make_shared<FormatFilterInfo>(
+            if (filters_substituted || column_mapper != format_filter_info->column_mapper)
+            {
+                auto result = std::make_shared<FormatFilterInfo>(
                     format_filter_info->filter_actions_dag,
                     format_filter_info->context.lock(),
-                    format_filter_info->column_mapper,
+                    column_mapper,
                     row_level_filter, prewhere_info);
+                if (column_mapper != format_filter_info->column_mapper)
+                    result->current_schema_column_mapper = format_filter_info->column_mapper;
+                return result;
+            }
 
             return format_filter_info;
         }();
