@@ -21,6 +21,7 @@
 #include <Disks/DiskObjectStorage/ObjectStorages/StoredObject.h>
 #include <Formats/FormatFactory.h>
 #include <IO/ReadBufferFromFileBase.h>
+#include <IO/ReadBufferFromMemory.h>
 #include <IO/ReadBufferFromString.h>
 #include <IO/ReadHelpers.h>
 #include <Interpreters/Context.h>
@@ -36,6 +37,7 @@
 #include <Storages/ColumnsDescription.h>
 #include <Storages/ObjectStorage/DataLakes/Common/AvroForIcebergDeserializer.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/Constant.h>
+#include <Storages/ObjectStorage/DataLakes/Iceberg/Encryption.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/IcebergMetadata.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/ManifestFile.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/ManifestFilesPruning.h>
@@ -60,6 +62,7 @@ namespace DB
 namespace ErrorCodes
 {
 extern const int ICEBERG_SPECIFICATION_VIOLATION;
+extern const int NOT_IMPLEMENTED;
 }
 
 namespace FailPoints
@@ -140,7 +143,8 @@ Iceberg::ManifestFileCacheableInfo getManifestFile(
     ContextPtr local_context,
     LoggerPtr log,
     const IcebergPathFromMetadata & filename,
-    ExternalStorageCache & external_storages)
+    ExternalStorageCache & external_storages,
+    const std::optional<String> & key_metadata)
 {
     const bool use_iceberg_metadata_cache = useMetadataCacheForManifestFiles(persistent_table_components, local_context);
 
@@ -166,6 +170,8 @@ Iceberg::ManifestFileCacheableInfo getManifestFile(
         auto buffer = createReadBuffer(manifest_object_info, storage_to_use, local_context, log, read_settings);
         String manifest_file_bytes;
         readStringUntilEOF(manifest_file_bytes, *buffer);
+        if (key_metadata.has_value())
+            manifest_file_bytes = decryptAesGcmStream(manifest_file_bytes, *key_metadata, filename.serialize());
 
         return Iceberg::ManifestFileCacheableInfo::fromBytes(std::move(manifest_file_bytes), filename, getFormatSettings(local_context));
     };
@@ -194,7 +200,8 @@ Iceberg::ManifestFileIterator::ManifestFileEntriesHandle getManifestFileEntriesH
         local_context,
         log,
         cache_key.manifest_file_path,
-        external_storages);
+        external_storages,
+        cache_key.key_metadata);
 
     return getManifestFileEntriesHandle(cacheable_info, persistent_table_components, local_context, cache_key, table_snapshot_schema_id);
 }
@@ -231,7 +238,8 @@ ManifestFileCacheKeys getManifestList(
     ContextPtr local_context,
     const IcebergPathFromMetadata & filename,
     LoggerPtr log,
-    ExternalStorageCache & external_storages)
+    ExternalStorageCache & external_storages,
+    const std::optional<String> & manifest_list_key_metadata)
 {
     IcebergMetadataLogLevel log_level = local_context->getSettingsRef()[Setting::iceberg_metadata_log_level].value;
 
@@ -251,7 +259,26 @@ ManifestFileCacheKeys getManifestList(
         if (use_iceberg_metadata_cache)
             read_settings.enable_filesystem_cache = false;
 
-        auto manifest_list_buf = createReadBuffer(object_info, storage_to_use, local_context, log, read_settings);
+        std::unique_ptr<ReadBufferFromFileBase> manifest_list_buf = createReadBuffer(object_info, storage_to_use, local_context, log, read_settings);
+        if (manifest_list_key_metadata.has_value())
+        {
+            String encrypted;
+            readStringUntilEOF(encrypted, *manifest_list_buf);
+            manifest_list_buf = std::make_unique<ReadBufferFromOwnMemoryFile>(
+                filename.serialize(), decryptAesGcmStream(encrypted, *manifest_list_key_metadata, filename.serialize()));
+        }
+        else
+        {
+            /// Only the reads of a table snapshot pass the key. Other operations (e.g. compaction, mutations, expiring
+            /// snapshots) do not support encrypted tables, as they would write files without encryption.
+            static constexpr std::string_view encrypted_stream_magic = "AGS1";
+            if (!manifest_list_buf->eof() && manifest_list_buf->available() >= encrypted_stream_magic.size()
+                && std::string_view(manifest_list_buf->position(), encrypted_stream_magic.size()) == encrypted_stream_magic)
+                throw Exception(
+                    ErrorCodes::NOT_IMPLEMENTED,
+                    "The manifest list {} is encrypted. Only reading encrypted Iceberg tables is supported, not this operation",
+                    filename.serialize());
+        }
         AvroForIcebergDeserializer manifest_list_deserializer(std::move(manifest_list_buf), filename, getFormatSettings(local_context));
 
         /// The manifest list's own Avro metadata governs how it is parsed. A table whose
@@ -342,9 +369,18 @@ ManifestFileCacheKeys getManifestList(
                     first_row_id = first_row_id_value.safeGet<Int64>();
             }
 
+            std::optional<String> manifest_key_metadata;
+            if (manifest_list_deserializer.hasPath(f_key_metadata))
+            {
+                auto key_metadata_value = manifest_list_deserializer.getValueFromRowByName(i, f_key_metadata);
+                if (!key_metadata_value.isNull())
+                    manifest_key_metadata = key_metadata_value.safeGet<String>();
+            }
+
             manifest_file_cache_keys.emplace_back(
                 manifest_file_name, manifest_length, added_sequence_number, added_snapshot_id.safeGet<Int64>(), content_type,
-                partition_spec_id, parsePartitionFieldSummaries(manifest_list_deserializer, i), live_files_count, first_row_id);
+                partition_spec_id, parsePartitionFieldSummaries(manifest_list_deserializer, i), live_files_count, first_row_id,
+                std::move(manifest_key_metadata));
 
             auto dump_row_metadata = [&]()->String { return manifest_list_deserializer.getContent(i); };
             insertRowToLogTable(
@@ -364,8 +400,14 @@ ManifestFileCacheKeys getManifestList(
 
     ManifestFileCacheKeys manifest_file_cache_keys;
     if (use_iceberg_metadata_cache && persistent_table_components.table_uuid.has_value())
-        manifest_file_cache_keys = persistent_table_components.metadata_cache->getOrSetManifestFileCacheKeys(
-            IcebergMetadataFilesCache::getKey(*object_storage, persistent_table_components.table_uuid.value(), filename.serialize()), create_fn);
+    {
+        /// A decrypted manifest list is cached apart, so that a read without the key does not find it in the cache:
+        /// such a read fails the same way whether the cache has the manifest list or not.
+        String cache_key = IcebergMetadataFilesCache::getKey(*object_storage, persistent_table_components.table_uuid.value(), filename.serialize());
+        if (manifest_list_key_metadata.has_value())
+            cache_key += ":decrypted";
+        manifest_file_cache_keys = persistent_table_components.metadata_cache->getOrSetManifestFileCacheKeys(cache_key, create_fn);
+    }
     else
         manifest_file_cache_keys = create_fn();
     return manifest_file_cache_keys;
@@ -452,11 +494,11 @@ void ManifestFilesPrefetcher::fill()
             fetch->cached = std::move(cached);
         else
             fetch->pending = runner(
-                [stopped_ = stopped, object_storage_ = object_storage, components = persistent_table_components, context = local_context, log_ = log, path = manifest.manifest_file_path, external_storages_ = external_storages]
+                [stopped_ = stopped, object_storage_ = object_storage, components = persistent_table_components, context = local_context, log_ = log, path = manifest.manifest_file_path, key_metadata = manifest.key_metadata, external_storages_ = external_storages]
                 {
                     if (*stopped_)
                         return ManifestFileCacheableInfo{};
-                    return getManifestFile(object_storage_, components, context, log_, path, *external_storages_);
+                    return getManifestFile(object_storage_, components, context, log_, path, *external_storages_, key_metadata);
                 },
                 Priority{});
 
