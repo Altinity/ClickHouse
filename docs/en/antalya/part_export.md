@@ -204,7 +204,6 @@ SETTINGS allow_experimental_export_merge_tree_part = 1;
 
 Active exports can be found in the `system.exports` table. As of now, it only shows currently executing exports. It will not show pending or finished exports.
 
-Its `destination_file_paths` column (and the `remote_file_paths` column of `system.part_log`) lists the files written. For an Iceberg destination the values are the full paths registered in the Iceberg metadata (for example `s3://bucket/path/data/file.parquet`); for other object storage destinations they are keys relative to the bucket.
 
 ```sql
 arthur :) select * from system.exports;
