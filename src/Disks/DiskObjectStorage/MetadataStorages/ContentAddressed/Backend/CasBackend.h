@@ -265,12 +265,13 @@ public:
     /// version instead. Distinct from `Removed` because reclaiming the storage is the point.
     enum class RawRemoval : uint8_t { Removed, Gone, Mismatch, DeleteMarker };
     using RawBatchRemoveResult = std::expected<RawRemoval, std::exception_ptr>;
-    /// Thrown by `removeManyIfTokensMatch` when the reply reports a delete marker on a key the request did not name.
-    /// `answers` are the results of the requested keys, as the call would have returned them.
-    class DeleteMarkerOnOtherKey : public Exception
+    /// Thrown by `removeManyIfTokensMatch` when the reply reports a delete marker on a key the request did not name, or
+    /// when the results of a reply with a marker failed to build. `answers` are the results of the requested keys, as
+    /// the call would have returned them, or empty when they failed to build.
+    class BatchDeleteMarker : public Exception
     {
     public:
-        DeleteMarkerOnOtherKey(const Exception & marker, std::vector<RawBatchRemoveResult> answers_)
+        BatchDeleteMarker(const Exception & marker, std::vector<RawBatchRemoveResult> answers_)
             : Exception(marker), answers(std::move(answers_))
         {
         }
@@ -323,7 +324,11 @@ public:
             throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Conditional batch removal is not implemented by this backend");
         if (removals.empty())
             return {};
-        return {remove(removals.front().key, removals.front().expected_token, access)};
+        /// Allocated before the request, so a delete marker in the answer cannot be lost to an allocation failure.
+        std::vector<RawBatchRemoveResult> results;
+        results.reserve(1);
+        results.emplace_back(remove(removals.front().key, removals.front().expected_token, access));
+        return results;
     }
 
     /// The most keys one `removeManyWriteOnce` sends to the storage as one request; at least 1. A decorator

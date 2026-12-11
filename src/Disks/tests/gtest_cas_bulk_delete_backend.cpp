@@ -173,7 +173,7 @@ TEST(CASConditionalBatchDeleteBackend, InstrumentedBackendCountsTheDeletesOfARep
             const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
         {
             std::vector<RawBatchRemoveResult> answers = InMemoryBackend::removeManyIfTokensMatch(removals, access);
-            throw DeleteMarkerOnOtherKey(
+            throw BatchDeleteMarker(
                 DB::Exception(DB::ErrorCodes::CAS_DELETE_MARKER, "injected delete marker on 'foreign'"), std::move(answers));
         }
     };

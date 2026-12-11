@@ -311,34 +311,43 @@ rounds, and every worker of a shard uses it. `T` is `cas_attempt_timeout_ms`.
   HTTP 429, an incomplete reply, or a reply with an error for every key. A one-key request that still fails this way
   after its retries is a bad answer too, and its key fails for this round. A failure that a retry would repeat, such
   as a refusal, is not a bad answer: it changes neither the size nor the ceiling.
-- **Trial round.** A wave runs trial rounds when it has at least 8 workers and the keys left fill
-  `4 × (workers × size + larger + 1)`: four passes at the current size plus four requests of each tried size. A round
+- **Trial round.** A wave runs trial rounds only when, at its start, it has at least 8 workers and its keys fill
+  `4 × (workers × size + larger + 1)`: four passes at the current size plus four requests of each tried size. The
+  wave keeps this decision: a wave refused at its start runs no round, even after a bad answer lowers the size. Each
+  round also starts only when the keys left fill that amount at the current size. A round
   tries 4 times the current size, within the bound, and one key. It skips a tried size that equals the current size
   or is above the ceiling. At most two requests of each tried size are in flight, and only when a worker's even share
   and the keys waiting next fill one; the other workers send the current size.
-- **Verdict.** A round ends when each tried size has 4 answers. Its time per key is compared with that of the regular
-  requests of the whole current size taken and answered during the round. A tried size wins when it takes at most 80%
+- **Verdict.** A round ends when each tried size has 4 answers and 8 regular requests of the whole current size, taken
+  during the round, were answered in time. A round takes 4 requests of each tried size and no more while it waits
+  for these answers. The tried sizes'
+  time per key is compared with that of all the regular requests of the whole current size taken and answered during
+  the round. A tried size wins when it takes at most 80%
   of the regular time per key. When both win, the lower time per key wins, the larger size on a tie. A zero sum of
   time or keys gives no verdict. A win moves the size and the next round starts at once; otherwise the next round
-  starts after 256 regular requests answered in time. A win that would move the size back to the size the last win
-  moved from counts as no win until 256 regular requests were answered in time since that move.
+  starts after 256 regular requests answered in time. When no bad answer or recovery request changed the size since
+  the last win, a win that moves the size the other way counts as no win until 256 regular requests were answered in
+  time since the last win. A change of the ceiling alone, such as the end of a hold, does not end this wait.
 - **Ceiling.** A bad answer sets a ceiling at the last size that worked below the request: the current size for a
-  trial of the larger size, the size a round moved from for a request of the size it moved to, and a quarter of the
+  trial of the larger size or a recovery request, the size a round moved from for a request of the size it moved to, and a quarter of the
   request's keys, at least 1, for any other request. A request shorter than the current size counts too. The ceiling
   only goes down. The size drops to the ceiling, a running round ends, and the ceiling holds for 256 regular requests
   answered in time. Each bad answer makes the next hold four times longer, up to 4096; 256 regular requests answered
   in time above the last removed ceiling bring the length back to 256.
 - **End of a hold.** The ceiling goes away and a running round ends. A wave with trial rounds keeps its size and tries
-  larger ones in its next rounds. In a wave too small for trial rounds, one worker sends a request of
-  `cas_gc_blob_delete_initial_chunk_keys` keys while the others keep the lowered size. Every worker uses that size
-  once the request is answered in time; a bad answer starts the next, longer hold. So a store that refuses the
-  configured size gets one such request per hold.
+  larger ones in its next rounds. In a wave without trial rounds, one worker sends a recovery request of
+  `cas_gc_blob_delete_initial_chunk_keys` keys, within the bound, while the others keep the lowered size. Every worker
+  uses the size of that request once it is answered in time; a bad answer starts the next, longer hold. A failure
+  that a retry would repeat sets no ceiling, and the next recovery request waits as long as the next hold would last.
+  So a store that refuses the configured size gets one recovery request per hold.
 - **Keys sent again.** When the whole request fails, its keys go back to the queue and are sent in requests of at
   most half its keys. When the store answered some keys, they are recorded and only the others go back to the queue.
 - **Request sent before the last change of the size or the ceiling**, answered or failed, changes nothing. A regular request
   taken before a round started, or shorter than the current size, is no sample of the round.
-- **End of a wave.** A running round ends without a verdict. The size, the ceiling and the hold stay.
-- **One key per request.** When the limit is one key, no round runs and no answer changes the size or the ceiling.
+- **End of a wave.** A running round ends without a verdict. The size, the ceiling, the hold and the pause before the
+  next round stay: regular requests answered in time in the next wave count toward the same pause.
+- **One key per request.** When the limit is one key, no round runs and no answer sets or lowers the ceiling. A hold
+  from an earlier wave still counts down, and its end removes the ceiling.
 
 Known limits:
 
@@ -348,8 +357,9 @@ Known limits:
 - A store that refuses a size only when every worker sends it passes the trial requests, at most two in flight. The
   size moves up, the first bad answer brings back the size it moved from, and each such move holds four times longer,
   up to 4096 requests.
-- A size that is cheap for two trial workers and dear for all of them makes the size move back and forth, at most
-  once per 256 regular requests.
+- A size that is cheap for two trial workers and dear for all of them makes the size move back and forth. Each turn
+  of direction waits for 256 regular requests answered in time since the previous move; moves in one direction do
+  not wait.
 - A wave with fewer than 8 workers or too few keys runs no trial round, so it cannot move the size by itself. Set
   `cas_gc_blob_delete_initial_chunk_keys` to 1 for a store where a batch costs more per key than single deletes and
   GC waves are that small.

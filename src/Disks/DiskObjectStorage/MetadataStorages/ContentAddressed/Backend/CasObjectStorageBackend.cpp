@@ -1097,21 +1097,32 @@ std::vector<Backend::RawBatchRemoveResult> ObjectStorageBackend::removeManyIfTok
         objects.push_back({StoredObject(removal.key), removal.expected_token});
     }
 
-    const auto to_raw = [](const std::vector<ConditionalBatchRemoveResult> & storage_results)
+    /// Allocated before the request: once the answers can carry a delete marker, converting them allocates nothing that
+    /// could fail and replace it.
+    std::vector<RawBatchRemoveResult> results;
+    results.reserve(removals.size());
+    const auto to_raw = [&results](const std::vector<ConditionalBatchRemoveResult> & storage_results)
     {
-        std::vector<RawBatchRemoveResult> results;
-        results.reserve(storage_results.size());
         for (const auto & result : storage_results)
             results.push_back(result.transform(toRawRemoval));
-        return results;
+        return std::move(results);
     };
     try
     {
         return to_raw(object_storage->removeObjectsIfTokensMatch(std::move(objects), controlRequest(access.attemptNo())));
     }
-    catch (const ConditionalBatchDeleteMarkerOnOtherKey & marker)
+    catch (const ConditionalBatchDeleteMarker & marker)
     {
-        throw DeleteMarkerOnOtherKey(marker, to_raw(marker.answers));
+        std::vector<RawBatchRemoveResult> answers;
+        try
+        {
+            answers = to_raw(marker.answers);
+        }
+        catch (...) // NOLINT(bugprone-empty-catch)
+        {
+            /// The marker outranks a failure to convert the answers, so it goes without them.
+        }
+        throw BatchDeleteMarker(marker, std::move(answers));
     }
 }
 

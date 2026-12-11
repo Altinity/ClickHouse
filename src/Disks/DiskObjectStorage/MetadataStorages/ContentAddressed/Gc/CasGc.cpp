@@ -660,9 +660,8 @@ size_t Gc::bulkDeleteChunkKeys() const
 
 void BlobChunkSize::Sums::add(const uint64_t elapsed, const uint64_t chunk_keys)
 {
-    constexpr uint64_t max = std::numeric_limits<uint64_t>::max();
-    elapsed_us = elapsed_us > max - elapsed ? max : elapsed_us + elapsed;
-    keys = keys > max - chunk_keys ? max : keys + chunk_keys;
+    elapsed_us += std::min(elapsed, kMaxSampleUs);
+    keys += chunk_keys;
 }
 
 void BlobChunkSize::startWave(const size_t limit, const size_t workers, const size_t rows)
@@ -709,6 +708,7 @@ void BlobChunkSize::startRoundIfDue(const size_t keys_left)
     single = {};
     single.keys = single_keys;
     regular = {};
+    regular_answered = 0;
 }
 
 void BlobChunkSize::endRound()
@@ -716,6 +716,7 @@ void BlobChunkSize::endRound()
     larger = {};
     single = {};
     regular = {};
+    regular_answered = 0;
 }
 
 BlobChunkSize::Chunk BlobChunkSize::take(const size_t available, const size_t share, const size_t keys_left)
@@ -744,6 +745,7 @@ BlobChunkSize::Chunk BlobChunkSize::take(const size_t available, const size_t sh
     }
     if (const size_t recovery_keys = recoveryKeys(fits))
     {
+        recovery_due = false;
         ++inFlight(Kind::Recovery);
         return Chunk{.keys = recovery_keys, .kind = Kind::Recovery, .changes_at_take = changes, .round_at_take = rounds};
     }
@@ -774,7 +776,7 @@ void BlobChunkSize::onAnswered(const Chunk & chunk, const std::chrono::microseco
     else if (chunk.kind == Kind::Regular)
         countRegularAnswer(chunk, elapsed_us);
     else if (chunk.kind == Kind::Recovery)
-        onRecoveryAnswered();
+        onRecoveryAnswered(chunk);
     else if (inRunningRound(chunk))
         countTrialAnswer(chunk, elapsed_us);
 }
@@ -800,12 +802,19 @@ void BlobChunkSize::onAbandoned(const Chunk & chunk)
     /// Another worker may take the request the round still needs.
     if (chunk.trial() && inRunningRound(chunk))
         --armOf(chunk).taken;
+    /// A final failure would repeat on the next recovery request, so it waits for the end of a full hold.
+    if (chunk.kind == Kind::Recovery && fresh(chunk))
+        hold_left = hold_length;
 }
 
 void BlobChunkSize::countRegularAnswer(const Chunk & chunk, const uint64_t elapsed_us)
 {
-    if (chunk.full && inRunningRound(chunk))
+    const bool sample = chunk.full && inRunningRound(chunk);
+    if (sample)
+    {
         regular.add(elapsed_us, chunk.keys);
+        ++regular_answered;
+    }
     if (old_ceiling && chunk.keys > old_ceiling && ++clean_above_old_ceiling >= kBlobChunkCeilingHoldMin)
     {
         hold_length = kBlobChunkCeilingHoldMin;
@@ -818,6 +827,9 @@ void BlobChunkSize::countRegularAnswer(const Chunk & chunk, const uint64_t elaps
         --reversal_guard_left;
     if (hold_left && --hold_left == 0)
         endHold();
+    /// After the countdowns: this answer counts toward the reversal guard the verdict checks.
+    if (sample && roundComplete())
+        decideRound();
 }
 
 void BlobChunkSize::countTrialAnswer(const Chunk & chunk, const uint64_t elapsed_us)
@@ -825,14 +837,18 @@ void BlobChunkSize::countTrialAnswer(const Chunk & chunk, const uint64_t elapsed
     Arm & arm = armOf(chunk);
     arm.sums.add(elapsed_us, chunk.keys);
     ++arm.answered;
-    const auto done = [](const Arm & a) { return !a.keys || a.answered >= kBlobTrialSamples; };
-    if (done(larger) && done(single))
+    if (roundComplete())
         decideRound();
+}
+
+bool BlobChunkSize::roundComplete() const
+{
+    const auto done = [](const Arm & a) { return !a.keys || a.answered >= kBlobTrialSamples; };
+    return trialRunning() && done(larger) && done(single) && regular_answered >= kBlobTrialRegularSamples;
 }
 
 void BlobChunkSize::decideRound()
 {
-    /// 128 bits: the products of microseconds and keys summed over a round have no useful bound in 64.
     using Wide = unsigned __int128;
     const auto wins = [&](const Arm & arm)
     {
@@ -850,8 +866,8 @@ void BlobChunkSize::decideRound()
         winner = &single;
 
     size_t new_keys = winner ? winner->keys : 0;
-    /// A size cheap for two trial workers can be dear for all of them; going straight back would flip every round.
-    if (new_keys && new_keys == moved_from && reversal_guard_left)
+    /// A size cheap for two trial workers can be dear for all of them; turning straight back would flip every round.
+    if (new_keys && reversal_guard_left && (new_keys < current()) == (moved_from < keys))
         new_keys = 0;
     if (!new_keys)
     {
@@ -865,10 +881,14 @@ void BlobChunkSize::decideRound()
 
 void BlobChunkSize::change(const size_t new_keys, const size_t new_ceiling, const size_t verdict_from)
 {
+    /// A change of the ceiling alone keeps the last verdict and its guard.
+    if (verdict_from || new_keys != keys)
+    {
+        moved_from = verdict_from;
+        reversal_guard_left = verdict_from ? kBlobTrialPause : 0;
+    }
     keys = new_keys;
     ceiling_keys = new_ceiling;
-    moved_from = verdict_from;
-    reversal_guard_left = verdict_from ? kBlobTrialPause : 0;
     recovery_due = false;
     ++changes;
     endRound();
@@ -898,8 +918,12 @@ void BlobChunkSize::onBadAnswer(const Chunk & chunk)
 
 void BlobChunkSize::endHold()
 {
-    old_ceiling = ceiling_keys;
-    clean_above_old_ceiling = 0;
+    /// A hold after an abandoned recovery request has no ceiling and keeps the one the hold before it removed.
+    if (ceiling_keys)
+    {
+        old_ceiling = ceiling_keys;
+        clean_above_old_ceiling = 0;
+    }
     change(keys, 0);
     recovery_due = keys < initial_keys;
 }
@@ -912,9 +936,9 @@ size_t BlobChunkSize::recoveryKeys(const size_t fits) const
     return configured > current() && configured <= fits ? configured : 0;
 }
 
-void BlobChunkSize::onRecoveryAnswered()
+void BlobChunkSize::onRecoveryAnswered(const Chunk & chunk)
 {
-    change(initial_keys, ceiling_keys);
+    change(chunk.keys, ceiling_keys);
 }
 
 size_t Gc::conditionalDeleteKeyLimit() const

@@ -620,10 +620,12 @@ shard's rows; one worker runs on the round thread. A request carries the current
 `cas_gc_bulk_delete_chunk_keys` and the backend's conditional-delete limit, or fewer when the keys
 left, split evenly over the workers, are fewer. A GC instance starts at
 `cas_gc_blob_delete_initial_chunk_keys` keys, 8 by default, and no request carries more than
-`max(1, 3072 / workers)` keys. On a wave of at least 8 workers with enough keys, a trial round sends a few
-requests of 4 times the size and of one key beside the regular ones, and moves the size to a tried size
-that takes at most 80% of the regular time per key. A request sent after the last change of the size or
-the ceiling that is slow, partly answered, or failed with a retryable error, a one-key request after its
+`max(1, 3072 / workers)` keys. A wave that starts with at least 8 workers and enough keys runs trial rounds;
+the wave keeps that decision to its end, and each round also needs enough keys left when it starts. A trial
+round sends a few requests of 4 times the size and of one key beside the regular ones, waits for 4 answers
+of each and for 8 answers of regular requests of the whole size, and moves the size to a tried size that takes at
+most 80% of the regular time per key. A request sent after the last change of the size or
+the ceiling that is slow, partly answered with retryable errors, or failed with a retryable error, a one-key request after its
 retries included, sets a ceiling at the last size that worked below it, drops the size to the ceiling and
 holds it for a number of answered requests. A failure that a retry would repeat changes neither. S3 receives one `DeleteObjects` request with an `ETag` per key for a multi-key
 request, or one conditional `DeleteObject` for a single key. A mount without a successful

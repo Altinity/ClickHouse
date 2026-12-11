@@ -767,7 +767,6 @@ std::vector<ConditionalBatchRemoveResult> parseConditionalDeleteResponse(
 {
     size_t repeated_entries = 0;
     size_t entries_for_keys_not_requested = 0;
-    bool any_delete_marker = false;
     const auto entry_for = [&](const String & key) -> ConditionalDeleteResponseEntry *
     {
         const auto it = response_entries_by_key.find(key);
@@ -792,13 +791,15 @@ std::vector<ConditionalBatchRemoveResult> parseConditionalDeleteResponse(
     };
 
     const S3::Model::DeletedObject * marker_on_key_not_requested = nullptr;
+    const S3::Model::DeletedObject * marker_on_requested_key = nullptr;
     for (const auto & deleted : reply.GetDeleted())
     {
         auto * entry = entry_for(deleted.GetKey());
         if (entry)
         {
             entry->delete_marker |= deleted.GetDeleteMarker();
-            any_delete_marker |= deleted.GetDeleteMarker();
+            if (deleted.GetDeleteMarker() && !marker_on_requested_key)
+                marker_on_requested_key = &deleted;
         }
         else if (deleted.GetDeleteMarker() && !marker_on_key_not_requested)
         {
@@ -814,60 +815,79 @@ std::vector<ConditionalBatchRemoveResult> parseConditionalDeleteResponse(
     const size_t keys_without_answer = std::ranges::count_if(
         response_entries_by_key, [](const auto & item) { return !item.second.deleted && !item.second.error; });
     const bool malformed_reply = repeated_entries || entries_for_keys_not_requested || keys_without_answer;
-    std::exception_ptr malformed_error;
-    /// A malformed reply that reports a delete marker is not thrown: the marker must reach the caller,
-    /// and a resend would be answered as absent for the marked key.
-    if (malformed_reply)
+    const auto build_answers = [&]
     {
-        /// A cut or garbled reply is a failed request, not corrupt stored data.
-        Exception malformed(ErrorCodes::S3_ERROR,
-            "S3 conditional DeleteObjects response does not name every requested key exactly once: {} keys requested, "
-            "{} Deleted entries, {} Errors entries, {} keys without an answer, {} repeated entries, "
-            "{} entries for keys not requested",
-            response_entries_by_key.size(), reply.GetDeleted().size(), reply.GetErrors().size(), keys_without_answer,
-            repeated_entries, entries_for_keys_not_requested);
-        if (!any_delete_marker && !marker_on_key_not_requested)
+        std::exception_ptr malformed_error;
+        /// A malformed reply that reports a delete marker is not thrown: the marker must reach the caller,
+        /// and a resend would be answered as absent for the marked key.
+        if (malformed_reply)
         {
-            batch.logFailure(elapsed_per_key, static_cast<Int32>(Aws::S3::S3Errors::UNKNOWN), malformed.message());
-            throw malformed;
+            /// A cut or garbled reply is a failed request, not corrupt stored data.
+            Exception malformed(ErrorCodes::S3_ERROR,
+                "S3 conditional DeleteObjects response does not name every requested key exactly once: {} keys requested, "
+                "{} Deleted entries, {} Errors entries, {} keys without an answer, {} repeated entries, "
+                "{} entries for keys not requested",
+                response_entries_by_key.size(), reply.GetDeleted().size(), reply.GetErrors().size(), keys_without_answer,
+                repeated_entries, entries_for_keys_not_requested);
+            if (!marker_on_requested_key && !marker_on_key_not_requested)
+            {
+                batch.logFailure(elapsed_per_key, static_cast<Int32>(Aws::S3::S3Errors::UNKNOWN), malformed.message());
+                throw malformed;
+            }
+            malformed_error = std::make_exception_ptr(malformed);
         }
-        malformed_error = std::make_exception_ptr(malformed);
-    }
 
-    /// Emit per-key events only after the entire reply has passed validation.
-    std::vector<ConditionalBatchRemoveResult> results;
-    results.reserve(response_entries_by_key.size());
+        /// Emit per-key events only after the entire reply has passed validation.
+        std::vector<ConditionalBatchRemoveResult> results;
+        results.reserve(response_entries_by_key.size());
 
-    for (const auto & object : batch.objects)
-    {
-        const auto & entry = response_entries_by_key.at(object.object.remote_path);
-        if (entry.deleted)
+        for (const auto & object : batch.objects)
         {
-            batch.logObject(object.object, elapsed_per_key, 0, "");
-            results.emplace_back(ConditionalRemoveResult{ConditionalRemoveOutcome::Removed, entry.delete_marker});
+            const auto & entry = response_entries_by_key.at(object.object.remote_path);
+            if (entry.deleted)
+            {
+                batch.logObject(object.object, elapsed_per_key, 0, "");
+                results.emplace_back(ConditionalRemoveResult{ConditionalRemoveOutcome::Removed, entry.delete_marker});
+            }
+            else if (!entry.error)
+            {
+                batch.logObject(object.object, elapsed_per_key, static_cast<Int32>(Aws::S3::S3Errors::UNKNOWN), "no answer for this key");
+                results.emplace_back(std::unexpected(malformed_error));
+            }
+            else
+            {
+                chassert(entry.error);
+                const auto code = classifyDeleteObjectsErrorCode(entry.error->GetCode());
+                batch.logObject(object.object, elapsed_per_key, static_cast<Int32>(code), entry.error->GetMessage());
+                results.emplace_back(conditionalDeleteResultFromError(*entry.error, code));
+            }
         }
-        else if (!entry.error)
-        {
-            batch.logObject(object.object, elapsed_per_key, static_cast<Int32>(Aws::S3::S3Errors::UNKNOWN), "no answer for this key");
-            results.emplace_back(std::unexpected(malformed_error));
-        }
-        else
-        {
-            chassert(entry.error);
-            const auto code = classifyDeleteObjectsErrorCode(entry.error->GetCode());
-            batch.logObject(object.object, elapsed_per_key, static_cast<Int32>(code), entry.error->GetMessage());
-            results.emplace_back(conditionalDeleteResultFromError(*entry.error, code));
-        }
-    }
+        return results;
+    };
+    const S3::Model::DeletedObject * const first_marker
+        = marker_on_key_not_requested ? marker_on_key_not_requested : marker_on_requested_key;
+    if (!first_marker)
+        return build_answers();
+
     /// A marker proves a versioned bucket whatever key it names, so it must stop the caller rather than be resent.
-    if (marker_on_key_not_requested)
-        throw ConditionalBatchDeleteMarkerOnOtherKey(
-            Exception(ErrorCodes::CAS_DELETE_MARKER,
-                "Conditional DeleteObjects reply reports a delete marker for '{}', a key the request did not name. "
-                "The store creates delete markers when bucket versioning is enabled or suspended.",
-                marker_on_key_not_requested->GetKey()),
-            std::move(results));
-    return results;
+    const Exception marker(ErrorCodes::CAS_DELETE_MARKER,
+        "Conditional DeleteObjects reply reports a delete marker for '{}'{}. "
+        "The store creates delete markers when bucket versioning is enabled or suspended.",
+        first_marker->GetKey(), marker_on_key_not_requested ? ", a key the request did not name" : "");
+    std::vector<ConditionalBatchRemoveResult> answers;
+    try
+    {
+        answers = build_answers();
+    }
+    catch (...)
+    {
+        /// The marker outranks a failure to build the answers, so it goes without them.
+        throw ConditionalBatchDeleteMarker(marker, {});
+    }
+    /// A marker on a requested key travels in its answer.
+    if (!marker_on_key_not_requested)
+        return answers;
+    throw ConditionalBatchDeleteMarker(marker, std::move(answers));
 }
 
 }
@@ -878,7 +898,13 @@ std::vector<ConditionalBatchRemoveResult> S3ObjectStorage::removeObjectsIfTokens
     if (objects.empty())
         return {};
     if (objects.size() == 1)
-        return {removeObjectIfTokenMatches(objects.front().object, objects.front().expected_token, request)};
+    {
+        /// Allocated before the request, so a delete marker in the answer cannot be lost to an allocation failure.
+        std::vector<ConditionalBatchRemoveResult> results;
+        results.reserve(1);
+        results.emplace_back(removeObjectIfTokenMatches(objects.front().object, objects.front().expected_token, request));
+        return results;
+    }
 
     const ConditionalDeleteBatch batch{std::move(objects), uri.bucket, BlobStorageLogWriter::create(disk_name)};
     ConditionalDeleteResponseEntriesByKey response_entries_by_key;
@@ -924,8 +950,18 @@ ConditionalRemoveResult S3ObjectStorage::removeObjectIfTokenMatchesImpl(
 
     if (outcome.IsSuccess())
     {
-        log_object(elapsed, 0, "");
-        return {ConditionalRemoveOutcome::Removed, outcome.GetResult().GetDeleteMarker()};
+        const ConditionalRemoveResult result{ConditionalRemoveOutcome::Removed, outcome.GetResult().GetDeleteMarker()};
+        try
+        {
+            log_object(elapsed, 0, "");
+        }
+        catch (...)
+        {
+            /// A delete marker outranks a failure to log the delete.
+            if (!result.created_delete_marker)
+                throw;
+        }
+        return result;
     }
 
     const auto & err = outcome.GetError();

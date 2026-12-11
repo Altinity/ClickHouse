@@ -192,7 +192,7 @@ std::vector<Backend::RawBatchRemoveResult> InstrumentedBackend::removeManyIfToke
     {
         results = inner->removeManyIfTokensMatch(removals, access);
     }
-    catch (const DeleteMarkerOnOtherKey & marker)
+    catch (const BatchDeleteMarker & marker)
     {
         /// The store answered the requested keys too.
         count_deletes(marker.answers);

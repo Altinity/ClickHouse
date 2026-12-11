@@ -520,7 +520,7 @@ TEST(CASConditionalBatchDeleteEngine, DeleteMarkerOnAnotherKeyOutranksAStopOfThe
             for (const RawConditionalRemove & removal : removals)
                 answers.push_back(remove(removal.key, removal.expected_token, access));
             stop = true;
-            throw DeleteMarkerOnOtherKey(
+            throw BatchDeleteMarker(
                 DB::Exception(DB::ErrorCodes::CAS_DELETE_MARKER, "injected delete marker on 'foreign'"), std::move(answers));
         }
 
@@ -546,6 +546,36 @@ TEST(CASConditionalBatchDeleteEngine, DeleteMarkerOnAnotherKeyOutranksAStopOfThe
         op.removeManyByConditional({{"first", first}, {"second", second}}, Retry::standard(), nullptr, &answered);
     });
     EXPECT_EQ(answered, (std::vector<std::optional<Removal>>{Removal::Removed, Removal::Removed}));
+    EXPECT_EQ(backend->attempts.size(), 1u);
+}
+
+/// A layer below that fails to build the answers of a reply with a marker on another key sends the marker without them.
+/// The marker still reaches the caller, and no key counts as answered.
+TEST(CASConditionalBatchDeleteEngine, DeleteMarkerOnAnotherKeyWithoutItsAnswersStillReachesTheCaller)
+{
+    class MarkerWithoutAnswersBackend final : public RecordingConditionalBackend
+    {
+    public:
+        std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
+            const std::vector<RawConditionalRemove> & removals, TransportAccess &) override
+        {
+            attempts.push_back(removals);
+            throw BatchDeleteMarker(DB::Exception(DB::ErrorCodes::CAS_DELETE_MARKER, "injected delete marker on 'foreign'"), {});
+        }
+    };
+    auto backend = std::make_shared<MarkerWithoutAnswersBackend>();
+    backend->pinConditionalBatchDeleteSupport(true);
+    auto requests = openRequestsForTest(backend);
+    auto op = requests.admit();
+    const auto first = std::get<Committed>(op.create("first", "a", Retry::once())).etag;
+    const auto second = std::get<Committed>(op.create("second", "b", Retry::once())).etag;
+
+    std::vector<std::optional<Removal>> answered;
+    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::CAS_DELETE_MARKER, "'foreign'", [&]
+    {
+        op.removeManyByConditional({{"first", first}, {"second", second}}, Retry::standard(), nullptr, &answered);
+    });
+    EXPECT_EQ(answered, (std::vector<std::optional<Removal>>(2, std::nullopt)));
     EXPECT_EQ(backend->attempts.size(), 1u);
 }
 

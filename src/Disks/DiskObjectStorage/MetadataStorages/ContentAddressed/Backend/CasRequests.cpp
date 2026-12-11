@@ -970,10 +970,21 @@ std::vector<Removal> CasOperation::removeManyByConditional(
             {
                 reply = send_attempt(access);
             }
-            catch (const Backend::DeleteMarkerOnOtherKey & marker)
+            catch (const Backend::BatchDeleteMarker & marker)
             {
-                reply = marker.answers;
                 marker_on_other_key = std::current_exception();
+                /// The marker outranks a failure to build or copy its answers, so it goes without them. A layer below
+                /// that failed to build them sends none.
+                if (marker.answers.empty())
+                    return std::nullopt;
+                try
+                {
+                    reply = marker.answers;
+                }
+                catch (...)
+                {
+                    return std::nullopt;
+                }
             }
 
             if (reply.size() != raw_removals.size())

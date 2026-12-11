@@ -302,12 +302,13 @@ struct ConditionalRemoveResult
 /// A per-key error is the exception a one-key delete would throw, so a caller classifies both the same way.
 using ConditionalBatchRemoveResult = std::expected<ConditionalRemoveResult, std::exception_ptr>;
 
-/// A conditional batch reply that reports a delete marker on a key the request did not name. It carries the answers
-/// of the requested keys, because the store applied them.
-class ConditionalBatchDeleteMarkerOnOtherKey : public Exception
+/// A conditional batch reply that reports a delete marker, thrown where the caller would otherwise lose the marker: on a
+/// key the request did not name, or when the answers of the requested keys failed to build. It carries those answers,
+/// because the store applied them, or none when they failed to build.
+class ConditionalBatchDeleteMarker : public Exception
 {
 public:
-    ConditionalBatchDeleteMarkerOnOtherKey(const Exception & marker, std::vector<ConditionalBatchRemoveResult> answers_)
+    ConditionalBatchDeleteMarker(const Exception & marker, std::vector<ConditionalBatchRemoveResult> answers_)
         : Exception(marker), answers(std::move(answers_))
     {
     }
