@@ -675,11 +675,12 @@ The same happens when the S3 disk sets `objects_chunk_size_to_delete` below `4` 
 probe sends a batch of four keys. If the limit is later increased, GC continues using single-key deletes
 until the next mount verifies conditional batch support.
 
-The probe sends one attempt. A delete marker, an internal error (`LOGICAL_ERROR`) and an exception that is neither a
-`DB::Exception` nor a `Poco::Exception` fail the mount. Any other failure ends the probe with one warning and leaves
-batching off, and GC uses one-key requests.
+The probe sends one attempt. A delete marker, an access or credentials error on the batch request or on a read,
+an internal error (`LOGICAL_ERROR`) and an exception that is neither a `DB::Exception` nor a `Poco::Exception` fail
+the mount; [bucket requirements](/antalya/cas/bucket-requirements) lists the error names. Any other failure ends
+the probe with one warning and leaves batching off, and GC uses one-key requests.
 That covers a rejected request (`NotImplemented`, `InvalidRequest`, `InvalidArgument`, `MalformedXML`),
-`AccessDenied`, a timeout, a malformed response, a failed write or read of the probe's scratch keys, and an
+a timeout, a malformed response, a refused write of the probe's scratch keys or another failed read of them, and an
 outcome or a read that contradicts the expected result (for example, the store deleted the replacement
 despite the stale `ETag`). A delete marker fails the mount with `CAS_DELETE_MARKER`.
 

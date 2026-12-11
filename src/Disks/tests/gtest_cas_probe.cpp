@@ -18,6 +18,7 @@
 #include <IO/S3Common.h>
 #endif
 
+#include <atomic>
 #include <exception>
 #include <utility>
 
@@ -41,6 +42,7 @@ namespace DB::ErrorCodes
     extern const int NETWORK_ERROR;
     extern const int NOT_IMPLEMENTED;
     extern const int READONLY;
+    extern const int S3_ERROR;
 }
 
 namespace
@@ -263,20 +265,90 @@ TEST(CASProbe, ExplicitlyUnsupportedConditionalBatchReturnsFalseAndCleansUp)
 }
 
 #if USE_AWS_S3
-TEST(CASProbe, ConditionalBatchAccessDeniedDisablesBatchingAndCleansUp)
+TEST(CASProbe, ConditionalBatchAuthorizationErrorFailsTheMountAndCleansUp)
 {
+    using Aws::S3::S3Errors;
+    const std::pair<const char *, S3Errors> errors[] = {
+        {"AccessDenied", S3Errors::ACCESS_DENIED},
+        {"InvalidAccessKeyId", S3Errors::INVALID_ACCESS_KEY_ID},
+        {"SignatureDoesNotMatch", S3Errors::UNKNOWN},
+        {"ExpiredToken", S3Errors::UNKNOWN},
+        {"InvalidToken", S3Errors::UNKNOWN},
+        {"", S3Errors::INVALID_SIGNATURE},
+    };
+    for (const auto & [name, code] : errors)
+    {
+        SCOPED_TRACE(name);
+        DB::Cas::tests::ScopedLogCapture capture("CasProbe", "warning");
+        FailingConditionalBatchBackend backend(std::make_exception_ptr(
+            DB::S3Exception("conditional batch delete denied", code, name)));
+        auto requests = makeRequests(backend);
+        auto op = requests.admit();
+
+        DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::S3_ERROR,
+            [&] { runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true); });
+        EXPECT_EQ(backend.batch_attempts, 1u);
+        EXPECT_EQ(capture.count("Conditional batch delete disabled"), 0u) << capture.captured();
+        EXPECT_TRUE(op.list("p/.cas_probe", "", 10, Retry::once()).keys.empty());
+    }
+}
+
+TEST(CASProbe, ConditionalBatchPerKeyAccessDeniedFailsTheMount)
+{
+    class PerKeyDeniedBackend final : public InMemoryBackend
+    {
+    public:
+        std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
+            const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
+        {
+            auto reply = InMemoryBackend::removeManyIfTokensMatch(removals, access);
+            reply[0] = std::unexpected(std::make_exception_ptr(
+                DB::S3Exception("Access Denied", Aws::S3::S3Errors::ACCESS_DENIED, "AccessDenied")));
+            return reply;
+        }
+    };
     DB::Cas::tests::ScopedLogCapture capture("CasProbe", "warning");
-    FailingConditionalBatchBackend backend(std::make_exception_ptr(
-        DB::S3Exception("conditional batch delete denied", Aws::S3::S3Errors::ACCESS_DENIED)));
+    PerKeyDeniedBackend backend;
     auto requests = makeRequests(backend);
     auto op = requests.admit();
 
-    EXPECT_FALSE(runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true).conditional_batch_delete_supported);
-    EXPECT_EQ(backend.batch_attempts, 1u);
-    EXPECT_EQ(capture.count("Conditional batch delete disabled for 'p/.cas_probe'"), 1u);
-    EXPECT_TRUE(op.list("p/.cas_probe", "", 10, Retry::once()).keys.empty());
+    DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::S3_ERROR,
+        [&] { runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true); });
+    EXPECT_EQ(capture.count("Conditional batch delete disabled"), 0u) << capture.captured();
 }
 #endif
+
+TEST(CASProbe, ConditionalBatchProbeUnderALostFenceFailsTheMount)
+{
+    class FenceTrippingBatchBackend final : public InMemoryBackend
+    {
+    public:
+        std::atomic<bool> fence_lost{false};
+        std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
+            const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
+        {
+            fence_lost = true;
+            return InMemoryBackend::removeManyIfTokensMatch(removals, access);
+        }
+    };
+    auto backend = std::make_shared<FenceTrippingBatchBackend>();
+    Fence fence{
+        [] { return uint64_t{0}; },
+        [backend](uint64_t, uint64_t) { return backend->fence_lost ? Fence::Admit::LostOrRearmed : Fence::Admit::Ok; },
+        [backend](uint64_t)
+        {
+            if (backend->fence_lost)
+                throw DB::Exception(DB::ErrorCodes::NETWORK_ERROR, "test fence lost");
+        }};
+    DB::Cas::tests::ScopedLogCapture capture("CasProbe", "warning");
+    CasRequests requests(backend, std::move(fence), {}, {}, nullptr, kDefaultRequestWindowMs);
+    auto op = requests.admit();
+
+    /// The batch answers as expected; the readback after it is refused by the fence.
+    DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::NETWORK_ERROR,
+        [&] { runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true); });
+    EXPECT_EQ(capture.count("Conditional batch delete disabled"), 0u) << capture.captured();
+}
 
 TEST(CASProbe, ConditionalBatchTimeoutDisablesBatchingAfterOneAttemptAndCleansUp)
 {
@@ -430,17 +502,20 @@ TEST(CASProbe, PoolOpensWithSingleKeyDeletesWhenTheBatchProbeFails)
         {"InvalidRequest", S3Errors::INVALID_REQUEST},
         {"InvalidArgument", S3Errors::UNKNOWN},
         {"MalformedXML", S3Errors::UNKNOWN},
+        {"NotImplemented", S3Errors::UNKNOWN},
         {"RequestTimeout", S3Errors::REQUEST_TIMEOUT},
     };
     for (const auto & [name, code] : errors)
     {
         SCOPED_TRACE(name);
+        DB::Cas::tests::ScopedLogCapture capture("CasProbe", "warning");
         auto backend = std::make_shared<FailingConditionalBatchBackend>(std::make_exception_ptr(
             DB::S3Exception("conditional delete refused", code, name)));
         backend->pinConditionalBatchDeleteSupport(true);
         const auto pool = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test"});
         EXPECT_EQ(backend->batch_attempts, 1u);
         EXPECT_EQ(pool->poolBackendPtr()->conditionalBatchDeleteKeyLimit(), 1u);
+        EXPECT_EQ(capture.count("Conditional batch delete disabled for 'p/_probe/"), 1u) << capture.captured();
     }
 }
 #endif

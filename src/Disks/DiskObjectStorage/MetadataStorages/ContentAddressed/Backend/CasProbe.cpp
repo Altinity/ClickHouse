@@ -8,6 +8,11 @@
 #include <base/scope_guard.h>
 #include <magic_enum.hpp>
 
+#include "config.h"
+#if USE_AWS_S3
+#include <IO/S3Common.h>
+#endif
+
 #include <array>
 
 namespace DB
@@ -95,6 +100,16 @@ bool listingShows(CasOperation & op, const String & prefix, const String & key)
         return !found;
     }, Retry::standard());
     return found;
+}
+
+/// A store that denies this identity denies every later request as well, so single-key deletes would not help.
+bool isAccessOrCredentialError([[maybe_unused]] const std::exception & e)
+{
+#if USE_AWS_S3
+    if (const auto * s3 = dynamic_cast<const S3Exception *>(&e))
+        return S3::isAccessDeniedError(*s3) || isRefreshableCredentialError(e);
+#endif
+    return false;
 }
 
 /// Best-effort cleanup of a probe key. `Etag` can only be minted from an actual observation, so the
@@ -188,8 +203,10 @@ bool probeConditionalBatchDelete(CasOperation & op, const String & probe_prefix,
     }
     catch (const DB::Exception & e)
     {
-        /// The batch probe is optional: a store that fails it is used with single-key deletes.
-        if (e.code() == DB::ErrorCodes::LOGICAL_ERROR || e.code() == DB::ErrorCodes::CAS_DELETE_MARKER)
+        /// The batch probe is optional: a store that fails it is used with single-key deletes. A delete marker, a
+        /// denied identity and a lost admission would fail the single-key requests too, so they fail the mount.
+        if (e.code() == DB::ErrorCodes::LOGICAL_ERROR || e.code() == DB::ErrorCodes::CAS_DELETE_MARKER
+            || isAccessOrCredentialError(e) || op.lostAdmission())
             throw;
         LOG_WARNING(logger, "Conditional batch delete disabled for '{}': {}", probe_prefix, e.message());
         return false;
@@ -197,6 +214,8 @@ bool probeConditionalBatchDelete(CasOperation & op, const String & probe_prefix,
     catch (const Poco::Exception & e)
     {
         /// A single attempt that times out surfaces as the transport's own exception.
+        if (op.lostAdmission())
+            throw;
         LOG_WARNING(logger, "Conditional batch delete disabled for '{}': {}", probe_prefix, e.displayText());
         return false;
     }

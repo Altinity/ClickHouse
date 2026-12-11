@@ -40,11 +40,13 @@ disables batching if a scratch key has a valid but unexpected outcome or if read
 objects shows that the store applied the conditions incorrectly.
 `CasProbe` logs `Conditional batch delete disabled` and the reason at warning level.
 
-The probe sends one attempt. A delete marker fails the mount with `CAS_DELETE_MARKER`; an internal error
-(`LOGICAL_ERROR`) and an exception that is neither a `DB::Exception` nor a `Poco::Exception` fail it too. Any
-other failure, such as `InvalidRequest`, `InvalidArgument`, `MalformedXML`, `AccessDenied`, a timeout, a
-response that omits a requested key, or a failed write or read of its scratch keys, gives one warning and leaves
-batching off.
+The probe sends one attempt. A delete marker fails the mount with `CAS_DELETE_MARKER`. An access or
+credentials error on the `DeleteObjects` request, on one of its keys or on a read of a scratch key fails it with
+the store's error: `AccessDenied`, `InvalidAccessKeyId`, `SignatureDoesNotMatch`, `InvalidToken`, `ExpiredToken`
+or `AccountProblem`. An internal error (`LOGICAL_ERROR`) and an exception that is neither a `DB::Exception` nor a
+`Poco::Exception` fail it too. Any other failure, such as `InvalidRequest`, `InvalidArgument`, `MalformedXML`,
+`NotImplemented`, a timeout, a response that omits a requested key, a refused write of a scratch key or another
+failed read of one, gives one warning and leaves batching off.
 
 GC uses conditional `DeleteObject` for each blob
 when this capability is unavailable or the probe is skipped. For a missing key, the store must
