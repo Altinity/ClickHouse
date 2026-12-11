@@ -155,3 +155,59 @@ TEST(CASPublishPolicy, RepointRefByteEqualIsANoOp)
     EXPECT_TRUE(oc.manifest_ref == first);
     EXPECT_TRUE(access.resolve(key, Freshness::ForceFresh)->manifest_id.ref == first);
 }
+
+namespace
+{
+
+ManifestId precommitScratch(const PoolPtr & s, const RootNamespace & ns, const String & ref, const std::vector<ManifestEntry> & entries,
+    PartWriteTxnPtr & scratch)
+{
+    scratch = s->beginPartWrite(PartWriteInfo{.intended_ref = ns.string() + "/" + ref, .intended_namespace = ns});
+    const ManifestId id = scratch->stageManifest(entries);
+    scratch->precommitAdd(ns, ref, id);
+    return id;
+}
+
+}
+
+TEST(CASPublishPolicy, RepointRefPublishesWhileTheProtectingPrecommitIsLive)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = openPool(backend);
+    CachedPartFolderAccess access(store);
+    const RootNamespace ns{"srv/tbl@cas@"};
+    const PartRefKey key{ns, "all_0_0_0"};
+    const ManifestRef first = publishCommitted(store, ns, key.ref, inlineEntries("f", "v1")).ref;
+    PartWriteTxnPtr scratch;
+    const ManifestId scratch_id = precommitScratch(store, ns, key.ref, inlineEntries("f", "v2"), scratch);
+
+    const CommitOutcome oc = access.repointRef(key, inlineEntries("f", "v2"), ProvenanceOp::Other, first, scratch_id.ref);
+    EXPECT_FALSE(oc.created);
+    EXPECT_FALSE(oc.manifest_ref == first);
+    EXPECT_TRUE(access.resolve(key, Freshness::ForceFresh)->manifest_id.ref == oc.manifest_ref);
+    scratch->abandon();
+}
+
+TEST(CASPublishPolicy, RepointRefRefusesWhenTheProtectingPrecommitWasRemoved)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = openPool(backend);
+    CachedPartFolderAccess access(store);
+    const RootNamespace ns{"srv/tbl@cas@"};
+    const PartRefKey key{ns, "all_0_0_0"};
+    const ManifestRef first = publishCommitted(store, ns, key.ref, inlineEntries("f", "v1")).ref;
+    PartWriteTxnPtr scratch;
+    const ManifestId scratch_id = precommitScratch(store, ns, key.ref, inlineEntries("f", "v2"), scratch);
+    scratch->abandon();
+
+    try
+    {
+        access.repointRef(key, inlineEntries("f", "v2"), ProvenanceOp::Other, first, scratch_id.ref);
+        FAIL() << "a repoint whose protecting precommit is gone must not publish";
+    }
+    catch (const DB::Exception & e)
+    {
+        EXPECT_EQ(e.code(), DB::ErrorCodes::NETWORK_ERROR) << e.message();
+    }
+    EXPECT_TRUE(access.resolve(key, Freshness::ForceFresh)->manifest_id.ref == first);
+}

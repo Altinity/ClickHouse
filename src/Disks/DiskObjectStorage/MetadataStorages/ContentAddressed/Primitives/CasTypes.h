@@ -139,6 +139,7 @@ struct PublishPolicy
 {
     /// The manifest the ref must still name for an intended repoint; unset = first-time commit.
     std::optional<ManifestRef> expected;
+    std::optional<ManifestRef> protecting_precommit;
 
     static PublishPolicy create() { return {}; }
     static PublishPolicy replaceIfCurrent(ManifestRef expected_)

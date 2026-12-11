@@ -654,8 +654,9 @@ void ContentAddressedTransaction::publishStaging(const Cas::RootNamespace & ns, 
     else if (existing_ref_view)
     {
         /// The scratch precommit protects new blobs until repointRef publishes the merged manifest.
+        std::optional<Cas::ManifestRef> scratch_precommit;
         if (st.build)
-            (void)precommitAndUpload(ns, ref, st, blob_refs_with_upload_requests, blob_upload_requests);
+            scratch_precommit = precommitAndUpload(ns, ref, st, blob_refs_with_upload_requests, blob_upload_requests).ref;
 
         for (auto & entry : st.entries)
             merged_manifest_entries.push_back(std::move(entry));
@@ -670,7 +671,7 @@ void ContentAddressedTransaction::publishStaging(const Cas::RootNamespace & ns, 
         /// the scratch-build `abandon()` below (which can itself throw), and before the test-only
         /// after-promote hook (which can run arbitrary test code) -- so a later throw in either
         /// cannot lose it (publish before any throwable post-commit work).
-        const Cas::CommitOutcome oc = metadata_storage.partAccess()->repointRef({ns, ref}, std::move(merged_manifest_entries), Cas::ProvenanceOp::Other, *st.base_manifest_ref);
+        const Cas::CommitOutcome oc = metadata_storage.partAccess()->repointRef({ns, ref}, std::move(merged_manifest_entries), Cas::ProvenanceOp::Other, *st.base_manifest_ref, scratch_precommit);
         out_slot = oc;   /// always created=false here: this block only runs once `existing_ref_view` already resolved
         /// Test-only: models a concurrent writer racing in right after this transaction's own
         /// confirm (e.g. repointing `ref` again). A no-op in production.
@@ -678,7 +679,15 @@ void ContentAddressedTransaction::publishStaging(const Cas::RootNamespace & ns, 
 
         if (st.build)
         {
-            st.build->abandon();   /// scratch precommit's protecting job is done; the real manifest is live
+            try
+            {
+                st.build->abandon();   /// scratch precommit's protecting job is done; the real manifest is live
+            }
+            catch (...)
+            {
+                tryLogCurrentException(getLogger("ContentAddressedTransaction"),
+                    fmt::format("abandoning the scratch build of {}/{} after its repoint was published", ns.string(), ref));
+            }
             st.build.reset();      /// never re-abandon this build from the destructor
         }
         st.published = true;
