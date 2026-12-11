@@ -374,7 +374,7 @@ private:
             backend.checkPoolPreconditions();
             backend.checkConditionalWriteSingleAttemptSupport();
             const UInt128 probe_uid = (static_cast<UInt128>(thread_local_rng()) << 64) | thread_local_rng();
-            runCapabilityProbe(op, layout.poolPrefix() + "/_probe/" + u128ToHex(probe_uid));
+            runCapabilityProbe(op, layout.poolPrefix() + "/_probe/" + u128ToHex(probe_uid), pool.poolConfig().probe_conditional_batch_delete);
             report.probes_run = 1;
         }
         /// Not skipped with `skip_access_check`: the pool cannot go back after M8, and its servers then need both.

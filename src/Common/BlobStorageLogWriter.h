@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Interpreters/BlobStorageLog.h>
+#include <string_view>
 
 namespace DB
 {
@@ -24,7 +25,7 @@ public:
 
     void addEvent(
         BlobStorageLogElement::EventType event_type,
-        const String & bucket,
+        std::string_view bucket,
         const String & remote_path,
         const String & local_path,
         size_t data_size,

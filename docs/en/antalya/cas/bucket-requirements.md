@@ -22,7 +22,7 @@ these conditions is refused rather than trusted.
 | Conditional overwrite (`If-Match: <token>`) | `Backend::putOverwrite`, `Backend::casPut` | The one mutual-exclusion primitive: mount leases, `gc/state` |
 | Unconditional complete-object publication | `Backend::publishBlob` | An absent or condemned content-addressed body is replaced atomically; native stores may use multipart |
 | Native same-store copy when `cas_staging_backend = s3` | `IObjectStorage::copyObject` with `ObjectStorageCopyMode::NativeOnly` | The first absent staged publication may copy its complete object without a client-side fallback |
-| Exact-token delete | `Backend::deleteExact` | GC must delete only the incarnation it condemned, never a replacement |
+| Exact-token delete | `Backend::remove` | GC must delete only the incarnation it condemned, never a replacement |
 | Ranged same-store copy, for backups only | `UploadPartCopy` through `copyS3File` | A `BACKUP` to an `S3(...)` destination on the pool's own endpoint copies a blob's payload without its header. Optional, but only when the lack is recognized: `GCS` lacks it by its current XML API, so `Client::supportsMultiPartCopy` reports `false` there and the copy goes through the ClickHouse server, which is slower but correct. A store that instead refuses `UploadPartCopy` with an error other than `AccessDenied` fails the `BACKUP`; set `s3_allow_multipart_copy = 0` there |
 | Ranged `GET` | `Backend::get` / `Backend::getStream` with a `Range` | Opening one column file of a part costs one bounded read, not a whole-object fetch |
 | `LIST` with a resumable cursor | `Backend::list` | GC discovery and the orphan-manifest sweep page through the pool without a separate index |
@@ -30,6 +30,33 @@ these conditions is refused rather than trusted.
 | `TOKEN ⟹ CONTENT` (a repeated token implies unchanged bytes) | standing requirement on every `Backend` implementation | Not probed — it cannot be tested cheaply. A backend that recycled tokens would serve stale manifests, i.e. wrong query results, not merely an inefficiency |
 | A body token never recurs at a key | standing requirement on the store | Not probed. A deletion intent and an exact-token delete both name one body incarnation; a store that gave a later body an earlier body's token would let a writer adopt a body `GC` is deleting. A token must also canonicalise to the pool's recorded dialect — the probe checks that the token of its own scratch object does and refuses the writable mount, pool creation and `cas-migrate-pool` otherwise |
 | `GET` of an absent key answers `404` | `Backend::get` on `blob-intents/` | Every blob reuse reads the intent of the body it found; `404` means "no intent exists for this incarnation now"; the writer adopts the body because its precommit edge was durable before the `HEAD`. Any other answer, including `403`, fails the part write; see [deletion intents](#deletion-intents) |
+
+A writable S3 mount also probes conditional batch deletion. It sends one `DeleteObjects`
+with four scratch keys and an individual `ETag` for each. The probe checks the per-key results
+for two matches, a stale `ETag` and an absent key, then verifies that both matching objects
+disappeared and the replacement survived. If the store rejects the entire `DeleteObjects` request,
+only the S3 error `NotImplemented` lets the mount proceed with a one-key limit. The probe also
+disables batching if a scratch key has a valid but unexpected outcome or if reading the scratch
+objects shows that the store applied the conditions incorrectly.
+`CasProbe` logs `Conditional batch delete disabled` and the reason at warning level.
+
+Other request-level errors follow the CAS request policy. For example, `InvalidRequest`, `InvalidArgument`
+and `MalformedXML` fail the writable mount immediately. A persistent `AccessDenied`, a response
+that omits a requested key, or a timeout that exhausts the retry budget also prevents the pool
+from opening.
+
+GC uses conditional `DeleteObject` for each blob
+when this capability is unavailable or the probe is skipped. For a missing key, the store must
+return `NoSuchKey` for GC to record `Gone`. A `404` without an S3 error code triggers a
+[retry with the original `ETag`](/antalya/cas/architecture/garbage-collection#phase-12-pending-deletes).
+GC can still use ordinary `DeleteObjects` requests to clean up `blob-intents/` on stores that support them.
+Look for `Conditional batch delete probe passed` in the server log to confirm that the probe
+succeeded.
+With `objects_chunk_size_to_delete = 1`, the mount runs the required single-key checks,
+skips the batch probe before creating its scratch objects, and logs `Conditional batch delete probe skipped`
+with the reason at information level. Generation tokens also cause the batch probe to be skipped.
+With `skip_access_check`,
+`CasPool` logs that conditional batch deletion was not verified.
 
 Bucket **versioning is not required** — in fact it must be **disabled** on the generation-token
 dialect (see below), because a token-exact delete on a versioned bucket archives a noncurrent
@@ -115,9 +142,9 @@ What breaks:
   - A fold seal that `gc/state` has adopted, or a run the round needs: the loss can stop `GC` reclaiming. See [GC refuses its bookkeeping](/antalya/cas/operations/debugging#gc-bookkeeping-corrupt).
   - `_pool_meta`: the next writable start over the remaining objects, and any read-only open, are refused with `INVALID_STATE`.
 - **A storage class that cannot serve a read at once** (one that needs a restore first). If `HEAD` still answers for such an object, a later insert of the same content reuses its body without reading it. That needs a matching logical size, a canonical token and no deletion intent. `CAS` never takes a read error other than not-found as absence, so an operation that must read the object fails with the store's error. A scheduled `GC` round that fails retries on the next tick.
-- **A store that refuses the server's deletes** (for example an Object Lock or retention policy, or a legal hold, on pool objects). A refused delete of a condemned body fails that `GC` round before its commit, and the row stays pending. Deletes sent earlier in the same batch may already have freed space. The log shows `pending delete of blob <hash> ... failed; the round fails before its commit and the row stays pending`. A scheduled round that fails also logs `CA GC round failed (will retry next tick)`. A refused delete of an intent is described under [deletion intents](#deletion-intents). A rule that refuses the deletes of the probe's scratch keys fails the mount with the store's error.
-- **Versioning** (see [versioning](#capability-table) and [soft delete](#soft-delete)). A delete then archives a noncurrent version and frees nothing. The rule differs by dialect:
-  - Plain S3 (the `etag` dialect, such as AWS S3): the mount does not query the setting. It refuses when the probe's delete response reports a delete marker (`CasProbe: remove succeeded but created a versioning delete marker`). Suspending versioning does not help, because deletes on a suspended bucket still create markers. Provision a bucket where versioning was never enabled.
+- **A store that refuses the server's deletes** (for example an Object Lock or retention policy, or a legal hold, on pool objects). A refused delete of a condemned body fails that `GC` round before its commit, and the row stays pending. Deletes in the same batch may already have freed space. Look for `CAS gc: delete chunk job failed`. Each warning identifies the round, shard, chunk, key count and first key, followed by the exception. A scheduled round that fails also logs `CA GC round failed (will retry next tick)`. A refused delete of an intent is described under [deletion intents](#deletion-intents). A rule that refuses the deletes of the probe's scratch keys fails the mount with the store's error.
+- **Versioning** (see [versioning](#capability-table) and [soft delete](#soft-delete)).
+  - Plain S3 (the `etag` dialect, such as AWS S3): use a bucket where versioning has never been enabled. With versioning `Enabled`, deleting a key without a version ID creates a delete marker and retains the previous version. With versioning `Suspended`, the same request creates a marker and removes the version with a null ID if present. The writable mount does not query the setting. It fails if the single-key probe delete reports a marker, and the exception names the probe key.
   - Generation-token dialect: the mount queries the setting. It refuses a bucket reported as versioned, and warns and proceeds when the query gets no answer. The probe's marker check applies here too.
   - After the mount, on either dialect, an exact delete whose response reports a marker fails with `CAS_DELETE_MARKER` and fails the `GC` round. A store that reports no marker, and is not queried, goes undetected.
 - **A copy of the prefix made object by object** (bucket replication, a sync), mounted writable or read-only. The copy carries the same `pool_id` and `blob_header_len`, the only two fields the pool identity check compares. A remount also checks the catalog and the owner. A part is published as manifest, precommit entry, blobs, promotion entry. A copy follows no such order, so it can hold a promotion entry whose blob is missing, and reads of that part fail as above (when they need a range that is not cached). For a second copy of the data, use `BACKUP` to a destination outside the pool prefix. Replication between the servers of one pool is not affected: a successful same-pool relink reuses the blob bodies, and the receiver writes the metadata.
@@ -216,7 +243,7 @@ establish acceptance of Google's multipart, native-copy, and exact-delete wire b
 | AWS S3 | ✓ | Native `ETag`-based conditional dialect for mutable objects and exact deletion; blob publication is unconditional |
 | Google Cloud Storage | implementation complete; release gate pending | Generation-token dialect for mutable objects/native-token `HEAD`/exact deletion, opted into via `http_client = gcs_hmac` or `gcp_oauth`; blob publication uses ordinary copy/multipart. Real credentialed GCS groups have not run yet |
 | Azure Blob Storage | probably | Azure's REST API documents the equivalent conditional headers, but ClickHouse's Azure object-storage backend does not yet wire up a `CAS` conditional dialect the way the S3 and GCS paths do — untested, not validated by the capability probe |
-| Other S3-compatible stores | only with enforced conditional operations | The capability probe is the actual gate: a store that silently ignores `If-None-Match`/`If-Match` (accepting and applying the write regardless) fails the probe and is refused. `RustFS` passes the full battery and is used as the project's test backend; `Garage` was evaluated and rejected because it silently ignores conditional operations |
+| Other S3-compatible stores | only with enforced conditional operations | A store that silently ignores required `If-None-Match` or `If-Match` conditions fails the mount probe. RustFS 1.0.6 passes both the required single-key checks and the optional per-object `ETag` check for `DeleteObjects`. Garage was evaluated and rejected because it silently ignores conditional operations. |
 
 The full mechanics of the two dialects — how the backend detects which one a given endpoint speaks,
 what the capability probe actually checks, and how exact-token deletes map onto each provider's

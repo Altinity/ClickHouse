@@ -11,6 +11,21 @@
 #include <Common/ErrnoException.h>
 #include <base/scope_guard.h>
 #include <Common/Exception.h>
+#include <Poco/Exception.h>
+
+#include "config.h"
+#if USE_AWS_S3
+#include <IO/S3Common.h>
+#endif
+
+#include <exception>
+#include <utility>
+
+namespace DB::ErrorCodes
+{
+extern const int NETWORK_ERROR;
+extern const int NOT_IMPLEMENTED;
+}
 
 #include <cerrno>
 #include <filesystem>
@@ -46,8 +61,238 @@ TEST(CASProbe, PassesOnEnforcingBackend)
     auto b = std::make_shared<InMemoryBackend>();
     auto requests = makeRequests(*b);
     auto op = requests.admit();
-    EXPECT_NO_THROW(runCapabilityProbe(op, "p/.cas_probe"));
+    EXPECT_NO_THROW(runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true));
     EXPECT_TRUE(op.list("p/.cas_probe", "", 10, Retry::once()).keys.empty());   // probe cleans up after itself
+}
+
+namespace
+{
+
+class IgnoresConditionalBatchTokensBackend : public InMemoryBackend
+{
+public:
+    std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
+        const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
+    {
+        std::vector<RawBatchRemoveResult> results;
+        results.reserve(removals.size());
+        for (const RawConditionalRemove & removal : removals)
+        {
+            const auto current = InMemoryBackend::head(removal.key, access);
+            results.push_back(current ? InMemoryBackend::remove(removal.key, current->value, access) : RawRemoval::Gone);
+        }
+        return results;
+    }
+};
+
+class NoOpConditionalBatchDeleteBackend : public InMemoryBackend
+{
+public:
+    std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
+        const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
+    {
+        std::vector<RawBatchRemoveResult> results;
+        results.reserve(removals.size());
+        for (const RawConditionalRemove & removal : removals)
+        {
+            const auto current = InMemoryBackend::head(removal.key, access);
+            if (!current)
+                results.push_back(RawRemoval::Gone);
+            else if (current->value != removal.expected_token)
+                results.push_back(RawRemoval::Mismatch);
+            else
+                results.push_back(RawRemoval::Removed);
+        }
+        return results;
+    }
+};
+
+class ReportsAbsentKeyAsRemovedBackend : public InMemoryBackend
+{
+public:
+    std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
+        const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
+    {
+        auto results = InMemoryBackend::removeManyIfTokensMatch(removals, access);
+        EXPECT_EQ(results, (std::vector<RawBatchRemoveResult>{RawRemoval::Removed, RawRemoval::Mismatch, RawRemoval::Removed, RawRemoval::Gone}));
+        for (auto & result : results)
+            if (result == RawRemoval::Gone)
+                result = RawRemoval::Removed;
+        return results;
+    }
+};
+
+class FailingConditionalBatchBackend : public InMemoryBackend
+{
+public:
+    explicit FailingConditionalBatchBackend(const std::exception_ptr & failure_) : failure(failure_)
+    {
+    }
+
+    std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(const std::vector<RawConditionalRemove> &, TransportAccess &) override
+    {
+        ++batch_attempts;
+        std::rethrow_exception(failure);
+    }
+
+    size_t batch_attempts = 0;
+
+private:
+    std::exception_ptr failure;
+};
+
+class GenerationConditionalBatchBackend : public FailingConditionalBatchBackend
+{
+public:
+    using FailingConditionalBatchBackend::FailingConditionalBatchBackend;
+
+    Dialect dialect() const override { return Dialect::Generation; }
+};
+
+}
+
+TEST(CASProbe, ReportsConditionalBatchCapability)
+{
+    DB::Cas::tests::ScopedLogCapture capture("CasProbe", "information");
+    InMemoryBackend enforcing;
+    auto enforcing_requests = makeRequests(enforcing);
+    auto enforcing_op = enforcing_requests.admit();
+    EXPECT_TRUE(runCapabilityProbe(enforcing_op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true).conditional_batch_delete_supported);
+    EXPECT_EQ(capture.count("Conditional batch delete probe passed for 'p/.cas_probe'"), 1u);
+
+    IgnoresConditionalBatchTokensBackend ignores;
+    auto ignores_requests = makeRequests(ignores);
+    auto ignores_op = ignores_requests.admit();
+    EXPECT_FALSE(runCapabilityProbe(ignores_op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true).conditional_batch_delete_supported);
+    EXPECT_EQ(capture.count("Conditional batch delete disabled"), 1u);
+    EXPECT_EQ(capture.count("probe key 2 of 4 expected Mismatch, got Removed"), 1u);
+}
+
+TEST(CASProbe, SkipsConditionalBatchDeleteForGenerationTokens)
+{
+    DB::Cas::tests::ScopedLogCapture capture("CasProbe", "information");
+    GenerationConditionalBatchBackend backend(std::make_exception_ptr(
+        DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "conditional batch delete unsupported")));
+    auto requests = makeRequests(backend);
+    auto op = requests.admit();
+
+    EXPECT_FALSE(runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true).conditional_batch_delete_supported);
+    EXPECT_EQ(backend.batch_attempts, 0u);
+    EXPECT_EQ(capture.count("generation tokens require single-key deletes"), 1u);
+    EXPECT_TRUE(op.list("p/.cas_probe", "", 10, Retry::once()).keys.empty());
+}
+
+TEST(CASProbe, SingleKeyStorageLimitSkipsOnlyTheBatchProbe)
+{
+    auto backend = std::make_shared<DB::Cas::tests::CountingBackend>();
+    DB::Cas::tests::ScopedLogCapture capture("CasProbe", "information");
+    auto pool = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test", .probe_conditional_batch_delete = false});
+    EXPECT_EQ(pool->poolBackendPtr()->conditionalBatchDeleteKeyLimit(), 1u);
+    EXPECT_EQ(backend->deleteCountForKeysContaining("p/_probe/"), 2u); /// The stale-token and matching-token single-key deletes.
+    EXPECT_EQ(backend->ioCountForKeysContaining("/batch-"), 0u);
+    EXPECT_EQ(capture.count(": storage delete chunk size is 1\n"), 1u);
+    EXPECT_EQ(capture.prioritiesOf("storage delete chunk size is 1"), std::vector{Poco::Message::PRIO_INFORMATION});
+}
+
+TEST(CASProbe, RejectsConditionalBatchSuccessWithoutDeletion)
+{
+    DB::Cas::tests::ScopedLogCapture capture("CasProbe", "warning");
+    NoOpConditionalBatchDeleteBackend backend;
+    auto requests = makeRequests(backend);
+    auto op = requests.admit();
+
+    EXPECT_FALSE(runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true).conditional_batch_delete_supported);
+    EXPECT_EQ(capture.count("matching keys present=(true, true), replacement present=true, replacement intact=true"), 1u);
+    EXPECT_TRUE(op.list("p/.cas_probe", "", 10, Retry::once()).keys.empty());
+}
+
+TEST(CASProbe, RequiresGoneForAnAlreadyDeletedKeyInTheBatch)
+{
+    ReportsAbsentKeyAsRemovedBackend backend;
+    auto requests = makeRequests(backend);
+    auto op = requests.admit();
+
+    EXPECT_FALSE(runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true).conditional_batch_delete_supported);
+}
+
+TEST(CASProbe, SingletonMismatchCannotProveBatchTokenEnforcement)
+{
+    class PartialProbeBackend final : public IgnoresConditionalBatchTokensBackend
+    {
+    public:
+        std::vector<size_t> request_sizes;
+        std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
+            const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
+        {
+            request_sizes.push_back(removals.size());
+            if (request_sizes.size() == 1 && removals.size() == 4)
+            {
+                auto reply = InMemoryBackend::removeManyIfTokensMatch(removals, access);
+                reply[1] = std::unexpected(std::make_exception_ptr(Poco::TimeoutException("stale key throttled")));
+                return reply;
+            }
+            if (removals.size() == 1)
+                return InMemoryBackend::removeManyIfTokensMatch(removals, access);
+            return IgnoresConditionalBatchTokensBackend::removeManyIfTokensMatch(removals, access);
+        }
+    };
+
+    auto backend = std::make_shared<PartialProbeBackend>();
+    DB::Cas::tests::FakeClock clock;
+    CasRequests requests(backend, Fence::open(), clock.nowFn(), clock.sleepFn(), nullptr, kDefaultRequestWindowMs);
+    auto op = requests.admit();
+    EXPECT_FALSE(runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true).conditional_batch_delete_supported);
+    EXPECT_EQ(backend->request_sizes, (std::vector<size_t>{4, 4}));
+    EXPECT_TRUE(op.list("p/.cas_probe", "", 10, Retry::once()).keys.empty());
+}
+
+TEST(CASProbe, ExplicitlyUnsupportedConditionalBatchReturnsFalseAndCleansUp)
+{
+    DB::Cas::tests::ScopedLogCapture capture("CasProbe", "warning");
+    FailingConditionalBatchBackend backend(std::make_exception_ptr(
+        DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "conditional batch delete unsupported")));
+    auto requests = makeRequests(backend);
+    auto op = requests.admit();
+
+    EXPECT_FALSE(runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true).conditional_batch_delete_supported);
+    EXPECT_EQ(backend.batch_attempts, 1u);
+    EXPECT_EQ(capture.count("Conditional batch delete disabled for 'p/.cas_probe': conditional batch delete unsupported"), 1u);
+    EXPECT_TRUE(op.list("p/.cas_probe", "", 10, Retry::once()).keys.empty());
+}
+
+#if USE_AWS_S3
+TEST(CASProbe, ConditionalBatchAccessDeniedPropagatesAndCleansUp)
+{
+    FailingConditionalBatchBackend backend(std::make_exception_ptr(
+        DB::S3Exception("conditional batch delete denied", Aws::S3::S3Errors::ACCESS_DENIED)));
+    auto requests = makeRequests(backend);
+    auto op = requests.admit();
+
+    try
+    {
+        runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true);
+        ADD_FAILURE() << "expected S3 access denial";
+    }
+    catch (const DB::S3Exception & e)
+    {
+        EXPECT_EQ(e.getS3ErrorCode(), Aws::S3::S3Errors::ACCESS_DENIED);
+    }
+    EXPECT_EQ(backend.batch_attempts, 1u);
+    EXPECT_TRUE(op.list("p/.cas_probe", "", 10, Retry::once()).keys.empty());
+}
+#endif
+
+TEST(CASProbe, ConditionalBatchTimeoutPropagatesAfterRetriesAndCleansUp)
+{
+    DB::Cas::tests::FakeClock clock;
+    auto backend = std::make_shared<FailingConditionalBatchBackend>(std::make_exception_ptr(Poco::TimeoutException()));
+    CasRequests requests(backend, Fence::open(), clock.nowFn(), clock.sleepFn(), nullptr, kDefaultRequestWindowMs);
+    auto op = requests.admit();
+
+    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::NETWORK_ERROR, "removeManyByConditional",
+        [&] { runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true); });
+    EXPECT_GT(backend->batch_attempts, 1u);
+    EXPECT_TRUE(op.list("p/.cas_probe", "", 10, Retry::once()).keys.empty());
 }
 
 TEST(CASProbe, FailsClosedOnNonEnforcingDelete)
@@ -56,7 +301,7 @@ TEST(CASProbe, FailsClosedOnNonEnforcingDelete)
     b->setEnforceTokens(false);                                  // the MinIO-OSS failure mode
     auto requests = makeRequests(*b);
     auto op = requests.admit();
-    EXPECT_THROW(runCapabilityProbe(op, "p/.cas_probe"), DB::Exception);
+    EXPECT_THROW(runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true), DB::Exception);
 }
 
 TEST(CASProbe, FailsClosedOnDeleteMarkers)
@@ -68,7 +313,7 @@ TEST(CASProbe, FailsClosedOnDeleteMarkers)
     String message;
     try
     {
-        runCapabilityProbe(op, "p/.cas_probe");
+        runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true);
     }
     catch (const DB::Exception & e)
     {
@@ -84,7 +329,7 @@ TEST(CASProbe, PassesOnEmulatedLocal)
         DB::Cas::tests::makeLocalObjectStorageForTest(), ObjectStorageBackend::Mode::EmulatedSingleProcess);
     auto requests = makeRequests(*b);
     auto op = requests.admit();
-    EXPECT_NO_THROW(runCapabilityProbe(op, "p/.cas_probe"));
+    EXPECT_NO_THROW(runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true));
 }
 
 /// Two servers mounting the SAME shared CA pool concurrently must not race on the probe keys.
@@ -116,6 +361,59 @@ TEST(CASProbe, ConcurrentMountsDoNotCollide)
     /// The seeded fixed-key artifact is untouched (the probe never collided with it).
     EXPECT_TRUE(probe_op.read("p/_probe/token", Retry::once()).has_value());
 }
+
+TEST(CASProbe, PoolPinsConditionalBatchCapabilityOnlyAfterProbe)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    EXPECT_EQ(backend->conditionalBatchDeleteKeyLimit(), 1u);
+
+    auto store = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test"});
+    EXPECT_EQ(store->poolBackendPtr()->conditionalBatchDeleteKeyLimit(), kBulkDeleteMaxKeys);
+
+    auto skipped_backend = std::make_shared<InMemoryBackend>();
+    auto skipped = Pool::open(skipped_backend, PoolConfig{
+        .pool_prefix = "skip", .server_root_id = "test", .skip_access_check = true});
+    EXPECT_EQ(skipped->poolBackendPtr()->conditionalBatchDeleteKeyLimit(), 1u);
+}
+
+TEST(CASProbe, PoolOpensWithSingleKeyDeletesWhenBatchProbeIsNotImplemented)
+{
+    auto backend = std::make_shared<FailingConditionalBatchBackend>(std::make_exception_ptr(
+        DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "conditional batch delete unsupported")));
+    /// Start with batching enabled so the assertion checks that this mount pins the new probe result.
+    backend->pinConditionalBatchDeleteSupport(true);
+
+    const auto pool = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test"});
+    EXPECT_EQ(backend->batch_attempts, 1u);
+    EXPECT_EQ(pool->poolBackendPtr()->conditionalBatchDeleteKeyLimit(), 1u);
+}
+
+#if USE_AWS_S3
+TEST(CASProbe, PoolOpenPropagatesInvalidConditionalBatchRequests)
+{
+    using Aws::S3::S3Errors;
+    const std::pair<const char *, S3Errors> errors[] = {
+        {"InvalidRequest", S3Errors::INVALID_REQUEST},
+        {"InvalidArgument", S3Errors::UNKNOWN},
+    };
+    for (const auto & [name, code] : errors)
+    {
+        SCOPED_TRACE(name);
+        auto backend = std::make_shared<FailingConditionalBatchBackend>(std::make_exception_ptr(
+            DB::S3Exception("invalid conditional delete input", code, name)));
+        try
+        {
+            Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test"});
+            ADD_FAILURE() << "pool opened after the batch probe returned " << name;
+        }
+        catch (const DB::S3Exception & e)
+        {
+            EXPECT_EQ(e.getExceptionName(), name);
+        }
+        EXPECT_EQ(backend->batch_attempts, 1u);
+    }
+}
+#endif
 
 /// RFC cas-s3-timeout-retry-control: a Native-mode mount over an object storage that does not support
 /// the SingleAttempt retry profile must never silently proceed under the disk's default (~500-attempt)
@@ -184,12 +482,12 @@ TEST(CASProbe, ExactDeleteBatteryDetectsMissingGenerationMode)
     IgnoresDeleteTokenBackend ignores;
     auto ignores_requests = makeRequests(ignores);
     auto ignores_op = ignores_requests.admit();
-    EXPECT_THROW(runCapabilityProbe(ignores_op, "p/.cas_probe"), DB::Exception);
+    EXPECT_THROW(runCapabilityProbe(ignores_op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true), DB::Exception);
 
     RejectsDeleteTokenBackend rejects;
     auto rejects_requests = makeRequests(rejects);
     auto rejects_op = rejects_requests.admit();
-    EXPECT_THROW(runCapabilityProbe(rejects_op, "p/.cas_probe"), DB::Exception);
+    EXPECT_THROW(runCapabilityProbe(rejects_op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true), DB::Exception);
 }
 
 namespace
@@ -250,10 +548,12 @@ TEST(CASProbe, ReorderedProbePassesOnAllThreeDialects)
         DialectGatedBackend b(dialect);
         auto requests = makeRequests(b);
         auto op = requests.admit();
-        EXPECT_NO_THROW(runCapabilityProbe(op, "p/.cas_probe")) << "dialect " << static_cast<int>(dialect);
+        EXPECT_NO_THROW(runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true)) << "dialect " << static_cast<int>(dialect);
         EXPECT_TRUE(op.list("p/.cas_probe", "", 10, Retry::once()).keys.empty()) << "dialect " << static_cast<int>(dialect);
-        EXPECT_EQ(b.write_reached, 4) << "dialect " << static_cast<int>(dialect);
-        EXPECT_EQ(b.remove_reached, 2) << "dialect " << static_cast<int>(dialect);
+        /// The optional batch check adds four writes and one cleanup remove when it runs.
+        const bool runs_batch_probe = dialect != Dialect::Generation;
+        EXPECT_EQ(b.write_reached, runs_batch_probe ? 8 : 4) << "dialect " << static_cast<int>(dialect);
+        EXPECT_EQ(b.remove_reached, runs_batch_probe ? 3 : 2) << "dialect " << static_cast<int>(dialect);
     }
 }
 
@@ -268,7 +568,7 @@ TEST(CASProbe, RefusesATokenThatIsNotAnIdentity)
         auto requests = makeRequests(*weak);
         auto op = requests.admit();
         const String message
-            = DB::Cas::tests::messageOf(DB::ErrorCodes::NOT_IMPLEMENTED, [&] { runCapabilityProbe(op, "p/_probe/u"); });
+            = DB::Cas::tests::messageOf(DB::ErrorCodes::NOT_IMPLEMENTED, [&] { runCapabilityProbe(op, "p/_probe/u", /*probe_conditional_batch_delete=*/true); });
         EXPECT_NE(message.find(expected), String::npos) << message;
         EXPECT_NE(message.find("W/\"x\""), String::npos) << message;
     }
@@ -311,7 +611,7 @@ TEST(CASProbe, ReadOnlyStoreIsReportedAtOnce)
     CasRequests requests(backend, Fence::open(), clock.nowFn(), clock.sleepFn(), nullptr, DB::Cas::kDefaultRequestWindowMs);
     auto op = requests.admit();
 
-    const String message = DB::Cas::tests::messageOf(DB::ErrorCodes::READONLY, [&] { runCapabilityProbe(op, "p/.cas_probe"); });
+    const String message = DB::Cas::tests::messageOf(DB::ErrorCodes::READONLY, [&] { runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true); });
     EXPECT_NE(message.find("CasProbe: the store refused the create of 'p/.cas_probe/token'"), String::npos) << message;
     EXPECT_NE(message.find("readonly"), String::npos) << message;
     EXPECT_TRUE(clock.sleeps.empty()) << "the refused create was retried " << clock.sleeps.size() << " time(s)";
@@ -327,7 +627,7 @@ TEST(CASProbe, OccupiedProbeKeyKeepsItsMessage)
 
     DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::NOT_IMPLEMENTED, "CasProbe: create on a fresh key did not commit", [&]
     {
-        runCapabilityProbe(op, "p/.cas_probe");
+        runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true);
     });
 }
 

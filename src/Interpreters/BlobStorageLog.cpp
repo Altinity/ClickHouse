@@ -51,7 +51,7 @@ ColumnsDescription BlobStorageLogElement::getColumnsDescription()
         {"remote_path", std::make_shared<DataTypeString>(), "Path to the remote resource."},
         {"local_path", std::make_shared<DataTypeString>(), "Path to the metadata file on the local system, which references the remote resource."},
         {"data_size", std::make_shared<DataTypeUInt64>(), "Size of the data involved in the upload event."},
-        {"elapsed_microseconds", std::make_shared<DataTypeUInt64>(), "Elapsed time for the operation, in microseconds."},
+        {"elapsed_microseconds", std::make_shared<DataTypeUInt64>(), "Elapsed time for the operation, in microseconds. For S3 batch deletes, each key records the client call duration divided by the number of requested keys, rounded down."},
 
         {"error_code", std::make_shared<DataTypeInt32>(), "Error code of the operation. 0 if there was no error."},
         {"error", std::make_shared<DataTypeString>(), "Error message associated with the event, if any."},
