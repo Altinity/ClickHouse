@@ -1,6 +1,8 @@
 services:
   azurite1:
-    image: altinityinfra/azurite:3.35.0 # NOTE(strtgbb): Use mirror to avoid access denied error from mcr.microsoft.com
+    # Multi-arch mirror of mcr.microsoft.com/azure-storage/azurite:3.35.0 published by upstream
+    # (ClickHouse#108490). altinityinfra/azurite:3.35.0 is amd64-only and runs emulated on arm.
+    image: clickhouse/azure-storage-azurite:3.35.0
     ports:
       - "${AZURITE_PORT}:${AZURITE_PORT}"
     volumes:
