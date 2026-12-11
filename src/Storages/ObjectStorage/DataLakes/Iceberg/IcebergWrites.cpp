@@ -2103,6 +2103,14 @@ IcebergImportSink::IcebergImportSink(
 
     filename_generator.setVersion(last_version + 1);
 
+    /// Like a regular `INSERT`, write the data files where the table asks for them.
+    if (metadata_json->has(Iceberg::f_properties))
+    {
+        auto properties = metadata_json->getObject(Iceberg::f_properties);
+        if (properties && properties->has("write.data.path"))
+            filename_generator.setDataLocation(properties->getValue<String>("write.data.path"));
+    }
+
     writer = std::make_unique<MultipleFileWriter>(
         context->getSettingsRef()[Setting::iceberg_insert_max_rows_in_data_file],
         context->getSettingsRef()[Setting::iceberg_insert_max_bytes_in_data_file],

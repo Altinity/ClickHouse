@@ -2622,13 +2622,11 @@ std::optional<IStorage::ExportPartitionCommitInfo> IcebergMetadata::commitImport
                 throw Exception(ErrorCodes::BAD_ARGUMENTS, "Failpoint for cleanup enabled");
             });
 
-            /// The exported paths are the storage keys the writer wrote the files to. The manifest must hold them as metadata
-            /// paths, in the form a regular `INSERT` registers (`s3://bucket/...` for a table whose location has a scheme),
-            /// since engines other than ClickHouse cannot resolve a bare key.
+            /// The exported paths are the ones the writer registered the files with, exactly as a regular `INSERT` registers them.
             std::vector<Iceberg::IcebergPathFromMetadata> data_file_metadata_paths;
             data_file_metadata_paths.reserve(data_file_paths.size());
             for (const auto & data_file_path : data_file_paths)
-                data_file_metadata_paths.push_back(resolver.reverseResolve(data_file_path));
+                data_file_metadata_paths.push_back(Iceberg::IcebergPathFromMetadata::deserialize(data_file_path));
 
             generateManifestFile(
                 metadata,
@@ -2887,7 +2885,9 @@ IStorage::ExportPartitionCommitInfo IcebergMetadata::commitExportPartitionTransa
     per_file_stats.reserve(data_file_paths.size());
     for (const auto & path : data_file_paths)
     {
-        const auto sidecar_path = getIcebergExportPartSidecarStoragePath(path);
+        /// The sidecar is next to the data file, at the storage key the writer resolved the registered path to.
+        const auto sidecar_path = getIcebergExportPartSidecarStoragePath(
+            persistent_components.path_resolver.resolve(Iceberg::IcebergPathFromMetadata::deserialize(path)));
         auto stats = readDataFileSidecar(sidecar_path, object_storage, context);
         total_rows += stats.record_count;
         total_chunks_size += stats.file_size_in_bytes;

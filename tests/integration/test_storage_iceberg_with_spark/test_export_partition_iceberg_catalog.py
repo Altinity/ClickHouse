@@ -274,7 +274,8 @@ def test_catalog_export_honors_write_data_path(catalog_export_cluster):
     ns = f"ns_datapath_{uuid.uuid4().hex[:8]}"
     tbl = f"tbl_datapath_{uuid.uuid4().hex[:8]}"
     source = f"rmt_datapath_{uuid.uuid4().hex[:8]}"
-    data_path = f"s3://warehouse-glue/custom-data/{tbl}"
+    # Not `.../data/<tbl>`-like: the path resolver finds the table root in a path by substring.
+    data_path = f"s3://warehouse-glue/exported-files/{tbl}"
 
     catalog.create_namespace((ns,))
     create_catalog_iceberg_table(catalog, ns, tbl, extra_properties={"write.data.path": data_path})
@@ -295,10 +296,12 @@ def test_catalog_export_honors_write_data_path(catalog_export_cluster):
     count = int(node.query(f"SELECT count() FROM {dest_ch}").strip())
     assert count == 3, f"Expected 3 rows, got {count}"
 
-    data_files = [task.file.file_path for task in catalog.load_table(f"{ns}.{tbl}").scan().plan_files()]
+    iceberg_tbl = catalog.load_table(f"{ns}.{tbl}")
+    data_files = [task.file.file_path for task in iceberg_tbl.scan().plan_files()]
     assert data_files, "Expected the exported snapshot to list data files"
     assert all(path.startswith(f"{data_path}/") for path in data_files), (
-        f"Expected every data file under write.data.path {data_path!r}, got {data_files!r}"
+        f"Expected every data file under write.data.path {data_path!r}, got {data_files!r}; "
+        f"table location {iceberg_tbl.metadata.location!r}, properties {dict(iceberg_tbl.properties)!r}"
     )
 
 

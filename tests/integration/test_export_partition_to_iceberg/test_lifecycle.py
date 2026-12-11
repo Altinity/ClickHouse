@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import time
 
 from helpers.export_partition_helpers import (
     MINIO_PASS,
@@ -309,4 +310,20 @@ def test_export_partition_writes_full_data_file_paths(cluster, source_engine):
     expected_prefix = f"s3://root/data/{iceberg_table}/data/"
     assert all(path.startswith(expected_prefix) for path in paths), (
         f"Expected every data file path to start with {expected_prefix!r}, got {paths!r}"
+    )
+
+    # The system table lists the same full paths, so that the files of replicas that wrote to different
+    # locations can be told apart. The replicated engine mirrors Keeper on its next poll, hence the wait.
+    displayed = []
+    deadline = time.time() + 90
+    while time.time() < deadline:
+        displayed = node.query(
+            f"SELECT arrayJoin(arrayFlatten(mapValues(destination_file_paths))) FROM system.partition_exports"
+            f" WHERE source_table = '{mt_table}' AND destination_table = '{iceberg_table}' AND partition_id = '2020'"
+        ).split()
+        if displayed and not any(path.startswith("<") for path in displayed):
+            break
+        time.sleep(1)
+    assert displayed and all(path.startswith(expected_prefix) for path in displayed), (
+        f"Expected system.partition_exports.destination_file_paths to start with {expected_prefix!r}, got {displayed!r}"
     )
