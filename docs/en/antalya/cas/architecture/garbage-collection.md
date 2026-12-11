@@ -62,10 +62,15 @@ follower or a deferred round execution returns before that commit.
 | 18 | `orphan_sweep` | post-`CAS`, right after phase 15 | Exact-token deletion for the [orphan-manifest sweep](/antalya/cas/architecture/manifests-and-refs#orphan-sweep), after phase 13 adopted each candidate's blob-source retirements and the cursor |
 
 Phases 2 through 4 run on every leader round; a follower returns after phase 1. Phases 5–15 and
-17–18 run only when phase 4 decides to fold (phase 9 only when the round does not suppress destruction). On a fold, phase 18 runs
-right after phase 15, then phases 16 and 17; on a `DEFER`, phase 16 runs right after phase 4. A `DEFER` verdict is therefore not a bare no-op: it still runs one bounded
-namespace-janitor page with `suppress_destructive = true` — listing and classification only, no
-deletes and no cursor advance — and then returns, publishing no fold artifact and no commit `CAS`.
+17–18 run only when phase 4 decides to fold (phase 9 only when the round does not suppress destruction). On a fold,
+phase 18 runs right after phase 15, then phases 16 and 17; on a `DEFER`, phase 16 runs right after phase 4. A `DEFER`
+verdict is therefore not a bare no-op: it still runs one bounded namespace-janitor page with `suppress_destructive =
+true` — listing and classification only, no deletes and no cursor advance — and then returns, publishing no fold
+artifact and no commit `CAS`. Once a `DEFER` round settles with zero changed shards, no non-`Live` catalog entries,
+and a clean janitor sweep, subsequent idle rounds short-circuit when `rowDecisionDue` is false (and no orphan-manifest
+sweep is due) and the `cas/ref_catalog` ETag and `cas/ns/stream/` listing fingerprint match — running only `lease`,
+`heartbeat_floor` (which skips `GET`s for cached terminal mount slots), and a short-circuited `defer_decision` without
+forcing periodic empty folds or pulsing `gc/hb` between rounds.
 Its lease `CAS` may already have created or renewed the lease in phase 1:
 
 ```mermaid

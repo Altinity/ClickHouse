@@ -184,7 +184,12 @@ void CasGcScheduler::requestRoundSoon()
 
 void CasGcScheduler::onLeaseAcquired()
 {
-    i_am_leader.store(true, std::memory_order_relaxed);
+    const bool was_leader = i_am_leader.exchange(true, std::memory_order_relaxed);
+    /// Only pulse `gc/hb` synchronously when newly acquiring/stealing the lease. Steady-state
+    /// renewals just bumped `gc/state.lease.seq` (which already proves liveness to followers), and
+    /// `heartbeatLoop` will pulse `gc/hb` if the round stays in flight past `hb_interval`.
+    if (was_leader)
+        return;
     try
     {
         Cas::Gc::pulseHeartbeat(*store, gc_id);
@@ -320,6 +325,7 @@ Cas::RoundReport CasGcScheduler::runRoundLogged(Cas::Gc & round_gc, GcRoundLogRe
     try
     {
         (void)round_gc.runRegularRound(std::move(on_lease_acquired), allow_steal, Cas::UniversePolicy::kDefault, &rep);
+        last_round_failed_transiently.store(false, std::memory_order_release);
         if (rep.acquired_lease)
         {
             /// Keep health state per scheduler. Process-global gauges cannot distinguish multiple
@@ -346,14 +352,16 @@ Cas::RoundReport CasGcScheduler::runRoundLogged(Cas::Gc & round_gc, GcRoundLogRe
     catch (...)
     {
         fin.error_code = getCurrentExceptionCode();
+        const bool transient = isTransientGcRoundError(fin.error_code);
+        last_round_failed_transiently.store(transient, std::memory_order_release);
         /// A stopped query ends a manual round with its verdict or with a transient code it caused, such as a
         /// sent write left unresolved. Scheduler stops use the round's recorded observation. Non-transient before
         /// the stop and teardown flags, so a bug that coincides with a stop or restart is never masked; the
         /// teardown flag is the only witness of a refused teardown fence (see `Outcome::Stopped`).
         const bool query_stopped = fin.error_code == ErrorCodes::QUERY_WAS_CANCELLED
-            || (isTransientGcRoundError(fin.error_code) && Cas::queryStopRequested());
+            || (transient && Cas::queryStopRequested());
         fin.outcome = query_stopped                                                ? Rec::Outcome::Stopped
-                    : !isTransientGcRoundError(fin.error_code)                  ? Rec::Outcome::Failed
+                    : !transient                                                   ? Rec::Outcome::Failed
                     : store->teardownBegun() || round_gc.roundStopObserved() ? Rec::Outcome::Stopped
                                                                              : Rec::Outcome::Aborted;
         fin.error = getCurrentExceptionMessage(false);
@@ -590,6 +598,9 @@ void CasGcScheduler::heartbeatLoop()
             return;
         }
         if (!i_am_leader.load(std::memory_order_relaxed))
+            continue;
+        if (!round_in_flight.load(std::memory_order_acquire)
+            && !last_round_failed_transiently.load(std::memory_order_acquire))
             continue;
         try
         {
