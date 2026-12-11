@@ -453,6 +453,9 @@ public:
         BaseStorageConfiguration::fromDisk(disk_name, args, context, with_structure);
         auto disk = context->getDisk(disk_name);
         ready_object_storage = disk->getObjectStorage();
+        /// The files of a data lake are never overwritten in place, see `dataFilesAreImmutable`.
+        if (auto immutable_storage = ready_object_storage->withImmutableData())
+            ready_object_storage = std::move(immutable_storage);
     }
 
     bool supportsPrewhere() const override
@@ -672,6 +675,14 @@ public:
     bool isStaticConfiguration() const override { return getImpl().isStaticConfiguration(); }
 
     bool isDataLakeConfiguration() const override { return getImpl().isDataLakeConfiguration(); }
+
+    /// The wrapper must answer like the wrapped configuration. The defaults of the base class say that the data files
+    /// are mutable and that lazy materialization is always possible, which is wrong for a data lake: the object
+    /// storage that `createObjectStorage` returns is already marked as holding immutable data, and the Iceberg
+    /// metadata decides per snapshot whether the files can be read lazily.
+    bool dataFilesAreImmutable() const override { return getImpl().dataFilesAreImmutable(); }
+    bool supportsLazyMaterialization(StorageMetadataPtr storage_metadata_snapshot, ContextPtr context) const override
+        { return getImpl().supportsLazyMaterialization(storage_metadata_snapshot, context); }
 
     bool supportsTotalRows(ContextPtr context, ObjectStorageType storage_type) const override { return getImpl().supportsTotalRows(context, storage_type); }
     std::optional<size_t> totalRows(ContextPtr context, const std::optional<DataLakeTableStateSnapshot> & state) override { return getImpl().totalRows(context, state); }

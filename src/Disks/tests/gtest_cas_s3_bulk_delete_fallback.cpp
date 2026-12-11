@@ -320,6 +320,41 @@ TEST(S3BulkDeleteFallback, UnsupportedBatchReplyRecordsCapabilityFalseAndThrowsN
     EXPECT_EQ(server.countMethod("DELETE"), 0u);
 }
 
+/// A data lake on a disk reads through `withImmutableData`, a view that shares the client of the disk storage. What
+/// either of them learns about `DeleteObjects` describes that one client, so the other must see it: a view that
+/// kept its own copy would send one more failing `DeleteObjects` for every view that is created.
+TEST(S3BulkDeleteFallback, ImmutableDataViewSharesLearnedBatchDeleteCapabilityWithTheDiskStorage)
+{
+    (void)contextForTest();
+
+    DB::StoredObjects objects{DB::StoredObject("key-a"), DB::StoredObject("key-b")};
+
+    for (const bool learn_on_view : {true, false})
+    {
+        std::atomic<size_t> batch_attempts{0};
+        ScriptedS3Server server([&](const Poco::Net::HTTPServerRequest & request, Poco::Net::HTTPServerResponse & response)
+        {
+            ASSERT_EQ(request.getMethod(), "POST") << "capability false must never send anything, batch or per-key";
+            ++batch_attempts;
+            sendBatchNotImplemented(response);
+        });
+        auto storage = makeStorageForTest(server.getUrl(), DB::S3Capabilities{});
+        auto view = std::dynamic_pointer_cast<DB::S3ObjectStorage>(storage->withImmutableData());
+        ASSERT_NE(view, nullptr);
+
+        auto & learner = learn_on_view ? *view : *storage;
+        auto & other = learn_on_view ? *storage : *view;
+
+        expectNotImplemented([&] { learner.removeObjectsIfExistUnderProfile(objects, DB::ObjectStorageControlRequest{}); });
+        EXPECT_EQ(batch_attempts.load(), 1u);
+
+        EXPECT_EQ(other.batchDeleteKeyLimit(), 1u) << "learned on the " << (learn_on_view ? "view" : "disk storage");
+        expectNotImplemented([&] { other.removeObjectsIfExistUnderProfile(objects, DB::ObjectStorageControlRequest{}); });
+        EXPECT_EQ(batch_attempts.load(), 1u) << "the other storage sent a DeleteObjects of its own, learned on the "
+                                             << (learn_on_view ? "view" : "disk storage");
+    }
+}
+
 /// A batch of exactly one object is always a plain `DeleteObject`: never sent as `DeleteObjects`, and
 /// never gated on `s3_capabilities` at all -- proven here with the capability both explicitly false AND
 /// left unknown (the default), since a single physical request is never something that check exists to

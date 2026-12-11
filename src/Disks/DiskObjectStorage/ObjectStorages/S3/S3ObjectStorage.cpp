@@ -19,6 +19,8 @@
 #include <IO/S3/getObjectInfo.h>
 #include <IO/S3/Client.h>
 #include <IO/S3/Requests.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/ObjectStorageIdentityCache.h>
+#include <ctime>
 #include <IO/S3/copyS3File.h>
 #include <IO/S3/deleteFileFromS3.h>
 #include <Interpreters/Context.h>
@@ -31,13 +33,18 @@
 
 #include <Disks/DiskObjectStorage/ObjectStorages/S3/diskSettings.h>
 
+#include <Common/scope_guard_safe.h>
+
 #include <Common/FailPoint.h>
 #include <Common/ProfileEvents.h>
+#include <Common/SipHash.h>
 #include <Common/StringUtils.h>
 #include <Common/logger_useful.h>
 #include <Common/MultiVersion.h>
 #include <Common/Macros.h>
 #include <Common/ElapsedTimeProfileEventIncrement.h>
+
+#include <Poco/String.h>
 
 #include <aws/core/client/CoreErrors.h>
 #include <aws/s3/model/Tag.h>
@@ -61,14 +68,63 @@ namespace CurrentMetrics
 namespace DB::FailPoints
 {
     extern const char object_storage_force_refresh_callback_success[];
+    extern const char object_storage_identity_cache_pause_before_store[];
+    extern const char object_storage_identity_cache_for_mutable_data[];
+    extern const char s3_head_omit_etag[];
 }
 
 
 namespace DB
 {
+
+/// Distinguishes principals that authenticate differently towards the same endpoint:
+/// - a different access key, secret or session token;
+/// - different request headers. Per-query `headers(...)` of the `s3` table function, `Authorization`, SSE-C key headers and the like
+///   are sent as extra headers after signing, so with the same (or empty) credentials the headers alone decide which principal is
+///   allowed to see the object.
+/// - a different `gcp_oauth` identity. That client sends a bearer token that its HTTP layer mints from the Google
+///   service account of the metadata server or from an explicit ADC triple, and its AWS credentials are empty, so
+///   without this the principal would not differ from an anonymous client.
+/// Headers configured on the server are the same for every user, so they do not split the cache.
+static UInt64 s3CredentialHash(const S3::Client & client)
+{
+    const auto credentials = client.getCredentials();
+    const auto & client_configuration = client.getClientConfiguration();
+    const auto & extra_headers = client_configuration.extra_headers;
+    SipHash hash;
+    const auto update_field = [&](const auto & field)
+    {
+        hash.update(field.data(), field.size());
+        hash.update("\0", 1);
+    };
+    update_field(credentials.GetAWSAccessKeyId());
+    update_field(credentials.GetAWSSecretKey());
+    update_field(credentials.GetSessionToken());
+    if (Poco::toLower(client_configuration.http_client) == "gcp_oauth")
+    {
+        update_field(std::string_view("gcp_oauth"));
+        update_field(client_configuration.service_account);
+        update_field(client_configuration.metadata_service);
+        update_field(client_configuration.request_token_path);
+        update_field(client_configuration.google_adc_client_id);
+        update_field(client_configuration.google_adc_client_secret);
+        update_field(client_configuration.google_adc_refresh_token);
+    }
+    /// The count separates the credential fields from the header fields, and each name and value ends with a NUL byte,
+    /// which an HTTP header cannot contain.
+    hash.update(extra_headers.size());
+    for (const auto & header : extra_headers)
+    {
+        update_field(header.name);
+        update_field(header.value);
+    }
+    return hash.get64();
+}
+
 namespace Setting
 {
     extern const SettingsBool s3_validate_request_settings;
+    extern const SettingsBool s3_validate_etag_on_read;
 }
 
 namespace S3RequestSetting
@@ -112,6 +168,44 @@ void applyWriteErrorRetryOverride(S3::S3RequestSettings & request_settings, cons
     else if (write_settings.s3_max_unexpected_write_error_retries_override)
         request_settings[S3RequestSetting::max_unexpected_write_error_retries]
             = write_settings.s3_max_unexpected_write_error_retries_override;
+}
+
+/// A weak validator (`W/"..."`, RFC 9110) can stay the same when the content changes. AWS S3 returns strong
+/// ETags, but an S3-compatible gateway or proxy can return a weak one.
+bool isWeakETag(std::string_view etag)
+{
+    return etag.starts_with("W/") || etag.starts_with("w/");
+}
+
+/// Stores the identity that a request observed, unless it cannot be checked on read.
+///
+/// An identity without an ETag cannot be checked on read: the GET has no `If-Match`, and the response
+/// ETag has nothing to compare with. A hit would bound the read by a size that an external replace
+/// can change, and the read would return the previous length without an error. Never store it, and
+/// drop an entry stored earlier for the key, so that the next read asks the store again.
+/// A weak ETag is no better: the content can change under the same ETag.
+void storeObservedIdentity(
+    ObjectStorageIdentityCache & identity_cache,
+    const String & identity_key,
+    const ObjectMetadata & observed,
+    UInt64 credential_hash,
+    const ObjectStorageIdentityCache::Read & identity_read)
+{
+    if (!observed.isEtagUsableAsCacheKey())
+    {
+        identity_cache.invalidate(identity_key);
+        return;
+    }
+
+    ObjectStorageIdentity identity;
+    identity.etag = observed.etag;
+    identity.size = observed.size_bytes;
+    identity.is_size_known = observed.is_size_known;
+    identity.is_last_modified_known = observed.is_last_modified_known;
+    if (identity.is_last_modified_known)
+        identity.last_modified = static_cast<Int64>(observed.last_modified.epochTime());
+    identity.credential_hash = credential_hash;
+    identity_cache.setIfNotInvalidated(identity_key, std::move(identity), identity_read);
 }
 
 void requireNativeOnlyForSingleAttemptCreation(const WriteSettings & write_settings)
@@ -274,6 +368,7 @@ private:
                     .size_bytes = static_cast<uint64_t>(object.GetSize()),
                     .last_modified = Poco::Timestamp::fromEpochTime(object.GetLastModified().Seconds()),
                     .etag = object.GetETag(),
+                    .etag_is_strong = !isWeakETag(object.GetETag()),
                     .tags = {},
                     .attributes = {},
                 };
@@ -380,6 +475,13 @@ std::unique_ptr<ReadBufferFromFileBase> S3ObjectStorage::readObject( /// NOLINT
         }
     }
 
+    /// The buffer can outlive this storage, so the callback keeps its own copy of the key parts.
+    /// A GET that finds the object replaced or missing drops the cached identity, and the next read
+    /// requests the metadata again instead of reusing it.
+    const String endpoint = uri.endpoint;
+    const String bucket = uri.bucket;
+    const String path = object.remote_path;
+
     return std::make_unique<ReadBufferFromS3>(
         clientForRetryProfile(ObjectStorageControlRequest{
             .profile = read_settings.object_storage_retry_profile,
@@ -401,7 +503,11 @@ std::unique_ptr<ReadBufferFromFileBase> S3ObjectStorage::readObject( /// NOLINT
         (object.bytes_size && object.bytes_size != StoredObject::UnknownSize) ? std::optional<size_t>(object.bytes_size) : std::nullopt,
         refresh_callback,
         std::move(blob_storage_log),
-        object.etag);
+        object.etag,
+        [endpoint, bucket, path]()
+        {
+            invalidateObjectStorageIdentityCache(endpoint, bucket, path);
+        });
 }
 
 SmallObjectDataWithMetadata S3ObjectStorage::readSmallObjectAndGetObjectMetadata( /// NOLINT
@@ -481,6 +587,11 @@ std::unique_ptr<WriteBufferFromFileBase> S3ObjectStorage::writeObject( /// NOLIN
         .attempt_timeout_ms = write_settings.object_storage_attempt_timeout_ms,
         .connect_timeout_cap_ms = write_settings.object_storage_connect_timeout_cap_ms});
 
+    /// Captured by value. The buffer can outlive this storage, and the cache itself is process-global.
+    const String endpoint = uri.endpoint;
+    const String bucket = uri.bucket;
+    const String path = object.remote_path;
+
     return std::make_unique<WriteBufferFromS3>(
         used_client,
         uri.bucket,
@@ -491,7 +602,11 @@ std::unique_ptr<WriteBufferFromFileBase> S3ObjectStorage::writeObject( /// NOLIN
         attributes,
         std::move(scheduler),
         disk_write_settings,
-        objectCreationClient(write_settings));
+        objectCreationClient(write_settings),
+        [endpoint, bucket, path]()
+        {
+            invalidateObjectStorageIdentityCache(endpoint, bucket, path);
+        });
 }
 
 
@@ -558,6 +673,7 @@ void S3ObjectStorage::listObjects(const std::string & path, RelativePathsWithMet
                     .size_bytes = static_cast<uint64_t>(object.GetSize()),
                     .last_modified = Poco::Timestamp::fromEpochTime(object.GetLastModified().Seconds()),
                     .etag = object.GetETag(),
+                    .etag_is_strong = !isWeakETag(object.GetETag()),
                     .tags = {},
                     .attributes = {},
                 }));
@@ -583,6 +699,14 @@ void S3ObjectStorage::listObjects(const std::string & path, RelativePathsWithMet
 void S3ObjectStorage::removeObjectImpl(const StoredObject & object, bool if_exists)
 {
     auto blob_storage_log = BlobStorageLogWriter::create(disk_name);
+
+    /// Runs when the delete throws too. A `DeleteObject` whose response was lost can still have removed the
+    /// object, and the cache must not keep the previous size and ETag.
+    /// Locks memory exceptions: a destructor is noexcept, so a MEMORY_LIMIT_EXCEEDED thrown here would terminate.
+    SCOPE_EXIT_MEMORY(
+    {
+        invalidateCachedIdentity(object.remote_path);
+    });
 
     deleteFileFromS3(client.get(), uri.bucket, object.remote_path, if_exists,
                       blob_storage_log, object.local_path, object.bytes_size,
@@ -611,6 +735,15 @@ void S3ObjectStorage::removeObjectsImpl(const StoredObjects & objects, bool if_e
     }
 
     auto settings_ptr = s3_settings.get();
+
+    /// Runs when the batch throws too. Chunks sent before the failing one have already deleted their keys,
+    /// and a chunk whose response was lost may have as well.
+    /// Locks memory exceptions: a destructor is noexcept, so a MEMORY_LIMIT_EXCEEDED thrown here would terminate.
+    SCOPE_EXIT_MEMORY(
+    {
+        for (const auto & object : objects)
+            invalidateCachedIdentity(object.remote_path);
+    });
 
     deleteFilesFromS3(client.get(), uri.bucket, keys, if_exists,
                       s3_capabilities, settings_ptr->request_settings[S3RequestSetting::objects_chunk_size_to_delete],
@@ -657,6 +790,14 @@ ConditionalRemoveResult S3ObjectStorage::removeObjectIfTokenMatchesImpl(
 
     ProfileEvents::increment(ProfileEvents::DiskS3DeleteObjects);
 
+    /// Runs on every exit, including a throw from the request or from the blob storage log below. A delete that
+    /// was applied, one whose response was lost, and one rejected because the token or the object is gone all
+    /// leave the cached size and ETag stale or in doubt. Locks memory exceptions: a destructor is noexcept.
+    SCOPE_EXIT_MEMORY(
+    {
+        invalidateCachedIdentity(object.remote_path);
+    });
+
     auto outcome = used_client->DeleteObject(request);
 
     /// Mirror removeObjectImpl (deleteFileFromS3): every conditional delete lands in
@@ -678,6 +819,7 @@ ConditionalRemoveResult S3ObjectStorage::removeObjectIfTokenMatchesImpl(
     /// The token did not match the current incarnation: the conditional delete is rejected with a 412
     /// (see `S3::isPreconditionFailedError` for the one policy). Callers treat 'mismatch' and 'gone'
     /// alike (re-validate); a genuine absence is disambiguated downstream by a HEAD re-check.
+    /// The etag we held is not the object's etag, so the cached identity is not this generation.
     if (S3::isPreconditionFailedError(err))
         return {ConditionalRemoveOutcome::TokenMismatch, false};
 
@@ -685,6 +827,8 @@ ConditionalRemoveResult S3ObjectStorage::removeObjectIfTokenMatchesImpl(
     if (S3::isNotFoundError(err.GetErrorType()))
         return {ConditionalRemoveOutcome::NotFound, false};
 
+    /// Any other error leaves the outcome unknown: a lost response or a timeout can follow a delete that
+    /// was applied.
     throw S3Exception(err.GetErrorType(),
         "{} (Code: {}, S3 exception: '{}') while conditionally removing object with path {} from S3",
         err.GetMessage(), static_cast<size_t>(err.GetErrorType()), err.GetExceptionName(), object.remote_path);
@@ -712,6 +856,12 @@ void S3ObjectStorage::removeObjectsIfExistImpl(
     if (objects.size() == 1)
     {
         const StoredObject & object = objects.front();
+        /// Runs when the delete throws too: a lost response can follow an applied delete.
+        /// Locks memory exceptions: a destructor is noexcept, so a MEMORY_LIMIT_EXCEEDED thrown here would terminate.
+        SCOPE_EXIT_MEMORY(
+        {
+            invalidateCachedIdentity(object.remote_path);
+        });
         deleteFileFromS3(used_client, uri.bucket, object.remote_path, /*if_exists=*/ true,
                          BlobStorageLogWriter::create(disk_name), object.local_path, object.bytes_size,
                          ProfileEvents::DiskS3DeleteObjects, attempt_seed);
@@ -749,6 +899,19 @@ void S3ObjectStorage::removeObjectsIfExistImpl(
         S3::setClickHouseAttemptNumber(request, attempt_seed);
 
     ProfileEvents::increment(ProfileEvents::DiskS3DeleteObjects);
+
+    /// Drop every key on every exit, as the other delete paths do. A key that was deleted, or was already gone,
+    /// must not keep its previous size and ETag. The outcome is in doubt when the call throws (a lost response
+    /// can follow an applied batch), and also for a key that failed with an error other than `AccessDenied`
+    /// (`InternalError`, `SlowDown`, ...): it can still have been deleted. A stale entry costs more than the
+    /// HEAD that the next read of an object that still exists makes.
+    /// Locks memory exceptions: a destructor is noexcept.
+    SCOPE_EXIT_MEMORY(
+    {
+        for (const auto & object : objects)
+            invalidateCachedIdentity(object.remote_path);
+    });
+
     auto outcome = used_client->DeleteObjects(request);
 
     /// Every key lands in system.blob_storage_log, as the single-key paths do; the batch's outcome is
@@ -779,6 +942,7 @@ void S3ObjectStorage::removeObjectsIfExistImpl(
             throw Exception(ErrorCodes::NOT_IMPLEMENTED, "{} does not support DeleteObjects", getName());
         }
 
+        /// The request failed as a whole, so which keys were deleted is unknown. The guard above drops them all.
         throw S3Exception(
             PreformattedMessage::create("{} (Code: {}) while removing {} objects from S3 in one request",
                 err.GetMessage(), static_cast<size_t>(err.GetErrorType()), objects.size()),
@@ -960,33 +1124,212 @@ std::optional<ObjectMetadata> S3ObjectStorage::tryGetObjectMetadataImpl(
     size_t attempt_seed) const
 {
     auto settings_ptr = s3_settings.get();
+
+    /// This request does not use the identity cache, but what it observes is as fresh as a miss of
+    /// `getObjectMetadataImpl`, so it updates the cache the same way. Otherwise a read that looks at the
+    /// object here first (the schema cache lookup, `s3_ignore_file_doesnt_exist`) and then takes the stale
+    /// hit from the cache fails on the changed ETag, or sends the HEAD twice.
+    ///
+    /// A `NativeConditional` request is left out. On GCS the response adapter replaces its ETag with the
+    /// generation number, which `If-Match` of an ordinary read would reject with 412 and the response ETag
+    /// check would reject as a changed object. The cache holds ordinary ETags only, and a generation cannot be
+    /// compared with one, so the observation of an existing object neither stores an identity nor invalidates one.
+    /// A missing object invalidates in every mode: it is gone whatever the request mode.
+    ObjectStorageIdentityCachePtr identity_cache;
+    ObjectStorageIdentityCache::Read identity_read;
+    if (!with_tags && request_mode == ObjectStorageRequestMode::Default && identityCacheAllowed())
+    {
+        if (auto global_context = Context::getGlobalContextInstance())
+            identity_cache = global_context->getObjectStorageIdentityCache();
+        if (identity_cache)
+            identity_read = identity_cache->beginFetch();
+    }
+
     auto object_info = S3::getObjectInfoIfExists(
         *used_client, uri.bucket, path, {}, /* with_metadata= */ true, with_tags, request_mode, attempt_seed);
 
     if (object_info.size == 0 && object_info.last_modification_time == 0 && object_info.metadata.empty())
+    {
+        /// The object is gone. An identity cached before it was deleted must not stay, or a read that
+        /// uses the cache would describe an object that does not exist.
+        invalidateCachedIdentity(path);
         return {};
+    }
 
     ObjectMetadata result;
     result.size_bytes = object_info.size;
     result.is_size_known = object_info.is_size_known;
     result.last_modified = Poco::Timestamp::fromEpochTime(object_info.last_modification_time);
     result.etag = object_info.etag;
+    result.etag_is_strong = !isWeakETag(result.etag);
     result.tags = object_info.tags;
     result.attributes = object_info.metadata;
+    /// Epoch 0 means the response had no Last-Modified, as in `getObjectMetadataImpl`.
+    if (!with_tags)
+        result.is_last_modified_known = object_info.last_modification_time != 0;
+
+    if (identity_cache)
+        storeObservedIdentity(
+            *identity_cache,
+            makeObjectStorageIdentityCacheKey(uri.endpoint, uri.bucket, path),
+            result,
+            s3CredentialHash(*used_client),
+            identity_read);
 
     return result;
 }
 
+S3ObjectStorage::S3ObjectStorage(const S3ObjectStorage & source)
+    : uri(source.uri)
+    , disk_name(source.disk_name)
+    , client_slot(source.client_slot)
+    , client(*client_slot)
+    , client_restricts_slot(source.client_restricts_slot)
+    , client_restricts_server_credentials(*client_restricts_slot)
+    , data_is_immutable(source.data_is_immutable.load())
+    , s3_settings_slot(source.s3_settings_slot)
+    , s3_settings(*s3_settings_slot)
+    , s3_capabilities_slot(source.s3_capabilities_slot)
+    , s3_capabilities(*s3_capabilities_slot)
+    , key_generator(source.key_generator)
+    , log(source.log)
+    , for_disk_s3(source.for_disk_s3)
+    , credentials_refresh_callback(source.credentials_refresh_callback)
+    , pinned_generation_dialect_slot(source.pinned_generation_dialect_slot)
+    , pinned_generation_dialect(*pinned_generation_dialect_slot)
+{
+}
+
+std::shared_ptr<IObjectStorage> S3ObjectStorage::withImmutableData() const
+{
+    auto storage = std::shared_ptr<S3ObjectStorage>(new S3ObjectStorage(*this));
+    storage->markDataImmutable();
+    return storage;
+}
+
+bool S3ObjectStorage::identityCacheAllowed() const
+{
+    if (data_is_immutable)
+        return true;
+
+    /// Lets the tests exercise the cache with the `s3` table function, which reads mutable objects.
+    fiu_do_on(FailPoints::object_storage_identity_cache_for_mutable_data, { return true; });
+
+    return false;
+}
+
 ObjectMetadata S3ObjectStorage::getObjectMetadata(const std::string & path, bool with_tags) const
 {
+    return getObjectMetadataImpl(path, with_tags, /*use_identity_cache=*/ true);
+}
+
+ObjectMetadata S3ObjectStorage::getObjectMetadataImpl(const std::string & path, bool with_tags, bool use_identity_cache) const
+{
+    /// When the caller only needs identity (size / etag / Last-Modified, not tags or user metadata) we
+    /// take a fast path: consult the identity cache to skip the HEAD on repeat opens. A miss issues a
+    /// plain HEAD. This is what removes the per-file metadata request on lake scans. The tags path is unchanged.
+    /// See ObjectStorageIdentityCache.
+    ///
+    /// The cache is owned by the global Context and sized from server settings. Low-level
+    /// object-storage code can run before a global context exists; a null pointer means "no cache"
+    /// and the request is issued uncached.
+    const bool identity_only = !with_tags;
+    /// Bucket and path alone collide when two endpoints reuse a bucket name.
+    const String identity_key = makeObjectStorageIdentityCacheKey(uri.endpoint, uri.bucket, path);
+    ObjectStorageIdentityCachePtr identity_cache;
+    if (identity_only && identityCacheAllowed())
+    {
+        if (auto global_context = Context::getGlobalContextInstance())
+            identity_cache = global_context->getObjectStorageIdentityCache();
+
+        /// A cached size is the right bound of a small-file prefetch and the file length for Parquet.
+        /// That is safe when the GET is pinned to the cached ETag. With `s3_validate_etag_on_read` off
+        /// (including `compatibility` before 26.7) nothing checks the ETag, so an external replace would
+        /// be read as the previous generation. Skip the hit and HEAD. The result is still stored, so a
+        /// later read that does check the ETag can hit.
+        ///
+        /// A read of a given version (`?versionId=`) never uses a hit. The key has no version, so a hit can
+        /// carry the size of another version, and `ReadBufferFromS3` sends no `If-Match` for a versioned GET,
+        /// so nothing would reject it: a larger version would be cut at the size of the cached one.
+        bool consult_identity_cache = use_identity_cache && uri.version_id.empty();
+        if (consult_identity_cache)
+        {
+            if (auto query_context = CurrentThread::tryGetQueryContext())
+            {
+                if (!query_context->getSettingsRef()[Setting::s3_validate_etag_on_read])
+                    consult_identity_cache = false;
+            }
+        }
+
+        if (consult_identity_cache && identity_cache)
+        {
+            /// Computed only for a lookup. `getCredentials` resolves an assumed role, and a different
+            /// secret must not reuse this entry. The STS test mock returns one access key for every session.
+            const UInt64 credential_hash = s3CredentialHash(*client.get());
+            if (auto cached = identity_cache->tryGet(identity_key, credential_hash))
+            {
+                ObjectMetadata result;
+                result.size_bytes = cached->size;
+                result.is_size_known = cached->is_size_known;
+                result.etag = cached->etag;
+                result.is_from_identity_cache = true;
+                if (cached->is_last_modified_known)
+                {
+                    result.last_modified = Poco::Timestamp::fromEpochTime(static_cast<std::time_t>(cached->last_modified));
+                    /// Real enough for `_time`, but not a freshness proof. The schema and count caches
+                    /// treat an older time as "unchanged" and would keep a replaced object's schema and row count.
+                    result.is_last_modified_fresh = false;
+                }
+                else
+                    result.is_last_modified_known = false;
+                return result;
+            }
+        }
+    }
+
+    /// Captured before the request. `setIfNotInvalidated` stores the result only if this key was not
+    /// invalidated since, the cache was not cleared, and no later fetch of the same key has stored, so a
+    /// write, copy, delete, drop, or an older observation cannot put a stale identity back.
+    ObjectStorageIdentityCache::Read identity_read;
+    if (identity_cache)
+        identity_read = identity_cache->beginFetch();
+
     auto settings_ptr = s3_settings.get();
+
+    auto fetch = [&](const S3::Client & c) -> S3::ObjectInfo
+    {
+        /// The user metadata comes with the same HEAD response, so it is returned with or without the identity
+        /// cache, as `tryGetObjectMetadataImpl` does. The tags cost another request and are fetched only on demand.
+        return S3::getObjectInfo(c, uri.bucket, path, /*version_id=*/ {}, /*with_metadata=*/ true, /*with_tags=*/ with_tags);
+    };
+
     S3::ObjectInfo object_info;
+    /// The client that signed the request which produced `object_info`. A concurrent credential refresh replaces
+    /// `client`, and the entry must carry the credentials that were used, not those of a later client.
+    auto signing_client = client.get();
     try
     {
-        object_info = S3::getObjectInfo(*client.get(), uri.bucket, path, /*version_id=*/ {}, /*with_metadata=*/ true, /*with_tags=*/ with_tags);
+        object_info = fetch(*signing_client);
     }
     catch (DB::Exception & e)
     {
+        /// The object is gone. An entry stored before it was deleted must not stay: a read that skips the
+        /// cache (`s3_validate_etag_on_read` off, or a revalidation after a hit) found it missing, and a
+        /// later hit would describe an object that does not exist.
+        ///
+        /// It goes through the global cache, not the pointer captured above: a request for tags does not
+        /// use the cache and has no pointer, and a reload can have replaced the cache during the request.
+        const auto invalidate_if_not_found = [&](const DB::Exception & exception)
+        {
+            const auto * s3_exception = dynamic_cast<const S3Exception *>(&exception);
+            if (s3_exception && S3::isNotFoundError(s3_exception->getS3ErrorCode()))
+                invalidateCachedIdentity(path);
+        };
+
+        /// Before the credentials refresh: the refresh calls a callback that can throw, and the failure of that
+        /// callback must not leave the identity of a missing object in the cache.
+        invalidate_if_not_found(e);
+
         bool updated = false;
         if (credentials_refresh_callback)
         {
@@ -994,7 +1337,17 @@ ObjectMetadata S3ObjectStorage::getObjectMetadata(const std::string & path, bool
             if (new_client)
             {
                 client.set(std::move(new_client));
-                object_info = S3::getObjectInfo(*client.get(), uri.bucket, path, /*version_id=*/ {}, /*with_metadata=*/ true, /*with_tags=*/ with_tags);
+                signing_client = client.get();
+                try
+                {
+                    object_info = fetch(*signing_client);
+                }
+                catch (const DB::Exception & retry_exception)
+                {
+                    /// The retry found the object missing: the first failure may have been the same 404.
+                    invalidate_if_not_found(retry_exception);
+                    throw;
+                }
                 updated = true;
             }
         }
@@ -1005,13 +1358,30 @@ ObjectMetadata S3ObjectStorage::getObjectMetadata(const std::string & path, bool
         }
     }
 
+    /// Simulates an S3-compatible store whose HEAD response has no ETag.
+    if (identity_only)
+        fiu_do_on(FailPoints::s3_head_omit_etag, { object_info.etag.clear(); });
+
     ObjectMetadata result;
     result.size_bytes = object_info.size;
     result.is_size_known = object_info.is_size_known;
     result.last_modified = Poco::Timestamp::fromEpochTime(object_info.last_modification_time);
     result.etag = object_info.etag;
+    result.etag_is_strong = !isWeakETag(result.etag);
     result.tags = std::move(object_info.tags);
     result.attributes = object_info.metadata;
+    /// Epoch 0 means the response had no Last-Modified. Keep it out of `_time` and the schema and count caches.
+    if (identity_only)
+        result.is_last_modified_known = object_info.last_modification_time != 0;
+
+    if (identity_cache)
+    {
+        /// The read that reached this point already holds the identity from before any overwrite that
+        /// happened while it was paused. Resuming must not store that identity.
+        FailPointInjection::pauseFailPoint(FailPoints::object_storage_identity_cache_pause_before_store);
+
+        storeObservedIdentity(*identity_cache, identity_key, result, s3CredentialHash(*signing_client), identity_read);
+    }
 
     return result;
 }
@@ -1055,7 +1425,12 @@ void S3ObjectStorage::copyObjectToAnotherObjectStorage( // NOLINT
                 [&, this]{ return readObject(object_from, read_settings_to_use);},
                 object_to_attributes,
                 write_settings.object_storage_copy_mode,
-                dest_s3->objectCreationClient(write_settings));
+                dest_s3->objectCreationClient(write_settings),
+                [dest_s3, dest_path = object_to.remote_path]()
+                {
+                    dest_s3->invalidateCachedIdentity(dest_path);
+                });
+            dest_s3->invalidateCachedIdentity(object_to.remote_path);
             return;
         }
         catch (S3Exception & exc)
@@ -1134,7 +1509,12 @@ void S3ObjectStorage::copyObject( // NOLINT
         [&, this]{ return readObject(object_from, read_settings_to_use);},
         object_to_attributes,
         write_settings.object_storage_copy_mode,
-        objectCreationClient(write_settings));
+        objectCreationClient(write_settings),
+        [this, dest_path = object_to.remote_path]()
+        {
+            invalidateCachedIdentity(dest_path);
+        });
+    invalidateCachedIdentity(object_to.remote_path);
 }
 
 void S3ObjectStorage::shutdown()
@@ -1345,6 +1725,11 @@ bool S3ObjectStorage::hasSingleAttemptClientForTest(uint64_t request_timeout_ms,
 {
     std::lock_guard lock(single_attempt_client_mutex);
     return single_attempt_clients.contains(std::make_tuple(request_timeout_ms, connect_timeout_cap_ms, false));
+}
+
+void S3ObjectStorage::invalidateCachedIdentity(const std::string & path) const
+{
+    invalidateObjectStorageIdentityCache(uri.endpoint, uri.bucket, path);
 }
 
 std::shared_ptr<const S3::Client> S3ObjectStorage::clientForRetryProfile(const ObjectStorageControlRequest & request) const

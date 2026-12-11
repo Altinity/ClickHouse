@@ -59,6 +59,7 @@ namespace Setting
 {
     extern const SettingsBool s3_check_objects_after_upload;
     extern const SettingsUInt64 s3_max_inflight_parts_for_one_file;
+    extern const SettingsUInt64 s3_max_single_operation_copy_size;
     extern const SettingsUInt64 s3_max_single_part_upload_size;
     extern const SettingsUInt64 s3_max_upload_part_size;
     extern const SettingsUInt64 s3_min_upload_part_size;
@@ -811,7 +812,10 @@ public:
         return *async_policy;
     }
 
-    std::unique_ptr<WriteBufferFromS3> getWriteBuffer(String file_name = "file", const WriteSettings & write_settings = {})
+    std::unique_ptr<WriteBufferFromS3> getWriteBuffer(
+        String file_name = "file",
+        const WriteSettings & write_settings = {},
+        WriteBufferFromS3::OnUploadComplete on_upload_complete = {})
     {
         S3::S3RequestSettings request_settings;
         request_settings.updateFromSettings(settings, /* if_changed */true, /* validate_settings */false);
@@ -829,7 +833,9 @@ public:
                     nullptr,
                     std::nullopt,
                     getAsyncPolicy().getScheduler(),
-                    write_settings);
+                    write_settings,
+                    nullptr,
+                    std::move(on_upload_complete));
     }
 
     void setInjectionModel(std::shared_ptr<MockS3::InjectionModel> injections_)
@@ -1067,6 +1073,152 @@ TEST_P(SyncAsync, ExceptionOnCreateMPU) {
 }
 
 
+/// `CompleteMultipartUpload` can commit the object and still report an error (a lost response).
+/// `finalize` must run the upload callback before propagating that error, so the identity cache
+/// does not keep the previous ETag. A part-upload failure never sends the completing request and
+/// must not run the callback.
+TEST_P(SyncAsync, ExceptionOnCompleteMPURunsUploadCallback) {
+    setInjectionModel(std::make_shared<MockS3::CompleteMPUFailIngection>());
+
+    getSettings()[Setting::s3_max_single_part_upload_size] = 0; // no single part
+    getSettings()[Setting::s3_min_upload_part_size] = 1; // small parts are ok
+
+    size_t callbacks = 0;
+    EXPECT_THROW({
+        try {
+            auto buffer = getWriteBuffer("exception_on_complete_mpu_callback", {}, [&]() { ++callbacks; });
+            buffer->write('A');
+
+            getAsyncPolicy().setAutoExecute(true);
+            buffer->finalize();
+        }
+        catch(const DB::Exception & e)
+        {
+            ASSERT_EQ(ErrorCodes::S3_ERROR, e.code());
+            EXPECT_THAT(e.what(), testing::HasSubstr("CompleteMPUFailIngection"));
+            throw;
+        }
+      }, DB::S3Exception);
+    EXPECT_EQ(callbacks, 1u);
+}
+
+/// With `max_inflight_parts_for_one_file` of 1, `TaskTracker::add` waits for the single-part upload and rethrows
+/// its failure from `preFinalize`, before `finalize` reaches its own handler. `PutObject` can commit the object
+/// and still report an error, so `preFinalize` must run the upload callback too, once, before it propagates.
+TEST_P(SyncAsync, ExceptionOnPutWithOneInflightPartRunsUploadCallback) {
+    setInjectionModel(std::make_shared<MockS3::PutObjectFailIngection>());
+
+    getSettings()[Setting::s3_max_inflight_parts_for_one_file] = 1;
+
+    size_t callbacks_in_finalize = 0;
+    EXPECT_THROW({
+        try {
+            auto buffer = getWriteBuffer("exception_on_put_one_inflight_finalize", {}, [&]() { ++callbacks_in_finalize; });
+            buffer->write('A');
+
+            getAsyncPolicy().setAutoExecute(true);
+            buffer->finalize();
+        }
+        catch(const DB::Exception & e)
+        {
+            ASSERT_EQ(ErrorCodes::S3_ERROR, e.code());
+            EXPECT_THAT(e.what(), testing::HasSubstr("PutObjectFailIngection"));
+            throw;
+        }
+      }, DB::S3Exception);
+    EXPECT_EQ(callbacks_in_finalize, 1u);
+
+    /// The buffer outlives the `try`, so the count is read while it is alive: its destructor and `cancel` also run the
+    /// callback, and would hide a `preFinalize` that does not.
+    size_t callbacks_in_prefinalize = 0;
+    auto buffer = getWriteBuffer("exception_on_put_one_inflight_prefinalize", {}, [&]() { ++callbacks_in_prefinalize; });
+    buffer->write('A');
+    getAsyncPolicy().setAutoExecute(true);
+    EXPECT_THROW({
+        try {
+            buffer->preFinalize();
+        }
+        catch(const DB::Exception & e)
+        {
+            EXPECT_EQ(callbacks_in_prefinalize, 1u) << "`preFinalize` must run the callback before it propagates";
+            ASSERT_EQ(ErrorCodes::S3_ERROR, e.code());
+            EXPECT_THAT(e.what(), testing::HasSubstr("PutObjectFailIngection"));
+            throw;
+        }
+      }, DB::S3Exception);
+
+    /// Destroying the buffer must not run the callback a second time.
+    buffer.reset();
+    EXPECT_EQ(callbacks_in_prefinalize, 1u);
+}
+
+/// A part-upload failure surfaced by `preFinalize` never sent the completing request: the visible object is
+/// unchanged and the cached identity must stay.
+TEST_P(SyncAsync, ExceptionOnUploadPartWithOneInflightPartSkipsUploadCallback) {
+    setInjectionModel(std::make_shared<MockS3::UploadPartFailIngection>());
+
+    getSettings()[Setting::s3_max_inflight_parts_for_one_file] = 1;
+    getSettings()[Setting::s3_max_single_part_upload_size] = 0; // no single part
+    getSettings()[Setting::s3_min_upload_part_size] = 1; // small parts are ok
+
+    size_t callbacks = 0;
+    EXPECT_THROW({
+        try {
+            auto buffer = getWriteBuffer("exception_on_upload_part_one_inflight", {}, [&]() { ++callbacks; });
+            buffer->write('A');
+
+            getAsyncPolicy().setAutoExecute(true);
+            buffer->finalize();
+        }
+        catch(const DB::Exception & e)
+        {
+            ASSERT_EQ(ErrorCodes::S3_ERROR, e.code());
+            EXPECT_THAT(e.what(), testing::HasSubstr("UploadPartFailIngection"));
+            throw;
+        }
+      }, DB::S3Exception);
+    EXPECT_EQ(callbacks, 0u);
+}
+
+/// `preFinalize` can start `PutObject` (or schedule `CompleteMultipartUpload`) before the buffer is cancelled.
+/// `cancel` waits for that request, so the object may have been replaced and the upload callback must run.
+TEST_P(SyncAsync, CancelAfterPreFinalizeSinglePartRunsUploadCallback) {
+    size_t callbacks = 0;
+    auto buffer = getWriteBuffer("cancel_after_prefinalize_single_part", {}, [&]() { ++callbacks; });
+    buffer->write('A');
+
+    getAsyncPolicy().setAutoExecute(true);
+    buffer->preFinalize();
+    buffer->cancel();
+
+    EXPECT_EQ(callbacks, 1u);
+}
+
+TEST_P(SyncAsync, CancelAfterPreFinalizeMultipartRunsUploadCallback) {
+    getSettings()[Setting::s3_max_single_part_upload_size] = 0; // no single part
+    getSettings()[Setting::s3_min_upload_part_size] = 1; // small parts are ok
+
+    size_t callbacks = 0;
+    auto buffer = getWriteBuffer("cancel_after_prefinalize_multipart", {}, [&]() { ++callbacks; });
+    buffer->write('A');
+
+    getAsyncPolicy().setAutoExecute(true);
+    buffer->preFinalize();
+    buffer->cancel();
+
+    EXPECT_EQ(callbacks, 1u);
+}
+
+/// No object-creating request was sent, so the visible object is unchanged and the cached identity must stay.
+TEST_P(SyncAsync, CancelBeforeAnyRequestSkipsUploadCallback) {
+    size_t callbacks = 0;
+    auto buffer = getWriteBuffer("cancel_before_any_request", {}, [&]() { ++callbacks; });
+    buffer->write('A');
+    buffer->cancel();
+
+    EXPECT_EQ(callbacks, 0u);
+}
+
 TEST_P(SyncAsync, ExceptionOnCompleteMPU) {
     setInjectionModel(std::make_shared<MockS3::CompleteMPUFailIngection>());
 
@@ -1159,6 +1311,162 @@ TEST_F(WBS3Test, CopyDataToS3FileRetriesInvalidPart) {
 
     auto & bStore = client->store->GetBucketStore(bucket);
     EXPECT_EQ(bStore.objects["copy_data_invalid_part_retry"].size(), payload.size());
+}
+
+/// `CompleteMultipartUpload` can commit the object and still report an error. `copyDataToS3File` must
+/// run the failure callback before propagating that error, so a backup copy drops the cached identity.
+/// An `UploadPart` failure never sends the completing request and must not run the callback.
+TEST_F(WBS3Test, CopyDataToS3FileRunsCallbackWhenCompleteFails)
+{
+    setInjectionModel(std::make_shared<MockS3::CompleteMPUFailIngection>());
+
+    getSettings()[Setting::s3_max_single_part_upload_size] = 0;
+    getSettings()[Setting::s3_min_upload_part_size] = 1;
+    getSettings()[Setting::s3_check_objects_after_upload] = false;
+
+    S3::S3RequestSettings request_settings;
+    request_settings.updateFromSettings(settings, /* if_changed */ true, /* validate_settings */ false);
+
+    const String payload = "copy_complete_fail_payload";
+    auto create_read_buffer = [&]() -> std::unique_ptr<SeekableReadBuffer>
+    {
+        return std::make_unique<ReadBufferFromOwnString>(payload);
+    };
+
+    size_t callbacks = 0;
+    EXPECT_THROW({
+        try
+        {
+            copyDataToS3File(
+                create_read_buffer,
+                /* offset= */ 0,
+                /* size= */ payload.size(),
+                client,
+                bucket,
+                "copy_data_complete_fail_callback",
+                request_settings,
+                /* blob_storage_log= */ nullptr,
+                /* schedule= */ {},
+                /* object_metadata= */ std::nullopt,
+                [&]() { ++callbacks; });
+        }
+        catch (const DB::Exception & e)
+        {
+            ASSERT_EQ(ErrorCodes::S3_ERROR, e.code());
+            EXPECT_THAT(e.what(), testing::HasSubstr("CompleteMPUFailIngection"));
+            throw;
+        }
+    }, DB::S3Exception);
+    EXPECT_EQ(callbacks, 1u);
+}
+
+TEST_F(WBS3Test, CopyDataToS3FileSkipsCallbackWhenPartUploadFails)
+{
+    setInjectionModel(std::make_shared<MockS3::UploadPartFailIngection>());
+
+    getSettings()[Setting::s3_max_single_part_upload_size] = 0;
+    getSettings()[Setting::s3_min_upload_part_size] = 1;
+    getSettings()[Setting::s3_check_objects_after_upload] = false;
+
+    S3::S3RequestSettings request_settings;
+    request_settings.updateFromSettings(settings, /* if_changed */ true, /* validate_settings */ false);
+
+    const String payload = "copy_part_fail_payload";
+    auto create_read_buffer = [&]() -> std::unique_ptr<SeekableReadBuffer>
+    {
+        return std::make_unique<ReadBufferFromOwnString>(payload);
+    };
+
+    size_t callbacks = 0;
+    EXPECT_THROW({
+        try
+        {
+            copyDataToS3File(
+                create_read_buffer,
+                /* offset= */ 0,
+                /* size= */ payload.size(),
+                client,
+                bucket,
+                "copy_data_part_fail_callback",
+                request_settings,
+                /* blob_storage_log= */ nullptr,
+                /* schedule= */ {},
+                /* object_metadata= */ std::nullopt,
+                [&]() { ++callbacks; });
+        }
+        catch (const DB::Exception & e)
+        {
+            ASSERT_EQ(ErrorCodes::S3_ERROR, e.code());
+            EXPECT_THAT(e.what(), testing::HasSubstr("UploadPartFailIngection"));
+            throw;
+        }
+    }, DB::S3Exception);
+    EXPECT_EQ(callbacks, 0u);
+}
+
+namespace
+{
+/// `CreateMultipartUpload` of the source client is denied, and so is its `HeadObject`, which is the check after the upload.
+struct CopyDeniedAndHeadFailingInjection : MockS3::InjectionModel
+{
+    std::optional<Aws::S3::Model::CreateMultipartUploadOutcome> call(
+        const Aws::S3::Model::CreateMultipartUploadRequest & /*request*/) override
+    {
+        return Aws::Client::AWSError<Aws::S3::S3Errors>(Aws::S3::S3Errors::ACCESS_DENIED, "AccessDenied", "access denied", false);
+    }
+
+    std::optional<Aws::S3::Model::HeadObjectOutcome> call(const Aws::S3::Model::HeadObjectRequest & /*request*/) override
+    {
+        return Aws::Client::AWSError<Aws::Client::CoreErrors>(
+            Aws::Client::CoreErrors::VALIDATION, "FailInjection", "HeadObjectFailIngection", false);
+    }
+};
+}
+
+/// The multipart native copy is denied before `CompleteMultipartUpload`, so the read-write fallback overwrites the
+/// destination. The check after the upload then fails with the source client. The destination has been replaced, so the
+/// failure callback must run. A single-operation copy has sent `CopyObject` by then and is not affected.
+TEST_F(WBS3Test, CopyS3FileRunsCallbackWhenCheckAfterFallbackFails)
+{
+    const String payload = "copy_fallback_check_fail_payload";
+    client->store->GetBucketStore(bucket).PutObject("src", payload);
+    client->store->GetBucketStore(bucket).PutObject("dst", "previous");
+    client->setInjectionModel(std::make_shared<CopyDeniedAndHeadFailingInjection>());
+    auto dest_client = std::make_shared<MockS3::Client>(client->store);
+
+    getSettings()[Setting::s3_check_objects_after_upload] = true;
+    getSettings()[Setting::s3_max_single_operation_copy_size] = 0;
+    S3::S3RequestSettings request_settings;
+    request_settings.updateFromSettings(settings, /* if_changed */ true, /* validate_settings */ false);
+
+    auto create_read_buffer = [&]() -> std::unique_ptr<SeekableReadBuffer>
+    {
+        return std::make_unique<ReadBufferFromOwnString>(payload);
+    };
+
+    size_t callbacks = 0;
+    EXPECT_THROW(
+        copyS3File(
+            client,
+            bucket,
+            "src",
+            payload.size(),
+            dest_client,
+            bucket,
+            "dst",
+            request_settings,
+            ReadSettings{},
+            /* blob_storage_log= */ nullptr,
+            /* schedule= */ {},
+            create_read_buffer,
+            /* object_metadata= */ std::nullopt,
+            ObjectStorageCopyMode::Default,
+            /* object_creation_client= */ nullptr,
+            [&]() { ++callbacks; }),
+        DB::S3Exception);
+
+    EXPECT_EQ(client->store->GetBucketStore(bucket).objects["dst"], payload);
+    EXPECT_EQ(callbacks, 1u);
 }
 
 /// copyS3File routing between whole-object CopyObject and ranged UploadPartCopy. A small copy would take

@@ -15,6 +15,7 @@
 #include <IO/SharedThreadPools.h>
 #include <IO/S3Defines.h>
 #include <Interpreters/Context.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/ObjectStorageIdentityCache.h>
 #include <Interpreters/ProcessList.h>
 #include <Storages/MarkCache.h>
 #include <Storages/MergeTree/MergeTreeBackgroundExecutor.h>
@@ -611,6 +612,9 @@ This setting can be modified at runtime and will take effect immediately.
 )", 0) \
     DECLARE(Double, mark_cache_size_ratio, DEFAULT_MARK_CACHE_SIZE_RATIO, R"(The size of the protected queue (in case of SLRU policy) in the mark cache relative to the cache's total size.)", 0) \
     DECLARE(Double, mark_cache_prewarm_ratio, 0.95, R"(The ratio of total size of mark cache to fill during prewarm.)", 0) \
+    DECLARE(String, object_storage_identity_cache_policy, "SLRU", R"(Object-storage identity cache policy name (SLRU or LRU).)", 0) \
+    DECLARE(UInt64, object_storage_identity_cache_size, 67108864, R"(Maximum size of the object-storage identity cache in bytes. This cache stores per-object size, ETag and Last-Modified so that opening an object does not require a fresh HEAD on every read. Only data lake tables and table functions on S3 (for example `Iceberg`, also with `disk = '...'`) use it, as their files are never overwritten in place; the `s3` table function, the `S3` table engine and the other uses of a disk, such as a `MergeTree` table, do not. Set to 0 to disable. A reload (`SYSTEM RELOAD CONFIG`) with a non-zero size creates the cache when startup left it disabled, so a restart is not required to turn it on.)", 0) \
+    DECLARE(Double, object_storage_identity_cache_size_ratio, 0.5, R"(The size of the protected queue (in case of SLRU policy) in the object-storage identity cache relative to the cache's total size.)", 0) \
     DECLARE(String, unique_key_index_cache_policy, "SLRU", R"(UNIQUE KEY index cache policy name (SLRU or LRU).)", 0) \
     DECLARE(UInt64, unique_key_index_cache_size_bytes, 1_GiB, R"(Maximum size (bytes) of the in-process cache for UNIQUE KEY index (SST) blocks. Set to 0 to disable the cache.)", 0) \
     DECLARE(Double, unique_key_index_cache_size_ratio, 0.5, R"(The size of the protected queue (in case of SLRU policy) in the UNIQUE KEY index cache relative to the cache's total size.)", 0) \
@@ -3749,6 +3753,12 @@ ChangeableSettingsMap collectChangeableServerSettings(ContextPtr context)
             {"parquet_metadata_cache_size",
              {std::to_string(parquet_metadata_cache->maxSizeInBytes()), ChangeableWithoutRestart::Yes}});
 #endif
+    /// A disabled cache is not created, and a reload with a non-zero size creates it, so the setting is
+    /// changeable without restart also while the cache does not exist.
+    const auto identity_cache = context->getObjectStorageIdentityCache();
+    changeable_settings.insert(
+        {"object_storage_identity_cache_size",
+         {std::to_string(identity_cache ? identity_cache->maxSizeInBytes() : 0), ChangeableWithoutRestart::Yes}});
     if (const auto puffin_files_cache = context->tryGetPuffinFilesCache())
         changeable_settings.insert(
             {"puffin_files_cache_size",

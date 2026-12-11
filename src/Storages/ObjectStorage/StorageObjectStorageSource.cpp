@@ -156,6 +156,25 @@ namespace
         return QueryConditionCache::makeFilePartName(identifier, metadata->etag);
     }
 
+    /// The bound of a column that holds one value in a file is a `Field` of the type of the file, while the
+    /// column has the type of the current schema. The `Field` does not know the type of the file, so the bound
+    /// stands for the value of the column only when the conversion to the column type keeps the kind of the
+    /// `Field` (for example int -> long). A conversion that changes the kind (days of a date -> ticks of a
+    /// timestamp, a number -> a string) would give a wrong value, and a column of a type that the bound cannot
+    /// be converted to (for example a struct) would be built from a `Field` of another kind, which fails with
+    /// `BAD_GET`. In these cases the bound is not used, and the column is read from the file, where the schema
+    /// evolution converts the values or rejects the change.
+    std::optional<Field> tryGetConstantFromBound(const Field & bound, const IDataType & column_type)
+    {
+        if (bound.isNull())
+            return bound;
+
+        Field converted = tryConvertFieldToType(bound, column_type);
+        if (converted.isNull() || converted.getType() != bound.getType())
+            return std::nullopt;
+        return converted;
+    }
+
     std::optional<Map> tryGetHeadersFromReadBuffer(const ReadBuffer * read_buffer)
     {
         const auto * metadata_provider = dynamic_cast<const IReadBufferMetadataProvider *>(read_buffer);
@@ -268,6 +287,22 @@ static void logIcebergFileStats(const ObjectInfoPtr & object_info, const LoggerP
 #else
     UNUSED(object_info);
     UNUSED(log);
+#endif
+}
+
+/// Whether a Parquet read of this object can take the footer from the Parquet metadata cache. Only such a read can
+/// avoid every GET, and a read with a GET is checked by `If-Match`. The key holds the ETag of the identity that the
+/// read would use, so a footer cached for another generation of the object does not count.
+static bool parquetFooterMayComeFromMetadataCache([[maybe_unused]] const ObjectInfo & object_info, [[maybe_unused]] const ContextPtr & context)
+{
+#if USE_PARQUET
+    const auto cache = context->tryGetParquetMetadataCache();
+    const auto metadata = object_info.getObjectMetadata();
+    if (!cache || !metadata)
+        return false;
+    return cache->contains(ParquetMetadataCache::createKey(object_info.getPath(), metadata->etag));
+#else
+    return false;
 #endif
 }
 
@@ -1037,11 +1072,19 @@ Chunk StorageObjectStorageSource::generate()
 
         /// Do not cache filtered cardinality: filter DAG, PREWHERE, and row policies all
         /// reduce rows seen by generate(), while the cache key is file identity only.
+        /// The count is stored under the time of the store, and the lookup treats it as valid for every object not
+        /// modified since. A count of an object whose identity came from the identity cache may be of a version
+        /// replaced before that time, so it is stored only when the modification time was confirmed by the store,
+        /// the same condition as the lookup in `createReader`.
         if (reader.getInputFormat() && read_context->getSettingsRef()[Setting::use_cache_for_count_from_files]
             && format_filter_info && !format_filter_info->hasFilter()
             && canUseCountFromFilesCache(reader.getObjectInfo())
             && !reader.getObjectInfo()->rows_to_read)
-            addNumRowsToCache(reader.getObjectInfo(), total_rows_in_file);
+        {
+            const auto metadata = reader.getObjectInfo()->getObjectMetadata();
+            if (metadata && metadata->lastModifiedConfirmsUnchanged())
+                addNumRowsToCache(reader.getObjectInfo(), total_rows_in_file);
+        }
         total_rows_in_file = 0;
 
         chassert(reader_future.valid());
@@ -1141,6 +1184,21 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
 
         if (object_info->getPath().empty())
             return {};
+        /// An entry of an archive describes the archive in `_etag` and `_time`, and its bytes come from the archive
+        /// reader, which reads the archive object that the iterator has just listed or confirmed with a HEAD. Take the
+        /// metadata of that object. A lookup of the archive path in the identity cache could return a hit with
+        /// the ETag of the previous archive, and nothing in this read would reject it: no GET is pinned to it.
+        /// A read of the tags does not use the identity cache, so it fetches its own metadata below.
+        if (!object_info->getObjectMetadata()
+            && !read_from_format_info.requested_virtual_columns.contains("_tags"))
+        {
+            if (const auto * object_in_archive = dynamic_cast<const ArchiveIterator::ObjectInfoInArchive *>(object_info.get()))
+            {
+                if (const auto archive_metadata = object_in_archive->archive_object->getObjectMetadata())
+                    object_info->setObjectMetadata(*archive_metadata);
+            }
+        }
+
         if (!object_info->getObjectMetadata())
         {
             bool with_tags = read_from_format_info.requested_virtual_columns.contains("_tags");
@@ -1164,19 +1222,68 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
             }
         }
 
-        if (query_settings.skip_empty_files && object_info->getObjectMetadata()->size_bytes == 0
+        /// The cached size is the previous object's. Re-HEAD before treating it as empty, or a
+        /// replaced object is skipped and never read. `s3_skip_empty_files` defaults to true.
+        ///
+        /// `One` never reads the object, so no GET follows and `If-Match` never checks a hit. Its row
+        /// describes the object by the virtual columns `_size`, `_etag` and `_time`, and a deleted object
+        /// must fail as it does without the cache instead of giving a row. The HEAD has to come before
+        /// the empty-file check too: a replaced object that is now empty must be skipped, not counted.
+        const auto cached_metadata = object_info->getObjectMetadata();
+        const bool format_does_not_read_file
+            = Poco::toLower(object_info->getFileFormat().value_or(configuration->getFormat())) == "one";
+        if (cached_metadata
+            && cached_metadata->is_from_identity_cache
+            && (format_does_not_read_file
+                || (query_settings.skip_empty_files
+                    && cached_metadata->is_size_known
+                    && cached_metadata->size_bytes == 0)))
+            revalidateIdentityCachedObjectMetadata(*object_info, object_storage);
+
+        if (query_settings.skip_empty_files && object_info->getObjectMetadata()
+            && object_info->getObjectMetadata()->size_bytes == 0
             && object_info->getObjectMetadata()->is_size_known)
             continue;
 
+        bool skip_object = false;
         if (query_condition_cache && !object_info->file_bucket_info)
         {
-            const auto query_condition_cache_key = makeQueryConditionCacheKey(*object_info, configuration->isDataLakeConfiguration());
-            std::optional<QueryConditionCache::MatchingMarks> matching_marks;
-            if (query_condition_cache_key)
-                matching_marks = query_condition_cache->read(
-                    storage_id.uuid, *query_condition_cache_key, *format_filter_info->condition_hash);
-            if (matching_marks.has_value())
+            /// The key contains the ETag, and an identity-cache hit still has the previous one. A hit
+            /// then describes the previous object: dropping the file would skip a replaced object, and
+            /// keeping only some row groups would apply the previous object's row-group selection to the
+            /// replaced one once a later step re-reads the ETag. Confirm it with a HEAD before using any
+            /// hit, then look the marks up again under the confirmed ETag.
+            /// Data-lake keys do not contain the ETag. One confirmation is enough: the HEAD clears
+            /// `is_from_identity_cache`.
+            for (size_t attempt = 0; attempt < 2; ++attempt)
             {
+                const auto query_condition_cache_key = makeQueryConditionCacheKey(*object_info, configuration->isDataLakeConfiguration());
+                std::optional<QueryConditionCache::MatchingMarks> matching_marks;
+                if (query_condition_cache_key)
+                    matching_marks = query_condition_cache->read(
+                        storage_id.uuid, *query_condition_cache_key, *format_filter_info->condition_hash);
+                if (!matching_marks.has_value())
+                    break;
+
+                const auto metadata_now = object_info->getObjectMetadata();
+                if (attempt == 0 && metadata_now && metadata_now->is_from_identity_cache
+                    && !configuration->isDataLakeConfiguration())
+                {
+                    revalidateIdentityCachedObjectMetadata(*object_info, object_storage);
+
+                    /// The empty-file check above already ran, against the previous size. A replaced
+                    /// object can be empty, and reading it throws for formats such as Parquet.
+                    /// `s3_skip_empty_files` defaults to true.
+                    const auto refreshed = object_info->getObjectMetadata();
+                    if (query_settings.skip_empty_files && refreshed
+                        && refreshed->is_size_known && refreshed->size_bytes == 0)
+                    {
+                        skip_object = true;
+                        break;
+                    }
+                    continue;
+                }
+
                 const auto & marks = *matching_marks;
                 size_t total_row_groups = marks.size();
                 std::vector<size_t> matching_row_groups;
@@ -1192,20 +1299,28 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
                     format_filter_info->filter_actions_dag->dumpNames(),
                     object_info->getFileName());
 
-                if (matching_row_groups.empty())
-                    continue;
-
-                auto file_bucket_info = FormatFactory::instance().getFileBucketInfo(
-                    object_info->getFileFormat().value_or(configuration->getFormat()));
-                if (file_bucket_info)
+                bool drops_object = matching_row_groups.empty();
+                FileBucketInfoPtr filtered;
+                if (!drops_object)
                 {
-                    auto filtered = file_bucket_info->filterByMatchingRowGroups(matching_row_groups);
-                    if (!filtered)
-                        continue;
-                    object_info->file_bucket_info = std::move(filtered);
+                    auto file_bucket_info = FormatFactory::instance().getFileBucketInfo(
+                        object_info->getFileFormat().value_or(configuration->getFormat()));
+                    if (file_bucket_info)
+                    {
+                        filtered = file_bucket_info->filterByMatchingRowGroups(matching_row_groups);
+                        if (!filtered)
+                            drops_object = true;
+                    }
                 }
+
+                skip_object = drops_object;
+                if (filtered)
+                    object_info->file_bucket_info = std::move(filtered);
+                break;
             }
         }
+        if (skip_object)
+            continue;
         break;
     }
 
@@ -1238,9 +1353,10 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
         {
             const auto metadata = object_info->getObjectMetadata();
             /// An unknown modification time (e.g. a web object without a `Last-Modified` header) must not be
-            /// reported as the epoch, otherwise the stale cached row count would always look valid. Reporting
-            /// it as unavailable makes the count cache re-read the file instead.
-            if (!metadata || !metadata->is_last_modified_known)
+            /// reported as the epoch, otherwise the stale cached row count would always look valid. A time
+            /// reused from the identity cache is also not proof the object is unchanged. Reporting either
+            /// as unavailable makes the count cache re-read the file instead.
+            if (!metadata || !metadata->lastModifiedConfirmsUnchanged())
                 return std::nullopt;
             return std::optional<time_t>(metadata->last_modified.epochTime());
         };
@@ -1304,14 +1420,27 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
                     if (i_column == requested_columns_list.end())
                         continue;
 
+                    /// isPoint() method checks before that left==right
+                    std::optional<Field> constant_value;
                     if (column.second.hyperrectangle.value().isPoint() &&
                         (!column.second.nulls_count.has_value() || column.second.nulls_count.value() <= 0))
                     {
-                        /// isPoint() method checks before that left==right
+                        constant_value = tryGetConstantFromBound(
+                            column.second.hyperrectangle.value().left, *i_column->second.second.type);
+
+                        if (!constant_value.has_value())
+                            LOG_DEBUG(log, "In file {} the bound of column '{}' can't be used as a constant of type '{}', reading the column from the file",
+                                object_info->getPath(),
+                                column_name,
+                                i_column->second.second.type);
+                    }
+
+                    if (constant_value.has_value())
+                    {
                         constant_columns_with_values[i_column->second.first] =
                             ConstColumnWithValue{
                                 i_column->second.second,
-                                column.second.hyperrectangle.value().left
+                                constant_value.value()
                             };
                         constant_columns.insert(column_name);
 
@@ -1319,7 +1448,7 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
                             object_info->getPath(),
                             column_name,
                             i_column->second.second.type,
-                            column.second.hyperrectangle.value().left.dump());
+                            constant_value->dump());
                     }
                     else if (column.second.rows_count.has_value() && column.second.nulls_count.has_value()
                             && column.second.rows_count.value() == column.second.nulls_count.value()
@@ -1416,6 +1545,9 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
 
     std::optional<size_t> num_rows_from_cache = can_use_count_cache ? try_get_num_rows_from_cache() : std::nullopt;
 
+    /// Set when the HEAD that `createReadBuffer` sent for a hit of the identity cache found the object empty.
+    bool object_emptied_by_revalidation = false;
+
     if (num_rows_from_cache)
     {
         /// We should not return single chunk with all number of rows,
@@ -1443,6 +1575,7 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
         if (input_format_does_not_read_file)
         {
             /// `One` produces a single row per object without consuming the underlying `ReadBuffer`.
+            /// A hit of the identity cache was already confirmed by the HEAD before the empty-file check.
             read_buf = std::make_unique<EmptyReadBuffer>();
             compression_method = CompressionMethod::None;
         }
@@ -1457,14 +1590,65 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
         {
             ProfileEvents::increment(ProfileEvents::ObjectStorageReadObjects);
             compression_method = chooseCompressionMethod(object_info->getFileName(), configuration->compression_method);
+            /// A Parquet read that finds its footer in the parquet metadata cache does not GET it. Nothing
+            /// else GETs either when the row group pruning drops every row group, or when the query needs
+            /// no column of the file (a `count()`, or only columns that the file lacks). `If-Match` then
+            /// never rejects a replaced object, and the read returns the previous object's data. Re-HEAD
+            /// before the ETag of an identity-cache hit keys the parquet metadata cache. Whether the read
+            /// would GET depends on the file content, so the HEAD is not limited to a footer-only count.
+            ///
+            /// The HEAD is only needed when the footer is in the cache: a miss reads it with a GET, which
+            /// `If-Match` checks. The data files of a data lake are never overwritten in place, so the
+            /// footer of a path cannot go stale, and a scan of them keeps the saving of the identity cache.
+            ///
+            /// The second pass of lazy materialization (`rows_to_read` is set) never refreshes the metadata:
+            /// the row numbers come from the generation that the main pass read, which is the one in the
+            /// metadata. A refresh would pin the read to the generation of the HEAD, and a footer that the
+            /// main pass has put in the cache since then would make the gate true. An object replaced in
+            /// between would then be read with the row numbers of the previous one. The unrefreshed ETag
+            /// keeps the GET pinned to the main pass generation, so a replaced object fails the read.
+            ///
+            /// The cache lookup is the last condition: a read whose metadata is not from the identity cache (every read
+            /// of a non-lake user) has nothing to revalidate and must not take the global context and cache locks.
+            const bool identity_hit_before_read_buffer
+                = object_info->getObjectMetadata() && object_info->getObjectMetadata()->is_from_identity_cache;
+            const bool revalidate_identity_for_parquet_metadata_cache =
+                identity_hit_before_read_buffer
+                && context_->getSettingsRef()[Setting::use_parquet_metadata_cache]
+                && Poco::toLower(format_name) == "parquet"
+                && !configuration->dataFilesAreImmutable()
+                && !object_info->rows_to_read
+                && parquetFooterMayComeFromMetadataCache(*object_info, context_);
+            const String lower_format_name = Poco::toLower(format_name);
+            const bool format_rejects_short_files
+                = lower_format_name == "parquet" || lower_format_name == "orc" || lower_format_name == "arrow";
             ReadSettings read_settings = context_->getReadSettings();
             /// A from-start read-ahead is wasted on a reader that seeks straight to a footer at the
             /// tail, but it is exactly what a reader that cannot seek consumes.
             read_settings.remote_fs_settings.random_access
                 = FormatFactory::instance().checkIfFormatIsRandomAccessInput(format_name, context_, format_settings);
             read_buf = createReadBuffer(
-                object_info->relative_path_with_metadata, object_info->getResolvedStorage(object_storage), context_, log,
-                read_settings, !headers_requested);
+                object_info->relative_path_with_metadata,
+                object_info->getResolvedStorage(object_storage),
+                context_,
+                log,
+                read_settings,
+                /*allow_page_cache=*/ !headers_requested,
+                /*pin_to_metadata_etag=*/ false,
+                revalidate_identity_for_parquet_metadata_cache,
+                /*revalidate_short_identity_hit=*/ format_rejects_short_files,
+                /*object_is_immutable=*/ configuration->dataFilesAreImmutable());
+
+            /// `createReadBuffer` confirms a hit with a HEAD in cases that the empty-file check before the loop
+            /// does not know about (a content cache, a tiny size). An object that was replaced by an empty one
+            /// is skipped, as it is when the empty-file check sees it. Formats such as Parquet reject an empty
+            /// file, and a file that `s3_skip_empty_files` skips must not fail the query.
+            if (identity_hit_before_read_buffer && query_settings.skip_empty_files)
+            {
+                const auto revalidated = object_info->getObjectMetadata();
+                object_emptied_by_revalidation
+                    = revalidated && revalidated->is_size_known && revalidated->size_bytes == 0;
+            }
         }
 
         Block initial_header = read_from_format_info.format_header;
@@ -1665,56 +1849,74 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
         logIcebergFileStats(object_info, log);
 
         InputFormatPtr input_format;
-        if (context_->getSettingsRef()[Setting::use_parquet_metadata_cache]
-            && (Poco::toLower(format_name) == "parquet")
-            && object_info->getObjectMetadata()->isEtagUsableAsCacheKey())
+        if (object_emptied_by_revalidation)
         {
-            std::optional<RelativePathWithMetadata> object_with_metadata = object_info->relative_path_with_metadata;
-            if (object_info->isArchive())
-                object_with_metadata->relative_path = object_info->getPath();
-            input_format = FormatFactory::instance().getInputWithMetadata(
+            /// No rows, and no input format: it would read the empty object. Like the count-from-cache source
+            /// above, it is not a `source` to cancel or to take the read progress from.
+            builder.init(Pipe(std::make_shared<ConstChunkGenerator>(
+                std::make_shared<const Block>(initial_header.cloneEmpty()), 0, max_block_size)));
+        }
+        else
+        {
+            /// A hit of the identity cache that was not confirmed by a HEAD must not take part in the parquet
+            /// metadata cache, neither to read nor to fill it. The gate before `createReadBuffer` looked at the cache
+            /// earlier: another read can put the footer of this ETag there after that, and an object replaced in the
+            /// meantime would then be answered from the footer with no GET. The read has its own GET, pinned to the
+            /// ETag, and reads the footer itself. The data files of a data lake are not overwritten in place.
+            const bool identity_confirmed_or_immutable
+                = !object_info->getObjectMetadata()->is_from_identity_cache || configuration->dataFilesAreImmutable();
+            if (context_->getSettingsRef()[Setting::use_parquet_metadata_cache]
+                && (Poco::toLower(format_name) == "parquet")
+                && object_info->getObjectMetadata()->isEtagUsableAsCacheKey()
+                && identity_confirmed_or_immutable)
+            {
+                std::optional<RelativePathWithMetadata> object_with_metadata = object_info->relative_path_with_metadata;
+                if (object_info->isArchive())
+                    object_with_metadata->relative_path = object_info->getPath();
+                input_format = FormatFactory::instance().getInputWithMetadata(
+                    format_name,
+                    *read_buf,
+                    initial_header,
+                    context_,
+                    max_block_size,
+                    object_with_metadata,
+                    format_settings,
+                    parser_shared_resources,
+                    filter_info,
+                    true /* is_remote_fs */,
+                    compression_method,
+                    effective_need_only_count,
+                    std::nullopt /*min_block_size_bytes*/,
+                    std::nullopt /*min_block_size_rows*/,
+                    std::nullopt /*max_block_size_bytes*/);
+            }
+            else
+            {
+                input_format = FormatFactory::instance().getInput(
                 format_name,
                 *read_buf,
                 initial_header,
                 context_,
                 max_block_size,
-                object_with_metadata,
                 format_settings,
                 parser_shared_resources,
                 filter_info,
                 true /* is_remote_fs */,
                 compression_method,
-                effective_need_only_count,
-                std::nullopt /*min_block_size_bytes*/,
-                std::nullopt /*min_block_size_rows*/,
-                std::nullopt /*max_block_size_bytes*/);
+                effective_need_only_count);
+            }
+
+            input_format->setBucketsToRead(object_info->file_bucket_info);
+            input_format->setSerializationHints(read_from_format_info.serialization_hints);
+
+            if (effective_need_only_count)
+                input_format->needOnlyCount();
+
+            if (prefetch_input_format)
+                input_format->prefetch();
+
+            builder.init(Pipe(input_format));
         }
-        else
-        {
-            input_format = FormatFactory::instance().getInput(
-            format_name,
-            *read_buf,
-            initial_header,
-            context_,
-            max_block_size,
-            format_settings,
-            parser_shared_resources,
-            filter_info,
-            true /* is_remote_fs */,
-            compression_method,
-            effective_need_only_count);
-        }
-
-        input_format->setBucketsToRead(object_info->file_bucket_info);
-        input_format->setSerializationHints(read_from_format_info.serialization_hints);
-
-        if (effective_need_only_count)
-            input_format->needOnlyCount();
-
-        if (prefetch_input_format)
-            input_format->prefetch();
-
-        builder.init(Pipe(input_format));
 
         if (!identity_partition_columns.empty())
         {
@@ -1855,7 +2057,7 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
             });
         }
 
-        if (read_from_format_info.columns_description.hasDefaults())
+        if (read_from_format_info.columns_description.hasDefaults() && input_format)
         {
             builder.addSimpleTransform(
                 [&](const SharedHeader & header)
@@ -1931,6 +2133,19 @@ std::future<StorageObjectStorageSource::ReaderHolder> StorageObjectStorageSource
     return create_reader_scheduler([=, this] { return createReader(/* prefetch_input_format */ true); }, Priority{});
 }
 
+void revalidateIdentityCachedObjectMetadata(ObjectInfo & object_info, const ObjectStoragePtr & object_storage)
+{
+    const auto metadata = object_info.getObjectMetadata();
+    if (!metadata || !metadata->is_from_identity_cache)
+        return;
+
+    auto metadata_object = object_info.relative_path_with_metadata;
+    metadata_object.relative_path = object_info.getPathOrPathToArchiveIfArchive();
+    object_info.setObjectMetadata(
+        object_info.getResolvedStorage(object_storage)->getObjectMetadataIgnoringIdentityCache(
+            metadata_object, /*with_tags=*/ false));
+}
+
 std::unique_ptr<ReadBufferFromFileBase> createReadBuffer(
     RelativePathWithMetadata & object_info,
     const ObjectStoragePtr & object_storage,
@@ -1938,7 +2153,10 @@ std::unique_ptr<ReadBufferFromFileBase> createReadBuffer(
     const LoggerPtr & log,
     const std::optional<ReadSettings> & read_settings,
     bool allow_page_cache,
-    bool pin_to_metadata_etag)
+    bool pin_to_metadata_etag,
+    bool revalidate_identity_for_parquet_metadata_cache,
+    bool revalidate_short_identity_hit,
+    bool object_is_immutable)
 {
     const auto & settings = context_->getSettingsRef();
     const auto & effective_read_settings = read_settings.has_value() ? read_settings.value() : context_->getReadSettings();
@@ -1992,6 +2210,45 @@ std::unique_ptr<ReadBufferFromFileBase> createReadBuffer(
         /// read-time validation (it carries no tags, so the with_tags=false HEAD drops nothing). A real fetch
         /// that merely lacks an ETag (e.g. GCS) has is_fetched=true and is left as-is - no extra HEAD.
         object_info.metadata = object_storage->getObjectMetadata(object_info, /*with_tags=*/ false);
+    }
+
+    /// A filesystem, page, or parquet-metadata cache hit never issues the GET, so it cannot notice
+    /// that the object was replaced. Re-read the identity before using its ETag as the cache key.
+    /// An unchanged object keeps the same key. A replaced object gets a new key and is read again.
+    /// The parquet flag is set for a Parquet read whose footer may come from the parquet metadata cache:
+    /// whether the read then GETs at all depends on the file content (row group pruning can drop every row
+    /// group). A miss reads the footer with a GET that `If-Match` checks.
+    ///
+    /// The same re-read is required when this query does not check the ETag at all. `getObjectMetadata`
+    /// skips the hit when the query context carries `s3_validate_etag_on_read = 0`, but a hit taken
+    /// without that context still has the previous size, and a small-file prefetch stops at that size.
+    ///
+    /// A cached size of 0 needs the same re-read. A read that stops at 0 sends no GET at all, so `If-Match`
+    /// never notices that the object now has content, and the query returns no rows. The caller revalidates an
+    /// empty hit before the empty-file check only when `s3_skip_empty_files` is on, and a hit that reaches this
+    /// point with it off was not confirmed.
+    ///
+    /// A format that checks the size before it reads anything (Parquet, ORC and Arrow reject a file shorter than
+    /// their magic and footer) fails on the previous object's size with `INCORRECT_DATA` before any GET, and with
+    /// the prefetch off no GET rejects the hit, so every retry fails the same way. The caller sets
+    /// `revalidate_short_identity_hit` for such a format. For other formats a GET follows, and `If-Match` rejects it.
+    ///
+    /// The first re-read does not apply to an immutable object (a data file of a data lake): it is never replaced
+    /// under the same path, so the ETag of the hit cannot be stale and keys the caches correctly.
+    constexpr uint64_t max_size_rejected_before_reading = 32;
+    const bool identity_from_cache = object_info.metadata && object_info.metadata->is_from_identity_cache;
+    const bool revalidate_for_content_cache = identity_from_cache
+        && !object_is_immutable
+        && (use_filesystem_cache || use_page_cache || revalidate_identity_for_parquet_metadata_cache)
+        && object_info.metadata->is_size_known
+        && object_info.metadata->isEtagUsableAsCacheKey();
+    const bool revalidate_tiny_hit = identity_from_cache
+        && object_info.metadata->is_size_known
+        && (object_info.metadata->size_bytes == 0
+            || (revalidate_short_identity_hit && object_info.metadata->size_bytes <= max_size_rejected_before_reading));
+    if (revalidate_for_content_cache || revalidate_tiny_hit || (identity_from_cache && !validate_etag_on_read))
+    {
+        object_info.metadata = object_storage->getObjectMetadataIgnoringIdentityCache(object_info, /*with_tags=*/ false);
     }
 
     if (use_page_cache && !object_info.metadata->isEtagUsableAsCacheKey())
@@ -2626,6 +2883,12 @@ ObjectInfoPtr StorageObjectStorageSource::ReadTaskIterator::createObjectInfoInAr
     archive_object->relative_path_with_metadata.read_source_index = read_source_index;
     if (!archive_object->getObjectMetadata())
         archive_object->setObjectMetadata(object_storage->getObjectMetadata(archive_object->relative_path_with_metadata, /*with_tags=*/ false));
+    /// The archive reader seeks from the end of the archive by its size, and the archive is then read through
+    /// `createReadBuffer`, which can refresh the metadata of a hit of the identity cache (for the filesystem cache,
+    /// the page cache, or when the ETag is not validated). A size taken from a hit before that belongs to the previous
+    /// object when the archive was replaced: the reader looks for the end of the archive at the wrong place and fails
+    /// with `CANNOT_UNPACK_ARCHIVE` for a valid archive. Confirm the hit with a HEAD first.
+    revalidateIdentityCachedObjectMetadata(*archive_object, object_storage);
 
     std::shared_ptr<IArchiveReader> archive_reader;
     {
@@ -2729,6 +2992,7 @@ ObjectInfoPtr StorageObjectStorageSource::ArchiveIterator::next(size_t processor
                     ObjectStoragePtr storage_to_use = archive_object->getResolvedStorage(object_storage);
                     archive_object->setObjectMetadata(storage_to_use->getObjectMetadata(archive_object->relative_path_with_metadata, /*with_tags=*/ false));
                 }
+                revalidateIdentityCachedObjectMetadata(*archive_object, object_storage);
 
                 archive_reader = createArchiveReader(archive_object);
                 file_enumerator = archive_reader->firstFile();
@@ -2758,6 +3022,7 @@ ObjectInfoPtr StorageObjectStorageSource::ArchiveIterator::next(size_t processor
                 ObjectStoragePtr storage_to_use = archive_object->getResolvedStorage(object_storage);
                 archive_object->setObjectMetadata(storage_to_use->getObjectMetadata(archive_object->relative_path_with_metadata, /*with_tags=*/ false));
             }
+            revalidateIdentityCachedObjectMetadata(*archive_object, object_storage);
 
             archive_reader = createArchiveReader(archive_object);
             if (!archive_reader->fileExists(path_in_archive))

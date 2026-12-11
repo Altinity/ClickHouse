@@ -693,13 +693,16 @@ static std::optional<std::pair<DB::ObjectStoragePtr, std::string>> tryResolveObj
                 /// `for_disk_s3 = false` enforces session restrictions on server credentials.
                 auto client = getClient(endpoint_to_use, s3_settings, context, /*for_disk_s3*/ false, storage_name);
 
-                return std::make_shared<S3ObjectStorage>(
+                auto external_storage = std::make_shared<S3ObjectStorage>(
                     std::move(client),
                     std::make_unique<S3Settings>(std::move(s3_settings)),
                     storage_uri,
                     S3Capabilities{},
                     createObjectStorageKeyGeneratorByPrefix(storage_uri.key),
                     storage_name);
+                /// The data files of an Iceberg table are never overwritten in place.
+                external_storage->markDataImmutable();
+                return external_storage;
             },
             supersedes_prefix);
     }
