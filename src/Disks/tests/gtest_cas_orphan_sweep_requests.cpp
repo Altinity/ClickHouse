@@ -639,7 +639,7 @@ TEST(CASOrphanSweepRequests, GenerationThreeTailWalksHintAFewKeysPastTheEnd)
     EXPECT_LE(wasted, 2 * kHintDepth) << "CASGCReadAheadWasted " << wasted;
 }
 
-/// The same namespace through whole GC rounds at the default window: the fold reads the first absent key
+/// The same namespace through whole GC rounds at a window of 16: the fold reads the first absent key
 /// once per round and hints only listed keys; the sweep's two walks waste at most the hint depth each.
 TEST(CASOrphanSweepRequests, GcRoundsOverAQuietGenerationThreeNamespaceWasteFewReads)
 {
@@ -649,8 +649,7 @@ TEST(CASOrphanSweepRequests, GcRoundsOverAQuietGenerationThreeNamespaceWasteFewR
     auto store = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test",
                                                 .manifest_sweep_list_budget_keys = 1000,
                                                 .manifest_sweep_delete_budget_keys = 100,
-                                                .gc_fold_max_defer_rounds = 0});
-    ASSERT_EQ(store->poolConfig().gc_io_concurrency, 16u) << "the default window, or this measures the wrong shape";
+                                                .gc_fold_max_defer_rounds = 0, .gc_io_concurrency = 16});
     const Layout & layout = store->layout();
     casAdmitEntry(*backend, layout, kNs);
     for (uint64_t seq = 1; seq <= kDebrisManifests; ++seq)

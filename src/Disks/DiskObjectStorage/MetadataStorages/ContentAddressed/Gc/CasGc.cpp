@@ -457,17 +457,14 @@ Gc::Gc(PoolPtr store_, UInt128 gc_id_, std::function<uint64_t()> now_ms_fn_,
     /// production (no test seam in play) is unaffected.
     if (!mono_ms_fn)
         mono_ms_fn = [s = store]() -> uint64_t { return s->bootMsNow(); };
-    /// The GC I/O pool (read-ahead, the `pending_deletes` fan-out and the namespace janitor's batch deletes),
-    /// built here (ctor body), not in a member-initializer, so it can read `store->poolConfig()` after the null
-    /// check above.
-    /// The queue is UNBOUNDED because the hinting sites throttle themselves against
-    /// `GcReadAhead::window`; a bounded queue would only move the throttle into
-    /// `scheduleOrThrowOnError`, blocking the round thread instead of the hint loop that already knows
-    /// how much it wants in flight.
+    /// The GC I/O pool (read-ahead, the fold's jobs, the orphan-sweep planning reads, the `pending_deletes`
+    /// fan-out and the namespace janitor's batch deletes), built here (ctor body), not in a member-initializer, so
+    /// it can read `store->poolConfig()` after the null check above.
+    /// The queue is unbounded. The fold's hint sites and jobs bound themselves by `GcReadAhead::window` and
+    /// `FoldJobs::window`; `redeleteBlobs` and the janitor enqueue their whole batch.
     const size_t io_concurrency = std::max<size_t>(1, store->poolConfig().gc_io_concurrency);
-    /// Keep `shutdown_on_exception` false: every task on this pool (read-ahead, re-delete, janitor delete) is submitted
-    /// through a callback runner that stores its exception in the task's future, and no caller invokes
-    /// `wait` on this pool.
+    /// Keep `shutdown_on_exception` false: every task on this pool stores its exception in a promise or in its callback
+    /// runner's future, and no caller invokes `wait` on this pool.
     io_pool = std::make_unique<ThreadPool>(
         CurrentMetrics::LocalThread, CurrentMetrics::LocalThreadActive, CurrentMetrics::LocalThreadScheduled,
         /*max_threads*/ io_concurrency, /*max_free_threads*/ io_concurrency, /*queue_size*/ 0,
@@ -2412,6 +2409,30 @@ std::optional<RefStopPlan> planRefStops(GcReadAhead & reads, const Layout & layo
 
 }
 
+IntentCreateResult Gc::createIntentOnWorker(CasOperation & worker, const Layout & layout, const BlobRef & ref,
+                                            const CanonicalIdentity & identity) const
+{
+    IntentCreateResult created;
+    try
+    {
+        created = createBlobIntent(worker, layout, ref, identity, Retry::standard());
+    }
+    catch (...)
+    {
+        LOG_WARNING(logger,
+            "CAS gc: the deletion-intent create of blob {} failed; the round fails before its commit: {}",
+            blobIdOf(ref), getCurrentExceptionMessage(false));
+        throw;
+    }
+    if (created.outcome == IntentCreate::Created)
+        ProfileEvents::increment(ProfileEvents::CASGCIntentCreated);
+    else if (created.outcome == IntentCreate::ConfirmedExisting)
+        ProfileEvents::increment(ProfileEvents::CASGCIntentConfirmedExisting);
+    else
+        ProfileEvents::increment(ProfileEvents::CASGCIntentUnconfirmedCarry);
+    return created;
+}
+
 Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
                         RoundReport & report,
                         uint64_t current_round, const RefPlan & walk_plan, UniversePolicy policy,
@@ -2419,10 +2440,9 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
 {
     CasOperation op = store->openRequests().admit();
     const Layout & layout = store->layout();
-    /// The fold's read-ahead. It fetches through `op`'s own admitted generation and hands every result
-    /// back at the site that would otherwise have read inline, so the walk's order, its counters, its
-    /// holds and its events are what they were; only the moment of the fetch moves. At
-    /// `gc_io_concurrency` 1 it hints nothing and every take IS the original inline read.
+    /// The fold's read-ahead and jobs. A hinted read fetches through `op`'s own admitted generation and is taken at
+    /// the site, and in the order, of the inline read; only the moment of the fetch moves. At `gc_io_concurrency` 1
+    /// it hints nothing and every take is the inline read.
     GcReadAhead reads(op, store->openRequests(), *io_pool, store->poolConfig().gc_io_concurrency);
     reads.enableFamilyAccounting(intake_clock_ns);
     FoldResult result;
@@ -2555,35 +2575,10 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     const uint64_t condemn_round = state.round + 1;
     result.retired_merge.resize(state.gc_shards);
 
-    /// HEAD READ-AHEAD FOR THE REDUCE PHASE. `head_candidates[shard]` is filled in that phase with the
-    /// blobs the merge can bring to in-degree zero, in the merge's own ascending key order; `head_blob`
-    /// below tops the hints up a window deep before each take. It is EMPTY everywhere else, the whole of
-    /// intake included, so every take outside that phase is the plain inline HEAD.
-    ///
-    /// Hints are issued from INSIDE the lambda rather than in one burst at phase start, so the requests
-    /// this can ever add are bounded by one window past the last candidate the merge actually reaches.
-    /// A superset that overshoots badly therefore costs a window, not its own size -- which matters
-    /// because nothing bounds a round's condemnation count.
-    std::vector<std::vector<BlobRef>> head_candidates(state.gc_shards);
-    size_t head_hint_shard = 0;
-    size_t next_head_hint = 0;
-    const auto topUpHeadHints = [&]
-    {
-        const std::vector<BlobRef> & shard_candidates = head_candidates[head_hint_shard];
-        while (next_head_hint < shard_candidates.size() && reads.pendingHeads() < reads.window())
-            reads.hintHead(layout.blobKey(shard_candidates[next_head_hint++]));
-    };
-
-    /// Condemn-time observation: ONE HEAD per new zero-transition captures the exact incarnation token
-    /// the intent and the eventual delete name (absent, or a token with no identity => nothing to condemn).
-    /// Emits the Candidate trail (IndegZero / GcRetireObserve / BlobRetire) where the decision is made.
-    ///
-    /// THE READ-AHEAD NEVER RUNS THIS LAMBDA, only feeds it: the trail and the counters below must not run
-    /// over a superset of the candidates. The prefetch is a bare HEAD issued after the cut.
     /// A body shorter than the pool's envelope is not a blob GC can account for: counted and recorded, and the
     /// fold neither condemns, adopts nor deletes it, so one bad object cannot stop every round.
     const uint64_t blob_header_len = store->poolMeta().blob_header_len;
-    const auto undecodableHead = [&](const BlobRef & ref, const Meta & observed, bool spared) -> BlobHead
+    const auto undecodableHead = [&](const BlobRef & ref, const Meta & observed, bool spared)
     {
         ProfileEvents::increment(ProfileEvents::CASGCUndecodableBlobBody);
         EventEmitter{*store}.emit([&](CasEvent & e)
@@ -2602,67 +2597,19 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
             e.detail = {{"key", layout.blobKey(ref)}, {"size", std::to_string(observed.size)},
                         {"envelope", std::to_string(blob_header_len)}};
         });
-        return BlobHead::undecodableBody();
     };
-    /// GC accounts a blob by its payload size, without the pool's envelope.
-    const auto blobHeadOf = [&](const BlobRef & ref, std::optional<Meta> observed, bool spared = false) -> BlobHead
+    const auto blobHeadOf = [&](const BlobRef & ref, const std::optional<Meta> & observed, bool spared = false) -> BlobHead
     {
-        if (!observed)
-            return std::nullopt;
-        if (observed->size < blob_header_len)
-            return undecodableHead(ref, *observed, spared);
-        observed->size -= blob_header_len;
-        return std::move(*observed);
-    };
-
-    const auto head_blob = [&](const BlobRef & ref) -> BlobHead
-    {
-        EventEmitter{*store}.emit([&](CasEvent & e)
-        {
-            e.type = CasEventType::IndegZero;
-            e.object_kind = CasEventObjectKind::Blob;
-            e.object_hash = blobIdOf(ref);
-            e.round = condemn_round;
-            e.gen = state.snap_generation + 1;
-            e.reason = "last folded owner edge dropped; in-degree reached 0";
-        });
-        topUpHeadHints();
-        const std::optional<Meta> observed = reads.takeHead(layout.blobKey(ref));
-        EventEmitter{*store}.emit([&](CasEvent & e)
-        {
-            e.type = CasEventType::GcRetireObserve;
-            e.object_kind = CasEventObjectKind::Blob;
-            e.object_hash = blobIdOf(ref);
-            e.token = observed ? observed->etag.render() : "";
-            e.round = condemn_round;
-            e.gen = state.snap_generation + 1;
-            e.outcome = observed ? "present" : "absent";
-            e.reason = "zero-in-degree candidate; observe the current incarnation";
-        });
-        BlobHead head = blobHeadOf(ref, observed);
-        if (!head.meta || !head.meta->etag.canonical())
-            return head;
-        ++report.candidates;
-        ++report.condemned;
-        ProfileEvents::increment(ProfileEvents::CASGCRetiredCondemned);
-        EventEmitter{*store}.emit([&](CasEvent & e)
-        {
-            e.type = CasEventType::BlobRetire;
-            e.object_kind = CasEventObjectKind::Blob;
-            e.object_hash = blobIdOf(ref);
-            e.token = head.meta->etag.render();
-            e.round = condemn_round;
-            e.gen = state.snap_generation + 1;
-            e.outcome = "retired";
-            e.reason = "condemned zero-in-degree candidate; entering the current retired list";
-        });
+        BlobHead head = classifyBlobBody(observed, blob_header_len);
+        if (head.undecodable)
+            undecodableHead(ref, *observed, spared);
         return head;
     };
 
     /// The decision `HEAD` of a touched key that has a row: every rule of that row in this round reads it,
     /// whatever it answers. A plain HEAD with no events and no counters; a move to another incarnation emits
-    /// `blob_retire_replaced` once, from `merge.replaced`. It is sent inline, not read ahead, so it is
-    /// never older than the cut and the observations that preceded it.
+    /// `blob_retire_replaced` once, from `merge.replaced`. It is sent inline from the round thread, while the merge
+    /// decides the row, not read ahead.
     const auto peek_head = [&](const BlobRef & ref) -> BlobHead
     {
         return blobHeadOf(ref, op.head(layout.blobKey(ref), Retry::standard()));
@@ -2674,6 +2621,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     std::unordered_set<String> spare_head_reserved;
     /// The pending row whose redelete slot the fold has taken and whose `HEAD` it takes next.
     std::optional<String> settling_pending_head;
+    uint64_t pending_heads_hinted_at_settle = 0;
 
     /// The `HEAD` before a pending row's body delete, taken when the merge settles the row. It is sent in the
     /// merge, so after the round's cut and before the row's run is written. A failed `HEAD` fails the round before
@@ -2685,7 +2633,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         settling_pending_head.reset();
         try
         {
-            return blobHeadOf(ref, reads.takeHead(key));
+            return blobHeadOf(ref, reads.takeHead(key, ReadFamily::PendingHead));
         }
         catch (...)
         {
@@ -2707,7 +2655,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         spare_head_reserved.erase(key);
         try
         {
-            return blobHeadOf(ref, reads.takeHead(key), /*spared*/ true);
+            return blobHeadOf(ref, reads.takeHead(key, ReadFamily::SpareHead), /*spared*/ true);
         }
         catch (...)
         {
@@ -2718,40 +2666,119 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         }
     };
 
-    /// Sent in the fold, on the I/O pool up to `gc_io_concurrency` at a time, and answered before the row is
-    /// written: only a confirmed create may record `pending`. Once a create throws, the round fails with that
-    /// error, and `GcReadAhead::startCreate` sends none of the creates not started yet.
+    /// The fold's jobs, this one and `fresh_request`, run inline at width 1 and otherwise on the I/O pool,
+    /// `gc_io_concurrency` at a time. The fold takes an answer before it writes the row: only a confirmed create may
+    /// record `pending`. Once a job throws, the round fails with that error, and `GcReadAhead::startJob` sends none
+    /// of the jobs not started yet.
     const auto create_request = [this, layout_ptr = &layout](const BlobRef & ref, const CanonicalIdentity & identity)
     {
-        return [this, layout_ptr, ref, identity](CasOperation & worker) -> IntentCreateResult
+        return [this, layout_ptr, ref, identity](CasOperation & worker)
         {
-            IntentCreateResult created;
+            return createIntentOnWorker(worker, *layout_ptr, ref, identity);
+        };
+    };
+
+    /// The job of a blob that reached in-degree zero with no row: ONE `HEAD`, the pure decision, and the intent
+    /// create on `Create`, all on the worker (inline at width 1). It holds values, the `Gc` and the `Layout` only,
+    /// which outlive `reads`.
+    struct FreshTransitionJobAnswer
+    {
+        std::optional<Meta> observed;
+        FreshTransitionAnswer answer;
+    };
+    const auto fresh_request = [this, layout_ptr = &layout, blob_header_len](const BlobRef & ref, const IntentRuleInput & input)
+    {
+        return [this, layout_ptr, blob_header_len, ref, input](CasOperation & worker)
+        {
+            FreshTransitionJobAnswer out;
+            /// `createIntentOnWorker` logs its own failure, so a failed create is not logged again here.
+            std::string_view stage = "head";
             try
             {
-                created = createBlobIntent(worker, *layout_ptr, ref, identity, Retry::standard());
+                out.answer = runFreshTransition(ref, input,
+                    [&](const BlobRef &)
+                    {
+                        out.observed = worker.head(layout_ptr->blobKey(ref), Retry::standard());
+                        stage = "decide";
+                        return classifyBlobBody(out.observed, blob_header_len);
+                    },
+                    [&](const BlobRef & created_ref, const CanonicalIdentity & identity)
+                    {
+                        stage = "create";
+                        return createIntentOnWorker(worker, *layout_ptr, created_ref, identity);
+                    });
             }
             catch (...)
             {
-                LOG_WARNING(logger,
-                    "CAS gc: the deletion-intent create of blob {} failed; the round fails before its commit and sends no "
-                    "further create: {}", blobIdOf(ref), getCurrentExceptionMessage(false));
+                if (stage != "create")
+                    LOG_WARNING(logger,
+                        "CAS gc: the {} of candidate blob {} (key `{}`) failed; the round fails before its commit: {}",
+                        stage == "head" ? "HEAD" : "decision", blobIdOf(ref), layout_ptr->blobKey(ref),
+                        getCurrentExceptionMessage(false));
                 throw;
             }
-            if (created.outcome == IntentCreate::Created)
-                ProfileEvents::increment(ProfileEvents::CASGCIntentCreated);
-            else if (created.outcome == IntentCreate::ConfirmedExisting)
-                ProfileEvents::increment(ProfileEvents::CASGCIntentConfirmedExisting);
-            else
-                ProfileEvents::increment(ProfileEvents::CASGCIntentUnconfirmedCarry);
-            return created;
+            return out;
         };
     };
-    IntentCreates create_intent;
-    create_intent.start = [&reads, &create_request](const BlobRef & ref, const CanonicalIdentity & identity)
+    uint64_t candidate_head_takes = 0;
+    FoldJobs fold_jobs;
+    /// The trail and the counters of a fresh transition come from its answer, on the round thread, in start order:
+    /// a job that throws leaves none.
+    fold_jobs.start_fresh = [&](const BlobRef & ref, const IntentRuleInput & input) -> FreshTransitionTake
     {
-        return reads.startCreate(create_request(ref, identity));
+        std::function<FreshTransitionJobAnswer()> taken = reads.startJob<FreshTransitionJobAnswer>(fresh_request(ref, input));
+        return [&, ref, taken]
+        {
+            FreshTransitionJobAnswer got = taken();
+            EventEmitter{*store}.emit([&](CasEvent & e)
+            {
+                e.type = CasEventType::IndegZero;
+                e.object_kind = CasEventObjectKind::Blob;
+                e.object_hash = blobIdOf(ref);
+                e.round = condemn_round;
+                e.gen = state.snap_generation + 1;
+                e.reason = "last folded owner edge dropped; in-degree reached 0";
+            });
+            EventEmitter{*store}.emit([&](CasEvent & e)
+            {
+                e.type = CasEventType::GcRetireObserve;
+                e.object_kind = CasEventObjectKind::Blob;
+                e.object_hash = blobIdOf(ref);
+                e.token = got.observed ? got.observed->etag.render() : "";
+                e.round = condemn_round;
+                e.gen = state.snap_generation + 1;
+                e.outcome = got.observed ? "present" : "absent";
+                e.reason = "zero-in-degree candidate; observe the current incarnation";
+            });
+            if (got.answer.head.undecodable)
+                undecodableHead(ref, *got.observed, /*spared*/ false);
+            const std::optional<IntentDecision> & decision = got.answer.decision;
+            if (decision && (decision->step == IntentStep::Create || decision->step == IntentStep::Candidate))
+            {
+                ++report.candidates;
+                ++report.condemned;
+                ProfileEvents::increment(ProfileEvents::CASGCRetiredCondemned);
+                EventEmitter{*store}.emit([&](CasEvent & e)
+                {
+                    e.type = CasEventType::BlobRetire;
+                    e.object_kind = CasEventObjectKind::Blob;
+                    e.object_hash = blobIdOf(ref);
+                    e.token = got.answer.head.meta->etag.render();
+                    e.round = condemn_round;
+                    e.gen = state.snap_generation + 1;
+                    e.outcome = "retired";
+                    e.reason = "condemned zero-in-degree candidate; entering the current retired list";
+                });
+            }
+            ++candidate_head_takes;
+            return std::move(got.answer);
+        };
     };
-    create_intent.window = store->poolConfig().gc_io_concurrency;
+    fold_jobs.start_create = [&reads, &create_request](const BlobRef & ref, const CanonicalIdentity & identity)
+    {
+        return reads.startJob<IntentCreateResult>(create_request(ref, identity));
+    };
+    fold_jobs.window = reads.jobWindow();
 
     const uint64_t new_generation = state.snap_generation + 1;
     /// The fold mints THIS round's attempt id from `lease.seq` (the renew/steal paths bump it every
@@ -4448,18 +4475,16 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
                 nomination.source_retirements.end());
     }
 
-    /// The blobs the merge may close at zero: a key whose last verdict is a removal, and none whose last verdict
-    /// is an activation. Retirements count after the deltas, as the merge applies them. The set is a superset, and
-    /// nothing may depend on it being exact: a blob that keeps an untouched prior edge costs one unused `HEAD`, and
-    /// a missed one is decided inline. Built after the sweep decided `orphan_source_retirements`, past the cut.
-    ///
     /// The two sets below steer the condemned-row read-ahead and are disjoint. They stay empty when nothing reads
     /// them: on the sequential setting, in a suppressed round, and when no parent row is `pending` or `standing`.
+    /// Each key's last verdict decides; retirements count after the deltas, as the merge applies them. Built after
+    /// the sweep decided `orphan_source_retirements`, past the cut.
     /// Blobs touched only by removals: their rows may be decided inline at zero.
     std::set<BlobRef> touched_blobs;
     /// Blobs that end this merge with a reference, from an activation that is the last verdict at its key; their
     /// rows are spared.
     std::set<BlobRef> referenced_blobs;
+    if (reads.window() > 0 && !suppress_destructive && parent_has_pending_rows)
     {
         std::map<std::pair<BlobRef, UInt128>, bool> last_verdict_is_remove;
         for (const BlobDelta & delta : deltas)
@@ -4471,17 +4496,10 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         std::set<BlobRef> surviving_add;
         for (const auto & [edge, is_remove] : last_verdict_is_remove)
             (is_remove ? removed : surviving_add).insert(edge.first);
-        const bool keep_read_ahead_sets = reads.window() > 0 && !suppress_destructive && parent_has_pending_rows;
         for (const BlobRef & ref : removed)
-        {
-            if (surviving_add.contains(ref))
-                continue;
-            head_candidates[blobShard(ref, state.gc_shards)].push_back(ref);
-            if (keep_read_ahead_sets)
+            if (!surviving_add.contains(ref))
                 touched_blobs.insert(ref);
-        }
-        if (keep_read_ahead_sets)
-            referenced_blobs = std::move(surviving_add);
+        referenced_blobs = std::move(surviving_add);
     }
 
     /// Pending-row read-ahead: hints the body `HEAD` of an untouched pending row while the redelete budget and the
@@ -4505,9 +4523,9 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         /// A row the rotation skips this round is carried without its `HEAD`.
         if (!work_budget.redeletes.admits(blobShard(ref, state.gc_shards), ref))
             return true;
-        if (reads.pendingHeads() >= reads.window())
+        if (reads.pendingHeads(ReadFamily::PendingHead) >= reads.window())
             return false;
-        reads.hintHead(key);
+        reads.hintHead(key, ReadFamily::PendingHead);
         pending_head_reserved.insert(key);
         return true;
     };
@@ -4519,9 +4537,9 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         const String key = layout.blobKey(ref);
         if (spare_head_reserved.contains(key))
             return true;
-        if (reads.pendingHeads() >= reads.window())
+        if (reads.pendingHeads(ReadFamily::SpareHead) >= reads.window())
             return false;
-        reads.hintHead(key);
+        reads.hintHead(key, ReadFamily::SpareHead);
         spare_head_reserved.insert(key);
         return true;
     };
@@ -4542,14 +4560,17 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         {
             const String key = layout.blobKey(ref);
             if (pending_head_reserved.erase(key) == 0)
-                reads.hintHead(key);
+            {
+                reads.hintHead(key, ReadFamily::PendingHead);
+                ++pending_heads_hinted_at_settle;
+            }
             settling_pending_head = key;
         },
         .take_spare = [&](const BlobRef & ref)
         {
             const String key = layout.blobKey(ref);
             if (spare_head_reserved.insert(key).second)
-                reads.hintHead(key);
+                reads.hintHead(key, ReadFamily::SpareHead);
         }};
     const PendingHeadHints * pending_hints = reads.window() > 0 ? &pending_head_hints : nullptr;
     /// A reservation left after a shard's merge belongs to no settlement.
@@ -4612,8 +4633,6 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         }
         /// Empty deltas still settle the `RunMarker::Condemned` rows riding the parent run. Two replicas may
         /// run reducers for DIFFERENT shards concurrently (CasGcScheduler ownership); their run keys never collide.
-        head_hint_shard = shard;
-        next_head_hint = 0;
         RunRef shard_run;
         bool absence_classified = false;
         try
@@ -4630,11 +4649,10 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
                 ShardFoldOptions{
                     .current_round = current_round,
                     .condemn_round = condemn_round,
-                    .head_blob = head_blob,
+                    .jobs = fold_jobs,
                     .peek_head = peek_head,
                     .pending_head = pending_head,
                     .spare_head = spare_head,
-                    .create_intent = create_intent,
                     .out_retired = &result.retired_merge[shard],
                     .suppress_destructive = suppress_destructive,
                     .out_applied_by_txn_ordinal = &ledger.applied,
@@ -4645,6 +4663,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         }
         catch (const Exception & e)
         {
+            reads.abandonJobs();
             /// The parent runs this merge streams are what a newer leader's retention removes. An absent run was
             /// classified by its own probe; a second probe could contradict it.
             if (e.code() == ErrorCodes::CORRUPTED_DATA && !absence_classified && !isQueryStoredCause(std::current_exception()))
@@ -4726,6 +4745,13 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         }
         reduce_timer->metric("condemned_rows", condemned_rows);
         reduce_timer->metric("pending_rows", pending_rows);
+        reduce_timer->metric("candidate_head_takes", candidate_head_takes);
+        const ReadFamilyStats & pending_heads = reads.familyStats(ReadFamily::PendingHead);
+        reduce_timer->metric("pending_head_reads_issued", pending_heads.issued);
+        reduce_timer->metric("pending_head_takes", pending_heads.takes);
+        reduce_timer->metric("pending_head_hinted_at_settle", pending_heads_hinted_at_settle);
+        reduce_timer->metric("reduce_wait_us",
+            (reads.jobWaits().wait_ns + pending_heads.wait_ns + reads.familyStats(ReadFamily::SpareHead).wait_ns) / 1000);
     }
     reduce_timer.reset();   /// emits the `fold_reduce` row
 

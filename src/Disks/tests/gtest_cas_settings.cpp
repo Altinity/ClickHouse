@@ -181,6 +181,7 @@ TEST(CASContentAddressedSettings, RetiredGcSettingsStillLoad)
     EXPECT_EQ(configured.gc_round_intent_create_budget, defaults.gc_round_intent_create_budget);
     EXPECT_EQ(configured.gc_round_redelete_budget, defaults.gc_round_redelete_budget);
     EXPECT_EQ(configured.gc_io_concurrency, defaults.gc_io_concurrency);
+    EXPECT_EQ(Cas::PoolConfig{}.gc_io_concurrency, 48u);
 }
 
 TEST(CASContentAddressedSettings, RetiredCreateBudgetAppliesWhenTheNewOneIsNotSet)
@@ -346,7 +347,7 @@ TEST(CASContentAddressedSettings, InvalidBoundsDiagnosticNamesExternalConfigKeys
         "<cas_server_root_id>srv1</cas_server_root_id><cas_gc_shards>0</cas_gc_shards>",
         ErrorCodes::BAD_ARGUMENTS,
         "content_addressed disk: cas_gc_interval_sec, cas_gc_shards and cas_gc_io_concurrency must be >= 1 "
-        "(got 60, 0, 16)");
+        "(got 60, 0, 48)");
     /// The GC I/O pool is refused at zero for the same reason the shard count is: a zero would be a
     /// silently disabled subsystem rather than a configuration the pool can honour. One is the way to
     /// run the covered GC I/O sequentially.

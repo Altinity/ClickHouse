@@ -172,13 +172,12 @@ struct PoolConfig
     /// previous attempt's runs as priors, so memory is O(budget), never O(edges).
     uint64_t rebuild_edge_budget = 8000000;
     /// Bounded pool size for the GC requests that overlap: the fold's read-ahead of checkpoints, ref
-    /// logs, manifest bodies and zero-candidate HEADs, the fold's deletion-intent creates, the
-    /// orphan-manifest sweep planning reads, the rebuild read-ahead, and the `pending_deletes` HEAD +
-    /// conditional DELETE fan-out. Every other GC request runs on the round thread.
-    /// Every decision stays on the round thread, in the order it always ran; only the requests
-    /// overlap. `1` issues no read-ahead and no fan-out at all and is the sequential round, request
-    /// for request.
-    uint64_t gc_io_concurrency = 16;
+    /// logs, manifest bodies and row HEADs; the fold's jobs (the HEAD and intent create of a blob that
+    /// reached zero with no row, and the intent create of a row); the orphan-manifest sweep planning
+    /// reads; the rebuild read-ahead; the `pending_deletes` HEAD + conditional DELETE fan-out; and the
+    /// namespace janitor's batch deletes. Every other GC request runs on the round thread. `1` sends the
+    /// covered requests one at a time.
+    uint64_t gc_io_concurrency = 48;
     /// Tests drive `renewWatermarkOnce` explicitly; gates both persistent runtime workers.
     bool background_watermark = false;
     /// See `MountConfig::bounded_background_renewal`.

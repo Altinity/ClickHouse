@@ -332,12 +332,10 @@ TEST(CASObservability, AbandonWithoutPrecommitEmitsNoPrecommitRemoved)
         [](const CasEvent & x){ return x.type == CasEventType::PrecommitRemoved; }), 0);
 }
 
-/// Task 2 (Part A audit fix, 2026-07-08): the republication-supersede branch inside `closeBlob`
-/// (`CasBlobInDegree.cpp`) used to peek the current token via `head_blob` — the FRESH-CONDEMN
-/// observation hook — which double-emitted `blob_retire` alongside `blob_retire_replaced` and
-/// double-counted `CASGCRetiredCondemned` for what is really one physical condemnation (republication
-/// replaced a stale retired entry with the current token). Drives the same condemn-A / republish-B /
-/// drop-B sequence as `CASGCLeak.ResurrectReplacedIncarnationReclaimed`, then isolates the ONE round
+/// A republication that supersedes a stale retired entry is one physical condemnation: the supersede branch in
+/// `closeBlob` (`CasBlobInDegree.cpp`) must not also go through the fresh-condemn observation, which would emit
+/// `blob_retire` beside `blob_retire_replaced` and count `CASGCRetiredCondemned` twice. Drives the same condemn-A /
+/// republish-B / drop-B sequence as `CASGCLeak.ResurrectReplacedIncarnationReclaimed`, then isolates the ONE round
 /// that folds B's create+drop and supersedes A's stale retired entry: that round must emit exactly one
 /// `blob_retire_replaced` (carrying the STALE token A in `detail["superseded_token"]`), ZERO
 /// `blob_retire` for this hash, one `CASGCRetireReplaced` increment, and NO `CASGCRetiredCondemned`
@@ -380,7 +378,7 @@ TEST(CASObservability, ResurrectSupersedeEmitsOnlyRetireReplacedWithOldToken)
     s->renewWatermarkOnce();
 
     /// 3. The NEXT round folds r2's create+drop in one pass and must SUPERSEDE A's stale retired entry
-    /// with a fresh condemn of B (peek, not the fresh-condemn `head_blob` hook). Capture events + the
+    /// with a fresh condemn of B (peek, not the fresh-transition job). Capture events + the
     /// counters for exactly THIS round.
     using ProfileEvents::global_counters;
     const auto condemned_before = global_counters[ProfileEvents::CASGCRetiredCondemned];
@@ -424,13 +422,10 @@ TEST(CASObservability, ResurrectSupersedeEmitsOnlyRetireReplacedWithOldToken)
     EXPECT_EQ(condemned_after - condemned_before, 0u)
         << "supersede peek must not fresh-condemn -- CASGCRetiredCondemned must not double-count";
 
-    /// Size-unit regression guard (audit fix, 2026-07-08): `peek_head` used to return the RAW
-    /// `backend.head(...)` size (physical, header-included), while the fresh-condemn hook `head_blob`
-    /// strips the pool's fixed blob header before the size lands in
-    /// `RetiredEntry.size`. That mismatch meant supersede-minted entries and fresh-condemn entries carried
-    /// two different unit conventions in the SAME persisted `RetiredSet`. The superseded entry (now naming
-    /// the fresh token B) must carry the LOGICAL size -- i.e. the payload length, with the pool's blob
-    /// header already stripped -- exactly like a fresh condemn of the same blob would.
+    /// Size units: supersede-minted and fresh-condemn entries share one persisted `RetiredSet`, so both carry the
+    /// payload size, not the physical size `backend.head(...)` reports. The superseded entry (now naming the fresh
+    /// token B) must carry the LOGICAL size -- the payload length, with the pool's blob header stripped -- exactly
+    /// like a fresh condemn of the same blob would.
     const std::vector<RetiredEntry> retired = currentRetiredSet(*b, s->layout(), /*shard*/0);
     const auto it = std::find_if(retired.begin(), retired.end(),
         [&](const RetiredEntry & e){ return e.kind == ObjectKind::Blob && e.ref == DB::Cas::BlobRef{DB::Cas::BlobHashAlgo::CityHash128, DB::Cas::BlobDigest::fromU128(u128Of(P))}; });
@@ -694,5 +689,197 @@ TEST(CASObservability, IntentCountersAreRegistered)
                 found = event;
         ASSERT_TRUE(found.has_value()) << name << " is not a registered ProfileEvent";
         EXPECT_FALSE(ProfileEvents::getDocumentation(*found).empty()) << name;
+    }
+}
+
+namespace
+{
+
+/// Fails the `HEAD` of one key, or the write of one key, with a local fault that the request layer does not retry.
+/// Set before the round starts.
+class FreshJobFaultBackend final : public InMemoryBackend
+{
+public:
+    String fail_head_of;
+    String fail_write_of;
+    std::atomic<size_t> faults{0};
+
+    std::optional<RawMeta> head(const String & key, TransportAccess & access) override
+    {
+        if (key == fail_head_of)
+        {
+            ++faults;
+            throw std::runtime_error("injected HEAD failure");
+        }
+        return InMemoryBackend::head(key, access);
+    }
+
+    std::expected<String, RawConflict> write(
+        const String & key, const String & bytes, const std::optional<String> & expected_value, TransportAccess & access) override
+    {
+        if (key == fail_write_of)
+        {
+            ++faults;
+            throw std::runtime_error("injected write failure");
+        }
+        return InMemoryBackend::write(key, bytes, expected_value, access);
+    }
+};
+
+constexpr size_t kFreshBlobs = 8;
+
+String freshPayload(size_t i)
+{
+    return fmt::format("fresh-transition-payload-{}", i);
+}
+
+struct FreshTransitionPool
+{
+    std::shared_ptr<FreshJobFaultBackend> backend;
+    PoolPtr store;
+    std::unique_ptr<Gc> gc;
+};
+
+/// One folded part per blob, then every part dropped, so the next round brings each blob to zero with no row. Blob
+/// 0 then has no body and blob 1 a body shorter than the pool's envelope.
+FreshTransitionPool prepareFreshTransitions(uint64_t width)
+{
+    FreshTransitionPool pool;
+    pool.backend = std::make_shared<FreshJobFaultBackend>();
+    pool.store = Pool::open(pool.backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test",
+                                                     .gc_fold_max_defer_rounds = 0, .gc_io_concurrency = width});
+    const RootNamespace ns{"srv/fresh"};
+    for (size_t i = 0; i < kFreshBlobs; ++i)
+        publishOneBlobPart(pool.store, ns, fmt::format("r{}", i), freshPayload(i));
+    pool.store->renewWatermarkOnce();
+    pool.gc = std::make_unique<Gc>(pool.store, hexToU128("000000000000000000000000000000ab"));
+    EXPECT_TRUE(pool.gc->runRegularRound().acquired_lease);
+
+    DB::Cas::tests::OperationForTest op(*pool.backend);
+    for (const size_t i : {0, 1})
+    {
+        const String key = pool.store->layout().blobKey(idOf(freshPayload(i)));
+        const auto meta = (*op).head(key, Retry::standard());
+        EXPECT_TRUE(meta.has_value());
+        EXPECT_EQ((*op).remove(key, meta->etag, Retry::standard()), Removal::Removed);
+        if (i == 1)
+            EXPECT_TRUE(std::holds_alternative<Committed>((*op).create(key, "short", Retry::standard())));
+    }
+    for (size_t i = 0; i < kFreshBlobs; ++i)
+        pool.store->dropRef(ns, fmt::format("r{}", i));
+    pool.store->renewWatermarkOnce();
+    return pool;
+}
+
+bool isFreshTransitionTrail(CasEventType type)
+{
+    return type == CasEventType::IndegZero || type == CasEventType::GcRetireObserve || type == CasEventType::BlobRetire
+        || type == CasEventType::CorruptDecode;
+}
+
+struct FreshTrail
+{
+    /// Per blob, its trail events in order, as `type` or `type:outcome`.
+    std::map<String, std::vector<String>> by_blob;
+    size_t indeg_zero = 0;
+    std::map<String, UInt64> reduce;
+};
+
+void runFreshTransitionRound(uint64_t width, FreshTrail & trail)
+{
+    FreshTransitionPool pool = prepareFreshTransitions(width);
+    auto seen = std::make_shared<DB::Cas::tests::SharedEventLog>();
+    pool.store->setEventSink([seen](const CasEvent & e) { seen->push(e); });
+    pool.gc->setPhaseSink([&](const GcPhaseRecord & rec)
+    {
+        if (rec.phase == "fold_reduce")
+            trail.reduce = rec.metrics;
+    });
+    const RoundReport report = pool.gc->runRegularRound();
+    pool.gc->setPhaseSink({});
+    pool.store->setEventSink(nullptr);
+    ASSERT_TRUE(report.acquired_lease);
+
+    std::map<String, String> names;
+    for (size_t i = 0; i < kFreshBlobs; ++i)
+        names[blobIdOf(idOf(freshPayload(i)))] = fmt::format("blob {}", i);
+    const std::vector<CasEvent> events = seen->snapshot();
+    std::map<String, std::vector<size_t>> positions;
+    for (size_t i = 0; i < events.size(); ++i)
+    {
+        const CasEvent & e = events[i];
+        const auto name = names.find(e.object_hash);
+        if (name == names.end() || !isFreshTransitionTrail(e.type))
+            continue;
+        trail.indeg_zero += e.type == CasEventType::IndegZero;
+        String entry = toString(e.type);
+        if (e.type == CasEventType::GcRetireObserve)
+            entry += ":" + e.outcome;
+        trail.by_blob[name->second].push_back(entry);
+        positions[name->second].push_back(i);
+    }
+    for (const auto & [name, at] : positions)
+        EXPECT_EQ(at.back() - at.front() + 1, at.size()) << name << ": its trail events are not adjacent";
+}
+
+}
+
+/// Each fresh transition leaves `IndegZero`, `GcRetireObserve`, then `BlobRetire` or `CorruptDecode`, adjacent, and
+/// the same sequence at every width.
+TEST(CASObservability, FreshTransitionTrailIsTheSameAtWidthOneAndEight)
+{
+    FreshTrail one;
+    FreshTrail eight;
+    ASSERT_NO_FATAL_FAILURE(runFreshTransitionRound(1, one));
+    ASSERT_NO_FATAL_FAILURE(runFreshTransitionRound(8, eight));
+
+    std::map<String, std::vector<String>> expected;
+    expected["blob 0"] = {"indegree_zero", "gc_retire_observe:absent"};
+    expected["blob 1"] = {"indegree_zero", "gc_retire_observe:present", "corrupt_decode"};
+    for (size_t i = 2; i < kFreshBlobs; ++i)
+        expected[fmt::format("blob {}", i)] = {"indegree_zero", "gc_retire_observe:present", "blob_retire"};
+    for (const FreshTrail * trail : {&one, &eight})
+    {
+        SCOPED_TRACE(trail == &one ? "width 1" : "width 8");
+        EXPECT_EQ(trail->by_blob, expected);
+        EXPECT_EQ(trail->indeg_zero, kFreshBlobs);
+        EXPECT_EQ(trail->reduce.at("candidate_head_takes"), trail->indeg_zero);
+    }
+}
+
+/// A fresh transition whose `HEAD` or intent `PUT` throws fails the round and leaves no trail event naming its blob.
+/// The intake's `root_remove` of the dropped part names the blob too; it comes before the fold and is not checked.
+TEST(CASObservability, AFailedFreshTransitionJobLeavesNoTrail)
+{
+    for (const uint64_t width : {1, 8})
+    {
+        for (const bool fail_head : {true, false})
+        {
+            SCOPED_TRACE(fmt::format("width {}, failing {}", width, fail_head ? "HEAD" : "PUT"));
+            FreshTransitionPool pool = prepareFreshTransitions(width);
+            const BlobRef target = idOf(freshPayload(3));
+            const String key = pool.store->layout().blobKey(target);
+            if (fail_head)
+            {
+                pool.backend->fail_head_of = key;
+            }
+            else
+            {
+                DB::Cas::tests::OperationForTest op(*pool.backend);
+                const auto meta = (*op).head(key, Retry::standard());
+                ASSERT_TRUE(meta.has_value());
+                pool.backend->fail_write_of = pool.store->layout().blobIntentKey(target, *meta->etag.canonical());
+            }
+            auto seen = std::make_shared<DB::Cas::tests::SharedEventLog>();
+            pool.store->setEventSink([seen](const CasEvent & e) { seen->push(e); });
+            EXPECT_ANY_THROW(pool.gc->runRegularRound());
+            pool.store->setEventSink(nullptr);
+
+            EXPECT_GE(pool.backend->faults.load(), 1u) << "positive control: the fault was reached";
+            const String id = blobIdOf(target);
+            const std::vector<CasEvent> events = seen->snapshot();
+            for (const CasEvent & e : events)
+                EXPECT_FALSE(isFreshTransitionTrail(e.type) && e.object_hash == id) << toString(e.type) << " names the failed blob";
+        }
     }
 }

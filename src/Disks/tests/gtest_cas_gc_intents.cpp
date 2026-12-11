@@ -15,7 +15,9 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Tools/CasFsck.h>
 #include <Common/CurrentMetrics.h>
 #include <Common/ProfileEvents.h>
+#include <Common/ThreadPool.h>
 
+#include <base/getThreadId.h>
 #include <base/scope_guard.h>
 #include <Poco/Exception.h>
 
@@ -23,6 +25,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <future>
@@ -63,6 +66,7 @@ namespace DB::ErrorCodes
 {
 extern const int ABORTED;
 extern const int BAD_ARGUMENTS;
+extern const int CANNOT_SCHEDULE_TASK;
 extern const int CANNOT_PARSE_ESCAPE_SEQUENCE;
 extern const int CORRUPTED_DATA;
 extern const int MEMORY_LIMIT_EXCEEDED;
@@ -1120,6 +1124,47 @@ TEST(CASGcIntents, CreatesOfARoundRunConcurrentlyWithinTheIoBound)
         EXPECT_TRUE(pool.row(b) && pool.row(b)->delete_pending && pool.exists(pool.intentKey(b, pool.row(b)->token))) << b;
 }
 
+/// The round takes answers in send order, so while the oldest job is unanswered it sends later jobs past the width,
+/// up to the read-ahead window. The window's value and the merge's exact use of it have their own tests.
+TEST(CASGcIntents, JobsSentBehindAnUnansweredJobFillTheReadAheadWindow)
+{
+    constexpr uint64_t concurrency = 8;
+    constexpr size_t window = 4 * concurrency;
+    std::vector<uint64_t> blobs;
+    for (uint64_t b = 1; b <= window + 8; ++b)
+        blobs.push_back(b);
+    const std::vector<uint64_t> ordered = inRunOrder(blobs);
+    auto pool = makePool({.io_concurrency = concurrency});
+    pool.commitThenDrop(ordered);
+
+    const String oldest = pool.bodyKey(ordered.front());
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool oldest_answering = false;
+    size_t sent_behind = 0;   /// `HEAD`s of later jobs that reached the store before the oldest job's `HEAD` returns
+    size_t sent_behind_at_answer = 0;
+    pool.backend->on_blob_head = [&](const String & key)
+    {
+        std::unique_lock lock(mutex);
+        if (key != oldest)
+        {
+            if (!oldest_answering)
+                ++sent_behind;
+            cv.notify_all();
+            return;
+        }
+        cv.wait_for(lock, std::chrono::seconds(10), [&] { return sent_behind >= window - 1; });
+        sent_behind_at_answer = sent_behind;
+        oldest_answering = true;
+    };
+
+    const RoundReport report = pool.round();
+    pool.backend->on_blob_head = {};
+
+    EXPECT_GE(sent_behind_at_answer, window - 1) << "jobs sent while the oldest answer was not taken";
+    EXPECT_EQ(report.intent_confirmed, blobs.size()) << "positive control: every create was sent and confirmed";
+}
+
 TEST(CASGcIntents, EachRowIsRecordedFromItsOwnCreate)
 {
     /// Unanswered creates alternate with answered ones in run order; each row must follow its own answer.
@@ -1137,40 +1182,73 @@ TEST(CASGcIntents, EachRowIsRecordedFromItsOwnCreate)
             if (lost.contains(key))
                 throw Poco::TimeoutException("the intent create was never answered");
         };
+        std::optional<UInt64> candidate_head_takes;
+        pool.gc->setPhaseSink([&](const GcPhaseRecord & record)
+        {
+            if (record.phase == "fold_reduce")
+                if (const auto it = record.metrics.find("candidate_head_takes"); it != record.metrics.end())
+                    candidate_head_takes = it->second;
+        });
 
         const RoundReport report = pool.round();
 
+        ASSERT_TRUE(candidate_head_takes.has_value());
+        EXPECT_EQ(*candidate_head_takes, ordered.size()) << "positive control: every blob was decided by a fresh-transition job";
         EXPECT_EQ(report.intent_confirmed, ordered.size() / 2);
         for (size_t i = 0; i < ordered.size(); ++i)
         {
             ASSERT_TRUE(pool.row(ordered[i])) << i;
             EXPECT_EQ(pool.row(ordered[i])->delete_pending, i % 2 == 1) << "row " << i << " took another create's answer";
         }
+
+        pool.backend->on_intent_create = {};
+        pool.round();
+        for (size_t i = 0; i < ordered.size(); ++i)
+            EXPECT_TRUE(pool.row(ordered[i]) && pool.row(ordered[i])->delete_pending) << "row " << i << " was never created";
     }
 }
 
 namespace
 {
 
+struct RoundFailure
+{
+    int code = 0;   /// 0 when the round threw something other than a `DB::Exception`, or nothing
+    String message;
+};
+
 /// Runs a round that fails while `held` parks one of its jobs: once `wait_until_in_flight` returns, the round must
 /// still be running, and it returns its failure only after `held` is released and the parked job is `held_done`.
-void expectThrowingRoundToDrain(IntentPool<> & pool, ManualBarrier & held, const std::atomic<bool> & held_done,
-                                const std::function<void()> & wait_until_in_flight, std::string_view held_job,
-                                std::string_view failure)
+/// `on_round_thread` runs on the round's own thread before the round starts.
+RoundFailure expectThrowingRoundToDrain(IntentPool<> & pool, ManualBarrier & held, const std::atomic<bool> & held_done,
+                                        const std::function<void()> & wait_until_in_flight, std::string_view held_job,
+                                        std::string_view failure, const std::function<void()> & on_round_thread = {})
 {
+    struct Outcome
+    {
+        std::optional<RoundFailure> failure;
+        bool held_done_at_return = false;   /// read when the round returns, so a missing drain fails without timing
+    };
     /// The outcome is returned rather than asserted on the round's thread, where a failure is not reported.
     auto round = std::async(std::launch::async, [&]
     {
+        Outcome outcome;
+        if (on_round_thread)
+            on_round_thread();
         try
         {
             pool.round();
-            return false;
+        }
+        catch (const DB::Exception & e)
+        {
+            outcome.failure = RoundFailure{.code = e.code(), .message = e.message()};
         }
         catch (...)
         {
-            return true;
-            /// Ok: a failed round is the outcome this waits for.
+            outcome.failure = RoundFailure{.code = 0, .message = DB::getCurrentExceptionMessage(false)};
         }
+        outcome.held_done_at_return = held_done.load();
+        return outcome;
     });
     /// Before the future's destructor, which waits for the round.
     SCOPE_EXIT({ held.release(); });
@@ -1180,8 +1258,10 @@ void expectThrowingRoundToDrain(IntentPool<> & pool, ManualBarrier & held, const
     EXPECT_FALSE(held_done.load());
 
     held.release();
-    EXPECT_TRUE(round.get()) << "the " << failure << " did not fail the round";
-    EXPECT_TRUE(held_done.load());
+    const Outcome outcome = round.get();
+    EXPECT_TRUE(outcome.failure.has_value()) << "the " << failure << " did not fail the round";
+    EXPECT_TRUE(outcome.held_done_at_return) << "the round returned before the held " << held_job << " finished";
+    return outcome.failure.value_or(RoundFailure{});
 }
 
 }
@@ -1227,6 +1307,250 @@ TEST(CASGcIntents, ThrowingRoundDrainsItsCreatesBeforeReturning)
     EXPECT_EQ(committedRound(*pool.backend, pool.layout()), round_before);
     for (uint64_t b : rows)
         EXPECT_FALSE(pool.row(b).has_value()) << b;
+}
+
+namespace
+{
+
+/// The blob-target runs of `shard` under `generation`, of any attempt.
+std::set<String> runKeysOfShard(IntentPool<> & pool, uint64_t generation, uint64_t shard)
+{
+    std::set<String> keys;
+    OperationForTest op(*pool.backend);
+    (*op).forEachListedKey(pool.layout().gcGenPrefix(generation), [&](const ListedKey & k)
+    {
+        if (const auto parsed = pool.layout().parseBlobTargetRunKey(k.key); parsed && parsed->shard == shard)
+            keys.insert(k.key);
+        return true;
+    }, Retry::standard(), CasOperation::kCasListPageKeys);
+    return keys;
+}
+
+GcState committedState(IntentPool<> & pool)
+{
+    OperationForTest op(*pool.backend);
+    return decodeGcState((*op).read(pool.layout().gcStateKey(), Retry::standard())->bytes);
+}
+
+/// What a round that fails in the fold of `shard` must leave: `gc/state`'s round unchanged and no run of the shard for
+/// the generation it was folding. Then the next round, with the fault removed, commits and leaves every one of `blobs`
+/// `pending` with the intent of its row's token.
+class FailedRoundCheck
+{
+public:
+    FailedRoundCheck(IntentPool<> & pool_, uint64_t shard_) : pool(pool_), shard(shard_), before(committedState(pool_)) {}
+
+    void expectNoTrace() const
+    {
+        EXPECT_EQ(committedRound(*pool.backend, pool.layout()), before.round) << "the failed round committed";
+        EXPECT_TRUE(runKeysOfShard(pool, before.snap_generation + 1, shard).empty()) << "the failed round wrote a run of its shard";
+    }
+
+    void expectACleanNextRound(const std::vector<uint64_t> & blobs) const
+    {
+        pool.round();
+        EXPECT_EQ(committedRound(*pool.backend, pool.layout()), before.round + 1);
+        EXPECT_FALSE(runKeysOfShard(pool, before.snap_generation + 1, shard).empty()) << "positive control: the next round wrote the run";
+        for (uint64_t b : blobs)
+        {
+            const auto row = pool.row(b);
+            EXPECT_TRUE(row && row->delete_pending && !row->standing) << "blob " << b;
+            EXPECT_TRUE(row && pool.exists(pool.intentKey(b, row->token))) << "intent of blob " << b;
+        }
+    }
+
+private:
+    IntentPool<> & pool;
+    const uint64_t shard;
+    const GcState before;
+};
+
+}
+
+TEST(CASGcIntents, ThrowingRoundDrainsItsFreshTransitionJobsBeforeReturning)
+{
+    /// The merge decodes the next record before it closes a blob, so `f`'s job starts only once the record after it
+    /// decodes: a blob sits between `f` and the corrupt `z`.
+    const std::vector<uint64_t> rows = inRunOrder({1, 2, 3});
+    const uint64_t f = rows[0];
+    const uint64_t z = rows[2];
+    auto pool = makePool({.io_concurrency = 8});
+    pool.commitThenDrop(rows);
+    const FailedRoundCheck check(pool, 0);
+
+    /// One byte of `z`'s record in the committed run is no longer hex: the merge starts `f`'s job, then fails on `z`.
+    const GcState st = committedState(pool);
+    const String run_key = pool.layout().blobTargetRunKey(st.snap_generation, st.snap_attempt, /*shard*/ 0, /*seq*/ 0);
+    OperationForTest op(*pool.backend);
+    const auto run = (*op).read(run_key, Retry::standard());
+    ASSERT_TRUE(run.has_value());
+    const String z_key = pool.bodyKey(z);
+    const String z_hex = z_key.substr(z_key.rfind('/') + 1);
+    const size_t at = run->bytes.find(z_hex);
+    ASSERT_NE(at, String::npos) << "positive control: z's record is in the run";
+    ASSERT_EQ(run->bytes.find(z_hex, at + 1), String::npos);
+    String corrupt = run->bytes;
+    corrupt[at + z_hex.size() / 2] = 'x';
+    ASSERT_TRUE(DB::Cas::orThrow((*op).replace(run_key, corrupt, run->etag, Retry::standard()), "corrupt the run").has_value());
+
+    ManualBarrier held;
+    std::atomic<bool> held_job_done{false};
+    pool.backend->on_blob_head = [&](const String & key)
+    {
+        if (key == pool.bodyKey(f))
+        {
+            held.arriveAndWait();
+            held_job_done = true;
+        }
+    };
+
+    const RoundFailure failure = expectThrowingRoundToDrain(pool, held, held_job_done, [&]
+    {
+        try
+        {
+            held.waitUntilArrived();
+        }
+        catch (...) // Ok: reported as a test failure
+        {
+            ADD_FAILURE() << "f's HEAD was never in flight";
+        }
+    }, "fresh-transition job", "corrupt run record");
+    EXPECT_EQ(failure.code, DB::ErrorCodes::CORRUPTED_DATA) << failure.message;
+    EXPECT_EQ(failure.message.find("CAS test barrier"), String::npos) << failure.message;
+    check.expectNoTrace();
+
+    pool.backend->on_blob_head = {};
+    const auto now = (*op).read(run_key, Retry::standard());
+    ASSERT_TRUE(DB::Cas::orThrow((*op).replace(run_key, run->bytes, now->etag, Retry::standard()), "restore the run").has_value());
+    check.expectACleanNextRound(rows);
+}
+
+TEST(CASGcIntents, APoolRefusalOfAFreshTransitionJobFailsTheRound)
+{
+    /// No pending rows and intake done, so every pool submission while the refusal is armed is a job's.
+    constexpr uint64_t concurrency = 2;
+    constexpr size_t window = 4 * concurrency;
+    std::vector<uint64_t> blobs;
+    for (uint64_t b = 1; b <= window + 2; ++b)
+        blobs.push_back(b);
+    const std::vector<uint64_t> rows = inRunOrder(blobs);
+    auto pool = makePool({.io_concurrency = concurrency});
+    pool.commitThenDrop(rows);
+    const FailedRoundCheck check(pool, 0);
+
+    /// The second job arms the refusal and is held; the first answers only after that. The round sends the job past
+    /// the window only after it takes the first answer, so a submission, that one at the latest, is refused while the
+    /// second job is still running.
+    std::atomic<std::thread::id> round_thread;
+    std::atomic<bool> armed{false};
+    ManualBarrier held;
+    std::atomic<bool> held_job_done{false};
+    SCOPE_EXIT({ CannotAllocateThreadFaultInjector::setFaultProbability(0); });
+    pool.backend->on_blob_head = [&](const String & key)
+    {
+        /// A refusal is visible only to a submission; a job run on the round thread was never submitted.
+        if (std::this_thread::get_id() == round_thread.load())
+            ADD_FAILURE() << "the HEAD of " << key << " ran on the round thread";
+        else if (key == pool.bodyKey(rows[0]))
+            held.waitUntilArrived();
+        else if (key == pool.bodyKey(rows[1]))
+        {
+            armed = true;
+            CannotAllocateThreadFaultInjector::setFaultProbability(1.0);
+            held.arriveAndWait();
+            held_job_done = true;
+        }
+    };
+
+    const RoundFailure failure = expectThrowingRoundToDrain(pool, held, held_job_done, [&] { held.waitUntilArrived(); },
+                                                            "fresh-transition job", "refused submission",
+                                                            [&] { round_thread = std::this_thread::get_id(); });
+    EXPECT_EQ(failure.code, DB::ErrorCodes::CANNOT_SCHEDULE_TASK) << failure.message;
+    EXPECT_NE(failure.message.find("fault injected"), String::npos) << failure.message;
+    CannotAllocateThreadFaultInjector::setFaultProbability(0);
+    pool.backend->on_blob_head = {};
+    EXPECT_TRUE(armed.load()) << "positive control: the second job's HEAD was sent on a worker";
+    check.expectNoTrace();
+    check.expectACleanNextRound(rows);
+}
+
+TEST(CASGcIntents, AnInlineFreshTransitionJobThatThrowsFailsTheRound)
+{
+    const std::vector<uint64_t> rows = inRunOrder({1, 2});
+    auto pool = makePool({.io_concurrency = 1});
+    pool.commitThenDrop(rows);
+    const FailedRoundCheck check(pool, 0);
+    const String failing = pool.bodyKey(rows.back());
+    pool.backend->on_blob_head = [&](const String & key)
+    {
+        if (key == failing)
+            throw DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "the HEAD was refused");
+    };
+
+    expectThrowsCodeWithMessage(DB::ErrorCodes::NOT_IMPLEMENTED, "the HEAD was refused", [&] { pool.round(); });
+    pool.backend->on_blob_head = {};
+    check.expectNoTrace();
+    check.expectACleanNextRound(rows);
+}
+
+TEST(CASGcIntents, AFailedFreshTransitionHeadNamesItsBlobInTheLog)
+{
+    for (const uint64_t concurrency : {1, 8})
+    {
+        const std::vector<uint64_t> rows = inRunOrder({1, 2, 3});
+        auto pool = makePool({.io_concurrency = concurrency});
+        pool.commitThenDrop(rows);
+        const uint64_t failing_blob = rows.back();
+        const String failing = pool.bodyKey(failing_blob);
+        pool.backend->on_blob_head = [&](const String & key)
+        {
+            if (key == failing)
+                throw DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "the HEAD was refused");
+        };
+
+        ScopedLogCapture capture("CasGc", "warning");
+        expectThrowsCodeWithMessage(DB::ErrorCodes::NOT_IMPLEMENTED, "the HEAD was refused", [&] { pool.round(); });
+        const String blob_id = blobIdOf(blobRefOf(failing_blob));
+        EXPECT_NE(capture.captured().find("candidate blob " + blob_id), String::npos) << concurrency << ": " << capture.captured();
+        EXPECT_NE(capture.captured().find(failing), String::npos) << concurrency << ": " << capture.captured();
+    }
+}
+
+TEST(CASGcIntents, APoolFreshTransitionJobThatThrowsFailsTheRound)
+{
+    const std::vector<uint64_t> rows = inRunOrder({1, 2, 3, 4});
+    auto pool = makePool({.io_concurrency = 8});
+    pool.commitThenDrop(rows);
+    const FailedRoundCheck check(pool, 0);
+    const String failing = pool.currentIntentKey(rows.front());
+    /// The first job's create is refused once the last job's `HEAD` is in flight, and that `HEAD` is held.
+    ManualBarrier held;
+    std::atomic<bool> held_job_done{false};
+    pool.backend->on_intent_create = [&](const String & key)
+    {
+        if (key == failing)
+        {
+            held.waitUntilArrived();
+            throw DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "the intent create was refused");
+        }
+    };
+    pool.backend->on_blob_head = [&](const String & key)
+    {
+        if (key == pool.bodyKey(rows.back()))
+        {
+            held.arriveAndWait();
+            held_job_done = true;
+        }
+    };
+
+    const RoundFailure failure = expectThrowingRoundToDrain(pool, held, held_job_done, [&] { held.waitUntilArrived(); },
+                                                            "fresh-transition job", "refused create");
+    EXPECT_EQ(failure.code, DB::ErrorCodes::NOT_IMPLEMENTED) << failure.message;
+    EXPECT_EQ(failure.message, "the intent create was refused");
+    pool.backend->on_intent_create = {};
+    pool.backend->on_blob_head = {};
+    check.expectNoTrace();
+    check.expectACleanNextRound(rows);
 }
 
 TEST(CASGcIntents, UnboundedCreateBudgetCreatesEveryCandidate)
@@ -2211,6 +2535,219 @@ TEST(CASGcIntents, TouchedKeyTheFoldGivesNoRowIsAdopted)
         << "the fresh transition's HEAD, then the adoption's";
 }
 
+/// `a` has no body and an intent under a stale token; `b` has a body and no intent. With a create cap of one, `a`'s
+/// create slot is spent when its `HEAD` is sent, so `b` records a candidate and sends no `PUT`.
+TEST(CASGcIntents, WidthOneRequestTraceOfFreshTransitions)
+{
+    for (const bool capped : {false, true})
+    {
+        SCOPED_TRACE(capped ? "create cap 1" : "no create cap");
+        auto pool = capped ? makeSweepingPool({.create_budget = 1, .io_concurrency = 1}) : makeSweepingPool({.io_concurrency = 1});
+        const std::vector<uint64_t> ordered = inRunOrder({1, 2});
+        const uint64_t a = ordered[0];
+        const uint64_t b = ordered[1];
+        pool.writeBodies({b});
+        pool.commit("tbl", {a, b});
+        pool.round();
+        pool.drop("tbl");
+        plantIntent(pool, a, staleIdentity(a));
+        const String intent_b = pool.currentIntentKey(b);
+        pool.backend->clearJournal();
+
+        pool.round();
+
+        std::vector<Request> expected{
+            {JournalVerb::Head, pool.bodyKey(a)}, {JournalVerb::Head, pool.bodyKey(a)}, {JournalVerb::Head, pool.bodyKey(b)}};
+        if (!capped)
+            expected.push_back({JournalVerb::Write, intent_b});
+        EXPECT_EQ(blobRequests(pool.backend->journal()), expected);
+        if (capped)
+        {
+            EXPECT_TRUE(isCandidate(pool.row(b)));
+            EXPECT_FALSE(pool.exists(intent_b));
+            EXPECT_TRUE(isStanding(pool.row(a))) << "positive control: the nomination of the absent body was adopted";
+        }
+    }
+}
+
+namespace
+{
+
+/// The state and token of each blob's row, in the order of `blobs`.
+std::vector<String> rowStates(const IntentPool<> & pool, const std::vector<uint64_t> & blobs)
+{
+    std::vector<String> out;
+    for (const uint64_t b : blobs)
+    {
+        const auto row = pool.row(b);
+        out.push_back(!row ? "none"
+            : fmt::format("{} {}", isStanding(row) ? "standing" : isPending(row) ? "pending" : "candidate", row->token.value));
+    }
+    return out;
+}
+
+}
+
+/// A fresh transition admitted to create spends its slot when its `HEAD` is sent, also when the body is absent. A
+/// cohort of candidate rows and fresh transitions across two shards rotates through the cap round by round.
+TEST(CASGcIntents, CreateBudgetChargedAtSendRotatesOverRounds)
+{
+    constexpr uint64_t kShards = 2;
+    constexpr size_t kCap = 3;
+    /// Blob ids in run order: by shard, then by blob.
+    std::vector<uint64_t> run_order;
+    for (uint64_t b = 1; b <= 16; ++b)
+        run_order.push_back(b);
+    std::sort(run_order.begin(), run_order.end(), [](uint64_t x, uint64_t y)
+    {
+        return std::pair(blobShard(blobRefOf(x), kShards), blobRefOf(x)) < std::pair(blobShard(blobRefOf(y), kShards), blobRefOf(y));
+    });
+    /// By run position: dropped one round before the measured ones; then the measured fresh transitions, some of
+    /// them without a body, interleaved with the candidates the earlier round leaves, and one before its resume.
+    const std::set<size_t> earlier{1, 2, 3, 6, 8, 10, 12, 14};
+    const std::set<size_t> fresh_absent{4, 5, 9, 13};
+    const std::set<size_t> fresh_present{0, 7, 11, 15};
+    const auto idsAt = [&](const std::set<size_t> & positions)
+    {
+        std::vector<uint64_t> ids;
+        for (const size_t position : positions)
+            ids.push_back(run_order[position]);
+        return ids;
+    };
+
+    struct Trace
+    {
+        std::vector<std::vector<String>> rows;
+        std::vector<std::set<size_t>> created;
+    };
+    const auto runAt = [&](uint64_t width, Trace & trace)
+    {
+        auto pool = makeSweepingPool({.gc_shards = kShards, .create_budget = kCap, .io_concurrency = width});
+        std::vector<uint64_t> present = idsAt(earlier);
+        for (const uint64_t b : idsAt(fresh_present))
+            present.push_back(b);
+        pool.writeBodies(present);
+        std::map<String, size_t> position_of_intent;
+        for (size_t position = 0; position < run_order.size(); ++position)
+            if (!fresh_absent.contains(position))
+                position_of_intent[pool.currentIntentKey(run_order[position])] = position;
+        pool.commit("earlier", idsAt(earlier));
+        std::vector<uint64_t> measured = idsAt(fresh_absent);
+        for (const uint64_t b : idsAt(fresh_present))
+            measured.push_back(b);
+        pool.commit("measured", measured);
+        pool.round();
+
+        std::set<size_t> ever_created;
+        const auto measure = [&]
+        {
+            pool.backend->clearJournal();
+            pool.round();
+            std::set<size_t> created;
+            for (const auto & [verb, key] : blobRequests(pool.backend->journal()))
+                if (verb == JournalVerb::Write && key.find("/blob-intents/") != String::npos)
+                    created.insert(position_of_intent.at(key));
+            ever_created.insert(created.begin(), created.end());
+            trace.created.push_back(created);
+            trace.rows.push_back(rowStates(pool, run_order));
+        };
+        pool.drop("earlier");
+        measure();
+        pool.drop("measured");
+        for (size_t round = 1; round <= 8 && ever_created.size() < present.size(); ++round)
+            measure();
+        ASSERT_EQ(ever_created.size(), present.size()) << "a present blob was never created at width " << width;
+    };
+
+    Trace one;
+    Trace eight;
+    ASSERT_NO_FATAL_FAILURE(runAt(1, one));
+    ASSERT_NO_FATAL_FAILURE(runAt(8, eight));
+
+    /// Positions created per round, numbered from 0. Round 1 resumes after position 3, which skips position 0, and
+    /// admits the absent 4 and 5 before 6, so only 6 is created. Each later round resumes after the last position that
+    /// took a slot; round 5 wraps to position 0.
+    const std::vector<std::set<size_t>> expected{{1, 2, 3}, {6}, {7, 8, 10}, {11, 12, 14}, {15}, {0}};
+    for (const Trace * trace : {&one, &eight})
+    {
+        SCOPED_TRACE(trace == &one ? "width 1" : "width 8");
+        EXPECT_EQ(trace->created, expected);
+    }
+    EXPECT_EQ(one.rows, eight.rows);
+}
+
+/// A round whose `gc/state` commit fails after its fold sent creates publishes no create resume position: the
+/// next round admits from the position the last committed round published.
+TEST(CASGcIntents, AFailedCommitKeepsTheCreateResumePosition)
+{
+    const std::vector<uint64_t> ordered = inRunOrder({1, 2});
+    const uint64_t a = ordered[0];
+    const uint64_t b = ordered[1];
+    auto pool = makeSweepingPool({.create_budget = 1});
+    pool.commitThenDrop(ordered);
+    const String intent_b = pool.currentIntentKey(b);
+    pool.round();
+    ASSERT_TRUE(isPending(pool.row(a)));
+    ASSERT_TRUE(isCandidate(pool.row(b)));
+
+    /// The next round admits `b`. A `gc/state` write before the reduce is a lease write, so the fault waits for it.
+    bool refuse_commit = false;
+    pool.gc->setPhaseSink([&](const GcPhaseRecord & record)
+    {
+        if (record.phase == "fold_reduce")
+            refuse_commit = true;
+    });
+    pool.backend->before_write = [&](const String & key)
+    {
+        if (refuse_commit && key == pool.layout().gcStateKey())
+        {
+            refuse_commit = false;
+            throw DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "the round commit was refused");
+        }
+    };
+    expectThrowsCode(DB::ErrorCodes::NOT_IMPLEMENTED, [&] { pool.round(); });
+    pool.backend->before_write = {};
+    pool.gc->setPhaseSink({});
+    ASSERT_TRUE(pool.exists(intent_b)) << "positive control: the failed round sent b's create";
+    ASSERT_TRUE(isCandidate(pool.row(b)));
+
+    pool.backend->clearJournal();
+    pool.round();
+    EXPECT_EQ(countOf(blobRequests(pool.backend->journal()), JournalVerb::Write, intent_b), 1u)
+        << "the round after the failed commit admitted from the failed round's position";
+    EXPECT_TRUE(isPending(pool.row(b)));
+}
+
+/// A rebuild folds activations only, so no blob reaches the intent rules: its fold sends no blob `HEAD` and writes no
+/// intent. The live table makes the fold run whatever the unowned-manifest pass decides.
+TEST(CASGCRebuild, RebuildSendsNoCandidateHeadAndNoIntentWrite)
+{
+    auto pool = makeSweepingPool();
+    pool.writeBodies({1, 2, 3});
+    pool.commit("tbl", {1, 2});
+    pool.commit("live", {3});
+    pool.round();
+    pool.drop("tbl");
+    pool.backend->clearJournal();
+
+    const RebuildReport rebuilt = pool.gc->rebuildBaseline(/*force*/ true);
+
+    ASSERT_TRUE(rebuilt.refusal.empty()) << rebuilt.refusal;
+    const auto journal = pool.backend->journal();
+    EXPECT_TRUE(std::any_of(journal.begin(), journal.end(), [&](const JournalEntry & e)
+    {
+        return e.verb == JournalVerb::Write && std::any_of(e.keys.begin(), e.keys.end(), [&](const String & key)
+        {
+            return pool.layout().parseBlobTargetRunKey(key).has_value();
+        });
+    })) << "positive control: the rebuild wrote a blob-target run";
+    for (const auto & [verb, key] : blobRequests(journal))
+    {
+        EXPECT_FALSE(verb == JournalVerb::Head && key.find("/blobs/") != String::npos) << key;
+        EXPECT_FALSE(verb == JournalVerb::Write && key.find("/blob-intents/") != String::npos) << key;
+    }
+}
+
 TEST(CASGcIntents, SweepSkipsAKeyAtPositiveInDegree)
 {
     auto pool = makeSweepingPool();
@@ -2493,6 +3030,46 @@ TEST(CASGcIntents, LeaderDiesAfterTheCreateThenAdoptionConfirms)
     }
 }
 
+/// A replacement create that lands in a round that fails later is not recorded: the next round sees the old row,
+/// decides it again, and confirms on the intent the failed round created.
+TEST(CASGcIntents, AReplacementCreateInAFailedRoundIsDecidedAgain)
+{
+    const std::vector<uint64_t> ordered = inRunOrder({1, 2});
+    const uint64_t p = ordered[0];
+    const uint64_t z = ordered[1];
+    auto pool = makePool({.io_concurrency = 1});
+    pool.writeBodies({z});
+    pool.commit("z", {z});
+    ASSERT_NO_FATAL_FAILURE(pool.makePending({p}));
+    const PersistedEtag old_token = pool.row(p)->token;
+    const String old_intent = pool.intentKey(p, old_token);
+    displaceBlobToken(*pool.backend, pool.layout(), blobRefOf(p));
+    const String replacement = pool.currentIntentKey(p);
+    pool.drop("z");
+    const String failing = pool.currentIntentKey(z);
+    const FailedRoundCheck check(pool, 0);
+    pool.backend->on_intent_create = [&](const String & key)
+    {
+        if (key == failing)
+            throw DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "the intent create was refused");
+    };
+
+    expectThrowsCodeWithMessage(DB::ErrorCodes::NOT_IMPLEMENTED, "the intent create was refused", [&] { pool.round(); });
+    pool.backend->on_intent_create = {};
+    EXPECT_TRUE(pool.exists(replacement)) << "positive control: the replacement create landed";
+    ASSERT_TRUE(isPending(pool.row(p)));
+    EXPECT_EQ(pool.row(p)->token.value, old_token.value) << "the failed round recorded the replacement";
+    check.expectNoTrace();
+
+    const uint64_t confirmed_before = counter(ProfileEvents::CASGCIntentConfirmedExisting);
+    check.expectACleanNextRound(ordered);
+    EXPECT_EQ(counter(ProfileEvents::CASGCIntentConfirmedExisting) - confirmed_before, 1u) << "the replacement was not decided again";
+    ASSERT_TRUE(pool.row(p));
+    ASSERT_TRUE(pool.bodyMeta(p));
+    EXPECT_TRUE(sameIncarnation(pool.row(p)->token, pool.bodyMeta(p)->etag));
+    EXPECT_FALSE(pool.exists(old_intent));
+}
+
 TEST(CASGcIntents, OrphanOverTheCurrentBodyLeadsToItsDeletion)
 {
     auto pool = makeSweepingPool();
@@ -2721,6 +3298,64 @@ void recordFolds(IntentPool<> & pool, std::vector<FoldMetrics> & folds)
     });
 }
 
+}
+
+/// Fresh transitions that carry nominations, some of them over absent bodies, decide the same at width 8 as at
+/// width 1: the same rows, the same adoptions and the same bytes in every blob-target run.
+TEST(CASGcIntents, FreshTransitionsCarryingNominationsDecideTheSameAtWidthOneAndEight)
+{
+    constexpr uint64_t kShards = 2;
+    constexpr uint64_t kBlobs = 12;
+    struct Outcome
+    {
+        std::vector<String> rows;
+        UInt64 adopted = 0;
+        std::map<String, String> runs;
+    };
+    const auto run = [&](uint64_t width)
+    {
+        auto pool = makeSweepingPool({.gc_shards = kShards, .io_concurrency = width});
+        std::vector<uint64_t> blobs;
+        std::vector<uint64_t> present;
+        for (uint64_t b = 1; b <= kBlobs; ++b)
+        {
+            blobs.push_back(b);
+            if (b % 3 != 0)
+                present.push_back(b);
+        }
+        pool.writeBodies(present);
+        pool.commit("tbl", blobs);
+        pool.round();
+        pool.drop("tbl");
+        /// Nominations over present and absent bodies alike; the remaining blobs carry none.
+        for (uint64_t b = 1; b <= kBlobs / 2; ++b)
+            plantIntent(pool, b, staleIdentity(b));
+        std::vector<FoldMetrics> folds;
+        recordFolds(pool, folds);
+
+        pool.round();
+
+        Outcome out;
+        EXPECT_EQ(folds.size(), 1u);
+        if (!folds.empty())
+            out.adopted = metricOr(folds[0].reduce, "adopted");
+        out.rows = rowStates(pool, blobs);
+        const uint64_t generation = committedState(pool).snap_generation;
+        OperationForTest op(*pool.backend);
+        for (uint64_t shard = 0; shard < kShards; ++shard)
+            for (const String & key : runKeysOfShard(pool, generation, shard))
+                out.runs[key] = (*op).read(key, Retry::standard())->bytes;
+        return out;
+    };
+
+    const Outcome one = run(1);
+    const Outcome eight = run(8);
+
+    EXPECT_GT(one.adopted, 0u) << "positive control: a nomination was adopted";
+    EXPECT_FALSE(one.runs.empty());
+    EXPECT_EQ(eight.adopted, one.adopted);
+    EXPECT_EQ(eight.rows, one.rows);
+    EXPECT_EQ(eight.runs, one.runs);
 }
 
 /// The rows a scheduled round leaves on file are in its `fold_reduce` row, so a backlog carried round after round is
@@ -3449,6 +4084,29 @@ TEST(CASGcIntents, ReadAheadBlobSetsAreKeptOnlyForPendingParentRows)
     }
 }
 
+/// At `gc_io_concurrency` 1 nothing is read ahead: no blob set is kept and no spare `HEAD` is a read-ahead hit.
+TEST(CASGcIntents, NoBlobSetIsKeptAtWidthOne)
+{
+    const std::vector<uint64_t> cohort{1, 2, 3, 4, 5, 6};
+    for (const uint64_t shards : {uint64_t{1}, uint64_t{4}})
+    {
+        SCOPED_TRACE(shards);
+        auto pool = makePool({.gc_shards = shards, .io_concurrency = 1});
+        ASSERT_NO_FATAL_FAILURE(pool.makePending(cohort));
+        pool.commit("again", cohort);
+        std::vector<FoldMetrics> folds;
+        recordFolds(pool, folds);
+        const uint64_t hits_before = counter(ProfileEvents::CASGCReadAheadHit);
+
+        const RoundReport report = pool.round();
+
+        EXPECT_EQ(report.spared, cohort.size()) << "positive control: every pending row was spared";
+        ASSERT_EQ(folds.size(), 1u);
+        EXPECT_EQ(metricOr(folds[0].reduce, "read_ahead_blobs"), 0u);
+        EXPECT_EQ(counter(ProfileEvents::CASGCReadAheadHit) - hits_before, 0u) << "width 1 read a spare HEAD ahead";
+    }
+}
+
 /// A spare `HEAD` without an answer fails the round before its commit: the adopted state keeps `pending(t)` and
 /// its intent, and the next round decides again.
 TEST(CASGcIntents, FailedSpareHeadFailsTheRoundAndKeepsPending)
@@ -4103,16 +4761,16 @@ struct PlanningGapCell
 {
     enum class Row : uint8_t { None, Candidate, Pending, Standing };
 
-    /// The event always lands right after the first life's stop is read absent. At `gc_io_concurrency` 16 planning
+    /// The event always lands right after the first life's stop is read absent. With the width these cells set to 16, planning
     /// starts by reading ahead, on workers, every first key setup already knows; a quiet life's stop is that answer,
     /// a hot life's is fixed by reads in its own turn.
     enum class Schedule : uint8_t
     {
         /// `gc_io_concurrency` 1: before any read of the second life.
         Sequential,
-        /// 16: the read ahead of the second life's first key is still outstanding and is served after the event.
+        /// Width 16: the read ahead of the second life's first key is still outstanding and is served after the event.
         ReadAheadOutstanding,
-        /// 16: the read ahead of the second life's first key was served before the event and is not yet taken.
+        /// Width 16: the read ahead of the second life's first key was served before the event and is not yet taken.
         ReadAheadAnswered,
     };
 
