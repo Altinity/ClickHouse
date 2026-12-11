@@ -4,6 +4,7 @@
 #include <unordered_map>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/Constant.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/SchemaProcessor.h>
+#include <Storages/ObjectStorage/DataLakes/Iceberg/NameMapping.h>
 
 #include <Poco/JSON/Array.h>
 #include <Poco/JSON/Object.h>
@@ -1219,12 +1220,39 @@ bool IcebergSchemaProcessor::clickHouseTypeAnnotationsUnchanged(Int32 schema_id,
     return it != clickhouse_type_annotations_by_schema_ids.end() && it->second == schema_annotations;
 }
 
+void IcebergSchemaProcessor::updateNameMapping(const Poco::JSON::Object::Ptr & metadata_object)
+{
+    String new_name_mapping_json;
+    if (metadata_object->has(f_properties) && !metadata_object->isNull(f_properties))
+    {
+        auto properties = metadata_object->getObject(f_properties);
+        if (properties->has(name_mapping_property))
+            new_name_mapping_json = properties->getValue<String>(name_mapping_property);
+    }
+
+    std::lock_guard lock(name_mapping_mutex);
+    if (new_name_mapping_json != name_mapping_json)
+    {
+        name_mapping_json = std::move(new_name_mapping_json);
+        parsed_name_mapping.reset();
+    }
+}
+
 ColumnMapperPtr IcebergSchemaProcessor::getColumnMapperById(Int32 id) const
 {
     auto schema = getIcebergTableSchemaById(id);
     if (!schema)
         return nullptr;
     auto column_mapper = createColumnMapper(schema);
+    {
+        std::lock_guard lock(name_mapping_mutex);
+        if (!name_mapping_json.empty())
+        {
+            if (!parsed_name_mapping)
+                parsed_name_mapping = parseNameMapping(name_mapping_json);
+            column_mapper->setNameMapping(parsed_name_mapping);
+        }
+    }
     if (Int64 known_last_column_id = last_column_id.load(); known_last_column_id >= 0)
         column_mapper->setLastAssignedFieldId(known_last_column_id);
     return column_mapper;

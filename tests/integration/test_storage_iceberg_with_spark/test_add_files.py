@@ -595,6 +595,87 @@ def test_add_files_spark_reads_by_name(started_cluster_iceberg_with_spark, stora
 
 
 @pytest.mark.parametrize("storage_type", ["local", "s3"])
+def test_name_mapping_follows_add_and_rename_column(started_cluster_iceberg_with_spark, storage_type):
+    """The default name mapping set by add_files is kept current by ALTER TABLE ... ADD COLUMN and
+    RENAME COLUMN: the new column is mapped, a renamed column keeps its old name next to the new one
+    (registered files still use it). ClickHouse and Spark read the registered file the same way."""
+    cluster = started_cluster_iceberg_with_spark
+    env = AddFilesTestEnv(
+        cluster, storage_type, "test_name_mapping_alter",
+        schema="(a Nullable(Int32), b Nullable(String))",
+    )
+    env.write_parquet_arrow("data/import", "file.parquet", pa.table({
+        "a": pa.array([1, 2], type=pa.int32()),
+        "b": pa.array(["x", "y"], type=pa.string()),
+    }))
+    env.add_files(env.table_path("data/import", "file.parquet"))
+
+    env.query(f"ALTER TABLE {env.table_name} ADD COLUMN c Nullable(Int64)")
+    env.query(f"ALTER TABLE {env.table_name} RENAME COLUMN a TO a_new")
+
+    assert env.query(f"SELECT a_new, b, c FROM {env.table_name} ORDER BY a_new") == "1\tx\t\\N\n2\ty\t\\N\n"
+
+    local_dir, metadata = download_for_spark(cluster, storage_type, env.table_name)
+    mapping = name_mapping_of(metadata)
+    assert sorted(sorted(names) for names in mapping.values()) == [["a", "a_new"], ["b"], ["c"]]
+
+    rows = cluster.spark_session.read.format("iceberg").load(local_dir).collect()
+    assert sorted((row["a_new"], row["b"], row["c"]) for row in rows) == [(1, "x", None), (2, "y", None)]
+
+
+@pytest.mark.parametrize("storage_type", ["local", "s3"])
+def test_alter_does_not_create_name_mapping(started_cluster_iceberg_with_spark, storage_type):
+    """A table without a name mapping (no add_files yet) does not get one from ALTER TABLE."""
+    cluster = started_cluster_iceberg_with_spark
+    env = AddFilesTestEnv(cluster, storage_type, "test_no_name_mapping_alter", schema="(a Nullable(Int32))")
+    env.query(f"ALTER TABLE {env.table_name} RENAME COLUMN a TO a_new")
+    _, metadata = download_for_spark(cluster, storage_type, env.table_name)
+    assert "schema.name-mapping.default" not in metadata.get("properties", {})
+
+
+@pytest.mark.parametrize("storage_type", ["local", "s3"])
+def test_add_files_read_by_name_mapping_after_rename(started_cluster_iceberg_with_spark, storage_type):
+    """ClickHouse reads the values of a file without field ids after the table column was renamed: the
+    file's column name is resolved through the name mapping, which keeps the old name of the column."""
+    cluster = started_cluster_iceberg_with_spark
+    env = AddFilesTestEnv(cluster, storage_type, "test_name_mapping_read", schema="(a Nullable(Int32))")
+    env.write_parquet_arrow("data/import", "file.parquet", pa.table({"a": pa.array([1, 2], type=pa.int32())}))
+    env.add_files(env.table_path("data/import", "file.parquet"))
+    env.query(f"ALTER TABLE {env.table_name} RENAME COLUMN a TO a_new")
+    env.insert("(3)")
+
+    assert env.query(f"SELECT a_new FROM {env.table_name} ORDER BY a_new") == "1\n2\n3\n"
+
+
+@pytest.mark.parametrize("storage_type", ["local", "s3"])
+def test_name_mapping_after_drop_and_readd_column(started_cluster_iceberg_with_spark, storage_type):
+    """A column dropped and added again with the same name takes the name from the dropped field in the
+    name mapping, as in iceberg-java: a name listed twice makes the mapping unreadable for Spark. Both
+    engines resolve the registered file's column to the new field."""
+    cluster = started_cluster_iceberg_with_spark
+    env = AddFilesTestEnv(
+        cluster, storage_type, "test_name_mapping_readd",
+        schema="(a Nullable(Int32), b Nullable(String))",
+    )
+    env.write_parquet_arrow("data/import", "file.parquet", pa.table({
+        "a": pa.array([1, 2], type=pa.int32()),
+        "b": pa.array(["x", "y"], type=pa.string()),
+    }))
+    env.add_files(env.table_path("data/import", "file.parquet"))
+
+    env.query(f"ALTER TABLE {env.table_name} DROP COLUMN b")
+    env.query(f"ALTER TABLE {env.table_name} ADD COLUMN b Nullable(String)")
+
+    local_dir, metadata = download_for_spark(cluster, storage_type, env.table_name)
+    mapping = name_mapping_of(metadata)
+    assert sorted(sorted(names) for names in mapping.values()) == [[], ["a"], ["b"]]
+
+    assert env.query(f"SELECT a, b FROM {env.table_name} ORDER BY a") == "1\tx\n2\ty\n"
+    rows = cluster.spark_session.read.format("iceberg").load(local_dir).collect()
+    assert sorted((row["a"], row["b"]) for row in rows) == [(1, "x"), (2, "y")]
+
+
+@pytest.mark.parametrize("storage_type", ["local", "s3"])
 def test_add_files_nulls_in_required_column(started_cluster_iceberg_with_spark, storage_type):
     """A required field must have a value in every row, so a file with nulls in its column, or without
     the null counts that prove it has none, is rejected. A column that cannot hold nulls needs no counts."""

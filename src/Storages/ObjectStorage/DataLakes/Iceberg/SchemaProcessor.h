@@ -168,8 +168,18 @@ public:
 
     void updateLastColumnId(Int32 last_column_id_);
 
+    /// Remembers the name mapping (`schema.name-mapping.default`) of the table metadata, which
+    /// `getColumnMapperById` gives to readers of data files without field ids.
+    /// A metadata without the property clears it. The value is validated when a column mapper is made,
+    /// so that a malformed property affects only the reads that need it.
+    void updateNameMapping(const Poco::JSON::Object::Ptr & metadata_object);
+
 private:
     std::atomic<Int64> last_column_id{-1};
+
+    mutable std::mutex name_mapping_mutex;
+    String name_mapping_json TSA_GUARDED_BY(name_mapping_mutex);
+    mutable NameMappingPtr parsed_name_mapping TSA_GUARDED_BY(name_mapping_mutex);
 
     std::unordered_map<Int32, Poco::JSON::Object::Ptr> iceberg_table_schemas_by_ids TSA_GUARDED_BY(mutex);
     std::unordered_map<Int32, std::shared_ptr<NamesAndTypesList>> clickhouse_table_schemas_by_ids TSA_GUARDED_BY(mutex);

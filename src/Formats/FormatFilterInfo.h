@@ -1,6 +1,10 @@
 #pragma once
 
 #include <exception>
+#include <memory>
+#include <optional>
+#include <unordered_map>
+#include <vector>
 #include <mutex>
 #include <unordered_set>
 #include <Interpreters/Context_fwd.h>
@@ -17,6 +21,27 @@ struct PrewhereInfo;
 using PrewhereInfoPtr = std::shared_ptr<PrewhereInfo>;
 struct FilterDAGInfo;
 using FilterDAGInfoPtr = std::shared_ptr<FilterDAGInfo>;
+
+/// Iceberg name mapping (`schema.name-mapping.default`): maps column names found in a data file
+/// without field ids to field ids. A node is a mapped field; its `fields` are the mapped nested
+/// fields (struct fields, or `element` of a list, or `key` and `value` of a map).
+/// The root node has no field id and its `fields` are the top-level columns.
+struct NameMappingNode
+{
+    /// Absent for a field of the data files that is not in the Iceberg schema (the field id is optional in the spec).
+    std::optional<Int64> field_id;
+    std::vector<NameMappingNode> fields;
+    /// Any name of a nested field -> index in `fields`.
+    std::unordered_map<String, size_t> field_by_name;
+
+    const NameMappingNode * findField(const String & name) const
+    {
+        auto it = field_by_name.find(name);
+        return it == field_by_name.end() ? nullptr : &fields[it->second];
+    }
+};
+
+using NameMappingPtr = std::shared_ptr<const NameMappingNode>;
 
 /// Some formats needs to custom mapping between columns in file and clickhouse columns.
 class ColumnMapper
@@ -54,6 +79,10 @@ public:
     bool hasIcebergRequiredInfo() const { return has_iceberg_required_info; }
     bool isIcebergOptionalPath(const String & path) const { return iceberg_optional_paths.contains(path); }
 
+    /// Used to resolve columns of files without field ids. May be null.
+    void setNameMapping(NameMappingPtr name_mapping_) { name_mapping = std::move(name_mapping_); }
+    const NameMappingNode * getNameMapping() const { return name_mapping.get(); }
+
     void setLastAssignedFieldId(Int64 last_assigned_field_id_) { last_assigned_field_id = last_assigned_field_id_; }
     std::optional<Int64> getLastAssignedFieldId() const { return last_assigned_field_id; }
 
@@ -68,6 +97,7 @@ private:
     std::unordered_set<String> iceberg_optional_paths;
     bool has_iceberg_required_info = false;
     std::optional<Int64> last_assigned_field_id;
+    NameMappingPtr name_mapping;
 };
 
 using ColumnMapperPtr = std::shared_ptr<ColumnMapper>;

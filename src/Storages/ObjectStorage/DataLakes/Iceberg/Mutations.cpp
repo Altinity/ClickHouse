@@ -28,6 +28,7 @@
 #include <Storages/ObjectStorage/DataLakes/Iceberg/IcebergWrites.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/ManifestFile.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/MetadataGenerator.h>
+#include <Storages/ObjectStorage/DataLakes/Iceberg/NameMapping.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/Mutations.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/PersistentTableComponents.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/PositionDeleteTransform.h>
@@ -1265,6 +1266,12 @@ void alter(
                 break;
             }
         }
+
+        /// Readers that resolve the columns of data files without field ids by name (Spark, `add_files` files)
+        /// need the new column names in the name mapping, if the table has one. The catalog commit below
+        /// carries the property too, as it builds the new metadata itself.
+        if (new_schema)
+            Iceberg::updateNameMappingProperty(metadata, new_schema->getArray(Iceberg::f_fields));
 
         std::string json_representation = stringifyJSON(metadata, 4);
 

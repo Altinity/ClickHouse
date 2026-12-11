@@ -495,6 +495,7 @@ Int32 IcebergMetadata::parseTableSchema(
 
     if (metadata_object->has(f_last_column_id) && !metadata_object->isNull(f_last_column_id))
         schema_processor.updateLastColumnId(metadata_object->getValue<Int32>(f_last_column_id));
+    schema_processor.updateNameMapping(metadata_object);
 
     auto add_schema = [&](const Poco::JSON::Object::Ptr & schema)
     {
@@ -560,6 +561,7 @@ static Poco::JSON::Object::Ptr traverseMetadataAndFindNecessarySnapshotObject(
         throw Exception(ErrorCodes::ICEBERG_SPECIFICATION_VIOLATION, "No snapshot set found in metadata for iceberg file");
     if (metadata_object->has(f_last_column_id) && !metadata_object->isNull(f_last_column_id))
         schema_processor->updateLastColumnId(metadata_object->getValue<Int32>(f_last_column_id));
+    schema_processor->updateNameMapping(metadata_object);
     if (schema_parsing == IcebergMetadata::SchemaParsing::Parse)
         addIcebergTableSchemasFromMetadata(metadata_object, *schema_processor, local_context);
     Poco::JSON::Object::Ptr current_snapshot = nullptr;
