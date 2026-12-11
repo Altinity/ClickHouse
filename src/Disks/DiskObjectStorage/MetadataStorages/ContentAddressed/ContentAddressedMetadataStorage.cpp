@@ -91,6 +91,7 @@ namespace ContentAddressedSetting
     extern const ContentAddressedSettingsUInt64 manifest_decode_cache_bytes;
     extern const ContentAddressedSettingsUInt64 gc_io_concurrency;
     extern const ContentAddressedSettingsUInt64 gc_bulk_delete_chunk_keys;
+    extern const ContentAddressedSettingsUInt64 gc_blob_delete_max_keys_in_flight;
     extern const ContentAddressedSettingsUInt64 attempt_timeout_ms;
     extern const ContentAddressedSettingsUInt64 lease_safety_margin_ms;
     extern const ContentAddressedSettingsUInt64 request_window_ms;
@@ -318,6 +319,7 @@ ContentAddressedMetadataStorage::ContentAddressedMetadataStorage(
     , manifest_decode_cache_bytes(settings_[ContentAddressedSetting::manifest_decode_cache_bytes].value)
     , gc_io_concurrency(settings_[ContentAddressedSetting::gc_io_concurrency].value)
     , gc_bulk_delete_chunk_keys(settings_[ContentAddressedSetting::gc_bulk_delete_chunk_keys].value)
+    , gc_blob_delete_max_keys_in_flight(settings_[ContentAddressedSetting::gc_blob_delete_max_keys_in_flight].value)
     , cas_attempt_timeout_ms(settings_[ContentAddressedSetting::attempt_timeout_ms].value)
     , cas_lease_safety_margin_ms(settings_[ContentAddressedSetting::lease_safety_margin_ms].value)
     , cas_request_window_ms(settings_[ContentAddressedSetting::request_window_ms].value)
@@ -810,6 +812,7 @@ ContentAddressedMetadataStorage::PoolView ContentAddressedMetadataStorage::openP
     pool_config.background_watermark = context_available && !read_only;
     pool_config.read_only = read_only;
     pool_config.skip_access_check = skip_access_check;
+    pool_config.probe_conditional_batch_delete = object_storage->configuredBatchDeleteKeyLimit() > 1;
     /// The node-local write algorithm: `PoolMeta::createOrValidate` accepts it with no write once
     /// it is a member of the pool's `algos_used`; a not-yet-admitted algo is admitted via
     /// `blob_hash_allow_new` or refused (BAD_ARGUMENTS, the default).
@@ -832,6 +835,7 @@ ContentAddressedMetadataStorage::PoolView ContentAddressedMetadataStorage::openP
     pool_config.gc_round_outcome_entry_budget = gc_round_outcome_entry_budget;
     pool_config.gc_io_concurrency = gc_io_concurrency;
     pool_config.gc_bulk_delete_chunk_keys = gc_bulk_delete_chunk_keys;
+    pool_config.gc_blob_delete_max_keys_in_flight = gc_blob_delete_max_keys_in_flight;
     pool_config.cas_request_budget.attempt_timeout_ms = cas_attempt_timeout_ms;
     pool_config.cas_request_budget.lease_safety_margin_ms = cas_lease_safety_margin_ms;
     setCasRequestWindow(pool_config.cas_request_budget, cas_request_window_ms);

@@ -48,7 +48,7 @@ specified (it is enabled by default in the shipped `config.xml`).
 - `entries_condemned` ([UInt64](/sql-reference/data-types/int-uint)) — Retired entries newly condemned this round (retired-cursor pipeline stage 1).
 - `entries_intent_confirmed` ([UInt64](/sql-reference/data-types/int-uint)) — Rows committed `pending` this round: blobs whose deletion intent this round created or found and confirmed. A later round whose cut shows in-degree `0` deletes the body.
 - `entries_bodies_deleted` ([UInt64](/sql-reference/data-types/int-uint)) — Exact-token blob body deletes answered this round.
-- `entries_body_delete_failed` ([UInt64](/sql-reference/data-types/int-uint)) — Pending blob deletes whose `HEAD` or exact-token `DELETE` failed this round. Each such row stays `pending` and is retried in the next round; a non-zero value fails the round.
+- `entries_body_delete_failed` ([UInt64](/sql-reference/data-types/int-uint)) — Counts each pending row with a failed `HEAD`, every row in a failed body-delete chunk, and one per refused enqueue. Some blobs in a failed chunk may already have been deleted. A failure leaves the round uncommitted.
 - `fence_outs` ([UInt64](/sql-reference/data-types/int-uint)) — Expired mounts fenced out by this round's heartbeat floor.
 - `anomalies` ([UInt64](/sql-reference/data-types/int-uint)) — Fold clamps surfaced (and survived) this round. A steady non-zero value warrants a look at the round log details.
 - `duration_ms` ([UInt64](/sql-reference/data-types/int-uint)) — The round wall-clock duration (on a `Finish` row).
@@ -94,7 +94,7 @@ The phases, in execution order:
 | `intent_sweep_list` | List one page of `blob-intents/` from the stored cursor to find deletion intents that have no row. Absent from a round whose destruction is suppressed. `phase_metrics` carries `listed`, `nominated`, `unparsed`, `wrapped` (`1` when the listing reached its end) and `list_budget_keys`. | one `LIST` page |
 | `fold_reduce` | The per-shard in-degree merge: condemn and create intents, spare, decide deletes, adopt orphan intents. `phase_metrics` carries, among others, these keys. Keys marked (width) depend on `cas_gc_io_concurrency`; the others do not.<br/>`deltas_in`: deltas the round folds<br/>`runs_written`: blob-target runs in the new fold seal, the carried runs of pure-carry shards included<br/>`shards_total`: shards of the state<br/>`shards_pure_carry`: shards carried over with no run I/O<br/>`shards_reduced`: shards the round merged<br/>`unmatched_removes`: removal deltas that matched no existing source edge<br/>`transactions_unapplied`: committed transactions that produced deltas, none of which reached a shard reducer; nonzero fails the round<br/>`condemned`<br/>`intents_confirmed`: rows committed `pending`<br/>`spared`<br/>`body_deletes_decided`: body deletes decided<br/>`adopted`<br/>`nominations_waiting`: nominated intents left for a later fold, see [orphan intents](/antalya/cas/architecture/garbage-collection#orphan-intents)<br/>`read_ahead_blobs` (width): blobs the fold holds in memory to read the `HEAD`s of `pending` and `standing` rows ahead; 0 when no parent row is `pending` or `standing`<br/>`suppress_destructive`: `1` when the round deleted no body or intent, because of an anomaly, a held namespace, an incomplete reference frontier, a stop request seen before the end of the ref intake, or `parent_unconfirmed`<br/>`frontier_complete`: `0` when the round could not prove its reference frontier complete, which suppresses deletes<br/>`parent_unconfirmed`: `1` when the `HEAD` of `gc/state` after the intake did not show the leased version, so the round deleted nothing<br/>`condemned_rows`: rows the round leaves on file (`candidate`, `pending` and `standing`)<br/>`pending_rows`: the `pending` and `standing` rows among them<br/>`candidate_head_takes`: answers the fold consumed for the `HEAD` of each blob that reached zero in this round and has no row yet; the `HEAD` runs in the same job as the blob's intent create<br/>`pending_head_reads_issued` (width): `HEAD`s sent before the body delete of a `pending` row, inline or ahead; equal to `pending_head_takes` at `cas_gc_io_concurrency` 1, and above it when a request was started ahead for a row the merge did not settle with it<br/>`pending_head_takes`: answers the fold consumed for those `HEAD`s<br/>`pending_head_hinted_at_settle` (width): rows whose `HEAD` was started only when the fold reached the row, because the look-ahead had not offered it; `0` at `cas_gc_io_concurrency` 1<br/>`reduce_wait_us` (width): microseconds the GC thread spent waiting for answers from the GC I/O pool, for the create jobs and for the `pending` and spared row `HEAD`s, including requests that ran inline at `cas_gc_io_concurrency` 1, and for dropping hinted `pending` and spared row `HEAD`s that were not needed. It explains a slow round and is not a throughput figure | prior-run streaming `GET`s, one `HEAD` per blob that needs a decision, one intent `PUT` per intent created, run `PUT`s; when the orphan-manifest sweep is planned, its manifest `LIST` page and the `GET`s that decide its nominations |
 | `fold_seal_write` | Publish the new fold seal. | one `PUT` |
-| `pending_deletes` | The single content-delete site: exact-token deletes of bodies whose rows were `pending` in the adopted state, then the deletion-intent deletes, plus the outcome logs. `phase_metrics` carries `bodies_deleted` (body deletes answered this round), `jobs_scheduled` (bodies sent to the GC I/O pool; `0` for no candidates, sequential execution, singleton batches, or refusal before the first submission), `jobs_failed` and `intents_deleted`. | one `DELETE` per body, intent deletes in batch requests, one outcome-log `PUT` per shard with rows |
+| `pending_deletes` | Delete blobs whose rows were `pending` in the adopted state, using the token for each key observed in `fold_reduce`. After all body deletes have answered, remove the eligible deletion intents. | conditional blob-delete chunks, separate write-once intent deletes, one outcome-log `PUT` per shard with rows |
 | `round_commit` | The generation-retention prune and the round's single `gc/state` compare-and-swap. | prune `LIST`s and deletes, one compare-and-swap |
 | `handoff_reclaim` | Wholesale-reclaim generations a moved run ref stranded below the retention cursor. | prefix `LIST`s and deletes |
 | `manifest_deletes` | Deletes of owner-removed manifest bodies, after their decrements were adopted. The keys are write-once, so the deletes carry no token. | batch `DELETE` requests of up to `cas_gc_bulk_delete_chunk_keys` keys; one `DELETE` per key on a storage without a batch delete |
@@ -153,12 +153,37 @@ WHERE round_id = '...' AND event_type = 'Phase'
 ORDER BY event_time_microseconds;
 ```
 
+The `pending_deletes` phase reports body work separately from intent cleanup.
+
+| `phase_metrics` key | Unit |
+|---|---|
+| `bodies_deleted` | Blob keys whose conditional delete answered `Removed`, `Gone` or `Mismatch`. `deleted` counts the `Deleted` outcomes. |
+| `delete_chunks` | Logical body-delete chunks executed inline or submitted to the I/O pool, including those that fail. A retry belongs to the same chunk. |
+| `delete_blob_attempts_no_response` | Conditional blob delete attempts that returned the AWS SDK error `NETWORK_CONNECTION`, including connection refusal and the last failed attempt. An S3 `RequestTimeout` response contributes zero. |
+| `delete_blob_keys_resent` | Keys passed to the backend on retries of the same conditional blob delete. Each repeat counts the keys in that attempt. Retrying three unresolved keys twice contributes six. |
+| `delete_blob_keys_per_chunk` | Effective limit used when GC last divided a nonempty shard's blob keys into chunks during this phase. A short final chunk or a smaller retry retains this value. Zero when GC planned no blob deletes. |
+| `jobs_scheduled`, `delete_chunk_jobs_scheduled` | Body-delete chunks successfully enqueued on the I/O pool. Both are zero for inline execution, including a shard with a single chunk. |
+| `jobs_failed` | Body-delete chunks enqueued on the I/O pool whose worker finished with an exception. A partially deleted chunk counts once. |
+| `delete_chunk_jobs_failed` | One per chunk that finishes with an exception, including inline execution. |
+| `delete_chunk_job_schedule_failures` | One per refusal to enqueue a chunk. |
+| `intents_deleted` | Intent keys removed by the separate write-once deletes. |
+
+The scheduling and failure counters are recorded even when the phase throws. For the failure rate
+among jobs submitted to the pool, divide `jobs_failed` by `jobs_scheduled` when the latter is
+nonzero. For all executed chunks, including inline deletes, use `delete_chunk_jobs_failed` and
+`delete_chunks`. Neither rate includes a refusal to enqueue a job.
+
 Two caveats when reading these rows:
 
 - Requests issued by GC I/O pool workers — the `pending_deletes` fan-out, the intent creates of `fold_reduce` and the fold read-ahead of
   `fold_ref_intake` and `fold_reduce` — also run on other threads and are missing from those phase
-  rows' `ProfileEvents`. They still count in `system.events`. On `pending_deletes`, read
-  `phase_metrics` `jobs_scheduled` / `jobs_failed` next to `bodies_deleted`.
+  rows' `ProfileEvents`. They still count in `system.events`. With `cas_gc_io_concurrency = 1`,
+  the `pending_deletes` row's `DiskS3DeleteObjects` includes S3 requests for both blob deletes and
+  intent cleanup, including retries. `DiskS3ConditionalDeleteObjects` counts each signed conditional
+  multi-key `DeleteObjects` attempt, even when S3 returns an error. If a retry has only one blob
+  left, GC uses `DeleteObject` and the counter stays unchanged. The server-wide value also includes
+  conditional `DeleteObjects` attempts made by capability probes. On the phase row,
+  `CASBulkDeleteRequests` counts successful write-once requests for intent cleanup, including singletons.
 - Phase durations do not sum to the round's `duration_ms`. The round also performs untimed
   bookkeeping between phases, and the `Finish` row's `duration_ms` remains the authority on total
   round time.

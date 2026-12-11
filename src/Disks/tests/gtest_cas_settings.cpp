@@ -10,7 +10,6 @@
 #include <Poco/StreamChannel.h>
 #include <Poco/Util/XMLConfiguration.h>
 #include <filesystem>
-#include <limits>
 #include <sstream>
 #include <unistd.h>
 
@@ -34,6 +33,7 @@ namespace DB::ContentAddressedSetting
     extern const ContentAddressedSettingsUInt64 gc_snapshot_generations_to_keep;
     extern const ContentAddressedSettingsUInt64 gc_interval_sec;
     extern const ContentAddressedSettingsUInt64 gc_bulk_delete_chunk_keys;
+    extern const ContentAddressedSettingsUInt64 gc_blob_delete_max_keys_in_flight;
     extern const ContentAddressedSettingsUInt64 gc_round_graduation_budget;
     extern const ContentAddressedSettingsUInt64 gc_meta_pool_size;
     extern const ContentAddressedSettingsUInt64 gc_round_intent_create_budget;
@@ -377,6 +377,63 @@ TEST(CASSettings, BulkDeleteChunkKeysBoundsAreEnforced)
     ContentAddressedSettings s;
     EXPECT_NO_THROW(s.loadFromConfig(*cfg, "disk", "/scratch", "/scratch", identity_macros));
     EXPECT_EQ(s[ContentAddressedSetting::gc_bulk_delete_chunk_keys].value, 1u);
+}
+
+TEST(CASContentAddressedSettings, BlobDeleteKeyBudgetMustCoverEveryWorker)
+{
+    expectLoadFailureWithExactMessage(
+        "<cas_server_root_id>srv1</cas_server_root_id>"
+        "<cas_gc_blob_delete_max_keys_in_flight>4</cas_gc_blob_delete_max_keys_in_flight>",
+        ErrorCodes::BAD_ARGUMENTS,
+        "content_addressed disk: cas_gc_blob_delete_max_keys_in_flight (4) must be >= cas_gc_io_concurrency (16)");
+    expectLoadFailureWithExactMessage(
+        "<cas_server_root_id>srv1</cas_server_root_id><cas_gc_io_concurrency>1</cas_gc_io_concurrency>"
+        "<cas_gc_blob_delete_max_keys_in_flight>0</cas_gc_blob_delete_max_keys_in_flight>",
+        ErrorCodes::BAD_ARGUMENTS,
+        "content_addressed disk: cas_gc_blob_delete_max_keys_in_flight (0) must be >= cas_gc_io_concurrency (1)");
+}
+
+TEST(CASContentAddressedSettings, BlobDeleteKeyBudgetCeiling)
+{
+    expectLoadFailureWithExactMessage(
+        "<cas_server_root_id>srv1</cas_server_root_id>"
+        "<cas_gc_blob_delete_max_keys_in_flight>1501</cas_gc_blob_delete_max_keys_in_flight>",
+        ErrorCodes::BAD_ARGUMENTS,
+        "content_addressed disk: cas_gc_blob_delete_max_keys_in_flight (1501) must be <= 1500");
+    expectLoadFailureWithExactMessage(
+        "<cas_server_root_id>srv1</cas_server_root_id><cas_gc_io_concurrency>1501</cas_gc_io_concurrency>",
+        ErrorCodes::BAD_ARGUMENTS,
+        "content_addressed disk: cas_gc_blob_delete_max_keys_in_flight (1500) must be >= cas_gc_io_concurrency (1501)");
+
+    EXPECT_EQ(poolConfigOf("<cas_gc_blob_delete_max_keys_in_flight>1500</cas_gc_blob_delete_max_keys_in_flight>",
+                           "ca_blob_delete_max_budget").gc_blob_delete_max_keys_in_flight, 1500u);
+}
+
+TEST(CASContentAddressedSettings, ImplicitBlobDeleteKeyBudgetTracksConcurrency)
+{
+    ContentAddressedSettings settings;
+    const auto reload = [&](UInt64 workers)
+    {
+        auto cfg = makeConfig("<cas_server_root_id>srv1</cas_server_root_id><cas_gc_io_concurrency>"
+                              + std::to_string(workers) + "</cas_gc_io_concurrency>");
+        settings.loadFromConfig(*cfg, "disk", "/data", "/data/scratch", identity_macros);
+        return settings[ContentAddressedSetting::gc_blob_delete_max_keys_in_flight].value;
+    };
+    EXPECT_EQ(reload(16), 1488u);
+    EXPECT_EQ(reload(7), 1498u);
+    EXPECT_EQ(reload(1), 1500u);
+    EXPECT_EQ(reload(1500), 1500u);
+}
+
+TEST(CASContentAddressedSettings, BlobDeleteKeyBudgetReachesThePool)
+{
+    EXPECT_EQ(poolConfigOf("", "ca_blob_delete_default_budget").gc_blob_delete_max_keys_in_flight, 1488u);
+    EXPECT_EQ(poolConfigOf("<cas_gc_io_concurrency>1</cas_gc_io_concurrency>"
+                           "<cas_gc_blob_delete_max_keys_in_flight>1</cas_gc_blob_delete_max_keys_in_flight>",
+                           "ca_blob_delete_single_key").gc_blob_delete_max_keys_in_flight, 1u);
+    EXPECT_EQ(poolConfigOf("<cas_gc_io_concurrency>3</cas_gc_io_concurrency>"
+                           "<cas_gc_blob_delete_max_keys_in_flight>10</cas_gc_blob_delete_max_keys_in_flight>",
+                           "ca_blob_delete_budget").gc_blob_delete_max_keys_in_flight, 10u);
 }
 
 TEST(CASContentAddressedSettings, InvalidEnumDiagnosticsNameExternalConfigKeys)

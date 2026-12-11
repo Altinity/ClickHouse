@@ -4,6 +4,7 @@
 #include <Core/BaseSettingsFwdMacrosImpl.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/ContentAddressedMetadataStorage.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequests.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasServerRoot.h>
 #include <Common/Exception.h>
 #include <Common/logger_useful.h>
@@ -89,7 +90,8 @@ constexpr std::string_view CAS_KEY_PREFIX = "cas_";
     DECLARE(UInt64, manifest_decode_cache_bytes, 128ULL << 20, "Manifest DECODE cache byte budget (0 disables)", 0) \
     DECLARE(UInt64, gc_meta_pool_size, 16, "Ignored: GC writes no per-blob metadata objects", SettingsTierType::OBSOLETE) \
     DECLARE(UInt64, gc_io_concurrency, 48, "Maximum number of threads in the GC I/O pool. Used for fold and rebuild read-ahead, deletion-intent creates, orphan-manifest sweep planning reads, pending_deletes HEAD plus conditional DELETE, and namespace janitor batch deletes. Other GC requests run on the round thread. 1 disables parallel GC I/O", 0) \
-    DECLARE(UInt64, gc_bulk_delete_chunk_keys, 1000, "Most keys per batch delete request in GC's write-once families (owner-removed manifest bodies, covered ref logs and snapshots, the namespace janitor's dead ref logs and snapshots), capped by the storage's batch-delete limit; 1 to 1000", 0) \
+    DECLARE(UInt64, gc_bulk_delete_chunk_keys, 1000, "Maximum keys per GC delete chunk for conditional blob-body deletes and ordinary deletes of write-once objects, including deletion intents. Range 1 to 1000, capped by the storage limit for the respective operation.", 0) \
+    DECLARE(UInt64, gc_blob_delete_max_keys_in_flight, Cas::PoolConfig::max_gc_blob_delete_keys_in_flight, "Maximum number of blob keys in concurrent conditional delete requests from one GC. Range: cas_gc_io_concurrency to 1500 inclusive. Defaults to 1500 rounded down to a multiple of cas_gc_io_concurrency.", 0) \
     DECLARE(UInt64, attempt_timeout_ms, 5000, "Budget for one HTTP attempt of a writable Native mount's control-plane requests (read, head, list, remove, conditional write), at least 1. With the connect cap it forms the attempt envelope the lease arithmetic reserves", 0) \
     DECLARE(UInt64, request_window_ms, 120000, "How long one failing request keeps starting attempts before it gives up with a retryable error, in milliseconds, measured from the start of that request. The same value bounds, on its own, the wait in the catalog queue and the time after which a copy-source confirm starts no new poll pass. The read that settles an unclear write has its own window. Loops are capped by count: a conditional update is decided at most 100 times, a catalog update submitted at most 100 times, a blob publication tried at most 8 times, and recovery of a table walks at most 8 times. Must exceed twice the attempt envelope for a writable disk and the envelope for a read-only one, or the disk refuses to open", 0) \
     DECLARE(UInt64, lease_safety_margin_ms, 2000, "Startup-only margin validated against the mount lease TTL: attempt envelope + this must be strictly less than the TTL, and renew period + 2 × envelope + this too", 0) \
@@ -276,6 +278,22 @@ void ContentAddressedSettings::validate()
             "(got {}, {}, {})",
             settings[ContentAddressedSetting::gc_interval_sec].value, settings[ContentAddressedSetting::gc_shards].value,
             settings[ContentAddressedSetting::gc_io_concurrency].value);
+
+    const UInt64 io_concurrency = settings[ContentAddressedSetting::gc_io_concurrency].value;
+    constexpr UInt64 max_budget = Cas::PoolConfig::max_gc_blob_delete_keys_in_flight;
+    auto & blob_delete_budget = settings[ContentAddressedSetting::gc_blob_delete_max_keys_in_flight];
+    const UInt64 requested_budget = blob_delete_budget.changed ? blob_delete_budget.value : max_budget;
+    if (requested_budget > max_budget)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "content_addressed disk: cas_gc_blob_delete_max_keys_in_flight ({}) must be <= {}",
+            requested_budget, max_budget);
+    if (requested_budget < io_concurrency)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS,
+            "content_addressed disk: cas_gc_blob_delete_max_keys_in_flight ({}) must be >= cas_gc_io_concurrency ({})",
+            requested_budget, io_concurrency);
+    /// Keep the default implicit so validation after a concurrency change derives it again.
+    if (!blob_delete_budget.changed)
+        blob_delete_budget.value = max_budget - max_budget % io_concurrency;
 
     if (settings[ContentAddressedSetting::gc_snapshot_generations_to_keep] == 0)
         throw Exception(ErrorCodes::BAD_ARGUMENTS,
