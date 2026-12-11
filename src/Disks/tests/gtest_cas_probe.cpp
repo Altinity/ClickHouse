@@ -316,6 +316,37 @@ TEST(CASProbe, ConditionalBatchPerKeyAccessDeniedFailsTheMount)
         [&] { runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true); });
     EXPECT_EQ(capture.count("Conditional batch delete disabled"), 0u) << capture.captured();
 }
+
+TEST(CASProbe, AccessErrorOnTheBatchReadbackFailsTheMount)
+{
+    class DeniedReadbackBackend final : public InMemoryBackend
+    {
+    public:
+        std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
+            const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
+        {
+            batch_answered = true;
+            return InMemoryBackend::removeManyIfTokensMatch(removals, access);
+        }
+
+        std::optional<RawMeta> head(const String & key, TransportAccess & access) override
+        {
+            if (batch_answered && key.ends_with("/batch-first"))
+                throw DB::S3Exception("Access Denied", Aws::S3::S3Errors::ACCESS_DENIED, "AccessDenied");
+            return InMemoryBackend::head(key, access);
+        }
+
+        std::atomic<bool> batch_answered{false};
+    };
+    DB::Cas::tests::ScopedLogCapture capture("CasProbe", "warning");
+    DeniedReadbackBackend backend;
+    auto requests = makeRequests(backend);
+    auto op = requests.admit();
+
+    DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::S3_ERROR,
+        [&] { runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true); });
+    EXPECT_EQ(capture.count("Conditional batch delete disabled"), 0u) << capture.captured();
+}
 #endif
 
 TEST(CASProbe, ConditionalBatchProbeUnderALostFenceFailsTheMount)
@@ -347,6 +378,59 @@ TEST(CASProbe, ConditionalBatchProbeUnderALostFenceFailsTheMount)
     /// The batch answers as expected; the readback after it is refused by the fence.
     DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::NETWORK_ERROR,
         [&] { runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true); });
+    EXPECT_EQ(capture.count("Conditional batch delete disabled"), 0u) << capture.captured();
+}
+
+TEST(CASProbe, ConditionalBatchTransportErrorUnderALostFenceFailsTheMount)
+{
+    class FenceTrippingTimeoutBackend final : public InMemoryBackend
+    {
+    public:
+        std::atomic<bool> fence_lost{false};
+        std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
+            const std::vector<RawConditionalRemove> &, TransportAccess &) override
+        {
+            fence_lost = true;
+            throw Poco::TimeoutException();
+        }
+    };
+    auto backend = std::make_shared<FenceTrippingTimeoutBackend>();
+    Fence fence{
+        [] { return uint64_t{0}; },
+        [backend](uint64_t, uint64_t) { return backend->fence_lost ? Fence::Admit::LostOrRearmed : Fence::Admit::Ok; },
+        [backend](uint64_t)
+        {
+            if (backend->fence_lost)
+                throw DB::Exception(DB::ErrorCodes::NETWORK_ERROR, "test fence lost");
+        }};
+    DB::Cas::tests::ScopedLogCapture capture("CasProbe", "warning");
+    CasRequests requests(backend, std::move(fence), {}, {}, nullptr, kDefaultRequestWindowMs);
+    auto op = requests.admit();
+
+    EXPECT_THROW(runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true), Poco::Exception);
+    EXPECT_EQ(capture.count("Conditional batch delete disabled"), 0u) << capture.captured();
+}
+
+TEST(CASProbe, ConditionalBatchProbeUnderALostLeaseFailsTheMount)
+{
+    class LeaseDroppingBatchBackend final : public InMemoryBackend
+    {
+    public:
+        std::atomic<bool> alive{true};
+        std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
+            const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
+        {
+            alive = false;
+            return InMemoryBackend::removeManyIfTokensMatch(removals, access);
+        }
+    };
+    LeaseDroppingBatchBackend backend;
+    auto requests = makeRequests(backend);
+    auto op = requests.admit([&backend] { return backend.alive.load(); });
+    DB::Cas::tests::ScopedLogCapture capture("CasProbe", "warning");
+
+    /// The batch answers as expected; the readback after it is refused for want of a lease.
+    EXPECT_THROW(runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true), DB::Exception);
     EXPECT_EQ(capture.count("Conditional batch delete disabled"), 0u) << capture.captured();
 }
 

@@ -34,7 +34,7 @@ these conditions is refused rather than trusted.
 A writable S3 mount also probes conditional batch deletion. It sends one `DeleteObjects`
 with four scratch keys and an individual `ETag` for each. The probe checks the per-key results
 for two matches, a stale `ETag` and an absent key, then verifies that both matching objects
-disappeared and the replacement survived. If the store rejects the entire `DeleteObjects` request,
+disappeared and the replacement survived. If the store rejects the entire `DeleteObjects` request for a reason other than the access and credentials errors below,
 the mount proceeds with a one-key limit. The probe also
 disables batching if a scratch key has a valid but unexpected outcome or if reading the scratch
 objects shows that the store applied the conditions incorrectly.

@@ -193,6 +193,15 @@ bool isRefreshableCredentialError([[maybe_unused]] const std::exception & e)
 #endif
 }
 
+bool isAccessRefusal([[maybe_unused]] const std::exception & e)
+{
+#if USE_AWS_S3
+    if (const auto * s3 = dynamic_cast<const S3Exception *>(&e))
+        return S3::isAccessDeniedError(*s3) || isRefreshableCredentialError(e);
+#endif
+    return false;
+}
+
 namespace
 {
 
@@ -281,15 +290,15 @@ bool isDefinitelyRefusedWrite([[maybe_unused]] const std::exception & e)
             return true;
     }
 #if USE_AWS_S3
-    if (const auto * s3 = dynamic_cast<const S3Exception *>(&e))
-        /// The refresh class is included rather than left to overlap: the two name lists agree, but
-        /// `InvalidSignature` carries a code `isAccessDeniedError` does not match, and an error that is
-        /// refreshable without being refusable would spend the whole deadline whenever no refresh is
-        /// available -- which is every CAS disk today.
-        return S3::isMalformedRequestError(*s3) || S3::isEntityTooLargeError(*s3)
-            || S3::isAccessDeniedError(*s3) || isRefreshableCredentialError(e);
+    /// `isAccessRefusal` covers the refresh class too: the two name lists agree, but `InvalidSignature`
+    /// carries a code `isAccessDeniedError` does not match, and an error that is refreshable without
+    /// being refusable would spend the whole deadline whenever no refresh is available -- which is
+    /// every CAS disk today.
+    if (const auto * s3 = dynamic_cast<const S3Exception *>(&e);
+        s3 && (S3::isMalformedRequestError(*s3) || S3::isEntityTooLargeError(*s3)))
+        return true;
 #endif
-    return false;
+    return isAccessRefusal(e);
 }
 
 bool isConnectFailureHint([[maybe_unused]] const std::exception & e)

@@ -173,6 +173,10 @@ template <typename... Args>
 /// refresh installed.
 bool isRefreshableCredentialError(const std::exception & e);
 
+/// TRUE for an access denial or a credential failure: `isRefreshableCredentialError` plus the store's
+/// other access-denied answers. The access part of `isDefinitelyRefusedWrite`.
+bool isAccessRefusal(const std::exception & e);
+
 /// Facts the fence cannot see, sampled by the caller. Non-throwing; FALSE ends the operation exactly
 /// like a lost fence, because the engine does not need to know which of the two refused.
 using Liveness       = std::function<bool()>;
