@@ -395,37 +395,70 @@ void IMergeTreeReader::performRequiredConversions(Columns & res_columns, const B
                         copy_block.insert(column);
                 }
 
+                const auto & context = data_part_info_for_read->getContext();
                 NameSet deferred_columns;
-                bool deferred_columns_changed = true;
-                while (deferred_columns_changed)
+
+                std::function<bool(const String &)> depends_on_deferred_column = [&](const String & name)
                 {
-                    deferred_columns_changed = false;
-                    for (const auto & [column_name, dependencies] : default_dependencies_by_column)
+                    auto column_default = storage_columns.getDefault(name);
+                    if (!column_default)
+                        return false;
+                    RequiredSourceColumnsVisitor::Data columns_context;
+                    RequiredSourceColumnsVisitor(columns_context).visit(column_default->expression);
+                    return std::ranges::any_of(columns_context.requiredColumns(), [&](const auto & dependency)
                     {
-                        if (deferred_columns.contains(column_name))
-                            continue;
-                        if (std::ranges::any_of(dependencies, [&](const auto & name) { return !copy_block.has(name) || deferred_columns.contains(name); }))
+                        return deferred_columns.contains(dependency) || (!copy_block.has(dependency) && depends_on_deferred_column(dependency));
+                    });
+                };
+
+                while (!missing_dependencies.empty())
+                {
+                    deferred_columns.clear();
+                    bool deferred_columns_changed = true;
+                    while (deferred_columns_changed)
+                    {
+                        deferred_columns_changed = false;
+                        for (const auto & [column_name, dependencies] : default_dependencies_by_column)
                         {
-                            deferred_columns.insert(column_name);
-                            deferred_columns_changed = true;
+                            if (deferred_columns.contains(column_name))
+                                continue;
+                            if (std::ranges::any_of(dependencies, [&](const auto & name) { return !copy_block.has(name) || deferred_columns.contains(name); }))
+                            {
+                                deferred_columns.insert(column_name);
+                                deferred_columns_changed = true;
+                            }
                         }
                     }
-                }
 
-                NamesAndTypesList columns_to_convert_first;
-                for (const auto & column : required_columns)
-                {
-                    if (!deferred_columns.contains(column.name))
-                        columns_to_convert_first.push_back(column);
-                }
+                    NamesAndTypesList columns_to_convert_first;
+                    for (const auto & column : required_columns)
+                    {
+                        if (!deferred_columns.contains(column.name))
+                            columns_to_convert_first.push_back(column);
+                    }
 
-                const auto & context = data_part_info_for_read->getContext();
-                DB::performRequiredConversions(copy_block, columns_to_convert_first, context, storage_columns.getDefaults());
+                    DB::performRequiredConversions(copy_block, columns_to_convert_first, context, storage_columns.getDefaults());
 
-                if (auto dag = DB::evaluateMissingDefaults(copy_block, missing_dependencies, storage_columns, context))
-                {
-                    auto actions = std::make_shared<ExpressionActions>(std::move(*dag), ExpressionActionsSettings::fromContext(context));
-                    actions->execute(copy_block);
+                    NamesAndTypesList ready_dependencies;
+                    NamesAndTypesList waiting_dependencies;
+                    for (const auto & column : missing_dependencies)
+                    {
+                        if (depends_on_deferred_column(column.name))
+                            waiting_dependencies.push_back(column);
+                        else
+                            ready_dependencies.push_back(column);
+                    }
+
+                    if (ready_dependencies.empty())
+                        break;
+
+                    if (auto dag = DB::evaluateMissingDefaults(copy_block, ready_dependencies, storage_columns, context))
+                    {
+                        auto actions = std::make_shared<ExpressionActions>(std::move(*dag), ExpressionActionsSettings::fromContext(context));
+                        actions->execute(copy_block);
+                    }
+
+                    missing_dependencies = std::move(waiting_dependencies);
                 }
             }
         }

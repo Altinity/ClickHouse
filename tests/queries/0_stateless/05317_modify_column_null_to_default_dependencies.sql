@@ -3,6 +3,7 @@ DROP TABLE IF EXISTS default_conversion_dependencies_compact;
 DROP TABLE IF EXISTS default_conversion_dependencies_chain;
 DROP TABLE IF EXISTS default_input_missing_in_part;
 DROP TABLE IF EXISTS default_missing_input_uses_converted;
+DROP TABLE IF EXISTS default_missing_input_uses_deferred;
 
 CREATE TABLE default_conversion_dependencies_wide
 (
@@ -147,8 +148,38 @@ SELECT x
 FROM default_missing_input_uses_converted
 ORDER BY x;
 
+CREATE TABLE default_missing_input_uses_deferred
+(
+    a Nullable(UInt32),
+    x Nullable(UInt32)
+)
+ENGINE = MergeTree
+ORDER BY tuple();
+
+SYSTEM STOP MERGES default_missing_input_uses_deferred;
+
+INSERT INTO default_missing_input_uses_deferred VALUES (NULL, NULL), (2, 7);
+
+ALTER TABLE default_missing_input_uses_deferred ADD COLUMN b UInt32 DEFAULT 9;
+ALTER TABLE default_missing_input_uses_deferred ADD COLUMN y UInt32 DEFAULT a;
+
+-- Neither b nor y is in the part, so b has to be computed first, then a converted, then y computed from the converted a
+ALTER TABLE default_missing_input_uses_deferred
+    MODIFY COLUMN a UInt32 DEFAULT b,
+    MODIFY COLUMN x UInt32 DEFAULT y
+    SETTINGS mutations_sync = 0, alter_sync = 0;
+
+SELECT a, x, y
+FROM default_missing_input_uses_deferred
+ORDER BY a;
+
+SELECT x
+FROM default_missing_input_uses_deferred
+ORDER BY x;
+
 DROP TABLE default_conversion_dependencies_wide;
 DROP TABLE default_conversion_dependencies_compact;
 DROP TABLE default_conversion_dependencies_chain;
 DROP TABLE default_input_missing_in_part;
 DROP TABLE default_missing_input_uses_converted;
+DROP TABLE default_missing_input_uses_deferred;
