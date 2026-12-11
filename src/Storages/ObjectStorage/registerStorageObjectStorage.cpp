@@ -76,10 +76,12 @@ createStorageObjectStorage(const StorageFactory::Arguments & args, StorageObject
         settings.applyChanges(args.storage_def->settings->changes);
 
         format_settings = getFormatSettings(context, settings);
+        configuration->table_format_settings_changes = args.storage_def->settings->changes;
     }
     else
     {
         format_settings = getFormatSettings(context);
+        configuration->table_format_settings_changes.emplace();
     }
 
     setTableAllowAggregateFunctionStates(

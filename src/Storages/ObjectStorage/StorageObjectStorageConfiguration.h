@@ -13,6 +13,7 @@
 #include <Storages/PartitionCommands.h>
 #include <Storages/IStorage.h>
 #include <Common/Exception.h>
+#include <Common/SettingsChanges.h>
 #include <Storages/StorageFactory.h>
 #include <Formats/FormatFilterInfo.h>
 #include <Storages/ObjectStorage/DataLakes/IDataLakeMetadata.h>
@@ -445,6 +446,12 @@ public:
     /// collection. `initialize` materializes it back into the engine args so that the persisted
     /// DDL does not depend on the setting at attach time.
     String url_overridden_by_base_setting;
+
+    /// Table-level SETTINGS from `CREATE TABLE ... ENGINE = S3/Azure/HDFS(...) [SETTINGS ...]`
+    /// so distributed query plan workers can reconstruct the same `FormatSettings` from global
+    /// context + table overrides (engaged even when no explicit `SETTINGS` clause was given;
+    /// disengaged for table functions that use query-context format settings).
+    std::optional<SettingsChanges> table_format_settings_changes;
 
     /// The Iceberg `table-uuid` a catalog has already returned for this table together with its metadata
     /// location, empty if unknown. It is set only by a `DataLakeCatalog` database. The Iceberg metadata
