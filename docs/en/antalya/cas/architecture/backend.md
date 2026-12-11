@@ -111,7 +111,8 @@ disk starts, described in full on the [bucket requirements](/antalya/cas/bucket-
 fail-closed: any check that does not pass throws, usually `NOT_IMPLEMENTED`, naming the specific failure (a store's own refusal keeps the store's error code), and
 the mount refuses to become writable. The one tolerated exception is a versioning probe that cannot
 answer at all, described in the first bullet below. The conditional batch delete check is optional: it
-fails the mount only on a delete marker, and any other failure leaves GC on one-key deletes. Two further gates run as the battery's opening steps, and one
+fails the mount only on a delete marker, an internal error (`LOGICAL_ERROR`) or an exception that is neither a
+`DB::Exception` nor a `Poco::Exception`, and any other failure leaves GC on one-key deletes. Two further gates run as the battery's opening steps, and one
 sits genuinely alongside it. The distinction matters: because the versioning check runs *inside* the
 battery, skipping the battery used to skip it too, which is exactly why the third gate exists.
 

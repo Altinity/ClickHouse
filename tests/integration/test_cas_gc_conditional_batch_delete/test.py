@@ -7,9 +7,11 @@ from helpers.cluster import ClickHouseCluster
 
 cluster = ClickHouseCluster(__file__)
 
-NUM_INSERTS = 6
+# Blob deletes start at one key per request; the first multi-key request is a probe of two keys after
+# eight one-key answers, so the wave needs at least ten blobs.
+NUM_INSERTS = 12
 MAX_GC_ROUNDS = 12
-BLOB_REQUEST_START_KEYS = 16
+BLOB_REQUEST_START_KEYS = 1
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -81,7 +83,7 @@ def reclaim_blob_bodies(pool_prefix, blob_chunk_keys, intent_chunk_keys):
         )
 
     created_blobs = list_keys(pool_prefix, "blobs")
-    assert len(created_blobs) > 2
+    assert len(created_blobs) >= 10
     first_round = latest_gc_round(node, disk_name)
     before_drop_us = int(node.query("SELECT toUnixTimestamp64Micro(now64(6))"))
     node.query(f"DROP TABLE {table} SYNC")

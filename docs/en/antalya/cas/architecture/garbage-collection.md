@@ -618,11 +618,14 @@ Within each GC shard, up to `cas_gc_io_concurrency` workers take requests from o
 shard's rows; one worker runs on the round thread. A request carries the current
 [request size](/antalya/cas/configuration#gc-blob-delete-request-size) of keys, at most
 `cas_gc_bulk_delete_chunk_keys` and the backend's conditional-delete limit, or fewer when the keys
-left, split evenly over the workers, are fewer. A larger size is tried by one probe request at a
-time while the other workers keep the current size. A request sent after the last size or ceiling change
-that is slow, partly answered, or failed with its keys sent again sets a ceiling that probes do not pass for a
-number of quick answers; unless it is a probe, it also lowers the size to half its keys. A final failure changes
-neither. S3 receives one `DeleteObjects` request with an `ETag` per key for a multi-key
+left, split evenly over the workers, are fewer. A new GC instance starts at one key. A larger size is
+tried by probe requests, one at a time, while the other workers keep the current size; it becomes the
+current size after two probes in a row are quick and take at most 3/4 of the time per key of the current size. A request
+sent after the last size or ceiling change that is slow, partly answered, or failed with its keys sent again
+sets a ceiling that probes do not pass for a number of quick answers; unless it is a probe, it also lowers
+the size to half its keys. A quick probe that does not save at least a quarter of the time per key sets the
+ceiling at the current size. A final failure changes neither. Every wave of a shard starts at half the
+current size. S3 receives one `DeleteObjects` request with an `ETag` per key for a multi-key
 request, or one conditional `DeleteObject` for a single key. A mount without a successful
 conditional-batch probe uses one-key requests.
 
@@ -634,8 +637,8 @@ GC then writes one outcome log per shard with budget-admitted outcomes.
 ### Failed body-delete requests {#phase-12-failed-requests}
 
 A multi-key request is sent once. When the store or the transport fails it, the keys it left
-unanswered go back to the queue: all of them in requests of at most half its size when no reply came,
-only the keys with a retryable per-key error when the reply answered the others. A failure that a
+unanswered go back to the queue: all of them in requests of at most half its size, or of the current size
+for a probe, when no reply came, only the keys with a retryable per-key error when the reply answered the others. A failure that a
 resend cannot fix, such as a failed one-key request or a refusal, is final for its rows; the other
 rows are still sent. A delete marker, a stop of the round, a refused admission and an internal error
 (`LOGICAL_ERROR`) end the shard's deletes: GC sends no new request and waits for the requests in flight.
@@ -647,7 +650,8 @@ outcomes in memory before propagating a failure. A body or intent delete
 that fails leaves the previous state committed, so the next round rechecks those rows.
 GC orders the failed requests by kind: a delete marker, then an internal error, then any other failure, and by row
 within a kind. The round fails with the first failure in that order; a failed request comes before a failed worker
-of the same kind.
+of the same kind. A failure to record the answered rows comes after both of the same kind, and GC logs it when it
+does not fail the round.
 For the body-delete requests that failed for good, GC logs one warning per shard with the round, shard,
 zero-based position of the first request's first row, its key count, first key and exception, and the
 number of other failed requests and their keys. A per-key
@@ -669,8 +673,9 @@ The same happens when the S3 disk sets `objects_chunk_size_to_delete` below `4` 
 probe sends a batch of four keys. If the limit is later increased, GC continues using single-key deletes
 until the next mount verifies conditional batch support.
 
-The probe sends one attempt and never fails the mount. Any failure other than a delete marker or an
-internal logic error ends the probe with one warning and leaves batching off, and GC uses one-key requests.
+The probe sends one attempt. A delete marker, an internal error (`LOGICAL_ERROR`) and an exception that is neither a
+`DB::Exception` nor a `Poco::Exception` fail the mount. Any other failure ends the probe with one warning and leaves
+batching off, and GC uses one-key requests.
 That covers a rejected request (`NotImplemented`, `InvalidRequest`, `InvalidArgument`, `MalformedXML`),
 `AccessDenied`, a timeout, a malformed response, a failed write or read of the probe's scratch keys, and an
 outcome or a read that contradicts the expected result (for example, the store deleted the replacement

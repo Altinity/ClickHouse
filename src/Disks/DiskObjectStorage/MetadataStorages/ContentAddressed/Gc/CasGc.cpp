@@ -23,6 +23,7 @@
 #include <Common/CurrentThread.h>
 #include <Common/Exception.h>
 #include <Common/ProfileEvents.h>
+#include <Common/Stopwatch.h>
 #include <Common/logger_useful.h>
 #include <Common/scope_guard_safe.h>
 #include <Common/threadPoolCallbackRunner.h>
@@ -462,6 +463,7 @@ Gc::Gc(PoolPtr store_, UInt128 gc_id_, std::function<uint64_t()> now_ms_fn_,
     /// production (no test seam in play) is unaffected.
     if (!mono_ms_fn)
         mono_ms_fn = [s = store]() -> uint64_t { return s->bootMsNow(); };
+    mono_us_fn = [] { return clock_gettime_ns(CLOCK_MONOTONIC) / 1000; };
     /// The GC I/O pool (read-ahead, the fold's jobs, the orphan-sweep planning reads, the `pending_deletes`
     /// fan-out and the namespace janitor's batch deletes), built here (ctor body), not in a member-initializer, so
     /// it can read `store->poolConfig()` after the null check above.
@@ -661,10 +663,33 @@ BlobChunkSize::Chunk BlobChunkSize::plan(const size_t available, const size_t li
     size_t probe_keys = std::min(current * 2, std::max<size_t>(limit, 1));
     if (ceiling_keys)
         probe_keys = std::min(probe_keys, ceiling_keys);
+    const bool probe_due = baseline_count == kBlobChunkQuickRun && (quick_run >= kBlobChunkQuickRun || probe_wins > 0);
     /// A probe always carries the full larger size, so a short tail cannot make a size current.
-    if (!probe_in_flight && quick_run >= kBlobChunkQuickRun && probe_keys > current && share > current && available >= probe_keys)
-        return Chunk{.keys = probe_keys, .probe = true, .changes_at_take = changes};
+    if (!probe_in_flight && probe_due && probe_keys > current && share > current && available >= probe_keys)
+        return Chunk{.keys = probe_keys, .probe = true, .changes_at_take = changes, .baseline_ns_per_key = baselineNsPerKey()};
     return Chunk{.keys = std::min({current, available, std::max<size_t>(share, 1)}), .probe = false, .changes_at_take = changes};
+}
+
+uint64_t BlobChunkSize::baselineNsPerKey() const
+{
+    if (!baseline_count)
+        return 0;
+    return std::accumulate(baseline_samples.begin(), baseline_samples.begin() + baseline_count, uint64_t{0}) / baseline_count;
+}
+
+void BlobChunkSize::onWaveStart(const size_t limit)
+{
+    const size_t current = next(limit);
+    if (current > 1)
+        setKeys(current / 2);
+}
+
+void BlobChunkSize::countChange()
+{
+    ++changes;
+    baseline_count = 0;
+    baseline_next = 0;
+    probe_wins = 0;
 }
 
 bool BlobChunkSize::takenAfterLastChange(const Chunk & chunk) const
@@ -682,17 +707,20 @@ void BlobChunkSize::setKeys(const size_t new_keys)
     if (new_keys == keys)
         return;
     keys = new_keys;
-    ++changes;
+    countChange();
 }
 
-void BlobChunkSize::setCeiling(const size_t new_ceiling)
+void BlobChunkSize::setCeiling(const size_t new_ceiling, const bool bad_answer)
 {
     ceiling_keys = new_ceiling;
     ceiling_hold = ceiling_hold_next;
-    ceiling_hold_next = std::min(ceiling_hold_next * 4, kBlobChunkCeilingHoldMax);
-    ++ceiling_lowerings;
+    if (bad_answer)
+    {
+        ceiling_hold_next = std::min(ceiling_hold_next * 4, kBlobChunkCeilingHoldMax);
+        ++ceiling_lowerings;
+    }
     /// Also when the size stays: a chunk taken before this answer must not set the ceiling or restart the hold again.
-    ++changes;
+    countChange();
 }
 
 void BlobChunkSize::onBadAnswer(const Chunk & chunk, const size_t limit, const bool whole_request_failed)
@@ -703,13 +731,13 @@ void BlobChunkSize::onBadAnswer(const Chunk & chunk, const size_t limit, const b
         return;
     if (chunk.probe)
     {
-        setCeiling(next(limit));
+        setCeiling(next(limit), /*bad_answer=*/true);
         return;
     }
     const size_t half = std::max<size_t>(1, chunk.keys / 2);
     /// A chunk shorter than the current size may only lower the size and the ceiling.
-    setCeiling(ceiling_keys ? std::min(ceiling_keys, half) : half);
-    setKeys(std::min(keys, whole_request_failed ? std::min(half, kBlobChunkStartKeys) : half));
+    setCeiling(ceiling_keys ? std::min(ceiling_keys, half) : half, /*bad_answer=*/true);
+    setKeys(std::min(keys, whole_request_failed ? std::min(half, kBlobChunkFailedRequestKeys) : half));
 }
 
 void BlobChunkSize::countQuickChunk(const size_t limit)
@@ -730,7 +758,38 @@ void BlobChunkSize::countQuickChunk(const size_t limit)
         ceiling_keys = 0;
         ceiling_hold = 0;
     }
-    ++changes;
+    countChange();
+}
+
+namespace
+{
+
+uint64_t nsPerKey(const std::chrono::microseconds elapsed, const size_t keys)
+{
+    return static_cast<uint64_t>(std::chrono::nanoseconds(elapsed).count()) / keys;
+}
+
+}
+
+void BlobChunkSize::onProbeAnswered(const Chunk & chunk, const size_t limit, const std::chrono::microseconds elapsed, const bool quick)
+{
+    quick_run = 0;
+    if (!quick)
+    {
+        probe_wins = 0;
+        return;
+    }
+    const uint64_t ns_per_key = nsPerKey(elapsed, chunk.keys);
+    /// A zero time means the clock did not move, not that a request cost nothing. A zero baseline needs no check of its
+    /// own: any probe above zero fails the comparison.
+    if (ns_per_key == 0 || 4 * ns_per_key > 3 * chunk.baseline_ns_per_key)
+    {
+        /// Not a bad answer: the hold does not grow, so a store that never gains from batches pays one probe per hold.
+        setCeiling(next(limit), /*bad_answer=*/false);
+        return;
+    }
+    if (++probe_wins == kBlobChunkProbeWins)
+        setKeys(chunk.keys);
 }
 
 void BlobChunkSize::start(const Chunk & chunk)
@@ -739,28 +798,33 @@ void BlobChunkSize::start(const Chunk & chunk)
         probe_in_flight = true;
 }
 
-void BlobChunkSize::onAnswered(const Chunk & chunk, const size_t limit, const uint64_t elapsed_ms, const uint64_t attempt_timeout_ms)
+void BlobChunkSize::onAnswered(
+    const Chunk & chunk, const size_t limit, const std::chrono::microseconds elapsed, const uint64_t attempt_timeout_ms)
 {
     const bool fresh = takenAfterLastChange(chunk);
     const bool current = isCurrent(chunk, limit);
     if (chunk.probe)
         probe_in_flight = false;
-    /// Multiplied rather than divided: `attempt_timeout_ms / 4` is 0 below 4 ms, and then no answer would be quick.
-    if (fresh && 2 * elapsed_ms > attempt_timeout_ms)
+    const std::chrono::milliseconds attempt_timeout(static_cast<int64_t>(attempt_timeout_ms));
+    if (fresh && 2 * elapsed > attempt_timeout)
     {
         onBadAnswer(chunk, limit, /*whole_request_failed=*/false);
         return;
     }
     if (!current)
         return;
-    if (4 * elapsed_ms >= attempt_timeout_ms)
-    {
-        quick_run = 0;
-        return;
-    }
+    const bool quick = 4 * elapsed < attempt_timeout;
     if (chunk.probe)
     {
-        setKeys(chunk.keys);
+        onProbeAnswered(chunk, limit, elapsed, quick);
+        return;
+    }
+    /// Slow answers count too: a worker waiting for one deletes nothing meanwhile.
+    baseline_samples[baseline_next] = nsPerKey(elapsed, chunk.keys);
+    baseline_next = (baseline_next + 1) % kBlobChunkQuickRun;
+    baseline_count = std::min(baseline_count + 1, kBlobChunkQuickRun);
+    if (!quick)
+    {
         quick_run = 0;
         return;
     }
@@ -790,8 +854,10 @@ void BlobChunkSize::onPartlyAnswered(const Chunk & chunk, const size_t limit)
 
 void BlobChunkSize::onAbandoned(const Chunk & chunk)
 {
-    if (chunk.probe)
-        probe_in_flight = false;
+    if (!chunk.probe)
+        return;
+    probe_in_flight = false;
+    probe_wins = 0;
 }
 
 size_t Gc::conditionalDeleteKeyLimit() const
@@ -1071,6 +1137,14 @@ void Gc::redeleteBlobs(
 
     /// Every worker gets a request even when the wave is smaller than `workers` requests of the current size.
     const size_t workers = std::min(std::max<size_t>(concurrency, 1), entries.size());
+    {
+        std::lock_guard lock(blob_chunk_mutex);
+        const size_t size_before = blob_chunk_size.next(limit);
+        blob_chunk_size.onWaveStart(limit);
+        if (blob_chunk_size.next(limit) != size_before)
+            LOG_DEBUG(logger, "CAS gc: blob delete requests go from {} to {} keys at the start of a wave of {} keys (round {}, shard {})",
+                size_before, blob_chunk_size.next(limit), entries.size(), ctx.new_round, ctx.shard);
+    }
 
     const auto worker = [&](CasOperation & job_op)
     {
@@ -1125,7 +1199,7 @@ void Gc::redeleteBlobs(
             ConditionalDeleteAttemptStats chunk_stats;
             std::exception_ptr error;
             ChunkFailure failure = ChunkFailure::Final;
-            uint64_t elapsed_ms = 0;
+            uint64_t elapsed_us = 0;
             try
             {
                 std::vector<ConditionalRemove> request;
@@ -1137,11 +1211,11 @@ void Gc::redeleteBlobs(
                     request.push_back({layout.blobKey(entries[row].entry.ref), entries[row].observed->etag});
                 }
                 /// One attempt for a multi-key chunk: what it left unanswered comes back through the queue.
-                const uint64_t started_ms = mono_ms_fn();
+                const uint64_t started_us = mono_us_fn();
                 answer = job_op.removeManyByConditional(
                     request, chunk.keys == 1 ? Retry::standard() : Retry::once(), &chunk_stats, &answered);
-                const uint64_t answered_ms = mono_ms_fn();
-                elapsed_ms = answered_ms > started_ms ? answered_ms - started_ms : 0;
+                const uint64_t answered_us = mono_us_fn();
+                elapsed_us = answered_us > started_us ? answered_us - started_us : 0;
             }
             catch (...)
             {
@@ -1182,7 +1256,8 @@ void Gc::redeleteBlobs(
                         rows[chunk_rows[i]] = Row::Answered;
                         removals[chunk_rows[i]] = answer[i];
                     }
-                    blob_chunk_size.onAnswered(chunk, limit, elapsed_ms, attempt_timeout_ms);
+                    blob_chunk_size.onAnswered(
+                        chunk, limit, std::chrono::microseconds(static_cast<int64_t>(elapsed_us)), attempt_timeout_ms);
                 }
                 else
                 {
@@ -1226,7 +1301,7 @@ void Gc::redeleteBlobs(
                 ceiling_after = blob_chunk_size.ceiling();
                 if (blob_chunk_size.lowerings() != lowerings_before && !ceiling_lowerings++)
                 {
-                    const String answer_text = !error ? fmt::format("was answered after {} ms", elapsed_ms)
+                    const String answer_text = !error ? fmt::format("was answered after {} ms", elapsed_us / 1000)
                         : partly_answered ? fmt::format("left {} keys unanswered: {}", unanswered_keys, getExceptionMessage(error, false))
                                           : fmt::format("failed: {}", getExceptionMessage(error, false));
                     first_ceiling_lowering = fmt::format("a {} of {} keys {}; the ceiling is {} keys and doubles after {} quick requests",
@@ -1240,7 +1315,7 @@ void Gc::redeleteBlobs(
                 hook();
             if (size_after != size_before)
                 LOG_DEBUG(logger, "CAS gc: blob delete requests go from {} to {} keys after a {}{} (round {}, shard {})", size_before,
-                    size_after, chunk.probe ? "probe " : "", error ? "failed request" : fmt::format("{} ms answer", elapsed_ms),
+                    size_after, chunk.probe ? "probe " : "", error ? "failed request" : fmt::format("{} ms answer", elapsed_us / 1000),
                     ctx.new_round, ctx.shard);
             /// Only a hold that ends raises or removes the ceiling; a bad answer sets or lowers it.
             if (ceiling_before && (ceiling_after == 0 || ceiling_after > ceiling_before))
@@ -1254,10 +1329,10 @@ void Gc::redeleteBlobs(
         std::lock_guard lock(blob_chunk_mutex);
         return !stopped;
     };
-    const uint64_t wave_started_ms = mono_ms_fn();
+    const uint64_t wave_started_us = mono_us_fn();
     const IoJobsResult jobs = runRedeleteIoJobs(pool, workers, op, wave_running, worker);
-    const uint64_t wave_ended_ms = mono_ms_fn();
-    ctx.delete_blob_wave_microseconds += (wave_ended_ms > wave_started_ms ? wave_ended_ms - wave_started_ms : 0) * 1000;
+    const uint64_t wave_ended_us = mono_us_fn();
+    ctx.delete_blob_wave_microseconds += wave_ended_us > wave_started_us ? wave_ended_us - wave_started_us : 0;
 
     ctx.delete_chunks += chunks_sent;
     ctx.delete_jobs_scheduled += jobs.scheduled;
@@ -1335,9 +1410,20 @@ void Gc::redeleteBlobs(
             rows_not_deleted);
 
     /// All workers have finished. Apply the answered rows in fold order before propagating a failure.
-    for (size_t row = 0; row < entries.size(); ++row)
-        if (rows[row] == Row::Answered)
-            applyRedeleteOutcome(ctx, entries[row].entry, layout, removals[row]);
+    try
+    {
+        for (size_t row = 0; row < entries.size(); ++row)
+            if (rows[row] == Row::Answered)
+                applyRedeleteOutcome(ctx, entries[row].entry, layout, removals[row]);
+    }
+    catch (...)
+    {
+        /// The round fails either way; report the failure that ranks first, as for the requests.
+        if (!first_error || reportRank(std::current_exception()) < reportRank(first_error))
+            throw;
+        LOG_WARNING(logger, "CAS gc: recording the answered blob deletes failed (round {}, shard {}): {}", ctx.new_round,
+            ctx.shard, getCurrentExceptionMessage(false));
+    }
     if (first_error)
         std::rethrow_exception(first_error);
 }
