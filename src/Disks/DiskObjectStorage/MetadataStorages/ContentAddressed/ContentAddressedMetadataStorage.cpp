@@ -812,7 +812,7 @@ ContentAddressedMetadataStorage::PoolView ContentAddressedMetadataStorage::openP
     pool_config.background_watermark = context_available && !read_only;
     pool_config.read_only = read_only;
     pool_config.skip_access_check = skip_access_check;
-    pool_config.probe_conditional_batch_delete = object_storage->configuredBatchDeleteKeyLimit() > 1;
+    pool_config.probe_conditional_batch_delete = Cas::conditionalBatchProbeApplies(*object_storage);
     /// The node-local write algorithm: `PoolMeta::createOrValidate` accepts it with no write once
     /// it is a member of the pool's `algos_used`; a not-yet-admitted algo is admitted via
     /// `blob_hash_allow_new` or refused (BAD_ARGUMENTS, the default).

@@ -93,6 +93,7 @@ namespace ErrorCodes
     extern const int ABORTED;
     extern const int BAD_ARGUMENTS;
     extern const int CANNOT_SCHEDULE_TASK;
+    extern const int CAS_DELETE_MARKER;
     extern const int CORRUPTED_DATA;
     extern const int INVALID_STATE;
     extern const int UNKNOWN_FORMAT_VERSION;
@@ -831,7 +832,28 @@ void Gc::redeleteBlobs(
     if (jobs.on_pool)
         ctx.delete_chunk_jobs_scheduled += jobs.scheduled;
 
+    /// A delete marker means the bucket is versioned: it outranks any other chunk failure, which the next round retries.
     std::exception_ptr first_error;
+    const auto keep_more_severe_error = [&first_error](const std::exception_ptr & error)
+    {
+        const auto is_delete_marker = [](const std::exception_ptr & e)
+        {
+            try
+            {
+                std::rethrow_exception(e);
+            }
+            catch (const Exception & exception)
+            {
+                return exception.code() == ErrorCodes::CAS_DELETE_MARKER;
+            }
+            catch (...)
+            {
+                return false;
+            }
+        };
+        if (!first_error || (!is_delete_marker(first_error) && is_delete_marker(error)))
+            first_error = error;
+    };
     for (size_t i = 0; i < jobs.scheduled; ++i)
     {
         ctx.delete_attempt_stats.attempts_no_response += chunk_results[i].attempts.attempts_no_response;
@@ -848,8 +870,7 @@ void Gc::redeleteBlobs(
         ctx.report.body_delete_failed += chunk.size();
         LOG_WARNING(logger, "CAS gc: delete chunk job failed (round {}, shard {}, chunk {}, {} keys, first key '{}'): {}",
             ctx.new_round, ctx.shard, i, chunk.size(), layout.blobKey(chunk.front().entry.ref), getExceptionMessage(error, false));
-        if (!first_error)
-            first_error = error;
+        keep_more_severe_error(error);
     }
     if (jobs.job_schedule_error)
     {
@@ -863,8 +884,7 @@ void Gc::redeleteBlobs(
             "{} re-delete entries were not submitted: {}", ctx.new_round, ctx.shard, chunk_index,
             layout.blobKey(entries[first_unscheduled].entry.ref), entries.size() - first_unscheduled,
             getExceptionMessage(jobs.job_schedule_error->exception, false));
-        if (!first_error)
-            first_error = jobs.job_schedule_error->exception;
+        keep_more_severe_error(jobs.job_schedule_error->exception);
     }
 
     /// All jobs have finished. Apply successful chunks in fold order before propagating a worker failure.

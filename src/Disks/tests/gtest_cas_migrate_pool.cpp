@@ -1076,6 +1076,16 @@ TEST(CASMigratePool, MissingRightOnTheIntentPrefixRefusesAtM1)
     EXPECT_TRUE(f.intents().empty());
 }
 
+/// The tool pins no capability, so the optional batch probe would only spend requests.
+TEST(CASMigratePool, RunsNoConditionalBatchProbe)
+{
+    Fixture f(3);
+    seedMixedPool(f);
+    f.run();
+    EXPECT_GT(f.backend->ioCountForKeysContaining("/_probe/"), 0u) << "positive control: the battery ran";
+    EXPECT_EQ(f.backend->ioCountForKeysContaining("/batch-"), 0u);
+}
+
 /// `--keep-markers` ends the run once the floor is 4; a rerun removes the markers with no other write.
 TEST(CASMigratePool, KeepMarkersStopsAtTheFloorAndARerunRemovesThem)
 {

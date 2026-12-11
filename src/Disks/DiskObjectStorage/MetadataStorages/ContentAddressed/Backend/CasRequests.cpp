@@ -914,8 +914,14 @@ std::vector<Removal> CasOperation::removeManyByConditional(
                 throw Exception(ErrorCodes::LOGICAL_ERROR,
                     "CAS removeManyByConditional: backend returned {} results for {} keys", reply.size(), raw_removals.size());
 
+            /// Reserved up front: an allocation failure inside the loop must not leave a moved-from key in `raw_removals`.
             std::vector<Backend::RawConditionalRemove> failed_removals;
             std::vector<size_t> failed_positions;
+            if (!probing)
+            {
+                failed_removals.reserve(reply.size());
+                failed_positions.reserve(reply.size());
+            }
             std::exception_ptr error_to_rethrow;
             auto error_action = ReadFaultAction::Retry;
 

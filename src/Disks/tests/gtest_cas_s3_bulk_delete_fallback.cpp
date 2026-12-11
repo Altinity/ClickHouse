@@ -5,6 +5,7 @@
 #if USE_AWS_S3
 
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasObjectStorageBackend.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasProbe.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/S3/S3ObjectStorage.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/S3/measureDeleteRequest.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/StoredObject.h>
@@ -44,6 +45,9 @@
 #include <aws/core/utils/xml/XmlSerializer.h>
 #include <aws/s3/model/Delete.h>
 
+#include <chrono>
+#include <thread>
+
 namespace ProfileEvents
 {
 extern const Event DiskS3ConditionalDeleteObjects;
@@ -52,10 +56,10 @@ extern const Event DiskS3ConditionalDeleteObjects;
 namespace DB::ErrorCodes
 {
 extern const int CAS_DELETE_MARKER;
-extern const int CORRUPTED_DATA;
 extern const int LOGICAL_ERROR;
 extern const int NETWORK_ERROR;
 extern const int NOT_IMPLEMENTED;
+extern const int S3_ERROR;
 }
 
 namespace DB::S3RequestSetting
@@ -244,7 +248,8 @@ std::shared_ptr<DB::S3ObjectStorage> makeStorageForTest(
     const DB::S3Capabilities & capabilities,
     std::optional<uint64_t> objects_chunk_size_to_delete = {},
     const DB::S3ObjectStorage::S3CredentialsRefreshCallback & credentials_refresh_callback = {},
-    unsigned int max_retries = 0)
+    unsigned int max_retries = 0,
+    bool adaptive_timeouts = false)
 {
     /// The configuration retains this reference when the storage clones its single-attempt client.
     static const DB::RemoteHostFilter remote_host_filter;
@@ -262,7 +267,7 @@ std::shared_ptr<DB::S3ObjectStorage> makeStorageForTest(
     cfg.endpointOverride = endpoint;
     cfg.connectTimeoutMs = 10000;
     cfg.requestTimeoutMs = 10000;
-    cfg.s3_use_adaptive_timeouts = false;
+    cfg.s3_use_adaptive_timeouts = adaptive_timeouts;
     /// Every test here starts its own server on an ephemeral port; with keep-alive on, the process-wide
     /// HTTP connection pool can hand a later test a connection to a port whose server is already gone
     /// (`Connection reset by peer` under `--gtest_repeat`). One connection per request is what a
@@ -399,6 +404,20 @@ TEST(CASS3ConditionalBatchDelete, ReturnsPerKeyOutcomesInInputOrder)
     EXPECT_NE(server.lastBody().find("<ETag>etag-first</ETag>"), std::string::npos);
     EXPECT_NE(server.lastBody().find("<Key>second</Key>"), std::string::npos);
     EXPECT_NE(server.lastBody().find("<ETag>etag-second</ETag>"), std::string::npos);
+}
+
+TEST(CASS3ConditionalBatchDelete, BatchProbeIsSkippedWhenTheStoreBatchDeleteIsOff)
+{
+    EXPECT_FALSE(DB::Cas::conditionalBatchProbeApplies(*makeStorageForTest("http://127.0.0.1:1", DB::S3Capabilities{std::optional<bool>{false}})));
+    EXPECT_TRUE(DB::Cas::conditionalBatchProbeApplies(*makeStorageForTest("http://127.0.0.1:1", DB::S3Capabilities{std::optional<bool>{true}})))
+        << "positive control: the same storage with batch delete on";
+}
+
+TEST(CASS3ConditionalBatchDelete, BatchProbeIsSkippedWhenTheBatchIsSmallerThanTheProbeRequest)
+{
+    for (const uint64_t limit : {1, 3})
+        EXPECT_FALSE(DB::Cas::conditionalBatchProbeApplies(*makeStorageForTest("http://127.0.0.1:1", DB::S3Capabilities{}, limit))) << limit;
+    EXPECT_TRUE(DB::Cas::conditionalBatchProbeApplies(*makeStorageForTest("http://127.0.0.1:1", DB::S3Capabilities{}, 4)));
 }
 
 TEST(CASS3ConditionalBatchDelete, UnsupportedConditionalRequestDoesNotDisableOrdinaryBatch)
@@ -891,11 +910,12 @@ std::vector<DB::Cas::Removal> runConditionalDelete(
     return op.removeManyByConditional(removals, policy, stats);
 }
 
-void expectMalformedConditionalResponse(const std::string & entries, const char * expected_message)
+/// Retry::once: the S3_ERROR is retryable, so the standard policy would exhaust the script.
+void expectMalformedConditionalResponse(const std::string & entries, const std::string & expected_counts)
 {
-    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::CORRUPTED_DATA, expected_message, [&]
+    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::S3_ERROR, expected_counts, [&]
     {
-        runConditionalDelete({{{"first", "second"}, entries}});
+        runConditionalDelete({{{"first", "second"}, entries}}, DB::Cas::Retry::once());
     });
 }
 
@@ -906,16 +926,17 @@ TEST(CASS3ConditionalBatchDelete, RejectsDuplicateResponseKey)
     expectMalformedConditionalResponse(
         "<Deleted><Key>first</Key></Deleted><Deleted><Key>first</Key></Deleted>"
         "<Error><Key>second</Key><Code>PreconditionFailed</Code><Message>stale</Message></Error>",
-        "unexpected or duplicate key first");
+        "2 keys requested, 2 Deleted entries, 1 Errors entries, 0 keys without an answer, 1 repeated entries, "
+        "0 entries for keys not requested");
     expectMalformedConditionalResponse(
         "<Deleted><Key>first</Key></Deleted><Deleted><Key>second</Key></Deleted>"
         "<Error><Key>first</Key><Code>PreconditionFailed</Code></Error>",
-        "unexpected or duplicate key first");
+        "1 repeated entries");
 }
 
 TEST(CASS3ConditionalBatchDelete, RejectsMissingResponseKey)
 {
-    expectMalformedConditionalResponse("<Deleted><Key>first</Key></Deleted>", "response omitted keys");
+    expectMalformedConditionalResponse("<Deleted><Key>first</Key></Deleted>", "1 keys without an answer");
 }
 
 TEST(CASS3ConditionalBatchDelete, RejectsUnexpectedResponseKey)
@@ -923,8 +944,45 @@ TEST(CASS3ConditionalBatchDelete, RejectsUnexpectedResponseKey)
     for (const std::string entry : {"<Deleted><Key>foreign</Key></Deleted>", "<Error><Key>foreign</Key><Code>NoSuchKey</Code></Error>"})
     {
         SCOPED_TRACE(entry);
-        expectMalformedConditionalResponse("<Deleted><Key>first</Key></Deleted>" + entry, "unexpected or duplicate key foreign");
+        expectMalformedConditionalResponse("<Deleted><Key>first</Key></Deleted>" + entry, "1 entries for keys not requested");
     }
+}
+
+TEST(CASS3ConditionalBatchDelete, IncompleteResponseIsRetriedLikeATransportFailure)
+{
+    DB::Cas::ConditionalDeleteAttemptStats stats;
+    const auto results = runConditionalDelete({
+        {{"first", "second"}, "<Deleted><Key>first</Key></Deleted>"},
+        {{"first", "second"}, "<Deleted><Key>first</Key></Deleted><Deleted><Key>second</Key></Deleted>"},
+    }, DB::Cas::Retry::standard(), &stats);
+    EXPECT_EQ(results, (std::vector{DB::Cas::Removal::Removed, DB::Cas::Removal::Removed}));
+    EXPECT_EQ(stats.keys_resent, 2u);
+}
+
+/// The caller reissues a failed request itself, so the batch request must use the single-attempt clone
+/// with adaptive timeouts off, and nothing else. The scripted reply is slower than 200 ms, the adaptive
+/// first-byte figure of a POST; it is a behaviour guard (one request, success) and does not distinguish
+/// the two clones.
+TEST(CASS3ConditionalBatchDelete, SlowFirstByteIsSentOnceThroughTheClientWithoutAdaptiveTimeouts)
+{
+    (void)contextForTest();
+    ScriptedS3Server server([](const Poco::Net::HTTPServerRequest &, Poco::Net::HTTPServerResponse & response)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        sendConditionalDeleteObjectsResult(response);
+    });
+    auto storage = makeStorageForTest(
+        server.getUrl(), DB::S3Capabilities{}, {}, {}, /*max_retries=*/2, /*adaptive_timeouts=*/true);
+    ASSERT_TRUE(storage->getS3StorageClient()->getClientConfiguration().s3_use_adaptive_timeouts);
+
+    const auto results = storage->removeObjectsIfTokensMatch(
+        {{DB::StoredObject("first"), "etag-first"}, {DB::StoredObject("second"), "etag-second"}},
+        {.profile = DB::ObjectStorageRetryProfile::SingleAttempt, .attempt_timeout_ms = 5000, .attempt_number = 1});
+    EXPECT_EQ(results.size(), 2u);
+    EXPECT_EQ(server.countMethod("POST"), 1u);
+    EXPECT_TRUE(storage->hasSingleAttemptClientForTest(5000, 0, /*disable_adaptive_timeouts=*/true));
+    EXPECT_FALSE(storage->hasSingleAttemptClientForTest(5000, 0, /*disable_adaptive_timeouts=*/false))
+        << "the batch request must not build or use the clone that keeps adaptive timeouts";
 }
 
 TEST(CASS3ConditionalBatchDelete, DeleteMarkerWithSlowDownReportsMarkedKeyWithoutRetryInEitherOrder)

@@ -248,7 +248,7 @@ struct PoolConfig
     /// (cas-s3-timeout-retry-control) guards every conditional write this mount will ever issue
     /// against running under the disk's ~500-attempt transparent retry policy.
     bool skip_access_check = false;
-    /// Decided at open from the storage's configured delete chunk size. A single-key limit skips only the batch probe.
+    /// False skips only the batch probe. The metadata storage sets it from `conditionalBatchProbeApplies`.
     bool probe_conditional_batch_delete = true;
 
     /// The CAS retry controller's budget (cas-s3-timeout-retry-control), validated against

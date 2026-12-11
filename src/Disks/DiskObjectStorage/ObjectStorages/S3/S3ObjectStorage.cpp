@@ -38,6 +38,8 @@
 #include <Common/logger_useful.h>
 #include <Common/MultiVersion.h>
 #include <Common/Macros.h>
+
+#include <algorithm>
 #include <Common/ElapsedTimeProfileEventIncrement.h>
 
 #include <aws/core/client/CoreErrors.h>
@@ -102,9 +104,9 @@ namespace ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
     extern const int CANNOT_READ_ALL_DATA;
-    extern const int CORRUPTED_DATA;
     extern const int LOGICAL_ERROR;
     extern const int NOT_IMPLEMENTED;
+    extern const int S3_ERROR;
 }
 
 namespace
@@ -750,26 +752,44 @@ std::vector<ConditionalBatchRemoveResult> parseConditionalDeleteResponse(
     const S3::Model::DeleteObjectsResult & reply, ConditionalDeleteResponseEntriesByKey response_entries_by_key,
     const ConditionalDeleteBatch & batch, const UInt64 elapsed_per_key)
 {
-    const auto entry_for = [&](const String & key) -> ConditionalDeleteResponseEntry &
+    size_t repeated_entries = 0;
+    size_t entries_for_keys_not_requested = 0;
+    const auto entry_for = [&](const String & key) -> ConditionalDeleteResponseEntry *
     {
         const auto it = response_entries_by_key.find(key);
-        if (it == response_entries_by_key.end() || it->second.deleted || it->second.error)
+        if (it == response_entries_by_key.end())
         {
-            batch.logFailure(elapsed_per_key, static_cast<Int32>(Aws::S3::S3Errors::UNKNOWN), "DeleteObjects response has unexpected or duplicate keys");
-            throw Exception(ErrorCodes::CORRUPTED_DATA, "S3 conditional DeleteObjects response has unexpected or duplicate key {}", key);
+            ++entries_for_keys_not_requested;
+            return nullptr;
         }
-        return it->second;
+        if (it->second.deleted || it->second.error)
+        {
+            ++repeated_entries;
+            return nullptr;
+        }
+        return &it->second;
     };
 
     for (const auto & deleted : reply.GetDeleted())
-        entry_for(deleted.GetKey()).deleted = &deleted;
+        if (auto * entry = entry_for(deleted.GetKey()))
+            entry->deleted = &deleted;
     for (const auto & error : reply.GetErrors())
-        entry_for(error.GetKey()).error = &error;
+        if (auto * entry = entry_for(error.GetKey()))
+            entry->error = &error;
 
-    if (reply.GetDeleted().size() + reply.GetErrors().size() != response_entries_by_key.size())
+    const size_t keys_without_answer = std::ranges::count_if(
+        response_entries_by_key, [](const auto & item) { return !item.second.deleted && !item.second.error; });
+    if (repeated_entries || entries_for_keys_not_requested || keys_without_answer)
     {
-        batch.logFailure(elapsed_per_key, static_cast<Int32>(Aws::S3::S3Errors::UNKNOWN), "DeleteObjects response omitted keys");
-        throw Exception(ErrorCodes::CORRUPTED_DATA, "S3 conditional DeleteObjects response omitted keys");
+        /// A cut or garbled reply is a failed request, not corrupt stored data.
+        Exception malformed(ErrorCodes::S3_ERROR,
+            "S3 conditional DeleteObjects response does not name every requested key exactly once: {} keys requested, "
+            "{} Deleted entries, {} Errors entries, {} keys without an answer, {} repeated entries, "
+            "{} entries for keys not requested",
+            response_entries_by_key.size(), reply.GetDeleted().size(), reply.GetErrors().size(), keys_without_answer,
+            repeated_entries, entries_for_keys_not_requested);
+        batch.logFailure(elapsed_per_key, static_cast<Int32>(Aws::S3::S3Errors::UNKNOWN), malformed.message());
+        throw malformed;
     }
 
     /// Emit per-key events only after the entire reply has passed validation.
@@ -809,8 +829,13 @@ std::vector<ConditionalBatchRemoveResult> S3ObjectStorage::removeObjectsIfTokens
     ConditionalDeleteResponseEntriesByKey response_entries_by_key;
     auto s3_request = makeConditionalDeleteRequest(batch, request.attempt_number, response_entries_by_key);
 
-    const auto send = [&] {
-        return sendConditionalDeleteRequest(*clientForRetryProfile(request), s3_request, batch, getName());
+    /// The caller reissues a failed request itself, so the one attempt must not run under the shorter first-attempt timeouts.
+    const auto send = [&]
+    {
+        const auto used_client = request.profile == ObjectStorageRetryProfile::SingleAttempt
+            ? getSingleAttemptClient(request.attempt_timeout_ms, request.connect_timeout_cap_ms, /*disable_adaptive_timeouts=*/true)
+            : client.get();
+        return sendConditionalDeleteRequest(*used_client, s3_request, batch, getName());
     };
     const auto [reply, elapsed_per_key] = request.profile == ObjectStorageRetryProfile::SingleAttempt ? send() : refreshAndRetryOnExpiredCredentials(send);
 
@@ -1515,10 +1540,11 @@ std::shared_ptr<const S3::Client> S3ObjectStorage::getSingleAttemptClient(
     return clone;
 }
 
-bool S3ObjectStorage::hasSingleAttemptClientForTest(uint64_t request_timeout_ms, uint64_t connect_timeout_cap_ms) const
+bool S3ObjectStorage::hasSingleAttemptClientForTest(
+    uint64_t request_timeout_ms, uint64_t connect_timeout_cap_ms, bool disable_adaptive_timeouts) const
 {
     std::lock_guard lock(single_attempt_client_mutex);
-    return single_attempt_clients.contains(std::make_tuple(request_timeout_ms, connect_timeout_cap_ms, false));
+    return single_attempt_clients.contains(std::make_tuple(request_timeout_ms, connect_timeout_cap_ms, disable_adaptive_timeouts));
 }
 
 std::shared_ptr<const S3::Client> S3ObjectStorage::clientForRetryProfile(const ObjectStorageControlRequest & request) const

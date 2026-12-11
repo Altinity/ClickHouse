@@ -37,6 +37,7 @@ using namespace DB::Cas;
 namespace DB::ErrorCodes
 {
     extern const int CANNOT_OPEN_FILE;
+    extern const int CAS_DELETE_MARKER;
     extern const int NETWORK_ERROR;
     extern const int NOT_IMPLEMENTED;
     extern const int READONLY;
@@ -242,7 +243,7 @@ TEST(CASProbe, SingletonMismatchCannotProveBatchTokenEnforcement)
     CasRequests requests(backend, Fence::open(), clock.nowFn(), clock.sleepFn(), nullptr, kDefaultRequestWindowMs);
     auto op = requests.admit();
     EXPECT_FALSE(runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true).conditional_batch_delete_supported);
-    EXPECT_EQ(backend->request_sizes, (std::vector<size_t>{4, 4}));
+    EXPECT_EQ(backend->request_sizes, (std::vector<size_t>{4})) << "the probe is one attempt: a resent request could turn Removed into Gone";
     EXPECT_TRUE(op.list("p/.cas_probe", "", 10, Retry::once()).keys.empty());
 }
 
@@ -261,37 +262,52 @@ TEST(CASProbe, ExplicitlyUnsupportedConditionalBatchReturnsFalseAndCleansUp)
 }
 
 #if USE_AWS_S3
-TEST(CASProbe, ConditionalBatchAccessDeniedPropagatesAndCleansUp)
+TEST(CASProbe, ConditionalBatchAccessDeniedDisablesBatchingAndCleansUp)
 {
+    DB::Cas::tests::ScopedLogCapture capture("CasProbe", "warning");
     FailingConditionalBatchBackend backend(std::make_exception_ptr(
         DB::S3Exception("conditional batch delete denied", Aws::S3::S3Errors::ACCESS_DENIED)));
     auto requests = makeRequests(backend);
     auto op = requests.admit();
 
-    try
-    {
-        runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true);
-        ADD_FAILURE() << "expected S3 access denial";
-    }
-    catch (const DB::S3Exception & e)
-    {
-        EXPECT_EQ(e.getS3ErrorCode(), Aws::S3::S3Errors::ACCESS_DENIED);
-    }
+    EXPECT_FALSE(runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true).conditional_batch_delete_supported);
     EXPECT_EQ(backend.batch_attempts, 1u);
+    EXPECT_EQ(capture.count("Conditional batch delete disabled for 'p/.cas_probe'"), 1u);
     EXPECT_TRUE(op.list("p/.cas_probe", "", 10, Retry::once()).keys.empty());
 }
 #endif
 
-TEST(CASProbe, ConditionalBatchTimeoutPropagatesAfterRetriesAndCleansUp)
+TEST(CASProbe, ConditionalBatchTimeoutDisablesBatchingAfterOneAttemptAndCleansUp)
 {
+    DB::Cas::tests::ScopedLogCapture capture("CasProbe", "warning");
     DB::Cas::tests::FakeClock clock;
     auto backend = std::make_shared<FailingConditionalBatchBackend>(std::make_exception_ptr(Poco::TimeoutException()));
     CasRequests requests(backend, Fence::open(), clock.nowFn(), clock.sleepFn(), nullptr, kDefaultRequestWindowMs);
     auto op = requests.admit();
 
-    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::NETWORK_ERROR, "removeManyByConditional",
+    EXPECT_FALSE(runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true).conditional_batch_delete_supported);
+    EXPECT_EQ(backend->batch_attempts, 1u);
+    EXPECT_EQ(capture.count("Conditional batch delete disabled for 'p/.cas_probe'"), 1u);
+    EXPECT_TRUE(op.list("p/.cas_probe", "", 10, Retry::once()).keys.empty());
+}
+
+TEST(CASProbe, ConditionalBatchDeleteMarkerStillFailsTheMount)
+{
+    class MarkerBatchBackend final : public InMemoryBackend
+    {
+    public:
+        std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
+            const std::vector<RawConditionalRemove> & removals, TransportAccess &) override
+        {
+            return std::vector<RawBatchRemoveResult>(removals.size(), RawRemoval::DeleteMarker);
+        }
+    };
+    MarkerBatchBackend backend;
+    auto requests = makeRequests(backend);
+    auto op = requests.admit();
+
+    DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::CAS_DELETE_MARKER,
         [&] { runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true); });
-    EXPECT_GT(backend->batch_attempts, 1u);
     EXPECT_TRUE(op.list("p/.cas_probe", "", 10, Retry::once()).keys.empty());
 }
 
@@ -389,28 +405,24 @@ TEST(CASProbe, PoolOpensWithSingleKeyDeletesWhenBatchProbeIsNotImplemented)
 }
 
 #if USE_AWS_S3
-TEST(CASProbe, PoolOpenPropagatesInvalidConditionalBatchRequests)
+TEST(CASProbe, PoolOpensWithSingleKeyDeletesWhenTheBatchProbeFails)
 {
     using Aws::S3::S3Errors;
     const std::pair<const char *, S3Errors> errors[] = {
         {"InvalidRequest", S3Errors::INVALID_REQUEST},
         {"InvalidArgument", S3Errors::UNKNOWN},
+        {"MalformedXML", S3Errors::UNKNOWN},
+        {"RequestTimeout", S3Errors::REQUEST_TIMEOUT},
     };
     for (const auto & [name, code] : errors)
     {
         SCOPED_TRACE(name);
         auto backend = std::make_shared<FailingConditionalBatchBackend>(std::make_exception_ptr(
-            DB::S3Exception("invalid conditional delete input", code, name)));
-        try
-        {
-            Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test"});
-            ADD_FAILURE() << "pool opened after the batch probe returned " << name;
-        }
-        catch (const DB::S3Exception & e)
-        {
-            EXPECT_EQ(e.getExceptionName(), name);
-        }
+            DB::S3Exception("conditional delete refused", code, name)));
+        backend->pinConditionalBatchDeleteSupport(true);
+        const auto pool = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test"});
         EXPECT_EQ(backend->batch_attempts, 1u);
+        EXPECT_EQ(pool->poolBackendPtr()->conditionalBatchDeleteKeyLimit(), 1u);
     }
 }
 #endif

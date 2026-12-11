@@ -43,6 +43,7 @@ extern const Event CASGCRetiredBodyDeleteFailed;
 namespace DB::ErrorCodes
 {
 extern const int CANNOT_SCHEDULE_TASK;
+extern const int CAS_DELETE_MARKER;
 extern const int NETWORK_ERROR;
 }
 
@@ -1030,6 +1031,59 @@ TEST(CASGCRedeleteConcurrency, ChunkFailuresAreReportedAfterWorkersFinishAndReth
         store->renewWatermarkOnce();
         EXPECT_EQ(runRegularRoundReclaiming(gc).deleted, 4u);
         EXPECT_TRUE(allBlobsAbsent(*backend, *store));
+    }
+}
+
+TEST(CASGCRedeleteConcurrency, DeleteMarkerInALaterChunkOutranksAnEarlierChunkFailure)
+{
+    class MarkerInLastChunkBackend final : public InMemoryBackend
+    {
+    public:
+        String failing_key;
+        String marker_key;
+
+        std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
+            const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
+        {
+            const auto contains = [&](const String & key)
+            {
+                return std::ranges::any_of(removals, [&](const RawConditionalRemove & removal) { return removal.key == key; });
+            };
+            if (contains(failing_key))
+                throw std::runtime_error("injected chunk fault");
+            if (contains(marker_key))
+                return std::vector<RawBatchRemoveResult>(removals.size(), RawRemoval::DeleteMarker);
+            return InMemoryBackend::removeManyIfTokensMatch(removals, access);
+        }
+    };
+
+    for (const uint64_t concurrency : {1, 4})
+    {
+        SCOPED_TRACE(concurrency);
+        auto backend = std::make_shared<MarkerInLastChunkBackend>();
+        backend->pinConditionalBatchDeleteSupport(true);
+        auto store = openPoolWithIoConcurrency(backend, concurrency, 1, 0, {}, std::nullopt, 2);
+        Gc gc(store, kGc);
+        ASSERT_NO_FATAL_FAILURE(publishThenDrop(*backend, store, gc));
+        ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*backend, gc, store, kFaultedBlob));
+        const auto pending = previewPendingDeletes(gc);
+        ASSERT_EQ(pending.size(), kBlobs);
+        backend->failing_key = pending.front().key;
+        backend->marker_key = pending.back().key;
+
+        try
+        {
+            gc.runRegularRound({}, /*allow_steal*/ true, UniversePolicy::Authoritative);
+            FAIL() << "the round must rethrow the failed chunks";
+        }
+        catch (const DB::Exception & e)
+        {
+            EXPECT_EQ(e.code(), DB::ErrorCodes::CAS_DELETE_MARKER) << e.message();
+        }
+        catch (const std::exception & e)
+        {
+            ADD_FAILURE() << "the earlier chunk's failure was rethrown instead of the delete marker: " << e.what();
+        }
     }
 }
 

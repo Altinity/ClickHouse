@@ -1,6 +1,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasProbe.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasBlobIntentFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasLayout.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
 #include <Common/Exception.h>
 #include <Common/logger_useful.h>
 #include <Common/thread_local_rng.h>
@@ -14,6 +15,7 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int CAS_DELETE_MARKER;
+    extern const int LOGICAL_ERROR;
     extern const int NOT_IMPLEMENTED;
 }
 }
@@ -101,6 +103,11 @@ void removeIfPresent(CasOperation & op, const String & key) noexcept
 
 }
 
+bool conditionalBatchProbeApplies(const IObjectStorage & storage)
+{
+    return storage.batchDeleteKeyLimit() >= kConditionalBatchProbeKeys;
+}
+
 bool probeConditionalBatchDelete(CasOperation & op, const String & probe_prefix, const ConditionalRemove & absent_key)
 {
     const auto logger = getLogger("CasProbe");
@@ -137,8 +144,9 @@ bool probeConditionalBatchDelete(CasOperation & op, const String & probe_prefix,
         const auto removals = op.removeManyByConditional(
             {{first_matching_key, first_matching_token}, {replaced_key, stale_token},
              {second_matching_key, second_matching_token}, absent_key},
-            Retry::standard(), CasOperation::ConditionalDeletePurpose::Probe, nullptr);
+            Retry::once(), CasOperation::ConditionalDeletePurpose::Probe, nullptr);
         constexpr std::array expected{Removal::Removed, Removal::Mismatch, Removal::Removed, Removal::Gone};
+        static_assert(expected.size() == kConditionalBatchProbeKeys);
         if (removals.size() != expected.size())
         {
             LOG_WARNING(logger, "Conditional batch delete disabled for '{}': expected {} probe results, got {}",
@@ -172,9 +180,16 @@ bool probeConditionalBatchDelete(CasOperation & op, const String & probe_prefix,
     }
     catch (const DB::Exception & e)
     {
-        if (e.code() != DB::ErrorCodes::NOT_IMPLEMENTED)
+        /// The batch probe is optional: a store that fails it is used with single-key deletes.
+        if (e.code() == DB::ErrorCodes::LOGICAL_ERROR || e.code() == DB::ErrorCodes::CAS_DELETE_MARKER)
             throw;
         LOG_WARNING(logger, "Conditional batch delete disabled for '{}': {}", probe_prefix, e.message());
+        return false;
+    }
+    catch (const Poco::Exception & e)
+    {
+        /// A single attempt that times out surfaces as the transport's own exception.
+        LOG_WARNING(logger, "Conditional batch delete disabled for '{}': {}", probe_prefix, e.displayText());
         return false;
     }
 }
