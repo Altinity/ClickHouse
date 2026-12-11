@@ -204,7 +204,6 @@ SETTINGS allow_experimental_export_merge_tree_part = 1;
 
 Active exports can be found in the `system.exports` table. As of now, it only shows currently executing exports. It will not show pending or finished exports.
 
-
 ```sql
 arthur :) select * from system.exports;
 
