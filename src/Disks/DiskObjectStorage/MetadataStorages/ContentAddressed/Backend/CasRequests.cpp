@@ -980,8 +980,6 @@ std::vector<Removal> CasOperation::removeManyByConditional(
                 throw Exception(ErrorCodes::LOGICAL_ERROR,
                     "CAS removeManyByConditional: backend returned {} results for {} keys", reply.size(), raw_removals.size());
 
-            std::vector<Backend::RawConditionalRemove> failed_removals;
-            std::vector<size_t> failed_positions;
             std::exception_ptr error_to_rethrow;
             auto error_action = ReadFaultAction::Retry;
             bool throttled = false;
@@ -1014,17 +1012,6 @@ std::vector<Removal> CasOperation::removeManyByConditional(
                         error_to_rethrow = error;
                         error_action = action;
                     }
-                    if (!probing)
-                    {
-                        /// Reserved before the first move: an allocation failure must not leave a moved-from key in `raw_removals`.
-                        if (failed_removals.empty())
-                        {
-                            failed_removals.reserve(reply.size());
-                            failed_positions.reserve(reply.size());
-                        }
-                        failed_removals.push_back(std::move(raw_removals[i]));
-                        failed_positions.push_back(position);
-                    }
                 }
             }
 
@@ -1039,6 +1026,19 @@ std::vector<Removal> CasOperation::removeManyByConditional(
                 /// The probe needs every outcome from one multi-key request. A singleton retry would only prove DeleteObject.
                 if (!probing)
                 {
+                    /// Collected after the marker checks, so an allocation failure cannot hide a marker. Reserved before the
+                    /// first move, so it cannot leave a moved-from key in `raw_removals` either.
+                    std::vector<Backend::RawConditionalRemove> failed_removals;
+                    std::vector<size_t> failed_positions;
+                    failed_removals.reserve(reply.size());
+                    failed_positions.reserve(reply.size());
+                    for (size_t i = 0; i < reply.size(); ++i)
+                    {
+                        if (reply[i])
+                            continue;
+                        failed_removals.push_back(std::move(raw_removals[i]));
+                        failed_positions.push_back(original_positions[i]);
+                    }
                     raw_removals = std::move(failed_removals);
                     original_positions = std::move(failed_positions);
                     if (raw_removals.size() != reply.size())

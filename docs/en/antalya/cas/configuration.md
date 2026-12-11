@@ -279,7 +279,7 @@ counters are unaffected, except for a shard whose log an earlier attempt of the 
 | `cas_manifest_sweep_list_budget_keys` | `1000` | `UInt64` | Orphan-manifest sweep `LIST` budget per permitted round; `0` pauses the traversal without losing its cursor |
 | `cas_manifest_sweep_delete_budget_keys` | `100` | `UInt64` | Orphan-manifest sweep candidate budget per page; `0` lists without nominating deletions |
 | `cas_gc_bulk_delete_chunk_keys` | `1000` | `1`–`1000` | Upper limit of keys per conditional blob-delete request, and maximum keys per ordinary batch of deletion intents, owner-removed manifests, covered ref logs and snapshots, or dead ref logs and snapshots. Each uses the storage limit for that operation. Conditional blob-delete requests start at `cas_gc_blob_delete_initial_chunk_keys`; see [blob-delete request size](#gc-blob-delete-request-size). `1` makes every conditional blob-delete request one key. S3 uses one key per conditional blob delete unless the writable mount's probe verified per-key `ETag` conditions |
-| `cas_gc_blob_delete_initial_chunk_keys` | `8` | `1`–`1000` | Keys per conditional blob-delete request a GC instance starts from. Above `cas_gc_bulk_delete_chunk_keys`, the storage limit or 3072 divided by the workers of a wave, that bound is used. Trial rounds on waves of at least 8 workers move the size; see [blob-delete request size](#gc-blob-delete-request-size). Set `1` for a store where a batch costs more per key than single deletes and GC waves are too small for trial rounds. A value outside the bounds is refused at startup |
+| `cas_gc_blob_delete_initial_chunk_keys` | `8` | `1`–`1000` | Keys per conditional blob-delete request a GC instance starts from. Above `cas_gc_bulk_delete_chunk_keys`, the storage limit or `max(1, 3072 / workers)` of a wave, that bound is used. Trial rounds on waves of at least 8 workers move the size; see [blob-delete request size](#gc-blob-delete-request-size). Set `1` for a store where a batch costs more per key than single deletes and GC waves are too small for trial rounds. A value outside the bounds is refused at startup |
 | `cas_gc_round_intent_create_budget` | `0` | `0` = unbounded | Deletion-intent creates per round, summed over every GC shard and counted when a create is sent. The creates of a round run concurrently, at most `cas_gc_io_concurrency` at a time. A blob over the cap stays a `candidate` and its intent is created in a later round. When a round sends the whole cap, the next round resumes after the last key that was sent, so a key whose create cannot be confirmed does not starve the keys behind it: with `B` as the cap and `N` candidates, every candidate gets a create within `ceil(N / B) + 1` rounds that commit. The resume position is kept in memory: a new GC leader starts from the first key |
 | `cas_intent_sweep_list_budget_keys` | `999` | `1` to `999` | Keys of `blob-intents/` one GC round lists to find intents that have no GC row, in one `LIST` response. A value outside the range is refused at startup |
 | `cas_gc_round_redelete_budget` | `0` | `0` = unbounded | Untouched `pending` rows whose body `HEAD` one GC round sends, summed over every GC shard; this bounds the round's body deletes. A touched `pending` row that moves to `standing` also takes a slot. A row keeps its slot when it is carried after the `HEAD`. When a round uses the whole cap, the next round resumes after the last row that took a slot, so a row carried in every round does not starve the rows behind it; a round whose destructive work is suppressed keeps the position. The resume position is kept in memory: a new GC leader starts from the first row |
@@ -301,15 +301,16 @@ large wave, trial rounds move the size to one with a lower time per key. The siz
 rounds, and every worker of a shard uses it. `T` is `cas_attempt_timeout_ms`.
 
 - **Bound.** A shard runs `min(cas_gc_io_concurrency, rows)` workers. No request carries more than
-  `cas_gc_bulk_delete_chunk_keys`, the storage limit, or 3072 divided by the workers, at least 1. A larger size is
-  used as that bound: 64 keys with 48 workers.
+  `cas_gc_bulk_delete_chunk_keys`, the storage limit, or `max(1, 3072 / workers)` keys, with integer division. A
+  larger size is used as that bound: 64 keys with 48 workers.
 - **Even split.** Each pass of one request per worker splits the keys not yet sent evenly: a regular request carries
   at most `ceil(keys left / requests left in the pass)` keys. So a shard with fewer keys than one request of the
   current size per worker sends one smaller request per worker.
 - **Bad answer.** The store answered after more than `T / 2`, returned a retryable error for some keys, or failed the
   whole request with a retryable error: a timeout, a lost connection, a 5xx such as `SlowDown` or `ServiceUnavailable`,
-  HTTP 429, an incomplete reply, or a reply with an error for every key. A final failure, which includes every failure
-  of a one-key request, is not a bad answer: it changes neither the size nor the ceiling.
+  HTTP 429, an incomplete reply, or a reply with an error for every key. A one-key request that still fails this way
+  after its retries is a bad answer too, and its key fails for this round. A failure that a retry would repeat, such
+  as a refusal, is not a bad answer: it changes neither the size nor the ceiling.
 - **Trial round.** A wave runs trial rounds when it has at least 8 workers and the keys left fill
   `4 × (workers × size + larger + 1)`: four passes at the current size plus four requests of each tried size. A round
   tries 4 times the current size, within the bound, and one key. It skips a tried size that equals the current size
@@ -319,19 +320,22 @@ rounds, and every worker of a shard uses it. `T` is `cas_attempt_timeout_ms`.
   requests of the whole current size taken and answered during the round. A tried size wins when it takes at most 80%
   of the regular time per key. When both win, the lower time per key wins, the larger size on a tie. A zero sum of
   time or keys gives no verdict. A win moves the size and the next round starts at once; otherwise the next round
-  starts after 256 regular requests answered in time.
+  starts after 256 regular requests answered in time. A win that would move the size back to the size the last win
+  moved from counts as no win until 256 regular requests were answered in time since that move.
 - **Ceiling.** A bad answer sets a ceiling at the last size that worked below the request: the current size for a
   trial of the larger size, the size a round moved from for a request of the size it moved to, and a quarter of the
   request's keys, at least 1, for any other request. A request shorter than the current size counts too. The ceiling
   only goes down. The size drops to the ceiling, a running round ends, and the ceiling holds for 256 regular requests
   answered in time. Each bad answer makes the next hold four times longer, up to 4096; 256 regular requests answered
   in time above the last removed ceiling bring the length back to 256.
-- **End of a hold.** The ceiling goes away. A wave too small for trial rounds goes back to
-  `cas_gc_blob_delete_initial_chunk_keys`; a wave with trial rounds keeps its size and tries larger ones in its next
-  rounds.
+- **End of a hold.** The ceiling goes away and a running round ends. A wave with trial rounds keeps its size and tries
+  larger ones in its next rounds. In a wave too small for trial rounds, one worker sends a request of
+  `cas_gc_blob_delete_initial_chunk_keys` keys while the others keep the lowered size. Every worker uses that size
+  once the request is answered in time; a bad answer starts the next, longer hold. So a store that refuses the
+  configured size gets one such request per hold.
 - **Keys sent again.** When the whole request fails, its keys go back to the queue and are sent in requests of at
   most half its keys. When the store answered some keys, they are recorded and only the others go back to the queue.
-- **Request sent before the last size change or bad answer**, answered or failed, changes nothing. A regular request
+- **Request sent before the last change of the size or the ceiling**, answered or failed, changes nothing. A regular request
   taken before a round started, or shorter than the current size, is no sample of the round.
 - **End of a wave.** A running round ends without a verdict. The size, the ceiling and the hold stay.
 - **One key per request.** When the limit is one key, no round runs and no answer changes the size or the ceiling.
@@ -344,6 +348,8 @@ Known limits:
 - A store that refuses a size only when every worker sends it passes the trial requests, at most two in flight. The
   size moves up, the first bad answer brings back the size it moved from, and each such move holds four times longer,
   up to 4096 requests.
+- A size that is cheap for two trial workers and dear for all of them makes the size move back and forth, at most
+  once per 256 regular requests.
 - A wave with fewer than 8 workers or too few keys runs no trial round, so it cannot move the size by itself. Set
   `cas_gc_blob_delete_initial_chunk_keys` to 1 for a store where a batch costs more per key than single deletes and
   GC waves are that small.

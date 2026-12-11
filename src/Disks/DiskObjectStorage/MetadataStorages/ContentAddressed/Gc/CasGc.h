@@ -422,7 +422,8 @@ inline constexpr size_t kBlobChunkCeilingHoldMax = 4096;
 inline constexpr size_t kBlobTrialMinWorkers = 8;
 /// Trial requests in flight per tried size.
 inline constexpr size_t kBlobTrialWorkersPerSize = 2;
-/// Answered regular requests after a round that moved nothing, before the next round.
+/// Answered regular requests after a round that moved nothing before the next round, and after a move before a verdict
+/// may move the size back.
 inline constexpr size_t kBlobTrialPause = 256;
 /// Provisional, fitted to the time per key of AWS S3 and RustFS: answers per tried size that end a round, the factor
 /// to the larger tried size, and the share of the regular time per key a tried size must not exceed to win.
@@ -435,9 +436,10 @@ inline constexpr uint64_t kBlobTrialWinDenominator = 5;
 /// On a large wave with enough workers a trial round sends a few requests of two other sizes beside the regular ones,
 /// `kBlobTrialStep` times the size and one key, and moves the size to a tried size whose time per key is clearly lower.
 /// A bad answer (slower than half the attempt timeout, a retryable per-key error, or a retryable failure of the whole
-/// request) sets a ceiling at the last size that worked below the request, ends the round, and holds the ceiling for a
-/// number of answered regular requests. Only a request taken with no size change or bad answer since says anything: a
-/// late answer of an older one is ignored. Not thread-safe.
+/// request, a one-key request that ran out of retries included) sets a ceiling at the last size that worked below the
+/// request and holds it for a number of answered regular requests. Every change of the size or the ceiling ends the
+/// running round, and only a request taken after the last change says anything: a late answer of an older one is
+/// ignored. Not thread-safe.
 class BlobChunkSize
 {
 public:
@@ -446,6 +448,8 @@ public:
         Regular,
         TrialLarger,
         TrialSingle,
+        /// The configured size again after a hold, sent by one worker while the others keep the lowered size.
+        Recovery,
     };
 
     struct Chunk
@@ -454,18 +458,18 @@ public:
         Kind kind = Kind::Regular;
         /// A regular request of the whole current size: only its answer is a sample of the current size.
         bool full = false;
-        /// The number of size changes and bad answers before the chunk was taken.
+        /// The number of changes of the size or the ceiling before the chunk was taken.
         uint64_t changes_at_take = 0;
         /// The trial round running when the chunk was taken.
         uint64_t round_at_take = 0;
 
-        bool trial() const { return kind != Kind::Regular; }
+        bool trial() const { return kind == Kind::TrialLarger || kind == Kind::TrialSingle; }
     };
 
     BlobChunkSize() = default;
     explicit BlobChunkSize(size_t initial_keys_) : initial_keys(initial_keys_), keys(initial_keys_) {}
 
-    /// Keys of a regular request: the current size within `limit` and the bound of the last wave.
+    /// Keys of a regular request: the current size within `limit`, the ceiling and the bound of the last wave.
     size_t next(size_t limit) const { return std::min(current(), std::max<size_t>(limit, 1)); }
     /// The largest size used or tried while the hold lasts, 0 when there is none.
     size_t ceiling() const { return ceiling_keys; }
@@ -475,17 +479,18 @@ public:
     size_t nextHold() const { return hold_length; }
     /// Bad answers that set or lowered the ceiling.
     uint64_t lowerings() const { return ceiling_lowerings; }
-    bool trialRunning() const { return round_running; }
+    bool trialRunning() const { return larger.keys || single.keys; }
 
-    /// Bounds the size by `limit` and by `kBlobKeysInFlight / workers`. Trial rounds need `kBlobTrialMinWorkers`
-    /// workers and enough keys left; in a wave of `rows` too few for one, the end of a hold brings back the configured
-    /// size.
+    /// Bounds the size by `limit` and by `kBlobKeysInFlight / workers`. A wave runs trial rounds only when it starts
+    /// with `kBlobTrialMinWorkers` workers and enough of its `rows` for one; a wave that does not, sends one recovery
+    /// request after a hold.
     void startWave(size_t limit, size_t workers, size_t rows);
     /// Cancels a trial round that is still running.
-    void endWave();
+    void endWave() { endRound(); }
 
     /// Takes the next request when `available` keys can go into one request, a worker's even share of the wave is
-    /// `share` keys and `keys_left` keys wait in the queue. Starts a trial round when one is due.
+    /// `share` keys and `keys_left` keys wait in the queue. Starts a trial round when one is due. Every chunk taken must
+    /// end in exactly one of the calls below.
     Chunk take(size_t available, size_t share, size_t keys_left);
 
     /// The store answered every key after `elapsed`. Over half of `attempt_timeout_ms` is a bad answer.
@@ -495,23 +500,25 @@ public:
     size_t onFailed(const Chunk & chunk);
     /// The store answered some keys and returned a retryable error for the others: a bad answer.
     void onPartlyAnswered(const Chunk & chunk);
-    /// The chunk ended without telling anything about the size: a final failure, or its worker failed.
+    /// The chunk ended without telling anything about the size: a final failure that a retry would repeat, or its
+    /// worker failed.
     void onAbandoned(const Chunk & chunk);
 
 private:
-    /// Elapsed time and keys of the answers a trial round measured for one size.
+    /// Elapsed time and keys of the answers a trial round measured for one size. Both saturate.
     struct Sums
     {
         uint64_t elapsed_us = 0;
         uint64_t keys = 0;
+
+        void add(uint64_t elapsed, uint64_t chunk_keys);
     };
-    /// One tried size of a round; `keys` is 0 when the round skips it.
+    /// One tried size of a round; `keys` is 0 when the round skips it or no round runs.
     struct Arm
     {
         size_t keys = 0;
         Sums sums;
         size_t taken = 0;
-        size_t in_flight = 0;
         size_t answered = 0;
     };
 
@@ -520,7 +527,7 @@ private:
     size_t wave_limit = std::numeric_limits<size_t>::max();
     size_t wave_bound = std::numeric_limits<size_t>::max();
     size_t wave_workers = 1;
-    /// Whether the running wave could run trial rounds when it started.
+    /// Whether the running wave runs trial rounds.
     bool wave_trials = false;
     uint64_t changes = 0;
 
@@ -532,35 +539,46 @@ private:
     /// `hold_length`.
     size_t old_ceiling = 0;
     size_t clean_above_old_ceiling = 0;
-    /// The size the current size was moved up from by a verdict, 0 when it was not.
-    size_t moved_up_from = 0;
+    /// The size the last verdict moved from, 0 when the last change was not a verdict.
+    size_t moved_from = 0;
+    /// Regular answers still needed before a verdict may move the size back to `moved_from`.
+    size_t reversal_guard_left = 0;
+    /// The last hold ended below the configured size.
+    bool recovery_due = false;
+    /// Trial and recovery requests in flight by kind, whatever round took them: only the end of a request frees its slot.
+    std::array<size_t, 4> in_flight{};
 
-    bool round_running = false;
     uint64_t rounds = 0;
     size_t pause_left = 0;
     Arm larger;
     Arm single;
     Sums regular;
 
-    size_t current() const { return std::clamp<size_t>(keys, 1, wave_bound); }
+    size_t current() const;
     bool fresh(const Chunk & chunk) const { return chunk.changes_at_take == changes; }
-    bool inRunningRound(const Chunk & chunk) const { return round_running && chunk.round_at_take == rounds; }
+    bool inRunningRound(const Chunk & chunk) const { return trialRunning() && chunk.round_at_take == rounds; }
     Arm & armOf(const Chunk & chunk) { return chunk.kind == Kind::TrialLarger ? larger : single; }
+    size_t & inFlight(Kind kind) { return in_flight[static_cast<size_t>(kind)]; }
     size_t largerTrialKeys() const;
     /// Keys a wave must still hold to admit a trial round around the current size.
     size_t trialAdmissionKeys() const;
     void startRoundIfDue(size_t keys_left);
     void endRound();
-    /// Releases the trial slot of `chunk`; `answered` keeps it counted towards the round's requests.
-    void releaseTrialSlot(const Chunk & chunk, bool answered);
+    /// Frees the slot of a trial or recovery request; every end of a request calls it once.
+    void release(const Chunk & chunk);
     void countRegularAnswer(const Chunk & chunk, uint64_t elapsed_us);
     void countTrialAnswer(const Chunk & chunk, uint64_t elapsed_us);
     void decideRound();
-    void setKeys(size_t new_keys);
+    /// The only writer of `keys` and `ceiling_keys`. Ends the running round and makes every request in flight stale.
+    /// `verdict_from` is the size a verdict moves from, 0 for any other change.
+    void change(size_t new_keys, size_t new_ceiling, size_t verdict_from = 0);
     void onBadAnswer(const Chunk & chunk);
     void endHold();
-    /// A wave without trial rounds has no other way back to a larger size.
-    void restoreConfiguredSizeWithoutTrials();
+
+    /// A wave without trial rounds has no other way back to the configured size after a hold. One request of that size
+    /// goes out while the others keep the lowered size, so a store that refuses it costs one bad request per hold.
+    size_t recoveryKeys(size_t fits) const;
+    void onRecoveryAnswered();
 };
 
 /// Leader-paced regular GC: one pass per round — heartbeat

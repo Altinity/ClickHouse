@@ -658,6 +658,13 @@ size_t Gc::bulkDeleteChunkKeys() const
     return std::clamp<size_t>(std::min(configured, storage_limit), 1, kBulkDeleteMaxKeys);
 }
 
+void BlobChunkSize::Sums::add(const uint64_t elapsed, const uint64_t chunk_keys)
+{
+    constexpr uint64_t max = std::numeric_limits<uint64_t>::max();
+    elapsed_us = elapsed_us > max - elapsed ? max : elapsed_us + elapsed;
+    keys = keys > max - chunk_keys ? max : keys + chunk_keys;
+}
+
 void BlobChunkSize::startWave(const size_t limit, const size_t workers, const size_t rows)
 {
     wave_limit = std::max<size_t>(limit, 1);
@@ -666,9 +673,10 @@ void BlobChunkSize::startWave(const size_t limit, const size_t workers, const si
     wave_trials = wave_workers >= kBlobTrialMinWorkers && wave_limit > 1 && rows >= trialAdmissionKeys();
 }
 
-void BlobChunkSize::endWave()
+size_t BlobChunkSize::current() const
 {
-    endRound();
+    const size_t held = ceiling_keys ? std::min(keys, ceiling_keys) : keys;
+    return std::clamp<size_t>(held, 1, wave_bound);
 }
 
 size_t BlobChunkSize::largerTrialKeys() const
@@ -684,7 +692,7 @@ size_t BlobChunkSize::trialAdmissionKeys() const
 
 void BlobChunkSize::startRoundIfDue(const size_t keys_left)
 {
-    if (round_running || pause_left || wave_workers < kBlobTrialMinWorkers || wave_limit <= 1 || keys_left < trialAdmissionKeys())
+    if (trialRunning() || pause_left || !wave_trials || keys_left < trialAdmissionKeys())
         return;
     const size_t size = current();
     const auto tried = [&](const size_t trial_keys) -> size_t
@@ -695,7 +703,6 @@ void BlobChunkSize::startRoundIfDue(const size_t keys_left)
     const size_t single_keys = tried(1);
     if (!larger_keys && !single_keys)
         return;
-    round_running = true;
     ++rounds;
     larger = {};
     larger.keys = larger_keys;
@@ -706,7 +713,6 @@ void BlobChunkSize::startRoundIfDue(const size_t keys_left)
 
 void BlobChunkSize::endRound()
 {
-    round_running = false;
     larger = {};
     single = {};
     regular = {};
@@ -715,70 +721,67 @@ void BlobChunkSize::endRound()
 BlobChunkSize::Chunk BlobChunkSize::take(const size_t available, const size_t share, const size_t keys_left)
 {
     startRoundIfDue(keys_left);
-    if (round_running)
+    const size_t fits = std::min(available, std::max<size_t>(share, 1));
+    /// The tried size with fewer requests taken goes first, the larger one on a tie.
+    Arm * arm = nullptr;
+    Kind arm_kind = Kind::Regular;
+    for (const Kind kind : {Kind::TrialLarger, Kind::TrialSingle})
     {
-        /// The tried size with fewer requests taken goes first, the larger one on a tie.
-        Arm * arm = nullptr;
-        for (Arm * candidate : {&larger, &single})
+        Arm & candidate = kind == Kind::TrialLarger ? larger : single;
+        const bool open = candidate.keys && candidate.taken < kBlobTrialSamples
+            && inFlight(kind) < kBlobTrialWorkersPerSize && candidate.keys <= fits;
+        if (open && (!arm || candidate.taken < arm->taken))
         {
-            const bool open = candidate->keys && candidate->taken < kBlobTrialSamples
-                && candidate->in_flight < kBlobTrialWorkersPerSize && candidate->keys <= std::min(available, share);
-            if (open && (!arm || candidate->taken < arm->taken))
-                arm = candidate;
-        }
-        if (arm)
-        {
-            ++arm->taken;
-            ++arm->in_flight;
-            return Chunk{
-                .keys = arm->keys,
-                .kind = arm == &larger ? Kind::TrialLarger : Kind::TrialSingle,
-                .changes_at_take = changes,
-                .round_at_take = rounds};
+            arm = &candidate;
+            arm_kind = kind;
         }
     }
+    if (arm)
+    {
+        ++arm->taken;
+        ++inFlight(arm_kind);
+        return Chunk{.keys = arm->keys, .kind = arm_kind, .changes_at_take = changes, .round_at_take = rounds};
+    }
+    if (const size_t recovery_keys = recoveryKeys(fits))
+    {
+        ++inFlight(Kind::Recovery);
+        return Chunk{.keys = recovery_keys, .kind = Kind::Recovery, .changes_at_take = changes, .round_at_take = rounds};
+    }
     const size_t size = next(wave_limit);
-    const size_t keys_now = std::min({size, available, std::max<size_t>(share, 1)});
+    const size_t keys_now = std::min(size, fits);
     return Chunk{.keys = keys_now, .kind = Kind::Regular, .full = keys_now == size, .changes_at_take = changes, .round_at_take = rounds};
 }
 
-void BlobChunkSize::releaseTrialSlot(const Chunk & chunk, const bool answered)
+void BlobChunkSize::release(const Chunk & chunk)
 {
-    if (!chunk.trial() || !inRunningRound(chunk))
+    if (chunk.kind == Kind::Regular)
         return;
-    Arm & arm = armOf(chunk);
-    /// A worker that throws after settling its chunk abandons it once more.
-    if (arm.in_flight == 0)
-        return;
-    --arm.in_flight;
-    if (answered)
-        ++arm.answered;
-    else
-        --arm.taken;
+    size_t & slots = inFlight(chunk.kind);
+    chassert(slots > 0);
+    if (slots)
+        --slots;
 }
 
 void BlobChunkSize::onAnswered(const Chunk & chunk, const std::chrono::microseconds elapsed, const uint64_t attempt_timeout_ms)
 {
-    const bool in_round = inRunningRound(chunk);
-    releaseTrialSlot(chunk, /*answered=*/ true);
+    release(chunk);
     if (!fresh(chunk))
         return;
     const uint64_t elapsed_us = static_cast<uint64_t>(std::max<int64_t>(elapsed.count(), 0));
     /// Slower than half the attempt timeout; 128 bits because the timeout setting has no upper bound.
     if (static_cast<unsigned __int128>(elapsed_us) * 2 > static_cast<unsigned __int128>(attempt_timeout_ms) * 1000)
-    {
         onBadAnswer(chunk);
-        return;
-    }
-    if (!chunk.trial())
+    else if (chunk.kind == Kind::Regular)
         countRegularAnswer(chunk, elapsed_us);
-    else if (in_round)
+    else if (chunk.kind == Kind::Recovery)
+        onRecoveryAnswered();
+    else if (inRunningRound(chunk))
         countTrialAnswer(chunk, elapsed_us);
 }
 
 size_t BlobChunkSize::onFailed(const Chunk & chunk)
 {
-    releaseTrialSlot(chunk, /*answered=*/ true);
+    release(chunk);
     if (fresh(chunk))
         onBadAnswer(chunk);
     return std::max<size_t>(1, chunk.keys / 2);
@@ -786,31 +789,33 @@ size_t BlobChunkSize::onFailed(const Chunk & chunk)
 
 void BlobChunkSize::onPartlyAnswered(const Chunk & chunk)
 {
-    releaseTrialSlot(chunk, /*answered=*/ true);
+    release(chunk);
     if (fresh(chunk))
         onBadAnswer(chunk);
 }
 
 void BlobChunkSize::onAbandoned(const Chunk & chunk)
 {
-    releaseTrialSlot(chunk, /*answered=*/ false);
+    release(chunk);
+    /// Another worker may take the request the round still needs.
+    if (chunk.trial() && inRunningRound(chunk))
+        --armOf(chunk).taken;
 }
 
 void BlobChunkSize::countRegularAnswer(const Chunk & chunk, const uint64_t elapsed_us)
 {
     if (chunk.full && inRunningRound(chunk))
-    {
-        regular.elapsed_us += elapsed_us;
-        regular.keys += chunk.keys;
-    }
+        regular.add(elapsed_us, chunk.keys);
     if (old_ceiling && chunk.keys > old_ceiling && ++clean_above_old_ceiling >= kBlobChunkCeilingHoldMin)
     {
         hold_length = kBlobChunkCeilingHoldMin;
         old_ceiling = 0;
         clean_above_old_ceiling = 0;
     }
-    if (!round_running && pause_left)
+    if (!trialRunning() && pause_left)
         --pause_left;
+    if (reversal_guard_left)
+        --reversal_guard_left;
     if (hold_left && --hold_left == 0)
         endHold();
 }
@@ -818,8 +823,8 @@ void BlobChunkSize::countRegularAnswer(const Chunk & chunk, const uint64_t elaps
 void BlobChunkSize::countTrialAnswer(const Chunk & chunk, const uint64_t elapsed_us)
 {
     Arm & arm = armOf(chunk);
-    arm.sums.elapsed_us += elapsed_us;
-    arm.sums.keys += chunk.keys;
+    arm.sums.add(elapsed_us, chunk.keys);
+    ++arm.answered;
     const auto done = [](const Arm & a) { return !a.keys || a.answered >= kBlobTrialSamples; };
     if (done(larger) && done(single))
         decideRound();
@@ -844,24 +849,29 @@ void BlobChunkSize::decideRound()
     else if (wins(single))
         winner = &single;
 
-    const size_t new_keys = winner ? winner->keys : 0;
-    endRound();
+    size_t new_keys = winner ? winner->keys : 0;
+    /// A size cheap for two trial workers can be dear for all of them; going straight back would flip every round.
+    if (new_keys && new_keys == moved_from && reversal_guard_left)
+        new_keys = 0;
     if (!new_keys)
     {
+        endRound();
         pause_left = kBlobTrialPause;
         return;
     }
-    const size_t from = current();
-    setKeys(new_keys);
-    moved_up_from = new_keys > from ? from : 0;
+    change(new_keys, ceiling_keys, current());
     pause_left = 0;
 }
 
-void BlobChunkSize::setKeys(const size_t new_keys)
+void BlobChunkSize::change(const size_t new_keys, const size_t new_ceiling, const size_t verdict_from)
 {
     keys = new_keys;
-    moved_up_from = 0;
+    ceiling_keys = new_ceiling;
+    moved_from = verdict_from;
+    reversal_guard_left = verdict_from ? kBlobTrialPause : 0;
+    recovery_due = false;
     ++changes;
+    endRound();
 }
 
 void BlobChunkSize::onBadAnswer(const Chunk & chunk)
@@ -871,42 +881,40 @@ void BlobChunkSize::onBadAnswer(const Chunk & chunk)
     const size_t size = current();
     /// The last size that worked below the request.
     size_t worked = std::max<size_t>(1, chunk.keys / 4);
-    if (chunk.kind == Kind::TrialLarger)
+    if (chunk.kind == Kind::TrialLarger || chunk.kind == Kind::Recovery)
         worked = size;
-    else if (moved_up_from && chunk.keys == size)
-        worked = moved_up_from;
-    ceiling_keys = ceiling_keys ? std::min(ceiling_keys, worked) : worked;
+    else if (moved_from && moved_from < size && chunk.keys == size)
+        worked = moved_from;
+    const size_t new_ceiling = ceiling_keys ? std::min(ceiling_keys, worked) : worked;
     hold_left = hold_length;
     hold_length = std::min(hold_length * 4, kBlobChunkCeilingHoldMax);
     old_ceiling = 0;
     clean_above_old_ceiling = 0;
     ++ceiling_lowerings;
-    endRound();
-    if (ceiling_keys < size)
-    {
-        setKeys(ceiling_keys);
-        pause_left = 0;
-    }
-    else
-    {
-        /// The burst of answers in flight with this one says nothing more.
-        ++changes;
-        pause_left = kBlobTrialPause;
-    }
+    /// A lower size starts the next round at once; the same size waits as after a round that moved nothing.
+    pause_left = new_ceiling < size ? 0 : kBlobTrialPause;
+    change(std::min(keys, new_ceiling), new_ceiling);
 }
 
 void BlobChunkSize::endHold()
 {
     old_ceiling = ceiling_keys;
     clean_above_old_ceiling = 0;
-    ceiling_keys = 0;
-    restoreConfiguredSizeWithoutTrials();
+    change(keys, 0);
+    recovery_due = keys < initial_keys;
 }
 
-void BlobChunkSize::restoreConfiguredSizeWithoutTrials()
+size_t BlobChunkSize::recoveryKeys(const size_t fits) const
 {
-    if (!wave_trials && keys != initial_keys)
-        setKeys(initial_keys);
+    if (!recovery_due || wave_trials || in_flight[static_cast<size_t>(Kind::Recovery)])
+        return 0;
+    const size_t configured = std::clamp<size_t>(initial_keys, 1, wave_bound);
+    return configured > current() && configured <= fits ? configured : 0;
+}
+
+void BlobChunkSize::onRecoveryAnswered()
+{
+    change(initial_keys, ceiling_keys);
 }
 
 size_t Gc::conditionalDeleteKeyLimit() const
@@ -1059,12 +1067,14 @@ enum class ChunkFailure : uint8_t
     Requeue,
     /// Final for the keys left unanswered; the other chunks go on.
     Final,
+    /// A one-key chunk ran out of retries on a store or transport fault: final for its key, a bad answer for the size.
+    Exhausted,
     /// Final, and no worker takes another chunk.
     StopWave,
 };
 
 /// Only a transient store or transport failure of a one-attempt request is sent again. A one-key chunk already ran out
-/// its retries, and a refusal, a credential failure or a local fault would fail the same way again.
+/// of retries, and a refusal, a credential failure or a local fault would fail the same way again.
 ChunkFailure classifyChunkFailure(const std::exception_ptr & error, const CasOperation & op, const size_t keys)
 {
     if (ownerStopRequested() || op.lostAdmission())
@@ -1081,11 +1091,15 @@ ChunkFailure classifyChunkFailure(const std::exception_ptr & error, const CasOpe
         /// `isTransientStoreFault` accepts these, but the same request would fail the same way.
         if (code == ErrorCodes::LIMIT_EXCEEDED || isMemoryLimitExceeded(e))
             return ChunkFailure::Final;
-        return keys > 1 && isTransientStoreFault(e) ? ChunkFailure::Requeue : ChunkFailure::Final;
+        if (!isTransientStoreFault(e))
+            return ChunkFailure::Final;
+        return keys > 1 ? ChunkFailure::Requeue : ChunkFailure::Exhausted;
     }
     catch (const std::exception & e)
     {
-        return keys > 1 && isTransientStoreFault(e) ? ChunkFailure::Requeue : ChunkFailure::Final;
+        if (!isTransientStoreFault(e))
+            return ChunkFailure::Final;
+        return keys > 1 ? ChunkFailure::Requeue : ChunkFailure::Exhausted;
     }
     catch (...)
     {
@@ -1101,6 +1115,13 @@ enum class ReportRank : uint8_t
     LogicalError,
     Other,
 };
+
+const char * requestKindName(const BlobChunkSize::Chunk & chunk)
+{
+    if (chunk.trial())
+        return "trial request";
+    return chunk.kind == BlobChunkSize::Kind::Recovery ? "recovery request" : "request";
+}
 
 ReportRank reportRank(const std::exception_ptr & error)
 {
@@ -1182,6 +1203,9 @@ void Gc::redeleteBlobs(
     uint64_t ceiling_lowerings = 0;
     String first_ceiling_lowering;
     ConditionalDeleteAttemptStats attempt_stats;
+    /// The first delete marker or `LOGICAL_ERROR` of a request, kept before any bookkeeping that allocates: an
+    /// allocation failure after it must not be what the round reports.
+    std::exception_ptr ranked_error;
     std::condition_variable queue_changed;
 
     /// Every worker gets a request even when the wave is smaller than `workers` requests of the current size.
@@ -1190,6 +1214,10 @@ void Gc::redeleteBlobs(
         std::lock_guard lock(blob_chunk_mutex);
         blob_chunk_size.startWave(limit, workers, entries.size());
     }
+    SCOPE_EXIT({
+        std::lock_guard lock(blob_chunk_mutex);
+        blob_chunk_size.endWave();
+    });
 
     const auto worker = [&](CasOperation & job_op)
     {
@@ -1208,7 +1236,10 @@ void Gc::redeleteBlobs(
                 /// for one round trip instead of a few workers for several.
                 const size_t takes_left_in_pass = workers - takes % workers;
                 const size_t share = (queued_keys + takes_left_in_pass - 1) / takes_left_in_pass;
-                chunk = blob_chunk_size.take(std::min(batch.max_keys, batch.rows.size() - batch.next), share, queued_keys);
+                const size_t available = std::min(batch.max_keys, batch.rows.size() - batch.next);
+                /// Allocated before `take`: a trial or recovery slot it hands out is freed only by the end of the request.
+                chunk_rows.reserve(available);
+                chunk = blob_chunk_size.take(available, share, queued_keys);
                 const auto first = batch.rows.begin() + static_cast<std::ptrdiff_t>(batch.next);
                 chunk_rows.assign(first, first + static_cast<std::ptrdiff_t>(chunk.keys));
                 batch.next += chunk.keys;
@@ -1222,16 +1253,18 @@ void Gc::redeleteBlobs(
                 ++chunks_sent;
             }
 
-            /// A worker that throws past its chunk stops the wave, so no other worker waits for that chunk forever, and
-            /// frees its trial slot.
+            /// A worker that throws past its chunk stops the wave, so no other worker waits for that chunk forever. The
+            /// chunk ends in `blob_chunk_size` exactly once, here when its answer did not reach it.
             bool settled = false;
+            bool released = false;
             SCOPE_EXIT({
                 if (settled)
                     return;
                 {
                     std::lock_guard lock(blob_chunk_mutex);
                     --in_flight;
-                    blob_chunk_size.onAbandoned(chunk);
+                    if (!released)
+                        blob_chunk_size.onAbandoned(chunk);
                     stopped = true;
                 }
                 queue_changed.notify_all();
@@ -1264,6 +1297,12 @@ void Gc::redeleteBlobs(
             catch (...)
             {
                 error = std::current_exception();
+                if (const ReportRank rank = reportRank(error); rank != ReportRank::Other)
+                {
+                    std::lock_guard lock(blob_chunk_mutex);
+                    if (!ranked_error || rank < reportRank(ranked_error))
+                        ranked_error = error;
+                }
                 failure = classifyChunkFailure(error, job_op, chunk.keys);
             }
 
@@ -1301,6 +1340,7 @@ void Gc::redeleteBlobs(
                         removals[chunk_rows[i]] = answer[i];
                     }
                     blob_chunk_size.onAnswered(chunk, std::chrono::microseconds(static_cast<int64_t>(elapsed_us)), attempt_timeout_ms);
+                    released = true;
                 }
                 else
                 {
@@ -1319,6 +1359,7 @@ void Gc::redeleteBlobs(
                             blob_chunk_size.onPartlyAnswered(chunk);
                         else
                             max_keys = blob_chunk_size.onFailed(chunk);
+                        released = true;
                         queued_keys += unanswered.size();
                         queue.push_front(Batch{.rows = std::move(unanswered), .max_keys = max_keys, .resend = true});
                         if (!first_requeue_error)
@@ -1327,7 +1368,11 @@ void Gc::redeleteBlobs(
                     }
                     else
                     {
-                        blob_chunk_size.onAbandoned(chunk);
+                        if (failure == ChunkFailure::Exhausted)
+                            blob_chunk_size.onFailed(chunk);
+                        else
+                            blob_chunk_size.onAbandoned(chunk);
+                        released = true;
                         failed_chunks.push_back(
                             FailedChunk{unanswered.empty() ? chunk_rows.front() : unanswered.front(), unanswered.size(), error,
                                 reportRank(error)});
@@ -1348,7 +1393,7 @@ void Gc::redeleteBlobs(
                         : partly_answered ? fmt::format("left {} keys unanswered: {}", unanswered_keys, getExceptionMessage(error, false))
                                           : fmt::format("failed: {}", getExceptionMessage(error, false));
                     first_ceiling_lowering = fmt::format("a {} of {} keys {}; the ceiling is {} keys for {} answered requests",
-                        chunk.trial() ? "trial request" : "request", chunk.keys, answer_text, ceiling_after, blob_chunk_size.ceilingHold());
+                        requestKindName(chunk), chunk.keys, answer_text, ceiling_after, blob_chunk_size.ceilingHold());
                 }
                 --in_flight;
                 settled = true;
@@ -1357,8 +1402,8 @@ void Gc::redeleteBlobs(
             if (const auto & hook = store->poolConfig().gc_blob_wave_stopped_hook_for_test; stopped_wave && hook)
                 hook();
             if (size_after != size_before)
-                LOG_DEBUG(logger, "CAS gc: blob delete requests go from {} to {} keys after a {}{} (round {}, shard {})", size_before,
-                    size_after, chunk.trial() ? "trial " : "", error ? "failed request" : fmt::format("{} ms answer", elapsed_us / 1000),
+                LOG_DEBUG(logger, "CAS gc: blob delete requests go from {} to {} keys after a {} {} (round {}, shard {})", size_before,
+                    size_after, requestKindName(chunk), error ? "that failed" : fmt::format("answered in {} ms", elapsed_us / 1000),
                     ctx.new_round, ctx.shard);
             /// Only a hold that ends removes the ceiling; a bad answer sets or lowers it.
             if (ceiling_before && ceiling_after == 0)
@@ -1372,89 +1417,99 @@ void Gc::redeleteBlobs(
         std::lock_guard lock(blob_chunk_mutex);
         return !stopped;
     };
-    const uint64_t wave_started_us = mono_us_fn();
-    const IoJobsResult jobs = runRedeleteIoJobs(pool, workers, op, wave_running, worker);
-    const uint64_t wave_ended_us = mono_us_fn();
-    {
-        std::lock_guard lock(blob_chunk_mutex);
-        blob_chunk_size.endWave();
-    }
-    ctx.delete_blob_wave_microseconds += wave_ended_us > wave_started_us ? wave_ended_us - wave_started_us : 0;
-
-    ctx.delete_chunks += chunks_sent;
-    ctx.delete_jobs_scheduled += jobs.scheduled;
-    ctx.delete_attempt_stats.attempts_no_response += attempt_stats.attempts_no_response;
-    ctx.delete_attempt_stats.keys_resent += attempt_stats.keys_resent;
-    ctx.delete_attempt_stats.throttle_answers += attempt_stats.throttle_answers;
-    ctx.delete_chunk_jobs_failed += failed_chunks.size();
-    ctx.delete_blob_keys_per_chunk = conditionalDeleteKeysPerChunk();
-
-    if (ceiling_lowerings)
-        LOG_WARNING(logger, "CAS gc: {} slow or failed blob delete requests lowered the request ceiling (round {}, shard {}); "
-            "the first: {}", ceiling_lowerings, ctx.new_round, ctx.shard, first_ceiling_lowering);
-    if (chunks_requeued)
-        LOG_WARNING(logger, "CAS gc: {} blob delete requests failed and their unanswered keys went back to the queue "
-            "(round {}, shard {}): {}", chunks_requeued, ctx.new_round, ctx.shard, getExceptionMessage(first_requeue_error, false));
-
-    /// The rank decides which failure the round reports, then fold order.
-    std::ranges::sort(failed_chunks, {}, [](const FailedChunk & chunk) { return std::pair{chunk.rank, chunk.first_row}; });
-    std::vector<std::exception_ptr> errors;
-    uint64_t rows_not_deleted = 0;
-    for (const FailedChunk & chunk : failed_chunks)
-    {
-        /// The store may already have removed some bodies. The next round rechecks every pending row.
-        rows_not_deleted += chunk.keys;
-        errors.push_back(chunk.error);
-    }
-    /// A refusal such as `AccessDenied` repeats for every request of the wave: one warning names the first.
-    if (!failed_chunks.empty())
-    {
-        const FailedChunk & first = failed_chunks.front();
-        const String others = failed_chunks.size() == 1 ? ""
-            : fmt::format("; {} more requests failed for good with {} keys", failed_chunks.size() - 1, rows_not_deleted - first.keys);
-        LOG_WARNING(logger, "CAS gc: delete chunk job failed (round {}, shard {}, row {}, {} keys, first key '{}'): {}{}",
-            ctx.new_round, ctx.shard, first.first_row, first.keys, layout.blobKey(entries[first.first_row].entry.ref),
-            getExceptionMessage(first.error, false), others);
-    }
-    for (const auto & error : jobs.job_errors)
-    {
-        LOG_WARNING(logger, "CAS gc: a blob delete worker failed (round {}, shard {}): {}", ctx.new_round, ctx.shard,
-            getExceptionMessage(error, false));
-        errors.push_back(error);
-    }
-    const auto first_unsent = std::ranges::find(rows, Row::Unsent);
-    const uint64_t unsent = static_cast<uint64_t>(std::ranges::count(rows, Row::Unsent));
-    if (jobs.job_schedule_error)
-    {
-        ++ctx.delete_chunk_job_schedule_failures;
-        const String reason = getExceptionMessage(jobs.job_schedule_error->exception, false);
-        if (jobs.ran_inline)
-            LOG_WARNING(logger, "CAS gc: scheduling delete chunk job failed (round {}, shard {}, worker {}): {} of {} workers "
-                "delete the shard: {}", ctx.new_round, ctx.shard, jobs.job_schedule_error->index, jobs.scheduled + 1, workers, reason);
-        else
-            LOG_WARNING(logger, "CAS gc: scheduling delete chunk job failed (round {}, shard {}, worker {}, first key '{}'): "
-                "{} re-delete entries were not submitted: {}", ctx.new_round, ctx.shard, jobs.job_schedule_error->index,
-                layout.blobKey(entries.front().entry.ref), unsent, reason);
-        errors.push_back(jobs.job_schedule_error->exception);
-    }
-    if (unsent && jobs.ran_inline)
-        LOG_WARNING(logger, "CAS gc: {} re-delete entries were not sent after a failure (round {}, shard {}, first key '{}')",
-            unsent, ctx.new_round, ctx.shard, layout.blobKey(entries[first_unsent - rows.begin()].entry.ref));
-    rows_not_deleted += unsent;
-    if (rows_not_deleted)
-    {
-        countRetired(RetiredCount::BodyDeleteFailed, rows_not_deleted);
-        ctx.report.body_delete_failed += rows_not_deleted;
-    }
-
     std::exception_ptr first_error;
-    for (const auto & error : errors)
-        if (!first_error || reportRank(error) < reportRank(first_error))
-            first_error = error;
-    /// A row left unsent must fail the round before its commit, or the commit would settle it without a delete.
-    if (rows_not_deleted && !first_error)
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "CAS gc: {} blob delete rows were not deleted and no failure was recorded",
-            rows_not_deleted);
+    try
+    {
+        const uint64_t wave_started_us = mono_us_fn();
+        const IoJobsResult jobs = runRedeleteIoJobs(pool, workers, op, wave_running, worker);
+        const uint64_t wave_ended_us = mono_us_fn();
+        ctx.delete_blob_wave_microseconds += wave_ended_us > wave_started_us ? wave_ended_us - wave_started_us : 0;
+
+        ctx.delete_chunks += chunks_sent;
+        ctx.delete_jobs_scheduled += jobs.scheduled;
+        ctx.delete_attempt_stats.attempts_no_response += attempt_stats.attempts_no_response;
+        ctx.delete_attempt_stats.keys_resent += attempt_stats.keys_resent;
+        ctx.delete_attempt_stats.throttle_answers += attempt_stats.throttle_answers;
+        ctx.delete_chunk_jobs_failed += failed_chunks.size();
+        ctx.delete_blob_keys_per_chunk = conditionalDeleteKeysPerChunk();
+
+        if (ceiling_lowerings)
+            LOG_WARNING(logger, "CAS gc: {} slow or failed blob delete requests lowered the request ceiling (round {}, shard {}); "
+                "the first: {}", ceiling_lowerings, ctx.new_round, ctx.shard, first_ceiling_lowering);
+        if (chunks_requeued)
+            LOG_WARNING(logger, "CAS gc: {} blob delete requests failed and their unanswered keys went back to the queue "
+                "(round {}, shard {}): {}", chunks_requeued, ctx.new_round, ctx.shard, getExceptionMessage(first_requeue_error, false));
+
+        /// The rank decides which failure the round reports, then fold order.
+        std::ranges::sort(failed_chunks, {}, [](const FailedChunk & chunk) { return std::pair{chunk.rank, chunk.first_row}; });
+        std::vector<std::exception_ptr> errors;
+        uint64_t rows_not_deleted = 0;
+        for (const FailedChunk & chunk : failed_chunks)
+        {
+            /// The store may already have removed some bodies. The next round rechecks every pending row.
+            rows_not_deleted += chunk.keys;
+            errors.push_back(chunk.error);
+        }
+        /// A refusal such as `AccessDenied` repeats for every request of the wave: one warning names the first.
+        if (!failed_chunks.empty())
+        {
+            const FailedChunk & first = failed_chunks.front();
+            const String others = failed_chunks.size() == 1 ? ""
+                : fmt::format("; {} more requests failed for good with {} keys", failed_chunks.size() - 1, rows_not_deleted - first.keys);
+            LOG_WARNING(logger, "CAS gc: delete chunk job failed (round {}, shard {}, row {}, {} keys, first key '{}'): {}{}",
+                ctx.new_round, ctx.shard, first.first_row, first.keys, layout.blobKey(entries[first.first_row].entry.ref),
+                getExceptionMessage(first.error, false), others);
+        }
+        for (const auto & error : jobs.job_errors)
+        {
+            LOG_WARNING(logger, "CAS gc: a blob delete worker failed (round {}, shard {}): {}", ctx.new_round, ctx.shard,
+                getExceptionMessage(error, false));
+            errors.push_back(error);
+        }
+        const auto first_unsent = std::ranges::find(rows, Row::Unsent);
+        const uint64_t unsent = static_cast<uint64_t>(std::ranges::count(rows, Row::Unsent));
+        if (jobs.job_schedule_error)
+        {
+            ++ctx.delete_chunk_job_schedule_failures;
+            const String reason = getExceptionMessage(jobs.job_schedule_error->exception, false);
+            if (jobs.ran_inline)
+                LOG_WARNING(logger, "CAS gc: scheduling delete chunk job failed (round {}, shard {}, worker {}): {} of {} workers "
+                    "delete the shard: {}", ctx.new_round, ctx.shard, jobs.job_schedule_error->index, jobs.scheduled + 1, workers, reason);
+            else
+                LOG_WARNING(logger, "CAS gc: scheduling delete chunk job failed (round {}, shard {}, worker {}, first key '{}'): "
+                    "{} re-delete entries were not submitted: {}", ctx.new_round, ctx.shard, jobs.job_schedule_error->index,
+                    layout.blobKey(entries.front().entry.ref), unsent, reason);
+            errors.push_back(jobs.job_schedule_error->exception);
+        }
+        if (unsent && jobs.ran_inline)
+            LOG_WARNING(logger, "CAS gc: {} re-delete entries were not sent after a failure (round {}, shard {}, first key '{}')",
+                unsent, ctx.new_round, ctx.shard, layout.blobKey(entries[first_unsent - rows.begin()].entry.ref));
+        rows_not_deleted += unsent;
+        if (rows_not_deleted)
+        {
+            countRetired(RetiredCount::BodyDeleteFailed, rows_not_deleted);
+            ctx.report.body_delete_failed += rows_not_deleted;
+        }
+
+        for (const auto & error : errors)
+            if (!first_error || reportRank(error) < reportRank(first_error))
+                first_error = error;
+        /// Missing from `errors` when recording its request failed.
+        if (ranked_error && (!first_error || reportRank(ranked_error) < reportRank(first_error)))
+            first_error = ranked_error;
+        /// A row left unsent must fail the round before its commit, or the commit would settle it without a delete.
+        if (rows_not_deleted && !first_error)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "CAS gc: {} blob delete rows were not deleted and no failure was recorded",
+                rows_not_deleted);
+    }
+    catch (...)
+    {
+        /// A failure of the wave's own bookkeeping replaces a recorded delete marker or `LOGICAL_ERROR` only when it ranks
+        /// before it.
+        if (!ranked_error || reportRank(std::current_exception()) < reportRank(ranked_error))
+            throw;
+        std::rethrow_exception(ranked_error);
+    }
 
     /// All workers have finished. Apply the answered rows in fold order before propagating a failure.
     try
