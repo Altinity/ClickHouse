@@ -1175,6 +1175,18 @@ private:
     /// In-memory: a new leader names each mismatched holder once more.
     std::set<String> lease_mismatch_warned;
 
+    /// Per-round cache for `readFoldSeal` (cleared on exit of `runRegularRound`) so a single round
+    /// never reads the same immutable `(generation, attempt)` fold seal multiple times.
+    struct RoundFoldSealCache
+    {
+        uint64_t generation = 0;
+        uint64_t attempt = 0;
+        std::optional<CasFoldSeal> seal;
+    };
+    bool round_seal_cache_active_ = false;
+    std::optional<RoundFoldSealCache> round_seal_cache_;
+    uint64_t round_seal_reads_ = 0;
+
     /// Throttle for the orphan sweep's retention rollup. The premise retains on any pass whose epochs are
     /// not closed-and-folded, so an unconditional `LOG_INFO` would repeat the same sentence for as long as
     /// that lasts and train operators to filter out the channel carrying the answer they need. It is reported when the
