@@ -167,7 +167,7 @@ def partition_id_for(node, table: str, region: str) -> str:
     ).strip()
 
 
-def create_catalog_iceberg_table(catalog, ns: str, tbl: str) -> None:
+def create_catalog_iceberg_table(catalog, ns: str, tbl: str, extra_properties: dict | None = None) -> None:
     """
     Create a simple identity(region)-partitioned Iceberg table in the catalog.
     Using format-version 2 and uncompressed metadata for test simplicity.
@@ -191,6 +191,7 @@ def create_catalog_iceberg_table(catalog, ns: str, tbl: str) -> None:
             "write.metadata.compression-codec": "none",
             "write.format.default": "parquet",
             "format-version": "2",
+            **(extra_properties or {}),
         },
     )
 
@@ -256,6 +257,52 @@ def test_catalog_basic_export(catalog_export_cluster):
     iceberg_tbl = catalog.load_table(f"{ns}.{tbl}")
     assert iceberg_tbl.current_snapshot() is not None, \
         "Expected at least one snapshot in Glue after the export"
+
+
+def test_catalog_export_honors_write_data_path(catalog_export_cluster):
+    """
+    A table whose `write.data.path` property points outside its location must get the exported data files there,
+    as a regular INSERT puts them, and the manifest must register them with their full location.
+
+    Verifies:
+    - The exported rows can be read back, so the files are where the manifest says they are.
+    - Every data file the catalog's own reader (pyiceberg) finds starts with the `write.data.path` location.
+    """
+    node = catalog_export_cluster.instances["node1"]
+    catalog = connect_catalog(catalog_export_cluster)
+
+    ns = f"ns_datapath_{uuid.uuid4().hex[:8]}"
+    tbl = f"tbl_datapath_{uuid.uuid4().hex[:8]}"
+    source = f"rmt_datapath_{uuid.uuid4().hex[:8]}"
+    # Not `.../data/<tbl>`-like: the path resolver finds the table root in a path by substring.
+    data_path = f"s3://warehouse-glue/exported-files/{tbl}"
+
+    catalog.create_namespace((ns,))
+    create_catalog_iceberg_table(catalog, ns, tbl, extra_properties={"write.data.path": data_path})
+    setup_ch_catalog_db(node)
+    create_catalog_rmt(node, source)
+
+    node.query(f"INSERT INTO {source} VALUES (1, 'EU'), (2, 'EU'), (3, 'EU')")
+
+    pid = partition_id_for(node, source, "EU")
+    dest_ch = f"`{CH_CATALOG_DB}`.`{ns}.{tbl}`"
+
+    node.query(
+        f"ALTER TABLE {source} EXPORT PARTITION ID '{pid}' TO TABLE {dest_ch}",
+        settings={"write_full_path_in_iceberg_metadata": 1, "allow_insert_into_iceberg": 1},
+    )
+    wait_for_export_status(node, source, None, pid)
+
+    count = int(node.query(f"SELECT count() FROM {dest_ch}").strip())
+    assert count == 3, f"Expected 3 rows, got {count}"
+
+    iceberg_tbl = catalog.load_table(f"{ns}.{tbl}")
+    data_files = [task.file.file_path for task in iceberg_tbl.scan().plan_files()]
+    assert data_files, "Expected the exported snapshot to list data files"
+    assert all(path.startswith(f"{data_path}/") for path in data_files), (
+        f"Expected every data file under write.data.path {data_path!r}, got {data_files!r}; "
+        f"table location {iceberg_tbl.metadata.location!r}, properties {dict(iceberg_tbl.properties)!r}"
+    )
 
 
 def test_catalog_concurrent_export(catalog_export_cluster):

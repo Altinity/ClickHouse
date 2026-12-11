@@ -2890,7 +2890,9 @@ IStorage::ExportPartitionCommitInfo IcebergMetadata::commitExportPartitionTransa
     per_file_stats.reserve(data_file_paths.size());
     for (const auto & path : data_file_paths)
     {
-        const auto sidecar_path = getIcebergExportPartSidecarStoragePath(path);
+        /// The sidecar is next to the data file, at the storage key the writer resolved the registered path to.
+        const auto sidecar_path = getIcebergExportPartSidecarStoragePath(
+            persistent_components.path_resolver.resolve(Iceberg::IcebergPathFromMetadata::deserialize(path)));
         auto stats = readDataFileSidecar(sidecar_path, object_storage, context);
         total_rows += stats.record_count;
         total_chunks_size += stats.file_size_in_bytes;
