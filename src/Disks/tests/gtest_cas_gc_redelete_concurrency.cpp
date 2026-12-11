@@ -3193,43 +3193,60 @@ thread_local uint64_t requests_us_on_this_thread = 0;
 
 /// The kind of the chunk this worker thread took last, so the store knows which request it answers.
 thread_local BlobChunkSize::Kind chunk_kind_on_this_thread = BlobChunkSize::Kind::Regular;
+/// This worker thread took a recovery chunk whose request has not reached the store yet.
+thread_local bool recovery_unsent_on_this_thread = false;
 
-/// Counts trial chunks taken and not yet ended. With `hold_others`, every other request waits at the store while there is
-/// one. Otherwise a worker descheduled after taking a trial chunk lets the others send thousands of requests before it,
-/// though the virtual clock times it as fast, and the round outlives the wave.
-class TrialRequestGate
+/// With `hold_others`, a regular request waits at the store while a trial request is open or a taken recovery request
+/// has not reached the store. Otherwise a worker descheduled after taking such a chunk lets the others send thousands of
+/// requests before it, though the virtual clock times it as fast: a trial round outlives the wave, and a recovery
+/// request arrives after the last regular one.
+class RequestOrderGate
 {
 public:
     std::atomic<bool> hold_others{false};
 
     void onChunk(const BlobChunkSize::Chunk & chunk, bool ended)
     {
-        if (!ended)
-            chunk_kind_on_this_thread = chunk.kind;
-        if (!chunk.trial())
-            return;
         std::lock_guard lock(mutex);
         if (ended)
-            --open;
+        {
+            markSent();
+            open_trials -= chunk.trial();
+        }
         else
-            ++open;
+        {
+            chunk_kind_on_this_thread = chunk.kind;
+            recovery_unsent_on_this_thread = chunk.kind == BlobChunkSize::Kind::Recovery;
+            unsent_recoveries += recovery_unsent_on_this_thread;
+            open_trials += chunk.trial();
+        }
         changed.notify_all();
     }
 
     void admit()
     {
-        using enum BlobChunkSize::Kind;
-        if (!hold_others || chunk_kind_on_this_thread == TrialLarger || chunk_kind_on_this_thread == TrialSingle)
-            return;
         std::unique_lock lock(mutex);
-        if (!changed.wait_for(lock, std::chrono::seconds(60), [&] { return open == 0; }))
-            ADD_FAILURE() << "a trial request stayed open for 60 seconds";
+        markSent();
+        changed.notify_all();
+        if (!hold_others || chunk_kind_on_this_thread != BlobChunkSize::Kind::Regular)
+            return;
+        if (!changed.wait_for(lock, std::chrono::seconds(60), [&] { return open_trials == 0 && unsent_recoveries == 0; }))
+            ADD_FAILURE() << "a trial request stayed open, or a recovery request unsent, for 60 seconds";
     }
 
 private:
     std::mutex mutex;
     std::condition_variable changed;
-    size_t open = 0;
+    size_t open_trials = 0;
+    size_t unsent_recoveries = 0;
+
+    void markSent()
+    {
+        if (!recovery_unsent_on_this_thread)
+            return;
+        recovery_unsent_on_this_thread = false;
+        --unsent_recoveries;
+    }
 };
 
 /// Records every conditional delete request in arrival order. `on_request` runs before the store answers; it may throw
@@ -3238,7 +3255,7 @@ private:
 class ChunkSizeRecordingBackend : public InMemoryBackend
 {
 public:
-    TrialRequestGate gate;
+    RequestOrderGate gate;
     std::function<void(size_t keys)> on_request;
     /// The same time for any number of keys, so a larger request always costs less per key.
     std::function<uint64_t(size_t keys)> request_us = [](size_t) { return 1000; };
@@ -3327,7 +3344,7 @@ struct ChunkSizeFixture
         VirtualRetryClock::installOn(store);
         gc = std::make_unique<Gc>(store, kGc, std::function<uint64_t()>{}, [clock = mono_us] { return clock->load() / 1000; });
         gc->setBlobDeleteClockForTest([clock = mono_us] { return clock->load() + requests_us_on_this_thread; });
-        gc->setBlobChunkHookForTest([gate = std::shared_ptr<TrialRequestGate>(backend, &backend->gate)](
+        gc->setBlobChunkHookForTest([gate = std::shared_ptr<RequestOrderGate>(backend, &backend->gate)](
                                         const BlobChunkSize::Chunk & chunk, bool ended) { gate->onChunk(chunk, ended); });
     }
 
@@ -4097,6 +4114,7 @@ TEST(CASGCRedeleteConcurrency, EndOfAHoldSendsOneRequestOfTheConfiguredSize)
     const BlobSet lowering_set = publishNext(fixture, "z0", next_blob, 32);
     const BlobSet set = publishNext(fixture, "z1", next_blob, 2000);
     ASSERT_NO_FATAL_FAILURE(fixture.settle());
+    fixture.backend->gate.hold_others = true;
 
     std::atomic<bool> lowered{false};
     fixture.backend->on_request = [&](size_t keys)
