@@ -238,8 +238,11 @@ struct Reader
         bool is_missing_column = false;
         /// If set, the value of the missing column (the data lake default of a field absent from the file).
         std::optional<Field> missing_column_default;
+<<<<<<< HEAD
         /// Not in the file but sized like an array of the file; set in block missing values so that its DEFAULT applies.
         bool report_as_missing = false;
+=======
+>>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
         bool needs_cast = false; // if output_type is different from input_type
 
         /// If set, the assembled column (a ColumnTuple) is wrapped in ColumnNullable using the group

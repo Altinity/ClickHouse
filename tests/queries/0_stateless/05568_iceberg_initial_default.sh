@@ -4,8 +4,12 @@
 
 # An Iceberg field added with an `initial-default` reads as that default in the data files written before it was added,
 # both when such a file is read under its own older schema and when it is read under the schema that has the field.
+<<<<<<< HEAD
 # Tables written by other engines: `data_iceberg/impala` (Apache Impala test data at e35eb8f3582449d736e74ce32f1138f5f5dc085b,
 # Apache-2.0) and `data_iceberg/duckdb` (DuckDB Iceberg extension tests at b57f45c2c78965c71f699aa23ae73c292923668e, MIT).
+=======
+# Tables written by other engines: `data_iceberg/duckdb` (DuckDB Iceberg extension tests at b57f45c2c78965c71f699aa23ae73c292923668e, MIT).
+>>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
@@ -187,6 +191,7 @@ for table, mode in zip(sys.argv[1::2], sys.argv[2::2]):
             fields.append({"id": new_id(), "name": name, "required": False, "initial-default": [{str(member): v} for v in default],
                 "type": {"type": "list", "element-id": element, "element-required": False, "element": {"type": "struct", "fields": [
                     {"id": member, "name": "y", "required": False, "type": "int"}]}}})
+<<<<<<< HEAD
     elif mode == "element_list_member":
         # A list of structs is added to the elements of `l`.
         member, element = new_id(), new_id()
@@ -194,6 +199,8 @@ for table, mode in zip(sys.argv[1::2], sys.argv[2::2]):
             "initial-default": [{str(member): 5}, {str(member): 6}],
             "type": {"type": "list", "element-id": element, "element-required": False, "element": {"type": "struct", "fields": [
                 {"id": member, "name": "v", "required": False, "type": "int"}]}}})
+=======
+>>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
     elif mode == "bad_long":
         fields.append({"id": new_id(), "name": "d", "required": False, "type": "long", "initial-default": "abc"})
     elif mode == "bad_timestamp":
@@ -287,6 +294,7 @@ schema_ids()
 }
 
 # Each test case runs in few processes: one `clickhouse-local` is much slower to start than a query.
+<<<<<<< HEAD
 impala_queries()
 {
     local dir=$1
@@ -306,6 +314,8 @@ impala_queries()
     "
 }
 
+=======
+>>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
 duckdb_queries()
 {
     ${LOCAL} -q "
@@ -322,6 +332,7 @@ duckdb_queries()
 }
 
 # Tables of other engines, as written: the older data files are read under their own schema.
+<<<<<<< HEAD
 cd "${CUR_DIR}/data_iceberg/impala" || exit 1
 impala_queries iceberg_v3 "
     SELECT 'all_types';
@@ -338,18 +349,23 @@ impala_queries iceberg_v3 "
     SELECT 'time travel';
     SELECT * FROM icebergLocal('iceberg_v3/iceberg_v3_default_value') SETTINGS iceberg_snapshot_id = 7752776210164022855;
 "
+=======
+>>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
 cd "${CUR_DIR}/data_iceberg/duckdb" || exit 1
 duckdb_queries "SELECT 'duckdb';"
 
 # The same tables with the older data files read under the current schema. A local path must be inside the current
 # directory, so the copies are referred to by relative paths.
 cd "${TMP_DIR}" || exit 1
+<<<<<<< HEAD
 mkdir -p impala
 for table in iceberg_v3_default_value iceberg_v3_default_value_orc iceberg_v3_default_value_avro; do
     cp -rp "${CUR_DIR}/data_iceberg/impala/iceberg_v3/${table}" impala/
 done
 bind_to_current_schema impala/iceberg_v3_default_value impala/iceberg_v3_default_value_orc impala/iceberg_v3_default_value_avro
 impala_queries impala
+=======
+>>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
 for table in add_columns_with_defaults add_columns_with_defaults_in_struct; do
     mkdir -p "duckdb/data/persistent/${table}"
     cp -rp "${CUR_DIR}/data_iceberg/duckdb/data/persistent/${table}/default.db" "duckdb/data/persistent/${table}/"
@@ -375,6 +391,7 @@ duckdb_queries "
     SELECT id FROM ${MIXED} WHERE region = 'unknown-region' AND address.country = 'unknown-country' ORDER BY id;
 "
 
+<<<<<<< HEAD
 # The defaults are a part of the identity of the cached data: the same files read through metadata without them first.
 table="data/persistent/add_columns_with_defaults_in_struct/default.db/add_columns_with_defaults_in_struct"
 metadata=$(basename "$(ls "${table}"/metadata/00003-*.metadata.json)")
@@ -395,11 +412,19 @@ for metadata in v5 v4; do
         WHERE j = -1 SETTINGS use_query_condition_cache = 1, optimize_move_to_prewhere = 1;
     "
 done
+=======
+cd "${TMP_DIR}" || exit 1
+>>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
 
 # Tables written by ClickHouse, evolved by another engine: defaults of nested fields, of a required field, of structs and of
 # a list with a NULL element. All tables of a format are written by one process, and their queries run in two more: before
 # and after the files are bound to the current schema.
+<<<<<<< HEAD
 for format in Parquet ORC Avro; do
+=======
+# This backport reads `initial-default` from Parquet files only: ORC and Avro files still read absent fields as NULL.
+for format in Parquet; do
+>>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
     create=""
     evolve=()
     bind=()
@@ -430,15 +455,22 @@ for format in Parquet ORC Avro; do
         after+="
             SELECT a, t, l, d, r, s, n, ll FROM icebergLocal('${table}/');
             SELECT t.x, t.y, s.x, n.x FROM icebergLocal('${table}/');
+<<<<<<< HEAD
             SELECT l.x, l.y FROM icebergLocal('${table}/');
             SELECT a FROM icebergLocal('${table}/') WHERE has(l.y, 5);
+=======
+>>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
             SELECT a FROM icebergLocal('${table}/') WHERE d = 7 SETTINGS optimize_move_to_prewhere = 1;
             SELECT a FROM icebergLocal('${table}/') WHERE d = 7 SETTINGS optimize_move_to_prewhere = 0;"
         if [ "${format}" = Parquet ]; then
             # A field with a default is not a missing column.
             after+="
+<<<<<<< HEAD
                 SELECT a, t, l, d, r, s, ll FROM icebergLocal('${table}/') SETTINGS input_format_parquet_allow_missing_columns = 0;
                 SELECT l.y FROM icebergLocal('${table}/') SETTINGS input_format_parquet_allow_missing_columns = 0;"
+=======
+                SELECT a, t, l, d, r, s, ll FROM icebergLocal('${table}/') SETTINGS input_format_parquet_allow_missing_columns = 0;"
+>>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
         fi
     fi
 
@@ -589,6 +621,7 @@ for format in Parquet ORC Avro; do
                 SELECT 'dotted element', ${optimize}, tupleElement(t, 'd.e'), t.\`d.e\`.f FROM icebergLocal('${table}/') SETTINGS optimize_functions_to_subcolumns = ${optimize};"
         done
 
+<<<<<<< HEAD
         # Neither is an element `s.j` next to a scalar, struct, list or map `s`, in the file or added after it.
         table="${format}_dotted_sibling"
         create+="
@@ -608,6 +641,9 @@ for format in Parquet ORC Avro; do
             SELECT 'dotted struct sibling', t FROM icebergLocal('${table}/');
             SELECT 'dotted struct sibling', t.\`s.j\`, t.k FROM icebergLocal('${table}/');
             SELECT 'dotted struct sibling', count() FROM icebergLocal('${table}/') WHERE t.\`s.j\` = 100;"
+=======
+        # An element `s.j` without an element `s`: 26.8 cannot read the subcolumn `s.j` of a struct that also has `s`, even without Iceberg.
+>>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
         table="${format}_dotted_prefix"
         create+="
             CREATE TABLE t_dotted_prefix (t Tuple(\`s.j\` Nullable(Int32), k Nullable(Int32))) ENGINE = IcebergLocal('${table}/', '${format}');
@@ -617,6 +653,7 @@ for format in Parquet ORC Avro; do
         after+="
             SELECT 'dotted prefix', t FROM icebergLocal('${table}/');
             SELECT 'dotted prefix', t.\`s.j\`, t.k FROM icebergLocal('${table}/');"
+<<<<<<< HEAD
         table="${format}_dotted_container_sibling"
         create+="
             CREATE TABLE t_dotted_container_sibling (t Tuple(s Array(Tuple(x Nullable(Int32))), m Map(String, Nullable(Int32)), k Nullable(Int32)))
@@ -628,6 +665,8 @@ for format in Parquet ORC Avro; do
             SELECT 'dotted container sibling', t FROM icebergLocal('${table}/');
             SELECT 'dotted container sibling', t.\`s.j\`, t.\`m.j\`, t.k FROM icebergLocal('${table}/');
             SELECT 'dotted container sibling', count() FROM icebergLocal('${table}/') WHERE t.\`s.j\` = 9;"
+=======
+>>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
     fi
 
     # A struct that is NULL in a row of the file reads its added fields' defaults there.
@@ -738,6 +777,7 @@ for format in Parquet ORC Avro; do
         SELECT 'list member', g.y, p.y FROM icebergLocal('${table}/');
         SELECT 'list member', count() FROM icebergLocal('${table}/') WHERE has(g.y, 5) AND has(p.y, 9);"
 
+<<<<<<< HEAD
     # The subcolumn of a list added to the elements of an existing list is that subcolumn of its default.
     if [ "${format}" != Avro ]; then
         table="${format}_element_list_member"
@@ -752,6 +792,8 @@ for format in Parquet ORC Avro; do
             SELECT 'element list member', l.a.v FROM icebergLocal('${table}/');"
     fi
 
+=======
+>>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
     ${LOCAL} --allow_insert_into_iceberg=1 -q "${create}"
     null_struct "${null_structs[@]}"
     add_fields "${evolve[@]}"
@@ -760,6 +802,7 @@ for format in Parquet ORC Avro; do
     ${LOCAL} -q "${after}"
 done
 
+<<<<<<< HEAD
 # A field stored without a field id in an Avro file whose top-level fields have ids is not proven absent: it is read, not
 # replaced by its default. The field id is replaced by spaces in the schema, keeping the size of the file.
 ${LOCAL} --allow_insert_into_iceberg=1 -q "
@@ -806,6 +849,8 @@ ${LOCAL} -q "
     SELECT 'partially identified', count() FROM icebergLocal('partially_identified/') WHERE u.s.j = 9 SETTINGS input_format_orc_filter_push_down = 0;
     SELECT 'partially identified', count() FROM icebergLocal('partially_identified/') WHERE u.s.j = 9 SETTINGS input_format_orc_filter_push_down = 1;"
 
+=======
+>>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
 # Malformed defaults.
 create=""
 evolve=()

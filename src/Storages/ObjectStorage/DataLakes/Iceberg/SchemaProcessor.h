@@ -55,6 +55,10 @@ Poco::JSON::Array::Ptr tryGetPartitionSpecs(const Poco::JSON::Object::Ptr & meta
 /// has none. Throws ICEBERG_SPECIFICATION_VIOLATION if the default is malformed.
 std::optional<Field> getIcebergInitialDefault(const Poco::JSON::Object::Ptr & field, const DataTypePtr & type);
 
+/// The `initial-default` of the schema field `field` as a value of its ClickHouse type `type`, or nullopt if the field
+/// has none. Throws ICEBERG_SPECIFICATION_VIOLATION if the default is malformed.
+std::optional<Field> getIcebergInitialDefault(const Poco::JSON::Object::Ptr & field, const DataTypePtr & type);
+
 /**
  * Iceberg supports the following data types (see https://iceberg.apache.org/spec/#schemas-and-data-types):
  * - Primitive types:
@@ -159,12 +163,17 @@ public:
     /// `identifier-field-ids` entry that is not a required primitive field outside lists, maps and optional structs.
     static std::optional<String> findSchemaViolation(const Poco::JSON::Object & schema, bool is_table_schema);
 
+<<<<<<< HEAD
     /// Throws ICEBERG_SPECIFICATION_VIOLATION for the first invalid schema of a metadata.json: an entry of `schemas`,
     /// or the legacy `schema` when there is no `schemas`.
     static void checkTableSchemas(const Poco::JSON::Object & metadata);
 
     /// With `struct_paths`, also the paths of `ColumnMapper::getIcebergStructPath`.
     static ColumnNameToFieldId traverseSchema(Poco::JSON::Array::Ptr schema, ColumnMapper::StructPaths * struct_paths = nullptr);
+=======
+    /// With `struct_paths`, also the paths of `ColumnMapper::getIcebergStructPath`.
+    static std::unordered_map<String, Int64> traverseSchema(Poco::JSON::Array::Ptr schema, std::unordered_map<String, String> * struct_paths = nullptr);
+>>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
 
     /// The largest field id in `schema`, nested ids included.
     static Int64 getMaxFieldId(Poco::JSON::Array::Ptr schema);
@@ -187,6 +196,9 @@ public:
 
     /// The effective `initial-default` of the fields (including nested ones) that have one, by the paths of `traverseSchema`.
     static ColumnMapper::IcebergInitialDefaults collectIcebergInitialDefaults(Poco::JSON::Array::Ptr schema);
+
+    /// The effective `initial-default` of the fields (including nested ones) that have one, by the paths of `traverseSchema`.
+    static std::unordered_map<String, ColumnMapper::IcebergInitialDefault> collectIcebergInitialDefaults(Poco::JSON::Array::Ptr schema);
 
     void registerSnapshotWithSchemaId(Int64 snapshot_id, Int32 schema_id);
 

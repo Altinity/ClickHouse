@@ -30,6 +30,7 @@
 #include <DataTypes/DataTypeDynamic.h>
 #include <DataTypes/DataTypeDate.h>
 #include <DataTypes/DataTypeDateTime64.h>
+#include <DataTypes/DataTypeTime64.h>
 #include <DataTypes/DataTypeFactory.h>
 #include <DataTypes/DataTypeFixedString.h>
 #include <DataTypes/DataTypeMap.h>
@@ -46,7 +47,11 @@
 #include <IO/ReadHelpers.h>
 #include <IO/parseDateTimeBestEffort.h>
 #include <Common/DateLUT.h>
+<<<<<<< HEAD
 #include <Common/Hex.h>
+=======
+#include <base/hex.h>
+>>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
 #include <Common/assert_cast.h>
 #include <Common/typeid_cast.h>
 
@@ -68,7 +73,11 @@ namespace
 {
 
 void traverseComplexType(
+<<<<<<< HEAD
     Poco::JSON::Object::Ptr type, ColumnNameToFieldId & result, const String & current_path, ColumnMapper::StructPaths * struct_paths)
+=======
+    Poco::JSON::Object::Ptr type, std::unordered_map<String, Int64> & result, const String & current_path, std::unordered_map<String, String> * struct_paths)
+>>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
 {
     auto type_str = type->getValue<String>(Iceberg::f_type);
     if (type_str == "map")
@@ -435,6 +444,7 @@ std::pair<size_t, size_t> parseDecimal(const String & type_name)
     return {precision, scale};
 }
 
+<<<<<<< HEAD
 std::optional<String> tryGetStringValue(const Poco::JSON::Object::Ptr & object, const String & key)
 {
     if (!object || !object->has(key) || !object->get(key).isString())
@@ -470,6 +480,8 @@ bool partitionSpecsAreEqual(const Poco::JSON::Array::Ptr & first, const Poco::JS
     return true;
 }
 
+=======
+>>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
 String defaultValueToString(const Poco::Dynamic::Var & value)
 {
     return value.isEmpty() ? "null" : value.toString();
@@ -610,6 +622,12 @@ Field parseIcebergDefaultValue(
             auto micros = parseIcebergTime(text);
             if (!micros)
                 throwInvalidDefault(value, iceberg_type, field_name);
+<<<<<<< HEAD
+=======
+            /// `time` is read as `Time64(6)`.
+            if (WhichDataType(nested_type).isTime64())
+                return DecimalField<Time64>(Time64(*micros), assert_cast<const DataTypeTime64 &>(*nested_type).getScale());
+>>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
             return Field(*micros);
         }
         if (type_name == f_timestamp || type_name == f_timestamptz || type_name == f_timestamp_ns || type_name == f_timestamptz_ns)
@@ -647,7 +665,11 @@ Field parseIcebergDefaultValue(
         {
             auto column = nested_type->createColumn();
             ReadBufferFromString buf(text);
+<<<<<<< HEAD
             if (!nested_type->getDefaultSerialization()->tryDeserializeWholeText(*column, buf, getDefaultFormatSettings()) || !buf.eof()
+=======
+            if (!nested_type->getDefaultSerialization()->tryDeserializeWholeText(*column, buf, FormatSettings{}) || !buf.eof()
+>>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
                 || column->size() != 1)
                 throwInvalidDefault(value, iceberg_type, field_name);
             return (*column)[0];
@@ -759,7 +781,11 @@ void collectInitialDefaults(
     const Poco::Dynamic::Var & type,
     const DataTypePtr & data_type,
     const String & path,
+<<<<<<< HEAD
     ColumnMapper::IcebergInitialDefaults & result)
+=======
+    std::unordered_map<String, ColumnMapper::IcebergInitialDefault> & result)
+>>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
 {
     if (type.isString())
         return;
@@ -792,6 +818,7 @@ void collectInitialDefaults(
     }
 }
 
+<<<<<<< HEAD
 /// `type_name` is canonical. The geo types are `geometry`, `geometry(<crs>)`, `geography`, `geography(<crs>)`
 /// and `geography(<crs>,<algorithm>)`, with a non-empty `<crs>`.
 std::optional<String> findGeoTypeViolation(const String & type_name)
@@ -1310,6 +1337,8 @@ std::optional<std::unordered_set<Int64>> tryGetSnapshotsWrittenWithSchema(
     return snapshot_ids;
 }
 
+=======
+>>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
 }
 
 namespace Iceberg
@@ -1329,6 +1358,7 @@ std::optional<Field> getIcebergInitialDefault(const Poco::JSON::Object::Ptr & fi
     return parseIcebergDefaultValue(value, iceberg_type, type, field->getValue<bool>(f_required), field_name);
 }
 
+<<<<<<< HEAD
 [[clang::no_destroy]] std::string IcebergSchemaProcessor::default_link{};
 
 std::optional<String> IcebergSchemaProcessor::findSchemaViolation(const Poco::JSON::Object & schema, bool is_table_schema)
@@ -1365,6 +1395,9 @@ void IcebergSchemaProcessor::checkTableSchemas(const Poco::JSON::Object & metada
     else if (const auto schema = metadata.getObject(f_schema))
         checkSchema(*schema, /*is_table_schema=*/ true);
 }
+=======
+std::string IcebergSchemaProcessor::default_link{};
+>>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
 
 void IcebergSchemaProcessor::dropCachedSchema(Int32 schema_id)
 {
@@ -1924,7 +1957,11 @@ std::shared_ptr<ActionsDAG> IcebergSchemaProcessor::getSchemaTransformationDag(
         else
         {
             auto initial_default = getIcebergInitialDefault(field, type);
+<<<<<<< HEAD
             if (!initial_default && required && !field->isObject(f_type))
+=======
+            if (!initial_default && !type->isNullable() && !field->isObject(f_type))
+>>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
             {
                 throw Exception(
                     ErrorCodes::ICEBERG_SPECIFICATION_VIOLATION,
@@ -2308,7 +2345,19 @@ bool IcebergSchemaProcessor::isSchemaRegisteredFromMetadata(Int32 id) const
 
 ColumnNameToFieldId IcebergSchemaProcessor::traverseSchema(Poco::JSON::Array::Ptr schema, ColumnMapper::StructPaths * struct_paths)
 {
+<<<<<<< HEAD
     ColumnNameToFieldId result;
+=======
+    SharedLockGuard lock(mutex);
+
+    auto it = clickhouse_type_annotations_by_schema_ids.find(schema_id);
+    return it != clickhouse_type_annotations_by_schema_ids.end() && it->second.contains(field_id);
+}
+
+std::unordered_map<String, Int64> IcebergSchemaProcessor::traverseSchema(Poco::JSON::Array::Ptr schema, std::unordered_map<String, String> * struct_paths)
+{
+    std::unordered_map<String, Int64> result;
+>>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
     for (UInt32 i = 0; i < schema->size(); ++i)
     {
         auto current_object = schema->getObject(i);
@@ -2380,7 +2429,32 @@ ColumnMapper::FieldIds IcebergSchemaProcessor::collectIcebergTimeFieldIds(Poco::
     return result;
 }
 
+<<<<<<< HEAD
 std::unordered_map<Int64, String> IcebergSchemaProcessor::collectIcebergPrimitiveTypesById(Poco::JSON::Array::Ptr schema)
+=======
+std::unordered_map<String, ColumnMapper::IcebergInitialDefault>
+IcebergSchemaProcessor::collectIcebergInitialDefaults(Poco::JSON::Array::Ptr schema)
+{
+    std::unordered_map<String, ColumnMapper::IcebergInitialDefault> result;
+    auto context = Context::getGlobalContextInstance();
+    IcebergSchemaProcessor processor(context, /*allow_geo_parser_=*/true);
+    for (UInt32 i = 0; i < schema->size(); ++i)
+    {
+        auto field = schema->getObject(i);
+        if (!hasInitialDefault(field) && !typeHasInitialDefault(field->get(f_type)))
+            continue;
+        auto name = field->getValue<String>(f_name);
+        auto type = processor.getFieldType(field, f_type, context, /* clickhouse_type_annotations */ {}, field->getValue<bool>(f_required));
+        if (auto value = getIcebergInitialDefault(field, type))
+            result.emplace(name, ColumnMapper::IcebergInitialDefault{std::move(*value), type});
+        collectInitialDefaults(field->get(f_type), type, name, result);
+    }
+    return result;
+}
+
+ClickHouseTypeAnnotations
+IcebergSchemaProcessor::getAppliedClickHouseTypeAnnotations(const ClickHouseTypeAnnotations & clickhouse_type_annotations) const
+>>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
 {
     std::unordered_map<Int64, String> result;
     for (UInt32 i = 0; i < schema->size(); ++i)
@@ -2428,14 +2502,22 @@ ColumnMapperPtr IcebergSchemaProcessor::getColumnMapperById(Int32 id) const
 ColumnMapperPtr createColumnMapperFromFields(Poco::JSON::Array::Ptr fields)
 {
     auto column_mapper = std::make_shared<ColumnMapper>();
+<<<<<<< HEAD
     ColumnMapper::StructPaths struct_paths;
+=======
+    std::unordered_map<String, String> struct_paths;
+>>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
     column_mapper->setStorageColumnEncoding(IcebergSchemaProcessor::traverseSchema(fields, &struct_paths));
     column_mapper->setIcebergStructPaths(std::move(struct_paths));
     column_mapper->setIcebergStringPaths(IcebergSchemaProcessor::collectIcebergStringPaths(fields));
     column_mapper->setIcebergOptionalPaths(IcebergSchemaProcessor::collectIcebergOptionalPaths(fields));
+<<<<<<< HEAD
     column_mapper->setIcebergTimeFieldIds(IcebergSchemaProcessor::collectIcebergTimeFieldIds(fields));
     column_mapper->setIcebergInitialDefaults(IcebergSchemaProcessor::collectIcebergInitialDefaults(fields));
     column_mapper->setIcebergSchema();
+=======
+    column_mapper->setIcebergInitialDefaults(IcebergSchemaProcessor::collectIcebergInitialDefaults(fields));
+>>>>>>> 13c7c3745dd0 (Merge pull request #3054 from Altinity/backports/antalya-26.8/130101-v2)
     return column_mapper;
 }
 
