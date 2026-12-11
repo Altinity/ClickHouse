@@ -105,6 +105,7 @@ namespace ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
     extern const int CANNOT_READ_ALL_DATA;
+    extern const int CAS_DELETE_MARKER;
     extern const int LOGICAL_ERROR;
     extern const int NOT_IMPLEMENTED;
     extern const int S3_ERROR;
@@ -739,12 +740,21 @@ std::pair<S3::Model::DeleteObjectsResult, UInt64> sendConditionalDeleteRequest(
         error.GetErrorType(), error.GetExceptionName());
 }
 
+/// The answers that settle a conditional delete of one key, shared by `DeleteObject` and the keys of `DeleteObjects`.
+/// Only an authoritative answer about this key can settle the GC entry. A missing bucket can be transient.
+std::optional<ConditionalRemoveOutcome> conditionalRemoveOutcomeOf(Aws::S3::S3Errors type, std::string_view name)
+{
+    if (name == "PreconditionFailed")
+        return ConditionalRemoveOutcome::TokenMismatch;
+    if (type == Aws::S3::S3Errors::NO_SUCH_KEY || name == "NoSuchKey")
+        return ConditionalRemoveOutcome::NotFound;
+    return std::nullopt;
+}
+
 ConditionalBatchRemoveResult conditionalDeleteResultFromError(const S3::Model::Error & error, Aws::S3::S3Errors code)
 {
-    if (error.GetCode() == "PreconditionFailed")
-        return ConditionalRemoveResult{ConditionalRemoveOutcome::TokenMismatch, false};
-    if (error.GetCode() == "NoSuchKey")
-        return ConditionalRemoveResult{ConditionalRemoveOutcome::NotFound, false};
+    if (const auto outcome = conditionalRemoveOutcomeOf(code, error.GetCode()))
+        return ConditionalRemoveResult{*outcome, false};
 
     return std::unexpected(std::make_exception_ptr(S3Exception(
         PreformattedMessage::create("{} while conditionally removing object {} from S3", error.GetMessage(), error.GetKey()),
@@ -781,6 +791,7 @@ std::vector<ConditionalBatchRemoveResult> parseConditionalDeleteResponse(
         return entry;
     };
 
+    const S3::Model::DeletedObject * marker_on_key_not_requested = nullptr;
     for (const auto & deleted : reply.GetDeleted())
     {
         auto * entry = entry_for(deleted.GetKey());
@@ -788,6 +799,10 @@ std::vector<ConditionalBatchRemoveResult> parseConditionalDeleteResponse(
         {
             entry->delete_marker |= deleted.GetDeleteMarker();
             any_delete_marker |= deleted.GetDeleteMarker();
+        }
+        else if (deleted.GetDeleteMarker() && !marker_on_key_not_requested)
+        {
+            marker_on_key_not_requested = &deleted;
         }
         if (auto * first = first_answer_of(entry))
             first->deleted = &deleted;
@@ -811,7 +826,7 @@ std::vector<ConditionalBatchRemoveResult> parseConditionalDeleteResponse(
             "{} entries for keys not requested",
             response_entries_by_key.size(), reply.GetDeleted().size(), reply.GetErrors().size(), keys_without_answer,
             repeated_entries, entries_for_keys_not_requested);
-        if (!any_delete_marker)
+        if (!any_delete_marker && !marker_on_key_not_requested)
         {
             batch.logFailure(elapsed_per_key, static_cast<Int32>(Aws::S3::S3Errors::UNKNOWN), malformed.message());
             throw malformed;
@@ -844,6 +859,14 @@ std::vector<ConditionalBatchRemoveResult> parseConditionalDeleteResponse(
             results.emplace_back(conditionalDeleteResultFromError(*entry.error, code));
         }
     }
+    /// A marker proves a versioned bucket whatever key it names, so it must stop the caller rather than be resent.
+    if (marker_on_key_not_requested)
+        throw ConditionalBatchDeleteMarkerOnOtherKey(
+            Exception(ErrorCodes::CAS_DELETE_MARKER,
+                "Conditional DeleteObjects reply reports a delete marker for '{}', a key the request did not name. "
+                "The store creates delete markers when bucket versioning is enabled or suspended.",
+                marker_on_key_not_requested->GetKey()),
+            std::move(results));
     return results;
 }
 
@@ -912,10 +935,8 @@ ConditionalRemoveResult S3ObjectStorage::removeObjectIfTokenMatchesImpl(
     /// alike (re-validate); a genuine absence is disambiguated downstream by a HEAD re-check.
     if (S3::isPreconditionFailedError(err))
         return {ConditionalRemoveOutcome::TokenMismatch, false};
-
-    /// Only an authoritative answer about this key can settle the GC entry. A missing bucket can be transient.
-    if (err.GetErrorType() == Aws::S3::S3Errors::NO_SUCH_KEY || err.GetExceptionName() == "NoSuchKey")
-        return {ConditionalRemoveOutcome::NotFound, false};
+    if (const auto settled = conditionalRemoveOutcomeOf(err.GetErrorType(), err.GetExceptionName()))
+        return {*settled, false};
 
     throw S3Exception(
         PreformattedMessage::create("{} while conditionally removing object {} from S3", err.GetMessage(), object.remote_path),

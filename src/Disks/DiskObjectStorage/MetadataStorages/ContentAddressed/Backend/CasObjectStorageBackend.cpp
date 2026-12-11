@@ -1097,16 +1097,22 @@ std::vector<Backend::RawBatchRemoveResult> ObjectStorageBackend::removeManyIfTok
         objects.push_back({StoredObject(removal.key), removal.expected_token});
     }
 
-    const auto storage_results = object_storage->removeObjectsIfTokensMatch(std::move(objects), controlRequest(access.attemptNo()));
-    if (storage_results.size() != removals.size())
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "CAS backend: conditional batch removal returned {} results for {} keys", storage_results.size(), removals.size());
-
-    std::vector<RawBatchRemoveResult> results;
-    results.reserve(storage_results.size());
-
-    for (const auto & result : storage_results)
-        results.push_back(result.transform(toRawRemoval));
-    return results;
+    const auto to_raw = [](const std::vector<ConditionalBatchRemoveResult> & storage_results)
+    {
+        std::vector<RawBatchRemoveResult> results;
+        results.reserve(storage_results.size());
+        for (const auto & result : storage_results)
+            results.push_back(result.transform(toRawRemoval));
+        return results;
+    };
+    try
+    {
+        return to_raw(object_storage->removeObjectsIfTokensMatch(std::move(objects), controlRequest(access.attemptNo())));
+    }
+    catch (const ConditionalBatchDeleteMarkerOnOtherKey & marker)
+    {
+        throw DeleteMarkerOnOtherKey(marker, to_raw(marker.answers));
+    }
 }
 
 Backend::RawListPage ObjectStorageBackend::list(const String & prefix, const String & cursor, size_t limit, TransportAccess & access)

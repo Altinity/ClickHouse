@@ -184,7 +184,10 @@ void CasGcScheduler::requestRoundSoon()
 
 void CasGcScheduler::onLeaseAcquired()
 {
-    i_am_leader.store(true, std::memory_order_relaxed);
+    /// Only the leader deletes blobs, so the limit the mount probe settled is logged when a mount starts leading.
+    if (!i_am_leader.exchange(true, std::memory_order_relaxed))
+        LOG_INFO(log, "CA GC: this mount leads GC; a conditional blob-delete request carries at most {} keys",
+            gc.conditionalDeleteKeyLimit());
     try
     {
         Cas::Gc::pulseHeartbeat(*store, gc_id);

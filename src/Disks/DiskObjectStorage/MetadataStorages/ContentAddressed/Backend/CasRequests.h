@@ -220,8 +220,6 @@ void recordFirstAttemptFuse();
 [[noreturn]] void throwVetoedCredentialRetry(std::string_view verb, const String & subject, const std::exception & e);
 }
 
-class CasOperation;
-
 /// What a read does when an admitted attempt fails with `MEMORY_LIMIT_EXCEEDED`.
 enum class OnMemoryLimit : uint8_t { Reissue, Propagate };
 
@@ -638,8 +636,10 @@ private:
     /// Each records its cause in `last_read_stop` before throwing, so the resolve read can report it.
     [[noreturn]] void giveUpReadFenceLost(std::string_view verb, const String & subject, std::string_view when);
     [[noreturn]] void giveUpReadNoBudget(std::string_view verb, const String & subject, std::string_view what);
+    /// `last_failure`, when given, is named in the message: the deadline alone does not say what the store answered.
     [[noreturn]] void giveUpReadDeadline(std::string_view verb, const String & subject,
-                                         GaveUp::Source source, uint32_t attempts_made);
+                                         GaveUp::Source source, uint32_t attempts_made,
+                                         const std::exception_ptr & last_failure = nullptr);
 
     CasRequests & owner;
     uint64_t admitted_generation;
@@ -662,6 +662,7 @@ auto CasOperation::readLoop(std::string_view verb, const String & subject, const
     last_read_source = source;
     bool refresh_attempted = false;
     uint64_t attempt_started_ms = 0;
+    std::exception_ptr last_failure;
     /// Two counters, deliberately kept separate: `attempt_no` is the PHYSICAL attempt count handed to
     /// the transport (so a reissue is seen as attempt >= 2); `ordinary_reissues` is the
     /// exponential-backoff index. They advance together on an ordinary failure, but the first-attempt
@@ -678,7 +679,7 @@ auto CasOperation::readLoop(std::string_view verb, const String & subject, const
             {
                 case ReadStop::FenceLost:       giveUpReadFenceLost(verb, subject, "before the request");
                 case ReadStop::NoBudgetLease:   giveUpReadNoBudget(verb, subject, "for one more request");
-                case ReadStop::PolicyExhausted: giveUpReadDeadline(verb, subject, source, attempt_no - 1);
+                case ReadStop::PolicyExhausted: giveUpReadDeadline(verb, subject, source, attempt_no - 1, last_failure);
             }
         }
 
@@ -722,6 +723,7 @@ auto CasOperation::readLoop(std::string_view verb, const String & subject, const
                 detail::recordFirstAttemptFuse();
             if (policy.single_attempt)
                 throw;
+            last_failure = std::current_exception();
 
             const auto admit_reissue = [&](uint64_t pause_ms)
             {
@@ -733,7 +735,7 @@ auto CasOperation::readLoop(std::string_view verb, const String & subject, const
                     case Gate::Ok: break;
                 }
                 if (!fits(needed, bound))
-                    giveUpReadDeadline(verb, subject, source, attempt_no);
+                    giveUpReadDeadline(verb, subject, source, attempt_no, last_failure);
                 detail::recordReissue();
             };
             /// A first-attempt fuse is a connection-quality answer, not a store fault: re-check

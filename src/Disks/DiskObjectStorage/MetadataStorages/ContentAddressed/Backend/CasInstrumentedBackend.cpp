@@ -181,10 +181,24 @@ void InstrumentedBackend::removeManyWriteOnce(const std::vector<WriteOnceKey> & 
 std::vector<Backend::RawBatchRemoveResult> InstrumentedBackend::removeManyIfTokensMatch(
     const std::vector<RawConditionalRemove> & removals, TransportAccess & access)
 {
-    std::vector<RawBatchRemoveResult> results = inner->removeManyIfTokensMatch(removals, access);
-    for (size_t i = 0; i < std::min(removals.size(), results.size()); ++i)
-        if (results[i])
-            incrementCasEvent(classifyCasNs(removals[i].key, pool_prefix), CasOp::Delete);
+    const auto count_deletes = [&](const std::vector<RawBatchRemoveResult> & results)
+    {
+        for (size_t i = 0; i < std::min(removals.size(), results.size()); ++i)
+            if (results[i])
+                incrementCasEvent(classifyCasNs(removals[i].key, pool_prefix), CasOp::Delete);
+    };
+    std::vector<RawBatchRemoveResult> results;
+    try
+    {
+        results = inner->removeManyIfTokensMatch(removals, access);
+    }
+    catch (const DeleteMarkerOnOtherKey & marker)
+    {
+        /// The store answered the requested keys too.
+        count_deletes(marker.answers);
+        throw;
+    }
+    count_deletes(results);
     return results;
 }
 

@@ -652,7 +652,7 @@ std::optional<Removal> toRemoval(const Backend::RawRemoval raw)
 [[noreturn]] void throwDeleteMarker(std::string_view operation, const String & key)
 {
     throw Exception(ErrorCodes::CAS_DELETE_MARKER,
-        "CAS {} created a delete marker for '{}'. S3 can create delete markers when bucket versioning is enabled or suspended. "
+        "CAS {} created a delete marker for '{}'. The store creates delete markers when bucket versioning is enabled or suspended. "
         "CAS requires a bucket where versioning has never been enabled.", operation, key);
 }
 
@@ -671,6 +671,9 @@ ReadFaultAction classifyReadFault(const std::exception & e)
     if (isRefreshableCredentialError(e))
         return ReadFaultAction::RefreshCredentials;
     if (isDefinitelyRefusedWrite(e) || isAuthoritativeAbsence(e))
+        return ReadFaultAction::Propagate;
+    /// A delete marker the storage reports on its own proves a versioned bucket, and a resend would read as absent.
+    if (const auto * db = dynamic_cast<const Exception *>(&e); db && db->code() == ErrorCodes::CAS_DELETE_MARKER)
         return ReadFaultAction::Propagate;
     /// Throttling, a 5xx, a misrouted bucket, or an unmodeled store error may still be transient.
     return ReadFaultAction::Retry;
@@ -761,11 +764,12 @@ void CasOperation::giveUpReadNoBudget(std::string_view verb, const String & subj
 }
 
 void CasOperation::giveUpReadDeadline(std::string_view verb, const String & subject,
-                                      GaveUp::Source source, uint32_t attempts_made)
+                                      GaveUp::Source source, uint32_t attempts_made, const std::exception_ptr & last_failure)
 {
     last_read_stop = ReadStop::PolicyExhausted;
-    throwCasRequestRetryLater(fmt::format("{} of '{}': gave up at the {} deadline after {} attempt(s)",
-                                          verb, subject, source == GaveUp::Source::Lease ? "lease" : "policy", attempts_made));
+    throwCasRequestRetryLater(fmt::format("{} of '{}': gave up at the {} deadline after {} attempt(s){}",
+                                          verb, subject, source == GaveUp::Source::Lease ? "lease" : "policy", attempts_made,
+                                          last_failure ? "; the last attempt failed: " + getExceptionMessage(last_failure, false) : ""));
 }
 
 std::optional<Object> CasOperation::readUnder(const String & key, const Retry & policy, OnMemoryLimit on_memory_limit)
@@ -955,10 +959,22 @@ std::vector<Removal> CasOperation::removeManyByConditional(
         }
     };
 
+    /// Rethrown after the answers that came with it are recorded, and outside `readLoop`, where a stopped background owner
+    /// would replace it.
+    std::exception_ptr marker_on_other_key;
     const auto marker_position = readLoop(
         "removeManyByConditional", subject, policy, [&](auto & access) -> std::optional<size_t>
         {
-            const auto reply = send_attempt(access);
+            std::vector<Backend::RawBatchRemoveResult> reply;
+            try
+            {
+                reply = send_attempt(access);
+            }
+            catch (const Backend::DeleteMarkerOnOtherKey & marker)
+            {
+                reply = marker.answers;
+                marker_on_other_key = std::current_exception();
+            }
 
             if (reply.size() != raw_removals.size())
                 throw Exception(ErrorCodes::LOGICAL_ERROR,
@@ -969,6 +985,8 @@ std::vector<Removal> CasOperation::removeManyByConditional(
             std::exception_ptr error_to_rethrow;
             auto error_action = ReadFaultAction::Retry;
             bool throttled = false;
+            /// The other keys of a reply with a marker are still recorded: the store did answer them.
+            std::optional<size_t> first_marker;
 
             for (size_t i = 0; i < reply.size(); ++i)
             {
@@ -977,7 +995,11 @@ std::vector<Removal> CasOperation::removeManyByConditional(
                 {
                     const auto removal = toRemoval(*reply[i]);
                     if (!removal)
-                        return position;
+                    {
+                        if (!first_marker)
+                            first_marker = position;
+                        continue;
+                    }
                     results[position] = removal.value();
                     if (answered)
                         (*answered)[position] = removal;
@@ -1008,6 +1030,10 @@ std::vector<Removal> CasOperation::removeManyByConditional(
 
             if (throttled && stats)
                 ++stats->throttle_answers;
+            if (first_marker)
+                return first_marker;
+            if (marker_on_other_key)
+                return std::nullopt;
             if (error_to_rethrow)
             {
                 /// The probe needs every outcome from one multi-key request. A singleton retry would only prove DeleteObject.
@@ -1026,6 +1052,8 @@ std::vector<Removal> CasOperation::removeManyByConditional(
 
     if (marker_position)
         throwDeleteMarker("conditional batch removal", removals[*marker_position].key);
+    if (marker_on_other_key)
+        std::rethrow_exception(marker_on_other_key);
 
     return results;
 }

@@ -3117,6 +3117,8 @@ TEST(CASRequests, AReadThatGivesUpIsReportedAsAReadNotAWrite)
 
     EXPECT_NE(message.find("read of 'k'"), String::npos) << message;
     EXPECT_NE(message.find("gave up at the policy deadline after "), String::npos) << message;
+    EXPECT_NE(message.find("; the last attempt failed: "), String::npos) << message;
+    EXPECT_NE(message.find("the store answered NoSuchBucket"), String::npos) << message;
     EXPECT_NE(message.find("retrying later"), String::npos) << message;
     EXPECT_EQ(message.find("write"), String::npos) << message;
     EXPECT_GT(backend->getTotal(), 1u) << "positive control: the read was reissued before it gave up";

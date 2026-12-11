@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <atomic>
+
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasInMemoryBackend.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasOwner.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequests.h>
@@ -448,6 +450,103 @@ TEST(CASConditionalBatchDeleteEngine, DeleteMarkerFailsTheChunk)
     {
         op.removeManyByConditional({{"a", first}, {"b", second}}, Retry::once());
     });
+}
+
+/// The store answered the other keys of a reply that reports a delete marker; the caller gets those answers, the marker
+/// outranks a retryable error of the same reply, and nothing is sent again.
+TEST(CASConditionalBatchDeleteEngine, DeleteMarkerKeepsTheOtherAnswersOfItsReply)
+{
+    class MarkerReplyBackend final : public RecordingConditionalBackend
+    {
+    public:
+        std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
+            const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
+        {
+            attempts.push_back(removals);
+            std::vector<RawBatchRemoveResult> reply;
+            for (const RawConditionalRemove & removal : removals)
+            {
+                if (removal.key == "marked")
+                    reply.push_back(RawRemoval::DeleteMarker);
+                else if (removal.key == "retry")
+                    reply.push_back(std::unexpected(std::make_exception_ptr(Poco::TimeoutException("retry key"))));
+                else
+                    reply.push_back(remove(removal.key, removal.expected_token, access));
+            }
+            return reply;
+        }
+    };
+    const std::vector<String> orders[] = {{"marked", "removed"}, {"removed", "marked"}, {"retry", "marked", "removed"}};
+    for (const auto & keys : orders)
+    {
+        SCOPED_TRACE(::testing::PrintToString(keys));
+        auto backend = std::make_shared<MarkerReplyBackend>();
+        backend->pinConditionalBatchDeleteSupport(true);
+        auto requests = openRequestsForTest(backend);
+        auto op = requests.admit();
+        std::vector<ConditionalRemove> input;
+        std::vector<std::optional<Removal>> expected;
+        for (const String & key : keys)
+        {
+            input.push_back({key, std::get<Committed>(op.create(key, "v", Retry::once())).etag});
+            expected.push_back(key == "removed" ? std::optional{Removal::Removed} : std::nullopt);
+        }
+
+        std::vector<std::optional<Removal>> answered;
+        DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::CAS_DELETE_MARKER, "'marked'", [&]
+        {
+            op.removeManyByConditional(input, Retry::standard(), nullptr, &answered);
+        });
+        EXPECT_EQ(answered, expected);
+        EXPECT_EQ(backend->attempts.size(), 1u) << "a reply with a marker is not sent again";
+        EXPECT_FALSE(op.head("removed", Retry::once()).has_value());
+    }
+}
+
+/// A background owner that stops while a reply with a marker on another key comes back does not hide the marker, and the
+/// answers of that reply are kept.
+TEST(CASConditionalBatchDeleteEngine, DeleteMarkerOnAnotherKeyOutranksAStopOfTheBackgroundOwner)
+{
+    class MarkerOnOtherKeyBackend final : public RecordingConditionalBackend
+    {
+    public:
+        explicit MarkerOnOtherKeyBackend(std::atomic<bool> & stop_) : stop(stop_) {}
+
+        std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
+            const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
+        {
+            attempts.push_back(removals);
+            std::vector<RawBatchRemoveResult> answers;
+            for (const RawConditionalRemove & removal : removals)
+                answers.push_back(remove(removal.key, removal.expected_token, access));
+            stop = true;
+            throw DeleteMarkerOnOtherKey(
+                DB::Exception(DB::ErrorCodes::CAS_DELETE_MARKER, "injected delete marker on 'foreign'"), std::move(answers));
+        }
+
+    private:
+        std::atomic<bool> & stop;
+    };
+    std::atomic<bool> stop{false};
+    auto backend = std::make_shared<MarkerOnOtherKeyBackend>(stop);
+    backend->pinConditionalBatchDeleteSupport(true);
+    auto requests = openRequestsForTest(backend);
+    auto op = requests.admit();
+    const auto first = std::get<Committed>(op.create("first", "a", Retry::once())).etag;
+    const auto second = std::get<Committed>(op.create("second", "b", Retry::once())).etag;
+
+    auto owner = OwnerScope::background([&stop]
+    {
+        if (stop)
+            throw DB::Exception(DB::ErrorCodes::ABORTED, "GC stopped");
+    });
+    std::vector<std::optional<Removal>> answered;
+    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::CAS_DELETE_MARKER, "'foreign'", [&]
+    {
+        op.removeManyByConditional({{"first", first}, {"second", second}}, Retry::standard(), nullptr, &answered);
+    });
+    EXPECT_EQ(answered, (std::vector<std::optional<Removal>>{Removal::Removed, Removal::Removed}));
+    EXPECT_EQ(backend->attempts.size(), 1u);
 }
 
 TEST(CASConditionalBatchDeleteEngine, EmptyInputMakesNoRequestAndAFullChunkMakesOne)

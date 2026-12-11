@@ -582,23 +582,56 @@ memory* here and made durable only by phase 13's commit `CAS`.
 
 ## Phase 12 — pending deletes {#phase-12-pending-deletes}
 
-Phase 12 is the round's single blob-body delete site and runs before the commit `CAS`.
-A previously committed `pending` row records an intent confirmed in an earlier round. If the
-current fold still finds zero references, phase 10 checks which incarnation is at the blob key.
-An absent blob needs no delete. For a matching incarnation the fold passes its observation to
-phase 12 in `BodyDelete::observed`. On S3, GC takes the blob's `ETag` directly from that
-phase 10 `HEAD` response. If a writer has since republished the blob, the precondition
-preserves the replacement. The [redelete budget](#condemn-delete) bounds this work.
+The round's single blob-body delete site, before the commit `CAS`: sends the exact-token body
+deletes the fold decided for `pending` rows, then the deletion-intent deletes, and writes the
+forensic outcome logs. Body deletes, and the phase 10 `HEAD`s that decide them, are bounded by
+`cas_gc_round_redelete_budget` (the excess is carried unchanged; see [condemnation and deletion](#condemn-delete)).
+
+- **Runs on:** fold path only
+- **Reads:** none here. The `HEAD` that names the body's current token was sent in phase 10, after the
+  round's reference cut; it also settles the absent case without spending a conditional delete. On S3
+  the delete carries the `ETag` of that `HEAD` response
+- **Writes / deletes:** a `DELETE` conditional on the token that `HEAD` observed, for each body the fold
+  found still at the row's token, in requests of up to the current request size; then the intent
+  deletes of the round, sent only after every body delete answered; one write-once outcome log per
+  shard with settled entries
+- **Safety:** a body is deletable only because an earlier committed fold recorded its row `pending`,
+  which means its intent was confirmed in an earlier round, and because this round's cut still shows no
+  reference. Exact token means a stale leader cannot delete a fresh incarnation, and a body a writer
+  republished survives; `Removed`, `Gone` and `Mismatch` each show that the incarnation the row names
+  is no longer at the key. An intent delete never shares a job with the delete of its body. A delete
+  without a usable answer fails the round before its commit and the row keeps its state
+- **Fails the round if:** a `pending` row's `HEAD` failed; a body-delete request failed for good or left
+  rows unsent; an intent delete is refused or unanswered (the affected rows stay as they were); a
+  backend delete marker appears in a response — object versioning on a mis-provisioned pool
+  (`CAS_DELETE_MARKER`). A store that refuses the intent deletes, for example a credential without
+  `DELETE` on `blob-intents/`, fails every round that must delete an intent
+- **Observability:** phase row `pending_deletes`; metrics `deleted`, `absent`, `bodies_deleted` (body
+  deletes answered), `intents_confirmed`, `replaced`, `spared`, `intents_deleted` (intent keys removed),
+  `delete_chunks` (body-delete requests sent), `jobs_scheduled`, `jobs_failed`, `delete_chunk_jobs_failed`,
+  `delete_chunk_job_schedule_failures`, the `delete_blob_*` metrics, `outcome_logs_written` and
+  `outcome_rows_dropped`, defined in [`system.cas_gc_log`](/operations/system-tables/cas_gc_log#per-phase-rows)
+
+### Body-delete requests {#phase-12-body-delete-requests}
 
 Within each GC shard, up to `cas_gc_io_concurrency` workers take requests from one queue of the
 shard's rows; one worker runs on the round thread. A request carries the current
 [request size](/antalya/cas/configuration#gc-blob-delete-request-size) of keys, at most
 `cas_gc_bulk_delete_chunk_keys` and the backend's conditional-delete limit, or fewer when the keys
 left, split evenly over the workers, are fewer. A larger size is tried by one probe request at a
-time while the other workers keep the current size. A slow, partly answered or failed request sets a
-ceiling that probes do not pass for a number of quick answers; one of the current size also halves the size. S3 receives one `DeleteObjects` request with an `ETag` per key for a multi-key
+time while the other workers keep the current size. A request sent after the last size or ceiling change
+that is slow, partly answered, or failed with its keys sent again sets a ceiling that probes do not pass for a
+number of quick answers; unless it is a probe, it also lowers the size to half its keys. A final failure changes
+neither. S3 receives one `DeleteObjects` request with an `ETag` per key for a multi-key
 request, or one conditional `DeleteObject` for a single key. A mount without a successful
 conditional-batch probe uses one-key requests.
+
+After every body delete has answered, GC removes the deletion intents selected by the fold.
+It groups their keys across all shards and sends ordinary write-once deletes in separate
+requests, bounded by `cas_gc_bulk_delete_chunk_keys` and the backend's ordinary batch limit.
+GC then writes one outcome log per shard with budget-admitted outcomes.
+
+### Failed body-delete requests {#phase-12-failed-requests}
 
 A multi-key request is sent once. When the store or the transport fails it, the keys it left
 unanswered go back to the queue: all of them in requests of at most half its size when no reply came,
@@ -608,34 +641,27 @@ rows are still sent. A delete marker, a stop of the round, a refused admission a
 (`LOGICAL_ERROR`) end the shard's deletes: GC sends no new request and waits for the requests in flight.
 GC counts every row not deleted as failed.
 
-After every body delete has answered, GC removes the deletion intents selected by the fold.
-It groups their keys across all shards and sends ordinary write-once deletes in separate
-requests, bounded by `cas_gc_bulk_delete_chunk_keys` and the backend's ordinary batch limit.
-GC then writes one outcome log per shard with budget-admitted outcomes.
-
 `Removed`, `Gone` and `Mismatch` all settle a body delete. A failed request can have partially
 deleted its blobs. GC waits for every worker in that shard and records the answered rows'
 outcomes in memory before propagating a failure. A body or intent delete
 that fails leaves the previous state committed, so the next round rechecks those rows.
+GC orders the failed requests by kind: a delete marker, then an internal error, then any other failure, and by row
+within a kind. The round fails with the first failure in that order; a failed request comes before a failed worker
+of the same kind.
 For the body-delete requests that failed for good, GC logs one warning per shard with the round, shard,
 zero-based position of the first request's first row, its key count, first key and exception, and the
 number of other failed requests and their keys. A per-key
 storage error can name a different key in the exception. One more warning counts the rows not
 sent after a delete marker, an internal error, a stop, a refused admission or a failed worker. When the pool refuses every worker, one warning names the first key and the
 number of rows left unsubmitted. When it refuses only some, the started workers send every row and the round still fails.
-For example, missing permission to delete from `blob-intents/` fails every round that needs to remove an intent.
 If a successful `DeleteObject` reports `x-amz-delete-marker: true`, GC fails the round with
 `CAS_DELETE_MARKER` and names the key. The same rule applies to a `Deleted` entry with
 `DeleteMarker=true` in a complete `DeleteObjects` response, even if another key reports `SlowDown`.
+GC records the outcomes the response gives the other requested keys, also when the marker names a key the request did not.
 With versioning enabled, S3 retains the previous version. With versioning suspended, S3 can create a marker and remove
 the version whose `VersionId` is `null` in the same operation.
 
-The phase row reports `bodies_deleted` (body deletes answered), `intents_deleted` (intent keys
-removed) and `delete_chunks` (body-delete requests sent). The job counters `jobs_scheduled`, `jobs_failed`,
-`delete_chunk_jobs_failed`, `delete_chunk_job_schedule_failures` and the `delete_blob_*` metrics are defined in
-[`system.cas_gc_log`](/operations/system-tables/cas_gc_log#per-phase-rows). The other phase
-metrics are `deleted`, `absent`, `intents_confirmed`, `replaced`, `spared`, `outcome_logs_written`
-and `outcome_rows_dropped`.
+### Conditional batch delete {#phase-12-conditional-batch-delete}
 
 Setting `support_batch_delete = false` on the S3 disk disables ordinary `DeleteObjects` requests.
 CAS then skips the optional conditional batch probe and GC uses conditional `DeleteObject` for each blob.
@@ -643,22 +669,19 @@ The same happens when the S3 disk sets `objects_chunk_size_to_delete` below `4` 
 probe sends a batch of four keys. If the limit is later increased, GC continues using single-key deletes
 until the next mount verifies conditional batch support.
 
-The optional probe disables batching if S3 rejects the entire `DeleteObjects` request with
-`NotImplemented`, or if the outcome for a scratch key or a subsequent read contradicts the
-expected result (for example, the store deleted the replacement despite the stale `ETag`).
-The writable mount can then proceed and GC uses one-key chunks.
-
 The probe sends one attempt and never fails the mount. Any failure other than a delete marker or an
-internal logic error ends the probe with one warning and leaves batching off. That covers a rejected request
-(`InvalidRequest`, `InvalidArgument`, `MalformedXML`), `AccessDenied`, a timeout, a malformed response,
-and a failed write or read of the probe's scratch keys. A delete marker fails the mount with
-`CAS_DELETE_MARKER`.
+internal logic error ends the probe with one warning and leaves batching off, and GC uses one-key requests.
+That covers a rejected request (`NotImplemented`, `InvalidRequest`, `InvalidArgument`, `MalformedXML`),
+`AccessDenied`, a timeout, a malformed response, a failed write or read of the probe's scratch keys, and an
+outcome or a read that contradicts the expected result (for example, the store deleted the replacement
+despite the stale `ETag`). A delete marker fails the mount with `CAS_DELETE_MARKER`.
 
-After a successful mount, a batch request error during GC follows the normal request policy and does not
-change the pinned capability. CAS retries transient failures such as timeouts. If the retries are
-exhausted or access remains denied, the round fails. `cas_request_window_ms` bounds when new attempts can
-start for a single request (default 120 seconds). If a response that omits, repeats or adds a key also reports a
-delete marker, GC fails the round with `CAS_DELETE_MARKER` and does not resend.
+After a successful mount, a batch request error during GC does not change the pinned capability. A
+`NotImplemented` answer is final for the request's rows, so every later round fails the same way until a
+remount runs the probe again. Only a one-key request retries under the standard request policy, with new
+attempts starting within `cas_request_window_ms` (default 120 seconds). If those retries are exhausted or
+access remains denied, its row fails and so does the round. If a response that omits, repeats or adds a
+key also reports a delete marker, GC fails the round with `CAS_DELETE_MARKER` and does not resend.
 
 The batch request goes through a client that sends it once, with the adaptive timeouts of the S3 disk
 off. A resent multi-key delete may already have run on the store.
@@ -690,9 +713,7 @@ CAS uses the XML API. The mount verifies single-object conditional deletion and 
 `DELETE` for each blob body with
 [`x-goog-if-generation-match`](https://docs.cloud.google.com/storage/docs/xml-api/delete-object#request-headers).
 
-The RustFS integration test mounts two disks with GC chunk limits of four and one. It counts
-conditional body-delete requests separately from intent cleanup in each round, checks that the
-request size stays within the limit, and lists the bucket to verify that the blobs actually disappeared.
+### Outcome logs {#phase-12-outcome-logs}
 
 Under `suppress_destructive` no body delete and no intent delete is decided, so nothing is deleted;
 sparing and moving a row to a replaced body still happen. An outcome log is written only for a shard

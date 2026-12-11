@@ -51,7 +51,8 @@ return `NoSuchKey` for GC to record `Gone`. A `404` without an S3 error code tri
 [retry with the original `ETag`](/antalya/cas/architecture/garbage-collection#phase-12-pending-deletes).
 GC can still use ordinary `DeleteObjects` requests to clean up `blob-intents/` on stores that support them.
 Look for `Conditional batch delete probe passed` in the server log to confirm that the probe
-succeeded.
+succeeded. A mount that starts leading GC logs `CA GC: this mount leads GC; a conditional blob-delete
+request carries at most N keys`; `N` is 1 without a passed probe.
 With `objects_chunk_size_to_delete` below `4`, or with `support_batch_delete = false`, the mount runs the required single-key checks,
 skips the batch probe before creating its scratch objects, and logs `Conditional batch delete probe skipped`
 with the reason at information level. Generation tokens also cause the batch probe to be skipped.

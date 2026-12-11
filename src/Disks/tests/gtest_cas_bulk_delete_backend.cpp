@@ -27,6 +27,7 @@ namespace ProfileEvents
 
 namespace DB::ErrorCodes
 {
+    extern const int CAS_DELETE_MARKER;
     extern const int NOT_IMPLEMENTED;
 }
 
@@ -160,6 +161,42 @@ TEST(CASConditionalBatchDeleteBackend, InstrumentedBackendForwardsMultiKeyCondit
     EXPECT_EQ(results, (std::vector<Removal>{Removal::Removed, Removal::Removed}));
     EXPECT_FALSE(op.head(first_key, Retry::once()).has_value());
     EXPECT_FALSE(op.head(second_key, Retry::once()).has_value());
+}
+
+/// A reply that deletes the requested keys and reports a delete marker on another key still counts those deletes.
+TEST(CASConditionalBatchDeleteBackend, InstrumentedBackendCountsTheDeletesOfAReplyWithAMarkerOnAnotherKey)
+{
+    class MarkerOnOtherKeyBackend final : public InMemoryBackend
+    {
+    public:
+        std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
+            const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
+        {
+            std::vector<RawBatchRemoveResult> answers = InMemoryBackend::removeManyIfTokensMatch(removals, access);
+            throw DeleteMarkerOnOtherKey(
+                DB::Exception(DB::ErrorCodes::CAS_DELETE_MARKER, "injected delete marker on 'foreign'"), std::move(answers));
+        }
+    };
+    auto inner = std::make_shared<MarkerOnOtherKeyBackend>();
+    inner->pinConditionalBatchDeleteSupport(true);
+    auto backend = std::make_shared<InstrumentedBackend>(inner, kLayout.poolPrefix());
+    CasRequests requests = openRequestsForTest(backend);
+    CasOperation op = requests.admit();
+    const Keys keys = seed(op);
+    std::vector<ConditionalRemove> removals;
+    for (const WriteOnceKey & key : keys.present)
+    {
+        const auto meta = op.head(key.str(), Retry::once());
+        ASSERT_TRUE(meta.has_value());
+        removals.push_back({key.str(), meta->etag});
+    }
+    const auto manifest_before = ProfileEvents::global_counters[ProfileEvents::CASManifestDelete];
+
+    expectThrowsCode(DB::ErrorCodes::CAS_DELETE_MARKER, [&] { op.removeManyByConditional(removals, Retry::once()); });
+
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASManifestDelete] - manifest_before, keys.present.size());
+    for (const WriteOnceKey & key : keys.present)
+        EXPECT_FALSE(op.head(key.str(), Retry::once()).has_value()) << key.str();
 }
 
 #if USE_AWS_S3

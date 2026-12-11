@@ -22,6 +22,7 @@
 #include <Common/ProfileEvents.h>
 #include <Common/ThreadPool.h>
 #include <Common/logger_useful.h>
+#include <base/defines.h>
 #include <base/scope_guard.h>
 
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasInMemoryBackend.h>
@@ -49,6 +50,7 @@ extern const int ABORTED;
 extern const int CANNOT_SCHEDULE_TASK;
 extern const int CAS_DELETE_MARKER;
 extern const int LIMIT_EXCEEDED;
+extern const int LOGICAL_ERROR;
 extern const int NETWORK_ERROR;
 extern const int NOT_IMPLEMENTED;
 }
@@ -1991,7 +1993,7 @@ TEST(CASGCBlobChunkSize, SlowOrFailedProbeKeepsTheSizeAndCapsProbesAtIt)
     }
 }
 
-TEST(CASGCBlobChunkSize, ChunkOfAnotherSizeChangesNothing)
+TEST(CASGCBlobChunkSize, LateChunkOfTheOldSizeChangesNothing)
 {
     BlobChunkSize size;
     probeOnce(size, kQuickMs);
@@ -2013,12 +2015,80 @@ TEST(CASGCBlobChunkSize, ChunkOfAnotherSizeChangesNothing)
     EXPECT_EQ(size.ceilingHold(), kBlobChunkCeilingHoldMin);
     EXPECT_EQ(size.lowerings(), 1u);
 
-    /// A short tail neither counts towards the quick run or the hold nor halves.
+    /// A quick short tail counts neither towards the quick run nor towards the hold.
     size.onAnswered(take(size, 10), 1000, kQuickMs, kTimeoutMs);
-    size.onAnswered(take(size, 10), 1000, kSlowMs, kTimeoutMs);
     EXPECT_EQ(size.ceilingHold(), kBlobChunkCeilingHoldMin);
     EXPECT_EQ(size.next(1000), 16u);
     EXPECT_EQ(size.lowerings(), 1u);
+}
+
+/// A chunk cut shorter than the size by the even split or by the end of the wave still says the store is too slow for
+/// its own key count: its bad answer lowers the size and the ceiling to half of it, never raises either.
+TEST(CASGCBlobChunkSize, BadAnswerOfAShortChunkLowersTheSizeToHalfOfIt)
+{
+    for (size_t keys = 1; keys < 64; ++keys)
+    {
+        SCOPED_TRACE(keys);
+        const size_t half = std::max<size_t>(1, keys / 2);
+        {
+            BlobChunkSize size;
+            ASSERT_NO_FATAL_FAILURE(growTo64(size));
+            const BlobChunkSize::Chunk chunk = take(size, keys);
+            ASSERT_EQ(chunk.keys, keys);
+            size.onAnswered(chunk, 1000, kSlowMs, kTimeoutMs);
+            EXPECT_EQ(size.next(1000), half);
+            EXPECT_EQ(size.ceiling(), half);
+        }
+        {
+            BlobChunkSize size;
+            ASSERT_NO_FATAL_FAILURE(growTo64(size));
+            EXPECT_EQ(size.onFailed(take(size, keys), 1000), half);
+            EXPECT_EQ(size.next(1000), std::min(half, kBlobChunkStartKeys));
+            EXPECT_EQ(size.ceiling(), half);
+        }
+        {
+            BlobChunkSize size;
+            ASSERT_NO_FATAL_FAILURE(growTo64(size));
+            size.onPartlyAnswered(take(size, keys), 1000);
+            EXPECT_EQ(size.next(1000), half);
+            EXPECT_EQ(size.ceiling(), half);
+        }
+    }
+
+    /// A short chunk taken before the last change still changes nothing.
+    BlobChunkSize size;
+    ASSERT_NO_FATAL_FAILURE(growTo64(size));
+    const BlobChunkSize::Chunk late = take(size, 10);
+    size.onAnswered(take(size), 1000, kSlowMs, kTimeoutMs);
+    ASSERT_EQ(size.next(1000), 32u);
+    size.onAnswered(late, 1000, kSlowMs, kTimeoutMs);
+    EXPECT_EQ(size.onFailed(late, 1000), 5u);
+    EXPECT_EQ(size.next(1000), 32u);
+    EXPECT_EQ(size.ceiling(), 32u);
+    EXPECT_EQ(size.lowerings(), 1u);
+}
+
+/// Quick is under a quarter of the attempt timeout and slow over half, also for a timeout below 4 ms.
+TEST(CASGCBlobChunkSize, AnswerClassesHoldForAttemptTimeoutsBelowFourMilliseconds)
+{
+    for (const uint64_t timeout_ms : {1u, 2u, 3u})
+    {
+        SCOPED_TRACE(timeout_ms);
+        BlobChunkSize size;
+        for (size_t i = 0; i < kBlobChunkQuickRun; ++i)
+            size.onAnswered(take(size), 1000, 0, timeout_ms);
+        EXPECT_TRUE(size.plan(1000, 1000).probe) << "an answer in 0 ms is quick";
+        if (timeout_ms > 1)
+        {
+            size.onAnswered(take(size), 1000, 1, timeout_ms);
+            EXPECT_FALSE(size.plan(1000, 1000).probe) << "1 ms is not under a quarter, so the run restarts";
+            EXPECT_EQ(size.next(1000), 16u) << "1 ms is not over half";
+        }
+        BlobChunkSize slow;
+        slow.onAnswered(take(slow), 1000, timeout_ms / 2 + 1, timeout_ms);
+        EXPECT_EQ(slow.next(1000), 8u);
+        EXPECT_EQ(slow.ceiling(), 8u);
+    }
 }
 
 TEST(CASGCBlobChunkSize, ChunkTakenBeforeTheSizeWentDownAndBackChangesNothing)
@@ -2069,6 +2139,18 @@ TEST(CASGCBlobChunkSize, SlowAnswerHalvesTheSizeAndSetsTheCeiling)
     size.onAnswered(take(size), 1000, kSlowMs, kTimeoutMs);
     EXPECT_EQ(size.next(1000), 8u);
     EXPECT_EQ(size.ceiling(), 8u);
+
+    /// At 64 keys a slow answer halves the size; only a failure of the whole request also caps it at 16.
+    BlobChunkSize slow;
+    ASSERT_NO_FATAL_FAILURE(growTo64(slow));
+    slow.onAnswered(take(slow), 1000, kSlowMs, kTimeoutMs);
+    EXPECT_EQ(slow.next(1000), 32u);
+    EXPECT_EQ(slow.ceiling(), 32u);
+    BlobChunkSize failed;
+    ASSERT_NO_FATAL_FAILURE(growTo64(failed));
+    EXPECT_EQ(failed.onFailed(take(failed), 1000), 32u);
+    EXPECT_EQ(failed.next(1000), kBlobChunkStartKeys);
+    EXPECT_EQ(failed.ceiling(), 32u);
 
     /// At one key the size cannot halve; the ceiling of one key holds again.
     BlobChunkSize one;
@@ -2679,11 +2761,13 @@ struct ChunkSizeFixture
     PoolPtr store;
     std::unique_ptr<Gc> gc;
 
-    explicit ChunkSizeFixture(uint64_t concurrency, uint64_t chunk_keys = kBulkDeleteMaxKeys, uint64_t attempt_timeout_ms = 0)
+    explicit ChunkSizeFixture(uint64_t concurrency, uint64_t chunk_keys = kBulkDeleteMaxKeys, uint64_t attempt_timeout_ms = 0,
+                              uint64_t gc_shards = 1)
     {
         backend->pinConditionalBatchDeleteSupport(true);
         PoolConfig config{.pool_prefix = "p", .server_root_id = "test"};
         config.gc_io_concurrency = concurrency;
+        config.gc_shards = gc_shards;
         config.gc_bulk_delete_chunk_keys = chunk_keys;
         config.skip_access_check = true;
         if (attempt_timeout_ms)
@@ -2960,9 +3044,12 @@ TEST(CASGCRedeleteConcurrency, SlowAnswerHalvesTheChunkSize)
     };
     auto rows = std::make_shared<PendingDeletesRows>();
     fixture.gc->setPhaseSink(recordPendingDeletes(rows));
+    ScopedLogCapture capture("CasGc", "warning");
     EXPECT_EQ(fixture.reclaim(set), repeated({{8, 16}, {3, 32}, {4, 16}, {1, 12}}));
     EXPECT_EQ(fixture.gc->conditionalDeleteKeysPerChunk(), 16u);
     EXPECT_EQ(rows->last("delete_blob_keys_ceiling"), 16u);
+    EXPECT_EQ(capture.count("the first: a request of 32 keys was answered after 501 ms; the ceiling is 16 keys"), 1u)
+        << capture.captured();
 }
 
 #if USE_AWS_S3
@@ -2988,10 +3075,14 @@ TEST(CASGCRedeleteConcurrency, PartlyAnsweredChunkResendsOnlyItsUnansweredKey)
     };
     auto rows = std::make_shared<PendingDeletesRows>();
     fixture.gc->setPhaseSink(recordPendingDeletes(rows));
+    ScopedLogCapture capture("CasGc", "warning");
 
     fixture.backend->takeRequests();
     EXPECT_EQ(fixture.reclaim(set), (std::vector<size_t>{kBlobChunkStartKeys, 1}));
     const auto requests = fixture.backend->takeRequests();
+    EXPECT_EQ(capture.count("the first: a request of 16 keys left 1 keys unanswered: "
+                            "Code: 499. DB::Exception: We encountered an internal error."), 1u)
+        << capture.captured();
 
     ASSERT_EQ(requests.size(), 2u);
     ASSERT_EQ(requests[0].size(), kBlobChunkStartKeys);
@@ -3196,6 +3287,52 @@ TEST(CASGCRedeleteConcurrency, SmallWaveIsSplitEvenlyAcrossTheWorkers)
     EXPECT_EQ(fixture.gc->conditionalDeleteKeysPerChunk(), size);
 }
 
+/// 96 keys over 48 workers go out as requests of two keys. Every request of two times out and every request of one is
+/// quick: the first timeout lowers the size to one key, so the next wave sends one-key requests from the start.
+TEST(CASGCRedeleteConcurrency, TimeoutsOfEvenlySplitRequestsLowerTheSizeForTheNextWave)
+{
+    constexpr size_t workers = 48;
+    ChunkSizeFixture fixture(workers);
+    uint64_t next_blob = 1;
+    const BlobSet first = publishNext(fixture, "o1", next_blob, 2 * workers);
+    const BlobSet second = publishNext(fixture, "o2", next_blob, 2 * workers);
+    ASSERT_NO_FATAL_FAILURE(fixture.settle());
+    fixture.backend->on_request = [](size_t keys)
+    {
+        if (keys == 2)
+            throw Poco::TimeoutException("lost conditional delete response");
+    };
+
+    const auto first_sizes = fixture.reclaim(first);
+    EXPECT_EQ(histogram(first_sizes).rbegin()->first, 2u);
+    EXPECT_EQ(fixture.gc->conditionalDeleteKeysPerChunk(), 1u);
+    EXPECT_EQ(fixture.reclaim(second), std::vector<size_t>(2 * workers, 1));
+}
+
+/// At 64 keys a wave of 1500 keys over 48 workers goes out as requests of 31 and 32 keys. Requests of 32 time out: the
+/// first timeout lowers the size to 16, and the next wave sends nothing larger.
+TEST(CASGCRedeleteConcurrency, TimeoutsOfRequestsShorterThanTheSizeLowerItForTheNextWave)
+{
+    constexpr size_t workers = 48;
+    ChunkSizeFixture fixture(workers, /*chunk_keys=*/64);
+    uint64_t next_blob = 1;
+    ASSERT_NO_FATAL_FAILURE(growManyWorkersTo(fixture, 64, next_blob));
+    ASSERT_EQ(fixture.gc->conditionalDeleteKeysPerChunk(), 64u);
+    const BlobSet first = publishNext(fixture, "o3", next_blob, 1500);
+    const BlobSet second = publishNext(fixture, "o4", next_blob, 1500);
+    ASSERT_NO_FATAL_FAILURE(fixture.settle());
+    fixture.backend->on_request = [](size_t keys)
+    {
+        if (keys == 32)
+            throw Poco::TimeoutException("lost conditional delete response");
+    };
+
+    const auto first_sizes = fixture.reclaim(first);
+    EXPECT_TRUE(std::ranges::find(first_sizes, 32u) != first_sizes.end());
+    EXPECT_EQ(fixture.gc->conditionalDeleteKeysPerChunk(), 16u);
+    EXPECT_EQ(histogram(fixture.reclaim(second)).rbegin()->first, 16u);
+}
+
 /// A probe of twice the size goes out only when the even share of a worker is larger than the current size.
 TEST(CASGCRedeleteConcurrency, NoProbeWhileTheEvenShareFitsTheCurrentSize)
 {
@@ -3258,6 +3395,27 @@ TEST(CASGCRedeleteConcurrency, BlobWaveTimeIsTheWallTimeOfItsRequests)
         EXPECT_TRUE(rows->lastRowHas("delete_blob_wave_microseconds"));
         EXPECT_EQ(rows->last("delete_blob_wave_microseconds"), 0u);
     }
+}
+
+/// With two shards the phase row reports the wave time of both.
+TEST(CASGCRedeleteConcurrency, BlobWaveTimeSumsTheShards)
+{
+    ChunkSizeFixture fixture(/*concurrency=*/1, kBulkDeleteMaxKeys, /*attempt_timeout_ms=*/0, /*gc_shards=*/2);
+    uint64_t next_blob = 1;
+    const BlobSet set = publishNext(fixture, "v2", next_blob, 40);
+    std::set<uint64_t> shards;
+    for (uint64_t b = set.first; b < set.first + set.count; ++b)
+        shards.insert(blobShard(BlobRef{BlobHashAlgo::CityHash128, BlobDigest::fromU128(numberedBlobHash(b))}, 2));
+    ASSERT_EQ(shards.size(), 2u) << "both shards have keys to delete";
+    ASSERT_NO_FATAL_FAILURE(fixture.settle());
+    constexpr uint64_t request_ms = 7;
+    fixture.backend->on_request = [&](size_t) { fixture.mono->fetch_add(request_ms); };
+    auto rows = std::make_shared<PendingDeletesRows>();
+    fixture.gc->setPhaseSink(recordPendingDeletes(rows));
+
+    const auto sizes = fixture.reclaim(set);
+    ASSERT_GE(sizes.size(), 2u);
+    EXPECT_EQ(rows->total("delete_blob_wave_microseconds"), sizes.size() * request_ms * 1000);
 }
 
 /// A refusal that every request gets, such as a bucket policy that denies deletes, does not stop the wave and logs one
@@ -3351,6 +3509,252 @@ TEST(CASGCRedeleteConcurrency, RequeuedKeysAreSentOnceMoreAndNoOtherKeyTwice)
     EXPECT_EQ(rows->total("deleted"), 1000u);
     EXPECT_EQ(rows->total("jobs_failed"), 0u);
 }
+
+/// 40 keys over 4 workers go out as 4 requests of 10. One of them times out after all 4 were taken: its 10 keys are split
+/// evenly over the next pass, at most 5 per request, and no other key is sent again.
+TEST(CASGCRedeleteConcurrency, RequeuedKeysAreSplitEvenlyOverTheNextPass)
+{
+    constexpr size_t workers = 4;
+    ChunkSizeFixture fixture(workers);
+    uint64_t next_blob = 1;
+    const BlobSet set = publishNext(fixture, "p2", next_blob, 40);
+    ASSERT_NO_FATAL_FAILURE(fixture.settle());
+    std::mutex mutex;
+    std::condition_variable arrived_changed;
+    size_t arrived = 0;
+    std::set<String> failed_keys;
+    fixture.backend->reply = [&](const std::vector<Backend::RawConditionalRemove> & removals, TransportAccess & access)
+    {
+        {
+            std::unique_lock lock(mutex);
+            const size_t index = arrived++;
+            arrived_changed.notify_all();
+            if (index < workers)
+            {
+                if (!arrived_changed.wait_for(lock, std::chrono::seconds(30), [&] { return arrived >= workers; }))
+                    ADD_FAILURE() << arrived << " of " << workers << " requests were ever in flight together";
+                if (index == 0)
+                {
+                    for (const auto & removal : removals)
+                        failed_keys.insert(removal.key);
+                    throw Poco::TimeoutException("lost conditional delete response");
+                }
+            }
+        }
+        return fixture.backend->InMemoryBackend::removeManyIfTokensMatch(removals, access);
+    };
+    auto rows = std::make_shared<PendingDeletesRows>();
+    fixture.gc->setPhaseSink(recordPendingDeletes(rows));
+    fixture.backend->takeRequests();
+
+    auto sizes = fixture.reclaim(set);
+    ASSERT_EQ(sizes.size(), 8u);
+    std::ranges::sort(sizes.begin() + workers, sizes.end());
+    EXPECT_EQ(sizes, (std::vector<size_t>{10, 10, 10, 10, 2, 2, 3, 3}));
+    ASSERT_EQ(failed_keys.size(), 10u);
+    std::map<String, size_t> sends;
+    for (const auto & request : fixture.backend->takeRequests())
+        for (const String & key : request)
+            ++sends[key];
+    EXPECT_EQ(sends.size(), 40u);
+    for (const auto & [key, count] : sends)
+        EXPECT_EQ(count, failed_keys.contains(key) ? 2u : 1u) << key;
+    EXPECT_EQ(rows->total("delete_blob_keys_resent"), 10u);
+    EXPECT_EQ(rows->total("deleted"), 40u);
+    EXPECT_EQ(rows->total("jobs_failed"), 0u);
+}
+
+/// A reply that reports a delete marker for one key and removes the other: the round fails with the marker, and the
+/// removed key is recorded as deleted, with its event, whichever key the reply names first.
+TEST(CASGCRedeleteConcurrency, DeleteMarkerKeepsTheOtherAnswersOfItsReply)
+{
+    for (const bool marker_first : {true, false})
+    {
+        SCOPED_TRACE(marker_first);
+        auto events = std::make_shared<BlobDeleteEvents>();
+        auto backend = std::make_shared<ChunkSizeRecordingBackend>();
+        backend->pinConditionalBatchDeleteSupport(true);
+        auto store = openPoolWithIoConcurrency(backend, 1, 1, 0, events->sink(), std::nullopt, 2);
+        Gc gc(store, kGc);
+        ASSERT_NO_FATAL_FAILURE(publishThenDrop(*backend, store, gc));
+        ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*backend, gc, store, kFaultedBlob));
+        backend->takeSizes();
+        String removed_key;
+        backend->reply = [&](const std::vector<Backend::RawConditionalRemove> & removals, TransportAccess & access)
+        {
+            std::vector<Backend::RawBatchRemoveResult> answer;
+            for (size_t i = 0; i < removals.size(); ++i)
+            {
+                if ((i == 0) == marker_first)
+                {
+                    answer.push_back(Backend::RawRemoval::DeleteMarker);
+                    continue;
+                }
+                removed_key = removals[i].key;
+                answer.push_back(backend->remove(removals[i].key, removals[i].expected_token, access));
+            }
+            return answer;
+        };
+
+        RoundReport progress;
+        DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::CAS_DELETE_MARKER, [&]
+        {
+            gc.runRegularRound({}, /*allow_steal*/ true, UniversePolicy::Authoritative, &progress);
+        });
+        EXPECT_EQ(backend->takeSizes(), (std::vector<size_t>{2})) << "the marker stops the wave";
+        EXPECT_EQ(progress.bodies_deleted, 1u);
+        EXPECT_EQ(events->take(), std::make_pair(std::map<String, String>{{removed_key, "deleted"}}, size_t{1}));
+    }
+}
+
+/// A delete marker stops the wave while a one-key request is in flight: that request's answer is recorded, and when it
+/// fails, it is not sent again although one-key requests retry.
+TEST(CASGCRedeleteConcurrency, OneKeyRequestIsNotResentAfterADeleteMarkerStopsTheWave)
+{
+    for (const bool fails_after_stop : {true, false})
+    {
+        SCOPED_TRACE(fails_after_stop);
+        std::mutex mutex;
+        std::condition_variable changed;
+        size_t arrivals = 0;
+        bool wave_stopped = false;
+        auto backend = std::make_shared<ChunkSizeRecordingBackend>();
+        backend->pinConditionalBatchDeleteSupport(true);
+        PoolConfig config{.pool_prefix = "p", .server_root_id = "test"};
+        config.gc_io_concurrency = 2;
+        config.gc_shards = 1;
+        /// One key per request, so every request retries under the standard policy.
+        config.gc_bulk_delete_chunk_keys = 1;
+        config.skip_access_check = true;
+        config.gc_blob_wave_stopped_hook_for_test = [&]
+        {
+            std::lock_guard lock(mutex);
+            wave_stopped = true;
+            changed.notify_all();
+        };
+        auto store = Pool::open(backend, std::move(config));
+        Gc gc(store, kGc);
+        ASSERT_NO_FATAL_FAILURE(publishThenDrop(*backend, store, gc));
+        ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*backend, gc, store, kFaultedBlob));
+        backend->takeRequests();
+        /// The first request answers with a marker once the second is in flight; the second ends after the stop.
+        backend->reply = [&](const std::vector<Backend::RawConditionalRemove> & removals, TransportAccess & access)
+            -> std::vector<Backend::RawBatchRemoveResult>
+        {
+            std::unique_lock lock(mutex);
+            const size_t arrival = arrivals++;
+            changed.notify_all();
+            if (arrival == 0)
+            {
+                if (!changed.wait_for(lock, std::chrono::seconds(30), [&] { return arrivals >= 2; }))
+                    ADD_FAILURE() << "the second request was never sent";
+                return {Backend::RawRemoval::DeleteMarker};
+            }
+            if (arrival == 1)
+            {
+                if (!changed.wait_for(lock, std::chrono::seconds(30), [&] { return wave_stopped; }))
+                    ADD_FAILURE() << "the delete marker did not stop the wave";
+                if (fails_after_stop)
+                    throw DB::Exception(DB::ErrorCodes::NETWORK_ERROR, "injected failure of a one-key request");
+            }
+            lock.unlock();
+            return backend->InMemoryBackend::removeManyIfTokensMatch(removals, access);
+        };
+
+        RoundReport progress;
+        DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::CAS_DELETE_MARKER, [&]
+        {
+            gc.runRegularRound({}, /*allow_steal*/ true, UniversePolicy::Authoritative, &progress);
+        });
+        const auto requests = backend->takeRequests();
+        ASSERT_EQ(requests.size(), 2u) << "no request is sent after the marker stopped the wave";
+        EXPECT_NE(requests[0], requests[1]);
+        EXPECT_EQ(progress.bodies_deleted, fails_after_stop ? 0u : 1u);
+    }
+}
+
+namespace
+{
+
+/// Two one-key requests are in flight. The one for the greater or the lesser key fails with `LOGICAL_ERROR` and stops
+/// the wave; the other fails transiently after the stop, so its retry is refused. Returns the code the round fails with
+/// and the number of requests sent.
+std::pair<int, size_t> runWaveStoppedByLogicalError(const bool logical_error_on_greater_key)
+{
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::vector<String> arrived_keys;
+    bool wave_stopped = false;
+    auto backend = std::make_shared<ChunkSizeRecordingBackend>();
+    backend->pinConditionalBatchDeleteSupport(true);
+    PoolConfig config{.pool_prefix = "p", .server_root_id = "test"};
+    config.gc_io_concurrency = 2;
+    config.gc_shards = 1;
+    config.gc_bulk_delete_chunk_keys = 1;
+    config.skip_access_check = true;
+    config.gc_blob_wave_stopped_hook_for_test = [&]
+    {
+        std::lock_guard lock(mutex);
+        wave_stopped = true;
+        changed.notify_all();
+    };
+    auto store = Pool::open(backend, std::move(config));
+    Gc gc(store, kGc);
+    publishThenDrop(*backend, store, gc);
+    driveUntilAllGraduated(*backend, gc, store, kFaultedBlob);
+    backend->takeRequests();
+    backend->reply = [&](const std::vector<Backend::RawConditionalRemove> & removals, TransportAccess &)
+        -> std::vector<Backend::RawBatchRemoveResult>
+    {
+        std::unique_lock lock(mutex);
+        const String key = removals.front().key;
+        arrived_keys.push_back(key);
+        changed.notify_all();
+        if (!changed.wait_for(lock, std::chrono::seconds(30), [&] { return arrived_keys.size() >= 2; }))
+            ADD_FAILURE() << "the second request was never sent";
+        const String & other = arrived_keys[0] == key ? arrived_keys[1] : arrived_keys[0];
+        if ((key > other) == logical_error_on_greater_key)
+            throw DB::Exception(DB::ErrorCodes::LOGICAL_ERROR, "injected internal failure of a one-key request");
+        if (!changed.wait_for(lock, std::chrono::seconds(30), [&] { return wave_stopped; }))
+            ADD_FAILURE() << "the internal failure did not stop the wave";
+        throw DB::Exception(DB::ErrorCodes::NETWORK_ERROR, "injected failure of a one-key request");
+    };
+
+    int code = 0;
+    try
+    {
+        gc.runRegularRound({}, /*allow_steal*/ true, UniversePolicy::Authoritative);
+        ADD_FAILURE() << "the round did not fail";
+    }
+    catch (const DB::Exception & e)
+    {
+        code = e.code();
+    }
+    backend->reply = {};
+    return {code, backend->takeRequests().size()};
+}
+
+}
+
+#ifndef DEBUG_OR_SANITIZER_BUILD
+/// The retry refused after the stop does not hide the `LOGICAL_ERROR` that stopped the wave. One of the two variants puts
+/// that error on the later fold row.
+TEST(CASGCRedeleteConcurrency, RefusedRetryAfterTheStopDoesNotHideTheLogicalError)
+{
+    for (const bool logical_error_on_greater_key : {true, false})
+    {
+        SCOPED_TRACE(logical_error_on_greater_key);
+        const auto [code, requests] = runWaveStoppedByLogicalError(logical_error_on_greater_key);
+        EXPECT_EQ(code, DB::ErrorCodes::LOGICAL_ERROR);
+        EXPECT_EQ(requests, 2u) << "no request is sent after the stop";
+    }
+}
+#else
+TEST(CASGCRedeleteConcurrencyDeathTest, LogicalErrorOfAOneKeyRequestAborts)
+{
+    CAS_EXPECT_DEATH({ (void)runWaveStoppedByLogicalError(true); }, "");
+}
+#endif
 
 #if USE_AWS_S3
 namespace

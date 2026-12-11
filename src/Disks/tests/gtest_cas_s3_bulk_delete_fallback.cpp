@@ -819,7 +819,7 @@ struct ConditionalDeleteAttempt
 
 std::vector<DB::Cas::Removal> runConditionalDelete(
     const std::vector<ConditionalDeleteAttempt> & attempts, const DB::Cas::Retry & policy = DB::Cas::Retry::standard(),
-    DB::Cas::ConditionalDeleteAttemptStats * stats = nullptr)
+    DB::Cas::ConditionalDeleteAttemptStats * stats = nullptr, std::vector<std::optional<DB::Cas::Removal>> * answered = nullptr)
 {
     using namespace DB::Cas;
     (void)contextForTest();
@@ -907,7 +907,7 @@ std::vector<DB::Cas::Removal> runConditionalDelete(
     std::vector<ConditionalRemove> removals;
     for (const auto & key : input)
         removals.push_back({key, op.head(key, Retry::once()).value().etag});
-    return op.removeManyByConditional(removals, policy, stats);
+    return op.removeManyByConditional(removals, policy, stats, answered);
 }
 
 /// Retry::once: the S3_ERROR is retryable, so the standard policy would exhaust the script.
@@ -997,6 +997,42 @@ TEST(CASS3ConditionalBatchDelete, DeleteMarkerInAnIncompleteResponseIsReportedWi
         {
             runConditionalDelete({{{"first", "second"}, entries}}, DB::Cas::Retry::standard());
         });
+    }
+}
+
+/// A marker on a key the request did not name still proves a versioned bucket: it stops the caller instead of a resend.
+TEST(CASS3ConditionalBatchDelete, DeleteMarkerOnAKeyNotRequestedIsReportedWithoutResend)
+{
+    const std::string answered = "<Deleted><Key>first</Key></Deleted><Deleted><Key>second</Key></Deleted>";
+    const std::string foreign_marker = "<Deleted><Key>foreign</Key><DeleteMarker>true</DeleteMarker></Deleted>";
+    for (const auto & entries : {answered + foreign_marker, foreign_marker + answered})
+    {
+        SCOPED_TRACE(entries);
+        /// One scripted reply, so a resend would fail the script.
+        DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::CAS_DELETE_MARKER, "'foreign'", [&]
+        {
+            runConditionalDelete({{{"first", "second"}, entries}}, DB::Cas::Retry::standard());
+        });
+    }
+}
+
+/// The store applied the answers that come with a marker on a key the request did not name, so they are recorded.
+TEST(CASS3ConditionalBatchDelete, DeleteMarkerOnAKeyNotRequestedKeepsTheAnswersOfTheRequestedKeys)
+{
+    using DB::Cas::Removal;
+    const std::string answers = "<Deleted><Key>first</Key></Deleted>"
+        "<Error><Key>second</Key><Code>NoSuchKey</Code><Message>gone</Message></Error>"
+        "<Error><Key>third</Key><Code>PreconditionFailed</Code><Message>stale</Message></Error>";
+    const std::string foreign_marker = "<Deleted><Key>foreign</Key><DeleteMarker>true</DeleteMarker></Deleted>";
+    for (const auto & entries : {answers + foreign_marker, foreign_marker + answers})
+    {
+        SCOPED_TRACE(entries);
+        std::vector<std::optional<Removal>> answered;
+        DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::CAS_DELETE_MARKER, "'foreign'", [&]
+        {
+            runConditionalDelete({{{"first", "second", "third"}, entries}}, DB::Cas::Retry::standard(), nullptr, &answered);
+        });
+        EXPECT_EQ(answered, (std::vector<std::optional<Removal>>{Removal::Removed, Removal::Gone, Removal::Mismatch}));
     }
 }
 

@@ -179,7 +179,8 @@ TEST(CASProbe, SkipsConditionalBatchDeleteForGenerationTokens)
 
     EXPECT_FALSE(runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true).conditional_batch_delete_supported);
     EXPECT_EQ(backend.batch_attempts, 0u);
-    EXPECT_EQ(capture.count("generation tokens require single-key deletes"), 1u);
+    EXPECT_EQ(capture.count("Conditional batch delete probe skipped for 'p/.cas_probe': generation tokens require single-key deletes"),
+              1u) << capture.captured();
     EXPECT_TRUE(op.list("p/.cas_probe", "", 10, Retry::once()).keys.empty());
 }
 

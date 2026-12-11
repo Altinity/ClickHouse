@@ -265,6 +265,18 @@ public:
     /// version instead. Distinct from `Removed` because reclaiming the storage is the point.
     enum class RawRemoval : uint8_t { Removed, Gone, Mismatch, DeleteMarker };
     using RawBatchRemoveResult = std::expected<RawRemoval, std::exception_ptr>;
+    /// Thrown by `removeManyIfTokensMatch` when the reply reports a delete marker on a key the request did not name.
+    /// `answers` are the results of the requested keys, as the call would have returned them.
+    class DeleteMarkerOnOtherKey : public Exception
+    {
+    public:
+        DeleteMarkerOnOtherKey(const Exception & marker, std::vector<RawBatchRemoveResult> answers_)
+            : Exception(marker), answers(std::move(answers_))
+        {
+        }
+
+        std::vector<RawBatchRemoveResult> answers;
+    };
     struct RawConditionalRemove
     {
         String key;

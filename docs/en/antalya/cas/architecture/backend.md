@@ -94,13 +94,15 @@ capability probe below, not merely a slower-verified third case.
 
 ## Exact-token delete, per provider {#exact-token-delete}
 
-`deleteExact(key, token)` is realized as a conditional `DELETE` naming the token as a precondition:
+`CasOperation::remove` sends a conditional `DELETE` naming the token as a precondition:
 an `If-Match`-style delete on `AWS` (`ETag`), a generation-match delete on `GCS`. A precondition
 failure is reported as a token mismatch, never as
 an exception; the object is left untouched. The result also says whether
 the backend created a delete marker instead of actually removing the object, which the capability
 probe rejects: a bucket with versioning enabled would let `CAS` "delete" a blob without freeing any
-storage, and GC would silently stop reclaiming.
+storage, and GC would silently stop reclaiming. A `404` without a body carries no `NoSuchKey` and does not
+prove the key is absent: the one-key delete retries it, and when the retries run out the row fails and the
+next round tries again.
 
 ## The capability probe {#capability-probe}
 
@@ -108,7 +110,8 @@ The probe runs a throwaway-key battery when a writable
 disk starts, described in full on the [bucket requirements](/antalya/cas/bucket-requirements) page. It is
 fail-closed: any check that does not pass throws, usually `NOT_IMPLEMENTED`, naming the specific failure (a store's own refusal keeps the store's error code), and
 the mount refuses to become writable. The one tolerated exception is a versioning probe that cannot
-answer at all, described in the first bullet below. Two further gates run as the battery's opening steps, and one
+answer at all, described in the first bullet below. The conditional batch delete check is optional: it
+fails the mount only on a delete marker, and any other failure leaves GC on one-key deletes. Two further gates run as the battery's opening steps, and one
 sits genuinely alongside it. The distinction matters: because the versioning check runs *inside* the
 battery, skipping the battery used to skip it too, which is exactly why the third gate exists.
 

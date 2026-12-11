@@ -303,7 +303,8 @@ the storage limit is lower. The size is kept per GC instance, and every worker o
 - **Bad answer.** The store answered after more than `T / 2`, returned a retryable error for some keys, or failed the
   whole request with a retryable error: a timeout, a lost connection, a 5xx such as `SlowDown` or `ServiceUnavailable`,
   HTTP 429, an incomplete reply, or a reply with an error for every key. An answer between `T / 4` and `T / 2` only
-  restarts the count of quick answers.
+  restarts the count of quick answers. A final failure, which includes every failure of a one-key request, is not a
+  bad answer: it changes neither the size nor the ceiling and does not restart the count.
 - **Even split.** A shard runs `min(cas_gc_io_concurrency, rows)` workers. Each pass of one request per worker splits
   the keys not yet sent evenly: a request carries at most `ceil(keys left / requests left in the pass)` keys. So a
   shard with fewer keys than one request of the current size per worker sends one smaller request per worker.
@@ -312,8 +313,9 @@ the storage limit is lower. The size is kept per GC instance, and every worker o
   one probe is in flight at a time, only when the keys waiting next fill it, and only when a worker's even share is
   larger than the current size. A quick probe makes its size the current size. A bad probe keeps the size and makes
   it the ceiling.
-- **Bad answer at the current size.** The size halves, at least 1. After a failure of the whole request it is also at
-  most 16. The ceiling becomes half the request's keys, at least 1.
+- **Bad answer of a request that is not a probe.** The size and the ceiling become half the request's keys, at least 1.
+  After a failure of the whole request the size is also at most 16. A request shorter than the current size, cut by
+  the even split or at the end of the keys, counts too, and neither value goes up.
 - **Keys sent again.** When the whole request fails, its keys go back to the queue and are sent in requests of at
   most half its size, or of the current size for a probe. When the store answered some keys, they are recorded and
   only the others go back to the queue.
@@ -322,8 +324,8 @@ the storage limit is lower. The size is kept per GC instance, and every worker o
   times longer, up to 4096. A hold that ends doubles the ceiling, halves the next length, down to 256, and starts a
   hold of that length. The ceiling goes away when it reaches `cas_gc_bulk_delete_chunk_keys` or the storage limit.
   Below the ceiling, probes climb back to it without waiting for the hold.
-- **Request sent before the last size or ceiling change, or of another size than the current one**, answered or
-  failed, changes neither the size nor the ceiling.
+- **Request sent before the last size or ceiling change**, answered or failed, changes neither the size nor the
+  ceiling. A quick answer counts only for a request of the current size.
 - **One key per request.** When the limit is one key, no answer changes the size or the ceiling.
 
 A request of two or more keys is sent once. A request of one key retries as other requests do. A failure that a resend
