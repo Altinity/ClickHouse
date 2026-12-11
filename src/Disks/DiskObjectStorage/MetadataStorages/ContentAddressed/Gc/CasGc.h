@@ -13,9 +13,11 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasRefProtocol.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include <Common/Logger.h>
+#include <algorithm>
 #include <atomic>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -407,6 +409,83 @@ struct TxnApplyLedger
     }
 };
 
+/// Keys per conditional blob-delete request of a new `Gc`, and the most a whole-request failure leaves.
+inline constexpr size_t kBlobChunkStartKeys = 16;
+/// Quick chunks in a row of the current size before one probe of a larger size.
+inline constexpr size_t kBlobChunkQuickRun = 8;
+/// Quick chunks a ceiling holds before it doubles. Each bad answer makes the next hold four times longer, each hold
+/// that ends makes it half as long, within these bounds.
+inline constexpr size_t kBlobChunkCeilingHoldMin = 256;
+inline constexpr size_t kBlobChunkCeilingHoldMax = 4096;
+
+/// Keys per conditional blob-delete request, learned from the requests sent before. A larger size is tried by one
+/// probe chunk of twice the size while every other chunk keeps the current size; only the probe can grow the size.
+/// A bad answer (slower than half the attempt timeout, a retryable per-key error, or a retryable failure of the whole
+/// request) halves the size and sets a ceiling no probe may pass until enough quick chunks went by. Only a chunk taken
+/// with no size or ceiling change since says anything: a late answer of an older chunk is ignored even when the size
+/// came back to its key count. Not thread-safe.
+class BlobChunkSize
+{
+public:
+    struct Chunk
+    {
+        size_t keys = 0;
+        bool probe = false;
+        /// The number of size and ceiling changes before the chunk was taken.
+        uint64_t changes_at_take = 0;
+    };
+
+    /// Keys of a chunk of the current size, in [1, `limit`].
+    size_t next(size_t limit) const { return std::clamp<size_t>(keys, 1, std::max<size_t>(limit, 1)); }
+    bool probing() const { return probe_in_flight; }
+    /// The largest size a probe may reach, 0 when there is none.
+    size_t ceiling() const { return ceiling_keys; }
+    /// Quick chunks of the current size still needed before the ceiling doubles.
+    size_t ceilingHold() const { return ceiling_hold; }
+    /// Bad answers that set the ceiling.
+    uint64_t lowerings() const { return ceiling_lowerings; }
+
+    /// The chunk to take when `available` keys can go into one request and a worker's even share of the wave is
+    /// `share` keys: a probe of twice the current size, capped by `limit` and the ceiling, when that is larger than
+    /// the current size, `kBlobChunkQuickRun` quick chunks came in a row, no probe is in flight, `share` exceeds the
+    /// current size and `available` holds the probe; otherwise up to `min(next(limit), share)`. Changes nothing;
+    /// `start` records the chunk.
+    Chunk plan(size_t available, size_t limit, size_t share = std::numeric_limits<size_t>::max()) const;
+    void start(const Chunk & chunk);
+
+    /// The store answered every key after `elapsed_ms`. Under a quarter of `attempt_timeout_ms` is quick: a quick probe
+    /// makes its size current, a quick chunk of the current size counts towards the quick run and the ceiling hold.
+    /// Over half is a bad answer.
+    void onAnswered(const Chunk & chunk, size_t limit, uint64_t elapsed_ms, uint64_t attempt_timeout_ms);
+    /// The whole request failed in the store or the transport: a bad answer, after which the size is at most
+    /// `kBlobChunkStartKeys`. Returns the most keys a request may carry when the chunk's keys are sent again.
+    size_t onFailed(const Chunk & chunk, size_t limit);
+    /// The store answered some keys and returned a retryable error for the others: a bad answer.
+    void onPartlyAnswered(const Chunk & chunk, size_t limit);
+    /// The chunk ended without telling anything about the size: a final failure, or its worker failed.
+    void onAbandoned(const Chunk & chunk);
+
+private:
+    size_t keys = kBlobChunkStartKeys;
+    size_t quick_run = 0;
+    bool probe_in_flight = false;
+    uint64_t changes = 0;
+    size_t ceiling_keys = 0;
+    size_t ceiling_hold = 0;
+    size_t ceiling_hold_next = kBlobChunkCeilingHoldMin;
+    uint64_t ceiling_lowerings = 0;
+
+    /// Whether `chunk` was taken at the current size and neither the size nor the ceiling changed since.
+    bool isCurrent(const Chunk & chunk, size_t limit) const;
+    void setKeys(size_t new_keys);
+    /// A bad answer of a current chunk. A bad probe keeps the size and caps probes at it; any other chunk halves the
+    /// size, to at most `kBlobChunkStartKeys` after a whole-request failure, and caps probes at half the chunk.
+    void onBadAnswer(const Chunk & chunk, size_t limit, bool whole_request_failed);
+    void setCeiling(size_t new_ceiling);
+    /// A quick chunk of the current size.
+    void countQuickChunk(size_t limit);
+};
+
 /// Leader-paced regular GC: one pass per round — heartbeat
 /// ack floor -> fold (two-cursor merge) -> pre-CAS deletes of previously-published pending
 /// entries -> single `gc/state` CAS -> post-CAS cleanup/trim, over the root-local part-manifest model. The lease is work deduplication only —
@@ -547,7 +626,11 @@ public:
     /// Keys per GC write-once delete request: `gc_bulk_delete_chunk_keys` capped by the storage's batch
     /// limit, clamped to [1, `kBulkDeleteMaxKeys`] because an empty request would never advance.
     size_t bulkDeleteChunkKeys() const;
+    /// Keys of the next conditional blob-delete request: the size this `Gc` learned from its earlier requests, capped by
+    /// `gc_bulk_delete_chunk_keys` and the storage limit, at least 1.
     size_t conditionalDeleteKeysPerChunk() const;
+    /// The largest conditional blob-delete request a probe may try after a bad answer, 0 when there is no limit.
+    size_t conditionalDeleteKeysCeiling() const;
 
     /// Deletes intent keys in requests of `bulkDeleteChunkKeys` keys, one by one on a store without batch
     /// delete. An absent key is success; a refused or unanswered request throws naming a key of its chunk.
@@ -865,9 +948,11 @@ private:
 
     struct IoJobsResult
     {
-        bool on_pool = false;
+        /// Jobs enqueued on the pool.
         size_t scheduled = 0;
-        std::vector<std::exception_ptr> scheduled_job_errors;
+        bool ran_inline = false;
+        /// What a job threw, the pool's first, the calling thread's last.
+        std::vector<std::exception_ptr> job_errors;
         std::optional<IndexedException> job_schedule_error;
     };
 
@@ -893,24 +978,30 @@ private:
         RoundReport & report;
         std::map<uint64_t, OutcomeLog> & outcomes;
         std::map<uint64_t, OutcomeTally> & outcome_tallies;
-        uint64_t & delete_chunk_jobs_scheduled;
-        uint64_t & pooled_delete_chunk_jobs_failed;
+        uint64_t & delete_jobs_scheduled;
         uint64_t & delete_chunk_jobs_failed;
         uint64_t & delete_chunk_job_schedule_failures;
         uint64_t & delete_chunks;
         ConditionalDeleteAttemptStats & delete_attempt_stats;
         size_t & delete_blob_keys_per_chunk;
+        uint64_t & delete_blob_wave_microseconds;
     };
 
-    IoJobsResult runRedeleteIoJobs(
-        ThreadPool & pool,
-        size_t concurrency,
-        size_t job_count,
-        CasOperation & op,
-        const std::function<void(size_t, CasOperation &)> & job);
+    /// Runs `job` `workers` times at once: `workers - 1` times on `pool`, enqueued first, then on the calling thread
+    /// with `op`. Returns after every enqueued job finished. A refused enqueue ends the enqueueing; when nothing was
+    /// enqueued, the calling thread does not run `job` either.
+    IoJobsResult runRedeleteIoJobs(ThreadPool & pool, size_t workers, CasOperation & op, const std::function<void(CasOperation &)> & job);
 
     void applyRedeleteOutcome(RedeleteRoundContext & ctx, const RetiredEntry & entry, const Layout & layout, Removal removal);
 
+    /// `gc_bulk_delete_chunk_keys` capped by the storage's conditional batch limit, in [1, `kBulkDeleteMaxKeys`].
+    size_t conditionalDeleteKeyLimit() const;
+
+    /// Deletes the bodies of `entries` with up to `concurrency` workers sharing one queue, then applies the answered
+    /// rows in `entries` order. Keys a multi-key request left unanswered after a store or transport failure go back to
+    /// the queue. Any other failure is final for its rows; only a delete marker, `LOGICAL_ERROR`, a stop and a lost
+    /// admission stop new requests. The rows not deleted count as failed and the first failure is rethrown, a delete
+    /// marker before any other.
     void redeleteBlobs(
         RedeleteRoundContext & ctx,
         const std::vector<BodyDelete> & entries,
@@ -1203,6 +1294,10 @@ private:
     /// constructor body has validated `store`.
     std::unique_ptr<ThreadPool> io_pool;
     std::optional<size_t> io_pool_refuse_at_for_test;
+
+    /// Guards `blob_chunk_size` and the queue of the running `redeleteBlobs` call; never held across a request.
+    mutable std::mutex blob_chunk_mutex;
+    BlobChunkSize blob_chunk_size;
 
     /// Probe B1's two numbers for the round: the ref-log POSITIONS the sealed coverage declares covered
     /// (counted arithmetically over each namespace's cut -- not by listed ids, which under arithmetic

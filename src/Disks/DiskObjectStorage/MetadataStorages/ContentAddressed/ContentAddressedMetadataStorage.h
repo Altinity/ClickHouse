@@ -685,7 +685,6 @@ private:
     const uint64_t gc_io_concurrency;
     /// Maximum keys per GC delete request, shared by conditional and write-once deletes.
     const uint64_t gc_bulk_delete_chunk_keys;
-    const uint64_t gc_blob_delete_max_keys_in_flight;
     /// The budget for one HTTP attempt of a writable Native mount's control-plane requests; feeds
     /// `Cas::PoolConfig::cas_request_budget.attempt_timeout_ms` and the backend's own
     /// `attemptTimeoutMs()`.

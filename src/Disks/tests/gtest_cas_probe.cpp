@@ -191,8 +191,8 @@ TEST(CASProbe, SingleKeyStorageLimitSkipsOnlyTheBatchProbe)
     EXPECT_EQ(pool->poolBackendPtr()->conditionalBatchDeleteKeyLimit(), 1u);
     EXPECT_EQ(backend->deleteCountForKeysContaining("p/_probe/"), 2u); /// The stale-token and matching-token single-key deletes.
     EXPECT_EQ(backend->ioCountForKeysContaining("/batch-"), 0u);
-    EXPECT_EQ(capture.count(": storage delete chunk size is 1\n"), 1u);
-    EXPECT_EQ(capture.prioritiesOf("storage delete chunk size is 1"), std::vector{Poco::Message::PRIO_INFORMATION});
+    EXPECT_EQ(capture.count(": the storage cannot delete 4 keys in one request\n"), 1u);
+    EXPECT_EQ(capture.prioritiesOf("the storage cannot delete 4 keys in one request"), std::vector{Poco::Message::PRIO_INFORMATION});
 }
 
 TEST(CASProbe, RejectsConditionalBatchSuccessWithoutDeletion)
@@ -289,6 +289,23 @@ TEST(CASProbe, ConditionalBatchTimeoutDisablesBatchingAfterOneAttemptAndCleansUp
     EXPECT_EQ(backend->batch_attempts, 1u);
     EXPECT_EQ(capture.count("Conditional batch delete disabled for 'p/.cas_probe'"), 1u);
     EXPECT_TRUE(op.list("p/.cas_probe", "", 10, Retry::once()).keys.empty());
+}
+
+TEST(CASProbe, RefusedSetupWriteOfTheBatchProbeDisablesBatchingAndCleansUp)
+{
+    for (const char * name : {"batch-first", "batch-second", "batch-third"})
+    {
+        SCOPED_TRACE(name);
+        DB::Cas::tests::ScopedLogCapture capture("CasProbe", "warning");
+        InMemoryBackend backend;
+        backend.refuseNextWrite(String("p/.cas_probe/") + name);
+        auto requests = makeRequests(backend);
+        auto op = requests.admit();
+
+        EXPECT_FALSE(runCapabilityProbe(op, "p/.cas_probe", /*probe_conditional_batch_delete=*/true).conditional_batch_delete_supported);
+        EXPECT_EQ(capture.count("Conditional batch delete disabled for 'p/.cas_probe'"), 1u);
+        EXPECT_TRUE(op.list("p/.cas_probe", "", 10, Retry::once()).keys.empty());
+    }
 }
 
 TEST(CASProbe, ConditionalBatchDeleteMarkerStillFailsTheMount)

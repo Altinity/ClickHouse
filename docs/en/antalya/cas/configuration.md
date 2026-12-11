@@ -278,8 +278,7 @@ counters are unaffected, except for a shard whose log an earlier attempt of the 
 | `cas_orphan_manifest_sweep_interval_sec` | `3600` | `UInt64` | Wait after a completed orphan-manifest traversal. See [clock-skew handling](#orphan-manifest-sweep-schedule). `0` means no wait |
 | `cas_manifest_sweep_list_budget_keys` | `1000` | `UInt64` | Orphan-manifest sweep `LIST` budget per permitted round; `0` pauses the traversal without losing its cursor |
 | `cas_manifest_sweep_delete_budget_keys` | `100` | `UInt64` | Orphan-manifest sweep candidate budget per page; `0` lists without nominating deletions |
-| `cas_gc_bulk_delete_chunk_keys` | `1000` | `1`–`1000` | Maximum keys per conditional blob-delete chunk or per ordinary batch of deletion intents, owner-removed manifests, covered ref logs and snapshots, or dead ref logs and snapshots. Each uses the storage limit for that operation. S3 uses one key per conditional blob delete unless the writable mount's probe verified per-key `ETag` conditions |
-| `cas_gc_blob_delete_max_keys_in_flight` | `1500` rounded down to a multiple of `cas_gc_io_concurrency` | `cas_gc_io_concurrency`–`1500` inclusive | Total keys one GC can have in concurrent conditional blob-delete requests. GC divides the budget by the configured number of I/O threads, rounding down. The per-request and storage limits also apply. With the default 16 threads the budget is 1488, allowing up to 93 keys per request. An explicit budget may be any integer in range. |
+| `cas_gc_bulk_delete_chunk_keys` | `1000` | `1`–`1000` | Upper limit of keys per conditional blob-delete request, and maximum keys per ordinary batch of deletion intents, owner-removed manifests, covered ref logs and snapshots, or dead ref logs and snapshots. Each uses the storage limit for that operation. Conditional blob-delete requests start at 16 keys, or this limit if it is lower, and change size as requests answer; see [blob-delete request size](#gc-blob-delete-request-size). S3 uses one key per conditional blob delete unless the writable mount's probe verified per-key `ETag` conditions |
 | `cas_gc_round_intent_create_budget` | `0` | `0` = unbounded | Deletion-intent creates per round, summed over every GC shard and counted when a create is sent. The creates of a round run concurrently, at most `cas_gc_io_concurrency` at a time. A blob over the cap stays a `candidate` and its intent is created in a later round. When a round sends the whole cap, the next round resumes after the last key that was sent, so a key whose create cannot be confirmed does not starve the keys behind it: with `B` as the cap and `N` candidates, every candidate gets a create within `ceil(N / B) + 1` rounds that commit. The resume position is kept in memory: a new GC leader starts from the first key |
 | `cas_intent_sweep_list_budget_keys` | `999` | `1` to `999` | Keys of `blob-intents/` one GC round lists to find intents that have no GC row, in one `LIST` response. A value outside the range is refused at startup |
 | `cas_gc_round_redelete_budget` | `0` | `0` = unbounded | Untouched `pending` rows whose body `HEAD` one GC round sends, summed over every GC shard; this bounds the round's body deletes. A touched `pending` row that moves to `standing` also takes a slot. A row keeps its slot when it is carried after the `HEAD`. When a round uses the whole cap, the next round resumes after the last row that took a slot, so a row carried in every round does not starve the rows behind it; a round whose destructive work is suppressed keeps the position. The resume position is kept in memory: a new GC leader starts from the first row |
@@ -290,10 +289,58 @@ counters are unaffected, except for a shard whose log an earlier attempt of the 
 | `cas_gc_round_handoff_prefix_wholesale_budget` | `0` | `0` = unbounded | Post-`CAS` hand-off generation-prefix reclaim cap per round, reserved separately so pruning cannot starve the one-shot hand-off. At the cap the rest of the prefix is never revisited; only `cas-fsck` reclaims it. Leave it at `0` |
 | `cas_gc_round_outcome_entry_budget` | `0` | `0` = unbounded | `GcOutcomes` entry cap across the re-delete/spared audit log per round. At `0` the audit log of one shard is still limited: rows are dropped once a conservative estimate of its size reaches 128 MiB per round, so the written log is smaller (about 52 MiB with 34-character S3 ETags and a 128-bit hash). Deletes are unaffected |
 
-GC checks the S3 disk's `objects_chunk_size_to_delete` limit again before sending each
-conditional blob-delete chunk. If the limit falls below the number of keys in a prepared
-chunk, GC fails the round with `LIMIT_EXCEEDED` before sending that chunk. The next round
-sizes its chunks using the new limit.
+GC reads the S3 disk's `objects_chunk_size_to_delete` limit when it starts the blob deletes of a shard.
+If the limit falls below the number of keys in a prepared chunk before GC sends it, the request fails
+with `LIMIT_EXCEEDED` and the round fails. The next round uses the new limit.
+
+### Blob-delete request size {#gc-blob-delete-request-size}
+
+GC sends conditional blob deletes in requests of 16 keys at first, or fewer when `cas_gc_bulk_delete_chunk_keys` or
+the storage limit is lower. The size is kept per GC instance, and every worker of the shard uses it. `T` is
+`cas_attempt_timeout_ms`.
+
+- **Quick answer.** The store answered every key within `T / 4`.
+- **Bad answer.** The store answered after more than `T / 2`, returned a retryable error for some keys, or failed the
+  whole request with a retryable error: a timeout, a lost connection, a 5xx such as `SlowDown` or `ServiceUnavailable`,
+  HTTP 429, an incomplete reply, or a reply with an error for every key. An answer between `T / 4` and `T / 2` only
+  restarts the count of quick answers.
+- **Even split.** A shard runs `min(cas_gc_io_concurrency, rows)` workers. Each pass of one request per worker splits
+  the keys not yet sent evenly: a request carries at most `ceil(keys left / requests left in the pass)` keys. So a
+  shard with fewer keys than one request of the current size per worker sends one smaller request per worker.
+- **Probe.** After 8 quick answers in a row at the current size, one worker sends one request of twice the size, up
+  to `cas_gc_bulk_delete_chunk_keys`, the storage limit and the ceiling. The other workers keep the current size. Only
+  one probe is in flight at a time, only when the keys waiting next fill it, and only when a worker's even share is
+  larger than the current size. A quick probe makes its size the current size. A bad probe keeps the size and makes
+  it the ceiling.
+- **Bad answer at the current size.** The size halves, at least 1. After a failure of the whole request it is also at
+  most 16. The ceiling becomes half the request's keys, at least 1.
+- **Keys sent again.** When the whole request fails, its keys go back to the queue and are sent in requests of at
+  most half its size, or of the current size for a probe. When the store answered some keys, they are recorded and
+  only the others go back to the queue.
+- **Ceiling.** No probe goes above it. Each quick answer at the current size counts down a hold. GC keeps the length
+  of the next hold, 256 quick answers at first. A bad answer starts a hold of that length and makes the next one four
+  times longer, up to 4096. A hold that ends doubles the ceiling, halves the next length, down to 256, and starts a
+  hold of that length. The ceiling goes away when it reaches `cas_gc_bulk_delete_chunk_keys` or the storage limit.
+  Below the ceiling, probes climb back to it without waiting for the hold.
+- **Request sent before the last size or ceiling change, or of another size than the current one**, answered or
+  failed, changes neither the size nor the ceiling.
+- **One key per request.** When the limit is one key, no answer changes the size or the ceiling.
+
+A request of two or more keys is sent once. A request of one key retries as other requests do. A failure that a resend
+cannot fix is final for the keys it left unanswered: a failed one-key request, a refusal such as `AccessDenied`, a
+credential error, `LIMIT_EXCEEDED`, or a local error. The other keys are still sent. A delete marker, a stop of the
+round, a refused admission and an internal error (`LOGICAL_ERROR`) end the shard's deletes: GC sends no new request.
+Either way GC counts every row not deleted as failed and fails the round after the other requests end.
+
+If the IO pool refuses to start a worker, the workers already started send every key, and the round still fails.
+
+A new GC instance starts again at 16 keys, with no ceiling; both are kept between rounds. The
+`delete_blob_keys_per_chunk` and `delete_blob_keys_ceiling` phase metrics show the size and the ceiling at the end of
+the `pending_deletes` phase. `delete_blob_throttle_answers` counts the attempts answered with `SlowDown`,
+`ServiceUnavailable` (HTTP 503), HTTP 429 or `Throttling`. `delete_blob_wave_microseconds` is the wall time of the
+blob deletes. GC logs each size change and each end of a hold at debug level. Per shard, it logs one warning with the
+number of requests whose unanswered keys went back to the queue, one warning when bad answers lowered the ceiling,
+naming the first, and one warning for the requests that failed for good, naming the first.
 
 ### Orphan-manifest sweep schedule {#orphan-manifest-sweep-schedule}
 

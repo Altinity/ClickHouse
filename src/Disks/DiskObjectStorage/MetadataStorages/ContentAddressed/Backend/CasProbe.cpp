@@ -131,16 +131,16 @@ bool probeConditionalBatchDelete(CasOperation & op, const String & probe_prefix,
         removeIfPresent(op, second_matching_key);
     });
 
-    const Etag first_matching_token = requireProbeCommit(
-        op.create(first_matching_key, "probe-batch-first", Retry::standard()), "create", first_matching_key);
-    const Etag stale_token = requireProbeCommit(
-        op.create(replaced_key, "probe-batch-second-v1", Retry::standard()), "create", replaced_key);
-    const String replacement_bytes = "probe-batch-second-v2";
-    requireProbeCommit(op.replace(replaced_key, replacement_bytes, stale_token, Retry::standard()), "replace", replaced_key);
-    const Etag second_matching_token = requireProbeCommit(
-        op.create(second_matching_key, "probe-batch-third", Retry::standard()), "create", second_matching_key);
     try
     {
+        const Etag first_matching_token = requireProbeCommit(
+            op.create(first_matching_key, "probe-batch-first", Retry::standard()), "create", first_matching_key);
+        const Etag stale_token = requireProbeCommit(
+            op.create(replaced_key, "probe-batch-second-v1", Retry::standard()), "create", replaced_key);
+        const String replacement_bytes = "probe-batch-second-v2";
+        requireProbeCommit(op.replace(replaced_key, replacement_bytes, stale_token, Retry::standard()), "replace", replaced_key);
+        const Etag second_matching_token = requireProbeCommit(
+            op.create(second_matching_key, "probe-batch-third", Retry::standard()), "create", second_matching_key);
         const auto removals = op.removeManyByConditional(
             {{first_matching_key, first_matching_token}, {replaced_key, stale_token},
              {second_matching_key, second_matching_token}, absent_key},
@@ -335,7 +335,9 @@ CapabilityProbeResult runCapabilityProbe(CasOperation & op, const String & probe
         if (probe_conditional_batch_delete)
             result.conditional_batch_delete_supported = probeConditionalBatchDelete(op, probe_prefix, {key, t2});
         else
-            LOG_INFO(getLogger("CasProbe"), "Conditional batch delete probe skipped for '{}': storage delete chunk size is 1", probe_prefix);
+            LOG_INFO(getLogger("CasProbe"),
+                "Conditional batch delete probe skipped for '{}': the storage cannot delete {} keys in one request",
+                probe_prefix, kConditionalBatchProbeKeys);
     }
     catch (...)
     {

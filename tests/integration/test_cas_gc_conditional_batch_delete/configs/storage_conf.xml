@@ -16,8 +16,8 @@
                 <cas_gc_shards>1</cas_gc_shards>
                 <!-- Run delete jobs on the round thread so their requests appear in phase ProfileEvents. -->
                 <cas_gc_io_concurrency>1</cas_gc_io_concurrency>
-                <cas_gc_bulk_delete_chunk_keys>4</cas_gc_bulk_delete_chunk_keys>
-                <cas_gc_blob_delete_max_keys_in_flight>2</cas_gc_blob_delete_max_keys_in_flight>
+                <!-- Above the blob request start size of 16 keys, so intent requests can carry more keys than blob requests. -->
+                <cas_gc_bulk_delete_chunk_keys>32</cas_gc_bulk_delete_chunk_keys>
             </disk_cas_gc_conditional_batch>
             <disk_cas_gc_conditional_singleton>
                 <type>object_storage</type>

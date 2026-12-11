@@ -39,8 +39,9 @@
 #include <Common/MultiVersion.h>
 #include <Common/Macros.h>
 
-#include <algorithm>
 #include <Common/ElapsedTimeProfileEventIncrement.h>
+
+#include <algorithm>
 
 #include <aws/core/client/CoreErrors.h>
 #include <aws/s3/model/Tag.h>
@@ -677,6 +678,8 @@ struct ConditionalDeleteResponseEntry
 {
     const S3::Model::DeletedObject * deleted = nullptr;
     const S3::Model::Error * error = nullptr;
+    /// Set by any `Deleted` entry of the key, a repeated one included.
+    bool delete_marker = false;
 };
 
 using ConditionalDeleteResponseEntriesByKey = std::unordered_map<std::string_view, ConditionalDeleteResponseEntry>;
@@ -754,6 +757,7 @@ std::vector<ConditionalBatchRemoveResult> parseConditionalDeleteResponse(
 {
     size_t repeated_entries = 0;
     size_t entries_for_keys_not_requested = 0;
+    bool any_delete_marker = false;
     const auto entry_for = [&](const String & key) -> ConditionalDeleteResponseEntry *
     {
         const auto it = response_entries_by_key.find(key);
@@ -762,24 +766,43 @@ std::vector<ConditionalBatchRemoveResult> parseConditionalDeleteResponse(
             ++entries_for_keys_not_requested;
             return nullptr;
         }
-        if (it->second.deleted || it->second.error)
+        return &it->second;
+    };
+    /// Returns the entry only for the first answer of its key; later ones are counted as repeated.
+    const auto first_answer_of = [&](ConditionalDeleteResponseEntry * entry) -> ConditionalDeleteResponseEntry *
+    {
+        if (!entry)
+            return nullptr;
+        if (entry->deleted || entry->error)
         {
             ++repeated_entries;
             return nullptr;
         }
-        return &it->second;
+        return entry;
     };
 
     for (const auto & deleted : reply.GetDeleted())
-        if (auto * entry = entry_for(deleted.GetKey()))
-            entry->deleted = &deleted;
+    {
+        auto * entry = entry_for(deleted.GetKey());
+        if (entry)
+        {
+            entry->delete_marker |= deleted.GetDeleteMarker();
+            any_delete_marker |= deleted.GetDeleteMarker();
+        }
+        if (auto * first = first_answer_of(entry))
+            first->deleted = &deleted;
+    }
     for (const auto & error : reply.GetErrors())
-        if (auto * entry = entry_for(error.GetKey()))
-            entry->error = &error;
+        if (auto * first = first_answer_of(entry_for(error.GetKey())))
+            first->error = &error;
 
     const size_t keys_without_answer = std::ranges::count_if(
         response_entries_by_key, [](const auto & item) { return !item.second.deleted && !item.second.error; });
-    if (repeated_entries || entries_for_keys_not_requested || keys_without_answer)
+    const bool malformed_reply = repeated_entries || entries_for_keys_not_requested || keys_without_answer;
+    std::exception_ptr malformed_error;
+    /// A malformed reply that reports a delete marker is not thrown: the marker must reach the caller,
+    /// and a resend would be answered as absent for the marked key.
+    if (malformed_reply)
     {
         /// A cut or garbled reply is a failed request, not corrupt stored data.
         Exception malformed(ErrorCodes::S3_ERROR,
@@ -788,8 +811,12 @@ std::vector<ConditionalBatchRemoveResult> parseConditionalDeleteResponse(
             "{} entries for keys not requested",
             response_entries_by_key.size(), reply.GetDeleted().size(), reply.GetErrors().size(), keys_without_answer,
             repeated_entries, entries_for_keys_not_requested);
-        batch.logFailure(elapsed_per_key, static_cast<Int32>(Aws::S3::S3Errors::UNKNOWN), malformed.message());
-        throw malformed;
+        if (!any_delete_marker)
+        {
+            batch.logFailure(elapsed_per_key, static_cast<Int32>(Aws::S3::S3Errors::UNKNOWN), malformed.message());
+            throw malformed;
+        }
+        malformed_error = std::make_exception_ptr(malformed);
     }
 
     /// Emit per-key events only after the entire reply has passed validation.
@@ -802,7 +829,12 @@ std::vector<ConditionalBatchRemoveResult> parseConditionalDeleteResponse(
         if (entry.deleted)
         {
             batch.logObject(object.object, elapsed_per_key, 0, "");
-            results.emplace_back(ConditionalRemoveResult{ConditionalRemoveOutcome::Removed, entry.deleted->GetDeleteMarker()});
+            results.emplace_back(ConditionalRemoveResult{ConditionalRemoveOutcome::Removed, entry.delete_marker});
+        }
+        else if (!entry.error)
+        {
+            batch.logObject(object.object, elapsed_per_key, static_cast<Int32>(Aws::S3::S3Errors::UNKNOWN), "no answer for this key");
+            results.emplace_back(std::unexpected(malformed_error));
         }
         else
         {
@@ -829,7 +861,8 @@ std::vector<ConditionalBatchRemoveResult> S3ObjectStorage::removeObjectsIfTokens
     ConditionalDeleteResponseEntriesByKey response_entries_by_key;
     auto s3_request = makeConditionalDeleteRequest(batch, request.attempt_number, response_entries_by_key);
 
-    /// The caller reissues a failed request itself, so the one attempt must not run under the shorter first-attempt timeouts.
+    /// A resent multi-key conditional delete may already have run on the store, so a slow but healthy first attempt
+    /// must not hit the short first-attempt connect and send timeouts of the adaptive profile.
     const auto send = [&]
     {
         const auto used_client = request.profile == ObjectStorageRetryProfile::SingleAttempt

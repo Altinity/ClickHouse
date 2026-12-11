@@ -35,15 +35,15 @@ A writable S3 mount also probes conditional batch deletion. It sends one `Delete
 with four scratch keys and an individual `ETag` for each. The probe checks the per-key results
 for two matches, a stale `ETag` and an absent key, then verifies that both matching objects
 disappeared and the replacement survived. If the store rejects the entire `DeleteObjects` request,
-only the S3 error `NotImplemented` lets the mount proceed with a one-key limit. The probe also
+the mount proceeds with a one-key limit. The probe also
 disables batching if a scratch key has a valid but unexpected outcome or if reading the scratch
 objects shows that the store applied the conditions incorrectly.
 `CasProbe` logs `Conditional batch delete disabled` and the reason at warning level.
 
-Other request-level errors follow the CAS request policy. For example, `InvalidRequest`, `InvalidArgument`
-and `MalformedXML` fail the writable mount immediately. A persistent `AccessDenied`, a response
-that omits a requested key, or a timeout that exhausts the retry budget also prevents the pool
-from opening.
+The probe sends one attempt and never fails the mount. Any other failure, such as `InvalidRequest`,
+`InvalidArgument`, `MalformedXML`, `AccessDenied`, a timeout, a response that omits a requested key, or a
+failed write or read of its scratch keys, gives one warning and leaves batching off. The exception is a
+delete marker, which fails the mount with `CAS_DELETE_MARKER`.
 
 GC uses conditional `DeleteObject` for each blob
 when this capability is unavailable or the probe is skipped. For a missing key, the store must
@@ -52,7 +52,7 @@ return `NoSuchKey` for GC to record `Gone`. A `404` without an S3 error code tri
 GC can still use ordinary `DeleteObjects` requests to clean up `blob-intents/` on stores that support them.
 Look for `Conditional batch delete probe passed` in the server log to confirm that the probe
 succeeded.
-With `objects_chunk_size_to_delete = 1`, the mount runs the required single-key checks,
+With `objects_chunk_size_to_delete` below `4`, or with `support_batch_delete = false`, the mount runs the required single-key checks,
 skips the batch probe before creating its scratch objects, and logs `Conditional batch delete probe skipped`
 with the reason at information level. Generation tokens also cause the batch probe to be skipped.
 With `skip_access_check`,

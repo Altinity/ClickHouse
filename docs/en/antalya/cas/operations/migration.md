@@ -363,9 +363,9 @@ Dashboards and scripts that read these names need a look.
 |---|---|
 | `CASGCRetiredGraduated` | Kept, with the same value as its new name `CASGCRetiredIntentConfirmed`: rows committed `pending` after an intent was created or found and confirmed for a condemned blob |
 | `CASGCRetiredRedeleted` | Kept, with the same value as its new name `CASGCRetiredBodyDeleted`: exact-token deletes of blob bodies of `pending` rows, answered |
-| `CASGCRetiredRedeleteFailed` | Kept with the same value as `CASGCRetiredBodyDeleteFailed`. Counts one per pending row whose `HEAD` failed, one per row in a failed body-delete chunk, and one per refused enqueue. The round fails before commit. |
+| `CASGCRetiredRedeleteFailed` | Kept with the same value as `CASGCRetiredBodyDeleteFailed`. Counts one per pending row whose `HEAD` failed, one per row a failed body-delete request left unanswered, and one per row not sent after a failure or a refused enqueue. The round fails before commit. |
 | `system.cas_gc_log` `entries_graduated`, `entries_redeleted`, `entries_redelete_failed` | Renamed to `entries_intent_confirmed`, `entries_bodies_deleted`, `entries_body_delete_failed`. The old names stay as `ALIAS` columns of the table, so queries keep working; `SELECT *` does not return them |
-| `pending_deletes` phase metrics `jobs_scheduled`, `jobs_failed` | Both now count body-delete jobs submitted to the I/O pool. A failed job increments `jobs_failed` once regardless of the number of keys in the chunk. A shard with a single chunk executes it inline even when `cas_gc_io_concurrency > 1`, so its failure does not increment `jobs_failed`. |
+| `pending_deletes` phase metrics `jobs_scheduled`, `jobs_failed` | `jobs_scheduled` counts body-delete workers enqueued on the I/O pool; one more worker runs on the round thread, so a shard that needs one worker enqueues none. `jobs_failed` counts the rows failed body-delete requests left unanswered and the rows not sent after a failure or a refused enqueue |
 | `SYSTEM CAS GC RUN` output, the same three columns | Renamed as above. The old names stay as extra columns after `pending_retired`, with the same values |
 | `phase_metrics` keys `graduated`, `redeleted`, `redelete_pending`, `graduation_due` | Renamed to `intents_confirmed` (on `fold_reduce` and `pending_deletes`), `bodies_deleted` (on `pending_deletes`), `body_deletes_decided` (on `fold_reduce`), `row_decision_due` (on `defer_decision`) |
 | `CASGCCondemnMarkerUnconfirmedCarry`, `CASGCMetaWriteAnomaly`, `CASGCMetaOps`, `CASMetaPut`, `CASMetaCompareSwap`, `CASMetaDelete`, `CASMetaCreateClean`, `CASMetaAbsentRepublish`, `CASMetaResurrectClean` | Removed: nothing writes or reads a marker |
@@ -378,10 +378,10 @@ Dashboards and scripts that read these names need a look.
 | `nominations_waiting` in the `fold_reduce` phase metrics | New: nominated intents left for a later fold |
 | `read_ahead_blobs` in the `fold_reduce` phase metrics | New: blobs the fold holds to read the `HEAD`s of `pending` and `standing` rows ahead |
 
-If an alert uses `phase_metrics['jobs_failed'] > 0` to detect failed body-delete chunks,
-use `phase_metrics['delete_chunk_jobs_failed'] > 0` on `pending_deletes` phase rows to cover both
-inline and pooled execution. Enqueue refusals appear in `phase_metrics['delete_chunk_job_schedule_failures']`.
-For a round-level alert covering failed blob `HEAD` requests, failed delete chunks and enqueue refusals,
+To detect failed body-delete requests, use `phase_metrics['delete_chunk_jobs_failed'] > 0` on
+`pending_deletes` phase rows. Enqueue refusals appear in
+`phase_metrics['delete_chunk_job_schedule_failures']`.
+For a round-level alert covering failed blob `HEAD` requests, failed delete requests and enqueue refusals,
 use `entries_body_delete_failed > 0` on `Finish` rows.
 
 A server logs a warning at start when `cas_gc_meta_pool_size` or `cas_gc_round_graduation_budget` is set, whatever

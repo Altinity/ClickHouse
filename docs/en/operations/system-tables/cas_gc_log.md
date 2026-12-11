@@ -48,7 +48,7 @@ specified (it is enabled by default in the shipped `config.xml`).
 - `entries_condemned` ([UInt64](/sql-reference/data-types/int-uint)) — Retired entries newly condemned this round (retired-cursor pipeline stage 1).
 - `entries_intent_confirmed` ([UInt64](/sql-reference/data-types/int-uint)) — Rows committed `pending` this round: blobs whose deletion intent this round created or found and confirmed. A later round whose cut shows in-degree `0` deletes the body.
 - `entries_bodies_deleted` ([UInt64](/sql-reference/data-types/int-uint)) — Exact-token blob body deletes answered this round.
-- `entries_body_delete_failed` ([UInt64](/sql-reference/data-types/int-uint)) — Counts each pending row with a failed `HEAD`, every row in a failed body-delete chunk, and one per refused enqueue. Some blobs in a failed chunk may already have been deleted. A failure leaves the round uncommitted.
+- `entries_body_delete_failed` ([UInt64](/sql-reference/data-types/int-uint)) — Counts each pending row with a failed `HEAD`, every row of a failed conditional blob-delete request, and every row not sent because a failure ended the shard's deletes or the pool refused every worker. Some blobs of a failed request may already have been deleted. A failure leaves the round uncommitted.
 - `fence_outs` ([UInt64](/sql-reference/data-types/int-uint)) — Expired mounts fenced out by this round's heartbeat floor.
 - `anomalies` ([UInt64](/sql-reference/data-types/int-uint)) — Fold clamps surfaced (and survived) this round. A steady non-zero value warrants a look at the round log details.
 - `duration_ms` ([UInt64](/sql-reference/data-types/int-uint)) — The round wall-clock duration (on a `Finish` row).
@@ -158,20 +158,22 @@ The `pending_deletes` phase reports body work separately from intent cleanup.
 | `phase_metrics` key | Unit |
 |---|---|
 | `bodies_deleted` | Blob keys whose conditional delete answered `Removed`, `Gone` or `Mismatch`. `deleted` counts the `Deleted` outcomes. |
-| `delete_chunks` | Logical body-delete chunks executed inline or submitted to the I/O pool, including those that fail. A retry belongs to the same chunk. |
+| `delete_chunks` | Conditional blob-delete requests GC sent in this phase, including those that failed and those whose unanswered keys went back to the queue. A retry of a one-key request belongs to the same request. |
 | `delete_blob_attempts_no_response` | Conditional blob delete attempts that returned the AWS SDK error `NETWORK_CONNECTION`, including connection refusal and the last failed attempt. An S3 `RequestTimeout` response contributes zero. |
-| `delete_blob_keys_resent` | Keys passed to the backend on retries of the same conditional blob delete. Each repeat counts the keys in that attempt. Retrying three unresolved keys twice contributes six. |
-| `delete_blob_keys_per_chunk` | Effective limit used when GC last divided a nonempty shard's blob keys into chunks during this phase. A short final chunk or a smaller retry retains this value. Zero when GC planned no blob deletes. |
-| `jobs_scheduled`, `delete_chunk_jobs_scheduled` | Body-delete chunks successfully enqueued on the I/O pool. Both are zero for inline execution, including a shard with a single chunk. |
-| `jobs_failed` | Body-delete chunks enqueued on the I/O pool whose worker finished with an exception. A partially deleted chunk counts once. |
-| `delete_chunk_jobs_failed` | One per chunk that finishes with an exception, including inline execution. |
-| `delete_chunk_job_schedule_failures` | One per refusal to enqueue a chunk. |
+| `delete_blob_keys_resent` | Keys sent again: every key a failed request put back to the queue, counted when it is sent again, plus the keys of each retry of a one-key request. |
+| `delete_blob_keys_per_chunk` | Keys of a conditional blob-delete request of the current size at the end of the phase; see [blob-delete request size](/antalya/cas/configuration#gc-blob-delete-request-size). Zero when GC planned no blob deletes. |
+| `delete_blob_keys_ceiling` | The largest conditional blob-delete request a probe may try, at the end of the phase. A slow or failed answer of a probe or of a request of the current size sets it; it doubles after each hold of quick answers; see [blob-delete request size](/antalya/cas/configuration#gc-blob-delete-request-size). Zero when there is no ceiling. |
+| `delete_blob_throttle_answers` | Conditional blob delete attempts the store answered with `SlowDown`, `ServiceUnavailable` (HTTP 503), HTTP 429 or `Throttling`, for the whole request or for at least one key. |
+| `delete_blob_wave_microseconds` | Wall time of the conditional blob deletes, summed over the shards: from the start of a shard's workers to the end of its last one. Measured with millisecond resolution. Zero when GC planned no blob deletes. |
+| `jobs_scheduled` | Blob-delete workers enqueued on the I/O pool. One more worker runs on the round thread, so a shard that needs one worker enqueues none. |
+| `jobs_failed` | Rows whose body delete failed in this phase: the rows a request that failed for good left unanswered, and the rows not sent because a delete marker, an internal error, a stop or a refused admission ended the shard's deletes, a worker failed, or the pool refused every worker. A request that got no reply counts all its rows, even those the store deleted. |
+| `delete_chunk_jobs_failed` | One per request that failed for good. A request whose unanswered keys went back to the queue does not count. |
+| `delete_chunk_job_schedule_failures` | One per refusal to enqueue a worker. |
 | `intents_deleted` | Intent keys removed by the separate write-once deletes. |
 
 The scheduling and failure counters are recorded even when the phase throws. For the failure rate
-among jobs submitted to the pool, divide `jobs_failed` by `jobs_scheduled` when the latter is
-nonzero. For all executed chunks, including inline deletes, use `delete_chunk_jobs_failed` and
-`delete_chunks`. Neither rate includes a refusal to enqueue a job.
+among sent requests, divide `delete_chunk_jobs_failed` by `delete_chunks`.
+A request whose keys went back to the queue counts in `delete_chunks` only; a refusal to enqueue a worker counts in neither.
 
 Two caveats when reading these rows:
 

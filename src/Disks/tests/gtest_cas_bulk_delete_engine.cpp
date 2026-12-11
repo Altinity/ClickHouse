@@ -270,6 +270,49 @@ TEST(CASConditionalBatchDeleteEngine, LostResponseRetriesOnlyTheOutstandingPair)
     EXPECT_EQ(replacement->bytes, "replacement");
 }
 
+TEST(CASConditionalBatchDeleteEngine, OneAttemptHandsBackWhatItsReplySettled)
+{
+    class PartialReplyBackend final : public InMemoryBackend
+    {
+    public:
+        bool lose_response = false;
+
+        std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
+            const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
+        {
+            if (lose_response)
+                throw Poco::TimeoutException("lost conditional delete response");
+            std::vector<RawBatchRemoveResult> reply;
+            for (const RawConditionalRemove & removal : removals)
+            {
+                if (removal.key == "retry")
+                    reply.push_back(std::unexpected(std::make_exception_ptr(Poco::TimeoutException("retry key"))));
+                else
+                    reply.push_back(remove(removal.key, removal.expected_token, access));
+            }
+            return reply;
+        }
+    };
+
+    auto backend = std::make_shared<PartialReplyBackend>();
+    backend->pinConditionalBatchDeleteSupport(true);
+    auto requests = openRequestsForTest(backend);
+    auto op = requests.admit();
+    std::vector<ConditionalRemove> input;
+    for (const String key : {"removed", "retry", "replaced", "gone"})
+        input.push_back({key, std::get<Committed>(op.create(key, "old", Retry::once())).etag});
+    ASSERT_TRUE(std::holds_alternative<Committed>(op.replace("replaced", "new", input[2].expected_token, Retry::once())));
+    ASSERT_EQ(op.remove("gone", input[3].expected_token, Retry::once()), Removal::Removed);
+
+    std::vector<std::optional<Removal>> answered;
+    EXPECT_THROW(op.removeManyByConditional(input, Retry::once(), nullptr, &answered), Poco::TimeoutException);
+    EXPECT_EQ(answered, (std::vector<std::optional<Removal>>{Removal::Removed, std::nullopt, Removal::Mismatch, Removal::Gone}));
+
+    backend->lose_response = true;
+    EXPECT_THROW(op.removeManyByConditional({input[1]}, Retry::once(), nullptr, &answered), Poco::TimeoutException);
+    EXPECT_EQ(answered, (std::vector<std::optional<Removal>>{std::nullopt})) << "a lost response settles nothing";
+}
+
 #if USE_AWS_S3
 TEST(CASConditionalBatchDeleteEngine, LostReplyAfterPartialSuccessCountsOnlyRetriedKeys)
 {
@@ -312,6 +355,81 @@ TEST(CASConditionalBatchDeleteEngine, LostReplyAfterPartialSuccessCountsOnlyRetr
     EXPECT_THROW(op.removeManyByConditional(removals, Retry::once(), &terminal), DB::S3Exception);
     EXPECT_EQ(terminal.attempts_no_response, 1u);
     EXPECT_EQ(terminal.keys_resent, 0u);
+}
+#endif
+
+#if USE_AWS_S3
+/// Each code and name `isStoreThrottling` accepts counts as a throttle answer, once per attempt, for the whole request
+/// or for some of its keys; a timeout and an `InternalError` do not.
+TEST(CASConditionalBatchDeleteEngine, CountsAttemptsTheStoreThrottled)
+{
+    class FailingBackend final : public InMemoryBackend
+    {
+    public:
+        std::exception_ptr request_error;
+        /// Answers the first two keys with this error.
+        std::exception_ptr key_error;
+
+        std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
+            const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
+        {
+            if (request_error)
+                std::rethrow_exception(request_error);
+            std::vector<RawBatchRemoveResult> reply;
+            for (const RawConditionalRemove & removal : removals)
+            {
+                if (reply.size() < 2)
+                    reply.push_back(std::unexpected(key_error));
+                else
+                    reply.push_back(remove(removal.key, removal.expected_token, access));
+            }
+            return reply;
+        }
+    };
+    struct Case
+    {
+        const char * name;
+        std::exception_ptr error;
+        uint64_t throttle_answers;
+        bool timeout = false;
+    };
+    const auto s3_error = [](Aws::S3::S3Errors code, const String & name)
+    {
+        return std::make_exception_ptr(DB::S3Exception("refused", code, name));
+    };
+    const Case cases[] = {
+        {"SLOW_DOWN", std::make_exception_ptr(DB::S3Exception(Aws::S3::S3Errors::SLOW_DOWN, "Please reduce your request rate.")), 1},
+        {"SERVICE_UNAVAILABLE", std::make_exception_ptr(DB::S3Exception("503", Aws::S3::S3Errors::SERVICE_UNAVAILABLE)), 1},
+        {"THROTTLING", s3_error(Aws::S3::S3Errors::THROTTLING, ""), 1},
+        {"SlowDown", s3_error(Aws::S3::S3Errors::UNKNOWN, "SlowDown"), 1},
+        {"ServiceUnavailable", s3_error(Aws::S3::S3Errors::UNKNOWN, "ServiceUnavailable"), 1},
+        {"TooManyRequests", s3_error(Aws::S3::S3Errors::UNKNOWN, "TooManyRequests"), 1},
+        {"Throttling", s3_error(Aws::S3::S3Errors::UNKNOWN, "Throttling"), 1},
+        {"InternalError", std::make_exception_ptr(DB::S3Exception("500", Aws::S3::S3Errors::INTERNAL_FAILURE, "InternalError")), 0},
+        {"timeout", std::make_exception_ptr(Poco::TimeoutException("lost conditional delete response")), 0, /*timeout=*/true},
+    };
+    for (const Case & c : cases)
+    {
+        for (const bool per_key : {false, true})
+        {
+            SCOPED_TRACE(fmt::format("{}, {}", c.name, per_key ? "one key" : "whole request"));
+            auto backend = std::make_shared<FailingBackend>();
+            backend->pinConditionalBatchDeleteSupport(true);
+            auto requests = openRequestsForTest(backend);
+            auto op = requests.admit();
+            std::vector<ConditionalRemove> input;
+            for (const String key : {"a", "b", "c"})
+                input.push_back({key, std::get<Committed>(op.create(key, "v", Retry::once())).etag});
+            (per_key ? backend->key_error : backend->request_error) = c.error;
+
+            ConditionalDeleteAttemptStats stats;
+            if (c.timeout)
+                EXPECT_THROW(op.removeManyByConditional(input, Retry::once(), &stats), Poco::TimeoutException);
+            else
+                EXPECT_THROW(op.removeManyByConditional(input, Retry::once(), &stats), DB::S3Exception);
+            EXPECT_EQ(stats.throttle_answers, c.throttle_answers) << "one per attempt, not one per key";
+        }
+    }
 }
 #endif
 

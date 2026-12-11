@@ -85,6 +85,11 @@ inline bool isMalformedStoredRecordError(const Exception & e)
 }
 /// An exception the store or the transport raised, as opposed to a local fault.
 bool isStoreAnswer(const std::exception & e);
+/// A store or transport failure a resend may cure: not a local fault, a refusal, a credential failure or an
+/// authoritative absence.
+bool isTransientStoreFault(const std::exception & e);
+/// The store refused the request for its rate: `SlowDown`, `ServiceUnavailable` (HTTP 503), HTTP 429 or `Throttling`.
+bool isStoreThrottling(const std::exception & e);
 /// `VERB key: refused|transport code message`; `code` is the store's error name when it sent one.
 String describeRequestFailure(std::string_view verb, const String & key, const std::exception & e);
 
@@ -333,6 +338,8 @@ struct ConditionalDeleteAttemptStats
 {
     uint64_t attempts_no_response = 0;
     uint64_t keys_resent = 0;
+    /// Attempts the store throttled, for the whole request or for at least one key.
+    uint64_t throttle_answers = 0;
 };
 
 /// One admitted operation: the unit a policy, a fence generation and a liveness predicate apply to.
@@ -407,8 +414,11 @@ public:
     /// success. Throws when the policy is exhausted. More keys than the cap is a caller bug: the
     /// consumer chunks, so that every chunk that succeeded is recorded before a later one can fail.
     void removeManyWriteOnce(const std::vector<WriteOnceKey> & keys, const Retry & policy);
+    /// `answered`, when given, gets one entry per key of `removals`: the outcome a reply gave that key, or nullopt. It is
+    /// filled on a throw too, so a caller that sent one attempt keeps what the reply settled.
     std::vector<Removal> removeManyByConditional(
-        const std::vector<ConditionalRemove> & removals, const Retry & policy, ConditionalDeleteAttemptStats * stats = nullptr);
+        const std::vector<ConditionalRemove> & removals, const Retry & policy, ConditionalDeleteAttemptStats * stats = nullptr,
+        std::vector<std::optional<Removal>> * answered = nullptr);
     /// The one primitive that reports failure as a value, so the policy reissues on the OUTCOME:
     /// `Indeterminate` is retried, the four authoritative outcomes return at once, and an
     /// `Indeterminate` that outlives the bound is returned rather than thrown. A lost fence or a spent
@@ -435,7 +445,7 @@ private:
     enum class ConditionalDeletePurpose { Remove, Probe };
     std::vector<Removal> removeManyByConditional(
         const std::vector<ConditionalRemove> & removals, const Retry & policy, ConditionalDeletePurpose purpose,
-        ConditionalDeleteAttemptStats * stats);
+        ConditionalDeleteAttemptStats * stats, std::vector<std::optional<Removal>> * answered = nullptr);
     std::vector<Backend::RawConditionalRemove> prepareRawRemovals(const std::vector<ConditionalRemove> & removals) const;
 
     friend class CasRequests;

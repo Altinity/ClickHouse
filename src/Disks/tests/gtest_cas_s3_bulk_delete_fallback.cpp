@@ -959,16 +959,14 @@ TEST(CASS3ConditionalBatchDelete, IncompleteResponseIsRetriedLikeATransportFailu
     EXPECT_EQ(stats.keys_resent, 2u);
 }
 
-/// The caller reissues a failed request itself, so the batch request must use the single-attempt clone
-/// with adaptive timeouts off, and nothing else. The scripted reply is slower than 200 ms, the adaptive
-/// first-byte figure of a POST; it is a behaviour guard (one request, success) and does not distinguish
-/// the two clones.
-TEST(CASS3ConditionalBatchDelete, SlowFirstByteIsSentOnceThroughTheClientWithoutAdaptiveTimeouts)
+/// A resent multi-key conditional delete may already have run on the store, so the single batch request must
+/// go through the single-attempt clone with adaptive timeouts off. Pins which client sends the batch; it does
+/// not exercise a timeout.
+TEST(CASS3ConditionalBatchDelete, SingleAttemptBatchIsSentOnceThroughTheClientWithoutAdaptiveTimeouts)
 {
     (void)contextForTest();
     ScriptedS3Server server([](const Poco::Net::HTTPServerRequest &, Poco::Net::HTTPServerResponse & response)
     {
-        std::this_thread::sleep_for(std::chrono::milliseconds(400));
         sendConditionalDeleteObjectsResult(response);
     });
     auto storage = makeStorageForTest(
@@ -983,6 +981,53 @@ TEST(CASS3ConditionalBatchDelete, SlowFirstByteIsSentOnceThroughTheClientWithout
     EXPECT_TRUE(storage->hasSingleAttemptClientForTest(5000, 0, /*disable_adaptive_timeouts=*/true));
     EXPECT_FALSE(storage->hasSingleAttemptClientForTest(5000, 0, /*disable_adaptive_timeouts=*/false))
         << "the batch request must not build or use the clone that keeps adaptive timeouts";
+}
+
+TEST(CASS3ConditionalBatchDelete, DeleteMarkerInAnIncompleteResponseIsReportedWithoutResend)
+{
+    const std::string marker = "<Deleted><Key>first</Key><DeleteMarker>true</DeleteMarker></Deleted>";
+    const std::string repeated = "<Deleted><Key>first</Key></Deleted>";
+    const std::string foreign = "<Deleted><Key>foreign</Key></Deleted>";
+    /// Missing key, repeated key and foreign key, each next to a marker; one scripted reply, so a resend would fail the script.
+    for (const auto & entries : {marker, marker + repeated + "<Deleted><Key>second</Key></Deleted>", repeated + marker + "<Deleted><Key>second</Key></Deleted>",
+                                 marker + "<Deleted><Key>second</Key></Deleted>" + foreign})
+    {
+        SCOPED_TRACE(entries);
+        DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::CAS_DELETE_MARKER, "first", [&]
+        {
+            runConditionalDelete({{{"first", "second"}, entries}}, DB::Cas::Retry::standard());
+        });
+    }
+}
+
+TEST(CASS3ConditionalBatchDelete, StorageReportsTheMarkerOfAnIncompleteResponseAndFailsTheUnansweredKey)
+{
+    (void)contextForTest();
+    ScriptedS3Server server([](const Poco::Net::HTTPServerRequest &, Poco::Net::HTTPServerResponse & response)
+    {
+        sendXml(response, Poco::Net::HTTPResponse::HTTP_OK,
+            "<DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+            "<Deleted><Key>first</Key></Deleted><Deleted><Key>first</Key><DeleteMarker>true</DeleteMarker></Deleted>"
+            "</DeleteResult>");
+    });
+    auto storage = makeStorageForTest(server.getUrl(), DB::S3Capabilities{});
+
+    const auto results = storage->removeObjectsIfTokensMatch(
+        {{DB::StoredObject("first"), "etag-first"}, {DB::StoredObject("second"), "etag-second"}},
+        {.profile = DB::ObjectStorageRetryProfile::SingleAttempt, .attempt_timeout_ms = 5000, .attempt_number = 1});
+    ASSERT_EQ(results.size(), 2u);
+    ASSERT_TRUE(results[0].has_value());
+    EXPECT_EQ(results[0]->outcome, DB::ConditionalRemoveOutcome::Removed);
+    EXPECT_TRUE(results[0]->created_delete_marker);
+    ASSERT_FALSE(results[1].has_value());
+    try
+    {
+        std::rethrow_exception(results[1].error());
+    }
+    catch (const DB::Exception & e)
+    {
+        EXPECT_EQ(e.code(), DB::ErrorCodes::S3_ERROR);
+    }
 }
 
 TEST(CASS3ConditionalBatchDelete, DeleteMarkerWithSlowDownReportsMarkedKeyWithoutRetryInEitherOrder)

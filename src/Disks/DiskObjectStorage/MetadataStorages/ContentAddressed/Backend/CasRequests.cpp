@@ -690,6 +690,50 @@ ReadFaultAction classifyReadFault(const std::exception_ptr & error)
 
 }
 
+bool isTransientStoreFault(const std::exception & e)
+{
+    return classifyReadFault(e) == ReadFaultAction::Retry;
+}
+
+bool isStoreThrottling([[maybe_unused]] const std::exception & e)
+{
+#if USE_AWS_S3
+    const auto * s3 = dynamic_cast<const S3Exception *>(&e);
+    if (!s3)
+        return false;
+    /// The SDK maps a bodiless 429 to `SLOW_DOWN` and a bodiless 503 to `SERVICE_UNAVAILABLE`.
+    const Aws::S3::S3Errors code = s3->getS3ErrorCode();
+    if (code == Aws::S3::S3Errors::SLOW_DOWN || code == Aws::S3::S3Errors::SERVICE_UNAVAILABLE
+        || code == Aws::S3::S3Errors::THROTTLING)
+        return true;
+    const String & name = s3->getExceptionName();
+    return name == "SlowDown" || name == "ServiceUnavailable" || name == "TooManyRequests" || name == "Throttling";
+#else
+    return false;
+#endif
+}
+
+namespace
+{
+
+bool isThrottled(const std::exception_ptr & error)
+{
+    try
+    {
+        std::rethrow_exception(error);
+    }
+    catch (const std::exception & e)
+    {
+        return isStoreThrottling(e);
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+}
+
 bool CasOperation::refreshAndClassifyReadFault(const std::exception & e, bool & refresh_attempted, bool & refreshed)
 {
     const auto action = classifyReadFault(e);
@@ -830,9 +874,10 @@ void CasOperation::removeManyWriteOnce(const std::vector<WriteOnceKey> & keys, c
 }
 
 std::vector<Removal> CasOperation::removeManyByConditional(
-    const std::vector<ConditionalRemove> & removals, const Retry & policy, ConditionalDeleteAttemptStats * stats)
+    const std::vector<ConditionalRemove> & removals, const Retry & policy, ConditionalDeleteAttemptStats * stats,
+    std::vector<std::optional<Removal>> * answered)
 {
-    return removeManyByConditional(removals, policy, ConditionalDeletePurpose::Remove, stats);
+    return removeManyByConditional(removals, policy, ConditionalDeletePurpose::Remove, stats, answered);
 }
 
 std::vector<Backend::RawConditionalRemove> CasOperation::prepareRawRemovals(const std::vector<ConditionalRemove> & removals) const
@@ -857,7 +902,7 @@ std::vector<Backend::RawConditionalRemove> CasOperation::prepareRawRemovals(cons
 
 std::vector<Removal> CasOperation::removeManyByConditional(
     const std::vector<ConditionalRemove> & removals, const Retry & policy, const ConditionalDeletePurpose purpose,
-    ConditionalDeleteAttemptStats * stats)
+    ConditionalDeleteAttemptStats * stats, std::vector<std::optional<Removal>> * answered)
 {
     const bool probing = purpose == ConditionalDeletePurpose::Probe;
     const size_t limit = probing ? kBulkDeleteMaxKeys : std::min(kBulkDeleteMaxKeys, owner.backend->conditionalBatchDeleteKeyLimit());
@@ -882,6 +927,8 @@ std::vector<Removal> CasOperation::removeManyByConditional(
 
     std::vector<Removal> results(removals.size());
     std::vector<size_t> original_positions(removals.size());
+    if (answered)
+        answered->assign(removals.size(), std::nullopt);
 
     std::iota(original_positions.begin(), original_positions.end(), size_t{0});
 
@@ -889,20 +936,23 @@ std::vector<Removal> CasOperation::removeManyByConditional(
     {
         if (stats && access.attemptNo() > 1)
             stats->keys_resent += raw_removals.size();
-#if USE_AWS_S3
         try
         {
             return owner.backend->removeManyIfTokensMatch(raw_removals, access);
         }
-        catch (const S3Exception & error)
+        catch (const std::exception & error)
         {
-            if (stats && error.getS3ErrorCode() == Aws::S3::S3Errors::NETWORK_CONNECTION)
+            if (!stats)
+                throw;
+            if (isStoreThrottling(error))
+                ++stats->throttle_answers;
+#if USE_AWS_S3
+            if (const auto * s3 = dynamic_cast<const S3Exception *>(&error);
+                s3 && s3->getS3ErrorCode() == Aws::S3::S3Errors::NETWORK_CONNECTION)
                 ++stats->attempts_no_response;
+#endif
             throw;
         }
-#else
-        return owner.backend->removeManyIfTokensMatch(raw_removals, access);
-#endif
     };
 
     const auto marker_position = readLoop(
@@ -914,16 +964,11 @@ std::vector<Removal> CasOperation::removeManyByConditional(
                 throw Exception(ErrorCodes::LOGICAL_ERROR,
                     "CAS removeManyByConditional: backend returned {} results for {} keys", reply.size(), raw_removals.size());
 
-            /// Reserved up front: an allocation failure inside the loop must not leave a moved-from key in `raw_removals`.
             std::vector<Backend::RawConditionalRemove> failed_removals;
             std::vector<size_t> failed_positions;
-            if (!probing)
-            {
-                failed_removals.reserve(reply.size());
-                failed_positions.reserve(reply.size());
-            }
             std::exception_ptr error_to_rethrow;
             auto error_action = ReadFaultAction::Retry;
+            bool throttled = false;
 
             for (size_t i = 0; i < reply.size(); ++i)
             {
@@ -934,11 +979,14 @@ std::vector<Removal> CasOperation::removeManyByConditional(
                     if (!removal)
                         return position;
                     results[position] = removal.value();
+                    if (answered)
+                        (*answered)[position] = removal;
                 }
                 else
                 {
                     const auto & error = reply[i].error();
                     const auto action = classifyReadFault(error);
+                    throttled = throttled || isThrottled(error);
                     if (!error_to_rethrow || action > error_action)
                     {
                         error_to_rethrow = error;
@@ -946,12 +994,20 @@ std::vector<Removal> CasOperation::removeManyByConditional(
                     }
                     if (!probing)
                     {
+                        /// Reserved before the first move: an allocation failure must not leave a moved-from key in `raw_removals`.
+                        if (failed_removals.empty())
+                        {
+                            failed_removals.reserve(reply.size());
+                            failed_positions.reserve(reply.size());
+                        }
                         failed_removals.push_back(std::move(raw_removals[i]));
                         failed_positions.push_back(position);
                     }
                 }
             }
 
+            if (throttled && stats)
+                ++stats->throttle_answers;
             if (error_to_rethrow)
             {
                 /// The probe needs every outcome from one multi-key request. A singleton retry would only prove DeleteObject.

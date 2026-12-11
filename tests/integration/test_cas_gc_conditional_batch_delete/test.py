@@ -9,6 +9,7 @@ cluster = ClickHouseCluster(__file__)
 
 NUM_INSERTS = 6
 MAX_GC_ROUNDS = 12
+BLOB_REQUEST_START_KEYS = 16
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -94,19 +95,25 @@ def reclaim_blob_bodies(pool_prefix, blob_chunk_keys, intent_chunk_keys):
         pytest.fail(f"{disk_name}: GC left blobs {remaining} or intents {list_keys(pool_prefix, 'blob-intents')}")
 
     total_deleted = total_body_requests = total_intent_requests = 0
-    single_blob_tails = single_intent_tails = 0
-    saw_intent_batch_over_blob_limit = False
+    max_single_blob_requests = single_intent_tails = 0
+    saw_intent_request_over_blob_start = False
     for row in gc_pending_delete_rows(node, disk_name, first_round):
         logging.info("Conditional delete requests on %s: %s", disk_name, row)
         metrics = row["metrics"]
-        assert metrics["jobs_scheduled"] == metrics["delete_chunk_jobs_scheduled"] == 0, row
+        assert metrics["jobs_scheduled"] == 0, row
         assert metrics["jobs_failed"] == metrics["delete_chunk_jobs_failed"] == 0, row
         assert metrics["delete_chunk_job_schedule_failures"] == 0, row
         # No other writer replaces or removes these blobs after the drop.
         assert metrics["bodies_deleted"] == metrics["deleted"], row
-        expected_chunks = (metrics["bodies_deleted"] + blob_chunk_keys - 1) // blob_chunk_keys
-        assert metrics["delete_chunks"] == expected_chunks, row
-        assert metrics["delete_blob_keys_per_chunk"] == (blob_chunk_keys if expected_chunks else 0), row
+        # The request size changes after every request, so only its bounds are known.
+        chunk_keys = metrics["delete_blob_keys_per_chunk"]
+        bodies = metrics["bodies_deleted"]
+        chunks = metrics["delete_chunks"]
+        if bodies:
+            assert 1 <= chunk_keys <= blob_chunk_keys, row
+        else:
+            assert chunk_keys == 0, row
+        assert (bodies + blob_chunk_keys - 1) // blob_chunk_keys <= chunks <= bodies, row
         assert metrics["delete_blob_attempts_no_response"] == 0, row
         assert metrics["delete_blob_keys_resent"] == 0, row
         # Only intent cleanup uses write-once deletes in this phase. The phase
@@ -114,18 +121,23 @@ def reclaim_blob_bodies(pool_prefix, blob_chunk_keys, intent_chunk_keys):
         expected_intent_requests = (metrics["intents_deleted"] + intent_chunk_keys - 1) // intent_chunk_keys
         assert row["intent_requests"] == expected_intent_requests, row
         body_requests = row["s3_requests"] - row["intent_requests"]
-        assert body_requests == expected_chunks, row
+        assert body_requests == chunks, row
         total_deleted += metrics["deleted"]
         total_body_requests += body_requests
         total_intent_requests += row["intent_requests"]
-        single_blob_tails += metrics["bodies_deleted"] % blob_chunk_keys == 1
+        # The most one-key requests `chunks` requests of at most `blob_chunk_keys` keys can hold for `bodies` keys.
+        if blob_chunk_keys > 1:
+            max_single_blob_requests += (blob_chunk_keys * chunks - bodies) // (blob_chunk_keys - 1)
         single_intent_tails += metrics["intents_deleted"] % intent_chunk_keys == 1
-        if metrics["intents_deleted"] > row["intent_requests"] * blob_chunk_keys:
-            saw_intent_batch_over_blob_limit = True
+        if metrics["intents_deleted"] > row["intent_requests"] * BLOB_REQUEST_START_KEYS:
+            saw_intent_request_over_blob_start = True
     assert total_deleted == len(created_blobs)
     assert total_intent_requests > 0
-    if intent_chunk_keys > blob_chunk_keys:
-        assert saw_intent_batch_over_blob_limit, "expected an intent request larger than the blob chunk limit"
+    if blob_chunk_keys > 1:
+        assert total_body_requests < total_deleted, "expected a multi-key blob delete request"
+    # The intent request size does not follow the blob request size.
+    if intent_chunk_keys > BLOB_REQUEST_START_KEYS:
+        assert saw_intent_request_over_blob_start, "expected an intent request larger than the blob request start size"
     timed_deletes = node.query(
         "SELECT remote_path, elapsed_microseconds FROM system.blob_storage_log "
         f"WHERE disk_name = '{disk_name}' AND event_type = 'Delete' "
@@ -145,9 +157,9 @@ def reclaim_blob_bodies(pool_prefix, blob_chunk_keys, intent_chunk_keys):
     assert body_times.keys() == created_blobs
     assert any(body_times.values()), body_times
     assert any(intent_times), intent_times
-    # At least one timed row must come from a multi-key request, even if every singleton tail was timed.
+    # At least one timed row must come from a multi-key request, even if every one-key request was timed.
     if blob_chunk_keys > 1:
-        assert sum(t > 0 for t in body_times.values()) > single_blob_tails
+        assert sum(t > 0 for t in body_times.values()) > max_single_blob_requests
     if intent_chunk_keys > 1:
         assert sum(t > 0 for t in intent_times) > single_intent_tails
     return total_deleted, total_body_requests
@@ -158,7 +170,7 @@ def test_pending_blob_deletes_use_conditional_batches():
         "cas_gc_conditional_singleton", blob_chunk_keys=1, intent_chunk_keys=1
     )
     batch_deleted, batch_requests = reclaim_blob_bodies(
-        "cas_gc_conditional_batch", blob_chunk_keys=2, intent_chunk_keys=4
+        "cas_gc_conditional_batch", blob_chunk_keys=32, intent_chunk_keys=32
     )
 
     # With the real mount probe gating multi-key chunks, a passed comparison proves batching
