@@ -821,7 +821,7 @@ void ReadManager::scheduleTask(Task task, bool is_first_in_group, MemoryUsageDif
                 /// Queue this subgroup's data-page reads; startPrefetch (below) issues them and charges
                 /// compressed bytes to the ColumnDataPrefetch budget, separate from the decode budget,
                 /// so many row groups prefetch ahead while only a few decode at once.
-                reader.determinePagesToPrefetch(column, row_subgroup, row_group, prefetches);
+                reader.determinePagesToPrefetch(column, row_subgroup.columns.at(task.column_idx), reader.primitive_columns.at(task.column_idx), row_subgroup, row_group, prefetches);
 
                 /// Side note: would be nice to avoid reading the dictionary if all dictionary-encoded
                 /// pages were filtered out (e.g. if it's a 100 MB column chunk with unique long strings,
@@ -847,7 +847,12 @@ void ReadManager::scheduleTask(Task task, bool is_first_in_group, MemoryUsageDif
                     break;
                 /// Reads already issued in ColumnDataPrefetch; here just reserve estimated decoded-output
                 /// memory against the ColumnData budget (runTask decodes from those buffers).
-                double bytes_per_row = reader.estimateColumnMemoryBytesPerRow(column, row_group, reader.primitive_columns.at(task.column_idx));
+                /// A constant subchunk (tier 2; tier 1 is accounted for by the estimate itself) is a single
+                /// value and allocates nothing per row.
+                const auto & column_info = reader.primitive_columns.at(task.column_idx);
+                const bool single_value_subchunk = subchunk.is_constant
+                    && Reader::constantIsSingleValueColumn(subchunk.is_all_null, column_info);
+                double bytes_per_row = single_value_subchunk ? 0. : reader.estimateColumnMemoryBytesPerRow(column, row_group, column_info);
                 size_t column_memory = static_cast<size_t>(bytes_per_row * static_cast<double>(row_subgroup.filter.rows_pass));
                 subchunk.column_and_offsets_memory = MemoryUsageToken(column_memory, &diff);
                 break;

@@ -1,6 +1,7 @@
 #include <Common/logger_useful.h>
 #include <Common/ProfileEvents.h>
 #include <Columns/ColumnArray.h>
+#include <Columns/ColumnConst.h>
 #include <Columns/ColumnDynamic.h>
 #include <DataTypes/DataTypesNumber.h>
 #include <Processors/Formats/Impl/ArrowGeoTypes.h>
@@ -55,6 +56,8 @@ namespace ProfileEvents
     extern const Event ParquetColumnsFilterExpression;
     extern const Event ParquetReadPages;
     extern const Event ParquetPrunedPages;
+    extern const Event ParquetConstantColumnChunks;
+    extern const Event ParquetConstantColumnSubchunks;
 }
 
 namespace DB::Parquet
@@ -861,6 +864,8 @@ void Reader::prefilterAndInitRowGroups(const std::optional<std::unordered_set<UI
                 column.meta->meta_data.statistics.__isset.null_count &&
                 column.meta->meta_data.statistics.null_count == 0;
             column.need_null_map = is_nullable && !null_count_is_known_to_be_zero;
+
+            detectConstantColumn(column, primitive_columns[column_idx]);
         }
     }
 
@@ -1110,7 +1115,9 @@ void Reader::initializePrefetches()
 
             /// Dictionary page.
             size_t dict_page_length = 0;
-            if (column.meta->meta_data.__isset.dictionary_page_offset)
+            /// A constant column chunk is materialized without reading any pages (data or
+            /// dictionary), so don't prefetch its dictionary page either.
+            if (column.meta->meta_data.__isset.dictionary_page_offset && !column.is_constant)
             {
                 /// We assume that the dictionary page is immediately followed by the first data page.
                 size_t start = size_t(column.meta->meta_data.dictionary_page_offset);
@@ -1196,8 +1203,23 @@ void Reader::initializePrefetches()
                     max_header_length, /*likely_to_be_used=*/ true, bloom_group);
             }
 
+            /// A constant column chunk is materialized without reading any of its pages (see
+            /// detectConstantColumn and decodePrimitiveColumn), so it needs neither the offset index
+            /// nor the column index nor the data pages. The row group already passed the key
+            /// condition via its min == max hyperrectangle, so page-level pruning is redundant here.
+
+            /// Force-load the column index (per-page stats) for an eligible column even without a
+            /// predicate on it, so tier-2 constant detection (detectConstantSubchunk) can run. Gated
+            /// by input_format_parquet_use_column_index_for_constant_columns. Requires the offset
+            /// index too (page -> row mapping), loaded just below.
+            const bool force_column_index_for_const =
+                options.format.parquet.use_column_index_for_constant_columns
+                && !column.is_constant
+                && constColumnMaterializationEligible(primitive_columns[column_idx])
+                && column.meta->__isset.column_index_offset && column.meta->__isset.column_index_length;
+
             /// Offset index.
-            if (use_offset_index &&
+            if ((use_offset_index || force_column_index_for_const) && !column.is_constant &&
                 column.meta->__isset.offset_index_offset && column.meta->__isset.offset_index_length)
             {
                 column.offset_index_prefetch = prefetcher.registerRange(
@@ -1206,7 +1228,8 @@ void Reader::initializePrefetches()
             }
 
             /// Column index.
-            column.use_column_index = !primitive_columns[column_idx].column_index_conditions.empty()
+            column.use_column_index = !column.is_constant
+                && (!primitive_columns[column_idx].column_index_conditions.empty() || force_column_index_for_const)
                 && column.offset_index_prefetch
                 && column.meta->__isset.column_index_offset && column.meta->__isset.column_index_length;
             if (column.use_column_index)
@@ -1226,10 +1249,11 @@ void Reader::initializePrefetches()
             if (file_metadata.created_by == "parquet-mr" && !column.meta->meta_data.__isset.dictionary_page_offset && !column.meta->__isset.offset_index_offset)
                 data_pages_extra_bytes = std::min(100ul, prefetcher.getFileSize() - size_t(column.meta->meta_data.data_page_offset) - column.data_pages_bytes);
 
-            column.data_pages_prefetch = prefetcher.registerRange(
-                size_t(column.meta->meta_data.data_page_offset),
-                column.data_pages_bytes + data_pages_extra_bytes,
-                /*likely_to_be_used=*/ true);
+            if (!column.is_constant)
+                column.data_pages_prefetch = prefetcher.registerRange(
+                    size_t(column.meta->meta_data.data_page_offset),
+                    column.data_pages_bytes + data_pages_extra_bytes,
+                    /*likely_to_be_used=*/ true);
         }
     }
 
@@ -2058,12 +2082,25 @@ bool Reader::applyBloomAndDictionaryFilters(RowGroup & row_group, PruningMemoryR
         row_group.hyperrectangle, extended_sample_block_data_types, filter_map).can_be_true;
 }
 
+/// Whether `min_value == max_value` in the statistics (chunk footer or per-page Column Index)
+/// proves that every non-null value is that single value. That holds only for types with a total
+/// order. It does not hold for Float32/Float64: NaN is excluded from the statistics, so a chunk of
+/// [1.0, NaN] has min == max == 1.0, and +0.0 / -0.0 compare equal, so the bounds of a page of +0.0
+/// values (min = -0.0, max = +0.0 per the Parquet spec) look single-valued but would materialize as
+/// -0.0. Such columns can still use the all-null shortcut, which does not rely on min/max.
+static bool minMaxEqualityProvesSingleValue(const Reader::PrimitiveColumnInfo & column_info)
+{
+    return !WhichDataType(*column_info.decoded_type).isFloat();
+}
+
 void Reader::applyColumnIndex(ColumnChunk & column, const PrimitiveColumnInfo & column_info, const RowGroup & row_group)
 {
     try
     {
         chassert(column.use_column_index);
-        chassert(!column_info.column_index_conditions.empty());
+        /// column_index_conditions may be empty when the column index was force-loaded only for tier-2
+        /// constant detection (input_format_parquet_use_column_index_for_constant_columns); in that
+        /// case we record per-page constant info below but do no page-level predicate pruning.
 
         auto data = prefetcher.getRangeData(column.column_index_prefetch);
         parq::ColumnIndex column_index;
@@ -2081,6 +2118,17 @@ void Reader::applyColumnIndex(ColumnChunk & column, const PrimitiveColumnInfo & 
         /// against, which may differ from decoded_type - see cast_stats_to_output_type.
         const IDataType & output_block_type = *extended_sample_block_data_types.at(column_info.idx_in_output_block);
 
+        /// Tier 2 constant-column detection: retain per-page constant info from the Column Index for
+        /// use by detectConstantSubchunk. Only when eligible and the whole chunk is not already
+        /// constant (tier 1). No truncation guard is needed even though the Column Index has no
+        /// per-page exactness flag: bounds are always valid (min_value <= every value <= max_value)
+        /// and truncation only widens them, so a per-page min_value == max_value proves a single exact
+        /// value - for BYTE_ARRAY strings too (a truncated value would give min_value < max_value).
+        const bool record_page_const =
+            constColumnMaterializationEligible(column_info) && !column.is_constant;
+        if (record_page_const)
+            column.page_const_info.assign(num_pages, ColumnChunk::PageConstInfo{});
+
         Hyperrectangle hyperrectangle(extended_sample_block.columns(), Range::createWholeUniverse());
         size_t prev_row_idx = 0; // start of the latest range of rows that pass filter
         size_t pruned_pages = 0;
@@ -2090,7 +2138,18 @@ void Reader::applyColumnIndex(ColumnChunk & column, const PrimitiveColumnInfo & 
             range = Range::createWholeUniverse();
 
             bool always_null = !column_index.null_pages.empty() && column_index.null_pages[page_idx];
-            bool can_be_null = !column_index.__isset.null_counts || column_index.null_counts[page_idx] != 0;
+            /// A required column (max def level 0) can never contain nulls, regardless of whether the
+            /// Column Index carries null_counts. This matters for tier-2 constant detection below:
+            /// ClickHouse's own writer only emits null_counts for nullable columns (see Write.cpp,
+            /// has_null_count = max_def == 1), so without the `nullable` guard can_be_null would be
+            /// spuriously true for every required column and the is_const branch would never fire.
+            bool can_be_null = nullable && (!column_index.__isset.null_counts || column_index.null_counts[page_idx] != 0);
+
+            /// Trust an all-null page only if a null map exists (`need_null_map` is false when the footer says
+            /// null_count == 0). A Column Index that contradicts the footer is left to the normal decode path,
+            /// which reports the inconsistency.
+            if (record_page_const)
+                column.page_const_info[page_idx].all_null = nullable && column.need_null_map && always_null;
 
             if (nullable && always_null)
             {
@@ -2104,6 +2163,16 @@ void Reader::applyColumnIndex(ColumnChunk & column, const PrimitiveColumnInfo & 
             {
                 column_info.decoder.decodeField(column_index.min_values[page_idx], /*is_max=*/ false, *column_info.decoded_type, output_block_type, range.left);
                 column_info.decoder.decodeField(column_index.max_values[page_idx], /*is_max=*/ true, *column_info.decoded_type, output_block_type, range.right);
+
+                /// A page with no nulls whose decoded min == max holds a single value (post-cast
+                /// output domain, like tier 1). Captured before adjustRangeFromIndexIfNeeded, which
+                /// mutates the range for null/default handling.
+                if (record_page_const && !can_be_null && minMaxEqualityProvesSingleValue(column_info)
+                    && !range.left.isNull() && range.left == range.right)
+                {
+                    column.page_const_info[page_idx].is_const = true;
+                    column.page_const_info[page_idx].value = range.left;
+                }
 
                 /// Nullability is checked against each extracted condition below. A nullable
                 /// ClickHouse output can therefore keep the finite range from the column index.
@@ -2171,7 +2240,11 @@ void Reader::applyColumnIndex(ColumnChunk & column, const PrimitiveColumnInfo & 
                 column.row_ranges_after_column_index.emplace_back(0, size_t(row_group.meta->num_rows));
             return;
         }
-        e.addMessage("in column index; use input_format_parquet_page_filter_push_down=0 to ignore");
+        /// The Column Index is read for page-level predicate pruning (input_format_parquet_page_filter_push_down)
+        /// and/or for the constant-column optimization of every eligible column
+        /// (input_format_parquet_use_column_index_for_constant_columns); either setting can be the reason.
+        e.addMessage("in column index; use input_format_parquet_page_filter_push_down=0 and "
+            "input_format_parquet_use_column_index_for_constant_columns=0 to ignore");
         throw;
     }
 }
@@ -2356,6 +2429,33 @@ void Reader::intersectColumnIndexResultsAndInitSubgroups(RowGroup & row_group)
             }
             if (options.format.defaults_for_omitted_fields)
                 row_subgroup.block_missing_values.init(sample_block->columns());
+
+            /// Tier 2 constant detection: for each primitive column not already whole-chunk-constant
+            /// (tier 1), check whether it is constant over this subgroup's row range using the
+            /// per-page Column Index info retained in applyColumnIndex. If so, mark the subchunk so
+            /// decodePrimitiveColumn skips decoding it and formOutputColumn materializes a ColumnConst.
+            /// determinePagesToPrefetch then does not claim this subgroup's pages for the column
+            /// (a page shared with a non-constant neighbour is still fetched by that neighbour).
+            if (row_group.need_to_process)
+            {
+                for (size_t i = 0; i < primitive_columns.size(); ++i)
+                {
+                    ColumnChunk & column = row_group.columns[i];
+                    if (column.is_constant)
+                        continue; // tier 1 already materializes the whole chunk
+                    bool all_null = false;
+                    Field value;
+                    if (detectConstantSubchunk(
+                            column, primitive_columns[i], substart, subend,
+                            size_t(row_group.meta->num_rows), all_null, value))
+                    {
+                        ColumnSubchunk & subchunk = row_subgroup.columns[i];
+                        subchunk.is_constant = true;
+                        subchunk.is_all_null = all_null;
+                        subchunk.constant_value = std::move(value);
+                    }
+                }
+            }
         }
     }
     row_group.intersected_row_ranges_after_column_index = std::move(row_ranges);
@@ -2394,11 +2494,19 @@ void Reader::decodeOffsetIndex(ColumnChunk & column, const RowGroup & row_group)
     }
 }
 
-void Reader::determinePagesToPrefetch(ColumnChunk & column, const RowSubgroup & row_subgroup, const RowGroup & row_group, std::vector<PrefetchHandle *> & out)
+void Reader::determinePagesToPrefetch(ColumnChunk & column, const ColumnSubchunk & subchunk, const PrimitiveColumnInfo & column_info, const RowSubgroup & row_subgroup, const RowGroup & row_group, std::vector<PrefetchHandle *> & out)
 {
     chassert(row_subgroup.filter.rows_pass > 0);
+    if (column.is_constant)
+        return; // constant column: data pages are never read
     if (column.offset_index.page_locations.empty())
         return; // no offset index, can't prefetch individual pages
+
+    /// If this subgroup will fill its single-value pages from the Column Index instead of decoding
+    /// them (input_format_parquet_fill_constant_pages), don't prefetch those pages. Deterministic, so
+    /// the decode path (willFillConstantPages) makes the same decision. A const page shared with a
+    /// subgroup that decodes it normally is still claimed by that subgroup and thus fetched.
+    const bool fill_const_pages = willFillConstantPages(column, column_info, row_group, row_subgroup);
 
     if (column.data_pages.empty())
     {
@@ -2461,6 +2569,25 @@ void Reader::determinePagesToPrefetch(ColumnChunk & column, const RowSubgroup & 
         if (passes_filter && row_subgroup.filter.rows_pass < row_subgroup.filter.rows_total)
             passes_filter = !memoryIsZero(row_subgroup.filter.filter.data(), start_row_idx - row_subgroup.start_row_idx, end_row_idx - row_subgroup.start_row_idx);
 
+        /// Tier 2: this subgroup's column is constant (detectConstantSubchunk), so it decodes nothing
+        /// and needs no pages. Treat every page as not-needed-by-this-subgroup; a page fully inside
+        /// this subgroup is then released below (never fetched), while a page shared with a
+        /// neighbouring non-constant subgroup is left for that subgroup to claim. Safe because a
+        /// constant subgroup never calls skipToRowOrNextPage, and non-constant subgroups jump
+        /// directly to their own (claimed) pages via the offset index.
+        if (subchunk.is_constant)
+            passes_filter = false;
+
+        /// Mixed-topology fill: this subgroup fills its single-value pages instead of decoding them,
+        /// so it does not need those pages. (Varying pages in the same subgroup are still claimed.)
+        if (passes_filter && fill_const_pages)
+        {
+            const size_t gid = size_t(page.meta - column.offset_index.page_locations.data());
+            if (gid < column.page_const_info.size()
+                && (column.page_const_info[gid].is_const || column.page_const_info[gid].all_null))
+                passes_filter = false;
+        }
+
         if (passes_filter)
             out.push_back(&page.prefetch); // this subgroup needs this page
         else if (page.end_row_idx > subgroup_end)
@@ -2512,8 +2639,19 @@ double Reader::estimateAverageStringLengthPerRow(const ColumnChunk & column, con
     return column_chunk_bytes / static_cast<double>(row_group.meta->num_rows);
 }
 
+bool Reader::constantIsSingleValueColumn(bool is_all_null, const PrimitiveColumnInfo & column_info)
+{
+    /// An all-null constant read into a non-nullable column is expanded by formOutputColumn to a full
+    /// column of defaults, because AddingDefaultsTransform replaces its rows with the column DEFAULT.
+    return !is_all_null || column_info.output_nullable;
+}
+
 double Reader::estimateColumnMemoryBytesPerRow(const ColumnChunk & column, const RowGroup & row_group, const PrimitiveColumnInfo & column_info) const
 {
+    /// A constant column chunk is never decoded: it is a single value, so it takes no memory per row.
+    if (column.is_constant && constantIsSingleValueColumn(column.is_all_null, column_info))
+        return 0;
+
     double res = 0;
     if (column_info.output_type->haveMaximumSizeOfValue())
         /// Fixed-size values, e.g. numbers or FixedString.
@@ -2534,8 +2672,373 @@ double Reader::estimateColumnMemoryBytesPerRow(const ColumnChunk & column, const
     return res;
 }
 
+bool Reader::constColumnMaterializationEligible(const PrimitiveColumnInfo & column_info) const
+{
+    if (!options.format.parquet.use_constant_column_optimization)
+        return false;
+    /// A constant chunk or subchunk is materialized from statistics without reading its data pages,
+    /// so their page checksums would never be verified. When verification is requested, decode normally.
+    if (options.format.parquet.verify_checksums)
+        return false;
+    /// We rely on min/max statistics being both present and decodable.
+    if (!column_info.decoder.allow_stats)
+        return false;
+
+    /// Only flat, top-level primitive columns, so that one parquet value maps 1:1 to one output row
+    /// and formOutputColumn can materialize the value directly. Exclude:
+    ///  - arrays (leaf repetition level > 0, or any array level: max_array_def > 0),
+    ///  - physically-nullable structs read as Nullable(Tuple(...)) (group_nullable),
+    ///  - leaves nested inside a Tuple/Map/Array output column (the output column is not primitive).
+    /// A plain Nullable(T) is fine: it adds a definition level but no repetition, and its output
+    /// column is still primitive; the no-nulls check below and the output_nullable wrap handle it.
+    if (column_info.levels.back().rep != 0 || column_info.max_array_def != 0 || column_info.group_nullable)
+        return false;
+    if (column_info.idx_in_output_block >= sample_block_to_output_columns_idx.size())
+        return false;
+    const auto & output_idx = sample_block_to_output_columns_idx.at(column_info.idx_in_output_block);
+    if (!output_idx.has_value() || !output_columns[output_idx.value()].is_primitive)
+        return false;
+    /// A constant is materialized from its decoded (input) value. Without a post-decode cast, that
+    /// value is also the output value (the same invariant the Column Index path relies on, see
+    /// willFillConstantPages), so a column that needs a cast is read and decoded normally.
+    if (output_columns[output_idx.value()].needs_cast)
+        return false;
+    return true;
+}
+
+void Reader::detectConstantColumn(ColumnChunk & column, const PrimitiveColumnInfo & column_info) const
+{
+    if (!constColumnMaterializationEligible(column_info))
+        return;
+
+    const auto & meta_data = column.meta->meta_data;
+    if (!meta_data.__isset.statistics)
+        return;
+    const auto & stats = meta_data.statistics;
+
+    bool physically_nullable = column_info.levels.back().def > 0;
+
+    /// All-null chunk: every row is null (null_count == num_values). This is provable only for a
+    /// physically nullable leaf (a REQUIRED column can have no nulls), and only when the writer
+    /// emitted the null_count statistic. No value is decoded at all, so this skips the min/max
+    /// exactness and truncation concerns below. We materialize `Null` for a Nullable output, or the
+    /// output default when `null_as_default` substitutes nulls for a non-nullable output; a
+    /// non-nullable output without null substitution cannot represent the result, so we leave the
+    /// chunk to the normal decode path (which errors on the null). formOutputColumn records every
+    /// row in block_missing_values for this case.
+    if (physically_nullable && stats.__isset.null_count && stats.null_count == meta_data.num_values
+        && meta_data.num_values > 0)
+    {
+        const bool null_as_default = options.format.null_as_default && !column_info.output_nullable;
+        if (column_info.output_nullable)
+            column.constant_value = Null{};
+        else if (null_as_default)
+            column.constant_value = column_info.output_type->getDefault();
+        else
+            return;
+
+        column.is_constant = true;
+        column.is_all_null = true;
+        return;
+    }
+
+    /// All rows must be non-null. If the parquet column is physically nullable (max definition level
+    /// > 0), require the statistics to prove zero nulls. If it is REQUIRED (definition level 0) there
+    /// can be no nulls, so the null_count statistic - which writers commonly omit for non-nullable
+    /// columns - is unnecessary. A chunk that mixes the value with nulls has two distinct logical
+    /// values and still needs a null map.
+    if (physically_nullable && (!stats.__isset.null_count || stats.null_count != 0))
+        return;
+
+    /// min == max does not prove a single value for floating-point types (NaN is not reflected in
+    /// the statistics, +0.0 == -0.0), see minMaxEqualityProvesSingleValue.
+    if (!minMaxEqualityProvesSingleValue(column_info))
+        return;
+
+    if (!stats.__isset.min_value || !stats.__isset.max_value)
+        return;
+    if (stats.min_value != stats.max_value)
+        return;
+
+    /// No truncation guard is needed for the min == max case, including BYTE_ARRAY /
+    /// FIXED_LEN_BYTE_ARRAY. Statistics bounds are always valid (min_value <= every value <=
+    /// max_value) and truncation only ever widens them, so a truncated value - or any chunk with two
+    /// distinct values - yields min_value < max_value. Hence min_value == max_value can only occur for
+    /// a single value short enough to be stored exactly, so `is_*_value_exact` is implied.
+
+    Field value;
+    /// Decoded (input) domain, which is the output domain because no cast is applied (see above).
+    column_info.decoder.decodeField(stats.min_value, /*is_max=*/ false, *column_info.decoded_type, *column_info.decoded_type, value);
+    /// decodeField leaves `value` unchanged (Null) if the physical type is unsupported for stats.
+    if (value.isNull())
+        return;
+
+    column.is_constant = true;
+    column.constant_value = std::move(value);
+}
+
+bool Reader::detectConstantSubchunk(
+    const ColumnChunk & column, const PrimitiveColumnInfo & column_info,
+    size_t start_row, size_t end_row, size_t row_group_num_rows,
+    bool & out_all_null, Field & out_value) const
+{
+    if (column.page_const_info.empty())
+        return false;
+    const size_t num_pages = column.offset_index.page_locations.size();
+    if (num_pages == 0 || column.page_const_info.size() != num_pages)
+        return false;
+
+    bool any = false;
+    bool all_pages_null = true;
+    bool all_pages_const_same = true;
+    Field value;
+    bool value_set = false;
+
+    for (size_t p = 0; p < num_pages; ++p)
+    {
+        const size_t p_start = static_cast<size_t>(column.offset_index.page_locations[p].first_row_index);
+        const size_t p_end = (p + 1 < num_pages)
+            ? static_cast<size_t>(column.offset_index.page_locations[p + 1].first_row_index)
+            : row_group_num_rows;
+        if (p_start >= end_row)
+            break; // this and all later pages are past the subgroup's row range
+        if (p_end <= start_row)
+            continue;
+
+        any = true;
+        const auto & pci = column.page_const_info[p];
+        if (!pci.all_null)
+            all_pages_null = false;
+        if (pci.is_const)
+        {
+            if (!value_set)
+            {
+                value = pci.value;
+                value_set = true;
+            }
+            else if (value != pci.value)
+                all_pages_const_same = false;
+        }
+        else
+        {
+            all_pages_const_same = false;
+        }
+    }
+
+    if (!any)
+        return false;
+
+    if (all_pages_null)
+    {
+        /// Every overlapping page is entirely null - mirror detectConstantColumn's all-null branch.
+        const bool null_as_default = options.format.null_as_default && !column_info.output_nullable;
+        if (column_info.output_nullable)
+            out_value = Null{};
+        else if (null_as_default)
+            out_value = column_info.output_type->getDefault();
+        else
+            return false; // non-nullable output without null substitution: let normal decode error
+        out_all_null = true;
+        return true;
+    }
+
+    if (all_pages_const_same && value_set)
+    {
+        out_all_null = false;
+        out_value = value;
+        return true;
+    }
+
+    return false;
+}
+
+bool Reader::willFillConstantPages(
+    const ColumnChunk & column, const PrimitiveColumnInfo & column_info,
+    const RowGroup & row_group, const RowSubgroup & row_subgroup) const
+{
+    if (!options.format.parquet.fill_constant_pages)
+        return false;
+    if (column.is_constant)
+        return false; // whole chunk already constant (tier 1)
+    if (column.page_const_info.empty())
+        return false; // no Column Index info retained
+    /// PREWHERE / row-level filters and page-pruning predicates are all handled: the fill walks only
+    /// the rows that pass the filter (row_subgroup.filter), so it produces exactly rows_pass values
+    /// for any filter, and pruned pages fall outside the subgroup's surviving ranges. The decision
+    /// here is independent of rows_pass, so it is identical at prefetch time and decode time.
+    if (!constColumnMaterializationEligible(column_info))
+        return false;
+
+    /// We fill the decoded_type column with the output-domain value from the Column Index, which is
+    /// only valid when no post-decode cast is applied (decoded_type == output value type).
+    const auto & output_idx = sample_block_to_output_columns_idx.at(column_info.idx_in_output_block);
+    if (!output_idx.has_value() || output_columns[output_idx.value()].needs_cast)
+        return false;
+
+    const auto & pages = column.offset_index.page_locations;
+    const size_t num_pages = pages.size();
+    if (num_pages == 0 || column.page_const_info.size() != num_pages)
+        return false;
+
+    /// Require at least one fillable page (single-value or all-null) overlapping the subgroup. An
+    /// all-null page is only representable when the output is Nullable or null_as_default substitutes
+    /// a default; otherwise fall back to the standard decode (which raises the usual not-null error).
+    const bool null_as_default = options.format.null_as_default && !column_info.output_nullable;
+    const bool nulls_representable = column_info.output_nullable || null_as_default;
+    const size_t start = row_subgroup.start_row_idx;
+    const size_t end = start + row_subgroup.filter.rows_total;
+    const size_t rg_rows = size_t(row_group.meta->num_rows);
+    bool any_fillable = false;
+    for (size_t p = 0; p < num_pages; ++p)
+    {
+        const size_t p_start = size_t(pages[p].first_row_index);
+        const size_t p_end = (p + 1 < num_pages) ? size_t(pages[p + 1].first_row_index) : rg_rows;
+        if (p_start >= end)
+            break;
+        if (p_end <= start)
+            continue;
+        const auto & pci = column.page_const_info[p];
+        if (pci.all_null && !nulls_representable)
+            return false;
+        if (pci.is_const || pci.all_null)
+            any_fillable = true;
+    }
+    return any_fillable;
+}
+
+void Reader::fillConstantPagesAndDecodeRest(
+    ColumnChunk & column, const PrimitiveColumnInfo & column_info,
+    ColumnSubchunk & subchunk, const RowGroup & row_group, RowSubgroup & row_subgroup)
+{
+    const size_t start = row_subgroup.start_row_idx;
+    const size_t rows_total = row_subgroup.filter.rows_total;
+    const auto & pages = column.offset_index.page_locations;
+    const size_t num_pages = pages.size();
+    const size_t rg_rows = size_t(row_group.meta->num_rows);
+    const auto & filter = row_subgroup.filter.filter;
+
+    ColumnUInt8::Container * null_map_data = subchunk.null_map
+        ? &assert_cast<ColumnUInt8 &>(*subchunk.null_map).getData()
+        : nullptr;
+
+    auto page_end_of = [&](size_t pg) { return (pg + 1 < num_pages) ? size_t(pages[pg + 1].first_row_index) : rg_rows; };
+
+    /// Iterate the ranges of rows that pass the filter (like the standard row-range decode), and walk
+    /// the pages overlapping each range. Within a passing range every row is output, so a constant /
+    /// all-null page contributes exactly its overlapping row count, and a varying page is decoded for
+    /// that contiguous sub-range. This produces the compact (non-null) values + null map that the
+    /// caller's expand() / Nullable-wrap / null_as_default tail finalizes - matching the normal
+    /// decode for any rows_pass, so no rows_pass == rows_total restriction is needed.
+    size_t page_cursor = 0; // forward cursor over page_locations
+    size_t row_subidx = 0;  // offset within [0, rows_total)
+    while (true)
+    {
+        size_t num_rows = rows_total - row_subidx;
+        if (!filter.empty())
+        {
+            while (row_subidx < rows_total && !filter[row_subidx])
+                ++row_subidx;
+            num_rows = 0;
+            while (row_subidx + num_rows < rows_total && filter[row_subidx + num_rows])
+                ++num_rows;
+        }
+        if (!num_rows)
+            break;
+        const size_t range_start = start + row_subidx;
+        const size_t range_end = range_start + num_rows;
+        row_subidx += num_rows;
+
+        size_t row = range_start;
+        while (row < range_end)
+        {
+            while (page_cursor < num_pages && page_end_of(page_cursor) <= row)
+                ++page_cursor;
+            chassert(page_cursor < num_pages);
+            const size_t seg_end = std::min(range_end, page_end_of(page_cursor));
+            chassert(seg_end > row);
+            const size_t count = seg_end - row;
+            const auto & pci = column.page_const_info[page_cursor];
+
+            if (pci.is_const)
+            {
+                /// Fill the single value without reading the page (value is in decoded_type domain,
+                /// which equals the output value domain - willFillConstantPages required no cast). A
+                /// single-value page has no nulls, so any null map gets zeros for these rows.
+                subchunk.column->insertMany(pci.value, count);
+                if (null_map_data)
+                    null_map_data->resize_fill(null_map_data->size() + count, 0);
+            }
+            else if (pci.all_null)
+            {
+                /// All-null page: no non-null values; mark these rows null (expand() fills defaults
+                /// later). applyColumnIndex only records an all-null page when need_null_map is set,
+                /// so the null map exists here.
+                if (!null_map_data)
+                    throw Exception(ErrorCodes::LOGICAL_ERROR, "All-null page in column {} has no null map to fill", column_info.name);
+                null_map_data->resize_fill(null_map_data->size() + count, 1);
+            }
+            else
+            {
+                /// Varying page: decode the contiguous passing sub-range [row, seg_end). All rows in
+                /// it pass, so no per-row filter is applied here. skipToRowOrNextPage jumps to the page
+                /// via the offset index, stepping over filled const/all-null pages without loading them.
+                skipToRowOrNextPage(row, column, column_info);
+                readRowsInPage(seg_end, subchunk, column, column_info, /*row_subgroup=*/ nullptr);
+            }
+
+            row = seg_end;
+        }
+    }
+}
+
 void Reader::decodePrimitiveColumn(ColumnChunk & column, const PrimitiveColumnInfo & column_info, ColumnSubchunk & subchunk, const RowGroup & row_group, RowSubgroup & row_subgroup, MemoryUsageDiff & diff)
 {
+    /// subchunk.is_constant is set either here from column.is_constant (tier 1, whole chunk) or
+    /// during subgroup init by detectConstantSubchunk (tier 2, this row subgroup). Either way we skip
+    /// decoding and let formOutputColumn materialize the value as a ColumnConst.
+    if (column.is_constant && !subchunk.is_constant)
+    {
+        subchunk.is_constant = true;
+        subchunk.constant_value = column.constant_value;
+        subchunk.is_all_null = column.is_all_null;
+    }
+
+    if (subchunk.is_constant)
+    {
+        /// This subchunk provably holds a single value in every row - either the whole chunk (tier 1,
+        /// detectConstantColumn; its data pages were never fetched) or just this subgroup's row range
+        /// (tier 2, detectConstantSubchunk; its pages are not claimed for prefetch by
+        /// determinePagesToPrefetch). Skip decoding and hand the value to formOutputColumn, which
+        /// materializes it directly in the final output type. The value is in the output domain (no
+        /// cast is needed, see constColumnMaterializationEligible), so it must not go through the
+        /// decoded_type column and castColumn path. We still run
+        /// the per-output-column bookkeeping below so the output column is formed once the last of its
+        /// primitive columns is done. (The subchunk fields were set above for tier 1, or during
+        /// subgroup init for tier 2.)
+        /// Count the optimization only where it takes effect: a row group that is pruned later or
+        /// read by another reader, and a subgroup with no rows left after the filters, never get here.
+        /// A whole-chunk constant is counted once, by the first subgroup served from it (the subgroups
+        /// of a column chunk are decoded one at a time).
+        if (!column.is_constant)
+            ProfileEvents::increment(ProfileEvents::ParquetConstantColumnSubchunks);
+        else if (!column.constant_event_reported)
+        {
+            column.constant_event_reported = true;
+            ProfileEvents::increment(ProfileEvents::ParquetConstantColumnChunks);
+        }
+
+        OutputColumnState & state = row_subgroup.output.at(column_info.idx_in_output_block);
+        chassert(!state.column);
+        size_t prev_count = state.primitive_columns_remaining.fetch_sub(1);
+        chassert(prev_count > 0);
+        if (prev_count == 1)
+        {
+            const auto & output_idx = sample_block_to_output_columns_idx.at(column_info.idx_in_output_block);
+            state.column = formOutputColumn(row_subgroup, output_idx.value(), row_subgroup.filter.rows_pass);
+        }
+        return;
+    }
+
     /// Allocate columns for values, null map, and array offsets.
 
     size_t output_num_values_estimate = 0;
@@ -2570,6 +3073,16 @@ void Reader::decodePrimitiveColumn(ColumnChunk & column, const PrimitiveColumnIn
         string_column->getChars().reserve(bytes_to_reserve);
     }
 
+    /// Mixed-topology fill (input_format_parquet_fill_constant_pages): when only part of this
+    /// subgroup is single-valued, fill the constant pages from the Column Index and decode only the
+    /// varying ones. Produces a full decoded_type column, so it replaces the decode loop below.
+    bool filled_constant_pages = false;
+    if (willFillConstantPages(column, column_info, row_group, row_subgroup))
+    {
+        fillConstantPagesAndDecodeRest(column, column_info, subchunk, row_group, row_subgroup);
+        filled_constant_pages = true;
+    }
+
     /// Find ranges of rows that pass filter and decode them.
 
     /// When we have per-page prefetches (offset index), some pages may have had their prefetch
@@ -2593,7 +3106,11 @@ void Reader::decodePrimitiveColumn(ColumnChunk & column, const PrimitiveColumnIn
         !column.need_null_map;
     const size_t subgroup_end_row_idx = row_subgroup.start_row_idx + row_subgroup.filter.rows_total;
 
-    if (use_filter_in_decoder)
+    if (filled_constant_pages)
+    {
+        /// Already produced the whole subchunk column above; skip the normal decode loop.
+    }
+    else if (use_filter_in_decoder)
     {
         skipToRowOrNextPage(row_subgroup.start_row_idx, column, column_info);
 
@@ -3412,6 +3929,59 @@ MutableColumnPtr Reader::formOutputColumn(RowSubgroup & row_subgroup, size_t out
         chassert(output_info.primitive_start + 1 == output_info.primitive_end);
         size_t primitive_idx = output_info.primitive_start;
         ColumnSubchunk & subchunk = row_subgroup.columns.at(primitive_idx);
+
+        if (subchunk.is_constant)
+        {
+            /// Constant column chunk (see detectConstantColumn): the whole chunk is a single value,
+            /// so materialize it as a ColumnConst rather than an expanded column. This is O(1) instead
+            /// of O(rows), and the const-ness propagates downstream: a PREWHERE/WHERE predicate
+            /// computes its result from the value without expanding the stored column, and GROUP BY /
+            /// aggregation over this column get a const key.
+            ColumnPtr result;
+            if (subchunk.is_all_null)
+            {
+                /// constant_value was synthesized directly in the output domain (Null for a Nullable
+                /// output, or the output default under null_as_default), so no cast applies.
+                MutableColumnPtr single_value = output_info.output_type->createColumn();
+                single_value->insert(subchunk.constant_value);
+                result = ColumnConst::create(std::move(single_value), num_rows);
+
+                /// Only a non-nullable output substitutes the NULLs with the default (input_format_null_as_default),
+                /// so only then the rows are recorded in block_missing_values for AddingDefaultsTransform. A
+                /// Nullable output keeps its NULLs: the normal decode path drops the null map in
+                /// decodePrimitiveColumn (it is consumed by the ColumnNullable wrap) and never records them, so
+                /// AddingDefaultsTransform must not replace them with the DEFAULT either (for example with
+                /// input_format_defaults_for_omitted_fields).
+                const bool nulls_substituted_by_default = !primitive_columns.at(primitive_idx).output_nullable;
+                if (nulls_substituted_by_default
+                    && output_info.idx_in_output_block.has_value()
+                    && *output_info.idx_in_output_block < row_subgroup.block_missing_values.getNumColumns())
+                {
+                    row_subgroup.block_missing_values.setBits(*output_info.idx_in_output_block, num_rows);
+                    /// AddingDefaultsTransform replaces the marked rows with the column's DEFAULT, and it
+                    /// only handles full columns: on a ColumnConst, mixNumberColumns throws and mixColumns
+                    /// leaves the value unchanged. So expand the constant here, as the normal path does.
+                    result = result->convertToFullColumnIfConst();
+                }
+            }
+            else
+            {
+                /// The value came from decodeField, i.e. the decoded/input domain. Build the const in
+                /// input_type and apply the same castColumn the per-row decode uses when the output
+                /// type differs. Today the optimization only fires when the stats decoder does not
+                /// need a value-transforming conversion (input_type == output_type), so this cast is a
+                /// no-op; it is here so the constant path stays correct if that ever changes. Casting a
+                /// ColumnConst is O(1) (one value) and preserves const-ness.
+                MutableColumnPtr single_value = output_info.input_type->createColumn();
+                single_value->insert(subchunk.constant_value);
+                result = ColumnConst::create(std::move(single_value), num_rows);
+                if (output_info.needs_cast)
+                    result = castColumn({result, output_info.input_type, output_info.name}, output_info.output_type);
+            }
+
+            return IColumn::mutate(std::move(result));
+        }
+
         res = std::move(subchunk.column);
 
         if (output_info.idx_in_output_block.has_value() &&

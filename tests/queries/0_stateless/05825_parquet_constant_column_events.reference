@@ -1,0 +1,9 @@
+-- rows pass the PREWHERE: the chunk constant and the page constants are used
+1
+1
+-- no row passes the PREWHERE: nothing is served from the constants
+0
+0
+-- the results
+500	21000	2250
+0	0	0

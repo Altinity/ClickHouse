@@ -1,0 +1,8 @@
+-- no predicate, constant columns do not use the Column Index: not read, not an error
+385	40
+-- no predicate, the Column Index is read for the constant-column optimization
+in column index; use input_format_parquet_page_filter_push_down=0 and input_format_parquet_use_column_index_for_constant_columns=0 to ignore
+-- the same even if the offset index and page filtering are disabled
+in column index; use input_format_parquet_page_filter_push_down=0 and input_format_parquet_use_column_index_for_constant_columns=0 to ignore
+-- predicate on the column, page filtering only
+in column index; use input_format_parquet_page_filter_push_down=0 and input_format_parquet_use_column_index_for_constant_columns=0 to ignore
