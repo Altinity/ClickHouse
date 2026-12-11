@@ -59,6 +59,11 @@ const VersionToSettingsChangesMap & getSettingsChangesHistory()
             {"input_format_parquet_detect_variant_by_structure", false, true, "New setting to read Spark variant columns, which have no `VARIANT` logical type, as `Dynamic` instead of `Tuple`"},
             {"use_iceberg_manifest_list_partition_pruning", false, true, "New setting to skip Iceberg manifest files whose manifest-list partition summaries cannot match the query filter, without reading them."},
             {"allow_experimental_iceberg_add_files", false, false, "New setting to gate the experimental Iceberg command `ALTER TABLE ... EXECUTE add_files`."},
+            {"input_format_parquet_read_min_fill_ratio", 0., 0., "New experimental setting: anti-amplification guard for read coalescing in the Parquet reader - stop extending a coalesced read task once less than this fraction of it would be wanted bytes, which limits how much of the neighbouring columns a tiny scattered column drags in. 0 disables."},
+        });
+        addSettingsChanges(settings_changes_history, "26.8.27.20001.altinityantalya",
+        {
+            {"input_format_parquet_footer_read_size", 65536, 0, "New setting to override the adaptive Parquet footer initial read size with a fixed number of bytes; 0 keeps the adaptive behavior. Before this setting the reader always read a fixed 64 KiB tail. `compatibility` with 26.8 restores that fixed read."},
             {"input_format_parquet_footer_read_size", 65536, 0, "New setting for the Parquet footer initial read size; 0 reads 64 KiB of a local file and sizes the read adaptively for other sources. Before this setting the reader always read a fixed 64 KiB tail. `compatibility` with 26.8 restores that fixed read."},
         });
         addSettingsChanges(settings_changes_history, "26.8",
