@@ -3816,6 +3816,7 @@ TEST(CASGCRedeleteConcurrency, SmallWaveIsSplitEvenlyAcrossTheWorkers)
     /// The third wave runs trial rounds. A request takes the same time whatever its keys, so 64 wins. The last keys go
     /// out as at most one request per worker, beside requests of the two sizes and single-key trial requests.
     fixture.gc->setConditionalDeleteKeysPerChunkForTest(size / 2);
+    fixture.backend->gate.hold_others = true;
     const auto sizes = fixture.reclaim(sixteen_thousand);
     EXPECT_EQ(std::accumulate(sizes.begin(), sizes.end(), size_t{0}), 16000u);
     EXPECT_EQ(fixture.gc->conditionalDeleteKeysPerChunk(), size);
