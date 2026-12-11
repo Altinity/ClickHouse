@@ -278,7 +278,8 @@ counters are unaffected, except for a shard whose log an earlier attempt of the 
 | `cas_orphan_manifest_sweep_interval_sec` | `3600` | `UInt64` | Wait after a completed orphan-manifest traversal. See [clock-skew handling](#orphan-manifest-sweep-schedule). `0` means no wait |
 | `cas_manifest_sweep_list_budget_keys` | `1000` | `UInt64` | Orphan-manifest sweep `LIST` budget per permitted round; `0` pauses the traversal without losing its cursor |
 | `cas_manifest_sweep_delete_budget_keys` | `100` | `UInt64` | Orphan-manifest sweep candidate budget per page; `0` lists without nominating deletions |
-| `cas_gc_bulk_delete_chunk_keys` | `1000` | `1`–`1000` | Upper limit of keys per conditional blob-delete request, and maximum keys per ordinary batch of deletion intents, owner-removed manifests, covered ref logs and snapshots, or dead ref logs and snapshots. Each uses the storage limit for that operation. Conditional blob-delete requests start at one key and grow while larger requests cost less time per key; see [blob-delete request size](#gc-blob-delete-request-size). S3 uses one key per conditional blob delete unless the writable mount's probe verified per-key `ETag` conditions |
+| `cas_gc_bulk_delete_chunk_keys` | `1000` | `1`–`1000` | Upper limit of keys per conditional blob-delete request, and maximum keys per ordinary batch of deletion intents, owner-removed manifests, covered ref logs and snapshots, or dead ref logs and snapshots. Each uses the storage limit for that operation. Conditional blob-delete requests start at `cas_gc_blob_delete_initial_chunk_keys`; see [blob-delete request size](#gc-blob-delete-request-size). `1` makes every conditional blob-delete request one key. S3 uses one key per conditional blob delete unless the writable mount's probe verified per-key `ETag` conditions |
+| `cas_gc_blob_delete_initial_chunk_keys` | `8` | `1`–`1000` | Keys per conditional blob-delete request a GC instance starts from. Above `cas_gc_bulk_delete_chunk_keys`, the storage limit or 3072 divided by the workers of a wave, that bound is used. Trial rounds on waves of at least 8 workers move the size; see [blob-delete request size](#gc-blob-delete-request-size). Set `1` for a store where a batch costs more per key than single deletes and GC waves are too small for trial rounds. A value outside the bounds is refused at startup |
 | `cas_gc_round_intent_create_budget` | `0` | `0` = unbounded | Deletion-intent creates per round, summed over every GC shard and counted when a create is sent. The creates of a round run concurrently, at most `cas_gc_io_concurrency` at a time. A blob over the cap stays a `candidate` and its intent is created in a later round. When a round sends the whole cap, the next round resumes after the last key that was sent, so a key whose create cannot be confirmed does not starve the keys behind it: with `B` as the cap and `N` candidates, every candidate gets a create within `ceil(N / B) + 1` rounds that commit. The resume position is kept in memory: a new GC leader starts from the first key |
 | `cas_intent_sweep_list_budget_keys` | `999` | `1` to `999` | Keys of `blob-intents/` one GC round lists to find intents that have no GC row, in one `LIST` response. A value outside the range is refused at startup |
 | `cas_gc_round_redelete_budget` | `0` | `0` = unbounded | Untouched `pending` rows whose body `HEAD` one GC round sends, summed over every GC shard; this bounds the round's body deletes. A touched `pending` row that moves to `standing` also takes a slot. A row keeps its slot when it is carried after the `HEAD`. When a round uses the whole cap, the next round resumes after the last row that took a slot, so a row carried in every round does not starve the rows behind it; a round whose destructive work is suppressed keeps the position. The resume position is kept in memory: a new GC leader starts from the first row |
@@ -295,51 +296,57 @@ with `LIMIT_EXCEEDED` and the round fails. The next round uses the new limit.
 
 ### Blob-delete request size {#gc-blob-delete-request-size}
 
-GC sends conditional blob deletes in requests of one key at first. The size grows only while larger requests cost
-less time per key, up to `cas_gc_bulk_delete_chunk_keys` and the storage limit. The size is kept per GC instance, and
-every worker of the shard uses it. `T` is `cas_attempt_timeout_ms`.
+GC sends conditional blob deletes in requests of `cas_gc_blob_delete_initial_chunk_keys` keys, 8 by default. On a
+large wave, trial rounds move the size to one with a lower time per key. The size is kept per GC instance between
+rounds, and every worker of a shard uses it. `T` is `cas_attempt_timeout_ms`.
 
-- **Quick answer.** The store answered every key in under `T / 4`.
+- **Bound.** A shard runs `min(cas_gc_io_concurrency, rows)` workers. No request carries more than
+  `cas_gc_bulk_delete_chunk_keys`, the storage limit, or 3072 divided by the workers, at least 1. A larger size is
+  used as that bound: 64 keys with 48 workers.
+- **Even split.** Each pass of one request per worker splits the keys not yet sent evenly: a regular request carries
+  at most `ceil(keys left / requests left in the pass)` keys. So a shard with fewer keys than one request of the
+  current size per worker sends one smaller request per worker.
 - **Bad answer.** The store answered after more than `T / 2`, returned a retryable error for some keys, or failed the
   whole request with a retryable error: a timeout, a lost connection, a 5xx such as `SlowDown` or `ServiceUnavailable`,
-  HTTP 429, an incomplete reply, or a reply with an error for every key. An answer between `T / 4` and `T / 2` only
-  restarts the count of quick answers. A final failure, which includes every failure of a one-key request, is not a
-  bad answer: it changes neither the size nor the ceiling and does not restart the count.
-- **Even split.** A shard runs `min(cas_gc_io_concurrency, rows)` workers. Each pass of one request per worker splits
-  the keys not yet sent evenly: a request other than a probe carries at most
-  `ceil(keys left / requests left in the pass)` keys. So a shard with fewer keys than one request of the current size
-  per worker sends one smaller request per worker.
-- **Time per key.** The time of a request, measured in microseconds, divided by its keys; a one-key request counts
-  the time of all its attempts. The baseline is the mean time per key of the last 8 answers of requests of the current size, answers
-  between `T / 4` and `T / 2` included. Probes and requests shorter than the current size do not count. A change of
-  the size or the ceiling clears the baseline.
-- **Probe.** After 8 quick answers in a row at the current size, one worker sends one request of twice the size, up
-  to `cas_gc_bulk_delete_chunk_keys`, the storage limit and the ceiling. The other workers keep the current size. Only
-  one probe is in flight at a time, only when the baseline has 8 answers, only when the keys waiting next fill it,
-  and only when a worker's even share is larger than the current size. A probe pays when it is quick and its time per
-  key is at most 3/4 of the baseline when it was sent. A probe that took zero time, or whose baseline is zero, does
-  not pay. After a probe that pays, the next request that meets these conditions is a second probe, without another
-  8 quick answers, and two probes that pay in a row make their size the current size. A change of the size or the
-  ceiling between them cancels the first. A quick probe that does not pay keeps the size, makes it the ceiling and
-  starts a hold, without making the next hold longer. A bad probe keeps the size and makes it the ceiling. A probe
-  answered between `T / 4` and `T / 2` restarts the count of quick answers and cancels a first probe that paid.
-- **Bad answer of a request that is not a probe.** The size and the ceiling become half the request's keys, at least 1.
-  After a failure of the whole request the size is also at most 16. A request shorter than the current size, cut by
-  the even split or at the end of the keys, counts too, and neither value goes up.
+  HTTP 429, an incomplete reply, or a reply with an error for every key. A final failure, which includes every failure
+  of a one-key request, is not a bad answer: it changes neither the size nor the ceiling.
+- **Trial round.** A wave runs trial rounds when it has at least 8 workers and the keys left fill
+  `4 × (workers × size + larger + 1)`: four passes at the current size plus four requests of each tried size. A round
+  tries 4 times the current size, within the bound, and one key. It skips a tried size that equals the current size
+  or is above the ceiling. At most two requests of each tried size are in flight, and only when a worker's even share
+  and the keys waiting next fill one; the other workers send the current size.
+- **Verdict.** A round ends when each tried size has 4 answers. Its time per key is compared with that of the regular
+  requests of the whole current size taken and answered during the round. A tried size wins when it takes at most 80%
+  of the regular time per key. When both win, the lower time per key wins, the larger size on a tie. A zero sum of
+  time or keys gives no verdict. A win moves the size and the next round starts at once; otherwise the next round
+  starts after 256 regular requests answered in time.
+- **Ceiling.** A bad answer sets a ceiling at the last size that worked below the request: the current size for a
+  trial of the larger size, the size a round moved from for a request of the size it moved to, and a quarter of the
+  request's keys, at least 1, for any other request. A request shorter than the current size counts too. The ceiling
+  only goes down. The size drops to the ceiling, a running round ends, and the ceiling holds for 256 regular requests
+  answered in time. Each bad answer makes the next hold four times longer, up to 4096; 256 regular requests answered
+  in time above the last removed ceiling bring the length back to 256.
+- **End of a hold.** The ceiling goes away. A wave too small for trial rounds goes back to
+  `cas_gc_blob_delete_initial_chunk_keys`; a wave with trial rounds keeps its size and tries larger ones in its next
+  rounds.
 - **Keys sent again.** When the whole request fails, its keys go back to the queue and are sent in requests of at
-  most half its size, or of the current size for a probe. When the store answered some keys, they are recorded and
-  only the others go back to the queue.
-- **Ceiling.** No probe goes above it. Each quick answer at the current size counts down a hold. GC keeps the length
-  of the next hold, 256 quick answers at first. A bad answer starts a hold of that length and makes the next one four
-  times longer, up to 4096. A hold that ends doubles the ceiling, halves the next length, down to 256, and starts a
-  hold of that length. The ceiling goes away when it reaches `cas_gc_bulk_delete_chunk_keys` or the storage limit.
-  Below the ceiling, probes climb back to it without waiting for the hold.
-- **Start of a wave.** Every wave of a shard starts at half the current size, to at least 1. The ceiling and its
-  hold stay. A size that still pays comes back after two probes.
-- **Request sent before the last size or ceiling change**, answered or failed, changes neither the size nor the
-  ceiling. A quick answer counts only for a request of the current size.
-- **One key per request.** When the limit is one key, no probe goes out and no answer changes the size or the
-  ceiling.
+  most half its keys. When the store answered some keys, they are recorded and only the others go back to the queue.
+- **Request sent before the last size change or bad answer**, answered or failed, changes nothing. A regular request
+  taken before a round started, or shorter than the current size, is no sample of the round.
+- **End of a wave.** A running round ends without a verdict. The size, the ceiling and the hold stay.
+- **One key per request.** When the limit is one key, no round runs and no answer changes the size or the ceiling.
+
+Known limits:
+
+- The trial figures (4 answers per tried size, 4 times the size, 80%) are fitted to AWS S3 and RustFS. A store with a
+  different cost curve may keep a size that is not its best.
+- 3072 keys in flight is a target for one wave. Other traffic on the store is not counted.
+- A store that refuses a size only when every worker sends it passes the trial requests, at most two in flight. The
+  size moves up, the first bad answer brings back the size it moved from, and each such move holds four times longer,
+  up to 4096 requests.
+- A wave with fewer than 8 workers or too few keys runs no trial round, so it cannot move the size by itself. Set
+  `cas_gc_blob_delete_initial_chunk_keys` to 1 for a store where a batch costs more per key than single deletes and
+  GC waves are that small.
 
 A request of two or more keys is sent once. A request of one key retries as other requests do. A failure that a resend
 cannot fix is final for the keys it left unanswered: a failed one-key request, a refusal such as `AccessDenied`, a
@@ -349,7 +356,7 @@ Either way GC counts every row not deleted as failed and fails the round after t
 
 If the IO pool refuses to start a worker, the workers already started send every key, and the round still fails.
 
-A new GC instance starts again at one key, with no ceiling; both are kept between rounds. The
+A GC instance starts at `cas_gc_blob_delete_initial_chunk_keys` with no ceiling; both are kept between rounds. The
 `delete_blob_keys_per_chunk` and `delete_blob_keys_ceiling` phase metrics show the size and the ceiling at the end of
 the `pending_deletes` phase. `delete_blob_throttle_answers` counts the attempts answered with `SlowDown`,
 `ServiceUnavailable` (HTTP 503), HTTP 429 or `Throttling`. `delete_blob_wave_microseconds` is the wall time of the

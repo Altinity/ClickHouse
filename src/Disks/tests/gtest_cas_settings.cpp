@@ -33,6 +33,7 @@ namespace DB::ContentAddressedSetting
     extern const ContentAddressedSettingsUInt64 gc_snapshot_generations_to_keep;
     extern const ContentAddressedSettingsUInt64 gc_interval_sec;
     extern const ContentAddressedSettingsUInt64 gc_bulk_delete_chunk_keys;
+    extern const ContentAddressedSettingsUInt64 gc_blob_delete_initial_chunk_keys;
     extern const ContentAddressedSettingsUInt64 gc_round_graduation_budget;
     extern const ContentAddressedSettingsUInt64 gc_meta_pool_size;
     extern const ContentAddressedSettingsUInt64 gc_round_intent_create_budget;
@@ -376,6 +377,31 @@ TEST(CASSettings, BulkDeleteChunkKeysBoundsAreEnforced)
     ContentAddressedSettings s;
     EXPECT_NO_THROW(s.loadFromConfig(*cfg, "disk", "/scratch", "/scratch", identity_macros));
     EXPECT_EQ(s[ContentAddressedSetting::gc_bulk_delete_chunk_keys].value, 1u);
+}
+
+TEST(CASSettings, BlobDeleteInitialChunkKeysBoundsAreEnforced)
+{
+    expectLoadFailureWithExactMessage(
+        "<cas_server_root_id>srv1</cas_server_root_id>"
+        "<cas_gc_blob_delete_initial_chunk_keys>1001</cas_gc_blob_delete_initial_chunk_keys>",
+        ErrorCodes::BAD_ARGUMENTS,
+        "content_addressed disk: gc_blob_delete_initial_chunk_keys must be between 1 and 1000 (got 1001)");
+    expectLoadFailureWithExactMessage(
+        "<cas_server_root_id>srv1</cas_server_root_id>"
+        "<cas_gc_blob_delete_initial_chunk_keys>0</cas_gc_blob_delete_initial_chunk_keys>",
+        ErrorCodes::BAD_ARGUMENTS,
+        "content_addressed disk: gc_blob_delete_initial_chunk_keys must be between 1 and 1000 (got 0)");
+
+    ContentAddressedSettings defaults;
+    EXPECT_EQ(defaults[ContentAddressedSetting::gc_blob_delete_initial_chunk_keys].value, 8u);
+    auto cfg = makeConfig(
+        "<cas_server_root_id>srv1</cas_server_root_id>"
+        "<cas_gc_blob_delete_initial_chunk_keys>1000</cas_gc_blob_delete_initial_chunk_keys>");
+    ContentAddressedSettings s;
+    EXPECT_NO_THROW(s.loadFromConfig(*cfg, "disk", "/scratch", "/scratch", identity_macros));
+    EXPECT_EQ(s[ContentAddressedSetting::gc_blob_delete_initial_chunk_keys].value, 1000u);
+    EXPECT_EQ(poolConfigOf("<cas_gc_blob_delete_initial_chunk_keys>3</cas_gc_blob_delete_initial_chunk_keys>",
+                           "ca_gc_blob_delete_initial_chunk_keys_3").gc_blob_delete_initial_chunk_keys, 3u);
 }
 
 TEST(CASContentAddressedSettings, GcIoConcurrencyAboveFifteenHundredMounts)

@@ -618,14 +618,14 @@ Within each GC shard, up to `cas_gc_io_concurrency` workers take requests from o
 shard's rows; one worker runs on the round thread. A request carries the current
 [request size](/antalya/cas/configuration#gc-blob-delete-request-size) of keys, at most
 `cas_gc_bulk_delete_chunk_keys` and the backend's conditional-delete limit, or fewer when the keys
-left, split evenly over the workers, are fewer. A new GC instance starts at one key. A larger size is
-tried by probe requests, one at a time, while the other workers keep the current size; it becomes the
-current size after two probes in a row are quick and take at most 3/4 of the time per key of the current size. A request
-sent after the last size or ceiling change that is slow, partly answered, or failed with its keys sent again
-sets a ceiling that probes do not pass for a number of quick answers; unless it is a probe, it also lowers
-the size to half its keys. A quick probe that does not save at least a quarter of the time per key sets the
-ceiling at the current size. A final failure changes neither. Every wave of a shard starts at half the
-current size. S3 receives one `DeleteObjects` request with an `ETag` per key for a multi-key
+left, split evenly over the workers, are fewer. A GC instance starts at
+`cas_gc_blob_delete_initial_chunk_keys` keys, 8 by default, and no request carries more than 3072 keys
+divided by the workers. On a wave of at least 8 workers with enough keys, a trial round sends a few
+requests of 4 times the size and of one key beside the regular ones, and moves the size to a tried size
+that takes at most 80% of the regular time per key. A request sent after the last size change or bad
+answer that is slow, partly answered, or failed with its keys sent again sets a ceiling at the last size
+that worked below it, drops the size to the ceiling and holds it for a number of answered requests. A
+final failure changes neither. S3 receives one `DeleteObjects` request with an `ETag` per key for a multi-key
 request, or one conditional `DeleteObject` for a single key. A mount without a successful
 conditional-batch probe uses one-key requests.
 
@@ -637,8 +637,8 @@ GC then writes one outcome log per shard with budget-admitted outcomes.
 ### Failed body-delete requests {#phase-12-failed-requests}
 
 A multi-key request is sent once. When the store or the transport fails it, the keys it left
-unanswered go back to the queue: all of them in requests of at most half its size, or of the current size
-for a probe, when no reply came, only the keys with a retryable per-key error when the reply answered the others. A failure that a
+unanswered go back to the queue: all of them in requests of at most half its keys when no reply came, only
+the keys with a retryable per-key error when the reply answered the others. A failure that a
 resend cannot fix, such as a failed one-key request or a refusal, is final for its rows; the other
 rows are still sent. A delete marker, a stop of the round, a refused admission and an internal error
 (`LOGICAL_ERROR`) end the shard's deletes: GC sends no new request and waits for the requests in flight.

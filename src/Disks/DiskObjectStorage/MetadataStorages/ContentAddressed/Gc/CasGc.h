@@ -411,113 +411,156 @@ struct TxnApplyLedger
     }
 };
 
-/// Keys per conditional blob-delete request of a new `Gc`.
-inline constexpr size_t kBlobChunkStartKeys = 1;
-/// The most keys per request a whole-request failure leaves.
-inline constexpr size_t kBlobChunkFailedRequestKeys = 16;
-/// Quick chunks in a row of the current size before a probe of a larger size, and the answers the time per key of the
-/// current size is averaged over.
-inline constexpr size_t kBlobChunkQuickRun = 8;
-/// Probes in a row that must pay before their size becomes current.
-inline constexpr size_t kBlobChunkProbeWins = 2;
-/// Quick chunks a ceiling holds before it doubles. Each bad answer makes the next hold four times longer, each hold
-/// that ends makes it half as long, within these bounds.
+/// Keys in flight a blob delete wave aims at: the request size is at most this divided by the wave's workers. A
+/// heuristic for one GC; other traffic shares the store.
+inline constexpr size_t kBlobKeysInFlight = 3072;
+/// Answered regular requests a ceiling holds after a bad answer. Each bad answer makes the next hold four times longer,
+/// within these bounds.
 inline constexpr size_t kBlobChunkCeilingHoldMin = 256;
 inline constexpr size_t kBlobChunkCeilingHoldMax = 4096;
+/// Fewest workers of a wave that runs trial rounds: fewer leave too few regular requests beside the trial ones.
+inline constexpr size_t kBlobTrialMinWorkers = 8;
+/// Trial requests in flight per tried size.
+inline constexpr size_t kBlobTrialWorkersPerSize = 2;
+/// Answered regular requests after a round that moved nothing, before the next round.
+inline constexpr size_t kBlobTrialPause = 256;
+/// Provisional, fitted to the time per key of AWS S3 and RustFS: answers per tried size that end a round, the factor
+/// to the larger tried size, and the share of the regular time per key a tried size must not exceed to win.
+inline constexpr size_t kBlobTrialSamples = 4;
+inline constexpr size_t kBlobTrialStep = 4;
+inline constexpr uint64_t kBlobTrialWinNumerator = 4;
+inline constexpr uint64_t kBlobTrialWinDenominator = 5;
 
-/// Keys per conditional blob-delete request, learned from the requests sent before. A larger size is tried by probe
-/// chunks of twice the size, one at a time, while every other chunk keeps the current size. A probe pays when it is
-/// quick and its time per key is at most 3/4 of the mean of the last answers of the current size; two that pay in a
-/// row make their size current. A zero time proves nothing, so a probe measured against a zero baseline or answered in
-/// zero time does not pay. A probe that is quick but does not pay caps probes at the current size for a hold.
+/// Keys per conditional blob-delete request. All workers send the current size, which starts at the configured value.
+/// On a large wave with enough workers a trial round sends a few requests of two other sizes beside the regular ones,
+/// `kBlobTrialStep` times the size and one key, and moves the size to a tried size whose time per key is clearly lower.
 /// A bad answer (slower than half the attempt timeout, a retryable per-key error, or a retryable failure of the whole
-/// request) sets a ceiling no probe may pass until enough quick chunks went by: half the chunk, which also becomes the
-/// size, or for a probe the current size, which stays. Only a chunk taken with no size or ceiling change since says
-/// anything: a late answer of an older chunk is ignored even when the size came back to its key count. Not thread-safe.
+/// request) sets a ceiling at the last size that worked below the request, ends the round, and holds the ceiling for a
+/// number of answered regular requests. Only a request taken with no size change or bad answer since says anything: a
+/// late answer of an older one is ignored. Not thread-safe.
 class BlobChunkSize
 {
 public:
+    enum class Kind : uint8_t
+    {
+        Regular,
+        TrialLarger,
+        TrialSingle,
+    };
+
     struct Chunk
     {
         size_t keys = 0;
-        bool probe = false;
-        /// The number of size and ceiling changes before the chunk was taken.
+        Kind kind = Kind::Regular;
+        /// A regular request of the whole current size: only its answer is a sample of the current size.
+        bool full = false;
+        /// The number of size changes and bad answers before the chunk was taken.
         uint64_t changes_at_take = 0;
-        /// For a probe: `baselineNsPerKey` when it was taken.
-        uint64_t baseline_ns_per_key = 0;
+        /// The trial round running when the chunk was taken.
+        uint64_t round_at_take = 0;
+
+        bool trial() const { return kind != Kind::Regular; }
     };
 
-    explicit BlobChunkSize(size_t start_keys = kBlobChunkStartKeys) : keys(start_keys) {}
+    BlobChunkSize() = default;
+    explicit BlobChunkSize(size_t initial_keys_) : initial_keys(initial_keys_), keys(initial_keys_) {}
 
-    /// Keys of a chunk of the current size, in [1, `limit`].
-    size_t next(size_t limit) const { return std::clamp<size_t>(keys, 1, std::max<size_t>(limit, 1)); }
-    bool probing() const { return probe_in_flight; }
-    /// The largest size a probe may reach, 0 when there is none.
+    /// Keys of a regular request: the current size within `limit` and the bound of the last wave.
+    size_t next(size_t limit) const { return std::min(current(), std::max<size_t>(limit, 1)); }
+    /// The largest size used or tried while the hold lasts, 0 when there is none.
     size_t ceiling() const { return ceiling_keys; }
-    /// Quick chunks of the current size still needed before the ceiling doubles.
-    size_t ceilingHold() const { return ceiling_hold; }
-    /// Bad answers that set the ceiling.
+    /// Answered regular requests still needed before the ceiling goes away.
+    size_t ceilingHold() const { return hold_left; }
+    /// The length of the hold the next bad answer starts.
+    size_t nextHold() const { return hold_length; }
+    /// Bad answers that set or lowered the ceiling.
     uint64_t lowerings() const { return ceiling_lowerings; }
-    /// Mean time per key of the last `kBlobChunkQuickRun` answers of chunks of the current size, 0 before the first.
-    uint64_t baselineNsPerKey() const;
+    bool trialRunning() const { return round_running; }
 
-    /// Every wave starts at half the current size, so a size that stopped paying drifts down also when no wave is large
-    /// enough for a probe; two probes regain one that still pays.
-    void onWaveStart(size_t limit);
+    /// Bounds the size by `limit` and by `kBlobKeysInFlight / workers`. Trial rounds need `kBlobTrialMinWorkers`
+    /// workers and enough keys left; in a wave of `rows` too few for one, the end of a hold brings back the configured
+    /// size.
+    void startWave(size_t limit, size_t workers, size_t rows);
+    /// Cancels a trial round that is still running.
+    void endWave();
 
-    /// The chunk to take when `available` keys can go into one request and a worker's even share of the wave is
-    /// `share` keys: a probe of twice the current size, capped by `limit` and the ceiling, when that is larger than
-    /// the current size, the baseline has `kBlobChunkQuickRun` answers, `kBlobChunkQuickRun` quick chunks came in a
-    /// row or the last probe paid, no probe is in flight, `share` exceeds the current size and `available` holds the
-    /// probe; otherwise up to `min(next(limit), share)`. Changes nothing; `start` records the chunk.
-    Chunk plan(size_t available, size_t limit, size_t share = std::numeric_limits<size_t>::max()) const;
-    void start(const Chunk & chunk);
+    /// Takes the next request when `available` keys can go into one request, a worker's even share of the wave is
+    /// `share` keys and `keys_left` keys wait in the queue. Starts a trial round when one is due.
+    Chunk take(size_t available, size_t share, size_t keys_left);
 
-    /// The store answered every key after `elapsed`. Under a quarter of `attempt_timeout_ms` is quick: a quick probe
-    /// that pays counts towards `kBlobChunkProbeWins`, a quick chunk of the current size counts towards the quick run
-    /// and the ceiling hold. Over half is a bad answer.
-    void onAnswered(const Chunk & chunk, size_t limit, std::chrono::microseconds elapsed, uint64_t attempt_timeout_ms);
-    /// The whole request failed in the store or the transport: a bad answer that also caps the size at
-    /// `kBlobChunkFailedRequestKeys` unless the chunk is a probe. Returns the most keys a request may carry when the chunk's
-    /// keys are sent again.
-    size_t onFailed(const Chunk & chunk, size_t limit);
+    /// The store answered every key after `elapsed`. Over half of `attempt_timeout_ms` is a bad answer.
+    void onAnswered(const Chunk & chunk, std::chrono::microseconds elapsed, uint64_t attempt_timeout_ms);
+    /// The whole request failed in the store or the transport: a bad answer. Returns the most keys a request may carry
+    /// when the chunk's keys are sent again.
+    size_t onFailed(const Chunk & chunk);
     /// The store answered some keys and returned a retryable error for the others: a bad answer.
-    void onPartlyAnswered(const Chunk & chunk, size_t limit);
+    void onPartlyAnswered(const Chunk & chunk);
     /// The chunk ended without telling anything about the size: a final failure, or its worker failed.
     void onAbandoned(const Chunk & chunk);
 
 private:
-    size_t keys = kBlobChunkStartKeys;
-    size_t quick_run = 0;
-    bool probe_in_flight = false;
-    uint64_t changes = 0;
-    size_t ceiling_keys = 0;
-    size_t ceiling_hold = 0;
-    size_t ceiling_hold_next = kBlobChunkCeilingHoldMin;
-    uint64_t ceiling_lowerings = 0;
-    /// Time per key of the last answers of the current size: a ring, the first `baseline_count` entries valid.
-    std::array<uint64_t, kBlobChunkQuickRun> baseline_samples{};
-    size_t baseline_count = 0;
-    size_t baseline_next = 0;
-    /// Probes in a row that paid since the last change.
-    size_t probe_wins = 0;
+    /// Elapsed time and keys of the answers a trial round measured for one size.
+    struct Sums
+    {
+        uint64_t elapsed_us = 0;
+        uint64_t keys = 0;
+    };
+    /// One tried size of a round; `keys` is 0 when the round skips it.
+    struct Arm
+    {
+        size_t keys = 0;
+        Sums sums;
+        size_t taken = 0;
+        size_t in_flight = 0;
+        size_t answered = 0;
+    };
 
-    /// Whether neither the size nor the ceiling changed since `chunk` was taken. Enough for a bad answer to count.
-    bool takenAfterLastChange(const Chunk & chunk) const;
-    /// Also taken at the current size or as a probe. A quick answer counts only then.
-    bool isCurrent(const Chunk & chunk, size_t limit) const;
-    /// A size or ceiling change: chunks taken before it say nothing, and the baseline and the probe wins start over.
-    void countChange();
+    size_t initial_keys = 1;
+    size_t keys = 1;
+    size_t wave_limit = std::numeric_limits<size_t>::max();
+    size_t wave_bound = std::numeric_limits<size_t>::max();
+    size_t wave_workers = 1;
+    /// Whether the running wave could run trial rounds when it started.
+    bool wave_trials = false;
+    uint64_t changes = 0;
+
+    size_t ceiling_keys = 0;
+    size_t hold_left = 0;
+    size_t hold_length = kBlobChunkCeilingHoldMin;
+    uint64_t ceiling_lowerings = 0;
+    /// The ceiling the last hold removed, until `kBlobChunkCeilingHoldMin` clean regular requests above it reset
+    /// `hold_length`.
+    size_t old_ceiling = 0;
+    size_t clean_above_old_ceiling = 0;
+    /// The size the current size was moved up from by a verdict, 0 when it was not.
+    size_t moved_up_from = 0;
+
+    bool round_running = false;
+    uint64_t rounds = 0;
+    size_t pause_left = 0;
+    Arm larger;
+    Arm single;
+    Sums regular;
+
+    size_t current() const { return std::clamp<size_t>(keys, 1, wave_bound); }
+    bool fresh(const Chunk & chunk) const { return chunk.changes_at_take == changes; }
+    bool inRunningRound(const Chunk & chunk) const { return round_running && chunk.round_at_take == rounds; }
+    Arm & armOf(const Chunk & chunk) { return chunk.kind == Kind::TrialLarger ? larger : single; }
+    size_t largerTrialKeys() const;
+    /// Keys a wave must still hold to admit a trial round around the current size.
+    size_t trialAdmissionKeys() const;
+    void startRoundIfDue(size_t keys_left);
+    void endRound();
+    /// Releases the trial slot of `chunk`; `answered` keeps it counted towards the round's requests.
+    void releaseTrialSlot(const Chunk & chunk, bool answered);
+    void countRegularAnswer(const Chunk & chunk, uint64_t elapsed_us);
+    void countTrialAnswer(const Chunk & chunk, uint64_t elapsed_us);
+    void decideRound();
     void setKeys(size_t new_keys);
-    /// A bad answer of a chunk taken after the last change. A bad probe keeps the size and caps probes at it; any other
-    /// chunk lowers the size to half the chunk, to at most `kBlobChunkFailedRequestKeys` after a whole-request failure, and caps
-    /// probes at half the chunk.
-    void onBadAnswer(const Chunk & chunk, size_t limit, bool whole_request_failed);
-    /// `bad_answer` also makes the next hold longer.
-    void setCeiling(size_t new_ceiling, bool bad_answer);
-    /// A quick chunk of the current size.
-    void countQuickChunk(size_t limit);
-    void onProbeAnswered(const Chunk & chunk, size_t limit, std::chrono::microseconds elapsed, bool quick);
+    void onBadAnswer(const Chunk & chunk);
+    void endHold();
+    /// A wave without trial rounds has no other way back to a larger size.
+    void restoreConfiguredSizeWithoutTrials();
 };
 
 /// Leader-paced regular GC: one pass per round — heartbeat
@@ -660,14 +703,15 @@ public:
     /// Keys per GC write-once delete request: `gc_bulk_delete_chunk_keys` capped by the storage's batch
     /// limit, clamped to [1, `kBulkDeleteMaxKeys`] because an empty request would never advance.
     size_t bulkDeleteChunkKeys() const;
-    /// Keys of the next conditional blob-delete request: the size this `Gc` learned from its earlier requests, capped by
-    /// `gc_bulk_delete_chunk_keys` and the storage limit, at least 1.
+    /// Keys of the next regular conditional blob-delete request: the current size of this `Gc`, capped by
+    /// `gc_bulk_delete_chunk_keys`, the storage limit and the bound of the last wave, at least 1.
     size_t conditionalDeleteKeysPerChunk() const;
-    /// The largest conditional blob-delete request a probe may try after a bad answer, 0 when there is no limit.
+    /// The largest conditional blob-delete request used or tried while a hold lasts, 0 when there is none.
     size_t conditionalDeleteKeysCeiling() const;
     /// `gc_bulk_delete_chunk_keys` capped by the storage's conditional batch limit, in [1, `kBulkDeleteMaxKeys`].
     size_t conditionalDeleteKeyLimit() const;
-    /// TEST SEAM: forgets what the earlier requests taught and starts again at `keys` keys per request.
+    /// TEST SEAM: forgets what the earlier requests taught and starts again at `keys` keys per request, as a `Gc` with
+    /// `gc_blob_delete_initial_chunk_keys = keys` does.
     void setConditionalDeleteKeysPerChunkForTest(size_t keys)
     {
         std::lock_guard lock(blob_chunk_mutex);

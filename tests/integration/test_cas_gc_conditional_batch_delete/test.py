@@ -7,11 +7,11 @@ from helpers.cluster import ClickHouseCluster
 
 cluster = ClickHouseCluster(__file__)
 
-# Blob deletes start at one key per request; the first multi-key request is a probe of two keys after
-# eight one-key answers, so the wave needs at least ten blobs.
+# Blob deletes start at `cas_gc_blob_delete_initial_chunk_keys`, 8 by default. With one GC worker no trial
+# round runs, so a wave of more blobs than that sends a multi-key request.
 NUM_INSERTS = 12
 MAX_GC_ROUNDS = 12
-BLOB_REQUEST_START_KEYS = 1
+BLOB_REQUEST_START_KEYS = 8
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -83,7 +83,7 @@ def reclaim_blob_bodies(pool_prefix, blob_chunk_keys, intent_chunk_keys):
         )
 
     created_blobs = list_keys(pool_prefix, "blobs")
-    assert len(created_blobs) >= 10
+    assert len(created_blobs) > BLOB_REQUEST_START_KEYS
     first_round = latest_gc_round(node, disk_name)
     before_drop_us = int(node.query("SELECT toUnixTimestamp64Micro(now64(6))"))
     node.query(f"DROP TABLE {table} SYNC")
@@ -107,7 +107,7 @@ def reclaim_blob_bodies(pool_prefix, blob_chunk_keys, intent_chunk_keys):
         assert metrics["delete_chunk_job_schedule_failures"] == 0, row
         # No other writer replaces or removes these blobs after the drop.
         assert metrics["bodies_deleted"] == metrics["deleted"], row
-        # The request size changes after every request, so only its bounds are known.
+        # A slow answer lowers the request size, so only its bounds are known.
         chunk_keys = metrics["delete_blob_keys_per_chunk"]
         bodies = metrics["bodies_deleted"]
         chunks = metrics["delete_chunks"]
