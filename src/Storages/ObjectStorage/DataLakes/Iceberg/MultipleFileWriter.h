@@ -56,8 +56,6 @@ public:
         const std::optional<FormatSettings> & format_settings_,
         const String & write_format_,
         SharedHeader sample_block_,
-        /// Called with the path of each new data file as registered in the Iceberg metadata (see `IcebergPathResolver::resolve`
-        /// for the storage key it is written to).
         std::function<void(const std::string &)> new_file_path_callback_ = {},
         FileSizeMeasure file_size_measure_ = FileSizeMeasure::InMemoryBytes);
 

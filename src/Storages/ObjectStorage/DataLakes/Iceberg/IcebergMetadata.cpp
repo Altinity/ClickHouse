@@ -2622,7 +2622,6 @@ std::optional<IStorage::ExportPartitionCommitInfo> IcebergMetadata::commitImport
                 throw Exception(ErrorCodes::BAD_ARGUMENTS, "Failpoint for cleanup enabled");
             });
 
-            /// The exported paths are the ones the writer registered the files with, exactly as a regular `INSERT` registers them.
             std::vector<Iceberg::IcebergPathFromMetadata> data_file_metadata_paths;
             data_file_metadata_paths.reserve(data_file_paths.size());
             for (const auto & data_file_path : data_file_paths)

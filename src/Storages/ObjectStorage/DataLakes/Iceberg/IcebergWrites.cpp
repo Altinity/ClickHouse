@@ -2103,7 +2103,6 @@ IcebergImportSink::IcebergImportSink(
 
     filename_generator.setVersion(last_version + 1);
 
-    /// Like a regular `INSERT`, write the data files where the table asks for them.
     if (metadata_json->has(Iceberg::f_properties))
     {
         auto properties = metadata_json->getObject(Iceberg::f_properties);
