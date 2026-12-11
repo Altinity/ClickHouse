@@ -2,6 +2,7 @@
 
 #include <Access/IAccessEntity.h>
 #include <Access/AuthenticationData.h>
+#include <Access/SessionRolesAndProfiles.h>
 #include <Core/Types.h>
 #include <Common/SettingsChanges.h>
 #include <Common/callOnce.h>
@@ -37,6 +38,7 @@ struct AuthResult
     /// Username determined by the access storage during authentication,
     /// should be treated as the authenticated user name
     String user_name;
+    SessionRolesAndProfiles session_roles_and_profiles{};
 };
 
 /// Contains entities, i.e. instances of classes derived from IAccessEntity.

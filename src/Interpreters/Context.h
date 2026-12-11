@@ -78,6 +78,7 @@ class Field;
 struct User;
 using UserPtr = std::shared_ptr<const User>;
 struct SettingsProfilesInfo;
+struct SessionRolesAndProfiles;
 struct EnabledRolesInfo;
 struct RowPolicyFilter;
 using RowPolicyFilterPtr = std::shared_ptr<const RowPolicyFilter>;
@@ -384,6 +385,7 @@ protected:
     std::optional<UUID> user_id;
     std::shared_ptr<std::vector<UUID>> current_roles;
     std::shared_ptr<std::vector<UUID>> external_roles;
+    std::shared_ptr<const SessionRolesAndProfiles> session_roles_and_profiles;
     std::shared_ptr<const SettingsConstraintsAndProfileIDs> settings_constraints_and_current_profiles;
     mutable std::shared_ptr<const ContextAccess> access;
     mutable bool need_recalculate_access = true;
@@ -933,10 +935,15 @@ public:
 
     /// Sets the current user, assuming they are already authenticated.
     /// WARNING: This function doesn't check the password!
-    void setUser(const UUID & user_id_, const std::vector<UUID> & external_roles_ = {});
+    /// `session_roles_and_profiles_` are the roles and settings profiles given by the authentication to this session only.
+    void setUser(
+        const UUID & user_id_,
+        const std::vector<UUID> & external_roles_ = {},
+        const std::shared_ptr<const SessionRolesAndProfiles> & session_roles_and_profiles_ = nullptr);
     UserPtr getUser() const;
 
     std::optional<UUID> getUserID() const;
+    std::shared_ptr<const SessionRolesAndProfiles> getSessionRolesAndProfiles() const;
     String getUserName() const;
 
     void setCurrentRoles(const Strings & new_current_roles, bool check_grants = true);

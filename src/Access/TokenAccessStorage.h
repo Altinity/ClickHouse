@@ -67,7 +67,7 @@ private:
 
     std::set<String> common_role_names;                         // role name that should be granted to all users at all times
     String default_profile_name;                                // settings profile name that should be assigned to all users
-    /// Incoming group -> settings profile name, in config order. Profiles of all matched groups are assigned
+    /// Incoming group -> settings profile name, in config order. Profiles of all matched groups are given to the session
     /// after `default_profile_name`, so for the same setting a later profile overrides an earlier one.
     std::vector<std::pair<String, String>> profiles_mapping;
     /// Optional IP allowlist applied to auto-provisioned users at creation
@@ -76,9 +76,6 @@ private:
     /// address matches this allowlist can authenticate as a token-auto-created
     /// user, regardless of the IdP's verdict on the token.
     std::optional<AllowedClientHosts> auto_user_allowed_hosts;
-    mutable std::map<String, std::set<String>> user_external_roles;
-    mutable std::map<String, std::set<String>> users_per_roles; // role name -> user names (...it should be granted to; may but don't have to exist for common roles)
-    mutable std::map<String, std::set<String>> roles_per_users; // user name -> role names (...that should be granted to it; may but don't have to include common roles)
     mutable std::map<UUID, String> granted_role_names;          // (currently granted) role id -> its name
     mutable std::map<String, UUID> granted_role_ids;            // (currently granted) role name -> its id
     mutable MemoryAccessStorage memory_storage;
@@ -89,8 +86,10 @@ private:
     bool areTokenCredentialsValidNoLock(const User & user, const Credentials & credentials, const ExternalAuthenticators & external_authenticators) const;
 
     void applyRoleChangeNoLock(bool grant, const UUID & role_id, const String & role_name);
-    void assignRolesNoLock(User & user, const std::set<String> & external_roles) const;
-    void assignProfilesNoLock(User & user, const std::set<String> & groups) const;
+    void assignRolesNoLock(User & user) const;
+    void assignProfilesNoLock(User & user) const;
+    std::optional<UUID> findProfile(const String & profile_name, const String & user_name) const;
+    SessionRolesAndProfiles getSessionRolesAndProfiles(const String & user_name, const std::set<String> & external_roles, const std::set<String> & groups) const;
 
 protected:
     std::optional<UUID> findImpl(AccessEntityType type, const String & name) const override;

@@ -390,6 +390,9 @@ void Session::authenticate(const Credentials & credentials_, const Poco::Net::So
         user_id = auth_result.user_id;
         user_authenticated_with = auth_result.authentication_data;
         settings_from_auth_server = auth_result.settings;
+        session_roles_and_profiles = auth_result.session_roles_and_profiles.empty()
+            ? nullptr
+            : std::make_shared<const SessionRolesAndProfiles>(std::move(auth_result.session_roles_and_profiles));
 
         LOG_DEBUG(log, "{} Authenticated with global context as user {}",
                 toString(auth_id), toString(*user_id));
@@ -594,7 +597,7 @@ ContextMutablePtr Session::makeSessionContext()
     prepared_client_info.reset();
 
     /// Set user information for the new context: current profiles, roles, access rights.
-    new_session_context->setUser(*user_id, external_roles);
+    new_session_context->setUser(*user_id, external_roles, session_roles_and_profiles);
 
     /// Session context is ready.
     session_context = new_session_context;
@@ -636,6 +639,22 @@ ContextMutablePtr Session::makeSessionContext(const String & session_name_, std:
         = NamedSessionsStorage::instance().acquireSession(global_context, *user_id, session_name_, timeout_, session_check_);
 
     auto new_session_context = new_named_session->context;
+
+    /// A reused session keeps the roles and profiles given to the session that created it,
+    /// so it must not be reused with other ones, e.g. by a token of the same user with other groups.
+    if (!new_named_session_created && new_session_context->getUserID() == user_id)
+    {
+        auto created_with = new_session_context->getSessionRolesAndProfiles();
+        bool same = created_with && session_roles_and_profiles ? (*created_with == *session_roles_and_profiles)
+                                                                : (created_with == session_roles_and_profiles);
+        if (!same)
+        {
+            new_named_session->release();
+            throw Exception(ErrorCodes::ACCESS_DENIED,
+                "Session {} was created with other roles or settings profiles given by the authentication", session_name_);
+        }
+    }
+
     new_session_context->makeSessionContext();
 
     /// Copy prepared client info to the session context, no matter it's been just created or not.
@@ -649,7 +668,7 @@ ContextMutablePtr Session::makeSessionContext(const String & session_name_, std:
     /// Set user information for the new context: current profiles, roles, access rights.
     if (!access->tryGetUser())
     {
-        new_session_context->setUser(*user_id, external_roles);
+        new_session_context->setUser(*user_id, external_roles, session_roles_and_profiles);
         max_sessions_for_user = new_session_context->getSettingsRef()[Setting::max_sessions_for_user];
     }
     else
@@ -799,7 +818,7 @@ ContextMutablePtr Session::makeQueryContextImpl(const ClientInfo * client_info_t
 
     /// Set user information for the new context: current profiles, roles, access rights.
     if (user_id && !query_context->getAccess()->tryGetUser())
-        query_context->setUser(*user_id, effective_external_roles);
+        query_context->setUser(*user_id, effective_external_roles, session_roles_and_profiles);
 
     if (apply_initiator_roles && user_id)
         query_context->setCurrentRoles(std::vector<UUID>{}, /* check_grants= */ false);
