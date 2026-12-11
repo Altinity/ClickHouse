@@ -440,16 +440,22 @@ Two more `INFO` lines mark an intake that ended early:
 proof that nothing was appended. When the GC process does not remember the cursor's successor, resolving it
 can issue additional `GET`s: none in some cases, several when it follows links across epochs.
 
-**Read-ahead.** The checkpoint, walk-position, manifest-edge and (in phase 10) zero-candidate `HEAD`
-reads are hinted ahead onto a bounded pool (`cas_gc_io_concurrency`, default 16; `1` runs the reads inline) and
-taken by the walk at exactly the sites, and in exactly the order, of the inline reads, so every
-decision, decode, counter and event stays on the round thread and, for the same completed work, the
-phase's semantic metrics do not depend on the setting. Two things do: a request a worker performed lands on that worker's
-`ProfileEvents`, not the phase row's, and a hinted key the walk never takes is a wasted request: ref logs and
-manifests of later ref logs read ahead of a walk that stops at a hold, at the end of its time slice or at a stop
-request, and a `HEAD` candidate that kept an edge. `CASGCReadAheadHit` and `CASGCReadAheadMiss` are charged to the
-phase that takes the result. `CASGCReadAheadWasted` is counted on the phase-8 row when a walk drops its unused reads,
-and in the round-level `ProfileEvents` for reads still untaken when the reader is destroyed after phase 11.
+**Read-ahead.** The checkpoint, walk-position and manifest-edge reads and (in phase 10) the `HEAD`s of untouched
+`pending` rows at zero and of spared rows are hinted ahead onto a bounded pool (`cas_gc_io_concurrency`, default
+48; `1` runs the reads inline) and taken by the walk at exactly the sites, and in exactly the order, of the inline reads, so every
+decision, decode, counter and event stays on the round thread. For the same completed work, the phase's metrics do
+not depend on the setting, except the ones that describe the read-ahead itself. In the intake phases these are the
+`*_reads_issued`, `*_awaited`, `*_wait_us` and `*_apply_us` keys. In `fold_reduce` they are
+`read_ahead_blobs`, `reduce_wait_us`, `pending_head_reads_issued` and `pending_head_hinted_at_settle`. The two kinds of `HEAD`
+the merge reads ahead (`pending` rows and spared rows) each keep a window of their own, so a run of one kind cannot
+hold the look-ahead of the other. The `HEAD` of a blob that reached zero in the round and has no row is not read
+ahead: it is sent in the blob's create job (phase 10). Two more things differ. A request a worker performed lands on
+that worker's `ProfileEvents`, not the phase row's. A hinted key the walk never takes is a wasted request: ref logs
+and manifests of later ref logs read ahead of a walk that stops at a hold, at the end of its time slice or at a stop
+request. `CASGCReadAheadHit` and `CASGCReadAheadMiss` are charged to the phase that takes the result.
+`CASGCReadAheadWasted` is counted on the phase-8 row when a walk drops its unused reads, on the phase-10 row for
+row `HEAD`s read ahead in the merge and not taken, and in the round-level `ProfileEvents` for reads still untaken
+when the reader is destroyed after phase 11.
 
 ## Phase 9 — intent sweep list {#phase-9-intent-sweep-list}
 
@@ -474,22 +480,37 @@ Recomputes the per-shard in-degree snapshot and computes the round's single dest
 
 - **Runs on:** fold path only
 - **Reads:** streaming `GET` of each referenced parent run segment; one `HEAD` per blob that needs
-  the body's current token (a blob that reached zero, a `pending` row at zero, an adopted orphan), read
-  ahead when `cas_gc_io_concurrency` is above 1; one `GET` for an intent that already exists. When
+  the body's current token (a blob that reached zero, a `pending` row at zero, an adopted orphan). The `HEAD` of a
+  blob that reached zero in the round and has no row is sent in the same job as its intent create. The `HEAD`s of
+  untouched `pending` rows at zero and of spared rows are read ahead when `cas_gc_io_concurrency` is above 1. The
+  `HEAD` of a touched row at zero, whatever its state, and of an orphan adoption runs inline on the round thread.
+  One `GET` for an intent that already exists. When
   orphan-sweep planning runs: a `LIST` page of `cas/manifests/`, a `GET` per candidate, plus
   `gc/state`, the adopted seal, the catalog, and per-namespace `_ckpt` / tail `_log`.
 - **Writes / deletes:** one `PUT` per rewritten run segment; one conditional `PUT` (`If-None-Match`)
   per [deletion intent](/antalya/cas/architecture/blob-protocol#deletion-intent) it creates, sent in the
-  fold and answered before the row is written. The creates of a round run concurrently on the GC I/O pool,
-  at most `cas_gc_io_concurrency` at a time; each row is written only after its own create was answered.
-  No deletes: the decided deletes run in phase 12.
+  fold and answered before the row is written. For a blob that reached zero in the round and has no row, the `HEAD`
+  and the create run as one job on the GC I/O pool: `HEAD`, then the create when the `HEAD` shows a body to
+  condemn. A create for a row runs as a job too. No deletes: the decided deletes run in phase 12. The fold takes
+  answers in send order, and each row is written only after its own answer. Three separate bounds apply:
+  - requests in flight on the GC I/O pool: at most `cas_gc_io_concurrency`, the pool's threads, shared with the
+    read-ahead. The round thread adds its open stream of the previous run and one inline request;
+  - jobs sent whose answer the fold has not taken: at most `4 × cas_gc_io_concurrency`. Answers are taken in send
+    order, so a window equal to the width would leave threads idle behind one slow request. At `cas_gc_io_concurrency` 1 each job runs on the round
+    thread and is answered before the next one is sent;
+  - run records held behind the oldest answer not taken: 16 384 per shard after each drain.
 - **Safety:** `suppress_destructive` is computed once here and read at every destructive site of the
   round; a *pure carry* shard (no delta, no orphan retirement, no parent condemned rows) copies the
   parent's run references with zero run I/O
-- **Fails the round if:** the store refuses an intent create for a reason a retry cannot cure (access
-  denied, a read-only store), a create is cancelled, or the lease fence is lost. The error is the store's own, and
-  no create that was not yet sent is sent afterwards. A create with no answer in the request window does not fail
-  the round: the blob stays a `candidate`. A `HEAD` that fails also fails the round
+- **Fails the round if:**
+  - a job failed: the store refuses an intent create for a reason a retry cannot cure (access denied, a read-only
+    store), a create is cancelled, the lease fence is lost, or a `HEAD` fails. The error is the store's own. A job
+    that starts after the failure sends nothing; a job already running, for example in its `HEAD`, may still send
+    its create;
+  - the round failed on the round thread, for example on a corrupt run record or a refused pool submission: jobs that
+    have not started when the fold fails do not run, and jobs already running finish. `HEAD`s and reads already
+    hinted are still sent;
+  - a create has no answer in the request window: this does not fail the round, the blob stays a `candidate`
 - **Fails the round if** (`CORRUPTED_DATA`): during orphan-sweep planning, a candidate manifest whose
   decoded identity disagrees with its key. Two invariant checks then run after this phase's timer
   and before phase 11's: `transactions_unapplied` (a folded transaction whose deltas reached no
@@ -509,7 +530,10 @@ Recomputes the per-shard in-degree snapshot and computes the round's single dest
   deletes decided), `adopted` (orphan intents given a row), `nominations_waiting` (nominated intents of a
   shard that stayed a pure carry), `read_ahead_blobs` (blobs held to read row `HEAD`s ahead),
   `suppress_destructive`, `frontier_complete`, `parent_unconfirmed`, `condemned_rows` (rows the round leaves on
-  file: `candidate`, `pending` and `standing`) and `pending_rows` (`pending` and `standing` rows among them)
+  file: `candidate`, `pending` and `standing`), `pending_rows` (`pending` and `standing` rows among them), and the
+  `candidate_head_*`, `pending_head_*` and `reduce_wait_us` keys: how the
+  `HEAD`s of the merge were served and how long the round thread waited for them (see
+  [`system.cas_gc_log`](/operations/system-tables/cas_gc_log))
 
 `suppress_destructive` is true on any recorded anomaly, any hold in the seal about to be made
 durable, an incomplete frontier (`frontier_proven ≠ frontier_namespaces`, a universe neither
@@ -789,7 +813,13 @@ without that wait.
   (mount-floor lookups per namespace and the reads they cost), `deleted`, `skipped`,
   `undecodable`, `cursor_advanced`, `suppressed`, and the retained share of `skipped` by reason:
   `retained_no_coverage`, `retained_hold`, `retained_unconsumed_seal`, `retained_tail_removal`,
-  `retained_work_budget` (candidates retained because the sweep's work budget ran out)
+  `retained_work_budget` (candidates retained because the sweep's work budget ran out).
+  `retained_before_view` counts keys refused before their namespace's protection view was built.
+  The sweep has not checked who owns them, so they can be live parts. They are in `skipped`, not in
+  any other `retained_*` metric, and the sweep does not build a view for a namespace whose keys are
+  all refused this way. An unowned body of the epoch the namespace's fold cursor is in is counted
+  here, not in `retained_unconsumed_seal`, unless an older build of the same namespace earlier on the
+  page already built the view.
 
 Under `suppress_destructive` phase 10 planned nothing, so the nomination list is empty and the cursor
 does not move.
@@ -919,11 +949,14 @@ confirm: the blob stays a `candidate`, counted in `CASGCIntentUnconfirmedCarry`,
 store that refuses the create outright (access denied, a read-only store) does not leave a `candidate`: it fails the
 round with the store's error, and the rows of the round are not committed.
 
-The creates of one round run concurrently, at most `cas_gc_io_concurrency` at a time, and each row is written after
-its own create was answered. `cas_gc_round_intent_create_budget` bounds the creates sent in one round (`0` is
-unbounded); a blob over the budget is a `candidate` too. When a round sends its whole budget, the next round resumes
-after the last key whose create was sent, so a key that never confirms (other bytes at its intent key) cannot take
-every slot and starve the keys behind it. A round that sends fewer creates starts the next one from the first key. After a change of GC leader the order starts again from the first key.
+The creates of one round run concurrently as jobs, at most `cas_gc_io_concurrency` at a time, and each row is written
+after its own create was answered. `cas_gc_round_intent_create_budget` bounds the creates of one round (`0` is
+unbounded); a blob over the budget is a `candidate` too. A blob with no row takes its slot when its `HEAD` is sent
+with a create admitted, and keeps it when the `HEAD` shows no body to condemn. A row takes its slot when its create
+starts, whatever the row's state. When a round uses the whole budget, the next round resumes after the last key that took a slot,
+so a key that never confirms (other bytes at its intent key) cannot take every slot and starve the keys behind it.
+A round that leaves a slot unused starts the next one from the first key. After a change of GC leader the order
+starts again from the first key.
 
 `cas_gc_round_redelete_budget` bounds the untouched `pending` rows at zero whose body `HEAD` a round sends (`0` is
 unbounded). Such a row takes its slot with the `HEAD` and keeps it whether the body is deleted, moves to `standing` or
@@ -1114,7 +1147,7 @@ disables the sweep and `cas_manifest_sweep_delete_budget_keys = 0` lists without
 | `cas_gc_round_sweep_namespace_budget` | 20 | namespaces whose protection view the sweep may build per page (phase 10) |
 | `cas_gc_round_sweep_recovery_op_budget` | 5000 | committed-tail ref-log reads the sweep's recovery walk may spend (phase 10) |
 | `cas_gc_bulk_delete_chunk_keys` | 1000 | keys per batch `DELETE` request for write-once families (phases 15, 17); `1` to `1000` |
-| `cas_gc_io_concurrency` | 16 | bounded pool for the fold's read-ahead of checkpoints, ref logs, manifest bodies and zero-candidate `HEAD`s (phases 8, 10), the orphan-sweep planning reads (phase 10), the rebuild read-ahead and the `pending_deletes` conditional `DELETE` fan-out (phase 12); other GC requests run on the round thread; `1` runs the covered requests sequentially. `cas_gc_read_concurrency` is rejected without an alias; use `cas_gc_io_concurrency` instead |
+| `cas_gc_io_concurrency` | 48 | bounded pool for the fold's read-ahead of checkpoints, ref logs, manifest bodies and the `HEAD`s of untouched `pending` rows at zero and of spared rows (phases 8, 10; a touched row at zero is read inline), the `HEAD` and intent create of each blob that reached zero and has no row, and the intent create of each row whose decision is a create (phase 10), the orphan-sweep planning reads (phase 10), the rebuild read-ahead, the `pending_deletes` conditional `DELETE` fan-out (phase 12) and the namespace janitor's batch deletes (phase 16); other GC requests run on the round thread; `1` runs the covered requests sequentially; above `1` the fold keeps up to four times this value of jobs sent whose answers it has not taken yet (phase 10); the pool runs at most this value of requests at once, and the round thread adds its open stream of the previous run and one inline request; each `content_addressed` disk keeps its own pool of up to this many threads, and `SYSTEM CAS GC REBUILD` uses a second pool of the same size while it runs. `cas_gc_read_concurrency` is rejected without an alias; use `cas_gc_io_concurrency` instead |
 
 The fold-batching controls `gc_fold_threshold` (default 1), `gc_fold_max_defer_rounds` (default 8)
 and `gc_frontier_probe_budget` (default unbounded) are internal `PoolConfig` fields with no disk
@@ -1330,7 +1363,9 @@ are `CASBlobIntentGet`, `CASBlobIntentPut`, `CASBlobIntentDelete` and `CASBlobIn
 
 Alongside it, `system.cas_log` carries the audit trail: the condemn chain (`IndegZero`,
 `GcRetireObserve`, `BlobRetire`), fence-outs (`GcFenceOut`), per-namespace holds (`GcFoldClamp`), the
-fold summary (`GcFoldEnd`, with the aggregate anomaly count) and manifest deletes (`ManifestDelete`). The decisions on
+fold summary (`GcFoldEnd`, with the aggregate anomaly count) and manifest deletes (`ManifestDelete`). The events of
+one blob's chain keep their order, and a chain's events are written together. Above `1` in `cas_gc_io_concurrency`, events of a later blob can precede the chain of an earlier blob whose job has not answered.
+The `event_time` of a chain is the time the round thread takes the blob's answer, and a failed job leaves no event. The decisions on
 deletion intents have their own events: `blob_intent_adopt`, `blob_intent_delete`, a `gc_recheck_verdict` with
 outcome `standing`, and `corrupt_decode` for a body `GC` cannot decode (see
 [GC decisions on deletion intents](/operations/system-tables/cas_log#gc-intent-events)).

@@ -268,7 +268,7 @@ every refusal exits non-zero.
 | `--grace-seconds N` | How long no mount slot and no GC lease may move before the tool converts anything. Default 120, or the disk's `cas_request_window_ms` in the tool's configuration when that is longer; at most 604800. Set it to at least twice the `gc/hb` cadence of the older servers, `gc_interval_sec / 4`, and to at least their `cas_request_window_ms` |
 | `--trust-clean-markers` | An intent only for a body a marker or a GC row condemns, not for every body. By default every body gets an intent, so the first reuse of each old body after the migration publishes it once more. With the option, a body with a `Clean` marker gets no intent, and a writer of this build reuses it without an upload: a delete of that body that an older build sent and the store applies later leaves a committed ref with no body. Pass the option only for a pool known never to have run a 26.6.x GC and never to have had `gc/state` rebuilt: a `Clean` marker on another pool proves nothing. After a `cas-gc-rebuild`, run the tool without it. Ignored on a pool below generation 3 |
 | `--keep-markers` | Stop once the pool is migrated (after M8) and leave the legacy markers. A rerun, or `cas-fsck --fix legacy-markers`, removes them later |
-| `--concurrency N` | Requests in flight while markers are read (M4), intents are created (M4, M5) and markers are removed (M9). Default: the disk's `cas_gc_io_concurrency` |
+| `--concurrency N` | Requests in flight while markers are read (M4), intents are created (M4, M5) and markers are removed (M9). Default: the disk's `cas_gc_io_concurrency` (48 unless configured); `--concurrency` overrides it |
 | `--dry-run` | Writes and deletes nothing, on a pool at any generation. On a pool already at generation 4 it reads `_pool_meta` and lists the markers. Below generation 4 it also checks the store's token form and that `GET` and `LIST` are allowed under `blob-intents/`, also with `skip_access_check`, and reads the mount slots, the reference catalog, `gc/state` with the runs of its fold seal, and the markers. It does not check the rights to create and delete, which need a write: the run checks those at M1, before it writes anything |
 
 Every step can be repeated: after a failure or a crash, run the tool again with the same options. A rerun on a pool
@@ -350,7 +350,7 @@ tool takes the grace interval, plus one mount lease for a slot that did not say 
 | M9, after the line | one `HEAD` and one `DELETE` per marker |
 
 With `B` bodies, `K` markers, a request latency `L` and `--concurrency C`, the requests of the downtime take about
-`(K + 2 * B) * L / C`. For example, 1 000 000 bodies with as many markers at 20 ms and 16 in flight: about 63 minutes.
+`(K + 2 * B) * L / C`. For example, 1 000 000 bodies with as many markers at 20 ms and `--concurrency 16`: about 63 minutes. At the default of 48 the same figure is about 21 minutes.
 The requests of one listed page finish before the next page starts, so a slow request holds back its page: read the
 figure as a lower bound.
 M5 prints its own estimate from the rate M4 measured, and every long step prints its progress.
