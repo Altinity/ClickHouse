@@ -751,6 +751,7 @@ public:
     /// when the chunk ends (`ended` true). Must not throw.
     void setBlobChunkHookForTest(std::function<void(const BlobChunkSize::Chunk &, bool ended)> hook)
     {
+        std::lock_guard lock(blob_chunk_mutex);
         blob_chunk_hook = std::move(hook);
     }
 

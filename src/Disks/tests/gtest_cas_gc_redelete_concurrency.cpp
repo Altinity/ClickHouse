@@ -3233,7 +3233,8 @@ thread_local bool recovery_unsent_on_this_thread = false;
 /// With `hold_others`, a regular request waits at the store while a trial request is open or a taken recovery request
 /// has not reached the store. Otherwise a worker descheduled after taking such a chunk lets the others send thousands of
 /// requests before it, though the virtual clock times it as fast: a trial round outlives the wave, and a recovery
-/// request arrives after the last regular one.
+/// request arrives after the last regular one. A store callback that makes a trial request wait for regular ones must
+/// leave `hold_others` off, or the two wait for each other.
 class RequestOrderGate
 {
 public:
@@ -4091,7 +4092,8 @@ TEST(CASGCRedeleteConcurrency, SizeRefusedOnceEveryWorkerSendsItFallsBackAndTheW
 
 /// Eight workers and a wave large enough for a trial round. The first trial request of single deletes times out on
 /// every attempt: its key fails for this round as before, and the failure is a bad answer that ends the round with a
-/// ceiling of one key. The store answers it only after every other key, so the hold it starts outlasts the wave.
+/// ceiling of one key. The store fails it only after it has answered every other key, so the hold it starts outlasts
+/// the wave.
 TEST(CASGCRedeleteConcurrency, OneKeyTrialRequestThatRunsOutOfRetriesSetsACeilingOfOneKey)
 {
     ChunkSizeFixture fixture(/*concurrency=*/8);
