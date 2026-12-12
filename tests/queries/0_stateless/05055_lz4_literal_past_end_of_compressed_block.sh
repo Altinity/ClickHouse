@@ -18,8 +18,9 @@ PRIME="db91261aaac942286f3030571640ef2682d3000000c8000000f0b9$(printf 'aa%.0s' {
 # read block (in a server, arbitrary heap memory), and the decoder reported success.
 EVIL="0ef0349f888764523cefcf446b85dee6821300000028000000f0194141414141414141"
 
-echo -n "$PRIME" | xxd -r -p > "${CLICKHOUSE_TMP}/05055_prime.compressed"
-echo -n "$EVIL" | xxd -r -p > "${CLICKHOUSE_TMP}/05055_evil.compressed"
+# Build the input files with clickhouse-local: `xxd` is not available in the stateless test image.
+${CLICKHOUSE_LOCAL} --query "SELECT unhex('${PRIME}')" --format RawBLOB > "${CLICKHOUSE_TMP}/05055_prime.compressed"
+${CLICKHOUSE_LOCAL} --query "SELECT unhex('${EVIL}')" --format RawBLOB > "${CLICKHOUSE_TMP}/05055_evil.compressed"
 cat "${CLICKHOUSE_TMP}/05055_prime.compressed" "${CLICKHOUSE_TMP}/05055_evil.compressed" > "${CLICKHOUSE_TMP}/05055_both.compressed"
 
 echo -n 'well-formed block: '
