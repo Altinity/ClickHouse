@@ -281,6 +281,13 @@ PoolPtr openPoolWithIoConcurrency(
     return Pool::open(std::move(backend), std::move(config));
 }
 
+/// Blob delete requests take no time on this clock, so a request the test holds, or one a descheduled worker sends late,
+/// is never a slow answer that lowers the request size.
+void untimeBlobDeletes(Gc & gc)
+{
+    gc.setBlobDeleteClockForTest([] { return uint64_t{0}; });
+}
+
 String blobKeyOf(const Pool & store, uint64_t blob)
 {
     return store.layout().blobKey(BlobRef{BlobHashAlgo::CityHash128, BlobDigest::fromU128(numberedBlobHash(blob))});
@@ -361,6 +368,7 @@ void runRedeleteScenario(uint64_t concurrency, RedeleteRun & out, uint64_t outco
     backend->pinConditionalBatchDeleteSupport(true);
     auto store = openPoolWithIoConcurrency(backend, concurrency, 1, outcome_entry_budget, {}, std::nullopt, 2);
     Gc gc(store, kGc);
+    untimeBlobDeletes(gc);
     ASSERT_NO_FATAL_FAILURE(publishThenDrop(*backend, store, gc));
 
     for (int i = 0; i < 8 && !allBlobsAbsent(*backend, *store); ++i)
@@ -434,6 +442,7 @@ TEST(CASGCRedeleteConcurrency, ParallelRedeleteReclaimsEveryBlob)
     auto backend = std::make_shared<InMemoryBackend>();
     auto store = openPoolWithIoConcurrency(backend, 4);
     Gc gc(store, kGc);
+    untimeBlobDeletes(gc);
     publishThenDrop(*backend, store, gc);
     auto rows = std::make_shared<PendingDeletesRows>();
     gc.setPhaseSink(recordPendingDeletes(rows));
@@ -465,6 +474,7 @@ TEST(CASGCRedeleteConcurrency, ConditionalDeleteBatchesAreRecorded)
     backend->pinConditionalBatchDeleteSupport(true);
     auto store = openPoolWithIoConcurrency(backend, 3, 1, 0, {}, std::nullopt, 4);
     Gc gc(store, kGc);
+    untimeBlobDeletes(gc);
     gc.setConditionalDeleteKeysPerChunkForTest(2);
     ASSERT_NO_FATAL_FAILURE(publishThenDrop(*backend, store, gc));
     ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*backend, gc, store, kReplacedBlob));
@@ -531,6 +541,7 @@ TEST(CASGCRedeleteConcurrency, CountsRefusedAttemptsAcrossInlineAndPooledChunks)
         backend->pinConditionalBatchDeleteSupport(true);
         auto store = openPoolWithIoConcurrency(backend, concurrency, shards, 0, {}, std::nullopt, 4);
         Gc gc(store, kGc);
+        untimeBlobDeletes(gc);
         gc.setConditionalDeleteKeysPerChunkForTest(2);
         ASSERT_NO_FATAL_FAILURE(publishThenDrop(*backend, store, gc));
         ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*backend, gc, store, kFaultedBlob));
@@ -573,6 +584,7 @@ TEST(CASGCRedeleteConcurrency, ConfiguredChunkKeysBoundConcurrentRequests)
     backend->pinConditionalBatchDeleteSupport(true);
     auto store = openPoolWithIoConcurrency(backend, 3, 1, 0, {}, std::nullopt, 6);
     Gc gc(store, kGc);
+    untimeBlobDeletes(gc);
     /// One pass of three workers.
     gc.setConditionalDeleteKeysPerChunkForTest(3);
     ASSERT_NO_FATAL_FAILURE(publishThenDrop(*backend, store, gc, blob_count));
@@ -625,6 +637,7 @@ TEST(CASGCRedeleteConcurrency, BlobDeleteChunkSizeHonorsTheSmallestLimit)
         backend->pinConditionalBatchDeleteSupport(limits.storage_supports_batch);
         auto store = openPoolWithIoConcurrency(backend, limits.workers, 1, 0, {}, std::nullopt, limits.configured_chunk_keys);
         Gc gc(store, kGc);
+        untimeBlobDeletes(gc);
         if (limits.start_keys)
             gc.setConditionalDeleteKeysPerChunkForTest(limits.start_keys);
         ASSERT_NO_FATAL_FAILURE(publishThenDrop(*backend, store, gc));
@@ -647,6 +660,7 @@ TEST(CASGCRedeleteConcurrency, BlobDeletesActuallyOverlap)
     auto backend = std::make_shared<BlobRemoveWitnessBackend>();
     auto store = openPoolWithIoConcurrency(backend, 4);
     Gc gc(store, kGc);
+    untimeBlobDeletes(gc);
     publishThenDrop(*backend, store, gc);
 
     backend->arm(2);
@@ -666,6 +680,7 @@ TEST(CASGCRedeleteConcurrency, ConcurrencyOneDeletesSequentially)
     auto backend = std::make_shared<BlobRemoveWitnessBackend>();
     auto store = openPoolWithIoConcurrency(backend, 1);
     Gc gc(store, kGc);
+    untimeBlobDeletes(gc);
     publishThenDrop(*backend, store, gc);
     auto rows = std::make_shared<PendingDeletesRows>();
     gc.setPhaseSink(recordPendingDeletes(rows));
@@ -690,6 +705,7 @@ TEST(CASGCRedeleteConcurrency, WorkerRemoveFaultKeepsSiblingOutcomesAndPoolAlive
     auto backend = std::make_shared<WorkerFaultBackend>();
     auto store = openPoolWithIoConcurrency(backend, 4);
     Gc gc(store, kGc);
+    untimeBlobDeletes(gc);
     publishThenDrop(*backend, store, gc);
     ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*backend, gc, store, kFaultedBlob));
 
@@ -733,6 +749,7 @@ TEST(CASGCRedeleteConcurrency, OneKeyFailureIsFinalForItsRowAndTheOtherRowsAreSe
             backend->pinConditionalBatchDeleteSupport(true);
         auto store = openPoolWithIoConcurrency(backend, 1, 1, 0, {}, std::nullopt, batch_supported ? 1 : kBulkDeleteMaxKeys);
         Gc gc(store, kGc);
+        untimeBlobDeletes(gc);
         publishThenDrop(*backend, store, gc);
         ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*backend, gc, store, kFaultedBlob));
 
@@ -863,6 +880,7 @@ TEST(CASGCRedeleteConcurrency, ReplacedBlobInsideParallelBatchSurvivesWhileSibli
     auto backend = std::make_shared<InMemoryBackend>();
     auto store = openPoolWithIoConcurrency(backend, 4);
     Gc gc(store, kGc);
+    untimeBlobDeletes(gc);
     publishThenDrop(*backend, store, gc);
     ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*backend, gc, store, kReplacedBlob));
 
@@ -894,6 +912,7 @@ TEST(CASGCRedeleteConcurrency, BlobReplacedBetweenHeadAndDeleteSurvivesWhileSibl
     /// Three workers split the six keys into three requests of two.
     auto store = openPoolWithIoConcurrency(backend, 3, 1, 0, {}, std::nullopt, 4);
     Gc gc(store, kGc);
+    untimeBlobDeletes(gc);
     gc.setConditionalDeleteKeysPerChunkForTest(2);
     publishThenDrop(*backend, store, gc);
     ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*backend, gc, store, kReplacedBlob));
@@ -936,6 +955,7 @@ TEST(CASGCRedeleteConcurrency, BlobAlreadyAbsentInsideParallelBatchGoesStanding)
     auto backend = std::make_shared<InMemoryBackend>();
     auto store = openPoolWithIoConcurrency(backend, 4);
     Gc gc(store, kGc);
+    untimeBlobDeletes(gc);
     publishThenDrop(*backend, store, gc);
     ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*backend, gc, store, kAbsentBlob));
 
@@ -1012,6 +1032,7 @@ TEST(CASGCRedeleteConcurrency, TwoWorkerFailuresAreEachCountedAndTheRoundThrowsO
     auto backend = std::make_shared<HeldFaultsBackend>();
     auto store = openPoolWithIoConcurrency(backend, 4);
     Gc gc(store, kGc);
+    untimeBlobDeletes(gc);
     publishThenDrop(*backend, store, gc);
     ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*backend, gc, store, kFaultedBlob));
 
@@ -1078,6 +1099,7 @@ TEST(CASGCRedeleteConcurrency, ChunkFailuresAreReportedAfterWorkersFinishAndReth
     /// Three workers split the six keys into three requests of two.
     auto store = openPoolWithIoConcurrency(backend, 3, 1, 0, {}, std::nullopt, 4);
     Gc gc(store, kGc);
+    untimeBlobDeletes(gc);
     gc.setConditionalDeleteKeysPerChunkForTest(2);
     ASSERT_NO_FATAL_FAILURE(publishThenDrop(*backend, store, gc));
     ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*backend, gc, store, kFaultedBlob));
@@ -1152,6 +1174,7 @@ TEST(CASGCRedeleteConcurrency, DeleteMarkerInALaterChunkOutranksAnEarlierChunkFa
     /// Three workers split the six keys into three requests of two.
     auto store = openPoolWithIoConcurrency(backend, 3, 1, 0, {}, std::nullopt, 4);
     Gc gc(store, kGc);
+    untimeBlobDeletes(gc);
     gc.setConditionalDeleteKeysPerChunkForTest(2);
     ASSERT_NO_FATAL_FAILURE(publishThenDrop(*backend, store, gc));
     ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*backend, gc, store, kFaultedBlob));
@@ -1197,6 +1220,7 @@ TEST(CASGCRedeleteConcurrency, EnqueueRefusalDrainsSubmittedChunksAndReportsUnsu
         backend->pinConditionalBatchDeleteSupport(true);
         auto store = openPoolWithIoConcurrency(backend, 3, 1, 0, {}, refused_worker, 2 * chunk_size);
         Gc gc(store, kGc);
+        untimeBlobDeletes(gc);
         gc.setConditionalDeleteKeysPerChunkForTest(chunk_size);
         ASSERT_NO_FATAL_FAILURE(publishThenDrop(*backend, store, gc));
         ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*backend, gc, store, kFaultedBlob));
@@ -1256,6 +1280,7 @@ TEST(CASGCRedeleteConcurrency, WorkerHeadFaultIsCountedAndRetriedNextRound)
     auto backend = std::make_shared<WorkerFaultBackend>();
     auto store = openPoolWithIoConcurrency(backend, 4);
     Gc gc(store, kGc);
+    untimeBlobDeletes(gc);
     publishThenDrop(*backend, store, gc);
     ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*backend, gc, store, kFaultedBlob));
 
@@ -1287,6 +1312,7 @@ TEST(CASGCRedeleteConcurrency, SchedulingFailureAttemptsNothingAndTheNextRoundRe
     auto backend = std::make_shared<InMemoryBackend>();
     auto store = openPoolWithIoConcurrency(backend, 4);
     Gc gc(store, kGc);
+    untimeBlobDeletes(gc);
     publishThenDrop(*backend, store, gc);
     ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*backend, gc, store, kFaultedBlob));
 
@@ -1352,6 +1378,7 @@ TEST(CASGCRedeleteConcurrency, WorkerThatCannotJoinTheRoundsQueryFailsTheRoundWh
     backend->pinConditionalBatchDeleteSupport(true);
     auto store = openPoolWithIoConcurrency(backend, 4, 1, 0, {}, std::nullopt, keys_per_chunk);
     Gc gc(store, kGc);
+    untimeBlobDeletes(gc);
     publishThenDrop(*backend, store, gc);
     ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*backend, gc, store, kFaultedBlob));
 
@@ -1401,6 +1428,7 @@ TEST(CASGCRedeleteConcurrency, EnqueueRefusalYieldsToLowerIndexWorkerFailure)
     /// Six one-key chunks: four workers, of which the pool refuses the second.
     auto store = openPoolWithIoConcurrency(backend, 4, 1, 0, {}, 1);
     Gc gc(store, kGc);
+    untimeBlobDeletes(gc);
     publishThenDrop(*backend, store, gc);
     ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*backend, gc, store, kFaultedBlob));
 
@@ -1451,6 +1479,7 @@ TEST(CASGCRedeleteConcurrency, SingletonWorkerFailureIsCountedWithoutScheduling)
     config.gc_round_redelete_budget = 1;
     auto store = Pool::open(backend, std::move(config));
     Gc gc(store, kGc);
+    untimeBlobDeletes(gc);
     publishThenDrop(*backend, store, gc);
     ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*backend, gc, store, kFaultedBlob));
 
@@ -1488,6 +1517,7 @@ TEST(CASGCRedeleteConcurrency, ShardedPoolDeletesEveryShard)
     auto backend = std::make_shared<InMemoryBackend>();
     auto store = openPoolWithIoConcurrency(backend, 4, kShards);
     Gc gc(store, kGc);
+    untimeBlobDeletes(gc);
     publishThenDrop(*backend, store, gc);
 
     std::set<uint64_t> expected_shards;
@@ -1545,6 +1575,7 @@ TEST(CASGCRedeleteConcurrency, ApplyPhaseFaultLeavesEveryEntryForTheNextRound)
     };
     auto store = Pool::open(backend, std::move(config));
     Gc gc(store, kGc);
+    untimeBlobDeletes(gc);
     publishThenDrop(*backend, store, gc);
     ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*backend, gc, store, kFaultedBlob));
 
@@ -1614,6 +1645,7 @@ TEST(CASGCRedeleteConcurrency, BlobDeleteEventsMatchAppliedEntriesInAFailedRound
     auto backend = std::make_shared<WorkerFaultBackend>();
     auto store = openPoolWithIoConcurrency(backend, 4, 1, 0, events->sink());
     Gc gc(store, kGc);
+    untimeBlobDeletes(gc);
     publishThenDrop(*backend, store, gc);
     ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*backend, gc, store, kFaultedBlob));
     ASSERT_EQ(events->take().second, 0u) << "no blob delete may be reported before the redelete round";
@@ -1650,6 +1682,7 @@ TEST(CASGCRedeleteConcurrency, ExhaustedRetryKeepsPublishedPendingState)
     auto store = openPoolWithIoConcurrency(backend, 1, 1, 0, events->sink(), std::nullopt, 2 * chunk_size);
     const auto clock = VirtualRetryClock::installOn(store);
     Gc gc(store, kGc);
+    untimeBlobDeletes(gc);
     gc.setConditionalDeleteKeysPerChunkForTest(chunk_size);
     ASSERT_NO_FATAL_FAILURE(publishThenDrop(*backend, store, gc));
     ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*backend, gc, store, kFaultedBlob));
@@ -1831,6 +1864,7 @@ TEST(CASGCRedeleteConcurrency, RoundsWithoutRedeletesWriteNoOutcomeLog)
     auto backend = std::make_shared<InMemoryBackend>();
     auto store = openPoolWithIoConcurrency(backend, 4, kShards);
     Gc gc(store, kGc);
+    untimeBlobDeletes(gc);
     publishThenDrop(*backend, store, gc);
 
     std::map<String, std::vector<OutcomeRow>> logs;
@@ -3428,6 +3462,7 @@ TEST(CASGCRedeleteConcurrency, NewGcStartsFromTheConfiguredRequestSize)
         config.skip_access_check = true;
         auto store = Pool::open(backend, std::move(config));
         Gc gc(store, kGc);
+        untimeBlobDeletes(gc);
         EXPECT_EQ(gc.conditionalDeleteKeysPerChunk(), c.expected);
     }
     EXPECT_EQ(PoolConfig{}.gc_blob_delete_initial_chunk_keys, 8u);
@@ -4386,6 +4421,7 @@ TEST(CASGCRedeleteConcurrency, DeleteMarkerKeepsTheOtherAnswersOfItsReply)
         backend->pinConditionalBatchDeleteSupport(true);
         auto store = openPoolWithIoConcurrency(backend, 1, 1, 0, events->sink(), std::nullopt, 4);
         Gc gc(store, kGc);
+        untimeBlobDeletes(gc);
         /// Requests of two keys.
         gc.setConditionalDeleteKeysPerChunkForTest(2);
         ASSERT_NO_FATAL_FAILURE(publishThenDrop(*backend, store, gc));
@@ -4437,6 +4473,7 @@ TEST(CASGCRedeleteConcurrency, FailureToRecordAnAnswerDoesNotHideADeleteMarker)
     };
     auto store = Pool::open(backend, std::move(config));
     Gc gc(store, kGc);
+    untimeBlobDeletes(gc);
     /// Requests of two keys.
     gc.setConditionalDeleteKeysPerChunkForTest(2);
     ASSERT_NO_FATAL_FAILURE(publishThenDrop(*backend, store, gc));
@@ -4484,6 +4521,7 @@ TEST(CASGCRedeleteConcurrency, OneKeyRequestIsNotResentAfterADeleteMarkerStopsTh
         };
         auto store = Pool::open(backend, std::move(config));
         Gc gc(store, kGc);
+        untimeBlobDeletes(gc);
         ASSERT_NO_FATAL_FAILURE(publishThenDrop(*backend, store, gc));
         ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*backend, gc, store, kFaultedBlob));
         backend->takeRequests();
@@ -4550,6 +4588,7 @@ std::pair<int, size_t> runWaveStoppedByLogicalError(const bool logical_error_on_
     };
     auto store = Pool::open(backend, std::move(config));
     Gc gc(store, kGc);
+    untimeBlobDeletes(gc);
     publishThenDrop(*backend, store, gc);
     driveUntilAllGraduated(*backend, gc, store, kFaultedBlob);
     backend->takeRequests();
