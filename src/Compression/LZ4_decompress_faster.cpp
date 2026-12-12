@@ -504,12 +504,7 @@ bool NO_INLINE decompressImpl(const char * const source, char * const dest, size
         const unsigned token = *ip++;
         length = token >> 4;
 
-<<<<<<< HEAD
-        UInt8 * copy_end;
-        size_t real_length;
-=======
         UInt8 * copy_end = nullptr;
->>>>>>> 9872c9fd117 (Merge pull request #116992 from ClickHouse/fix-lz4-uninitialized-slack-read)
 
         /// It might be true fairly often for well-compressed columns.
         /// ATST it may hurt performance in other cases because this condition is hard to predict (especially if the number of zeros is ~50%).
@@ -558,7 +553,7 @@ bool NO_INLINE decompressImpl(const char * const source, char * const dest, size
         /// slack reserved after the payload: that slack is uninitialized memory (`PODArray::resize` does
         /// not zero it), so a crafted block declaring a literal longer than the bytes it actually carries
         /// would copy uninitialized heap into the decompressed block and still report success. Only the
-        /// unconditional over-read of `wildCopyFromInput` may touch the slack - it exceeds the literal by
+        /// unconditional over-read of `wildCopy` may touch the slack - it exceeds the literal by
         /// less than `copy_amount` bytes, which is always less than `ADDITIONAL_BYTES_AT_END_OF_BUFFER`,
         /// and those bytes always land after `copy_end`, where they are either overwritten by the next
         /// iteration or fall outside of `size_decompressed`.
