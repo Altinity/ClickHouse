@@ -101,6 +101,8 @@ struct PoolConfig
     uint64_t gc_bulk_delete_chunk_keys = 1000;
     /// Keys per conditional blob-delete request a `Gc` starts from; capped by `gc_bulk_delete_chunk_keys` at use.
     uint64_t gc_blob_delete_initial_chunk_keys = 8;
+    /// Total keys one `Gc` keeps in concurrent conditional blob-delete requests; a wave divides it by its workers.
+    uint64_t gc_blob_delete_max_keys_in_flight = 3072;
     /// Per-round blob-deletion work envelope. Excess rows are carried unchanged in `still_retired` and retried next
     /// round (never dropped). 0 = unbounded, the default: a count cap is not backpressure, since it throttles the
     /// consumer while the producer is unaware of it, and the carried debt is read in full every round.

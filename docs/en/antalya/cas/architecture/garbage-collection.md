@@ -620,7 +620,7 @@ shard's rows; one worker runs on the round thread. A request carries the current
 `cas_gc_bulk_delete_chunk_keys` and the backend's conditional-delete limit, or fewer when the keys
 left, split evenly over the workers, are fewer. A GC instance starts at
 `cas_gc_blob_delete_initial_chunk_keys` keys, 8 by default, and no request carries more than
-`max(1, 3072 / workers)` keys. A wave that starts with at least 8 workers and enough keys runs trial rounds;
+`max(1, cas_gc_blob_delete_max_keys_in_flight / workers)` keys. A wave that starts with at least 8 workers and enough keys runs trial rounds;
 the wave keeps that decision to its end, and each round also needs enough keys left when it starts. A trial
 round sends a few requests of 4 times the size and of one key beside the regular ones, waits for 4 answers
 of each and for 8 answers of regular requests of the whole size, and moves the size to a tried size that takes at

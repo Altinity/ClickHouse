@@ -2424,7 +2424,7 @@ TEST(CASGCBlobChunkSize, ZeroElapsedSumsGiveNoVerdict)
     }
 }
 
-/// The size stays within the limit and `kBlobKeysInFlight / workers`, whatever is configured or would pay.
+/// The size stays within the limit and `keys in flight / workers`, whatever is configured or would pay.
 TEST(CASGCBlobChunkSize, SizeStaysWithinTheLimitAndTheKeysInFlightBound)
 {
     /// One request takes 100 ms whatever its keys, so the largest size always pays.
@@ -2469,6 +2469,25 @@ TEST(CASGCBlobChunkSize, SizeStaysWithinTheLimitAndTheKeysInFlightBound)
     EXPECT_EQ(configured_above.next(16), 16u);
     configured_above.startWave(kLimit, 1, kManyKeys);
     EXPECT_EQ(configured_above.next(kLimit), 1000u) << "clamped at use, not changed";
+}
+
+/// The keys in flight a `BlobChunkSize` is built with divide among the wave's workers, at least 1 key per request.
+TEST(CASGCBlobChunkSize, KeysInFlightSettingBoundsTheRequestSize)
+{
+    BlobChunkSize sixteen_workers{1000, 64};
+    sixteen_workers.startWave(kLimit, 16, kManyKeys);
+    EXPECT_EQ(sixteen_workers.next(kLimit), 4u);
+
+    BlobChunkSize more_workers_than_keys{1000, 64};
+    more_workers_than_keys.startWave(kLimit, 128, kManyKeys);
+    EXPECT_EQ(more_workers_than_keys.next(kLimit), 1u);
+
+    /// 100000 / 8 workers leaves the per-request limit as the cap.
+    BlobChunkSize large{1000, 100000};
+    large.startWave(500, 8, kManyKeys);
+    EXPECT_EQ(large.next(500), 500u);
+    large.startWave(kLimit, 8, kManyKeys);
+    EXPECT_EQ(large.next(kLimit), 1000u);
 }
 
 /// Trial rounds need at least 8 workers and a wave of four passes at the current size plus one round of trials.

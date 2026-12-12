@@ -34,6 +34,7 @@ namespace DB::ContentAddressedSetting
     extern const ContentAddressedSettingsUInt64 gc_interval_sec;
     extern const ContentAddressedSettingsUInt64 gc_bulk_delete_chunk_keys;
     extern const ContentAddressedSettingsUInt64 gc_blob_delete_initial_chunk_keys;
+    extern const ContentAddressedSettingsUInt64 gc_blob_delete_max_keys_in_flight;
     extern const ContentAddressedSettingsUInt64 gc_round_graduation_budget;
     extern const ContentAddressedSettingsUInt64 gc_meta_pool_size;
     extern const ContentAddressedSettingsUInt64 gc_round_intent_create_budget;
@@ -402,6 +403,23 @@ TEST(CASSettings, BlobDeleteInitialChunkKeysBoundsAreEnforced)
     EXPECT_EQ(s[ContentAddressedSetting::gc_blob_delete_initial_chunk_keys].value, 1000u);
     EXPECT_EQ(poolConfigOf("<cas_gc_blob_delete_initial_chunk_keys>3</cas_gc_blob_delete_initial_chunk_keys>",
                            "ca_gc_blob_delete_initial_chunk_keys_3").gc_blob_delete_initial_chunk_keys, 3u);
+}
+
+TEST(CASSettings, BlobDeleteMaxKeysInFlightIsAtLeastOne)
+{
+    expectLoadFailureWithExactMessage(
+        "<cas_server_root_id>srv1</cas_server_root_id>"
+        "<cas_gc_blob_delete_max_keys_in_flight>0</cas_gc_blob_delete_max_keys_in_flight>",
+        ErrorCodes::BAD_ARGUMENTS,
+        "content_addressed disk: gc_blob_delete_max_keys_in_flight must be at least 1 (got 0)");
+
+    ContentAddressedSettings defaults;
+    EXPECT_EQ(defaults[ContentAddressedSetting::gc_blob_delete_max_keys_in_flight].value, 3072u);
+    EXPECT_EQ(Cas::PoolConfig{}.gc_blob_delete_max_keys_in_flight, 3072u);
+    EXPECT_EQ(poolConfigOf("<cas_gc_blob_delete_max_keys_in_flight>100</cas_gc_blob_delete_max_keys_in_flight>",
+                           "ca_gc_blob_delete_max_keys_in_flight_100").gc_blob_delete_max_keys_in_flight, 100u);
+    EXPECT_EQ(poolConfigOf("<cas_gc_blob_delete_max_keys_in_flight>1000000</cas_gc_blob_delete_max_keys_in_flight>",
+                           "ca_gc_blob_delete_max_keys_in_flight_1m").gc_blob_delete_max_keys_in_flight, 1000000u);
 }
 
 TEST(CASContentAddressedSettings, GcIoConcurrencyAboveFifteenHundredMounts)

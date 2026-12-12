@@ -411,9 +411,8 @@ struct TxnApplyLedger
     }
 };
 
-/// Keys in flight a blob delete wave aims at: the request size is at most this divided by the wave's workers. A
-/// heuristic for one GC; other traffic shares the store.
-inline constexpr size_t kBlobKeysInFlight = 3072;
+/// Default of `gc_blob_delete_max_keys_in_flight`: what AWS S3 takes on a fresh prefix without refusing whole requests.
+inline constexpr size_t kBlobKeysInFlightDefault = 3072;
 /// Answered regular requests a ceiling holds after a bad answer. Each bad answer makes the next hold four times longer,
 /// within these bounds.
 inline constexpr size_t kBlobChunkCeilingHoldMin = 256;
@@ -470,7 +469,10 @@ public:
     };
 
     BlobChunkSize() = default;
-    explicit BlobChunkSize(size_t initial_keys_) : initial_keys(initial_keys_), keys(initial_keys_) {}
+    explicit BlobChunkSize(size_t initial_keys_, size_t max_keys_in_flight_ = kBlobKeysInFlightDefault)
+        : initial_keys(initial_keys_), keys(initial_keys_), max_keys_in_flight(max_keys_in_flight_)
+    {
+    }
 
     /// Keys of a regular request: the current size within `limit`, the ceiling and the bound of the last wave.
     size_t next(size_t limit) const { return std::min(current(), std::max<size_t>(limit, 1)); }
@@ -484,7 +486,7 @@ public:
     uint64_t lowerings() const { return ceiling_lowerings; }
     bool trialRunning() const { return larger.keys || single.keys; }
 
-    /// Bounds the size by `limit` and by `kBlobKeysInFlight / workers`. A wave runs trial rounds only when it starts
+    /// Bounds the size by `limit` and by `max_keys_in_flight / workers`. A wave runs trial rounds only when it starts
     /// with `kBlobTrialMinWorkers` workers and enough of its `rows` for one; a wave that does not, sends one recovery
     /// request after a hold.
     void startWave(size_t limit, size_t workers, size_t rows);
@@ -531,6 +533,8 @@ private:
 
     size_t initial_keys = 1;
     size_t keys = 1;
+    /// A heuristic for one GC; other traffic shares the store.
+    size_t max_keys_in_flight = kBlobKeysInFlightDefault;
     size_t wave_limit = std::numeric_limits<size_t>::max();
     size_t wave_bound = std::numeric_limits<size_t>::max();
     size_t wave_workers = 1;
@@ -743,7 +747,7 @@ public:
     void setConditionalDeleteKeysPerChunkForTest(size_t keys)
     {
         std::lock_guard lock(blob_chunk_mutex);
-        blob_chunk_size = BlobChunkSize(keys);
+        blob_chunk_size = BlobChunkSize(keys, store->poolConfig().gc_blob_delete_max_keys_in_flight);
     }
     /// TEST SEAM: the monotonic microsecond clock that times blob delete requests and their wave. Called by every worker.
     void setBlobDeleteClockForTest(std::function<uint64_t()> mono_us_fn_) { mono_us_fn = std::move(mono_us_fn_); }

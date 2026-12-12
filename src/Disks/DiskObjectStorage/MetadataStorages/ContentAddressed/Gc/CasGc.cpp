@@ -464,7 +464,8 @@ Gc::Gc(PoolPtr store_, UInt128 gc_id_, std::function<uint64_t()> now_ms_fn_,
     if (!mono_ms_fn)
         mono_ms_fn = [s = store]() -> uint64_t { return s->bootMsNow(); };
     mono_us_fn = [] { return clock_gettime_ns(CLOCK_MONOTONIC) / 1000; };
-    blob_chunk_size = BlobChunkSize(store->poolConfig().gc_blob_delete_initial_chunk_keys);
+    blob_chunk_size = BlobChunkSize(
+        store->poolConfig().gc_blob_delete_initial_chunk_keys, store->poolConfig().gc_blob_delete_max_keys_in_flight);
     /// The GC I/O pool (read-ahead, the fold's jobs, the orphan-sweep planning reads, the `pending_deletes`
     /// fan-out and the namespace janitor's batch deletes), built here (ctor body), not in a member-initializer, so
     /// it can read `store->poolConfig()` after the null check above.
@@ -668,7 +669,7 @@ void BlobChunkSize::startWave(const size_t limit, const size_t workers, const si
 {
     wave_limit = std::max<size_t>(limit, 1);
     wave_workers = std::max<size_t>(workers, 1);
-    wave_bound = std::min(wave_limit, std::max<size_t>(1, kBlobKeysInFlight / wave_workers));
+    wave_bound = std::min(wave_limit, std::max<size_t>(1, max_keys_in_flight / wave_workers));
     wave_trials = wave_workers >= kBlobTrialMinWorkers && wave_limit > 1 && rows >= trialAdmissionKeys();
 }
 
