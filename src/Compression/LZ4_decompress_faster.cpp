@@ -504,12 +504,7 @@ bool NO_INLINE decompressImpl(const char * const source, char * const dest, size
         const unsigned token = *ip++;
         length = token >> 4;
 
-<<<<<<< HEAD
-        UInt8 * copy_end;
-        size_t real_length;
-=======
         UInt8 * copy_end = nullptr;
->>>>>>> 9872c9fd117b (Merge pull request #116992 from ClickHouse/fix-lz4-uninitialized-slack-read)
 
         /// It might be true fairly often for well-compressed columns.
         /// ATST it may hurt performance in other cases because this condition is hard to predict (especially if the number of zeros is ~50%).
