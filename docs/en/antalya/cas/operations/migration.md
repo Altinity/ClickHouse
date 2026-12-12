@@ -268,7 +268,7 @@ every refusal exits non-zero.
 | `--grace-seconds N` | How long no mount slot and no GC lease may move before the tool converts anything. Default 120, or the disk's `cas_request_window_ms` in the tool's configuration when that is longer; at most 604800. Set it to at least twice the `gc/hb` cadence of the older servers, `gc_interval_sec / 4`, and to at least their `cas_request_window_ms` |
 | `--trust-clean-markers` | An intent only for a body a marker or a GC row condemns, not for every body. By default every body gets an intent, so the first reuse of each old body after the migration publishes it once more. With the option, a body with a `Clean` marker gets no intent, and a writer of this build reuses it without an upload: a delete of that body that an older build sent and the store applies later leaves a committed ref with no body. Pass the option only for a pool known never to have run a 26.6.x GC and never to have had `gc/state` rebuilt: a `Clean` marker on another pool proves nothing. After a `cas-gc-rebuild`, run the tool without it. Ignored on a pool below generation 3 |
 | `--keep-markers` | Stop once the pool is migrated (after M8) and leave the legacy markers. A rerun, or `cas-fsck --fix legacy-markers`, removes them later |
-| `--concurrency N` | Requests in flight while markers are read (M4), intents are created (M4, M5) and markers are removed (M9). Default: the disk's `cas_gc_io_concurrency` |
+| `--concurrency N` | Requests in flight while markers are read (M4), intents are created (M4, M5) and markers are removed (M9). Default: the disk's `cas_gc_io_concurrency` (48 unless configured); `--concurrency` overrides it |
 | `--dry-run` | Writes and deletes nothing, on a pool at any generation. On a pool already at generation 4 it reads `_pool_meta` and lists the markers. Below generation 4 it also checks the store's token form and that `GET` and `LIST` are allowed under `blob-intents/`, also with `skip_access_check`, and reads the mount slots, the reference catalog, `gc/state` with the runs of its fold seal, and the markers. It does not check the rights to create and delete, which need a write: the run checks those at M1, before it writes anything |
 
 Every step can be repeated: after a failure or a crash, run the tool again with the same options. A rerun on a pool
@@ -350,7 +350,7 @@ tool takes the grace interval, plus one mount lease for a slot that did not say 
 | M9, after the line | one `HEAD` and one `DELETE` per marker |
 
 With `B` bodies, `K` markers, a request latency `L` and `--concurrency C`, the requests of the downtime take about
-`(K + 2 * B) * L / C`. For example, 1 000 000 bodies with as many markers at 20 ms and 16 in flight: about 63 minutes.
+`(K + 2 * B) * L / C`. For example, 1 000 000 bodies with as many markers at 20 ms and `--concurrency 16`: about 63 minutes. At the default of 48 the same figure is about 21 minutes.
 The requests of one listed page finish before the next page starts, so a slow request holds back its page: read the
 figure as a lower bound.
 M5 prints its own estimate from the rate M4 measured, and every long step prints its progress.
@@ -363,8 +363,10 @@ Dashboards and scripts that read these names need a look.
 |---|---|
 | `CASGCRetiredGraduated` | Kept, with the same value as its new name `CASGCRetiredIntentConfirmed`: rows committed `pending` after an intent was created or found and confirmed for a condemned blob |
 | `CASGCRetiredRedeleted` | Kept, with the same value as its new name `CASGCRetiredBodyDeleted`: exact-token deletes of blob bodies of `pending` rows, answered |
-| `CASGCRetiredRedeleteFailed` | Kept, with the same value as its new name `CASGCRetiredBodyDeleteFailed`: failed `HEAD` or `DELETE` of such a delete; the round fails |
+| `CASGCRetiredRedeleteFailed` | Kept with the same value as `CASGCRetiredBodyDeleteFailed`. Counts one per pending row whose `HEAD` failed, one per row left unanswered by a body-delete request that failed for good, and one per row not sent after a failure or a refused enqueue. The round fails before commit. |
 | `system.cas_gc_log` `entries_graduated`, `entries_redeleted`, `entries_redelete_failed` | Renamed to `entries_intent_confirmed`, `entries_bodies_deleted`, `entries_body_delete_failed`. The old names stay as `ALIAS` columns of the table, so queries keep working; `SELECT *` does not return them |
+| `pending_deletes` phase metrics `jobs_scheduled`, `jobs_failed` | `jobs_scheduled` counts body-delete workers enqueued on the I/O pool; one more worker runs on the round thread, so a shard that needs one worker enqueues none. `jobs_failed` counts the rows left unanswered by body-delete requests that failed for good and the rows not sent after a failure or a refused enqueue |
+| `pending_deletes` phase metrics `delete_blob_attempts_no_response`, `delete_blob_keys_resent`, `delete_blob_keys_per_chunk`, `delete_blob_keys_ceiling`, `delete_blob_throttle_answers`, `delete_blob_wave_microseconds` | New: see [per-phase rows](/operations/system-tables/cas_gc_log#per-phase-rows). Conditional batch blob deletes write nothing new to the store, so servers with and without them can share a pool and upgrade in any order |
 | `SYSTEM CAS GC RUN` output, the same three columns | Renamed as above. The old names stay as extra columns after `pending_retired`, with the same values |
 | `phase_metrics` keys `graduated`, `redeleted`, `redelete_pending`, `graduation_due` | Renamed to `intents_confirmed` (on `fold_reduce` and `pending_deletes`), `bodies_deleted` (on `pending_deletes`), `body_deletes_decided` (on `fold_reduce`), `row_decision_due` (on `defer_decision`) |
 | `CASGCCondemnMarkerUnconfirmedCarry`, `CASGCMetaWriteAnomaly`, `CASGCMetaOps`, `CASMetaPut`, `CASMetaCompareSwap`, `CASMetaDelete`, `CASMetaCreateClean`, `CASMetaAbsentRepublish`, `CASMetaResurrectClean` | Removed: nothing writes or reads a marker |
@@ -376,6 +378,12 @@ Dashboards and scripts that read these names need a look.
 | `system.cas_log` events `blob_intent_adopt`, `blob_intent_delete`, `corrupt_decode` on a blob, and `gc_recheck_verdict` with outcome `standing` | New: see [GC decisions on deletion intents](/operations/system-tables/cas_log#gc-intent-events) |
 | `nominations_waiting` in the `fold_reduce` phase metrics | New: nominated intents left for a later fold |
 | `read_ahead_blobs` in the `fold_reduce` phase metrics | New: blobs the fold holds to read the `HEAD`s of `pending` and `standing` rows ahead |
+
+To detect failed body-delete requests, use `phase_metrics['delete_chunk_jobs_failed'] > 0` on
+`pending_deletes` phase rows. Enqueue refusals appear in
+`phase_metrics['delete_chunk_job_schedule_failures']`.
+For a round-level alert covering failed blob `HEAD` requests, failed delete requests and enqueue refusals,
+use `entries_body_delete_failed > 0` on `Finish` rows.
 
 A server logs a warning at start when `cas_gc_meta_pool_size` or `cas_gc_round_graduation_budget` is set, whatever
 the value. The value of `cas_gc_round_graduation_budget` applies to `cas_gc_round_intent_create_budget`

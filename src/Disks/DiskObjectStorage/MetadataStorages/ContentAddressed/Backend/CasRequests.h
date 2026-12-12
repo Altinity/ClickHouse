@@ -39,6 +39,8 @@ namespace DB::ErrorCodes
 namespace DB::Cas
 {
 
+class CasOperation;
+
 /// TRUE when the store's own answer proves this write never applied: a malformed request, an entity
 /// too large, an access denial, or a credential failure; for a local store, `READONLY` or an `errno` of
 /// `EACCES`, `EPERM` or `EROFS`. Whether a STALE CREDENTIAL explains it is not
@@ -83,6 +85,11 @@ inline bool isMalformedStoredRecordError(const Exception & e)
 }
 /// An exception the store or the transport raised, as opposed to a local fault.
 bool isStoreAnswer(const std::exception & e);
+/// A store or transport failure a resend may cure: not a local fault, a refusal, a credential failure or an
+/// authoritative absence.
+bool isTransientStoreFault(const std::exception & e);
+/// The store refused the request for its rate: `SlowDown`, `ServiceUnavailable` (HTTP 503), HTTP 429 or `Throttling`.
+bool isStoreThrottling(const std::exception & e);
 /// `VERB key: refused|transport code message`; `code` is the store's error name when it sent one.
 String describeRequestFailure(std::string_view verb, const String & key, const std::exception & e);
 
@@ -166,6 +173,10 @@ template <typename... Args>
 /// refresh installed.
 bool isRefreshableCredentialError(const std::exception & e);
 
+/// TRUE for an access denial or a credential failure: `isRefreshableCredentialError` plus the store's
+/// other access-denied answers. The access part of `isDefinitelyRefusedWrite`.
+bool isAccessRefusal(const std::exception & e);
+
 /// Facts the fence cannot see, sampled by the caller. Non-throwing; FALSE ends the operation exactly
 /// like a lost fence, because the engine does not need to know which of the two refused.
 using Liveness       = std::function<bool()>;
@@ -212,8 +223,6 @@ void recordFirstAttemptFuse();
 /// not read as damage.
 [[noreturn]] void throwVetoedCredentialRetry(std::string_view verb, const String & subject, const std::exception & e);
 }
-
-class CasOperation;
 
 /// What a read does when an admitted attempt fails with `MEMORY_LIMIT_EXCEEDED`.
 enum class OnMemoryLimit : uint8_t { Reissue, Propagate };
@@ -320,6 +329,21 @@ private:
 /// The cap on one `removeManyWriteOnce` chunk -- also the ceiling a batch-delete request can carry.
 inline constexpr size_t kBulkDeleteMaxKeys = 1000;
 
+struct ConditionalRemove
+{
+    String key;
+    Etag expected_token;
+};
+
+/// Updated at the backend call boundary so failed attempts are visible even if the operation throws.
+struct ConditionalDeleteAttemptStats
+{
+    uint64_t attempts_no_response = 0;
+    uint64_t keys_resent = 0;
+    /// Attempts the store throttled, for the whole request or for at least one key.
+    uint64_t throttle_answers = 0;
+};
+
 /// One admitted operation: the unit a policy, a fence generation and a liveness predicate apply to.
 /// Move-only, and every request it makes re-checks its admission -- before each attempt, before each
 /// sleep, and once more after a proven commit, so a write whose fence was lost while it was in flight
@@ -392,6 +416,11 @@ public:
     /// success. Throws when the policy is exhausted. More keys than the cap is a caller bug: the
     /// consumer chunks, so that every chunk that succeeded is recorded before a later one can fail.
     void removeManyWriteOnce(const std::vector<WriteOnceKey> & keys, const Retry & policy);
+    /// `answered`, when given, gets one entry per key of `removals`: the outcome a reply gave that key, or nullopt. It is
+    /// filled on a throw too, so a caller that sent one attempt keeps what the reply settled.
+    std::vector<Removal> removeManyByConditional(
+        const std::vector<ConditionalRemove> & removals, const Retry & policy, ConditionalDeleteAttemptStats * stats = nullptr,
+        std::vector<std::optional<Removal>> * answered = nullptr);
     /// The one primitive that reports failure as a value, so the policy reissues on the OUTCOME:
     /// `Indeterminate` is retried, the four authoritative outcomes return at once, and an
     /// `Indeterminate` that outlives the bound is returned rather than thrown. A lost fence or a spent
@@ -413,6 +442,14 @@ public:
     WriteResult readModifyWriteOnPresence(const String & key, const DecideOnMeta & decide, const Retry & policy);
 
 private:
+    friend bool probeConditionalBatchDelete(CasOperation & op, const String & probe_prefix, const ConditionalRemove & absent_key);
+
+    enum class ConditionalDeletePurpose { Remove, Probe };
+    std::vector<Removal> removeManyByConditional(
+        const std::vector<ConditionalRemove> & removals, const Retry & policy, ConditionalDeletePurpose purpose,
+        ConditionalDeleteAttemptStats * stats, std::vector<std::optional<Removal>> * answered = nullptr);
+    std::vector<Backend::RawConditionalRemove> prepareRawRemovals(const std::vector<ConditionalRemove> & removals) const;
+
     friend class CasRequests;
     /// The lane waits on this operation's own admission and reads and writes through its verbs; it
     /// needs the gate, the reservation, the resolve read and the give-up helpers, never the transport.
@@ -603,8 +640,10 @@ private:
     /// Each records its cause in `last_read_stop` before throwing, so the resolve read can report it.
     [[noreturn]] void giveUpReadFenceLost(std::string_view verb, const String & subject, std::string_view when);
     [[noreturn]] void giveUpReadNoBudget(std::string_view verb, const String & subject, std::string_view what);
+    /// `last_failure`, when given, is named in the message: the deadline alone does not say what the store answered.
     [[noreturn]] void giveUpReadDeadline(std::string_view verb, const String & subject,
-                                         GaveUp::Source source, uint32_t attempts_made);
+                                         GaveUp::Source source, uint32_t attempts_made,
+                                         const std::exception_ptr & last_failure = nullptr);
 
     CasRequests & owner;
     uint64_t admitted_generation;
@@ -627,6 +666,7 @@ auto CasOperation::readLoop(std::string_view verb, const String & subject, const
     last_read_source = source;
     bool refresh_attempted = false;
     uint64_t attempt_started_ms = 0;
+    std::exception_ptr last_failure;
     /// Two counters, deliberately kept separate: `attempt_no` is the PHYSICAL attempt count handed to
     /// the transport (so a reissue is seen as attempt >= 2); `ordinary_reissues` is the
     /// exponential-backoff index. They advance together on an ordinary failure, but the first-attempt
@@ -643,7 +683,7 @@ auto CasOperation::readLoop(std::string_view verb, const String & subject, const
             {
                 case ReadStop::FenceLost:       giveUpReadFenceLost(verb, subject, "before the request");
                 case ReadStop::NoBudgetLease:   giveUpReadNoBudget(verb, subject, "for one more request");
-                case ReadStop::PolicyExhausted: giveUpReadDeadline(verb, subject, source, attempt_no - 1);
+                case ReadStop::PolicyExhausted: giveUpReadDeadline(verb, subject, source, attempt_no - 1, last_failure);
             }
         }
 
@@ -687,6 +727,7 @@ auto CasOperation::readLoop(std::string_view verb, const String & subject, const
                 detail::recordFirstAttemptFuse();
             if (policy.single_attempt)
                 throw;
+            last_failure = std::current_exception();
 
             const auto admit_reissue = [&](uint64_t pause_ms)
             {
@@ -698,7 +739,7 @@ auto CasOperation::readLoop(std::string_view verb, const String & subject, const
                     case Gate::Ok: break;
                 }
                 if (!fits(needed, bound))
-                    giveUpReadDeadline(verb, subject, source, attempt_no);
+                    giveUpReadDeadline(verb, subject, source, attempt_no, last_failure);
                 detail::recordReissue();
             };
             /// A first-attempt fuse is a connection-quality answer, not a store fault: re-check

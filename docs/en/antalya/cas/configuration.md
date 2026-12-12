@@ -106,7 +106,7 @@ entirely before release. Treat this table as a snapshot of the current build, no
 | `cas_part_folder_cache_max_entries` | `10000` | Part-folder view cache entry cap |
 | `cas_part_folder_cache_max_entry_bytes` | 16 MiB | Oversized part-folder views bypass retention above this size |
 | `cas_manifest_decode_cache_bytes` | 128 MiB | Manifest decode cache byte budget (`0` disables) |
-| `cas_gc_io_concurrency` | `16` | Bounded pool size for GC object-storage requests that run in parallel: the fold's read-ahead (checkpoints, ref logs, manifests, zero-candidate HEADs), the fold's deletion-intent creates, the orphan-manifest sweep planning reads, the `SYSTEM CAS GC REBUILD` read-ahead, the `pending_deletes` conditional blob `DELETE` fan-out, and the namespace janitor's batch deletes of dead ref logs and snapshots. Not covered: all other GC requests, which run on the round thread. `1` runs the covered requests sequentially. `cas_gc_read_concurrency` is rejected without an alias; use `cas_gc_io_concurrency` instead |
+| `cas_gc_io_concurrency` | `48` | Bounded pool size for GC object-storage requests that run in parallel: the fold's read-ahead (checkpoints, ref logs, manifests, and the `HEAD`s of untouched `pending` rows at zero and of spared rows; a touched row at zero is read inline), the fold's deletion-intent creates (for a blob that reached zero and has no row, the create runs in one job with its `HEAD`), the orphan-manifest sweep planning reads, the `SYSTEM CAS GC REBUILD` read-ahead, the `pending_deletes` conditional blob `DELETE` fan-out, and the namespace janitor's batch deletes of dead ref logs and snapshots. Not covered: all other GC requests, which run on the round thread. `1` runs the covered requests sequentially. Above `1` the fold keeps up to four times this value of jobs sent whose answers it has not taken yet; at most this value run at once, and the round thread adds its open stream of the previous run and one inline request. Each `content_addressed` disk keeps its own pool of up to this many threads, and `SYSTEM CAS GC REBUILD` uses a second pool of the same size while it runs. On a store with a network round trip the pool is what limits a GC round, so a larger value drains a backlog faster. On a store that is bound by its own write rate a larger value does not raise throughput. The default `48` permits three times as many concurrent pool requests as `16`, including conditional blob `DELETE`s. Set `16` to limit the pool to sixteen concurrent requests when GC and writers share a store that answers `SlowDown`. `clickhouse-disks cas-migrate-pool --concurrency` takes its default from this setting. `cas_gc_read_concurrency` is rejected without an alias; use `cas_gc_io_concurrency` instead. A changed value takes effect after a server restart; a configuration reload does not apply it |
 | `cas_attempt_timeout_ms` | `5000` | Budget for one HTTP attempt of a writable Native mount's control-plane requests (read, head, list, remove, conditional write, the mount-time bucket-versioning probe), at least 1. Together with the connect cap it forms the attempt envelope (`cas_attempt_timeout_ms + 2 × cap`; the cap is `cas_attempt_timeout_ms` itself when the disk's `connect_timeout_ms` is `0`, else `min(connect_timeout_ms, cas_attempt_timeout_ms)`) that the lease arithmetic reserves: one TCP connect and one TLS handshake under the cap each, send/receive bounded per socket operation by `cas_attempt_timeout_ms`. With background renewal the cadence check requires `cas_mount_renew_period_ms + 2 × envelope + cas_lease_safety_margin_ms < cas_mount_lease_ttl_ms`, which puts an effective ceiling on the frozen connect cap: under the defaults (TTL 40000, period 10000, margin 2000) the envelope must stay under 14000, so with the default attempt timeout a disk `connect_timeout_ms` of `0` or of 4500 ms or more refuses to open writable — lower the connect timeout or raise the TTL if you hit this. Blob body publication does not use this budget: its object-creating request is sent once under the disk's `request_timeout_ms`, with the connect timeout under the same cap |
 | `cas_request_window_ms` | `120000` | How long one failing request keeps starting attempts, measured from the start of that request. Every request has its own window, so a series of requests is not bounded by it; the deadlines that successive requests share are the mount lease and the `--timeout` of an offline tool. The same value bounds, on its own, the wait in the catalog queue and the time after which a copy-source confirm starts no new poll pass (a pass already started, and its wait for the table's lock, finish). The read that settles an unclear write has its own window. A conditional update is decided at most 100 times, and a catalog update is submitted at most 100 times: see [updates that keep losing races](#contention-bound). A blob publication is tried at most 8 times, and its upload is under no window. Recovery of a table walks at most 8 times. At the limit the request gives up with a retryable `NETWORK_ERROR`, except when the eighth recovery walk fails: the table load then fails with that walk's own error. When a query loads a part's metadata and neither cache holds it, a `MEMORY_LIMIT_EXCEEDED` from the manifest read is not retried: the query fails at once with its own code. Another query waiting for the same part is not failed by that error: it reads the manifest again under its own memory limit. Every other manifest read, including the fresh read a write makes of a part it changes, still retries that error for the whole window. A writable disk refuses to open unless the window is larger than twice the attempt envelope (a write reserves its attempt and the read that settles it); a read-only disk, unless it is larger than the envelope. On a writable disk, the requests that tables make run under this server's mount lease, and each of their attempts also needs room left in it, so while renewals fail such a request stops when the lease runs out, even inside a longer window. Background lease renewal does not need that room. `90000` gives a 90 s window. `SYSTEM CAS GC STOP` prevents the next attempt of the catalog drain that a scheduled `GC` round runs before its fold, server shutdown that of the namespace removal of an `Atomic` table, and a killed or timed-out query prevents the next retry of a failed attempt, so a stopped request can end before its window does; an attempt in flight runs to its end: see [stopping CAS work](/antalya/cas/operations/troubleshooting#stopping-cas-work) |
 | `cas_lease_safety_margin_ms` | `2000` | Startup-only margin validated against the mount lease TTL: the attempt envelope + `cas_lease_safety_margin_ms` must be strictly less than the mount lease TTL, and `cas_mount_renew_period_ms` + 2 × envelope + `cas_lease_safety_margin_ms` too, or the disk refuses to open writable |
@@ -278,7 +278,8 @@ counters are unaffected, except for a shard whose log an earlier attempt of the 
 | `cas_orphan_manifest_sweep_interval_sec` | `3600` | `UInt64` | Wait after a completed orphan-manifest traversal. See [clock-skew handling](#orphan-manifest-sweep-schedule). `0` means no wait |
 | `cas_manifest_sweep_list_budget_keys` | `1000` | `UInt64` | Orphan-manifest sweep `LIST` budget per permitted round; `0` pauses the traversal without losing its cursor |
 | `cas_manifest_sweep_delete_budget_keys` | `100` | `UInt64` | Orphan-manifest sweep candidate budget per page; `0` lists without nominating deletions |
-| `cas_gc_bulk_delete_chunk_keys` | `1000` | `1`–`1000` | Most keys per batch delete request in GC's write-once families (owner-removed manifest bodies, covered ref logs and snapshots, the namespace janitor's dead ref logs and snapshots), capped by the storage's batch-delete limit |
+| `cas_gc_bulk_delete_chunk_keys` | `1000` | `1`–`1000` | Upper limit of keys per conditional blob-delete request, and maximum keys per ordinary batch of deletion intents, owner-removed manifests, covered ref logs and snapshots, or dead ref logs and snapshots. Each uses the storage limit for that operation. Conditional blob-delete requests start at `cas_gc_blob_delete_initial_chunk_keys`; see [blob-delete request size](#gc-blob-delete-request-size). `1` makes every conditional blob-delete request one key. S3 uses one key per conditional blob delete unless the writable mount's probe verified per-key `ETag` conditions |
+| `cas_gc_blob_delete_initial_chunk_keys` | `8` | `1`–`1000` | Keys per conditional blob-delete request a GC instance starts from. Above `cas_gc_bulk_delete_chunk_keys`, the storage limit or `max(1, 3072 / workers)` of a wave, that bound is used. Trial rounds on waves of at least 8 workers move the size; see [blob-delete request size](#gc-blob-delete-request-size). Set `1` for a store where a batch costs more per key than single deletes and GC waves are too small for trial rounds. A value outside the bounds is refused at startup |
 | `cas_gc_round_intent_create_budget` | `0` | `0` = unbounded | Deletion-intent creates per round, summed over every GC shard and counted when a create is sent. The creates of a round run concurrently, at most `cas_gc_io_concurrency` at a time. A blob over the cap stays a `candidate` and its intent is created in a later round. When a round sends the whole cap, the next round resumes after the last key that was sent, so a key whose create cannot be confirmed does not starve the keys behind it: with `B` as the cap and `N` candidates, every candidate gets a create within `ceil(N / B) + 1` rounds that commit. The resume position is kept in memory: a new GC leader starts from the first key |
 | `cas_intent_sweep_list_budget_keys` | `999` | `1` to `999` | Keys of `blob-intents/` one GC round lists to find intents that have no GC row, in one `LIST` response. A value outside the range is refused at startup |
 | `cas_gc_round_redelete_budget` | `0` | `0` = unbounded | Untouched `pending` rows whose body `HEAD` one GC round sends, summed over every GC shard; this bounds the round's body deletes. A touched `pending` row that moves to `standing` also takes a slot. A row keeps its slot when it is carried after the `HEAD`. When a round uses the whole cap, the next round resumes after the last row that took a slot, so a row carried in every round does not starve the rows behind it; a round whose destructive work is suppressed keeps the position. The resume position is kept in memory: a new GC leader starts from the first row |
@@ -288,6 +289,96 @@ counters are unaffected, except for a shard whose log an earlier attempt of the 
 | `cas_gc_round_prefix_wholesale_budget` | `20000` | `0` = unbounded | Generation-prefix wholesale-delete object cap during pruning per round |
 | `cas_gc_round_handoff_prefix_wholesale_budget` | `0` | `0` = unbounded | Post-`CAS` hand-off generation-prefix reclaim cap per round, reserved separately so pruning cannot starve the one-shot hand-off. At the cap the rest of the prefix is never revisited; only `cas-fsck` reclaims it. Leave it at `0` |
 | `cas_gc_round_outcome_entry_budget` | `0` | `0` = unbounded | `GcOutcomes` entry cap across the re-delete/spared audit log per round. At `0` the audit log of one shard is still limited: rows are dropped once a conservative estimate of its size reaches 128 MiB per round, so the written log is smaller (about 52 MiB with 34-character S3 ETags and a 128-bit hash). Deletes are unaffected |
+
+GC reads the S3 disk's `objects_chunk_size_to_delete` limit when it starts the blob deletes of a shard.
+If the limit falls below the number of keys in a prepared chunk before GC sends it, the request fails
+with `LIMIT_EXCEEDED` and the round fails. The next round uses the new limit.
+
+### Blob-delete request size {#gc-blob-delete-request-size}
+
+GC sends conditional blob deletes in requests of `cas_gc_blob_delete_initial_chunk_keys` keys, 8 by default. On a
+large wave, trial rounds move the size to one with a lower time per key. The size is kept per GC instance between
+rounds, and every worker of a shard uses it. `T` is `cas_attempt_timeout_ms`.
+
+- **Bound.** A shard runs `min(cas_gc_io_concurrency, rows)` workers. No request carries more than
+  `cas_gc_bulk_delete_chunk_keys`, the storage limit, or `max(1, 3072 / workers)` keys, with integer division. A
+  larger size is used as that bound: 64 keys with 48 workers.
+- **Even split.** Each pass of one request per worker splits the keys not yet sent evenly: a regular request carries
+  at most `ceil(keys left / requests left in the pass)` keys. So a shard with fewer keys than one request of the
+  current size per worker sends one smaller request per worker.
+- **Bad answer.** The store answered after more than `T / 2`, returned a retryable error for some keys, or failed the
+  whole request with a retryable error: a timeout, a lost connection, a 5xx such as `SlowDown` or `ServiceUnavailable`,
+  HTTP 429, an incomplete reply, or a reply with an error for every key. A one-key request that still fails this way
+  after its retries is a bad answer too, and its key fails for this round. A failure that a retry would repeat, such
+  as a refusal, is not a bad answer: it changes neither the size nor the ceiling.
+- **Trial round.** A wave runs trial rounds only when, at its start, it has at least 8 workers and its keys fill
+  `4 × (workers × size + larger + 1)`: four passes at the current size plus four requests of each tried size. The
+  wave keeps this decision: a wave refused at its start runs no round, even after a bad answer lowers the size. Each
+  round also starts only when the keys left fill that amount at the current size. A round
+  tries 4 times the current size, within the bound, and one key. It skips a tried size that equals the current size
+  or is above the ceiling. At most two requests of each tried size are in flight, and only when a worker's even share
+  and the keys waiting next fill one; the other workers send the current size.
+- **Verdict.** A round ends when each tried size has 4 answers and 8 regular requests of the whole current size, taken
+  during the round, were answered in time. A round takes 4 requests of each tried size and no more while it waits
+  for these answers. The tried sizes'
+  time per key is compared with that of all the regular requests of the whole current size taken and answered during
+  the round. A tried size wins when it takes at most 80%
+  of the regular time per key. When both win, the lower time per key wins, the larger size on a tie. A zero sum of
+  time or keys gives no verdict. A win moves the size and the next round starts at once; otherwise the next round
+  starts after 256 regular requests answered in time. When no bad answer or recovery request changed the size since
+  the last win, a win that moves the size the other way counts as no win until 256 regular requests were answered in
+  time since the last win. A change of the ceiling alone, such as the end of a hold, does not end this wait.
+- **Ceiling.** A bad answer sets a ceiling at the last size that worked below the request: the current size for a
+  trial of the larger size or a recovery request, the size a round moved from for a request of the size it moved to, and a quarter of the
+  request's keys, at least 1, for any other request. A request shorter than the current size counts too. The ceiling
+  only goes down. The size drops to the ceiling, a running round ends, and the ceiling holds for 256 regular requests
+  answered in time. Each bad answer makes the next hold four times longer, up to 4096; 256 regular requests answered
+  in time above the last removed ceiling bring the length back to 256.
+- **End of a hold.** The ceiling goes away and a running round ends. A wave with trial rounds keeps its size and tries
+  larger ones in its next rounds. In a wave without trial rounds, one worker sends a recovery request of
+  `cas_gc_blob_delete_initial_chunk_keys` keys, within the bound, while the others keep the lowered size. Every worker
+  uses the size of that request once it is answered in time; a bad answer starts the next, longer hold. A failure
+  that a retry would repeat sets no ceiling, and the next recovery request waits as long as the next hold would last.
+  So a store that refuses the configured size gets one recovery request per hold.
+- **Keys sent again.** When the whole request fails, its keys go back to the queue and are sent in requests of at
+  most half its keys. When the store answered some keys, they are recorded and only the others go back to the queue.
+- **Request sent before the last change of the size or the ceiling**, answered or failed, changes nothing. A regular request
+  taken before a round started, or shorter than the current size, is no sample of the round.
+- **End of a wave.** A running round ends without a verdict. The size, the ceiling, the hold and the pause before the
+  next round stay: regular requests answered in time in the next wave count toward the same pause.
+- **One key per request.** When the limit is one key, no round runs and no answer sets or lowers the ceiling. A hold
+  from an earlier wave still counts down, and its end removes the ceiling.
+
+Known limits:
+
+- The trial figures (4 answers per tried size, 4 times the size, 80%) are fitted to AWS S3 and RustFS. A store with a
+  different cost curve may keep a size that is not its best.
+- 3072 keys in flight is a target for one wave. Other traffic on the store is not counted.
+- A store that refuses a size only when every worker sends it passes the trial requests, at most two in flight. The
+  size moves up, the first bad answer brings back the size it moved from, and each such move holds four times longer,
+  up to 4096 requests.
+- A size that is cheap for two trial workers and dear for all of them makes the size move back and forth. Each turn
+  of direction waits for 256 regular requests answered in time since the previous move; moves in one direction do
+  not wait.
+- A wave with fewer than 8 workers or too few keys runs no trial round, so it cannot move the size by itself. Set
+  `cas_gc_blob_delete_initial_chunk_keys` to 1 for a store where a batch costs more per key than single deletes and
+  GC waves are that small.
+
+A request of two or more keys is sent once. A request of one key retries as other requests do. A failure that a resend
+cannot fix is final for the keys it left unanswered: a failed one-key request, a refusal such as `AccessDenied`, a
+credential error, `LIMIT_EXCEEDED`, or a local error. The other keys are still sent. A delete marker, a stop of the
+round, a refused admission and an internal error (`LOGICAL_ERROR`) end the shard's deletes: GC sends no new request.
+Either way GC counts every row not deleted as failed and fails the round after the other requests end.
+
+If the IO pool refuses to start a worker, the workers already started send every key, and the round still fails.
+
+A GC instance starts at `cas_gc_blob_delete_initial_chunk_keys` with no ceiling; both are kept between rounds. The
+`delete_blob_keys_per_chunk` and `delete_blob_keys_ceiling` phase metrics show the size and the ceiling at the end of
+the `pending_deletes` phase. `delete_blob_throttle_answers` counts the attempts answered with `SlowDown`,
+`ServiceUnavailable` (HTTP 503), HTTP 429 or `Throttling`. `delete_blob_wave_microseconds` is the wall time of the
+blob deletes. GC logs each size change and each end of a hold at debug level. Per shard, it logs one warning with the
+number of requests whose unanswered keys went back to the queue, one warning when bad answers lowered the ceiling,
+naming the first, and one warning for the requests that failed for good, naming the first.
 
 ### Orphan-manifest sweep schedule {#orphan-manifest-sweep-schedule}
 

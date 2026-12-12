@@ -53,7 +53,7 @@ follower or a deferred round execution returns before that commit.
 | 9 | `intent_sweep_list` | fold; absent from a round whose destruction is suppressed | One `LIST` page of `blob-intents/` from the stored cursor, nominating [deletion intents](#orphan-intents) that have no row |
 | 10 | `fold_reduce` | fold | Merge prior edges, new deltas, the parent's rows and the nominated intents: create an intent for each blob that reached zero, spare referenced blobs, decide body and intent deletes, adopt orphan intents |
 | 11 | `fold_seal_write` | fold | Write the new fold seal once, write-once deterministic, adopting a byte-identical replay instead of rewriting it |
-| 12 | `pending_deletes` | fold | The single blob-body delete site: exact-token delete of bodies whose rows were `pending` in the adopted state, then the deletion-intent deletes, plus the outcome-log writes |
+| 12 | `pending_deletes` | fold | Delete blobs from previously committed `pending` rows in conditional chunks using the tokens from phase 10, then remove eligible deletion intents and write the outcome logs |
 | 13 | `round_commit` | fold | Retention-prune old generations, then publish the single `gc/state` `CAS` that adopts the whole round |
 | 14 | `handoff_reclaim` | post-`CAS` | Reclaim a generation a ref moved off during this round, which the ordinary retention prune already skipped and will not revisit |
 | 15 | `manifest_deletes` | post-`CAS` | Delete manifest bodies whose owner-removal minus-one edge the `CAS` in phase 13 just adopted |
@@ -96,7 +96,7 @@ exact-token deletes and prune that earlier phases justified from *previously* pu
 already have run; they are idempotent): unapplied transactions and a cursor/apply mismatch (both
 `CORRUPTED_DATA`, checked between phases 10 and 11), a missing adopted seal, a table with a snapshot
 but no surviving log and no cursor, a non-total condemned summary (all `CORRUPTED_DATA`), and an
-observed delete marker (`CAS_DELETE_MARKER`: bucket versioning is on). The per-phase "fails the round
+observed delete marker (`CAS_DELETE_MARKER`). The per-phase "fails the round
 if" lists below name the protocol checks; an uncaught backend or decode exception fails the round
 execution too.
 
@@ -440,16 +440,22 @@ Two more `INFO` lines mark an intake that ended early:
 proof that nothing was appended. When the GC process does not remember the cursor's successor, resolving it
 can issue additional `GET`s: none in some cases, several when it follows links across epochs.
 
-**Read-ahead.** The checkpoint, walk-position, manifest-edge and (in phase 10) zero-candidate `HEAD`
-reads are hinted ahead onto a bounded pool (`cas_gc_io_concurrency`, default 16; `1` runs the reads inline) and
-taken by the walk at exactly the sites, and in exactly the order, of the inline reads, so every
-decision, decode, counter and event stays on the round thread and, for the same completed work, the
-phase's semantic metrics do not depend on the setting. Two things do: a request a worker performed lands on that worker's
-`ProfileEvents`, not the phase row's, and a hinted key the walk never takes is a wasted request: ref logs and
-manifests of later ref logs read ahead of a walk that stops at a hold, at the end of its time slice or at a stop
-request, and a `HEAD` candidate that kept an edge. `CASGCReadAheadHit` and `CASGCReadAheadMiss` are charged to the
-phase that takes the result. `CASGCReadAheadWasted` is counted on the phase-8 row when a walk drops its unused reads,
-and in the round-level `ProfileEvents` for reads still untaken when the reader is destroyed after phase 11.
+**Read-ahead.** The checkpoint, walk-position and manifest-edge reads and (in phase 10) the `HEAD`s of untouched
+`pending` rows at zero and of spared rows are hinted ahead onto a bounded pool (`cas_gc_io_concurrency`, default
+48; `1` runs the reads inline) and taken by the walk at exactly the sites, and in exactly the order, of the inline reads, so every
+decision, decode, counter and event stays on the round thread. For the same completed work, the phase's metrics do
+not depend on the setting, except the ones that describe the read-ahead itself. In the intake phases these are the
+`*_reads_issued`, `*_awaited`, `*_wait_us` and `*_apply_us` keys. In `fold_reduce` they are
+`read_ahead_blobs`, `reduce_wait_us`, `pending_head_reads_issued` and `pending_head_hinted_at_settle`. The two kinds of `HEAD`
+the merge reads ahead (`pending` rows and spared rows) each keep a window of their own, so a run of one kind cannot
+hold the look-ahead of the other. The `HEAD` of a blob that reached zero in the round and has no row is not read
+ahead: it is sent in the blob's create job (phase 10). Two more things differ. A request a worker performed lands on
+that worker's `ProfileEvents`, not the phase row's. A hinted key the walk never takes is a wasted request: ref logs
+and manifests of later ref logs read ahead of a walk that stops at a hold, at the end of its time slice or at a stop
+request. `CASGCReadAheadHit` and `CASGCReadAheadMiss` are charged to the phase that takes the result.
+`CASGCReadAheadWasted` is counted on the phase-8 row when a walk drops its unused reads, on the phase-10 row for
+row `HEAD`s read ahead in the merge and not taken, and in the round-level `ProfileEvents` for reads still untaken
+when the reader is destroyed after phase 11.
 
 ## Phase 9 — intent sweep list {#phase-9-intent-sweep-list}
 
@@ -474,22 +480,37 @@ Recomputes the per-shard in-degree snapshot and computes the round's single dest
 
 - **Runs on:** fold path only
 - **Reads:** streaming `GET` of each referenced parent run segment; one `HEAD` per blob that needs
-  the body's current token (a blob that reached zero, a `pending` row at zero, an adopted orphan), read
-  ahead when `cas_gc_io_concurrency` is above 1; one `GET` for an intent that already exists. When
+  the body's current token (a blob that reached zero, a `pending` row at zero, an adopted orphan). The `HEAD` of a
+  blob that reached zero in the round and has no row is sent in the same job as its intent create. The `HEAD`s of
+  untouched `pending` rows at zero and of spared rows are read ahead when `cas_gc_io_concurrency` is above 1. The
+  `HEAD` of a touched row at zero, whatever its state, and of an orphan adoption runs inline on the round thread.
+  One `GET` for an intent that already exists. When
   orphan-sweep planning runs: a `LIST` page of `cas/manifests/`, a `GET` per candidate, plus
   `gc/state`, the adopted seal, the catalog, and per-namespace `_ckpt` / tail `_log`.
 - **Writes / deletes:** one `PUT` per rewritten run segment; one conditional `PUT` (`If-None-Match`)
   per [deletion intent](/antalya/cas/architecture/blob-protocol#deletion-intent) it creates, sent in the
-  fold and answered before the row is written. The creates of a round run concurrently on the GC I/O pool,
-  at most `cas_gc_io_concurrency` at a time; each row is written only after its own create was answered.
-  No deletes: the decided deletes run in phase 12.
+  fold and answered before the row is written. For a blob that reached zero in the round and has no row, the `HEAD`
+  and the create run as one job on the GC I/O pool: `HEAD`, then the create when the `HEAD` shows a body to
+  condemn. A create for a row runs as a job too. No deletes: the decided deletes run in phase 12. The fold takes
+  answers in send order, and each row is written only after its own answer. Three separate bounds apply:
+  - requests in flight on the GC I/O pool: at most `cas_gc_io_concurrency`, the pool's threads, shared with the
+    read-ahead. The round thread adds its open stream of the previous run and one inline request;
+  - jobs sent whose answer the fold has not taken: at most `4 × cas_gc_io_concurrency`. Answers are taken in send
+    order, so a window equal to the width would leave threads idle behind one slow request. At `cas_gc_io_concurrency` 1 each job runs on the round
+    thread and is answered before the next one is sent;
+  - run records held behind the oldest answer not taken: 16 384 per shard after each drain.
 - **Safety:** `suppress_destructive` is computed once here and read at every destructive site of the
   round; a *pure carry* shard (no delta, no orphan retirement, no parent condemned rows) copies the
   parent's run references with zero run I/O
-- **Fails the round if:** the store refuses an intent create for a reason a retry cannot cure (access
-  denied, a read-only store), a create is cancelled, or the lease fence is lost. The error is the store's own, and
-  no create that was not yet sent is sent afterwards. A create with no answer in the request window does not fail
-  the round: the blob stays a `candidate`. A `HEAD` that fails also fails the round
+- **Fails the round if:**
+  - a job failed: the store refuses an intent create for a reason a retry cannot cure (access denied, a read-only
+    store), a create is cancelled, the lease fence is lost, or a `HEAD` fails. The error is the store's own. A job
+    that starts after the failure sends nothing; a job already running, for example in its `HEAD`, may still send
+    its create;
+  - the round failed on the round thread, for example on a corrupt run record or a refused pool submission: jobs that
+    have not started when the fold fails do not run, and jobs already running finish. `HEAD`s and reads already
+    hinted are still sent;
+  - a create has no answer in the request window: this does not fail the round, the blob stays a `candidate`
 - **Fails the round if** (`CORRUPTED_DATA`): during orphan-sweep planning, a candidate manifest whose
   decoded identity disagrees with its key. Two invariant checks then run after this phase's timer
   and before phase 11's: `transactions_unapplied` (a folded transaction whose deltas reached no
@@ -509,7 +530,10 @@ Recomputes the per-shard in-degree snapshot and computes the round's single dest
   deletes decided), `adopted` (orphan intents given a row), `nominations_waiting` (nominated intents of a
   shard that stayed a pure carry), `read_ahead_blobs` (blobs held to read row `HEAD`s ahead),
   `suppress_destructive`, `frontier_complete`, `parent_unconfirmed`, `condemned_rows` (rows the round leaves on
-  file: `candidate`, `pending` and `standing`) and `pending_rows` (`pending` and `standing` rows among them)
+  file: `candidate`, `pending` and `standing`), `pending_rows` (`pending` and `standing` rows among them), and the
+  `candidate_head_*`, `pending_head_*` and `reduce_wait_us` keys: how the
+  `HEAD`s of the merge were served and how long the round thread waited for them (see
+  [`system.cas_gc_log`](/operations/system-tables/cas_gc_log))
 
 `suppress_destructive` is true on any recorded anomaly, any hold in the seal about to be made
 durable, an incomplete frontier (`frontier_proven ≠ frontier_namespaces`, a universe neither
@@ -565,25 +589,139 @@ forensic outcome logs. Body deletes, and the phase 10 `HEAD`s that decide them, 
 
 - **Runs on:** fold path only
 - **Reads:** none here. The `HEAD` that names the body's current token was sent in phase 10, after the
-  round's reference cut; it also settles the absent case without spending a conditional delete
+  round's reference cut; it also settles the absent case without spending a conditional delete. On S3
+  the delete carries the `ETag` of that `HEAD` response
 - **Writes / deletes:** a `DELETE` conditional on the token that `HEAD` observed, for each body the fold
-  found still at the row's token; then the intent deletes of the round (one batch request for up to
-  `cas_gc_bulk_delete_chunk_keys` keys, or one `DELETE` per key on a store without batch delete),
-  sent only after every body delete answered; one write-once outcome log per shard with settled
-  entries
+  found still at the row's token, in requests of up to the current request size; then the intent
+  deletes of the round, sent only after every body delete answered; one write-once outcome log per
+  shard with settled entries
 - **Safety:** a body is deletable only because an earlier committed fold recorded its row `pending`,
   which means its intent was confirmed in an earlier round, and because this round's cut still shows no
-  reference. Exact token means a stale leader cannot delete a fresh incarnation; `Removed`, `Gone` and
-  `Mismatch` each show that the incarnation the row names is no longer at the key. An intent delete
-  never shares a job with the delete of its body. A delete without a usable answer fails the round
-  before its commit and the row keeps its state
-- **Fails the round if:** a body or intent delete is refused or unanswered (the affected rows stay as
-  they were); a backend delete marker appears in a response — object versioning on a mis-provisioned
-  pool (`CAS_DELETE_MARKER`). A store that refuses the intent deletes, for example a credential without `DELETE` on
-  `blob-intents/`, fails every round that must delete an intent
-- **Observability:** phase row `pending_deletes`; metrics `deleted`, `absent`, `bodies_deleted`,
-  `intents_confirmed`, `replaced`, `spared`, `intents_deleted`, `jobs_scheduled`, `jobs_failed`,
-  `outcome_logs_written`, `outcome_rows_dropped`
+  reference. Exact token means a stale leader cannot delete a fresh incarnation, and a body a writer
+  republished survives; `Removed`, `Gone` and `Mismatch` each show that the incarnation the row names
+  is no longer at the key. An intent delete never shares a job with the delete of its body. A delete
+  without a usable answer fails the round before its commit and the row keeps its state
+- **Fails the round if:** a `pending` row's `HEAD` failed; a body-delete request failed for good or left
+  rows unsent; an intent delete is refused or unanswered (the affected rows stay as they were); a
+  backend delete marker appears in a response — object versioning on a mis-provisioned pool
+  (`CAS_DELETE_MARKER`). A store that refuses the intent deletes, for example a credential without
+  `DELETE` on `blob-intents/`, fails every round that must delete an intent
+- **Observability:** phase row `pending_deletes`; metrics `deleted`, `absent`, `bodies_deleted` (body
+  deletes answered), `intents_confirmed`, `replaced`, `spared`, `intents_deleted` (intent keys removed),
+  `delete_chunks` (body-delete requests sent), `jobs_scheduled`, `jobs_failed`, `delete_chunk_jobs_failed`,
+  `delete_chunk_job_schedule_failures`, the `delete_blob_*` metrics, `outcome_logs_written` and
+  `outcome_rows_dropped`, defined in [`system.cas_gc_log`](/operations/system-tables/cas_gc_log#per-phase-rows)
+
+### Body-delete requests {#phase-12-body-delete-requests}
+
+Within each GC shard, up to `cas_gc_io_concurrency` workers take requests from one queue of the
+shard's rows; one worker runs on the round thread. A request carries the current
+[request size](/antalya/cas/configuration#gc-blob-delete-request-size) of keys, at most
+`cas_gc_bulk_delete_chunk_keys` and the backend's conditional-delete limit, or fewer when the keys
+left, split evenly over the workers, are fewer. A GC instance starts at
+`cas_gc_blob_delete_initial_chunk_keys` keys, 8 by default, and no request carries more than
+`max(1, 3072 / workers)` keys. A wave that starts with at least 8 workers and enough keys runs trial rounds;
+the wave keeps that decision to its end, and each round also needs enough keys left when it starts. A trial
+round sends a few requests of 4 times the size and of one key beside the regular ones, waits for 4 answers
+of each and for 8 answers of regular requests of the whole size, and moves the size to a tried size that takes at
+most 80% of the regular time per key. A request sent after the last change of the size or
+the ceiling that is slow, partly answered with retryable errors, or failed with a retryable error, a one-key request after its
+retries included, sets a ceiling at the last size that worked below it, drops the size to the ceiling and
+holds it for a number of answered requests. A failure that a retry would repeat changes neither. S3 receives one `DeleteObjects` request with an `ETag` per key for a multi-key
+request, or one conditional `DeleteObject` for a single key. A mount without a successful
+conditional-batch probe uses one-key requests.
+
+After every body delete has answered, GC removes the deletion intents selected by the fold.
+It groups their keys across all shards and sends ordinary write-once deletes in separate
+requests, bounded by `cas_gc_bulk_delete_chunk_keys` and the backend's ordinary batch limit.
+GC then writes one outcome log per shard with budget-admitted outcomes.
+
+### Failed body-delete requests {#phase-12-failed-requests}
+
+A multi-key request is sent once. When the store or the transport fails it, the keys it left
+unanswered go back to the queue: all of them in requests of at most half its keys when no reply came, only
+the keys with a retryable per-key error when the reply answered the others. A failure that a
+resend cannot fix, such as a failed one-key request or a refusal, is final for its rows; the other
+rows are still sent. A delete marker, a stop of the round, a refused admission and an internal error
+(`LOGICAL_ERROR`) end the shard's deletes: GC sends no new request and waits for the requests in flight.
+GC counts every row not deleted as failed.
+
+`Removed`, `Gone` and `Mismatch` all settle a body delete. A failed request can have partially
+deleted its blobs. GC waits for every worker in that shard and records the answered rows'
+outcomes in memory before propagating a failure. A body or intent delete
+that fails leaves the previous state committed, so the next round rechecks those rows.
+GC orders the failed requests by kind: a delete marker, then an internal error, then any other failure, and by row
+within a kind. The round fails with the first failure in that order; a failed request comes before a failed worker
+of the same kind. A failure to record the answered rows comes after both of the same kind, and GC logs it when it
+does not fail the round.
+For the body-delete requests that failed for good, GC logs one warning per shard with the round, shard,
+zero-based position of the first request's first row, its key count, first key and exception, and the
+number of other failed requests and their keys. A per-key
+storage error can name a different key in the exception. One more warning counts the rows not
+sent after a delete marker, an internal error, a stop, a refused admission or a failed worker. When the pool refuses every worker, one warning names the first key and the
+number of rows left unsubmitted. When it refuses only some, the started workers send every row and the round still fails.
+If a successful `DeleteObject` reports `x-amz-delete-marker: true`, GC fails the round with
+`CAS_DELETE_MARKER` and names the key. The same rule applies to a `Deleted` entry with
+`DeleteMarker=true` in a complete `DeleteObjects` response, even if another key reports `SlowDown`.
+GC records the outcomes the response gives the other requested keys, also when the marker names a key the request did not.
+With versioning enabled, S3 retains the previous version. With versioning suspended, S3 can create a marker and remove
+the version whose `VersionId` is `null` in the same operation.
+
+### Conditional batch delete {#phase-12-conditional-batch-delete}
+
+Setting `support_batch_delete = false` on the S3 disk disables ordinary `DeleteObjects` requests.
+CAS then skips the optional conditional batch probe and GC uses conditional `DeleteObject` for each blob.
+The same happens when the S3 disk sets `objects_chunk_size_to_delete` below `4` at mount, because the
+probe sends a batch of four keys. If the limit is later increased, GC continues using single-key deletes
+until the next mount verifies conditional batch support.
+
+The probe sends one attempt. A delete marker, an access or credentials error on the batch request, on one of its keys or on a read,
+an internal error (`LOGICAL_ERROR`) and an exception that is neither a `DB::Exception` nor a `Poco::Exception` fail
+the mount; [bucket requirements](/antalya/cas/bucket-requirements) lists the error names. Any other failure ends
+the probe with one warning and leaves batching off, and GC uses one-key requests.
+That covers a rejected request (`NotImplemented`, `InvalidRequest`, `InvalidArgument`, `MalformedXML`),
+a timeout, a malformed response, a refused write of the probe's scratch keys or another failed read of them, and an
+outcome or a read that contradicts the expected result (for example, the store deleted the replacement
+despite the stale `ETag`). A delete marker fails the mount with `CAS_DELETE_MARKER`.
+
+After a successful mount, a batch request error during GC does not change the pinned capability. A
+`NotImplemented` answer is final for the request's rows, so every later round fails the same way until a
+remount runs the probe again. Only a one-key request retries under the standard request policy, with new
+attempts starting within `cas_request_window_ms` (default 120 seconds). If those retries are exhausted or
+access remains denied, its row fails and so does the round. If a response that omits, repeats or adds a
+key also reports a delete marker, GC fails the round with `CAS_DELETE_MARKER` and does not resend.
+
+The batch request goes through a client that sends it once, with the adaptive timeouts of the S3 disk
+off. A resent multi-key delete may already have run on the store.
+
+When S3 returns exactly one result per requested key, CAS keeps completed outcomes. If all
+remaining errors are retryable, CAS resends only those keys with their original `ETag` values.
+A single remaining key uses conditional `DeleteObject`. For this operation, only the S3 error
+`NoSuchKey` means `Gone`. The [Amazon S3 error code list](https://docs.aws.amazon.com/AmazonS3/latest/developerguide/ErrorResponses.html#ErrorCodeList)
+maps both `NoSuchKey` and `NoSuchBucket` to HTTP `404`. AWS recommends using the
+[S3 error code](https://docs.aws.amazon.com/AmazonS3/latest/developerguide/ErrorBestPractices.html#UsingErrorsIsolate).
+If GC treated every `404` as `Gone`, a misdirected delete could leave the blob in its bucket
+while a later GC round removes its deletion intent and drops the row that tracks it.
+If the `404` response has no body and supplies no S3 error code, CAS retries that key with the
+original `ETag` in `If-Match`. If the retry budget runs out, the round fails.
+
+If a response is lost, CAS retries the keys from that attempt because their outcomes are unknown.
+If a `DeleteObjects` response omits a requested key,
+repeats a key or includes an unrequested key, CAS treats it as a lost response: the error is `S3_ERROR`
+with the counts in its message, and CAS resends all keys of that request. The mount probe sends its
+four-key batch once and requires all four expected outcomes in that one response, so a resend cannot turn
+`Removed` into `Gone`.
+
+CAS skips the optional conditional batch delete check on Google Cloud Storage in generation-token
+mode. The [S3-compatible XML `DeleteObjects` API](https://docs.cloud.google.com/storage/docs/object-deletion-overview)
+rejects per-object `ETag` conditions. The [GCS JSON batch API](https://docs.cloud.google.com/storage/docs/batch)
+can group individual `DELETE` requests, each with its own
+[`ifGenerationMatch` condition](https://docs.cloud.google.com/storage/docs/json_api/v1/objects/delete#parameters).
+CAS uses the XML API. The mount verifies single-object conditional deletion and GC sends a separate
+`DELETE` for each blob body with
+[`x-goog-if-generation-match`](https://docs.cloud.google.com/storage/docs/xml-api/delete-object#request-headers).
+
+### Outcome logs {#phase-12-outcome-logs}
 
 Under `suppress_destructive` no body delete and no intent delete is decided, so nothing is deleted;
 sparing and moving a row to a replaced body still happen. An outcome log is written only for a shard
@@ -919,11 +1057,14 @@ confirm: the blob stays a `candidate`, counted in `CASGCIntentUnconfirmedCarry`,
 store that refuses the create outright (access denied, a read-only store) does not leave a `candidate`: it fails the
 round with the store's error, and the rows of the round are not committed.
 
-The creates of one round run concurrently, at most `cas_gc_io_concurrency` at a time, and each row is written after
-its own create was answered. `cas_gc_round_intent_create_budget` bounds the creates sent in one round (`0` is
-unbounded); a blob over the budget is a `candidate` too. When a round sends its whole budget, the next round resumes
-after the last key whose create was sent, so a key that never confirms (other bytes at its intent key) cannot take
-every slot and starve the keys behind it. A round that sends fewer creates starts the next one from the first key. After a change of GC leader the order starts again from the first key.
+The creates of one round run concurrently as jobs, at most `cas_gc_io_concurrency` at a time, and each row is written
+after its own create was answered. `cas_gc_round_intent_create_budget` bounds the creates of one round (`0` is
+unbounded); a blob over the budget is a `candidate` too. A blob with no row takes its slot when its `HEAD` is sent
+with a create admitted, and keeps it when the `HEAD` shows no body to condemn. A row takes its slot when its create
+starts, whatever the row's state. When a round uses the whole budget, the next round resumes after the last key that took a slot,
+so a key that never confirms (other bytes at its intent key) cannot take every slot and starve the keys behind it.
+A round that leaves a slot unused starts the next one from the first key. After a change of GC leader the order
+starts again from the first key.
 
 `cas_gc_round_redelete_budget` bounds the untouched `pending` rows at zero whose body `HEAD` a round sends (`0` is
 unbounded). Such a row takes its slot with the `HEAD` and keeps it whether the body is deleted, moves to `standing` or
@@ -1066,7 +1207,7 @@ logs:
 | `PUT` run segments | 1 per non-pure-carry shard, plus 1 fold seal |
 | `HEAD` blobs | 1 per blob that reached zero, per `pending` row at zero, per transition, per adopted orphan, and per `pending` or `standing` row of a blob referenced again |
 | Intent `PUT` (`If-None-Match`) | 1 per blob condemned, per `candidate` retried and per transition, up to `cas_gc_round_intent_create_budget`; plus 1 `GET` when the intent already exists |
-| Blob body `DELETE` | 1 per `pending` row whose `HEAD` still shows its token; the `HEAD`s of untouched `pending` rows are bounded by `cas_gc_round_redelete_budget` |
+| Blob body `DELETE` | 1 conditional request per group of keys of the current request size in each GC shard; a failed multi-key request is resent as smaller requests. Each key comes from a `pending` row whose `HEAD` still shows its token |
 | Intent `DELETE` | 1 per `standing` row at zero, per transition, and per row of a blob referenced again whose `HEAD` shows another token, in batch requests of up to `cas_gc_bulk_delete_chunk_keys` keys |
 | `LIST blob-intents/` | 1 page per round whose destruction is not suppressed |
 | `HEAD gc/state` | 1 when the adopted state holds a `pending` or `standing` row and the intake did not suppress destruction; 1 more when the adopted seal is missing or the merge reports `CORRUPTED_DATA` |
@@ -1113,8 +1254,8 @@ disables the sweep and `cas_manifest_sweep_delete_budget_keys = 0` lists without
 | `cas_manifest_sweep_delete_budget_keys` | 100 | orphan-manifest sweep candidate budget per page; `0` lists without nominations (phases 10, 18) |
 | `cas_gc_round_sweep_namespace_budget` | 20 | namespaces whose protection view the sweep may build per page (phase 10) |
 | `cas_gc_round_sweep_recovery_op_budget` | 5000 | committed-tail ref-log reads the sweep's recovery walk may spend (phase 10) |
-| `cas_gc_bulk_delete_chunk_keys` | 1000 | keys per batch `DELETE` request for write-once families (phases 15, 17); `1` to `1000` |
-| `cas_gc_io_concurrency` | 16 | bounded pool for the fold's read-ahead of checkpoints, ref logs, manifest bodies and zero-candidate `HEAD`s (phases 8, 10), the orphan-sweep planning reads (phase 10), the rebuild read-ahead and the `pending_deletes` conditional `DELETE` fan-out (phase 12); other GC requests run on the round thread; `1` runs the covered requests sequentially. `cas_gc_read_concurrency` is rejected without an alias; use `cas_gc_io_concurrency` instead |
+| `cas_gc_bulk_delete_chunk_keys` | 1000 | keys per conditional blob-delete chunk or ordinary delete of write-once keys, including intents (phases 12, 15–17). Range `1` to `1000`, capped by the backend limit for that operation |
+| `cas_gc_io_concurrency` | 48 | bounded pool for the fold's read-ahead of checkpoints, ref logs, manifest bodies and the `HEAD`s of untouched `pending` rows at zero and of spared rows (phases 8, 10; a touched row at zero is read inline), the `HEAD` and intent create of each blob that reached zero and has no row, and the intent create of each row whose decision is a create (phase 10), the orphan-sweep planning reads (phase 10), the rebuild read-ahead, the `pending_deletes` conditional `DELETE` fan-out (phase 12) and the namespace janitor's batch deletes (phase 16); other GC requests run on the round thread; `1` runs the covered requests sequentially; above `1` the fold keeps up to four times this value of jobs sent whose answers it has not taken yet (phase 10); the pool runs at most this value of requests at once, and the round thread adds its open stream of the previous run and one inline request; each `content_addressed` disk keeps its own pool of up to this many threads, and `SYSTEM CAS GC REBUILD` uses a second pool of the same size while it runs. `cas_gc_read_concurrency` is rejected without an alias; use `cas_gc_io_concurrency` instead |
 
 The fold-batching controls `gc_fold_threshold` (default 1), `gc_fold_max_defer_rounds` (default 8)
 and `gc_frontier_probe_budget` (default unbounded) are internal `PoolConfig` fields with no disk
@@ -1240,7 +1381,7 @@ No `CAS`.
 
 | Key | Operation | Requests |
 |---|---|---:|
-| blob body | conditional `DELETE` | one per `pending` row whose `HEAD` in phase 10 still showed its token (≤ `cas_gc_round_redelete_budget`) |
+| blob body | conditional `DELETE` | one per group of keys of the current request size per shard; the unanswered keys of a failed multi-key request are resent, using each blob's token from the phase 10 `HEAD` |
 | `<pool_prefix>/blob-intents/...` | `DELETE` | one key per `standing` row at zero, per transition, and per row of a blob referenced again whose `HEAD` in phase 10 showed another token; batch requests of up to `cas_gc_bulk_delete_chunk_keys` keys |
 | per-shard outcome log | `PUT` | one per shard with at least one budget-admitted delete or spare outcome; a replay adds one byte-compare `GET` |
 
@@ -1330,7 +1471,9 @@ are `CASBlobIntentGet`, `CASBlobIntentPut`, `CASBlobIntentDelete` and `CASBlobIn
 
 Alongside it, `system.cas_log` carries the audit trail: the condemn chain (`IndegZero`,
 `GcRetireObserve`, `BlobRetire`), fence-outs (`GcFenceOut`), per-namespace holds (`GcFoldClamp`), the
-fold summary (`GcFoldEnd`, with the aggregate anomaly count) and manifest deletes (`ManifestDelete`). The decisions on
+fold summary (`GcFoldEnd`, with the aggregate anomaly count) and manifest deletes (`ManifestDelete`). The events of
+one blob's chain keep their order, and a chain's events are written together. Above `1` in `cas_gc_io_concurrency`, events of a later blob can precede the chain of an earlier blob whose job has not answered.
+The `event_time` of a chain is the time the round thread takes the blob's answer, and a failed job leaves no event. The decisions on
 deletion intents have their own events: `blob_intent_adopt`, `blob_intent_delete`, a `gc_recheck_verdict` with
 outcome `standing`, and `corrupt_decode` for a body `GC` cannot decode (see
 [GC decisions on deletion intents](/operations/system-tables/cas_log#gc-intent-events)).
@@ -1352,7 +1495,7 @@ that a `GC` round refuses as corrupt).
 |---|---|
 | `SYSTEM CAS GC RUN [<disk>]` | One synchronous round execution on the contacted node; only the lease holder (the GC leader, `is_leader = 1` in `system.cas_mounts`) makes progress, and on any other node the command does nothing. The disk is optional: without it every content-addressed disk on the node runs one round. It runs even while the scheduler is stopped |
 | `SYSTEM CAS GC STOP <disk>` / `SYSTEM CAS GC START <disk>` | Stop or resume future background rounds on that disk's scheduler, preserving its identity. The disk is required |
-| `SYSTEM CAS GC REBUILD [FORCE] <disk>` (`clickhouse-disks cas-gc-rebuild`) | Rebuilds the `GC` baseline from raw owner state. It runs when `gc/state` is absent or its lease was never held. A present `gc/state` whose lease was held is refused with `another GC leader holds the lease`; one that names a missing fold seal is refused before the lease is tried, with a message that says the pool must be recreated. No repair for such a pool is available in this build (see [GC refuses its bookkeeping](/antalya/cas/operations/debugging#gc-bookkeeping-corrupt)). It deliberately over-protects — it prefers bounded leaks over risking an under-count — and cannot delete live data directly: deletions it produces still flow through the normal round's intent, body-delete, exact-token path. It resets `intent_sweep_cursor`, so the intent sweep then re-adopts every intent of the pool. The disk is required |
+| `SYSTEM CAS GC REBUILD [FORCE] <disk>` (`clickhouse-disks cas-gc-rebuild`) | Rebuilds the `GC` baseline from raw owner state. It runs when `gc/state` is absent or its lease was never held. A present `gc/state` whose lease was held is refused with `another GC leader holds the lease`; one that names a missing fold seal is refused before the lease is tried, with a message that says the pool must be recreated. No repair for such a pool is available in this build (see [GC refuses its bookkeeping](/antalya/cas/operations/debugging#gc-bookkeeping-corrupt)). It deliberately over-protects — it prefers bounded leaks over risking an under-count — and cannot delete live data directly: deletions it produces still flow through the normal round's intent, body-delete, exact-token path. An `ABORTED` commit conflict or `CAS_DELETE_MARKER` from a delete request is not a reason to rebuild. It resets `intent_sweep_cursor`, so the intent sweep then re-adopts every intent of the pool. The disk is required |
 | `clickhouse-disks cas-gc-dryrun` | Opens the disk read-only, constructs a non-leader `GC`, and prints what would be deleted with a reason per entry. Write-free, resolves runs through the seal's references, and leaves out a GC shard a round refuses as corrupt, naming it instead. Prints `snapshot=none` or `snapshot=adopted` after `preview_deletes=`, and fails with `CORRUPTED_DATA` when `gc/state` names a fold seal that is absent. Documented caveat: it does not fold new owner events, so away from quiescence it can **over-report** — the subset guarantee holds only at quiescence, and its output must never feed a real delete |
 
 `SYSTEM CAS DROP POOL MEMBER '<server_root_id>' FROM DISK '<disk>'` — removal of a dead

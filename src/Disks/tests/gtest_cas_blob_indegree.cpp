@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <functional>
+#include <map>
 #include <optional>
 #include <set>
 
@@ -59,16 +60,43 @@ const BlobHeadFn kPendingBodyAbsent = [](const BlobRef &) { return std::optional
 
 using IntentCreateFn = std::function<IntentCreateResult(const BlobRef &, const CanonicalIdentity &)>;
 
-/// Creates through `create`, each answered as soon as it is sent.
-IntentCreates immediateCreates(IntentCreateFn create)
+/// Fresh-transition jobs that `HEAD` through `head`, decide, and create through `create` when it is set, each
+/// answered as soon as it is started.
+FoldJobs freshJobs(BlobHeadFn head, IntentCreateFn create)
 {
-    IntentCreates creates;
-    creates.start = [fn = std::move(create)](const BlobRef & ref, const CanonicalIdentity & identity) -> IntentCreateAnswer
+    FoldJobs jobs;
+    jobs.start_fresh = [head_fn = std::move(head), create](const BlobRef & ref, const IntentRuleInput & input) -> FreshTransitionTake
+    {
+        FreshTransitionAnswer answer = runFreshTransition(ref, input, head_fn, create);
+        return [result = std::move(answer)] { return result; };
+    };
+    return jobs;
+}
+
+/// Row creates through `create`, each answered as soon as it is sent.
+FoldJobs createOnlyJobs(IntentCreateFn create)
+{
+    FoldJobs jobs;
+    jobs.start_create = [fn = std::move(create)](const BlobRef & ref, const CanonicalIdentity & identity) -> IntentCreateAnswer
     {
         IntentCreateResult answer = fn(ref, identity);
         return [result = std::move(answer)] { return result; };
     };
-    return creates;
+    return jobs;
+}
+
+/// Fresh-transition jobs without creates: every condemned fresh transition is a `candidate`.
+FoldJobs headOnlyJobs(BlobHeadFn head)
+{
+    return freshJobs(std::move(head), {});
+}
+
+/// Fresh-transition jobs and row creates, all answered at once.
+FoldJobs bothJobs(BlobHeadFn head, IntentCreateFn create)
+{
+    FoldJobs jobs = freshJobs(std::move(head), create);
+    jobs.start_create = createOnlyJobs(std::move(create)).start_create;
+    return jobs;
 }
 
 /// An intent create hook that counts its calls and confirms the first `confirmed` of them.
@@ -273,7 +301,7 @@ SourceEdgeRecord edgeRec(UInt128 h, UInt128 sid)
                             .source_id = sid, .marker = RunMarker::Edge};
 }
 
-/// `head_blob` / `peek_head` stub. Only the request engine mints an incarnation, so the stub cannot
+/// Fresh-transition `HEAD` / `peek_head` stub. Only the request engine mints an incarnation, so the stub cannot
 /// fabricate one: it writes `size` bytes at the blob's own key and hands back the head of what it
 /// wrote, which is the incarnation the fold then condemns.
 BlobHeadFn headPresent(CasOperation & op, const Layout & layout, uint64_t size)
@@ -425,7 +453,7 @@ TEST(CASThreeCursorMerge, CandidateRowsAtZeroCreateTheirIntents)
         ShardFoldOptions{
             .current_round = 4,
             .condemn_round = 4,
-            .create_intent = immediateCreates(countingCreate(creates, 1)),
+            .jobs = createOnlyJobs(countingCreate(creates, 1)),
             .out_retired = &rmr}));
 
     EXPECT_EQ(creates, 2u);
@@ -621,7 +649,7 @@ TEST(CASThreeCursorMerge, NewCandidateCondemned)
     RetiredMergeResult rmr;
     runs2.push_back(foldDeltasIntoGeneration(
         *backend_req, layout, /*prior_runs*/runs1, foldParent(6), 2, 0, 0, {{bh(3), s(1), true}},
-        {.condemn_round = 7, .head_blob = headPresent(*backend_req, layout, 42), .out_retired = &rmr}));
+        {.condemn_round = 7, .jobs = headOnlyJobs(headPresent(*backend_req, layout, 42)), .out_retired = &rmr}));
 
     ASSERT_EQ(rmr.still_retired.size(), 1u);
     EXPECT_EQ(rmr.still_retired[0].ref, bh(3));
@@ -657,7 +685,7 @@ TEST(CASThreeCursorMerge, AbsentBlobNotCondemned)
         *backend_req, layout, /*prior_runs*/runs1, foldParent(6), 2, 0, 0, {{bh(3), s(1), true}},
         ShardFoldOptions{
             .condemn_round = 7,
-            .head_blob = [](const BlobRef &) -> std::optional<Meta> { return std::nullopt; },
+            .jobs = headOnlyJobs([](const BlobRef &) -> BlobHead { return std::nullopt; }),
             .out_retired = &rmr}));
 
     EXPECT_TRUE(rmr.still_retired.empty());
@@ -699,8 +727,7 @@ TEST(CASThreeCursorMerge, SnapshotEdgesUnperturbedByRetired)
         ShardFoldOptions{
             .current_round = 9,
             .condemn_round = 3,
-            .head_blob = headPresent(*engaged_req, layout, 1),
-            .create_intent = immediateCreates(countingCreate(creates)),
+            .jobs = bothJobs(headPresent(*engaged_req, layout, 1), countingCreate(creates)),
             .out_retired = &rmr}));
 
     const DecodedRun plain_run = decodeRun(*plain_req, r1[0]);
@@ -715,7 +742,7 @@ TEST(CASThreeCursorMerge, SnapshotEdgesUnperturbedByRetired)
 
 TEST(CASTwoCursorMerge, CarriedSentinelIsNotATouch)
 {
-    /// Gen 1 condemns b (a real +edge/-edge net-to-zero with head_blob present) -> a RunMarker::Condemned row. Gen 2
+    /// Gen 1 condemns b (a real +edge/-edge net-to-zero with its body present) -> a RunMarker::Condemned row. Gen 2
     /// has NO deltas at all: the carried row must (a) survive byte-identically, (b) emit no zero marker,
     /// (c) never call peek_head (a carried sentinel is not a touch).
     InMemoryBackend backend;
@@ -727,7 +754,7 @@ TEST(CASTwoCursorMerge, CarriedSentinelIsNotATouch)
     RetiredMergeResult rmr1;
     runs1.push_back(foldDeltasIntoGeneration(
         *backend_req, layout, /*prior_runs*/{}, foldParent(4), 1, 0, 0, {{bh(2), s(1), false}, {bh(2), s(1), true}},
-        {.condemn_round = 5, .head_blob = headPresent(*backend_req, layout, 7), .out_retired = &rmr1}));
+        {.condemn_round = 5, .jobs = headOnlyJobs(headPresent(*backend_req, layout, 7)), .out_retired = &rmr1}));
     ASSERT_EQ(rmr1.still_retired.size(), 1u);
     {
         const DecodedRun g1 = decodeRun(*backend_req, runs1[0]);
@@ -1283,7 +1310,7 @@ TEST(CASBlobInDegree, TwoAlgoFoldSettlesBothInOneShardRun)
     RetiredMergeResult rmr;
     runs2.push_back(foldDeltasIntoGeneration(
         *backend_req, layout, /*prior_runs*/runs1, foldParent(0), 2, /*attempt*/0, 0, {{ch_x, s(1), true}, {sha_y_ref, s(1), true}},
-        {.condemn_round = 1, .head_blob = headPresent(*backend_req, layout, 1), .out_retired = &rmr}));
+        {.condemn_round = 1, .jobs = headOnlyJobs(headPresent(*backend_req, layout, 1)), .out_retired = &rmr}));
 
     ASSERT_EQ(rmr.still_retired.size(), 2u);
     std::vector<BlobRef> condemned_refs{rmr.still_retired[0].ref, rmr.still_retired[1].ref};
@@ -1433,8 +1460,8 @@ TEST(CASThreeCursorMerge, CreateBudgetCapsCohortAndCarriesExcess)
         ShardFoldOptions{
             .current_round = 5,
             .condemn_round = 6,
+            .jobs = createOnlyJobs(countingCreate(creates)),
             .pending_head = kPendingBodyAbsent,
-            .create_intent = immediateCreates(countingCreate(creates)),
             .out_retired = &rmr,
             .work_budget = &budget}));
 
@@ -1511,8 +1538,8 @@ TEST(CASThreeCursorMerge, OnlyASentCreateSpendsABudgetSlot)
             ShardFoldOptions{
                 .current_round = 5,
                 .condemn_round = 6,
+                .jobs = createOnlyJobs(create),
                 .pending_head = kPendingBodyAbsent,
-                .create_intent = immediateCreates(create),
                 .out_retired = &rmr,
                 .work_budget = &budget}));
 
@@ -1541,7 +1568,7 @@ TEST(CASThreeCursorMerge, OutstandingCreatesWriteTheSameRunAndBoundWhatIsHeld)
         return ref == bh(3) ? IntentCreateResult{IntentCreate::Unconfirmed, "lost"} : IntentCreateResult{IntentCreate::Created, {}};
     };
 
-    const auto foldWith = [&](const IntentCreates & creates, std::vector<uint8_t> & applied, RetiredMergeResult & rmr)
+    const auto foldWith = [&](const FoldJobs & creates, std::vector<uint8_t> & applied, RetiredMergeResult & rmr)
     {
         InMemoryBackend backend;
         DB::Cas::tests::OperationForTest backend_req(backend);
@@ -1553,7 +1580,7 @@ TEST(CASThreeCursorMerge, OutstandingCreatesWriteTheSameRunAndBoundWhatIsHeld)
             ShardFoldOptions{
                 .current_round = 5,
                 .condemn_round = 6,
-                .create_intent = creates,
+                .jobs = creates,
                 .out_retired = &rmr,
                 .out_applied_by_txn_ordinal = &applied}));
         return (*backend_req).read(runs2.at(0).key, Retry::standard())->bytes;
@@ -1561,16 +1588,16 @@ TEST(CASThreeCursorMerge, OutstandingCreatesWriteTheSameRunAndBoundWhatIsHeld)
 
     std::vector<uint8_t> applied_sync;
     RetiredMergeResult rmr_sync;
-    const String sync_run = foldWith(immediateCreates([&](const BlobRef & ref, const CanonicalIdentity &) { return answerFor(ref); }),
+    const String sync_run = foldWith(createOnlyJobs([&](const BlobRef & ref, const CanonicalIdentity &) { return answerFor(ref); }),
                                      applied_sync, rmr_sync);
 
     /// Each answer is taken later; record how far the merge had gone when the first one was taken.
     std::vector<uint8_t> applied;
     std::optional<size_t> edges_merged_at_first_answer;
     size_t started = 0;
-    IntentCreates later;
+    FoldJobs later;
     later.window = 64;
-    later.start = [&](const BlobRef & ref, const CanonicalIdentity &) -> IntentCreateAnswer
+    later.start_create = [&](const BlobRef & ref, const CanonicalIdentity &) -> IntentCreateAnswer
     {
         ++started;
         return [&, ref]
@@ -1596,6 +1623,134 @@ TEST(CASThreeCursorMerge, OutstandingCreatesWriteTheSameRunAndBoundWhatIsHeld)
     EXPECT_GT(*edges_merged_at_first_answer, 0u) << "positive control: the merge went on while the answer was outstanding";
 }
 
+/// Created, carried, replaced, undecodable and adopted rows keep their run position whether creates are answered at
+/// once or later, and a replaced row is recorded against the row that took the new incarnation.
+TEST(CASThreeCursorMerge, CreatedCarriedReplacedUndecodableAndAdoptedRowsKeepRunOrder)
+{
+    constexpr size_t kEdges = kHeldRunRecords + 100;
+    constexpr uint64_t kLast = 100 + kEdges;
+    /// b1, b6 and `kLast` are candidates whose creates are sent; b6's create is unconfirmed. b2 is pending at a
+    /// touched zero with its own body, so it is carried. b3 is pending and its body is another incarnation, so it is
+    /// replaced through a create. b4 is pending with an undecodable body. b5 is a nomination with a present body.
+    std::vector<BlobDelta> deltas{{bh(2), s(7), false, 0}, {bh(2), s(7), true, 0}};
+    for (size_t i = 0; i < kEdges; ++i)
+        deltas.push_back(BlobDelta{bh(100 + i), s(1), false, 0});
+    const auto answerFor = [](const BlobRef & ref)
+    {
+        return ref == bh(6) ? IntentCreateResult{IntentCreate::Unconfirmed, "lost"} : IntentCreateResult{IntentCreate::Created, {}};
+    };
+
+    struct Folded
+    {
+        String run;
+        DecodedRun decoded;
+        String b3_body_token;
+    };
+    const auto foldWith = [&](const FoldJobs & creates, RetiredMergeResult & rmr)
+    {
+        InMemoryBackend backend;
+        DB::Cas::tests::OperationForTest backend_req(backend);
+        Layout layout{"pool"};
+        const auto bodyOf = [&](uint64_t n)
+        {
+            (*backend_req).create(layout.blobKey(bh(n)), "body", Retry::standard());
+            return *(*backend_req).head(layout.blobKey(bh(n)), Retry::standard());
+        };
+        const Meta b2_body = bodyOf(2);
+        const Meta b3_body = bodyOf(3);
+        const Meta b5_body = bodyOf(5);
+        CondemnedRow b2_row = condemnedRowFor(1, "", /*delete_pending*/true);
+        b2_row.token = PersistedEtag::capture(b2_body.etag);
+        const RunRef gen1 = writeSourceEdgeRun(backend, layout, 1, 0, 0,
+            {{b(1), condemnedRowFor(1, "t1")}, {b(2), b2_row}, {b(3), condemnedRowFor(1, "t3", /*delete_pending*/true)},
+             {b(4), condemnedRowFor(1, "t4", /*delete_pending*/true)}, {b(6), condemnedRowFor(1, "t6")},
+             {b(kLast), condemnedRowFor(1, "tl")}});
+        const BlobHeadFn head = [&](const BlobRef & ref) -> BlobHead
+        {
+            if (ref == bh(4))
+                return BlobHead::undecodableBody();
+            return (*backend_req).head(layout.blobKey(ref), Retry::standard());
+        };
+
+        Folded folded;
+        const RunRef run = foldDeltasIntoGeneration(*backend_req, layout, /*prior_runs*/{gen1}, foldParentOf(*backend_req, {gen1}, 5), 2, 0, 0, deltas,
+            ShardFoldOptions{
+                .current_round = 5,
+                .condemn_round = 6,
+                .jobs = creates,
+                .peek_head = head,
+                .pending_head = head,
+                .out_retired = &rmr,
+                .intent_nominations = {Layout::ParsedBlobIntentKey{bh(5), *b5_body.etag.canonical()}}});
+        folded.run = (*backend_req).read(run.key, Retry::standard())->bytes;
+        folded.decoded = decodeRun(*backend_req, run);
+        folded.b3_body_token = PersistedEtag::capture(b3_body.etag).value;
+        return folded;
+    };
+
+    RetiredMergeResult rmr_sync;
+    const Folded sync = foldWith(createOnlyJobs([&](const BlobRef & ref, const CanonicalIdentity &) { return answerFor(ref); }), rmr_sync);
+
+    size_t started = 0;
+    std::optional<size_t> started_at_first_answer;
+    FoldJobs later;
+    later.window = 64;
+    later.start_create = [&](const BlobRef & ref, const CanonicalIdentity &) -> IntentCreateAnswer
+    {
+        ++started;
+        return [&, ref]
+        {
+            if (!started_at_first_answer)
+                started_at_first_answer = started;
+            return answerFor(ref);
+        };
+    };
+    RetiredMergeResult rmr_later;
+    const Folded held = foldWith(later, rmr_later);
+
+    EXPECT_EQ(started, 4u);
+    EXPECT_EQ(started_at_first_answer, 3u) << "positive control: the held records forced an answer before the last create";
+    EXPECT_EQ(held.run, sync.run) << "the run differs from the one written with answers at once";
+
+    const std::vector<BlobRef> run_order{bh(1), bh(2), bh(3), bh(4), bh(5), bh(6), bh(kLast)};
+    for (const RetiredMergeResult * rmr : {&rmr_sync, &rmr_later})
+    {
+        SCOPED_TRACE(rmr == &rmr_sync ? "answers at once" : "answers at take");
+        const Folded & folded = rmr == &rmr_sync ? sync : held;
+        ASSERT_EQ(rmr->still_retired.size(), run_order.size());
+        ASSERT_EQ(folded.decoded.condemned.size(), run_order.size());
+        for (size_t i = 0; i < run_order.size(); ++i)
+        {
+            SCOPED_TRACE(i);
+            const RetiredEntry & row = rmr->still_retired[i];
+            const CondemnedRow & written = folded.decoded.condemned[i].second;
+            EXPECT_EQ(row.ref, run_order[i]);
+            EXPECT_EQ(folded.decoded.condemned[i].first, run_order[i].digest.toU128());
+            EXPECT_EQ(row.token.value, written.token.value);
+            EXPECT_EQ(row.delete_pending, written.delete_pending);
+            EXPECT_EQ(row.standing, written.standing);
+            EXPECT_EQ(row.condemn_round, written.condemn_round);
+        }
+
+        ASSERT_EQ(rmr->replaced.size(), 1u);
+        ASSERT_LT(rmr->replaced[0].row, rmr->still_retired.size());
+        const RetiredEntry & replacing = rmr->still_retired[rmr->replaced[0].row];
+        EXPECT_EQ(replacing.ref, bh(3));
+        EXPECT_EQ(replacing.token.value, folded.b3_body_token);
+        EXPECT_EQ(rmr->replaced[0].old_token.value, "t3");
+
+        std::set<BlobRef> confirmed;
+        for (const RetiredEntry & row : rmr->confirmed)
+            confirmed.insert(row.ref);
+        EXPECT_EQ(confirmed, (std::set<BlobRef>{bh(1), bh(3), bh(kLast)}));
+        EXPECT_EQ(rmr->confirmed.size(), 3u);
+        EXPECT_EQ(rmr->unconfirmed_creates.count, 1u);
+        ASSERT_EQ(rmr->adopted.size(), 1u);
+        EXPECT_EQ(rmr->adopted[0].ref, bh(5));
+        EXPECT_EQ(rmr->undecodable_bodies.count, 1u);
+    }
+}
+
 namespace
 {
 
@@ -1613,11 +1768,481 @@ size_t foldCandidateStamped(uint64_t row_round)
         ShardFoldOptions{
             .current_round = 6,
             .condemn_round = 6,
-            .create_intent = immediateCreates(countingCreate(creates)),
+            .jobs = createOnlyJobs(countingCreate(creates)),
             .out_retired = &rmr}));
     return creates;
 }
 
+}
+
+namespace
+{
+
+/// A blob's edge added and removed in one round: a fresh transition at `bh(n)`.
+void addFreshTransition(std::vector<BlobDelta> & deltas, uint64_t n)
+{
+    deltas.push_back(BlobDelta{bh(n), s(1), false, static_cast<uint32_t>(deltas.size())});
+    deltas.push_back(BlobDelta{bh(n), s(1), true, static_cast<uint32_t>(deltas.size())});
+}
+
+/// A `HEAD` hook over `op` that counts its calls.
+BlobHeadFn countingHead(CasOperation & op, const Layout & layout, size_t & calls)
+{
+    return [&op, &layout, &calls](const BlobRef & ref) -> BlobHead
+    {
+        ++calls;
+        return op.head(layout.blobKey(ref), Retry::standard());
+    };
+}
+
+}
+
+/// Answers blob `HEAD`s of `weak_key` with a token that names no incarnation.
+class WeakTokenBackend : public InMemoryBackend
+{
+public:
+    String weak_key;
+
+    std::optional<RawMeta> head(const String & key, TransportAccess & access) override
+    {
+        auto meta = InMemoryBackend::head(key, access);
+        if (meta && key == weak_key)
+            meta->value = "W/\"weak\"";
+        return meta;
+    }
+};
+
+/// Fresh-transition answers are taken in start order and each record takes its own job's answer, whatever order the
+/// jobs complete in: the run and the rows match a fold that answers every job at once.
+TEST(CASThreeCursorMerge, FreshTransitionJobsAreAnsweredInSendOrder)
+{
+    /// Prior rows: b1 a candidate that creates; b3 pending with another incarnation, replaced through a create; b5 an
+    /// orphan nomination with a present body. Fresh transitions: 20 and 21 present (21's create is unconfirmed), 22
+    /// absent, 23 undecodable, 24 with a rejected token, 25 absent and nominated, 26 present and nominated, 27 present
+    /// and not admitted: b1, b3 and 20-26 spend the create budget.
+    constexpr uint64_t kCreateCap = 9;
+    std::vector<BlobDelta> deltas;
+    for (uint64_t n = 20; n <= 27; ++n)
+        addFreshTransition(deltas, n);
+    const auto answerFor = [](const BlobRef & ref)
+    {
+        return ref == bh(21) ? IntentCreateResult{IntentCreate::Unconfirmed, "lost"} : IntentCreateResult{IntentCreate::Created, {}};
+    };
+    const IntentCreateFn create = [&](const BlobRef & ref, const CanonicalIdentity &) { return answerFor(ref); };
+
+    struct Folded
+    {
+        String run;
+        String b3_body_token;
+        String b27_body_token;
+        size_t peeks = 0;
+        uint64_t creates_charged = 0;
+    };
+    const auto foldWith = [&](std::function<FoldJobs(BlobHeadFn)> make_jobs, RetiredMergeResult & rmr)
+    {
+        WeakTokenBackend backend;
+        DB::Cas::tests::OperationForTest backend_req(backend);
+        Layout layout{"pool"};
+        backend.weak_key = layout.blobKey(bh(24));
+        const auto bodyOf = [&](uint64_t n)
+        {
+            (*backend_req).create(layout.blobKey(bh(n)), "body", Retry::standard());
+            return *(*backend_req).head(layout.blobKey(bh(n)), Retry::standard());
+        };
+        const Meta b3_body = bodyOf(3);
+        const Meta b5_body = bodyOf(5);
+        for (uint64_t n : {20, 21, 24})
+            bodyOf(n);
+        const Meta b27_body = bodyOf(27);
+        const Meta b26_body = bodyOf(26);
+        const Meta other = bodyOf(900);
+        const RunRef gen1 = writeSourceEdgeRun(backend, layout, 1, 0, 0,
+            {{b(1), condemnedRowFor(1, "t1")}, {b(3), condemnedRowFor(1, "t3", /*delete_pending*/true)}});
+
+        Folded folded;
+        const BlobHeadFn head = [&](const BlobRef & ref) -> BlobHead
+        {
+            if (ref == bh(23))
+                return BlobHead::undecodableBody();
+            return (*backend_req).head(layout.blobKey(ref), Retry::standard());
+        };
+        const BlobHeadFn peek = countingHead(*backend_req, layout, folded.peeks);
+        GcRoundWorkBudget budget;
+        budget.intent_creates.cap = kCreateCap;
+        const RunRef run = foldDeltasIntoGeneration(*backend_req, layout, /*prior_runs*/{gen1}, foldParentOf(*backend_req, {gen1}, 5), 2, 0, 0, deltas,
+            ShardFoldOptions{
+                .current_round = 5,
+                .condemn_round = 6,
+                .jobs = make_jobs(head),
+                .peek_head = peek,
+                .pending_head = head,
+                .out_retired = &rmr,
+                .work_budget = &budget,
+                .intent_nominations = {Layout::ParsedBlobIntentKey{bh(5), *b5_body.etag.canonical()},
+                                       Layout::ParsedBlobIntentKey{bh(25), *other.etag.canonical()},
+                                       Layout::ParsedBlobIntentKey{bh(26), *b26_body.etag.canonical()}}});
+        folded.run = (*backend_req).read(run.key, Retry::standard())->bytes;
+        folded.b3_body_token = PersistedEtag::capture(b3_body.etag).value;
+        folded.b27_body_token = PersistedEtag::capture(b27_body.etag).value;
+        folded.creates_charged = budget.intent_creates.used;
+        return folded;
+    };
+
+    RetiredMergeResult rmr_sync;
+    const Folded sync = foldWith([&](BlobHeadFn head) { return bothJobs(std::move(head), create); }, rmr_sync);
+
+    /// Every job completes, last started first, when the fold takes its first answer.
+    std::vector<BlobRef> started;
+    std::vector<BlobRef> completed;
+    std::vector<BlobRef> taken;
+    RetiredMergeResult rmr_later;
+    const Folded later = foldWith(
+        [&](BlobHeadFn head)
+        {
+            FoldJobs jobs = bothJobs(std::move(head), create);
+            jobs.window = 64;
+            auto inputs = std::make_shared<std::vector<IntentRuleInput>>();
+            auto answers = std::make_shared<std::vector<std::optional<FreshTransitionAnswer>>>();
+            jobs.start_fresh = [&, start = jobs.start_fresh, inputs, answers](const BlobRef & ref, const IntentRuleInput & input) -> FreshTransitionTake
+            {
+                const size_t job = started.size();
+                started.push_back(ref);
+                inputs->push_back(input);
+                answers->emplace_back();
+                return [&, start, inputs, answers, job, ref]
+                {
+                    for (size_t i = started.size(); i-- > 0;)
+                    {
+                        if ((*answers)[i])
+                            continue;
+                        (*answers)[i] = start(started[i], (*inputs)[i])();
+                        completed.push_back(started[i]);
+                    }
+                    taken.push_back(ref);
+                    return *(*answers)[job];
+                };
+            };
+            return jobs;
+        },
+        rmr_later);
+
+    const std::vector<BlobRef> fresh{bh(20), bh(21), bh(22), bh(23), bh(24), bh(25), bh(26), bh(27)};
+    EXPECT_EQ(started, fresh);
+    EXPECT_EQ(taken, started) << "an answer was taken out of start order";
+    EXPECT_EQ(completed, std::vector<BlobRef>(fresh.rbegin(), fresh.rend())) << "positive control: jobs completed in reverse";
+    EXPECT_EQ(later.run, sync.run) << "the run differs from the one written with answers at once";
+    EXPECT_EQ(later.peeks, 2u) << "one adoption HEAD for the orphan and one for the absent nominated fresh blob";
+    EXPECT_EQ(sync.peeks, 2u);
+
+    const std::vector<BlobRef> run_order{bh(1), bh(3), bh(5), bh(20), bh(21), bh(25), bh(26), bh(27)};
+    for (const RetiredMergeResult * rmr : {&rmr_sync, &rmr_later})
+    {
+        SCOPED_TRACE(rmr == &rmr_sync ? "answers at once" : "answers in reverse");
+        const Folded & folded = rmr == &rmr_sync ? sync : later;
+        ASSERT_EQ(rmr->still_retired.size(), run_order.size());
+        for (size_t i = 0; i < run_order.size(); ++i)
+        {
+            SCOPED_TRACE(i);
+            EXPECT_EQ(rmr->still_retired[i].ref, run_order[i]);
+            EXPECT_EQ(rmr->still_retired[i].token.value, rmr_sync.still_retired[i].token.value);
+            EXPECT_EQ(rmr->still_retired[i].delete_pending, rmr_sync.still_retired[i].delete_pending);
+            EXPECT_EQ(rmr->still_retired[i].standing, rmr_sync.still_retired[i].standing);
+        }
+        EXPECT_TRUE(rmr->still_retired[3].delete_pending) << "20's confirmed create";
+        EXPECT_FALSE(rmr->still_retired[4].delete_pending) << "21's unconfirmed create";
+        EXPECT_TRUE(rmr->still_retired[5].standing) << "25 is adopted";
+        EXPECT_FALSE(rmr->still_retired[6].standing) << "26 takes its own row, not the adoption";
+        EXPECT_EQ(folded.creates_charged, kCreateCap) << "positive control: the budget ran out before 27";
+        EXPECT_FALSE(rmr->still_retired[7].delete_pending) << "27 is a candidate";
+        EXPECT_FALSE(rmr->still_retired[7].standing);
+        EXPECT_EQ(rmr->still_retired[7].token.value, folded.b27_body_token);
+
+        ASSERT_EQ(rmr->replaced.size(), 1u);
+        ASSERT_LT(rmr->replaced[0].row, rmr->still_retired.size());
+        EXPECT_EQ(rmr->still_retired[rmr->replaced[0].row].ref, bh(3));
+        EXPECT_EQ(rmr->still_retired[rmr->replaced[0].row].token.value, folded.b3_body_token);
+
+        EXPECT_EQ(rmr->rejected_tokens.count, 1u);
+        EXPECT_NE(rmr->rejected_tokens.example.find(Layout{"pool"}.blobKey(bh(24))), String::npos);
+        EXPECT_EQ(rmr->undecodable_bodies.count, 1u);
+        EXPECT_NE(rmr->undecodable_bodies.example.find(Layout{"pool"}.blobKey(bh(23))), String::npos);
+        std::set<BlobRef> adopted;
+        for (const auto & row : rmr->adopted)
+            adopted.insert(row.ref);
+        EXPECT_EQ(adopted, (std::set<BlobRef>{bh(5), bh(25)}));
+    }
+}
+
+/// At each answer the merge has exactly `window` fresh-transition jobs started and not yet answered, fewer only while
+/// it drains the last ones.
+TEST(CASThreeCursorMerge, FreshTransitionJobsOutstandingAtEachAnswerEqualTheWindow)
+{
+    constexpr size_t kFresh = 10;
+    for (const size_t window : {1u, 4u})
+    {
+        SCOPED_TRACE(window);
+        std::vector<BlobDelta> deltas;
+        for (uint64_t n = 1; n <= kFresh; ++n)
+            addFreshTransition(deltas, n);
+
+        InMemoryBackend backend;
+        DB::Cas::tests::OperationForTest backend_req(backend);
+        Layout layout{"pool"};
+        size_t starts = 0;
+        size_t takes = 0;
+        std::vector<size_t> outstanding_at_take;
+        FoldJobs jobs = headOnlyJobs(kPendingBodyAbsent);
+        jobs.window = window;
+        jobs.start_fresh = [&, start = jobs.start_fresh](const BlobRef & ref, const IntentRuleInput & input) -> FreshTransitionTake
+        {
+            ++starts;
+            FreshTransitionTake take = start(ref, input);
+            return [&, take]
+            {
+                outstanding_at_take.push_back(starts - takes);
+                ++takes;
+                return take();
+            };
+        };
+        RetiredMergeResult rmr;
+        foldDeltasIntoGeneration(*backend_req, layout, /*prior_runs*/{}, foldParent(5), 2, 0, 0, deltas,
+            ShardFoldOptions{.current_round = 5, .condemn_round = 6, .jobs = jobs, .out_retired = &rmr});
+
+        ASSERT_EQ(outstanding_at_take.size(), kFresh);
+        for (size_t i = 0; i < kFresh; ++i)
+            EXPECT_EQ(outstanding_at_take[i], std::min<size_t>(window, kFresh - i)) << "answer " << i;
+    }
+}
+
+/// An unanswered fresh-transition job holds the records behind it, and the fold takes its answer as soon as the
+/// held records would exceed `kHeldRunRecords`.
+TEST(CASThreeCursorMerge, HeldRecordsStayWithinTheBoundBehindAnUnansweredJob)
+{
+    constexpr size_t kEdges = kHeldRunRecords + 100;
+    std::vector<BlobDelta> deltas;
+    addFreshTransition(deltas, 1);
+    const size_t fresh_deltas = deltas.size();
+    for (size_t i = 0; i < kEdges; ++i)
+        deltas.push_back(BlobDelta{bh(100 + i), s(1), false, static_cast<uint32_t>(deltas.size())});
+
+    InMemoryBackend backend;
+    DB::Cas::tests::OperationForTest backend_req(backend);
+    Layout layout{"pool"};
+    std::vector<uint8_t> applied(deltas.size(), 0);
+    std::optional<size_t> edges_merged_at_answer;
+    FoldJobs jobs = headOnlyJobs(kPendingBodyAbsent);
+    jobs.window = 64;
+    jobs.start_fresh = [&, start = jobs.start_fresh](const BlobRef & ref, const IntentRuleInput & input) -> FreshTransitionTake
+    {
+        FreshTransitionTake take = start(ref, input);
+        return [&, take]
+        {
+            edges_merged_at_answer = static_cast<size_t>(std::count(applied.begin() + fresh_deltas, applied.end(), 1));
+            return take();
+        };
+    };
+    RetiredMergeResult rmr;
+    const RunRef run = foldDeltasIntoGeneration(*backend_req, layout, /*prior_runs*/{}, foldParent(5), 2, 0, 0, deltas,
+        ShardFoldOptions{
+            .current_round = 5,
+            .condemn_round = 6,
+            .jobs = jobs,
+            .out_retired = &rmr,
+            .out_applied_by_txn_ordinal = &applied});
+
+    /// The held records are the fresh transition's and one per merged edge.
+    ASSERT_TRUE(edges_merged_at_answer.has_value());
+    EXPECT_EQ(*edges_merged_at_answer, kHeldRunRecords);
+    const DecodedRun out = decodeRun(*backend_req, run);
+    EXPECT_EQ(out.zero_markers, (std::vector<UInt128>{b(1)}));
+    EXPECT_EQ(out.edges.size(), kEdges);
+}
+
+/// `start_fresh` and `start_create` each work without the other.
+TEST(CASThreeCursorMerge, FoldCapabilitiesAreIndependent)
+{
+    struct Case
+    {
+        const char * name;
+        bool fresh;
+        bool create;
+        size_t heads;
+        size_t creates;
+        bool fresh_row;
+    };
+    for (const Case & c : {Case{"none", false, false, 0, 0, false}, Case{"fresh only", true, false, 1, 0, true},
+                           Case{"create only", false, true, 0, 1, false}, Case{"both", true, true, 1, 2, true}})
+    {
+        SCOPED_TRACE(c.name);
+        InMemoryBackend backend;
+        DB::Cas::tests::OperationForTest backend_req(backend);
+        Layout layout{"pool"};
+        (*backend_req).create(layout.blobKey(bh(3)), "body", Retry::standard());
+        /// A candidate row at 1, and a fresh transition at 3 with its body present.
+        const RunRef gen1 = writeSourceEdgeRun(backend, layout, 1, 0, 0, {{b(1), condemnedRowFor(1, "t1")}});
+        std::vector<BlobDelta> deltas;
+        addFreshTransition(deltas, 3);
+
+        size_t heads = 0;
+        size_t creates = 0;
+        const FoldJobs all = bothJobs(countingHead(*backend_req, layout, heads), countingCreate(creates));
+        FoldJobs jobs;
+        if (c.fresh)
+            jobs.start_fresh = all.start_fresh;
+        if (c.create)
+            jobs.start_create = all.start_create;
+        RetiredMergeResult rmr;
+        const RunRef run = foldDeltasIntoGeneration(*backend_req, layout, /*prior_runs*/{gen1}, foldParentOf(*backend_req, {gen1}, 5), 2, 0, 0, deltas,
+            ShardFoldOptions{.current_round = 5, .condemn_round = 6, .jobs = jobs, .out_retired = &rmr});
+
+        EXPECT_EQ(heads, c.heads);
+        EXPECT_EQ(creates, c.creates);
+        const DecodedRun out = decodeRun(*backend_req, run);
+        ASSERT_EQ(out.condemned.size(), c.fresh_row ? 2u : 1u);
+        EXPECT_EQ(out.condemned[0].first, b(1));
+        EXPECT_EQ(out.condemned[0].second.delete_pending, c.create) << "the row at 1 is pending only after its create";
+        if (c.fresh_row)
+        {
+            EXPECT_EQ(out.condemned[1].first, b(3));
+            EXPECT_EQ(out.condemned[1].second.delete_pending, c.create) << "the fresh row is pending only after its create";
+        }
+        EXPECT_EQ(out.zero_markers, c.fresh_row ? std::vector<UInt128>{} : std::vector<UInt128>{b(3)});
+    }
+}
+
+/// A fresh transition admitted to create takes its create slot when its job starts, also when its `HEAD` then shows
+/// nothing to condemn. The create budget is charged in run order, so a window that binds mid-shard admits the same
+/// blobs as window 1.
+TEST(CASThreeCursorMerge, CreateSlotIsChargedWhenAFreshTransitionIsSent)
+{
+    std::map<size_t, std::vector<std::pair<UInt128, CondemnedRow>>> rows_at_cap_one;
+    for (const auto & [cap, window] : {std::pair<size_t, size_t>{1, 1}, {1, 8}, {2, 1}})
+    {
+        SCOPED_TRACE(fmt::format("cap {} window {}", cap, window));
+        InMemoryBackend backend;
+        DB::Cas::tests::OperationForTest backend_req(backend);
+        Layout layout{"pool"};
+        /// 3 is absent; 4 has a body.
+        (*backend_req).create(layout.blobKey(bh(4)), "body", Retry::standard());
+        std::vector<BlobDelta> deltas;
+        addFreshTransition(deltas, 3);
+        addFreshTransition(deltas, 4);
+
+        GcRoundWorkBudget budget;
+        budget.intent_creates.cap = cap;
+        size_t heads = 0;
+        size_t creates = 0;
+        FoldJobs jobs = bothJobs(countingHead(*backend_req, layout, heads), countingCreate(creates));
+        jobs.window = window;
+        std::vector<bool> admitted;
+        jobs.start_fresh = [&, start = jobs.start_fresh](const BlobRef & ref, const IntentRuleInput & input)
+        {
+            admitted.push_back(input.create_budget_admits);
+            return start(ref, input);
+        };
+        RetiredMergeResult rmr;
+        const RunRef run = foldDeltasIntoGeneration(*backend_req, layout, /*prior_runs*/{}, foldParent(5), 2, 0, 0, deltas,
+            ShardFoldOptions{.current_round = 5, .condemn_round = 6, .jobs = jobs, .out_retired = &rmr, .work_budget = &budget});
+
+        EXPECT_EQ(heads, 2u);
+        EXPECT_EQ(budget.intent_creates.used, cap);
+        EXPECT_EQ(admitted, (std::vector<bool>{true, cap > 1})) << "the absent blob's job did not take its slot";
+        EXPECT_EQ(creates, cap - 1) << "positive control at cap 2: the second slot lets 4 create";
+        const DecodedRun out = decodeRun(*backend_req, run);
+        ASSERT_EQ(out.condemned.size(), 1u);
+        EXPECT_EQ(out.condemned[0].first, b(4));
+        EXPECT_EQ(out.condemned[0].second.delete_pending, cap > 1);
+        if (cap == 1)
+            rows_at_cap_one[window] = out.condemned;
+    }
+    ASSERT_EQ(rows_at_cap_one.size(), 2u);
+    EXPECT_EQ(rows_at_cap_one[1].size(), rows_at_cap_one[8].size());
+    EXPECT_EQ(rows_at_cap_one[1][0].second.token.value, rows_at_cap_one[8][0].second.token.value);
+    EXPECT_EQ(rows_at_cap_one[1][0].second.delete_pending, rows_at_cap_one[8][0].second.delete_pending);
+
+    constexpr size_t kJobs = 5;
+    struct Outcome
+    {
+        std::vector<bool> admitted;
+        size_t used = 0;
+        std::vector<std::pair<UInt128, bool>> rows;
+    };
+    const auto fold = [&](size_t window)
+    {
+        InMemoryBackend backend;
+        DB::Cas::tests::OperationForTest backend_req(backend);
+        Layout layout{"pool"};
+        /// 3, 5 and 7 are absent; 4 and 6 have a body.
+        (*backend_req).create(layout.blobKey(bh(4)), "body", Retry::standard());
+        (*backend_req).create(layout.blobKey(bh(6)), "body", Retry::standard());
+        std::vector<BlobDelta> deltas;
+        for (uint64_t id = 3; id < 3 + kJobs; ++id)
+            addFreshTransition(deltas, id);
+
+        GcRoundWorkBudget budget;
+        budget.intent_creates.cap = 2;
+        Outcome outcome;
+        size_t heads = 0;
+        size_t creates = 0;
+        FoldJobs jobs = bothJobs(countingHead(*backend_req, layout, heads), countingCreate(creates));
+        jobs.window = window;
+        jobs.start_fresh = [&, start = jobs.start_fresh](const BlobRef & ref, const IntentRuleInput & input)
+        {
+            outcome.admitted.push_back(input.create_budget_admits);
+            return start(ref, input);
+        };
+        RetiredMergeResult rmr;
+        const RunRef run = foldDeltasIntoGeneration(*backend_req, layout, /*prior_runs*/{}, foldParent(5), 2, 0, 0, deltas,
+            ShardFoldOptions{.current_round = 5, .condemn_round = 6, .jobs = jobs, .out_retired = &rmr, .work_budget = &budget});
+        outcome.used = budget.intent_creates.used;
+        for (const auto & [blob, row] : decodeRun(*backend_req, run).condemned)
+            outcome.rows.emplace_back(blob, row.delete_pending);
+        return outcome;
+    };
+
+    const Outcome at_one = fold(1);
+    EXPECT_EQ(at_one.admitted, (std::vector<bool>{true, true, false, false, false})) << "the cap binds after two sends";
+    EXPECT_EQ(at_one.used, 2u);
+    /// 4 creates inside the cap; 6 has a body but no slot left, so its row is not pending.
+    EXPECT_EQ(at_one.rows, (std::vector<std::pair<UInt128, bool>>{{b(4), true}, {b(6), false}}));
+    for (size_t window = 2; window < kJobs; ++window)
+    {
+        SCOPED_TRACE(fmt::format("window {}", window));
+        const Outcome o = fold(window);
+        EXPECT_EQ(o.admitted, at_one.admitted);
+        EXPECT_EQ(o.used, at_one.used);
+        EXPECT_EQ(o.rows, at_one.rows);
+    }
+}
+
+/// A suppressed round decides no delete, but a fresh transition still creates its intent.
+TEST(CASThreeCursorMerge, ASuppressedRoundStillCreatesForAFreshTransition)
+{
+    InMemoryBackend backend;
+    DB::Cas::tests::OperationForTest backend_req(backend);
+    Layout layout{"pool"};
+    (*backend_req).create(layout.blobKey(bh(3)), "body", Retry::standard());
+    std::vector<BlobDelta> deltas;
+    addFreshTransition(deltas, 3);
+
+    size_t heads = 0;
+    size_t creates = 0;
+    RetiredMergeResult rmr;
+    const RunRef run = foldDeltasIntoGeneration(*backend_req, layout, /*prior_runs*/{}, foldParent(5), 2, 0, 0, deltas,
+        ShardFoldOptions{
+            .current_round = 5,
+            .condemn_round = 6,
+            .jobs = bothJobs(countingHead(*backend_req, layout, heads), countingCreate(creates)),
+            .out_retired = &rmr,
+            .suppress_destructive = true});
+
+    EXPECT_EQ(heads, 1u);
+    EXPECT_EQ(creates, 1u);
+    const DecodedRun out = decodeRun(*backend_req, run);
+    ASSERT_EQ(out.condemned.size(), 1u);
+    EXPECT_EQ(out.condemned[0].first, b(3));
+    EXPECT_TRUE(out.condemned[0].second.delete_pending);
+    EXPECT_EQ(rmr.confirmed.size(), 1u);
 }
 
 /// A row stamped after the parent round would be decided on the cut that minted it, so it is refused as corrupt.
@@ -1694,7 +2319,7 @@ TEST(CASThreeCursorMerge, RowsThisBuildWritesCarryTheLegacyConfirmedBitClear)
         ShardFoldOptions{
             .current_round = 5,
             .condemn_round = 6,
-            .create_intent = immediateCreates(countingCreate(creates)),
+            .jobs = createOnlyJobs(countingCreate(creates)),
             .out_retired = &rmr}));
 
     ASSERT_EQ(creates, 1u);
@@ -1722,7 +2347,7 @@ TEST(CASThreeCursorMerge, LegacyConfirmedBitDoesNotConfirmTheIntent)
         ShardFoldOptions{
             .current_round = 5,
             .condemn_round = 6,
-            .create_intent = immediateCreates(countingCreate(creates, /*confirmed*/0)),
+            .jobs = createOnlyJobs(countingCreate(creates, /*confirmed*/0)),
             .out_retired = &rmr}));
 
     EXPECT_EQ(creates, 1u) << "the bit skipped the create";

@@ -2,6 +2,7 @@
 
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcReadAhead.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcShardPlan.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasInMemoryBackend.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequests.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRetry.h>
@@ -212,6 +213,19 @@ TEST(CASGCReadAhead, WindowIsFourTimesConcurrency)
     EXPECT_EQ(reads.window(), 32u);
 }
 
+TEST(CASGCReadAhead, JobWindowIsOneAtWidthOneAndTheHintWindowOtherwise)
+{
+    ReadAheadRig rig;
+    for (const auto [width, expected] : {std::pair<uint64_t, size_t>{1, 1}, {2, 8}, {8, 32}})
+    {
+        SCOPED_TRACE(width);
+        GcReadAhead reads(rig.op, rig.requests, rig.pool, width);
+        EXPECT_EQ(reads.jobWindow(), expected);
+        if (width > 1)
+            EXPECT_EQ(reads.jobWindow(), reads.window());
+    }
+}
+
 /// A manual round's workers run in its query: a worker whose first request fails after the kill sends no second
 /// one, and the take gets that request's own failure. Under a live query the same worker retries and answers.
 TEST(CASGCReadAhead, KilledRoundsWorkerDoesNotReissueAFailedRequest)
@@ -254,7 +268,7 @@ TEST(CASGCReadAhead, KilledRoundsWorkerDoesNotReissueAFailedRequest)
                             break;
                         case Worker::Create:
                         {
-                            auto take = reads.startCreate([](CasOperation & op)
+                            auto take = reads.startJob<IntentCreateResult>([](CasOperation & op)
                             {
                                 EXPECT_TRUE(op.read("k", Retry::standard()).has_value());
                                 return IntentCreateResult{};
@@ -325,7 +339,7 @@ TEST(CASGCReadAhead, WorkerOutsideTheRoundsQuerySendsNothing)
                         break;
                     case Worker::Create:
                     {
-                        auto take = reads.startCreate([](CasOperation & op)
+                        auto take = reads.startJob<IntentCreateResult>([](CasOperation & op)
                         {
                             EXPECT_TRUE(op.read("k", Retry::standard()).has_value());
                             return IntentCreateResult{};
@@ -368,51 +382,182 @@ TEST(CASGCReadAhead, TakenCreateIsReleased)
     };
     for (size_t i = 0; i < 64; ++i)
     {
-        outstanding.push_back(reads.startCreate([](CasOperation &) { return IntentCreateResult{}; }));
+        outstanding.push_back(reads.startJob<IntentCreateResult>([](CasOperation &) { return IntentCreateResult{}; }));
         if (outstanding.size() == 4)
             takeOldest();
-        most_held = std::max(most_held, reads.untakenCreates());
+        most_held = std::max(most_held, reads.untakenJobs());
     }
     while (!outstanding.empty())
         takeOldest();
     EXPECT_EQ(answered, 64u) << "positive control: every create was answered";
     EXPECT_LE(most_held, 4u);
-    EXPECT_EQ(reads.untakenCreates(), 0u);
+    EXPECT_EQ(reads.untakenJobs(), 0u);
 }
 
-/// Once a create fails, a create that starts later sends nothing and answers with that first failure, whichever
-/// answer is taken first. One pool thread runs the two in the order they were started.
-TEST(CASGCReadAhead, CreateStartedAfterAFailureAnswersWithThatFailure)
+/// Once a job fails, a job that starts later sends nothing and answers with that first failure. One pool thread runs
+/// the jobs in the order they were started.
+TEST(CASGCReadAhead, AJobStartedAfterAFailureSendsNothingAndAnswersWithThatFailure)
 {
     ReadAheadRig rig;
     ThreadPool one_thread{CurrentMetrics::LocalThread, CurrentMetrics::LocalThreadActive, CurrentMetrics::LocalThreadScheduled,
                           /*max_threads*/ 1, /*max_free_threads*/ 1, /*queue_size*/ 0};
-    GcReadAhead reads(rig.op, rig.requests, one_thread, 4);
-    std::atomic<bool> second_sent{false};
-    auto first = reads.startCreate([](CasOperation &) -> IntentCreateResult
-    {
-        throw DB::Exception(DB::ErrorCodes::READONLY, "the store is read-only");
-    });
-    auto second = reads.startCreate([&](CasOperation &)
-    {
-        second_sent = true;
-        return IntentCreateResult{.outcome = IntentCreate::Created, .detail = {}};
-    });
 
-    for (auto * answer : {&second, &first})
+    /// Both are started before either answer is taken, and the later answer is taken first.
     {
+        GcReadAhead reads(rig.op, rig.requests, one_thread, 4);
+        std::atomic<bool> second_sent{false};
+        auto first = reads.startJob<IntentCreateResult>([](CasOperation &) -> IntentCreateResult
+        {
+            throw DB::Exception(DB::ErrorCodes::READONLY, "the store is read-only");
+        });
+        auto second = reads.startJob<IntentCreateResult>([&](CasOperation &)
+        {
+            second_sent = true;
+            return IntentCreateResult{.outcome = IntentCreate::Created, .detail = {}};
+        });
+
+        for (auto * answer : {&second, &first})
+        {
+            try
+            {
+                (*answer)();
+                ADD_FAILURE() << "a create answered after the first create of the run failed";
+            }
+            catch (const DB::Exception & e)
+            {
+                EXPECT_EQ(e.code(), DB::ErrorCodes::READONLY) << e.message();
+                EXPECT_EQ(e.message(), "the store is read-only");
+            }
+        }
+        EXPECT_FALSE(second_sent.load());
+    }
+
+    /// The second job is started after the answer of the failed one was taken.
+    {
+        GcReadAhead reads(rig.op, rig.requests, one_thread, 4);
+        auto first = reads.startJob<int>([](CasOperation &) -> int
+        {
+            throw DB::Exception(DB::ErrorCodes::READONLY, "the store is read-only");
+        });
+        expectThrowsCodeWithMessage(DB::ErrorCodes::READONLY, "the store is read-only", [&] { first(); });
+
+        std::atomic<bool> second_sent{false};
+        auto second = reads.startJob<int>([&](CasOperation &)
+        {
+            second_sent = true;
+            return 1;
+        });
         try
         {
-            (*answer)();
-            ADD_FAILURE() << "a create answered after the first create of the run failed";
+            second();
+            ADD_FAILURE() << "a job started after a failure answered";
         }
         catch (const DB::Exception & e)
         {
             EXPECT_EQ(e.code(), DB::ErrorCodes::READONLY) << e.message();
             EXPECT_EQ(e.message(), "the store is read-only");
         }
+        EXPECT_FALSE(second_sent.load());
     }
-    EXPECT_FALSE(second_sent.load());
+}
+
+namespace
+{
+
+bool threadSleeps(uint64_t tid);
+
+}
+
+/// A round that fails on its own thread sends nothing for the jobs that have not started; a running job finishes.
+TEST(CASGCReadAhead, AnAbandonedRoundSendsNothingForJobsThatHaveNotStarted)
+{
+    ReadAheadRig rig;
+    ThreadPool one_thread{CurrentMetrics::LocalThread, CurrentMetrics::LocalThreadActive, CurrentMetrics::LocalThreadScheduled,
+                          /*max_threads*/ 1, /*max_free_threads*/ 1, /*queue_size*/ 0};
+    constexpr size_t queued = 3;
+    ManualBarrier held;
+    std::atomic<size_t> bodies_run{0};
+    auto head_of = [&](const String & key)
+    {
+        return [&, key](CasOperation & worker)
+        {
+            ++bodies_run;
+            if (key == "running")
+                held.arriveAndWait();
+            return worker.head(key, Retry::once()).has_value();
+        };
+    };
+
+    std::atomic<uint64_t> round_tid{0};
+    std::atomic<bool> round_failing{false};
+    auto round = std::async(std::launch::async, [&]
+    {
+        round_tid = getThreadId();
+        try
+        {
+            GcReadAhead reads(rig.op, rig.requests, one_thread, 4);
+            reads.startJob<bool>(head_of("running"));
+            for (size_t i = 0; i < queued; ++i)
+                reads.startJob<bool>(head_of(fmt::format("queued-{}", i)));
+            held.waitUntilArrived();
+            round_failing = true;
+            throw DB::Exception(DB::ErrorCodes::READONLY, "the round failed on its own thread");
+        }
+        catch (const DB::Exception & e)
+        {
+            return e.code();
+        }
+    });
+    SCOPE_EXIT({ held.release(); });
+    /// The destructor sets the flag first, then waits for the running job: once the round is failing, one that drains
+    /// is asleep on the parked job and one that does not has returned.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < deadline && round.wait_for(std::chrono::seconds(0)) != std::future_status::ready
+           && (!round_failing.load() || !threadSleeps(round_tid.load())))
+    {
+        std::this_thread::yield();
+    }
+    EXPECT_NE(round.wait_for(std::chrono::seconds(0)), std::future_status::ready) << "the round returned while a job was parked";
+    held.release();
+    EXPECT_EQ(round.get(), DB::ErrorCodes::READONLY);
+
+    EXPECT_EQ(bodies_run.load(), 1u) << "a job that had not started ran its body";
+    EXPECT_EQ(rig.backend->headTotal(), 1u) << "a job that had not started sent a HEAD";
+    EXPECT_EQ(rig.backend->headCount("running"), 1u);
+}
+
+/// After `abandonJobs` a queued job does nothing even though the object is alive; a running job finishes.
+TEST(CASGCReadAhead, AbandonJobsStopsQueuedJobsWhileTheObjectLives)
+{
+    ReadAheadRig rig;
+    ThreadPool one_thread{CurrentMetrics::LocalThread, CurrentMetrics::LocalThreadActive, CurrentMetrics::LocalThreadScheduled,
+                          /*max_threads*/ 1, /*max_free_threads*/ 1, /*queue_size*/ 0};
+    ManualBarrier held;
+    std::atomic<size_t> bodies_run{0};
+    auto head_of = [&](const String & key)
+    {
+        return [&, key](CasOperation & worker)
+        {
+            ++bodies_run;
+            if (key == "running")
+                held.arriveAndWait();
+            return worker.head(key, Retry::once()).has_value();
+        };
+    };
+
+    GcReadAhead reads(rig.op, rig.requests, one_thread, 4);
+    auto running = reads.startJob<bool>(head_of("running"));
+    reads.startJob<bool>(head_of("queued-0"));
+    reads.startJob<bool>(head_of("queued-1"));
+    held.waitUntilArrived();
+    reads.abandonJobs();
+    held.release();
+    one_thread.wait();
+
+    EXPECT_FALSE(running());
+    EXPECT_EQ(bodies_run.load(), 1u) << "a queued job ran its body after abandonJobs";
+    EXPECT_EQ(rig.backend->headTotal(), 1u);
+    EXPECT_EQ(rig.backend->headCount("running"), 1u);
 }
 
 /// A create that cannot be scheduled leaves nothing for the destructor to wait on, and the next create runs.
@@ -432,7 +577,7 @@ TEST(CASGCReadAhead, CreateThatCannotBeScheduledLeavesNoCreateBehind)
     int code = 0;
     try
     {
-        reads.startCreate(request);
+        reads.startJob<IntentCreateResult>(request);
     }
     catch (const DB::Exception & e)
     {
@@ -440,15 +585,15 @@ TEST(CASGCReadAhead, CreateThatCannotBeScheduledLeavesNoCreateBehind)
     }
     CannotAllocateThreadFaultInjector::setFaultProbability(0);
     EXPECT_EQ(code, DB::ErrorCodes::CANNOT_SCHEDULE_TASK);
-    EXPECT_EQ(reads.untakenCreates(), 0u);
+    EXPECT_EQ(reads.untakenJobs(), 0u);
     EXPECT_FALSE(sent.load());
 
     /// Positive control: with scheduling back, a create runs and answers.
-    auto answer = reads.startCreate(request);
-    EXPECT_EQ(reads.untakenCreates(), 1u);
+    auto answer = reads.startJob<IntentCreateResult>(request);
+    EXPECT_EQ(reads.untakenJobs(), 1u);
     EXPECT_EQ(answer().outcome, IntentCreate::Created);
     EXPECT_TRUE(sent.load());
-    EXPECT_EQ(reads.untakenCreates(), 0u);
+    EXPECT_EQ(reads.untakenJobs(), 0u);
 }
 
 /// ============================ per-family accounting ============================
@@ -547,8 +692,10 @@ TEST(CASGCReadAhead, FamilyCountersFollowTheCalls)
         ASSERT_NO_FATAL_FAILURE(runFamilyCalls(rig, reads));
 
         const bool hinting = concurrency > 1;
-        EXPECT_EQ(reads.familyStats(ReadFamily::RefLog), (ReadFamilyStats{.issued = 1, .takes = 1, .awaited = hinting ? 0u : 1u}));
-        EXPECT_EQ(reads.familyStats(ReadFamily::Manifest), (ReadFamilyStats{.issued = 2, .takes = 2, .awaited = hinting ? 1u : 2u}));
+        EXPECT_EQ(reads.familyStats(ReadFamily::RefLog),
+                  (ReadFamilyStats{.issued = 1, .takes = 1, .awaited = hinting ? 0u : 1u}));
+        EXPECT_EQ(reads.familyStats(ReadFamily::Manifest),
+                  (ReadFamilyStats{.issued = 2, .takes = 2, .awaited = hinting ? 1u : 2u}));
         EXPECT_EQ(reads.familyStats(ReadFamily::RefCheckpoint), ReadFamilyStats{});
         EXPECT_EQ(reads.familyStats(ReadFamily::Other), ReadFamilyStats{});
     }
@@ -683,6 +830,21 @@ TEST(CASGCReadAhead, ApplyBelongsToThePrecedingTake)
 namespace
 {
 
+std::atomic<UInt64> ticking_calls{0};
+std::atomic<bool> take_began{false};
+
+/// Moves by one per call. A take reads it before it polls its slot, so the first call marks a take that has begun.
+UInt64 tickingClockNs() noexcept
+{
+    const UInt64 call = ticking_calls.fetch_add(1);
+    if (call == 0)
+    {
+        take_began.store(true);
+        take_began.notify_all();
+    }
+    return call;
+}
+
 /// Holds the read of one key inside the backend until `open`, bounded so a defect cannot hang the suite.
 class GatedReadBackend : public CountingBackend
 {
@@ -722,22 +884,6 @@ private:
     bool opened = false;
 };
 
-/// Moves by one per call; its second call after `reset` is the one after the readiness poll, and it
-/// signals the thread that opens the gate.
-std::atomic<UInt64> ticking_calls{0};
-std::atomic<bool> poll_passed{false};
-
-UInt64 tickingClockNs() noexcept
-{
-    const UInt64 call = ticking_calls.fetch_add(1);
-    if (call == 1)
-    {
-        poll_passed.store(true);
-        poll_passed.notify_all();
-    }
-    return call;
-}
-
 }
 
 TEST(CASGCReadAhead, AHintedUnreadyTakeIsAwaited)
@@ -752,15 +898,22 @@ TEST(CASGCReadAhead, AHintedUnreadyTakeIsAwaited)
     backend->resetCounts();
 
     ticking_calls.store(0);
-    poll_passed.store(false);
+    take_began.store(false);
+    const uint64_t taker_tid = getThreadId();
+    std::atomic<bool> opened_on_sleep{false};
+    /// The take polls its slot after its first clock read and then blocks on it, so a sleeping taker has polled.
     std::thread releaser([&]
     {
-        poll_passed.wait(false);
+        take_began.wait(false);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now() < deadline && !threadSleeps(taker_tid))
+            std::this_thread::yield();
+        opened_on_sleep = threadSleeps(taker_tid);
         backend->open();
     });
     SCOPE_EXIT({
-        poll_passed.store(true);
-        poll_passed.notify_all();
+        take_began.store(true);
+        take_began.notify_all();
         releaser.join();
     });
 
@@ -771,6 +924,7 @@ TEST(CASGCReadAhead, AHintedUnreadyTakeIsAwaited)
     const auto got = reads.takeRead("gated", ReadFamily::Manifest);
     ASSERT_TRUE(got.has_value());
     EXPECT_EQ(got->bytes, "bytes");
+    EXPECT_TRUE(opened_on_sleep) << "the read was released before the take went to sleep";
 
     const ReadFamilyStats & stats = reads.familyStats(ReadFamily::Manifest);
     EXPECT_EQ(stats.awaited, 1u);
@@ -796,6 +950,178 @@ TEST(CASGCReadAhead, AWorkerFaultOnATaggedTakeStillThrows)
     ASSERT_TRUE(again.has_value());
     EXPECT_EQ(again->bytes, "three");
     EXPECT_EQ(reads.familyStats(ReadFamily::RefLog).takes, 2u);
+}
+
+/// ============================ job and discard waits ============================
+
+namespace
+{
+
+/// The owner's next read of `releasingClockNs` releases this barrier after reading the time, so a worker parked on
+/// it moves the clock only once the owner has started waiting.
+std::atomic<ManualBarrier *> release_at_clock_read{nullptr};
+
+UInt64 releasingClockNs() noexcept
+{
+    const UInt64 now = fake_now_ns.load();
+    if (ManualBarrier * barrier = release_at_clock_read.exchange(nullptr))
+        barrier->release();
+    return now;
+}
+
+/// Parks every `HEAD` and read of `parked_key` on `barrier`, then advances `fake_now_ns` by `cost_ns`.
+class ParkedKeyBackend : public CountingBackend
+{
+public:
+    ParkedKeyBackend(String parked_key_, UInt64 cost_ns_) : parked_key(std::move(parked_key_)), cost_ns(cost_ns_) {}
+
+    std::optional<DB::Cas::Backend::RawMeta> head(const String & key, DB::Cas::TransportAccess & access) override
+    {
+        park(key);
+        return CountingBackend::head(key, access);
+    }
+
+    std::optional<DB::Cas::Backend::Raw> read(const String & key, DB::Cas::TransportAccess & access) override
+    {
+        park(key);
+        return CountingBackend::read(key, access);
+    }
+
+    ManualBarrier barrier;
+
+private:
+    void park(const String & key)
+    {
+        if (key == parked_key)
+        {
+            barrier.arriveAndWait();
+            fake_now_ns.fetch_add(cost_ns);
+        }
+    }
+
+    const String parked_key;
+    const UInt64 cost_ns;
+};
+
+}
+
+TEST(CASGCReadAhead, AnInlineJobChargesItsRunToTheJobWait)
+{
+    FamilyRig rig;
+    GcReadAhead reads(rig.op, rig.requests, rig.pool, 1);
+    reads.enableFamilyAccounting(&fakeClockNs);
+
+    EXPECT_EQ(reads.untakenJobs(), 0u);
+    auto take = reads.startJob<int>([](CasOperation &)
+    {
+        fake_now_ns.fetch_add(7000);
+        return 5;
+    });
+    EXPECT_EQ(reads.untakenJobs(), 0u);
+    EXPECT_EQ(take(), 5);
+    EXPECT_EQ(reads.jobWaits().wait_ns, 7000u);
+    EXPECT_EQ(reads.untakenJobs(), 0u);
+}
+
+TEST(CASGCReadAhead, APoolJobWaitIsReadThroughTheClockSeam)
+{
+    FamilyRig rig;
+    ManualBarrier parked;
+    GcReadAhead reads(rig.op, rig.requests, rig.pool, 4);
+    SCOPE_EXIT({
+        release_at_clock_read.store(nullptr);
+        parked.release();
+    });
+    reads.enableFamilyAccounting(&releasingClockNs);
+
+    auto take = reads.startJob<int>([&parked](CasOperation &)
+    {
+        parked.arriveAndWait();
+        fake_now_ns.fetch_add(9000);
+        return 5;
+    });
+    parked.waitUntilArrived();
+    EXPECT_EQ(reads.untakenJobs(), 1u);
+    release_at_clock_read.store(&parked);
+    EXPECT_EQ(take(), 5);
+    EXPECT_EQ(release_at_clock_read.load(), nullptr) << "the take never read the clock";
+    EXPECT_EQ(reads.jobWaits().wait_ns, 9000u);
+    EXPECT_EQ(reads.untakenJobs(), 0u);
+}
+
+TEST(CASGCReadAhead, ADiscardWaitIsChargedToItsFamily)
+{
+    fake_now_ns.store(0);
+    auto backend = std::make_shared<ParkedKeyBackend>("k", 5000);
+    CasRequests requests = openRequestsForTest(backend);
+    CasOperation op = requests.admit();
+    ThreadPool pool{CurrentMetrics::LocalThread, CurrentMetrics::LocalThreadActive, CurrentMetrics::LocalThreadScheduled,
+                    /*max_threads*/ 4, /*max_free_threads*/ 4, /*queue_size*/ 0};
+    ASSERT_TRUE(std::holds_alternative<Committed>(op.create("k", "v", Retry::once())));
+    GcReadAhead reads(op, requests, pool, 4);
+    SCOPE_EXIT({
+        release_at_clock_read.store(nullptr);
+        backend->barrier.release();
+    });
+    reads.enableFamilyAccounting(&releasingClockNs);
+
+    reads.hintHead("k", ReadFamily::PendingHead);
+    backend->barrier.waitUntilArrived();
+    release_at_clock_read.store(&backend->barrier);
+    reads.discardHead("k");
+    EXPECT_EQ(release_at_clock_read.load(), nullptr) << "the discard never read the clock";
+    EXPECT_EQ(reads.familyStats(ReadFamily::PendingHead).wait_ns, 5000u);
+}
+
+TEST(CASGCReadAhead, AReadDiscardWaitIsChargedToTheHintedFamilyAndNotToItsApply)
+{
+    fake_now_ns.store(0);
+    auto backend = std::make_shared<ParkedKeyBackend>("k2", 5000);
+    CasRequests requests = openRequestsForTest(backend);
+    CasOperation op = requests.admit();
+    ThreadPool pool{CurrentMetrics::LocalThread, CurrentMetrics::LocalThreadActive, CurrentMetrics::LocalThreadScheduled,
+                    /*max_threads*/ 4, /*max_free_threads*/ 4, /*queue_size*/ 0};
+    for (const char * key : {"k1", "k2", "k3"})
+        ASSERT_TRUE(std::holds_alternative<Committed>(op.create(key, key, Retry::once()))) << key;
+    GcReadAhead reads(op, requests, pool, 4);
+    SCOPE_EXIT({
+        release_at_clock_read.store(nullptr);
+        backend->barrier.release();
+    });
+    reads.enableFamilyAccounting(&releasingClockNs);
+
+    ASSERT_TRUE(reads.takeRead("k1", ReadFamily::RefLog).has_value());
+    reads.hintRead("k2", ReadFamily::RefLog);
+    backend->barrier.waitUntilArrived();
+    release_at_clock_read.store(&backend->barrier);
+    reads.discardRead("k2");
+    EXPECT_EQ(release_at_clock_read.load(), nullptr) << "the discard never read the clock";
+    fake_now_ns.fetch_add(30);
+    ASSERT_TRUE(reads.takeRead("k3", ReadFamily::RefLog).has_value());
+
+    EXPECT_EQ(reads.familyStats(ReadFamily::RefLog).wait_ns, 5000u);
+    EXPECT_EQ(reads.familyStats(ReadFamily::RefLog).apply_ns, 30u);
+}
+
+TEST(CASGCReadAhead, AJobWaitIsNotChargedToTheOpenApply)
+{
+    FamilyRig rig;
+    putFamilyKeys(rig);
+    GcReadAhead reads(rig.op, rig.requests, rig.pool, 1);
+    reads.enableFamilyAccounting(&fakeClockNs);
+
+    ASSERT_TRUE(reads.takeRead("k1", ReadFamily::RefLog).has_value());
+    auto take = reads.startJob<int>([](CasOperation &)
+    {
+        fake_now_ns.fetch_add(7000);
+        return 5;
+    });
+    EXPECT_EQ(take(), 5);
+    fake_now_ns.fetch_add(30);
+    ASSERT_TRUE(reads.takeRead("k3", ReadFamily::RefLog).has_value());
+
+    EXPECT_EQ(reads.jobWaits().wait_ns, 7000u);
+    EXPECT_EQ(reads.familyStats(ReadFamily::RefLog).apply_ns, 30u);
 }
 
 /// ============================ the fold, at 1 against 8 ============================
@@ -981,6 +1307,57 @@ void runFolds(uint64_t concurrency, size_t rounds, FoldRun & out)
 
 }
 
+namespace
+{
+
+/// Times, and whether a take found its result hinted, differ between the two widths.
+bool isTimeOrHintKey(const String & key)
+{
+    return key.ends_with("_awaited") || key.ends_with("_wait_us")
+        || key.ends_with("_apply_us") || key.ends_with("_hinted_at_settle") || key == "cursor_resolve_us";
+}
+
+std::vector<std::map<String, UInt64>> withoutTimes(std::vector<std::map<String, UInt64>> rounds,
+                                                   const std::set<String> & width_dependent = {})
+{
+    for (std::map<String, UInt64> & metrics : rounds)
+        std::erase_if(metrics, [&](const auto & entry)
+        {
+            return isTimeOrHintKey(entry.first) || width_dependent.contains(entry.first);
+        });
+    return rounds;
+}
+
+/// Only width 8 hints, so these reduce keys depend on the width; every other reduce key must not.
+const std::set<String> kWidthDependentReduceKeys{"pending_head_reads_issued", "read_ahead_blobs"};
+
+void expectReduceKeysAgreeAcrossWidths(const FoldRun & one, const FoldRun & eight)
+{
+    /// `populate` leaves `spared`, `adopted`, `nominations_waiting`, `unmatched_removes`, `parent_unconfirmed`,
+    /// `transactions_unapplied` and `suppress_destructive` at zero, so their equality here checks nothing.
+    EXPECT_EQ(withoutTimes(one.reduce, kWidthDependentReduceKeys), withoutTimes(eight.reduce, kWidthDependentReduceKeys));
+
+    UInt64 candidate_takes = 0;
+    UInt64 pending_takes = 0;
+    for (const auto & metrics : one.reduce)
+    {
+        candidate_takes += metrics.at("candidate_head_takes");
+        pending_takes += metrics.at("pending_head_takes");
+        EXPECT_EQ(metrics.at("pending_head_reads_issued"), metrics.at("pending_head_takes"));
+        EXPECT_EQ(metrics.at("pending_head_hinted_at_settle"), 0u);
+        EXPECT_EQ(metrics.at("read_ahead_blobs"), 0u);
+    }
+    EXPECT_GT(candidate_takes, 0u) << "positive control: no round took a candidate HEAD";
+    EXPECT_GT(pending_takes, 0u) << "positive control: no round settled a pending row";
+    for (const auto & metrics : eight.reduce)
+    {
+        EXPECT_GE(metrics.at("pending_head_reads_issued"), metrics.at("pending_head_takes"));
+        EXPECT_LE(metrics.at("pending_head_hinted_at_settle"), metrics.at("pending_head_takes"));
+    }
+}
+
+}
+
 TEST(CASGCReadAhead, FoldIsIdenticalAtConcurrencyOneAndEight)
 {
     constexpr size_t kRounds = 6;
@@ -994,18 +1371,6 @@ TEST(CASGCReadAhead, FoldIsIdenticalAtConcurrencyOneAndEight)
     for (size_t i = 0; i < kRounds; ++i)
         EXPECT_EQ(one.seals[i], eight.seals[i]) << "fold seal differs at round " << i;
 
-    /// Times differ between any two runs; the counts must not.
-    const auto withoutTimes = [](std::vector<std::map<String, UInt64>> rounds)
-    {
-        for (std::map<String, UInt64> & metrics : rounds)
-            std::erase_if(metrics, [](const auto & entry)
-            {
-                const String & key = entry.first;
-                return key.ends_with("_awaited") || key.ends_with("_wait_us") || key.ends_with("_apply_us")
-                    || key == "cursor_resolve_us";
-            });
-        return rounds;
-    };
     EXPECT_EQ(withoutTimes(one.intake), withoutTimes(eight.intake));
     /// `populate` hints nothing the walk does not take, so every hint is matched by its take.
     for (const FoldRun * run : {&one, &eight})
@@ -1014,7 +1379,7 @@ TEST(CASGCReadAhead, FoldIsIdenticalAtConcurrencyOneAndEight)
                 EXPECT_EQ(run->intake[i].at(fmt::format("{}_reads_issued", family)),
                           run->intake[i].at(fmt::format("{}_takes", family)))
                     << family << " at round " << i << (run == &one ? " (concurrency 1)" : " (concurrency 8)");
-    EXPECT_EQ(one.reduce, eight.reduce);
+    expectReduceKeysAgreeAcrossWidths(one, eight);
     EXPECT_EQ(one.condemned, eight.condemned);
     EXPECT_EQ(one.deleted, eight.deleted);
 
@@ -1031,9 +1396,7 @@ TEST(CASGCReadAhead, FoldIsIdenticalAtConcurrencyOneAndEight)
 
 TEST(CASGCReadAhead, ReduceCondemnsTheSameBlobsWithTheSameHeadsAtConcurrencyOneAndEight)
 {
-    /// `populate` gives every part its own blob and drops whole parts, so a dropped blob loses its only
-    /// edge and no surviving blob has a removal: the hinted set equals the set `head_blob` takes, and the
-    /// per-key HEAD counts must match exactly rather than merely producing the same verdict.
+    /// The per-key HEAD counts must match exactly, not merely the verdicts.
     constexpr size_t kRounds = 6;
     FoldRun one;
     FoldRun eight;
@@ -1042,11 +1405,45 @@ TEST(CASGCReadAhead, ReduceCondemnsTheSameBlobsWithTheSameHeadsAtConcurrencyOneA
 
     EXPECT_EQ(one.condemned, eight.condemned);
     EXPECT_EQ(one.heads, eight.heads);
+    expectReduceKeysAgreeAcrossWidths(one, eight);
 
     uint64_t condemned_total = 0;
     for (const size_t n : one.condemned)
         condemned_total += n;
     EXPECT_GT(condemned_total, 0u) << "the scenario must condemn, or the reduce read-ahead is untested";
+}
+
+TEST(CASGCReadAhead, ReduceKeysAreTheKeptSet)
+{
+    const std::set<String> kept{
+        "candidate_head_takes",
+        "pending_head_reads_issued", "pending_head_takes", "pending_head_hinted_at_settle",
+        "reduce_wait_us", "read_ahead_blobs"};
+    /// Every key of the hint and wait families must be one of `kept`, so a new or renamed key fails here.
+    const auto inHintOrWaitFamily = [](const String & key)
+    {
+        for (const char * prefix : {"candidate_head_", "pending_head_", "intent_create", "head_discard", "read_ahead_"})
+            if (key.starts_with(prefix))
+                return true;
+        for (const char * suffix : {"_wait_us", "_awaited", "_discarded", "_unhinted"})
+            if (key.ends_with(suffix))
+                return true;
+        return false;
+    };
+    for (const uint64_t width : {1, 8})
+    {
+        SCOPED_TRACE(fmt::format("gc_io_concurrency {}", width));
+        FoldRun run;
+        ASSERT_NO_FATAL_FAILURE(runFolds(width, 6, run));
+        ASSERT_FALSE(run.reduce.empty());
+        for (size_t i = 0; i < run.reduce.size(); ++i)
+        {
+            for (const String & key : kept)
+                EXPECT_TRUE(run.reduce[i].contains(key)) << key << " missing at round " << i;
+            for (const auto & [key, value] : run.reduce[i])
+                EXPECT_TRUE(!inHintOrWaitFamily(key) || kept.contains(key)) << key << " emitted at round " << i;
+        }
+    }
 }
 
 namespace
@@ -2487,4 +2884,727 @@ TEST(CASGCReadAhead, FutureManifestWorkEndsWithTheVisit)
         EXPECT_EQ(code, DB::ErrorCodes::CORRUPTED_DATA);
         EXPECT_EQ(lifeCursor(*backend, layout), (RefTxnId{1, 2}));
     }
+}
+
+/// ============================ candidate HEADs and the stale blobs the merge passes ============================
+
+namespace
+{
+
+/// Counts the `HEAD`s of watched keys by the thread that sends them: the round's own thread, or a read-ahead
+/// worker. With `latch` set, a `HEAD` of a latched key also waits until two of them are in flight at once. The
+/// wait is bounded, and waiting stops for good at the first overlap or the first timeout.
+class CandidateHeadBackend : public CountingBackend
+{
+public:
+    void watch(std::set<String> keys, std::set<String> latch)
+    {
+        std::lock_guard lock(mutex);
+        watched = std::move(keys);
+        latched = std::move(latch);
+        round_thread = std::this_thread::get_id();
+        armed = true;
+    }
+
+    void disarm()
+    {
+        std::lock_guard lock(mutex);
+        armed = false;
+    }
+
+    bool isArmed() const
+    {
+        std::lock_guard lock(mutex);
+        return armed;
+    }
+
+    std::optional<DB::Cas::Backend::RawMeta> head(const String & key, DB::Cas::TransportAccess & access) override
+    {
+        bool is_latched = false;
+        {
+            std::unique_lock lock(mutex);
+            if (armed && watched.contains(key))
+                ++(std::this_thread::get_id() == round_thread ? on_round_thread : on_workers)[key];
+            is_latched = armed && latched.contains(key);
+            if (is_latched)
+            {
+                ++latched_in_flight;
+                if (latched_in_flight >= 2)
+                {
+                    saw_overlap = true;
+                    gate.notify_all();
+                }
+                else if (!gave_up)
+                {
+                    /// A watchdog, not a scheduling requirement: a second worker ends the wait at once. After one
+                    /// wait without overlap, more waits would only slow a failing run.
+                    gave_up = !gate.wait_for(lock, std::chrono::seconds(5), [&] { return saw_overlap; });
+                }
+            }
+        }
+        auto meta = CountingBackend::head(key, access);
+        if (is_latched)
+        {
+            std::lock_guard lock(mutex);
+            --latched_in_flight;
+        }
+        return meta;
+    }
+
+    uint64_t roundThreadHeads(const std::vector<String> & keys) const { return sum(on_round_thread, keys); }
+    uint64_t workerHeads(const std::vector<String> & keys) const { return sum(on_workers, keys); }
+    uint64_t allHeads(const std::vector<String> & keys) const { return roundThreadHeads(keys) + workerHeads(keys); }
+
+    std::map<String, uint64_t> headsByKey() const
+    {
+        std::lock_guard lock(mutex);
+        std::map<String, uint64_t> total = on_round_thread;
+        for (const auto & [key, count] : on_workers)
+            total[key] += count;
+        return total;
+    }
+
+    bool sawOverlap() const
+    {
+        std::lock_guard lock(mutex);
+        return saw_overlap;
+    }
+
+private:
+    uint64_t sum(const std::map<String, uint64_t> & counts, const std::vector<String> & keys) const
+    {
+        std::lock_guard lock(mutex);
+        uint64_t total = 0;
+        for (const String & key : keys)
+            if (const auto it = counts.find(key); it != counts.end())
+                total += it->second;
+        return total;
+    }
+
+    mutable std::mutex mutex;
+    std::condition_variable gate;
+    bool armed = false;
+    std::set<String> watched;
+    std::set<String> latched;
+    std::thread::id round_thread;
+    std::map<String, uint64_t> on_round_thread;
+    std::map<String, uint64_t> on_workers;
+    size_t latched_in_flight = 0;
+    bool saw_overlap = false;
+    bool gave_up = false;
+};
+
+/// Blobs of one GC shard, in the merge's order: `groups` of one fresh candidate followed by `group_stale` stale ones,
+/// then `lead` fresh candidates, a `stale` run, `tail` fresh candidates, a `trailing` stale run. A stale blob loses the
+/// edge of the dropped part and keeps the edge of a part the baseline round already folded, so it is a candidate the
+/// merge passes without a `HEAD`.
+struct ShardShape
+{
+    size_t groups = 0;
+    size_t group_stale = 0;
+    size_t lead = 0;
+    size_t stale = 0;
+    size_t tail = 0;
+    size_t trailing = 0;
+};
+
+struct StaleRunBlobs
+{
+    std::vector<String> payloads;   /// every blob, all in the dropped part
+    std::vector<String> keep;       /// the stale blobs, also in the kept part
+    std::vector<String> stale_keys;
+    std::vector<String> fresh_keys;
+    std::vector<std::vector<String>> tail_keys;   /// per shard
+};
+
+BlobRef refOfPayload(const String & payload)
+{
+    return BlobRef{BlobHashAlgo::CityHash128, BlobDigest::fromU128(u128Of(payload))};
+}
+
+StaleRunBlobs mineStaleRunBlobs(const Layout & layout, uint64_t gc_shards, const ShardShape & shape)
+{
+    const size_t grouped = shape.groups * (1 + shape.group_stale);
+    const size_t per_shard = grouped + shape.lead + shape.stale + shape.tail + shape.trailing;
+    std::vector<std::vector<std::pair<BlobRef, String>>> by_shard(gc_shards);
+    for (size_t i = 0;; ++i)
+    {
+        bool full = true;
+        for (const auto & shard : by_shard)
+            full = full && shard.size() >= per_shard;
+        if (full)
+            break;
+        const String payload = fmt::format("stale-run-payload-{}", i);
+        auto & shard = by_shard[blobShard(refOfPayload(payload), gc_shards)];
+        if (shard.size() < per_shard)
+            shard.emplace_back(refOfPayload(payload), payload);
+    }
+
+    StaleRunBlobs blobs;
+    blobs.tail_keys.resize(gc_shards);
+    for (uint64_t shard = 0; shard < gc_shards; ++shard)
+    {
+        auto & sorted = by_shard[shard];
+        std::sort(sorted.begin(), sorted.end());
+        for (size_t rank = 0; rank < sorted.size(); ++rank)
+        {
+            const auto & [ref, payload] = sorted[rank];
+            const String key = layout.blobKey(ref);
+            blobs.payloads.push_back(payload);
+            const bool in_groups = rank < grouped;
+            const size_t r = rank - (in_groups ? 0 : grouped);
+            const bool is_group_fresh = in_groups && r % (1 + shape.group_stale) == 0;
+            const bool is_lead = !in_groups && r < shape.lead;
+            const bool is_tail = !in_groups && r >= shape.lead + shape.stale && r < shape.lead + shape.stale + shape.tail;
+            if (is_group_fresh || is_lead || is_tail)
+            {
+                blobs.fresh_keys.push_back(key);
+                if (is_tail)
+                    blobs.tail_keys[shard].push_back(key);
+            }
+            else
+            {
+                blobs.keep.push_back(payload);
+                blobs.stale_keys.push_back(key);
+            }
+        }
+    }
+    return blobs;
+}
+
+/// One part of `ns` holding a blob per payload.
+void publishBlobs(const PoolPtr & s, const String & ns, const String & ref, const std::vector<String> & payloads)
+{
+    const RootNamespace nsr{ns};
+    PartWriteInfo info;
+    info.intended_ref = ns + "/" + ref;
+    auto build = s->beginPartWrite(info);
+
+    std::vector<ManifestEntry> entries;
+    for (size_t i = 0; i < payloads.size(); ++i)
+    {
+        ManifestEntry e;
+        e.path = fmt::format("data_{:05}.bin", i);
+        e.placement = EntryPlacement::Blob;
+        e.ref = refOfPayload(payloads[i]);
+        e.blob_size = payloads[i].size();
+        entries.push_back(std::move(e));
+    }
+    const ManifestId id = build->stageManifest(std::move(entries));
+    build->precommitAdd(nsr, ref, id);
+    for (const String & payload : payloads)
+        build->putBlob(idOf(payload), BlobSource::fromString(payload));
+    build->promote(nsr, ref, build->buildId(), id);
+}
+
+/// What the measured round decided and how its candidate `HEAD`s were served.
+struct StaleRunOutcome
+{
+    size_t condemned = 0;
+    std::vector<String> rows;      /// the condemned and zero rows of the round's runs, with their tokens
+    std::vector<String> intents;   /// every intent key after the round
+    std::map<String, UInt64> reduce;
+    uint64_t tail_on_round_thread = 0;
+    uint64_t tail_on_workers = 0;
+    uint64_t stale_heads = 0;
+    uint64_t fresh_heads = 0;
+    std::map<String, uint64_t> heads_by_key;   /// watched keys only
+    bool saw_overlap = false;
+};
+
+/// The condemned and zero rows of the last fold seal, and every intent key.
+void readFoldDecisions(Backend & backend, const Layout & layout, StaleRunOutcome & out)
+{
+    CasRequests requests = openRequestsForTest(backend);
+    CasOperation op = requests.admit();
+    const GcState st = decodeGcState(op.read(layout.gcStateKey(), Retry::once())->bytes);
+    const auto seal_bytes = op.read(layout.foldSealKey(st.snap_generation, st.snap_attempt), Retry::once());
+    ASSERT_TRUE(seal_bytes.has_value());
+    for (const RunRef & run : decodeFoldSeal(seal_bytes->bytes).blob_target_runs)
+    {
+        auto view = openSourceEdgeRun(op, run.key);
+        SourceEdgeRecord rec;
+        while (view.next(rec))
+        {
+            if (rec.marker == RunMarker::Condemned)
+                out.rows.push_back(fmt::format("condemned {} {}:{} pending={} standing={} round={}", layout.blobKey(rec.ref),
+                    rec.token.dialect, rec.token.value, rec.delete_pending, rec.standing, rec.condemn_round));
+            else if (rec.marker == RunMarker::Zero)
+                out.rows.push_back(fmt::format("zero {}", layout.blobKey(rec.ref)));
+        }
+    }
+    op.forEachListedKey(layout.blobIntentsPrefix(), [&](const ListedKey & k) { out.intents.push_back(k.key); return true; },
+                        Retry::standard(), CasOperation::kCasListPageKeys);
+}
+
+/// A baseline round folds both parts; the measured round folds the drop of the part that holds every blob. With
+/// `latch_shard` set, the tail `HEAD`s of that shard must overlap before they answer. A given `clocked_backend` serves
+/// the store, the GC reads `clock`, and `after_intake` runs on the round thread after the measured round's intake.
+void runStaleRun(uint64_t concurrency, uint64_t gc_shards, const ShardShape & shape, StaleRunOutcome & out,
+                 std::optional<uint64_t> latch_shard = std::nullopt,
+                 std::shared_ptr<CandidateHeadBackend> clocked_backend = nullptr,
+                 UInt64 (*clock)() noexcept = &fakeClockNs,
+                 const std::function<void()> & after_intake = {})
+{
+    auto backend = clocked_backend ? clocked_backend : std::make_shared<CandidateHeadBackend>();
+    auto store = Pool::open(backend,
+        PoolConfig{.pool_prefix = "p", .server_root_id = "test", .gc_shards = gc_shards,
+                   .gc_fold_max_defer_rounds = 0, .gc_io_concurrency = concurrency});
+    const Layout & layout = store->layout();
+    const StaleRunBlobs blobs = mineStaleRunBlobs(layout, gc_shards, shape);
+
+    publishBlobs(store, "srv1/keep", "part", blobs.keep);
+    publishBlobs(store, "srv1/drop", "part", blobs.payloads);
+    store->renewWatermarkOnce();
+
+    Gc gc(store, kGc);
+    if (clocked_backend)
+        gc.setIntakeClockForTest(clock);
+    const RoundReport baseline = gc.runRegularRound();
+    ASSERT_TRUE(baseline.acquired_lease);
+    ASSERT_EQ(baseline.condemned, 0u);
+
+    store->dropRef(RootNamespace{"srv1/drop"}, "part");
+    store->renewWatermarkOnce();
+
+    std::optional<ScopedRoundCallback> arm_after_intake;
+    if (after_intake)
+        arm_after_intake.emplace(gc, RoundInterleavePoint::AfterIntake, RoundInterleaveSelector{}, after_intake);
+
+    std::vector<String> all_tail;
+    for (const auto & keys : blobs.tail_keys)
+        all_tail.insert(all_tail.end(), keys.begin(), keys.end());
+    std::set<String> watched(blobs.stale_keys.begin(), blobs.stale_keys.end());
+    watched.insert(blobs.fresh_keys.begin(), blobs.fresh_keys.end());
+    std::set<String> latched;
+    if (latch_shard)
+        latched.insert(blobs.tail_keys[*latch_shard].begin(), blobs.tail_keys[*latch_shard].end());
+
+    gc.setPhaseSink([&](const GcPhaseRecord & rec)
+    {
+        if (rec.phase == "fold_reduce")
+            out.reduce = rec.metrics;
+    });
+    backend->watch(std::move(watched), std::move(latched));
+    const RoundReport report = gc.runRegularRound();
+    backend->disarm();
+    gc.setPhaseSink({});
+    ASSERT_TRUE(report.acquired_lease);
+
+    out.condemned = report.condemned;
+    out.tail_on_round_thread = backend->roundThreadHeads(all_tail);
+    out.tail_on_workers = backend->workerHeads(all_tail);
+    out.stale_heads = backend->allHeads(blobs.stale_keys);
+    out.fresh_heads = backend->allHeads(blobs.fresh_keys);
+    out.heads_by_key = backend->headsByKey();
+    out.saw_overlap = backend->sawOverlap();
+
+    ASSERT_NO_FATAL_FAILURE(readFoldDecisions(*backend, layout, out));
+}
+
+/// The fold at `gc_io_concurrency` 8 against 1 over the same input: the same condemned rows with the same tokens,
+/// the same intents, no `HEAD` of a stale candidate, every tail `HEAD` sent by a worker rather than inline, and two
+/// tail `HEAD`s of `latch_shard` in flight at once.
+void expectSameDecisionsAndTailReadAhead(uint64_t gc_shards, const ShardShape & shape, size_t tail_total,
+                                         StaleRunOutcome & one, StaleRunOutcome & eight, uint64_t latch_shard = 0)
+{
+    ASSERT_NO_FATAL_FAILURE(runStaleRun(1, gc_shards, shape, one));
+    ASSERT_NO_FATAL_FAILURE(runStaleRun(8, gc_shards, shape, eight, latch_shard));
+
+    EXPECT_TRUE(eight.saw_overlap) << "no two tail HEADs of shard " << latch_shard << " were in flight at once";
+
+    /// The sequential setting sends every candidate `HEAD` inline: the control for the thread attribution below.
+    EXPECT_EQ(one.tail_on_round_thread, tail_total);
+    EXPECT_EQ(one.tail_on_workers, 0u);
+
+    EXPECT_EQ(eight.tail_on_round_thread, 0u) << "tail candidate HEADs read inline on the round thread";
+    EXPECT_EQ(eight.tail_on_workers, tail_total);
+
+    const size_t fresh_total = gc_shards * (shape.lead + shape.tail);
+    EXPECT_EQ(one.condemned, fresh_total);
+    EXPECT_EQ(eight.condemned, fresh_total);
+    EXPECT_EQ(one.rows, eight.rows);
+    EXPECT_EQ(one.intents, eight.intents);
+    EXPECT_FALSE(one.rows.empty());
+    EXPECT_FALSE(one.intents.empty());
+
+    EXPECT_EQ(one.stale_heads, 0u);
+    EXPECT_EQ(eight.stale_heads, 0u) << "the fold sent HEADs for stale candidates the merge passes";
+    for (const StaleRunOutcome * out : {&one, &eight})
+    {
+        SCOPED_TRACE(out == &one ? "gc_io_concurrency 1" : "gc_io_concurrency 8");
+        EXPECT_EQ(out->fresh_heads, fresh_total);
+        EXPECT_EQ(out->reduce.at("candidate_head_takes"), fresh_total);
+    }
+}
+
+constexpr size_t kWindowAtEight = 32;
+
+constexpr UInt64 kTick = 1'000'000;
+
+/// Advances `fake_now_ns` by `kTick` on every blob `HEAD` and every intent `PUT`: the time each job request costs.
+class RequestClockBackend : public CandidateHeadBackend
+{
+public:
+    std::optional<DB::Cas::Backend::RawMeta> head(const String & key, DB::Cas::TransportAccess & access) override
+    {
+        if (key.find("/blobs/") != String::npos)
+            fake_now_ns.fetch_add(kTick);
+        return CandidateHeadBackend::head(key, access);
+    }
+
+    std::expected<String, DB::Cas::Backend::RawConflict> write(const String & key, const String & bytes,
+                                                               const std::optional<String> & expected_value,
+                                                               DB::Cas::TransportAccess & access) override
+    {
+        if (key.find("/blob-intents/") != String::npos)
+            fake_now_ns.fetch_add(kTick);
+        return CandidateHeadBackend::write(key, bytes, expected_value, access);
+    }
+};
+
+}
+
+TEST(CASGCReadAhead, NoCandidateHeadCrossesAShardEnd)
+{
+    /// Each shard ends on a stale run; the second shape also starts it on one.
+    for (const size_t lead : {size_t{1}, size_t{0}})
+    {
+        SCOPED_TRACE(lead);
+        const ShardShape shape{.lead = lead, .stale = kWindowAtEight + 8, .tail = 3 * kWindowAtEight, .trailing = kWindowAtEight + 8};
+        StaleRunOutcome one;
+        StaleRunOutcome eight;
+        ASSERT_NO_FATAL_FAILURE(expectSameDecisionsAndTailReadAhead(2, shape, 2 * shape.tail, one, eight, /*latch_shard*/ 1));
+    }
+}
+
+TEST(CASGCReadAhead, CandidateHeadsAreExactlyTheTakesOnALowTakeRatioShard)
+{
+    /// Each fresh candidate is followed by a stale run longer than the window, so a hint of any stale key is a wasted
+    /// `HEAD`.
+    constexpr size_t kGroups = 16;
+    const ShardShape shape{.groups = kGroups, .group_stale = 2 * kWindowAtEight};
+    StaleRunOutcome one;
+    StaleRunOutcome eight;
+    ASSERT_NO_FATAL_FAILURE(runStaleRun(1, 1, shape, one));
+    ASSERT_NO_FATAL_FAILURE(runStaleRun(8, 1, shape, eight));
+
+    for (const auto & [width, out] : {std::pair{1, &one}, std::pair{8, &eight}})
+    {
+        SCOPED_TRACE(fmt::format("gc_io_concurrency {}", width));
+        EXPECT_EQ(out->stale_heads, 0u) << "HEADs of stale candidates the merge passes";
+        EXPECT_EQ(out->fresh_heads, kGroups);
+        /// The fold's own take counter must agree with the backend's `HEAD` count.
+        EXPECT_EQ(out->reduce.at("candidate_head_takes"), out->fresh_heads);
+    }
+
+    EXPECT_EQ(one.heads_by_key, eight.heads_by_key);
+    EXPECT_EQ(one.rows, eight.rows);
+    EXPECT_EQ(one.intents, eight.intents);
+    EXPECT_FALSE(one.rows.empty());
+}
+
+namespace
+{
+
+/// Per-round `fold_reduce` metrics of three rounds: a baseline, a round that condemns `pending` and `spared`, and a
+/// measured round that drops `fresh`, settles the `pending` rows with a body `HEAD` and spares the `spared` rows by a
+/// new reference.
+struct JobTakeRounds
+{
+    std::vector<std::map<String, UInt64>> reduce;
+    RoundReport measured;
+    uint64_t spare_heads = 0;   /// the backend's `HEAD`s of spared bodies in the measured round
+};
+
+constexpr size_t kJobTakeBlobs = 4;
+
+void runJobTakeRounds(uint64_t concurrency, JobTakeRounds & out)
+{
+    auto backend = std::make_shared<RequestClockBackend>();
+    auto store = Pool::open(backend,
+        PoolConfig{.pool_prefix = "p", .server_root_id = "test", .gc_shards = 1,
+                   .gc_fold_max_defer_rounds = 0, .gc_io_concurrency = concurrency});
+    const auto payloads = [](const char * kind)
+    {
+        std::vector<String> named;
+        for (size_t i = 0; i < kJobTakeBlobs; ++i)
+            named.push_back(fmt::format("job-take-{}-{}", kind, i));
+        return named;
+    };
+    const std::vector<String> fresh = payloads("fresh");
+    const std::vector<String> pending = payloads("pending");
+    const std::vector<String> spared = payloads("spared");
+    publishBlobs(store, "srv1/fresh", "part", fresh);
+    publishBlobs(store, "srv1/pending", "part", pending);
+    publishBlobs(store, "srv1/spared", "part", spared);
+    store->renewWatermarkOnce();
+
+    Gc gc(store, kGc);
+    gc.setIntakeClockForTest(&fakeClockNs);
+    gc.setPhaseSink([&](const GcPhaseRecord & rec)
+    {
+        if (rec.phase == "fold_reduce")
+            out.reduce.push_back(rec.metrics);
+    });
+    ASSERT_EQ(gc.runRegularRound().condemned, 0u);
+    store->dropRef(RootNamespace{"srv1/pending"}, "part");
+    store->dropRef(RootNamespace{"srv1/spared"}, "part");
+    store->renewWatermarkOnce();
+    ASSERT_EQ(gc.runRegularRound().condemned, pending.size() + spared.size());
+
+    store->dropRef(RootNamespace{"srv1/fresh"}, "part");
+    publishBlobs(store, "srv1/spared_again", "part", spared);
+    store->renewWatermarkOnce();
+    std::set<String> spared_keys;
+    for (const String & payload : spared)
+        spared_keys.insert(store->layout().blobKey(refOfPayload(payload)));
+    backend->watch(spared_keys, {});
+    out.measured = gc.runRegularRound();
+    backend->disarm();
+    gc.setPhaseSink({});
+    ASSERT_TRUE(out.measured.acquired_lease);
+    out.spare_heads = backend->allHeads({spared_keys.begin(), spared_keys.end()});
+}
+
+}
+
+TEST(CASGCReadAhead, ReduceWaitCountsEveryJobTake)
+{
+    /// Job requests per round: a `HEAD` and a `PUT` per fresh transition, a `HEAD` per pending and per spared row.
+    constexpr size_t n = kJobTakeBlobs;
+    const std::vector<UInt64> requests_ns{0, kTick * 2 * (n + n), kTick * (2 * n + n + n)};
+    for (const uint64_t width : {1, 8})
+    {
+        SCOPED_TRACE(fmt::format("gc_io_concurrency {}", width));
+        JobTakeRounds out;
+        ASSERT_NO_FATAL_FAILURE(runJobTakeRounds(width, out));
+        ASSERT_EQ(out.reduce.size(), requests_ns.size());
+        EXPECT_EQ(out.measured.condemned, n) << "positive control: every fresh blob got its HEAD and its intent";
+        EXPECT_EQ(out.measured.spared, n) << "positive control: every spared row was decided";
+        EXPECT_EQ(out.reduce.back().at("pending_head_takes"), n) << "positive control: every pending row was settled";
+        EXPECT_GT(out.spare_heads, 0u) << "positive control: no spare HEAD was sent";
+        for (size_t i = 0; i < requests_ns.size(); ++i)
+        {
+            const UInt64 wait_ns = out.reduce[i].at("reduce_wait_us") * 1000;
+            if (width == 1)
+                EXPECT_EQ(wait_ns, requests_ns[i]) << "round " << i;
+            else
+                EXPECT_LE(wait_ns, requests_ns[i]) << "round " << i;
+        }
+    }
+}
+
+namespace
+{
+
+/// The round thread's first clock read after the intake. In a fold with only fresh transitions it is the entry of
+/// the wait for the oldest job's answer: the fold sends every job first, and takes no hinted read in between.
+class JobWaitEntry
+{
+public:
+    void reset()
+    {
+        std::lock_guard lock(mutex);
+        armed = false;
+        entered = false;
+        published = false;
+        entry_tid = 0;
+    }
+
+    void arm() { armed = true; }
+
+    UInt64 clockNs() noexcept
+    {
+        const UInt64 now = fake_now_ns.load();
+        if (armed && !entered.exchange(true))
+        {
+            std::lock_guard lock(mutex);
+            entry_tid = getThreadId();
+            published = true;
+            cv.notify_all();
+        }
+        return now;
+    }
+
+    /// Whether the entry was published within the hang guard.
+    bool waitForEntry()
+    {
+        std::unique_lock lock(mutex);
+        return cv.wait_for(lock, std::chrono::seconds(10), [this] { return published; });
+    }
+
+    uint64_t entryThread() const
+    {
+        std::lock_guard lock(mutex);
+        return entry_tid;
+    }
+
+private:
+    std::atomic<bool> armed{false};
+    std::atomic<bool> entered{false};
+    mutable std::mutex mutex;
+    std::condition_variable cv;
+    bool published = false;
+    uint64_t entry_tid = 0;
+};
+
+JobWaitEntry job_wait_entry;
+
+UInt64 jobWaitClockNs() noexcept
+{
+    return job_wait_entry.clockNs();
+}
+
+/// Parks the first armed `HEAD` of `parked_key` until the round thread has read the clock at its job wait, and then
+/// advances `fake_now_ns` by `cost_ns`, so the wait spans the advance.
+class ParkedFirstHeadBackend : public CandidateHeadBackend
+{
+public:
+    ParkedFirstHeadBackend(String parked_key_, UInt64 cost_ns_) : parked_key(std::move(parked_key_)), cost_ns(cost_ns_) {}
+
+    std::optional<DB::Cas::Backend::RawMeta> head(const String & key, DB::Cas::TransportAccess & access) override
+    {
+        if (key == parked_key && isArmed() && !parked.exchange(true))
+        {
+            entry_published = job_wait_entry.waitForEntry();
+            fake_now_ns.fetch_add(cost_ns);
+        }
+        return CandidateHeadBackend::head(key, access);
+    }
+
+    bool wasParked() const { return parked.load(); }
+    bool entryWasPublished() const { return entry_published.load(); }
+
+private:
+    const String parked_key;
+    const UInt64 cost_ns;
+    std::atomic<bool> parked{false};
+    std::atomic<bool> entry_published{false};
+};
+
+}
+
+TEST(CASGCReadAhead, ReduceWaitAtWidthEightIncludesTheTimeOfAnUnansweredJob)
+{
+    constexpr UInt64 cost_ns = 5 * kTick;
+    const ShardShape shape{.tail = 8};
+    const Layout layout("p");
+    const StaleRunBlobs blobs = mineStaleRunBlobs(layout, 1, shape);
+    fake_now_ns.store(0);
+    job_wait_entry.reset();
+    auto backend = std::make_shared<ParkedFirstHeadBackend>(blobs.tail_keys[0].front(), cost_ns);
+
+    StaleRunOutcome out;
+    ASSERT_NO_FATAL_FAILURE(runStaleRun(8, 1, shape, out, std::nullopt, backend, &jobWaitClockNs, [] { job_wait_entry.arm(); }));
+
+    ASSERT_TRUE(backend->wasParked()) << "positive control: the first HEAD was parked";
+    ASSERT_TRUE(backend->entryWasPublished()) << "the round never read the clock at its job wait";
+    EXPECT_EQ(job_wait_entry.entryThread(), getThreadId()) << "the first clock read was not the round thread's";
+    ASSERT_EQ(out.condemned, shape.tail);
+    EXPECT_GE(out.reduce.at("reduce_wait_us") * 1000, cost_ns);
+}
+
+namespace
+{
+
+constexpr size_t kPendingRows = 2 * kWindowAtEight + 16;
+
+/// Blob payloads by merge position: a fresh candidate first, then pending rows and unmerged candidates alternating,
+/// then a short fresh tail.
+struct InterleavedBlobs
+{
+    std::vector<String> pending;
+    std::vector<String> shared;
+    std::vector<String> fresh;
+};
+
+InterleavedBlobs mineInterleavedBlobs()
+{
+    constexpr size_t kTail = 4;
+    std::vector<std::pair<BlobRef, String>> sorted;
+    for (size_t i = 0; i < 1 + 2 * kPendingRows + kTail; ++i)
+    {
+        String payload = fmt::format("interleaved-payload-{}", i);
+        sorted.emplace_back(refOfPayload(payload), std::move(payload));
+    }
+    std::sort(sorted.begin(), sorted.end());
+
+    InterleavedBlobs blobs;
+    for (size_t rank = 0; rank < sorted.size(); ++rank)
+    {
+        const bool is_fresh = rank == 0 || rank > 2 * kPendingRows;
+        (is_fresh ? blobs.fresh : rank % 2 ? blobs.pending : blobs.shared).push_back(sorted[rank].second);
+    }
+    return blobs;
+}
+
+struct InterleavedOutcome
+{
+    StaleRunOutcome decisions;
+    uint64_t deleted = 0;
+};
+
+/// Round 1 condemns the pending set; round 2 drops the fresh set and one of two owners of the shared set.
+void runInterleavedRounds(uint64_t concurrency, InterleavedOutcome & out)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto store = Pool::open(backend,
+        PoolConfig{.pool_prefix = "p", .server_root_id = "test", .gc_shards = 1,
+                   .gc_fold_max_defer_rounds = 0, .gc_io_concurrency = concurrency});
+    const InterleavedBlobs blobs = mineInterleavedBlobs();
+    publishBlobs(store, "srv1/pending", "part", blobs.pending);
+    publishBlobs(store, "srv1/fresh", "part", blobs.fresh);
+    publishBlobs(store, "srv1/shared_a", "part", blobs.shared);
+    publishBlobs(store, "srv1/shared_b", "part", blobs.shared);
+    store->renewWatermarkOnce();
+
+    Gc gc(store, kGc);
+    ASSERT_EQ(gc.runRegularRound().condemned, 0u);
+    store->dropRef(RootNamespace{"srv1/pending"}, "part");
+    store->renewWatermarkOnce();
+    ASSERT_EQ(gc.runRegularRound().condemned, blobs.pending.size());
+    store->dropRef(RootNamespace{"srv1/fresh"}, "part");
+    store->dropRef(RootNamespace{"srv1/shared_a"}, "part");
+    store->renewWatermarkOnce();
+
+    gc.setPhaseSink([&](const GcPhaseRecord & rec)
+    {
+        if (rec.phase == "fold_reduce")
+            out.decisions.reduce = rec.metrics;
+    });
+    const RoundReport report = gc.runRegularRound();
+    gc.setPhaseSink({});
+    ASSERT_TRUE(report.acquired_lease);
+    out.decisions.condemned = report.condemned;
+    out.deleted = report.deleted;
+    ASSERT_NO_FATAL_FAILURE(readFoldDecisions(*backend, store->layout(), out.decisions));
+}
+
+}
+
+TEST(CASGCReadAhead, PendingRowsAreReadAheadBesideFreshTransitionJobs)
+{
+    InterleavedOutcome one;
+    InterleavedOutcome eight;
+    ASSERT_NO_FATAL_FAILURE(runInterleavedRounds(1, one));
+    ASSERT_NO_FATAL_FAILURE(runInterleavedRounds(8, eight));
+
+    EXPECT_EQ(eight.decisions.rows, one.decisions.rows);
+    EXPECT_EQ(eight.decisions.intents, one.decisions.intents);
+    EXPECT_EQ(eight.decisions.condemned, one.decisions.condemned);
+    EXPECT_EQ(eight.deleted, one.deleted);
+    EXPECT_EQ(eight.deleted, kPendingRows) << "the pending rows must be deleted in the measured round";
+
+    const std::map<String, UInt64> & sequential = one.decisions.reduce;
+    EXPECT_EQ(sequential.at("pending_head_takes"), kPendingRows);
+    EXPECT_EQ(sequential.at("pending_head_hinted_at_settle"), 0u);
+    EXPECT_EQ(sequential.at("pending_head_reads_issued"), sequential.at("pending_head_takes"));
+
+    const std::map<String, UInt64> & reduce = eight.decisions.reduce;
+    EXPECT_EQ(reduce.at("pending_head_takes"), kPendingRows);
+    /// Only the first settled row has no hint ahead of it. The count is decided by window accounting on the round
+    /// thread, so it does not depend on worker timing.
+    EXPECT_LE(reduce.at("pending_head_hinted_at_settle"), 1u);
+    EXPECT_GE(reduce.at("pending_head_reads_issued"), reduce.at("pending_head_takes"));
 }

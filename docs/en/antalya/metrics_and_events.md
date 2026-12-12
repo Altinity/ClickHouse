@@ -28,6 +28,7 @@ or `Milliseconds` is accumulated time.
 SELECT event, value, description
 FROM system.events
 WHERE event LIKE 'CAS%'
+    OR event = 'DiskS3ConditionalDeleteObjects'
 ORDER BY event
 SETTINGS system_events_show_zero_values = 1
 ```
@@ -99,11 +100,12 @@ These counters cover the intra-part fan-out of unique blob uploads.
 
 #### Bulk delete {#cas-bulk-delete}
 
-This counter covers batch deletion of write-once keys.
+CAS uses batch deletion for write-once keys and conditional batch deletion for blobs on S3 disks.
 
 | Event | Type | Description |
 | --- | --- | --- |
 | `CASBulkDeleteRequests` | `Number` | Number of CAS batch delete requests: one DeleteObjects carrying up to 1000 write-once keys (manifest bodies, ref logs, ref snapshots). The per-key class counters (CASManifestDelete, CASRootDelete) say how many keys each request carried. |
+| `DiskS3ConditionalDeleteObjects` | `Number` | Number of signed multi-key S3 disk DeleteObjects attempts with per-key ETags, including retries and capability probes. |
 
 #### Manifest inline budget {#cas-manifest-inline-budget}
 
@@ -206,14 +208,14 @@ Day-to-day interpretation is on the [monitoring](/antalya/cas/operations/monitor
 | `CASGCOverwrite` | `Number` | Number of CAS GC overwrite requests. Growing values indicate repeated GC metadata replacement. |
 | `CASGCPut` | `Number` | Number of CAS GC PUT requests. Grows with GC metadata and object-management writes. |
 | `CASGCPutDeduplicated` | `Number` | Number of deduplicating CAS GC PUT requests. Growth indicates GC reused existing objects. |
-| `CASGCReadAheadHit` | `Number` | Number of CAS GC fold reads and HEADs answered by the fold's read-ahead. Growth means the round's small-object round trips overlapped instead of serializing. |
-| `CASGCReadAheadMiss` | `Number` | Number of CAS GC fold reads and HEADs performed inline because nothing was hinted for the key. A large value against hits means a hint set is narrower than the walk. |
-| `CASGCReadAheadWasted` | `Number` | Number of CAS GC read-ahead results fetched and never taken: reads ahead of a namespace walk (ref logs, and manifests of later ref logs) when the walk stops early at a hold, at the end of its time slice or at a stop request, and HEAD candidates that kept an edge. |
+| `CASGCReadAheadHit` | `Number` | Number of CAS GC takes through the read-ahead whose request was hinted ahead (checkpoints, ref logs, manifests, `pending` and spared row HEADs). The candidate HEAD and the inline HEADs of touched rows and adoptions are in neither this nor `CASGCReadAheadMiss`. Growth means the round's small-object round trips overlapped instead of serializing. |
+| `CASGCReadAheadMiss` | `Number` | Number of CAS GC takes through the read-ahead performed inline because nothing was hinted. A large value against hits means a hint set is narrower than the walk. |
+| `CASGCReadAheadWasted` | `Number` | Number of CAS GC read-ahead results fetched and never taken: reads ahead of a namespace walk (ref logs, and manifests of later ref logs) when the walk stops early at a hold, at the end of its time slice or at a stop request, and `HEAD`s of `pending` and spared rows that the merge read ahead and did not take. |
 | `CASGCRebuildVirginByEnumeration` | `Number` | Number of times SYSTEM CAS GC REBUILD concluded FROM ENUMERATION ALONE that a pool had never sealed a baseline, and so carried no durable holds forward. The verdict rests on three pieces of evidence -- a wide LIST of the gc/gen prefix empty, a narrow probe of gc/gen/1/ empty, and gc/state absent -- and on no point read, because the fold seal key needs an attempt component that is a lease sequence number and has no arithmetic successor to probe. An enumeration that hid every seal INCLUDING generation 1 on a lived-in pool would therefore read as virgin here. Expected to be 0 on any pool that has ever completed a GC round; a nonzero value on such a pool means the rebuild was granted a clean slate it could not prove. |
 | `CASGCRefWalkPlansBuilt` | `Number` | Number of complete catalog-authoritative CAS ref walk plans constructed by ordinary GC and rebuild. A regular or rebuilding invocation that reaches the post-LIST catalog cut increments this exactly once, including a round that later defers. |
 | `CASGCRetireReplaced` | `Number` | Number of CAS GC re-condemnations after a resurrected object replaced a retired incarnation. Growth indicates object-generation churn. |
 | `CASGCRetiredBodyDeleted` | `Number` | Number of CAS GC blob body deletes answered, each conditional on the token the GC observed. Growth indicates physical cleanup activity. |
-| `CASGCRetiredBodyDeleteFailed` | `Number` | Number of CAS GC pending blob deletes whose `HEAD` or exact-token `DELETE` failed. A non-zero value indicates object storage errors; the round fails and the affected blobs are retried in the next round. |
+| `CASGCRetiredBodyDeleteFailed` | `Number` | Counts each CAS GC pending row with a failed `HEAD` or body-delete job, plus one per refused job enqueue. A failure leaves the round uncommitted. |
 | `CASGCRetiredCondemned` | `Number` | Number of CAS GC entries newly condemned into the retired set. Growth indicates objects becoming eligible for later cleanup. |
 | `CASGCRetiredGraduated` | `Number` | The earlier name of `CASGCRetiredIntentConfirmed`, incremented together with it. |
 | `CASGCRetiredIntentConfirmed` | `Number` | Number of CAS GC rows committed `pending` after their deletion intent was confirmed. Growth indicates cleanup progress. |

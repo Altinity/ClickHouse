@@ -1,14 +1,21 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasProbe.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasBlobIntentFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasLayout.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
 #include <Common/Exception.h>
+#include <Common/logger_useful.h>
 #include <Common/thread_local_rng.h>
+#include <base/scope_guard.h>
+#include <magic_enum.hpp>
+
+#include <array>
 
 namespace DB
 {
 namespace ErrorCodes
 {
     extern const int CAS_DELETE_MARKER;
+    extern const int LOGICAL_ERROR;
     extern const int NOT_IMPLEMENTED;
 }
 }
@@ -51,6 +58,14 @@ void throwIfRefused(const WriteResult & result, std::string_view what, const Str
 {
     if (const auto * refused = std::get_if<Refused>(&result))
         throw DB::Exception(refused->store_error, "CasProbe: the store refused the {} of '{}': {}", what, key, refused->message);
+}
+
+Etag requireProbeCommit(const WriteResult & result, std::string_view what, const String & key)
+{
+    throwIfRefused(result, what, key);
+    if (const auto * committed = std::get_if<Committed>(&result))
+        return committed->etag;
+    throw DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "CasProbe: the {} of '{}' did not commit", what, key);
 }
 
 /// Rethrows the request's failure with the right it needs; keeps the store's code where it has one.
@@ -96,12 +111,109 @@ void removeIfPresent(CasOperation & op, const String & key) noexcept
 
 }
 
-void runCapabilityProbe(CasOperation & op, const String & probe_prefix)
+bool conditionalBatchProbeApplies(const IObjectStorage & storage)
+{
+    return storage.batchDeleteKeyLimit() >= kConditionalBatchProbeKeys;
+}
+
+bool probeConditionalBatchDelete(CasOperation & op, const String & probe_prefix, const ConditionalRemove & absent_key)
+{
+    const auto logger = getLogger("CasProbe");
+    /// The optional batch probe sends S3-compatible XML `DeleteObjects`. GCS rejects per-object `ETag` conditions.
+    /// https://docs.cloud.google.com/storage/docs/object-deletion-overview
+    /// GCS JSON API batch can group separate `DELETE` requests, each with its own `ifGenerationMatch`.
+    /// https://docs.cloud.google.com/storage/docs/batch
+    /// https://docs.cloud.google.com/storage/docs/json_api/v1/objects/delete#parameters
+    if (absent_key.expected_token.dialect() == Dialect::Generation)
+    {
+        LOG_INFO(logger, "Conditional batch delete probe skipped for '{}': generation tokens require single-key deletes", probe_prefix);
+        return false;
+    }
+
+    const String first_matching_key = probe_prefix + "/batch-first";
+    const String replaced_key = probe_prefix + "/batch-second";
+    const String second_matching_key = probe_prefix + "/batch-third";
+    SCOPE_EXIT({
+        removeIfPresent(op, first_matching_key);
+        removeIfPresent(op, replaced_key);
+        removeIfPresent(op, second_matching_key);
+    });
+
+    try
+    {
+        const Etag first_matching_token = requireProbeCommit(
+            op.create(first_matching_key, "probe-batch-first", Retry::standard()), "create", first_matching_key);
+        const Etag stale_token = requireProbeCommit(
+            op.create(replaced_key, "probe-batch-second-v1", Retry::standard()), "create", replaced_key);
+        const String replacement_bytes = "probe-batch-second-v2";
+        requireProbeCommit(op.replace(replaced_key, replacement_bytes, stale_token, Retry::standard()), "replace", replaced_key);
+        const Etag second_matching_token = requireProbeCommit(
+            op.create(second_matching_key, "probe-batch-third", Retry::standard()), "create", second_matching_key);
+        const auto removals = op.removeManyByConditional(
+            {{first_matching_key, first_matching_token}, {replaced_key, stale_token},
+             {second_matching_key, second_matching_token}, absent_key},
+            Retry::once(), CasOperation::ConditionalDeletePurpose::Probe, nullptr);
+        constexpr std::array expected{Removal::Removed, Removal::Mismatch, Removal::Removed, Removal::Gone};
+        static_assert(expected.size() == kConditionalBatchProbeKeys);
+        if (removals.size() != expected.size())
+        {
+            LOG_WARNING(logger, "Conditional batch delete disabled for '{}': expected {} probe results, got {}",
+                probe_prefix, expected.size(), removals.size());
+            return false;
+        }
+        for (size_t i = 0; i < expected.size(); ++i)
+        {
+            if (removals[i] != expected[i])
+            {
+                LOG_WARNING(logger, "Conditional batch delete disabled for '{}': probe key {} of {} expected {}, got {}",
+                    probe_prefix, i + 1, expected.size(), magic_enum::enum_name(expected[i]), magic_enum::enum_name(removals[i]));
+                return false;
+            }
+        }
+
+        /// Check before cleanup, which would otherwise hide a successful response without deletion.
+        const auto first = op.head(first_matching_key, Retry::standard());
+        const auto replacement = op.read(replaced_key, Retry::standard());
+        const auto second = op.head(second_matching_key, Retry::standard());
+        const bool replacement_intact = replacement && replacement->bytes == replacement_bytes;
+        if (first || second || !replacement_intact)
+        {
+            LOG_WARNING(logger, "Conditional batch delete disabled for '{}': probe readback found matching keys present=({}, {}), "
+                "replacement present={}, replacement intact={}", probe_prefix, first.has_value(), second.has_value(),
+                replacement.has_value(), replacement_intact);
+            return false;
+        }
+        LOG_INFO(logger, "Conditional batch delete probe passed for '{}'", probe_prefix);
+        return true;
+    }
+    catch (const DB::Exception & e)
+    {
+        /// The batch probe is optional: a store that fails it is used with single-key deletes. A delete marker,
+        /// a lost admission and an internal error fail the mount; so does an access or credentials error, because
+        /// the store answered with a denial: a configuration error the operator must see, not a missing capability.
+        if (e.code() == DB::ErrorCodes::LOGICAL_ERROR || e.code() == DB::ErrorCodes::CAS_DELETE_MARKER
+            || isAccessRefusal(e) || op.lostAdmission())
+            throw;
+        LOG_WARNING(logger, "Conditional batch delete disabled for '{}': {}", probe_prefix, e.message());
+        return false;
+    }
+    catch (const Poco::Exception & e)
+    {
+        /// A single attempt that times out surfaces as the transport's own exception.
+        if (op.lostAdmission())
+            throw;
+        LOG_WARNING(logger, "Conditional batch delete disabled for '{}': {}", probe_prefix, e.displayText());
+        return false;
+    }
+}
+
+CapabilityProbeResult runCapabilityProbe(CasOperation & op, const String & probe_prefix, const bool probe_conditional_batch_delete)
 {
     // Sub-directory style ("probe_prefix/token") ensures that list(probe_prefix, …) works for both the
     // in-memory backend (prefix match) and the LocalObjectStorage backend (directory listing).
     const String key = probe_prefix + "/token";
 
+    CapabilityProbeResult result;
     try
     {
         // ---- Step 1: create fresh -> Committed; read-after-write returns the bytes. ----
@@ -231,6 +343,14 @@ void runCapabilityProbe(CasOperation & op, const String & probe_prefix)
                     "CasProbe: list-after-delete failed — the deleted probe key '{}' is still visible in the listing under prefix '{}'",
                     key, probe_prefix);
         }
+
+        /// The single-object delete verified that `key` was gone, so reuse its token for the absent entry.
+        if (probe_conditional_batch_delete)
+            result.conditional_batch_delete_supported = probeConditionalBatchDelete(op, probe_prefix, {key, t2});
+        else
+            LOG_INFO(getLogger("CasProbe"),
+                "Conditional batch delete probe skipped for '{}': the storage cannot delete {} keys in one request",
+                probe_prefix, kConditionalBatchProbeKeys);
     }
     catch (...)
     {
@@ -240,6 +360,7 @@ void runCapabilityProbe(CasOperation & op, const String & probe_prefix)
 
     // The key was already deleted in step 7; the HEAD finds it gone.
     removeIfPresent(op, key);
+    return result;
 }
 
 void runIntentPrefixProbe(CasOperation & op, const Layout & layout, IntentPrefixRights rights)

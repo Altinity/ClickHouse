@@ -4,8 +4,18 @@
 
 #include <cstdint>
 
+namespace DB
+{
+class IObjectStorage;
+}
+
 namespace DB::Cas
 {
+
+struct CapabilityProbeResult
+{
+    bool conditional_batch_delete_supported = false;
+};
 
 /// Run the capability battery against `op`, using throwaway keys under `probe_prefix`.
 ///
@@ -25,15 +35,26 @@ namespace DB::Cas
 ///   4. Successful deletion does not create a versioning delete marker. A content-addressed pool cannot
 ///      reclaim storage correctly from a versioned bucket: garbage-collection deletes would archive old
 ///      versions instead of removing objects, and repeated ref updates would accumulate versions.
+///   5. The token returned by `HEAD` has a canonical form for the backend dialect.
 ///
-/// On any failed check, throws a DB::Exception(ErrorCodes::NOT_IMPLEMENTED) with a message naming the
-/// specific failed check. This is fail-closed: a backend that does not pass the battery MUST NOT be
-/// used to coordinate a content-addressed pool.
+/// A failed mandatory check throws. A refused write preserves the store's error code.
+/// After the mandatory checks pass, the result reports whether the store demonstrated conditional
+/// multi-key deletion. The optional XML batch probe is skipped for generation tokens and when the caller passes
+/// `probe_conditional_batch_delete = false`. Its setup writes, its batch request (one attempt) and its readback
+/// are all covered: a logic error, a delete marker, an access or credentials error of the store and a lost
+/// admission of `op` fail the mount; any other failure gives one warning and leaves batching off. A refused setup
+/// write keeps only the store's error code, so an access refusal there gives the warning.
 ///
 /// Cleanup of the probe key is best-effort and runs unconditionally: after the battery completes, or on
 /// the failure path immediately before the check-failing exception is rethrown. Cleanup itself suppresses
 /// exceptions so that it cannot hide the capability-check failure.
-void runCapabilityProbe(CasOperation & op, const String & probe_prefix);
+CapabilityProbeResult runCapabilityProbe(CasOperation & op, const String & probe_prefix, bool probe_conditional_batch_delete);
+
+/// The batch probe puts this many keys in one request.
+constexpr size_t kConditionalBatchProbeKeys = 4;
+
+/// False when `storage` has batch delete off or a batch smaller than the probe's request: there is nothing to probe.
+bool conditionalBatchProbeApplies(const IObjectStorage & storage);
 
 class Layout;
 

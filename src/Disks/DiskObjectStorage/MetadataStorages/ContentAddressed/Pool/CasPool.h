@@ -97,8 +97,10 @@ struct PoolConfig
     uint64_t intent_sweep_list_budget_keys = 999;
     uint64_t manifest_sweep_delete_budget_keys = 100;
     uint64_t orphan_manifest_sweep_interval_sec = 3600;
-    /// Keys per batch delete request for the write-once families; tests lower it to exercise chunk boundaries.
+    /// Maximum keys per GC delete request, shared by conditional and write-once deletes.
     uint64_t gc_bulk_delete_chunk_keys = 1000;
+    /// Keys per conditional blob-delete request a `Gc` starts from; capped by `gc_bulk_delete_chunk_keys` at use.
+    uint64_t gc_blob_delete_initial_chunk_keys = 8;
     /// Per-round blob-deletion work envelope. Excess rows are carried unchanged in `still_retired` and retried next
     /// round (never dropped). 0 = unbounded, the default: a count cap is not backpressure, since it throttles the
     /// consumer while the producer is unaware of it, and the carried debt is read in full every round.
@@ -172,13 +174,12 @@ struct PoolConfig
     /// previous attempt's runs as priors, so memory is O(budget), never O(edges).
     uint64_t rebuild_edge_budget = 8000000;
     /// Bounded pool size for the GC requests that overlap: the fold's read-ahead of checkpoints, ref
-    /// logs, manifest bodies and zero-candidate HEADs, the fold's deletion-intent creates, the
-    /// orphan-manifest sweep planning reads, the rebuild read-ahead, and the `pending_deletes` HEAD +
-    /// conditional DELETE fan-out. Every other GC request runs on the round thread.
-    /// Every decision stays on the round thread, in the order it always ran; only the requests
-    /// overlap. `1` issues no read-ahead and no fan-out at all and is the sequential round, request
-    /// for request.
-    uint64_t gc_io_concurrency = 16;
+    /// logs, manifest bodies and row HEADs; the fold's jobs (the HEAD and intent create of a blob that
+    /// reached zero with no row, and the intent create of a row); the orphan-manifest sweep planning
+    /// reads; the rebuild read-ahead; the `pending_deletes` HEAD + conditional DELETE fan-out; and the
+    /// namespace janitor's batch deletes. Every other GC request runs on the round thread. `1` sends the
+    /// covered requests one at a time.
+    uint64_t gc_io_concurrency = 48;
     /// Tests drive `renewWatermarkOnce` explicitly; gates both persistent runtime workers.
     bool background_watermark = false;
     /// See `MountConfig::bounded_background_renewal`.
@@ -213,6 +214,8 @@ struct PoolConfig
     std::function<void()> teardown_phase3_throw_for_test = {};
 
     std::function<void(const BlobRef &)> gc_redelete_apply_hook_for_test = {};
+    /// TEST SEAM: invoked after a failed blob delete request stopped the shard's delete wave.
+    std::function<void()> gc_blob_wave_stopped_hook_for_test = {};
     std::optional<size_t> gc_io_pool_refuse_at_for_test = std::nullopt;
     /// TEST SEAM: replaces the default per-shard byte limit of a round's outcome log.
     std::optional<uint64_t> gc_outcome_log_byte_limit_for_test = std::nullopt;
@@ -246,6 +249,8 @@ struct PoolConfig
     /// (cas-s3-timeout-retry-control) guards every conditional write this mount will ever issue
     /// against running under the disk's ~500-attempt transparent retry policy.
     bool skip_access_check = false;
+    /// False skips only the batch probe. The metadata storage sets it from `conditionalBatchProbeApplies`.
+    bool probe_conditional_batch_delete = true;
 
     /// The CAS retry controller's budget (cas-s3-timeout-retry-control), validated against
     /// `mount_lease_ttl_ms` at writable open (`Pool::open` calls `validateCasRequestBudget`) — an
