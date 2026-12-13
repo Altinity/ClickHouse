@@ -830,6 +830,7 @@ struct BufferRead
     UInt64 read_retries = 1;
     bool under_expect_404_scope = false;
     std::string expected_etag = {};
+    bool for_disk_s3 = false;
 };
 
 struct BufferReadResult
@@ -845,7 +846,7 @@ struct BufferReadResult
 /// Reads the object through `ReadBufferFromS3` against `server`; the first `eof` sends the GET.
 BufferReadResult readThroughBuffer(const ScriptedS3Server & server, const BufferRead & read)
 {
-    auto client = makeExpectedAnswersClient(server.getUrl(), /*for_disk_s3=*/false, /*sdk_retries=*/0);
+    auto client = makeExpectedAnswersClient(server.getUrl(), read.for_disk_s3, /*sdk_retries=*/0);
 
     DB::S3::S3RequestSettings request_settings;
     request_settings[DB::S3RequestSetting::max_single_read_retries] = read.read_retries;
@@ -981,6 +982,41 @@ TEST(S3ExpectedAnswers, ScopedNoSuchBucketReadCounts)
     expectS3ErrorThrown(result, Aws::S3::S3Errors::NO_SUCH_BUCKET);
     EXPECT_TRUE(server.scriptConsumedExactly());
     EXPECT_EQ(server.methods(), single_get);
+}
+
+/// The disk client says "expected" only for a missing object inside the scope.
+TEST(S3ExpectedAnswers, DiskClientCallsAScoped404Expected)
+{
+    ScriptedS3Server server({no_such_key});
+    const auto result = readThroughBuffer(server, {.read_retries = 1, .under_expect_404_scope = true, .for_disk_s3 = true});
+    ASSERT_TRUE(result.thrown.has_value());
+    EXPECT_TRUE(result.thrown->second.contains("This error is expected for S3 disk")) << result.thrown->second;
+}
+
+TEST(S3ExpectedAnswers, DiskClientDoesNotCallAnUnscoped404Expected)
+{
+    ScriptedS3Server server({no_such_key});
+    const auto result = readThroughBuffer(server, {.read_retries = 1, .for_disk_s3 = true});
+    ASSERT_TRUE(result.thrown.has_value());
+    EXPECT_TRUE(result.thrown->second.contains("This error happened for S3 disk")) << result.thrown->second;
+    EXPECT_FALSE(result.thrown->second.contains("expected for S3 disk")) << result.thrown->second;
+}
+
+TEST(S3ExpectedAnswers, DiskClientDoesNotCallAScopedServerErrorExpected)
+{
+    ScriptedS3Server server({internal_error, internal_error, internal_error});
+    const auto result = readThroughBuffer(server, {.read_retries = 1, .under_expect_404_scope = true, .for_disk_s3 = true});
+    ASSERT_TRUE(result.thrown.has_value());
+    EXPECT_TRUE(result.thrown->second.contains("This error happened for S3 disk")) << result.thrown->second;
+    EXPECT_FALSE(result.thrown->second.contains("expected for S3 disk")) << result.thrown->second;
+}
+
+TEST(S3ExpectedAnswers, DiskClientDoesNotCallAScopedMissingBucketExpected)
+{
+    ScriptedS3Server server({{404, no_such_bucket_body, {}}});
+    const auto result = readThroughBuffer(server, {.read_retries = 1, .under_expect_404_scope = true, .for_disk_s3 = true});
+    ASSERT_TRUE(result.thrown.has_value());
+    EXPECT_TRUE(result.thrown->second.contains("This error happened for S3 disk")) << result.thrown->second;
 }
 
 /// A HEAD answer has no body, so a missing bucket looks like a missing key and is not counted anywhere.
