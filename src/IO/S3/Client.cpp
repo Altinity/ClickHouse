@@ -963,10 +963,15 @@ RequestResult Client::processRequestResult(RequestResult && outcome) const
     if (outcome.GetError().GetErrorType() == Aws::S3::S3Errors::NO_SUCH_KEY && !Expect404ResponseScope::is404Expected())
         CurrentMetrics::add(CurrentMetrics::DiskS3NoSuchKeyErrors);
 
+    /// Only a missing object is expected inside the scope; a missing bucket, a timeout or a 5xx is a real failure.
+    const auto error_type = outcome.GetError().GetErrorType();
+    const bool is_expected_not_found = Expect404ResponseScope::is404Expected()
+        && (error_type == Aws::S3::S3Errors::NO_SUCH_KEY || error_type == Aws::S3::S3Errors::RESOURCE_NOT_FOUND);
+
     String enriched_message = fmt::format(
         "{} {}",
         outcome.GetError().GetMessage(),
-        Expect404ResponseScope::is404Expected() ? "This error is expected for S3 disk."  : "This error happened for S3 disk.");
+        is_expected_not_found ? "This error is expected for S3 disk." : "This error happened for S3 disk.");
 
     auto error = outcome.GetError();
     error.SetMessage(enriched_message);
