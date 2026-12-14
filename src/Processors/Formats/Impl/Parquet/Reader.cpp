@@ -3526,7 +3526,10 @@ MutableColumnPtr Reader::formOutputColumn(RowSubgroup & row_subgroup, size_t out
         if (subchunk.is_constant)
         {
             chassert(!output_info.needs_cast);
-            ColumnPtr result = output_info.output_type->createColumnConst(num_rows, subchunk.constant_value);
+            /// Materialize a full column rather than returning `ColumnConst`: downstream consumers
+            /// (such as `ExtremesTransform`) assume a `ColumnConst` holds one value for the whole
+            /// query, whereas different row groups can have different chunk constants.
+            ColumnPtr result = output_info.output_type->createColumnConst(num_rows, subchunk.constant_value)->convertToFullColumnIfConst();
 
             if (subchunk.is_all_null)
             {
@@ -3536,7 +3539,6 @@ MutableColumnPtr Reader::formOutputColumn(RowSubgroup & row_subgroup, size_t out
                     && *output_info.idx_in_output_block < row_subgroup.block_missing_values.getNumColumns())
                 {
                     row_subgroup.block_missing_values.setBits(*output_info.idx_in_output_block, num_rows);
-                    result = result->convertToFullColumnIfConst();
                 }
             }
 
