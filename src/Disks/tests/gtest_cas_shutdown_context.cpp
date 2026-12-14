@@ -146,17 +146,21 @@ TEST(CASShutdownExitTest, TeardownPhase3ThrowExitsCleanly)
 }
 
 /// `Server.cpp` calls `resetSharedContext` immediately before releasing the context. An event emitted
-/// in that window must be skipped safely, not dereference a null `shared`.
+/// in that window must not dereference a null `shared`.
 TEST(CASShutdownExitTest, EmitAfterResetSharedContextExitsCleanly)
 {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
     EXPECT_EXIT(
         {
             auto context = makeTestContext();
+            /// The section gives the sink a queue and opens its gate, so the emits run the real sink.
+            std::istringstream config_text("<clickhouse><cas_log/></clickhouse>"); /// STYLE_CHECK_ALLOW_STD_STRING_STREAM
+            context->setConfig(Poco::AutoPtr<Poco::Util::XMLConfiguration>(new Poco::Util::XMLConfiguration(config_text)));
             auto storage = openTestStorage(context);
-            emitTestEventPastTheGate(*storage);
+            ASSERT_TRUE(storage->poolForTest()->hasEventSink());
+            emitTestEvent(*storage);
             context->resetSharedContext();
-            emitTestEventPastTheGate(*storage);
+            emitTestEvent(*storage);
             std::_Exit(0);
         },
         ::testing::ExitedWithCode(0), "");

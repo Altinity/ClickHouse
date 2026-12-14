@@ -16,12 +16,18 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <functional>
 #include <sstream>
+#include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
+
+#include <unistd.h>
 
 using namespace DB::Cas;
 
@@ -141,6 +147,44 @@ template <typename Body>
     checks.finish();
 }
 
+enum class LogEnd : uint8_t
+{
+    /// Destroyed without `shutdown`, as when `SystemLogs` unwinds after its startup loop.
+    Destructor,
+    Shutdown,
+};
+
+/// Runs one real log object through `startup` and one end of its life, checking its process-wide queue.
+/// The queue never leaves `Closed`, so each call needs its own exit-test child.
+template <typename Log>
+void checkLogLifecycle(ChildChecks & checks, const std::string & section, LogEnd end)
+{
+    auto context = makeTestContext();
+    setServerConfig(context, "<" + section + "/>");
+    DB::SystemLogSettings settings;
+    settings.queue_settings = smallQueueSettings();
+    settings.queue_settings.table = section;
+    /// Long enough that the flush thread never wakes during the test.
+    settings.queue_settings.flush_interval_milliseconds = 7500;
+    settings.engine = "ENGINE = MergeTree ORDER BY (event_date, event_time)";
+    auto & log_queue = Log::logQueue();
+    using State = typename std::remove_reference_t<decltype(log_queue)>::State;
+    {
+        auto log = std::make_shared<Log>(context, settings);
+        checks.expect(log_queue.state() == State::Early, "a log that has not started does not consume");
+        log->startup();
+        checks.expect(log_queue.state() == State::Consuming, "a started log consumes");
+        if (end == LogEnd::Shutdown)
+        {
+            log->shutdown();
+            checks.expect(log_queue.state() == State::Closed, "`shutdown` closes the queue");
+        }
+    }
+    checks.expect(log_queue.state() == State::Closed, "the queue is closed once the log is gone");
+    checks.expect(!log_queue.gate(), "the gate is false once the queue is closed");
+    checks.expect(!log_queue.admit(), "no row is admitted once the queue is closed");
+}
+
 }
 
 /// State tests use their own instance, never the process-wide statics.
@@ -233,6 +277,8 @@ TEST(CASLogEarlyQueue, AdmitAcrossAStartTakesNoEarlySlot)
     });
 
     EXPECT_TRUE(log_queue.admit());
+    EXPECT_TRUE(started) << "the log started between the read of the state and the reservation";
+    EXPECT_EQ(log_queue.state(), LogQueue::State::Consuming);
     EXPECT_EQ(capture.count("reached the limit"), 0u) << capture.captured();
 }
 
@@ -322,6 +368,33 @@ TEST(CASLogEarlyQueue, QueueForLogNamesDifferingKeysAndKeepsTheQueue)
     EXPECT_EQ(capture.count("differ"), 1u) << capture.captured();
 }
 
+TEST(CASLogEarlyQueue, QueueForLogNamesEachDifferingKey)
+{
+    using Change = std::function<void(DB::SystemLogQueueSettings &)>;
+    const std::vector<std::pair<std::string, Change>> changes = {
+        {"database", [](auto & settings) { settings.database = "other"; }},
+        {"table", [](auto & settings) { settings.table = "other"; }},
+        {"flush_interval_milliseconds", [](auto & settings) { settings.flush_interval_milliseconds += 1; }},
+        {"max_size_rows", [](auto & settings) { settings.max_size_rows += 1; }},
+        {"reserved_size_rows", [](auto & settings) { settings.reserved_size_rows += 1; }},
+        {"buffer_size_rows_flush_threshold", [](auto & settings) { settings.buffer_size_rows_flush_threshold += 1; }},
+        {"flush_on_crash", [](auto & settings) { settings.notify_flush_on_crash = !settings.notify_flush_on_crash; }},
+        {"turn_off_logger", [](auto & settings) { settings.turn_off_logger = !settings.turn_off_logger; }},
+    };
+    for (const auto & [key, change] : changes)
+    {
+        LogQueue log_queue("cas_log", ProfileEvents::CASLogEarlyLimitReached);
+        DB::Cas::tests::ScopedLogCapture capture("CasSystemLogQueue", "warning");
+        log_queue.queueForLog(smallQueueSettings());
+        auto later = smallQueueSettings();
+        change(later);
+        log_queue.queueForLog(later);
+
+        EXPECT_EQ(capture.count("differ"), 1u) << key << ": " << capture.captured();
+        EXPECT_EQ(capture.count(key), 1u) << key << ": " << capture.captured();
+    }
+}
+
 /// Wiring tests touch the process-wide queues and set the shared context's config, so each runs in a
 /// fresh re-executed child ("threadsafe" style) that ends with `std::_Exit`.
 
@@ -348,21 +421,34 @@ TEST(CASLogEarlyQueueExitTest, UnwindAfterStartupBeforePublication)
     GTEST_FLAG_SET(death_test_style, "threadsafe");
     EXPECT_EXIT(runChild([](ChildChecks & checks)
     {
-        auto context = makeTestContext();
-        setServerConfig(context, "<cas_log/>");
-        DB::SystemLogSettings settings;
-        settings.queue_settings = smallQueueSettings();
-        settings.queue_settings.flush_interval_milliseconds = 7500;
-        settings.engine = "ENGINE = MergeTree ORDER BY (event_date, event_time)";
-        auto & log_queue = DB::ContentAddressedLog::logQueue();
-        {
-            auto log = std::make_shared<DB::ContentAddressedLog>(context, settings);
-            log->startup();
-            checks.expect(log_queue.state() == LogQueue::State::Consuming, "a started log consumes");
-            /// Destroyed without `shutdown`, as when `SystemLogs` unwinds after its startup loop.
-        }
-        checks.expect(log_queue.state() == LogQueue::State::Closed, "the destroyed log closes the queue");
-        checks.expect(!log_queue.gate(), "the gate is false after the log is gone");
+        checkLogLifecycle<DB::ContentAddressedLog>(checks, "cas_log", LogEnd::Destructor);
+    }), ::testing::ExitedWithCode(0), "");
+}
+
+TEST(CASLogEarlyQueueExitTest, ShutdownClosesTheQueue)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(runChild([](ChildChecks & checks)
+    {
+        checkLogLifecycle<DB::ContentAddressedLog>(checks, "cas_log", LogEnd::Shutdown);
+    }), ::testing::ExitedWithCode(0), "");
+}
+
+TEST(CASLogEarlyQueueExitTest, GcLogUnwindAfterStartupBeforePublication)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(runChild([](ChildChecks & checks)
+    {
+        checkLogLifecycle<DB::ContentAddressedGarbageCollectionLog>(checks, "cas_gc_log", LogEnd::Destructor);
+    }), ::testing::ExitedWithCode(0), "");
+}
+
+TEST(CASLogEarlyQueueExitTest, GcLogShutdownClosesTheQueue)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(runChild([](ChildChecks & checks)
+    {
+        checkLogLifecycle<DB::ContentAddressedGarbageCollectionLog>(checks, "cas_gc_log", LogEnd::Shutdown);
     }), ::testing::ExitedWithCode(0), "");
 }
 
@@ -421,8 +507,9 @@ TEST(CASLogEarlyQueueExitTest, GcRoundQueuedBeforeLogs)
     {
         auto context = makeTestContext();
         setServerConfig(context, "<cas_gc_log><flush_interval_milliseconds>100</flush_interval_milliseconds></cas_gc_log>");
-        auto storage = openStorage(context, /*gc_enabled=*/true, /*startup=*/false);
+        /// Declared before the storage, so it outlives any round the storage still runs.
         std::atomic<size_t> hook_rows{0};
+        auto storage = openStorage(context, /*gc_enabled=*/true, /*startup=*/false);
         storage->setGcRoundRowHookForTest([&](const GcRoundLogRecord &)
         {
             hook_rows.fetch_add(1);
