@@ -49,7 +49,7 @@ public:
     void initEarlyOnce(const Context & context) noexcept;
 
     /// For the log constructor: the existing queue, or a new one with `settings`. Warns naming each key whose
-    /// early value differs; the early values stay in force, because queue settings are fixed at construction.
+    /// early value differs; the queue keeps its early values, because queue settings are fixed at construction.
     std::shared_ptr<Queue> queueForLog(const SystemLogQueueSettings & settings);
 
     /// From the log's `startup`, after its flush thread exists. A `Closed` state stays `Closed`.

@@ -88,6 +88,7 @@ class CasEventSink
 {
 public:
     using Deliver = std::function<void(CasEvent)>;
+    /// Emitters test it from `noexcept` functions and under ledger locks, so it must not throw or take a CAS lock.
     using Enabled = std::function<bool()>;
 
     CasEventSink() = default;

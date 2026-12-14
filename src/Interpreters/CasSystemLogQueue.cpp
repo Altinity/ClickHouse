@@ -178,7 +178,7 @@ std::shared_ptr<typename CasSystemLogQueue<Element>::Queue> CasSystemLogQueue<El
     if (!differing.empty())
         LOG_WARNING(
             queueLogger(),
-            "Settings of `{}` differ from those read at the first CAS mount: {}. The first values stay in force until restart",
+            "Settings of `{}` differ from those read at the first CAS mount: {}. The queue keeps the first values until restart",
             prefix,
             fmt::join(differing, ", "));
     return result;

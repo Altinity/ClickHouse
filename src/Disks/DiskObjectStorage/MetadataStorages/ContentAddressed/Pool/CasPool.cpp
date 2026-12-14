@@ -818,8 +818,8 @@ void Pool::mountWritable(PoolPtr & store, UInt128 our_uuid, MountClaimPolicy pol
     /// Mount-slot writer audit (the "foreign writer" instrument): route every mount-slot
     /// write/conflict event through the Pool's own sink. The factory installs the configured sink
     /// before this mount protocol starts, including before either runtime worker can emit.
-    /// The sink is empty while no event can be delivered. It outlives nothing it needs: the
-    /// runtime-owned renewer and workers are stopped before `Pool` destruction reaches the event dispatcher.
+    /// The sink is falsy while no event can be delivered. It points at the `Pool`: the runtime-owned
+    /// renewer and workers that use it stop before `Pool` destruction reaches the event dispatcher.
     const CasEventSink emit_mount_event = store->mountEventSink();
 
     Pool * raw = store.get();

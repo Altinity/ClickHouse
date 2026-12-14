@@ -30,9 +30,7 @@ namespace DB::Cas
 class EventDispatcher
 {
 public:
-    /// The sink type is `CasEventSink` (`std::function<void(CasEvent)>`) unchanged: every existing
-    /// sink stays valid as-is, and the by-value event preserves the move-the-`detail`-map-into-the-sink
-    /// idiom (`CasEvent.h`) rather than forcing a copy at a `const &` boundary.
+    /// The sink takes the event by value, so the `detail` map moves into it instead of being copied.
     using Sink = CasEventSink;
 
     /// Installs the delivery sink. Pre-traffic only, matching the contract of the setter it replaces
@@ -40,8 +38,8 @@ public:
     /// null sink disables delivery.
     void setSink(Sink sink_);
 
-    /// Whether a delivery sink is installed (not whether its destination is enabled right now). Lock-free: `sink` is set pre-traffic and never swapped
-    /// concurrently with `emit`, so the query-frequency disabled hot path pays no mutex.
+    /// Whether a delivery sink is installed, not whether its destination is enabled now. Lock-free: `sink` is
+    /// set pre-traffic and never swapped concurrently with `emit`, so the disabled hot path pays no mutex.
     bool hasSink() const noexcept { return has_sink.load(std::memory_order_acquire); }
 
     /// Delivers `event`, serialized across threads and safe to call reentrantly from within the sink.

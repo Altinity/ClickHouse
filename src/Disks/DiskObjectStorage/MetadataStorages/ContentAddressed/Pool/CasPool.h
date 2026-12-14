@@ -922,7 +922,7 @@ public:
     /// their owning Pool. `reason`/`detail` on the event carry the decision's full rationale.
     /// Intended only for pre-open wiring or tests with no active mount thread; later installation races emitters.
     /// Every component that emits (this `Pool`, the ref ledger, the manifest reader, the mount
-    /// renewer) holds a reference to `event_sink_`, so routing that ONE `std::function` through the
+    /// renewer) holds a reference to `event_sink_`, so routing that one sink through the
     /// single `event_dispatcher_` funnels every emitter into serialized, reentrancy-safe delivery.
     /// The forwarder is installed only when a real sink is present so
     /// `hasEventSink`/`event_sink_` stays a truthful "delivery enabled" predicate and the disabled hot

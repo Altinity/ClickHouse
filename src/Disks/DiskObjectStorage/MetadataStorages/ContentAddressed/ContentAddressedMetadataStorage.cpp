@@ -495,7 +495,7 @@ Cas::GcRoundLogger ContentAddressedMetadataStorage::makeGcRoundLogger() const
     /// The configured disk name (threaded from the metadata-storage factory); falls back to
     /// storage_path_prefix for callers that don't supply one (e.g. unit tests).
     const String disk = disk_name;
-    /// The record exists anyway, so every record goes through `admit` and a refusal at the early cap is counted.
+    /// The record exists anyway, so there is no gate; `admit` alone decides whether it becomes a row.
     return [disk, hook](const Cas::GcRoundLogRecord & r)
     {
         if (hook)
