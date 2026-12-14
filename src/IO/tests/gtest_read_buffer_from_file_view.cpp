@@ -334,9 +334,8 @@ protected:
 
     std::unique_ptr<FakeInnerBuffer> makeInner()
     {
-        auto buffer = std::make_unique<FakeInnerBuffer>(archive, chunk, GetParam());
-        inner = buffer.get();
-        return buffer;
+        inner = new FakeInnerBuffer(archive, chunk, GetParam());
+        return std::unique_ptr<FakeInnerBuffer>(inner);
     }
 };
 
