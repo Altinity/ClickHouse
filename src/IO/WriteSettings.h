@@ -63,8 +63,8 @@ struct WriteSettings
 
     /// The caller handles a failed condition of this write. `WriteBufferFromS3` still throws, but these answers
     /// count in neither `system.errors` (`S3_ERROR`) nor `WriteBufferFromS3RequestsErrors`:
-    /// - `PreconditionFailed`;
-    /// - `NoSuchKey` to an `If-Match` write.
+    /// - a 412 `PreconditionFailed`;
+    /// - a 404 `NoSuchKey` to an `If-Match` write.
     /// Every other answer still counts there, including a 412 whose body names no `PreconditionFailed`, a `NoSuchKey`
     /// to an `If-None-Match` write, and any answer to a write without this flag.
     /// `S3WriteRequestsErrors` and `DiskS3WriteRequestsErrors` do not depend on this flag.
