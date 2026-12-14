@@ -4874,7 +4874,14 @@ def run_tests_array(
         stop_exit_code,
     ) = all_tests_with_params
 
-    os.environ["LLVM_PROFILE_FILE"] = f"clickhouse-client-proc{process_index}-%2m.profraw"
+    if args.collect_per_test_coverage:
+        # Per-test coverage discards client profiles. A pool file merged at exit is
+        # poisoned by a client killed mid-write, and every later client merging it crashes.
+        os.environ["LLVM_PROFILE_FILE"] = os.devnull
+    else:
+        os.environ["LLVM_PROFILE_FILE"] = (
+            f"clickhouse-client-proc{process_index}-%2m.profraw"
+        )
 
     OP_SQUARE_BRACKET = colored("[", args, attrs=["bold"])
     CL_SQUARE_BRACKET = colored("]", args, attrs=["bold"])
