@@ -6,6 +6,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasInMemoryBackend.h>
 #include <Disks/tests/cas_test_helpers.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/ContentAddressedLog.h>
 
 #include <Poco/AutoPtr.h>
 #include <Poco/Util/XMLConfiguration.h>
@@ -158,10 +159,17 @@ TEST(CASShutdownExitTest, EmitAfterResetSharedContextExitsCleanly)
             context->setConfig(Poco::AutoPtr<Poco::Util::XMLConfiguration>(new Poco::Util::XMLConfiguration(config_text)));
             auto storage = openTestStorage(context);
             ASSERT_TRUE(storage->poolForTest()->hasEventSink());
+            const auto queue = DB::ContentAddressedLog::logQueue().queue();
+            if (!queue)
+                std::_Exit(2);
+            const auto before_reset = queue->getLastLogIndex();
             emitTestEvent(*storage);
+            const auto after_first = queue->getLastLogIndex();
             context->resetSharedContext();
             emitTestEvent(*storage);
-            std::_Exit(0);
+            const auto after_second = queue->getLastLogIndex();
+            /// Each emit must reach the log's queue, on both sides of the reset.
+            std::_Exit(after_first == before_reset + 1 && after_second == after_first + 1 ? 0 : 1);
         },
         ::testing::ExitedWithCode(0), "");
 }

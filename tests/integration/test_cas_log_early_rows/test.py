@@ -55,6 +55,21 @@ def _log_created_times(node):
     return sorted(times)
 
 
+def _count_in_log(node, pattern):
+    """Number of server-log lines containing `pattern`, over every rotated file. Fails if the search itself fails."""
+    # `grep_in_log` ends in `|| true`, so an empty result there cannot tell "no match" from a failed search.
+    # `zgrep` exits 1 for no match and 2 for an error.
+    out = node.exec_in_container(
+        [
+            "bash",
+            "-c",
+            f'out=$(zgrep -a -c -h "{pattern}" /var/log/clickhouse-server/clickhouse-server.log*); '
+            'rc=$?; [ "$rc" -le 1 ] || exit "$rc"; echo "$out"',
+        ]
+    )
+    return sum(int(line) for line in out.split())
+
+
 def _build_starts(node, epoch, table_uuid):
     """`build_start` rows of one table in one epoch as {build id: event time}, after one flush."""
     # `token` holds the build id; `ref_name` is `<namespace>/<ref>`.
@@ -141,11 +156,9 @@ def test_mount_rows_emitted_before_system_logs_are_kept(start_cluster):
     assert len(second["log_created"]) == 2, observations
     assert first["claims"][0] <= first["adoptions"][0] < second["log_created"][0], observations
     assert second["claims"][0] <= second["adoptions"][0] < second["log_created"][1], observations
-    # Each claim precedes the creation of `system.cas_log` in its boot, so it went through the early queue.
-    assert first["claims"][0] < second["log_created"][0], observations
-    assert second["claims"][0] < second["log_created"][1], observations
     assert first["insert_build_start"] is not None and first["claims"][0] < first["insert_build_start"], observations
     assert second["insert_build_start"] is not None and second["claims"][0] < second["insert_build_start"], observations
 
-    # `contains_in_log` reads only the active file, which a restart may have rotated away from the first boot.
-    assert node.grep_in_log("differ from those read at the first CAS mount").strip() == "", observations
+    # The positive control proves the search finds lines in the rotated files; the negative then means no match.
+    assert _count_in_log(node, LOG_CREATED) >= 2, observations
+    assert _count_in_log(node, "differ from those read at the first CAS mount") == 0, observations

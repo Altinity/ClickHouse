@@ -164,13 +164,25 @@ void checkLogLifecycle(ChildChecks & checks, const std::string & section, LogEnd
     DB::SystemLogSettings settings;
     settings.queue_settings = smallQueueSettings();
     settings.queue_settings.table = section;
-    /// Long enough that the flush thread never wakes during the test.
+    /// Long enough that the flush thread does no work during the test.
     settings.queue_settings.flush_interval_milliseconds = 7500;
     settings.engine = "ENGINE = MergeTree ORDER BY (event_date, event_time)";
     auto & log_queue = Log::logQueue();
     using State = typename std::remove_reference_t<decltype(log_queue)>::State;
+    log_queue.initEarlyOnce(*context);
+    const auto early_queue = log_queue.queue();
+    checks.expect(early_queue != nullptr, "the section installs the early queue");
+    checks.expect(log_queue.admit(), "the early queue admits a row");
+    if (early_queue)
+        early_queue->add([](auto &) {});
+    const auto early_index = early_queue ? early_queue->getLastLogIndex() : 0;
+    checks.expect(early_index > 0, "the early row moved the queue index");
+    /// Taken here so that the log's final flush has nothing to write; the index survives the pop.
+    checks.expect(drain(log_queue).size() == 1, "the early row is in the queue");
     {
         auto log = std::make_shared<Log>(context, settings);
+        checks.expect(log->getLastLogIndex() == early_index, "the log shares the early queue and sees the early row");
+        checks.expect(log_queue.queue() == early_queue, "the log did not replace the early queue");
         checks.expect(log_queue.state() == State::Early, "a log that has not started does not consume");
         log->startup();
         checks.expect(log_queue.state() == State::Consuming, "a started log consumes");
@@ -472,11 +484,12 @@ TEST(CASLogEarlyQueueExitTest, SerialOverflowThroughTheRealGate)
                 event.reason = "test event";
             });
 
+        /// Read before any probe: the gate itself can report the limit.
+        const auto reported = counterValue(ProfileEvents::CASLogEarlyLimitReached) - before;
         const auto rows = drain(DB::ContentAddressedLog::logQueue());
         checks.expect(rows.size() == early_cap, "the cap holds the queue at 256 rows, got " + std::to_string(rows.size()));
         checks.expect(!pool->hasEventSink(), "the gate is false once the cap is spent");
         checks.expect(capture.count("reached the limit") == 1, "one saturation warning, got:\n" + capture.captured());
-        const auto reported = counterValue(ProfileEvents::CASLogEarlyLimitReached) - before;
         checks.expect(reported == 1, "the limit is reported once, got " + std::to_string(reported));
     }), ::testing::ExitedWithCode(0), "");
 }
@@ -509,7 +522,8 @@ TEST(CASLogEarlyQueueExitTest, GcRoundQueuedBeforeLogs)
         setServerConfig(context, "<cas_gc_log><flush_interval_milliseconds>100</flush_interval_milliseconds></cas_gc_log>");
         /// Declared before the storage, so it outlives any round the storage still runs.
         std::atomic<size_t> hook_rows{0};
-        auto storage = openStorage(context, /*gc_enabled=*/true, /*startup=*/false);
+        /// With `gc_enabled` false no scheduler thread exists; the manual round creates its scheduler on demand.
+        auto storage = openStorage(context, /*gc_enabled=*/false, /*startup=*/false);
         storage->setGcRoundRowHookForTest([&](const GcRoundLogRecord &)
         {
             hook_rows.fetch_add(1);
@@ -628,5 +642,82 @@ TEST(CASLogEarlyQueueExitTest, MountAfterTheLogQueueAllocatesNoSecondReserve)
 
         checks.expect(log_queue.queue() == first, "the queue of the log stays");
         checks.expect(capture.captured().empty(), "no error, got:\n" + capture.captured());
+    }), ::testing::ExitedWithCode(0), "");
+}
+
+TEST(CASLogEarlyQueueExitTest, FirstUseOnAResetContextInstallsNothing)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(runChild([](ChildChecks & checks)
+    {
+        auto context = makeTestContext();
+        setServerConfig(context, "<cas_log/><cas_gc_log/>");
+        context->resetSharedContext();
+
+        DB::ContentAddressedLog::logQueue().initEarlyOnce(*context);
+        DB::ContentAddressedGarbageCollectionLog::logQueue().initEarlyOnce(*context);
+
+        checks.expect(DB::ContentAddressedLog::logQueue().queue() == nullptr, "no `cas_log` queue without a config");
+        checks.expect(DB::ContentAddressedGarbageCollectionLog::logQueue().queue() == nullptr, "no `cas_gc_log` queue without a config");
+    }), ::testing::ExitedWithCode(0), "");
+}
+
+namespace
+{
+
+/// The section is present at the first use and absent when the system logs are published, so the log never
+/// starts. The early queue keeps admitting up to its limit, and the limit is reported once.
+template <typename Log>
+void checkPublishedWithoutTheLog(
+    ChildChecks & checks, const std::string & section, ProfileEvents::Event event, const std::function<bool(const DB::ContextPtr &)> & log_exists)
+{
+    auto context = makeTestContext();
+    setServerConfig(context, "<" + section + "><flush_interval_milliseconds>100</flush_interval_milliseconds></" + section + ">");
+    auto & log_queue = Log::logQueue();
+    log_queue.initEarlyOnce(*context);
+    const auto early_queue = log_queue.queue();
+    checks.expect(early_queue != nullptr, "the section installs the early queue");
+
+    setServerConfig(context, "");
+    context->initializeSystemLogs();
+    checks.expect(!log_exists(context), "the published set has no such log");
+
+    const auto before = counterValue(event);
+    size_t admitted = 0;
+    for (size_t i = 0; i + 1 < early_cap; ++i)
+        admitted += log_queue.admit();
+    checks.expect(admitted + 1 == early_cap, "admission continues after publication, got " + std::to_string(admitted));
+    checks.expect(counterValue(event) == before, "the event is 0 below the limit");
+    checks.expect(log_queue.queue() == early_queue, "the same queue keeps admitting");
+
+    checks.expect(log_queue.admit(), "the last slot is admitted");
+    checks.expect(counterValue(event) == before, "the event is 0 until the limit refuses a row");
+    checks.expect(!log_queue.admit(), "the next row is refused");
+    checks.expect(counterValue(event) - before == 1, "the first refusal sets the event");
+    checks.expect(!log_queue.admit(), "later rows are refused");
+    checks.expect(counterValue(event) - before == 1, "later refusals do not add to the event");
+}
+
+}
+
+TEST(CASLogEarlyQueueExitTest, CasLogPublishedWithoutTheLogKeepsAdmittingToTheLimit)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(runChild([](ChildChecks & checks)
+    {
+        checkPublishedWithoutTheLog<DB::ContentAddressedLog>(
+            checks, "cas_log", ProfileEvents::CASLogEarlyLimitReached,
+            [](const DB::ContextPtr & context) { return context->getContentAddressedLog() != nullptr; });
+    }), ::testing::ExitedWithCode(0), "");
+}
+
+TEST(CASLogEarlyQueueExitTest, CasGcLogPublishedWithoutTheLogKeepsAdmittingToTheLimit)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(runChild([](ChildChecks & checks)
+    {
+        checkPublishedWithoutTheLog<DB::ContentAddressedGarbageCollectionLog>(
+            checks, "cas_gc_log", ProfileEvents::CASGCLogEarlyLimitReached,
+            [](const DB::ContextPtr & context) { return context->getContentAddressedGarbageCollectionLog() != nullptr; });
     }), ::testing::ExitedWithCode(0), "");
 }
