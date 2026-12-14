@@ -21,9 +21,9 @@ specified (it is enabled by default in the shipped `config.xml`).
 
 A disk mounts before the server creates its system logs. The rows emitted before that, such as `mount_claim`,
 are kept and written once the log starts. At most 256 such rows are kept, for all disks together; later rows are
-not written. The event `CASLogEarlyLimitReached` becomes 1 when the limit refuses a row. Zero means the limit
-refused no row. The usual losses of a system log, a full queue or a failed flush, still apply and are not in this
-event.
+not kept. If the log never starts, the kept rows are never written. The event `CASLogEarlyLimitReached` becomes 1
+when the limit refuses a row, so the value 1 means at least one row is missing. The value 0 is not a delivery
+guarantee: rows kept by a log that never starts, and rows lost to a full queue or a failed flush, are not counted.
 
 ## Columns {#columns}
 
