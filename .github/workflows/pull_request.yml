@@ -12,7 +12,6 @@ on:
         default: false
   pull_request:
     branches: ['master', 'releases/*', 'antalya-*', 'stable-*', 'fips-*']
-    types: [opened, synchronize, reopened, ready_for_review]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
