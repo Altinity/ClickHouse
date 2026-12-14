@@ -340,6 +340,15 @@ struct Reader
         bool use_column_index = false;
         bool need_null_map = false;
 
+        /// This column chunk provably holds a single repeated value in every row (see
+        /// detectConstantColumn). When set, we skip prefetching and decoding the data pages and
+        /// materialize `constant_value` directly instead.
+        bool is_constant = false;
+        Field constant_value;
+        bool is_all_null = false;
+        /// Whether ParquetConstantColumnChunks was already incremented for this chunk.
+        bool constant_event_reported = false;
+
         /// Prefetches.
         /// TODO [parquet]: Check that all handles and tokens are reset after correct stages.
         PrefetchHandle bloom_filter_header_prefetch;
@@ -401,6 +410,10 @@ struct Reader
     {
         /// Primitive column.
         MutableColumnPtr column;
+
+        bool is_constant = false;
+        Field constant_value;
+        bool is_all_null = false;
 
         MutableColumnPtr null_map;
 
@@ -618,6 +631,12 @@ struct Reader
     double estimateColumnMemoryBytesPerRow(const ColumnChunk & column, const RowGroup & row_group, const PrimitiveColumnInfo & column_info) const;
 
     void decodePrimitiveColumn(ColumnChunk & column, const PrimitiveColumnInfo & column_info, ColumnSubchunk & subchunk, const RowGroup & row_group, RowSubgroup & row_subgroup, MemoryUsageDiff & diff);
+
+    /// If the column chunk provably holds one repeated value in every row (min_value == max_value
+    /// with no nulls, or all-null with null_count == num_values), sets column.is_constant and
+    /// column.constant_value.
+    void detectConstantColumn(ColumnChunk & column, const PrimitiveColumnInfo & column_info, const RowGroup & row_group) const;
+    bool constColumnMaterializationEligible(const PrimitiveColumnInfo & column_info) const;
 
     /// Returns mutable column because some of the recursive calls require it,
     /// e.g. ColumnArray::create does assumeMutable() on the nested columns.
