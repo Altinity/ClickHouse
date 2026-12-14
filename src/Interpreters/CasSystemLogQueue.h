@@ -23,7 +23,7 @@ namespace DB
 ///
 /// A disk mounts before `Context::initializeSystemLogs`, so its rows wait in this queue until the log's flush
 /// thread drains it. A process may never create the log (`clickhouse-disks`), so until the log consumes, at most
-/// `max_rows_before_consuming` rows are admitted; rows refused at that limit are counted in `dropped_event`.
+/// `max_rows_before_consuming` rows are admitted. The first refusal at that limit raises `limit_reached_event` to 1.
 template <typename Element>
 class CasSystemLogQueue
 {
@@ -42,7 +42,7 @@ public:
     static constexpr size_t max_rows_before_consuming = 256;
 
     /// Allocates nothing, so the first use from a disk mount cannot fail. `prefix_` must be a literal.
-    CasSystemLogQueue(const char * prefix_, ProfileEvents::Event dropped_event_) noexcept;
+    CasSystemLogQueue(const char * prefix_, ProfileEvents::Event limit_reached_event_) noexcept;
 
     /// First call only: creates the queue when config section `prefix` exists and the system logs are not yet
     /// published. A failed read logs one error and leaves no queue; the decision is not retried.
@@ -58,12 +58,11 @@ public:
     void markClosed() noexcept;
 
     /// Whether a producer should build a row at all: false in `Closed`, and in `Early` without a queue or at the
-    /// limit. Reads only atomics, so it takes no lock. The first refusal at the limit is counted, so a producer
-    /// that stops building rows still leaves the counter non-zero.
+    /// limit. Reads only atomics, so it takes no lock.
     bool gate() const noexcept;
 
-    /// Whether one more row may be added. In `Early` it reserves one of the limited slots and counts a refusal at
-    /// the limit. It refuses without counting a missing queue and `Closed`.
+    /// Whether one more row may be added. In `Early` it reserves one of the limited slots. It refuses a missing
+    /// queue, `Closed`, and `Early` at the limit.
     bool admit() noexcept;
 
     std::shared_ptr<Queue> queue() const;
@@ -104,11 +103,13 @@ private:
     /// Creates the queue unless one exists. Holds `mutex` while allocating, so two full reserves never coexist.
     void installQueue(const SystemLogQueueSettings & settings);
     void runEarlyPathHook() const noexcept;
+    /// Increments `limit_reached_event` on the first refusal at the limit only.
+    void reportLimitReached() const noexcept;
     void logFailedRead() const noexcept;
     void warnLimitReached() const noexcept;
 
     const char * const prefix;
-    const ProfileEvents::Event dropped_event;
+    const ProfileEvents::Event limit_reached_event;
 
     std::once_flag init_flag;
 

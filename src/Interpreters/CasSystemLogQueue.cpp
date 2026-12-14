@@ -31,9 +31,9 @@ LoggerPtr queueLogger()
 }
 
 template <typename Element>
-CasSystemLogQueue<Element>::CasSystemLogQueue(const char * prefix_, ProfileEvents::Event dropped_event_) noexcept
+CasSystemLogQueue<Element>::CasSystemLogQueue(const char * prefix_, ProfileEvents::Event limit_reached_event_) noexcept
     : prefix(prefix_)
-    , dropped_event(dropped_event_)
+    , limit_reached_event(limit_reached_event_)
 {
 }
 
@@ -213,6 +213,13 @@ void CasSystemLogQueue<Element>::runEarlyPathHook() const noexcept
 }
 
 template <typename Element>
+void CasSystemLogQueue<Element>::reportLimitReached() const noexcept
+{
+    if (!limit_reported.exchange(true, std::memory_order_acq_rel))
+        ProfileEvents::increment(limit_reached_event);
+}
+
+template <typename Element>
 void CasSystemLogQueue<Element>::warnLimitReached() const noexcept
 {
     try
@@ -238,9 +245,8 @@ bool CasSystemLogQueue<Element>::gate() const noexcept
         return false;
     if (reservedOf(word) < max_rows_before_consuming)
         return true;
-    /// Producers stop building rows here, so `admit` never sees them; count the loss once.
-    if (!limit_reported.exchange(true, std::memory_order_acq_rel))
-        ProfileEvents::increment(dropped_event);
+    /// Producers stop building rows here, so `admit` never sees them.
+    reportLimitReached();
     return false;
 }
 
@@ -267,7 +273,7 @@ bool CasSystemLogQueue<Element>::admit() noexcept
                 word = now;
                 continue;
             }
-            ProfileEvents::increment(dropped_event);
+            reportLimitReached();
             return false;
         }
 

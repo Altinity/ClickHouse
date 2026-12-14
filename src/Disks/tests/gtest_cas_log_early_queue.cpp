@@ -33,8 +33,8 @@ extern const ContentAddressedSettingsUInt64 gc_interval_sec;
 
 namespace ProfileEvents
 {
-extern const Event CASLogRowsDroppedLogNotReady;
-extern const Event CASGcLogRowsDroppedLogNotReady;
+extern const Event CASLogEarlyLimitReached;
+extern const Event CASGCLogEarlyLimitReached;
 }
 
 namespace
@@ -147,13 +147,13 @@ template <typename Body>
 
 TEST(CASLogEarlyQueue, MissingQueueRefusesWithoutCounting)
 {
-    GcLogQueue log_queue("cas_gc_log", ProfileEvents::CASGcLogRowsDroppedLogNotReady);
-    const auto before = counterValue(ProfileEvents::CASGcLogRowsDroppedLogNotReady);
+    GcLogQueue log_queue("cas_gc_log", ProfileEvents::CASGCLogEarlyLimitReached);
+    const auto before = counterValue(ProfileEvents::CASGCLogEarlyLimitReached);
 
     EXPECT_FALSE(log_queue.admit());
     EXPECT_EQ(log_queue.queue(), nullptr);
     EXPECT_FALSE(log_queue.gate());
-    EXPECT_EQ(counterValue(ProfileEvents::CASGcLogRowsDroppedLogNotReady) - before, 0u);
+    EXPECT_EQ(counterValue(ProfileEvents::CASGCLogEarlyLimitReached) - before, 0u);
 
     /// The refusals reserved nothing: every slot is still free once the queue exists.
     log_queue.queueForLog(smallQueueSettings());
@@ -163,9 +163,9 @@ TEST(CASLogEarlyQueue, MissingQueueRefusesWithoutCounting)
 
 TEST(CASLogEarlyQueue, ConcurrentAdmitsTakeExactlyTheCap)
 {
-    GcLogQueue log_queue("cas_gc_log", ProfileEvents::CASGcLogRowsDroppedLogNotReady);
+    GcLogQueue log_queue("cas_gc_log", ProfileEvents::CASGCLogEarlyLimitReached);
     log_queue.queueForLog(smallQueueSettings());
-    const auto before = counterValue(ProfileEvents::CASGcLogRowsDroppedLogNotReady);
+    const auto before = counterValue(ProfileEvents::CASGCLogEarlyLimitReached);
 
     constexpr size_t threads = 16;
     constexpr size_t calls_per_thread = 32;
@@ -182,43 +182,45 @@ TEST(CASLogEarlyQueue, ConcurrentAdmitsTakeExactlyTheCap)
         worker.join();
 
     EXPECT_EQ(admitted.load(), early_cap);
-    EXPECT_EQ(counterValue(ProfileEvents::CASGcLogRowsDroppedLogNotReady) - before, threads * calls_per_thread - early_cap);
+    /// Every refusal past the cap reports the same fact, so the event moves once.
+    EXPECT_EQ(counterValue(ProfileEvents::CASGCLogEarlyLimitReached) - before, 1u);
     EXPECT_EQ(log_queue.state(), GcLogQueue::State::Early);
 }
 
 TEST(CASLogEarlyQueue, NeverStartedLogKeepsTheCap)
 {
-    LogQueue log_queue("cas_log", ProfileEvents::CASLogRowsDroppedLogNotReady);
+    LogQueue log_queue("cas_log", ProfileEvents::CASLogEarlyLimitReached);
     /// A log constructed on the queue but never started.
     const auto first = log_queue.queueForLog(smallQueueSettings());
     log_queue.queueForLog(smallQueueSettings());
     for (size_t i = 0; i < early_cap; ++i)
         ASSERT_TRUE(log_queue.admit()) << i;
-    const auto before = counterValue(ProfileEvents::CASLogRowsDroppedLogNotReady);
+    const auto before = counterValue(ProfileEvents::CASLogEarlyLimitReached);
 
     EXPECT_FALSE(log_queue.admit());
-    EXPECT_EQ(counterValue(ProfileEvents::CASLogRowsDroppedLogNotReady) - before, 1u);
+    EXPECT_EQ(counterValue(ProfileEvents::CASLogEarlyLimitReached) - before, 1u);
     EXPECT_EQ(log_queue.queue(), first);
 }
 
 TEST(CASLogEarlyQueue, GateCountsItsFirstRefusalAtTheLimitOnce)
 {
-    LogQueue log_queue("cas_log", ProfileEvents::CASLogRowsDroppedLogNotReady);
+    LogQueue log_queue("cas_log", ProfileEvents::CASLogEarlyLimitReached);
     log_queue.queueForLog(smallQueueSettings());
     for (size_t i = 0; i < early_cap; ++i)
         ASSERT_TRUE(log_queue.admit()) << i;
-    const auto before = counterValue(ProfileEvents::CASLogRowsDroppedLogNotReady);
+    const auto before = counterValue(ProfileEvents::CASLogEarlyLimitReached);
 
     for (size_t i = 0; i < 3; ++i)
         EXPECT_FALSE(log_queue.gate());
+    EXPECT_FALSE(log_queue.admit());
 
-    EXPECT_EQ(counterValue(ProfileEvents::CASLogRowsDroppedLogNotReady) - before, 1u);
+    EXPECT_EQ(counterValue(ProfileEvents::CASLogEarlyLimitReached) - before, 1u);
 }
 
 /// A producer that read `Early` is paused while the log starts, or closes, before it reserves a slot.
 TEST(CASLogEarlyQueue, AdmitAcrossAStartTakesNoEarlySlot)
 {
-    LogQueue log_queue("cas_log", ProfileEvents::CASLogRowsDroppedLogNotReady);
+    LogQueue log_queue("cas_log", ProfileEvents::CASLogEarlyLimitReached);
     log_queue.queueForLog(smallQueueSettings());
     for (size_t i = 0; i + 1 < early_cap; ++i)
         ASSERT_TRUE(log_queue.admit()) << i;
@@ -236,7 +238,7 @@ TEST(CASLogEarlyQueue, AdmitAcrossAStartTakesNoEarlySlot)
 
 TEST(CASLogEarlyQueue, AdmitAcrossACloseIsRefusedWithoutCounting)
 {
-    LogQueue log_queue("cas_log", ProfileEvents::CASLogRowsDroppedLogNotReady);
+    LogQueue log_queue("cas_log", ProfileEvents::CASLogEarlyLimitReached);
     log_queue.queueForLog(smallQueueSettings());
     for (size_t i = 0; i + 1 < early_cap; ++i)
         ASSERT_TRUE(log_queue.admit()) << i;
@@ -245,20 +247,20 @@ TEST(CASLogEarlyQueue, AdmitAcrossACloseIsRefusedWithoutCounting)
     {
         log_queue.markClosed();
     });
-    const auto before = counterValue(ProfileEvents::CASLogRowsDroppedLogNotReady);
+    const auto before = counterValue(ProfileEvents::CASLogEarlyLimitReached);
 
     EXPECT_FALSE(log_queue.admit());
     EXPECT_EQ(capture.count("reached the limit"), 0u) << capture.captured();
-    EXPECT_EQ(counterValue(ProfileEvents::CASLogRowsDroppedLogNotReady) - before, 0u);
+    EXPECT_EQ(counterValue(ProfileEvents::CASLogEarlyLimitReached) - before, 0u);
 }
 
 TEST(CASLogEarlyQueue, ConsumingLiftsTheCap)
 {
-    LogQueue log_queue("cas_log", ProfileEvents::CASLogRowsDroppedLogNotReady);
+    LogQueue log_queue("cas_log", ProfileEvents::CASLogEarlyLimitReached);
     log_queue.queueForLog(smallQueueSettings());
     for (size_t i = 0; i < early_cap; ++i)
         ASSERT_TRUE(log_queue.admit()) << i;
-    const auto before = counterValue(ProfileEvents::CASLogRowsDroppedLogNotReady);
+    const auto before = counterValue(ProfileEvents::CASLogEarlyLimitReached);
 
     log_queue.markConsuming();
 
@@ -266,15 +268,15 @@ TEST(CASLogEarlyQueue, ConsumingLiftsTheCap)
     EXPECT_TRUE(log_queue.gate());
     for (size_t i = 0; i < early_cap; ++i)
         ASSERT_TRUE(log_queue.admit()) << i;
-    EXPECT_EQ(counterValue(ProfileEvents::CASLogRowsDroppedLogNotReady) - before, 0u);
+    EXPECT_EQ(counterValue(ProfileEvents::CASLogEarlyLimitReached) - before, 0u);
 }
 
 TEST(CASLogEarlyQueue, ClosedRefusesWithoutCountingAndStaysClosed)
 {
-    LogQueue log_queue("cas_log", ProfileEvents::CASLogRowsDroppedLogNotReady);
+    LogQueue log_queue("cas_log", ProfileEvents::CASLogEarlyLimitReached);
     log_queue.queueForLog(smallQueueSettings());
     log_queue.markConsuming();
-    const auto before = counterValue(ProfileEvents::CASLogRowsDroppedLogNotReady);
+    const auto before = counterValue(ProfileEvents::CASLogEarlyLimitReached);
 
     log_queue.markClosed();
     log_queue.markClosed();
@@ -283,12 +285,12 @@ TEST(CASLogEarlyQueue, ClosedRefusesWithoutCountingAndStaysClosed)
     EXPECT_EQ(log_queue.state(), LogQueue::State::Closed);
     EXPECT_FALSE(log_queue.gate());
     EXPECT_FALSE(log_queue.admit());
-    EXPECT_EQ(counterValue(ProfileEvents::CASLogRowsDroppedLogNotReady) - before, 0u);
+    EXPECT_EQ(counterValue(ProfileEvents::CASLogEarlyLimitReached) - before, 0u);
 }
 
 TEST(CASLogEarlyQueue, EarlyGateOpensWithAQueueAndCapacity)
 {
-    LogQueue log_queue("cas_log", ProfileEvents::CASLogRowsDroppedLogNotReady);
+    LogQueue log_queue("cas_log", ProfileEvents::CASLogEarlyLimitReached);
     ASSERT_FALSE(log_queue.gate());
 
     log_queue.queueForLog(smallQueueSettings());
@@ -298,7 +300,7 @@ TEST(CASLogEarlyQueue, EarlyGateOpensWithAQueueAndCapacity)
 
 TEST(CASLogEarlyQueue, QueueForLogNamesDifferingKeysAndKeepsTheQueue)
 {
-    LogQueue log_queue("cas_log", ProfileEvents::CASLogRowsDroppedLogNotReady);
+    LogQueue log_queue("cas_log", ProfileEvents::CASLogEarlyLimitReached);
     DB::Cas::tests::ScopedLogCapture capture("CasSystemLogQueue", "warning");
     const auto early = smallQueueSettings();
     const auto first = log_queue.queueForLog(early);
@@ -370,6 +372,7 @@ TEST(CASLogEarlyQueueExitTest, SerialOverflowThroughTheRealGate)
     EXPECT_EXIT(runChild([](ChildChecks & checks)
     {
         DB::Cas::tests::ScopedLogCapture capture("CasSystemLogQueue", "warning");
+        const auto before = counterValue(ProfileEvents::CASLogEarlyLimitReached);
         auto context = makeTestContext();
         setServerConfig(context, "<cas_log><flush_interval_milliseconds>100</flush_interval_milliseconds></cas_log>");
         auto storage = openStorage(context, /*gc_enabled=*/false);
@@ -387,7 +390,8 @@ TEST(CASLogEarlyQueueExitTest, SerialOverflowThroughTheRealGate)
         checks.expect(rows.size() == early_cap, "the cap holds the queue at 256 rows, got " + std::to_string(rows.size()));
         checks.expect(!pool->hasEventSink(), "the gate is false once the cap is spent");
         checks.expect(capture.count("reached the limit") == 1, "one saturation warning, got:\n" + capture.captured());
-        checks.expect(counterValue(ProfileEvents::CASLogRowsDroppedLogNotReady) > 0, "the lost early rows are counted");
+        const auto reported = counterValue(ProfileEvents::CASLogEarlyLimitReached) - before;
+        checks.expect(reported == 1, "the limit is reported once, got " + std::to_string(reported));
     }), ::testing::ExitedWithCode(0), "");
 }
 
@@ -510,12 +514,12 @@ TEST(CASLogEarlyQueueExitTest, GcSectionAddedAfterPublicationQueuesNothing)
         context->initializeSystemLogs();
         /// A reload adds the section and the first GC disk after the system logs are published.
         setServerConfig(context, "<cas_gc_log><flush_interval_milliseconds>100</flush_interval_milliseconds></cas_gc_log>");
-        const auto before = counterValue(ProfileEvents::CASGcLogRowsDroppedLogNotReady);
+        const auto before = counterValue(ProfileEvents::CASGCLogEarlyLimitReached);
         auto storage = openStorage(context, /*gc_enabled=*/true);
         storage->runOneGcRoundForTest();
 
         checks.expect(DB::ContentAddressedGarbageCollectionLog::logQueue().queue() == nullptr, "no queue without a consumer");
-        checks.expect(counterValue(ProfileEvents::CASGcLogRowsDroppedLogNotReady) == before, "nothing is counted");
+        checks.expect(counterValue(ProfileEvents::CASGCLogEarlyLimitReached) == before, "nothing is counted");
     }), ::testing::ExitedWithCode(0), "");
 }
 
@@ -526,7 +530,7 @@ TEST(CASLogEarlyQueueExitTest, MountAfterTheLogQueueAllocatesNoSecondReserve)
     {
         DB::Cas::tests::ScopedLogCapture capture("CasSystemLogQueue", "error");
         auto context = makeTestContext();
-        LogQueue log_queue("cas_log", ProfileEvents::CASLogRowsDroppedLogNotReady);
+        LogQueue log_queue("cas_log", ProfileEvents::CASLogEarlyLimitReached);
         const auto first = log_queue.queueForLog(smallQueueSettings());
 
         /// A reserve this large cannot be allocated, so reading it into a second queue would fail loudly.

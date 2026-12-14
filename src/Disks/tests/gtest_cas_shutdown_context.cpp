@@ -26,8 +26,8 @@ extern const ContentAddressedSettingsBool gc_enabled;
 
 namespace ProfileEvents
 {
-extern const Event CASLogRowsDroppedLogNotReady;
-extern const Event CASGcLogRowsDroppedLogNotReady;
+extern const Event CASLogEarlyLimitReached;
+extern const Event CASGCLogEarlyLimitReached;
 }
 
 namespace
@@ -36,8 +36,8 @@ namespace
 /// The sum of the counters an event can raise when it is not delivered.
 ProfileEvents::Count droppedRowCounters()
 {
-    return ProfileEvents::global_counters[ProfileEvents::CASLogRowsDroppedLogNotReady]
-        + ProfileEvents::global_counters[ProfileEvents::CASGcLogRowsDroppedLogNotReady];
+    return ProfileEvents::global_counters[ProfileEvents::CASLogEarlyLimitReached]
+        + ProfileEvents::global_counters[ProfileEvents::CASGCLogEarlyLimitReached];
 }
 
 /// Reuse the single `ContextSharedPart` owned by the global gtest environment, exactly as the

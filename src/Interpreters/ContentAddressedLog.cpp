@@ -14,7 +14,7 @@
 
 namespace ProfileEvents
 {
-    extern const Event CASLogRowsDroppedLogNotReady;
+    extern const Event CASLogEarlyLimitReached;
 }
 
 namespace DB
@@ -113,7 +113,7 @@ CasSystemLogQueue<ContentAddressedLogElement> & ContentAddressedLog::logQueue()
 {
     /// Never destroyed: a pool thread can still deliver a row while statics are destroyed at exit.
     alignas(CasSystemLogQueue<ContentAddressedLogElement>) static std::byte storage[sizeof(CasSystemLogQueue<ContentAddressedLogElement>)];
-    static auto * const instance = new (storage) CasSystemLogQueue<ContentAddressedLogElement>("cas_log", ProfileEvents::CASLogRowsDroppedLogNotReady);
+    static auto * const instance = new (storage) CasSystemLogQueue<ContentAddressedLogElement>("cas_log", ProfileEvents::CASLogEarlyLimitReached);
     return *instance;
 }
 
