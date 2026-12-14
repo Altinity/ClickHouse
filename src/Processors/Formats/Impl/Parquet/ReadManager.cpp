@@ -1091,7 +1091,10 @@ void ReadManager::clearRowSubgroup(RowSubgroup & row_subgroup, MemoryUsageDiff &
     row_subgroup.filter.clear(&diff);
     row_subgroup.output.clear();
     for (ColumnSubchunk & col : row_subgroup.columns)
+    {
         col.column_and_offsets_memory.reset(&diff);
+        col.constant_value = Field{};
+    }
 }
 
 std::string ReadManager::collectDeadlockDiagnostics()
