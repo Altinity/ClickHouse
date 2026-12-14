@@ -64,8 +64,13 @@ class AltinityWorkflowTemplates:
 """,
         "RegressionPR": r"""
   RegressionTestsRelease:
+<<<<<<< HEAD
     needs: [config_workflow, build_amd_release, stateless_tests_amd_debug_parallel]
     if: ${{  !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.custom_data.ci_exclude_tags, 'regression') && !contains(toJSON(fromJson(needs.config_workflow.outputs.data).workflow_config.filtered_jobs), '"Build (amd_release)"')}}
+=======
+    needs: [config_workflow, build_amd_binary, stateless_tests_amd_debug_parallel]
+    if: ${{  !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.custom_data.ci_exclude_tags, 'regression') && !contains(toJSON(fromJson(needs.config_workflow.outputs.data).workflow_config.filtered_jobs), '"Build (amd_binary)"')}}
+>>>>>>> 267dbda065b6 (Merge pull request #3112 from Altinity/fix/antalya-26.11/no-draft-ci-skip)
     uses: ./.github/workflows/regression.yml
     secrets: inherit
     with:
@@ -76,8 +81,13 @@ class AltinityWorkflowTemplates:
       timeout_minutes: 210
       workflow_config: ${{ needs.config_workflow.outputs.data }}
   RegressionTestsAarch64:
+<<<<<<< HEAD
     needs: [config_workflow, build_arm_release, stateless_tests_arm_release_parallel]
     if: ${{  !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.custom_data.ci_exclude_tags, 'regression') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.custom_data.ci_exclude_tags, 'aarch64') && !contains(toJSON(fromJson(needs.config_workflow.outputs.data).workflow_config.filtered_jobs), '"Build (arm_release)"')}}
+=======
+    needs: [config_workflow, build_arm_binary, stateless_tests_arm_binary_parallel]
+    if: ${{  !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.custom_data.ci_exclude_tags, 'regression') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.custom_data.ci_exclude_tags, 'aarch64') && !contains(toJSON(fromJson(needs.config_workflow.outputs.data).workflow_config.filtered_jobs), '"Build (arm_binary)"')}}
+>>>>>>> 267dbda065b6 (Merge pull request #3112 from Altinity/fix/antalya-26.11/no-draft-ci-skip)
     uses: ./.github/workflows/regression.yml
     secrets: inherit
     with:
@@ -90,8 +100,13 @@ class AltinityWorkflowTemplates:
 """,
         "Regression": r"""
   RegressionTestsRelease:
+<<<<<<< HEAD
     needs: [config_workflow, build_amd_release]
     if: ${{  !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.custom_data.ci_exclude_tags, 'regression') && !contains(toJSON(fromJson(needs.config_workflow.outputs.data).workflow_config.filtered_jobs), '"Build (amd_release)"')}}
+=======
+    needs: [config_workflow, build_amd_binary]
+    if: ${{  !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.custom_data.ci_exclude_tags, 'regression') && !contains(toJSON(fromJson(needs.config_workflow.outputs.data).workflow_config.filtered_jobs), '"Build (amd_binary)"')}}
+>>>>>>> 267dbda065b6 (Merge pull request #3112 from Altinity/fix/antalya-26.11/no-draft-ci-skip)
     uses: ./.github/workflows/regression.yml
     secrets: inherit
     with:
@@ -102,8 +117,13 @@ class AltinityWorkflowTemplates:
       timeout_minutes: 210
       workflow_config: ${{ needs.config_workflow.outputs.data }}
   RegressionTestsAarch64:
+<<<<<<< HEAD
     needs: [config_workflow, build_arm_release]
     if: ${{  !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.custom_data.ci_exclude_tags, 'regression') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.custom_data.ci_exclude_tags, 'aarch64') && !contains(toJSON(fromJson(needs.config_workflow.outputs.data).workflow_config.filtered_jobs), '"Build (arm_release)"')}}
+=======
+    needs: [config_workflow, build_arm_binary]
+    if: ${{  !cancelled() && !contains(needs.*.outputs.pipeline_status, 'failure') && !contains(needs.*.outputs.pipeline_status, 'undefined') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.custom_data.ci_exclude_tags, 'regression') && !contains(fromJson(needs.config_workflow.outputs.data).workflow_config.custom_data.ci_exclude_tags, 'aarch64') && !contains(toJSON(fromJson(needs.config_workflow.outputs.data).workflow_config.filtered_jobs), '"Build (arm_binary)"')}}
+>>>>>>> 267dbda065b6 (Merge pull request #3112 from Altinity/fix/antalya-26.11/no-draft-ci-skip)
     uses: ./.github/workflows/regression.yml
     secrets: inherit
     with:

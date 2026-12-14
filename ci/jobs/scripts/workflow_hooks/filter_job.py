@@ -52,7 +52,11 @@ PRELIMINARY_JOBS = [
     JobNames.FAST_TEST,
 ]
 
+<<<<<<< HEAD
 # The `arm_release` jobs that run in pull requests instead of the LLVM coverage jobs
+=======
+# The `arm_binary` jobs that run in pull requests instead of the LLVM coverage jobs
+>>>>>>> 267dbda065b6 (Merge pull request #3112 from Altinity/fix/antalya-26.11/no-draft-ci-skip)
 # (see `ci/workflows/pull_request.py`).
 FUNCTIONAL_COVERAGE_REPLACEMENT_JOBS = [
     j.name for j in JobConfigs.functional_tests_arm_release_coverage_replacement_pr_jobs
