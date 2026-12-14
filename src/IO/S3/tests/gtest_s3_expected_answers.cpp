@@ -5,6 +5,7 @@
 #if USE_AWS_S3
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -19,6 +20,7 @@
 #include <Poco/NullStream.h>
 #include <Poco/SharedPtr.h>
 #include <Poco/StreamCopier.h>
+#include <Poco/Timespan.h>
 #include <Poco/Net/HTTPRequestHandler.h>
 #include <Poco/Net/HTTPRequestHandlerFactory.h>
 #include <Poco/Net/HTTPServerConnection.h>
@@ -32,7 +34,11 @@
 #include <Common/ErrorCodes.h>
 #include <Common/HTTPConnectionPool.h>
 #include <Common/ProfileEvents.h>
+#include <Common/CurrentMetrics.h>
 #include <Common/RemoteHostFilter.h>
+#include <Common/ThreadPool.h>
+#include <Common/setThreadName.h>
+#include <Common/threadPoolCallbackRunner.h>
 #include <IO/Expect404ResponseScope.h>
 #include <IO/HTTPHeaderEntries.h>
 #include <IO/ReadBufferFromS3.h>
@@ -47,6 +53,13 @@
 #include <IO/WriteBufferFromS3.h>
 #include <IO/WriteSettings.h>
 #include <Core/Defines.h>
+
+namespace CurrentMetrics
+{
+    extern const Metric LocalThread;
+    extern const Metric LocalThreadActive;
+    extern const Metric LocalThreadScheduled;
+}
 
 namespace ProfileEvents
 {
@@ -230,6 +243,8 @@ public:
     {
         state->script = std::move(script);
         params->setKeepAlive(false);
+        /// Bounds the wait for a stalled client, so `acceptor.join` in the destructor cannot hang the binary.
+        params->setTimeout(Poco::Timespan(10, 0));
         acceptor = std::thread([this] { serve(); });
     }
 
@@ -584,10 +599,12 @@ struct BufferWrite
     UInt64 write_retries = 1;
     bool multipart = false;
     bool under_expect_404_scope = false;
+    bool on_pool_thread = false;
 };
 
 struct BufferWriteResult
 {
+    bool upload_ran_off_caller_thread = false;
     UInt64 request_write = 0;
     UInt64 request_write_throttling = 0;
     UInt64 disk_write = 0;
@@ -609,7 +626,29 @@ BufferWriteResult writeThroughBuffer(const ScriptedS3Server & server, const Buff
     const std::string payload = "payload";
     BufferWriteResult result;
     const auto before = snapshotS3ErrorCounters();
+    auto off_caller_thread = std::make_shared<std::atomic<bool>>(false);
     {
+        /// Declared before the buffer, so the buffer waits for its uploads before the pool goes away.
+        std::optional<ThreadPool> pool;
+        DB::ThreadPoolCallbackRunnerUnsafe<void> schedule;
+        if (write.on_pool_thread)
+        {
+            pool.emplace(CurrentMetrics::LocalThread, CurrentMetrics::LocalThreadActive, CurrentMetrics::LocalThreadScheduled, 1);
+            auto runner = DB::threadPoolCallbackRunnerUnsafe<void>(*pool, DB::ThreadName::UNKNOWN);
+            schedule = [runner, caller = std::this_thread::get_id(), off_caller_thread](std::function<void()> && task, Priority priority) mutable
+            {
+                return runner(
+                    std::function<void()>(
+                        [task = std::move(task), caller, off_caller_thread]
+                        {
+                            if (std::this_thread::get_id() != caller)
+                                off_caller_thread->store(true);
+                            task();
+                        }),
+                    priority);
+            };
+        }
+
         DB::WriteBufferFromS3 buffer(
             client,
             bucket,
@@ -618,7 +657,7 @@ BufferWriteResult writeThroughBuffer(const ScriptedS3Server & server, const Buff
             request_settings,
             /*blob_log_=*/nullptr,
             /*object_metadata_=*/std::nullopt,
-            /*schedule_=*/{},
+            schedule,
             write.write_settings);
         buffer.write(payload.data(), payload.size());
 
@@ -642,6 +681,7 @@ BufferWriteResult writeThroughBuffer(const ScriptedS3Server & server, const Buff
     result.disk_write = after.disk_write - before.disk_write;
     result.buffer_write = after.buffer_write - before.buffer_write;
     result.s3_error = after.s3_error - before.s3_error;
+    result.upload_ran_off_caller_thread = off_caller_thread->load();
     return result;
 }
 
@@ -741,6 +781,39 @@ TEST(S3ExpectedAnswers, DeclaredMultipartCompletionPreconditionFailedIsSilent)
     ScriptedS3Server server(multipartScript({precondition_failed}));
     const auto result = writeThroughBuffer(
         server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true), .write_retries = 3, .multipart = true});
+    EXPECT_EQ(result.request_write, 0u);
+    EXPECT_EQ(result.buffer_write, 0u);
+    EXPECT_EQ(result.s3_error, 0u);
+    expectPreconditionFailedThrown(result);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), (std::vector<std::string>{"POST", "PUT", "POST", "DELETE"}));
+}
+
+/// The declaration travels in `WriteSettings`, not in thread-local state, so a pool thread honours it too.
+TEST(S3ExpectedAnswers, DeclaredSinglePartPreconditionFailedOnAPoolThreadIsSilent)
+{
+    ScriptedS3Server server({precondition_failed});
+    const auto result = writeThroughBuffer(
+        server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true), .on_pool_thread = true});
+    EXPECT_TRUE(result.upload_ran_off_caller_thread);
+    EXPECT_EQ(result.request_write, 0u);
+    EXPECT_EQ(result.buffer_write, 0u);
+    EXPECT_EQ(result.s3_error, 0u);
+    expectPreconditionFailedThrown(result);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), single_put);
+}
+
+TEST(S3ExpectedAnswers, DeclaredMultipartCompletionPreconditionFailedOnAPoolThreadIsSilent)
+{
+    ScriptedS3Server server(multipartScript({precondition_failed}));
+    const auto result = writeThroughBuffer(
+        server,
+        {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true),
+         .write_retries = 3,
+         .multipart = true,
+         .on_pool_thread = true});
+    EXPECT_TRUE(result.upload_ran_off_caller_thread);
     EXPECT_EQ(result.request_write, 0u);
     EXPECT_EQ(result.buffer_write, 0u);
     EXPECT_EQ(result.s3_error, 0u);
@@ -1062,7 +1135,9 @@ TEST(S3ExpectedAnswers, ConditionalGet412Counts)
     EXPECT_EQ(server.methods(), single_get);
 }
 
-TEST(S3ExpectedAnswers, ScopedNoSuchBucketReadCounts)
+/// The request layer sees only the status, so a scoped 404 for a missing bucket stays out of `S3ReadRequestsErrors`;
+/// the buffer parses the code and still counts it in `ReadBufferFromS3RequestsErrors` and `system.errors`.
+TEST(S3ExpectedAnswers, ScopedNoSuchBucketReadCountsOnlyAtTheOperationLayer)
 {
     ScriptedS3Server server({{404, no_such_bucket_body, {}}});
     const auto result = readThroughBuffer(server, {.read_retries = 4, .under_expect_404_scope = true});

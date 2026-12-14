@@ -1465,7 +1465,8 @@ private:
 
 }
 
-/// A stopped query's stored cause says nothing about the write, even when it is a `412`.
+/// A stopped query's stored cause says nothing about the write, even when it is a `412`: it is rethrown
+/// before the classifier looks at it and is not recorded a second time.
 TEST(CASS3Signal, StoredCause412IsRethrown)
 {
     DB::Cas::tests::onKillableQueryThread([](DB::Cas::tests::CasKillableQuery & query)
@@ -1473,6 +1474,8 @@ TEST(CASS3Signal, StoredCause412IsRethrown)
         query.kill(std::make_exception_ptr(
             DB::S3Exception("the query's stored cause", Aws::S3::S3Errors::UNKNOWN, "PreconditionFailed")));
 
+        auto s3_errors = [] { return static_cast<UInt64>(DB::ErrorCodes::values[DB::ErrorCodes::S3_ERROR].get().local.count); };
+        const auto before = s3_errors();
         CancellationCheckingBuffer buf;
         std::exception_ptr thrown;
         try
@@ -1485,6 +1488,7 @@ TEST(CASS3Signal, StoredCause412IsRethrown)
         }
         ASSERT_TRUE(thrown) << "the stored 412 was mapped to an outcome";
         EXPECT_TRUE(DB::Cas::isQueryStoredCause(thrown));
+        EXPECT_EQ(s3_errors() - before, 0u);
     });
 }
 
