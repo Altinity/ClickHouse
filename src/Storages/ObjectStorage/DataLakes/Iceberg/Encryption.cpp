@@ -12,6 +12,7 @@
 #include <limits>
 
 #if USE_SSL
+#    include <Common/OpenSSLHelpers.h>
 #    include <openssl/evp.h>
 #endif
 
@@ -255,9 +256,26 @@ std::optional<String> getManifestListKeyMetadata(
         fmt::format("the manifest list key `{}` with the key encryption key `{}`", manifest_list_key_id, kek_id));
 }
 
-String decryptAesGcmStream(const String & encrypted, const String & key_metadata, const String & file_path)
+String getKeyMetadataCacheKeySuffix(const std::optional<String> & key_metadata)
+{
+    if (!key_metadata.has_value())
+        return "";
+#if USE_SSL
+    return String(1, '\0') + "key_metadata:" + encodeSHA256(*key_metadata);
+#else
+    throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Reading encrypted Iceberg tables requires a build with SSL");
+#endif
+}
+
+String decryptAesGcmStream(const String & encrypted, const String & key_metadata, const String & file_path, bool require_file_length)
 {
     const auto key = parseKeyMetadata(key_metadata);
+
+    if (require_file_length && (!key.file_length || *key.file_length < 0))
+        throw Exception(
+            ErrorCodes::INCORRECT_DATA,
+            "The key metadata of the encrypted file {} has no valid file length, so a truncation of the file cannot be detected",
+            file_path);
 
     /// The length in the key metadata is trusted, so it detects a truncated file.
     if (key.file_length && *key.file_length != static_cast<Int64>(encrypted.size()))

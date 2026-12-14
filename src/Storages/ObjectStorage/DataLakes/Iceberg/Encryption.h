@@ -34,6 +34,14 @@ std::optional<String> getManifestListKeyMetadata(
     const Poco::JSON::Object::Ptr & metadata, const Poco::JSON::Object::Ptr & snapshot, const Poco::Util::AbstractConfiguration & config);
 
 /// Decrypts the contents of an AES GCM stream file with its serialized `StandardKeyMetadata`.
-String decryptAesGcmStream(const String & encrypted, const String & key_metadata, const String & file_path);
+/// The stream has no authenticated end, so only the `file_length` of the key metadata detects that whole blocks were
+/// cut from its end. With `require_file_length`, key metadata without it is rejected. iceberg-java records the length
+/// of manifests, but not of manifest lists.
+String decryptAesGcmStream(const String & encrypted, const String & key_metadata, const String & file_path, bool require_file_length);
+
+/// Appended to the metadata cache key of a file read with `key_metadata` (nullopt: not encrypted), so that the cached
+/// plaintext is returned only to a read with the same key metadata, which would have decrypted the file the same way.
+/// The key metadata holds the file's key, so the suffix is its SHA-256 digest, not the key metadata itself.
+String getKeyMetadataCacheKeySuffix(const std::optional<String> & key_metadata);
 
 }

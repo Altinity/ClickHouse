@@ -99,7 +99,7 @@ TEST(IcebergEncryption, DecryptsJavaManifestList)
     auto key_metadata = getManifestListKeyMetadata(parseObject(metadata_json), parseObject(snapshot_json), *config);
     ASSERT_TRUE(key_metadata.has_value());
 
-    const String decrypted = decryptAesGcmStream(manifestList(), *key_metadata, "manifest_list.avro");
+    const String decrypted = decryptAesGcmStream(manifestList(), *key_metadata, "manifest_list.avro", /*require_file_length=*/ false);
     EXPECT_EQ(decrypted.substr(0, 4), std::string("Obj\x01", 4));
 }
 
@@ -113,7 +113,7 @@ TEST(IcebergEncryption, ContentRedactsManifestKeys)
 
     const auto path = IcebergPathFromMetadata::deserialize("manifest_list.avro");
     AvroForIcebergDeserializer deserializer(
-        std::make_unique<ReadBufferFromOwnMemoryFile>(path.serialize(), decryptAesGcmStream(manifestList(), *key_metadata, path.serialize())),
+        std::make_unique<ReadBufferFromOwnMemoryFile>(path.serialize(), decryptAesGcmStream(manifestList(), *key_metadata, path.serialize(), /*require_file_length=*/ false)),
         path,
         FormatSettings{});
     ASSERT_GT(deserializer.rows(), 0);
@@ -150,7 +150,65 @@ TEST(IcebergEncryption, TruncatedStream)
 
     String truncated = manifestList();
     truncated.pop_back();
-    EXPECT_THROW(decryptAesGcmStream(truncated, *key_metadata, "manifest_list.avro"), Exception);
+    EXPECT_THROW(decryptAesGcmStream(truncated, *key_metadata, "manifest_list.avro", /*require_file_length=*/ false), Exception);
+}
+
+namespace
+{
+
+/// The serialized `StandardKeyMetadata` with its `file_length` replaced by null: a version byte, then
+/// `encryption_key: bytes`, `aad_prefix: union {null, bytes}` and `file_length: union {null, long}`.
+String withoutFileLength(const String & key_metadata)
+{
+    size_t pos = 1;
+    auto read_long = [&]
+    {
+        UInt64 value = 0;
+        for (size_t shift = 0;; shift += 7)
+        {
+            const auto byte = static_cast<UInt8>(key_metadata.at(pos++));
+            value |= static_cast<UInt64>(byte & 0x7F) << shift;
+            if ((byte & 0x80) == 0)
+                break;
+        }
+        return static_cast<Int64>((value >> 1) ^ (0 - (value & 1)));
+    };
+    pos += read_long(); /// encryption_key
+    if (read_long() == 1) /// aad_prefix
+        pos += read_long();
+    /// The union branch 0 (null) is the zig-zag varint 0.
+    return key_metadata.substr(0, pos) + '\0';
+}
+
+}
+
+TEST(IcebergEncryption, RequiresFileLength)
+{
+    /// Without `file_length`, nothing detects that whole blocks were cut from the end of a stream.
+    auto config = makeConfig("MDEyMzQ1Njc4OTAxMjM0NQ==");
+    auto key_metadata = getManifestListKeyMetadata(parseObject(metadata_json), parseObject(snapshot_json), *config);
+    ASSERT_TRUE(key_metadata.has_value());
+    const String key_metadata_without_length = withoutFileLength(*key_metadata);
+
+    EXPECT_THROW(decryptAesGcmStream(manifestList(), key_metadata_without_length, "manifest.avro", /*require_file_length=*/ true), Exception);
+    const String decrypted = decryptAesGcmStream(manifestList(), key_metadata_without_length, "manifest_list.avro", /*require_file_length=*/ false);
+    EXPECT_EQ(decrypted.substr(0, 4), std::string("Obj\x01", 4));
+}
+
+TEST(IcebergEncryption, CacheKeySuffix)
+{
+    /// A file read with some key metadata must not be found in the metadata cache by a read with other key metadata or without it.
+    auto config = makeConfig("MDEyMzQ1Njc4OTAxMjM0NQ==");
+    auto key_metadata = getManifestListKeyMetadata(parseObject(metadata_json), parseObject(snapshot_json), *config);
+    ASSERT_TRUE(key_metadata.has_value());
+
+    const String suffix = getKeyMetadataCacheKeySuffix(key_metadata);
+    EXPECT_EQ(getKeyMetadataCacheKeySuffix(std::nullopt), "");
+    EXPECT_FALSE(suffix.empty());
+    EXPECT_EQ(suffix, getKeyMetadataCacheKeySuffix(key_metadata));
+    EXPECT_NE(suffix, getKeyMetadataCacheKeySuffix(*key_metadata + "x"));
+    /// The key metadata holds the key of the file, so it must not be in the cache key.
+    EXPECT_EQ(suffix.find(*key_metadata), String::npos);
 }
 
 #endif

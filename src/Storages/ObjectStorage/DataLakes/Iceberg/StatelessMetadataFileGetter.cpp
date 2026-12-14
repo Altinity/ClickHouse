@@ -171,15 +171,18 @@ Iceberg::ManifestFileCacheableInfo getManifestFile(
         String manifest_file_bytes;
         readStringUntilEOF(manifest_file_bytes, *buffer);
         if (key_metadata.has_value())
-            manifest_file_bytes = decryptAesGcmStream(manifest_file_bytes, *key_metadata, filename.serialize());
+            manifest_file_bytes = decryptAesGcmStream(manifest_file_bytes, *key_metadata, filename.serialize(), /*require_file_length=*/ true);
 
         return Iceberg::ManifestFileCacheableInfo::fromBytes(std::move(manifest_file_bytes), filename, getFormatSettings(local_context));
     };
 
     if (use_iceberg_metadata_cache && persistent_table_components.table_uuid.has_value())
     {
+        /// Must be the same key as in `ManifestFilesPrefetcher::fill`.
         auto manifest_file = persistent_table_components.metadata_cache->getOrSetManifestFile(
-            IcebergMetadataFilesCache::getKey(*object_storage, persistent_table_components.table_uuid.value(), filename.serialize()), create_fn);
+            IcebergMetadataFilesCache::getKey(*object_storage, persistent_table_components.table_uuid.value(), filename.serialize())
+                + getKeyMetadataCacheKeySuffix(key_metadata),
+            create_fn);
         return manifest_file;
     }
     return create_fn();
@@ -265,7 +268,7 @@ ManifestFileCacheKeys getManifestList(
             String encrypted;
             readStringUntilEOF(encrypted, *manifest_list_buf);
             manifest_list_buf = std::make_unique<ReadBufferFromOwnMemoryFile>(
-                filename.serialize(), decryptAesGcmStream(encrypted, *manifest_list_key_metadata, filename.serialize()));
+                filename.serialize(), decryptAesGcmStream(encrypted, *manifest_list_key_metadata, filename.serialize(), /*require_file_length=*/ false));
         }
         else
         {
@@ -401,11 +404,10 @@ ManifestFileCacheKeys getManifestList(
     ManifestFileCacheKeys manifest_file_cache_keys;
     if (use_iceberg_metadata_cache && persistent_table_components.table_uuid.has_value())
     {
-        /// A decrypted manifest list is cached apart, so that a read without the key does not find it in the cache:
-        /// such a read fails the same way whether the cache has the manifest list or not.
-        String cache_key = IcebergMetadataFilesCache::getKey(*object_storage, persistent_table_components.table_uuid.value(), filename.serialize());
-        if (manifest_list_key_metadata.has_value())
-            cache_key += ":decrypted";
+        /// A decrypted manifest list is cached under its key metadata, so that a read with other key metadata (or without
+        /// it) does not find it in the cache: such a read fails the same way whether the cache has the manifest list or not.
+        const String cache_key = IcebergMetadataFilesCache::getKey(*object_storage, persistent_table_components.table_uuid.value(), filename.serialize())
+            + getKeyMetadataCacheKeySuffix(manifest_list_key_metadata);
         manifest_file_cache_keys = persistent_table_components.metadata_cache->getOrSetManifestFileCacheKeys(cache_key, create_fn);
     }
     else
@@ -482,8 +484,10 @@ void ManifestFilesPrefetcher::fill()
 
         std::optional<ManifestFileCacheableInfo> cached;
         if (use_metadata_cache)
+            /// Must be the same key as in `getManifestFile`.
             cached = persistent_table_components.metadata_cache->tryGetManifestFile(
-                IcebergMetadataFilesCache::getKey(*object_storage, *persistent_table_components.table_uuid, manifest.manifest_file_path.serialize()));
+                IcebergMetadataFilesCache::getKey(*object_storage, *persistent_table_components.table_uuid, manifest.manifest_file_path.serialize())
+                + getKeyMetadataCacheKeySuffix(manifest.key_metadata));
 
         const size_t bytes = cached ? 0 : manifest.manifest_file_byte_size;
         if (bytes != 0 && leased_bytes != 0 && leased_bytes + bytes > max_manifest_bytes_in_flight)
