@@ -92,17 +92,14 @@ namespace
 {
 
 /// True when `settings` declare that the caller handles a failed condition of this write and `error` is such a
-/// failure: `PreconditionFailed` (by name or in the message), or `NoSuchKey` to an `If-Match` write.
-/// A 412 whose body names neither is not declared.
+/// failure, see `S3::isWriteConditionFailedAnswer`. A 412 whose body does not name `PreconditionFailed` is not declared.
 bool isDeclaredWriteAnswer(const Aws::S3::S3Error & error, const WriteSettings & settings)
 {
     if (!settings.object_storage_write_condition_failure_is_expected)
         return false;
     if (settings.object_storage_write_if_match.empty() && settings.object_storage_write_if_none_match.empty())
         return false;
-    if (error.GetExceptionName() == "PreconditionFailed" || error.GetMessage().find("PreconditionFailed") != std::string::npos)
-        return true;
-    return error.GetErrorType() == Aws::S3::S3Errors::NO_SUCH_KEY && !settings.object_storage_write_if_match.empty();
+    return S3::isWriteConditionFailedAnswer(error, /*is_if_match_write=*/ !settings.object_storage_write_if_match.empty());
 }
 
 }

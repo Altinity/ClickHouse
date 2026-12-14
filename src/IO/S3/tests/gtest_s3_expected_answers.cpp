@@ -52,6 +52,7 @@ namespace ProfileEvents
 {
     extern const Event S3ReadRequestsErrors;
     extern const Event S3WriteRequestsErrors;
+    extern const Event S3WriteRequestsThrottling;
     extern const Event DiskS3ReadRequestsErrors;
     extern const Event DiskS3WriteRequestsErrors;
     extern const Event ReadBufferFromS3RequestsErrors;
@@ -320,6 +321,7 @@ struct S3ErrorCounters
 {
     UInt64 request_read;
     UInt64 request_write;
+    UInt64 request_write_throttling;
     UInt64 disk_read;
     UInt64 disk_write;
     UInt64 buffer_read;
@@ -335,6 +337,7 @@ S3ErrorCounters snapshotS3ErrorCounters()
     return S3ErrorCounters{
         .request_read = event(ProfileEvents::S3ReadRequestsErrors),
         .request_write = event(ProfileEvents::S3WriteRequestsErrors),
+        .request_write_throttling = event(ProfileEvents::S3WriteRequestsThrottling),
         .disk_read = event(ProfileEvents::DiskS3ReadRequestsErrors),
         .disk_write = event(ProfileEvents::DiskS3WriteRequestsErrors),
         .buffer_read = event(ProfileEvents::ReadBufferFromS3RequestsErrors),
@@ -586,6 +589,7 @@ struct BufferWrite
 struct BufferWriteResult
 {
     UInt64 request_write = 0;
+    UInt64 request_write_throttling = 0;
     UInt64 disk_write = 0;
     UInt64 buffer_write = 0;
     UInt64 s3_error = 0;
@@ -634,6 +638,7 @@ BufferWriteResult writeThroughBuffer(const ScriptedS3Server & server, const Buff
     }
     const auto after = snapshotS3ErrorCounters();
     result.request_write = after.request_write - before.request_write;
+    result.request_write_throttling = after.request_write_throttling - before.request_write_throttling;
     result.disk_write = after.disk_write - before.disk_write;
     result.buffer_write = after.buffer_write - before.buffer_write;
     result.s3_error = after.s3_error - before.s3_error;
@@ -813,6 +818,89 @@ TEST(S3ExpectedAnswers, CompletionTransientThenDeclared412IsSilent)
     EXPECT_EQ(result.s3_error, 0u);
     expectPreconditionFailedThrown(result);
     EXPECT_TRUE(server.scriptConsumedExactly());
+}
+
+namespace
+{
+
+/// Failures that are not a failed condition but carry the `PreconditionFailed` token in their message.
+const ScriptedAnswer access_denied_mentioning_precondition{
+    403,
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>AccessDenied</Code>"
+    "<Message>Access denied for prefix PreconditionFailed/</Message></Error>",
+    {}};
+
+const ScriptedAnswer slow_down_mentioning_precondition{
+    503,
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>SlowDown</Code>"
+    "<Message>Reduce your request rate for prefix PreconditionFailed/</Message></Error>",
+    {}};
+
+const ScriptedAnswer invalid_part_mentioning_precondition{
+    400,
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>InvalidPart</Code>"
+    "<Message>Part of upload PreconditionFailed/1 could not be found.</Message></Error>",
+    {}};
+
+const ScriptedAnswer no_such_key_mentioning_precondition{
+    404,
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>NoSuchKey</Code>"
+    "<Message>The key PreconditionFailed/object does not exist.</Message></Error>",
+    {}};
+
+}
+
+TEST(S3ExpectedAnswers, DeclaredWriteAnswered403MentioningPreconditionCounts)
+{
+    ScriptedS3Server server({access_denied_mentioning_precondition});
+    const auto result = writeThroughBuffer(server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true)});
+    EXPECT_EQ(result.request_write, 1u);
+    EXPECT_EQ(result.buffer_write, 1u);
+    EXPECT_EQ(result.s3_error, 1u);
+    expectS3ErrorThrown(result);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), single_put);
+}
+
+/// The request layer counts a 503 as throttling, never as a request error; the operation layers still count it.
+TEST(S3ExpectedAnswers, DeclaredWriteAnswered503MentioningPreconditionCounts)
+{
+    ScriptedS3Server server({slow_down_mentioning_precondition});
+    const auto result = writeThroughBuffer(server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true)});
+    EXPECT_EQ(result.request_write, 0u);
+    EXPECT_EQ(result.request_write_throttling, 1u);
+    EXPECT_EQ(result.buffer_write, 1u);
+    EXPECT_EQ(result.s3_error, 1u);
+    expectS3ErrorThrown(result);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), single_put);
+}
+
+/// A missing key is declared only for `If-Match`; the token in the message does not change that.
+TEST(S3ExpectedAnswers, DeclaredIfNoneMatchNoSuchKeyMentioningPreconditionCounts)
+{
+    ScriptedS3Server server({no_such_key_mentioning_precondition});
+    const auto result = writeThroughBuffer(
+        server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true), .write_retries = 1});
+    EXPECT_EQ(result.request_write, 1u);
+    EXPECT_EQ(result.buffer_write, 1u);
+    EXPECT_EQ(result.s3_error, 1u);
+    expectS3ErrorThrown(result);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), single_put);
+}
+
+TEST(S3ExpectedAnswers, DeclaredCompletionExhaustedOnTransientMentioningPreconditionCounts)
+{
+    ScriptedS3Server server(multipartScript({invalid_part_mentioning_precondition}));
+    const auto result = writeThroughBuffer(
+        server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true), .write_retries = 1, .multipart = true});
+    EXPECT_EQ(result.request_write, 1u);
+    EXPECT_EQ(result.buffer_write, 1u);
+    EXPECT_EQ(result.s3_error, 1u);
+    expectS3ErrorThrown(result);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), (std::vector<std::string>{"POST", "PUT", "POST", "DELETE"}));
 }
 
 namespace
