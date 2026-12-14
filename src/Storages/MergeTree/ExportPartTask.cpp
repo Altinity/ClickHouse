@@ -1,5 +1,6 @@
 #include <mutex>
 #include <Storages/MergeTree/ExportPartTask.h>
+#include <Access/ForwardedAuthToken.h>
 #include <Storages/MergeTree/ExportPartitionUtils.h>
 #include <Storages/MergeTree/MergeTreeSequentialSource.h>
 #include <Storages/MergeTree/MergeTreeData.h>
@@ -241,6 +242,11 @@ bool ExportPartTask::executeStep()
     local_context->makeQueryContextForExportPart();
     local_context->setCurrentQueryId(manifest.query_id);
     local_context->setSettings(manifest.settings);
+
+    /// The task runs in the background with no user session, and it is built from the server context, so it has no user
+    /// token either. The commit of a direct `EXPORT PART` to an Iceberg table is a catalog request made with this context:
+    /// in a catalog that forwards user tokens it authenticates with the service identity of the catalog instead.
+    local_context->setForwardedAuthToken(makeServiceIdentityAuthToken("export part task " + manifest.query_id));
 
     const auto & metadata_snapshot = manifest.metadata_snapshot;
 
