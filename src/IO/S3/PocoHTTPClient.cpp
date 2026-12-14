@@ -20,6 +20,7 @@
 #include <Common/Throttler.h>
 #include <Common/re2.h>
 #include <IO/Expect404ResponseScope.h>
+#include <IO/ExpectPreconditionFailedResponseScope.h>
 #include <IO/GCPOAuth.h>
 #include <IO/HTTPCommon.h>
 #include <IO/WriteBufferFromString.h>
@@ -308,15 +309,17 @@ namespace
         return false;
     }
 
-    /// Answers the caller asked for, so they are not request errors:
+    /// Answers the caller declared it handles, so they are not request errors:
     /// - 404 inside `Expect404ResponseScope`;
-    /// - 412 to a conditional write; the condition may come from the SDK request or from the configured extra headers.
+    /// - 412 to a conditional write inside `ExpectPreconditionFailedResponseScope`. The method and header test keeps
+    ///   any other request sent inside the scope counted, such as a HEAD the client issues on its own.
     bool isExpectedErrorAnswer(int status_code, const Poco::Net::HTTPRequest & poco_request)
     {
         if (status_code == Poco::Net::HTTPResponse::HTTP_NOT_FOUND)
             return Expect404ResponseScope::is404Expected();
 
-        if (status_code != Poco::Net::HTTPResponse::HTTP_PRECONDITION_FAILED)
+        if (status_code != Poco::Net::HTTPResponse::HTTP_PRECONDITION_FAILED
+            || !ExpectPreconditionFailedResponseScope::isPreconditionFailedExpected())
             return false;
 
         const auto & method = poco_request.getMethod();
