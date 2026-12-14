@@ -15,6 +15,7 @@
 #include <Interpreters/FileCache/FileCache.h>
 
 #include <IO/Expect404ResponseScope.h>
+#include <IO/ExpectPreconditionFailedResponseScope.h>
 #include <IO/WriteHelpers.h>
 #include <IO/S3Common.h>
 #include <IO/S3/Requests.h>
@@ -91,13 +92,18 @@ struct WriteBufferFromS3::PartData
 namespace
 {
 
-/// True when `settings` declare that the caller handles a failed condition of this write and `error` is such a
-/// failure, see `S3::isWriteConditionFailedAnswer`. A 412 whose body does not name `PreconditionFailed` is not declared.
+/// True when `settings` declare that the caller handles a failed condition of this conditional write.
+bool isConditionFailureDeclared(const WriteSettings & settings)
+{
+    return settings.object_storage_write_condition_failure_is_expected
+        && (!settings.object_storage_write_if_match.empty() || !settings.object_storage_write_if_none_match.empty());
+}
+
+/// True when the write declares a failed condition and `error` is such a failure, see `S3::isWriteConditionFailedAnswer`.
+/// A 412 whose body does not name `PreconditionFailed` is not declared.
 bool isDeclaredWriteAnswer(const Aws::S3::S3Error & error, const WriteSettings & settings)
 {
-    if (!settings.object_storage_write_condition_failure_is_expected)
-        return false;
-    if (settings.object_storage_write_if_match.empty() && settings.object_storage_write_if_none_match.empty())
+    if (!isConditionFailureDeclared(settings))
         return false;
     return S3::isWriteConditionFailedAnswer(error, /*is_if_match_write=*/ !settings.object_storage_write_if_match.empty());
 }
@@ -726,7 +732,13 @@ bool WriteBufferFromS3::completeMultipartUpload()
             ProfileEvents::increment(ProfileEvents::DiskS3CompleteMultipartUpload);
 
         Stopwatch watch;
-        auto outcome = object_creation_client->CompleteMultipartUpload(req);
+        auto outcome = [&]
+        {
+            std::optional<ExpectPreconditionFailedResponseScope> condition_failure_is_expected;
+            if (isConditionFailureDeclared(write_settings))
+                condition_failure_is_expected.emplace();
+            return object_creation_client->CompleteMultipartUpload(req);
+        }();
         auto elapsed = watch.elapsedMicroseconds();
 
         ProfileEvents::increment(ProfileEvents::WriteBufferFromS3Microseconds, elapsed);
@@ -841,7 +853,14 @@ void WriteBufferFromS3::makeSinglepartUpload(WriteBufferFromS3::PartData && data
             CurrentThread::WriteThrottlingScope write_throttling_scope(write_settings.remote_throttler);
 
             Stopwatch watch;
-            auto outcome = object_creation_client->PutObject(request);
+            /// Opened here, on the thread that runs the upload, which may be a pool thread.
+            auto outcome = [&]
+            {
+                std::optional<ExpectPreconditionFailedResponseScope> condition_failure_is_expected;
+                if (isConditionFailureDeclared(write_settings))
+                    condition_failure_is_expected.emplace();
+                return object_creation_client->PutObject(request);
+            }();
             auto elapsed = watch.elapsedMicroseconds();
 
             ProfileEvents::increment(ProfileEvents::WriteBufferFromS3Microseconds, elapsed);
