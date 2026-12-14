@@ -65,6 +65,7 @@ env:
   CLICKHOUSE_TEST_STAT_URL: ${{ secrets.CLICKHOUSE_TEST_STAT_URL }}
   DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
   ROBOT_TOKEN: ${{ secrets.ROBOT_TOKEN }}
+  S3_ARTIFACT_BUCKET: ${{ vars.S3_ARTIFACT_BUCKET }}
 
 jobs:
   runner_labels_setup:
@@ -157,7 +158,7 @@ jobs:
         run: |
           python3 "$GITHUB_WORKSPACE/tests/ci/ci.py" --infile ${{ toJson(inputs.data) }} --mark-success --job-name '${{inputs.test_name}}' --batch ${{matrix.batch}}
       - name: Upload signed hashes
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{inputs.test_name}} signed-hashes
           path: |

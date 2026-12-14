@@ -35,6 +35,9 @@ ExecutingGraph::ExecutingGraph(std::shared_ptr<Processors> processors_, bool pro
 
     /// Create edges.
     for (uint64_t node = 0; node < num_processors; ++node)
+        addPortNumbers(node);
+
+    for (uint64_t node = 0; node < num_processors; ++node)
         addEdges(node);
 }
 
@@ -55,6 +58,34 @@ ExecutingGraph::Edge & ExecutingGraph::addEdge(Edges & edges, Edge edge, const I
     return added_edge;
 }
 
+void ExecutingGraph::addPortNumbers(uint64_t node)
+{
+    IProcessor * processor = nodes[node]->processor;
+
+    auto & inputs = processor->getInputs();
+    uint64_t input_number = nodes[node]->back_edges.size();
+    for (auto it = std::next(inputs.begin(), input_number); it != inputs.end(); ++it, ++input_number)
+        port_numbers[&*it] = input_number;
+
+    auto & outputs = processor->getOutputs();
+    uint64_t output_number = nodes[node]->direct_edges.size();
+    for (auto it = std::next(outputs.begin(), output_number); it != outputs.end(); ++it, ++output_number)
+        port_numbers[&*it] = output_number;
+}
+
+uint64_t ExecutingGraph::getPortNumber(const Port & port, const IProcessor * from) const
+{
+    auto it = port_numbers.find(&port);
+    if (it == port_numbers.end())
+        throw Exception(
+            ErrorCodes::LOGICAL_ERROR,
+            "Port of processor {} connected to processor {} was not found in pipeline",
+            port.getProcessor().getName(),
+            from->getName());
+
+    return it->second;
+}
+
 bool ExecutingGraph::addEdges(uint64_t node)
 {
     IProcessor * from = nodes[node]->processor;
@@ -72,7 +103,7 @@ bool ExecutingGraph::addEdges(uint64_t node)
         for (auto it = std::next(inputs.begin(), from_input); it != inputs.end(); ++it, ++from_input)
         {
             const IProcessor * to = &it->getOutputPort().getProcessor();
-            auto output_port_number = to->getOutputPortNumber(&it->getOutputPort());
+            auto output_port_number = getPortNumber(it->getOutputPort(), from);
             Edge edge(0, true, from_input, output_port_number, &nodes[node]->post_updated_input_ports);
             auto & added_edge = addEdge(nodes[node]->back_edges, std::move(edge), from, to);
             it->setUpdateInfo(&added_edge.update_info);
@@ -90,7 +121,7 @@ bool ExecutingGraph::addEdges(uint64_t node)
         for (auto it = std::next(outputs.begin(), from_output); it != outputs.end(); ++it, ++from_output)
         {
             const IProcessor * to = &it->getInputPort().getProcessor();
-            auto input_port_number = to->getInputPortNumber(&it->getInputPort());
+            auto input_port_number = getPortNumber(it->getInputPort(), from);
             Edge edge(0, false, input_port_number, from_output, &nodes[node]->post_updated_output_ports);
             auto & added_edge = addEdge(nodes[node]->direct_edges, std::move(edge), from, to);
             it->setUpdateInfo(&added_edge.update_info);
@@ -153,6 +184,9 @@ ExecutingGraph::UpdateNodeStatus ExecutingGraph::expandPipeline(std::stack<uint6
     }
 
     std::vector<uint64_t> updated_nodes;
+
+    for (uint64_t node = 0; node < num_processors; ++node)
+        addPortNumbers(node);
 
     for (uint64_t node = 0; node < num_processors; ++node)
     {

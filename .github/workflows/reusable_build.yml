@@ -9,6 +9,7 @@ env:
   CLICKHOUSE_TEST_STAT_URL: ${{ secrets.CLICKHOUSE_TEST_STAT_URL }}
   DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
   ROBOT_TOKEN: ${{ secrets.ROBOT_TOKEN }}
+  S3_ARTIFACT_BUCKET: ${{ vars.S3_ARTIFACT_BUCKET }}
 
 name: Build ClickHouse
 'on':
@@ -97,11 +98,6 @@ jobs:
         uses: ./.github/actions/common_setup
         with:
           job_type: build_check
-      - name: Create source tar
-        run: |
-          mkdir -p "$TEMP_PATH/build_check/package_release"
-          cd .. && tar czf $TEMP_PATH/build_source.src.tar.gz ClickHouse/
-          cd $TEMP_PATH && tar xvzf $TEMP_PATH/build_source.src.tar.gz
       - name: Pre
         run: |
           python3 "$GITHUB_WORKSPACE/tests/ci/ci.py" --infile ${{ toJson(inputs.data) }} --pre --job-name '${{inputs.build_name}}'
@@ -122,7 +118,7 @@ jobs:
         run: |
           python3 "$GITHUB_WORKSPACE/tests/ci/ci.py" --infile ${{ toJson(inputs.data) }} --mark-success --job-name '${{inputs.build_name}}'
       - name: Upload json report
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           path: ${{ env.TEMP_PATH }}/build_report_*.json
           name: build_report_${{inputs.build_name}}
