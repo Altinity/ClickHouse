@@ -38,7 +38,7 @@ do
     "
     ${CLICKHOUSE_CLIENT} --input_format_defaults_for_omitted_fields=1 --input_format_null_as_default=1 \
         --input_format_parquet_verify_checksums=0 --input_format_parquet_use_constant_column_optimization=${optimization} \
-        --input_format_parquet_use_column_index_for_constant_columns=1 --input_format_parquet_max_block_size=100 \
+        --input_format_parquet_max_block_size=100 \
         --query_id="${CLICKHOUSE_TEST_UNIQUE_NAME}_${optimization}" --query "INSERT INTO t_${optimization} FORMAT Parquet" < "${DATA_FILE}"
     ${CLICKHOUSE_CLIENT} -q "SELECT count(), countIf(a IS NULL), countIf(a = 42), sum(ifNull(a, -1)), countIf(b IS NULL), countIf(b = 'x'), sum(c) FROM t_${optimization}"
     ${CLICKHOUSE_CLIENT} -q "DROP TABLE t_${optimization}"
