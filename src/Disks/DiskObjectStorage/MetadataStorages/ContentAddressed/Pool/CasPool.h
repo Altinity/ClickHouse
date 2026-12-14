@@ -946,7 +946,7 @@ public:
     /// site a future edit forgets to update is a COMPILE ERROR here rather than a silent deep copy.
     void emitEvent(CasEvent && e) const { if (event_sink_.installed()) event_sink_(std::move(e)); }
     /// Cheap predicate so query-frequency hooks can skip constructing the CasEvent (+ its detail map)
-    /// entirely when the log is disabled (sink null) — a true no-op on the production hot path.
+    /// entirely when the sink is off (not installed, or its gate refuses) — a true no-op on the production hot path.
     bool hasEventSink() const noexcept { return static_cast<bool>(event_sink_); }
 
     /// Read the current GC round from `gc/state`. Returns 0 when `gc/state` is absent (pool

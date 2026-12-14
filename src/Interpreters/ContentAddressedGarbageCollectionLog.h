@@ -5,6 +5,8 @@
 #include <Core/NamesAndAliases.h>
 #include <Storages/ColumnsDescription.h>
 
+#include <map>
+
 namespace DB
 {
 

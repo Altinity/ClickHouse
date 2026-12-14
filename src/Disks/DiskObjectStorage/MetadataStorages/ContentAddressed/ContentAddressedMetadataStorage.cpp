@@ -570,7 +570,7 @@ Cas::GcRoundLogger ContentAddressedMetadataStorage::makeGcRoundLogger() const
         e.phase = r.phase;
         e.phase_duration_microseconds = r.phase_duration_microseconds;
         e.phase_metrics = r.phase_metrics;
-        /// Best-effort: `add` does not wait for a flush; a full queue drops the row with a warning.
+        /// Best-effort: `add` does not wait for a flush; a full queue drops the row and logs an aggregate error when the queue is next drained.
         log_queue.queue()->add([&](ContentAddressedGarbageCollectionLogElement & element)
         {
             element = std::move(e);
@@ -620,7 +620,7 @@ Cas::CasEventSink ContentAddressedMetadataStorage::makeCasEventSink() const
         e.thread_id = getThreadId();
         e.query_id = CurrentThread::getQueryId();
         e.detail = std::move(ev.detail);
-        /// Best-effort: `add` does not wait for a flush; a full queue drops the row with a warning.
+        /// Best-effort: `add` does not wait for a flush; a full queue drops the row and logs an aggregate error when the queue is next drained.
         log_queue.queue()->add([&](ContentAddressedLogElement & element)
         {
             element = std::move(e);

@@ -6,9 +6,11 @@
 #include <base/defines.h>
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <utility>
 
 namespace Poco::Util
 {
@@ -58,7 +60,7 @@ public:
     void markClosed() noexcept;
 
     /// Whether a producer should build a row at all: false in `Closed`, and in `Early` without a queue or at the
-    /// limit. Reads only atomics, so it takes no lock.
+    /// limit. Takes no lock; the first refusal at the limit also reports it.
     bool gate() const noexcept;
 
     /// Whether one more row may be added. In `Early` it reserves one of the limited slots. It refuses a missing

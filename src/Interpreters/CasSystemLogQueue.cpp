@@ -10,6 +10,7 @@
 
 #include <fmt/ranges.h>
 
+#include <string_view>
 #include <vector>
 
 namespace DB
@@ -131,10 +132,11 @@ void CasSystemLogQueue<Element>::initEarlyOnce(const Context & context) noexcept
                 /// Once the system logs are published, a new queue would have no consumer.
                 if (context.hasSystemLogs())
                     return;
-                const auto & config = context.getConfigRef();
-                if (!config.has(prefix))
+                /// Null after the shared context was reset; the owning pointer keeps the config alive while it is read.
+                const auto config = context.tryGetConfig();
+                if (!config || !config->has(prefix))
                     return;
-                installQueue(readEarlySettings(config));
+                installQueue(readEarlySettings(*config));
             }
             catch (...)
             {
