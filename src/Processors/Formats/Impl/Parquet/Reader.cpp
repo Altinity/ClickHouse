@@ -2655,6 +2655,14 @@ void Reader::decodePrimitiveColumn(ColumnChunk & column, const PrimitiveColumnIn
         {
             const auto & output_idx = sample_block_to_output_columns_idx.at(column_info.idx_in_output_block);
             state.column = formOutputColumn(row_subgroup, output_idx.value(), row_subgroup.filter.rows_pass);
+
+            /// Reconcile the scheduler's estimated charge up to the actual materialized column
+            /// footprint (e.g. a dictionary-encoded constant String without size_statistics falls
+            /// back to 20 bytes/row in estimateColumnMemoryBytesPerRow). Grow-only (fail-closed).
+            size_t actual_bytes = state.column->allocatedBytes();
+            size_t already_charged = subchunk.column_and_offsets_memory.charged();
+            if (actual_bytes > already_charged)
+                subchunk.column_and_offsets_memory.add(actual_bytes - already_charged, &diff);
         }
         return;
     }
