@@ -98,14 +98,11 @@ public:
         String current_user;
         String initial_user;
         String authenticated_user;
-<<<<<<< HEAD
         ForwardedAuthTokenPtr forwarded_auth_token;
-=======
         /// Host of `initial_address`, which a remote shard over an interserver secret authenticates the user against.
         /// Empty unless the user is restricted to specific hosts, so that inserts from different clients still coalesce.
         /// Part of the batching key.
         String auth_initial_address;
->>>>>>> v26.8.65.19-lts
         std::unique_ptr<Settings> settings;
 
         AsynchronousInsertQueueDataKind data_kind;
@@ -129,18 +126,14 @@ public:
         StorageID getStorageID() const;
 
     private:
-<<<<<<< HEAD
         auto toTupleCmp() const
         {
             return std::tie(
                 data_kind, query_str_with_secrets, user_id, current_roles, current_user, initial_user,
-                authenticated_user, forwarded_auth_token_fingerprint, setting_changes);
+                authenticated_user, forwarded_auth_token_fingerprint, auth_initial_address, setting_changes);
         }
 
         String forwarded_auth_token_fingerprint;
-=======
-        auto toTupleCmp() const { return std::tie(data_kind, query_str_with_secrets, user_id, current_roles, current_user, initial_user, authenticated_user, auth_initial_address, setting_changes); }
->>>>>>> v26.8.65.19-lts
 
         std::vector<SettingChange> setting_changes;
     };

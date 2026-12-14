@@ -1173,29 +1173,9 @@ StoragePtr DatabaseDataLake::tryGetTableImpl(const String & name, ContextPtr con
     const auto catalog_uuid = table_metadata.getTableUUID();
     const UUID table_uuid = catalog_uuid ? parseFromString<UUID>(*catalog_uuid) : UUIDHelpers::Nil;
 
-<<<<<<< HEAD
     std::string cluster_name = configuration->isClusterSupported() ? settings[DatabaseDataLakeSetting::object_storage_cluster].value : "";
-=======
-    if (can_use_parallel_replicas && !is_secondary_query && !context_->isSQLSecurityOverriddenBody())
-    {
-        auto storage_id = StorageID(getDatabaseName(), name, table_uuid);
-        auto storage_cluster = std::make_shared<StorageObjectStorageCluster>(
-            parallel_replicas_cluster_name,
-            configuration,
-            configuration->createObjectStorage(context_copy, /* is_readonly */ false, get_credentials_refresh_callback(storage_id)),
-            storage_id,
-            columns,
-            ConstraintsDescription{},
-            nullptr,
-            context_,
-            /// Use is_table_function = true,
-            /// because this table is actually stateless like a table function.
-            /* is_table_function */true,
-            getFormatSettings(context_copy),
-            getCatalog());
->>>>>>> v26.8.65.19-lts
 
-    if (cluster_name.empty() && can_use_parallel_replicas && !is_secondary_query)
+    if (cluster_name.empty() && can_use_parallel_replicas && !is_secondary_query && !context_->isSQLSecurityOverriddenBody())
         cluster_name = parallel_replicas_cluster_name;
 
     auto storage_cluster = std::make_shared<StorageObjectStorageCluster>(

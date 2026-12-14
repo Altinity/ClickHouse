@@ -4,7 +4,6 @@
 #include <Common/maskURIPassword.h>
 #include <Common/StringUtils.h>
 #include <base/hex.h>
-#include <Common/maskURIPassword.h>
 
 #include <algorithm>
 #include <array>
@@ -143,13 +142,6 @@ String maskSensitiveQueryParametersInURI(const String & uri, const std::function
     return result;
 }
 
-<<<<<<< HEAD
-std::string maskCredentialsInURI(const std::string & uri)
-{
-    std::string result = maskSensitiveQueryParametersInURI(uri);
-    maskURIPassword(&result);
-    return result;
-=======
 /// The query parameters of an S3 or GCS presigned URL. The prefixes are header names, so any case: SigV2 sends
 /// `x-amz-security-token`. `urlCredentials` reads the secret ones among them, so extend both together.
 constexpr std::array<std::string_view, 4> presigned_url_names = {"AWSAccessKeyId", "Signature", "Expires", "GoogleAccessId"};
@@ -281,7 +273,13 @@ Strings urlCredentials(std::string_view uri)
         }
     }
     return credentials;
->>>>>>> v26.8.65.19-lts
+}
+
+std::string maskCredentialsInURI(const std::string & uri)
+{
+    std::string result = maskSensitiveQueryParametersInURI(uri);
+    maskURIPassword(&result);
+    return result;
 }
 
 }

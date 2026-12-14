@@ -11,12 +11,9 @@
 #include <Storages/MergeTree/MergeTreeData.h>
 #include <Storages/PartitionCommands.h>
 #include <Common/CurrentThread.h>
-<<<<<<< HEAD
 #include <Common/ThreadGroupSwitcher.h>
 #include <Common/setThreadName.h>
-=======
 #include <Common/FieldAccurateComparison.h>
->>>>>>> v26.8.65.19-lts
 #include <Common/threadPoolCallbackRunner.h>
 
 #include <Storages/MergeTree/ExportList.h>

@@ -100,7 +100,6 @@ struct DataObjectInfo : public DB::ObjectInfo
     const int64_t size;
 };
 
-<<<<<<< HEAD
 /// Errors after which retrying with refreshed credentials can succeed.
 bool isStaleCredentialsError(const DB::Exception & e)
 {
@@ -202,13 +201,13 @@ DB::Names parseClusteringColumns(
         result.push_back(it->second);
     }
     return result;
-=======
+}
+
 /// A file's `numRecords` statistic counts rows that a deletion vector still logically removes,
 /// so it is not a row count for such a file.
 bool hasDeletionVector(ffi::SharedDvInfo * dv_info_ptr)
 {
     return dv_info_ptr && ffi::dv_info_has_vector(dv_info_ptr);
->>>>>>> v26.8.65.19-lts
 }
 
 }

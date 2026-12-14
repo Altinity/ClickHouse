@@ -4,11 +4,8 @@
 #include <AggregateFunctions/AggregateFunctionGroupBitmapData.h>
 #include <Core/Settings.h>
 #include <Core/ProtocolDefines.h>
-<<<<<<< HEAD
 #include <Core/AntalyaProtocol.h>
-=======
 #include <DataTypes/DataTypesBinaryEncoding.h>
->>>>>>> v26.8.65.19-lts
 #include <Common/Exception.h>
 #include <Common/logger_useful.h>
 #include <IO/WriteHelpers.h>
@@ -252,11 +249,12 @@ void ClusterFunctionReadTaskResponse::serialize(WriteBuffer & out, size_t worker
     }
 }
 
-<<<<<<< HEAD
 void ClusterFunctionReadTaskResponse::deserialize(ReadBuffer & in, UInt64 antalya_protocol_version)
-=======
-void ClusterFunctionReadTaskResponse::deserialize(ReadBuffer & in, const ContextPtr & context)
->>>>>>> v26.8.65.19-lts
+{
+    deserialize(in, antalya_protocol_version, Context::getGlobalContextInstance());
+}
+
+void ClusterFunctionReadTaskResponse::deserialize(ReadBuffer & in, UInt64 antalya_protocol_version, const ContextPtr & context)
 {
     size_t protocol_version = 0;
     readVarUInt(protocol_version, in);

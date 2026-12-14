@@ -279,12 +279,7 @@ public:
 protected:
     using Cache = std::unordered_map<Key, MappedPtr, HashFunction>;
     Cache cache;
-<<<<<<< HEAD
 private:
-    /// TODO To speed up removal of stale entries, we could also add another container sorted on expiry times which maps keys to iterators
-    /// into the cache. To insert an entry, add it to the cache + add the iterator to the sorted container. To remove stale entries, do a
-    /// binary search on the sorted container and erase all left of the found key.
-=======
 
     /// Additionally index the entries sorted by their expiry time (`Key::expires_at`).
     /// This allows to find stale entries faster than iterating `cache`.
@@ -292,7 +287,6 @@ private:
     using ExpiresAt = std::remove_const_t<decltype(Key::expires_at)>;
     using ExpiryIndex = MultiMapWithMemoryTracking<ExpiresAt, const Key *>;
     ExpiryIndex expiry_index;
->>>>>>> v26.8.65.19-lts
 
     size_t size_in_bytes = 0;
     size_t max_size_in_bytes;

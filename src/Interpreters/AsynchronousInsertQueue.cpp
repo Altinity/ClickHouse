@@ -143,11 +143,8 @@ AsynchronousInsertQueue::InsertQuery::InsertQuery(
     , current_user(current_user_)
     , initial_user(initial_user_)
     , authenticated_user(authenticated_user_)
-<<<<<<< HEAD
     , forwarded_auth_token(forwarded_auth_token_)
-=======
     , auth_initial_address(auth_initial_address_)
->>>>>>> v26.8.65.19-lts
     , settings(std::make_unique<Settings>(settings_))
     , data_kind(data_kind_)
     , forwarded_auth_token_fingerprint(forwarded_auth_token ? forwarded_auth_token->fingerprint : String{})
@@ -174,16 +171,14 @@ AsynchronousInsertQueue::InsertQuery::InsertQuery(
         siphash.update(identity_field);
     }
 
-<<<<<<< HEAD
     siphash.update(forwarded_auth_token_fingerprint.size());
     siphash.update(forwarded_auth_token_fingerprint);
-=======
+
     if (!auth_initial_address.empty())
     {
         siphash.update(auth_initial_address.size());
         siphash.update(auth_initial_address);
     }
->>>>>>> v26.8.65.19-lts
 
     setting_changes = settings->changes();
     for (auto it = setting_changes.begin(); it != setting_changes.end();)
@@ -212,12 +207,9 @@ AsynchronousInsertQueue::InsertQuery::InsertQuery(const InsertQuery & other)
     current_user = other.current_user;
     initial_user = other.initial_user;
     authenticated_user = other.authenticated_user;
-<<<<<<< HEAD
     forwarded_auth_token = other.forwarded_auth_token;
     forwarded_auth_token_fingerprint = other.forwarded_auth_token_fingerprint;
-=======
     auth_initial_address = other.auth_initial_address;
->>>>>>> v26.8.65.19-lts
     settings = std::make_unique<Settings>(*other.settings);
     data_kind = other.data_kind;
     hash = other.hash;
@@ -236,12 +228,9 @@ AsynchronousInsertQueue::InsertQuery::operator=(const InsertQuery & other)
         current_user = other.current_user;
         initial_user = other.initial_user;
         authenticated_user = other.authenticated_user;
-<<<<<<< HEAD
         forwarded_auth_token = other.forwarded_auth_token;
         forwarded_auth_token_fingerprint = other.forwarded_auth_token_fingerprint;
-=======
         auth_initial_address = other.auth_initial_address;
->>>>>>> v26.8.65.19-lts
         settings = std::make_unique<Settings>(*other.settings);
         data_kind = other.data_kind;
         hash = other.hash;
@@ -1163,12 +1152,9 @@ try
     insert_context->setCurrentUserName(key.current_user);
     insert_context->setInitialUserName(key.initial_user);
     insert_context->setAuthenticatedUserName(key.authenticated_user);
-<<<<<<< HEAD
     insert_context->setForwardedAuthToken(key.forwarded_auth_token);
-=======
     if (!key.auth_initial_address.empty())
         insert_context->setInitialAddress(Poco::Net::SocketAddress(key.auth_initial_address, 0));
->>>>>>> v26.8.65.19-lts
 
     insert_context->setSettings(*key.settings);
 
