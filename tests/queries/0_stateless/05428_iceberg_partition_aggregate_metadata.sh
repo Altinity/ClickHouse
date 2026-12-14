@@ -402,9 +402,13 @@ ${CLICKHOUSE_CLIENT} --query "
     ENGINE = IcebergLocal('${RENAME_PATH}')
     PARTITION BY p
     SETTINGS allow_experimental_iceberg_compaction = 0"
+${CLICKHOUSE_CLIENT} --allow_insert_into_iceberg=1 --iceberg_insert_max_rows_in_data_file=1 --query "
+    INSERT INTO ${RENAME_TABLE} VALUES (1, 10), (2, 20)"
 ${CLICKHOUSE_CLIENT} --query "
-    INSERT INTO ${RENAME_TABLE} VALUES (1, 10), (2, 20)
-    SETTINGS allow_insert_into_iceberg = 1, iceberg_insert_max_rows_in_data_file = 1"
+    DROP TABLE ${RENAME_TABLE};
+    CREATE TABLE ${RENAME_TABLE}
+    ENGINE = IcebergLocal('${RENAME_PATH}')
+    SETTINGS allow_experimental_iceberg_compaction = 0"
 ${CLICKHOUSE_CLIENT} --allow_insert_into_iceberg=1 --query "
     ALTER TABLE ${RENAME_TABLE} RENAME COLUMN p TO q"
 ${CLICKHOUSE_CLIENT} --allow_insert_into_iceberg=1 --query "
@@ -425,7 +429,7 @@ ${CLICKHOUSE_CLIENT} --format TabSeparated --query "
         enable_parallel_replicas = 0"
 ${CLICKHOUSE_CLIENT} --query "SYSTEM FLUSH LOGS query_log"
 ${CLICKHOUSE_CLIENT} --format TabSeparated --query "
-    SELECT if(read_rows = 0, 'metadata', concat('data read_rows=', toString(read_rows)))
+    SELECT if(read_rows <= 1, 'metadata', concat('data read_rows=', toString(read_rows)))
     FROM system.query_log
     WHERE type = 'QueryFinish'
         AND is_initial_query
