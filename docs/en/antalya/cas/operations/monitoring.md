@@ -25,6 +25,9 @@ Content-addressed (`CAS`) storage exposes three system tables and a family of `C
 `system.cas_mounts` is the only one of the three with no persisted backing log — it is a live view,
 so a transient backend error on one disk is skipped rather than blinding the whole query. The other
 two are ordinary `system.*_log` tables and follow the usual flush/retention settings.
+Both log tables keep the rows emitted at startup, before the logs exist, up to 256 per table. After a restart, check
+the events `CASLogRowsDroppedLogNotReady` and `CASGcLogRowsDroppedLogNotReady`: a non-zero value means that the
+limit was reached and some startup rows may be missing; zero means that no row was refused at the limit.
 
 ## Key metrics {#key-metrics}
 

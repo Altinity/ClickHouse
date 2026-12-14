@@ -63,8 +63,9 @@ Pool lifecycle and teardown. A non-zero value here is an incident signal.
 | --- | --- | --- |
 | `CASDataRootVanished` | `Number` | Counts CAS pools that entered a terminal Vanished lifecycle state (replaced / forgotten): the pool's data root was proven foreign (pool_id mismatch) or was decommissioned by SYSTEM CAS FORGET. The disk stays registered but store-class access fails loud with a typed error naming the sub-state; restart re-registers the name. |
 | `CASDetachedWorkDrainTimeouts` | `Number` | Counts CAS storage teardowns whose bounded wait for detached background work expired with work still in flight. The teardown proceeds, but for that teardown it could not be established that no tracked task still holds the pool. Expected to stay at zero. |
-| `CASEventDroppedContextExpired` | `Number` | Number of CAS system-log events dropped because the storage's `Context` reference expired before delivery. A non-zero value indicates event production outlived the owning server context. |
+| `CASGcLogRowsDroppedLogNotReady` | `Number` | Number of `system.cas_gc_log` rows refused because the rows emitted before the log started reached the limit of 256. Rows lost to a full queue or a failed flush are not included. |
 | `CASIdentityLost` | `Number` | Counts CAS pools that entered the IdentityLost lifecycle state: the pool sentinels (_pool_meta and the owner anchor) were observed authoritatively absent (both KeyAbsent), or a self-remount found the owner at another life. IdentityLost is a fail-loud TERMINAL state -- store-class access fails loud from this point and this pool's background threads (remount + GC) self-exit; there is no observer. Recover by restart or SYSTEM CAS FORGET; a matching-sentinel restore does not auto-revive. |
+| `CASLogRowsDroppedLogNotReady` | `Number` | Non-zero when the `system.cas_log` rows emitted before the log started reached the limit of 256 and a later row was refused or could have been; some rows may be missing. Zero means that no row was refused at the limit. Rows lost to a full queue or a failed flush are not included. |
 
 #### Blob requests {#cas-blob-requests}
 
