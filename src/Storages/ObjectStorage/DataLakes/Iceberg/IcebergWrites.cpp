@@ -718,8 +718,16 @@ void generateManifestFile(
     const std::vector<DataFileEntryLineage> & per_file_entry_lineage,
     Poco::JSON::Object::Ptr schema_to_serialize,
     const std::vector<const DataFileStatistics *> * per_file_fresh_statistics,
-    const std::vector<IcebergSerializedFileStats> & per_file_stats)
+    const std::vector<IcebergSerializedFileStats> & per_file_stats,
+    const std::vector<DeletionVectorLocation> & per_file_deletion_vectors)
 {
+    if (!per_file_deletion_vectors.empty() && per_file_deletion_vectors.size() != data_file_names.size())
+        throw Exception(
+            ErrorCodes::LOGICAL_ERROR,
+            "per_file_deletion_vectors size does not match number of files: {} vs {}",
+            per_file_deletion_vectors.size(),
+            data_file_names.size());
+
     /// A throw, not a `chassert`: mis-pairing statistics with data files publishes metadata that is
     /// wrong in the unsafe direction for external readers, and `chassert` compiles out of release builds.
     if (per_file_fresh_statistics && per_file_fresh_statistics->size() != data_file_names.size())
@@ -958,6 +966,16 @@ void generateManifestFile(
             data_file.field(Iceberg::f_file_size_in_bytes) = avro::GenericDatum(static_cast<Int64>(data_file_byte_counts[file_idx]));
         }
 
+        if (!per_file_deletion_vectors.empty())
+        {
+            if (version < 3)
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "Deletion vectors require Iceberg format-version 3, got {}", version);
+            const auto & deletion_vector = per_file_deletion_vectors[file_idx];
+            setVersionedField(data_file, deletion_vector.referenced_data_file.serialize(), Iceberg::f_referenced_data_file);
+            setVersionedField(data_file, deletion_vector.content_offset, Iceberg::f_content_offset);
+            setVersionedField(data_file, deletion_vector.content_size_in_bytes, Iceberg::f_content_size_in_bytes);
+        }
+
         /// Preserve the source file's sort_order_id.
         if (!data_file_sort_order_ids.empty() && data_file_sort_order_ids[file_idx].has_value())
         {
@@ -1101,8 +1119,15 @@ void generateManifestList(
     const std::vector<Int64> & entry_partition_spec_ids,
     const std::vector<std::vector<std::pair<Field, DataTypePtr>>> & entry_partition_summaries,
     const PreviousManifestActions & previous_manifest_actions,
-    const std::vector<Int64> & entry_row_counts)
+    const std::vector<Int64> & entry_row_counts,
+    const std::vector<Int64> & entry_file_counts)
 {
+    if (!entry_file_counts.empty() && entry_file_counts.size() != manifest_entry_names.size())
+        throw Exception(
+            ErrorCodes::LOGICAL_ERROR,
+            "Iceberg manifest list needs one file count per manifest entry, got {} counts for {} entries",
+            entry_file_counts.size(),
+            manifest_entry_names.size());
     chassert(
         per_entry_content_types.empty() || per_entry_content_types.size() == manifest_entry_names.size(),
         "per_entry_content_types size does not match number of manifest entries");
@@ -1443,7 +1468,8 @@ void generateManifestList(
         }
         else
         {
-            entry.field(Iceberg::f_added_files_count) = 1;
+            entry.field(Iceberg::f_added_files_count)
+                = entry_file_counts.empty() ? 1 : static_cast<Int32>(entry_file_counts[entry_idx]);
             /// This manifest only contains newly added files; no pre-existing entries.
             entry.field(Iceberg::f_existing_files_count) = 0;
             entry.field(Iceberg::f_deleted_files_count) = 0;

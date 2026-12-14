@@ -955,7 +955,7 @@ Poco::JSON::Object::Ptr getMetadataJSONObject(
         return parseMetadataJSONString(read_fn());
 
     return metadata_cache->getOrSetTableMetadata(
-        IcebergMetadataFilesCache::getKey(*table_uuid, metadata_file_path),
+        IcebergMetadataFilesCache::getKey(*object_storage, *table_uuid, metadata_file_path),
         [&]()
         {
             auto metadata_json_str = read_fn();
@@ -2598,7 +2598,6 @@ void forEachAvroEntry(
 PartitionColumnValues getIdentityPartitionColumnValues(
     const ProcessedManifestFileEntry & manifest_file_entry,
     const IcebergSchemaProcessor & schema_processor,
-    bool skip_nulls,
     std::optional<Int32> target_schema_id)
 {
     const auto & partition_key_value = manifest_file_entry.parsed_entry->partition_key_value;
@@ -2652,11 +2651,6 @@ PartitionColumnValues getIdentityPartitionColumnValues(
         {
             value = convertFieldToTypeOrThrow(raw_value, *name_and_type->type);
         }
-        /// A null identity value is a real SQL NULL group. Callers that only need the
-        /// non-null values (pruning, compaction) skip them; aggregation must keep them.
-        if (value.isNull() && skip_nulls)
-            continue;
-
         if (target_name_and_type.has_value())
         {
             if (!value.isNull() && !name_and_type->type->equals(*target_name_and_type->type))
