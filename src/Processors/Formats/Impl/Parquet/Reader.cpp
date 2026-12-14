@@ -2564,7 +2564,7 @@ bool Reader::constColumnMaterializationEligible(const PrimitiveColumnInfo & colu
     return true;
 }
 
-void Reader::detectConstantColumn(ColumnChunk & column, const PrimitiveColumnInfo & column_info, const RowGroup & /*row_group*/) const
+void Reader::detectConstantColumn(ColumnChunk & column, const PrimitiveColumnInfo & column_info, const RowGroup & row_group) const
 {
     if (!constColumnMaterializationEligible(column_info))
         return;
@@ -2572,12 +2572,19 @@ void Reader::detectConstantColumn(ColumnChunk & column, const PrimitiveColumnInf
     const auto & meta_data = column.meta->meta_data;
     if (!meta_data.__isset.statistics)
         return;
+    /// Only flat 1:1 primitive columns reach here, so a valid chunk has num_values == num_rows.
+    /// Reject inconsistent metadata rather than silently materializing wrong values.
+    const int64_t rg_num_rows = row_group.meta->num_rows;
+    if (rg_num_rows <= 0 || meta_data.num_values != rg_num_rows)
+        return;
+
     const auto & stats = meta_data.statistics;
+    if (stats.__isset.null_count && (stats.null_count < 0 || stats.null_count > rg_num_rows))
+        return;
 
     const bool physically_nullable = column_info.levels.back().def > 0;
 
-    if (physically_nullable && stats.__isset.null_count && stats.null_count == meta_data.num_values
-        && meta_data.num_values > 0)
+    if (physically_nullable && stats.__isset.null_count && stats.null_count == rg_num_rows)
     {
         const bool null_as_default = options.format.null_as_default && !column_info.output_nullable;
         if (column_info.output_nullable)
@@ -2601,6 +2608,9 @@ void Reader::detectConstantColumn(ColumnChunk & column, const PrimitiveColumnInf
         return;
 
     if (!stats.__isset.min_value || !stats.__isset.max_value)
+        return;
+    if ((stats.__isset.is_min_value_exact && !stats.is_min_value_exact)
+        || (stats.__isset.is_max_value_exact && !stats.is_max_value_exact))
         return;
     if (stats.min_value != stats.max_value)
         return;
