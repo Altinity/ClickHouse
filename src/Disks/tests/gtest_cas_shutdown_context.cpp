@@ -7,10 +7,14 @@
 #include <Disks/tests/cas_test_helpers.h>
 #include <Interpreters/Context.h>
 
+#include <Poco/AutoPtr.h>
+#include <Poco/Util/XMLConfiguration.h>
+
 #include <cstdlib>
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 
 using namespace DB::Cas;
@@ -22,11 +26,19 @@ extern const ContentAddressedSettingsBool gc_enabled;
 
 namespace ProfileEvents
 {
-extern const Event CASEventDroppedContextExpired;
+extern const Event CASLogRowsDroppedLogNotReady;
+extern const Event CASGcLogRowsDroppedLogNotReady;
 }
 
 namespace
 {
+
+/// The sum of the counters an event can raise when it is not delivered.
+ProfileEvents::Count droppedRowCounters()
+{
+    return ProfileEvents::global_counters[ProfileEvents::CASLogRowsDroppedLogNotReady]
+        + ProfileEvents::global_counters[ProfileEvents::CASGcLogRowsDroppedLogNotReady];
+}
 
 /// Reuse the single `ContextSharedPart` owned by the global gtest environment, exactly as the
 /// interpreter tests do. Each returned `Context` is independently owned, so a test can release or
@@ -150,20 +162,32 @@ TEST(CASShutdownExitTest, EmitAfterResetSharedContextExitsCleanly)
         ::testing::ExitedWithCode(0), "");
 }
 
-/// An EXPIRED weak reference is the one case that is counted.
-TEST(CASShutdownContext, ExpiredContextDropsTheEventAndCountsIt)
+/// An expired context disables a sink that was on: no event is built, and one delivered past the gate is
+/// dropped without counting. The section makes the sink live before the reset, so the context check decides.
+TEST(CASShutdownExitTest, ExpiredContextDisablesTheSink)
 {
-    auto context = makeTestContext();
-    auto storage = openTestStorage(context);
-    ASSERT_FALSE(storage->poolForTest()->hasEventSink()) << "the test context has no `cas_log`";
-    const auto before = ProfileEvents::global_counters[ProfileEvents::CASEventDroppedContextExpired];
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(
+        {
+            auto context = makeTestContext();
+            std::istringstream config_text("<clickhouse><cas_log/></clickhouse>"); /// STYLE_CHECK_ALLOW_STD_STRING_STREAM
+            context->setConfig(Poco::AutoPtr<Poco::Util::XMLConfiguration>(new Poco::Util::XMLConfiguration(config_text)));
+            auto storage = openTestStorage(context);
+            const bool on_before = storage->poolForTest()->hasEventSink();
+            const auto before = droppedRowCounters();
 
-    context.reset();
-    ASSERT_TRUE(storage->poolForTest()->hasEventSink()) << "an expired context stays enabled so the drop is counted";
-    emitTestEvent(*storage);
+            context.reset();
+            const bool on_after = storage->poolForTest()->hasEventSink();
+            bool built = false;
+            EventEmitter{*storage->poolForTest()}.emit([&](CasEvent &)
+            {
+                built = true;
+            });
+            emitTestEventPastTheGate(*storage);
 
-    const auto after = ProfileEvents::global_counters[ProfileEvents::CASEventDroppedContextExpired];
-    EXPECT_EQ(after - before, 1u);
+            std::_Exit(on_before && !on_after && !built && droppedRowCounters() == before ? 0 : 1);
+        },
+        ::testing::ExitedWithCode(0), "");
 }
 
 /// `nullptr` at construction means the integration is off. Nothing is emitted and NOTHING is counted --
@@ -172,12 +196,12 @@ TEST(CASShutdownContext, DisabledIntegrationCountsNothing)
 {
     auto storage = openTestStorage();
     ASSERT_FALSE(storage->poolForTest()->hasEventSink());
-    const auto before = ProfileEvents::global_counters[ProfileEvents::CASEventDroppedContextExpired];
+    const auto before = droppedRowCounters();
 
     emitTestEvent(*storage);
+    emitTestEventPastTheGate(*storage);
 
-    const auto after = ProfileEvents::global_counters[ProfileEvents::CASEventDroppedContextExpired];
-    EXPECT_EQ(after - before, 0u);
+    EXPECT_EQ(droppedRowCounters() - before, 0u);
 }
 
 /// A live context whose system log is not configured is ordinary steady state: no event is built,
@@ -187,13 +211,12 @@ TEST(CASShutdownContext, MissingSystemLogBuildsNoEventAndCountsNothing)
     auto context = makeTestContext();
     auto storage = openTestStorage(context);
     ASSERT_FALSE(storage->poolForTest()->hasEventSink());
-    const auto before = ProfileEvents::global_counters[ProfileEvents::CASEventDroppedContextExpired];
+    const auto before = droppedRowCounters();
 
     EventEmitter{*storage->poolForTest()}.emit([](CasEvent &) { FAIL() << "an event was built without a `cas_log`"; });
     emitTestEventPastTheGate(*storage);
 
-    const auto after = ProfileEvents::global_counters[ProfileEvents::CASEventDroppedContextExpired];
-    EXPECT_EQ(after - before, 0u);
+    EXPECT_EQ(droppedRowCounters() - before, 0u);
 }
 
 /// The storage must no longer keep the context alive. This is the property `Server.cpp` relies on when

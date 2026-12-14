@@ -42,7 +42,6 @@ namespace fs = std::filesystem;
 namespace ProfileEvents
 {
     extern const Event CASDetachedWorkDrainTimeouts;
-    extern const Event CASEventDroppedContextExpired;
 }
 
 namespace DB
@@ -492,21 +491,18 @@ Cas::GcRoundLogger ContentAddressedMetadataStorage::makeGcRoundLogger() const
     if (!context)
         return hook ? Cas::GcRoundLogger(hook) : Cas::GcRoundLogger{};
     const ContextWeakPtr weak_context = *context;
+    if (const auto context_now = weak_context.lock())
+        ContentAddressedGarbageCollectionLog::logQueue().initEarlyOnce(*context_now);
     /// The configured disk name (threaded from the metadata-storage factory); falls back to
     /// storage_path_prefix for callers that don't supply one (e.g. unit tests).
     const String disk = disk_name;
+    /// The record exists anyway, so every record goes through `admit` and a refusal at the early cap is counted.
     return [weak_context, disk, hook](const Cas::GcRoundLogRecord & r)
     {
         if (hook)
             hook(r);
-        auto ctx = weak_context.lock();
-        if (!ctx)
-        {
-            ProfileEvents::increment(ProfileEvents::CASEventDroppedContextExpired);
-            return;
-        }
-        auto log = ctx->getContentAddressedGarbageCollectionLog();
-        if (!log)
+        auto & log_queue = ContentAddressedGarbageCollectionLog::logQueue();
+        if (!log_queue.admit(weak_context))
             return;
         ContentAddressedGarbageCollectionLogElement e;
         const auto now = std::chrono::system_clock::now();
@@ -575,8 +571,11 @@ Cas::GcRoundLogger ContentAddressedMetadataStorage::makeGcRoundLogger() const
         e.phase = r.phase;
         e.phase_duration_microseconds = r.phase_duration_microseconds;
         e.phase_metrics = r.phase_metrics;
-        /// Best-effort: SystemLog::add never blocks GC; a full queue drops the row with a warning.
-        log->add([&](ContentAddressedGarbageCollectionLogElement & element) { element = std::move(e); });
+        /// Best-effort: `add` does not wait for a flush; a full queue drops the row with a warning.
+        log_queue.queue()->add([&](ContentAddressedGarbageCollectionLogElement & element)
+        {
+            element = std::move(e);
+        });
     };
 }
 
@@ -586,27 +585,23 @@ Cas::CasEventSink ContentAddressedMetadataStorage::makeCasEventSink() const
     if (!context)
         return {};
     const ContextWeakPtr weak_context = *context;
+    const auto context_now = weak_context.lock();
+    if (!context_now)
+        return {};
     /// The configured disk name (threaded from the metadata-storage factory); falls back to
     /// storage_path_prefix for callers that don't supply one (e.g. unit tests).
     const String disk = disk_name;
-    /// `cas_log` does not exist until the system logs are initialized, which can follow the
-    /// disk's startup, so the gate is asked per event. An expired context counts as enabled so the
-    /// sink still records the drop.
+    /// A disk mounts before the system logs exist, so rows go to the process-wide queue that `cas_log` drains
+    /// once it starts.
+    ContentAddressedLog::logQueue().initEarlyOnce(*context_now);
     auto log_enabled = [weak_context]
     {
-        auto ctx = weak_context.lock();
-        return !ctx || ctx->getContentAddressedLog();
+        return ContentAddressedLog::logQueue().gate(weak_context);
     };
     auto deliver = [weak_context, disk](Cas::CasEvent ev)
     {
-        auto ctx = weak_context.lock();
-        if (!ctx)
-        {
-            ProfileEvents::increment(ProfileEvents::CASEventDroppedContextExpired);
-            return;
-        }
-        auto log = ctx->getContentAddressedLog();
-        if (!log)
+        auto & log_queue = ContentAddressedLog::logQueue();
+        if (!log_queue.admit(weak_context))
             return;
         ContentAddressedLogElement e;
         const auto now = std::chrono::system_clock::now();
@@ -627,8 +622,11 @@ Cas::CasEventSink ContentAddressedMetadataStorage::makeCasEventSink() const
         e.thread_id = getThreadId();
         e.query_id = CurrentThread::getQueryId();
         e.detail = std::move(ev.detail);
-        /// Best-effort: SystemLog::add never blocks the Core; a full queue drops the row with a warning.
-        log->add([&](ContentAddressedLogElement & element) { element = std::move(e); });
+        /// Best-effort: `add` does not wait for a flush; a full queue drops the row with a warning.
+        log_queue.queue()->add([&](ContentAddressedLogElement & element)
+        {
+            element = std::move(e);
+        });
     };
     return Cas::CasEventSink(std::move(deliver), std::move(log_enabled));
 }
