@@ -1861,7 +1861,7 @@ std::optional<std::vector<IdentityPartitionFile>> IcebergMetadata::getDataFileId
                 return std::nullopt;
 
             auto partition_values = Iceberg::getIdentityPartitionColumnValues(
-                *processed, *persistent_components.schema_processor, /* skip_nulls */ false);
+                *processed, *persistent_components.schema_processor, /* skip_nulls */ false, table_state->schema_id);
 
             IdentityPartitionFile file;
             file.record_count = static_cast<UInt64>(entry.record_count);

@@ -403,3 +403,8 @@ max_of_groupby metadata
 groupby_d_only metadata
 count metadata
 max_k data
+rename_and_reuse_partition_column
+\N	2
+0
+1	2	2
+metadata

@@ -2596,7 +2596,10 @@ void forEachAvroEntry(
 }
 
 PartitionColumnValues getIdentityPartitionColumnValues(
-    const ProcessedManifestFileEntry & manifest_file_entry, const IcebergSchemaProcessor & schema_processor, bool skip_nulls)
+    const ProcessedManifestFileEntry & manifest_file_entry,
+    const IcebergSchemaProcessor & schema_processor,
+    bool skip_nulls,
+    std::optional<Int32> target_schema_id)
 {
     const auto & partition_key_value = manifest_file_entry.parsed_entry->partition_key_value;
     if (partition_key_value.empty())
@@ -2608,13 +2611,25 @@ PartitionColumnValues getIdentityPartitionColumnValues(
         if (Poco::toLower(partition_field.transform_name) != "identity")
             continue;
 
+        if (partition_field.source_ids.empty())
+            continue;
+
         if (partition_field.tuple_index < 0 || static_cast<size_t>(partition_field.tuple_index) >= partition_key_value.size())
             continue;
 
+        const Int32 source_id = partition_field.source_ids[0];
         const auto name_and_type
-            = schema_processor.tryGetFieldCharacteristics(manifest_file_entry.resolved_schema_id, partition_field.source_ids[0]);
+            = schema_processor.tryGetFieldCharacteristics(manifest_file_entry.resolved_schema_id, source_id);
         if (!name_and_type.has_value())
             continue;
+
+        std::optional<NameAndTypePair> target_name_and_type;
+        if (target_schema_id.has_value())
+        {
+            target_name_and_type = schema_processor.tryGetFieldCharacteristics(*target_schema_id, source_id);
+            if (!target_name_and_type.has_value())
+                continue;
+        }
 
         const Field & raw_value = partition_key_value[partition_field.tuple_index];
         /// Avro has no `timestamp-nanos` logical type, so `timestamp_ns` / `timestamptz_ns` (and
@@ -2642,7 +2657,16 @@ PartitionColumnValues getIdentityPartitionColumnValues(
         if (value.isNull() && skip_nulls)
             continue;
 
-        result.emplace_back(name_and_type->name, std::move(value));
+        if (target_name_and_type.has_value())
+        {
+            if (!value.isNull() && !name_and_type->type->equals(*target_name_and_type->type))
+                value = convertFieldToTypeOrThrow(value, *target_name_and_type->type);
+            result.emplace_back(target_name_and_type->name, std::move(value));
+        }
+        else
+        {
+            result.emplace_back(name_and_type->name, std::move(value));
+        }
     }
 
     return result;

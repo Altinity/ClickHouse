@@ -289,7 +289,8 @@ using PartitionColumnValues = std::vector<std::pair<String, DB::Field>>;
 PartitionColumnValues getIdentityPartitionColumnValues(
     const ProcessedManifestFileEntry & manifest_file_entry,
     const IcebergSchemaProcessor & schema_processor,
-    bool skip_nulls = true);
+    bool skip_nulls = true,
+    std::optional<Int32> target_schema_id = std::nullopt);
 
 /// Walk a schema's fields array and return field-id -> raw Iceberg type string
 /// (e.g. "date", "timestamptz") for every leaf field, including nested struct members.

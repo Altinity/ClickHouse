@@ -22,7 +22,9 @@ PREFIX="${CLICKHOUSE_TEST_UNIQUE_NAME}"
 LOCAL_TABLE="t_${PREFIX}_local"
 S3_TABLE="t_${PREFIX}_s3"
 ICEBERG_TABLE="t_${PREFIX}_ice"
+RENAME_TABLE="t_${PREFIX}_rename"
 LOCAL_PATH="${USER_FILES_PATH}/${LOCAL_TABLE}/"
+RENAME_PATH="${USER_FILES_PATH}/${RENAME_TABLE}/"
 S3_KEY="${PREFIX}/s3"
 ICEBERG_KEY="${PREFIX}/ice"
 ICEBERG_URL="http://localhost:11111/test/${ICEBERG_KEY}/"
@@ -32,8 +34,9 @@ cleanup()
     ${CLICKHOUSE_CLIENT} --query "
         DROP TABLE IF EXISTS ${LOCAL_TABLE};
         DROP TABLE IF EXISTS ${S3_TABLE};
-        DROP TABLE IF EXISTS ${ICEBERG_TABLE}" || true
-    rm -rf "${LOCAL_PATH}"
+        DROP TABLE IF EXISTS ${ICEBERG_TABLE};
+        DROP TABLE IF EXISTS ${RENAME_TABLE}" || true
+    rm -rf "${LOCAL_PATH}" "${RENAME_PATH}"
 }
 trap cleanup EXIT
 
@@ -390,3 +393,43 @@ exercise "icebergS3Cluster" "icebergS3Cluster('test_cluster_two_shards_localhost
 create_table "${ICEBERG_TABLE}" "Iceberg('${ICEBERG_URL}', 'test', 'testtest')"
 exercise "Iceberg" "${ICEBERG_TABLE}"
 exercise "iceberg" "iceberg('${ICEBERG_URL}', 'test', 'testtest', storage_type = 's3')"
+
+# Renaming an identity partition column and reusing the old name for a new column must not
+# read old partition values under the reused name; the renamed column still uses metadata.
+echo "rename_and_reuse_partition_column"
+${CLICKHOUSE_CLIENT} --query "
+    CREATE TABLE ${RENAME_TABLE} (p Int32, v Int32)
+    ENGINE = IcebergLocal('${RENAME_PATH}')
+    PARTITION BY p
+    SETTINGS allow_experimental_iceberg_compaction = 0"
+${CLICKHOUSE_CLIENT} --query "
+    INSERT INTO ${RENAME_TABLE} VALUES (1, 10), (2, 20)
+    SETTINGS allow_insert_into_iceberg = 1, iceberg_insert_max_rows_in_data_file = 1"
+${CLICKHOUSE_CLIENT} --allow_insert_into_iceberg=1 --query "
+    ALTER TABLE ${RENAME_TABLE} RENAME COLUMN p TO q"
+${CLICKHOUSE_CLIENT} --allow_insert_into_iceberg=1 --query "
+    ALTER TABLE ${RENAME_TABLE} ADD COLUMN p Nullable(Int32)"
+
+${CLICKHOUSE_CLIENT} --format TabSeparated --query "
+    SELECT max(p), count() FROM ${RENAME_TABLE}
+    SETTINGS use_iceberg_metadata_files_cache = 0, enable_parallel_replicas = 0"
+${CLICKHOUSE_CLIENT} --format TabSeparated --query "
+    SELECT count() FROM ${RENAME_TABLE} WHERE p = 1
+    SETTINGS use_iceberg_metadata_files_cache = 0, enable_parallel_replicas = 0"
+${CLICKHOUSE_CLIENT} --format TabSeparated --query "
+    SELECT min(q), max(q), count() FROM ${RENAME_TABLE}
+    SETTINGS
+        log_comment = '${PREFIX}_renamed_partition_metadata',
+        log_queries = 1,
+        use_iceberg_metadata_files_cache = 0,
+        enable_parallel_replicas = 0"
+${CLICKHOUSE_CLIENT} --query "SYSTEM FLUSH LOGS query_log"
+${CLICKHOUSE_CLIENT} --format TabSeparated --query "
+    SELECT if(read_rows = 0, 'metadata', concat('data read_rows=', toString(read_rows)))
+    FROM system.query_log
+    WHERE type = 'QueryFinish'
+        AND is_initial_query
+        AND current_database = currentDatabase()
+        AND log_comment = '${PREFIX}_renamed_partition_metadata'
+    ORDER BY event_time_microseconds DESC
+    LIMIT 1"
