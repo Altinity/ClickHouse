@@ -589,7 +589,15 @@ Cas::CasEventSink ContentAddressedMetadataStorage::makeCasEventSink() const
     /// The configured disk name (threaded from the metadata-storage factory); falls back to
     /// storage_path_prefix for callers that don't supply one (e.g. unit tests).
     const String disk = disk_name;
-    return [weak_context, disk](Cas::CasEvent ev)
+    /// `cas_log` does not exist until the system logs are initialized, which can follow the
+    /// disk's startup, so the gate is asked per event. An expired context counts as enabled so the
+    /// sink still records the drop.
+    auto log_enabled = [weak_context]
+    {
+        auto ctx = weak_context.lock();
+        return !ctx || ctx->getContentAddressedLog();
+    };
+    auto deliver = [weak_context, disk](Cas::CasEvent ev)
     {
         auto ctx = weak_context.lock();
         if (!ctx)
@@ -622,6 +630,7 @@ Cas::CasEventSink ContentAddressedMetadataStorage::makeCasEventSink() const
         /// Best-effort: SystemLog::add never blocks the Core; a full queue drops the row with a warning.
         log->add([&](ContentAddressedLogElement & element) { element = std::move(e); });
     };
+    return Cas::CasEventSink(std::move(deliver), std::move(log_enabled));
 }
 
 Cas::RoundReport ContentAddressedMetadataStorage::runGarbageCollectionRoundNow()

@@ -830,7 +830,8 @@ private:
     /// Builds the per-event CAS audit sink: the `std::function` the pool calls on every
     /// content-addressed decision. Captures the weak `Context` reference, converts the decoupled Core POD
     /// `Cas::CasEvent` into a ContentAddressedLogElement, and appends it to the SystemLog
-    /// (best-effort). Returns an empty sink when context is null (unit tests).
+    /// (best-effort). Returns an empty sink when context is null (unit tests). The sink is falsy while
+    /// the context has no `cas_log`, so emitters build no event for it.
     Cas::CasEventSink makeCasEventSink() const;
 
     /// Backing state for the `*ForTest` promote fault-injection/hook seam declared above. Empty in

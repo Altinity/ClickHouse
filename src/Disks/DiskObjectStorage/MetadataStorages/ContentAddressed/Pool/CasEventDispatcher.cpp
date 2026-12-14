@@ -11,7 +11,7 @@ void EventDispatcher::setSink(Sink sink_)
 {
     std::lock_guard<std::mutex> lock(mutex);
     sink = std::move(sink_);
-    has_sink.store(static_cast<bool>(sink), std::memory_order_release);
+    has_sink.store(sink.installed(), std::memory_order_release);
 }
 
 void EventDispatcher::emit(CasEvent event)
@@ -38,7 +38,7 @@ void EventDispatcher::emit(CasEvent event)
         {
             /// `sink` is set pre-traffic and never swapped concurrently with delivery, so reading it
             /// here without `mutex` is race-free.
-            if (sink)
+            if (sink.installed())
                 sink(std::move(next));
         }
         catch (...)

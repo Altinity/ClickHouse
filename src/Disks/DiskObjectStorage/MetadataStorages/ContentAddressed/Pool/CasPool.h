@@ -929,15 +929,22 @@ public:
     /// path still skips constructing events entirely.
     void setEventSink(CasEventSink sink)
     {
+        const CasEventSink installed_sink = sink;
         event_dispatcher_.setSink(std::move(sink));
         if (event_dispatcher_.hasSink())
-            event_sink_ = [this](CasEvent e) { event_dispatcher_.emit(std::move(e)); };
+            event_sink_ = installed_sink.withDelivery([this](CasEvent e) { event_dispatcher_.emit(std::move(e)); });
         else
             event_sink_ = {};
     }
+    /// The sink for mount-protocol emitters. Falsy while no event can be delivered, so
+    /// `emitMountEvent` builds nothing; follows a later `setEventSink`. Valid for the lifetime of this `Pool`.
+    CasEventSink mountEventSink() const
+    {
+        return CasEventSink([this](CasEvent e) { emitEvent(std::move(e)); }, [this] { return hasEventSink(); });
+    }
     /// Rvalue-only: forces every call site to `std::move` its (dead-after) `CasEvent` local, so a
     /// site a future edit forgets to update is a COMPILE ERROR here rather than a silent deep copy.
-    void emitEvent(CasEvent && e) const { if (event_sink_) event_sink_(std::move(e)); }
+    void emitEvent(CasEvent && e) const { if (event_sink_.installed()) event_sink_(std::move(e)); }
     /// Cheap predicate so query-frequency hooks can skip constructing the CasEvent (+ its detail map)
     /// entirely when the log is disabled (sink null) — a true no-op on the production hot path.
     bool hasEventSink() const noexcept { return static_cast<bool>(event_sink_); }

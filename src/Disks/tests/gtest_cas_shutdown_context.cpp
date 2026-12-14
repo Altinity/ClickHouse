@@ -65,6 +65,18 @@ void emitTestEvent(DB::ContentAddressedMetadataStorage & storage)
     });
 }
 
+/// Bypasses the `hasEventSink` gate, so the delivery function itself runs.
+void emitTestEventPastTheGate(DB::ContentAddressedMetadataStorage & storage)
+{
+    auto pool = storage.poolForTest();
+    if (!pool)
+        throw std::runtime_error("test storage has no pool");
+    CasEvent event;
+    event.type = CasEventType::Exception;
+    event.reason = "test event";
+    pool->emitEvent(std::move(event));
+}
+
 /// Open a pool, arm one teardown phase to throw, destroy it, and report whether the clean-release
 /// marker was written. Runs inside the subprocess of each exit test below.
 [[noreturn]] void tearDownWithThrowingPhase(int phase)
@@ -130,10 +142,9 @@ TEST(CASShutdownExitTest, EmitAfterResetSharedContextExitsCleanly)
         {
             auto context = makeTestContext();
             auto storage = openTestStorage(context);
-            ASSERT_TRUE(storage->poolForTest()->hasEventSink());
-            emitTestEvent(*storage);
+            emitTestEventPastTheGate(*storage);
             context->resetSharedContext();
-            emitTestEvent(*storage);
+            emitTestEventPastTheGate(*storage);
             std::_Exit(0);
         },
         ::testing::ExitedWithCode(0), "");
@@ -144,10 +155,11 @@ TEST(CASShutdownContext, ExpiredContextDropsTheEventAndCountsIt)
 {
     auto context = makeTestContext();
     auto storage = openTestStorage(context);
-    ASSERT_TRUE(storage->poolForTest()->hasEventSink());
+    ASSERT_FALSE(storage->poolForTest()->hasEventSink()) << "the test context has no `cas_log`";
     const auto before = ProfileEvents::global_counters[ProfileEvents::CASEventDroppedContextExpired];
 
     context.reset();
+    ASSERT_TRUE(storage->poolForTest()->hasEventSink()) << "an expired context stays enabled so the drop is counted";
     emitTestEvent(*storage);
 
     const auto after = ProfileEvents::global_counters[ProfileEvents::CASEventDroppedContextExpired];
@@ -168,15 +180,17 @@ TEST(CASShutdownContext, DisabledIntegrationCountsNothing)
     EXPECT_EQ(after - before, 0u);
 }
 
-/// A live context whose system log is not configured is ordinary steady state: no emit, no count.
-TEST(CASShutdownContext, MissingSystemLogCountsNothing)
+/// A live context whose system log is not configured is ordinary steady state: no event is built,
+/// nothing is emitted, nothing is counted.
+TEST(CASShutdownContext, MissingSystemLogBuildsNoEventAndCountsNothing)
 {
     auto context = makeTestContext();
     auto storage = openTestStorage(context);
-    ASSERT_TRUE(storage->poolForTest()->hasEventSink());
+    ASSERT_FALSE(storage->poolForTest()->hasEventSink());
     const auto before = ProfileEvents::global_counters[ProfileEvents::CASEventDroppedContextExpired];
 
-    emitTestEvent(*storage);
+    EventEmitter{*storage->poolForTest()}.emit([](CasEvent &) { FAIL() << "an event was built without a `cas_log`"; });
+    emitTestEventPastTheGate(*storage);
 
     const auto after = ProfileEvents::global_counters[ProfileEvents::CASEventDroppedContextExpired];
     EXPECT_EQ(after - before, 0u);

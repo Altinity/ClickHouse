@@ -40,7 +40,7 @@ public:
     /// null sink disables delivery.
     void setSink(Sink sink_);
 
-    /// Whether a delivery sink is installed. Lock-free: `sink` is set pre-traffic and never swapped
+    /// Whether a delivery sink is installed (not whether its destination is enabled right now). Lock-free: `sink` is set pre-traffic and never swapped
     /// concurrently with `emit`, so the query-frequency disabled hot path pays no mutex.
     bool hasSink() const noexcept { return has_sink.load(std::memory_order_acquire); }
 
