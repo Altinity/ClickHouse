@@ -11,6 +11,7 @@
 #include <DataTypes/DataTypesNumber.h>
 #include <Disks/DiskLocal.h>
 #include <Disks/SingleDiskVolume.h>
+#include <IO/Expect404ResponseScope.h>
 #include <IO/ReadSettings.h>
 #include <IO/S3Common.h>
 #include <IO/WriteBufferFromFileBase.h>
@@ -44,7 +45,8 @@ namespace
 using namespace DB;
 namespace fs = std::filesystem;
 
-/// Fails reads of one path with the exception `ReadBufferFromS3` throws for a 404 inside `Expect404ResponseScope`.
+/// Fails reads of one path with the exception `ReadBufferFromS3` throws for a 404: not recorded in `system.errors`
+/// inside `Expect404ResponseScope`, recorded outside it, so a caller that loses its scope changes the counts.
 /// The file stays on disk unless `remove_before_throw` is set, which models an archive removed by another replica.
 class DiskFailingReads : public DiskLocal
 {
@@ -67,20 +69,31 @@ public:
         return it == reads.end() ? 0 : it->second;
     }
 
+    /// Failed reads that ran outside `Expect404ResponseScope`.
+    size_t failedReadsOutsideScope() const
+    {
+        std::lock_guard lock(mutex);
+        return failed_reads_outside_scope;
+    }
+
     void prepareRead(const String & path, const ReadSettings & settings, std::optional<size_t> read_hint, ReadPipeline & pipeline) const override
     {
         bool fail = false;
         bool remove = false;
+        const bool is_404_expected = Expect404ResponseScope::is404Expected();
         {
             std::lock_guard lock(mutex);
             const size_t read_number = ++reads[path];
             fail = path == failing_path && read_number >= failing_from_read;
             remove = fail && remove_before_throw;
+            if (fail && !is_404_expected)
+                ++failed_reads_outside_scope;
         }
         if (remove)
             fs::remove(fs::path(getPath()) / path);
         if (fail)
-            throw S3::constructNotCounted([] { return S3Exception("The specified key does not exist.", Aws::S3::S3Errors::NO_SUCH_KEY); });
+            throw S3::constructRecordedUnless(
+                is_404_expected, [] { return S3Exception("The specified key does not exist.", Aws::S3::S3Errors::NO_SUCH_KEY); });
         DiskLocal::prepareRead(path, settings, read_hint, pipeline);
     }
 
@@ -90,6 +103,7 @@ private:
     String failing_path;
     size_t failing_from_read = 0;
     bool remove_before_throw = false;
+    mutable size_t failed_reads_outside_scope = 0;
 };
 
 UInt64 s3ErrorCount()
@@ -133,6 +147,7 @@ UInt64 probeExpectingRethrow(const DataPartStorageOnDiskBase & storage)
         EXPECT_EQ(e.code(), ErrorCodes::S3_ERROR);
         EXPECT_TRUE(e.message().contains("The specified key does not exist.")) << e.message();
     }
+    EXPECT_FALSE(Expect404ResponseScope::is404Expected());
     return s3ErrorCount() - before;
 }
 
@@ -141,6 +156,7 @@ UInt64 probeExpectingMiss(const DataPartStorageOnDiskBase & storage)
 {
     const auto before = s3ErrorCount();
     EXPECT_FALSE(storage.hasSkipIndicesPackedArchive());
+    EXPECT_FALSE(Expect404ResponseScope::is404Expected());
     return s3ErrorCount() - before;
 }
 
@@ -160,6 +176,7 @@ TEST(SkipIndicesArchiveRethrowFull, RethrownArchive404CountsOnce)
     auto storage = std::make_shared<DataPartStorageOnDiskFull>(fx.volume, /*root_path=*/"", "part");
     EXPECT_EQ(probeExpectingRethrow(*storage), 1u);
     EXPECT_EQ(fx.disk->readsOf(archive_path), 1u);
+    EXPECT_EQ(fx.disk->failedReadsOutsideScope(), 0u);
 }
 
 TEST(SkipIndicesArchiveRethrowPacked, RethrownArchive404CountsOnce)
@@ -183,6 +200,7 @@ TEST(SkipIndicesArchiveRethrowPacked, RethrownArchive404CountsOnce)
     EXPECT_EQ(fx.disk->readsOf(data_path), reads_before + 1);
     EXPECT_EQ(probeExpectingRethrow(*storage), 1u);
     EXPECT_EQ(fx.disk->readsOf(data_path), reads_before + 2);
+    EXPECT_EQ(fx.disk->failedReadsOutsideScope(), 0u);
 }
 
 TEST(SkipIndicesArchiveRethrowFull, RemovedArchive404IsNotCounted)
@@ -200,6 +218,7 @@ TEST(SkipIndicesArchiveRethrowFull, RemovedArchive404IsNotCounted)
     EXPECT_EQ(probeExpectingMiss(*storage), 0u);
     EXPECT_EQ(fx.disk->readsOf(archive_path), 1u);
     EXPECT_FALSE(fx.disk->existsFile(archive_path));
+    EXPECT_EQ(fx.disk->failedReadsOutsideScope(), 0u);
 }
 
 TEST(SkipIndicesArchiveRethrowPacked, RemovedArchive404IsNotCounted)
@@ -223,6 +242,7 @@ TEST(SkipIndicesArchiveRethrowPacked, RemovedArchive404IsNotCounted)
     EXPECT_EQ(probeExpectingMiss(*storage), 0u);
     EXPECT_EQ(fx.disk->readsOf(data_path), reads_before + 2);
     EXPECT_FALSE(fx.disk->existsFile(data_path));
+    EXPECT_EQ(fx.disk->failedReadsOutsideScope(), 0u);
 }
 
 TEST(DetachedPartChecksumsProbe, Declared404OfChecksumsIsRecordedAndPartIgnored)
@@ -271,6 +291,8 @@ TEST(DetachedPartChecksumsProbe, Declared404OfChecksumsIsRecordedAndPartIgnored)
     EXPECT_FALSE(StorageReplicatedMergeTree::tryLoadDetachedPartChecksums(*part, "all_1_1_0", getLogger("DetachedPartChecksumsProbe")));
     EXPECT_EQ(fx.disk->readsOf(checksums_path), 1u);
     EXPECT_EQ(s3ErrorCount() - before, 1u);
+    EXPECT_EQ(fx.disk->failedReadsOutsideScope(), 0u);
+    EXPECT_FALSE(Expect404ResponseScope::is404Expected());
 
     table->flushAndShutdown();
 }
