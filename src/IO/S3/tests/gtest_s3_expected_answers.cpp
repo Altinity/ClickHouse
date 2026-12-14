@@ -639,11 +639,11 @@ BufferWriteResult writeThroughBuffer(const ScriptedS3Server & server, const Buff
             {
                 return runner(
                     std::function<void()>(
-                        [task = std::move(task), caller, off_caller_thread]
+                        [upload = std::move(task), caller, off_caller_thread]
                         {
                             if (std::this_thread::get_id() != caller)
                                 off_caller_thread->store(true);
-                            task();
+                            upload();
                         }),
                     priority);
             };
