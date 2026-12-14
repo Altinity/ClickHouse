@@ -964,9 +964,7 @@ RequestResult Client::processRequestResult(RequestResult && outcome) const
         CurrentMetrics::add(CurrentMetrics::DiskS3NoSuchKeyErrors);
 
     /// Only a missing object is expected inside the scope; a missing bucket, a timeout or a 5xx is a real failure.
-    const auto error_type = outcome.GetError().GetErrorType();
-    const bool is_expected_not_found = Expect404ResponseScope::is404Expected()
-        && (error_type == Aws::S3::S3Errors::NO_SUCH_KEY || error_type == Aws::S3::S3Errors::RESOURCE_NOT_FOUND);
+    const bool is_expected_not_found = Expect404ResponseScope::is404Expected() && S3::isMissingObjectAnswer(outcome.GetError());
 
     String enriched_message = fmt::format(
         "{} {}",

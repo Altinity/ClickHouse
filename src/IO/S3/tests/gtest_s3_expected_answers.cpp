@@ -924,6 +924,7 @@ struct BufferRead
 struct BufferReadResult
 {
     UInt64 request_read = 0;
+    UInt64 disk_read = 0;
     UInt64 buffer_read = 0;
     UInt64 s3_error = 0;
     UInt64 changed_during_read = 0;
@@ -979,6 +980,7 @@ BufferReadResult readThroughBuffer(const ScriptedS3Server & server, const Buffer
     }
     const auto after = snapshotS3ErrorCounters();
     result.request_read = after.request_read - before.request_read;
+    result.disk_read = after.disk_read - before.disk_read;
     result.buffer_read = after.buffer_read - before.buffer_read;
     result.s3_error = after.s3_error - before.s3_error;
     result.changed_during_read = after.changed_during_read - before.changed_during_read;
@@ -1068,6 +1070,90 @@ TEST(S3ExpectedAnswers, ScopedNoSuchBucketReadCounts)
     EXPECT_EQ(result.buffer_read, 1u);
     EXPECT_EQ(result.s3_error, 1u);
     expectS3ErrorThrown(result, Aws::S3::S3Errors::NO_SUCH_BUCKET);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), single_get);
+}
+
+namespace
+{
+
+/// The SDK takes the error type from the `<Code>` name, whatever the status.
+const ScriptedAnswer server_error_named_no_such_key{500, no_such_key_body, {}};
+
+const ScriptedAnswer bad_request_named_resource_not_found{
+    400,
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>ResourceNotFound</Code>"
+    "<Message>The resource was not found.</Message></Error>",
+    {}};
+
+}
+
+TEST(S3ExpectedAnswers, ScopedServerErrorNamedNoSuchKeyReadCounts)
+{
+    ScriptedS3Server server({server_error_named_no_such_key});
+    const auto result = readThroughBuffer(server, {.read_retries = 4, .under_expect_404_scope = true});
+    EXPECT_EQ(result.request_read, 1u);
+    EXPECT_EQ(result.buffer_read, 1u);
+    EXPECT_EQ(result.s3_error, 1u);
+    expectS3ErrorThrown(result, Aws::S3::S3Errors::NO_SUCH_KEY);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), single_get);
+}
+
+TEST(S3ExpectedAnswers, ScopedBadRequestNamedResourceNotFoundReadCounts)
+{
+    ScriptedS3Server server({bad_request_named_resource_not_found});
+    const auto result = readThroughBuffer(server, {.read_retries = 1, .under_expect_404_scope = true});
+    EXPECT_EQ(result.request_read, 1u);
+    EXPECT_EQ(result.buffer_read, 1u);
+    EXPECT_EQ(result.s3_error, 1u);
+    expectS3ErrorThrown(result, Aws::S3::S3Errors::RESOURCE_NOT_FOUND);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), single_get);
+}
+
+TEST(S3ExpectedAnswers, Scoped404ReadIsSilentWithTheDiskClient)
+{
+    ScriptedS3Server server({no_such_key});
+    const auto result = readThroughBuffer(server, {.read_retries = 4, .under_expect_404_scope = true, .for_disk_s3 = true});
+    EXPECT_EQ(result.request_read, 0u);
+    EXPECT_EQ(result.disk_read, 0u);
+    EXPECT_EQ(result.buffer_read, 0u);
+    EXPECT_EQ(result.s3_error, 0u);
+    expectS3ErrorThrown(result, Aws::S3::S3Errors::NO_SUCH_KEY);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), single_get);
+}
+
+TEST(S3ExpectedAnswers, ScopedServerErrorNamedNoSuchKeyReadCountsWithTheDiskClient)
+{
+    ScriptedS3Server server({server_error_named_no_such_key});
+    const auto result = readThroughBuffer(server, {.read_retries = 4, .under_expect_404_scope = true, .for_disk_s3 = true});
+    EXPECT_EQ(result.request_read, 1u);
+    EXPECT_EQ(result.disk_read, 1u);
+    EXPECT_EQ(result.buffer_read, 1u);
+    EXPECT_EQ(result.s3_error, 1u);
+    expectS3ErrorThrown(result, Aws::S3::S3Errors::NO_SUCH_KEY);
+    if (result.thrown)
+    {
+        EXPECT_TRUE(result.thrown->second.contains("This error happened for S3 disk")) << result.thrown->second;
+        EXPECT_FALSE(result.thrown->second.contains("expected for S3 disk")) << result.thrown->second;
+    }
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), single_get);
+}
+
+TEST(S3ExpectedAnswers, ScopedBadRequestNamedResourceNotFoundReadCountsWithTheDiskClient)
+{
+    ScriptedS3Server server({bad_request_named_resource_not_found});
+    const auto result = readThroughBuffer(server, {.read_retries = 1, .under_expect_404_scope = true, .for_disk_s3 = true});
+    EXPECT_EQ(result.request_read, 1u);
+    EXPECT_EQ(result.disk_read, 1u);
+    EXPECT_EQ(result.buffer_read, 1u);
+    EXPECT_EQ(result.s3_error, 1u);
+    expectS3ErrorThrown(result, Aws::S3::S3Errors::RESOURCE_NOT_FOUND);
+    if (result.thrown)
+        EXPECT_FALSE(result.thrown->second.contains("expected for S3 disk")) << result.thrown->second;
     EXPECT_TRUE(server.scriptConsumedExactly());
     EXPECT_EQ(server.methods(), single_get);
 }

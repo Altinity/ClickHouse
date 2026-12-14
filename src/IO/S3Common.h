@@ -152,6 +152,14 @@ inline bool isWriteConditionFailedAnswer(const Aws::S3::S3Error & error, bool is
     return false;
 }
 
+/// True when `error` is an HTTP 404 saying the object is missing: `NoSuchKey`, or a 404 without an error document.
+/// The SDK maps the error type from the `<Code>` name alone, so a 5xx or 400 with such a name is not a missing object.
+inline bool isMissingObjectAnswer(const Aws::S3::S3Error & error)
+{
+    return error.GetResponseCode() == Aws::Http::HttpResponseCode::NOT_FOUND
+        && (error.GetErrorType() == Aws::S3::S3Errors::NO_SUCH_KEY || error.GetErrorType() == Aws::S3::S3Errors::RESOURCE_NOT_FOUND);
+}
+
 /// Error-name classifiers factored out of the CAS conditional-write outcome mapping
 /// (`CasRequestControl.cpp`), so the name lists live next to the other S3 error classifiers here
 /// and are available for reuse.
