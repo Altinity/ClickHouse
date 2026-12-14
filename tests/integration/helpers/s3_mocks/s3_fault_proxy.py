@@ -27,7 +27,8 @@ sends the response in pieces spread over `slow_ms`. `trace: true` records every 
 (optionally scoped by `trace_path_substring`) and `/stats` returns it as `trace`, with the proxy's
 monotonic clock as `now_mono_ms`. A record names the fault it got; after a trickle, `outcome` is
 `delivered` once the last piece is flushed or `disconnected` when a write fails, and
-`t_last_piece_mono_ms` is when the last piece started to be written. With `trace_bodies: true` a record
+`t_last_piece_mono_ms` is when the last piece started to be written. `t_done_mono_ms` is when the
+handler finished the request (response written, or a failure). With `trace_bodies: true` a record
 also carries the request body as Latin-1 text when it is at most `TRACE_BODY_MAX_BYTES`, else None.
 
 `rules` is an ordered script of `{method, path_substring, action, count}` with an optional
@@ -38,6 +39,29 @@ Actions: `forward`; `412`, an S3 `PreconditionFailed` without forwarding; `503`,
 forwarding; `hold`, which parks the request until `POST /release {id, respond: forward|503}`. A traced
 parked request gets `t_release_mono_ms` when it is released. `GET /parked` lists the parked requests;
 `/stats` returns the rules with their remaining counts.
+
+Three modes for the tests that cut an upload or a download (each is armed through `/config`, claims exactly one
+request atomically before its body is read, and disarms itself):
+
+- `paced_body: {prefix, min_content_length, rate_bytes_per_s, recv_buffer_bytes, read_timeout_s}` claims the first
+  `PutObject` (a `PUT` with no query, no `x-amz-copy-source`) or `UploadPart` (`partNumber` and `uploadId` only)
+  whose path starts with `prefix` and whose `Content-Length` is at least `min_content_length` (required, above 0).
+  Arming answers with the `request_id` the claimed request will carry. It reads the body in small chunks on a timer
+  at `rate_bytes_per_s` (default 128 KiB/s) and never stops reading, so a back-pressured sender keeps sending at
+  that rate. A complete body is forwarded; a short one is never forwarded. `{"unpace": {"request_id"}}` makes the
+  claimed request read the rest at full speed and traces an `unpaced` event with the byte count at that moment.
+  `/stats` carries `paced_trace`: records with `event` `began` (request id, method, key, upload id, part number,
+  content length, receive buffer), `progress` (bytes read, about once a second), `unpaced` and `ended` (bytes read,
+  `outcome`).
+  Outcomes of `ended`: `complete`; `peer_eof` (the sender closed: FIN); `peer_reset` (connection error); `timeout`
+  (the proxy's own read gave up after `read_timeout_s`); `proxy_error` (any other exception). A client-side request
+  timeout looks like an early close (`peer_eof`), so a caller keeps its client timeouts far above the paced time and
+  runs a no-signal control for each paced path. When the server closes an upload, the bytes already queued in its
+  kernel send buffer are delivered before the close is seen; `unpace` drains them quickly.
+- `hold_get: {prefix}` forwards the response headers of the first object `GET` under `prefix`, waits until
+  `POST /release_get {id}`, then sends half of the body and closes. `/stats` carries `held_gets`.
+- `fail_abort: {key, upload_id, remaining}` answers `remaining` (default 1) `DELETE`s of that key with that
+  `uploadId` with 503. `/stats` carries `abort_trace` with every such `DELETE` and the status it got.
 
 Control plane (separate port): POST /config {json}, GET /stats, GET /healthz. Deterministic: fault
 decisions are driven by a seeded PRNG keyed per-request-index, so a given (seed, rate) is reproducible.
@@ -55,6 +79,7 @@ import socketserver
 import sys
 import threading
 import time
+import urllib.parse
 
 UPSTREAM = os.environ.get("RUSTFS_UPSTREAM", "rustfs1:11121")  # host:port of the real store
 S3_PORT = int(os.environ.get("S3_PROXY_PORT", "11121"))
@@ -82,6 +107,9 @@ _DEFAULT_CFG = {
     "list_anomaly": None,              # None | "duplicate" | "drop_token"
     "list_prefix": "roots/",           # only LIST calls whose prefix contains this are perturbed
     "rules": [],                       # ordered script; see the module docstring
+    "paced_body": None,                # see the module docstring
+    "hold_get": None,
+    "fail_abort": None,
 }
 _DEFAULT_STATS = {
     "forwarded": 0,
@@ -90,17 +118,41 @@ _DEFAULT_STATS = {
     "by_mode": {},
     "drop_after_forward": [],
     "trace": [],
+    "paced_trace": [],
+    "abort_trace": [],
 }
 _cfg = dict(_DEFAULT_CFG)
 _stats = dict(_DEFAULT_STATS)
 _stats["by_mode"] = {}
 _stats["drop_after_forward"] = []
 _stats["trace"] = []
+_stats["paced_trace"] = []
+_stats["abort_trace"] = []
 _req_index = [0]
 _idx_lock = threading.Lock()
 # id -> {"id", "method", "path", "t_mono_ms", "event", "respond", "trace"}; guarded by _cfg_lock.
 _parked = {}
 _parked_ids = [0]
+# id -> {"id", "key", "t_headers_mono_ms", "t_release_mono_ms", "state", "event"}; guarded by _cfg_lock.
+_held_gets = {}
+_held_get_ids = [0]
+_paced_ids = [0]
+# Bumped by `_reset`: a claimed paced request of an earlier generation drops its connection and records nothing.
+_generation = [0]
+# Ids of claimed paced requests whose pacing was released by `unpace`; guarded by `_cfg_lock`.
+_unpaced_ids = set()
+PACED_DEFAULT_RATE = 128 * 1024
+PACED_TICK_S = 0.1
+PACED_UNPACED_CHUNK = 1 << 20
+PACED_UNPACED_RECV_BUFFER = 4 << 20
+PACED_PROGRESS_S = 1.0
+PACED_DEFAULT_RECV_BUFFER = 4096
+PACED_DEFAULT_READ_TIMEOUT_S = 30
+HELD_GET_MAX_WAIT_S = 600
+# Hop-by-hop headers and `Expect`: the proxy sends the buffered body at once, so a relayed `Expect: 100-continue`
+# would make the upstream reply with an interim 100 that `getresponse` would misread.
+_HOP_HEADERS = {"transfer-encoding", "expect", "connection", "keep-alive", "proxy-connection",
+                "te", "trailer", "upgrade"}
 
 
 def _get_cfg():
@@ -149,6 +201,11 @@ def _reset():
         for record in _parked.values():
             _release(record, "503")
         _parked.clear()
+        for held in _held_gets.values():
+            held["event"].set()
+        _held_gets.clear()
+        _generation[0] += 1
+        _unpaced_ids.clear()
         _cfg.clear()
         _cfg.update(_DEFAULT_CFG)
         _stats.clear()
@@ -156,6 +213,8 @@ def _reset():
         _stats["by_mode"] = {}
         _stats["drop_after_forward"] = []
         _stats["trace"] = []
+        _stats["paced_trace"] = []
+        _stats["abort_trace"] = []
         with _idx_lock:
             _req_index[0] = 0
 
@@ -205,7 +264,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 # Every key exists before the record is published; later fields start as None.
                 self._trace_record = {"t_mono_ms": ingress_mono_ms, "method": self.command, "path": self.path,
                                       "fault": None, "rule": action, "status": None, "outcome": None,
-                                      "t_last_piece_mono_ms": None, "t_release_mono_ms": None, "body": body}
+                                      "t_last_piece_mono_ms": None, "t_release_mono_ms": None, "t_done_mono_ms": None,
+                                      "body": body}
                 _stats["trace"].append(self._trace_record)
             parked = None
             if action == "hold":
@@ -299,6 +359,181 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif mode == "trickle":
             self._forward(trickle=True)
 
+    # --- paced body, held GET, failed abort ---------------------------------
+    def _claim_paced(self):
+        """Atomically disarms `paced_body` and returns its config when this request is the one to pace: a
+        `PutObject` or an `UploadPart` with the armed prefix and size. Tagging, ACL and copy requests never match."""
+        if self.command != "PUT" or self.headers.get("x-amz-copy-source") is not None:
+            return None
+        length = self.headers.get("Content-Length")
+        if length is None:
+            return None
+        parsed = urllib.parse.urlparse(self.path)
+        query = set(urllib.parse.parse_qs(parsed.query, keep_blank_values=True))
+        if query not in (set(), {"partNumber", "uploadId"}):
+            return None
+        with _cfg_lock:
+            armed = _cfg.get("paced_body")
+            if (armed is None or not parsed.path.startswith(armed["prefix"])
+                    or int(length) < armed["min_content_length"]):
+                return None
+            _cfg["paced_body"] = None
+            return dict(armed, generation=_generation[0])
+
+    def _paced_event(self, claim, **fields):
+        """Appends a record unless a reset happened since the claim."""
+        with _cfg_lock:
+            if claim["generation"] != _generation[0]:
+                return False
+            _stats["paced_trace"].append(dict(fields, request_id=claim["request_id"], t_mono_ms=time.monotonic() * 1000.0))
+        return True
+
+    def _paced_body(self, claim):
+        """Reads the claimed body at the configured rate. A complete body goes upstream; any other end closes the
+        connection and forwards nothing."""
+        length = int(self.headers["Content-Length"])
+        rate = int(claim.get("rate_bytes_per_s", PACED_DEFAULT_RATE))
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        sock = self.connection
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, int(claim.get("recv_buffer_bytes", PACED_DEFAULT_RECV_BUFFER)))
+        sock.settimeout(claim.get("read_timeout_s", PACED_DEFAULT_READ_TIMEOUT_S))
+        self._paced_event(
+            claim, event="began", method=self.command, key=urllib.parse.unquote(urllib.parse.urlparse(self.path).path),
+            upload_id=(query.get("uploadId") or [None])[0], part_number=(query.get("partNumber") or [None])[0],
+            content_length=length, rate_bytes_per_s=rate, rcvbuf=sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF))
+        body = bytearray()
+        start = next_progress = time.monotonic()
+        outcome = None
+        error = None
+        unpaced = False
+        try:
+            while len(body) < length:
+                if not unpaced:
+                    with _cfg_lock:
+                        unpaced = claim["request_id"] in _unpaced_ids
+                    if unpaced:
+                        self._paced_event(claim, event="unpaced", bytes_read=len(body))
+                        # The small receive buffer of the paced read caps the transfer by itself (measured: tens of
+                        # KiB/s); raising it alone does not help, the window clamp has to be raised as well.
+                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, PACED_UNPACED_RECV_BUFFER)
+                        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_WINDOW_CLAMP, PACED_UNPACED_RECV_BUFFER)
+                chunk = PACED_UNPACED_CHUNK if unpaced else max(1, int(rate * PACED_TICK_S))
+                data = self.rfile.read1(min(chunk, length - len(body)))
+                if not data:
+                    outcome = "peer_eof"
+                    break
+                body += data
+                now = time.monotonic()
+                if now >= next_progress:
+                    next_progress = now + PACED_PROGRESS_S
+                    if not self._paced_event(claim, event="progress", bytes_read=len(body)):
+                        self._abandon()
+                        return
+                pause = start + len(body) / rate - now
+                if pause > 0 and not unpaced:
+                    time.sleep(pause)
+            else:
+                outcome = "complete"
+        except TimeoutError:
+            outcome = "timeout"
+        except ConnectionError as e:
+            outcome = "peer_reset"
+            error = repr(e)
+        except Exception as e:
+            outcome = "proxy_error"
+            error = repr(e)
+        if not self._paced_event(claim, event="ended", bytes_read=len(body), outcome=outcome, error=error):
+            self._abandon()
+            return
+        if outcome != "complete":
+            self._abandon()
+            return
+        sock.settimeout(None)
+        self._cached_body = bytes(body)
+        self._paced_event(claim, event="forwarded")
+        self._forward()
+
+    def _abandon(self):
+        self.close_connection = True
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def _claim_held_get(self):
+        if self.command != "GET":
+            return None
+        parsed = urllib.parse.urlparse(self.path)
+        if "list-type" in parsed.query or "uploads" in parsed.query:
+            return None
+        with _cfg_lock:
+            armed = _cfg.get("hold_get")
+            if armed is None or not parsed.path.startswith(armed["prefix"]):
+                return None
+            _cfg["hold_get"] = None
+            _held_get_ids[0] += 1
+            held = {"id": _held_get_ids[0], "key": urllib.parse.unquote(parsed.path), "t_headers_mono_ms": None,
+                    "t_release_mono_ms": None, "state": "claimed", "content_length": None, "event": threading.Event()}
+            _held_gets[held["id"]] = held
+            return held
+
+    def _hold_get(self, held):
+        """Sends the real response headers, waits for `/release_get`, then sends half of the body and closes."""
+        conn = http.client.HTTPConnection(UPSTREAM, timeout=60)
+        try:
+            conn.request("GET", self.path, headers=self._upstream_headers(0))
+            resp = conn.getresponse()
+            data = resp.read()
+        finally:
+            conn.close()
+        self.send_response(resp.status)
+        for k, v in resp.getheaders():
+            if k.lower() not in ("transfer-encoding", "connection", "content-length"):
+                self.send_header(k, v)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.flush()
+        with _cfg_lock:
+            held["t_headers_mono_ms"] = time.monotonic() * 1000.0
+            held["content_length"] = len(data)
+            held["state"] = "waiting"
+        held["event"].wait(HELD_GET_MAX_WAIT_S)
+        try:
+            self.wfile.write(data[:len(data) // 2])
+            self.wfile.flush()
+        except OSError:
+            pass
+        with _cfg_lock:
+            held["state"] = "truncated"
+        self._abandon()
+
+    def _match_abort(self):
+        """The key and upload id of a `DELETE` that `fail_abort` is about, else None."""
+        if self.command != "DELETE":
+            return None
+        parsed = urllib.parse.urlparse(self.path)
+        upload_id = (urllib.parse.parse_qs(parsed.query).get("uploadId") or [None])[0]
+        with _cfg_lock:
+            armed = _cfg.get("fail_abort")
+        if armed is None or upload_id != armed["upload_id"] or urllib.parse.unquote(parsed.path) != armed["key"]:
+            return None
+        return armed["key"], upload_id
+
+    def _fail_abort(self, key, upload_id):
+        """Records the `DELETE`, answers it 503 while the budget lasts and forwards it afterwards."""
+        with _cfg_lock:
+            armed = _cfg["fail_abort"]
+            inject = armed.get("remaining", 1) > 0
+            if inject:
+                armed["remaining"] = armed.get("remaining", 1) - 1
+            self._abort_record = {"t_mono_ms": time.monotonic() * 1000.0, "key": key, "upload_id": upload_id,
+                                  "injected": inject, "status": None}
+            _stats["abort_trace"].append(self._abort_record)
+        if inject:
+            self._send_error(503, _SLOWDOWN_BODY)
+        else:
+            self._forward()
+
     # --- request body -------------------------------------------------------
     def _read_body(self):
         length = self.headers.get("Content-Length")
@@ -321,6 +556,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return b""
 
     # --- forward to upstream ------------------------------------------------
+    def _upstream_headers(self, body_length):
+        """The client's headers verbatim, including `Host` so that SigV4 stays valid, minus the hop-by-hop ones."""
+        headers = {k: v for k, v in self.headers.items() if k.lower() not in _HOP_HEADERS}
+        headers["Content-Length"] = str(body_length)
+        return headers
+
     def _forward(self, drop_after_forward=False, trickle=False):
         body = getattr(self, "_cached_body", None)
         if body is None:
@@ -332,14 +573,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # so relaying Expect makes the upstream reply with an interim 100 that getresponse() would
         # misread — corrupting the upload (observed: size-0 blobs on >=64 KiB PUTs). We already
         # buffered the full body and send it directly, so no 100-continue negotiation is needed.
-        _HOP = {"transfer-encoding", "expect", "connection", "keep-alive", "proxy-connection",
-                "te", "trailer", "upgrade"}
-        fwd_headers = {}
-        for k, v in self.headers.items():
-            if k.lower() in _HOP:
-                continue
-            fwd_headers[k] = v
-        fwd_headers["Content-Length"] = str(len(body))
+        fwd_headers = self._upstream_headers(len(body))
         try:
             conn.request(self.command, self.path, body=body, headers=fwd_headers)
             resp = conn.getresponse()
@@ -422,11 +656,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _trace_status(self, status):
         if self._trace_record is not None:
             self._trace_record["status"] = status
+        if self._abort_record is not None:
+            self._abort_record["status"] = status
 
     def _handle(self):
-        cfg = _get_cfg()
         self._trace_record = None
+        try:
+            self._dispatch()
+        finally:
+            if self._trace_record is not None:
+                self._trace_record["t_done_mono_ms"] = time.monotonic() * 1000.0
+
+    def _dispatch(self):
+        cfg = _get_cfg()
+        self._abort_record = None
         ingress_mono_ms = time.monotonic() * 1000.0
+        # Claimed before the body is read: a paced body must never be buffered at full speed first.
+        claim = self._claim_paced()
+        if claim is not None:
+            return self._paced_body(claim)
+        held = self._claim_held_get()
+        if held is not None:
+            return self._hold_get(held)
         # Cache body once (fault paths + forward both may need it).
         try:
             self._cached_body = self._read_body()
@@ -436,6 +687,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             print(f"[dbg] {self.command} {self.path[:60]} CL={self.headers.get('Content-Length')} "
                   f"TE={self.headers.get('Transfer-Encoding')} CE={self.headers.get('Content-Encoding')} "
                   f"Expect={self.headers.get('Expect')} read={len(self._cached_body)}", flush=True)
+        abort = self._match_abort()
+        if abort is not None:
+            return self._fail_abort(*abort)
         action, parked = self._admit(ingress_mono_ms)
         mode = self._should_fault(cfg) if action is None else None
         if self._trace_record is not None:
@@ -513,6 +767,9 @@ class CtlHandler(http.server.BaseHTTPRequestHandler):
                 snapshot["by_mode"] = dict(_stats["by_mode"])
                 snapshot["drop_after_forward"] = list(_stats["drop_after_forward"])
                 snapshot["trace"] = [dict(r) for r in _stats["trace"]]
+                snapshot["paced_trace"] = [dict(r) for r in _stats["paced_trace"]]
+                snapshot["abort_trace"] = [dict(r) for r in _stats["abort_trace"]]
+                snapshot["held_gets"] = [{k: v for k, v in r.items() if k != "event"} for r in _held_gets.values()]
                 snapshot["rules"] = [dict(r) for r in _cfg["rules"]]
                 snapshot["now_mono_ms"] = time.monotonic() * 1000.0
             return self._json(200, snapshot)
@@ -529,6 +786,14 @@ class CtlHandler(http.server.BaseHTTPRequestHandler):
             patch = json.loads(self.rfile.read(length) or b"{}")
         except Exception as e:
             return self._json(400, {"error": f"bad json: {e}"})
+        if self.path.startswith("/release_get"):
+            with _cfg_lock:
+                held = _held_gets.get(patch.get("id"))
+                if held is None or held["state"] != "waiting" or held["event"].is_set():
+                    return self._json(404, {"error": "no waiting held GET"})
+                held["t_release_mono_ms"] = time.monotonic() * 1000.0
+                held["event"].set()
+            return self._json(200, {"ok": True})
         if self.path.startswith("/release"):
             respond = patch.get("respond", "forward")
             if respond not in ("forward", "503"):
@@ -544,6 +809,17 @@ class CtlHandler(http.server.BaseHTTPRequestHandler):
         reset = bool(patch.pop("reset", False))
         if reset:
             _reset()
+        unpace = patch.pop("unpace", None)
+        if unpace is not None:
+            with _cfg_lock:
+                _unpaced_ids.add(unpace["request_id"])
+        paced = patch.get("paced_body")
+        if paced is not None:
+            if int(paced.get("min_content_length") or 0) <= 0:
+                return self._json(400, {"error": "paced_body needs min_content_length above 0"})
+            with _cfg_lock:
+                _paced_ids[0] += 1
+                patch["paced_body"] = dict(paced, request_id=_paced_ids[0])
         with _cfg_lock:
             if "rules" in patch:
                 patch["rules"] = [dict(r) for r in patch["rules"]]

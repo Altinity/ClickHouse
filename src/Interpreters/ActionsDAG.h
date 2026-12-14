@@ -328,7 +328,9 @@ public:
     void substituteInputForConsumersOnly(const std::string & input_name, const ColumnWithTypeAndName & replacement);
 
     /// Clone the DAG, retaining only the subgraph computable from the specified available input columns.
-    /// Special handling for logical AND: non-computable children are replaced with constant true.
+    /// The result only ever widens the filter: a non-computable child of a logical AND is replaced with
+    /// constant true where that AND is read with positive polarity, and a filter that cannot be expressed
+    /// at all becomes constant true.
     /// Useful for evaluating boolean filters in projection indices when some input columns are missing.
     ActionsDAG restrictFilterDAGToInputs(const ActionsDAG::Node * filter_node, const NameSet & available_inputs) const;
 
@@ -574,6 +576,14 @@ public:
 
 private:
     NodeRawConstPtrs getParents(const Node * target) const;
+
+    /// See `restrictFilterDAGToInputs`; `walk_or` also weakens an `AND` under an `OR`, and `substitutes` receives
+    /// the constants that replace a conjunct.
+    ActionsDAG restrictFilterDAGToInputsImpl(
+        const Node * filter_node,
+        const NameSet & available_inputs,
+        bool walk_or,
+        std::unordered_set<const Node *> * substitutes = nullptr) const;
 
     Node & addNode(Node node);
 

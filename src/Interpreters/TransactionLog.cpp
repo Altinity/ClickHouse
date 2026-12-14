@@ -11,6 +11,7 @@
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
 #include <Common/ThreadPool_fwd.h>
+#include <Common/ThreadStatus.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/logger_useful.h>
@@ -493,6 +494,7 @@ CSN TransactionLog::finalizeCommittedTransaction(MergeTreeTransaction * txn, CSN
 {
     LockMemoryExceptionInThread memory_tracker_lock(VariableContext::Global);
     auto blocker = CannotAllocateThreadFaultInjector::blockFaultInjections();
+    ThreadStatus::QueryCancellationBlocker cancellation_blocker;
     chassert(!allocated_csn == txn->isReadOnly());
     if (allocated_csn)
     {
@@ -540,6 +542,7 @@ bool TransactionLog::waitForCSNLoaded(CSN csn) const
 void TransactionLog::rollbackTransaction(const MergeTreeTransactionPtr & txn) noexcept
 {
     LockMemoryExceptionInThread memory_tracker_lock(VariableContext::Global);
+    ThreadStatus::QueryCancellationBlocker cancellation_blocker;
     LOG_TRACE(log, "Rolling back transaction {}{}", txn->tid,
               std::uncaught_exceptions() ? fmt::format(" due to uncaught exception (code: {})", getCurrentExceptionCode()) : "");
 

@@ -27,7 +27,7 @@ SETTINGS disk = disk(
     cas_unsafe_remount_no_delay = 1,
     cas_server_root_id = '${CLICKHOUSE_DATABASE}_04288',
     name = '${CLICKHOUSE_DATABASE}_04288_cas_detach_mtime',
-    path = '${CLICKHOUSE_DATABASE}_04288_cas_detach_mtime_pool/');
+    path = '${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_04288_cas_detach_mtime_pool/');
 
 INSERT INTO t_cas_detach_mtime SELECT number, number * 2 FROM numbers(50);
 

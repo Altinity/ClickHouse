@@ -154,7 +154,7 @@ auto checkedUnless(Call && call, Succeeded && succeeded)
 /// Forwards to `inner` and, as the S3 client does after every unsuccessful response, checks the current
 /// thread's query on each miss, conflict or failure before answering. Success is never checked. The
 /// sentinel probe stays the base default, which goes through the decorated `head` and `read`.
-class CasClientLikeBackend final : public Backend
+class CasClientLikeBackend : public Backend
 {
 public:
     explicit CasClientLikeBackend(BackendPtr inner_) : inner(std::move(inner_)) {}

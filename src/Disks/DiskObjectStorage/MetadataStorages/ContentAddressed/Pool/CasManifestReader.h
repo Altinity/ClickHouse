@@ -70,10 +70,7 @@ private:
         /// Returns the approximate bytes retained for one decoded manifest by the cache.
         size_t operator()(const PartManifest & m) const
         {
-            size_t bytes = 256;
-            for (const auto & e : m.entries)
-                bytes += e.path.size() + e.inline_bytes.size() + 96;
-            return bytes;
+            return decodedPartManifestWeight(m);
         }
     };
     using ManifestDecodeCache = CacheBase<ManifestId, PartManifest, std::hash<ManifestId>, PartManifestWeight>;
