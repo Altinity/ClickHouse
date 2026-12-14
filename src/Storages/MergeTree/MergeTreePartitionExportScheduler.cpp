@@ -616,7 +616,9 @@ void MergeTreePartitionExportScheduler::tryCommit(const String & transaction_id)
         }
         else
         {
-            /// Catalog destinations must be resolved with the settings persisted by the initiating query.
+            /// Catalog destinations must be resolved with the settings persisted by the initiating query. The commit runs in
+            /// the background with no user session, so this context also selects the service identity of a data lake
+            /// catalog that forwards user tokens.
             auto context = ExportPartitionUtils::getContextCopyWithTaskSettings(storage.getContext(), descriptor_copy);
 
             auto destination_storage = DatabaseCatalog::instance().tryGetTable(destination_storage_id, context);

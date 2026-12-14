@@ -1,5 +1,6 @@
 <clickhouse>
     <enable_token_forwarding>1</enable_token_forwarding>
+    <allow_experimental_export_merge_tree_partition>1</allow_experimental_export_merge_tree_partition>
     <token_processors>
         <hs256>
             <type>jwt_static_key</type>
