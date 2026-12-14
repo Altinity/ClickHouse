@@ -67,7 +67,7 @@ struct WriteSettings
     /// - a 404 `NoSuchKey` to an `If-Match` write.
     /// Every other answer still counts there, including a 412 whose body names no `PreconditionFailed`, a `NoSuchKey`
     /// to an `If-None-Match` write, and any answer to a write without this flag.
-    /// `S3WriteRequestsErrors` and `DiskS3WriteRequestsErrors` do not depend on this flag.
+    /// It also keeps a 412 to this write out of `S3WriteRequestsErrors` and `DiskS3WriteRequestsErrors`.
     bool object_storage_write_condition_failure_is_expected = false;
 
     /// Store a file of at most this many bytes inline in its metadata instead of uploading a blob.
