@@ -74,6 +74,14 @@ namespace ErrorCodes
 namespace
 {
 
+/// Thrown only for a 404 of the buffer's own GET inside `Expect404ResponseScope`, so `processException` can tell it
+/// from another `S3Exception` with the same error type.
+class DeclaredMissingObject : public S3Exception
+{
+public:
+    using S3Exception::S3Exception;
+};
+
 /// Diagnostic predicate for the bounds-corruption class of bug tracked in
 /// `https://github.com/ClickHouse/ClickHouse/issues/104692`. Validates that
 /// `inner` is fully contained in `outer` WITHOUT touching `Buffer::size` or
@@ -206,12 +214,11 @@ bool ReadBufferFromS3::nextImpl()
 
         ProfileEventTimeIncrement<Microseconds> watch(ProfileEvents::ReadBufferFromS3Microseconds);
 
-        bool declared_404 = false;
         try
         {
             if (!impl)
             {
-                impl = initialize(attempt, declared_404);
+                impl = initialize(attempt);
 
                 if (use_external_buffer)
                 {
@@ -248,7 +255,7 @@ bool ReadBufferFromS3::nextImpl()
         }
         catch (...)
         {
-            if (!processException(getPosition(), attempt, declared_404) || last_attempt)
+            if (!processException(getPosition(), attempt) || last_attempt)
                 throw;
 
             /// Drop the failed request before pausing. Its connection is of no use to this buffer
@@ -347,10 +354,9 @@ size_t ReadBufferFromS3::readBigAt(char * to, size_t n, size_t range_begin, cons
 
         std::optional<Aws::S3::Model::GetObjectResult> result;
 
-        bool declared_404 = false;
         try
         {
-            result = sendRequest(attempt, range_begin, range_begin + n - 1, declared_404);
+            result = sendRequest(attempt, range_begin, range_begin + n - 1);
             std::istream & istr = result->GetBody();
 
             bool cancelled = false;
@@ -371,7 +377,7 @@ size_t ReadBufferFromS3::readBigAt(char * to, size_t n, size_t range_begin, cons
         {
             observe_request_metrics();
 
-            if (!processException(range_begin, attempt, declared_404) || last_attempt)
+            if (!processException(range_begin, attempt) || last_attempt)
                 throw;
 
             /// Drop the failed request before pausing, for the same reason as in `nextImpl`: its
@@ -393,10 +399,9 @@ size_t ReadBufferFromS3::readBigAt(char * to, size_t n, size_t range_begin, cons
     return initial_n;
 }
 
-bool ReadBufferFromS3::processException(size_t read_offset, size_t attempt, bool declared_404) const
+bool ReadBufferFromS3::processException(size_t read_offset, size_t attempt) const
 {
-    /// The cast rejects an exception from building the declared one, which is a failure of its own.
-    if (!declared_404 || !current_exception_cast<const S3Exception *>())
+    if (!current_exception_cast<const DeclaredMissingObject *>())
         ProfileEvents::increment(ProfileEvents::ReadBufferFromS3RequestsErrors, 1);
 
     LOG_DEBUG(
@@ -593,7 +598,7 @@ void ReadBufferFromS3::forgetResponseIdentityBaseline()
     pending_response_bytes_delivered = false;
 }
 
-std::unique_ptr<S3::ReadBufferFromGetObjectResult> ReadBufferFromS3::initialize(size_t attempt, bool & declared_404)
+std::unique_ptr<S3::ReadBufferFromGetObjectResult> ReadBufferFromS3::initialize(size_t attempt)
 {
     stop_reason = "";
     release_reason = "";
@@ -634,7 +639,7 @@ std::unique_ptr<S3::ReadBufferFromGetObjectResult> ReadBufferFromS3::initialize(
     }
 
     Stopwatch watch{CLOCK_MONOTONIC};
-    auto read_result = sendRequest(attempt, offset, right_offset, declared_404);
+    auto read_result = sendRequest(attempt, offset, right_offset);
 
     /// Record the new response's identity; the coherence check itself happens in nextImpl(), at the
     /// moment this response actually delivers its first byte. Comparing here instead (against
@@ -649,8 +654,7 @@ std::unique_ptr<S3::ReadBufferFromGetObjectResult> ReadBufferFromS3::initialize(
     return std::make_unique<S3::ReadBufferFromGetObjectResult>(std::move(read_result), buffer_size, std::move(watch));
 }
 
-Aws::S3::Model::GetObjectResult ReadBufferFromS3::sendRequest(
-    size_t attempt, size_t range_begin, std::optional<size_t> range_end_incl, bool & declared_404) const
+Aws::S3::Model::GetObjectResult ReadBufferFromS3::sendRequest(size_t attempt, size_t range_begin, std::optional<size_t> range_end_incl) const
 {
     S3::GetObjectRequest req;
     req.SetBucket(bucket);
@@ -771,10 +775,7 @@ Aws::S3::Model::GetObjectResult ReadBufferFromS3::sendRequest(
             bucket, key, expected_etag);
 
     if (Expect404ResponseScope::is404Expected() && S3::isMissingObjectAnswer(error))
-    {
-        declared_404 = true;
-        throw S3::constructNotCounted([&] { return S3Exception(error.GetMessage(), error.GetErrorType()); });
-    }
+        throw S3::constructNotCounted([&] { return DeclaredMissingObject(error.GetMessage(), error.GetErrorType()); });
 
     throw S3Exception(error.GetMessage(), error.GetErrorType());
 }

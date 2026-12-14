@@ -7,6 +7,8 @@
 #include <Core/Field.h>
 #include <Poco/Util/AbstractConfiguration.h>
 
+#include <type_traits>
+
 #include "config.h"
 
 #if USE_AWS_S3
@@ -97,7 +99,7 @@ namespace S3
 /// Returns `make()` without recording it in `system.errors`. An `Exception` thrown by `make` itself is recorded,
 /// because it is a failure of its own, not the expected answer. `make` must not suspend: the scope is per thread.
 template <typename Make>
-S3Exception constructNotCounted(Make && make)
+std::invoke_result_t<Make> constructNotCounted(Make && make)
 {
     try
     {

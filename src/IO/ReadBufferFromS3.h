@@ -117,22 +117,18 @@ public:
     std::optional<RemoteFileMetadata> getRemoteFileMetadata() const override;
 
 private:
-    std::unique_ptr<S3::ReadBufferFromGetObjectResult> initialize(size_t attempt, bool & declared_404);
+    std::unique_ptr<S3::ReadBufferFromGetObjectResult> initialize(size_t attempt);
 
     /// If true, if we destroy impl now, no work was wasted. Just for metrics.
     bool atEndOfRequestedRangeGuess();
 
     /// Call inside catch() block if GetObject fails. Bumps metrics, logs the error.
     /// Returns true if the error looks retriable.
-    /// `declared_404` is the flag `sendRequest` set during this attempt: the error is then the declared missing object.
-    bool processException(size_t read_offset, size_t attempt, bool declared_404) const;
+    bool processException(size_t read_offset, size_t attempt) const;
 
     size_t getObjectSizeFromS3() const;
 
-    /// Sets `declared_404` right before throwing for a 404 of this GET inside `Expect404ResponseScope`;
-    /// the caller keeps the flag per attempt, so another exception caught in the same handler still counts.
-    Aws::S3::Model::GetObjectResult sendRequest(
-        size_t attempt, size_t range_begin, std::optional<size_t> range_end_incl, bool & declared_404) const;
+    Aws::S3::Model::GetObjectResult sendRequest(size_t attempt, size_t range_begin, std::optional<size_t> range_end_incl) const;
 
     /// Drops the identity baseline. Called when the next request is a reissue for a range the caller
     /// explicitly repositioned to (seek, or a change of the read-until bound), as opposed to a retry of
