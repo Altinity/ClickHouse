@@ -33,6 +33,7 @@
 
 #include <Common/FailPoint.h>
 #include <Common/ProfileEvents.h>
+#include <Common/Stopwatch.h>
 #include <Common/StringUtils.h>
 #include <Common/logger_useful.h>
 #include <Common/MultiVersion.h>
@@ -657,7 +658,9 @@ ConditionalRemoveResult S3ObjectStorage::removeObjectIfTokenMatchesImpl(
 
     ProfileEvents::increment(ProfileEvents::DiskS3DeleteObjects);
 
+    Stopwatch watch;
     auto outcome = used_client->DeleteObject(request);
+    auto elapsed = watch.elapsedMicroseconds();
 
     /// Mirror removeObjectImpl (deleteFileFromS3): every conditional delete lands in
     /// system.blob_storage_log too — GC reclaim was invisible there otherwise. TokenMismatch
@@ -666,7 +669,7 @@ ConditionalRemoveResult S3ObjectStorage::removeObjectIfTokenMatchesImpl(
         blob_storage_log->addEvent(BlobStorageLogElement::EventType::Delete,
                                    uri.bucket, object.remote_path,
                                    object.local_path, object.bytes_size,
-                                   /* elapsed_microseconds */ 0,
+                                   elapsed,
                                    outcome.IsSuccess() ? 0 : static_cast<Int32>(outcome.GetError().GetErrorType()),
                                    outcome.IsSuccess() ? "" : outcome.GetError().GetMessage());
 
@@ -749,20 +752,24 @@ void S3ObjectStorage::removeObjectsIfExistImpl(
         S3::setClickHouseAttemptNumber(request, attempt_seed);
 
     ProfileEvents::increment(ProfileEvents::DiskS3DeleteObjects);
+    Stopwatch watch;
     auto outcome = used_client->DeleteObjects(request);
+    auto elapsed = watch.elapsedMicroseconds();
 
     /// Every key lands in system.blob_storage_log, as the single-key paths do; the batch's outcome is
     /// stamped on each of them. This still happens when the batch turns out to be unsupported and the
     /// call falls back below: the failed batch attempt is itself an event, same as in `deleteFilesFromS3`.
     if (auto blob_storage_log = BlobStorageLogWriter::create(disk_name))
     {
+        auto time_now = std::chrono::system_clock::now();
         for (const auto & object : objects)
             blob_storage_log->addEvent(BlobStorageLogElement::EventType::Delete,
                                        uri.bucket, object.remote_path,
                                        object.local_path, object.bytes_size,
-                                       /* elapsed_microseconds */ 0,
+                                       elapsed / objects.size(),
                                        outcome.IsSuccess() ? 0 : static_cast<Int32>(outcome.GetError().GetErrorType()),
-                                       outcome.IsSuccess() ? "" : outcome.GetError().GetMessage());
+                                       outcome.IsSuccess() ? "" : outcome.GetError().GetMessage(),
+                                       time_now);
     }
 
     if (!outcome.IsSuccess())
