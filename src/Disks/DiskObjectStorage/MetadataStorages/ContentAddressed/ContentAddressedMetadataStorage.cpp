@@ -490,19 +490,18 @@ Cas::GcRoundLogger ContentAddressedMetadataStorage::makeGcRoundLogger() const
     const std::function<void(const Cas::GcRoundLogRecord &)> hook = gc_round_row_hook_for_test;
     if (!context)
         return hook ? Cas::GcRoundLogger(hook) : Cas::GcRoundLogger{};
-    const ContextWeakPtr weak_context = *context;
-    if (const auto context_now = weak_context.lock())
+    if (const auto context_now = context->lock())
         ContentAddressedGarbageCollectionLog::logQueue().initEarlyOnce(*context_now);
     /// The configured disk name (threaded from the metadata-storage factory); falls back to
     /// storage_path_prefix for callers that don't supply one (e.g. unit tests).
     const String disk = disk_name;
     /// The record exists anyway, so every record goes through `admit` and a refusal at the early cap is counted.
-    return [weak_context, disk, hook](const Cas::GcRoundLogRecord & r)
+    return [disk, hook](const Cas::GcRoundLogRecord & r)
     {
         if (hook)
             hook(r);
         auto & log_queue = ContentAddressedGarbageCollectionLog::logQueue();
-        if (!log_queue.admit(weak_context))
+        if (!log_queue.admit())
             return;
         ContentAddressedGarbageCollectionLogElement e;
         const auto now = std::chrono::system_clock::now();
@@ -584,8 +583,7 @@ Cas::CasEventSink ContentAddressedMetadataStorage::makeCasEventSink() const
     /// Unit tests pass a null context (no system logs); the Pool then runs without a sink.
     if (!context)
         return {};
-    const ContextWeakPtr weak_context = *context;
-    const auto context_now = weak_context.lock();
+    const auto context_now = context->lock();
     if (!context_now)
         return {};
     /// The configured disk name (threaded from the metadata-storage factory); falls back to
@@ -594,14 +592,14 @@ Cas::CasEventSink ContentAddressedMetadataStorage::makeCasEventSink() const
     /// A disk mounts before the system logs exist, so rows go to the process-wide queue that `cas_log` drains
     /// once it starts.
     ContentAddressedLog::logQueue().initEarlyOnce(*context_now);
-    auto log_enabled = [weak_context]
+    auto log_enabled = []
     {
-        return ContentAddressedLog::logQueue().gate(weak_context);
+        return ContentAddressedLog::logQueue().gate();
     };
-    auto deliver = [weak_context, disk](Cas::CasEvent ev)
+    auto deliver = [disk](Cas::CasEvent ev)
     {
         auto & log_queue = ContentAddressedLog::logQueue();
-        if (!log_queue.admit(weak_context))
+        if (!log_queue.admit())
             return;
         ContentAddressedLogElement e;
         const auto now = std::chrono::system_clock::now();

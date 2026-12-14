@@ -57,15 +57,14 @@ public:
     /// From the log's `shutdown`, and from its destructor after `startup`. Idempotent.
     void markClosed() noexcept;
 
-    /// Whether a producer should build a row at all: false for an expired context, in `Closed`, and in `Early`
-    /// without a queue, at the limit, or once the system logs are published. The first refusal at the limit is
-    /// counted, so a producer that stops building rows still leaves the counter non-zero.
-    bool gate(const ContextWeakPtr & context) const noexcept;
+    /// Whether a producer should build a row at all: false in `Closed`, and in `Early` without a queue or at the
+    /// limit. Reads only atomics, so it takes no lock. The first refusal at the limit is counted, so a producer
+    /// that stops building rows still leaves the counter non-zero.
+    bool gate() const noexcept;
 
     /// Whether one more row may be added. In `Early` it reserves one of the limited slots and counts a refusal at
-    /// the limit. It refuses without counting a missing queue, `Closed`, and an `Early` queue that no log will
-    /// drain because the system logs are published without it or the context is gone.
-    bool admit(const ContextWeakPtr & context) noexcept;
+    /// the limit. It refuses without counting a missing queue and `Closed`.
+    bool admit() noexcept;
 
     std::shared_ptr<Queue> queue() const;
 
@@ -74,7 +73,7 @@ public:
         return stateOf(state_and_reserved.load(std::memory_order_acquire));
     }
 
-    /// Runs on the `Early` paths of `gate` and `admit`, after the state was read and before it is acted on.
+    /// Runs on the `Early` path of `admit`, after the state was read and before it is acted on.
     void setEarlyPathHookForTest(std::function<void()> hook)
     {
         early_path_hook_for_test = std::move(hook);
@@ -104,8 +103,6 @@ private:
     SystemLogQueueSettings readEarlySettings(const Poco::Util::AbstractConfiguration & config) const;
     /// Creates the queue unless one exists. Holds `mutex` while allocating, so two full reserves never coexist.
     void installQueue(const SystemLogQueueSettings & settings);
-    /// True when no log will drain an `Early` queue: the context is gone or the system logs are published.
-    static bool noConsumerWillCome(const ContextWeakPtr & context) noexcept;
     void runEarlyPathHook() const noexcept;
     void logFailedRead() const noexcept;
     void warnLimitReached() const noexcept;

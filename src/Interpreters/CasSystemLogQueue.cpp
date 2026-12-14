@@ -206,20 +206,6 @@ void CasSystemLogQueue<Element>::markClosed() noexcept
 }
 
 template <typename Element>
-bool CasSystemLogQueue<Element>::noConsumerWillCome(const ContextWeakPtr & context) noexcept
-{
-    try
-    {
-        const auto context_now = context.lock();
-        return !context_now || context_now->hasSystemLogs();
-    }
-    catch (...)
-    {
-        return true;
-    }
-}
-
-template <typename Element>
 void CasSystemLogQueue<Element>::runEarlyPathHook() const noexcept
 {
     if (early_path_hook_for_test)
@@ -243,40 +229,23 @@ void CasSystemLogQueue<Element>::warnLimitReached() const noexcept
 }
 
 template <typename Element>
-bool CasSystemLogQueue<Element>::gate(const ContextWeakPtr & context) const noexcept
+bool CasSystemLogQueue<Element>::gate() const noexcept
 {
-    try
-    {
-        const auto context_now = context.lock();
-        if (!context_now)
-            return false;
-        if (const State at_entry = state(); at_entry != State::Early)
-            return at_entry == State::Consuming;
-        if (!has_queue.load(std::memory_order_acquire))
-            return false;
-        runEarlyPathHook();
-        const bool published = context_now->hasSystemLogs();
-        /// The log may have started, and the set been published, since the state was read.
-        const uint64_t word = state_and_reserved.load(std::memory_order_acquire);
-        if (stateOf(word) != State::Early)
-            return stateOf(word) == State::Consuming;
-        if (published)
-            return false;
-        if (reservedOf(word) < max_rows_before_consuming)
-            return true;
-        /// Producers stop building rows here, so `admit` never sees them; count the loss once.
-        if (!limit_reported.exchange(true, std::memory_order_acq_rel))
-            ProfileEvents::increment(dropped_event);
+    const uint64_t word = state_and_reserved.load(std::memory_order_acquire);
+    if (stateOf(word) != State::Early)
+        return stateOf(word) == State::Consuming;
+    if (!has_queue.load(std::memory_order_acquire))
         return false;
-    }
-    catch (...) // NOLINT(bugprone-empty-catch): a producer gate never throws; no row is built.
-    {
-    }
+    if (reservedOf(word) < max_rows_before_consuming)
+        return true;
+    /// Producers stop building rows here, so `admit` never sees them; count the loss once.
+    if (!limit_reported.exchange(true, std::memory_order_acq_rel))
+        ProfileEvents::increment(dropped_event);
     return false;
 }
 
 template <typename Element>
-bool CasSystemLogQueue<Element>::admit(const ContextWeakPtr & context) noexcept
+bool CasSystemLogQueue<Element>::admit() noexcept
 {
     if (!has_queue.load(std::memory_order_acquire))
         return false;
@@ -288,11 +257,6 @@ bool CasSystemLogQueue<Element>::admit(const ContextWeakPtr & context) noexcept
             return stateOf(word) == State::Consuming;
 
         runEarlyPathHook();
-        if (noConsumerWillCome(context))
-        {
-            /// A published log that started meanwhile still takes the row.
-            return state() == State::Consuming;
-        }
 
         if (reservedOf(word) >= max_rows_before_consuming)
         {

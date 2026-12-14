@@ -162,34 +162,6 @@ TEST(CASShutdownExitTest, EmitAfterResetSharedContextExitsCleanly)
         ::testing::ExitedWithCode(0), "");
 }
 
-/// An expired context disables a sink that was on: no event is built, and one delivered past the gate is
-/// dropped without counting. The section makes the sink live before the reset, so the context check decides.
-TEST(CASShutdownExitTest, ExpiredContextDisablesTheSink)
-{
-    GTEST_FLAG_SET(death_test_style, "threadsafe");
-    EXPECT_EXIT(
-        {
-            auto context = makeTestContext();
-            std::istringstream config_text("<clickhouse><cas_log/></clickhouse>"); /// STYLE_CHECK_ALLOW_STD_STRING_STREAM
-            context->setConfig(Poco::AutoPtr<Poco::Util::XMLConfiguration>(new Poco::Util::XMLConfiguration(config_text)));
-            auto storage = openTestStorage(context);
-            const bool on_before = storage->poolForTest()->hasEventSink();
-            const auto before = droppedRowCounters();
-
-            context.reset();
-            const bool on_after = storage->poolForTest()->hasEventSink();
-            bool built = false;
-            EventEmitter{*storage->poolForTest()}.emit([&](CasEvent &)
-            {
-                built = true;
-            });
-            emitTestEventPastTheGate(*storage);
-
-            std::_Exit(on_before && !on_after && !built && droppedRowCounters() == before ? 0 : 1);
-        },
-        ::testing::ExitedWithCode(0), "");
-}
-
 /// `nullptr` at construction means the integration is off. Nothing is emitted and NOTHING is counted --
 /// several existing suites construct the storage this way.
 TEST(CASShutdownContext, DisabledIntegrationCountsNothing)
