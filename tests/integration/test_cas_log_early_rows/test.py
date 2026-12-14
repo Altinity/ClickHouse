@@ -9,6 +9,8 @@ cluster = ClickHouseCluster(__file__)
 DISK = "disk_cas_early"
 TABLE = "t_early"
 LOG_CREATED = "Creating system.cas_log from cas_log"
+# How long to wait for an expected row to reach `system.cas_log`.
+ROW_WAIT_SECONDS = 60
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -30,16 +32,16 @@ def _rows(node, query):
     return [line.split("\t") for line in node.query(query).strip().split("\n") if line]
 
 
-def _flushed_rows(node, query, attempts=5):
-    """Rows of `query` after `SYSTEM FLUSH LOGS cas_log`. Repeats the flush and the read a few times while empty,
-    because a row can still be on its way to the queue when the flush starts."""
-    for _ in range(attempts):
+def _flushed_rows(node, query, timeout=ROW_WAIT_SECONDS):
+    """Rows of `query` after `SYSTEM FLUSH LOGS cas_log`. Repeats the flush and the read while empty, for up to
+    `timeout` seconds, because a row can still be on its way to the queue when the flush starts."""
+    deadline = time.monotonic() + timeout
+    while True:
         node.query("SYSTEM FLUSH LOGS cas_log")
         rows = _rows(node, query)
-        if rows:
+        if rows or time.monotonic() >= deadline:
             return rows
         time.sleep(0.5)
-    return []
 
 
 def _log_created_times(node):
@@ -54,7 +56,7 @@ def _log_created_times(node):
 
 
 def _build_starts(node, epoch, table_uuid):
-    """`build_start` rows of one table in one epoch as {build id: event time}, after a flush."""
+    """`build_start` rows of one table in one epoch as {build id: event time}, after one flush."""
     # `token` holds the build id; `ref_name` is `<namespace>/<ref>`.
     return {
         build_id: event_time
@@ -63,6 +65,7 @@ def _build_starts(node, epoch, table_uuid):
             "SELECT token, toString(event_time_microseconds) FROM system.cas_log "
             f"WHERE disk_name = '{DISK}' AND detail['epoch'] = '{epoch}' AND event_type = 'build_start' "
             f"AND position(ref_name, '{table_uuid}') > 0",
+            timeout=0,
         )
     }
 
@@ -93,15 +96,16 @@ def _observe_boot(node, claim_filter):
     ).strip()
     known_builds = set(_build_starts(node, epoch, table_uuid))
     node.query(f"INSERT INTO {TABLE} VALUES (1)")
-    new_builds = {}
-    for _ in range(5):
+    deadline = time.monotonic() + ROW_WAIT_SECONDS
+    while True:
         new_builds = {
             build_id: event_time
             for build_id, event_time in _build_starts(node, epoch, table_uuid).items()
             if build_id not in known_builds
         }
-        if new_builds:
+        if new_builds or time.monotonic() >= deadline:
             break
+        time.sleep(0.5)
     return {
         "epoch": epoch,
         "claims": [row[0] for row in claims],
@@ -134,10 +138,10 @@ def test_mount_rows_emitted_before_system_logs_are_kept(start_cluster):
     # The claim of each boot is followed by the adoption that names that boot's epoch, before `system.cas_log` exists.
     assert len(first["adoptions"]) == 1, observations
     assert len(second["adoptions"]) == 1, observations
+    assert len(second["log_created"]) == 2, observations
     assert first["claims"][0] <= first["adoptions"][0] < second["log_created"][0], observations
     assert second["claims"][0] <= second["adoptions"][0] < second["log_created"][1], observations
     # Each claim precedes the creation of `system.cas_log` in its boot, so it went through the early queue.
-    assert len(second["log_created"]) == 2, observations
     assert first["claims"][0] < second["log_created"][0], observations
     assert second["claims"][0] < second["log_created"][1], observations
     assert first["insert_build_start"] is not None and first["claims"][0] < first["insert_build_start"], observations
