@@ -29,7 +29,7 @@ two are ordinary `system.*_log` tables and follow the usual flush/retention sett
 Both log tables keep the rows emitted at startup, before the logs exist. At most 256 rows are kept per table, for
 all disks together; later rows are not written. After a restart, check the events `CASLogEarlyLimitReached` and
 `CASGCLogEarlyLimitReached`. The value 1 means the limit was reached and some startup rows may be missing. Zero
-means the limit refused no row. The event `CASEventDroppedContextExpired` no longer exists.
+means the limit refused no row.
 
 ## Key metrics {#key-metrics}
 
