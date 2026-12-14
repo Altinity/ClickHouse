@@ -10,6 +10,14 @@
 #include <DataTypes/DataTypesNumber.h>
 #include <Common/DateLUTImpl.h>
 
+#include <cstddef>
+#include <new>
+
+namespace ProfileEvents
+{
+    extern const Event CASGcLogRowsDroppedLogNotReady;
+}
+
 namespace DB
 {
 
@@ -125,6 +133,45 @@ void ContentAddressedGarbageCollectionLogElement::appendToBlock(MutableColumns &
             map.push_back(Tuple{k, v});
         columns[i++]->insert(map);
     }
+}
+
+ContentAddressedGarbageCollectionLog::ContentAddressedGarbageCollectionLog(ContextPtr context_, const SystemLogSettings & settings_)
+    : SystemLog<ContentAddressedGarbageCollectionLogElement>(context_, settings_, logQueue().queueForLog(settings_.queue_settings))
+{
+}
+
+ContentAddressedGarbageCollectionLog::~ContentAddressedGarbageCollectionLog()
+{
+    if (logQueue().state() == CasSystemLogQueue<ContentAddressedGarbageCollectionLogElement>::State::Consuming)
+        logQueue().markClosed();
+    /// The flush thread can hold `prepare_mutex`; join it before that member is destroyed.
+    stopFlushThread();
+}
+
+void ContentAddressedGarbageCollectionLog::startup()
+{
+    SystemLog<ContentAddressedGarbageCollectionLogElement>::startup();
+    logQueue().markConsuming();
+}
+
+void ContentAddressedGarbageCollectionLog::shutdown()
+{
+    logQueue().markClosed();
+    SystemLog<ContentAddressedGarbageCollectionLogElement>::shutdown();
+}
+
+void ContentAddressedGarbageCollectionLog::prepareTable()
+{
+    std::lock_guard lock(prepare_mutex);
+    SystemLog<ContentAddressedGarbageCollectionLogElement>::prepareTable();
+}
+
+CasSystemLogQueue<ContentAddressedGarbageCollectionLogElement> & ContentAddressedGarbageCollectionLog::logQueue()
+{
+    /// Never destroyed: a pool thread can still deliver a row while statics are destroyed at exit.
+    alignas(CasSystemLogQueue<ContentAddressedGarbageCollectionLogElement>) static std::byte storage[sizeof(CasSystemLogQueue<ContentAddressedGarbageCollectionLogElement>)];
+    static auto * const instance = new (storage) CasSystemLogQueue<ContentAddressedGarbageCollectionLogElement>("cas_gc_log", ProfileEvents::CASGcLogRowsDroppedLogNotReady);
+    return *instance;
 }
 
 }
