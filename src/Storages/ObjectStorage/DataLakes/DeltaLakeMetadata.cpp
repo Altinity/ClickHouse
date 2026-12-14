@@ -470,6 +470,10 @@ struct DeltaLakeMetadataImpl
         String json_str;
         auto read_settings = context->getReadSettings();
         RelativePathWithMetadata object_info(last_checkpoint_file);
+        /// The file is rewritten in place by every checkpoint. The identity cache does not see an external
+        /// replace, and the read is pinned to the cached ETag, so a hit would fail the first query after a
+        /// checkpoint with `S3_OBJECT_CHANGED_DURING_READ`. Read the identity of the file as it is now.
+        object_info.metadata = object_storage->getObjectMetadataIgnoringIdentityCache(object_info, /*with_tags=*/ false);
         auto buf = createReadBuffer(object_info, object_storage, context, log);
         readJSONObjectPossiblyInvalid(json_str, *buf);
 

@@ -8,6 +8,8 @@
 #include <Common/setThreadName.h>
 
 #include <Disks/IDisk.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/ObjectStorageIdentityCache.h>
+#include <Common/scope_guard_safe.h>
 
 #include <IO/S3/getObjectInfo.h>
 #include <IO/S3/Credentials.h>
@@ -198,13 +200,23 @@ void KeeperSnapshotManagerS3::uploadSnapshotImpl(const SnapshotFileInfo & snapsh
         const auto create_writer = [&](const auto & key)
         {
             /// blob_storage_log is not used for keeper
+            /// The snapshot and the lock file can also be read by a query (`s3` table function) of a server that shares
+            /// the process, through the object storage identity cache, so a write must drop the cached identity.
             return WriteBufferFromS3(
                 s3_client->client,
                 s3_client->uri.bucket,
                 key,
                 DBMS_DEFAULT_BUFFER_SIZE,
                 request_settings_1,
-                /* blob_log */ {}
+                /* blob_log */ {},
+                /* object_metadata */ std::nullopt,
+                /* schedule */ {},
+                /* write_settings */ {},
+                /* object_creation_client */ nullptr,
+                [endpoint = s3_client->uri.endpoint, bucket = s3_client->uri.bucket, key]()
+                {
+                    invalidateObjectStorageIdentityCache(endpoint, bucket, key);
+                }
             );
         };
 
@@ -267,6 +279,12 @@ void KeeperSnapshotManagerS3::uploadSnapshotImpl(const SnapshotFileInfo & snapsh
             LOG_INFO(log, "Removing lock file");
             try
             {
+                /// `DeleteObject` can throw after the request was sent, so drop the cached identity on every exit.
+                SCOPE_EXIT_MEMORY(
+                {
+                    invalidateObjectStorageIdentityCache(s3_client->uri.endpoint, s3_client->uri.bucket, lock_file);
+                });
+
                 S3::DeleteObjectRequest delete_request;
                 delete_request.SetBucket(s3_client->uri.bucket);
                 delete_request.SetKey(lock_file);

@@ -47,6 +47,7 @@
 #include <Interpreters/Context_fwd.h>
 #include <Server/ServerType.h>
 #include <Storages/MarkCache.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/ObjectStorageIdentityCache.h>
 #include <Storages/MergeTree/UniqueKey/UniqueKeyIndexCache.h>
 #include <Common/JemallocCacheArena.h>
 #include <Storages/MergeTree/MergeList.h>
@@ -620,6 +621,7 @@ struct ContextSharedPart : boost::noncopyable
     mutable ResourceManagerPtr resource_manager;
     mutable UncompressedCachePtr uncompressed_cache TSA_GUARDED_BY(mutex);            /// The cache of decompressed blocks.
     mutable MarkCachePtr mark_cache TSA_GUARDED_BY(mutex);                            /// Cache of marks in compressed files.
+    mutable ObjectStorageIdentityCachePtr object_storage_identity_cache TSA_GUARDED_BY(mutex); /// Cache of object-storage identity (size/etag/Last-Modified) to avoid per-open HEADs.
     mutable UniqueKeyIndexCachePtr unique_key_index_cache TSA_GUARDED_BY(mutex);               /// RocksDB-compatible block cache over CacheBase for the UNIQUE KEY index (nullptr when RocksDB unavailable or disabled).
     mutable DeleteBitmapCachePtr delete_bitmap_cache TSA_GUARDED_BY(mutex);           /// UNIQUE KEY per-part delete-bitmap cache.
     mutable PrimaryIndexCachePtr primary_index_cache TSA_GUARDED_BY(mutex);
@@ -4779,6 +4781,80 @@ void Context::clearMarkCache() const
         cache->clear();
 
     JemallocCacheArena::purge();
+}
+
+void Context::setObjectStorageIdentityCache(const String & cache_policy, size_t max_size_in_bytes, double size_ratio)
+{
+    std::lock_guard lock(shared->mutex);
+
+    if (shared->object_storage_identity_cache)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Object storage identity cache has been already created.");
+
+    /// A zero size disables the cache: leave the pointer unset so callers fall back to uncached reads.
+    /// `updateObjectStorageIdentityCacheConfiguration` creates it later if a reload sets a non-zero size.
+    if (max_size_in_bytes == 0)
+        return;
+
+    shared->object_storage_identity_cache = std::make_shared<ObjectStorageIdentityCache>(cache_policy, max_size_in_bytes, size_ratio);
+}
+
+void Context::updateObjectStorageIdentityCacheConfiguration(
+    const String & cache_policy, size_t max_size_in_bytes, double size_ratio, size_t max_cache_size)
+{
+    /// The cache that a reload to 0 detaches. It is emptied after `shared->mutex` is released, as the other
+    /// caches are, so freeing its entries does not stall the callers that wait for the mutex.
+    ObjectStorageIdentityCachePtr detached_cache;
+
+    {
+        std::lock_guard lock(shared->mutex);
+
+        size_t size = max_size_in_bytes;
+        if (size > max_cache_size)
+            size = max_cache_size;
+
+        /// Startup with size 0 leaves the pointer unset, and a reload to 0 does the same: a cache with a zero
+        /// limit would still count a miss for every lookup and take its locks. A reader that holds the pointer
+        /// finishes with the old cache. The next reload that raises the size creates an empty cache, so no
+        /// entry from before the switch survives.
+        if (size == 0)
+        {
+            detached_cache = std::move(shared->object_storage_identity_cache);
+        }
+        else if (!shared->object_storage_identity_cache)
+        {
+            /// A reload that raises the size from 0 has to create the cache here: returning would keep every
+            /// read uncached until the next process start.
+            shared->object_storage_identity_cache = std::make_shared<ObjectStorageIdentityCache>(cache_policy, size, size_ratio);
+        }
+        else
+        {
+            shared->object_storage_identity_cache->setMaxSizeInBytes(size);
+        }
+    }
+
+    /// A read that still holds the detached cache can call `setIfNotInvalidated` on it until it ends. The entries that
+    /// the cache had are released now, and its metrics go to 0, as a `SYSTEM CLEAR OBJECT STORAGE IDENTITY CACHE` can
+    /// no longer reach it. A limit of 0 makes it accept no entries, so such a store does not bring the metrics back
+    /// above 0 or keep memory that nothing can free.
+    if (detached_cache)
+    {
+        detached_cache->setMaxSizeInBytes(0);
+        detached_cache->clear();
+    }
+}
+
+std::shared_ptr<ObjectStorageIdentityCache> Context::getObjectStorageIdentityCache() const
+{
+    SharedLockGuard lock(shared->mutex);
+    return shared->object_storage_identity_cache;
+}
+
+void Context::clearObjectStorageIdentityCache() const
+{
+    ObjectStorageIdentityCachePtr cache = getObjectStorageIdentityCache();
+
+    if (cache)
+        cache->clear();
 }
 
 void Context::setUniqueKeyIndexCache(

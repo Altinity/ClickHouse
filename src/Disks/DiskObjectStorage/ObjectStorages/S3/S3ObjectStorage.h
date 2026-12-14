@@ -50,15 +50,25 @@ private:
         , disk_name(disk_name_)
         , client_slot(std::make_shared<MultiVersion<S3::Client>>(std::move(client_)))
         , client(*client_slot)
-        , client_restricts_server_credentials(client_restricts_server_credentials_)
-        , s3_settings(std::move(s3_settings_))
-        , s3_capabilities(s3_capabilities_)
+        , client_restricts_slot(std::make_shared<std::atomic<bool>>(client_restricts_server_credentials_))
+        , client_restricts_server_credentials(*client_restricts_slot)
+        , s3_settings_slot(std::make_shared<MultiVersion<S3Settings>>(std::move(s3_settings_)))
+        , s3_settings(*s3_settings_slot)
+        , s3_capabilities_slot(std::make_shared<S3Capabilities>(s3_capabilities_))
+        , s3_capabilities(*s3_capabilities_slot)
         , key_generator(std::move(key_generator_))
         , log(getLogger(logger_name))
         , for_disk_s3(for_disk_s3_)
         , credentials_refresh_callback(credentials_refresh_callback_)
+        , pinned_generation_dialect_slot(std::make_shared<std::atomic<int8_t>>(-1))
+        , pinned_generation_dialect(*pinned_generation_dialect_slot)
     {
     }
+
+    /// Shares the client of `source` and everything that describes it (the settings, the restriction mode it was built
+    /// under, the learned capabilities, the pinned dialect), so that a credential refresh or a reload through either
+    /// storage applies to both and neither rebuilds a client that the other has just built.
+    explicit S3ObjectStorage(const S3ObjectStorage & source);
 
 public:
     template <typename... Args>
@@ -146,6 +156,19 @@ public:
     void tagObjects(const StoredObjects & objects, const std::string & tag_key, const std::string & tag_value) override;
 
     ObjectMetadata getObjectMetadata(const std::string & path, bool with_tags) const override;
+
+    /// Declares that the objects behind this storage are never overwritten in place (a data lake writes a new object
+    /// for a change). Only such a storage uses the identity cache. For an object that an external writer can
+    /// overwrite, a hit makes the first read after the overwrite fail on the previous ETag, and a HEAD per read
+    /// is what such a read costs without the cache. Called once, before the storage is shared.
+    void markDataImmutable() { data_is_immutable = true; }
+
+    std::shared_ptr<IObjectStorage> withImmutableData() const override;
+
+    ObjectMetadata getObjectMetadataIgnoringIdentityCache(const RelativePathWithMetadata & object, bool with_tags) const override
+    {
+        return getObjectMetadataImpl(object.getPath(), with_tags, /*use_identity_cache=*/ false);
+    }
 
     std::optional<ObjectMetadata> tryGetObjectMetadata(const std::string & path, bool with_tags) const override;
 
@@ -248,6 +271,13 @@ private:
 
     std::shared_ptr<const S3::Client> clientForRetryProfile(const ObjectStorageControlRequest & request) const;
 
+    /// Drop the identity-cache entry for `path`. The next read of this key requests the metadata again.
+    void invalidateCachedIdentity(const std::string & path) const;
+
+    /// `use_identity_cache` false still stores the result. It only skips the lookup, so a content cache
+    /// can key itself on an ETag observed by this request.
+    ObjectMetadata getObjectMetadataImpl(const std::string & path, bool with_tags, bool use_identity_cache) const;
+
     /// The single-attempt client for the object-creating requests of a write that asks for it, else null.
     std::shared_ptr<const S3::Client> objectCreationClient(const WriteSettings & write_settings) const;
 
@@ -256,6 +286,9 @@ private:
     /// with the refreshed one.
     template <typename Fn>
     auto refreshAndRetryOnExpiredCredentials(Fn && fn) const;
+
+    /// Whether the identity cache may be used: only for a storage that holds immutable data.
+    bool identityCacheAllowed() const;
 
     const S3::URI uri;
 
@@ -277,9 +310,18 @@ private:
     /// the storage, so a restricted session never reuses a credentialed client built for an opt-in session (and
     /// vice versa). Defaults to restricted (the server default) for callers that do not pass an explicit value.
     /// Atomic: `applyNewSettings` can run concurrently on a shared storage.
-    mutable std::atomic<bool> client_restricts_server_credentials = true;
-    MultiVersion<S3Settings> s3_settings;
-    S3Capabilities s3_capabilities;
+    /// Shared with the storages from `withImmutableData`, which share the client this mode describes.
+    const std::shared_ptr<std::atomic<bool>> client_restricts_slot;
+    std::atomic<bool> & client_restricts_server_credentials;
+    /// See `markDataImmutable`.
+    std::atomic<bool> data_is_immutable = false;
+    /// Shared with the storages from `withImmutableData`, so that a reload through any of them applies to all.
+    const std::shared_ptr<MultiVersion<S3Settings>> s3_settings_slot;
+    /// Reference into the slot above.
+    MultiVersion<S3Settings> & s3_settings;
+    /// Shared with the storages from `withImmutableData`: what one learns about the store (batch delete) holds for all.
+    const std::shared_ptr<S3Capabilities> s3_capabilities_slot;
+    S3Capabilities & s3_capabilities;
 
     const ObjectStorageKeyGeneratorPtr key_generator;
 
@@ -291,7 +333,9 @@ private:
     /// Set once by a caller that has derived persistent state from the conditional-ops dialect (see
     /// `pinConditionalOpsGenerationDialect`). Once set, `applyNewSettings` refuses a reload whose
     /// effective `http_client` would flip the dialect, and keeps the working client.
-    std::atomic<int8_t> pinned_generation_dialect{-1};   /// -1 unpinned, 0 pinned ETag, 1 pinned generation
+    /// Shared with the storages from `withImmutableData`, which share the client whose dialect is pinned.
+    const std::shared_ptr<std::atomic<int8_t>> pinned_generation_dialect_slot;
+    std::atomic<int8_t> & pinned_generation_dialect;   /// -1 unpinned, 0 pinned ETag, 1 pinned generation
 
     mutable std::mutex single_attempt_client_mutex;
     /// One clone per (requested timeout, connect cap, adaptive timeouts disabled) key: the verbs of one

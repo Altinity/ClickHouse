@@ -1,0 +1,3 @@
+<clickhouse>
+    <object_storage_identity_cache_size>16Mi</object_storage_identity_cache_size>
+</clickhouse>

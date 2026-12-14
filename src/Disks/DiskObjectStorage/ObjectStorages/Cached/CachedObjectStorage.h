@@ -29,6 +29,8 @@ public:
 
     std::string getDescription() const override { return object_storage->getDescription(); }
 
+    std::shared_ptr<IObjectStorage> withImmutableData() const override;
+
     bool exists(const StoredObject & object) const override;
 
     std::unique_ptr<ReadBufferFromFileBase> readObject( /// NOLINT
@@ -81,6 +83,10 @@ public:
     void listObjects(const std::string & path, RelativePathsWithMetadata & children, size_t max_keys) const override;
 
     ObjectMetadata getObjectMetadata(const std::string & path, bool with_tags) const override;
+
+    /// Forward explicitly: the default implementation calls `getObjectMetadata`, which would answer from
+    /// the wrapped storage's identity cache and make every revalidation HEAD a no-op.
+    ObjectMetadata getObjectMetadataIgnoringIdentityCache(const RelativePathWithMetadata & object, bool with_tags) const override;
 
     std::optional<ObjectMetadata> tryGetObjectMetadata(const std::string & path, bool with_tags) const override;
 
