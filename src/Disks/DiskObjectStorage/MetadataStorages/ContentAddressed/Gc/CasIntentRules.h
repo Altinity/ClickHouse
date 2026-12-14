@@ -1,7 +1,7 @@
 #pragma once
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasEtag.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasWriteResult.h>
-#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasBlobInDegree.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasRetiredEntry.h>
 #include <cstdint>
 #include <optional>
 
@@ -101,5 +101,8 @@ struct IntentDecision
 /// without `delete_pending`, `fresh_transition` other than "no row, at zero, touched", no `HEAD` where
 /// `decisionHeadNeed` names one, or a `HEAD` whose classification against the row's token gives another result. A `HEAD` that is not required is used like any other.
 IntentDecision decideIntentStep(const IntentRuleInput & input);
+
+/// The decision of a blob with no row that reached zero in a touched key; nullopt for an undecodable body.
+std::optional<IntentDecision> decideFreshTransition(const BlobHead & head, IntentRuleInput input);
 
 }

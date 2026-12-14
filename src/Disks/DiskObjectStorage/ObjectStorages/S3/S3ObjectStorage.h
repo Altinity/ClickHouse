@@ -130,6 +130,9 @@ public:
     ConditionalRemoveResult removeObjectIfTokenMatches(
         const StoredObject & object, const std::string & etag, const ObjectStorageControlRequest & request) override;
 
+    std::vector<ConditionalBatchRemoveResult> removeObjectsIfTokensMatch(
+        std::vector<ConditionalRemoveObject> && objects, const ObjectStorageControlRequest & request) override;
+
     /// One `DeleteObjects` for the given objects (the caller chunks to at most 1000); absence is success.
     /// Exactly one object is always a plain `DeleteObject` instead (never gated on `s3_capabilities`: a
     /// single physical request per call, so there is nothing here for that capability to say no to).
@@ -142,6 +145,7 @@ public:
 
     /// `objects_chunk_size_to_delete`, at least 1, while `DeleteObjects` is not known unsupported; 1 after.
     size_t batchDeleteKeyLimit() const override;
+    size_t configuredBatchDeleteKeyLimit() const override;
 
     void tagObjects(const StoredObjects & objects, const std::string & tag_key, const std::string & tag_value) override;
 
@@ -221,10 +225,11 @@ public:
     std::shared_ptr<const S3::Client> getSingleAttemptClient(
         uint64_t request_timeout_ms, uint64_t connect_timeout_cap_ms = 0, bool disable_adaptive_timeouts = false) const;
 
-    /// True iff a clone for exactly this (request timeout, connect cap) pair, with the disk's adaptive
-    /// timeouts setting, is already cached -- never builds one. Lets a test prove dispatch used a SPECIFIC
-    /// key (and no other) without ever creating a clone itself and without measuring anything.
-    bool hasSingleAttemptClientForTest(uint64_t request_timeout_ms, uint64_t connect_timeout_cap_ms) const;
+    /// True iff a clone for exactly this (request timeout, connect cap, adaptive timeouts off) key is
+    /// already cached -- never builds one. Lets a test prove dispatch used a SPECIFIC key (and no other)
+    /// without ever creating a clone itself and without measuring anything.
+    bool hasSingleAttemptClientForTest(
+        uint64_t request_timeout_ms, uint64_t connect_timeout_cap_ms, bool disable_adaptive_timeouts = false) const;
 
 private:
     void removeObjectImpl(const StoredObject & object, bool if_exists);

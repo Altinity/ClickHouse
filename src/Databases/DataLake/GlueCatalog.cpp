@@ -407,17 +407,50 @@ GlueCatalog::GlueCatalog(
             return AuthenticatedClient{build_glue_client(provider), provider, auth_token.fingerprint};
         };
     }
-    else
+
+    /// Without token forwarding the service client serves every request. With token forwarding it is built unless the
+    /// database turned off `oauth_background_service_identity`, and then serves only background work that has no user
+    /// session (see `getClient`), such as export partition. As for a catalog without forwarding, it signs with
+    /// `aws_access_key_id` and `aws_secret_access_key` if given, and `aws_role_arn` (mandatory with forwarding) is assumed
+    /// on top of them or on top of the server's own AWS identity. Assuming a role is exempt from the restriction on server
+    /// credentials in user queries (see `getCredentialsProvider`): only the assumed role's credentials are used, so the
+    /// role's trust policy is what controls access.
+    if (!settings.forward_user_token || settings.background_service_identity)
     {
         auto service_credentials_provider = DB::S3::getCredentialsProvider(poco_config, credentials, creds_config);
         service_client = AuthenticatedClient{build_glue_client(service_credentials_provider), service_credentials_provider, /* token_fingerprint */ {}};
     }
 }
 
+bool GlueCatalog::hasServiceIdentity() const
+{
+    return service_client.client != nullptr;
+}
+
 GlueCatalog::AuthenticatedClient GlueCatalog::getClient(const DB::ForwardedAuthTokenPtr & auth_token) const
 {
     if (!make_user_client)
         return service_client;
+
+    /// Background work without a user session. This is chosen only by the caller installing the marker, never because a
+    /// user token is missing.
+    if (DB::isServiceIdentityAuthToken(auth_token))
+    {
+        requireServiceIdentity(fmt::format("Glue({})", region));
+
+        /// Resolves (and caches) the credentials now, so that an unusable service identity is reported here instead of
+        /// as an opaque `AccessDenied` from Glue.
+        if (service_client.credentials_provider->GetAWSCredentials().IsEmpty())
+            throw DB::Exception(
+                DB::ErrorCodes::CATALOG_USER_TOKEN_NOT_AVAILABLE,
+                "Could not obtain the service credentials of Glue({}) for background work (initiated by `{}`). "
+                "Check `aws_access_key_id`, `aws_secret_access_key` and `aws_role_arn`, "
+                "and that the role's trust policy trusts the identity ClickHouse signs the `AssumeRole` call with.",
+                region,
+                auth_token->principal);
+
+        return service_client;
+    }
 
     validateForwardedToken(getContext(), auth_token, fmt::format("Glue({})", region));
 

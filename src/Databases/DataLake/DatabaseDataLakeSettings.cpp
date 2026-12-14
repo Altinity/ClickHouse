@@ -26,6 +26,7 @@ namespace ErrorCodes
     DECLARE(String, oauth_server_uri, "", "OAuth server uri", 0) \
     DECLARE(Bool, oauth_server_use_request_body, true, "Put parameters into request body or query params", 0) \
     DECLARE(Bool, oauth_forward_user_token, false, "Authenticate to Iceberg REST or Glue using the querying user's token. Requires `enable_token_forwarding`", 0) \
+    DECLARE(Bool, oauth_background_service_identity, true, "Allow background work that has no user session, such as `ALTER TABLE ... EXPORT PARTITION`, to authenticate with the service credential of the database (`catalog_credential` for Iceberg REST, `aws_role_arn` for Glue) instead of a user token. Only relevant with `oauth_forward_user_token`. Users also need the `USE SERVICE IDENTITY` privilege on the destination table. Set to `0` to reject such work. Cannot be changed after the database is created.", 0) \
     DECLARE(String, oauth_token_exchange_uri, "", "RFC 8693 token-exchange endpoint for Iceberg REST. Empty forwards the token unchanged. Requires `oauth_forward_user_token` and a non-empty `catalog_credential`", 0) \
     DECLARE(String, oauth_subject_token_type, "urn:ietf:params:oauth:token-type:access_token", "RFC 8693 `subject_token_type` of the forwarded user token. Used only when `oauth_token_exchange_uri` is set", 0) \
     DECLARE(String, oauth_requested_token_type, "urn:ietf:params:oauth:token-type:access_token", "RFC 8693 `requested_token_type`; empty omits the field. Used only when `oauth_token_exchange_uri` is set", 0) \
