@@ -39,7 +39,10 @@
 #include <Common/ThreadPool.h>
 #include <Common/setThreadName.h>
 #include <Common/threadPoolCallbackRunner.h>
+#include <Common/tests/gtest_global_context.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/S3/S3ObjectStorage.h>
 #include <IO/Expect404ResponseScope.h>
+#include <IO/ExpectPreconditionFailedResponseScope.h>
 #include <IO/HTTPHeaderEntries.h>
 #include <IO/ReadBufferFromS3.h>
 #include <IO/ReadSettings.h>
@@ -302,7 +305,7 @@ public:
 };
 
 /// Upstream takes `HTTPConnectionGroupType` instead of `bool for_disk_s3` and `NormalizedHTTPHeaderEntries` instead of `HTTPHeaderEntries`.
-std::shared_ptr<DB::S3::Client> makeExpectedAnswersClient(
+std::unique_ptr<DB::S3::Client> makeExpectedAnswersUniqueClient(
     const std::string & url, bool for_disk_s3, unsigned sdk_retries, const DB::HTTPHeaderEntries & extra_headers = {})
 {
     static DB::RemoteHostFilter remote_host_filter;
@@ -330,6 +333,12 @@ std::shared_ptr<DB::S3::Client> makeExpectedAnswersClient(
         DB::S3::ServerSideEncryptionKMSConfig(),
         extra_headers,
         DB::S3::CredentialsConfiguration{.use_environment_credentials = false, .use_insecure_imds_request = false});
+}
+
+std::shared_ptr<DB::S3::Client> makeExpectedAnswersClient(
+    const std::string & url, bool for_disk_s3, unsigned sdk_retries, const DB::HTTPHeaderEntries & extra_headers = {})
+{
+    return makeExpectedAnswersUniqueClient(url, for_disk_s3, sdk_retries, extra_headers);
 }
 
 struct S3ErrorCounters
@@ -417,9 +426,10 @@ void checkOneAnswer(
 
 }
 
-TEST(S3ExpectedAnswers, ConditionalDeleteAnswered412IsNotARequestError)
+/// A condition alone is not a declaration: only `ExpectPreconditionFailedResponseScope` makes a 412 expected.
+TEST(S3ExpectedAnswers, UndeclaredConditionalDeleteAnswered412IsARequestError)
 {
-    checkOneAnswer({412, precondition_failed_body, {}}, "DELETE", /*read=*/0, /*write=*/0, [](const DB::S3::Client & client)
+    checkOneAnswer({412, precondition_failed_body, {}}, "DELETE", /*read=*/0, /*write=*/1, [](const DB::S3::Client & client)
     {
         DB::S3::DeleteObjectRequest request;
         request.SetBucket(bucket);
@@ -450,6 +460,34 @@ TEST(S3ExpectedAnswers, ConditionalGetAnswered412IsARequestError)
         request.SetBucket(bucket);
         request.SetKey(key);
         request.SetIfMatch("\"etag\"");
+        auto outcome = client.GetObject(request);
+        ASSERT_FALSE(outcome.IsSuccess());
+        EXPECT_EQ(outcome.GetError().GetResponseCode(), Aws::Http::HttpResponseCode::PRECONDITION_FAILED);
+    });
+}
+
+/// The scope covers every request of the call; only a conditional write in it is the declared one.
+TEST(S3ExpectedAnswers, ScopedUnconditionalPutAnswered412IsARequestError)
+{
+    checkOneAnswer({412, precondition_failed_body, {}}, "PUT", /*read=*/0, /*write=*/1, [](const DB::S3::Client & client)
+    {
+        auto request = makePut();
+        DB::ExpectPreconditionFailedResponseScope scope;
+        auto outcome = client.PutObject(request);
+        ASSERT_FALSE(outcome.IsSuccess());
+        EXPECT_EQ(outcome.GetError().GetResponseCode(), Aws::Http::HttpResponseCode::PRECONDITION_FAILED);
+    });
+}
+
+TEST(S3ExpectedAnswers, ScopedConditionalGetAnswered412IsARequestError)
+{
+    checkOneAnswer({412, precondition_failed_body, {}}, "GET", /*read=*/1, /*write=*/0, [](const DB::S3::Client & client)
+    {
+        DB::S3::GetObjectRequest request;
+        request.SetBucket(bucket);
+        request.SetKey(key);
+        request.SetIfMatch("\"etag\"");
+        DB::ExpectPreconditionFailedResponseScope scope;
         auto outcome = client.GetObject(request);
         ASSERT_FALSE(outcome.IsSuccess());
         EXPECT_EQ(outcome.GetError().GetResponseCode(), Aws::Http::HttpResponseCode::PRECONDITION_FAILED);
@@ -501,9 +539,22 @@ TEST(S3ExpectedAnswers, Unscoped404IsARequestError)
     checkHead404(/*scoped=*/false, /*read=*/1);
 }
 
-TEST(S3ExpectedAnswers, GcsGenerationMatchAnswered412IsNotARequestError)
+TEST(S3ExpectedAnswers, DeclaredGcsGenerationMatchAnswered412IsNotARequestError)
 {
     checkOneAnswer({412, precondition_failed_body, {}}, "PUT", /*read=*/0, /*write=*/0, [](const DB::S3::Client & client)
+    {
+        auto request = makePut();
+        request.SetAdditionalCustomHeaderValue("x-goog-if-generation-match", "0");
+        DB::ExpectPreconditionFailedResponseScope scope;
+        auto outcome = client.PutObject(request);
+        ASSERT_FALSE(outcome.IsSuccess());
+        EXPECT_EQ(outcome.GetError().GetResponseCode(), Aws::Http::HttpResponseCode::PRECONDITION_FAILED);
+    });
+}
+
+TEST(S3ExpectedAnswers, UndeclaredGcsGenerationMatchAnswered412IsARequestError)
+{
+    checkOneAnswer({412, precondition_failed_body, {}}, "PUT", /*read=*/0, /*write=*/1, [](const DB::S3::Client & client)
     {
         auto request = makePut();
         request.SetAdditionalCustomHeaderValue("x-goog-if-generation-match", "0");
@@ -525,7 +576,7 @@ TEST(S3ExpectedAnswers, ServerErrorIsARequestError)
     });
 }
 
-TEST(S3ExpectedAnswers, ConditionFromExtraHeadersIsSeen)
+TEST(S3ExpectedAnswers, DeclaredConditionFromExtraHeadersIsSeen)
 {
     checkOneAnswer(
         {412, precondition_failed_body, {}},
@@ -535,11 +586,60 @@ TEST(S3ExpectedAnswers, ConditionFromExtraHeadersIsSeen)
         [](const DB::S3::Client & client)
         {
             auto request = makePut();
+            DB::ExpectPreconditionFailedResponseScope scope;
             auto outcome = client.PutObject(request);
             ASSERT_FALSE(outcome.IsSuccess());
             EXPECT_EQ(outcome.GetError().GetResponseCode(), Aws::Http::HttpResponseCode::PRECONDITION_FAILED);
         },
         DB::HTTPHeaderEntries{{"If-None-Match", "*"}});
+}
+
+/// A condition the user configured in `extra_headers` declares nothing.
+TEST(S3ExpectedAnswers, UndeclaredConditionFromExtraHeadersIsARequestError)
+{
+    checkOneAnswer(
+        {412, precondition_failed_body, {}},
+        "PUT",
+        /*read=*/0,
+        /*write=*/1,
+        [](const DB::S3::Client & client)
+        {
+            auto request = makePut();
+            auto outcome = client.PutObject(request);
+            ASSERT_FALSE(outcome.IsSuccess());
+            EXPECT_EQ(outcome.GetError().GetResponseCode(), Aws::Http::HttpResponseCode::PRECONDITION_FAILED);
+        },
+        DB::HTTPHeaderEntries{{"If-None-Match", "*"}});
+}
+
+/// `S3ObjectStorage::removeObjectIfTokenMatches` returns a 412 as `TokenMismatch`, so it declares the answer.
+TEST(S3ExpectedAnswers, DeclaredConditionalDeleteAnswered412IsNotARequestError)
+{
+    (void)getContext();
+    for (bool for_disk_s3 : {false, true})
+    {
+        SCOPED_TRACE(for_disk_s3 ? "disk client" : "plain client");
+        ScriptedS3Server server({{412, precondition_failed_body, {}}});
+        DB::S3::URI uri;
+        uri.bucket = bucket;
+        auto object_storage = std::make_shared<DB::S3ObjectStorage>(
+            makeExpectedAnswersUniqueClient(server.getUrl(), for_disk_s3, /*sdk_retries=*/0),
+            std::make_unique<DB::S3Settings>(),
+            uri,
+            DB::S3Capabilities{},
+            DB::ObjectStorageKeyGeneratorPtr{},
+            "expected-answers-disk");
+
+        const auto before = snapshotS3ErrorCounters();
+        const auto result = object_storage->removeObjectIfTokenMatches(DB::StoredObject(key), "\"etag\"");
+        const auto after = snapshotS3ErrorCounters();
+
+        EXPECT_EQ(result.outcome, DB::ConditionalRemoveOutcome::TokenMismatch);
+        expectRequestErrorDeltas(before, after, for_disk_s3, /*read=*/0, /*write=*/0);
+        EXPECT_FALSE(DB::ExpectPreconditionFailedResponseScope::isPreconditionFailedExpected());
+        EXPECT_TRUE(server.scriptConsumedExactly());
+        EXPECT_EQ(server.methods(), std::vector<std::string>{"DELETE"});
+    }
 }
 
 namespace
@@ -600,11 +700,14 @@ struct BufferWrite
     bool multipart = false;
     bool under_expect_404_scope = false;
     bool on_pool_thread = false;
+    /// Opened on the calling thread around `finalize`.
+    bool under_precondition_failed_scope = false;
 };
 
 struct BufferWriteResult
 {
-    bool upload_ran_off_caller_thread = false;
+    size_t tasks_on_caller_thread = 0;
+    size_t tasks_off_caller_thread = 0;
     UInt64 request_write = 0;
     UInt64 request_write_throttling = 0;
     UInt64 disk_write = 0;
@@ -626,7 +729,8 @@ BufferWriteResult writeThroughBuffer(const ScriptedS3Server & server, const Buff
     const std::string payload = "payload";
     BufferWriteResult result;
     const auto before = snapshotS3ErrorCounters();
-    auto off_caller_thread = std::make_shared<std::atomic<bool>>(false);
+    auto on_caller_thread = std::make_shared<std::atomic<size_t>>(0);
+    auto off_caller_thread = std::make_shared<std::atomic<size_t>>(0);
     {
         /// Declared before the buffer, so the buffer waits for its uploads before the pool goes away.
         std::optional<ThreadPool> pool;
@@ -635,14 +739,17 @@ BufferWriteResult writeThroughBuffer(const ScriptedS3Server & server, const Buff
         {
             pool.emplace(CurrentMetrics::LocalThread, CurrentMetrics::LocalThreadActive, CurrentMetrics::LocalThreadScheduled, 1);
             auto runner = DB::threadPoolCallbackRunnerUnsafe<void>(*pool, DB::ThreadName::UNKNOWN);
-            schedule = [runner, caller = std::this_thread::get_id(), off_caller_thread](std::function<void()> && task, Priority priority) mutable
+            schedule = [runner, caller = std::this_thread::get_id(), on_caller_thread, off_caller_thread](
+                           std::function<void()> && task, Priority priority) mutable
             {
                 return runner(
                     std::function<void()>(
-                        [upload = std::move(task), caller, off_caller_thread]
+                        [upload = std::move(task), caller, on_caller_thread, off_caller_thread]
                         {
-                            if (std::this_thread::get_id() != caller)
-                                off_caller_thread->store(true);
+                            if (std::this_thread::get_id() == caller)
+                                ++*on_caller_thread;
+                            else
+                                ++*off_caller_thread;
                             upload();
                         }),
                     priority);
@@ -664,6 +771,9 @@ BufferWriteResult writeThroughBuffer(const ScriptedS3Server & server, const Buff
         std::optional<DB::Expect404ResponseScope> scope;
         if (write.under_expect_404_scope)
             scope.emplace();
+        std::optional<DB::ExpectPreconditionFailedResponseScope> precondition_failed_scope;
+        if (write.under_precondition_failed_scope)
+            precondition_failed_scope.emplace();
         try
         {
             buffer.finalize();
@@ -681,7 +791,8 @@ BufferWriteResult writeThroughBuffer(const ScriptedS3Server & server, const Buff
     result.disk_write = after.disk_write - before.disk_write;
     result.buffer_write = after.buffer_write - before.buffer_write;
     result.s3_error = after.s3_error - before.s3_error;
-    result.upload_ran_off_caller_thread = off_caller_thread->load();
+    result.tasks_on_caller_thread = on_caller_thread->load();
+    result.tasks_off_caller_thread = off_caller_thread->load();
     return result;
 }
 
@@ -742,15 +853,44 @@ TEST(S3ExpectedAnswers, DeclaredIfMatchNoSuchKeyIsSilent)
     EXPECT_EQ(server.methods(), single_put);
 }
 
+/// The Iceberg and backup shape: a condition without the declaration counts at both layers.
 TEST(S3ExpectedAnswers, UndeclaredSinglePartPreconditionFailedCounts)
 {
     ScriptedS3Server server({precondition_failed});
     const auto result = writeThroughBuffer(server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/false)});
-    EXPECT_EQ(result.request_write, 0u);
+    EXPECT_EQ(result.request_write, 1u);
     EXPECT_EQ(result.buffer_write, 1u);
     EXPECT_EQ(result.s3_error, 1u);
     expectPreconditionFailedThrown(result);
     EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), single_put);
+}
+
+TEST(S3ExpectedAnswers, UndeclaredSinglePartPreconditionFailedCountsWithTheDiskClient)
+{
+    ScriptedS3Server server({precondition_failed});
+    const auto result = writeThroughBuffer(
+        server, {.write_settings = writeSettings(Condition::IfMatch, /*failure_is_expected=*/false), .for_disk_s3 = true});
+    EXPECT_EQ(result.request_write, 1u);
+    EXPECT_EQ(result.disk_write, 1u);
+    EXPECT_EQ(result.buffer_write, 1u);
+    EXPECT_EQ(result.s3_error, 1u);
+    expectPreconditionFailedThrown(result);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), single_put);
+}
+
+TEST(S3ExpectedAnswers, UndeclaredMultipartCompletionPreconditionFailedCounts)
+{
+    ScriptedS3Server server(multipartScript({precondition_failed}));
+    const auto result = writeThroughBuffer(
+        server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/false), .write_retries = 3, .multipart = true});
+    EXPECT_EQ(result.request_write, 1u);
+    EXPECT_EQ(result.buffer_write, 1u);
+    EXPECT_EQ(result.s3_error, 1u);
+    expectPreconditionFailedThrown(result);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), (std::vector<std::string>{"POST", "PUT", "POST", "DELETE"}));
 }
 
 TEST(S3ExpectedAnswers, UnconditionalPutAnswered412CountsEverywhere)
@@ -789,13 +929,15 @@ TEST(S3ExpectedAnswers, DeclaredMultipartCompletionPreconditionFailedIsSilent)
     EXPECT_EQ(server.methods(), (std::vector<std::string>{"POST", "PUT", "POST", "DELETE"}));
 }
 
-/// The declaration travels in `WriteSettings`, not in thread-local state, so a pool thread honours it too.
+/// The declaration travels in `WriteSettings`; the upload task opens the request-layer scope on the pool thread
+/// that sends the request. A scope opened on the caller thread would leave the 412 counted there.
 TEST(S3ExpectedAnswers, DeclaredSinglePartPreconditionFailedOnAPoolThreadIsSilent)
 {
     ScriptedS3Server server({precondition_failed});
     const auto result = writeThroughBuffer(
         server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true), .on_pool_thread = true});
-    EXPECT_TRUE(result.upload_ran_off_caller_thread);
+    EXPECT_EQ(result.tasks_on_caller_thread, 0u);
+    EXPECT_EQ(result.tasks_off_caller_thread, 1u);
     EXPECT_EQ(result.request_write, 0u);
     EXPECT_EQ(result.buffer_write, 0u);
     EXPECT_EQ(result.s3_error, 0u);
@@ -813,13 +955,56 @@ TEST(S3ExpectedAnswers, DeclaredMultipartCompletionPreconditionFailedOnAPoolThre
          .write_retries = 3,
          .multipart = true,
          .on_pool_thread = true});
-    EXPECT_TRUE(result.upload_ran_off_caller_thread);
+    /// The part upload and the completion, both on the pool thread.
+    EXPECT_EQ(result.tasks_on_caller_thread, 0u);
+    EXPECT_EQ(result.tasks_off_caller_thread, 2u);
     EXPECT_EQ(result.request_write, 0u);
     EXPECT_EQ(result.buffer_write, 0u);
     EXPECT_EQ(result.s3_error, 0u);
     expectPreconditionFailedThrown(result);
     EXPECT_TRUE(server.scriptConsumedExactly());
     EXPECT_EQ(server.methods(), (std::vector<std::string>{"POST", "PUT", "POST", "DELETE"}));
+}
+
+/// The scope is per thread: one opened by the caller does not reach a request sent from a pool thread.
+TEST(S3ExpectedAnswers, CallerThreadScopeDoesNotReachAPoolThreadUpload)
+{
+    ScriptedS3Server server({precondition_failed});
+    const auto result = writeThroughBuffer(
+        server,
+        {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/false),
+         .on_pool_thread = true,
+         .under_precondition_failed_scope = true});
+    EXPECT_EQ(result.tasks_on_caller_thread, 0u);
+    EXPECT_EQ(result.tasks_off_caller_thread, 1u);
+    EXPECT_EQ(result.request_write, 1u);
+    EXPECT_EQ(result.buffer_write, 1u);
+    EXPECT_EQ(result.s3_error, 1u);
+    expectPreconditionFailedThrown(result);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+}
+
+/// The buffer closes the scope after its one call: a following undeclared 412 on the same thread counts.
+TEST(S3ExpectedAnswers, DeclaredWriteScopeClosesAfterTheCall)
+{
+    ScriptedS3Server server({precondition_failed, precondition_failed});
+    const auto declared = writeThroughBuffer(server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true)});
+    EXPECT_EQ(declared.tasks_on_caller_thread + declared.tasks_off_caller_thread, 0u) << "the upload left the calling thread";
+    EXPECT_EQ(declared.request_write, 0u);
+    expectPreconditionFailedThrown(declared);
+    EXPECT_FALSE(DB::ExpectPreconditionFailedResponseScope::isPreconditionFailedExpected());
+
+    auto client = makeExpectedAnswersClient(server.getUrl(), /*for_disk_s3=*/false, /*sdk_retries=*/0);
+    auto request = makePut();
+    request.SetIfNoneMatch("*");
+    const auto before = snapshotS3ErrorCounters();
+    auto outcome = client->PutObject(request);
+    const auto after = snapshotS3ErrorCounters();
+    ASSERT_FALSE(outcome.IsSuccess());
+    EXPECT_EQ(outcome.GetError().GetResponseCode(), Aws::Http::HttpResponseCode::PRECONDITION_FAILED);
+    expectRequestErrorDeltas(before, after, /*for_disk_s3=*/false, /*read=*/0, /*write=*/1);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), (std::vector<std::string>{"PUT", "PUT"}));
 }
 
 TEST(S3ExpectedAnswers, SdkRetried500ThenDeclared412IsSilentAtTheOperationLayer)
@@ -834,6 +1019,7 @@ TEST(S3ExpectedAnswers, SdkRetried500ThenDeclared412IsSilentAtTheOperationLayer)
     EXPECT_EQ(server.methods(), (std::vector<std::string>{"PUT", "PUT"}));
 }
 
+/// The request layer sees only the status of the declared request; the operation layer also needs the parsed name.
 TEST(S3ExpectedAnswers, Unparsable412BodyCounts)
 {
     ScriptedS3Server server({{412, "the condition did not hold", {}}});
