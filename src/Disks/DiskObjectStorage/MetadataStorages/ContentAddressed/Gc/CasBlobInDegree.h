@@ -7,6 +7,8 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasLayout.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasRecordStreamFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasBlobIntents.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasIntentRules.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasRetiredEntry.h>
 #include <base/types.h>
 #include <base/extended_types.h>
 #include <cstdint>
@@ -26,56 +28,42 @@ namespace DB::Cas
 inline constexpr std::string_view kCorruptBookkeeping = "GC bookkeeping is corrupt: GC stops reclaiming on this pool; stored data "
     "is not affected. See /antalya/cas/operations/debugging#gc-bookkeeping-corrupt in the CAS documentation";
 
-/// In-memory description of a blob incarnation condemned by the in-degree merge. The token and size
-/// come from a `HEAD` of the blob, or from the intent's key when an adopted orphan's body is absent
-/// or replaced; the exact-token deletion is issued later.
-/// Entries are decoded from `RunMarker::Condemned` rows and are
-/// returned through `RetiredMergeResult`; the type itself has no serialized representation.
-struct RetiredEntry
-{
-    ObjectKind kind = ObjectKind::Blob;
-    BlobRef ref{};
-    PersistedEtag token;   /// the exact incarnation GC observed; the delete re-heads and compares it
-    uint64_t size = 0;
-    uint64_t condemn_round = 0;   /// the GC round that condemned this row. Consulted by GC only; the writer never reads it.
-    bool delete_pending = false;  /// Set on a `pending` and a `standing` row, clear on a `candidate`.
-    bool standing = false;           /// Implies `delete_pending`. The body of this incarnation is deleted or known absent; the intent still exists.
-};
-
-/// What a fold `HEAD` hook saw at a blob key: the body, nothing when it is absent, or `undecodable` for a body
-/// shorter than the pool's blob envelope, which GC never condemns, adopts or deletes.
-struct BlobHead
-{
-    std::optional<Meta> meta;
-    bool undecodable = false;
-
-    BlobHead(std::optional<Meta> meta_ = std::nullopt) : meta(std::move(meta_)) {} /// NOLINT(google-explicit-constructor)
-    BlobHead(std::nullopt_t) {} /// NOLINT(google-explicit-constructor)
-    BlobHead(Meta meta_) : meta(std::move(meta_)) {} /// NOLINT(google-explicit-constructor)
-
-    static BlobHead undecodableBody()
-    {
-        BlobHead head;
-        head.undecodable = true;
-        return head;
-    }
-};
-
-/// The fold's HEAD hooks (`head_blob`, `peek_head`, `pending_head`): the caller issues the request on its own
+/// The fold's HEAD hooks (`peek_head`, `pending_head`, `spare_head`): the caller issues the request on its own
 /// admitted operation and reports what it saw.
 using BlobHeadFn = std::function<BlobHead(const BlobRef &)>;
 /// Waits for the answer of one started create, or rethrows what the create threw.
 using IntentCreateAnswer = std::function<IntentCreateResult()>;
 
-/// The fold's intent creates. `start` sends one create; the fold keeps at most `window` answers outstanding
-/// and writes each row from its own create's answer, in run order.
-struct IntentCreates
+/// What the job of a fresh transition saw and did.
+struct FreshTransitionAnswer
 {
-    std::function<IntentCreateAnswer(const BlobRef &, const CanonicalIdentity &)> start;
-    size_t window = 1;
-
-    explicit operator bool() const { return static_cast<bool>(start); }
+    BlobHead head;
+    std::optional<IntentDecision> decision;     /// unset when `head.undecodable`
+    std::optional<IntentCreateResult> created;  /// set iff `decision->step == IntentStep::Create`
 };
+/// Waits for the answer of one fresh-transition job, or rethrows what the job threw.
+using FreshTransitionTake = std::function<FreshTransitionAnswer()>;
+
+/// The body of a fresh-transition job: `head` observes the blob, `decideFreshTransition` decides, and `create` runs
+/// on `Create`. The fold runs it as a job; the merge tests run it inline with fake hooks.
+FreshTransitionAnswer runFreshTransition(
+    const BlobRef & ref, const IntentRuleInput & input, const BlobHeadFn & head,
+    const std::function<IntentCreateResult(const BlobRef &, const CanonicalIdentity &)> & create);
+
+/// Two independent capabilities on one executor, sharing `window`.
+struct FoldJobs
+{
+    /// Sends the decision `HEAD` of a fresh transition, decides with `decideFreshTransition`, and creates the intent
+    /// on `Create`.
+    std::function<FreshTransitionTake(const BlobRef &, const IntentRuleInput &)> start_fresh;
+    /// Creates the intent of a row.
+    std::function<IntentCreateAnswer(const BlobRef &, const CanonicalIdentity &)> start_create;
+    /// Jobs of both kinds the fold keeps unanswered at most.
+    size_t window = 1;
+};
+
+/// Run records the fold holds per shard behind the oldest unanswered request, after each drain.
+inline constexpr size_t kHeldRunRecords = 16384;
 
 /// The order of rows in a source-edge run: by blob (algorithm first, so algorithms may be mixed in one run), then by
 /// `source_id`, so a blob's sentinel row (source id 0) leads it. The fold merge and `AdoptedRunReader` both compare by it.
@@ -450,8 +438,8 @@ struct RotatingBudget
 
 struct GcRoundWorkBudget
 {
-    /// A slot is taken when the create is sent, so a key whose create never confirms cannot take the budget ahead
-    /// of the keys behind it in every round.
+    /// A slot is taken when a job admitted to create starts, so a key whose create never confirms cannot take the
+    /// budget ahead of the keys behind it in every round.
     RotatingBudget intent_creates;
     /// A slot is taken by a `pending` row's body `HEAD`, even when the row is carried after it, so such a row cannot
     /// take the slot ahead of the rows behind it in every round.
@@ -559,13 +547,11 @@ struct ShardFoldOptions
 {
     uint64_t current_round = 0;
     uint64_t condemn_round = 0;
-    /// The decision `HEAD` sources: a fresh transition, a touched key with a row, a pending row's body delete, a
-    /// spared row.
-    BlobHeadFn head_blob = {};
+    FoldJobs jobs = {};
+    /// The decision `HEAD` sources: a touched key with a row, a pending row's body delete, a spared row.
     BlobHeadFn peek_head = {};
     BlobHeadFn pending_head = {};
     BlobHeadFn spare_head = {};
-    IntentCreates create_intent = {};
     RetiredMergeResult * out_retired = nullptr;
     bool suppress_destructive = false;
     /// When set, one byte per consumed delta at `[delta.txn_ordinal]`; the caller sizes it to cover every ordinal
@@ -589,16 +575,19 @@ struct ShardFoldOptions
 /// Each blob is decided when the merge closes it, after the round's cut and before the output run is written,
 /// by `decideIntentStep`, with the decision `HEAD` that `decisionHeadNeed` names.
 /// A row minted in this pass is written as decided and gets no second decision. A hook that is unset makes the
-/// rows that need it carry unchanged, a spared row is dropped instead, and a fresh transition without `head_blob`
-/// records nothing. Creates go through `create_intent`, one per row, each charging `work_budget`'s create slot when
-/// it is sent; up to its
-/// window of them are outstanding while the merge goes on, and the run is written in order once each row's own
-/// answer is in. Without `create_intent` no create is sent. A create that throws fails the fold. With
-/// `suppress_destructive` no body or intent delete is decided.
+/// rows that need it carry unchanged, and a spared row is dropped instead.
+/// A fresh transition (no row, at zero, touched) is decided by a `jobs.start_fresh` job, which sends its `HEAD` and,
+/// on `Create`, its intent create; without `start_fresh` it decides nothing. A row's create is a `jobs.start_create`
+/// job. A create needs `start_create` and a free create slot of `work_budget`; the slot is charged when the job
+/// starts, also when a fresh transition's `HEAD` then shows nothing to condemn. Up to `jobs.window` jobs are
+/// unanswered while the merge goes on; answers are taken in start order, and the run is written in merge order once
+/// each record's own answer is in. A job that throws fails the fold. With `suppress_destructive` no body or intent
+/// delete is decided.
 /// `pending_hints`, when set, lets the merge hint the `HEAD`s of later pending and spared rows of the open segment.
 /// `intent_nominations` are listed intents of this shard. They visit their key without touching it, and are adopted
 /// after the key's own rules: a key with no row in the prior run, none from this pass, at zero, gets a row from
-/// `peek_head` for the first nomination of the key: `candidate(t)` when the body shows the intent's token `t`,
+/// `peek_head` for the first nomination of the key, after the key's fresh-transition answer if it has one:
+/// `candidate(t)` when the body shows the intent's token `t`,
 /// `standing(t)` when it is absent or shows another identity. A nomination without a tag, or any nomination in a
 /// suppressed round, is a `LOGICAL_ERROR`. Adoption sends no create and no delete; without `peek_head` nothing is adopted.
 /// The merge order is `SourceEdgeKey`'s.

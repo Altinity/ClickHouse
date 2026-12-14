@@ -52,6 +52,10 @@ of that incarnation and emits one of three events:
 | `blob_reuse_resurrect` | `intent_present` | An intent exists: `GC` may be about to delete the body, so the writer published a fresh body |
 | `blob_put` | `published` | The writer published a body. `detail['publication_reason']` is `absent` (no body), `intent_present` (see above) or `token_rejected` (the body's token names no incarnation, so it can never be adopted) |
 
+## Order and time of the condemn chain {#condemn-chain-order}
+
+The events of one blob's condemn chain keep their order. A chain's events are written together. Above `1` in `cas_gc_io_concurrency`, events of a later blob can precede the chain of an earlier blob whose job has not answered. The `event_time` of a chain is the time the round thread takes the blob's answer, not the time of the request. A job that failed leaves no event. See [`cas_gc_io_concurrency`](/antalya/cas/configuration).
+
 ## GC decisions on deletion intents {#gc-intent-events}
 
 `GC` emits these events for the [deletion intents](/antalya/cas/architecture/blob-protocol#deletion-intent) of

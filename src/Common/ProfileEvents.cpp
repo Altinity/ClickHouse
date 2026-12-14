@@ -945,9 +945,9 @@ The server successfully detected this situation and will download merged part fr
     M(CASGCGetStream,    "Number of streaming CAS GC GET requests. Grows with large collection or recovery reads.", ValueType::Number) \
     M(CASGCDelete,       "Number of CAS GC DELETE requests. Grows with successful cleanup attempts.", ValueType::Number) \
     M(CASGCList,         "Number of CAS GC LIST requests. Growing values indicate more collection enumeration.", ValueType::Number) \
-    M(CASGCReadAheadHit,    "Number of CAS GC fold reads and HEADs answered by the fold's read-ahead. Growth means the round's small-object round trips overlapped instead of serializing.", ValueType::Number) \
-    M(CASGCReadAheadMiss,   "Number of CAS GC fold reads and HEADs performed inline because nothing was hinted for the key. A large value against hits means a hint set is narrower than the walk.", ValueType::Number) \
-    M(CASGCReadAheadWasted, "Number of CAS GC read-ahead results fetched and never taken: reads ahead of a namespace walk (ref logs, and manifests of later ref logs) when the walk stops early at a hold, at the end of its time slice or at a stop request, and HEAD candidates that kept an edge.", ValueType::Number) \
+    M(CASGCReadAheadHit,    "Number of CAS GC takes through the read-ahead whose request was hinted ahead (checkpoints, ref logs, manifests, `pending` and spared row HEADs). The candidate HEAD and the inline HEADs of touched rows and adoptions are in neither this nor `CASGCReadAheadMiss`. Growth means the round's small-object round trips overlapped instead of serializing.", ValueType::Number) \
+    M(CASGCReadAheadMiss,   "Number of CAS GC takes through the read-ahead performed inline because nothing was hinted. A large value against hits means a hint set is narrower than the walk.", ValueType::Number) \
+    M(CASGCReadAheadWasted, "Number of CAS GC read-ahead results fetched and never taken: reads ahead of a namespace walk (ref logs, and manifests of later ref logs) when the walk stops early at a hold, at the end of its time slice or at a stop request, and HEADs of pending and spared rows that the merge read ahead and did not take.", ValueType::Number) \
     M(CASServerPut,      "Number of CAS server-object PUT requests. Grows with server metadata writes.", ValueType::Number) \
     M(CASServerPutDeduplicated, "Number of deduplicating CAS server-object PUT requests. Growth indicates reused server objects.", ValueType::Number) \
     M(CASServerOverwrite,"Number of CAS server-object overwrite requests. Growing values indicate repeated replacement writes.", ValueType::Number) \
@@ -975,7 +975,7 @@ The server successfully detected this situation and will download merged part fr
     M(CASGCRetiredSparedByReref, "Number of CAS GC pending or standing rows dropped because the blob was referenced again (an ordinary race, not a fail-closed abort). Subset of CASGCRetiredSpared.", ValueType::Number) \
     M(CASGCRetiredIntentConfirmed, "Number of CAS GC rows committed pending after their deletion intent was confirmed. Growth indicates cleanup progress.", ValueType::Number) \
     M(CASGCRetiredBodyDeleted, "Number of CAS GC blob body deletes answered, each conditional on the token the GC observed. Growth indicates physical cleanup activity.", ValueType::Number) \
-    M(CASGCRetiredBodyDeleteFailed, "Number of CAS GC pending blob deletes whose HEAD or exact-token DELETE failed. A non-zero value indicates object storage errors; the round fails and the affected blobs are retried in the next round.", ValueType::Number) \
+    M(CASGCRetiredBodyDeleteFailed, "Counts each CAS GC pending row with a failed HEAD or body-delete job, plus one per refused job enqueue. A failure leaves the round uncommitted.", ValueType::Number) \
     M(CASGCRetiredGraduated, "The earlier name of CASGCRetiredIntentConfirmed, incremented together with it.", ValueType::Number) \
     M(CASGCRetiredRedeleted, "The earlier name of CASGCRetiredBodyDeleted, incremented together with it.", ValueType::Number) \
     M(CASGCRetiredRedeleteFailed, "The earlier name of CASGCRetiredBodyDeleteFailed, incremented together with it.", ValueType::Number) \
@@ -1045,6 +1045,7 @@ The server successfully detected this situation and will download merged part fr
     M(S3SingleAttemptRetryConsultations, "Number of AWS SDK retry consultations refused by a single-attempt S3 client: the clone used by the single-attempt retry profile, or the clone that sends the object-creating requests of a write that forbids a resend. Non-zero means a request on such a client failed and was not resent.", ValueType::Number) \
     \
     M(DiskS3DeleteObjects, "Number of DiskS3 API DeleteObject(s) calls.", ValueType::Number) \
+    M(DiskS3ConditionalDeleteObjects, "Number of signed multi-key S3 disk DeleteObjects attempts with per-key ETags, including retries and capability probes.", ValueType::Number) \
     M(DiskS3CopyObject, "Number of DiskS3 API CopyObject calls.", ValueType::Number) \
     M(DiskS3ListObjects, "Number of DiskS3 API ListObjects calls.", ValueType::Number) \
     M(DiskS3HeadObject,  "Number of DiskS3 API HeadObject calls.", ValueType::Number) \

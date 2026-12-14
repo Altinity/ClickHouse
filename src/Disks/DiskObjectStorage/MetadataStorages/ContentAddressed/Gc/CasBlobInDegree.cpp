@@ -28,6 +28,7 @@ namespace ProfileEvents
 #include <deque>
 #include <memory>
 #include <optional>
+#include <variant>
 
 namespace DB
 {
@@ -63,10 +64,6 @@ SourceEdgeKey sourceEdgeKeyOf(const BlobRef & ref, const UInt128 & source_id)
         chassert(ref.digest.bytes[i] == 0, fmt::format("source-edge key: non-zero byte at tail position {} (digest_len={})", i, digest_len));
     return SourceEdgeKey{ref, source_id};
 }
-
-/// Run records held behind a row whose create is unanswered; past this the merge waits for the oldest answer.
-/// Bounds memory, not requests.
-constexpr size_t kHeldRunRecords = 16384;
 
 /// Streams a shard's prior source-edge runs for the fold merge, plus up to `kPendingHeadLookaheadRows` decoded rows
 /// while a pending-row scan is buffering. Rows come from `AdoptedRunReader`, which checks them; this cursor only drops
@@ -382,6 +379,18 @@ void AdoptedRunReader::checkSummary() const
         kCorruptBookkeeping);
 }
 
+FreshTransitionAnswer runFreshTransition(
+    const BlobRef & ref, const IntentRuleInput & input, const BlobHeadFn & head,
+    const std::function<IntentCreateResult(const BlobRef &, const CanonicalIdentity &)> & create)
+{
+    FreshTransitionAnswer answer;
+    answer.head = head(ref);
+    answer.decision = decideFreshTransition(answer.head, input);
+    if (answer.decision && answer.decision->step == IntentStep::Create)
+        answer.created = create(ref, *answer.decision->intent_to_create);
+    return answer;
+}
+
 UInt128 sourceEdgeId(const ManifestId & id, const String & path)
 {
     String canon;
@@ -530,7 +539,6 @@ RunRef foldDeltasIntoGeneration(CasOperation & op, const Layout & layout, const 
     bool cur_touched = false;            // cur_blob had prior edges or deltas this generation
     std::optional<CondemnedRow> cur_condemned;   // the retired sentinel carried on the prior run for cur_blob
     std::optional<Layout::ParsedBlobIntentKey> cur_nomination;   // the first listed intent of cur_blob, never a touch
-    std::optional<uint64_t> cur_row_create;   // the create cur_blob's row waits for
     size_t ni = 0;
 
     auto toRetiredEntry = [](const BlobRef & ref, const CondemnedRow & r) -> RetiredEntry
@@ -545,35 +553,63 @@ RunRef foldDeltasIntoGeneration(CasOperation & op, const Layout & layout, const 
         e.standing = r.standing;
         return e;
     };
-    /// The run is written in merge order, but a row whose create is unanswered is not known yet: it and every
-    /// record after it are held until that answer is taken. Answers are taken in the order the creates were sent,
-    /// which is run order, so each row is written from its own create's answer.
-    struct OutstandingCreate
+    /// The run is written in merge order, but a record whose job is unanswered is not known yet: it and every record
+    /// after it are held until that answer is taken. A row enters `rmr.still_retired` when its record is written, so
+    /// `still_retired` and `replaced` follow run order.
+    struct WithRow
     {
-        IntentCreateAnswer answer;
-        size_t row = 0;                    /// in `rmr.still_retired`
+        RetiredEntry row;
+        std::optional<PersistedEtag> replaced_token;   /// the token of the row this one replaces
+        std::optional<uint64_t> create;                /// the job whose create answer sets `delete_pending`
+    };
+    struct WithoutRow
+    {
+        SourceEdgeRecord record;                       /// an edge or a zero marker
+    };
+    /// A fresh transition whose job is unanswered; the answer makes it a row or a zero marker.
+    struct Unresolved
+    {
+        uint64_t job;
+        std::optional<Layout::ParsedBlobIntentKey> nomination;
     };
     struct HeldRecord
     {
-        SourceEdgeRecord record;           /// an edge or a zero marker
-        std::optional<size_t> row;         /// a condemned row, built from `rmr.still_retired` when it is written
-        std::optional<uint64_t> create;    /// the create the row waits for
+        std::variant<WithRow, WithoutRow, Unresolved> state;
     };
-    std::deque<OutstandingCreate> outstanding;
-    std::deque<HeldRecord> held;
-    uint64_t creates_sent = 0;
-    uint64_t creates_answered = 0;
-    const size_t create_window = std::max<size_t>(1, options.create_intent.window);
-
-    auto writable = [&](const HeldRecord & r) { return !r.create || *r.create < creates_answered; };
-    auto writeRecord = [&](const HeldRecord & r)
+    struct OutstandingJob
     {
-        if (!r.row)
+        std::variant<IntentCreateAnswer, FreshTransitionTake> answer;
+        uint64_t record = 0;                           /// the emission sequence number of the job's record
+        BlobRef blob{};
+    };
+    std::deque<OutstandingJob> outstanding;
+    std::deque<HeldRecord> held;
+    uint64_t jobs_sent = 0;                            /// numbers every entry of `outstanding`
+    uint64_t jobs_answered = 0;
+    uint64_t records_emitted = 0;                      /// numbers every entry of `held`
+    uint64_t first_held_seq = 0;                       /// the emission sequence number of `held.front()`
+    const size_t job_window = std::max<size_t>(1, options.jobs.window);
+
+    auto writable = [&](const HeldRecord & r)
+    {
+        if (std::holds_alternative<Unresolved>(r.state))
+            return false;
+        const auto * with_row = std::get_if<WithRow>(&r.state);
+        return !with_row || !with_row->create || *with_row->create < jobs_answered;
+    };
+    auto writeRecord = [&](HeldRecord && r)
+    {
+        ++first_held_seq;
+        if (const auto * without_row = std::get_if<WithoutRow>(&r.state))
         {
-            writer.append(r.record);
+            writer.append(without_row->record);
             return;
         }
-        const RetiredEntry & e = rmr.still_retired[*r.row];
+        WithRow & with_row = std::get<WithRow>(r.state);
+        rmr.still_retired.push_back(std::move(with_row.row));
+        if (with_row.replaced_token)
+            rmr.replaced.push_back(ReplacedEntry{.row = rmr.still_retired.size() - 1, .old_token = std::move(*with_row.replaced_token)});
+        const RetiredEntry & e = rmr.still_retired.back();
         writer.append(SourceEdgeRecord{.ref = e.ref, .source_id = kZeroSourceId, .marker = RunMarker::Condemned,
                                        .delete_pending = e.delete_pending, .token = e.token,
                                        .size = e.size, .condemn_round = e.condemn_round,
@@ -583,87 +619,57 @@ RunRef foldDeltasIntoGeneration(CasOperation & op, const Layout & layout, const 
     {
         while (!held.empty() && writable(held.front()))
         {
-            writeRecord(held.front());
+            writeRecord(std::move(held.front()));
             held.pop_front();
         }
     };
-    /// The row is `pending` on a confirmed create, else `candidate`.
-    auto takeOldestAnswer = [&]
+    const auto zeroMarker = [](const BlobRef & blob)
     {
-        OutstandingCreate create = std::move(outstanding.front());
-        outstanding.pop_front();
-        const IntentCreateResult created = create.answer();
-        RetiredEntry & row = rmr.still_retired[create.row];
+        return SourceEdgeRecord{.ref = blob, .source_id = kZeroSourceId, .marker = RunMarker::Zero};
+    };
+
+    /// The row a decision writes for the incarnation its `HEAD` observed, stamped with this round.
+    auto observedRow = [&](const BlobRef & blob, const IntentDecision & decision, const Meta & observed)
+    {
+        RetiredEntry row;
+        row.kind = ObjectKind::Blob;
+        row.ref = blob;
+        row.token = *decision.new_token;
+        row.size = observed.size;
+        row.condemn_round = options.condemn_round;
+        return row;
+    };
+
+    auto noteTokenRejected = [&](const BlobRef & blob)
+    {
+        rmr.rejected_tokens.note([&] { return layout.blobKey(blob); });
+        ProfileEvents::increment(ProfileEvents::CASGCIntentTokenRejected);
+    };
+
+    auto noteUndecodable = [&](const BlobRef & blob)
+    {
+        rmr.undecodable_bodies.note([&] { return layout.blobKey(blob); });
+    };
+
+    /// A body GC cannot decode is never condemned, adopted or deleted: the row, if any, is carried unchanged.
+    auto carryUndecodable = [&](const BlobRef & blob, const std::optional<RetiredEntry> & row)
+    {
+        noteUndecodable(blob);
+        return row;
+    };
+
+    /// The row of a create is `pending` on a confirmed create, else `candidate`.
+    auto noteCreate = [&](RetiredEntry & row, const IntentCreateResult & created)
+    {
         row.delete_pending = created.confirmed();
         if (created.confirmed())
             rmr.confirmed.push_back(row);
         else
             rmr.unconfirmed_creates.note([&] { return created.detail; });
-        ++creates_answered;
-        writeHeld();
-    };
-    auto emit = [&](HeldRecord r)
-    {
-        if (held.empty() && writable(r))
-        {
-            writeRecord(r);
-            return;
-        }
-        held.push_back(std::move(r));
-        writeHeld();
-        while (held.size() > kHeldRunRecords && !outstanding.empty())
-            takeOldestAnswer();
-    };
-    /// Records `row` as a candidate and sends the create a decision names. Only a sent create spends a budget slot.
-    auto createAndRecord = [&](RetiredEntry row, const CanonicalIdentity & identity)
-    {
-        if (options.work_budget)
-        {
-            options.work_budget->intent_creates.take(shard, cur_blob);
-        }
-        row.delete_pending = false;
-        row.standing = false;
-        rmr.still_retired.push_back(std::move(row));
-        outstanding.push_back(OutstandingCreate{.answer = options.create_intent.start(cur_blob, identity),
-                                                .row = rmr.still_retired.size() - 1});
-        cur_row_create = creates_sent++;
-        while (outstanding.size() >= create_window)
-            takeOldestAnswer();
-    };
-
-    /// The row a decision writes for the incarnation its `HEAD` observed, stamped with this round.
-    auto observedRow = [&](const IntentDecision & decision, const DecisionHead & head)
-    {
-        RetiredEntry row;
-        row.kind = ObjectKind::Blob;
-        row.ref = cur_blob;
-        row.token = *decision.new_token;
-        row.size = head.observed()->size;
-        row.condemn_round = options.condemn_round;
-        return row;
-    };
-
-    auto noteTokenRejected = [&]
-    {
-        rmr.rejected_tokens.note([&] { return layout.blobKey(cur_blob); });
-        ProfileEvents::increment(ProfileEvents::CASGCIntentTokenRejected);
-    };
-
-    auto noteUndecodable = [&]
-    {
-        rmr.undecodable_bodies.note([&] { return layout.blobKey(cur_blob); });
-    };
-
-    /// A body GC cannot decode is never condemned, adopted or deleted: the row, if any, is carried unchanged.
-    auto carryUndecodable = [&](const std::optional<RetiredEntry> & row)
-    {
-        noteUndecodable();
-        if (row)
-            rmr.still_retired.push_back(*row);
     };
 
     /// A spare drops the row and never carries it, so no row sits beside live edges of its blob.
-    auto spareRow = [&](const RetiredEntry & row, const std::optional<CanonicalIdentity> & intent_to_delete)
+    auto spareRow = [&](const BlobRef & blob, const RetiredEntry & row, const std::optional<CanonicalIdentity> & intent_to_delete)
     {
         if (row.delete_pending)
         {
@@ -674,19 +680,30 @@ RunRef foldDeltasIntoGeneration(CasOperation & op, const Layout & layout, const 
                 intent_to_delete ? "the body has another incarnation, so its intent is deleted" : "its intent stays");
             ProfileEvents::increment(ProfileEvents::CASGCRetiredSparedByReref);
             if (intent_to_delete)
-                rmr.spare_intent_deletes.push_back(layout.writeOnceBlobIntentKey(cur_blob, *intent_to_delete));
+                rmr.spare_intent_deletes.push_back(layout.writeOnceBlobIntentKey(blob, *intent_to_delete));
             else
                 ProfileEvents::increment(ProfileEvents::CASGCIntentLeftOnSpare);
         }
         rmr.spared.push_back(row);
     };
 
-    /// Settles the blob being closed: builds the one `IntentRuleInput` from this pass's facts and acts on the
-    /// decision. The decision is authoritative; nothing here re-derives an identity or a rule.
-    ///
-    /// Sparing is decided against the in-degree this merge just computed: an edge folded after the condemnation
-    /// drops the row whatever its state, so no row outlives a cut that shows a reference.
-    auto settleBlob = [&](const std::optional<RetiredEntry> & row)
+    /// The row a blob keeps after its decision, written when its record is. `create` names the intent whose
+    /// create decides the row; until its answer the row is a `candidate`.
+    struct DecidedRow
+    {
+        RetiredEntry row;
+        std::optional<PersistedEtag> replaced_token;
+        std::optional<CanonicalIdentity> create;
+    };
+    const auto kept = [](const std::optional<RetiredEntry> & row) -> std::optional<DecidedRow>
+    {
+        if (!row)
+            return std::nullopt;
+        return DecidedRow{.row = *row, .replaced_token = std::nullopt, .create = std::nullopt};
+    };
+
+    /// The one `IntentRuleInput` of the blob being closed, from this pass's facts, without the decision `HEAD`.
+    auto ruleInput = [&](const BlobRef & blob, const std::optional<RetiredEntry> & row)
     {
         IntentRuleInput input;
         input.row = row;
@@ -695,8 +712,19 @@ RunRef foldDeltasIntoGeneration(CasOperation & op, const Layout & layout, const 
         input.fresh_transition = !row && input.at_zero && cur_touched;
         input.suppressed = options.suppress_destructive;
         input.create_budget_admits
-            = options.create_intent && (!options.work_budget || options.work_budget->intent_creates.admits(shard, cur_blob));
-        input.redelete_budget_admits = !options.work_budget || options.work_budget->redeletes.admits(shard, cur_blob);
+            = options.jobs.start_create && (!options.work_budget || options.work_budget->intent_creates.admits(shard, blob));
+        input.redelete_budget_admits = !options.work_budget || options.work_budget->redeletes.admits(shard, blob);
+        return input;
+    };
+
+    /// Settles the blob being closed and acts on the decision. The decision is authoritative; nothing here
+    /// re-derives an identity or a rule.
+    ///
+    /// Sparing is decided against the in-degree this merge just computed: an edge folded after the condemnation
+    /// drops the row whatever its state, so no row outlives a cut that shows a reference.
+    auto settleBlob = [&](const BlobRef & blob, const RetiredEntry & row) -> std::optional<DecidedRow>
+    {
+        IntentRuleInput input = ruleInput(blob, row);
 
         /// A row carried after its `HEAD` keeps its slot, so the budget bounds the round's `HEAD`s of pending rows;
         /// the rotation in `RotatingBudget` keeps such a row from holding the slot in every round.
@@ -704,7 +732,7 @@ RunRef foldDeltasIntoGeneration(CasOperation & op, const Layout & layout, const 
         const auto takeRedeleteSlot = [&]
         {
             if (options.work_budget)
-                options.work_budget->redeletes.take(shard, cur_blob);
+                options.work_budget->redeletes.take(shard, blob);
             redelete_slot_taken = true;
         };
         switch (decisionHeadNeed(input))
@@ -715,70 +743,56 @@ RunRef foldDeltasIntoGeneration(CasOperation & op, const Layout & layout, const 
             {
                 if (!options.spare_head)
                 {
-                    spareRow(*row, std::nullopt);
-                    return;
+                    spareRow(blob, row, std::nullopt);
+                    return std::nullopt;
                 }
                 /// Before the take, so the `HEAD`s of the spared rows behind this one are in flight while it waits.
                 if (options.pending_hints)
                 {
-                    options.pending_hints->take_spare(cur_blob);
+                    options.pending_hints->take_spare(blob);
                     cursor.scanAhead(kPendingHeadLookaheadRows, options.pending_hints->offer);
                 }
-                const BlobHead observed = options.spare_head(cur_blob);
+                const BlobHead observed = options.spare_head(blob);
                 if (observed.undecodable)
                 {
-                    rmr.undecodable_spares.note([&] { return layout.blobKey(cur_blob); });
-                    spareRow(*row, std::nullopt);
-                    return;
+                    rmr.undecodable_spares.note([&] { return layout.blobKey(blob); });
+                    spareRow(blob, row, std::nullopt);
+                    return std::nullopt;
                 }
-                input.head = classifyDecisionHead(row->token, observed.meta);
+                input.head = classifyDecisionHead(row.token, observed.meta);
                 break;
             }
             case DecisionHeadNeed::TouchedKey:
             {
-                const BlobHeadFn & hook = row ? options.peek_head : options.head_blob;
-                if (!hook)
-                {
-                    if (row)
-                        rmr.still_retired.push_back(*row);
-                    return;
-                }
-                const BlobHead observed = hook(cur_blob);
+                if (!options.peek_head)
+                    return kept(row);
+                const BlobHead observed = options.peek_head(blob);
                 if (observed.undecodable)
-                {
-                    carryUndecodable(row);
-                    return;
-                }
-                input.head = row ? classifyDecisionHead(row->token, observed.meta) : classifyDecisionHead(observed.meta);
+                    return kept(carryUndecodable(blob, row));
+                input.head = classifyDecisionHead(row.token, observed.meta);
                 break;
             }
             case DecisionHeadNeed::PendingBody:
             {
                 if (!options.pending_head)
-                {
-                    rmr.still_retired.push_back(*row);
-                    return;
-                }
+                    return kept(row);
                 takeRedeleteSlot();
                 /// After the slot is taken, so a look-ahead hint never takes it.
                 if (options.pending_hints)
                 {
-                    options.pending_hints->take_pending(cur_blob);
+                    options.pending_hints->take_pending(blob);
                     cursor.scanAhead(kPendingHeadLookaheadRows, options.pending_hints->offer);
                 }
-                const BlobHead observed = options.pending_head(cur_blob);
+                const BlobHead observed = options.pending_head(blob);
                 if (observed.undecodable)
-                {
-                    carryUndecodable(row);
-                    return;
-                }
-                input.head = classifyDecisionHead(row->token, observed.meta);
+                    return kept(carryUndecodable(blob, row));
+                input.head = classifyDecisionHead(row.token, observed.meta);
                 break;
             }
         }
 
-        if ((input.head && input.head->seen() == HeadSeen::TokenRejected) || (row && !row->token.canonical()))
-            noteTokenRejected();
+        if ((input.head && input.head->seen() == HeadSeen::TokenRejected) || !row.token.canonical())
+            noteTokenRejected(blob);
 
         const IntentDecision decision = decideIntentStep(input);
         const bool spends_redelete_slot = decision.step == IntentStep::DeleteBody || decision.step == IntentStep::Standing;
@@ -788,74 +802,72 @@ RunRef foldDeltasIntoGeneration(CasOperation & op, const Layout & layout, const 
         switch (decision.step)
         {
             case IntentStep::None:
-                return;
+                return std::nullopt;
             case IntentStep::Create:
             case IntentStep::Candidate:
             {
-                RetiredEntry next = decision.new_token ? observedRow(decision, *input.head) : *row;
+                DecidedRow decided{.row = decision.new_token ? observedRow(blob, decision, *input.head->observed()) : row,
+                                   .replaced_token = std::nullopt, .create = std::nullopt};
+                if (decision.new_token)
+                    decided.replaced_token = row.token;
                 if (decision.step == IntentStep::Create)
-                    createAndRecord(std::move(next), *decision.intent_to_create);
-                else
-                    rmr.still_retired.push_back(std::move(next));
-                if (row && decision.new_token)
-                    rmr.replaced.push_back(ReplacedEntry{.row = rmr.still_retired.size() - 1, .old_token = row->token});
+                {
+                    decided.row.delete_pending = false;
+                    decided.row.standing = false;
+                    decided.create = *decision.intent_to_create;
+                }
                 if (decision.intent_to_delete)
-                    rmr.intent_deletes.push_back(layout.writeOnceBlobIntentKey(cur_blob, *decision.intent_to_delete));
-                return;
+                    rmr.intent_deletes.push_back(layout.writeOnceBlobIntentKey(blob, *decision.intent_to_delete));
+                return decided;
             }
             case IntentStep::Carry:
-                rmr.still_retired.push_back(*row);
-                return;
+                return kept(row);
             case IntentStep::Anomaly:
-                rmr.standing_anomalies.note([&] { return layout.blobKey(cur_blob); });
+                rmr.standing_anomalies.note([&] { return layout.blobKey(blob); });
                 ProfileEvents::increment(ProfileEvents::CASGCIntentStandingAnomaly);
-                rmr.still_retired.push_back(*row);
-                return;
+                return kept(row);
             case IntentStep::Drop:
                 if (!input.at_zero)
-                    spareRow(*row, decision.intent_to_delete);
-                return;
+                    spareRow(blob, row, decision.intent_to_delete);
+                return std::nullopt;
             case IntentStep::DeleteBody:
             case IntentStep::Standing:
             {
-                RetiredEntry standing = *row;
+                RetiredEntry standing = row;
                 standing.standing = true;
-                rmr.still_retired.push_back(standing);
-                rmr.to_standing.push_back(std::move(standing));
+                rmr.to_standing.push_back(standing);
                 if (decision.step == IntentStep::DeleteBody)
-                    rmr.body_deletes.push_back(BodyDelete{.entry = *row, .observed = input.head->observed()});
-                return;
+                    rmr.body_deletes.push_back(BodyDelete{.entry = row, .observed = input.head->observed()});
+                return kept(standing);
             }
             case IntentStep::DeleteIntent:
-                rmr.intent_deletes.push_back(layout.writeOnceBlobIntentKey(cur_blob, *decision.intent_to_delete));
-                return;
+                rmr.intent_deletes.push_back(layout.writeOnceBlobIntentKey(blob, *decision.intent_to_delete));
+                return std::nullopt;
         }
+        UNREACHABLE();
     };
 
     /// Adopts an intent that has no row. It sends only the `HEAD`, which follows the listing and the cut.
-    auto adoptOrphan = [&](const Layout::ParsedBlobIntentKey & nomination)
+    auto adoptOrphan = [&](const BlobRef & blob, const Layout::ParsedBlobIntentKey & nomination) -> std::optional<RetiredEntry>
     {
         const std::optional<PersistedEtag> token = PersistedEtag::fromIdentity(nomination.identity);
         if (!token)
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "CAS fold: orphan intent nomination of {} carries no tag", layout.blobKey(cur_blob));
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "CAS fold: orphan intent nomination of {} carries no tag", layout.blobKey(blob));
         if (!options.peek_head)
-            return;
-        const BlobHead observed = options.peek_head(cur_blob);
+            return std::nullopt;
+        const BlobHead observed = options.peek_head(blob);
         if (observed.undecodable)
-        {
-            carryUndecodable(std::nullopt);
-            return;
-        }
+            return carryUndecodable(blob, std::nullopt);
         const DecisionHead head = classifyDecisionHead(*token, observed.meta);
         RetiredEntry row;
         row.kind = ObjectKind::Blob;
-        row.ref = cur_blob;
+        row.ref = blob;
         row.condemn_round = options.condemn_round;
         switch (head.seen())
         {
             case HeadSeen::TokenRejected:
-                noteTokenRejected();
-                return;
+                noteTokenRejected(blob);
+                return std::nullopt;
             case HeadSeen::Same:
                 /// Not pending: no create of this round confirmed the intent.
                 row.token = PersistedEtag::capture(head.observed()->etag);
@@ -870,34 +882,126 @@ RunRef foldDeltasIntoGeneration(CasOperation & op, const Layout & layout, const 
         }
         ProfileEvents::increment(ProfileEvents::CASGCIntentAdopted);
         rmr.adopted.push_back(row);
-        rmr.still_retired.push_back(std::move(row));
+        return row;
+    };
+
+    /// A fresh transition's answer decides its record: its own row, else an adopted nomination, else a zero marker.
+    auto resolveFresh = [&](const BlobRef & blob, const FreshTransitionAnswer & answer, const Unresolved & unresolved)
+        -> std::variant<WithRow, WithoutRow, Unresolved>
+    {
+        if (answer.head.undecodable)
+            noteUndecodable(blob);
+        else if (answer.head.meta && !answer.head.meta->etag.canonical())
+            noteTokenRejected(blob);
+        std::optional<RetiredEntry> row;
+        if (answer.decision && (answer.decision->step == IntentStep::Create || answer.decision->step == IntentStep::Candidate))
+        {
+            row = observedRow(blob, *answer.decision, *answer.head.meta);
+            chassert(answer.created.has_value() == (answer.decision->step == IntentStep::Create));
+            if (answer.created)
+                noteCreate(*row, *answer.created);
+        }
+        if (!row && unresolved.nomination)
+            row = adoptOrphan(blob, *unresolved.nomination);
+        if (row)
+            return WithRow{.row = std::move(*row), .replaced_token = std::nullopt, .create = std::nullopt};
+        return WithoutRow{.record = zeroMarker(blob)};
+    };
+    auto takeOldestAnswer = [&]
+    {
+        OutstandingJob job = std::move(outstanding.front());
+        outstanding.pop_front();
+        /// Every record before the oldest unanswered one is written, so the answer's record leads `held`.
+        if (held.empty() || job.record != first_held_seq)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "CAS GC fold: the answer of job record {} does not lead the held records", job.record);
+        HeldRecord & record = held.front();
+        if (auto * create = std::get_if<IntentCreateAnswer>(&job.answer))
+        {
+            const IntentCreateResult created = (*create)();
+            WithRow & with_row = std::get<WithRow>(record.state);
+            if (with_row.create != jobs_answered)
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "CAS GC fold: create answer {} taken for job {}", jobs_answered,
+                                with_row.create ? std::to_string(*with_row.create) : "none");
+            noteCreate(with_row.row, created);
+        }
+        else
+        {
+            const FreshTransitionAnswer answer = std::get<FreshTransitionTake>(job.answer)();
+            const Unresolved & unresolved = std::get<Unresolved>(record.state);
+            if (unresolved.job != jobs_answered)
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "CAS GC fold: fresh-transition answer {} taken for job {}", jobs_answered,
+                                unresolved.job);
+            record.state = resolveFresh(job.blob, answer, unresolved);
+        }
+        ++jobs_answered;
+        writeHeld();
+    };
+    auto emit = [&](HeldRecord r) -> uint64_t
+    {
+        const uint64_t seq = records_emitted++;
+        if (held.empty() && writable(r))
+        {
+            writeRecord(std::move(r));
+            return seq;
+        }
+        held.push_back(std::move(r));
+        writeHeld();
+        while (held.size() > kHeldRunRecords && !outstanding.empty())
+            takeOldestAnswer();
+        return seq;
+    };
+    /// Called after the job's record is emitted, so the record an answer resolves always exists.
+    auto startJob = [&](std::variant<IntentCreateAnswer, FreshTransitionTake> answer, uint64_t record)
+    {
+        outstanding.push_back(OutstandingJob{.answer = std::move(answer), .record = record, .blob = cur_blob});
+        ++jobs_sent;
+        while (outstanding.size() >= job_window)
+            takeOldestAnswer();
     };
 
     auto closeBlob = [&]()
     {
         if (!have_blob)
             return;
-        const size_t retired_before = rmr.still_retired.size();
 
+        const bool fresh_transition = !cur_condemned && cur_edges == 0 && cur_touched;
+        if (fresh_transition && options.jobs.start_fresh)
+        {
+            const IntentRuleInput input = ruleInput(cur_blob, std::nullopt);
+            /// A slot is spent per admitted `HEAD`, also when the `HEAD` finds no body to condemn.
+            if (input.create_budget_admits && options.work_budget)
+                options.work_budget->intent_creates.take(shard, cur_blob);
+            /// No row, no condemned row and no edge, so the record may carry the nomination for `resolveFresh` to adopt.
+            const uint64_t record = emit(HeldRecord{.state = Unresolved{.job = jobs_sent, .nomination = cur_nomination}});
+            startJob(options.jobs.start_fresh(cur_blob, input), record);
+            return;
+        }
+
+        std::optional<DecidedRow> decided;
         if (cur_condemned)
-            settleBlob(toRetiredEntry(cur_blob, *cur_condemned));
-        else if (cur_edges == 0 && cur_touched)
-            settleBlob(std::nullopt);
+            decided = settleBlob(cur_blob, toRetiredEntry(cur_blob, *cur_condemned));
         /// The key's own rules first: a row from the prior run or from this pass wins over the nomination.
-        if (cur_nomination && !cur_condemned && cur_edges == 0 && rmr.still_retired.size() == retired_before)
-            adoptOrphan(*cur_nomination);
+        if (cur_nomination && !cur_condemned && cur_edges == 0 && !decided)
+            decided = kept(adoptOrphan(cur_blob, *cur_nomination));
 
-        /// Emit at most one sentinel row per blob: the `RunMarker::Condemned` row when the blob has a row
-        /// after this pass (still_retired grew for it), else a per-generation `RunMarker::Zero` when it
-        /// transitioned to zero this pass with no row (absent at the condemnation, or its intent deleted). A blob with surviving edges (cur_edges > 0) emits neither — its edge rows
-        /// were appended inline, and a condemned/zeroed blob has NO surviving edges, so appending the
-        /// sentinel now (its key sorts first for the blob, and no edge rows precede it) keeps the run
-        /// sorted. `still_retired` therefore mirrors exactly the emitted `RunMarker::Condemned` rows, in order.
-        if (rmr.still_retired.size() > retired_before)
-            emit(HeldRecord{.record = {}, .row = rmr.still_retired.size() - 1, .create = cur_row_create});
-        else if (cur_edges == 0 && cur_touched)
-            emit(HeldRecord{.record = SourceEdgeRecord{.ref = cur_blob, .source_id = kZeroSourceId, .marker = RunMarker::Zero},
-                            .row = std::nullopt, .create = std::nullopt});
+        /// At most one sentinel per blob: `Condemned` with a row, else `Zero` at a touched zero. A blob with a
+        /// sentinel has no surviving edge, so appending it now keeps the run sorted.
+        if (decided)
+        {
+            const std::optional<CanonicalIdentity> identity = decided->create;
+            const std::optional<uint64_t> create = identity ? std::optional<uint64_t>(jobs_sent) : std::nullopt;
+            const uint64_t record = emit(HeldRecord{.state = WithRow{.row = std::move(decided->row),
+                                                                     .replaced_token = std::move(decided->replaced_token),
+                                                                     .create = create}});
+            if (identity)
+            {
+                if (options.work_budget)
+                    options.work_budget->intent_creates.take(shard, cur_blob);
+                startJob(options.jobs.start_create(cur_blob, *identity), record);
+            }
+        }
+        else if (fresh_transition)
+            emit(HeldRecord{.state = WithoutRow{.record = zeroMarker(cur_blob)}});
     };
     auto openBlobIfNeeded = [&](const BlobRef & b)
     {
@@ -905,7 +1009,6 @@ RunRef foldDeltasIntoGeneration(CasOperation & op, const Layout & layout, const 
         {
             closeBlob();
             cur_blob = b; have_blob = true; cur_edges = 0; cur_touched = false; cur_condemned.reset(); cur_nomination.reset();
-            cur_row_create.reset();
         }
     };
 
@@ -998,15 +1101,15 @@ RunRef foldDeltasIntoGeneration(CasOperation & op, const Layout & layout, const 
 
         if (present)
         {
-            emit(HeldRecord{.record = SourceEdgeRecord{.ref = blob_ref, .source_id = source_id, .marker = RunMarker::Edge},
-                            .row = std::nullopt, .create = std::nullopt});
+            emit(HeldRecord{.state = WithoutRow{.record = SourceEdgeRecord{.ref = blob_ref, .source_id = source_id, .marker = RunMarker::Edge}}});
             ++cur_edges;
         }
     }
     closeBlob();
     while (!outstanding.empty())
         takeOldestAnswer();
-    chassert(held.empty());
+    if (!held.empty())
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "CAS GC fold: {} records still held after every job answered", held.size());
 
     writer.finish();
     out.finalize();
