@@ -2616,7 +2616,16 @@ void Reader::detectConstantColumn(ColumnChunk & column, const PrimitiveColumnInf
         return;
 
     Field value;
-    column_info.decoder.decodeField(stats.min_value, /*is_max=*/ false, *column_info.decoded_type, *column_info.decoded_type, value);
+    try
+    {
+        column_info.decoder.decodeField(stats.min_value, /*is_max=*/ false, *column_info.decoded_type, *column_info.decoded_type, value);
+    }
+    catch (const Exception &)
+    {
+        /// Malformed statistics must not fail a plain SELECT that would otherwise decode the data
+        /// pages normally; leave this chunk non-constant.
+        return;
+    }
     if (value.isNull())
         return;
 
