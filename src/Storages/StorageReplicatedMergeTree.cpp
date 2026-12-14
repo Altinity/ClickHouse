@@ -2554,6 +2554,24 @@ String StorageReplicatedMergeTree::getChecksumsForZooKeeper(const MergeTreeDataP
         (*getSettings())[MergeTreeSetting::use_minimalistic_checksums_in_zookeeper]);
 }
 
+bool StorageReplicatedMergeTree::tryLoadDetachedPartChecksums(IMergeTreeDataPart & part, const String & dir_name, LoggerPtr logger)
+{
+    try
+    {
+        Expect404ResponseScope scope; // 404 is not an error
+        part.loadChecksums(true);
+        return true;
+    }
+    catch (...)
+    {
+        if (auto * e = current_exception_cast<Exception *>())
+            e->recordToSystemErrors();
+        tryLogCurrentException(logger,
+            fmt::format("data race is possible when reading checksums.txt from detached part or part does not have a file checksums.txt, part {} is ignored", dir_name));
+        return false;
+    }
+}
+
 MergeTreeData::MutableDataPartPtr StorageReplicatedMergeTree::attachPartHelperFoundValidPart(const LogEntry & entry, PartsTemporaryRename & rename_parts) const
 {
     if (format_version != MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING)
@@ -2580,17 +2598,8 @@ MergeTreeData::MutableDataPartPtr StorageReplicatedMergeTree::attachPartHelperFo
                     .withPartFormatFromDisk()
                     .build();
 
-        try
-        {
-            Expect404ResponseScope scope; // 404 is not an error
-            part->loadChecksums(true);
-        }
-        catch (...)
-        {
-            tryLogCurrentException(log,
-                fmt::format("data race is possible when reading checksums.txt from detached part or part does not have a file checksums.txt, part {} is ignored", detached_part_info.dir_name));
+        if (!tryLoadDetachedPartChecksums(*part, detached_part_info.dir_name, log.load()))
             return true;
-        }
 
         return entry.part_checksum != part->checksums.getTotalChecksumHex();
     });
