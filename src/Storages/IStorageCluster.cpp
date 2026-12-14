@@ -16,6 +16,7 @@
 #include <Interpreters/ClusterProxy/executeQuery.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/getHeaderForProcessingStage.h>
+#include <Planner/Utils.h>
 #include <Interpreters/SelectQueryOptions.h>
 #include <Interpreters/InterpreterSelectQuery.h>
 #include <Interpreters/AddDefaultDatabaseVisitor.h>
@@ -31,6 +32,7 @@
 #include <QueryPipeline/RemoteQueryExecutor.h>
 #include <QueryPipeline/QueryPipelineBuilder.h>
 #include <Storages/IStorage.h>
+#include <Storages/removeGroupingFunctionSpecializations.h>
 #include <Storages/SelectQueryInfo.h>
 #include <Storages/VirtualColumnUtils.h>
 #include <Storages/buildQueryTreeForShard.h>
@@ -743,6 +745,7 @@ void IStorageCluster::read(
 
     if (settings[Setting::allow_experimental_analyzer])
     {
+<<<<<<< HEAD
         /// Re-analyzing the shard AST resolves a `DataLakeCatalog` table again and repeats a remote catalog lookup.
         if (canReuseResolvedQueryTreeForHeader() && resolved_query_tree)
         {
@@ -771,6 +774,13 @@ void IStorageCluster::read(
         }
         else
             sample_block = InterpreterSelectQueryAnalyzer::getSampleBlock(query_to_send, context, SelectQueryOptions(processed_stage));
+=======
+        /// The replicas re-analyze this query, so it must not name CTEs or `grouping` specializations of the initiator's query tree.
+        auto query_tree_to_send = query_info.query_tree->clone();
+        removeGroupingFunctionSpecializations(query_tree_to_send);
+        query_to_send = queryNodeToDistributedSelectQuery(query_tree_to_send);
+        sample_block = InterpreterSelectQueryAnalyzer::getSampleBlock(query_to_send, context, SelectQueryOptions(processed_stage));
+>>>>>>> v26.8.65.19-lts
     }
     else
     {

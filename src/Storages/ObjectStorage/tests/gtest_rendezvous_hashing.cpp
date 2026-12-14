@@ -4,6 +4,11 @@
 #include <IO/ReadBufferFromString.h>
 #include <IO/WriteBufferFromString.h>
 #include <Interpreters/ClusterFunctionReadTask.h>
+<<<<<<< HEAD
+=======
+#include <Interpreters/Context.h>
+#include <Storages/ObjectStorage/StorageObjectStorageStableTaskDistributor.h>
+>>>>>>> v26.8.65.19-lts
 #include <Storages/ObjectStorage/IObjectIterator.h>
 #include <Storages/ObjectStorage/StorageObjectStorageStableTaskDistributor.h>
 
@@ -311,7 +316,11 @@ TEST(ClusterFunctionReadTaskResponse, PreservesReadSourceIndex)
 
     ReadBufferFromString in(serialized);
     ClusterFunctionReadTaskResponse deserialized;
+<<<<<<< HEAD
     deserialized.deserialize(in, DBMS_ANTALYA_PROTOCOL_VERSION);
+=======
+    deserialized.deserialize(in, Context::getGlobalContextInstance());
+>>>>>>> v26.8.65.19-lts
 
     auto object_info = deserialized.getObjectInfo();
     ASSERT_TRUE(object_info->relative_path_with_metadata.read_source_index.has_value());
