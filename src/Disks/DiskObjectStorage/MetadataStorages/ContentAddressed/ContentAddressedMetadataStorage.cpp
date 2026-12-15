@@ -1341,10 +1341,11 @@ Cas::FsckReport ContentAddressedMetadataStorage::runFsckNow(bool detail, const s
             throw;
         }
         /// An operator stopping a scan is not a failed scan, and the caller gets the stop, not the store error it met.
-        const bool met_other_error = std::current_exception() != stopped;
+        const String in_flight = getCurrentExceptionMessage(false);
+        const bool met_other_error = in_flight != getExceptionMessage(stopped, false);
         LOG_INFO(scan_log, "cas-fsck: scan interrupted after {:.1f} s{}{}", scan_watch.elapsedSeconds(),
             met_other_error ? ", the request that met the stop failed with: " : "",
-            met_other_error ? getCurrentExceptionMessage(false) : "");
+            met_other_error ? in_flight : "");
         std::rethrow_exception(stopped);
     }
 
