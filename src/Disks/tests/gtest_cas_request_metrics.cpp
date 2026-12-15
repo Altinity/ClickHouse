@@ -481,6 +481,21 @@ TEST(CASRequestMetrics, BatchDeleteOneKindAndMixed)
     EXPECT_EQ(before.delta(CasObject::Other, CasRequest::DeleteBatch, CasRequestOutcome::Ok), 1);
 }
 
+TEST(CASRequestMetrics, ConditionalBatchDeleteIsOneRequest)
+{
+    Instrumented f;
+    f.inner->pinConditionalBatchDeleteSupport(true);
+    const String first_key = kLayout.blobKey(kRef);
+    const Etag first_token = std::get<Committed>(f.op.create(first_key, "payload", Retry::once())).etag;
+
+    const Snapshot before;
+    /// The second key is absent: its `Gone` answer does not change the outcome of the request.
+    f.op.removeManyByConditional({{first_key, first_token}, {first_key + "x", first_token}}, Retry::once());
+    EXPECT_EQ(before.delta(CasObject::Blob, CasRequest::DeleteBatch, CasRequestOutcome::Ok), 1);
+    EXPECT_EQ(before.delta(CasObject::Blob, CasRequest::DeleteBatch, CasRequestOutcome::Error), 0);
+    EXPECT_EQ(before.delta(CasObject::Blob, CasRequest::Delete, CasRequestOutcome::Ok), 0);
+}
+
 TEST(CASRequestMetrics, ListPage)
 {
     Instrumented f;
