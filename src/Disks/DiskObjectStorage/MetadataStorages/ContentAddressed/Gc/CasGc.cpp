@@ -1591,37 +1591,23 @@ void Gc::checkMountLeases(CasOperation & op, const GcEventRound & event_round, R
 
     /// One LIST of `gc/server-roots/`, one GET per mount slot, and a fence PUT per newly-fenced mount.
     GcPhaseTimer t(phase_hooks, GcPhase::CheckMountLeases);
-    /// One row per mount fenced this round, so the log tells which mount was reclaimed.
-    const auto report_fences = [&](const HeartbeatFloor & floor)
+    /// One row per mount fenced this round, so the log tells which mount was reclaimed. Reported as each fence is
+    /// written: a later failure or stop must not hide a fence that already landed.
+    const auto report_fence = [&](const String & srid)
     {
-        report.fence_outs = floor.fenced_now;
-        if (floor.fenced_now > 0)
-            ProfileEvents::increment(ProfileEvents::CASMountsFencedByGC, floor.fenced_now);
-        for (const String & srid : floor.fenced_srids)
-            EventEmitter{*store}.emit([&](CasEvent & e)
-            {
-                classifyEvent(e, CasLogEventType::MountFence, CasEventStatus::Ok, CasReasonCode::HolderObservedDead);
-                event_round.stamp(e);
-                e.server_root_id = srid;
-            });
-    };
-    /// A fence already written stays written, so a stop reports it before it ends the round.
-    const auto report_fences_if_stopped = [&](const HeartbeatFloor & so_far)
-    {
-        try
+        ++report.fence_outs;
+        ProfileEvents::increment(ProfileEvents::CASMountsFencedByGC);
+        EventEmitter{*store}.emitContained([&](CasEvent & e)
         {
-            throw_if_stopped();
-        }
-        catch (...)
-        {
-            report_fences(so_far);
-            throw;
-        }
+            classifyEvent(e, CasLogEventType::MountFence, CasEventStatus::Ok, CasReasonCode::HolderObservedDead);
+            event_round.stamp(e);
+            e.server_root_id = srid;
+        });
     };
+    const auto throw_if_stopped_with_floor = [&](const HeartbeatFloor &) { throw_if_stopped(); };
     const HeartbeatFloor floor = computeHeartbeatFloor(op, store->layout(), now_ms_fn(), mono_ms_fn,
                                                        ttl_ms, renew_period_ms, mount_obs, lease_mismatch_warned,
-                                                       report_fences_if_stopped);
-    report_fences(floor);
+                                                       throw_if_stopped_with_floor, report_fence);
 
     t.metric(GcKey::mounts_live, floor.live);
     t.metric(GcKey::mounts_released, floor.terminated);
@@ -2274,23 +2260,27 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
                 /// A backend without `DeleteObjects` (GCS) falls back to one admitted delete per key here;
                 /// `chunk_entries`' per-key bookkeeping below is unaffected either way -- it counts objects
                 /// that are gone after this call returns, not how many requests it took to get them there.
-                requests += removeCohortWriteOnce(op, chunk, request_keys, Retry::standard(), [&report](size_t keys)
+                /// The count and the rows follow each completed request, so a later failing request leaves
+                /// neither a count without rows nor rows without a count.
+                size_t rows_emitted = 0;
+                requests += removeCohortWriteOnce(op, chunk, request_keys, Retry::standard(), [&](size_t keys)
                 {
                     ProfileEvents::increment(ProfileEvents::CASManifestsDeleted, keys);
                     report.manifests_deleted += keys;
-                });
-                for (const auto * entry : chunk_entries)
-                {
-                    /// A batch answer does not tell a deleted key from an absent one.
-                    EventEmitter{*store}.emit([&](CasEvent & e)
+                    for (const auto * entry : std::span(chunk_entries).subspan(rows_emitted, keys))
                     {
-                        classifyEvent(e, CasLogEventType::ManifestDelete, CasEventStatus::Ok);
-                        event_round.stamp(e);
-                        e.namespace_ = entry->first.root_namespace.string();
-                        e.manifest_id = manifestRefDebugString(entry->first.ref);
-                        e.object_version = entry->second.render();
-                    });
-                }
+                        /// A batch answer does not tell a deleted key from an absent one.
+                        EventEmitter{*store}.emitContained([&](CasEvent & e)
+                        {
+                            classifyEvent(e, CasLogEventType::ManifestDelete, CasEventStatus::Ok);
+                            event_round.stamp(e);
+                            e.namespace_ = entry->first.root_namespace.string();
+                            e.manifest_id = manifestRefDebugString(entry->first.ref);
+                            e.object_version = entry->second.render();
+                        });
+                    }
+                    rows_emitted += keys;
+                });
                 chunk.clear();
                 chunk_entries.clear();
                 const uint64_t accepted = report.manifests_deleted - manifests_deleted_before;

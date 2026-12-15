@@ -307,6 +307,36 @@ TEST(CASObjectEvents, GCManifestRequestsCountCompletedKeys)
     EXPECT_EQ(manifestsDeleted() - before, 3u);
 }
 
+/// Same split as above: the keys of the completed request have rows, and the failing request's keys have none.
+TEST(CASObjectEvents, GCManifestRowsFollowCompletedKeys)
+{
+    auto backend = std::make_shared<BatchCapabilityBackend>();
+    backend->setStorageLimit(3);
+    auto store = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test", .gc_fold_max_defer_rounds = 0});
+    const auto clock = DB::Cas::tests::VirtualRetryClock::installOn(store);
+    const auto ids = seedDroppedManifests(*backend, store->layout(), 8);
+    size_t rows = 0;
+    store->setEventSink([&rows](const CasEvent & e)
+    {
+        if (e.event_type == CasLogEventType::ManifestDelete)
+            ++rows;
+    });
+    size_t calls = 0;
+    backend->onBeforeBulkRemove([&]
+    {
+        if (++calls >= 2)
+            throw Poco::TimeoutException("injected into the second request, every attempt");
+    });
+
+    Gc gc(store, kGc);
+    const bool threw = runUntilARoundThrows(gc, store);
+    store->setEventSink(nullptr);
+    ASSERT_TRUE(threw);
+
+    ASSERT_EQ(manifestsGone(*backend, store, ids), 3u);
+    EXPECT_EQ(rows, 3u);
+}
+
 /// A store without batch delete takes one request per key; the third key fails, so the first two count.
 TEST(CASObjectEvents, GCManifestFallbackCountsCompletedKeys)
 {
