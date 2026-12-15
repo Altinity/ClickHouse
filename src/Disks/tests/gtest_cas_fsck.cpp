@@ -7032,9 +7032,9 @@ TEST(CASFsckInterrupt, AStopNoticedAfterAnyRequestEndsTheScanWithinAFewRequests)
     }
 }
 
-/// A stop is no answer about the namespace: a check that throws once, right after the late recheck's first `_ckpt`
-/// read, ends the scan instead of leaving that namespace unchecked and going on.
-TEST(CASFsckInterrupt, AStopInsideTheLateRecheckEndsTheScanEvenIfTheCheckThrowsOnlyOnce)
+/// An error that is no answer about the namespace, raised once right after the late recheck's first `_ckpt` read, ends
+/// the scan instead of leaving the namespace unchecked. The check raises it: a store read would be reissued.
+TEST(CASFsckInterrupt, AnErrorThatIsNoAnswerInsideTheLateRecheckEndsTheScanEvenIfRaisedOnlyOnce)
 {
     uint64_t late_checkpoint_read = 0;
     {
@@ -7061,16 +7061,16 @@ TEST(CASFsckInterrupt, AStopInsideTheLateRecheckEndsTheScanEvenIfTheCheckThrowsO
     const ToolDeadline once = ToolDeadline().withInterrupt([&]
     {
         if (stop_due.exchange(false))
-            throw DB::Exception(DB::ErrorCodes::TIMEOUT_EXCEEDED, "interrupted once");
+            throw DB::Exception(DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED, "memory limit once");
     });
 
     try
     {
         const FsckReport report = runFsck(*fixture.second, /*detail=*/false, {}, once);
-        ADD_FAILURE() << "the scan went on after the stop and returned: " << formatFsckSummary(report);
+        ADD_FAILURE() << "the scan went on after the error and returned: " << formatFsckSummary(report);
     }
     catch (const DB::Exception & e)
     {
-        EXPECT_EQ(e.code(), DB::ErrorCodes::TIMEOUT_EXCEEDED) << e.message();
+        EXPECT_EQ(e.code(), DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED) << e.message();
     }
 }
