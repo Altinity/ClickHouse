@@ -25,7 +25,6 @@
 #include <algorithm>
 #include <limits>
 #include <set>
-#include <sstream>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -47,6 +46,16 @@ namespace DB::Cas
 
 namespace
 {
+/// For a catch in the walk that would record a namespace as unchecked: rethrows a failure that is no answer about the
+/// namespace, such as the deadline, a stopped owner or a memory limit.
+void rethrowIfNotAboutTheNamespace(const Exception & e)
+{
+    if (e.code() == ErrorCodes::TIMEOUT_EXCEEDED || e.code() == ErrorCodes::LOGICAL_ERROR || isMemoryLimitExceeded(e)
+        || isQueryStoredCause(std::current_exception()))
+        throw;
+    rethrowIfStoppedOwnersFailure();
+}
+
 /// One request-bound phase of the scan as the progress sink sees it. Every sink call goes through `emit`, which
 /// drops a sink exception, so the sink cannot change what the checker reports. After the first sink failure the
 /// phase calls the sink only for its `End`. A phase left by an exception emits no `End`: the last `Start` or
@@ -238,12 +247,14 @@ std::optional<RefTableState> recoverLateRefTable(
     }
     catch (const Exception & e)
     {
+        rethrowIfStoppedOwnersFailure();
         record_unchecked(authority.life.ns, layout.refCkptKey(authority.life),
             "late ref recheck: the original life checkpoint or replay is unreadable: " + e.message());
         return std::nullopt;
     }
     catch (...)
     {
+        rethrowIfStoppedOwnersFailure();
         record_unchecked(authority.life.ns, layout.refCkptKey(authority.life),
             "late ref recheck: the original life checkpoint or replay could not be read");
         return std::nullopt;
@@ -295,6 +306,7 @@ bool blobStillReferenced(CasOperation & op, Pool & store, const Layout & layout,
         }
         catch (...)
         {
+            rethrowIfStoppedOwnersFailure();
             return true;   /// cannot confirm the ref moved away — keep the conservative verdict
         }
     }
@@ -341,6 +353,7 @@ bool manifestStillReferenced(CasOperation & op, const Layout & layout, const Roo
     }
     catch (...)
     {
+        rethrowIfStoppedOwnersFailure();
         return true;   /// cannot confirm the ref moved away — keep the conservative verdict
     }
 }
@@ -492,14 +505,14 @@ std::optional<RefTableState> walkRefStream(
         catch (const Exception & e)
         {
             /// A query's stored cause is no finding about the chain, whatever its code.
-            if (e.code() == ErrorCodes::TIMEOUT_EXCEEDED || isQueryStoredCause(std::current_exception()))
-                throw;
+            rethrowIfNotAboutTheNamespace(e);
             deadline.rethrowIfOutOfTime(op, e, kWalkingRefs);
             record_failure(e.code() == ErrorCodes::CORRUPTED_DATA, e.message());
             return std::nullopt;
         }
         catch (...)
         {
+            rethrowIfStoppedOwnersFailure();
             record_failure(false, getCurrentExceptionMessage(/*with_stacktrace=*/false));
             return std::nullopt;
         }
@@ -568,6 +581,7 @@ void classifyIntents(CasOperation & op, const Layout & layout, bool verify, bool
                      const ToolDeadline & deadline, FsckReport & report)
 {
     report.intents_verified = verify;
+    report.coverage.intents_listed = true;
     /// A summary needs only counts, so it counts each key as the listing returns it.
     if (!verify && !detail)
     {
@@ -578,7 +592,7 @@ void classifyIntents(CasOperation & op, const Layout & layout, bool verify, bool
                 return true;
             counting.advance();
             ++(layout.parseBlobIntentKey(k.key) ? report.intents_listed : report.intent_malformed);
-            report.physical_bytes += k.size;
+            report.intents_stored_bytes += k.size;
             return true;
         });
         counting.end();
@@ -604,7 +618,7 @@ void classifyIntents(CasOperation & op, const Layout & layout, bool verify, bool
         if (parsed && !verify)
         {
             ++report.intents_listed;
-            report.physical_bytes += size;
+            report.intents_stored_bytes += size;
             continue;
         }
 
@@ -651,6 +665,7 @@ void classifyIntents(CasOperation & op, const Layout & layout, bool verify, bool
             {
                 if (e.code() == ErrorCodes::TIMEOUT_EXCEEDED || e.code() == ErrorCodes::LOGICAL_ERROR)
                     throw;
+                rethrowIfStoppedOwnersFailure();
                 deadline.rethrowIfOutOfTime(op, e, reading.phaseName());
                 report.intents_listed += !counted;
                 cls = FsckClass::IntentUnread;
@@ -659,7 +674,7 @@ void classifyIntents(CasOperation & op, const Layout & layout, bool verify, bool
             }
         }
 
-        report.physical_bytes += size;
+        report.intents_stored_bytes += size;
         switch (cls)
         {
             case FsckClass::IntentCurrent:   ++report.intent_current; break;
@@ -921,6 +936,7 @@ PendingVerdict checkPendingRow(CasOperation & op, const Layout & layout, const B
     {
         if (e.code() == ErrorCodes::TIMEOUT_EXCEEDED || e.code() == ErrorCodes::LOGICAL_ERROR)
             throw;
+        rethrowIfStoppedOwnersFailure();
         deadline.rethrowIfOutOfTime(op, e, phase);
         countIntentUnread(report, e);
         return {FsckClass::PendingGc, "`pending` row: the deletion intent could not be read: " + e.message()};
@@ -1039,6 +1055,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                 {
                     if (e.code() == ErrorCodes::TIMEOUT_EXCEEDED || e.code() == ErrorCodes::LOGICAL_ERROR)
                         throw;
+                    rethrowIfStoppedOwnersFailure();
                     deadline.rethrowIfOutOfTime(op, e, "reading creator mount slots");
                     slot_read->second.error = e.message();
                 }
@@ -1159,6 +1176,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                                  "janitor-pending, not corruption"};
             report.objects.push_back(std::move(o));
         }
+        report.coverage.namespaces_listed = true;
     }
 
     /// Every replay and late recheck below reuses the same exact catalog row and physical life. Each walk
@@ -1186,13 +1204,14 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
             const DeferredLifeFindings & findings = deferred[life_index];
             report.ref_records_walked += findings.scratch.ref_records_walked;
             if (findings.verdicts.chain_broken.empty() && findings.verdicts.unchecked.empty()
-                && findings.scratch.dangling == 0 && findings.scratch.objects.empty())
+                && findings.scratch.dangling() == 0 && findings.scratch.objects.empty())
                 continue;
             const NamespaceLifeId & life = walk_lives[life_index].life;
             verdicts.recordUnchecked(report, life.ns, layout.namespaceStreamPrefix(life),
                 "fsck findings for this namespace were not confirmed before the deadline");
         }
     };
+    report.coverage.refs_walked = true;
     FsckPhase refs_phase(on_progress, kWalkingRefs, "refs", kRefTickItems);
     try
     {
@@ -1252,7 +1271,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                             && manifestStillReferenced(op, layout, ns, recovery_authorities, ref_name, mkey,
                                 deadline, record_recovery_unchecked))
                         {
-                            ++findings.scratch.dangling;
+                            ++findings.scratch.manifests_missing;
                             FsckObject o;
                             o.key = mkey;
                             o.kind = ObjectKind::Blob;   /// manifests have no ObjectKind; reuse Blob as the generic kind
@@ -1270,7 +1289,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                     PartManifest body = decodePartManifest(openObject(FormatId::PartManifest, got->bytes));
                     if (!refMatchesBody(id.ref, body) || !manifestNamespaceMatches(id.root_namespace, body))
                     {
-                        ++findings.scratch.dangling;
+                        ++findings.scratch.manifests_missing;
                         FsckObject o;
                         o.key = mkey;
                         o.kind = ObjectKind::Blob;
@@ -1287,7 +1306,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                         if (e.placement != EntryPlacement::Blob)
                             continue;
                         const String bkey = layout.blobKey(e.ref);
-                        reachable_blobs.insert(bkey);
+                        report.distinct_blobs += reachable_blobs.insert(bkey).second;
                         ++report.total_blob_refs;
                         report.referenced_logical_bytes += e.blob_size;
                         blob_labels[bkey].push_back(label);
@@ -1299,8 +1318,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
             }
             catch (const Exception & e)
             {
-                if (e.code() == ErrorCodes::TIMEOUT_EXCEEDED)
-                    throw;
+                rethrowIfNotAboutTheNamespace(e);
                 deadline.rethrowIfOutOfTime(op, e, kWalkingRefs);
                 findings.verdicts.recordUnchecked(findings.scratch, ns,
                     layout.namespaceStreamPrefix(life),
@@ -1333,7 +1351,8 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                 continue;
             }
             verdicts.absorb(findings.verdicts);
-            report.dangling += findings.scratch.dangling;
+            report.blobs_missing += findings.scratch.blobs_missing;
+            report.manifests_missing += findings.scratch.manifests_missing;
             for (FsckObject & object : findings.scratch.objects)
                 report.objects.push_back(std::move(object));
         }
@@ -1384,7 +1403,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                 });
             if (!any_named)
                 continue;
-            ++report.dangling;
+            ++report.blobs_missing;
             report.objects.push_back(std::move(dangling.object));
         }
         late_danglings.clear();
@@ -1419,8 +1438,6 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
         }
         confirm_late_findings();
     };
-    report.distinct_blobs = reachable_blobs.size();
-
     /// Scoped mode skips the GLOBAL physical classification below: it is meaningless under a
     /// filter (blobs owned by other namespaces would read as unreachable) and would cost a
     /// pool-wide LIST for what should be O(scoped refs).
@@ -1446,11 +1463,14 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
     }
     std::sort(legacy_markers.begin(), legacy_markers.end());
     for (const auto & [_, sz] : present_blobs)
-        report.physical_bytes += sz;
+        report.blobs_listed_stored_bytes += sz;
+    report.legacy_marker = legacy_markers.size();
+    report.coverage.blobs_listed = true;
 
     /// Reachable blobs must be present (HEAD-confirm against LIST lag before declaring loss).
     confirm_late_findings_or_report_on_deadline([&]
     {
+        report.coverage.reachable_checked = true;
         FsckPhase heads_phase(on_progress, "head-checking reachable blobs", "blobs", kDefaultTickItems);
         for (const String & bkey : reachable_blobs)
         {
@@ -1464,7 +1484,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                 {
                     exists = true;
                     size = h->size;
-                    report.physical_bytes += h->size;
+                    report.blobs_listed_stored_bytes += h->size;
                 }
             }
 
@@ -1494,6 +1514,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                 continue;
             }
             ++report.reachable;
+            report.reachable_stored_bytes += size;
             if (detail)
                 report.objects.push_back(std::move(o));
         }
@@ -1516,6 +1537,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
     /// `detail` mode only: the stale-edge cross-check below needs the edge IDENTITIES so it can ask
     /// whether their source manifests still exist.
     /// Read even with no body present: a `pending` row is classified whether its body is present or not.
+    report.coverage.gc_snapshot_read = true;
     FsckPhase snapshot_phase(on_progress, "reading gc snapshot runs", "rows", kSnapshotTickRows);
     const GcSnapshotView snapshot = readGcSnapshot(op, layout, unref_hashes, detail, snapshot_phase, deadline, report);
     snapshot_phase.end();
@@ -1541,6 +1563,10 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
     /// manufacture an error. The check may only ever SHRINK to silence, never invent a finding.
     std::unordered_set<UInt128, UInt128Hash> live_source_ids;
     bool stale_edge_check_available = detail && !unref_edge_sources.empty();
+    /// Every manifest body decoded, so the live set is whole.
+    bool stale_edge_live_set_whole = true;
+    /// A candidate the second snapshot read could neither confirm nor refute.
+    bool stale_edge_inconclusive = false;
     if (stale_edge_check_available)
     {
         const NamespaceListing stale_edge_listing = store.listNamespaces(namespace_prefix);
@@ -1576,6 +1602,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                 catch (...)
                 {
                     stale_edge_check_available = false;   /// incomplete live set — do not accuse anyone
+                    stale_edge_live_set_whole = false;
                     break;
                 }
             }
@@ -1611,23 +1638,21 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
 
     /// Counts retired bodies, each of which costs a `HEAD`; a pending row's check sends more requests that are not counted.
     /// A body the snapshot has not retired costs no request and no tick.
+    report.coverage.unreferenced_classified = true;
     FsckPhase bodies_phase(on_progress, "head-checking retired bodies", "bodies", kBodyTickItems);
     for (const auto & [bkey, sz] : present_blobs)
     {
         if (reachable_blobs.contains(bkey))
             continue;
-        ++report.unreachable;
 
         /// A key that is no blob key has no GC identity: it is classified before any snapshot lookup or request.
         const std::optional<BlobRef> parsed = layout.parseBlobKey(bkey);
         if (!parsed)
         {
-            ++report.unaccounted;
-            if (detail)
-                report.objects.push_back(FsckObject{.key = bkey, .kind = ObjectKind::Blob, .size = sz, .cls = FsckClass::Unaccounted,
-                    .reachable_from = {"Malformed blob key under `blobs/`. No GC identity."}});
+            recordLifelessKeys(NamespaceListing{{}, {{bkey, "a key under `blobs/` that is no blob key of this pool"}}});
             continue;
         }
+        ++report.blobs_unreferenced;
         const BlobRef & hash = *parsed;
 
         FsckClass cls = FsckClass::Unaccounted;
@@ -1820,6 +1845,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
             candidate.row.reachable_from = {"every source edge names an absent manifest; inconclusive: the second read of the GC snapshot "
                                             + why};
             report.objects.push_back(std::move(candidate.row));
+            stale_edge_inconclusive = true;
             continue;
         }
         /// A real stale edge is never folded, so any source still held in the re-read is one.
@@ -1839,6 +1865,8 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
         candidate.row.reachable_from = {staleEdgeNote(still_held)};
         report.objects.push_back(std::move(candidate.row));
     }
+    report.stale_edge_measured = detail && stale_edge_live_set_whole && !stale_edge_inconclusive
+        && (!have_gc_state || snapshot.complete);
 
     if (!suspects.empty())
     {
@@ -1878,7 +1906,6 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
 
     classifyIntents(op, layout, verify_intents, detail, on_progress, deadline, report);
 
-    report.legacy_marker = legacy_markers.size();
     if (detail)
         for (const auto & [key, sz] : legacy_markers)
             report.objects.push_back(FsckObject{.key = key, .kind = ObjectKind::Blob, .size = sz, .cls = FsckClass::LegacyMarker,
@@ -1890,6 +1917,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
         for (const auto & [key, _] : legacy_markers)
             keys.push_back(key);
         const std::unique_ptr<ThreadPool> io_pool = makeBoundedPool(fix_concurrency);
+        report.coverage.legacy_markers_fixed = true;
         FsckPhase removal_phase(on_progress, "removing legacy markers", "markers", kProgressKeys);
         const LegacyMarkerRemoval removal = removeLegacyMarkers(store, keys, *io_pool, deadline,
             [&](uint64_t deleted)
@@ -1909,6 +1937,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
         /// classification needs the whole pool and is intentionally skipped.
         confirm_late_findings_or_report_on_deadline([&]
         {
+            report.coverage.reachable_checked = true;
             FsckPhase scoped_phase(on_progress, "head-checking scoped blobs", "blobs", kDefaultTickItems);
             for (const String & bkey : reachable_blobs)
             {
@@ -1938,7 +1967,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                     continue;
                 }
                 ++report.reachable;
-                report.physical_bytes += h->size;
+                report.reachable_stored_bytes += h->size;
                 if (detail)
                     report.objects.push_back(std::move(o));
             }
@@ -1962,7 +1991,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
         {
             if (owned_manifest_keys.contains(mkey))
                 continue;   /// owned by a committed ref — accounted above
-            ++report.unreachable;
+            ++report.manifests_unreferenced;
             if (detail)
             {
                 BuildPrefix prefix;
@@ -1981,6 +2010,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
         }
     }
     debris_phase.end();
+    report.coverage.manifests_listed = true;
 }
 
 }
@@ -2058,88 +2088,142 @@ LegacyMarkerRemoval removeLegacyMarkers(Pool & pool, const std::vector<String> &
 namespace
 {
 
-template <uint64_t FsckReport::* member>
-uint64_t fsckCount(const FsckReport & report)
+ReportCell fsckStatusCell(const FsckReport & report)
 {
-    return report.*member;
+    return reportEnumCell(fsckStatus(report));
 }
 
-uint64_t fsckIntentsVerified(const FsckReport & report)
+/// Empty on success.
+ReportCell fsckFirstFailureReasonCell(const FsckReport & report)
 {
-    return report.intents_verified ? 1 : 0;
+    const FsckReason reason = fsckReason(report);
+    return reason == FsckReason::None ? String() : String(magic_enum::enum_name(reason));
 }
 
-/// Every count both surfaces render, in summary-line order; a field with an empty SQL column name is on the summary
-/// line only. Every term of `FsckReport::clean` is a column: a SQL consumer sees no other view of the report. `stale_edge` is nonzero only in `detail` mode, which the SQL scan never
-/// runs, and is kept as a column because "absent" and "zero" are different facts. A SQL scan classifies intents from
-/// the listing alone, so the per-intent verdicts and the fix's counts are not columns.
-constexpr std::array kFsckFields{
-    FsckField{"reachable", "reachable", 0, fsckCount<&FsckReport::reachable>},
-    FsckField{"dangling", "dangling", 1, fsckCount<&FsckReport::dangling>},
-    FsckField{"unreachable", "unreachable", 2, fsckCount<&FsckReport::unreachable>},
-    FsckField{"pending_gc", "pending_gc", 3, fsckCount<&FsckReport::pending_gc>},
-    FsckField{"awaiting_gc", "awaiting_gc", 4, fsckCount<&FsckReport::awaiting_gc>},
-    FsckField{"unaccounted", "unaccounted", 5, fsckCount<&FsckReport::unaccounted>},
-    FsckField{"stale_edge", "stale_edge", 6, fsckCount<&FsckReport::stale_edge>},
-    FsckField{"stale_edge_superseded", "", 0, fsckCount<&FsckReport::stale_edge_superseded>},
-    FsckField{"corrupted_runs", "corrupted_runs", 7, fsckCount<&FsckReport::corrupted_runs>},
-    FsckField{"chain_broken", "chain_broken", 8, fsckCount<&FsckReport::chain_broken>},
-    FsckField{"lifeless_keys", "lifeless_keys", 10, fsckCount<&FsckReport::lifeless_keys>},
-    FsckField{"intents_listed", "intents_listed", 19, fsckCount<&FsckReport::intents_listed>},
-    FsckField{"intent_current", "", 0, fsckCount<&FsckReport::intent_current>},
-    FsckField{"intent_replaced", "", 0, fsckCount<&FsckReport::intent_replaced>},
-    FsckField{"intent_body_gone", "", 0, fsckCount<&FsckReport::intent_body_gone>},
-    FsckField{"intent_malformed", "intent_malformed", 20, fsckCount<&FsckReport::intent_malformed>},
-    FsckField{"intent_unread", "intent_unread", 21, fsckCount<&FsckReport::intent_unread>},
-    FsckField{"pending_without_intent", "pending_without_intent", 22, fsckCount<&FsckReport::pending_without_intent>},
-    FsckField{"pending_intent_absent", "pending_intent_absent", 23, fsckCount<&FsckReport::pending_intent_absent>},
-    FsckField{"pending_token_rejected", "pending_token_rejected", 24, fsckCount<&FsckReport::pending_token_rejected>},
-    FsckField{"standing_present", "standing_present", 25, fsckCount<&FsckReport::standing_present>},
-    FsckField{"intents_verified", "", 0, fsckIntentsVerified},
-    FsckField{"legacy_marker", "legacy_marker", 26, fsckCount<&FsckReport::legacy_marker>},
-    FsckField{"legacy_markers_deleted", "", 0, fsckCount<&FsckReport::legacy_markers_deleted>},
-    FsckField{"legacy_markers_changed", "", 0, fsckCount<&FsckReport::legacy_markers_changed>},
-    FsckField{"janitor_pending", "namespace_janitor_pending", 11, fsckCount<&FsckReport::namespace_janitor_pending>},
-    FsckField{"janitor_pending_bytes", "namespace_janitor_pending_bytes", 12, fsckCount<&FsckReport::namespace_janitor_pending_bytes>},
-    FsckField{"janitor_pending_lives", "namespace_janitor_pending_lives", 13, fsckCount<&FsckReport::namespace_janitor_pending_lives>},
-    FsckField{"stalled_creating", "", 0, fsckCount<&FsckReport::stalled_creating>},
-    FsckField{"creating_unproven", "", 0, fsckCount<&FsckReport::creating_unproven>},
-    FsckField{"unchecked", "unchecked", 9, fsckCount<&FsckReport::unchecked>},
-    FsckField{"ref_records_walked", "ref_records_walked", 14, fsckCount<&FsckReport::ref_records_walked>},
-    FsckField{"physical_bytes", "physical_bytes", 15, fsckCount<&FsckReport::physical_bytes>},
-    FsckField{"referenced_logical_bytes", "referenced_logical_bytes", 16, fsckCount<&FsckReport::referenced_logical_bytes>},
-    FsckField{"distinct_blobs", "distinct_blobs", 17, fsckCount<&FsckReport::distinct_blobs>},
-    FsckField{"total_blob_refs", "total_blob_refs", 18, fsckCount<&FsckReport::total_blob_refs>},
+using FsckMeasured = bool (*)(const FsckReport &);
+
+bool refsWalked(const FsckReport & report) { return report.coverage.refs_walked; }
+bool reachableChecked(const FsckReport & report) { return report.coverage.reachable_checked; }
+bool blobsListed(const FsckReport & report) { return report.coverage.blobs_listed; }
+bool namespacesListed(const FsckReport & report) { return report.coverage.namespaces_listed; }
+bool gcSnapshotRead(const FsckReport & report) { return report.coverage.gc_snapshot_read; }
+bool unreferencedClassified(const FsckReport & report) { return report.coverage.unreferenced_classified; }
+bool intentsListed(const FsckReport & report) { return report.coverage.intents_listed; }
+bool intentsVerified(const FsckReport & report) { return report.coverage.intents_listed && report.intents_verified; }
+bool legacyMarkersFixed(const FsckReport & report) { return report.coverage.legacy_markers_fixed; }
+bool staleEdgeMeasured(const FsckReport & report) { return report.stale_edge_measured; }
+
+/// An object an unchecked namespace references reads as unreferenced, so the backlog is known only when every
+/// namespace was walked.
+bool backlogMeasured(const FsckReport & report) { return report.coverage.unreferenced_classified && report.unchecked == 0; }
+bool manifestDebrisMeasured(const FsckReport & report) { return report.coverage.manifests_listed && report.unchecked == 0; }
+
+/// `NULL` where the phase that counts `member` did not run: a zero there would read as "none".
+template <uint64_t FsckReport::* member, FsckMeasured measured>
+ReportCell fsckMeasuredCount(const FsckReport & report)
+{
+    if (!measured(report))
+        return std::monostate{};
+    return static_cast<uint64_t>(report.*member);
+}
+
+/// A finding is shown whenever one was found, measured in full or not.
+template <uint64_t FsckReport::* member, FsckMeasured measured>
+ReportCell fsckFindingCount(const FsckReport & report)
+{
+    if (!measured(report) && report.*member == 0)
+        return std::monostate{};
+    return static_cast<uint64_t>(report.*member);
+}
+
+struct FsckFieldEntry
+{
+    ReportField<FsckReport> field;
+    bool is_sql_column;
 };
 
-/// The SQL positions are 0..n-1, each once.
-constexpr bool sqlPositionsArePermutation()
+/// The one table behind the summary line and the SQL columns, in line order: the verdict, the findings, the coverage,
+/// then reachability and backlog, with bytes beside their counts. `blobs_unreferenced` counts the blob pipeline classes
+/// below it. A SQL scan classifies intents from the listing alone and reads no slots, so the per-intent verdicts, the
+/// slot counts and the fix's counts are on the line only.
+const std::vector<FsckFieldEntry> & fsckFieldTable()
 {
-    size_t columns = 0;
-    for (const FsckField & field : kFsckFields)
-        columns += !field.sql_column.empty();
-    for (size_t position = 0; position < columns; ++position)
+    using R = FsckReport;
+    constexpr ReportKind Nullable = ReportKind::NullableCount;
+    static const std::vector<FsckFieldEntry> table{
+        {{"status", ReportKind::Enum, fsckStatusCell, reportEnumLabels<FsckStatus>()}, true},
+        {{"first_failure_reason", ReportKind::Label, fsckFirstFailureReasonCell}, true},
+        {{"is_partial", ReportKind::Flag, [](const R & report) -> ReportCell { return uint64_t{report.incomplete()}; }}, true},
+        {{"blobs_missing", Nullable, fsckFindingCount<&R::blobs_missing, reachableChecked>}, true},
+        {{"manifests_missing_or_mismatched", Nullable, fsckFindingCount<&R::manifests_missing, refsWalked>}, true},
+        {{"namespaces_chain_broken", Nullable, fsckFindingCount<&R::chain_broken, refsWalked>}, true},
+        {{"gc_runs_corrupted", Nullable, fsckFindingCount<&R::corrupted_runs, gcSnapshotRead>}, true},
+        {{"keys_unparsable", ReportKind::Count, reportCount<R, &R::lifeless_keys>}, true},
+        {{"intents_malformed", Nullable, fsckFindingCount<&R::intent_malformed, intentsListed>}, true},
+        {{"checks_failed", ReportKind::Count, reportCount<R, &R::intent_unread>}, true},
+        {{"blobs_pending_without_intent", Nullable, fsckFindingCount<&R::pending_without_intent, unreferencedClassified>}, true},
+        {{"blobs_with_stale_references", Nullable, fsckFindingCount<&R::stale_edge, staleEdgeMeasured>}, true},
+        {{"blobs_with_stale_references_superseded", Nullable, fsckMeasuredCount<&R::stale_edge_superseded, staleEdgeMeasured>}, false},
+        {{"namespaces_unchecked", Nullable, fsckFindingCount<&R::unchecked, refsWalked>}, true},
+        {{"ref_records_walked", Nullable, fsckMeasuredCount<&R::ref_records_walked, refsWalked>}, true},
+        {{"intents_listed", Nullable, fsckMeasuredCount<&R::intents_listed, intentsListed>}, true},
+        {{"intents_stored_bytes", Nullable, fsckMeasuredCount<&R::intents_stored_bytes, intentsListed>}, true},
+        {{"intents_current", Nullable, fsckMeasuredCount<&R::intent_current, intentsVerified>}, false},
+        {{"intents_replaced", Nullable, fsckMeasuredCount<&R::intent_replaced, intentsVerified>}, false},
+        {{"intents_body_gone", Nullable, fsckMeasuredCount<&R::intent_body_gone, intentsVerified>}, false},
+        {{"is_intents_verified", ReportKind::Flag, reportFlag<R, &R::intents_verified>}, false},
+        {{"blobs_listed_stored_bytes", Nullable, fsckMeasuredCount<&R::blobs_listed_stored_bytes, blobsListed>}, true},
+        {{"blobs_reachable", Nullable, fsckMeasuredCount<&R::reachable, reachableChecked>}, true},
+        {{"blobs_reachable_stored_bytes", Nullable, fsckMeasuredCount<&R::reachable_stored_bytes, reachableChecked>}, true},
+        {{"blobs_referenced", Nullable, fsckMeasuredCount<&R::distinct_blobs, refsWalked>}, true},
+        {{"blob_references", Nullable, fsckMeasuredCount<&R::total_blob_refs, refsWalked>}, true},
+        {{"blob_references_payload_bytes", Nullable, fsckMeasuredCount<&R::referenced_logical_bytes, refsWalked>}, true},
+        {{"blobs_unreferenced", Nullable, fsckMeasuredCount<&R::blobs_unreferenced, backlogMeasured>}, true},
+        {{"blobs_unreferenced_scheduled_for_deletion", Nullable, fsckMeasuredCount<&R::pending_gc, backlogMeasured>}, true},
+        {{"blobs_pending_intent_absent", Nullable, fsckMeasuredCount<&R::pending_intent_absent, backlogMeasured>}, false},
+        {{"blobs_pending_token_rejected", Nullable, fsckMeasuredCount<&R::pending_token_rejected, backlogMeasured>}, false},
+        {{"blobs_standing_present", Nullable, fsckMeasuredCount<&R::standing_present, backlogMeasured>}, false},
+        {{"blobs_awaiting_fold", Nullable, fsckMeasuredCount<&R::awaiting_gc, backlogMeasured>}, true},
+        {{"blobs_unaccounted", Nullable, fsckMeasuredCount<&R::unaccounted, backlogMeasured>}, true},
+        {{"manifests_unreferenced", Nullable, fsckMeasuredCount<&R::manifests_unreferenced, manifestDebrisMeasured>}, true},
+        {{"legacy_markers", Nullable, fsckMeasuredCount<&R::legacy_marker, blobsListed>}, true},
+        {{"legacy_markers_deleted", Nullable, fsckMeasuredCount<&R::legacy_markers_deleted, legacyMarkersFixed>}, false},
+        {{"legacy_markers_changed", Nullable, fsckMeasuredCount<&R::legacy_markers_changed, legacyMarkersFixed>}, false},
+        {{"namespace_objects_pending_cleanup", Nullable, fsckMeasuredCount<&R::namespace_janitor_pending, namespacesListed>}, true},
+        {{"namespace_objects_pending_cleanup_stored_bytes", Nullable,
+          fsckMeasuredCount<&R::namespace_janitor_pending_bytes, namespacesListed>}, true},
+        {{"namespace_lives_pending_cleanup", Nullable, fsckMeasuredCount<&R::namespace_janitor_pending_lives, namespacesListed>}, true},
+        {{"namespaces_creating_stalled", ReportKind::Count, reportCount<R, &R::stalled_creating>}, false},
+        {{"namespaces_creating_unproven", ReportKind::Count, reportCount<R, &R::creating_unproven>}, false},
+    };
+    return table;
+}
+
+}
+
+std::span<const ReportField<FsckReport>> fsckReportFields()
+{
+    static const std::vector<ReportField<FsckReport>> fields = []
     {
-        size_t found = 0;
-        for (const FsckField & field : kFsckFields)
-            found += !field.sql_column.empty() && field.sql_position == position;
-        if (found != 1)
-            return false;
-    }
-    return true;
-}
-static_assert(sqlPositionsArePermutation(), "every SQL column of `kFsckFields` needs its own position");
-
+        std::vector<ReportField<FsckReport>> result;
+        for (const FsckFieldEntry & entry : fsckFieldTable())
+            result.push_back(entry.field);
+        return result;
+    }();
+    return fields;
 }
 
-std::vector<FsckField> fsckSqlColumns()
+std::span<const ReportField<FsckReport>> fsckSqlFields()
 {
-    std::vector<FsckField> columns;
-    for (const FsckField & field : kFsckFields)
-        if (!field.sql_column.empty())
-            columns.push_back(field);
-    std::sort(columns.begin(), columns.end(), [](const FsckField & a, const FsckField & b) { return a.sql_position < b.sql_position; });
-    return columns;
+    static const std::vector<ReportField<FsckReport>> fields = []
+    {
+        std::vector<ReportField<FsckReport>> result;
+        for (const FsckFieldEntry & entry : fsckFieldTable())
+            if (entry.is_sql_column)
+                result.push_back(entry.field);
+        return result;
+    }();
+    return fields;
 }
 
 String formatFsckProgress(FsckProgressStep step, std::string_view phase, std::string_view unit, uint64_t done, double seconds)
@@ -2156,21 +2240,23 @@ String formatFsckProgress(FsckProgressStep step, std::string_view phase, std::st
     UNREACHABLE();
 }
 
+FsckProgress makeRateLimitedFsckProgress(
+    double min_interval_seconds, std::function<double()> now_seconds, std::function<void(const String &)> write)
+{
+    return [min_interval_seconds, clock = std::move(now_seconds), sink = std::move(write), last_written = std::optional<double>()](
+               FsckProgressStep step, std::string_view phase, std::string_view unit, uint64_t done, double phase_seconds) mutable
+    {
+        const double now = clock();
+        if (last_written && now - *last_written < min_interval_seconds)
+            return;
+        last_written = now;
+        sink(formatFsckProgress(step, phase, unit, done, phase_seconds));
+    };
+}
+
 String formatFsckSummary(const FsckReport & report)
 {
-    /// Field order is load-bearing for humans only; every consumer parses `key=value` tokens. `partial`
-    /// and its free-text reason go LAST because the reason can contain spaces and quotes, so a parser
-    /// splitting on whitespace has to trim from the tail (see the harness's `parse_fsck_summary`).
-    /// `std::ostringstream`, not a ClickHouse write buffer: this reproduces the exact `std::cout`
-    /// formatting the line has always had, `dedup_ratio`'s default double precision included, so
-    /// extracting the line from the command changes nothing a parser can observe.
-    std::ostringstream out;   // STYLE_CHECK_ALLOW_STD_STRING_STREAM
-    for (const FsckField & field : kFsckFields)
-        out << (&field == kFsckFields.data() ? "" : " ") << field.summary_key << "=" << field.value(report);
-    out << " dedup_ratio=" << report.dedupRatio();
-    if (report.partial)
-        out << " partial=1 reason='" << report.partial_reason << "'";
-    return out.str();
+    return formatReportKeyValues<FsckReport>(fsckReportFields(), report);
 }
 
 constexpr std::string_view kOwnerCleanupClause

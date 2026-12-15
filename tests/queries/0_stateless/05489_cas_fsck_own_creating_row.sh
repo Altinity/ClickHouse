@@ -68,7 +68,7 @@ PY
 
 clickhouse-disks -C "$config" --disk cas_ro_05489 --query "cas-fsck" > "$OUT" 2>&1
 echo "exit $?"
-grep -o 'stalled_creating=[0-9]* creating_unproven=[0-9]*' "$OUT"
+grep -o 'namespaces_creating_stalled=[0-9]* namespaces_creating_unproven=[0-9]*' "$OUT"
 grep "is \`Creating\` under creator '${ROOT_ID}' at writer epoch ${EPOCH}; its mount slot is live" "$OUT" \
     | grep -c 'the GC leader cancels the row once that server remounts.*a writable creator with its GC scheduler running also cancels its own idle rows of its current writer epoch'
 rm -rf "$OUT" "${COPY_DIR:?}"

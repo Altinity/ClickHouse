@@ -30,19 +30,19 @@ public:
         exits_nonzero_on_error = true;
         description = "Independently verify content-addressed pool reachability and deletion intents. Reads only, "
                       "except `--fix legacy-markers`. "
-                      "Exits 1 on a hard finding: a reachable object missing (dangling), a hole in a ref-log "
-                      "stream (chain_broken), a corrupted GC run, a malformed key (lifeless_keys), a malformed "
-                      "deletion intent (intent_malformed), a deletion intent or its body that could not be read "
-                      "(intent_unread), or a `pending` GC row whose deletion intent is absent while its body is "
-                      "present (pending_without_intent). "
+                      "Exits 1 on a hard finding: a reachable object missing (blobs_missing, manifests_missing_or_mismatched), a hole in a ref-log "
+                      "stream (namespaces_chain_broken), a corrupted GC run (gc_runs_corrupted), a malformed key (keys_unparsable), a malformed "
+                      "deletion intent (intents_malformed), a deletion intent or its body that could not be read "
+                      "(checks_failed), or a `pending` GC row whose deletion intent is absent while its body is "
+                      "present (blobs_pending_without_intent). The summary line carries `status` and `first_failure_reason`. "
                       "Also exits 1 with TIMEOUT_EXCEEDED when `--partial` cut the scan short at its deadline, "
                       "unless a finding already failed it.";
         options_description.add_options()("detail", "list per-object rows (class, key, size, reachable_from)")(
             "timeout", po::value<UInt64>(), "abort the scan after N seconds with a clear error instead of hanging (default 600; 0 = unbounded)")(
             "namespace", po::value<String>(), "scope the scan to namespaces with this prefix (skips the pool-wide "
                                                "physical/pipeline classification; still reports the scoped namespaces' "
-                                               "dangling refs and orphan-manifest debris as unreachable)")(
-            "partial", "on --timeout, print the counts accumulated so far flagged partial=1 instead of aborting empty-handed; "
+                                               "missing objects and orphan-manifest debris as unreferenced)")(
+            "partial", "on --timeout, print the counts accumulated so far flagged is_partial=1 instead of aborting empty-handed; "
                                                                                                            "the command still exits 1 with TIMEOUT_EXCEEDED unless a finding already failed it")(
             "fix", po::value<String>(), "repair: `legacy-markers` deletes the `.meta` markers left from the marker protocol "
                                         "(whole-pool scans only; nothing else is ever deleted; not on a local object "
@@ -107,8 +107,6 @@ public:
                                                      concurrency, /*read_creator_slots=*/true);
 
         /// Built by `Cas::formatFsckSummary` rather than here, so the line is reachable from a unit test.
-        /// It was assembled inline until 2026-07-26, and in that time `corrupted_runs` was added to the
-        /// report and to `clean()` without ever being rendered — a hard finding no run could report.
         std::cout << Cas::formatFsckSummary(report) << "\n";
 
         /// De-alarm the pipeline classes for humans: on an active pool a nonzero pending/awaiting
@@ -124,9 +122,6 @@ public:
                          "exist: their in-degree can never reach zero, so the incremental GC will never "
                          "reclaim them — NOT expected, investigate (a rebuild of the in-degree state is the "
                          "only way to clear them)\n";
-        /// `unchecked` is not a finding and does not exit nonzero — it says the audit could not PROVE
-        /// those namespaces either way, which is a statement about coverage. Saying so out loud is the
-        /// whole point: a silent verdict of "no complaints" would read as a clean bill of health.
         if (report.unchecked > 0)
             std::cout << "note: " << report.unchecked
                       << " namespace(s) could NOT be proved either way (an unprovable epoch crossing, an "
@@ -173,8 +168,7 @@ public:
             std::cout << "note: " << report.unaccounted
                       << " object(s) are outside the current GC view — normal only as a transient "
                          "(created+dropped between GC rounds); re-run cas-fsck after the next round and "
-                         "investigate any that persist; a malformed key under `blobs/` also counts here "
-                         "(`--detail` names it; keys ending in `.meta` are not examined by this class)\n";
+                         "investigate any that persist\n";
         /// Not a finding: a canonical namespace-life key whose life is absent from the catalog is the
         /// protocol-produced interval between a fenced GC exact-deleting a `Removing` row and the
         /// perpetual namespace janitor reaching it on a later bounded page (its own deletes are
@@ -227,9 +221,9 @@ public:
             }
         }
 
-        if (report.dangling > 0)
+        if (report.dangling() > 0)
             throw Exception(
-                ErrorCodes::BAD_ARGUMENTS, "cas-fsck: {} reachable object(s) MISSING (INV-NO-LOSS violation)", report.dangling);
+                ErrorCodes::BAD_ARGUMENTS, "cas-fsck: {} reachable object(s) MISSING (INV-NO-LOSS violation)", report.dangling());
         /// A hole in a ref stream is loss of a different kind: the records above it are unreachable, so
         /// the table's own history is truncated wherever recovery next reads it. Fatal in the summary AND
         /// in the exit code (spec §7) — a verdict only a `--detail` reader would notice is a verdict no
@@ -286,6 +280,11 @@ public:
                 ErrorCodes::TIMEOUT_EXCEEDED,
                 "cas-fsck: the scan was cut short by its deadline and is NOT a clean result: the counts are lower bounds "
                 "over the part scanned: {}", report.partial_reason);
+        if (report.unchecked > 0)
+            throw Exception(
+                ErrorCodes::BAD_ARGUMENTS,
+                "cas-fsck: {} namespace(s) could not be checked and the scan is NOT a clean result (the reasons are listed "
+                "as `unchecked` rows under --detail)", report.unchecked);
         /// `unreachable` stays a soft finding: it counts every present blob no ref names, and that includes
         /// the GC pipeline's `pending_gc`/`awaiting_gc` and an in-flight build's not-yet-adopted blobs
         /// (`unaccounted`), so a healthy pool under load is never clean by that measure.

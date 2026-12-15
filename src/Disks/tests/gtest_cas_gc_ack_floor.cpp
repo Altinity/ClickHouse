@@ -414,7 +414,7 @@ TEST(CASGCRetire, StaleRedeleteAfterSpareDoesNotDeleteLiveReuse)
         *backend, store->layout(), ns,
         RefCkpt{.life_epoch = 1, .committed_through = RefTxnId{1, 3},
                 .checkpoint_snapshot_id = std::nullopt, .last_epoch_seal = std::nullopt});
-    EXPECT_EQ(runFsck(*store, /*detail=*/false).dangling, 0u)
+    EXPECT_EQ(runFsck(*store, /*detail=*/false).dangling(), 0u)
         << "no live reference dangles: the stale redelete did not delete the reused body";
 }
 

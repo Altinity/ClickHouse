@@ -57,5 +57,5 @@ echo "gc_drained $([ "${PENDING}" = "0" ] && echo 1 || echo 0)"
 
 ${CLICKHOUSE_CLIENT} --query "SYSTEM CAS FSCK '${CLICKHOUSE_DATABASE}_pc1'" --format TSVWithNames \
     | awk -F'\t' 'NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
-                  { n = split("dangling unreachable unaccounted stale_edge corrupted_runs chain_broken lifeless_keys", names, " ");
+                  { n = split("status first_failure_reason blobs_unreferenced blobs_unaccounted", names, " ");
                     for (i = 1; i <= n; i++) print "fsck_" names[i], $col[names[i]] }'

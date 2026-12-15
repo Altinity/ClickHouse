@@ -593,7 +593,7 @@ TEST(CASListLiarEndToEnd, FsckArithmeticStreamAuditIsUnmovedByAHiddenMiddle)
         << "fsck must not manufacture a finding out of an omitted-but-durable record";
     EXPECT_EQ(under_lie.chain_broken, 0u)
         << "a record the listing hid is NOT a broken chain: the walk reads it by exact key";
-    EXPECT_EQ(under_lie.dangling, 0u);
+    EXPECT_EQ(under_lie.dangling(), 0u);
     EXPECT_EQ(under_lie.ref_records_walked, truth.ref_records_walked)
         << "the arithmetic walk must read the SAME number of records under the lie";
 

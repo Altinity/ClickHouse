@@ -537,7 +537,7 @@ TEST(CASGCRoundDefer, DueGraduationForcesFoldAndSparesReReferencedBlob)
     EXPECT_FALSE(blobAbsent(*backend, store->layout(), blob)) << "the re-referenced blob must survive";
 
     const FsckReport fsck = runFsck(*store, /*detail*/true);
-    EXPECT_EQ(fsck.dangling, 0u);
+    EXPECT_EQ(fsck.dangling(), 0u);
 }
 
 /// Companion to the test above: it proves `rowDecisionDue` is the SOLE fold trigger at the assertion
@@ -607,7 +607,7 @@ TEST(CASGCRoundDefer, DueGraduationIsSoleFoldTriggerAtHighThreshold)
     EXPECT_FALSE(blobAbsent(*backend, layout, blob)) << "the re-referenced blob must survive the forced fold";
 
     const FsckReport fsck = runFsck(*store, /*detail*/true);
-    EXPECT_EQ(fsck.dangling, 0u);
+    EXPECT_EQ(fsck.dangling(), 0u);
 }
 
 /// Bounded deferral: with a large fold_threshold and a small standing delta (one shard changed,

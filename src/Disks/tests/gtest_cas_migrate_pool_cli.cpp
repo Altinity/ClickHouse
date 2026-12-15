@@ -399,10 +399,22 @@ TEST_F(CASMigratePoolCli, MarkerRepairOnAReadOnlyLocalStoreIsRefusedUpFront)
 
     /// Positive control: the scan alone runs on the same disk and counts the marker.
     const String scan = runTool(DB::makeCommandFsck(), {}, /*defer=*/false);
-    EXPECT_NE(scan.find("legacy_marker=1"), String::npos) << scan;
+    EXPECT_NE(scan.find("legacy_markers=1"), String::npos) << scan;
 
     runTool(DB::makeCommandCaMigratePool(), {"--grace-seconds", "0"}, /*defer=*/true, /*read_only=*/false);
     EXPECT_EQ(markers(), 0u) << "the command the refusal names did not remove the marker";
+}
+
+/// A namespace the scan could not check fails `cas-fsck`: an incomplete scan is no clean result.
+TEST_F(CASMigratePoolCli, FsckFailsOnANamespaceItCouldNotCheck)
+{
+    seedGenerationFourPool();
+    const String clean = runTool(DB::makeCommandFsck(), {}, /*defer=*/false);
+    ASSERT_NE(clean.find("status=Ok"), String::npos) << "positive control: " << clean;
+
+    fixture::admitLive(*store(), layout, RootNamespace{"00/unchecked_by_cli@cas@"});
+    const DB::Exception refusal = refusalOf([&] { runTool(DB::makeCommandFsck(), {}, /*defer=*/false); });
+    EXPECT_NE(refusal.message().find("1 namespace(s) could not be checked"), String::npos) << refusal.message();
 }
 
 TEST_F(CASMigratePoolCli, OtherCommandsOnAnOlderPoolAreRefused)

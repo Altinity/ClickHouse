@@ -252,8 +252,13 @@ def fsck(node, disk=CA_DISK):
     ).splitlines()
     header, row = out[0].split("\t"), out[1].split("\t")
     summary = dict(zip(header, row))
-    assert "dangling" in summary, "unexpected FSCK summary shape: {}".format(out)
+    assert "blobs_missing" in summary, "unexpected FSCK summary shape: {}".format(out)
     return summary
+
+
+def missing_objects(summary):
+    """Blobs and manifest bodies a committed ref names and the pool does not hold."""
+    return int(summary["blobs_missing"]) + int(summary["manifests_missing_or_mismatched"])
 
 
 def gc_round(node, disk=CA_DISK):
@@ -1049,7 +1054,7 @@ def test_stalled_publish_protects_source_blobs_and_commits_nothing():
     # No dangling reference anywhere in the pool, from either mounter's point of view.
     for node in (node1, node2):
         summary = fsck(node)
-        assert summary["dangling"] == "0", "{} fsck: {}".format(node.name, summary)
+        assert missing_objects(summary) == 0, "{} fsck: {}".format(node.name, summary)
 
     # THE SOUNDNESS GUARD, and it is what makes the survival asserted earlier mean anything: with the
     # part gone from both replicas and the stalled attempt abandoned, its unique blobs are unreachable,
@@ -1406,7 +1411,7 @@ def test_stopped_byte_fetch_leaves_no_tmp_fetch_ref(policy, disk):
         )
         entries = list_disk_dir(node2, disk, table_path) + list_disk_dir(node2, disk, table_path + "detached")
         assert not [e for e in entries if e.startswith("tmp-fetch_")], entries
-        assert fsck(node2, disk)["dangling"] == "0"
+        assert missing_objects(fsck(node2, disk)) == 0
         assert any_state_part_count(node2, table, part) == 0
 
         node2.query("SYSTEM START FETCHES {}".format(table))

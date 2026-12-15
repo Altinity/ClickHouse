@@ -547,7 +547,7 @@ TEST(CASTransactionRepoint, StandaloneWriteOnCommittedPartRepoints)
     EXPECT_EQ(repointRows(*events), 1u);
 
     const auto rep = DB::Cas::runFsck(*storage->store(), /*detail*/false);
-    EXPECT_EQ(rep.dangling, 0u);
+    EXPECT_EQ(rep.dangling(), 0u);
 }
 
 /// Task 9 coverage gap (closed here, folded in from the T8 review): ONE uncommitted transaction that
@@ -595,7 +595,7 @@ TEST(CASTransactionRepoint, CombinedWriteAndUnlinkSameTxnRepointsOnce)
         << "one uncommitted transaction combining a write and an unlink must resolve to exactly one repoint";
 
     const auto rep = DB::Cas::runFsck(*storage->store(), /*detail*/false);
-    EXPECT_EQ(rep.dangling, 0u);
+    EXPECT_EQ(rep.dangling(), 0u);
 }
 
 /// all-tree-part-files Task 6: the mutable-
@@ -669,7 +669,7 @@ TEST(CASTransactionAllTree, CommittedTxnVersionStoreRepoints)
     EXPECT_EQ(storage->getFileSize("b05/b05b05b0-0505-4505-8505-050505050505/all_1_1_0/data.bin"), 14u);
 
     const auto rep = DB::Cas::runFsck(*storage->store(), /*detail*/false);
-    EXPECT_EQ(rep.dangling, 0u);
+    EXPECT_EQ(rep.dangling(), 0u);
 }
 
 /// all-tree-part-files Task 8 (B123 evolution):
@@ -711,7 +711,7 @@ TEST(CASTransactionRemove, SurgicalUnlinkRepoints)
     EXPECT_EQ(repointRows(*events), 1u);
 
     const auto rep = DB::Cas::runFsck(*storage->store(), /*detail*/false);
-    EXPECT_EQ(rep.dangling, 0u);
+    EXPECT_EQ(rep.dangling(), 0u);
 }
 
 /// all-tree-part-files Task 8 (B123 evolution, spec §6): the DOMINANT CA removal path — the MergeTree
@@ -753,7 +753,7 @@ TEST(CASTransactionRemove, UnlinkStormThenDirDropIsOneRefDrop)
         << "unlink-storm-then-dir-drop must supersede the marks, not repoint per file";
 
     const auto rep = DB::Cas::runFsck(*storage->store(), /*detail*/false);
-    EXPECT_EQ(rep.dangling, 0u);
+    EXPECT_EQ(rep.dangling(), 0u);
 }
 
 /// Memoizing the per-file `ForceFresh` read per (transaction, ref) saves a ref resolve and a view
@@ -1042,7 +1042,7 @@ TEST(CASTransactionSourceLiveness, HardLinkWhoseSourceBodyWasReclaimedIsNotPromo
     DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::NO_REPLICA_HAS_PART, [&] { copy_tx->commit(DB::NoCommitOptions{}); });
     EXPECT_FALSE(storage->existsDirectory(table + "tmp_clone_all_74_74_0"));
     const DB::Cas::FsckReport report = storage->runFsckNow(/*detail=*/true);
-    EXPECT_EQ(report.dangling, 0u) << DB::Cas::formatFsckSummary(report);
+    EXPECT_EQ(report.dangling(), 0u) << DB::Cas::formatFsckSummary(report);
 }
 
 /// A mutation-style copy of many entries from one source confirms that source once, after the destination's
@@ -1151,7 +1151,7 @@ TEST(CASTransactionSourceLiveness, ASelfHardLinkSurvivesTheRenameOfItsCommittedP
     EXPECT_TRUE(storage->existsFile(table + "all_90_90_1/data.bin"));
     EXPECT_TRUE(storage->existsFile(table + "all_90_90_1/copy.bin"));
     const DB::Cas::FsckReport report = storage->runFsckNow(/*detail=*/true);
-    EXPECT_EQ(report.dangling, 0u) << DB::Cas::formatFsckSummary(report);
+    EXPECT_EQ(report.dangling(), 0u) << DB::Cas::formatFsckSummary(report);
 }
 
 /// Other parts borrowing a committed part keep a valid source through the transaction's own rename of it, within
@@ -1179,7 +1179,7 @@ TEST(CASTransactionSourceLiveness, EveryBorrowerOfARenamedSourceConfirmsTheRenam
         EXPECT_TRUE(storage->existsFile(table + "tmp_clone_all_93_93_0/data.bin"));
         EXPECT_TRUE(storage->existsFile(renamed + "/data.bin"));
         const DB::Cas::FsckReport report = storage->runFsckNow(/*detail=*/true);
-        EXPECT_EQ(report.dangling, 0u) << DB::Cas::formatFsckSummary(report);
+        EXPECT_EQ(report.dangling(), 0u) << DB::Cas::formatFsckSummary(report);
     }
 }
 
@@ -1408,7 +1408,7 @@ TEST(CASTransactionSourceLiveness, EntriesTheDestinationUploadsCarryNoSource)
     EXPECT_TRUE(storage->existsFile(table + "tmp_clone_all_81_81_0/data.bin"));
     EXPECT_TRUE(storage->existsFile(table + "tmp_clone_all_81_81_0/other.bin"));
     const DB::Cas::FsckReport report = storage->runFsckNow(/*detail=*/true);
-    EXPECT_EQ(report.dangling, 0u) << DB::Cas::formatFsckSummary(report);
+    EXPECT_EQ(report.dangling(), 0u) << DB::Cas::formatFsckSummary(report);
 }
 
 /// ---- A file staged in one part, hardlinked inside it, and moved to another part ----
@@ -1533,7 +1533,7 @@ TEST(CASTransactionStagedCopies, ACommittedPartUploadsWhatItKeepsWhenTheOtherPar
         EXPECT_FALSE(storage->existsDirectory(table + "tmp_q1_all_101_101_0"));
         ASSERT_NO_FATAL_FAILURE(expectKeptFilesHaveBodies(*storage, ns, "all_100_100_0", shape.kept));
         const DB::Cas::FsckReport report = storage->runFsckNow(/*detail=*/true);
-        EXPECT_EQ(report.dangling, 0u) << DB::Cas::formatFsckSummary(report);
+        EXPECT_EQ(report.dangling(), 0u) << DB::Cas::formatFsckSummary(report);
     }
 }
 
@@ -1556,7 +1556,7 @@ TEST(CASTransactionStagedCopies, ANewPartPublishesWhatItKeeps)
 
         ASSERT_NO_FATAL_FAILURE(expectKeptFilesHaveBodies(*storage, ns, "tmp_p_all_104_104_0", shape.kept));
         const DB::Cas::FsckReport report = storage->runFsckNow(/*detail=*/true);
-        EXPECT_EQ(report.dangling, 0u) << DB::Cas::formatFsckSummary(report);
+        EXPECT_EQ(report.dangling(), 0u) << DB::Cas::formatFsckSummary(report);
     }
 }
 
@@ -1958,7 +1958,7 @@ TEST(CASTransactionStagedCopies, ACommittedPartEmptiedOfItsStagedWritesKeepsItsM
     EXPECT_EQ(after->manifestId(), before->manifestId());
     EXPECT_EQ(*after->manifest(), *before->manifest());
     const DB::Cas::FsckReport report = storage->runFsckNow(/*detail=*/true);
-    EXPECT_EQ(report.dangling, 0u) << DB::Cas::formatFsckSummary(report);
+    EXPECT_EQ(report.dangling(), 0u) << DB::Cas::formatFsckSummary(report);
 }
 
 /// A borrow follows its source through the transaction's rename of it. Inside one table the move keeps the manifest, so

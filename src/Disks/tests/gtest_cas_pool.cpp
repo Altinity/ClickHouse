@@ -3708,7 +3708,7 @@ TEST(CASPool, CachedSourceDecodeLetsAdoptionCommitAnAbsentBlobThatFsckReports)
     /// The documented outcome: a committed ref names an absent blob, and fsck reports it.
     ASSERT_TRUE(s->resolveRef(ns, "part_dst").has_value());
     const FsckReport rep = runFsck(*s, /*detail=*/true);
-    EXPECT_GE(rep.dangling, 1u);
+    EXPECT_GE(rep.dangling(), 1u);
     bool blob_reported = false;
     for (const FsckObject & o : rep.objects)
         if (o.key == blob_key && o.cls == FsckClass::Dangling)

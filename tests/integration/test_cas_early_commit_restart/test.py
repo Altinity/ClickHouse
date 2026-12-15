@@ -58,7 +58,8 @@ def _assert_fsck_clean(node):
     _wait(drained, timeout=60, desc="GC retire pipeline drained")
     rows = _cli_rows(node, f"SYSTEM CAS FSCK '{DISK}'")
     assert rows, rows
-    for column in ("dangling", "unreachable", "unaccounted", "stale_edge", "corrupted_runs", "chain_broken", "lifeless_keys"):
+    assert rows[0]["status"] == "Ok", rows
+    for column in ("blobs_unreferenced", "blobs_unaccounted"):
         assert rows[0][column] == "0", rows
 
 

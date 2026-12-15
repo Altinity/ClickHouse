@@ -1758,14 +1758,14 @@ TEST(CASWiringGc, DisplacedTreeBlobsReclaimedThroughRealPath)
         storage->runOneGcRoundForTest();
 
     const DB::Cas::FsckReport after = DB::Cas::runFsck(*storage->store(), /*detail=*/false);
-    EXPECT_EQ(after.dangling, 0u) << "displacement must never lose a reachable object (manifestB stays live)";
+    EXPECT_EQ(after.dangling(), 0u) << "displacement must never lose a reachable object (manifestB stays live)";
     EXPECT_GT(after.reachable, 0u) << "the live ref points at manifestB; manifestB's closure is reachable";
     /// The REAL path: `runOneGcRoundForTest` drives the production scheduler, so the displaced closure
     /// is not merely recognized as unreachable but actually reclaimed -- recognition alone would leave
     /// every displacement leaking one part's unique blobs forever.
-    EXPECT_EQ(after.unreachable, 0u)
+    EXPECT_EQ((after.blobs_unreferenced + after.manifests_unreferenced), 0u)
         << "manifestA's unique blobs (data-A / mark-A) must be RECLAIMED once the displacement folds, "
-        << "not just recognized as unreachable; unreachable=" << after.unreachable;
+        << "not just recognized as unreachable; unreachable=" << (after.blobs_unreferenced + after.manifests_unreferenced);
 }
 
 /// ==== The DataPartsExchange facade (manifest relink, part_manifest_v2) ====
@@ -1938,8 +1938,8 @@ TEST(CASWiringExchange, AdoptFailsClosedAndFallsBackOnCondemnedBlob)
     /// reachable-but-absent scan (the backstop — INV-NO-DANGLE-via-fsck).
     EXPECT_TRUE(storage->store()->resolveRef(storage->liveNamespace("a22a22a2-2222-4222-8222-222222222222"), "tmp-fetch_all_1_1_0").has_value());
     const DB::Cas::FsckReport rep = DB::Cas::runFsck(*storage->store(), /*detail=*/true);
-    EXPECT_GE(rep.dangling, 1u) << "§4 D4 backstop: the deleted pool blob must surface as an fsck dangling "
-                                   "finding (dangling=" << rep.dangling << ")";
+    EXPECT_GE(rep.dangling(), 1u) << "§4 D4 backstop: the deleted pool blob must surface as an fsck dangling "
+                                   "finding (dangling=" << rep.dangling() << ")";
 }
 
 /// All-tree task 7/9: relink self-containment. Task 6 routes uuid.txt/metadata_version.txt through

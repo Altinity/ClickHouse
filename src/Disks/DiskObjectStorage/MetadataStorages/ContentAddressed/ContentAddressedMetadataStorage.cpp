@@ -29,6 +29,7 @@
 #include <Common/ProfileEvents.h>
 #include <Common/logger_useful.h>
 #include <Common/setThreadName.h>
+#include <Common/Stopwatch.h>
 #include <Poco/String.h>
 #include <Poco/Util/AbstractConfiguration.h>
 #include <base/sleep.h>
@@ -1216,7 +1217,7 @@ void ContentAddressedMetadataStorage::gcStart()
     snapshot->start();
 }
 
-Cas::FsckReport ContentAddressedMetadataStorage::runFsckNow(bool detail) const
+Cas::FsckReport ContentAddressedMetadataStorage::runFsckNow(bool detail, const std::function<void()> & check_interrupted) const
 {
     /// Outermost lock (see its own doc comment): held for the WHOLE scan, so a concurrent lifecycle-control
     /// verb (FORGET / GC STOP / GC START) cannot race the disk out from under an in-flight FSCK.
@@ -1228,7 +1229,27 @@ Cas::FsckReport ContentAddressedMetadataStorage::runFsckNow(bool detail) const
     /// revalidated against a fresh authoritative read (`CasFsck`'s Dangling / missing-manifest rechecks),
     /// so concurrent writers never yield a phantom finding.
     checkOpAdmitted(CasOpClass::Admin);
-    return Cas::runFsck(*store(), detail);
+    const Cas::PoolPtr pool = store();
+    Cas::ToolDeadline deadline;
+    if (check_interrupted)
+        deadline = deadline.withInterrupt(check_interrupted);
+    /// A scan can run for a long time; a log line every 30 s shows that it is alive and where it is.
+    Stopwatch scan_watch;
+    const LoggerPtr scan_log = getLogger("ContentAddressedMetadataStorage");
+    Cas::FsckReport report = Cas::runFsck(
+        *pool,
+        detail,
+        Cas::makeRateLimitedFsckProgress(
+            30.0,
+            [&scan_watch] { return scan_watch.elapsedSeconds(); },
+            [scan_log](const String & line) { LOG_INFO(scan_log, "{}", line); }),
+        deadline);
+    /// A check swallowed by a catch that records a finding fires again here, so a stopped scan returns no report.
+    if (check_interrupted)
+        deadline.check("finishing");
+    /// The rate limit may drop the last progress line, so the end of the scan is logged on its own.
+    LOG_INFO(scan_log, "cas-fsck: scan finished in {:.1f} s", scan_watch.elapsedSeconds());
+    return report;
 }
 
 ContentAddressedMetadataStorage::PoolAccessSnapshot ContentAddressedMetadataStorage::poolAccess() const

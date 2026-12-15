@@ -1,6 +1,5 @@
 #include <gtest/gtest.h>
 
-#include <algorithm>
 #include <atomic>
 #include <expected>
 #include <stdexcept>
@@ -667,21 +666,10 @@ TEST(CASGCRebuild, BatchedRebuildProtectsAllRefs)
 }
 
 /// A manifest no ref log names is not counted by the rebuild, even while a live build holds the build watermark below
-/// it: `cas-fsck` then classifies the manifest `Unreachable` and counts its blob in `unaccounted`. Once a
+/// it: `cas-fsck` then counts the manifest in `manifests_unreferenced` and its blob in `blobs_unaccounted`. Once a
 /// remount retires its epoch and a round folds a record of the new epoch, the orphan manifest sweep retires the
 /// manifest's edges and deletes it; the retirement touches its blob, which no other part names, so the blob is
 /// condemned and deleted.
-namespace
-{
-
-size_t unreachableObjects(const FsckReport & report)
-{
-    return static_cast<size_t>(std::count_if(report.objects.begin(), report.objects.end(),
-        [](const FsckObject & object) { return object.cls == FsckClass::Unreachable; }));
-}
-
-}
-
 TEST(CASGCRebuild, ManifestNoRefLogNamesIsNotCountedAndIsLeftToTheOrphanSweep)
 {
     auto backend = std::make_shared<InMemoryBackend>();
@@ -718,7 +706,7 @@ TEST(CASGCRebuild, ManifestNoRefLogNamesIsNotCountedAndIsLeftToTheOrphanSweep)
     EXPECT_TRUE(headObj(*backend, layout.blobKey(unowned_blob)).has_value());
     {
         const FsckReport fsck = runFsck(*store, /*detail*/ true);
-        EXPECT_EQ(unreachableObjects(fsck), 1u) << formatFsckSummary(fsck);
+        EXPECT_EQ(fsck.manifests_unreferenced, 1u) << formatFsckSummary(fsck);
         EXPECT_EQ(fsck.unaccounted, 1u) << formatFsckSummary(fsck);
     }
 
@@ -759,7 +747,7 @@ TEST(CASGCRebuild, ManifestNoRefLogNamesIsNotCountedAndIsLeftToTheOrphanSweep)
     EXPECT_FALSE(headObj(*backend, layout.blobKey(unowned_blob)).has_value())
         << "the blob only the swept manifest named must be reclaimed";
     const FsckReport fsck = runFsck(*store, /*detail*/ true);
-    EXPECT_EQ(unreachableObjects(fsck), 0u) << formatFsckSummary(fsck);
+    EXPECT_EQ(fsck.manifests_unreferenced, 0u) << formatFsckSummary(fsck);
     EXPECT_EQ(fsck.unaccounted, 0u) << formatFsckSummary(fsck);
 }
 

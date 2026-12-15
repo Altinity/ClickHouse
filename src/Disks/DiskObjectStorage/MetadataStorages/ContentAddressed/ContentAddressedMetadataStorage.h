@@ -253,7 +253,10 @@ public:
     /// authoritative read before being reported, so a legitimate concurrent republish/drop + GC delete
     /// never surfaces as a phantom. Held under `lifecycle_mutex` for the whole scan so a concurrent
     /// lifecycle-control verb (FORGET / GC STOP / GC START) cannot race it.
-    Cas::FsckReport runFsckNow(bool detail) const;
+    ///
+    /// `check_interrupted` runs before every request of the scan; the exception it throws (`QUERY_WAS_CANCELLED` or
+    /// `TIMEOUT_EXCEEDED`) ends the scan.
+    Cas::FsckReport runFsckNow(bool detail, const std::function<void()> & check_interrupted = {}) const;
 
     /// Returns per-disk GC health. Returns nullopt when this
     /// disk has no scheduler because GC is disabled, the disk is read-only, or startup has not run.

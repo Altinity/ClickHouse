@@ -138,7 +138,7 @@ def test_ref_snaplog_lifecycle_reclaims_and_fsck_clean():
 
     # Read-only fsck agrees while data is present: no authoritative ref names a missing object.
     live_fsck = _disks(node, "cas-fsck")
-    assert "dangling=0" in live_fsck, live_fsck
+    assert "blobs_missing=0 manifests_missing_or_mismatched=0" in live_fsck, live_fsck
 
     # (3) Rename one table: data must survive (its ref namespace and its logs/snapshots are unaffected).
     node.query("RENAME TABLE ref_t1 TO ref_t1_renamed")
@@ -202,7 +202,7 @@ def test_ref_snaplog_lifecycle_reclaims_and_fsck_clean():
 
     # (6) Read-only consumers on the DRAINED pool.
     final_fsck = _disks(node, "cas-fsck")
-    assert "dangling=0" in final_fsck, final_fsck
+    assert "blobs_missing=0 manifests_missing_or_mismatched=0" in final_fsck, final_fsck
 
     #     `cas-gc-dryrun` on a fully drained pool has nothing left to preview.
     dryrun = _disks(node, "cas-gc-dryrun")

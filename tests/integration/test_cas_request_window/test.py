@@ -1665,8 +1665,13 @@ def fsck(instance, disk):
         ["bash", "-c", "clickhouse client --format TSVWithNames --query {}".format(shlex.quote("SYSTEM CAS FSCK '{}'".format(disk)))]
     ).splitlines()
     summary = dict(zip(out[0].split("\t"), out[1].split("\t")))
-    assert "dangling" in summary, out
+    assert "blobs_missing" in summary, out
     return summary
+
+
+def missing_objects(summary):
+    """Blobs and manifest bodies a committed ref names and the pool does not hold."""
+    return int(summary["blobs_missing"]) + int(summary["manifests_missing_or_mismatched"])
 
 
 def table_namespace(instance, name):
@@ -1692,7 +1697,7 @@ def assert_namespace_holds_only_parts(instance, name, staging, namespace):
     for sub in ("detached", "moving"):
         assert list_disk_dir(instance, disk, namespace + sub) == [], sub
     assert instance.query("SELECT count() FROM system.detached_parts WHERE database = 'default' AND table = '{}'".format(name)).strip() == "0"
-    assert fsck(instance, disk)["dangling"] == "0"
+    assert missing_objects(fsck(instance, disk)) == 0
 
 
 def merges_of(instance, name):
@@ -2131,7 +2136,7 @@ def assert_cas_namespace(instance, staging, namespace, parts):
     assert listed == sorted(parts), ("the table namespace lists other entries than the parts", listed, entries)
     for sub in ("detached", "moving"):
         assert list_disk_dir(instance, disk, namespace + sub) == [], sub
-    assert fsck(instance, disk)["dangling"] == "0"
+    assert missing_objects(fsck(instance, disk)) == 0
 
 
 def start_paced_fetch(source, receiver, name, staging, size=CUT_BODY, rate_bytes_per_s=DEFAULT_RATE_BYTES_PER_S, min_left_s=5):
@@ -2255,7 +2260,7 @@ def test_drop_table_cuts_the_fetch_upload(node_cut, node_src, staging):
 def assert_dropped_and_clean(instance, name, staging, namespace):
     """The table is gone, the pool has no dangling blob and the table's namespace on it is absent or empty."""
     assert instance.query("SELECT count() FROM system.tables WHERE database = 'default' AND name = '{}'".format(name)).strip() == "0"
-    assert fsck(instance, CUT_DISK[staging])["dangling"] == "0"
+    assert missing_objects(fsck(instance, CUT_DISK[staging])) == 0
     entries = list_disk_dir_or_absent(instance, CUT_DISK[staging], namespace)
     record_measurement("drop_" + name + "_namespace_after", entries=entries)
     assert entries in (None, []), "the dropped table's namespace still lists {}".format(entries)

@@ -61,7 +61,7 @@ check_fsck()
 
     ${CLICKHOUSE_CLIENT} --query "SYSTEM CAS FSCK '${disk_name}'" --format TSVWithNames \
         | awk -F'\t' -v name="${output_name}" 'NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
-            { print name "_fsck_unreachable", $col["unreachable"]; print name "_fsck_dangling", $col["dangling"] }'
+            { print name "_fsck_unreachable", $col["blobs_unreferenced"]; print name "_fsck_dangling", $col["blobs_missing"] + $col["manifests_missing_or_mismatched"] }'
 }
 
 check_table()

@@ -4539,7 +4539,7 @@ TEST(CASGcIntents, WriterAdoptingAfterASpareDeleteKeepsItsBody)
         EXPECT_EQ(pool.bodyMeta(b)->etag.canonical(), adopted) << "round " << i;
     }
     const FsckReport live = runFsck(*pool.store, /*detail=*/true);
-    EXPECT_EQ(live.dangling, 0u) << formatFsckSummary(live);
+    EXPECT_EQ(live.dangling(), 0u) << formatFsckSummary(live);
     EXPECT_TRUE(live.clean()) << formatFsckSummary(live);
 
     pool.store->dropRef(pool.ns, part);
@@ -4548,7 +4548,7 @@ TEST(CASGcIntents, WriterAdoptingAfterASpareDeleteKeepsItsBody)
         pool.round();
     EXPECT_FALSE(pool.bodyMeta(b).has_value()) << "positive control: the body was reclaimed after the reference was dropped";
     const FsckReport dropped = runFsck(*pool.store, /*detail=*/true);
-    EXPECT_EQ(dropped.dangling, 0u) << formatFsckSummary(dropped);
+    EXPECT_EQ(dropped.dangling(), 0u) << formatFsckSummary(dropped);
     EXPECT_TRUE(dropped.clean()) << formatFsckSummary(dropped);
 }
 
@@ -4604,7 +4604,7 @@ void expectBodyKept(CountingBackend & backend, Pool & store, const String & body
     EXPECT_TRUE((*op).read(body_key, Retry::standard()).has_value())
         << "the round deleted the body that a committed part names; deleted=" << round.deleted;
     const FsckReport report = runFsck(store, /*detail=*/true);
-    EXPECT_EQ(report.dangling, 0u) << formatFsckSummary(report);
+    EXPECT_EQ(report.dangling(), 0u) << formatFsckSummary(report);
 }
 
 /// A carried row is the `pending` row of `token`, unchanged; a positive cut drops the row.
@@ -4986,7 +4986,7 @@ TEST(CASGcIntentsRelay, DestinationPartKeepsTheBodyUntilItIsDropped)
         runGateRound(pool.store, *pool.gc);
     EXPECT_FALSE(pool.bodyStored()) << "the body was not reclaimed after the destination part was dropped";
     const FsckReport report = runFsck(*pool.store, /*detail=*/true);
-    EXPECT_EQ(report.dangling, 0u) << formatFsckSummary(report);
+    EXPECT_EQ(report.dangling(), 0u) << formatFsckSummary(report);
 }
 
 /// The cross-namespace case for a blob of a non-zero shard of four.
@@ -5233,7 +5233,7 @@ TEST_P(CASInterleavePlanningGap, ACopyBetweenTwoLivesProbesKeepsEveryNamedBody)
         EXPECT_EQ(bodyDeletes(), 0u) << where << ": a body DELETE was sent while a part named the blob";
         EXPECT_TRUE(pool.bodyStored()) << where << ": the body is gone while " << holders.size() << " part(s) name it";
         const FsckReport report = runFsck(*pool.store, /*detail=*/true);
-        EXPECT_EQ(report.dangling, 0u) << where << ": " << formatFsckSummary(report);
+        EXPECT_EQ(report.dangling(), 0u) << where << ": " << formatFsckSummary(report);
     };
 
     /// The lives whose next round reads their first key present: the source's part was written after the last fold.
@@ -5433,7 +5433,7 @@ TEST_P(CASInterleavePlanningGap, ACopyBetweenTwoLivesProbesKeepsEveryNamedBody)
     EXPECT_LE(*reclaimed_in, 4) << "the body was reclaimed only in round " << *reclaimed_in << " after the last drop";
     EXPECT_GE(bodyDeletes(), 1u) << "positive control: the reclaiming DELETE is in the journal";
     const FsckReport report = runFsck(*pool.store, /*detail=*/true);
-    EXPECT_EQ(report.dangling, 0u) << formatFsckSummary(report);
+    EXPECT_EQ(report.dangling(), 0u) << formatFsckSummary(report);
 }
 
 INSTANTIATE_TEST_SUITE_P(CASPlanningGap, CASInterleavePlanningGap, ::testing::ValuesIn(planningGapCells()), planningGapCellName);
@@ -5908,7 +5908,7 @@ TEST(CASGcIntents, PausedLeaderWhoseLogWasCleanedDeletesNoIntent)
     const FsckReport report = runFsck(*pool.store, /*detail=*/true);
     /// A deleted the body in its `standing` round, before W adopted it without a request, so W's entry is
     /// the one dangling reference. The intent must not turn up as a second finding.
-    EXPECT_EQ(report.dangling, 1u) << formatFsckSummary(report);
+    EXPECT_EQ(report.dangling(), 1u) << formatFsckSummary(report);
     for (const FsckObject & object : report.objects)
         if (object.cls == FsckClass::Dangling)
             EXPECT_EQ(object.key, pool.body_key);
@@ -6727,7 +6727,7 @@ TEST(CASSourceLiveness, RepublishRefRefusesASourceDroppedBeforeTheDestinationPre
     EXPECT_TRUE(store->livePrecommitsForTest(to).empty()) << "the refused republish left its precommit";
 
     const FsckReport report = runFsck(*store, /*detail=*/true);
-    EXPECT_EQ(report.dangling, 0u) << formatFsckSummary(report);
+    EXPECT_EQ(report.dangling(), 0u) << formatFsckSummary(report);
 }
 
 /// ---- What a round must walk: the intake requirements of the body-delete rule ----
@@ -7009,7 +7009,7 @@ TEST(CASGcIntents, ABucketLevelMissOnARefLogReadEndsTheRoundWithoutADelete)
         runGateRound(store, gc);
     EXPECT_TRUE(objectPresent(*backend, body_key)) << "the part in " << ns_new << " names the blob";
     const FsckReport report = runFsck(*store, /*detail=*/true);
-    EXPECT_EQ(report.dangling, 0u) << formatFsckSummary(report);
+    EXPECT_EQ(report.dangling(), 0u) << formatFsckSummary(report);
 }
 
 #endif
@@ -7231,7 +7231,7 @@ TEST(CASGcIntents, ASavedAbsenceIsUsedOnlyInItsOwnAttempt)
         runGateRound(pool.store, *pool.gc);
     EXPECT_TRUE(pool.bodyStored()) << "the part in " << ns << " names the blob";
     const FsckReport report = runFsck(*pool.store, /*detail=*/true);
-    EXPECT_EQ(report.dangling, 0u) << formatFsckSummary(report);
+    EXPECT_EQ(report.dangling(), 0u) << formatFsckSummary(report);
 
     const std::optional<NamespaceLifeId> life = [&]
     {
@@ -8245,7 +8245,7 @@ TEST(CASGcRoundPoint, LeaderDeposedAfterTheValidationDeletesOnlyBodiesNobodyName
     EXPECT_EQ(countOf(requests, JournalVerb::Remove, pool.bodyKey(rewritten)), 1u) << "A sent its delete for the rewritten blob";
     EXPECT_TRUE(objectPresent(*pool.backend, pool.bodyKey(rewritten))) << "A's delete removed the writer's new incarnation";
     const FsckReport report = runFsck(*pool.store, /*detail=*/true);
-    EXPECT_EQ(report.dangling, 0u) << formatFsckSummary(report);
+    EXPECT_EQ(report.dangling(), 0u) << formatFsckSummary(report);
 }
 
 /// Leader B takes the lease right after A's discovery and before A reads any manifest: B folds, adopts, deletes the
@@ -8297,7 +8297,7 @@ TEST(CASGcRoundPoint, ALeaderDeposedAfterDiscoverySendsNoDelete)
     EXPECT_EQ(after.snap_generation, b_state->snap_generation);
     EXPECT_EQ(after.snap_attempt, b_state->snap_attempt);
     const FsckReport report = runFsck(*pool.store, /*detail=*/true);
-    EXPECT_EQ(report.dangling, 0u) << formatFsckSummary(report);
+    EXPECT_EQ(report.dangling(), 0u) << formatFsckSummary(report);
 }
 
 /// A's body delete is issued and held in the store. A writer of the same content meets the intent and uploads a new
@@ -8360,7 +8360,7 @@ TEST(CASGcRoundPoint, LateBodyDeleteLeavesTheIncarnationAWriterUploaded)
         EXPECT_EQ(writer, BlobMaterializationAction::Published) << "the writer adopted an incarnation under deletion";
         EXPECT_TRUE(objectPresent(*pool.backend, pool.bodyKey(payload))) << "the late delete removed the writer's body";
         const FsckReport report = runFsck(*pool.store, /*detail=*/true);
-        EXPECT_EQ(report.dangling, 0u) << formatFsckSummary(report);
+        EXPECT_EQ(report.dangling(), 0u) << formatFsckSummary(report);
     }
 }
 
@@ -8435,7 +8435,7 @@ TEST(CASGcRoundPoint, NamespaceRemovedAndRecreatedBetweenTheReads)
         runGateRound(pool.store, *pool.gc);
     EXPECT_TRUE(pool.bodyStored()) << "the re-created part names a deleted body";
     FsckReport report = runFsck(*pool.store, /*detail=*/true);
-    EXPECT_EQ(report.dangling, 0u) << formatFsckSummary(report);
+    EXPECT_EQ(report.dangling(), 0u) << formatFsckSummary(report);
 
     pool.store->dropRef(RootNamespace{"test/r_table"}, "again");
     pool.store->renewWatermarkOnce();
@@ -8555,7 +8555,7 @@ TEST(CASGcRoundPoint, IntakeSliceCutByTheTimeBudgetReadsANamespaceOverTwoRounds)
     EXPECT_FALSE(row().has_value()) << "the copy's edge spares the blob";
     EXPECT_TRUE(objectPresent(*backend, body_key));
     const FsckReport report = runFsck(*store, /*detail=*/true);
-    EXPECT_EQ(report.dangling, 0u) << formatFsckSummary(report);
+    EXPECT_EQ(report.dangling(), 0u) << formatFsckSummary(report);
 }
 
 /// A state rebuild between the two rounds of a relay: the rebuilt baseline counts the middle copy, and the second hop
@@ -8581,7 +8581,7 @@ TEST(CASGcRoundPoint, RebuildBetweenTheTwoRoundsOfARelayKeepsTheBody)
     }
     EXPECT_TRUE(pool.bodyStored());
     const FsckReport report = runFsck(*pool.store, /*detail=*/true);
-    EXPECT_EQ(report.dangling, 0u) << formatFsckSummary(report);
+    EXPECT_EQ(report.dangling(), 0u) << formatFsckSummary(report);
 }
 
 namespace

@@ -209,9 +209,9 @@ TEST(CASPartWriteTxnRootDangle, PrematureReclaimCommitFailsClosed)
     /// THE BACKSTOP (INV-NO-DANGLE-via-fsck): fsck's reachable-but-absent scan reports refB's absent P as
     /// dangling — this is where the B171 guarantee lives under §4. Detection moved, it did not disappear.
     const FsckReport rep = runFsck(*s, /*detail=*/true);
-    EXPECT_GE(rep.dangling, 1u)
+    EXPECT_GE(rep.dangling(), 1u)
         << "§4 D4 backstop: refB committed over the deleted P; fsck must report it dangling (dangling="
-        << rep.dangling << ", reachable=" << rep.reachable << ")";
+        << rep.dangling() << ", reachable=" << rep.reachable << ")";
 }
 
 /// (The GC-reclaim test `CASPartWriteTxnRoot.AbandonedPrecommitReclaimed` -- which asserted GC AUTOMATICALLY

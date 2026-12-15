@@ -434,11 +434,11 @@ decommissioning a pool member is a migration/scale-down operation, not an incide
 
 ## Command output {#command-output}
 
-Columns of `SYSTEM CAS GC RUN`, `GC REBUILD` and `DROP POOL MEMBER`, and keys of the offline tools `cas-drop-member`, `cas-gc-dryrun` and `cas-migrate-pool`. This section is the one place that lists them. `cas-inspect` prints the field names of the wire format and is not listed.
+Columns of `SYSTEM CAS GC RUN`, `GC REBUILD`, `FSCK` and `DROP POOL MEMBER`, and keys of the offline tools `cas-fsck`, `cas-drop-member`, `cas-gc-dryrun` and `cas-migrate-pool`. This section is the one place that lists them. `cas-inspect` prints the field names of the wire format and is not listed.
 
 Rules that hold for all of them:
 
-- A SQL row starts with `disk_name`. `status` is the verdict. `GC RUN` uses the `status` values of `system.cas_gc_log`; `GC REBUILD` returns `Queued`; `DROP POOL MEMBER` returns `Ok` or `RetirementUnverified`. The shard lines of `cas-gc-dryrun` and the line of `cas-migrate-pool` carry `status` and a `reason_code` that is `None` when there is nothing to add.
+- A SQL row starts with `disk_name`. `status` is the verdict. For `FSCK`, `status` (`Ok` or `Failed`), `first_failure_reason` and `is_partial` follow `disk_name`. `GC RUN` uses the `status` values of `system.cas_gc_log`; `GC REBUILD` returns `Queued`; `DROP POOL MEMBER` returns `Ok` or `RetirementUnverified`. The shard lines of `cas-gc-dryrun` and the line of `cas-migrate-pool` carry `status` and a `reason_code` that is `None` when there is nothing to add.
 - A name is the name of the same fact in `system.cas_gc_log` and `system.cas_log` where one exists.
 - Counts are `UInt64`. A flag is a `UInt8` that starts with `is_`. A byte count ends in `_bytes` and says `stored` (bytes as stored, envelope included) or `payload`. A duration ends in `_microseconds`.
 - Zero counts and false flags are valid measured values. NULL means no value is available for this row, including unmeasured, unknown, or inapplicable values. Non-nullable coordinates may use documented zero or empty sentinels. Partial-scan counts may be lower bounds.
@@ -483,6 +483,63 @@ One row. The command queues the rebuild and returns without waiting: the GC sche
 | `gc_id` | `String` | GC identity of this server's scheduler, which runs the round. |
 | `status` | `LowCardinality(String)` | `Queued`: the request is accepted, not done. |
 | `is_forced` | `UInt8` | `1` when the command ran with `FORCE`. |
+
+### `SYSTEM CAS FSCK` and `cas-fsck` {#output-fsck}
+
+One row, or one summary line. The SQL row never throws on a finding. `cas-fsck` throws on a hard finding, except stale references. A SQL scan runs without `--detail`, `--verify-intents` and slot reads, so the keys marked `Tool line only.` are not in the row.
+
+Hard findings: `blobs_missing`, `manifests_missing_or_mismatched`, `namespaces_chain_broken`, `gc_runs_corrupted`, `keys_unparsable`, `intents_malformed`, `checks_failed`, `blobs_pending_without_intent` and `blobs_with_stale_references`. `status` is `Failed` when one is nonzero or the scan is partial. `first_failure_reason` names the first nonzero one in the order of that list.
+
+All counters are lower bounds on a partial scan. Counters come from different moments of the scan, so under writes they are not one snapshot.
+
+A count is `NULL` where the scan did not run the phase that measures it. A scan scoped with `--namespace` lists neither `blobs/` nor the namespace tree nor the intents, so their counts are `NULL`. A scan stopped by its deadline leaves the phases it did not reach `NULL`; a phase it started keeps its lower bound. A nonzero hard finding is shown even from a phase that did not finish.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `disk_name` | `String` | SQL result only. Disk the scan ran on. |
+| `status` | `Enum8` | `Ok` when no hard finding is nonzero and the scan is complete, else `Failed`. |
+| `first_failure_reason` | `LowCardinality(String)` | Empty on `Ok`. Else the first hard finding in the order of the list above: `BlobMissing`, `ManifestMissingOrMismatched`, `ChainBroken`, `GCRunCorrupted`, `KeyUnparsable`, `IntentMalformed`, `CheckFailed`, `PendingWithoutIntent` or `StaleReferences`. A partial scan with no finding is `ScanPartial`. Several findings can apply at once; the counts show all of them. |
+| `is_partial` | `UInt8` | `1` when the scan did not cover the pool: it hit its deadline under `--partial`, or `namespaces_unchecked` is nonzero. |
+| `blobs_missing` | `Nullable(UInt64)` | Hard finding. Blobs a live ref names that the pool does not hold, after a recheck by `HEAD`. |
+| `manifests_missing_or_mismatched` | `Nullable(UInt64)` | Hard finding. Committed refs whose manifest body is absent or is not that ref's own. |
+| `namespaces_chain_broken` | `Nullable(UInt64)` | Hard finding. Namespaces whose ref-log chain has a proven hole. |
+| `gc_runs_corrupted` | `Nullable(UInt64)` | Hard finding. GC source-edge runs and fold seals a GC round refuses as corrupt. |
+| `keys_unparsable` | `UInt64` | Hard finding. Keys no `Layout` parser accepts, keys under `blobs/` included, plus ambiguous catalog lives. |
+| `intents_malformed` | `Nullable(UInt64)` | Hard finding. Keys under `blob-intents/` that are no intent key; with `--verify-intents` also intents whose bytes are not the intent record. |
+| `checks_failed` | `UInt64` | Hard finding. Reads of an intent or its body that failed, and GC snapshots the scan could not read. |
+| `blobs_pending_without_intent` | `Nullable(UInt64)` | Hard finding. Condemned `pending` rows whose intent is absent while the body is present: GC would delete a body no writer is warned about. |
+| `blobs_with_stale_references` | `Nullable(UInt64)` | Hard finding. Blobs whose every remaining source edge names a manifest that no longer exists, so no round can reclaim them. `NULL` where the cross-check did not finish: it needs `--detail` over the whole pool, a GC snapshot read in full, every manifest body decoded, and a conclusive second snapshot read. |
+| `blobs_with_stale_references_superseded` | `Nullable(UInt64)` | Tool line only. Candidates for `blobs_with_stale_references` that a later read of the GC snapshot no longer shows. Not a finding. `NULL` where the cross-check did not finish. |
+| `namespaces_unchecked` | `Nullable(UInt64)` | Namespaces the walk could prove neither way. Not a finding, but the scan is partial: `status` is `Failed` and `first_failure_reason` is `ScanPartial` unless a hard finding comes first. Rerun and treat a repeat as a finding. |
+| `ref_records_walked` | `Nullable(UInt64)` | Ref-log records the walk read and proved. |
+| `intents_listed` | `Nullable(UInt64)` | Keys under `blob-intents/` that parse. |
+| `intents_stored_bytes` | `Nullable(UInt64)` | Stored bytes of every listed deletion intent. |
+| `intents_current` | `Nullable(UInt64)` | Tool line only. With `--verify-intents`: intents whose blob body is the incarnation they name. |
+| `intents_replaced` | `Nullable(UInt64)` | Tool line only. With `--verify-intents`: intents whose blob body is another incarnation. |
+| `intents_body_gone` | `Nullable(UInt64)` | Tool line only. With `--verify-intents`: intents with no blob body. The normal state of a deleted blob. |
+| `is_intents_verified` | `UInt8` | Tool line only. `1` when the scan ran `--verify-intents`. |
+| `blobs_listed_stored_bytes` | `Nullable(UInt64)` | Stored bytes of the blob bodies the scan found, by listing or by `HEAD`. Includes unreferenced bodies. |
+| `blobs_reachable` | `Nullable(UInt64)` | Distinct blobs a live ref names and the pool holds. |
+| `blobs_reachable_stored_bytes` | `Nullable(UInt64)` | Stored bytes of the reachable blobs that exist, each once however many refs name it. A missing blob adds nothing. |
+| `blobs_referenced` | `Nullable(UInt64)` | Distinct blobs the refs name, a missing one included. |
+| `blob_references` | `Nullable(UInt64)` | Blob entries over every manifest read, one per reference. |
+| `blob_references_payload_bytes` | `Nullable(UInt64)` | Payload bytes of the referenced blobs, summed once per reference. |
+| `blobs_unreferenced` | `Nullable(UInt64)` | Present blobs no ref names. A total that overlaps `blobs_unreferenced_scheduled_for_deletion`, `blobs_awaiting_fold` and `blobs_unaccounted`. `NULL` in a scoped scan and while `namespaces_unchecked` is nonzero: the blobs of an unchecked namespace would count here. |
+| `blobs_unreferenced_scheduled_for_deletion` | `Nullable(UInt64)` | Unreferenced blobs with a condemned row that is a candidate or has a read-confirmed intent. Moving through the normal delete rounds. |
+| `blobs_pending_intent_absent` | `Nullable(UInt64)` | Tool line only. `pending` rows whose intent is absent and whose body is gone or replaced. Not a finding. |
+| `blobs_pending_token_rejected` | `Nullable(UInt64)` | Tool line only. `pending` rows whose token has no canonical identity, so no intent key exists. Not a finding. |
+| `blobs_standing_present` | `Nullable(UInt64)` | Tool line only. `standing` rows whose body is back under the row's token. Not a finding. |
+| `blobs_awaiting_fold` | `Nullable(UInt64)` | Unreferenced blobs whose drop the GC snapshot has not folded yet, or that no GC round has seen. |
+| `blobs_unaccounted` | `Nullable(UInt64)` | Blobs outside the GC view. |
+| `manifests_unreferenced` | `Nullable(UInt64)` | Manifest bodies no committed ref owns: debris of builds that never committed, reclaimable or still in flight. `NULL` while `namespaces_unchecked` is nonzero. |
+| `legacy_markers` | `Nullable(UInt64)` | `.meta` markers of the old marker protocol found under `blobs/`. Debris; nothing reads them. |
+| `legacy_markers_deleted` | `Nullable(UInt64)` | Tool line only. Markers `--fix legacy-markers` deleted. `NULL` without the fix. |
+| `legacy_markers_changed` | `Nullable(UInt64)` | Tool line only. Markers replaced between the fix's `HEAD` and its delete, and left. |
+| `namespace_objects_pending_cleanup` | `Nullable(UInt64)` | Objects of namespaces whose catalog row is gone and that the namespace janitor has not deleted yet. Not a finding. |
+| `namespace_objects_pending_cleanup_stored_bytes` | `Nullable(UInt64)` | Stored bytes of those objects. |
+| `namespace_lives_pending_cleanup` | `Nullable(UInt64)` | Distinct namespace lives behind `namespace_objects_pending_cleanup`. |
+| `namespaces_creating_stalled` | `UInt64` | Tool line only. `Creating` catalog rows whose creator's slot is terminal; the next GC round cancels them. |
+| `namespaces_creating_unproven` | `UInt64` | Tool line only. The other `Creating` rows; GC does not cancel them. |
 
 ### `SYSTEM CAS DROP POOL MEMBER` and `cas-drop-member` {#output-drop-pool-member}
 

@@ -5,6 +5,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcScheduler.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Tools/CasDecommission.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Tools/CasFsck.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Tools/CasMigratePool.h>
 #include <Interpreters/ContentAddressedCommandResult.h>
 #include <DataTypes/DataTypeEnum.h>
@@ -20,7 +21,7 @@
 #include <string>
 #include <vector>
 
-/// The SQL results of `SYSTEM CAS GC RUN`, `GC REBUILD` and `DROP POOL MEMBER`: column names, order and types,
+/// The SQL results of `SYSTEM CAS GC RUN`, `GC REBUILD`, `FSCK` and `DROP POOL MEMBER`: column names, order and types,
 /// the verdict columns, and the lines the offline tools print from the same field tables.
 
 using namespace DB;
@@ -303,6 +304,278 @@ TEST(CASCommandOutput, OfflineDropMemberLineRendersVerdictWordsAndOneLinePerWarn
 namespace
 {
 
+const std::vector<String> kFsckSqlColumns{
+    "disk_name String",
+    "status Enum8('Ok' = 1, 'Failed' = 5)",
+    "first_failure_reason LowCardinality(String)",
+    "is_partial UInt8",
+    "blobs_missing Nullable(UInt64)",
+    "manifests_missing_or_mismatched Nullable(UInt64)",
+    "namespaces_chain_broken Nullable(UInt64)",
+    "gc_runs_corrupted Nullable(UInt64)",
+    "keys_unparsable UInt64",
+    "intents_malformed Nullable(UInt64)",
+    "checks_failed UInt64",
+    "blobs_pending_without_intent Nullable(UInt64)",
+    "blobs_with_stale_references Nullable(UInt64)",
+    "namespaces_unchecked Nullable(UInt64)",
+    "ref_records_walked Nullable(UInt64)",
+    "intents_listed Nullable(UInt64)",
+    "intents_stored_bytes Nullable(UInt64)",
+    "blobs_listed_stored_bytes Nullable(UInt64)",
+    "blobs_reachable Nullable(UInt64)",
+    "blobs_reachable_stored_bytes Nullable(UInt64)",
+    "blobs_referenced Nullable(UInt64)",
+    "blob_references Nullable(UInt64)",
+    "blob_references_payload_bytes Nullable(UInt64)",
+    "blobs_unreferenced Nullable(UInt64)",
+    "blobs_unreferenced_scheduled_for_deletion Nullable(UInt64)",
+    "blobs_awaiting_fold Nullable(UInt64)",
+    "blobs_unaccounted Nullable(UInt64)",
+    "manifests_unreferenced Nullable(UInt64)",
+    "legacy_markers Nullable(UInt64)",
+    "namespace_objects_pending_cleanup Nullable(UInt64)",
+    "namespace_objects_pending_cleanup_stored_bytes Nullable(UInt64)",
+    "namespace_lives_pending_cleanup Nullable(UInt64)",
+};
+
+/// The summary line lists every field of the table, the SQL columns among them in the same order.
+const std::vector<String> kFsckSummaryKeys{
+    "status", "first_failure_reason", "is_partial", "blobs_missing", "manifests_missing_or_mismatched",
+    "namespaces_chain_broken", "gc_runs_corrupted", "keys_unparsable", "intents_malformed", "checks_failed",
+    "blobs_pending_without_intent", "blobs_with_stale_references", "blobs_with_stale_references_superseded",
+    "namespaces_unchecked", "ref_records_walked", "intents_listed", "intents_stored_bytes", "intents_current",
+    "intents_replaced", "intents_body_gone", "is_intents_verified", "blobs_listed_stored_bytes", "blobs_reachable",
+    "blobs_reachable_stored_bytes", "blobs_referenced", "blob_references", "blob_references_payload_bytes",
+    "blobs_unreferenced", "blobs_unreferenced_scheduled_for_deletion", "blobs_pending_intent_absent",
+    "blobs_pending_token_rejected", "blobs_standing_present", "blobs_awaiting_fold", "blobs_unaccounted",
+    "manifests_unreferenced", "legacy_markers", "legacy_markers_deleted", "legacy_markers_changed",
+    "namespace_objects_pending_cleanup", "namespace_objects_pending_cleanup_stored_bytes",
+    "namespace_lives_pending_cleanup", "namespaces_creating_stalled", "namespaces_creating_unproven",
+};
+
+String statusOf(const std::map<String, Field> & row)
+{
+    const Int64 number = row.at("status").safeGet<Int64>();
+    for (const ReportEnumLabel & label : reportEnumLabels<FsckStatus>())
+        if (label.number == number)
+            return String(label.label);
+    return "?";
+}
+
+String reasonOf(const std::map<String, Field> & row)
+{
+    return row.at("first_failure_reason").safeGet<String>();
+}
+
+std::map<String, Field> fsckRow(const FsckReport & report)
+{
+    return rowOf<FsckReport>(fsckSqlFields(), report);
+}
+
+/// A report of a scan that reached every phase.
+FsckReport coveredReport()
+{
+    FsckReport report;
+    report.coverage = FsckCoverage{.namespaces_listed = true, .refs_walked = true, .reachable_checked = true, .blobs_listed = true,
+        .gc_snapshot_read = true, .unreferenced_classified = true, .intents_listed = true, .manifests_listed = true,
+        .legacy_markers_fixed = true};
+    report.stale_edge_measured = true;
+    report.intents_verified = true;
+    return report;
+}
+
+}
+
+TEST(CASFsckOutput, SqlColumnsAreGolden)
+{
+    EXPECT_EQ(columnList<FsckReport>(fsckSqlFields()), kFsckSqlColumns);
+}
+
+TEST(CASFsckOutput, FailureReasonsAreGolden)
+{
+    const std::vector<String> expected{"None", "BlobMissing", "ManifestMissingOrMismatched", "ChainBroken", "GCRunCorrupted",
+        "KeyUnparsable", "IntentMalformed", "CheckFailed", "PendingWithoutIntent", "StaleReferences", "ScanPartial"};
+    std::vector<String> actual;
+    for (const ReportEnumLabel & label : reportEnumLabels<FsckReason>())
+        actual.emplace_back(label.label);
+    EXPECT_EQ(actual, expected);
+}
+
+TEST(CASFsckOutput, CleanPoolIsOkWithNoReason)
+{
+    const auto row = fsckRow(FsckReport{});
+    EXPECT_EQ(statusOf(row), "Ok");
+    EXPECT_EQ(reasonOf(row), "") << "empty on success";
+    EXPECT_EQ(row.at("is_partial").safeGet<UInt64>(), 0u);
+}
+
+/// Each hard finding alone fails the report under its own reason; the table below is the contract, the loop only
+/// makes sure no finding of `kFsckHardFindings` is missing from it.
+TEST(CASFsckOutput, EachHardFindingAloneFailsWithItsOwnReason)
+{
+    const std::map<String, String> reason_of{
+        {"blobs_missing", "BlobMissing"},
+        {"manifests_missing_or_mismatched", "ManifestMissingOrMismatched"},
+        {"namespaces_chain_broken", "ChainBroken"},
+        {"gc_runs_corrupted", "GCRunCorrupted"},
+        {"keys_unparsable", "KeyUnparsable"},
+        {"intents_malformed", "IntentMalformed"},
+        {"checks_failed", "CheckFailed"},
+        {"blobs_pending_without_intent", "PendingWithoutIntent"},
+        {"blobs_with_stale_references", "StaleReferences"},
+    };
+    EXPECT_EQ(reason_of.size(), kFsckHardFindings.size());
+    for (const FsckHardFinding & finding : kFsckHardFindings)
+    {
+        SCOPED_TRACE(finding.name);
+        ASSERT_TRUE(reason_of.contains(String(finding.name)));
+        FsckReport report = coveredReport();
+        report.*(finding.value) = 3;
+        EXPECT_FALSE(report.clean());
+        const auto row = fsckRow(report);
+        EXPECT_EQ(statusOf(row), "Failed");
+        EXPECT_EQ(reasonOf(row), reason_of.at(String(finding.name)));
+        EXPECT_EQ(row.at(String(finding.name)).safeGet<UInt64>(), 3u) << "the finding's own column carries its count";
+    }
+}
+
+/// The offline tool throws on the first of these in this order, so the SQL reason is the same one.
+TEST(CASFsckOutput, TwoFindingsAtOnceReportTheFirstInTheFixedOrderAndKeepEveryCounter)
+{
+    FsckReport report = coveredReport();
+    report.reachable = 11;
+    report.pending_without_intent = 2;
+    report.chain_broken = 4;
+    report.intent_unread = 5;
+    const auto row = fsckRow(report);
+    EXPECT_EQ(statusOf(row), "Failed");
+    EXPECT_EQ(reasonOf(row), "ChainBroken");
+    EXPECT_EQ(row.at("namespaces_chain_broken").safeGet<UInt64>(), 4u);
+    EXPECT_EQ(row.at("checks_failed").safeGet<UInt64>(), 5u);
+    EXPECT_EQ(row.at("blobs_pending_without_intent").safeGet<UInt64>(), 2u);
+    EXPECT_EQ(row.at("blobs_reachable").safeGet<UInt64>(), 11u);
+
+    FsckReport later;
+    later.corrupted_runs = 1;
+    later.lifeless_keys = 1;
+    later.intent_malformed = 1;
+    EXPECT_EQ(reasonOf(fsckRow(later)), "GCRunCorrupted") << "corrupted_runs precedes lifeless_keys, which precedes the intents";
+    later.chain_broken = 1;
+    EXPECT_EQ(reasonOf(fsckRow(later)), "ChainBroken");
+    later.manifests_missing = 1;
+    EXPECT_EQ(reasonOf(fsckRow(later)), "ManifestMissingOrMismatched");
+    later.blobs_missing = 1;
+    EXPECT_EQ(reasonOf(fsckRow(later)), "BlobMissing");
+}
+
+TEST(CASFsckOutput, PartialScanFailsAfterEveryFindingAndSetsTheFlag)
+{
+    FsckReport report;
+    report.partial = true;
+    EXPECT_FALSE(report.clean());
+    auto row = fsckRow(report);
+    EXPECT_EQ(statusOf(row), "Failed");
+    EXPECT_EQ(reasonOf(row), "ScanPartial");
+    EXPECT_EQ(row.at("is_partial").safeGet<UInt64>(), 1u);
+
+    report.intent_malformed = 1;
+    row = fsckRow(report);
+    EXPECT_EQ(reasonOf(row), "IntentMalformed") << "a finding already throws in the offline tool before the partial verdict";
+    EXPECT_EQ(row.at("is_partial").safeGet<UInt64>(), 1u);
+}
+
+/// A namespace the walk could not prove either way is a scan that did not cover the pool: partial and not clean.
+TEST(CASFsckOutput, UncheckedNamespaceMakesTheScanPartial)
+{
+    FsckReport report;
+    report.unchecked = 1;
+    EXPECT_FALSE(report.clean());
+    auto row = fsckRow(report);
+    EXPECT_EQ(statusOf(row), "Failed");
+    EXPECT_EQ(reasonOf(row), "ScanPartial");
+    EXPECT_EQ(row.at("is_partial").safeGet<UInt64>(), 1u);
+
+    report.chain_broken = 1;
+    row = fsckRow(report);
+    EXPECT_EQ(reasonOf(row), "ChainBroken") << "a hard finding precedes the coverage verdict";
+    EXPECT_EQ(row.at("is_partial").safeGet<UInt64>(), 1u);
+}
+
+/// `NULL` is "not measured": a scan without `detail` never runs the stale-edge cross-check. A finding is shown whether or
+/// not the check ran to its end.
+TEST(CASFsckOutput, StaleEdgeIsNullWhereTheScanDidNotMeasureIt)
+{
+    FsckReport report;
+    report.stale_edge = 0;
+    EXPECT_TRUE(fsckRow(report).at("blobs_with_stale_references").isNull());
+    report.stale_edge = 2;
+    EXPECT_EQ(fsckRow(report).at("blobs_with_stale_references").safeGet<UInt64>(), 2u);
+    report.stale_edge = 0;
+    report.stale_edge_measured = true;
+    EXPECT_EQ(fsckRow(report).at("blobs_with_stale_references").safeGet<UInt64>(), 0u);
+}
+
+/// A report no phase filled in claims no measurement: every count a phase measures is `NULL`.
+TEST(CASFsckOutput, AReportOfNoPhaseMeasuresNothing)
+{
+    const auto row = fsckRow(FsckReport{});
+    for (const char * name : {"blobs_reachable", "blobs_missing", "manifests_missing_or_mismatched", "blobs_unreferenced", "manifests_unreferenced",
+                              "gc_runs_corrupted", "namespaces_chain_broken", "intents_listed", "legacy_markers",
+                              "namespaces_unchecked", "ref_records_walked", "blobs_listed_stored_bytes", "blob_references"})
+        EXPECT_TRUE(row.at(name).isNull()) << name;
+    EXPECT_EQ(row.at("keys_unparsable").safeGet<UInt64>(), 0u) << "counted wherever a key is seen";
+    EXPECT_EQ(row.at("checks_failed").safeGet<UInt64>(), 0u) << "counted wherever a read fails";
+}
+
+TEST(CASFsckOutput, SummaryLineAndSqlRowUseOneNamePerFactInOneOrder)
+{
+    std::vector<String> summary;
+    for (const auto & [name, value] : reportKeyValues<FsckReport>(fsckReportFields(), coveredReport()))
+        summary.push_back(name);
+    EXPECT_EQ(summary, kFsckSummaryKeys);
+
+    std::vector<String> sql;
+    for (const auto & column : casReportColumns<FsckReport>(fsckSqlFields()))
+        if (column.name != "disk_name")
+            sql.push_back(column.name);
+    size_t at = 0;
+    for (const String & name : sql)
+    {
+        while (at < summary.size() && summary[at] != name)
+            ++at;
+        ASSERT_LT(at, summary.size()) << name << " is missing from the summary line or out of its order";
+    }
+    EXPECT_EQ(std::set<String>(summary.begin(), summary.end()).size(), summary.size()) << "a name appears twice on the line";
+}
+
+TEST(CASFsckOutput, SummaryLineOfAnUnmeasuredCleanReportIsGolden)
+{
+    EXPECT_EQ(formatFsckSummary(FsckReport{}),
+        "status=Ok first_failure_reason= is_partial=0 keys_unparsable=0 checks_failed=0 is_intents_verified=0 "
+        "namespaces_creating_stalled=0 namespaces_creating_unproven=0");
+}
+
+TEST(CASFsckOutput, SummaryLineOfAFullyMeasuredCleanReportIsGolden)
+{
+    EXPECT_EQ(formatFsckSummary(coveredReport()),
+        "status=Ok first_failure_reason= is_partial=0 blobs_missing=0 manifests_missing_or_mismatched=0 "
+        "namespaces_chain_broken=0 gc_runs_corrupted=0 keys_unparsable=0 intents_malformed=0 checks_failed=0 "
+        "blobs_pending_without_intent=0 blobs_with_stale_references=0 blobs_with_stale_references_superseded=0 "
+        "namespaces_unchecked=0 ref_records_walked=0 intents_listed=0 intents_stored_bytes=0 intents_current=0 "
+        "intents_replaced=0 intents_body_gone=0 is_intents_verified=1 blobs_listed_stored_bytes=0 "
+        "blobs_reachable=0 blobs_reachable_stored_bytes=0 blobs_referenced=0 blob_references=0 "
+        "blob_references_payload_bytes=0 blobs_unreferenced=0 blobs_unreferenced_scheduled_for_deletion=0 "
+        "blobs_pending_intent_absent=0 blobs_pending_token_rejected=0 blobs_standing_present=0 "
+        "blobs_awaiting_fold=0 blobs_unaccounted=0 manifests_unreferenced=0 legacy_markers=0 "
+        "legacy_markers_deleted=0 legacy_markers_changed=0 namespace_objects_pending_cleanup=0 "
+        "namespace_objects_pending_cleanup_stored_bytes=0 namespace_lives_pending_cleanup=0 "
+        "namespaces_creating_stalled=0 namespaces_creating_unproven=0");
+}
+
+namespace
+{
+
 Gc::PreviewEntry previewEntry(String key, uint64_t size, Gc::PreviewBlobState state)
 {
     Gc::PreviewEntry entry;
@@ -524,6 +797,7 @@ TEST(CASCommandOutputDocs, EveryCommandTableMatchesItsFieldTable)
 {
     expectDocsMatch("output-gc-run", expectedRows<RoundReport>(roundReportFields(), {}, true, false));
     expectDocsMatch("output-gc-rebuild", expectedRows<RebuildRequestReport>(rebuildRequestReportFields(), {}, true, false));
+    expectDocsMatch("output-fsck", expectedRows<FsckReport>(fsckReportFields(), fsckSqlFields(), true, true));
     expectDocsMatch("output-drop-pool-member", expectedRows<DecommissionReport>(decommissionReportFields(), {}, true, true));
     expectDocsMatch("output-gc-dryrun-header", expectedRows<Gc::PreviewHeader>(Gc::previewHeaderFields(), {}, false, false));
     expectDocsMatch("output-gc-dryrun-shard", expectedRows<Gc::PreviewShardLine>(Gc::previewShardFields(), {}, false, false));

@@ -107,7 +107,7 @@ fi
 # unreachable/dangling objects. This is a strictly stronger no-leftovers oracle than the old dir-poll.
 $CLICKHOUSE_CLIENT --query "SYSTEM CAS FSCK '${DISK_NAME}'" --format TSVWithNames \
     | awk -F'\t' 'NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
-                  { print "fsck_unreachable", $col["unreachable"]; print "fsck_dangling", $col["dangling"] }'
+                  { print "fsck_unreachable", $col["blobs_unreferenced"]; print "fsck_dangling", $col["blobs_missing"] + $col["manifests_missing_or_mismatched"] }'
 
 if [ -f "${POOL_DIR}/ca/_pool_meta" ]; then
     echo "pool_meta_present 1"

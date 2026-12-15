@@ -335,7 +335,7 @@ def test_drop_dead_pool_member_heals_the_pool():
     #     pool, so a drain-to-baseline check is only meaningful after t1 is dropped too -- its survival
     #     was already proven byte-for-byte in step 7, so drop it now and demand the pool drain to
     #     EMPTY: node2's content via the decommission, t1's via the ordinary drop, no leftovers from
-    #     either. Then a read-only fsck over the drained pool must report clean (no dangling, no
+    #     either. Then a read-only fsck over the drained pool must report clean (no missing, no
     #     unaccounted objects).
     node1.query("DROP TABLE t1 SYNC")
     at_drop = _count(BLOBS_PREFIX)
@@ -379,19 +379,19 @@ def test_drop_dead_pool_member_heals_the_pool():
     # objects are the perpetual namespace janitor's job, not decommission's or GC's own destructive
     # round. t1's row is pruned the same way once dropped. That residue must DRAIN to zero -- the
     # janitor deletes one bounded page per round, so this is polled rather than read once -- and it
-    # must never be hard corruption on the way there, which is why `lifeless_keys` is checked on every
+    # must never be hard corruption on the way there, which is why `keys_unparsable` is checked on every
     # poll and not only at the end.
     for _ in range(RECLAIM_RETRIES):
         fsck = _disks(node1, "cas-fsck")
-        assert "lifeless_keys=0" in fsck, fsck
-        janitor_pending_match = re.search(r"\bjanitor_pending=(\d+)", fsck)
-        assert janitor_pending_match, "cas-fsck summary is missing the janitor_pending field: {}".format(fsck)
+        assert "keys_unparsable=0" in fsck, fsck
+        janitor_pending_match = re.search(r"\bnamespace_objects_pending_cleanup=(\d+)", fsck)
+        assert janitor_pending_match, "cas-fsck summary is missing the namespace_objects_pending_cleanup field: {}".format(fsck)
         if int(janitor_pending_match.group(1)) == 0:
             break
         time.sleep(RECLAIM_SLEEP)
 
-    assert "dangling=0" in fsck, fsck
-    assert "unaccounted=0" in fsck, fsck
+    assert "blobs_missing=0 manifests_missing_or_mismatched=0" in fsck, fsck
+    assert "blobs_unaccounted=0" in fsck, fsck
     assert int(janitor_pending_match.group(1)) == 0, (
         "the dead-life residue from the healed decommission and the t1 drop never drained: {}".format(fsck)
     )

@@ -41,7 +41,8 @@ inline constexpr bool kFailPointsAvailable = USE_LIBFIU;
 /// thread stays attached. Destroy it after every worker thread joined.
 struct CasKillableQuery
 {
-    explicit CasKillableQuery(ContextPtr global);
+    /// A non-zero `max_execution_time_seconds` is the query's `max_execution_time`.
+    explicit CasKillableQuery(ContextPtr global, double max_execution_time_seconds = 0);
     ~CasKillableQuery();
 
     CasKillableQuery(const CasKillableQuery &) = delete;
