@@ -390,7 +390,7 @@ of leader. A fold adds the changes it applied to the sums of the previous seal.
   referenced blob whose body is missing. `SYSTEM CAS FSCK` measures the bucket and returns the stored bytes of the
   reachable blobs that exist as `blobs_reachable_stored_bytes`.
 - A new pool starts every figure at 0. `SYSTEM CAS GC REBUILD FORCE` recounts all eight from the parts and writes
-  them as the new starting point.
+  them as the starting point.
 
 How ownership changes move the four manifest figures:
 
@@ -440,7 +440,7 @@ the leader logs an information line: `CAS GC: the blob sums of the pool are know
 |---|---|---|---|
 | `parent_seal_without_sums` | Either | The fold seal that the fold continued from has no value for the figure. An older server wrote it, or an earlier fold left the figure unknown | `NULL` from the first fold after an upgrade, or after a leader that did not know the figure |
 | `size_doubt` | Blob | The reducer saw no size for a blob whose references changed, two sizes for one blob, or an overflow | The two byte figures are `NULL`. The two counts stay known, and `is_blob_sums_known` is `0` |
-| `matched_retirement` | Manifest | The orphan-manifest sweep deleted a manifest whose references the fold still counted. Its release can no longer be subtracted | The four manifest figures are `NULL`. `retirements_matched` in the `ReduceBlobReferences` row is above `0` |
+| `matched_retirement` | Manifest | The orphan-manifest sweep deleted a manifest whose references the fold still counted. Its release cannot be subtracted | The four manifest figures are `NULL`. `retirements_matched` in the `ReduceBlobReferences` row is above `0` |
 | `seal_over_cap` | Both | The seal with the figures was above the size limit of a fold seal (256 MiB), so the fold wrote it without any figure | All eight figures are `NULL` |
 | `step_failed` | Either | A statistics step threw an exception. The fold goes on. An earlier WARNING `CAS GC pool statistics: ... failed, the statistics of this fold are unknown` has the exception. When the blob sums fail, the manifest group is unknown too | Figures of the group are `NULL` |
 | `arithmetic` | Either | A figure overflowed, or fell below 0, or a figure that cannot exceed another did: referenced blobs above references, or the payload bytes of distinct blobs above the payload bytes of references | The affected figures are `NULL`. Both figures of a pair that broke the check are `NULL` |
