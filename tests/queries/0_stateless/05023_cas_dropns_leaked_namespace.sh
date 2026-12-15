@@ -194,7 +194,7 @@ echo "captured_rows_absent_after_gc_fixpoint $([ "${ROWS_STILL_PRESENT}" -eq 0 ]
 $CLICKHOUSE_CLIENT --query "SYSTEM CAS FSCK '${DISK_NAME}'" --format TSVWithNames \
     | awk -F'\t' 'function total(a, b) { return ($col[a] == "\\N" || $col[b] == "\\N") ? "NULL" : $col[a] + $col[b] }
                   NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
-                  { print "fsck_unreachable", $col["blobs_unreferenced"]; print "fsck_dangling", total("blobs_missing", "manifests_missing_or_mismatched") }'
+                  { print "fsck_unreachable", total("blobs_unreferenced", "manifests_unreferenced"); print "fsck_dangling", total("blobs_missing", "manifests_missing_or_mismatched") }'
 
 # ---- (7) fail-closed teardown (spec rev.8 §5/§9): FORGET the disk (all tables already dropped above),
 #      verify it, only then rm. ----

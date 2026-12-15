@@ -6,4 +6,5 @@ gc_drained 1
 fsck_status Ok
 fsck_first_failure_reason 
 fsck_blobs_unreferenced 0
+fsck_manifests_unreferenced 0
 fsck_blobs_unaccounted 0
