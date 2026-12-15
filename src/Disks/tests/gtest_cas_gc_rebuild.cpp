@@ -257,9 +257,9 @@ TEST(CASGCRebuild, HealthyStateRequiresForce)
     EXPECT_NO_THROW(gc.runRegularRound());
 }
 
-/// A rebuild re-derives the baseline from every live manifest without activating any of them: it writes no row to
-/// `system.cas_log`.
-TEST(CASGCRebuild, RebuildWritesNoEventRow)
+/// A rebuild re-derives the baseline from every live manifest without activating any of them: it writes its one
+/// state row and no manifest row, and the row belongs to no scheduled attempt.
+TEST(CASGCRebuild, RebuildWritesItsStateRowAndNoManifestRow)
 {
     auto backend = std::make_shared<InMemoryBackend>();
     auto store = openPoolForTest(backend);
@@ -278,8 +278,16 @@ TEST(CASGCRebuild, RebuildWritesNoEventRow)
     ASSERT_TRUE(rep.performed) << rep.refusal;
     ASSERT_EQ(rep.committed_refs, 1u) << "positive control: the rebuild read the live manifest";
 
-    EXPECT_TRUE(sink->snapshot().empty());
     EXPECT_TRUE(rep.is_forced);
+    const auto rows = sink->snapshot();
+    ASSERT_EQ(rows.size(), 1u);
+    const CasEvent & row = rows[0];
+    EXPECT_EQ(row.event_type, CasLogEventType::GCStateRebuild);
+    EXPECT_EQ(row.status, CasEventStatus::Ok);
+    EXPECT_EQ(row.reason, CasReasonCode::None);
+    EXPECT_EQ(row.gc_round_number, rep.round);
+    EXPECT_GT(row.gc_round_number, 0u);
+    EXPECT_TRUE(row.gc_round_attempt_id.empty());
 }
 
 /// `gc_shards` is the pool's GC shard count, not the number of tables read, and `adopted_seal_generation` names the
@@ -756,7 +764,7 @@ ThrownRebuild rebuildExpectingThrow(const PoolPtr & store, bool force)
 
 }
 
-/// An undecodable `gc/state` refuses with an exception that names the decode error, and writes no `system.cas_log` row.
+/// An undecodable `gc/state` refuses, and both the exception and the refusal row name the decode error.
 TEST(CASGCRebuild, UndecodableStateRefusalNamesTheDecodeError)
 {
     auto backend = std::make_shared<InMemoryBackend>();
@@ -772,11 +780,18 @@ TEST(CASGCRebuild, UndecodableStateRefusalNamesTheDecodeError)
         const ThrownRebuild thrown = rebuildExpectingThrow(store, force);
         EXPECT_EQ(thrown.code, DB::ErrorCodes::CORRUPTED_DATA) << thrown.message;
         EXPECT_NE(thrown.message.find(decode_error), String::npos) << thrown.message;
-        EXPECT_TRUE(thrown.rows.empty());
+        ASSERT_EQ(thrown.rows.size(), 1u);
+        const CasEvent & row = thrown.rows[0];
+        EXPECT_EQ(row.event_type, CasLogEventType::GCStateRebuild);
+        EXPECT_EQ(row.status, CasEventStatus::Failed);
+        EXPECT_EQ(row.reason, CasReasonCode::GcStateInvalid);
+        EXPECT_EQ(row.error_code, DB::ErrorCodes::CORRUPTED_DATA);
+        EXPECT_NE(row.error.find(decode_error), String::npos) << row.error;
     }
 }
 
-/// A store error on the `GET` of `gc/state` propagates as itself; the exception does not call the state undecodable.
+/// A store error on the `GET` of `gc/state` propagates as itself; neither the exception nor the row calls the state
+/// undecodable.
 TEST(CASGCRebuild, StoreErrorOnTheStateReadIsNotUndecodable)
 {
     auto backend = std::make_shared<SweepReadHookBackend>();
@@ -792,7 +807,12 @@ TEST(CASGCRebuild, StoreErrorOnTheStateReadIsNotUndecodable)
     EXPECT_EQ(thrown.code, DB::ErrorCodes::NOT_IMPLEMENTED) << thrown.message;
     EXPECT_NE(thrown.message.find("injected refusal of the gc/state read"), String::npos) << thrown.message;
     EXPECT_EQ(thrown.message.find("did not decode"), String::npos) << thrown.message;
-    EXPECT_TRUE(thrown.rows.empty());
+    ASSERT_EQ(thrown.rows.size(), 1u);
+    const CasEvent & row = thrown.rows[0];
+    EXPECT_EQ(row.status, CasEventStatus::Failed);
+    EXPECT_EQ(row.reason, CasReasonCode::None);
+    EXPECT_EQ(row.error_code, DB::ErrorCodes::NOT_IMPLEMENTED);
+    EXPECT_NE(row.error.find("injected refusal of the gc/state read"), String::npos) << row.error;
 }
 
 /// A `gc/state` written by a newer build is a version refusal, not undecodable bytes.
@@ -807,7 +827,10 @@ TEST(CASGCRebuild, NewerStateVersionIsNotUndecodable)
     const ThrownRebuild thrown = rebuildExpectingThrow(store, /*force*/ true);
     EXPECT_EQ(thrown.code, DB::ErrorCodes::UNKNOWN_FORMAT_VERSION) << thrown.message;
     EXPECT_EQ(thrown.message.find("did not decode"), String::npos) << thrown.message;
-    EXPECT_TRUE(thrown.rows.empty());
+    ASSERT_EQ(thrown.rows.size(), 1u);
+    EXPECT_EQ(thrown.rows[0].status, CasEventStatus::Failed);
+    EXPECT_EQ(thrown.rows[0].reason, CasReasonCode::None);
+    EXPECT_EQ(thrown.rows[0].error_code, DB::ErrorCodes::UNKNOWN_FORMAT_VERSION);
 }
 
 /// A forced rebuild that refuses during the replay, here over a committed ref whose manifest is gone, still reports
@@ -835,16 +858,20 @@ TEST(CASGCRebuild, RefusalDuringTheReplayReportsItsFlags)
     EXPECT_GT(rep.adopted_seal_generation, 0u);
 }
 
-/// The two refusals a healthy pool meets return the refusal text and write no `system.cas_log` row.
-TEST(CASGCRebuild, ReturnedRefusalsWriteNoRow)
+/// The two refusals a healthy pool meets each write one row, with the refusal text in `error`.
+TEST(CASGCRebuild, ReturnedRefusalsWriteOneRow)
 {
     struct Case
     {
         const char * name;
         bool second_identity;
         bool force;
+        CasEventStatus status;
+        CasReasonCode reason;
     };
-    for (const Case & c : {Case{"lease held", true, true}, Case{"healthy, no FORCE", false, false}})
+    for (const Case & c : {
+             Case{"lease held", true, true, CasEventStatus::Conflict, CasReasonCode::GcLeaseHeld},
+             Case{"healthy, no FORCE", false, false, CasEventStatus::Skipped, CasReasonCode::GcStateHealthy}})
     {
         SCOPED_TRACE(c.name);
         auto backend = std::make_shared<InMemoryBackend>();
@@ -856,7 +883,14 @@ TEST(CASGCRebuild, ReturnedRefusalsWriteNoRow)
         store->setEventSink(nullptr);
         EXPECT_FALSE(rep.performed);
         EXPECT_FALSE(rep.refusal.empty());
-        EXPECT_TRUE(sink->snapshot().empty());
+
+        const auto rows = sink->snapshot();
+        ASSERT_EQ(rows.size(), 1u);
+        EXPECT_EQ(rows[0].event_type, CasLogEventType::GCStateRebuild);
+        EXPECT_EQ(rows[0].status, c.status);
+        EXPECT_EQ(rows[0].reason, c.reason);
+        EXPECT_EQ(rows[0].error_code, 0);
+        EXPECT_EQ(rows[0].error, rep.refusal);
     }
 }
 

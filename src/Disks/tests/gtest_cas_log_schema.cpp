@@ -34,7 +34,7 @@ const std::vector<std::string_view> golden_event_types = {
     "RefRepoint", "RefMove", "RefDrop", "BuildAbort", "PrecommitRemove", "ManifestRead", "ManifestActivate",
     "ManifestRelease", "BlobCondemn", "BlobDeleteSchedule", "BlobSpare", "BlobDelete", "BlobIntentAdopt",
     "BlobIntentDelete", "BlobHeaderValidate", "ManifestDelete", "NamespaceFoldHold", "PrecommitSkip", "MountFence",
-    "MountClaim", "MountLeaseRenew", "MountRemount", "MountRelease", "ForeignInterferenceDetect",
+    "GCStateRebuild", "MountClaim", "MountLeaseRenew", "MountRemount", "MountRelease", "ForeignInterferenceDetect",
     "PoolMemberRemoveStart", "NamespaceRemove", "PoolMemberRemove",
 };
 
@@ -49,6 +49,7 @@ const std::vector<std::string_view> golden_reasons = {
     "PrecommitManifestPending", "RefLogGap", "RefLogInvalid", "RefLogSealUnconsumed", "RefLogWitnessLost",
     "ReleasedManifestMissing", "RequestDeadlineExceeded", "RetirementUnverified", "ServerStopping", "SlotAbsent",
     "SlotFenced", "SlotOwnedBySelf", "SlotStateUncertain", "VersionUnrecognized", "WriterDead", "WriterSuperseded",
+    "GcLeaseHeld", "GcStateHealthy", "GcStateInvalid",
 };
 
 using T = CasLogEventType;
