@@ -512,6 +512,8 @@ def test_landed_response_lost_adopts_exact_mount_write(start_cluster):
 
     # Only a lost-response renewal like this one writes an `OutcomeReadBack` row.
     assert len(read_back) == 1, rows
+    # A clean renewal writes no row, so the one injected fault is the only recovered renewal in the window.
+    assert [row for row in rows if row[0] == "Ok"] == read_back, rows
     assert _remount_rows(node, since) == 0
     assert delta["CASMountRemountsFailed"] == 0, delta
     assert mount_after["sequence"] > mount_before["sequence"], (mount_before, mount_after)
