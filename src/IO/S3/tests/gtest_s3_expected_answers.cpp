@@ -1747,8 +1747,9 @@ TEST(S3ExpectedAnswers, DiskClientDoesNotCallAScopedMissingBucketExpected)
     EXPECT_TRUE(result.thrown->second.contains("This error happened for S3 disk")) << result.thrown->second;
 }
 
-/// A HEAD answer has no body, so a missing bucket looks like a missing key and is not counted anywhere.
-TEST(S3ExpectedAnswers, MissingBucketHeadProbeIsInvisible)
+/// A HEAD answer has no body, so a missing bucket looks like a missing key. `objectExists` opens a scope that
+/// counts, so the 404 is a read request error and nothing else.
+TEST(S3ExpectedAnswers, MissingBucketHeadProbeIsOnlyARequestError)
 {
     ExpectedAnswersScriptServer server(std::vector<ScriptedAnswer>{});
     auto client = makeExpectedAnswersClient(server.getUrl(), /*for_disk_s3=*/false, /*sdk_retries=*/0);
@@ -1757,7 +1758,7 @@ TEST(S3ExpectedAnswers, MissingBucketHeadProbeIsInvisible)
     EXPECT_FALSE(DB::S3::objectExists(*client, "missing-bucket", key));
     const auto after = snapshotS3ErrorCounters();
 
-    expectRequestErrorDeltas(before, after, /*for_disk_s3=*/false, /*read=*/0, /*write=*/0);
+    expectRequestErrorDeltas(before, after, /*for_disk_s3=*/false, /*read=*/1, /*write=*/0);
     EXPECT_EQ(after.buffer_read - before.buffer_read, 0u);
     EXPECT_EQ(after.s3_error - before.s3_error, 0u);
     EXPECT_TRUE(server.scriptConsumedExactly());
