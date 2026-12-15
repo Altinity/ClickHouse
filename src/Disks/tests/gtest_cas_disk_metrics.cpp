@@ -105,10 +105,13 @@ TEST(CASDiskMetrics, FsckMetricsAreTheAllowlist)
         {"CASFsckManifestsMissingOrMismatched", 3},
         {"CASFsckNamespacesChainBroken", 4},
         {"CASFsckGCRunsCorrupted", 1},
-        {"CASFsckBlobsUnaccounted", 5},
-        {"CASFsckBlobsUnreferenced", 6},
         {"CASFsckBlobsListedStoredBytes", 700},
-    }));
+    })) << "a broken chain hides the backlog, so its gauges have no value";
+
+    report.chain_broken = 0;
+    const auto with_backlog = byName(fsckMetrics(makeFsckMetricsSample(report, kWrittenAtMs), kWrittenAtMs + 61'000));
+    EXPECT_EQ(with_backlog.at("CASFsckBlobsUnaccounted"), 5);
+    EXPECT_EQ(with_backlog.at("CASFsckBlobsUnreferenced"), 6);
 }
 
 /// A field the scan did not measure is `NULL` in SQL and has no metric here, not 0: a scan scoped to namespaces runs

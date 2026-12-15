@@ -561,7 +561,7 @@ TEST(CASFsckOutput, AReportOfNoPhaseMeasuresNothing)
                               "gc_runs_corrupted", "namespaces_chain_broken", "intents_listed", "legacy_markers",
                               "namespaces_unchecked", "ref_records_walked", "blobs_listed_stored_bytes", "blob_references"})
         EXPECT_TRUE(row.at(name).isNull()) << name;
-    EXPECT_EQ(row.at("keys_unparsable").safeGet<UInt64>(), 0u) << "counted wherever a key is seen";
+    EXPECT_TRUE(row.at("keys_unparsable").isNull()) << "no listing ran";
     EXPECT_EQ(row.at("checks_failed").safeGet<UInt64>(), 0u) << "counted wherever a read fails";
 }
 
@@ -589,7 +589,7 @@ TEST(CASFsckOutput, SummaryLineAndSqlRowUseOneNamePerFactInOneOrder)
 TEST(CASFsckOutput, SummaryLineOfAnUnmeasuredCleanReportIsGolden)
 {
     EXPECT_EQ(formatFsckSummary(FsckReport{}),
-        "status=Ok first_failure_reason= is_partial=0 keys_unparsable=0 checks_failed=0 is_intents_verified=0 "
+        "status=Ok first_failure_reason= is_partial=0 checks_failed=0 is_intents_verified=0 "
         "namespaces_creating_stalled=0 namespaces_creating_unproven=0");
 }
 

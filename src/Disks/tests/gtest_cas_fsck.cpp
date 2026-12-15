@@ -6889,7 +6889,7 @@ TEST(CASFsckCoverage, AChainBrokenNamespaceLeavesTheBacklogNull)
 }
 
 /// The two listings that can show a key no parser accepts are the namespace tree and `blobs/`: a scan that ran neither
-/// leaves the count `NULL`, and a key it did find is shown.
+/// leaves the count `NULL`; a whole-pool scan shows the keys it found.
 TEST(CASFsckCoverage, AScopedScanLeavesTheUnparsableKeyCountNullUnlessItFoundOne)
 {
     auto backend = std::make_shared<InMemoryBackend>();
@@ -6907,9 +6907,9 @@ TEST(CASFsckCoverage, AScopedScanLeavesTheUnparsableKeyCountNullUnlessItFoundOne
         OperationForTest op(*backend);
         ASSERT_TRUE(std::holds_alternative<Committed>((*op).create(lifeless, "garbage", Retry::once())));
     }
-    const FsckReport scoped_with_key = runFsck(*store, /*detail=*/false, {}, {}, false, /*namespace_prefix=*/"nsa");
-    EXPECT_EQ(scoped_with_key.lifeless_keys, 1u) << "positive control: the scoped scan saw the key";
-    EXPECT_EQ(std::get<uint64_t>(fsckCell(scoped_with_key, "keys_unparsable")), 1u) << formatFsckSummary(scoped_with_key);
+    const FsckReport whole_with_key = runFsck(*store, /*detail=*/false);
+    EXPECT_EQ(whole_with_key.lifeless_keys, 1u) << "positive control: the whole-pool scan saw the key";
+    EXPECT_EQ(std::get<uint64_t>(fsckCell(whole_with_key, "keys_unparsable")), 1u) << formatFsckSummary(whole_with_key);
 }
 
 /// A scan stopped by its deadline during the ref walk keeps the lives it already knows to be pending cleanup.
