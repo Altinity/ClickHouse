@@ -562,7 +562,11 @@ struct ShardFoldOptions
     GcRoundWorkBudget * work_budget = nullptr;
     const PendingHeadHints * pending_hints = nullptr;
     std::vector<Layout::ParsedBlobIntentKey> intent_nominations = {};
+    /// Runs every `kMergeRowsPerStopCheck` merge steps; it throws to end the fold before its run is written.
+    std::function<void()> throw_if_stopped = {};
 };
+
+inline constexpr size_t kMergeRowsPerStopCheck = 256;
 
 /// Merge the parent generation's source-edge run segments of `shard` with `scattered` deltas into one
 /// write-once run under `blobTargetRunKey(new_generation, attempt, shard, 0)`, and return its `RunRef`.

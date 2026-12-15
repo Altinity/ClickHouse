@@ -141,7 +141,6 @@ DB::CommandPtr makeCommandDiskUsage();
 DB::CommandPtr makeCommandWordCount();
 DB::CommandPtr makeCommandFsck();
 DB::CommandPtr makeCommandCaGcDryRun();
-DB::CommandPtr makeCommandCaGcRebuild();
 DB::CommandPtr makeCommandCaInspect();
 DB::CommandPtr makeCommandCaDropMember();
 DB::CommandPtr makeCommandCaMigratePool();

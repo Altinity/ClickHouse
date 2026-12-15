@@ -3,7 +3,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
-#include <iterator>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -13,7 +12,7 @@
 namespace DB::Cas
 {
 
-/// In the order a folding round runs them.
+/// In the order a folding round runs them, then the phase only the baseline rebuild runs.
 enum class GcPhase : uint8_t
 {
     AcquireLease,
@@ -34,6 +33,8 @@ enum class GcPhase : uint8_t
     DeleteOrphanManifests,
     DeleteRemovedNamespaceObjects,
     DeleteFoldedRefObjects,
+    /// The baseline rebuild's replay of every life's owners, in place of the fold's intake and reduce.
+    ReplayOwners,
 };
 
 constexpr const char * gcPhaseName(GcPhase phase)
@@ -58,24 +59,41 @@ constexpr const char * gcPhaseName(GcPhase phase)
         case GcPhase::DeleteOrphanManifests: return "DeleteOrphanManifests";
         case GcPhase::DeleteRemovedNamespaceObjects: return "DeleteRemovedNamespaceObjects";
         case GcPhase::DeleteFoldedRefObjects: return "DeleteFoldedRefObjects";
+        case GcPhase::ReplayOwners: return "ReplayOwners";
     }
     return "";
 }
 
-/// The phases of a round in the order they run. A round can end before the last one.
-inline constexpr GcPhase kRoundPhases[] = {
+enum class GcRoundKind : uint8_t
+{
+    Folding,
+    Rebuild,
+};
+
+/// The phases of each round kind in the order they run. A round can end before the last one.
+inline constexpr GcPhase kFoldingRoundPhases[] = {
     GcPhase::AcquireLease, GcPhase::ReconcileNamespaceCatalog, GcPhase::CheckMountLeases, GcPhase::PlanFold,
     GcPhase::LoadParentRuns, GcPhase::GroupRefObjects, GcPhase::LoadFoldState, GcPhase::ReadRefChanges,
     GcPhase::ListDeletionIntents, GcPhase::ReduceBlobReferences, GcPhase::WriteFoldSeal, GcPhase::DeleteScheduledBlobs,
     GcPhase::CommitRound, GcPhase::ReclaimUnusedGenerations,
     GcPhase::DeleteRemovedPartManifests, GcPhase::DeleteOrphanManifests, GcPhase::DeleteRemovedNamespaceObjects,
     GcPhase::DeleteFoldedRefObjects};
+inline constexpr GcPhase kRebuildRoundPhases[] = {
+    GcPhase::AcquireLease, GcPhase::ReconcileNamespaceCatalog, GcPhase::ReplayOwners, GcPhase::CheckMountLeases,
+    GcPhase::WriteFoldSeal, GcPhase::CommitRound};
 
-/// Position of `phase` in `kRoundPhases`, from 1.
-constexpr uint8_t gcPhaseNumber(GcPhase phase)
+constexpr std::span<const GcPhase> gcRoundPhases(GcRoundKind kind)
 {
-    for (size_t i = 0; i < std::size(kRoundPhases); ++i)
-        if (kRoundPhases[i] == phase)
+    return kind == GcRoundKind::Rebuild ? std::span<const GcPhase>(kRebuildRoundPhases)
+                                        : std::span<const GcPhase>(kFoldingRoundPhases);
+}
+
+/// Position of `phase` in the phase list of `kind`, from 1; 0 when that kind does not run it.
+constexpr uint8_t gcPhaseNumber(GcPhase phase, GcRoundKind kind)
+{
+    const std::span<const GcPhase> phases = gcRoundPhases(kind);
+    for (size_t i = 0; i < phases.size(); ++i)
+        if (phases[i] == phase)
             return static_cast<uint8_t>(i + 1);
     return 0;
 }
@@ -163,6 +181,15 @@ inline constexpr const char * ref_objects_deleted = "ref_objects_deleted";
 inline constexpr const char * namespaces_skipped = "namespaces_skipped";
 inline constexpr const char * is_stopped_by_lease_move = "is_stopped_by_lease_move";
 inline constexpr const char * is_stopped_by_unverified_authority = "is_stopped_by_unverified_authority";
+
+inline constexpr const char * namespaces_read = "namespaces_read";
+inline constexpr const char * gc_shards = "gc_shards";
+inline constexpr const char * refs_committed = "refs_committed";
+inline constexpr const char * precommits_live = "precommits_live";
+inline constexpr const char * blob_references = "blob_references";
+inline constexpr const char * adopted_seal_generation = "adopted_seal_generation";
+inline constexpr const char * is_forced = "is_forced";
+inline constexpr const char * is_baseline_absent = "is_baseline_absent";
 
 /// Recorded for tests and never published.
 inline constexpr const char * is_row_decision_due = "is_row_decision_due";
@@ -287,6 +314,9 @@ inline std::span<const char * const> gcPublishedPhaseKeys(GcPhase phase)
     static constexpr const char * ref_objects[] = {
         ref_objects_planned, ref_objects_deleted, namespaces_skipped, is_stopped_by_lease_move,
         is_stopped_by_unverified_authority};
+    static constexpr const char * replay[] = {
+        namespaces_read, gc_shards, refs_committed, precommits_live, blob_references, adopted_seal_generation,
+        is_forced, is_baseline_absent};
 
     switch (phase)
     {
@@ -308,6 +338,7 @@ inline std::span<const char * const> gcPublishedPhaseKeys(GcPhase phase)
         case GcPhase::DeleteOrphanManifests: return orphans;
         case GcPhase::DeleteRemovedNamespaceObjects: return namespaces;
         case GcPhase::DeleteFoldedRefObjects: return ref_objects;
+        case GcPhase::ReplayOwners: return replay;
     }
     return {};
 }
@@ -365,6 +396,9 @@ inline std::span<const char * const> gcPhaseKeys(GcPhase phase)
     static constexpr const char * ref_objects[] = {
         ref_objects_planned, ref_objects_deleted, namespaces_skipped, is_stopped_by_lease_move,
         is_stopped_by_unverified_authority, is_deletion_suppressed};
+    static constexpr const char * replay[] = {
+        namespaces_read, gc_shards, refs_committed, precommits_live, blob_references, adopted_seal_generation,
+        is_forced, is_baseline_absent};
 
     switch (phase)
     {
@@ -386,6 +420,7 @@ inline std::span<const char * const> gcPhaseKeys(GcPhase phase)
         case GcPhase::DeleteOrphanManifests: return orphans;
         case GcPhase::DeleteRemovedNamespaceObjects: return namespaces;
         case GcPhase::DeleteFoldedRefObjects: return ref_objects;
+        case GcPhase::ReplayOwners: return replay;
     }
     return {};
 }

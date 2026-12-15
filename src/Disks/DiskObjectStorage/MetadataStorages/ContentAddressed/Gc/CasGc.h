@@ -120,17 +120,16 @@ struct RoundAnomaly
     String reason;
 };
 
-/// Outcome of `Gc::rebuildBaseline`: either a live-conservative baseline was published, with its minted
-/// numbering and coverage counters, or the rebuild was refused. Refusal is fail-closed: `refusal` says
-/// why and no partial baseline is committed. A lease the rebuild claimed over a never-held one is given back.
+/// Outcome of `Gc::rebuildBaseline` and `Gc::runRebuildRound`: either a live-conservative baseline was published,
+/// with its minted numbering and coverage counters, or the rebuild was refused. Refusal is fail-closed: `refusal`
+/// says why and no partial baseline is committed.
 struct RebuildReport
 {
     bool performed = false;
     bool is_forced = false;
+    /// Refused because another server holds the GC lease: the round ends as `NotLeader`, like a regular round.
+    bool is_lease_held_elsewhere = false;
     String refusal;
-    /// How the `GCStateRebuild` row classifies a returned refusal.
-    CasEventStatus refusal_status = CasEventStatus::Failed;
-    CasReasonCode refusal_reason = CasReasonCode::None;
     uint64_t round = 0;
     uint64_t generation = 0;
     uint64_t namespaces = 0;
@@ -138,19 +137,13 @@ struct RebuildReport
     uint64_t gc_shards = 0;
     uint64_t committed_refs = 0;
     uint64_t live_precommits = 0;
-    /// Trimmed-but-live manifests kept over-protected because ownership could not be proved.
-    uint64_t unowned_alive_manifests = 0;
     uint64_t edges = 0;
     /// This rebuild concluded FROM ENUMERATION ALONE that the pool had never sealed a baseline, and so
     /// carried NO durable hold forward. It is the single route by which a hold can still be dropped
-    /// silently, so the hand-run disaster command REPORTS it rather than leaving it to a log line: on a
-    /// pool that has ever completed a GC round, a 1 here means the enumeration lied.
+    /// silently, so the rebuild's `ReplayOwners` phase reports it as `is_baseline_absent`: on a pool that has ever
+    /// completed a GC round, a 1 here means the enumeration lied.
     bool virgin_by_enumeration = false;
-    /// WHICH generation's fold seal this rebuild carried holds from; 0 when it carried none. The two
-    /// verdicts this command reaches about the pool's history are then both on its own row — whether a
-    /// baseline was found at all, and which one it was. Grepping that out of the logs is the thing an
-    /// operator should not have to do in the middle of a disaster, and it is also how a step-down past
-    /// a crashed newest generation becomes visible rather than invisible.
+    /// WHICH generation's fold seal this rebuild carried holds from; 0 when it carried none.
     uint64_t adopted_seal_generation = 0;
 };
 
@@ -218,10 +211,13 @@ struct RoundReport
 /// The `system.cas_gc_log` status of a round that returned.
 GcRoundLogRecord::Status roundVerdict(const RoundReport & report);
 
+/// The `system.cas_gc_log` status of a rebuild round that returned: `NotLeader` when another leader held the lease,
+/// `Ok` when the baseline was installed, `Failed` when the rebuild refused.
+GcRoundLogRecord::Status rebuildRoundVerdict(const RebuildReport & rebuild);
+
 /// Columns of `SYSTEM CAS GC RUN` (after `disk_name`). The gauges of a round
 /// are `NULL` unless the round led and folded.
 std::span<const ReportField<RoundReport>> roundReportFields();
-std::span<const ReportField<RebuildReport>> rebuildReportFields();
 
 /// One phase of one GC round. Pure data with no Interpreters dependency -- the same discipline
 /// `GcRoundLogRecord` follows, so the round engine can be instrumented without linking the system-log
@@ -239,6 +235,7 @@ std::span<const ReportField<RebuildReport>> rebuildReportFields();
 struct GcPhaseRecord
 {
     GcPhase kind = GcPhase::AcquireLease;
+    GcRoundKind round_kind = GcRoundKind::Folding;
     /// `gcPhaseName(kind)`; `GcPhaseTimer` is the only writer of a record, so the two cannot disagree.
     String phase;
     UInt64 duration_us = 0;
@@ -260,7 +257,7 @@ class GcLivePublisher
 {
 public:
     virtual ~GcLivePublisher() = default;
-    virtual void phaseStarted(GcPhase phase) = 0;
+    virtual void phaseStarted(GcPhase phase, GcRoundKind round_kind) = 0;
     virtual void phaseEnded() noexcept = 0;
     /// The round number the round works toward, once the lease is held.
     virtual void roundNumberKnown(UInt64 round) noexcept = 0;
@@ -277,6 +274,8 @@ struct GcPhaseHooks
 {
     GcPhaseSink sink;
     GcLivePublisher * live = nullptr;
+    /// The kind of the round whose phases run now; set by the round entry points.
+    GcRoundKind round_kind = GcRoundKind::Folding;
 };
 
 /// The round attempt a GC row of `system.cas_log` belongs to. Built once per `runRegularRound` and passed by
@@ -832,11 +831,18 @@ public:
     /// it). The {preview} ⊆ {genuinely-unreachable} guarantee holds ONLY at quiescence. No CAS/delete.
     DeletePreview previewDeletes();
 
-    /// Raw baseline rebuild — the `gc/state` disaster-recovery command. Recomputes
-    /// the in-degree snapshot from raw owner state (committed refs + live precommits + the unowned
-    /// not-provably-dead over-protection), mints round/generation above every surviving ack/number,
+    /// Raw baseline rebuild by a caller that owns this instance, without a scheduler. Recomputes
+    /// the in-degree snapshot from raw owner state (committed refs and live precommits at the end of each ref
+    /// chain), mints round/generation above every surviving ack/number,
     /// publishes EMPTY retired lists, and CASes gc/state. Live-conservative; fail-closed refusals.
     RebuildReport rebuildBaseline(bool force);
+
+    /// `rebuildBaseline` as a round of the scheduler that holds the GC lease: the lease is this instance's and is
+    /// never stolen, and `on_lease_acquired` runs once it is renewed, as in `runRegularRound`. The round shares the
+    /// phases of a regular round and sends no delete. A true stop signal ends it with
+    /// nothing committed. `progress` receives the lease verdict, the mounts fenced and, once committed, the round.
+    RebuildReport runRebuildRound(bool force, std::function<void()> on_lease_acquired, RoundReport * progress,
+                                  const String & round_attempt_id);
 
     /// Install (or clear) the per-phase sink for the round that is about to run. `CasGcScheduler`
     /// installs it around one `runRegularRound` and clears it afterwards, so the sink never outlives the
@@ -849,12 +855,15 @@ public:
 
     /// Install (or clear) the stop signal of the rounds that follow, like `setPhaseSink`. The drain, the pre-listing
     /// poll and the pages of the mount-slot and ref listings throw `ABORTED` and set `roundStopObserved`. During
-    /// intake, a stop ends reads and suppresses deletion. Reduce and commit still run. Checkpoint reads and cold cursor
-    /// resolution do not poll. The callback may run under a CAS mutex, so it must be lock-free or take only a leaf lock.
+    /// intake, a stop ends reads and suppresses deletion. Reduce and commit still run. Checkpoint reads and cold cursor resolution of a regular round do not poll; a rebuild
+    /// polls before each checkpoint read and ends the retries of its reads at the stop. The callback may run
+    /// under a CAS mutex and on the read-ahead workers of a rebuild, so it must be thread-safe and lock-free or take
+    /// only a leaf lock.
     void setStopSignal(std::function<bool()> signal) { stop_signal = std::move(signal); }
 
-    /// Whether the current or last `runRegularRound` found the stop signal true before or during its hot listing.
-    bool roundStopObserved() const { return round_stop_observed; }
+    /// Whether the stop signal ended the current or last round: a regular round that found it true before or during its hot listing,
+    /// or a rebuild that observed it at a check, in a worker, or as the cause of a transient failure.
+    bool roundStopObserved() const { return round_stop_observed.load(); }
 
 
     /// Keys per GC write-once delete request: `gc_bulk_delete_chunk_keys` capped by the storage's batch
@@ -944,6 +953,15 @@ public:
     /// exception it throws is a failure of that record. Empty in production.
     void setReconcileMetricsHookForTest(std::function<void()> hook) { reconcile_metrics_hook_for_test = std::move(hook); }
 
+    /// Where the next round's intent creates and redeletes resume.
+    std::pair<std::optional<RotatingBudget::RunPosition>, std::optional<RotatingBudget::RunPosition>> resumePositionsForTest() const
+    {
+        return {creates_resume_after_, redeletes_resume_after_};
+    }
+
+    /// How many lives the fold remembers the successor of its cursor for.
+    size_t refFoldMemoSizeForTest() const { return ref_fold_memo.size(); }
+
     /// Replaces the clock of the fold's intake family accounting, so a test can assert exact durations.
     void setIntakeClockForTest(UInt64 (*clock)() noexcept) { intake_clock_ns = clock; }
 
@@ -965,23 +983,30 @@ private:
     /// Lease acquire/renew/steal per the documented observation protocol. On success `state` holds the
     /// committed gc/state (with our lease) and `state_etag` the etag that write created.
     /// `allow_steal=false` suppresses only the steal (see runRegularRound's doc comment) — acquiring a
-    /// free lease and renewing our own are unaffected. `claimed_never_held`, when given, says whether the
-    /// committed write claimed a lease nobody held (or created an absent `gc/state`).
-    bool acquireOrRenewLease(GcState & state, std::optional<Etag> & state_etag, bool allow_steal,
-                             bool * claimed_never_held = nullptr);
+    /// free lease and renewing our own are unaffected.
+    bool acquireOrRenewLease(GcState & state, std::optional<Etag> & state_etag, bool allow_steal);
 
-    /// `rebuildBaseline` without its row. `state_decode_error` receives the error of an undecodable `gc/state`.
-    RebuildReport rebuildBaselineUnlogged(bool force, std::optional<String> & state_decode_error);
+    /// What `runRebuildRound` adds to `rebuildBaseline`.
+    struct RebuildAsRound
+    {
+        std::function<void()> on_lease_acquired;
+        RoundReport * progress = nullptr;
+        String round_attempt_id;
+    };
+
+    /// `rebuildBaseline` and `runRebuildRound`: the rebuild, with the stop it saw latched and the `gc/state` decode
+    /// error added to an exception that does not already carry it.
+    RebuildReport rebuildBaselineGuarded(bool force, const RebuildAsRound * as_round);
+
+    /// The rebuild. `state_decode_error` receives the error of an undecodable `gc/state`.
+    RebuildReport rebuildBaselineBody(bool force, std::optional<String> & state_decode_error,
+                                      const RebuildAsRound * as_round);
 
     /// Phase `CheckMountLeases`: fences the mounts whose lease this instance watched expire, with one
     /// `MountFence` row each. Adds the fenced mounts to `report`.
     /// `throw_if_stopped` runs before each page of the slot listing after the first; it throws to end the round.
     void checkMountLeases(CasOperation & op, const GcEventRound & event_round, RoundReport & report,
                           const std::function<void()> & throw_if_stopped);
-
-    /// Restores the never-held lease over this rebuild's own claim, with one conditional write. Never
-    /// throws: a lost or unanswered write is logged, and the caller's refusal stands.
-    void giveBackRebuildLease(CasOperation & op, const GcState & claimed, const Etag & claim_etag) noexcept;
 
     /// Called when the round finds an object it reads missing or corrupt: a newer leader's retention removes what a
     /// deposed leader reads. Throws `ABORTED`, as a lost commit does, when a `HEAD` of `gc/state` shows another
@@ -1307,9 +1332,11 @@ private:
         /// (`HoldReason::CheckpointUndecodable`) and folds every other namespace normally.
         std::map<String, String> undecodable;
     };
+    /// `throw_if_stopped` runs before each checkpoint is taken; it throws to end the reads.
     CheckpointWitnesses readCheckpointWitnesses(GcReadAhead & reads,
                                                 const std::map<String, RefTableListing> & ref_tables,
-                                                const CasRefCatalog::Snapshot & catalog_cut);
+                                                const CasRefCatalog::Snapshot & catalog_cut,
+                                                const std::function<void()> & throw_if_stopped = {});
 
     /// What ONE generation's prefix says about itself: whether the generation exists at all, and the
     /// greatest attempt under it whose key is one `foldSealKey` would have produced.
@@ -1318,7 +1345,7 @@ private:
         bool generation_exists = false;
         std::optional<uint64_t> seal_attempt;
     };
-    GenerationSealProbe probeGenerationForSeal(uint64_t generation);
+    GenerationSealProbe probeGenerationForSeal(uint64_t generation, const std::function<void()> & throw_if_stopped);
 
     /// The newest fold-seal OBJECT in the pool by `(generation, attempt)`, or absent when the pool has
     /// never sealed a baseline. Used whenever `gc/state` names no adopted baseline: holds live in the
@@ -1337,9 +1364,17 @@ private:
     /// number with no arithmetic successor to point-read.
     ///
     /// THROWS `CORRUPTED_DATA` on that refusal, and on a pool whose enumeration yielded no seal but
-    /// which is not provably new. Returning `nullopt` is the VIRGIN verdict — logged at WARNING with
-    /// its evidence enumerated, because it rests on enumeration alone and no point read can prove it.
-    std::optional<std::pair<uint64_t, uint64_t>> newestFoldSealRef();
+    /// which is not provably new, unless `unsealed_generations_are_debris`. Returning `nullopt` is the VIRGIN
+    /// verdict — logged at WARNING with its evidence enumerated, because it rests on enumeration alone and no
+    /// point read can prove it.
+    ///
+    /// `unsealed_generations_are_debris`: `gc/state` is absent or does not decode. Generation objects without
+    /// any seal are then runs of rounds that stopped before their seal: the retention prune never deletes
+    /// the adopted generation, so a pool that adopted a seal still lists one.
+    ///
+    /// `throw_if_stopped` runs before each request; it throws to end the search.
+    std::optional<std::pair<uint64_t, uint64_t>> newestFoldSealRef(bool unsealed_generations_are_debris,
+                                                                   const std::function<void()> & throw_if_stopped);
 
     /// Read ONE part manifest named by `id`, validate it, and append sign*(+1) blob deltas for each
     /// blob entry to `deltas`. On sign<0 queue (id -> incarnation) into mf_cleanup. Returns whether a body was
@@ -1469,7 +1504,8 @@ private:
     GcPhaseHooks phase_hooks;
     /// See `setStopSignal`. Empty: the intake is never stopped.
     std::function<bool()> stop_signal;
-    bool round_stop_observed = false;
+    /// Atomic: a read-ahead worker of a rebuild runs the round's stop check too.
+    std::atomic<bool> round_stop_observed = false;
     UInt128 gc_id{};   /// this leader's identity (random u128, never 0)
     /// Every round-engine log line goes through this logger (see the constructor's `log_` doc
     /// comment) so multi-disk processes can attribute GC logs to the disk/srid that produced them.

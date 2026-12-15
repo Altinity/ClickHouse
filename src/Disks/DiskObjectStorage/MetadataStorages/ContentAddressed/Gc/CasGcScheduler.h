@@ -3,6 +3,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcLiveState.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcRoundLogRecord.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasReportFields.h>
 #include <Common/ThreadPool.h>
 #include <Interpreters/Context_fwd.h>
 #include <base/types.h>
@@ -13,6 +14,8 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
+#include <span>
 
 namespace DB::Cas
 {
@@ -22,6 +25,17 @@ namespace DB::Cas
 /// retry. False for everything else, deliberately including any code not on the list: an unrecognised
 /// failure must read as a real one.
 bool isTransientGcRoundError(int code);
+
+/// The answer of `SYSTEM CAS GC REBUILD`: the request this server's scheduler queued.
+struct RebuildRequestReport
+{
+    /// The identity of the scheduler that runs the request; the `gc_id` of its `system.cas_gc_log` rows.
+    String gc_id;
+    bool is_forced = false;
+};
+
+/// Columns of `SYSTEM CAS GC REBUILD` after `disk_name`.
+std::span<const ReportField<RebuildRequestReport>> rebuildRequestReportFields();
 
 /// Paces regular content-addressed garbage-collection rounds for one pool. The scheduler does not
 /// implement the GC protocol: `Cas::Gc` owns lease acquisition, work deduplication, and the
@@ -68,6 +82,13 @@ public:
     /// Test/diagnostics hook: run ONE round synchronously on the caller's thread. Returns the round
     /// report so the SYSTEM command / tests can inspect it. Emits a Start + Finish record.
     Cas::RoundReport runOneRoundNow(GcRoundLogRecord::Trigger trigger = GcRoundLogRecord::Trigger::Manual);
+
+    /// Queues a baseline rebuild that the loop runs as its next round, with trigger `Rebuild`, and wakes the loop.
+    /// Reads `gc/state` once and throws `BAD_ARGUMENTS` with the refusal when the scheduler is stopped, when the
+    /// state is readable and `force` is false, or when another identity holds the lease; a state of a newer format
+    /// throws `UNKNOWN_FORMAT_VERSION`. An absent or undecodable state is queued with or without `force`. The
+    /// request is held in memory only and coalesces with one already queued; `stop` drops it.
+    RebuildRequestReport queueRebuild(bool force);
 
     /// Per-disk GC health for the `CASGC*_<disk>` asynchronous metrics; per scheduler, so disks do not share a gauge.
     struct GcHealth
@@ -138,19 +159,35 @@ private:
     /// The same hook is used by scheduled and manual rounds so both acquisition paths are protected.
     void onLeaseAcquired();
 
+    /// Runs the round of one attempt into `report` and returns how it ended. Fills `error` when the round returned
+    /// without doing what it was run for.
+    using RoundBody = std::function<GcRoundLogRecord::Status(Cas::RoundReport & report, const String & round_attempt_id, String & error)>;
+
+    /// One round attempt: the kind of round its body runs, known before the body's first request, and the body.
+    struct Round
+    {
+        Cas::GcRoundKind kind;
+        RoundBody body;
+    };
+
     /// Run one round through the full logging path (Start record, phase records, Finish record with the
     /// attempt's `ProfileEvents` difference). Used by BOTH loop() and runOneRoundNow. Logging is best-effort - the logger sink
     /// never throws into the round. Rethrows a round exception (after emitting an Aborted Finish).
-    /// `allow_steal` is forwarded to `Cas::Gc::runRegularRound` verbatim (see its doc comment).
-    Cas::RoundReport runRoundLogged(Cas::Gc & round_gc, GcRoundLogRecord::Trigger trigger,
-                                     std::function<void()> on_lease_acquired = {}, bool allow_steal = true);
+    Cas::RoundReport runRoundLogged(GcRoundLogRecord::Trigger trigger, const Round & round);
+
+    /// A regular round: `Folding` kind and its body. `allow_steal` is forwarded to `Cas::Gc::runRegularRound` verbatim (see its doc
+    /// comment).
+    Round regularRound(bool allow_steal);
+
+    /// The queued rebuild round: `Rebuild` kind and its body.
+    Round rebuildRound(bool force);
 
     /// Writes the phase of the attempt in flight into `live`.
     class LivePublisher final : public GcLivePublisher
     {
     public:
         explicit LivePublisher(CasGcScheduler & scheduler_) : scheduler(scheduler_) {}
-        void phaseStarted(Cas::GcPhase phase) noexcept override;
+        void phaseStarted(Cas::GcPhase phase, Cas::GcRoundKind round_kind) noexcept override;
         void phaseEnded() noexcept override;
         void roundNumberKnown(UInt64 round) noexcept override;
         void phaseProgress(std::optional<UInt64> done, std::optional<UInt64> total,
@@ -196,6 +233,8 @@ private:
     std::condition_variable wake;
     SchedulerState scheduler_state TSA_GUARDED_BY(mutex) = SchedulerState::Stopped;
     bool round_requested TSA_GUARDED_BY(mutex) = false;   /// coalesced external wake request
+    /// The `force` flag of the rebuild the next tick runs; empty when none is queued.
+    std::optional<bool> rebuild_request TSA_GUARDED_BY(mutex);
     /// The loop returned, by `stop` or by itself on a terminal pool; `scheduler_state` stays `Running` in the latter.
     bool loop_exited TSA_GUARDED_BY(mutex) = false;
     /// Only assignments and one copy under `mutex`: no I/O, no logging. `state`, `is_leader` and the identity

@@ -71,14 +71,14 @@ ColumnsDescription StorageSystemCasGc::getColumnsDescription()
         {"gc_round_attempt_id", std::make_shared<DataTypeString>(), "Id of the round attempt in flight, as in `system.cas_gc_log`. Empty unless `Running`."},
         {"gc_round_number", nullable_uint64, "The round number the attempt works toward. NULL until it holds the GC lease, and unless `Running`."},
         {"trigger", std::make_shared<DataTypeNullable>(ContentAddressedGarbageCollectionLogElement::triggerDataType()),
-            "`Scheduled` or `Manual` for the attempt in flight. NULL unless `Running`."},
+            "`Scheduled`, `Manual` or `Rebuild` for the attempt in flight. NULL unless `Running`."},
         {"query_id", std::make_shared<DataTypeString>(), "Query that runs a manual round."},
         {"round_start_time", std::make_shared<DataTypeNullable>(std::make_shared<DataTypeDateTime64>(6)), "Start of the attempt in flight."},
         {"round_elapsed_microseconds", nullable_uint64, "Time since the attempt started, at the time of the query."},
         {"phase_number", std::make_shared<DataTypeUInt8>(),
-            "Place of the running phase in the phase list of a round, from 1. 0 unless a phase runs."},
+            "Place of the running phase in the phase list of its round kind, a folding round or the rebuild, from 1. 0 unless a phase runs."},
         {"phases_in_round", std::make_shared<DataTypeUInt8>(),
-            "Phases in the phase list of a round. A round can end before the last one. 0 unless `Running`."},
+            "Phases in the phase list of the round kind in flight. A round can end before the last one. 0 unless `Running`."},
         {"phase", lc_string, "The GC phase running now, named as in `system.cas_gc_log`. Empty between phases."},
         {"phase_elapsed_microseconds", nullable_uint64, "Time since the phase started, at the time of the query."},
         {"phase_work_done", nullable_uint64, "Units of work the phase finished. NULL for a phase that reports none."},
@@ -86,14 +86,14 @@ ColumnsDescription StorageSystemCasGc::getColumnsDescription()
         {"phase_metrics", counters_map, "Counts of the phase that move while it runs."},
         {"ProfileEvents", counters_map, "Counters of the attempt in flight so far; for a manual round, without what its query counted before. Empty unless `Running`."},
         {"last_round_status", ContentAddressedGarbageCollectionLogElement::statusDataType(),
-            "How the last finished attempt here ended, as `status` in `system.cas_gc_log`. `Ok`: it folded and committed. "
+            "How the last finished attempt here ended, as `status` in `system.cas_gc_log`. `Ok`: it folded and committed, or a rebuild rebuilt the GC state. "
             "`NotLeader`: another server holds the GC lease. `TooFewChanges`: it led but did not fold. `Failed`: an exception "
-            "ended it. `Cancelled`: a stop ended it. "
+            "ended it, or a rebuild was refused. `Cancelled`: a stop ended it. `Queued` is the answer of `SYSTEM CAS GC REBUILD` and never appears here. "
             "Empty before one."},
         {"last_round_end_time", nullable_date_time, "End of the last finished attempt."},
         {"last_round_duration_microseconds", nullable_uint64, "Duration of the last finished attempt."},
-        {"last_error_code", std::make_shared<DataTypeInt32>(), "Exception code of the last finished attempt when it was `Failed` or `Cancelled`; 0 otherwise."},
-        {"last_error", std::make_shared<DataTypeString>(), "`error` of the last finished attempt, as in `system.cas_gc_log`: the exception message."},
+        {"last_error_code", std::make_shared<DataTypeInt32>(), "Exception code of the last finished attempt when it was `Failed` or `Cancelled`; 0 otherwise, and for a refusal that did not throw."},
+        {"last_error", std::make_shared<DataTypeString>(), "`error` of the last finished attempt, as in `system.cas_gc_log`: the exception message, or the refusal of a rebuild."},
         {"last_success_time", nullable_date_time, "End of the last attempt that led a round: `Ok` or `TooFewChanges`."},
         {"deferred_rounds", std::make_shared<DataTypeUInt64>(), "Consecutive finished attempts that deferred the fold."},
     };

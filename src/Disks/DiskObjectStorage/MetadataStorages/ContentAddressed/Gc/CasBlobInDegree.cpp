@@ -1006,8 +1006,14 @@ RunRef foldDeltasIntoGeneration(CasOperation & op, const Layout & layout, const 
         }
     };
 
+    size_t steps_since_stop_check = 0;
     while (cursor.valid() || di < scattered.size() || ri < options.source_retirements.size() || ni < options.intent_nominations.size())
     {
+        if (options.throw_if_stopped && ++steps_since_stop_check == kMergeRowsPerStopCheck)
+        {
+            steps_since_stop_check = 0;
+            options.throw_if_stopped();
+        }
         // Pick the smallest row key across the prior-run cursor and this round's deltas; a tie goes to the earlier input.
         std::optional<SourceEdgeKey> key;
         bool from_prior = false;

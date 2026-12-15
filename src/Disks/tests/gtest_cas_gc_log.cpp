@@ -1058,7 +1058,7 @@ TEST(CASGCLog, PhaseNumberCountsThePhasesOfTheRound)
     }
     std::vector<UInt8> expected(numbers.size());
     std::iota(expected.begin(), expected.end(), UInt8{1});
-    EXPECT_EQ(numbers.size(), magic_enum::enum_count<GcPhase>());
+    EXPECT_EQ(numbers.size(), magic_enum::enum_count<GcPhase>() - 1) << "a folding round runs every phase but `ReplayOwners`";
     EXPECT_EQ(numbers, expected);
 }
 
@@ -1529,6 +1529,34 @@ TEST(CASGcIntents, IntentSweepListIsMeasuredInItsOwnPhaseOnly)
     EXPECT_EQ(lists_by_phase, (std::map<String, UInt64>{{gcPhaseName(GcPhase::ListDeletionIntents), 1}}));
 }
 
+/// The engine names the kind of round each phase ran in: a rebuild between two folding rounds numbers its phases by
+/// the rebuild's list, whoever started it.
+TEST(CASGCLog, PhaseRecordsNameTheRoundKindTheyRanIn)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = Pool::open(backend,
+        PoolConfig{.pool_prefix = "p", .server_root_id = "test", .gc_fold_max_defer_rounds = 0});
+    publishPart(store, "srv1/tbl", "all_0_0_0", "hello-cas-gc-round-kind");
+    store->renewWatermarkOnce();
+
+    std::vector<GcRoundKind> kinds;
+    Gc gc(store, DB::UInt128{80});
+    gc.setPhaseSink([&](const GcPhaseRecord & rec) { kinds.push_back(rec.round_kind); });
+    ASSERT_TRUE(gc.runRegularRound().acquired_lease);
+    const size_t folding = kinds.size();
+    const RebuildReport rebuilt = gc.rebuildBaseline(/*force*/ true);
+    ASSERT_TRUE(rebuilt.performed) << rebuilt.refusal;
+    const size_t rebuild_end = kinds.size();
+    store->renewWatermarkOnce();
+    ASSERT_TRUE(gc.runRegularRound().acquired_lease);
+
+    ASSERT_GT(folding, 0u);
+    ASSERT_GT(rebuild_end, folding);
+    ASSERT_GT(kinds.size(), rebuild_end);
+    for (size_t i = 0; i < kinds.size(); ++i)
+        EXPECT_EQ(kinds[i], i >= folding && i < rebuild_end ? GcRoundKind::Rebuild : GcRoundKind::Folding) << i;
+}
+
 /// A one-page `blob-intents/` prefix is swept whole in one round, so the next round starts again from the first key.
 TEST(CASGcIntents, OnePageIntentSweepRecordsThatItWrapped)
 {
@@ -1586,7 +1614,7 @@ TEST(CASGCLog, ColumnsAreTheGoldenList)
         "gc_round_attempt_id String",
         "gc_round_number UInt64",
         "gc_generation Nullable(UInt64)",
-        "trigger Enum8('Scheduled' = 1, 'Manual' = 2)",
+        "trigger Enum8('Scheduled' = 1, 'Manual' = 2, 'Rebuild' = 3)",
         "blobs_condemned UInt64",
         "blobs_scheduled_for_deletion UInt64",
         "blobs_deleted UInt64",
@@ -2130,7 +2158,8 @@ TEST(CASGCLog, StopDuringAScheduledRoundReleasesTheGroupAfterTheWorkers)
         EXPECT_TRUE(ungrouped) << "the scheduler thread failed its tick inside the attempt's group";
 }
 
-/// The phase names, in the order a folding round runs them. A rename here renames a published value.
+/// The phase names, in the order a folding round runs them, then the rebuild's own. A rename here renames a published
+/// value.
 TEST(CASGCPhaseNames, PhasesInRunOrder)
 {
     std::vector<String> names;
@@ -2143,7 +2172,7 @@ TEST(CASGCPhaseNames, PhasesInRunOrder)
         "AcquireLease", "ReconcileNamespaceCatalog", "CheckMountLeases", "PlanFold", "LoadParentRuns", "GroupRefObjects",
         "LoadFoldState", "ReadRefChanges", "ListDeletionIntents", "ReduceBlobReferences", "WriteFoldSeal",
         "DeleteScheduledBlobs", "CommitRound", "ReclaimUnusedGenerations", "DeleteRemovedPartManifests",
-        "DeleteOrphanManifests", "DeleteRemovedNamespaceObjects", "DeleteFoldedRefObjects"}));
+        "DeleteOrphanManifests", "DeleteRemovedNamespaceObjects", "DeleteFoldedRefObjects", "ReplayOwners"}));
 }
 
 namespace
@@ -2170,6 +2199,7 @@ const std::map<String, std::set<String>> kPublishedPhaseKeys = {
     {"DeleteOrphanManifests", {"manifest_keys_listed", "orphan_manifests_deleted", "manifests_undecodable", "orphan_manifests_retained"}},
     {"DeleteRemovedNamespaceObjects", {"namespaces_with_cleanup_evidence", "removed_namespace_objects_listed", "removed_namespace_objects_deleted", "removed_namespace_objects_leaked", "is_time_budget_exhausted"}},
     {"DeleteFoldedRefObjects", {"ref_objects_planned", "ref_objects_deleted", "namespaces_skipped", "is_stopped_by_lease_move", "is_stopped_by_unverified_authority"}},
+    {"ReplayOwners", {"namespaces_read", "gc_shards", "refs_committed", "precommits_live", "blob_references", "adopted_seal_generation", "is_forced", "is_baseline_absent"}},
 };
 
 /// The keys each phase records, published or not.
@@ -2192,6 +2222,7 @@ const std::map<String, std::set<String>> kRecordedPhaseKeys = {
     {"DeleteOrphanManifests", {"manifest_keys_listed", "orphan_manifests_deleted", "manifests_undecodable", "is_manifest_page_listed", "is_manifest_sweep_wrapped", "is_deletion_suppressed", "orphan_manifests_skipped", "retained_no_coverage", "retained_hold", "retained_unconsumed_seal", "retained_tail_removal", "retained_work_budget"}},
     {"DeleteRemovedNamespaceObjects", {"namespaces_with_cleanup_evidence", "removed_namespace_objects_listed", "removed_namespace_objects_deleted", "removed_namespace_objects_leaked", "is_time_budget_exhausted", "is_deletion_suppressed", "removed_namespace_pages", "delete_requests"}},
     {"DeleteFoldedRefObjects", {"ref_objects_planned", "ref_objects_deleted", "namespaces_skipped", "is_stopped_by_lease_move", "is_stopped_by_unverified_authority", "is_deletion_suppressed"}},
+    {"ReplayOwners", {"namespaces_read", "gc_shards", "refs_committed", "precommits_live", "blob_references", "adopted_seal_generation", "is_forced", "is_baseline_absent"}},
 };
 
 std::map<String, std::set<String>> declaredKeys(std::span<const char * const> (*keys_of)(GcPhase))
@@ -2246,7 +2277,8 @@ TEST(CASGCPhaseNames, PublishedKeysAreTheDocumentedOnes)
     EXPECT_EQ(documented, declaredKeys(&gcPublishedPhaseKeys));
 }
 
-/// A folding round records every key declared for each phase it runs, and nothing else.
+/// A folding round records every key declared for each phase it runs, and nothing else. A folding round runs every
+/// phase but the rebuild's `ReplayOwners`.
 TEST(CASGCLog, RecordedPhaseKeysAreTheDeclaredOnes)
 {
     auto backend = std::make_shared<InMemoryBackend>();
@@ -2278,7 +2310,7 @@ TEST(CASGCLog, RecordedPhaseKeysAreTheDeclaredOnes)
             recorded.insert(key);
         EXPECT_EQ(recorded, declared) << rec.phase;
     }
-    EXPECT_EQ(phases_seen.size(), magic_enum::enum_count<GcPhase>());
+    EXPECT_EQ(phases_seen.size(), magic_enum::enum_count<GcPhase>() - 1);
 }
 
 /// A `system.cas_gc_log` row carries exactly the published keys of its phase: every one, and no key recorded only for
@@ -2322,5 +2354,6 @@ TEST(CASGCLog, EmittedPhaseKeysAreTheDeclaredOnes)
         }
         EXPECT_EQ(emitted, published) << r.phase;
     }
-    EXPECT_EQ(phases_seen.size(), magic_enum::enum_count<GcPhase>());
+    EXPECT_FALSE(phases_seen.contains(gcPhaseName(GcPhase::ReplayOwners)));
+    EXPECT_EQ(phases_seen.size(), magic_enum::enum_count<GcPhase>() - 1);
 }

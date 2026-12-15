@@ -35,7 +35,7 @@ public:
     /// `hooks` is `Gc::phase_hooks`, which outlives every timer of the round (the scheduler clears it only
     /// after `runRegularRound` returns).
     GcPhaseTimer(const GcPhaseHooks & hooks, GcPhase phase_)
-        : sink(hooks.sink), live(hooks.live), kind(phase_), phase(gcPhaseName(phase_))
+        : sink(hooks.sink), live(hooks.live), kind(phase_), round_kind(hooks.round_kind), phase(gcPhaseName(phase_))
         , counters(gcAttemptCounters())
         , exceptions_at_start(std::uncaught_exceptions())
     {
@@ -52,7 +52,7 @@ public:
         try
         {
             if (live)
-                live->phaseStarted(kind);
+                live->phaseStarted(kind, round_kind);
         }
         catch (...) // NOLINT(bugprone-empty-catch)
         {
@@ -95,6 +95,7 @@ public:
         {
             GcPhaseRecord rec;
             rec.kind = kind;
+            rec.round_kind = round_kind;
             rec.phase = phase;
             rec.duration_us = watch.elapsedMicroseconds();
             /// More exceptions in flight than at the start: one left the phase. A phase that runs during an
@@ -114,6 +115,7 @@ private:
     const GcPhaseSink & sink;
     GcLivePublisher * const live;
     const GcPhase kind;
+    const GcRoundKind round_kind;
     const char * phase;
     /// Read in both the constructor and the destructor, so both snapshots come from the same counters.
     const ProfileEvents::Counters * counters;

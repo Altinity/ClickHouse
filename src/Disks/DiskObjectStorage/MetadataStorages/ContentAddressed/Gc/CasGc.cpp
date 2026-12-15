@@ -112,6 +112,14 @@ GcState decodeGenerationFourGcState(std::string_view bytes)
     return state;
 }
 
+/// Whether a `LIST` of `gc/gen/` shows any key: one page of at most one key.
+bool gcGenerationsListed(CasOperation & op, const Layout & layout)
+{
+    const String first_generation = layout.gcGenPrefix(0);
+    const String top = first_generation.substr(0, first_generation.size() - 2);
+    return !op.list(top, /*cursor=*/{}, /*limit=*/1, Retry::standard()).keys.empty();
+}
+
 /// What one janitor delete job did with its chunk.
 struct WriteOnceJobResult
 {
@@ -1635,6 +1643,7 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
     RoundReport & report = progress ? *progress : local_report;
     report = RoundReport{};
     round_stop_observed = false;
+    phase_hooks.round_kind = GcRoundKind::Folding;
     GcState state;
     std::optional<Etag> state_etag;
 
@@ -2511,7 +2520,8 @@ bool Gc::foldManifestEdges(GcReadAhead & reads, const ManifestId & id, int sign,
 
 Gc::CheckpointWitnesses Gc::readCheckpointWitnesses(GcReadAhead & reads,
                                                     const std::map<String, RefTableListing> & ref_tables,
-                                                    const CasRefCatalog::Snapshot & catalog_cut)
+                                                    const CasRefCatalog::Snapshot & catalog_cut,
+                                                    const std::function<void()> & throw_if_stopped)
 {
     /// Read the checkpoint of every namespace in the round's catalog cut, every namespace `ref_tables`
     /// names, PLUS every namespace a HELD row in `parent_cursors` names. A catalog-only namespace is the
@@ -2575,6 +2585,8 @@ Gc::CheckpointWitnesses Gc::readCheckpointWitnesses(GcReadAhead & reads,
     {
         const String & ns_str = witness_key.ns;
         const String & ckpt_key = witness_key.ckpt_key;
+        if (throw_if_stopped)
+            throw_if_stopped();
         topUpWitnessHints();
         /// THE GET AND THE DECODE ARE SPLIT HERE, rather than taken together through `readCkpt`, so the
         /// catch below can scope to the DECODE ALONE. Wrapping the read too would turn a transport
@@ -2619,7 +2631,8 @@ Gc::CheckpointWitnesses Gc::readCheckpointWitnesses(GcReadAhead & reads,
     return out;
 }
 
-std::optional<std::pair<uint64_t, uint64_t>> Gc::newestFoldSealRef()
+std::optional<std::pair<uint64_t, uint64_t>> Gc::newestFoldSealRef(bool unsealed_generations_are_debris,
+                                                                     const std::function<void()> & throw_if_stopped)
 {
     CasOperation op = store->openRequests().admit();
     const Layout & layout = store->layout();
@@ -2633,6 +2646,7 @@ std::optional<std::pair<uint64_t, uint64_t>> Gc::newestFoldSealRef()
     std::set<uint64_t> listed_generations;
     bool listed_anything = false;
     std::optional<std::pair<uint64_t, uint64_t>> newest;
+    throw_if_stopped();
     op.forEachListedKey(top, [&](const ListedKey & k)
     {
         listed_anything = true;
@@ -2651,7 +2665,7 @@ std::optional<std::pair<uint64_t, uint64_t>> Gc::newestFoldSealRef()
         }
         listed_generations.insert(generation);
         return true;
-    }, Retry::standard());
+    }, Retry::standard(), CasOperation::kCasListPageKeys, {}, throw_if_stopped);
     const uint64_t listed_max_generation = listed_generations.empty() ? 0 : *listed_generations.rbegin();
 
     /// STEP DOWN THROUGH THE GENERATIONS THE LISTING ITSELF REPORTED until one carries a seal. The
@@ -2670,7 +2684,7 @@ std::optional<std::pair<uint64_t, uint64_t>> Gc::newestFoldSealRef()
     /// instead of being skipped over in favour of an older, readable one.
     for (auto it = listed_generations.rbegin(); it != listed_generations.rend(); ++it)
     {
-        if (const auto probe = probeGenerationForSeal(*it); probe.seal_attempt)
+        if (const auto probe = probeGenerationForSeal(*it, throw_if_stopped); probe.seal_attempt)
         {
             newest = std::make_pair(*it, *probe.seal_attempt);
             break;
@@ -2695,7 +2709,7 @@ std::optional<std::pair<uint64_t, uint64_t>> Gc::newestFoldSealRef()
     for (uint64_t above = 1; above <= kProbeGenerationsAbove; ++above)
     {
         const uint64_t generation = listed_max_generation + above;
-        const GenerationSealProbe probe = probeGenerationForSeal(generation);
+        const GenerationSealProbe probe = probeGenerationForSeal(generation, throw_if_stopped);
         if (!probe.seal_attempt)
             continue;
         throw Exception(ErrorCodes::CORRUPTED_DATA,
@@ -2713,7 +2727,8 @@ std::optional<std::pair<uint64_t, uint64_t>> Gc::newestFoldSealRef()
     /// unreadable (the caller's precondition); the wide listing found nothing; and one narrow probe of
     /// generation 1 -- the first generation any pool would ever mint -- also finds nothing. That is
     /// three pieces of ENUMERATION evidence and no point read, because the seal key's attempt component
-    /// has no arithmetic successor to probe.
+    /// has no arithmetic successor to probe. A caller that reads unsealed generations as debris gets the
+    /// verdict when both found objects but no seal.
     ///
     /// NAMED RESIDUAL, and the generation-1 probe NARROWS it rather than closing it. On a pool that has
     /// been pruned, generation 1 LEGITIMATELY does not exist -- `pruneSupersededGenerations` deletes
@@ -2726,8 +2741,8 @@ std::optional<std::pair<uint64_t, uint64_t>> Gc::newestFoldSealRef()
     /// generation alone. The fix is a derivable per-generation marker that CAN be point-read, and it
     /// would survive the blackout precisely because it needs no enumeration. Anything the listing DOES
     /// show above its own maximum is caught by the refusal above instead.
-    const GenerationSealProbe genesis = probeGenerationForSeal(1);
-    if (listed_anything || genesis.generation_exists)
+    const GenerationSealProbe genesis = probeGenerationForSeal(1, throw_if_stopped);
+    if ((listed_anything || genesis.generation_exists) && !unsealed_generations_are_debris)
         throw Exception(ErrorCodes::CORRUPTED_DATA,
             "CAS GC rebuild: the pool-wide enumeration of {} yielded no fold seal, yet {} -- so the "
             "pool is NOT provably new and its holds cannot be enumerated. GC refuses to rebuild; this "
@@ -2749,12 +2764,13 @@ std::optional<std::pair<uint64_t, uint64_t>> Gc::newestFoldSealRef()
     return std::nullopt;
 }
 
-Gc::GenerationSealProbe Gc::probeGenerationForSeal(uint64_t generation)
+Gc::GenerationSealProbe Gc::probeGenerationForSeal(uint64_t generation, const std::function<void()> & throw_if_stopped)
 {
     CasOperation op = store->openRequests().admit();
     const Layout & layout = store->layout();
 
     GenerationSealProbe probe;
+    throw_if_stopped();
     op.forEachListedKey(layout.gcGenPrefix(generation), [&](const ListedKey & k)
     {
         probe.generation_exists = true;   /// ANY object proves this generation was minted
@@ -2784,7 +2800,7 @@ Gc::GenerationSealProbe Gc::probeGenerationForSeal(uint64_t generation)
         if (!probe.seal_attempt || *probe.seal_attempt < attempt)
             probe.seal_attempt = attempt;
         return true;
-    }, Retry::standard());
+    }, Retry::standard(), CasOperation::kCasListPageKeys, {}, throw_if_stopped);
     return probe;
 }
 
@@ -2964,6 +2980,28 @@ PlannedRecord classifyPlannedRecord(const Object & object, const String & key, c
     return {.kind = PlannedRecord::Kind::Seal, .head = *successor};
 }
 
+/// A walk's reader that serves the bodies planning kept and reads every other key inline. It hints nothing.
+class RetainedRefBodiesReader final : public KeyReader
+{
+public:
+    RetainedRefBodiesReader(CasOperation & op_, RetainedRefBodies & retained_) : op(op_), retained(retained_) {}
+
+    void hint(const String &) override {}
+    std::optional<Object> take(const String & key) override
+    {
+        if (std::optional<Object> kept = retained.take(key))
+            return kept;
+        return op.read(key, Retry::standard());
+    }
+    void discard(const String &) override {}
+    size_t pending() const override { return 0; }
+    size_t window() const override { return 0; }
+
+private:
+    CasOperation & op;
+    RetainedRefBodies & retained;
+};
+
 uint64_t saturatingAdd(uint64_t a, uint64_t b)
 {
     return a > std::numeric_limits<uint64_t>::max() - b ? std::numeric_limits<uint64_t>::max() : a + b;
@@ -2978,7 +3016,8 @@ uint64_t saturatingAdd(uint64_t a, uint64_t b)
 /// fixes no stop.
 std::optional<RefStopPlan> planRefStops(GcReadAhead & reads, const Layout & layout, const NamespaceLifeId & life,
                                         const RefTxnId & first, const RefLifeHint & hint, RetainedRefBodies & retained,
-                                        uint64_t & absent_probes, const std::function<bool()> & stop_requested)
+                                        uint64_t & absent_probes, const std::function<bool()> & stop_requested,
+                                        uint64_t max_crossings = kRefPlanMaxCrossings)
 {
     RefStopPlan plan;
     plan.hint_empty = std::upper_bound(hint.logs.begin(), hint.logs.end(), first) == hint.logs.end();
@@ -3066,7 +3105,7 @@ std::optional<RefStopPlan> planRefStops(GcReadAhead & reads, const Layout & layo
             case PlannedRecord::Kind::End:
                 return plan;
             case PlannedRecord::Kind::Seal:
-                if (plan.crossings == kRefPlanMaxCrossings)
+                if (plan.crossings == max_crossings)
                 {
                     plan.crossing_limit_reached = true;
                     return plan;
@@ -3432,7 +3471,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
 
     const uint64_t new_generation = state.snap_generation + 1;
     /// The fold mints THIS round's attempt id from `lease.seq` (the renew/steal paths bump it every
-    /// round; a rebuild's give-back resets it to 0). EVERY fold-artifact WRITE below lands under this
+    /// round and never go back). EVERY fold-artifact WRITE below lands under this
     /// attempt; the PARENT-generation READS keep using `state.snap_attempt` (the attempt the prior round
     /// adopted). The fold-adopt CAS #1 then commits `(new_generation, attempt)` together — a deposed
     /// leader's fold lands under its own unadopted attempt and is invisible to every reader.
@@ -6147,44 +6186,52 @@ RoundInput Gc::listRefPrefix(const GcState & state, const std::optional<Etag> & 
 
 RebuildReport Gc::rebuildBaseline(bool force)
 {
+    return rebuildBaselineGuarded(force, nullptr);
+}
+
+RebuildReport Gc::runRebuildRound(bool force, std::function<void()> on_lease_acquired, RoundReport * progress,
+                                  const String & round_attempt_id)
+{
+    RoundReport local_report;
+    const RebuildAsRound as_round{
+        .on_lease_acquired = std::move(on_lease_acquired),
+        .progress = progress ? progress : &local_report,
+        .round_attempt_id = round_attempt_id};
+    *as_round.progress = RoundReport{};
+    round_stop_observed = false;
+    return rebuildBaselineGuarded(force, &as_round);
+}
+
+RebuildReport Gc::rebuildBaselineGuarded(bool force, const RebuildAsRound * as_round)
+{
+    phase_hooks.round_kind = GcRoundKind::Rebuild;
     std::optional<String> state_decode_error;
-    RebuildReport rep;
+    /// A read-ahead worker can end with the store's error after the scheduler asked to stop; the round is still stopped.
+    const auto latch_stop = [this]
+    {
+        if (stop_signal && stop_signal())
+            round_stop_observed = true;
+    };
     try
     {
-        rep = rebuildBaselineUnlogged(force, state_decode_error);
+        return rebuildBaselineBody(force, state_decode_error, as_round);
+    }
+    catch (Exception & e)
+    {
+        latch_stop();
+        if (state_decode_error && e.message().find(*state_decode_error) == String::npos)
+            e.addMessage("gc/state did not decode: {}", *state_decode_error);
+        throw;
     }
     catch (...)
     {
-        EventEmitter{*store}.emitContained([&](CasEvent & e)
-        {
-            classifyEvent(e, CasLogEventType::GCStateRebuild, CasEventStatus::Failed,
-                state_decode_error ? CasReasonCode::GcStateInvalid : CasReasonCode::None);
-            e.error_code = getCurrentExceptionCode();
-            e.error = getCurrentExceptionMessage(/*with_stacktrace=*/false);
-            if (state_decode_error && e.error.find(*state_decode_error) == String::npos)
-                e.error = fmt::format("{}; gc/state did not decode: {}", e.error, *state_decode_error);
-        });
+        latch_stop();
         throw;
     }
-
-    if (!rep.performed)
-    {
-        EventEmitter{*store}.emitContained([&](CasEvent & e)
-        {
-            classifyEvent(e, CasLogEventType::GCStateRebuild, rep.refusal_status, rep.refusal_reason);
-            e.error = rep.refusal;
-        });
-        return rep;
-    }
-    EventEmitter{*store}.emit([&](CasEvent & e)
-    {
-        classifyEvent(e, CasLogEventType::GCStateRebuild, CasEventStatus::Ok);
-        e.gc_round_number = rep.round;
-    });
-    return rep;
 }
 
-RebuildReport Gc::rebuildBaselineUnlogged(bool force, std::optional<String> & state_decode_error)
+RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_decode_error,
+                                          const RebuildAsRound * as_round)
 {
     /// The `gc/state` disaster-recovery command.
     /// DRY: the engine is the round's own bricks — one catalog cut for the universe,
@@ -6194,20 +6241,61 @@ RebuildReport Gc::rebuildBaselineUnlogged(bool force, std::optional<String> & st
     /// the rebuild never deletes them.
     RebuildReport rep;
     rep.is_forced = force;
+    const auto throw_if_round_stopped = [this]
+    {
+        if (!stop_signal || !stop_signal())
+            return;
+        round_stop_observed = true;
+        throw Exception(ErrorCodes::ABORTED, "CAS GC rebuild stopped by its scheduler; nothing was committed");
+    };
+    /// The scheduler's stop and an owner's stop end the round at the same points, through these two.
+    /// A scheduler stop is latched where it is seen: a `START` may withdraw the signal before the throw re-reads it.
+    const auto may_continue = [&]
+    {
+        if (stop_signal && stop_signal())
+        {
+            round_stop_observed = true;
+            return false;
+        }
+        return !backgroundStopRequested();
+    };
+    const auto throw_why_stopped = [&]
+    {
+        throw_if_round_stopped();
+        throwIfBackgroundStopped();
+        throw Exception(ErrorCodes::ABORTED, "CAS GC rebuild stopped; nothing was committed");
+    };
+    const auto throw_unless_may_continue = [&]
+    {
+        if (!may_continue())
+            throw_why_stopped();
+    };
     CasOperation op = store->openRequests().admit();
     const Layout & layout = store->layout();
-    /// The fold's read seam: `readCheckpointWitnesses` hints checkpoint keys ahead; nothing here hints a
-    /// manifest key, so `foldManifestEdges` reads manifests one at a time.
+    /// The fold's read-ahead: checkpoints and the owned manifests of one life are hinted before they are taken in
+    /// order. At most `reads.window()` bodies are pending. No ref log is hinted.
+    /// Declared before `reads`: its workers evaluate a copy of this owner's check until the destructor of `reads` joins them.
+    /// The scheduler's stop ends a retry in the reads before the lease and in the reconstruction, never in the lease write.
+    std::optional<OwnerScope> scheduler_owner;
     GcReadAhead reads(op, store->openRequests(), *io_pool, store->poolConfig().gc_io_concurrency);
 
     /// Read bookkeeping health before the lease (the lease acquire on an absent state CREATES a
     /// bootstrap body, which must not make scenario (а) look healthy). A generation-0 ref-baseline
     /// check is deliberately postponed to the sole post-LIST work cut below.
     /// The prior seal, when `gc/state` claims one. It is the ONLY place holds live, so the rebuild
-    /// either reads it and carries every hold forward, or refuses (see the refusal below).
+    /// either reads it and carries forward every hold its replay does not pass, or refuses (see the refusal below).
     std::optional<CasFoldSeal> prior_seal;
     bool healthy = false;
+    /// `gc/state` decoded before the lease step. Only a lost state numbers the generation above the listed ones.
+    bool state_readable = false;
     bool validate_generation_zero_ref_baseline = false;
+    /// No lease exists: `gc/state` does not decode, or is absent on a pool with GC history. The round then writes
+    /// `gc/state` only at its commit, conditional on `lost_state_token` (a create when absent), so a stopped round
+    /// leaves the lost state in place and every regular round keeps failing on it.
+    bool without_lease = false;
+    std::optional<Etag> lost_state_token;
+    if (stop_signal)
+        scheduler_owner.emplace(OwnerScope::background(throw_if_round_stopped));
     {
         const auto got = op.read(layout.gcStateKey(), Retry::standard());
         /// The state's own decode stays inside its own try: an undecodable `gc/state` IS scenario (а),
@@ -6227,7 +6315,13 @@ RebuildReport Gc::rebuildBaselineUnlogged(bool force, std::optional<String> & st
                 if (e.code() != ErrorCodes::CORRUPTED_DATA)
                     throw;
                 state_decode_error = e.message();
+                without_lease = true;
+                lost_state_token = got->etag;
             }
+        }
+        else
+        {
+            without_lease = gcGenerationsListed(op, layout);
         }
         if (decoded && decoded->header_generation < G_BLOB_INTENTS)
             throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION, "gc/state is at generation {} in a generation 4 pool",
@@ -6236,6 +6330,7 @@ RebuildReport Gc::rebuildBaselineUnlogged(bool force, std::optional<String> & st
         {
             const GcState & st = *decoded;
             healthy = true;
+            state_readable = true;
             if (st.snap_generation == 0)
             {
                 /// This check needs the rebuild universe. Delay it until after lease acquisition, the
@@ -6306,11 +6401,10 @@ RebuildReport Gc::rebuildBaselineUnlogged(bool force, std::optional<String> & st
         /// by the fact that both attempts walked the same cursor state.
         if (!decoded || decoded->snap_generation == 0)
         {
-            const auto newest = newestFoldSealRef();
+            const auto newest = newestFoldSealRef(/*unsealed_generations_are_debris=*/without_lease, throw_unless_may_continue);
             /// Absent here is the VIRGIN verdict, and it is the one path left on which a durable hold
-            /// can still be dropped without anything failing. It is REPORTED on the command's own row,
-            /// not merely logged: this command is run by hand during a disaster, and its operator is
-            /// exactly the person who needs to know the clean slate was inferred rather than proved.
+            /// can still be dropped without anything failing, so the `ReplayOwners` phase reports it as
+            /// `is_baseline_absent`: the clean slate was inferred rather than proved.
             rep.virgin_by_enumeration = !newest.has_value();
             if (newest)
             {
@@ -6343,48 +6437,76 @@ RebuildReport Gc::rebuildBaselineUnlogged(bool force, std::optional<String> & st
             /// -- a pool that never sealed a baseline has no hold to lose.
         }
     }
+    scheduler_owner.reset();
     if (healthy && !force && !validate_generation_zero_ref_baseline)
     {
-        rep.refusal_status = CasEventStatus::Skipped;
-        rep.refusal_reason = CasReasonCode::GcStateHealthy;
         rep.refusal = "gc/state and every referenced artifact are healthy — a rebuild would discard "
                       "live bookkeeping; re-run with FORCE to rebuild deliberately";
         return rep;
     }
 
-    /// Lease: single leader vs regular rounds and other rebuilds. On an absent state this CREATES
-    /// a lease-bearing bootstrap body whose token anchors our final CAS. allow_steal=false: this is a
-    /// manual disaster-recovery command, same reasoning as the manual GC round (runRegularRound's doc
-    /// comment) — though it is structurally moot here too (a fresh one-shot `this` with
-    /// has_observation==false always takes the non-steal branch on its one and only call), pass it
-    /// explicitly rather than rely on that invariant.
+    /// Lease: single leader vs regular rounds and other rebuilds. On an absent state with no GC history this CREATES
+    /// a lease-bearing bootstrap body whose token anchors our final CAS. allow_steal=false: a rebuild
+    /// never takes the lease from a live holder; dead-incumbent recovery stays the scheduler loop's job.
     GcState state;
     std::optional<Etag> state_etag;
-    bool claimed_never_held = false;
-    if (!acquireOrRenewLease(state, state_etag, /*allow_steal=*/false, &claimed_never_held))
+    if (without_lease)
     {
-        rep.refusal_status = CasEventStatus::Conflict;
-        rep.refusal_reason = CasReasonCode::GcLeaseHeld;
-        rep.refusal = "another GC leader holds the lease";
-        return rep;
+        state.gc_shards = store->poolConfig().gc_shards;
     }
-    /// Gives back a lease this call claimed over a never-held one: a rebuild never steals, so a claim it kept
-    /// would make every later rebuild, each with a fresh identity, refuse as a competing leader.
-    bool baseline_installed = false;
-    SCOPE_EXIT({
-        if (claimed_never_held && !baseline_installed)
-            giveBackRebuildLease(op, state, *state_etag);
-    });
+    else
+    {
+        bool lease_held = false;
+        {
+            GcPhaseTimer t(phase_hooks, GcPhase::AcquireLease);
+            lease_held = acquireOrRenewLease(state, state_etag, /*allow_steal=*/false);
+        }
+        if (!lease_held)
+        {
+            rep.is_lease_held_elsewhere = true;
+            rep.refusal = "another GC leader holds the lease";
+            return rep;
+        }
+    }
+    RoundReport one_shot_report;
+    RoundReport & round_report = as_round ? *as_round->progress : one_shot_report;
+    const auto lease_acquired = [&]
+    {
+        round_report.acquired_lease = true;
+        if (as_round && as_round->on_lease_acquired)
+            as_round->on_lease_acquired();
+    };
+    if (!without_lease)
+        lease_acquired();
 
     /// Healthy `FORCE REBUILD` shares the same parent-authorized barrier as an ordinary round. A
     /// damaged-state rebuild has no adopted parent (`snap_generation == 0`) and the barrier performs
     /// zero catalog mutations. Only after that distinction is resolved do we complete the hot LIST and
     /// take the sole fresh work cut.
-    const CatalogLifecycleReconcileResult drain_result = drainCompletedRemoving(state, state_etag);
-    if (drain_result.authority_status != AuthorityStatus::Authoritative
-        || drain_result.catalog_resolution != CatalogResolution::DrainComplete)
-        throwCasRequestRetryLater("CAS GC rebuild lost authority before the catalog settled");
-    const RefScanSummary rebuild_ref_scan = enumerateRefPrefix();
+    /// The scheduler owns the reconstruction as a background owner: a retry inside it ends at the scheduler's stop.
+    if (stop_signal)
+        scheduler_owner.emplace(OwnerScope::background(throw_if_round_stopped));
+    {
+        GcPhaseTimer t(phase_hooks, GcPhase::ReconcileNamespaceCatalog);
+        uint64_t completed_erases = 0;
+        uint64_t cancelled_creating = 0;
+        SCOPE_EXIT({ recordReconcileMetrics(t, completed_erases, cancelled_creating); });
+        const CatalogLifecycleReconcileResult drain_result
+            = drainCompletedRemoving(state, state_etag, completed_erases, cancelled_creating);
+        if (drain_result.authority_status != AuthorityStatus::Authoritative
+            || drain_result.catalog_resolution != CatalogResolution::DrainComplete)
+            throwCasRequestRetryLater("CAS GC rebuild lost authority before the catalog settled");
+    }
+    throw_unless_may_continue();
+    /// Held in an `optional`, so the long owner replay below is not reindented; `reset` emits its row.
+    std::optional<GcPhaseTimer> replay_timer;
+    replay_timer.emplace(phase_hooks, GcPhase::ReplayOwners);
+    /// Known before the replay, so a rebuild that refuses or throws inside it still reports them.
+    if (rep.adopted_seal_generation)
+        replay_timer->metric(GcKey::adopted_seal_generation, rep.adopted_seal_generation);
+    replay_timer->metric(GcKey::is_forced, force);
+    replay_timer->metric(GcKey::is_baseline_absent, rep.virgin_by_enumeration);
+    const RefScanSummary rebuild_ref_scan = enumerateRefPrefix(nullptr, throw_unless_may_continue);
     const CasRefCatalog::Snapshot rebuild_work_catalog_cut = CasRefCatalog::read(op, layout);
 
     RefScanSummary rebuild_round_scan = rebuild_ref_scan;
@@ -6397,7 +6519,9 @@ RebuildReport Gc::rebuildBaselineUnlogged(bool force, std::optional<String> & st
     /// universe. `recoverRefTableDetailedFromAuthority` deliberately has no internal catalog or
     /// checkpoint read: a later cut could admit a different life or frontier than the one every other
     /// part of this rebuild is using.
-    const CheckpointWitnesses rebuild_checkpoints = readCheckpointWitnesses(reads, {}, rebuild_walk_plan.catalogCut());
+    const CheckpointWitnesses rebuild_checkpoints
+        = readCheckpointWitnesses(reads, {}, rebuild_walk_plan.catalogCut(), throw_unless_may_continue);
+    throw_unless_may_continue();
 
     if (validate_generation_zero_ref_baseline)
     {
@@ -6406,10 +6530,11 @@ RebuildReport Gc::rebuildBaselineUnlogged(bool force, std::optional<String> & st
         /// not own an earlier catalog cut or a second admission rule.
         for (const NamespaceLifeId & life : rebuild_walk_universe)
         {
+            throw_unless_may_continue();
             std::vector<String> table_keys;
             op.forEachListedKey(layout.namespaceStreamPrefix(life),
                 [&](const ListedKey & lk) { table_keys.push_back(lk.key); return true; },
-                Retry::standard());
+                Retry::standard(), CasOperation::kCasListPageKeys, {}, throw_unless_may_continue);
             std::map<NamespaceLifePhysicalId, RefTableListing> grouped;
             try
             {
@@ -6433,16 +6558,13 @@ RebuildReport Gc::rebuildBaselineUnlogged(bool force, std::optional<String> & st
         }
         if (healthy && !force)
         {
-            rep.refusal_status = CasEventStatus::Skipped;
-            rep.refusal_reason = CasReasonCode::GcStateHealthy;
             rep.refusal = "gc/state and every referenced artifact are healthy — a rebuild would discard "
                           "live bookkeeping; re-run with FORCE to rebuild deliberately";
             return rep;
         }
     }
 
-    /// Numbering, part 1: generation above ANY surviving gc/gen prefix (putDeterministicArtifact
-    /// must never collide with debris of the lost era).
+    /// The listed generations are a floor for the round number.
     uint64_t max_gen = state.snap_generation;
     {
         const String gen_prefix = layout.gcGenPrefix(0);
@@ -6462,19 +6584,35 @@ RebuildReport Gc::rebuildBaselineUnlogged(bool force, std::optional<String> & st
                 /// Foreign key shape under `gc/gen` is debris, not a numbering input.
             }
             return true;
-        }, Retry::standard());
+        }, Retry::standard(), CasOperation::kCasListPageKeys, {}, throw_unless_may_continue);
     }
-    const uint64_t generation = max_gen + 1;
+    throw_unless_may_continue();
+    /// Generation: `snap_generation + 1`, as a regular fold, over a readable state that adopted a fold. Otherwise
+    /// above every listed generation: a generation-0 state over a pool with history was minted again over debris of
+    /// the lost era. Attempts come from the lease, below.
+    const uint64_t generation = state_readable && state.snap_generation > 0 ? state.snap_generation + 1 : max_gen + 1;
     const uint64_t budget = rebuild_edge_budget_override ? rebuild_edge_budget_override
                                                          : store->poolConfig().rebuild_edge_budget;
 
-    /// Per-gc-shard attempt-iterated fold state: batch k folds with attempt k and the previous
-    /// attempt's runs as priors; the FINAL attempt's runs go into the seal.
+    /// Per-gc-shard iterated fold state: each flush folds with the previous flush's runs as priors; the LAST
+    /// flush's runs go into the seal.
     const uint64_t gc_shards = state.gc_shards ? state.gc_shards : store->poolConfig().gc_shards;
     rep.gc_shards = gc_shards;
     std::vector<std::vector<BlobDelta>> buckets(gc_shards);
     std::vector<std::vector<RunRef>> prior_runs(gc_shards);
-    std::vector<uint64_t> attempt_of(gc_shards, 0);
+    /// Each flush runs under a `seq` this round reserved by renewing the lease, as a regular fold runs under its
+    /// own. `seq` never goes back, so no later round mints the `(generation, attempt)` of a run this round wrote
+    /// and did not commit. Without a lease the flushes count from 1: the generation is above every listed one,
+    /// and no regular round writes under `gc/gen/` while `gc/state` is lost, as its lease step throws first.
+    uint64_t attempts_without_lease = 0;
+    const auto reserve_attempt = [&]() -> uint64_t
+    {
+        if (without_lease)
+            return ++attempts_without_lease;
+        if (!acquireOrRenewLease(state, state_etag, /*allow_steal=*/false))
+            throwCasRequestRetryLater("CAS GC rebuild lost the GC lease to another leader; nothing was committed");
+        return state.lease.seq;
+    };
     /// The fold is EDGE-ONLY here: a rebuild condemns nothing, so no head source and no create hook is
     /// supplied. Its prior runs are its own earlier flushes, which hold no row, so no blob reaches the intent
     /// rules -- this call is `foldDeltasIntoGeneration`'s pure edge form.
@@ -6482,12 +6620,13 @@ RebuildReport Gc::rebuildBaselineUnlogged(bool force, std::optional<String> & st
     {
         if (buckets[shard].empty())
             return;
+        throw_unless_may_continue();
         /// No applied-delta ledger either: the rebuild derives edges from owner state, not from ref transactions.
         RunRef run = foldDeltasIntoGeneration(op, layout, prior_runs[shard],
                                               AdoptedRunContext{.gc_shards = gc_shards, .parent_round = state.round,
                                                                 .summary = CondemnedSummary{}},
-                                              generation, ++attempt_of[shard], shard, std::move(buckets[shard]),
-                                              ShardFoldOptions{});
+                                              generation, reserve_attempt(), shard, std::move(buckets[shard]),
+                                              ShardFoldOptions{.throw_if_stopped = throw_unless_may_continue});
         buckets[shard].clear();
         prior_runs[shard] = {std::move(run)};
     };
@@ -6508,23 +6647,21 @@ RebuildReport Gc::rebuildBaselineUnlogged(bool force, std::optional<String> & st
     /// cut. Listed ids absent from that later cut are inert dead-life debris and cannot mint work or
     /// refuse reconstruction.
     std::set<String> seen_ns;
-    std::set<String> owned_manifest_keys;
     CasFoldSeal seal;
     seal.generation = generation;
     seal.parent_generation = state.snap_generation;
     seal.ref_lives = rebuild_walk_plan.successorFoldStates();
-    uint64_t max_fence_round = 0;
     std::map<ManifestId, Etag> mf_cleanup_unused;
+    uint64_t lives_replayed = 0;
 
     for (const NamespaceLifeId & life : rebuild_walk_universe)
     {
+        throw_unless_may_continue();
+        replay_timer->publish(lives_replayed++, rebuild_walk_universe.size());
         const RootNamespace & ns = life.ns;
         seen_ns.insert(ns.string());
 
-        /// Recover from the exact catalog row and exact checkpoint paired with this plan. A visible
-        /// log above `committed_through` is not logical history yet, and a Live/Removing row without a
-        /// readable checkpoint has no bounded recovery frontier; both cases must refuse rather than
-        /// letting a stream LIST decide what this baseline protects.
+        /// Recover from the exact catalog row and exact checkpoint paired with this plan, never from a stream LIST.
         const auto entry_it = std::lower_bound(
             rebuild_walk_plan.catalogCut().catalog.entries.begin(), rebuild_walk_plan.catalogCut().catalog.entries.end(), ns,
             [](const CatalogEntry & entry, const RootNamespace & needle) { return entry.ns < needle; });
@@ -6539,12 +6676,45 @@ RebuildReport Gc::rebuildBaselineUnlogged(bool force, std::optional<String> & st
         if (const auto checkpoint_it = rebuild_checkpoints.recovery_checkpoints.find(ns.string());
             checkpoint_it != rebuild_checkpoints.recovery_checkpoints.end())
             checkpoint = checkpoint_it->second;
-        /// The plan is frozen, so a moved base cannot be re-read here; the next attempt plans again.
-        const std::optional<RecoveredRefTable> recovered = recoverRefTableDetailedFromAuthority(
-            op, layout, *entry_it, checkpoint);
-        if (!recovered)
-            throwCasRequestRetryLater("CAS GC rebuild: the checkpoint of namespace '" + ns.string()
-                + "' moved while its ref chain was read");
+        std::vector<RefTxnId> listed_logs;
+        if (const auto listed = rebuild_walk_plan.refScan().logs_by_life.find(life.incarnation);
+            listed != rebuild_walk_plan.refScan().logs_by_life.end())
+            listed_logs.assign(listed->second.begin(), listed->second.end());
+        /// A snapshot published during the replay moves `_ckpt`: only this life is read again. The catalog row stays the
+        /// one of the frozen cut, which chose this life.
+        std::optional<RecoveredRefTable> recovered;
+        for (size_t restarts = 0;; ++restarts)
+        {
+            /// The replay ends at the key `planRefStops` reads absent, as a regular round's walk does, so a writer that
+            /// appends as fast as the replay reads cannot keep it going. The next round folds the records after it.
+            const RecoveryGrounding grounding = chooseRecoveryGrounding(
+                *entry_it, checkpoint ? std::optional<RefCkpt>{checkpoint->ckpt} : std::nullopt);
+            RetainedRefBodies planned_bodies(ref_plan_retained_bytes);
+            uint64_t planning_absent_reads = 0;
+            const std::optional<RefStopPlan> end_plan = planRefStops(reads, layout, life, *grounding.walk_from,
+                RefLifeHint{.logs = listed_logs}, planned_bodies, planning_absent_reads, [&] { return !may_continue(); },
+                /*max_crossings=*/std::numeric_limits<uint64_t>::max());
+            if (!end_plan)
+                throw_why_stopped();
+            RetainedRefBodiesReader planned_reader(op, planned_bodies);
+            BoundedRefRecovery recovery = recoverRefTableDetailedFromAuthorityBounded(
+                op, layout, *entry_it, checkpoint, &planned_reader, may_continue, end_plan->stop);
+            if (recovery.end == BoundedRefRecovery::End::Stopped)
+                throw_why_stopped();
+            if (recovery.end == BoundedRefRecovery::End::Recovered)
+            {
+                recovered = std::move(recovery.table);
+                break;
+            }
+            if (restarts == kRefReadOnlyRecoveryMaxRestarts)
+                throwCasRequestRetryLater(fmt::format(
+                    "CAS GC rebuild: the checkpoint of namespace '{}' moved {} times while its ref chain was read; "
+                    "nothing was committed", ns.string(), restarts + 1));
+            checkpoint = readCkpt(op, layout, life);
+            if (!checkpoint)
+                throwCasRequestRetryLater("CAS GC rebuild: the checkpoint of namespace '" + ns.string()
+                    + "' vanished while its ref chain was read; nothing was committed");
+        }
         const RefTableState & st = recovered->state;
 
         RefCoverage cov;
@@ -6553,12 +6723,25 @@ RebuildReport Gc::rebuildBaselineUnlogged(bool force, std::optional<String> & st
 
         std::vector<BlobDelta> deltas;
 
+        std::vector<String> owned_keys;
+        for (const auto [ref_name, row] : st.getCommitted())
+            owned_keys.push_back(layout.manifestKey(ManifestId{ns, row.manifest_ref}));
+        for (const auto & [ref_name, manifest_ref] : st.getPrecommits())
+            owned_keys.push_back(layout.manifestKey(ManifestId{ns, manifest_ref}));
+        size_t next_owned_hint = 0;
+        const auto hint_owned = [&]
+        {
+            while (next_owned_hint < owned_keys.size() && reads.pending() < reads.window())
+                reads.hintRead(owned_keys[next_owned_hint++], ReadFamily::Manifest);
+        };
+
         /// Committed owners: a missing/invalid body under a committed ref is DATA LOSS the rebuild must
         /// not bless -- refuse.
         for (const auto [ref_name, row] : st.getCommitted())
         {
             const ManifestId id{ns, row.manifest_ref};
-            owned_manifest_keys.insert(layout.manifestKey(id));
+            throw_unless_may_continue();
+            hint_owned();
             if (!foldManifestEdges(reads, id, +1, deltas, mf_cleanup_unused, /*txn_ordinal=*/0))
             {
                 rep.refusal = "committed ref '" + ns.string() + "/" + ref_name
@@ -6575,7 +6758,8 @@ RebuildReport Gc::rebuildBaselineUnlogged(bool force, std::optional<String> & st
         for (const auto & [ref_name, manifest_ref] : st.getPrecommits())
         {
             const ManifestId id{ns, manifest_ref};
-            owned_manifest_keys.insert(layout.manifestKey(id));
+            throw_unless_may_continue();
+            hint_owned();
             if (!foldManifestEdges(reads, id, +1, deltas, mf_cleanup_unused, /*txn_ordinal=*/0))
             {
                 rep.refusal = "live precommit '" + ns.string() + "/" + ref_name + "' names part manifest "
@@ -6589,16 +6773,15 @@ RebuildReport Gc::rebuildBaselineUnlogged(bool force, std::optional<String> & st
         }
         route_deltas(deltas);
 
-        /// HOLDS RIDE THROUGH A REBUILD VERBATIM. The rebuild derives coverage from owner
-        /// state, which knows nothing about a ref-log position that would not resolve -- so without
-        /// this every held row would be overwritten by a clean one and the rebuilt baseline would claim
-        /// a frontier proof it does not have. `retry_count` and `next_retry_round` ride unchanged too:
-        /// the rebuild retried nothing, so it must not reset the count that says how long the namespace
-        /// has been stuck. The ordinary clearing rule then applies from the next round on.
+        /// A HOLD ABOVE THE REBUILT CURSOR RIDES THROUGH VERBATIM: the replay did not reach its position, so
+        /// the rebuilt baseline has no frontier proof there. `retry_count` and `next_retry_round` ride unchanged
+        /// too: the rebuild retried nothing. A hold at or below the cursor is resolved: the recovered state is
+        /// the writer's owner state after that position, and every owner of it was counted above.
         if (prior_seal)
         {
             const auto pit = prior_seal->ref_lives.find(life.incarnation);
-            if (pit != prior_seal->ref_lives.end() && pit->second.coverage.hold)
+            if (pit != prior_seal->ref_lives.end() && pit->second.coverage.hold
+                && cov.last_folded_ref_id < pit->second.coverage.hold->offending_position)
             {
                 cov.classification = CoverageClass::Clamped;
                 cov.hold = pit->second.coverage.hold;
@@ -6607,45 +6790,15 @@ RebuildReport Gc::rebuildBaselineUnlogged(bool force, std::optional<String> & st
 
         RefLifeFoldState & row = seal.ref_lives.at(life.incarnation);
         row.coverage = cov;
+        /// The cursor is past the removal record, so no later fold reads it: record the evidence a fold of that
+        /// record records, or the catalog row is never drained.
+        if (st.isTerminal())
+            row.cleanup_evidence = RefCleanupEvidence{.remove_txn_id = *st.getRemoveTxnId()};
     }
     rep.namespaces = seen_ns.size();
 
-    /// Trimmed-but-live precommits: a build alive across trim has NO journal
-    /// evidence; its manifests look unowned. Include edges of every manifest that is unowned AND
-    /// not provably build-dead (the watermark fact) — over-protect. An unowned manifest that later
-    /// dies without journal evidence leaks its edges until a future rebuild (documented, bounded,
-    /// fsck-visible); provably-dead ones stay excluded (the orphan sweep owns their bodies).
-    for (const String & ns_str : seen_ns)
-    {
-        const RootNamespace ns{ns_str};
-        std::vector<BlobDelta> deltas;
-        op.forEachListedKey(layout.manifestNamespacePrefix(ns), [&](const ListedKey & k)
-        {
-            if (owned_manifest_keys.contains(k.key))
-                return true;
-            /// The one shared manifest-path parser for the canonical hexadecimal manifest identifier,
-            /// also used by fsck's parseBuildPrefix and the orphan sweep's parseListedManifestObject.
-            const auto parsed = layout.parseManifestKey(k.key);
-            if (!parsed)
-                return true;   /// foreign key shape — debris
-            const ManifestRef & mref = parsed->ref;
-            if (buildPrefixEligibleUnderFloor(*store, ns, BuildPrefix{mref.writer_epoch, mref.build_sequence}))
-                return true;   /// provably dead — the orphan sweep's territory, never an edge
-            const ManifestId id{ns, mref};
-            if (foldManifestEdges(reads, id, +1, deltas, mf_cleanup_unused, /*txn_ordinal=*/0))
-            {
-                ++rep.unowned_alive_manifests;
-                route_deltas(deltas);
-            }
-            /// A missing/invalid UNOWNED body is debris (no owner claims it) — skip, never refuse.
-            return true;
-        }, Retry::standard());
-    }
-
     /// A REBUILD CONDEMNS NOTHING. Condemning every listed body under `blobs/` that the traversal did not
-    /// reach would trust two enumerations to be complete: that LIST, and the manifest LIST of the
-    /// trimmed-but-live pass above. A store that omits one durable manifest hides a LIVE owner, and the
-    /// blob it pins would be scheduled for deletion.
+    /// reach would condemn the blobs of a part appended after the replay of its life.
     ///
     /// The residual this leaves: a blob whose manifest no
     /// longer exists anywhere is unreclaimable -- nothing can enumerate it safely -- until the
@@ -6655,20 +6808,29 @@ RebuildReport Gc::rebuildBaselineUnlogged(bool force, std::optional<String> & st
     /// fallback that deletes on incomplete evidence is precisely what "fail closed" forbids.
     ///
     /// Numbering, part 2: the round above the state's round and every surviving generation number.
-    const uint64_t round = std::max({max_fence_round, state.round, max_gen}) + 1;
+    const uint64_t round = std::max(state.round, max_gen) + 1;
+    if (phase_hooks.live)
+        phase_hooks.live->roundNumberKnown(round);
 
     for (uint64_t shard = 0; shard < gc_shards; ++shard)
         flush_shard(shard);   /// real-edge rows only: a rebuild condemns nothing, so it seeds nothing
+    replay_timer->metric(GcKey::namespaces_read, rep.namespaces);
+    replay_timer->metric(GcKey::gc_shards, rep.gc_shards);
+    replay_timer->metric(GcKey::refs_committed, rep.committed_refs);
+    replay_timer->metric(GcKey::precommits_live, rep.live_precommits);
+    replay_timer->metric(GcKey::blob_references, rep.edges);
+    replay_timer.reset();
+    scheduler_owner.reset();
+    throw_unless_may_continue();
 
     for (uint64_t shard = 0; shard < gc_shards; ++shard)
         for (const RunRef & r : prior_runs[shard])
             seal.blob_target_runs.push_back(r);
 
-    /// A one-shot `Gc` has no earlier mount sightings, and a first sighting never fences, so this call fences
-    /// nothing.
-    const uint64_t ttl_ms = static_cast<uint64_t>(store->poolConfig().mount_lease_ttl_ms.count());
-    const uint64_t renew_period_ms = static_cast<uint64_t>(store->poolConfig().mount_renew_period.count());
-    computeHeartbeatFloor(op, layout, now_ms_fn(), mono_ms_fn, ttl_ms, renew_period_ms, mount_obs, lease_mismatch_warned);
+    const GcEventRound event_round{
+        .round_attempt_id = as_round ? as_round->round_attempt_id : String(), .round_number = round};
+    checkMountLeases(op, event_round, round_report, throw_unless_may_continue);
+    throw_unless_may_continue();
 
     /// Retired-in-snapshot: the rebuilt seal's `condemned_summary` must be TOTAL over gc_shards so a
     /// subsequent regular round reads row-decision/carry decisions zero-I/O off it (and its `carryParentRefs`
@@ -6678,13 +6840,18 @@ RebuildReport Gc::rebuildBaselineUnlogged(bool force, std::optional<String> & st
     for (uint64_t shard = 0; shard < gc_shards; ++shard)
         seal.condemned_summary[shard] = CondemnedSummary{};
 
-    /// Seal (deterministic artifact) + the single state CAS. attempt = the max per-shard attempt
-    /// (>= 1 so the seal key is stable even for an empty universe).
-    uint64_t seal_attempt = 1;
-    for (uint64_t a : attempt_of)
-        seal_attempt = std::max(seal_attempt, a);
-    validateFoldSealForWrite(seal, layout, gc_shards);
-    putDeterministicArtifact(op, layout.foldSealKey(generation, seal_attempt), encodeFoldSeal(seal));
+    /// Seal (deterministic artifact) + the single state CAS, under the last `seq` this round reserved.
+    const uint64_t seal_attempt = without_lease ? std::max<uint64_t>(attempts_without_lease, 1) : state.lease.seq;
+    {
+        GcPhaseTimer t(phase_hooks, GcPhase::WriteFoldSeal);
+        validateFoldSealForWrite(seal, layout, gc_shards);
+        const String seal_body = encodeFoldSeal(seal);
+        t.metric(GcKey::seal_bytes, seal_body.size());
+        t.metric(GcKey::seal_runs, seal.blob_target_runs.size());
+        t.metric(GcKey::seal_namespaces, seal.ref_lives.size());
+        putDeterministicArtifact(op, layout.foldSealKey(generation, seal_attempt), seal_body);
+    }
+    throw_unless_may_continue();
 
     GcState next = state;
     next.round = round;
@@ -6698,16 +6865,37 @@ RebuildReport Gc::rebuildBaselineUnlogged(bool force, std::optional<String> & st
     next.orphan_manifest_sweep_completed_at_ms = 0;
     /// The rebuilt state has no row, so every intent is an orphan again; the sweep starts over to meet each.
     next.intent_sweep_cursor = "";
-    WriteResult commit = op.replace(layout.gcStateKey(), encodeGcState(next), *state_etag,
-                                    Retry::standard());
+    /// The lease the next tick of this scheduler renews.
+    if (without_lease)
+        next.lease = GcLease{gc_id, seal_attempt};
+    /// A round whose budget ran out, or that was stopped, before its commit request never adopts.
+    throw_unless_may_continue();
+    GcPhaseTimer commit_timer(phase_hooks, GcPhase::CommitRound);
+    commit_timer.metric(GcKey::generations_visited, 0);
+    commit_timer.metric(GcKey::retention_cursor_generation, next.snap_pruned_through);
+    const String next_bytes = encodeGcState(next);
+    WriteResult commit = !without_lease ? op.replace(layout.gcStateKey(), next_bytes, *state_etag, Retry::standard())
+        : lost_state_token              ? op.replace(layout.gcStateKey(), next_bytes, *lost_state_token, Retry::standard())
+                                        : op.create(layout.gcStateKey(), next_bytes, Retry::standard());
     if (std::holds_alternative<Conflict>(commit))
     {
-        rep.refusal_status = CasEventStatus::Conflict;
         rep.refusal = "gc/state changed under the rebuild (a competing writer) — re-run";
         return rep;
     }
     orThrow(std::move(commit), "CAS gc rebuild: gc/state commit");
-    baseline_installed = true;
+    if (without_lease)
+    {
+        noteLeaderSighting(next.lease, std::nullopt);
+        rememberObservation(next.lease);
+        lease_acquired();
+    }
+    /// They point into the replaced baseline: its cursors and its queues of condemned rows.
+    ref_fold_memo.clear();
+    creates_resume_after_.reset();
+    redeletes_resume_after_.reset();
+    rounds_since_last_fold_ = 0;
+    round_report.round = round;
+    round_report.committed_generation = generation;
 
     rep.performed = true;
     rep.round = round;
@@ -6994,8 +7182,7 @@ void Gc::pulseHeartbeat(Pool & store, UInt128 gc_id)
         op.create(key, body, Retry::once());
 }
 
-bool Gc::acquireOrRenewLease(GcState & state, std::optional<Etag> & state_etag, bool allow_steal,
-                             bool * claimed_never_held)
+bool Gc::acquireOrRenewLease(GcState & state, std::optional<Etag> & state_etag, bool allow_steal)
 {
     CasOperation op = store->openRequests().admit();
     const String key = store->layout().gcStateKey();
@@ -7004,17 +7191,20 @@ bool Gc::acquireOrRenewLease(GcState & state, std::optional<Etag> & state_etag, 
     /// on a read taken after its pause, so the last decision is the committed one, and a competing
     /// leader's write makes the next decision see a moved lease tuple.
     GcState decided;
-    bool decided_never_held = false;
     const std::optional<Etag> committed = orThrow(op.readModifyWrite(key,
         [&](const std::optional<Object> & current_object) -> std::optional<String>
     {
-        decided_never_held = false;
         if (!current_object)
         {
             if (has_observation)
                 throw Exception(ErrorCodes::CORRUPTED_DATA,
                     "CAS gc/state vanished after being observed (owner {}, seq {})",
                     u128ToHex(last_seen_owner), last_seen_seq);
+            /// A first round creates `gc/state` here, before its first write under `gc/gen/`, so keys there belong
+            /// to a lost state whose holds a fresh one would drop.
+            if (gcGenerationsListed(op, store->layout()))
+                throw Exception(ErrorCodes::CORRUPTED_DATA,
+                    "gc/state is absent on a pool with GC history; run SYSTEM CAS GC REBUILD");
 
             GcState fresh;
             fresh.lease = GcLease{gc_id, 1};
@@ -7023,7 +7213,6 @@ bool Gc::acquireOrRenewLease(GcState & state, std::optional<Etag> & state_etag, 
             /// PoolConfig carries the configured value from the disk XML.
             fresh.gc_shards = store->poolConfig().gc_shards;
             decided = fresh;
-            decided_never_held = true;
             return encodeGcState(fresh);
         }
 
@@ -7041,15 +7230,13 @@ bool Gc::acquireOrRenewLease(GcState & state, std::optional<Etag> & state_etag, 
             return encodeGcState(next);
         }
 
-        /// Owner 0 with seq 0 is a lease nobody holds: the migration tool creates `gc/state` so, and a refused
-        /// rebuild gives its claim back to it. No incumbent can be alive, so any caller claims it, and the
-        /// conditional write admits one claimant.
+        /// Owner 0 with seq 0 is a lease nobody holds: the migration tool creates `gc/state` so. No incumbent can be
+        /// alive, so any caller claims it, and the conditional write admits one claimant.
         if (current.lease.owner == UInt128(0) && current.lease.seq == 0)
         {
             GcState next = current;
             next.lease = GcLease{gc_id, 1};
             decided = next;
-            decided_never_held = true;
             return encodeGcState(next);
         }
 
@@ -7107,43 +7294,7 @@ bool Gc::acquireOrRenewLease(GcState & state, std::optional<Etag> & state_etag, 
     rememberObservation(decided.lease);
     state = std::move(decided);
     state_etag = committed;
-    if (claimed_never_held)
-        *claimed_never_held = decided_never_held;
     return true;
-}
-
-void Gc::giveBackRebuildLease(CasOperation & op, const GcState & claimed, const Etag & claim_etag) noexcept
-{
-    const auto warn = [&](const String & why)
-    {
-        LOG_WARNING(logger,
-            "CAS GC rebuild refused but could not give back its GC lease (owner {}, seq {}): {}. If gc/state still "
-            "holds that lease, the next rebuild reports 'another GC leader holds the lease'",
-            u128ToHex(claimed.lease.owner), claimed.lease.seq, why);
-    };
-    try
-    {
-        GcState restored = claimed;
-        restored.lease = GcLease{};
-        const WriteResult written = op.replace(store->layout().gcStateKey(), encodeGcState(restored), claim_etag,
-                                               Retry::once());
-        if (std::holds_alternative<Conflict>(written))
-            warn("gc/state changed after the claim");
-        else if (!std::holds_alternative<Committed>(written))
-            warn("the conditional write was not committed");
-    }
-    catch (...)
-    {
-        /// The warning allocates, and an exception that escapes this `noexcept` function terminates the process.
-        try
-        {
-            warn(getCurrentExceptionMessage(/*with_stacktrace=*/false));
-        }
-        catch (...)
-        {
-            tryLogCurrentException(logger, "CAS GC rebuild refused but could not give back its GC lease");
-        }
-    }
 }
 
 void Gc::OutcomeTally::add(OutcomeKind kind)
@@ -7241,6 +7392,16 @@ GcRoundLogRecord::Status roundVerdict(const RoundReport & report)
     return Status::Ok;
 }
 
+GcRoundLogRecord::Status rebuildRoundVerdict(const RebuildReport & rebuild)
+{
+    using Status = GcRoundLogRecord::Status;
+    if (rebuild.is_lease_held_elsewhere)
+        return Status::NotLeader;
+    if (!rebuild.performed)
+        return Status::Failed;
+    return Status::Ok;
+}
+
 namespace
 {
 
@@ -7295,25 +7456,6 @@ std::span<const ReportField<RoundReport>> roundReportFields()
         {"anomalies", ReportKind::Count, roundAnomalyCount},
         {"blobs_pending_delete", ReportKind::NullableCount, roundGauge<&R::blobs_pending_delete>},
         {"blobs_in_pipeline", ReportKind::NullableCount, roundGauge<&R::pending_condemned>},
-    };
-    return fields;
-}
-
-std::span<const ReportField<RebuildReport>> rebuildReportFields()
-{
-    using R = RebuildReport;
-    static const std::vector<ReportField<R>> fields{
-        {"round_number", ReportKind::Count, reportCount<R, &R::round>},
-        {"gc_generation", ReportKind::Count, reportCount<R, &R::generation>},
-        {"namespaces_read", ReportKind::Count, reportCount<R, &R::namespaces>},
-        {"gc_shards", ReportKind::Count, reportCount<R, &R::gc_shards>},
-        {"refs_committed", ReportKind::Count, reportCount<R, &R::committed_refs>},
-        {"precommits_live", ReportKind::Count, reportCount<R, &R::live_precommits>},
-        {"manifests_unowned", ReportKind::Count, reportCount<R, &R::unowned_alive_manifests>},
-        {"blob_references", ReportKind::Count, reportCount<R, &R::edges>},
-        {"is_baseline_absent", ReportKind::Flag, reportFlag<R, &R::virgin_by_enumeration>},
-        {"adopted_gc_generation", ReportKind::Count, reportCount<R, &R::adopted_seal_generation>},
-        {"is_forced", ReportKind::Flag, reportFlag<R, &R::is_forced>},
     };
     return fields;
 }

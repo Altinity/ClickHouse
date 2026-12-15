@@ -779,7 +779,7 @@ struct RecordingPublisher : GcLivePublisher
 {
     std::vector<String> events;
 
-    void phaseStarted(GcPhase phase) override { events.push_back(String("start ") + gcPhaseName(phase)); }
+    void phaseStarted(GcPhase phase, GcRoundKind) override { events.push_back(String("start ") + gcPhaseName(phase)); }
     void phaseEnded() noexcept override { events.emplace_back("end"); }
     void roundNumberKnown(UInt64 round) noexcept override { events.push_back(fmt::format("round {}", round)); }
     void phaseProgress(std::optional<UInt64>, std::optional<UInt64>,
@@ -848,7 +848,7 @@ struct ProgressRecorder : GcLivePublisher
 
     explicit ProgressRecorder(const DB::Cas::tests::CountingBackend & backend_) : backend(backend_) {}
 
-    void phaseStarted(GcPhase phase) override
+    void phaseStarted(GcPhase phase, GcRoundKind) override
     {
         current = gcPhaseName(phase);
         ++phase_runs;
@@ -1324,18 +1324,20 @@ namespace
 
 GcPhase phaseNamed(const String & name)
 {
-    for (const GcPhase phase : kRoundPhases)
-        if (name == gcPhaseName(phase))
-            return phase;
+    for (const GcRoundKind kind : {GcRoundKind::Folding, GcRoundKind::Rebuild})
+        for (const GcPhase phase : gcRoundPhases(kind))
+            if (name == gcPhaseName(phase))
+                return phase;
     ADD_FAILURE() << "no phase is named " << name;
     return GcPhase::AcquireLease;
 }
 
 }
 
-/// `phase_number` is the place of the phase in `kRoundPhases` and `phases_in_round` the length of that list. Between
-/// phases `phase_number` is 0 and `phases_in_round` stays: it belongs to the round.
-TEST(CASGCLiveState, PhaseNumberCountsInTheListOfRoundPhases)
+/// `phase_number` is the place of the phase in the list of its round kind and `phases_in_round` the length of that
+/// list, so a folding round and a rebuild number the same phase differently. Between phases `phase_number` is 0 and
+/// `phases_in_round` stays: it belongs to the round.
+TEST(CASGCLiveState, PhaseNumberCountsInTheListOfTheRoundKind)
 {
     auto backend = std::make_shared<ProbeBackend>();
     auto store = openProgressPool(backend, 2);
@@ -1347,10 +1349,14 @@ TEST(CASGCLiveState, PhaseNumberCountsInTheListOfRoundPhases)
     backend->setProbe([&] { samples.take(sched); });
     SCOPE_EXIT({ backend->setProbe({}); });
     ASSERT_FALSE(sched.runOneRoundNow(Rec::Trigger::Manual).deferred);
+    sched.start();
+    (void)sched.queueRebuild(/*force*/ true);
+    ASSERT_TRUE(sink.waitForFinishRows(2));
+    sched.stop();
     backend->setProbe({});
 
-    std::set<std::tuple<String, UInt64, UInt64>> seen;
-    bool seen_between_phases = false;
+    std::set<std::tuple<GcRoundKind, String, UInt64, UInt64>> seen;
+    std::set<GcRoundKind> seen_between_phases;
     for (const GcLiveState & s : samples.samples)
     {
         if (!s.attempt_in_flight)
@@ -1358,20 +1364,24 @@ TEST(CASGCLiveState, PhaseNumberCountsInTheListOfRoundPhases)
         const auto row = tableRow("ca", s);
         const UInt64 number = row.at("phase_number").safeGet<UInt64>();
         const UInt64 phases = row.at("phases_in_round").safeGet<UInt64>();
+        const GcRoundKind kind = s.trigger == Rec::Trigger::Rebuild ? GcRoundKind::Rebuild : GcRoundKind::Folding;
         if (s.phase.name.empty())
         {
             EXPECT_EQ(number, 0u);
-            EXPECT_EQ(phases, std::size(kRoundPhases)) << "between phases";
-            seen_between_phases = true;
+            EXPECT_EQ(phases, gcRoundPhases(kind).size()) << "between phases";
+            seen_between_phases.insert(kind);
             continue;
         }
-        EXPECT_EQ(number, gcPhaseNumber(phaseNamed(s.phase.name))) << s.phase.name;
-        EXPECT_EQ(phases, std::size(kRoundPhases)) << s.phase.name;
-        seen.emplace(s.phase.name, number, phases);
+        EXPECT_EQ(number, gcPhaseNumber(phaseNamed(s.phase.name), kind)) << s.phase.name;
+        EXPECT_EQ(phases, gcRoundPhases(kind).size()) << s.phase.name;
+        seen.emplace(kind, s.phase.name, number, phases);
     }
-    EXPECT_TRUE(seen.contains({"ReduceBlobReferences", 10, 18}));
-    EXPECT_TRUE(seen.contains({"WriteFoldSeal", 11, 18}));
-    EXPECT_TRUE(seen_between_phases) << "no request of the round came between two of its phases";
+    EXPECT_TRUE(seen.contains({GcRoundKind::Folding, "ReduceBlobReferences", 10, 18}));
+    EXPECT_TRUE(seen.contains({GcRoundKind::Folding, "WriteFoldSeal", 11, 18}));
+    EXPECT_TRUE(seen.contains({GcRoundKind::Rebuild, "ReplayOwners", 3, 6}));
+    EXPECT_TRUE(seen.contains({GcRoundKind::Rebuild, "WriteFoldSeal", 5, 6}));
+    EXPECT_EQ(seen_between_phases, (std::set<GcRoundKind>{GcRoundKind::Folding, GcRoundKind::Rebuild}))
+        << "no request of a round came between two of its phases";
 }
 
 /// A reader never sees one phase's progress under another phase's name: whenever a total is known `done` is
@@ -1458,7 +1468,7 @@ struct LeaderRecorder : GcLivePublisher
         std::optional<std::chrono::system_clock::time_point> last_progress;
     };
 
-    void phaseStarted(GcPhase) override {}
+    void phaseStarted(GcPhase, GcRoundKind) override {}
     void phaseEnded() noexcept override {}
     void roundNumberKnown(UInt64) noexcept override {}
     void phaseProgress(std::optional<UInt64>, std::optional<UInt64>,

@@ -20,7 +20,7 @@ struct GcLivePhase
 {
     /// Empty between phases.
     String name;
-    /// Place of the phase in `kRoundPhases`, from 1; 0 between phases.
+    /// Place of the phase in `gcRoundPhases` of its round kind, from 1; 0 between phases.
     UInt8 number = 0;
     std::chrono::steady_clock::time_point start;
     std::optional<UInt64> work_done;
@@ -71,7 +71,7 @@ struct GcLiveState
     std::optional<SystemTime> round_start_time;
     std::chrono::steady_clock::time_point round_start;
     GcLivePhase phase;
-    /// Length of `kRoundPhases`.
+    /// Length of `gcRoundPhases` of the attempt's round kind.
     UInt8 phases_in_round = 0;
     /// The thread group the attempt counts in: its own for a scheduled round, the query's for a manual one. A copy
     /// keeps the group, and so its counters, alive after the attempt ends.
