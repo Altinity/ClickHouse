@@ -17,7 +17,7 @@ multi-gigabyte bodies. Object layout and the durable object kinds are covered on
 [GC page](/antalya/cas/architecture/garbage-collection).
 
 The protocol is generation 4 of the pool format. A pool below generation 4 is refused at every open
-and is converted once, offline, by `clickhouse-disks cas-migrate-pool`
+and is converted once, offline, by `clickhouse-disks --query 'cas-migrate-pool'`
 (see [migrating a pool to generation 4](/antalya/cas/operations/migration)). Servers of different
 protocol versions never share a pool.
 
@@ -75,10 +75,10 @@ Ordered steps in `PartWriteTxn::ensureBlobPresent`:
      transition deletes the old intent after condemning the new body. The writer adopts the body, because its
      precommit edge was durable before the `HEAD`, so the next destructive cut counts it (see
      [the writer-versus-GC race](#writer-gc-race)). It records a `Materialized` dependency proof without retaining
-     the token (event `blob_reuse_adopt`, counter `CASBlobBodyPutAvoided`).
+     the token (`system.cas_log` event `BlobReuse`).
    - **The intent exists:** the body may be about to be deleted. The writer publishes its own
-     source bytes under a fresh `incarnation_tag` (event `blob_reuse_resurrect`, counter
-     `CASBlobReuseIntentPresent`). It never reads or revives the condemned body.
+     source bytes under a fresh `incarnation_tag` (events `BlobIntentObserve`, then `BlobWrite` with
+     `reason` `IntentPresent`). It never reads or revives the condemned body.
    - **The token has no canonical form** (a well-formed token that names no incarnation, such as a
      weak `W/` ETag): no intent can be keyed by it, so the body is never adopted. The writer publishes
      (counter `CASBlobReuseTokenRejected`, one `ERROR` line per mount).

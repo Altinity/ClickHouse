@@ -162,17 +162,17 @@ deletion, `NotFound` is spared, and a token ABA retains the replacement and fail
 `CORRUPTED_DATA`.
 
 Operators can find rounds that retained undecodable bodies through
-`system.cas_gc_log` and the `phase_metrics['undecodable']` count on `Phase` rows for
-`orphan_sweep`:
+`system.cas_gc_log` and the `phase_metrics['manifests_undecodable']` count on `PhaseFinish` rows for
+`DeleteOrphanManifests`:
 
 ```sql
-SELECT event_time, round_id,
-       phase_metrics['skipped'] AS skipped,
-       phase_metrics['undecodable'] AS undecodable
+SELECT event_time, gc_round_attempt_id,
+       phase_metrics['orphan_manifests_retained'] AS retained,
+       phase_metrics['manifests_undecodable'] AS undecodable
 FROM system.cas_gc_log
-WHERE event_type = 'Phase'
-  AND phase = 'orphan_sweep'
-  AND phase_metrics['undecodable'] > 0
+WHERE event_type = 'PhaseFinish'
+  AND phase = 'DeleteOrphanManifests'
+  AND phase_metrics['manifests_undecodable'] > 0
 ORDER BY event_time DESC;
 ```
 

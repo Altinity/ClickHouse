@@ -169,6 +169,5 @@ reachability root, and `UNFREEZE` releases its refs.
 ## Reads while a part is in flight {#in-flight-reads}
 
 Read-your-writes for a part still inside an open transaction is served by an explicit overlay
-rather than by any durable object — `tryGetInFlightStorageObjects`, `tryReadFileInFlight`,
-`listInFlightDirectory`. One deliberate subtlety: the bare part directory reports as absent in the
+rather than by any durable object. One deliberate subtlety: the bare part directory reports as absent in the
 overlay, so cleanup of a deduplication-rejected temporary part does not mistake it for a real part.

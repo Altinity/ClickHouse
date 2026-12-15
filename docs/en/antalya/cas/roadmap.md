@@ -1,7 +1,7 @@
 ---
 description: 'What CAS ships today, what is still planned, known platform limitations, and design directions deliberately not taken.'
 sidebar_label: 'Roadmap'
-sidebar_position: 5
+sidebar_position: 7
 slug: /antalya/cas/roadmap
 title: 'CAS Roadmap'
 doc_type: 'guide'
@@ -9,7 +9,7 @@ doc_type: 'guide'
 
 # CAS roadmap {#cas-roadmap}
 
-CAS is experimental (see [status](/antalya/cas/)): the format and SQL surface can still change.
+CAS is experimental (see [status](/antalya/cas#status)): settings and the SQL surface can still change.
 This page tracks what already works, what is still ahead, and — since a project this deep in
 adversarial verification collects real dead ends — what was tried and deliberately not shipped.
 
@@ -50,8 +50,8 @@ generation-token implementation and deterministic tests are complete, but its cr
 real-GCS release gate has not run. A capability probe runs when a writable disk starts and refuses a backend that does not enforce the
 conditions CAS depends on.
 
-**Operability.** `system.cas_log`, `system.cas_gc_log`, and `system.cas_mounts` for introspection;
-`clickhouse-disks` commands `cas-fsck`, `cas-inspect`, `cas-gc-dryrun`, and `cas-gc-rebuild`; the
+**Operability.** `system.cas_log`, `system.cas_gc_log`, `system.cas_gc`, `system.cas_disks`, and `system.cas_pool_members` for introspection;
+`clickhouse-disks` commands `cas-fsck`, `cas-inspect`, and `cas-gc-dryrun`; the
 `SYSTEM CAS` SQL control surface (`GC RUN`/`STOP`/`START`/`REBUILD`, `FSCK`, `FORGET`, `DROP POOL
 MEMBER`).
 
@@ -82,15 +82,16 @@ positioning.
   [the backend page](/antalya/cas/architecture/backend) for the AWS/GCS dialects that are wired.
 - **Other S3-compatible object stores qualify only if they pass the capability probe** — a store
   that silently ignores conditional writes is refused at mount time rather than trusted. Bucket
-  versioning must be off; it is not required to be on.
+  versioning must never have been enabled on plain S3. See [bucket requirements](/antalya/cas/bucket-requirements#capability-table).
 - **An `encrypted` disk wrapping a `CAS` disk is not supported yet** — the disk is rejected when it
   is created (`Encrypted disk cannot wrap a content-addressed disk`). Layering a `cache` disk in front of `CAS` is the supported
   wrapper shape (see [configuration](/antalya/cas/configuration)); encryption at rest currently has
   to come from the object store side. Enabling `cas_allow_packed_parts` does not change this
   limitation.
-- **The format and settings surface can still change.** CAS is pre-release: there is no persisted
-  production data to keep compatible, so a format change costs a version bump, not a migration.
-  Treat every detail on these pages as subject to change until the format is declared stable.
+- **Settings and the SQL surface can still change.** CAS is experimental: settings, `SYSTEM CAS`
+  statements, system tables and metric names can change between releases. The pool format is covered
+  by the [compatibility position](/antalya/cas#status): starting with 26.8 a later release reads a pool
+  written by an earlier one. See also [migration](/antalya/cas/operations/migration).
 
 ## Backups {#backups}
 

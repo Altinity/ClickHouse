@@ -189,7 +189,7 @@ positive **cleanup evidence** directly onto that `life_id`'s row in the new fold
 physical listing and no `Pending`/`Completed` handshake; the evidence is a pure fact about which
 ref-log transaction folded.
 
-The **next** round's `pre_fold_ref_drain` phase is what actually removes the catalog row: it reads
+The **next** round's `ReconcileNamespaceCatalog` phase is what actually removes the catalog row: it reads
 the just-adopted parent fold seal, and for every `Removing` row whose life carries durable cleanup
 evidence, it exact-`CAS`-deletes the catalog entry before that round does anything else. This
 two-round shape — evidence sealed in round *n*, catalog row deleted in round *n+1* — is why removal
@@ -200,7 +200,7 @@ proven its ref history is fully drained.
 
 | Object class | Reclaimed by | When |
 |---|---|---|
-| Catalog row (`cas/ref_catalog` entry) | `GC` phase 2, `pre_fold_ref_drain` | The round after the fold that sealed cleanup evidence for this life |
+| Catalog row (`cas/ref_catalog` entry) | `GC` phase 2, `ReconcileNamespaceCatalog` | The round after the fold that sealed cleanup evidence for this life |
 | Part manifest bodies | Ordinary owner-removal ([phase 15](/antalya/cas/architecture/garbage-collection#the-round)) for anything that had a committed or precommit binding, the [orphan-manifest sweep](/antalya/cas/architecture/manifests-and-refs#orphan-sweep) for anything that never got that far | As each owning ref is dropped by the removal transaction itself, independent of the catalog row |
 | Blob bodies | The ordinary pipeline: condemn, delete the body, remove the intent | Whenever the manifests that named them stop being live, same as any other blob |
 | Ref stream/state objects (`_log`, `_snap`, `_ckpt`, `_files`) under the dead `life_id` | The perpetual namespace janitor ([phase 16](/antalya/cas/architecture/garbage-collection#the-round)) | Best-effort, in bounded `LIST` pages under a per-round time budget, whenever it next lists a key whose `life_id` a fresh catalog cut no longer names — independent of, and not gated on, catalog-row deletion |
@@ -216,7 +216,7 @@ refused outright — internally this is a misuse `LOGICAL_ERROR`, because the hi
 "creation waits for its terminal fold and catalog removal to complete". A caller that keeps
 resolving the same name simply keeps retrying until the row is gone.
 
-Once `pre_fold_ref_drain` has deleted the row, the name is free again, and the very next opener mints
+Once `ReconcileNamespaceCatalog` has deleted the row, the name is free again, and the very next opener mints
 a **brand new**, independently random `life_id` — never the retired one. That is the whole answer to
 "what happens on recreate": the old physical identity is never revived, so every key ever written
 under it — its `_log`, its `_snap`, its `_ckpt`, its `_files` — stays permanently addressed by a

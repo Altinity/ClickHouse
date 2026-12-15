@@ -77,7 +77,7 @@ The slot check in gate 5 works like this:
 - A successor's claim, a GC fence-out or a release rewrites the slot first, so the read catches a takeover that the local fence has not seen yet.
 - The answer is `Yes` only if the slot still holds a body this mount's own renewer wrote.
 - A renewal that commits between the read and the check gives `Unknown` (`CASRelinkConfirmRefusedSlotMoved`), as does an absent slot or a pool with no renewer. A renewal that commits before the read gives `Yes`.
-- A failed read counts `CASRelinkConfirmRefusedSlotUnreadable` and answers `Unknown`: `ContentAddressedMetadataStorage::confirmExactRef` turns the failure into `Unknown`, so a confirm never throws at its caller.
+- A failed read counts `CASRelinkConfirmRefusedSlotUnreadable` and answers `Unknown`: the failure becomes `Unknown`, so a confirm never throws at its caller.
 
 The byte-fetch fallback is bounded: it re-invokes the fetch with relink disabled, which stops the
 receiver advertising its pool uuid, which stops the sender offering relink — so the relink path

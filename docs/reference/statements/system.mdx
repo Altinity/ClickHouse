@@ -585,48 +585,35 @@ SYSTEM CAS GC RUN [ON CLUSTER cluster_name] [disk_name]
 
 When `disk_name` is given, the round runs on that content-addressed disk only; targeting a non-content-addressed disk raises an exception. When `disk_name` is omitted, one round runs on every content-addressed disk configured on the node; if none are configured, the command raises an exception.
 
-Each round is recorded in [`system.cas_gc_log`](/operations/system-tables/cas_gc_log) as a `Start` and a `Finish` row (with `trigger = 'Manual'`).
+Each round is recorded in [`system.cas_gc_log`](/operations/system-tables/cas_gc_log) as a `RoundStart` row, a `PhaseFinish` row per phase and a `RoundFinish` row (with `trigger = 'Manual'`).
 
-The command returns one row per disk it ran on (multiple rows when `disk_name` is omitted), with columns `disk`, `acquired_lease`, `deferred`, `round`, `candidates_marked`, `objects_deleted`, `objects_absent`, `objects_replaced`, `objects_spared`, `manifests_deleted`, `entries_condemned`, `entries_intent_confirmed`, `entries_bodies_deleted`, `entries_body_delete_failed`, `fence_outs`, `anomalies`, `pending_candidates`, `pending_condemned`, `pending_retired`, `entries_graduated`, `entries_redeleted`, and `entries_redelete_failed`, describing the outcome of that round. The `pending_*` columns are the retire pipeline's remaining backlog sizes read from the `gc/state` this round's own commit just published (not this round's own delta, unlike the columns before them) — `0` on a non-authoritative row (`acquired_lease = 0` or `deferred = 1`), same as every other counter. The last three columns are compatibility names with the same values as `entries_intent_confirmed`, `entries_bodies_deleted`, and `entries_body_delete_failed`.
+The command returns one row per disk it ran on (multiple rows when `disk_name` is omitted). The columns are listed in [CAS command output](/antalya/cas/operations/debugging#output-gc-run); `gc_round_attempt_id` joins the row to the round's `RoundFinish` row in [`system.cas_gc_log`](/operations/system-tables/cas_gc_log). A round that fails raises its exception and returns no row.
+
+The `blobs_pending_delete` and `blobs_in_pipeline` gauges describe the pipeline after the round, not the round's own work, and are `NULL` unless `status = 'Ok'`: a round that did not fold measured nothing. A loop that waits for the pipeline to drain therefore waits for `blobs_in_pipeline = 0`. Counts of a round that did no work are `0`. One node leads each pool, and a non-leader returns `NotLeader`, a `NULL` `gc_round_number`, zero counts and no error. The `status` column is part of the node-local result only, not of an `ON CLUSTER` status.
 
 A manual run always executes, regardless of [`SYSTEM CAS GC STOP`](#system-cas-gc-stop-start): `STOP` pauses only the background scheduler on that disk.
 
 ### SYSTEM CAS GC REBUILD {#system-cas-gc-rebuild}
 
-Disaster-recovery command for the content-addressed (CAS) MergeTree garbage collector. It rebuilds a
-CAS disk's `gc/state` baseline from scratch, by re-discovering the whole ref universe and re-folding
-manifest edges into a fresh generation. It writes only the GC plane (`gc/state` and the `gc/gen/*`
-artifacts) and never touches ref shards, manifests, or blobs, and it never deletes anything itself —
-but the rebuilt baseline drives every subsequent GC round's retire decisions, so this is a
-**destructive disaster-recovery tool**, not something to run routinely: a rebuild performed against
-a state that was not actually corrupted discards live bookkeeping, and an incorrect rebuild can make
-a later round delete objects that are still referenced.
+Rebuilds the reference accounting of the content-addressed (CAS) MergeTree garbage collector on one disk.
+The rebuild reads the ref logs, ref snapshots and part manifests and writes a new `gc/state` baseline. It deletes
+nothing and condemns nothing. Use it when regular GC rounds fail on their own bookkeeping, not routinely: it drops
+every condemned row, so the pending deletions of the pool start over.
 
 ```sql
 SYSTEM CAS GC REBUILD [FORCE] [ON CLUSTER cluster_name] disk_name
 ```
 
-Unlike `SYSTEM CAS GC RUN`, `disk_name` is **required**: the destructive
-baseline rebuild must never fan out across every content-addressed disk on the node from a bare
-command; targeting a non-content-addressed disk raises an exception.
+`disk_name` is required; targeting a non-content-addressed disk raises an exception.
 
-By default the command refuses to run when the disk's existing `gc/state` and every artifact it
-references decode successfully and are present — a rebuild would needlessly discard healthy live
-bookkeeping. Add `FORCE` to rebuild deliberately even though the existing state looks healthy. The
-command also refuses (regardless of `FORCE`) when another GC leader currently holds the disk's
-lease. In both refusal cases it raises an exception instead of returning a row.
+The command runs the rebuild on the server that received it and returns one row when it is done; the columns are
+listed in [CAS command output](/antalya/cas/operations/debugging#output-gc-rebuild). The rebuild has no time limit.
+The disk stays in service meanwhile.
 
-On success it returns one row with columns `disk`, `performed`, `round`, `generation`, `namespaces`,
-`shards`, `committed_refs`, `live_precommits`, `unowned_alive_manifests`, `edges`,
-`clamped_shards`, `virgin_by_enumeration`, and `adopted_seal_generation`, describing the freshly
-rebuilt baseline. `virgin_by_enumeration = 1` means the rebuild found no fold seal at all and
-carried no durable hold forward, concluding from enumeration alone that the pool never sealed a
-baseline — on a pool that has ever completed a GC round this means the object listing lied.
-`adopted_seal_generation` names which generation's fold seal the rebuild carried holds from; `0`
-when it carried none.
-
-Before rebuilding a lost `gc/state`, stop or restart every server of the pool. A request a server sent before it
-stopped can still reach the object store afterwards; this rule does not cover it.
+The command never takes a GC lease over. It runs when `gc/state` is absent or does not decode, or when no GC leader ever
+held its lease. Without `FORCE` it refuses a readable `gc/state`. It refuses with an exception when another GC leader
+holds the lease, with or without `FORCE`, and when `gc/state` was written by a newer build. See
+[`SYSTEM CAS GC REBUILD`](/antalya/cas/operations/debugging#sql-gc-rebuild) for what the rebuild does and its errors.
 
 ### SYSTEM CAS GC STOP / SYSTEM CAS GC START {#system-cas-gc-stop-start}
 
@@ -659,29 +646,20 @@ Neither command returns a result set.
 
 Independently verifies content-addressed pool reachability against a **running, mounted** disk — the
 scan re-validates every finding against a fresh authoritative read, so unlike the offline
-`clickhouse-disks cas-fsck` tool it needs no quiesce and no read-only mount.
+`clickhouse-disks --query 'cas-fsck'` tool it needs no quiesce and no read-only mount.
 
 ```sql
 SYSTEM CAS FSCK [ON CLUSTER cluster_name] disk_name
 ```
 
-`disk_name` is **required**. The command returns one row with columns `disk`, `reachable`,
-`dangling`, `unreachable`, `pending_gc`, `awaiting_gc`, `unaccounted`, `stale_edge`,
-`corrupted_runs`, `chain_broken`, `unchecked`, `lifeless_keys`, `namespace_janitor_pending`,
-`namespace_janitor_pending_bytes`, `namespace_janitor_pending_lives`, `ref_records_walked`,
-`physical_bytes`, `referenced_logical_bytes`, `distinct_blobs`, `total_blob_refs`, `intents_listed`,
-`intent_malformed`, `intent_unread`, `pending_without_intent`, `pending_intent_absent`,
-`pending_token_rejected`, `standing_present`, and `legacy_marker`. `dangling` is the one column that
-means data loss. Three intent columns are findings that make a scan unclean: `intent_malformed` (a key
-under `blob-intents/` that is no intent key), `intent_unread` (a read of a deletion intent failed) and
-`pending_without_intent` (a `pending` GC row whose deletion intent is absent while its body is present:
-GC would delete that body without warning any writer, so stop GC on the pool and report it). The rest
-of the intent and marker columns are normal counts. `unreachable`, `pending_gc`, and
-`awaiting_gc` are objects still moving through the normal pipeline (condemn, delete the body, remove the
-intent), not a problem on their own. The scan counts deletion intents from the listing and reads the
-intent of each `pending` GC row; the per-intent verification (`intent_current`, `intent_replaced`,
-`intent_body_gone`, and the check of an intent's bytes) is available only as `cas-fsck --verify-intents`.
-This is a summary-only scan; per-object detail requires the offline `clickhouse-disks cas-fsck --detail`.
+`disk_name` is **required**. The command returns one row and does not throw on a finding. The columns are listed in [CAS command output](/antalya/cas/operations/debugging#output-fsck). `status` is `Failed` when the scan has a hard finding or did not cover every namespace, and `first_failure_reason` names the first hard finding, in the order `BlobMissing`, `ManifestMissingOrMismatched`, `ChainBroken`, `GCRunCorrupted`, `KeyUnparsable`, `IntentMalformed`, `CheckFailed`, `PendingWithoutIntent`, `StaleReferences`. A scan that did not cover every namespace and has no hard finding is `Failed` with `ScanPartial`. It is empty on `Ok`. `blobs_with_stale_references` is `NULL` here: the check runs only under `cas-fsck --detail`.
+
+`blobs_pending_without_intent` is the finding to act on at once: a `pending` GC row whose deletion intent is absent while its body is present means GC would delete that body without warning any writer, so stop GC on the pool and report it.
+
+The scan counts deletion intents from the listing and reads the intent of each `pending` GC row; the
+per-intent verification (`intents_current`, `intents_replaced`, `intents_body_gone`, and the check of an
+intent's bytes) is available only as `cas-fsck --verify-intents`. This is a summary-only scan; per-object
+detail requires the offline `clickhouse-disks --query 'cas-fsck --detail'`, which prints the same names as one line.
 
 ### SYSTEM CAS FORGET {#system-cas-forget}
 
@@ -709,11 +687,11 @@ eligible manifest debris, staging objects, and mountpoint objects belonging to i
 farewell and marks the retirement verified. The control objects (`owner`, `epoch`, `mount`) stay. This is a **destructive** operation: run it only once the member is confirmed dead, since the
 namespace and drain state it deletes cannot be recovered.
 
-The claim accepts only a terminal mount slot (`state` `terminated` or `fenced` in
-`system.cas_mounts`). A hard-killed member shows `expired` until the disk's GC leader fences it at the start of a GC round, once it has
+The claim accepts only a terminal mount slot (`state` `Terminated` or `Fenced` in
+`system.cas_pool_members`). A hard-killed member shows `Expired` until the disk's GC leader fences it at the start of a GC round, once it has
 seen the lease unchanged for about one lease TTL plus one renew period; the wait can be one GC round longer. Until then the command
 refuses with `alive or contended`. `SYSTEM CAS GC RUN` on the leader (`is_leader = 1` in
-`system.cas_mounts`) can trigger the fence, but the run that fences must come at least that long after
+`system.cas_gc`) can trigger the fence, but the run that fences must come at least that long after
 the first run that saw the lease; two back-to-back runs do not fence.
 
 It is a writer operation, not GC: it emits ordinary ref-edge deltas rather than inventing GC
@@ -733,11 +711,9 @@ separately from namespaces newly removed by this invocation. Per-object drain fa
 as warnings; the owner keeps an unverified tombstone that a later invocation resumes over, rather than
 raising an exception.
 
-The command returns one row with columns `server_root_id`, `namespaces_removed`, `namespaces_already_removed`,
-`committed_refs_removed`, `precommits_removed`, `manifest_debris_removed`, `staging_objects_removed`,
-`mountpoint_objects_removed`, `member_retired`, `warnings`, and `namespaces_pending_gc`.
-`member_retired = 1` means the member's retirement is verified. `member_retired = 0` means the run stopped
-before its verified mark: rerun it only under the
+The command returns one row; the columns are listed in [CAS command output](/antalya/cas/operations/debugging#output-drop-pool-member).
+`status = 'Ok'` means the member's retirement is verified. `status = 'RetirementUnverified'` means the run stopped
+before its verified mark; the counts still describe the work it did. Rerun it only under the
 [rerun rule](/antalya/cas/operations/migration#rejoin-rerun-rule). Rows under `namespaces_pending_gc`
 are deleted by GC and need no rerun.
 
