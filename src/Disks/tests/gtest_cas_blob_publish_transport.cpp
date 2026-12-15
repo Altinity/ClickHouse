@@ -270,7 +270,14 @@ TEST(CASBlobPublishTransport, FirstFailedAttemptIsBelowWarning)
     build->putBlob(DB::Cas::tests::idOf(payload), std::move(source));
 
     EXPECT_EQ(capture.count("failed, attempt 1 of"), 0u) << capture.captured();
-    EXPECT_EQ(capture.count("failed, attempt 2 of"), 1u) << capture.captured();
+}
+
+/// The process-wide log limiter can hide a warning, so the level is pinned on the function that picks it.
+TEST(CASBlobPublishTransport, OnlyARepeatedFailedPublicationIsLoggedAsWarning)
+{
+    EXPECT_EQ(DB::Cas::publicationFailureLogLevel(0), DB::LogsLevel::information);
+    EXPECT_EQ(DB::Cas::publicationFailureLogLevel(1), DB::LogsLevel::warning);
+    EXPECT_EQ(DB::Cas::publicationFailureLogLevel(2), DB::LogsLevel::warning);
 }
 
 /// A lost staged `CopyObject` is not resent: the staged copy is spent, so the retry streams.
