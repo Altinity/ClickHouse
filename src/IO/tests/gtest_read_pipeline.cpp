@@ -12,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <map>
+#include <typeinfo>
 
 
 using namespace DB;
@@ -455,6 +456,72 @@ try
 
     EXPECT_EQ(original.describe(), "Source(Custom)");
     EXPECT_EQ(cloned.describe(), "Source(Custom) -> Gather");
+}
+catch (...)
+{
+    FAIL() << getCurrentExceptionMessage(true);
+}
+
+
+/// -- File view factory --
+
+namespace
+{
+
+class TaggedFileView : public ReadBufferFromFileView
+{
+public:
+    using ReadBufferFromFileView::ReadBufferFromFileView;
+};
+
+}
+
+TEST(ReadPipelineFileView, FactoryBuildsTheStage)
+try
+{
+    const String data = "0123456789";
+    struct Call
+    {
+        String name;
+        size_t left;
+        size_t right;
+    };
+    std::vector<Call> calls;
+
+    ReadPipeline pipeline;
+    pipeline.setSource(memoryCreator(data), StoredObjects{testObject(data.size())}, ReadSettings{});
+    pipeline.needFileView("window.bin", 2, 7,
+        [&calls](std::unique_ptr<ReadBufferFromFileBase> impl, const String & name, size_t left, size_t right)
+            -> std::unique_ptr<ReadBufferFromFileView>
+        {
+            calls.push_back({name, left, right});
+            return std::make_unique<TaggedFileView>(std::move(impl), name, left, right);
+        });
+    const String described = pipeline.describe();
+
+    for (size_t built = 1; built <= 2; ++built)
+    {
+        auto buf = pipeline.build();
+        ASSERT_EQ(calls.size(), built);
+        EXPECT_EQ(calls.back().name, "window.bin");
+        EXPECT_EQ(calls.back().left, 2u);
+        EXPECT_EQ(calls.back().right, 7u);
+        EXPECT_NE(dynamic_cast<TaggedFileView *>(buf.get()), nullptr);
+
+        String result;
+        readStringUntilEOF(result, *buf);
+        EXPECT_EQ(result, "23456");
+    }
+    EXPECT_EQ(pipeline.describe(), described);
+    EXPECT_EQ(described, "Source(Custom) -> FileView");
+
+    ReadPipeline plain;
+    plain.setSource(memoryCreator(data), StoredObjects{testObject(data.size())}, ReadSettings{});
+    plain.needFileView("window.bin", 2, 7);
+    EXPECT_EQ(plain.describe(), described);
+    auto plain_buf = plain.build();
+    const ReadBufferFromFileBase & plain_ref = *plain_buf;
+    EXPECT_TRUE(typeid(plain_ref) == typeid(ReadBufferFromFileView));
 }
 catch (...)
 {
