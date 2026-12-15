@@ -4316,6 +4316,21 @@ TEST(CASGcIntents, ReadAheadBlobSetsAreKeptOnlyForPendingParentRows)
             ASSERT_EQ(folds.size(), 1u);
             EXPECT_EQ(metricOr(folds[0].reduce, GcKey::read_ahead_blobs), cohort.size()) << "each referenced blob once";
         }
+        /// The probe gates the HEAD of the first row in run order, which only one shard guarantees to come first.
+        if (shards == 1)
+        {
+            SCOPED_TRACE("the spare HEADs over pending rows are read ahead");
+            auto pool = makePool({.gc_shards = shards, .io_concurrency = concurrency});
+            ASSERT_NO_FATAL_FAILURE(pool.makePending(cohort));
+            pool.commit("again", cohort);
+            ReadAheadWindowProbe probe(pool, inRunOrder(cohort));
+
+            const RoundReport report = pool.round();
+
+            EXPECT_EQ(report.spared, cohort.size());
+            ASSERT_TRUE(probe.outstanding.has_value()) << "the first spared row never sent its HEAD";
+            EXPECT_GE(*probe.outstanding, 2) << "no spare HEAD was read ahead";
+        }
     }
 }
 
