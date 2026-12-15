@@ -345,13 +345,9 @@ tool takes the grace interval, plus one mount lease for a slot that did not say 
 | Step | Requests |
 |---|---|
 | M4 | one `GET` per marker, and one `LIST` per 999 keys under `blobs/`; without `--trust-clean-markers` also one `HEAD` per body no marker or row condemns, plus one `PUT` when that `HEAD` returns a token the tool can name, and one `HEAD` per marker whose body is absent |
-| M5 | one `HEAD` and one `PUT` per condemned body, plus one `PUT` per pending row whose own token differs from the body's current token |
+| M5 | one `HEAD` per condemned body and one `PUT` when it returns a token the tool can name, plus one `PUT` per pending row whose own token differs from the body's current token |
 | M9, after the line | one `HEAD` and one `DELETE` per marker |
 
-With `B` bodies, `K` markers, a request latency `L` and `--concurrency C`, the requests of the downtime take about
-`(K + 2 * B) * L / C`. For example, 1 000 000 bodies with as many markers at 20 ms and `--concurrency 16`: about 63 minutes. At the default of 48 the same figure is about 21 minutes.
-The requests of one listed page finish before the next page starts, so a slow request holds back its page: read the
-figure as a lower bound.
 M5 prints its own estimate from the rate M4 measured, and every long step prints its progress.
 
 ### Counters, columns and phases after the migration {#migrate-generation-4-observability}
@@ -428,8 +424,9 @@ When the `gc/state` at generation 0 holds a lease, restore a copy of the pool on
 refuses that state with `another GC leader holds the lease`: it takes a fresh identity each run and does not steal.
 
 A copy of the pool comes from your own bucket tooling (object versioning, replication or a prefix copy), made while
-`gc/state` was intact. It must hold `_pool_meta`, everything under `gc/` and the blobs, from one point in time. A SQL
-`BACKUP` holds table files only and cannot restore these objects.
+`gc/state` was intact. It must hold every object under the pool prefix, from one point in time: the namespace,
+ownership and deletion state is spread over several prefixes, not only `_pool_meta`, `gc/` and the blobs. Restore it on its own,
+check it before servers use it, and never lay it over the current objects. A SQL `BACKUP` holds table files only and cannot restore these objects.
 
 Until `gc/state` is recovered, keep the pool offline or serve it read-only. A writable older server with GC enabled
 starts folding at generation zero without the lost holds.
@@ -449,8 +446,8 @@ These cases can leave a committed ref with no body. `cas-fsck` reports such a re
   not refs that already name it.
 - **A server started during the run.** A server that reads `_pool_meta` before M8 and claims its slot after M7 is
   reported by the recheck after M8, once the floor is raised. A claim after that recheck is reported only by the check
-  after M9, which `--keep-markers` skips. Keep older builds stopped until the tool prints the
-  `M8: the pool is migrated` line.
+  after M9, which `--keep-markers` skips. A recheck sees only what changed when it sampled, so a late start can
+  go unreported. Keep older builds stopped during the whole migration and after it.
 
 ## `system.cas_gc_log` columns {#cas-gc-log-columns}
 
@@ -593,7 +590,7 @@ objects (`owner`, `epoch`, `mount`) are kept: the epoch counter keeps epochs fro
 transition: it does not synchronously reclaim shared blob content, it only makes the now-unreferenced
 blobs eligible for an ordinary GC round to reclaim later.
 
-The statement leaves its trace in [`system.cas_log`](/operations/system-tables/cas_log) on the server that ran it: a `PoolMemberRemoveStart` row, one `NamespaceRemove` row per namespace and a `PoolMemberRemove` row with the outcome, all under the removed member's `server_root_id`.
+The statement leaves its trace in [`system.cas_log`](/operations/system-tables/cas_log) on the server that ran it: a `PoolMemberRemoveStart` row, one `NamespaceRemove` row per namespace this run removed (a namespace the run resumed in `Removing` or skipped has none) and a `PoolMemberRemove` row with the outcome, all under the removed member's `server_root_id`.
 
 **Preconditions.** Check all of these before you run the command:
 
@@ -601,9 +598,9 @@ The statement leaves its trace in [`system.cas_log`](/operations/system-tables/c
   server that comes back under that id after the run starts empty.
 - **No other member's id starts with this id followed by `/`.** The command selects the member's data by
   the key prefix `<server_root_id>/`, so removing `a` also deletes the tables, staging and mountpoint
-  objects of a member `a/b`. Pools written by earlier builds can hold such ids. If
-  `SELECT server_root_id, state FROM system.cas_pool_members WHERE disk_name = '<disk>' AND startsWith(server_root_id, '<server_root_id>/')`
-  returns a row, do not remove the id.
+  objects of a member `a/b`. Pools written by earlier builds can hold such ids.
+  `system.cas_pool_members` lists only members that have a mount slot, so an empty result there does not prove
+  that no such member exists. If the pool could hold ids with `/`, do not remove the id and escalate.
 - **Never use `ON CLUSTER`.** Run the command once, on one server of the pool. `ON CLUSTER` runs it on
   every host against that host's own disk of that name: it can remove a member with the same id in another
   pool, a host that was down runs it when it comes back, and you get the distributed DDL status instead
@@ -618,7 +615,7 @@ SYSTEM CAS DROP POOL MEMBER 'server_root_id' FROM DISK 'disk_name'
 Both `server_root_id` and `disk_name` are required string literals. The offline CLI twin,
 `clickhouse-disks --query "cas-drop-member '<server_root_id>'"`, does the same work against a disk opened
 read-only — the pool-admin claim happens internally, so the disk it runs against must not be the
-live server's own mount. The claim mounts the pool writable, so a pool below generation 4 is refused with the
+live server's own mount. On a local object storage the read-only flag blocks its writes, so use a supported store. The claim mounts the pool writable, so a pool below generation 4 is refused with the
 command line of the migration tool (see [Migrating a pool to generation 4](#migrate-generation-4)):
 
 ```bash
@@ -671,7 +668,7 @@ The start rejoins only after the decommission finished:
 |---|---|
 | `cannot rejoin` | `epoch` or `mount` is missing: the id was retired by 26.6.4 or the object was deleted by hand. Configure a new `cas_server_root_id` |
 | `decommission is not finished` | finish the decommission under the [rerun rule](#rejoin-rerun-rule) until it returns `status = 'Ok'`, then restart |
-| `previous life remains` | the message names the part left, and for catalog rows the first namespaces and their state. Catalog rows or manifests: run `SYSTEM CAS GC RUN '<disk>'` on the GC leader, `is_leader = 1` (it can take several rounds) and restart. A row that stays `removing` for many rounds is held by GC: the leader counts it in `CASGCStuckRemovals` and its stuck-removal warning names the reason. An object under `roots/<server_root_id>/`: if no `server_root_id` in `system.cas_pool_members` starts with `<server_root_id>/`, delete it by hand and restart; otherwise it can belong to that member, so do not delete it |
+| `previous life remains` | the message names the part left, and for catalog rows the first namespaces and their state. Catalog rows or manifests: run `SYSTEM CAS GC RUN '<disk>'` on the GC leader, `is_leader = 1` (it can take several rounds) and restart. A row that stays `removing` for many rounds is held by GC: the leader counts it in `CASGCStuckRemovals` and its stuck-removal warning names the reason. An object under `roots/<server_root_id>/`: do not delete it by hand: it can belong to a member whose id starts with `<server_root_id>/`. Escalate |
 | `still running` | a decommission run, a killed run or an interrupted restart holds the slot: wait for the run to finish, or for the lease to lapse and GC to fence it (at a round start, after it has watched the lease unchanged for the threshold), then restart |
 | `kept changing` | other starts or a decommission run kept rewriting the owner or the slot during this start: restart |
 | `no server uuid` | the process (for example `clickhouse disks` before a uuid file exists) has no server uuid and never rejoins: start the server that should own the id |
@@ -702,9 +699,7 @@ is finished by a rerun under this rule.
 
 A tombstone can land late: the store may apply it after the run reported an error. If a server of the id ran
 after the tombstone time printed in its start error, do not rerun: the rerun deletes what that server wrote.
-Instead keep the owner object's header line, replace its body line with
-`{"server_uuid":"<uuid>","owner_life":"<life + 1>"}` (the same `server_uuid`, the life from the error plus one)
-and restart that member.
+Keep the pool as it is, do not edit the owner object, and escalate.
 
 ### Upgrading and downgrading {#decommission-compatibility}
 

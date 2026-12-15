@@ -72,7 +72,7 @@ Healthy:
 - `Terminated` is a server that stopped cleanly. Check that you expect it to be stopped.
 - `Retired` is a `server_root_id` that was removed from the pool. A `is_retirement_verified` of `1` means the removal is complete. A `0` means it is not. See [bad state C](#member-gone).
 
-`Expired` means the lease passed its time, plus half the lease as clock margin. The server may be dead or only slow. `Fenced` means the lease was durably revoked, by `GC` or by the server itself. It does not prove that the process is dead.
+`Expired` means the wall time is strictly past the lease expiry plus half of the observer's `cas_mount_lease_ttl_ms`. The server may be dead or only slow. `Fenced` means the lease was durably revoked, by `GC` or by the server itself. It does not prove that the process is dead.
 
 ## Check 3. One server leads GC, compared across the pool {#check-gc-leader}
 
@@ -90,7 +90,7 @@ Healthy, across all servers of the pool:
 
 To see all servers in one query, use `clusterAllReplicas('<cluster>', system.cas_gc)`.
 
-`cas_gc_interval_sec` (60 s by default) is a wait between rounds, not a schedule. A long round delays the next one. After a leader stops, another server takes over once it has observed the frozen lease twice, at least one interval apart: about 1 to 2 minutes by default.
+`cas_gc_interval_sec` (60 s by default) is a wait between rounds, not a schedule. A long round delays the next one. After a leader stops, another server takes over once it has observed the lease and the heartbeat both frozen twice, at least one interval apart: about 1 to 2 minutes by default.
 
 Prometheus:
 
@@ -188,16 +188,16 @@ A renewal that needed retries but succeeded leaves one `MountLeaseRenew` row in 
 
 Do not retry an `INSERT` only because it failed. A retry can duplicate rows, or skip rows that were never written.
 
-**Deduplication warning.** `MergeTree` records the block IDs of an insert before it commits and keeps them when the commit fails. While deduplication is on and the block ID is still in its log, resubmitting the same block reports success and skips its rows. Check `non_replicated_deduplication_window` before you resubmit anything. `ReplicatedMergeTree` differs: the block whose `CAS` commit failed never reached `Keeper`, so a retry of that block is not deduplicated.
+Three separate states decide the outcome: the commit in the pool, the deduplication state of the table (the log of `MergeTree`, `Keeper` for `ReplicatedMergeTree`) and the final rename of the part. A failure can leave them in different states, and `Keeper` can be unknown after a failed `ReplicatedMergeTree` insert. Treat any failure that matches no message below as an unknown outcome.
 
-Then branch on the full error message:
+Read the full error message:
 
-1. **It contains `the part is never published`.** The failure came at the precommit step. The part never appears, so the rows are not in the table. Resubmit only when the block is not in the deduplication log, or deduplication is off. Otherwise the retry is skipped and the rows are lost.
-2. **It contains `nothing is durable` or `CLOSED by a successor's tombstone`.** The write cannot take effect later.
-3. **It contains `outcome is unknown`, or `is durable but was not acknowledged` without `the part is never published`.** The write can still take effect. Do not resubmit yet. Wait until the disk is `Live`. Then compare the table with the source data. A count taken right after the error can miss a part that becomes visible later. On `ReplicatedMergeTree` a durable part is moved to `detached/ignored_<part>` at the next restart, so also look there.
-4. **It contains `is UNCERTAIN`, `was not sent` or `was refused` (a manifest upload), or it is a `CAS` commit error with none of the phrases** (lost mount lease, `did not converge after 100 decisions`). No ref-log write was acknowledged, and the part cannot appear from the upload alone. Resubmit after the disk is `Live`, subject to the deduplication warning. An error from another layer after the commit, such as `UNKNOWN_STATUS_OF_INSERT`, is not in this case: the part can exist.
+- **`the part is never published`.** The failure came at the precommit step. The part never appears.
+- **`nothing is durable` or `CLOSED by a successor's tombstone`.** This commit cannot take effect later. It says nothing about the deduplication state.
+- **`outcome is unknown`, or `is durable but was not acknowledged` without `the part is never published`.** The write can still take effect. Wait until the disk is `Live`, then compare the table with the source data. A count taken right after the error can miss a part that becomes visible later. On `ReplicatedMergeTree` a durable part is moved to `detached/ignored_<part>` at the next restart, so also look there.
+- **`is UNCERTAIN`, `was not sent` or `was refused` (a manifest upload), or a `CAS` commit error with none of the phrases.** No ref-log write was acknowledged. An error from another layer after the commit, such as `UNKNOWN_STATUS_OF_INSERT`, is not in this case: the part can exist.
 
-In an insert that writes several parts (several partitions, or more rows than one block), earlier parts stay committed. Reconcile each affected block, including the earlier ones, before you resubmit.
+Before you resubmit, reconcile each source block against the table, the detached parts and the deduplication state, including the earlier parts of an insert that writes several parts. Resubmit only the data you confirmed missing, after you have resolved deduplication (`non_replicated_deduplication_window` for `MergeTree`).
 
 The full table of messages, and what a retry does in each case, is in [troubleshooting](/antalya/cas/operations/troubleshooting#cas-commit-errors).
 
@@ -231,11 +231,11 @@ LIMIT 10;
 3. Check `state` in `system.cas_disks` and the server log. A scheduler that stopped by itself can reject `START` until the pool is usable again.
 4. Resume only the servers you intend to resume. Run `SYSTEM CAS GC START cas;` on each of them. Do not start every stopped scheduler by reflex.
 5. `Disabled` instead of `Stopped`: the disk has no `GC` scheduler. [`system.cas_gc`](/operations/system-tables/cas_gc) lists the causes.
-6. After a leader stops, another server takes over once it has observed the frozen lease twice, at least one `GC` interval apart. With the default 60 s interval, this takes about 1 to 2 minutes. The first round after a long stop can run long.
+6. After a leader stops, another server takes over once it has observed the lease and the heartbeat both frozen twice, at least one `GC` interval apart. With the default 60 s interval, this takes about 1 to 2 minutes. The first round after a long stop can run long.
 7. Deletes come in later rounds: first an intent, then the delete. Blobs freed by a backlog are deleted from the second round on.
 8. Run `SYSTEM CAS FSCK cas` to estimate the garbage. Run it again later to see it shrink.
 
-A manual `SYSTEM CAS GC RUN` and a server restart both bypass a stop.
+A manual `SYSTEM CAS GC RUN` and a server restart both bypass a stop. A manual run can also claim a free lease or create a lost `gc/state`, so avoid it while GC is held for an investigation.
 
 ## Bad state C. A server is gone {#member-gone}
 
@@ -256,7 +256,7 @@ A manual `SYSTEM CAS GC RUN` and a server restart both bypass a stop.
 2. You mean to retire this identity. A server that restarts later under the same id can rejoin the pool empty.
 3. The slot is `Terminated` or `Fenced`. A `Live` or `Expired` slot is refused with `alive or contended` (code 236, `ABORTED`). A hard-killed server is `Expired` or `Live` until a `GC` round fences it. A member with no row here but with `owner` and `epoch` objects in the bucket is also claimed: confirm that no server runs under the id. `GC` fences only after it has watched the lease unchanged for the whole threshold, so the wait has no fixed upper bound.
 4. No `ON CLUSTER`: run the command once, on one server. A concurrent run on another server is refused at the claim, but an `ON CLUSTER` copy that runs later can meet the rerun rule below.
-5. No member id starts with this id followed by `/`. Removing `a` also deletes the data of a member `a/b`. Check with `SELECT server_root_id FROM system.cas_pool_members WHERE disk_name = 'cas' AND startsWith(server_root_id, 'replica-2/')`.
+5. No member id extends this id with `/`. Removing `a` also deletes the data of a member `a/b`. `system.cas_pool_members` lists only members with a mount slot, so it cannot rule one out. If the pool could hold ids with `/`, do not remove the id and escalate.
 
 Then run:
 

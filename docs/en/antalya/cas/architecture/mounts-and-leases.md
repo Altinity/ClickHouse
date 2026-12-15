@@ -112,7 +112,7 @@ of the old life that is still running stops in `IdentityLost` at its next remoun
 | `kept changing` | `ABORTED` | the owner or the slot changed under every rejoin attempt of this start; restart |
 
 For `previous life remains`, catalog rows and manifests are removed by GC over several rounds: run `SYSTEM CAS GC RUN '<disk>'` on the GC leader
-(`is_leader = 1` in `system.cas_gc`) and restart. A late object under `roots/<server_root_id>/` is not reclaimed by GC and blocks the rejoin until it is deleted by hand.
+(`is_leader = 1` in `system.cas_gc`) and restart. A late object under `roots/<server_root_id>/` is not reclaimed by GC and blocks the rejoin. Do not delete it by hand: it can belong to another member. Escalate.
 The operator rule for rerunning a decommission is in [bringing a member back](/antalya/cas/operations/migration#rejoin-rerun-rule).
 
 ## The mount lease {#mount-lease}
@@ -390,8 +390,8 @@ keeps `owner`, `epoch` and `mount` and removes only data, in six steps:
    after the admin's lease deadline, but the store may apply a sent one later. When the outcome is unknown and
    the owner does not read back as the tombstone, the run fails without a farewell: the victim restarts only
    after GC fences the admin's slot or its own start sees the lease hold still for the observation threshold.
-   A tombstone applied later than that is the case the
-   [rerun rule](/antalya/cas/operations/migration#rejoin-rerun-rule) repairs by hand.
+   A tombstone applied later than that is the case in which the
+   [rerun rule](/antalya/cas/operations/migration#rejoin-rerun-rule) forbids a rerun.
 3. Confirm the slot still holds the admin's claim. A claim lost before the drain rolls the tombstone back,
    unless the owner was already retired before this run. A claim lost during the drain keeps the tombstone:
    the drain may have removed data, and the tombstone keeps the member from mounting over it. Every failed
