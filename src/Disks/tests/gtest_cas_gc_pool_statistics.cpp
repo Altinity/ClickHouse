@@ -1937,7 +1937,8 @@ TEST(CASGCPoolStatistics, PureCarriedShardsStayExact)
         const uint64_t b = blobInShard(2, a + 1);
         next = b + 1;
         s.publishSized(kNsA, "t" + std::to_string(round), {a, b}, {});
-        s.drop("t" + std::to_string(round - 1));
+        if (round > 1)
+            s.drop("t" + std::to_string(round - 1));
         foldRound(gc);
         EXPECT_EQ(adoptedSums(s), s.oracle()) << "round " << round;
         EXPECT_EQ(carriedRuns(), previous) << "round " << round;
