@@ -7,7 +7,7 @@
 # published, moved, repointed and dropped. That an ordinary ref-log append is one create of `_log/{epoch,seq}`,
 # with no `_ckpt` write and no read of `_ckpt` or of a log, is pinned by `CASRefWriterAppendLane`
 # (`PositiveAppendIsOneCreate`, `MoveAppendIsOneCreate`, `PartPublishCostsTwoLogCreatesAndNoCatalogOrCkptRequest`).
-# The first insert creates the namespace and is not measured.
+# The first insert is not measured.
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
