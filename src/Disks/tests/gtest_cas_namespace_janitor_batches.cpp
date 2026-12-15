@@ -290,6 +290,7 @@ TEST(CASNamespaceJanitorBatches, RoundDrainsEveryPageOfDebris)
     EXPECT_EQ(metrics.at(GcKey::removed_namespace_pages), 4u);
     EXPECT_EQ(metrics.at(GcKey::removed_namespace_objects_deleted), 2500u);
     EXPECT_EQ(metrics.at(GcKey::removed_namespace_objects_leaked), 0u);
+    EXPECT_EQ(metrics.at(GcKey::delete_requests), 3u);
     EXPECT_EQ(backend->listCount(layout.namespaceRootPrefix()), 4u);
     /// One request per page: the in-memory store's limit is the CAS maximum.
     EXPECT_EQ(backend->bulkRemoveCalls() - bulk_calls_before, 3u);
@@ -415,6 +416,7 @@ TEST(CASNamespaceJanitorBatches, StoreKnownToHaveNoBatchDeleteSendsOneRequestPer
     EXPECT_EQ(metrics.at(GcKey::removed_namespace_objects_deleted), 1200u);
     EXPECT_EQ(metrics.at(GcKey::removed_namespace_objects_leaked), 0u);
     EXPECT_EQ(backend->bulkRemoveCalls() - bulk_calls_before, 1200u);
+    EXPECT_EQ(metrics.at(GcKey::delete_requests), 1200u);
 }
 
 TEST(CASNamespaceJanitorBatches, RefusedBatchGoesKeyByKeyAndLeaksOnlyTheFailedKey)
@@ -440,6 +442,7 @@ TEST(CASNamespaceJanitorBatches, RefusedBatchGoesKeyByKeyAndLeaksOnlyTheFailedKe
     EXPECT_EQ(backend->single_key_requests.load() - single_key_requests_before, 1199u);
     /// One refused batch per page, then one request per key.
     EXPECT_EQ(backend->refused_batches.load(), 2u);
+    EXPECT_EQ(metrics.at(GcKey::delete_requests), 1202u) << "two refused batches, then one request per key";
 }
 
 TEST(CASNamespaceJanitorBatches, RefusedEnqueueLeaksTheUnscheduledJobsAndTheNextRoundDrains)
