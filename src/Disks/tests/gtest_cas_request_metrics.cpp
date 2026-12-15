@@ -552,6 +552,16 @@ TEST(CASRequestMetrics, FailedAttemptThenSuccess)
     EXPECT_EQ(before.requestDelta(CasObject::Blob, CasRequest::Put), 2);
 }
 
+/// An admin tool opens a second handle on the pool's own backend; the requests it sends must be counted once.
+TEST(CASRequestMetrics, ReopeningThePoolBackendDoesNotWrapItAgain)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto first = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "first"});
+    const BackendPtr counted = first->poolBackendPtr();
+    auto second = Pool::open(counted, PoolConfig{.pool_prefix = "p", .server_root_id = "second"});
+    EXPECT_EQ(second->poolBackendPtr().get(), counted.get());
+}
+
 TEST(CASRequestMetrics, TwoPoolsShareOneFamily)
 {
     auto first_backend = std::make_shared<InMemoryBackend>();
