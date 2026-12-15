@@ -55,8 +55,8 @@ Registry & registry()
         "and outcome (ok, exists, conflict, miss, error: the call failed). A call is one storage operation, not one "
         "HTTP request: retries inside the storage client are not seen. Reads of part data, staging uploads, reads "
         "and cleanup, and mount probes are not counted. Throttling is counted in S3ReadRequestsThrottling and "
-        "S3WriteRequestsThrottling. Conditional batch deletes of blobs (DeleteObjects with per-key ETags) are not counted here; see "
-        "DiskS3ConditionalDeleteObjects.",
+        "S3WriteRequestsThrottling. A conditional batch delete of blobs (DeleteObjects with per-key ETags) counts as one "
+        "delete_batch request; DiskS3ConditionalDeleteObjects counts the S3 disk's attempts separately.",
         {"object", "request", "outcome"},
         {},
         DimensionalMetrics::MetricType::Counter)};

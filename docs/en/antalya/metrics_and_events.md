@@ -79,6 +79,7 @@ What part writes and GC did to blobs and manifests, in objects and payload bytes
 | `CASBlobsReusedBytes` | `Bytes` | Payload bytes of the blobs counted by `CASBlobsReused`. |
 | `CASBlobsWritten` | `Number` | Number of CAS blob bodies a part write published and received a success answer for, including uploads over a body with a deletion intent and server-side copies. A publication whose answer was lost and whose body the next attempt finds present counts in `CASBlobsReused` instead. |
 | `CASBlobsWrittenBytes` | `Bytes` | Payload bytes, without the blob header, of the bodies counted by `CASBlobsWritten`. |
+| `CASBlobsWrittenOverIntent` | `Number` | Number of CAS blob writes that found the body's incarnation under a deletion intent and published the body again instead of adopting it. Also counted in `CASBlobsWritten`. |
 | `CASInlineFilesWrittenBytes` | `Bytes` | Payload bytes of the files stored inside the manifests counted by `CASManifestsWritten`. |
 | `CASManifestsDeleted` | `Number` | Number of CAS manifest keys in successful GC delete calls, including keys those calls report already absent. |
 | `CASManifestsWritten` | `Number` | Number of CAS part manifests a part write wrote, counted when the store confirms the write. A manifest of a part write that fails later still counts. |
@@ -147,6 +148,7 @@ These counters cover ref-log appends, recovery, snapshots, and reachability edge
 | `CASRefRollbackBestEffortDropFailed` | `Number` | Number of rollback cleanup drops that hit a backend failure. A non-zero value means refs may remain live and GC may be delayed. |
 | `CASRefSnapshotPublishDispatched` | `Number` | Number of background CAS ref-table snapshot publications started. High values indicate frequent threshold or read-triggered publishing. |
 | `CASRefSnapshotPutBytes` | `Bytes` | Total bytes written to CAS ref-table snapshots. A high value indicates frequent or large snapshot publication. |
+| `CASRefSnapshotPublishBackoffs` | `Number` | Number of CAS ref-table snapshot publications put into backoff after a non-committed result. A non-zero value indicates write failure or uncertainty. |
 | `CASRefTableEvictions` | `Number` | Number of CAS ref-cache table evictions caused by the memory budget. Growing values indicate a small cache and more recovery I/O. |
 
 #### Deletion intents {#cas-deletion-intents}
@@ -172,6 +174,7 @@ window.
 | `CASMountExclusivityViolation` | `Number` | Counts CAS mount releases where a runtime that still BELIEVED IT OWNED the mount (no deposition ever observed) found a FOREIGN occupant in the slot. This is the single-writer guarantee being broken, not a failover: the release refuses, the slot is left untouched, and the write fence is latched so the runtime stops trusting itself. This must always be zero. |
 | `CASMountLeasesLost` | `Number` | Counts exactly once per operational CAS mount-lease Live-to-TransientNotLive loss/recovery generation. The initiating external loss or the first ordinary terminal renewal consumer owns the increment; parked/classification/shutdown paths do not duplicate it. |
 | `CASMountWritePauses` | `Number` | Number of pauses of CAS writes on this server because the mount lease had too little time left for a write, counted once per lease deadline under which writes were seen paused. A pause is seen at a renewal attempt, at an asynchronous metrics update or at a read of `system.cas_disks`, so one that ends before any of them is not counted. A renewal that commits a deadline still inside the closing window continues the pause under a new deadline and counts again. A pause after the lease was lost is counted in `CASMountLeasesLost` instead. The asynchronous metric `CASDiskIsLive` is the alert signal; this counter shows how often it happened. |
+| `CASMountRenewalRetries` | `Number` | Number of physical conditional renewal PUTs sent after the first attempt of one logical CAS mount-lease renewal. |
 | `CASAdmissionRefusedReads` | `Number` | Number of reads of CAS table refs (listing parts, opening the files of a part, checking that a table exists) refused at the admission check of the read because the mount lease had too little time left or was lost, or the table's runtime was detached. The query fails with code 210 and, for a short lease, a retry after the next confirmed renewal helps. One query can count several times if it retries or reads several tables. A rate that stays above zero means the lease is not renewed in time: see `CASMountWritePauses` and the state of the disk in `system.cas_disks`. A read of a table that is not loaded yet, which the request engine refuses on its own request, fails with that refusal's message and is not counted. |
 | `CASAdmissionRefusedWrites` | `Number` | Number of write-path admissions of CAS table refs (publishing, committing or removing parts and tables, and the recovery of a table's refs) refused because the mount lease had too little time left or was lost, or the table's runtime was detached. The query fails with code 210. One insert can count more than once if it passes several admission points before it fails. A rate that stays above zero means writes are paused or the disk lost its lease: check `CASDiskIsLive` and `system.cas_disks`. A refusal met inside a read that recovers a table is counted here, not in `CASAdmissionRefusedReads`. An `INSERT` refused earlier, at the upload of the part manifest (`was not sent: the mount lease has too little time left`), is not counted here: see `CASRequestGaveUp` and `CASRetryLater`. |
 | `CASMountRenewalDeadlineExceeded` | `Number` | Number of bounded CAS mount-lease renewals (the startup and remount re-anchors, and the background renewal of a pool opened for decommission) stopped by the external lease-safety deadline. Growth means the last confirmed lease no longer had enough safe time for another physical attempt. |
@@ -199,11 +202,14 @@ These counters cover the shared CAS request engine: attempts, reissues, refusals
 
 #### Hot-key lane {#cas-hot-key}
 
-This counter covers serialization of writers that share one key.
+These counters cover serialization of writers that share one key and the cache that seeds it.
 
 | Event | Type | Description |
 | --- | --- | --- |
 | `CASHotKeyQueueWaitMicroseconds` | `Microseconds` | Total time CAS writers of a shared key waited for the hot-key lane until they held it or left, in microseconds. The holder may be waiting on the store. |
+| `CASHotKeyCacheStarts` | `Number` | Number of hot-key lane holds that started from the pool's last known object instead of a read. |
+| `CASHotKeyReadStarts` | `Number` | Number of hot-key lane holds that started from a read of the key. |
+| `CASHotKeyCacheVerdictsReread` | `Number` | Number of verdicts (a refusal or a decline) a hot-key lane decide rendered on a cached object and that were re-rendered on a fresh read instead of delivered. |
 
 #### Part-folder views {#cas-part-folder}
 
@@ -217,6 +223,9 @@ These counters cover the caches on the read path: the part-folder view cache and
 | `CASManifestDecodeCacheEvictions` | `Number` | Number of decoded manifests the cache dropped to stay within its byte or entry limit. |
 | `CASPartFolderCacheHits` | `Number` | Number of validated hits in the CAS part-folder view cache. Compare with `CASPartFolderCacheMisses` over the same period. |
 | `CASPartFolderCacheMisses` | `Number` | Number of CAS part-folder view builds with no retained entry. Growing values indicate low cache reuse or folder churn. |
+| `CASPartFolderCacheOversizedBypasses` | `Number` | Number of CAS part-folder views not retained because they exceeded the entry size limit. A non-zero value indicates large folders reduce cache effectiveness. |
+| `CASPartFolderCacheInvalidations` | `Number` | Number of CAS part-folder view cache erases after writes, ref drops, or namespace drops. Growth indicates metadata changes. |
+| `CASPartFolderCacheValidationMismatches` | `Number` | Number of CAS part-folder view lookups that found a retained view of another manifest and rebuilt it. Counted in addition to `CASPartFolderCacheMisses`. A non-zero value indicates concurrent manifest changes or stale views. |
 
 #### Relink confirmation {#cas-relink}
 
@@ -493,7 +502,7 @@ ORDER BY object, request, outcome
 | an exception | `error` | all |
 
 A batch delete counts once. Its `object` is the object of its keys when they are all of one kind, else
-`other`. Conditional batch deletes of blobs (the `DeleteObjects` call with per-key `ETag`s) are not counted here; `DiskS3ConditionalDeleteObjects` counts signed multi-key S3 disk `DeleteObjects` attempts with per-key `ETag`s, including retries and capability probes.
+`other`. A conditional batch delete of blobs (the `DeleteObjects` call with per-key `ETag`s) counts as one `delete_batch` request. `DiskS3ConditionalDeleteObjects` counts signed multi-key S3 disk `DeleteObjects` attempts with per-key `ETag`s, including retries and capability probes.
 
 The object of a key is decided by the path after the pool prefix:
 

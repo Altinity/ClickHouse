@@ -44,6 +44,10 @@ namespace DB::ErrorCodes
 namespace ProfileEvents
 {
 extern const Event CASRefRollbackBestEffortDropFailed;
+extern const Event CASPartFolderCacheMisses;
+extern const Event CASPartFolderCacheOversizedBypasses;
+extern const Event CASPartFolderCacheInvalidations;
+extern const Event CASPartFolderCacheValidationMismatches;
 extern const Event CASRelinkConfirmRefusedStateLockBusy;
 extern const Event CASRelinkConfirmRefusedSlotUnreadable;
 extern const Event CASBlobsReused;
@@ -1578,9 +1582,13 @@ TEST(CASPartFolderAccess, MismatchRebuildAfterRepublish)
     const auto id2 = publishPart(store, ns, "part_1", {inlineEntry("f", "DIFFERENT")});
     const String manifest_key2 = layout.manifestKey(id2);
     backend->resetCounts();
+    const uint64_t mismatches_before = ProfileEvents::global_counters[ProfileEvents::CASPartFolderCacheValidationMismatches];
+    const uint64_t misses_before = ProfileEvents::global_counters[ProfileEvents::CASPartFolderCacheMisses];
 
     auto view = access.getView(key, Cas::Freshness::CachedForLoad);
     ASSERT_NE(view, nullptr);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASPartFolderCacheValidationMismatches] - mismatches_before, 1u);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASPartFolderCacheMisses] - misses_before, 1u) << "also a miss";
     EXPECT_NE(view->findFile("f"), nullptr);
     EXPECT_EQ(view->findFile("f")->inline_bytes, "DIFFERENT");    /// never the stale view
     EXPECT_EQ(backend->getCount(manifest_key2), 1u);              /// one new manifest GET
@@ -1661,7 +1669,9 @@ TEST(CASPartFolderAccess, AbsenceIsNeverRetained)
     const Cas::PartRefKey key{ns, "part_1"};
 
     ASSERT_NE(access.getView(key, Cas::Freshness::CachedForLoad), nullptr);   /// retained
+    const uint64_t invalidations_before = ProfileEvents::global_counters[ProfileEvents::CASPartFolderCacheInvalidations];
     access.dropRef(key);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASPartFolderCacheInvalidations] - invalidations_before, 1u);
     EXPECT_EQ(access.getView(key, Cas::Freshness::CachedForLoad), nullptr);   /// absent: nullptr, never retained
 
     /// Re-publish under the SAME ref name: immediately visible, no stale absence remembered.
@@ -1720,11 +1730,13 @@ TEST(CASPartFolderAccess, OversizedViewServedNotRetained)
     const Cas::PartRefKey key{ns, "part_1"};
     const String manifest_key = layout.manifestKey(id);
 
+    const uint64_t bypasses_before = ProfileEvents::global_counters[ProfileEvents::CASPartFolderCacheOversizedBypasses];
     auto view1 = access.getView(key, Cas::Freshness::CachedForLoad);
     ASSERT_NE(view1, nullptr);
     EXPECT_FALSE(access.explain(key).retained);
     EXPECT_EQ(access.explain(key).last_decision,
               Cas::CachedPartFolderAccess::LastDecision::OversizedBypass);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASPartFolderCacheOversizedBypasses] - bypasses_before, 1u);
 
     backend->resetCounts();
     auto view2 = access.getView(key, Cas::Freshness::CachedForLoad);
@@ -2445,7 +2457,9 @@ TEST(CASPartFolderAccess, DropNamespaceErasesAllViews)
     EXPECT_TRUE(access.explain(key1).retained);
     EXPECT_TRUE(access.explain(key2).retained);
 
+    const uint64_t invalidations_before = ProfileEvents::global_counters[ProfileEvents::CASPartFolderCacheInvalidations];
     access.dropNamespace(ns);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASPartFolderCacheInvalidations] - invalidations_before, 1u);
 
     /// dropNamespace removes the namespace via the ref-log `remove_namespace` transaction AND erases every
     /// cached view: the dropped entries must not masquerade as "retained", and no stale key1/key2 view may

@@ -28,6 +28,7 @@
 namespace ProfileEvents
 {
 extern const Event CASBlobReuseTokenRejected;
+extern const Event CASBlobsWrittenOverIntent;
 }
 
 /// The writer's two reads: `HEAD B`, then `GET I(B,t)` for the token that `HEAD` showed. The journals below keep
@@ -202,6 +203,7 @@ TEST(CASBlobIntentWriter, IntentPresentPublishesFreshOnce)
         plantIntent(*backend, intent, intent_bytes);
         auto build = precommittedBuild(pool, payload);
         backend->clearJournal();
+        const uint64_t over_intent_before = ProfileEvents::global_counters[ProfileEvents::CASBlobsWrittenOverIntent];
 
         const BlobUploadResult result = upload(*build, idOf(payload), BlobSource::fromString(payload));
 
@@ -209,6 +211,7 @@ TEST(CASBlobIntentWriter, IntentPresentPublishesFreshOnce)
         EXPECT_EQ(blobRequests(backend->journal()),
                   (Requests{{JournalVerb::Head, key}, {JournalVerb::Read, intent}, {JournalVerb::Publish, key}}));
         EXPECT_EQ(result.diagnostics.reason, BlobPublicationReason::IntentPresent);
+        EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASBlobsWrittenOverIntent] - over_intent_before, 1u);
         EXPECT_NE(intentKeyOfBody(*backend, pool->layout(), idOf(payload)), intent) << "the fresh body repeats the condemned token";
     }
 }

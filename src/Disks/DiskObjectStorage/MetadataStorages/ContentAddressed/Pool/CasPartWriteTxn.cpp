@@ -34,6 +34,7 @@ namespace ProfileEvents
     extern const Event CASBlobsReused;
     extern const Event CASBlobsReusedBytes;
     extern const Event CASBlobsWritten;
+    extern const Event CASBlobsWrittenOverIntent;
     extern const Event CASBlobsWrittenBytes;
     extern const Event CASInlineFilesWrittenBytes;
     extern const Event CASManifestsWritten;
@@ -512,6 +513,7 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
                 if (readBlobIntent(op, store->layout(), ref, *identity, Retry::standard()))
                 {
                     reason = BlobPublicationReason::IntentPresent;
+                    ProfileEvents::increment(ProfileEvents::CASBlobsWrittenOverIntent);
                     EventEmitter{*store}.emitContained([&](CasEvent & event)
                     {
                         classifyEvent(event, CasLogEventType::BlobIntentObserve, CasEventStatus::Ok);

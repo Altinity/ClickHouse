@@ -56,6 +56,7 @@ namespace ProfileEvents
     extern const Event CASRefBatchedMutations;
     extern const Event CASRefQueueWaitMicroseconds;
     extern const Event CASRefRecoveryRetries;
+    extern const Event CASRefSnapshotPublishBackoffs;
     extern const Event CASRefAppendWedged;
     extern const Event CASRefAppendUnwedged;
     extern const Event CASRefAppendOccupantUnreadable;
@@ -5041,6 +5042,7 @@ void CasRefLedger::advancePublishBackoff(RefTableRuntime & rt)
         ? config.snapshot_publish_backoff_initial_ms
         : std::min<uint64_t>(rt.publish_backoff_ms * 2, config.snapshot_publish_backoff_max_ms);
     rt.publish_backoff_until_ms = boot_ms_now_fn() + rt.publish_backoff_ms;
+    ProfileEvents::increment(ProfileEvents::CASRefSnapshotPublishBackoffs);
 }
 
 void CasRefLedger::resetPublishBackoff(RefTableRuntime & rt)

@@ -31,6 +31,9 @@ namespace ProfileEvents
 {
     extern const Event CASPartFolderCacheHits;
     extern const Event CASPartFolderCacheMisses;
+    extern const Event CASPartFolderCacheOversizedBypasses;
+    extern const Event CASPartFolderCacheInvalidations;
+    extern const Event CASPartFolderCacheValidationMismatches;
     extern const Event CASRefRollbackBestEffortDropFailed;
 }
 
@@ -201,6 +204,7 @@ CachedPartFolderAccess::getView(const PartRefKey & key, Freshness freshness) con
         else
         {
             oversized = true;
+            ProfileEvents::increment(ProfileEvents::CASPartFolderCacheOversizedBypasses);
         }
     }
     ProfileEvents::increment(ProfileEvents::CASPartFolderCacheMisses);
@@ -224,6 +228,7 @@ CachedPartFolderAccess::retainedView(const String & cache_key, const Cas::Manife
     if (cached->manifestId() == manifest_id)
         return cached;
     /// The caller rebuilds; the stale entry is superseded by the new view.
+    ProfileEvents::increment(ProfileEvents::CASPartFolderCacheValidationMismatches);
     return nullptr;
 }
 
@@ -311,7 +316,10 @@ void CachedPartFolderAccess::eraseView(const PartRefKey & key)
 {
     const String cache_key = key.cacheKey();
     if (view_cache)
+    {
         view_cache->remove(cache_key);
+        ProfileEvents::increment(ProfileEvents::CASPartFolderCacheInvalidations);
+    }
     recordDecision(cache_key, LastDecision::Invalidated, nullptr, /*retained=*/false);
 }
 
@@ -905,6 +913,7 @@ void CachedPartFolderAccess::dropNamespace(const Cas::RootNamespace & ns)
     {
         const String prefix = ns.string() + '\0';
         view_cache->remove([&](const String & k, const auto &) { return k.starts_with(prefix); });
+        ProfileEvents::increment(ProfileEvents::CASPartFolderCacheInvalidations);
     }
 }
 

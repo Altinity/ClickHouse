@@ -29,6 +29,7 @@ namespace ProfileEvents
     extern const Event CASMountLeasesLost;
     extern const Event CASMountRenewalDeadlineExceeded;
     extern const Event CASMountWritePauses;
+    extern const Event CASMountRenewalRetries;
 }
 
 namespace DB::Cas
@@ -560,6 +561,8 @@ MountRenewOperationEnvironment CasMountRuntime::renewalEnvironment(bool worker_c
                 warnOnceIfWritesPaused();
                 std::lock_guard lock(renewal_progress_mutex);
                 renewal_progress.attempts_sent = attempts_sent;
+                if (attempts_sent > 1)
+                    ProfileEvents::incrementNoTrace(ProfileEvents::CASMountRenewalRetries);
             },
             .on_failure = [this](std::string_view verb, const String & key, const std::exception & e)
             {
