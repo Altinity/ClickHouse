@@ -8,6 +8,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcScheduler.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPartWriteTxn.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
+#include <Disks/tests/cas_enum_column_check.h>
 #include <Disks/tests/cas_killable_query.h>
 #include <Disks/tests/cas_test_helpers.h>
 #include <Storages/System/StorageSystemCasGc.h>
@@ -1691,4 +1692,9 @@ TEST(CASGCLiveState, ColumnOrderAndTypes)
     EXPECT_EQ(description.get("last_round_status").type->getName(),
         "Nullable(Enum8('Ok' = 0, 'NotLeader' = 1, 'TooFewChanges' = 2, 'Failed' = 3, 'Cancelled' = 4))");
     EXPECT_EQ(description.get("trigger").type->getName(), "LowCardinality(Nullable(String))");
+}
+
+TEST(CASGCLiveState, EveryStateEnumeratorIsAValueOfTheStateColumn)
+{
+    DB::Cas::tests::expectEnum8CoversEnumerators<State>(DB::StorageSystemCasGc::getColumnsDescription().get("state").type);
 }

@@ -1,4 +1,5 @@
 #include <Interpreters/ContentAddressedLog.h>
+#include <Interpreters/ContentAddressedEnumDataType.h>
 #include <base/EnumReflection.h>
 #include <base/getFQDNOrHostName.h>
 #include <Columns/ColumnArray.h>
@@ -29,15 +30,6 @@ namespace
 {
 
 using Cas::CasReasonCode;
-
-template <typename E>
-DataTypePtr enumDataType()
-{
-    DataTypeEnum8::Values values;
-    for (const auto & [value, name] : magic_enum::enum_entries<E>())
-        values.emplace_back(String(name), static_cast<Int8>(value));
-    return std::make_shared<DataTypeEnum8>(std::move(values));
-}
 
 template <typename T>
 void insertNullable(IColumn & column, const std::optional<T> & value)
@@ -78,9 +70,7 @@ ColumnsDescription ContentAddressedLogElement::getColumnsDescription()
     auto uint8 = std::make_shared<DataTypeUInt8>();
     auto nullable_uint64 = std::make_shared<DataTypeNullable>(uint64);
     auto nullable_uint8 = std::make_shared<DataTypeNullable>(uint8);
-    auto file_storage = std::make_shared<DataTypeEnum8>(DataTypeEnum8::Values{
-        {"inline", static_cast<Int8>(Cas::CasLogFileStorage::Inline)},
-        {"blob", static_cast<Int8>(Cas::CasLogFileStorage::Blob)}});
+    auto file_storage = enumDataType<Cas::CasLogFileStorage>();
     return ColumnsDescription
     {
         {"hostname", lc_string, "Host name of the server that made the row."},

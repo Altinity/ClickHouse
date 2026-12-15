@@ -13,6 +13,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasServerRoot.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasTypes.h>
 #include <IO/ReadHelpers.h>
+#include <Interpreters/ContentAddressedEnumDataType.h>
 #include <Interpreters/Context.h>
 #include <Storages/System/SystemTableSourceRegistry.h>
 #include <Storages/VirtualColumnUtils.h>
@@ -48,13 +49,7 @@ UUID casServerIdToUuid(const UInt128 & server_id)
 
 ColumnsDescription StorageSystemCasPoolMembers::getColumnsDescription()
 {
-    auto state_enum = std::make_shared<DataTypeEnum8>(DataTypeEnum8::Values{
-        {"Live", static_cast<Int8>(Cas::MountSlotState::Live)},
-        {"Expired", static_cast<Int8>(Cas::MountSlotState::Expired)},
-        {"Terminated", static_cast<Int8>(Cas::MountSlotState::Terminated)},
-        {"Fenced", static_cast<Int8>(Cas::MountSlotState::Fenced)},
-        {"Retired", static_cast<Int8>(Cas::MountSlotState::Retired)},
-        {"Corrupt", static_cast<Int8>(Cas::MountSlotState::Corrupt)}});
+    auto state_enum = enumDataType<Cas::MountSlotState>();
 
     return ColumnsDescription
     {

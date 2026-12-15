@@ -1,9 +1,11 @@
 #include <gtest/gtest.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasEvent.h>
+#include "cas_enum_column_check.h"
 #include "cas_log_triples.h"
 #include <Interpreters/ContentAddressedLog.h>
 #include <Columns/IColumn.h>
 #include <Core/Field.h>
+#include <DataTypes/DataTypeArray.h>
 #include <base/EnumReflection.h>
 #include <fmt/format.h>
 #include <set>
@@ -334,6 +336,12 @@ TEST(CASLogSchema, HeadFlagFalseIsZeroNotNull)
     const Row row(elementOf(std::move(event)));
     EXPECT_EQ(row["head_attempts"], u64(1));
     EXPECT_EQ(row["is_head_first_attempt_timed_out"], u64(0));
+}
+
+TEST(CASLogSchema, EveryFileStorageEnumeratorIsAValueOfTheFilesStorageColumn)
+{
+    const auto & type = ContentAddressedLogElement::getColumnsDescription().get("files.storage").type;
+    DB::Cas::tests::expectEnum8CoversEnumerators<CasLogFileStorage>(dynamic_cast<const DB::DataTypeArray &>(*type).getNestedType());
 }
 
 TEST(CASLogSchema, TypedEventWithNothingSetWritesTheMissingValues)
