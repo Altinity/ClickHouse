@@ -536,8 +536,8 @@ std::optional<RefTableState> walkRefStream(
 
 String staleEdgeNote(uint64_t edges)
 {
-    return "all " + std::to_string(edges) + " source edges name manifests that no longer exist — unreclaimable by the "
-           "incremental GC (needs `cas-gc-rebuild`); NOT expected, investigate";
+    return "all " + std::to_string(edges) + " source edges name manifests that no longer exist, so no GC round reclaims "
+           "the blob; NOT expected, investigate";
 }
 
 /// Counts one check the scan could not make, of an intent or of the GC snapshot, and keeps the first reason, shortened.
@@ -2017,6 +2017,7 @@ LegacyMarkerRemoval removeLegacyMarkers(Pool & pool, const std::vector<String> &
 
     std::atomic<uint64_t> deleted{0};
     std::atomic<uint64_t> changed{0};
+    std::atomic<uint64_t> absent{0};
     const uint64_t generation = pool.openRequests().admit().generation();
     try
     {
@@ -2030,10 +2031,14 @@ LegacyMarkerRemoval removeLegacyMarkers(Pool & pool, const std::vector<String> &
                 /// Per request, not per batch: one slow request must not let the rest of a batch run past the deadline.
                 const std::optional<Meta> seen = job.head(key, deadline.bound(job, "removing legacy markers"));
                 if (!seen)
+                {
+                    ++absent;
                     return;
+                }
                 const Removal removal = job.remove(key, seen->etag, deadline.bound(job, "removing legacy markers"));
                 deleted += removal == Removal::Removed;
                 changed += removal == Removal::Mismatch;
+                absent += removal == Removal::Gone;
             });
             if (on_progress)
                 on_progress(deleted.load());
@@ -2047,7 +2052,7 @@ LegacyMarkerRemoval removeLegacyMarkers(Pool & pool, const std::vector<String> &
             deleted.load()));
         throw;
     }
-    return {deleted.load(), changed.load()};
+    return {deleted.load(), changed.load(), absent.load()};
 }
 
 namespace

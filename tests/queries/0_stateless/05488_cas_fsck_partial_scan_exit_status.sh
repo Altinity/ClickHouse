@@ -68,9 +68,9 @@ ${CLICKHOUSE_CLIENT} --allow_repeated_settings --send_logs_level=fatal \
     --query "SYSTEM CAS FORGET '${DISK_NAME}'" || {
     echo "FORGET failed: leaving the pool directory in place"; exit 1; }
 LIFECYCLE=$(${CLICKHOUSE_CLIENT} --query "
-    SELECT lifecycle || '(' || lifecycle_reason || ')' FROM system.cas_mounts
-    WHERE disk = '${DISK_NAME}'") || {
+    SELECT state FROM system.cas_disks
+    WHERE disk_name = '${DISK_NAME}'") || {
     echo "lifecycle query failed: leaving the pool directory in place"; exit 1; }
-[ "${LIFECYCLE}" = "vanished(forgotten)" ] || {
+[ "${LIFECYCLE}" = "PoolForgotten" ] || {
     echo "unexpected lifecycle after FORGET: ${LIFECYCLE}"; exit 1; }
 rm -rf "${POOL_DIR:?}"

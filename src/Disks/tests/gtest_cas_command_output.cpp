@@ -1,0 +1,532 @@
+#include <gtest/gtest.h>
+
+#include <Columns/ColumnNullable.h>
+#include <Core/Block.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcScheduler.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Tools/CasDecommission.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Tools/CasMigratePool.h>
+#include <Interpreters/ContentAddressedCommandResult.h>
+#include <DataTypes/DataTypeEnum.h>
+#include <Interpreters/ContentAddressedGarbageCollectionLog.h>
+#include <magic_enum.hpp>
+
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+
+/// The SQL results of `SYSTEM CAS GC RUN`, `GC REBUILD` and `DROP POOL MEMBER`: column names, order and types,
+/// the verdict columns, and the lines the offline tools print from the same field tables.
+
+using namespace DB;
+using namespace DB::Cas;
+
+namespace
+{
+
+template <typename Report>
+std::vector<String> columnList(std::span<const ReportField<Report>> fields)
+{
+    std::vector<String> result;
+    for (const auto & column : casReportColumns<Report>(fields))
+        result.push_back(column.name + " " + column.type->getName());
+    return result;
+}
+
+template <typename Report>
+std::map<String, Field> rowOf(std::span<const ReportField<Report>> fields, const Report & report)
+{
+    const ColumnsDescription columns = casReportColumns<Report>(fields);
+    Block block;
+    for (const auto & column : columns)
+        block.insert({column.type->createColumn(), column.type, column.name});
+    MutableColumns cells = block.cloneEmptyColumns();
+    appendCasReportRow<Report>(cells, "disk_a", fields, report);
+    std::map<String, Field> row;
+    size_t i = 0;
+    for (const auto & column : columns)
+        row[column.name] = (*cells[i++])[0];
+    return row;
+}
+
+RoundReport ledRound()
+{
+    RoundReport report;
+    report.acquired_lease = true;
+    report.round = 7;
+    report.round_attempt_id = "attempt-1";
+    report.duration_microseconds = 1234;
+    report.deleted = 3;
+    report.absent = 1;
+    report.replaced = 2;
+    report.spared = 4;
+    report.manifests_deleted = 5;
+    report.condemned = 6;
+    report.intent_confirmed = 8;
+    report.bodies_deleted = 9;
+    report.body_delete_failed = 10;
+    report.fence_outs = 11;
+    report.blobs_pending_delete = 1;
+    report.pending_condemned = 12;
+    return report;
+}
+
+}
+
+TEST(CASCommandOutput, GcRunColumnsAreGolden)
+{
+    const std::vector<String> expected{
+        "disk_name String",
+        "gc_round_attempt_id String",
+        "gc_round_number Nullable(UInt64)",
+        "status LowCardinality(String)",
+        "duration_microseconds UInt64",
+        "blobs_condemned UInt64",
+        "blobs_scheduled_for_deletion UInt64",
+        "blobs_deleted UInt64",
+        "blobs_already_absent UInt64",
+        "blobs_replaced UInt64",
+        "blobs_spared UInt64",
+        "blob_delete_failures UInt64",
+        "blob_deletes_answered UInt64",
+        "manifests_deleted UInt64",
+        "mounts_fenced UInt64",
+        "anomalies UInt64",
+        "blobs_pending_delete Nullable(UInt64)",
+        "blobs_in_pipeline Nullable(UInt64)",
+    };
+    EXPECT_EQ(columnList<RoundReport>(roundReportFields()), expected);
+}
+
+/// The `status` of each verdict is the value `system.cas_gc_log` writes for it.
+TEST(CASCommandOutput, GcRunStatusValuesAreTheValuesOfTheGcLog)
+{
+    RoundReport not_leader;
+    RoundReport deferred = ledRound();
+    deferred.deferred = true;
+    for (const RoundReport & report : {ledRound(), not_leader, deferred})
+        EXPECT_EQ(rowOf<RoundReport>(roundReportFields(), report).at("status").safeGet<String>(),
+            ContentAddressedGarbageCollectionLogElement::statusName(roundVerdict(report)));
+}
+
+TEST(CASCommandOutput, GcRunLeaderRowCarriesTheMeasuredGauges)
+{
+    const auto row = rowOf<RoundReport>(roundReportFields(), ledRound());
+    EXPECT_EQ(row.at("disk_name").safeGet<String>(), "disk_a");
+    EXPECT_EQ(row.at("status").safeGet<String>(), "Ok");
+    EXPECT_EQ(row.at("gc_round_attempt_id").safeGet<String>(), "attempt-1");
+    EXPECT_EQ(row.at("gc_round_number").safeGet<UInt64>(), 7u);
+    EXPECT_EQ(row.at("duration_microseconds").safeGet<UInt64>(), 1234u);
+    EXPECT_EQ(row.at("blobs_deleted").safeGet<UInt64>(), 3u);
+    EXPECT_EQ(row.at("blobs_already_absent").safeGet<UInt64>(), 1u);
+    EXPECT_EQ(row.at("blobs_replaced").safeGet<UInt64>(), 2u);
+    EXPECT_EQ(row.at("blobs_spared").safeGet<UInt64>(), 4u);
+    EXPECT_EQ(row.at("manifests_deleted").safeGet<UInt64>(), 5u);
+    EXPECT_EQ(row.at("blobs_condemned").safeGet<UInt64>(), 6u);
+    EXPECT_EQ(row.at("blobs_scheduled_for_deletion").safeGet<UInt64>(), 8u);
+    EXPECT_EQ(row.at("blob_deletes_answered").safeGet<UInt64>(), 9u);
+    EXPECT_EQ(row.at("blob_delete_failures").safeGet<UInt64>(), 10u);
+    EXPECT_EQ(row.at("mounts_fenced").safeGet<UInt64>(), 11u);
+    EXPECT_EQ(row.at("blobs_pending_delete").safeGet<UInt64>(), 1u);
+    EXPECT_EQ(row.at("blobs_in_pipeline").safeGet<UInt64>(), 12u);
+}
+
+/// A drained pool reports a 0 gauge, which is a measurement and not `NULL`.
+TEST(CASCommandOutput, GcRunLeaderWithEmptyPipelineReportsZeroNotNull)
+{
+    RoundReport report;
+    report.acquired_lease = true;
+    const auto row = rowOf<RoundReport>(roundReportFields(), report);
+    ASSERT_FALSE(row.at("blobs_pending_delete").isNull());
+    EXPECT_EQ(row.at("blobs_pending_delete").safeGet<UInt64>(), 0u);
+    ASSERT_FALSE(row.at("blobs_in_pipeline").isNull());
+    EXPECT_EQ(row.at("blobs_in_pipeline").safeGet<UInt64>(), 0u);
+}
+
+/// A round that did not take the lease established no round number.
+TEST(CASCommandOutput, GcRunNotLeaderRowHasNullRoundNumberAndGauges)
+{
+    RoundReport report;
+    report.round_attempt_id = "attempt-2";
+    report.blobs_pending_delete = 99;
+    report.pending_condemned = 99;
+    const auto row = rowOf<RoundReport>(roundReportFields(), report);
+    EXPECT_EQ(row.at("status").safeGet<String>(), "NotLeader");
+    EXPECT_TRUE(row.at("gc_round_number").isNull());
+    EXPECT_EQ(row.at("gc_round_attempt_id").safeGet<String>(), "attempt-2");
+    EXPECT_TRUE(row.at("blobs_pending_delete").isNull());
+    EXPECT_TRUE(row.at("blobs_in_pipeline").isNull());
+}
+
+TEST(CASCommandOutput, GcRunDeferredRowKeepsTheRoundNumberAndNullGauges)
+{
+    RoundReport report;
+    report.acquired_lease = true;
+    report.deferred = true;
+    report.round = 5;
+    const auto row = rowOf<RoundReport>(roundReportFields(), report);
+    EXPECT_EQ(row.at("status").safeGet<String>(), "TooFewChanges");
+    EXPECT_EQ(row.at("gc_round_number").safeGet<UInt64>(), 5u);
+    EXPECT_TRUE(row.at("blobs_pending_delete").isNull());
+    EXPECT_TRUE(row.at("blobs_in_pipeline").isNull());
+}
+
+TEST(CASCommandOutput, GcRebuildColumnsAreGolden)
+{
+    const std::vector<String> expected{
+        "disk_name String",
+        "gc_id String",
+        "status LowCardinality(String)",
+        "is_forced UInt8",
+    };
+    EXPECT_EQ(columnList<RebuildRequestReport>(rebuildRequestReportFields()), expected);
+}
+
+TEST(CASCommandOutput, GcRebuildRowIsQueued)
+{
+    const auto row = rowOf<RebuildRequestReport>(rebuildRequestReportFields(), RebuildRequestReport{.gc_id = "0123", .is_forced = true});
+    EXPECT_EQ(row.at("disk_name").safeGet<String>(), "disk_a");
+    EXPECT_EQ(row.at("status").safeGet<String>(), "Queued");
+    EXPECT_EQ(row.at("gc_id").safeGet<String>(), "0123");
+    EXPECT_EQ(row.at("is_forced").safeGet<UInt64>(), 1u);
+}
+
+TEST(CASCommandOutput, DropPoolMemberColumnsAreGolden)
+{
+    const std::vector<String> expected{
+        "disk_name String",
+        "server_root_id String",
+        "status LowCardinality(String)",
+        "warnings Array(String)",
+        "namespaces_removed UInt64",
+        "namespaces_already_removed UInt64",
+        "namespaces_pending_gc UInt64",
+        "refs_removed UInt64",
+        "precommits_removed UInt64",
+        "manifests_deleted UInt64",
+        "staging_objects_deleted UInt64",
+        "mount_objects_deleted UInt64",
+    };
+    EXPECT_EQ(columnList<DecommissionReport>(decommissionReportFields()), expected);
+}
+
+namespace
+{
+
+DecommissionReport decommissionReport(bool retired)
+{
+    DecommissionReport report;
+    report.srid = "victim";
+    report.namespaces_removed = 2;
+    report.namespaces_already_removed = 1;
+    report.namespaces_pending_gc = 3;
+    report.committed_refs_removed = 4;
+    report.precommits_removed = 5;
+    report.manifest_debris_removed = 6;
+    report.staging_objects_removed = 7;
+    report.mountpoint_objects_removed = 8;
+    report.member_retired = retired;
+    if (!retired)
+        report.warnings = {"first warning", "second warning"};
+    return report;
+}
+
+}
+
+TEST(CASCommandOutput, DropPoolMemberVerifiedRetirementIsOk)
+{
+    const auto row = rowOf<DecommissionReport>(decommissionReportFields(), decommissionReport(true));
+    EXPECT_EQ(row.at("status").safeGet<String>(), "Ok");
+    EXPECT_EQ(row.at("server_root_id").safeGet<String>(), "victim");
+    EXPECT_EQ(row.at("namespaces_removed").safeGet<UInt64>(), 2u);
+    EXPECT_EQ(row.at("namespaces_already_removed").safeGet<UInt64>(), 1u);
+    EXPECT_EQ(row.at("namespaces_pending_gc").safeGet<UInt64>(), 3u);
+    EXPECT_EQ(row.at("refs_removed").safeGet<UInt64>(), 4u);
+    EXPECT_EQ(row.at("precommits_removed").safeGet<UInt64>(), 5u);
+    EXPECT_EQ(row.at("manifests_deleted").safeGet<UInt64>(), 6u);
+    EXPECT_EQ(row.at("staging_objects_deleted").safeGet<UInt64>(), 7u);
+    EXPECT_EQ(row.at("mount_objects_deleted").safeGet<UInt64>(), 8u);
+    EXPECT_TRUE(row.at("warnings").safeGet<Array>().empty());
+}
+
+TEST(CASCommandOutput, DropPoolMemberUnverifiedRetirementFailsWithItsCountsPresent)
+{
+    const auto row = rowOf<DecommissionReport>(decommissionReportFields(), decommissionReport(false));
+    EXPECT_EQ(row.at("status").safeGet<String>(), "RetirementUnverified");
+    EXPECT_EQ(row.at("namespaces_removed").safeGet<UInt64>(), 2u);
+    EXPECT_EQ(row.at("manifests_deleted").safeGet<UInt64>(), 6u);
+    const Array & warnings = row.at("warnings").safeGet<Array>();
+    ASSERT_EQ(warnings.size(), 2u);
+    EXPECT_EQ(warnings[0].safeGet<String>(), "first warning");
+    EXPECT_EQ(warnings[1].safeGet<String>(), "second warning");
+}
+
+/// The offline tools print `reportKeyValues`: the SQL column names after `disk_name`, in the same order.
+TEST(CASCommandOutput, OfflineLinesUseTheSqlNamesInTheSqlOrder)
+{
+    const auto sql_names = [](const auto & columns)
+    {
+        std::vector<String> names;
+        for (const auto & column : columns)
+            if (column.name != "disk_name")
+                names.push_back(column.name);
+        return names;
+    };
+
+    {
+        const auto pairs = reportKeyValues<DecommissionReport>(decommissionReportFields(), decommissionReport(true));
+        std::vector<String> names;
+        for (const auto & [name, value] : pairs)
+            names.push_back(name);
+        std::vector<String> without_warnings = sql_names(casReportColumns<DecommissionReport>(decommissionReportFields()));
+        std::erase(without_warnings, "warnings");
+        EXPECT_EQ(names, without_warnings) << "a retired member has no warning to print";
+    }
+}
+
+TEST(CASCommandOutput, OfflineDropMemberLineRendersVerdictWordsAndOneLinePerWarning)
+{
+    const auto pairs = reportKeyValues<DecommissionReport>(decommissionReportFields(), decommissionReport(false));
+    std::map<String, std::vector<String>> by_name;
+    for (const auto & [name, value] : pairs)
+        by_name[name].push_back(value);
+    EXPECT_EQ(by_name.at("status"), std::vector<String>{"RetirementUnverified"});
+    EXPECT_EQ(by_name.at("server_root_id"), std::vector<String>{"victim"});
+    EXPECT_EQ(by_name.at("warnings"), (std::vector<String>{"first warning", "second warning"}));
+}
+
+namespace
+{
+
+Gc::PreviewEntry previewEntry(String key, uint64_t size, Gc::PreviewBlobState state)
+{
+    Gc::PreviewEntry entry;
+    entry.key = std::move(key);
+    entry.size = size;
+    entry.state = state;
+    return entry;
+}
+
+Gc::DeletePreview previewWithARefusedShard()
+{
+    Gc::DeletePreview preview;
+    preview.snapshot = Gc::SnapshotVerdict::Adopted;
+    preview.deletes = {
+        previewEntry("blobs/aa", 40, Gc::PreviewBlobState::Unreachable),
+        previewEntry("blob-intents/bb", 24, Gc::PreviewBlobState::Standing),
+        previewEntry("blobs/cc", 50, Gc::PreviewBlobState::Pending),
+        previewEntry("blobs/dd", 60, Gc::PreviewBlobState::Candidate),
+    };
+    preview.shard_deletes = {{0, 3}, {1, std::nullopt}, {2, 1}};
+    preview.refused_shards = {"CAS GC shard 1 (run key): a row is out of order"};
+    return preview;
+}
+
+String textOf(const Gc::DeletePreview & preview)
+{
+    std::ostringstream out;
+    preview.writeTo(out);
+    return out.str();
+}
+
+}
+
+TEST(CASDryRunOutput, FieldListsAreGolden)
+{
+    EXPECT_EQ(columnList<Gc::PreviewHeader>(Gc::previewHeaderFields()),
+        (std::vector<String>{"disk_name String", "blobs_previewed UInt64", "is_snapshot_adopted UInt8"}));
+    EXPECT_EQ(columnList<Gc::PreviewShardLine>(Gc::previewShardFields()),
+        (std::vector<String>{"disk_name String", "gc_shard UInt64", "blobs_previewed Nullable(UInt64)",
+            "status Enum8('Ok' = 1, 'Skipped' = 2, 'Conflict' = 3, 'Deferred' = 4, 'Failed' = 5)",
+            "reason_code Enum8('None' = 0, 'GCRunCorrupted' = 1)", "detail String"}));
+    EXPECT_EQ(columnList<Gc::PreviewEntry>(Gc::previewRowFields()),
+        (std::vector<String>{"disk_name String", "blob_state Enum8('Unreachable' = 1, 'Standing' = 2, 'Pending' = 3, 'Candidate' = 4)",
+            "object_key String", "stored_bytes UInt64"}));
+}
+
+/// A refused shard is a `Failed` line with its text in `detail` and no count; the other shards keep theirs.
+TEST(CASDryRunOutput, RefusedShardLineCarriesStatusReasonCodeAndDetail)
+{
+    EXPECT_EQ(textOf(previewWithARefusedShard()),
+        "blobs_previewed=4\n"
+        "is_snapshot_adopted=1\n"
+        "gc_shard=0 blobs_previewed=3 status=Ok reason_code=None\n"
+        "gc_shard=1 status=Failed reason_code=GCRunCorrupted detail=CAS GC shard 1 (run key): a row is out of order\n"
+        "gc_shard=2 blobs_previewed=1 status=Ok reason_code=None\n"
+        "Unreachable\tblobs/aa\t40\n"
+        "Standing\tblob-intents/bb\t24\n"
+        "Pending\tblobs/cc\t50\n"
+        "Candidate\tblobs/dd\t60\n");
+}
+
+TEST(CASDryRunOutput, PreviewWithoutABaselineHasTwoHeaderLinesAndNoShardLine)
+{
+    EXPECT_EQ(textOf(Gc::DeletePreview{}), "blobs_previewed=0\nis_snapshot_adopted=0\n");
+}
+
+TEST(CASMigrateOutput, FieldsAreGoldenAndLineCarriesIsMigratedAndIsCompleted)
+{
+    const std::vector<String> expected{"disk_name String",
+        "status Enum8('Ok' = 1, 'Skipped' = 2, 'Conflict' = 3, 'Deferred' = 4, 'Failed' = 5)",
+        "reason_code Enum8('None' = 0, 'DryRun' = 1, 'MarkersKept' = 2)",
+        "min_reader_generation UInt64", "probes_run UInt64", "slots_read UInt64", "blobs_condemned_read UInt64",
+        "legacy_markers_read UInt64", "blobs_listed UInt64", "intents_confirmed UInt64",
+        "control_objects_written UInt64", "slots_reread UInt64", "is_min_reader_generation_raised UInt8",
+        "legacy_markers_deleted UInt64", "legacy_markers_changed UInt64", "legacy_markers_absent UInt64",
+        "is_migrated UInt8", "is_completed UInt8"};
+    EXPECT_EQ(columnList<MigratePoolReport>(migratePoolReportFields()), expected);
+
+    MigratePoolReport report;
+    report.migrated = true;
+    EXPECT_NE(formatMigratePoolSummary(report).find(" is_migrated=1 is_completed=0"), String::npos) << formatMigratePoolSummary(report);
+    EXPECT_TRUE(formatMigratePoolSummary(report).starts_with("status=Ok reason_code=MarkersKept ")) << formatMigratePoolSummary(report);
+    report.completed = true;
+    EXPECT_NE(formatMigratePoolSummary(report).find(" is_migrated=1 is_completed=1"), String::npos) << formatMigratePoolSummary(report);
+    EXPECT_TRUE(formatMigratePoolSummary(report).starts_with("status=Ok reason_code=None ")) << formatMigratePoolSummary(report);
+    report = MigratePoolReport{};
+    report.dry_run = true;
+    EXPECT_TRUE(formatMigratePoolSummary(report).starts_with("status=Skipped reason_code=DryRun ")) << formatMigratePoolSummary(report);
+}
+
+namespace
+{
+
+constexpr std::string_view kDocsPage = "docs/en/antalya/cas/operations/debugging.md";
+constexpr std::string_view kSqlOnlyTag = "SQL result only.";
+constexpr std::string_view kToolOnlyTag = "Tool line only.";
+
+struct DocRow
+{
+    String type;
+    String meaning;
+};
+
+/// The rows of the table under the header with `anchor`, by name. The test runs from the build directory or the
+/// repository root, so it looks for the page in the current directory and its parents.
+std::map<String, DocRow> docTable(const String & anchor)
+{
+    namespace fs = std::filesystem;
+    fs::path dir = fs::current_path();
+    while (!fs::exists(dir / kDocsPage) && dir.has_parent_path() && dir != dir.parent_path())
+        dir = dir.parent_path();
+    std::ifstream page(dir / kDocsPage);
+    EXPECT_TRUE(page.is_open()) << kDocsPage << " is not reachable from " << fs::current_path();
+
+    std::map<String, DocRow> rows;
+    String line;
+    bool in_section = false;
+    size_t table_line = 0;
+    while (std::getline(page, line))
+    {
+        if (line.starts_with("#"))
+        {
+            in_section = line.find("{#" + anchor + "}") != String::npos;
+            table_line = 0;
+            continue;
+        }
+        if (!in_section || !line.starts_with("|"))
+            continue;
+        if (++table_line <= 2)
+            continue;
+        std::vector<String> cells;
+        std::stringstream split(line);
+        String cell;
+        while (std::getline(split, cell, '|'))
+        {
+            const size_t first = cell.find_first_not_of(' ');
+            const size_t last = cell.find_last_not_of(' ');
+            cells.push_back(first == String::npos ? String{} : cell.substr(first, last - first + 1));
+        }
+        EXPECT_GE(cells.size(), 4u) << anchor << ": " << line;
+        if (cells.size() < 4)
+            continue;
+        String name = cells[1];
+        if (name.size() > 2 && name.front() == '`' && name.back() == '`')
+            name = name.substr(1, name.size() - 2);
+        String type = cells[2];
+        if (type.size() > 2 && type.front() == '`' && type.back() == '`')
+            type = type.substr(1, type.size() - 2);
+        rows[name] = {type, cells[3]};
+    }
+    return rows;
+}
+
+struct ExpectedDocRow
+{
+    String name;
+    String type;
+    std::vector<String> labels;
+    std::string_view tag;
+};
+
+String docType(const DataTypePtr & type)
+{
+    const String name = type->getName();
+    return name.starts_with("Enum8") ? "Enum8" : name;
+}
+
+/// `has_offline_twin` commands print the SQL names as a line too: `disk_name` is the SQL-only column, and a field
+/// outside `sql_fields` (all of `fields` when it is empty) is on the line only. A command with one surface has no tags.
+template <typename Report>
+std::vector<ExpectedDocRow> expectedRows(std::span<const ReportField<Report>> fields, std::span<const ReportField<Report>> sql_fields,
+    bool has_disk_name, bool has_offline_twin)
+{
+    std::vector<ExpectedDocRow> rows;
+    if (has_disk_name)
+        rows.push_back({"disk_name", "String", {}, has_offline_twin ? kSqlOnlyTag : std::string_view{}});
+    for (const ReportField<Report> & field : fields)
+    {
+        ExpectedDocRow row{String(field.name), docType(casReportDataType(field.kind, field.labels)), {}, {}};
+        for (const ReportEnumLabel & label : field.labels)
+            row.labels.push_back(String(label.label));
+        if (has_offline_twin && !sql_fields.empty()
+            && std::none_of(sql_fields.begin(), sql_fields.end(), [&](const ReportField<Report> & sql) { return sql.name == field.name; }))
+            row.tag = kToolOnlyTag;
+        rows.push_back(std::move(row));
+    }
+    return rows;
+}
+
+/// Compares a docs table with the field table it documents: the same names, the type of each, the `SQL result only.`
+/// and `Tool line only.` tags, and every label of an enum named in the meaning. It does not check what a meaning says.
+void expectDocsMatch(const String & anchor, const std::vector<ExpectedDocRow> & expected)
+{
+    const std::map<String, DocRow> documented = docTable(anchor);
+    std::set<String> names;
+    for (const ExpectedDocRow & row : expected)
+    {
+        names.insert(row.name);
+        const auto it = documented.find(row.name);
+        if (it == documented.end())
+        {
+            ADD_FAILURE() << anchor << ": `" << row.name << "` has no docs row";
+            continue;
+        }
+        EXPECT_EQ(it->second.type, row.type) << anchor << ": " << row.name;
+        EXPECT_FALSE(it->second.meaning.empty()) << anchor << ": " << row.name;
+        EXPECT_EQ(it->second.meaning.starts_with(kSqlOnlyTag), row.tag == kSqlOnlyTag) << anchor << ": " << row.name;
+        EXPECT_EQ(it->second.meaning.starts_with(kToolOnlyTag), row.tag == kToolOnlyTag) << anchor << ": " << row.name;
+        for (const String & label : row.labels)
+            EXPECT_NE(it->second.meaning.find("`" + label + "`"), String::npos) << anchor << ": " << row.name << " does not name " << label;
+    }
+    for (const auto & [name, row] : documented)
+        EXPECT_TRUE(names.contains(name)) << anchor << ": the docs name `" << name << "`, which no field has";
+}
+
+}
+
+TEST(CASCommandOutputDocs, EveryCommandTableMatchesItsFieldTable)
+{
+    expectDocsMatch("output-gc-run", expectedRows<RoundReport>(roundReportFields(), {}, true, false));
+    expectDocsMatch("output-gc-rebuild", expectedRows<RebuildRequestReport>(rebuildRequestReportFields(), {}, true, false));
+    expectDocsMatch("output-drop-pool-member", expectedRows<DecommissionReport>(decommissionReportFields(), {}, true, true));
+    expectDocsMatch("output-gc-dryrun-header", expectedRows<Gc::PreviewHeader>(Gc::previewHeaderFields(), {}, false, false));
+    expectDocsMatch("output-gc-dryrun-shard", expectedRows<Gc::PreviewShardLine>(Gc::previewShardFields(), {}, false, false));
+    expectDocsMatch("output-gc-dryrun-row", expectedRows<Gc::PreviewEntry>(Gc::previewRowFields(), {}, false, false));
+    expectDocsMatch("output-migrate-pool", expectedRows<MigratePoolReport>(migratePoolReportFields(), {}, false, false));
+}

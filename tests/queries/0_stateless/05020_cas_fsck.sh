@@ -2,13 +2,13 @@
 # Tags: no-fasttest
 # ^ cas is an object-storage metadata type; keep it off the minimal fasttest image.
 
-# `SYSTEM CAS FSCK <disk>` (runs on a RUNNING disk, T13) + GC RUN's `pending_*` drain
-# columns + the fail-closed FORGET teardown (spec rev.8 §5/§9). FSCK is a read-only reachability audit
+# `SYSTEM CAS FSCK <disk>` (runs on a RUNNING disk, T13) + GC RUN's `blobs_*` drain
+# gauges + the fail-closed FORGET teardown (spec rev.8 §5/§9). FSCK is a read-only reachability audit
 # that now runs directly on the mounted, live disk and prints a clean one-row summary. The GC RUN result
-# set carries the retire pipeline's REMAINING (not this-round-delta) `pending_*` columns; on a disk with
-# nothing outstanding to reclaim they read 0. Teardown is fail-closed: DROP the table, `SYSTEM CONTENT
-# ADDRESSED FORGET` the disk (force-Vanish, node-local), verify via system.cas_mounts that
-# it reads exactly `vanished(forgotten)`, and only THEN `rm -rf` the pool dir (FORGET stopped and joined
+# set carries the retire pipeline's REMAINING (not this-round-delta) gauges; on a disk with
+# nothing outstanding to reclaim they read 0, or `NULL` when the round did not fold. Teardown is fail-closed: DROP the table, `SYSTEM CONTENT
+# ADDRESSED FORGET` the disk (force-Vanish, node-local), verify via system.cas_disks that
+# it reads exactly `PoolForgotten`, and only THEN `rm -rf` the pool dir (FORGET stopped and joined
 # every CAS background thread for this disk). A failed FORGET or an unexpected lifecycle aborts the test
 # with the pool dir left in place (the scripts have no `set -e`, so the checks are explicit).
 
@@ -35,12 +35,20 @@ ${CLICKHOUSE_CLIENT} --query "
 CREATE TABLE t_fsck (id UInt64) ENGINE = MergeTree ORDER BY id
 SETTINGS disk = ${DISK_CA}"
 
-# --- GC RUN's result set carries the new pending_* columns while the disk is mounted, and they read 0
+# --- GC RUN's result set carries the pipeline gauge while the disk is mounted, and it reads 0 or NULL
 #     on this fresh pool (nothing was ever written, so nothing was ever condemned) ---
 ${CLICKHOUSE_CLIENT} --format TSVWithNames --query "SYSTEM CAS GC RUN '${DISK_NAME}'" \
-    | tr '\t' '\n' | grep -c "pending_candidates\|pending_condemned\|pending_retired"
-${CLICKHOUSE_CLIENT} --format TSV --query "SYSTEM CAS GC RUN '${DISK_NAME}'" \
-    | awk -F'\t' '{print $(NF-2), $(NF-1), $NF}'
+    | tr '\t' '\n' | grep -c "blobs_pending_delete"
+${CLICKHOUSE_CLIENT} --format TSVWithNames --query "SYSTEM CAS GC RUN '${DISK_NAME}'" \
+    | awk -F'\t' 'NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
+                   { split("blobs_pending_delete", names, " ")
+                     out = ""
+                     for (j = 1; j <= 1; j++)
+                     {
+                         v = (names[j] in col) ? $col[names[j]] : "missing:" names[j]
+                         out = out (j > 1 ? " " : "") ((v == "0" || v == "\\N") ? "empty" : v)
+                     }
+                     print out }'
 
 # --- FSCK on the RUNNING, healthy pool (T13: FSCK runs on a mounted disk): a clean one-row summary,
 #     no dangling/unreachable ---
@@ -58,7 +66,7 @@ ${CLICKHOUSE_CLIENT} --query "SYSTEM CAS FSCK" 2>&1 \
     | grep -cm1 "Syntax error"
 
 # --- Fail-closed teardown (spec rev.8 §5/§9): DROP the table, FORGET the disk (force-Vanish, node-local),
-#     verify it reads exactly `vanished(forgotten)`, and only then rm. A failed FORGET or an unexpected
+#     verify it reads exactly `PoolForgotten`, and only then rm. A failed FORGET or an unexpected
 #     lifecycle aborts here, leaving the pool dir in place. ---
 ${CLICKHOUSE_CLIENT} --query "DROP TABLE t_fsck SYNC"
 # FORGET logs an operator WARNING (the decommission is deliberately prominent in the server log); the
@@ -68,19 +76,19 @@ ${CLICKHOUSE_CLIENT} --allow_repeated_settings --send_logs_level=fatal \
     --query "SYSTEM CAS FORGET '${DISK_NAME}'" || {
     echo "FORGET failed — leaving pool dir in place (fail-closed)"; exit 1; }
 LIFECYCLE=$(${CLICKHOUSE_CLIENT} --query "
-    SELECT lifecycle || '(' || lifecycle_reason || ')' FROM system.cas_mounts
-    WHERE disk = '${DISK_NAME}'")
-[ "${LIFECYCLE}" = "vanished(forgotten)" ] || {
+    SELECT state FROM system.cas_disks
+    WHERE disk_name = '${DISK_NAME}'")
+[ "${LIFECYCLE}" = "PoolForgotten" ] || {
     echo "unexpected lifecycle after FORGET: ${LIFECYCLE}"; exit 1; }
 
-# --- A second FORGET is idempotent: it succeeds and the disk stays `vanished(forgotten)` (an already
-#     terminal Vanished pool is the terminal truth — nothing to force, nothing to double-retire). ---
+# --- A second FORGET is idempotent: it succeeds and the disk stays `PoolForgotten` (an already
+#     forgotten pool is the terminal truth — nothing to force, nothing to double-retire). ---
 ${CLICKHOUSE_CLIENT} --allow_repeated_settings --send_logs_level=fatal \
     --query "SYSTEM CAS FORGET '${DISK_NAME}'" || {
     echo "second FORGET failed — leaving pool dir in place (fail-closed)"; exit 1; }
 LIFECYCLE_AGAIN=$(${CLICKHOUSE_CLIENT} --query "
-    SELECT lifecycle || '(' || lifecycle_reason || ')' FROM system.cas_mounts
-    WHERE disk = '${DISK_NAME}'")
+    SELECT state FROM system.cas_disks
+    WHERE disk_name = '${DISK_NAME}'")
 echo "second_forget_idempotent: ${LIFECYCLE_AGAIN}"
 
 rm -rf "${POOL_DIR:?}"   # safe: FORGET stopped and joined every CAS thread for this disk

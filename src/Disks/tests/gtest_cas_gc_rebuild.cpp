@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <expected>
 #include <stdexcept>
@@ -9,10 +10,13 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcShardPlan.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasRefCkptFormat.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasGcStateFormat.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasServerRootFormats.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPartWriteTxn.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasServerRoot.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
-#include <Common/ProfileEvents.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Tools/CasFsck.h>
 #include "cas_killable_query.h"
 #include "cas_sweep_test_support.h"
 #include "cas_test_helpers.h"
@@ -23,16 +27,13 @@
 using namespace DB::Cas;
 using namespace DB::Cas::tests;
 
-namespace ProfileEvents
-{
-extern const Event CASGCRefWalkPlansBuilt;
-}
-
 namespace DB::ErrorCodes
 {
 extern const int CORRUPTED_DATA;
 extern const int NETWORK_ERROR;
+extern const int NOT_IMPLEMENTED;
 extern const int QUERY_WAS_CANCELLED;
+extern const int UNKNOWN_FORMAT_VERSION;
 }
 
 namespace
@@ -157,12 +158,9 @@ TEST(CASGCRebuild, RecoversLostStateAndConverges)
     ASSERT_EQ(removeExact(*backend, store->layout().gcStateKey(), pre_rebuild_got->etag), Removal::Removed);
 
     Gc gc2(store, hexToU128("00000000000000000000000000000003"));
-    /// A fresh GC over the orphaned generation artifacts fails closed: re-folding from a fresh gc/state
-    /// collides with a leftover run object (divergent bytes) — the disaster is surfaced, never silently
-    /// double-applied. That first round also re-mints a superficially-healthy gc/state (snap_generation 0),
-    /// so the recovery is a DELIBERATE force-rebuild (the auto-rebuild correctly refuses to discard a
-    /// state that "looks healthy" without the operator's force).
+    /// A fresh GC does not create `gc/state` over the generations of the lost one: it fails closed and writes nothing.
     expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { runRegularRoundReclaiming(gc2); });
+    ASSERT_FALSE(readObj(*backend, store->layout().gcStateKey()).has_value());
 
     const RebuildReport rep = gc2.rebuildBaseline(/*force*/ true);
     ASSERT_TRUE(rep.performed) << rep.refusal;
@@ -250,16 +248,116 @@ TEST(CASGCRebuild, HealthyStateRequiresForce)
     EXPECT_NE(refused.refusal.find("FORCE"), String::npos);
 
     backend->resetCounts();
-    const uint64_t plans_before
-        = ProfileEvents::global_counters[ProfileEvents::CASGCRefWalkPlansBuilt];
     const RebuildReport forced = gc.rebuildBaseline(/*force*/ true);
     ASSERT_TRUE(forced.performed) << forced.refusal;
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASGCRefWalkPlansBuilt] - plans_before, 1u)
-        << "healthy FORCE REBUILD must share the same one-shot authoritative plan builder";
     EXPECT_EQ(backend->getCount(store->layout().refCatalogKey()), 2u)
         << "healthy FORCE REBUILD may read the catalog for the conclusive drain and the one post-LIST cut only";
     EXPECT_EQ(backend->listCount(store->layout().namespaceStreamRootPrefix()), 1u);
     EXPECT_NO_THROW(gc.runRegularRound());
+}
+
+namespace
+{
+
+/// The `phase_metrics` of the rebuild's `ReplayOwners` row, which carries its counts and flags.
+std::shared_ptr<std::optional<std::map<String, UInt64>>> captureReplayOwnersMetrics(Gc & gc)
+{
+    auto captured = std::make_shared<std::optional<std::map<String, UInt64>>>();
+    gc.setPhaseSink([captured](const GcPhaseRecord & phase)
+    {
+        if (phase.phase == gcPhaseName(GcPhase::ReplayOwners))
+            *captured = phase.metrics;
+    });
+    return captured;
+}
+
+}
+
+/// A rebuild re-derives the baseline from every live manifest without activating any of them: it writes no row to
+/// `system.cas_log`, and its counts and flags are `phase_metrics` of its `ReplayOwners` phase.
+TEST(CASGCRebuild, RebuildWritesNoEventRowAndReportsItsCountsInReplayOwners)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = openPoolForTest(backend);
+    const RootNamespace ns{"00/aa@cas@"};
+    const ManifestRef r = ref(1, 0xA1);
+    writeBlobBody(*backend, store->layout(), DB::UInt128(1));
+    writeManifestRaw(*backend, store->layout(), ns, r, {blobEntryFor("a", DB::UInt128(1))});
+    publishCommittedTransition(*backend, store->layout(), ns, "tbl", std::nullopt, r);
+    Gc gc(store, kGc);
+    gc.runRegularRound();
+
+    auto sink = std::make_shared<SharedEventLog>();
+    store->setEventSink([sink](CasEvent e) { sink->push(std::move(e)); });
+    const auto metrics = captureReplayOwnersMetrics(gc);
+    const RebuildReport rep = gc.rebuildBaseline(/*force*/ true);
+    store->setEventSink(nullptr);
+    ASSERT_TRUE(rep.performed) << rep.refusal;
+    ASSERT_EQ(rep.committed_refs, 1u) << "positive control: the rebuild read the live manifest";
+
+    EXPECT_TRUE(sink->snapshot().empty());
+    ASSERT_TRUE(metrics->has_value());
+    EXPECT_EQ((*metrics)->at("is_forced"), 1u);
+    EXPECT_EQ((*metrics)->at("refs_committed"), 1u);
+    EXPECT_EQ((*metrics)->at("blob_references"), rep.edges);
+}
+
+/// The rebuild's `ReplayOwners` metrics: `gc_shards` is the pool's GC shard count, not the number of tables read,
+/// and `adopted_seal_generation` names the fold seal whose holds the rebuild carried. The key is absent when the
+/// rebuild adopted no seal.
+TEST(CASGCRebuild, RebuildRowCountsShardsAndNamesTheSealOfTheHolds)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test", .gc_shards = 3,
+                                                .gc_fold_max_defer_rounds = 8});
+    const RootNamespace ns{"00/aa@cas@"};
+    for (uint64_t part = 1; part <= 2; ++part)
+    {
+        const ManifestRef r = ref(part, 0xA0 + part);
+        writeBlobBody(*backend, store->layout(), DB::UInt128(part));
+        writeManifestRaw(*backend, store->layout(), ns, r, {blobEntryFor("a", DB::UInt128(part))});
+        publishCommittedTransition(*backend, store->layout(), ns, "tbl" + std::to_string(part), std::nullopt, r);
+    }
+    Gc gc(store, kGc);
+    gc.runRegularRound();
+    const uint64_t adopted_generation = decodeGcState(readObj(*backend, store->layout().gcStateKey())->bytes).snap_generation;
+    ASSERT_GT(adopted_generation, 0u);
+
+    const auto metrics = captureReplayOwnersMetrics(gc);
+    const RebuildReport rep = gc.rebuildBaseline(/*force*/ true);
+    ASSERT_TRUE(rep.performed) << rep.refusal;
+    EXPECT_EQ(rep.gc_shards, 3u);
+
+    ASSERT_TRUE(metrics->has_value());
+    const std::map<String, UInt64> expected{{"namespaces_read", 1}, {"gc_shards", 3}, {"refs_committed", 2},
+                                              {"precommits_live", 0}, {"blob_references", 2},
+                                              {"adopted_seal_generation", adopted_generation}, {"is_forced", 1},
+                                              {"is_baseline_absent", 0}};
+    EXPECT_EQ(**metrics, expected);
+}
+
+TEST(CASGCRebuild, RebuildRowOmitsTheSealGenerationWhenNoSealWasAdopted)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test", .gc_shards = 3,
+                                                .gc_fold_max_defer_rounds = 8});
+    const RootNamespace ns{"00/aa@cas@"};
+    const ManifestRef r = ref(1, 0xA1);
+    writeBlobBody(*backend, store->layout(), DB::UInt128(1));
+    writeManifestRaw(*backend, store->layout(), ns, r, {blobEntryFor("a", DB::UInt128(1))});
+    publishCommittedTransition(*backend, store->layout(), ns, "tbl", std::nullopt, r);
+    Gc gc(store, kGc);
+
+    const auto metrics = captureReplayOwnersMetrics(gc);
+    const RebuildReport rep = gc.rebuildBaseline(/*force*/ true);
+    ASSERT_TRUE(rep.performed) << rep.refusal;
+    ASSERT_EQ(rep.adopted_seal_generation, 0u);
+
+    ASSERT_TRUE(metrics->has_value());
+    const std::map<String, UInt64> expected{{"namespaces_read", 1}, {"gc_shards", 3}, {"refs_committed", 1},
+                                              {"precommits_live", 0}, {"blob_references", 1}, {"is_forced", 1},
+                                              {"is_baseline_absent", 1}};
+    EXPECT_EQ(**metrics, expected);
 }
 
 /// A durable log on the chain is history: REBUILD walks past the frontier of a generation 1 `_ckpt` to
@@ -416,13 +514,9 @@ TEST(CASGCRebuild, DamagedGenerationZeroStatePerformsNoCatalogDrainMutation)
         .checkpoint_snapshot_id = std::nullopt,
         .last_epoch_seal = std::nullopt}, 1));
     const uint64_t catalog_cas_before = backend->putOverwriteCount(layout.refCatalogKey());
-    const uint64_t plans_before
-        = ProfileEvents::global_counters[ProfileEvents::CASGCRefWalkPlansBuilt];
-
     Gc gc(store, kGc);
     const RebuildReport report = gc.rebuildBaseline(/*force*/ false);
     ASSERT_TRUE(report.performed) << report.refusal;
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASGCRefWalkPlansBuilt] - plans_before, 1u);
     EXPECT_EQ(backend->putOverwriteCount(layout.refCatalogKey()), catalog_cas_before);
     const CasRefCatalog::Snapshot catalog = CasRefCatalog::read(op, layout);
     ASSERT_EQ(catalog.catalog.entries.size(), 1u);
@@ -461,12 +555,7 @@ TEST(CASGCRebuild, MissingCommittedManifestRefuses)
     const RebuildReport rep = gc2.rebuildBaseline(/*force*/ false);
     EXPECT_FALSE(rep.performed);
     EXPECT_NE(rep.refusal.find("tbl_b"), String::npos) << rep.refusal;
-    /// The lease acquire minted a gen-0 bootstrap body (that is the acquire's contract, not the
-    /// rebuild's); the rebuild's own contract is that NO baseline was blessed by the refusal.
-    const auto post = readObj(*backend, store->layout().gcStateKey());
-    ASSERT_TRUE(post.has_value());
-    const GcState post_state = decodeGcState(post->bytes);
-    EXPECT_EQ(post_state.snap_generation, 0u) << "a refused rebuild must not adopt a baseline";
+    EXPECT_FALSE(readObj(*backend, store->layout().gcStateKey()).has_value()) << "a refused rebuild must not adopt a baseline";
 }
 
 /// A live precommit with a durable body contributes edges (no clamp); the rebuilt baseline
@@ -489,7 +578,7 @@ TEST(CASGCRebuild, LivePrecommitEdgesIncluded)
     const RebuildReport rep = gc2.rebuildBaseline(/*force*/ false);
     ASSERT_TRUE(rep.performed) << rep.refusal;
     EXPECT_EQ(rep.live_precommits, 1u);
-    EXPECT_EQ(rep.clamped_shards, 0u);
+    EXPECT_FALSE(rep.is_forced);
 
     /// The precommit's blob is edge-protected: rounds never reclaim it while the precommit lives.
     for (int i = 0; i < 4; ++i)
@@ -577,41 +666,101 @@ TEST(CASGCRebuild, BatchedRebuildProtectsAllRefs)
             << "blob " << u128ToHex(blob);
 }
 
-/// Trimmed-but-live (design delta 2): the precommit's journal evidence is gone (trim), the build
-/// is NOT provably dead (a live build holds min_active_build_sequence down) — the unowned-alive sweep must
-/// over-protect the manifest's edges.
-TEST(CASGCRebuild, UnownedAliveManifestOverProtected)
+/// A manifest no ref log names is not counted by the rebuild, even while a live build holds the build watermark below
+/// it: `cas-fsck` then classifies the manifest `Unreachable` and counts its blob in `unaccounted`. Once a
+/// remount retires its epoch and a round folds a record of the new epoch, the orphan manifest sweep retires the
+/// manifest's edges and deletes it; the retirement touches its blob, which no other part names, so the blob is
+/// condemned and deleted.
+namespace
+{
+
+size_t unreachableObjects(const FsckReport & report)
+{
+    return static_cast<size_t>(std::count_if(report.objects.begin(), report.objects.end(),
+        [](const FsckObject & object) { return object.cls == FsckClass::Unreachable; }));
+}
+
+}
+
+TEST(CASGCRebuild, ManifestNoRefLogNamesIsNotCountedAndIsLeftToTheOrphanSweep)
 {
     auto backend = std::make_shared<InMemoryBackend>();
-    auto store = openPoolForTest(backend);
-    const RootNamespace ns{"00/aa@cas@"};
+    PoolConfig config{.pool_prefix = "p", .server_root_id = "test", .gc_fold_max_defer_rounds = 0};
+    config.orphan_manifest_sweep_interval_sec = 0;
+    auto store = Pool::open(backend, config);
+    const Layout & layout = store->layout();
+    const RootNamespace ns{"test/unowned@cas@"};
+    const BlobRef unowned_blob{BlobHashAlgo::CityHash128, BlobDigest::fromU128(DB::UInt128(9))};
 
-    /// A LIVE build pins min_active_build_sequence at its build_seq, so higher build sequences are not provably dead.
     auto live_build = store->beginPartWrite({});
     store->renewWatermarkOnce();
-
-    /// An unowned manifest from build_seq 7 (no journal events at all — the trimmed shape).
-    const ManifestRef pre = ref(7, 0xC1);
-    writeBlobBody(*backend, store->layout(), DB::UInt128(9));
-    writeManifestRaw(*backend, store->layout(), ns, pre, {blobEntryFor("p", DB::UInt128(9))});
-    /// The namespace must be discoverable: give it one committed ref on another manifest.
+    const ManifestRef unowned = ref(7, 0xC1);
+    writeBlobBody(*backend, layout, DB::UInt128(9));
+    writeManifestRaw(*backend, layout, ns, unowned, {blobEntryFor("p", DB::UInt128(9))});
     const ManifestRef anchor = ref(1, 0xA1);
-    writeBlobBody(*backend, store->layout(), DB::UInt128(1));
-    writeManifestRaw(*backend, store->layout(), ns, anchor, {blobEntryFor("a", DB::UInt128(1))});
-    publishCommittedTransition(*backend, store->layout(), ns, "tbl", std::nullopt, anchor);
+    writeBlobBody(*backend, layout, DB::UInt128(1));
+    writeManifestRaw(*backend, layout, ns, anchor, {blobEntryFor("a", DB::UInt128(1))});
+    publishCommittedTransition(*backend, layout, ns, "tbl", std::nullopt, anchor);
 
     Gc gc(store, hexToU128("00000000000000000000000000000007"));
     const RebuildReport rep = gc.rebuildBaseline(/*force*/ false);
     ASSERT_TRUE(rep.performed) << rep.refusal;
-    EXPECT_EQ(rep.unowned_alive_manifests, 1u);
+    EXPECT_EQ(rep.committed_refs, 1u);
+    EXPECT_EQ(rep.edges, 1u) << "only the committed part's blob is counted";
 
-    /// Over-protected: rounds never reclaim the unowned-alive manifest's blob.
     for (int i = 0; i < 4; ++i)
     {
-        gc.runRegularRound();
+        runRegularRoundReclaiming(gc);
         store->renewWatermarkOnce();
     }
-    EXPECT_TRUE(headObj(*backend, store->layout().blobKey(BlobRef{BlobHashAlgo::CityHash128, BlobDigest::fromU128(DB::UInt128(9))})).has_value());
+    EXPECT_TRUE(headObj(*backend, layout.manifestKey(ManifestId{ns, unowned})).has_value())
+        << "the sweep must keep a manifest of a build the watermark does not retire";
+    EXPECT_TRUE(headObj(*backend, layout.blobKey(unowned_blob)).has_value());
+    {
+        const FsckReport fsck = runFsck(*store, /*detail*/ true);
+        EXPECT_EQ(unreachableObjects(fsck), 1u) << formatFsckSummary(fsck);
+        EXPECT_EQ(fsck.unaccounted, 1u) << formatFsckSummary(fsck);
+    }
+
+    live_build.reset();
+    {
+        OperationForTest op(*backend);
+        const auto mount = (*op).read(layout.mountKey("test"), Retry::standard());
+        ASSERT_TRUE(mount.has_value());
+        MountLease fenced = decodeMountLease(mount->bytes);
+        fenced.gc_fenced = true;
+        fenced.seq += 1;
+        ASSERT_TRUE(std::holds_alternative<Committed>(
+            (*op).replace(layout.mountKey("test"), encodeMountLease(fenced), mount->etag, Retry::standard())));
+    }
+    ASSERT_TRUE(store->tryRemountOnce());
+    const String after = "the blob of a part written after the remount";
+    {
+        ManifestEntry entry;
+        entry.path = "data.bin";
+        entry.placement = EntryPlacement::Blob;
+        entry.ref = idOf(after);
+        entry.blob_size = after.size();
+        PartWriteInfo info;
+        info.intended_ref = ns.string() + "/after";
+        auto build = store->beginPartWrite(info);
+        const ManifestId id = build->stageManifest({entry});
+        build->precommitAdd(ns, "after", id);
+        build->putBlob(idOf(after), BlobSource::fromString(after));
+        build->promote(ns, "after", build->buildId(), id);
+    }
+    for (int i = 0; i < 4; ++i)
+    {
+        runRegularRoundReclaiming(gc);
+        store->renewWatermarkOnce();
+    }
+    EXPECT_FALSE(headObj(*backend, layout.manifestKey(ManifestId{ns, unowned})).has_value())
+        << "the orphan manifest sweep must remove the manifest once its epoch is retired";
+    EXPECT_FALSE(headObj(*backend, layout.blobKey(unowned_blob)).has_value())
+        << "the blob only the swept manifest named must be reclaimed";
+    const FsckReport fsck = runFsck(*store, /*detail*/ true);
+    EXPECT_EQ(unreachableObjects(fsck), 0u) << formatFsckSummary(fsck);
+    EXPECT_EQ(fsck.unaccounted, 0u) << formatFsckSummary(fsck);
 }
 
 /// Task 4 (SYSTEM CAS GC REBUILD): a rebuild refuses when ANOTHER Gc instance holds
@@ -635,6 +784,196 @@ TEST(CASGCRebuild, LeaseConflictRefuses)
     EXPECT_FALSE(rep.performed);
     EXPECT_NE(rep.refusal.find("lease"), String::npos) << rep.refusal;
     EXPECT_NE(rep.refusal.find("leader"), String::npos) << rep.refusal;
+}
+
+namespace
+{
+
+/// A pool with one committed part and one finished round, so `gc/state` names a seal.
+PoolPtr openPoolWithOneRound(const std::shared_ptr<Backend> & backend)
+{
+    auto store = openPoolForTest(backend);
+    const RootNamespace ns{"00/aa@cas@"};
+    const ManifestRef r = ref(1, 0xA1);
+    writeBlobBody(*backend, store->layout(), DB::UInt128(1));
+    writeManifestRaw(*backend, store->layout(), ns, r, {blobEntryFor("a", DB::UInt128(1))});
+    publishCommittedTransition(*backend, store->layout(), ns, "tbl", std::nullopt, r);
+    Gc gc(store, kGc);
+    gc.runRegularRound();
+    return store;
+}
+
+void overwriteGcState(Backend & backend, const Layout & layout, const String & bytes)
+{
+    OperationForTest op(backend);
+    const auto current = (*op).read(layout.gcStateKey(), Retry::once());
+    ASSERT_TRUE(current.has_value());
+    ASSERT_TRUE(std::holds_alternative<Committed>((*op).replace(layout.gcStateKey(), bytes, current->etag, Retry::once())));
+}
+
+String decodeErrorOf(const String & bytes)
+{
+    try
+    {
+        (void)decodeGcState(bytes);
+    }
+    catch (const DB::Exception & e)
+    {
+        EXPECT_EQ(e.code(), DB::ErrorCodes::CORRUPTED_DATA) << e.message();
+        return e.message();
+    }
+    ADD_FAILURE() << "the bytes decode";
+    return {};
+}
+
+/// Runs a rebuild with a fresh identity and returns the exception it threw and the rows it wrote.
+struct ThrownRebuild
+{
+    int code = 0;
+    String message;
+    std::vector<CasEvent> rows;
+};
+
+ThrownRebuild rebuildExpectingThrow(const PoolPtr & store, bool force)
+{
+    auto sink = std::make_shared<SharedEventLog>();
+    store->setEventSink([sink](CasEvent e) { sink->push(std::move(e)); });
+    ThrownRebuild result;
+    try
+    {
+        Gc rebuild(store, hexToU128("00000000000000000000000000000031"));
+        const RebuildReport rep = rebuild.rebuildBaseline(force);
+        ADD_FAILURE() << "the rebuild returned, refusal: " << rep.refusal;
+    }
+    catch (const DB::Exception & e)
+    {
+        result.code = e.code();
+        result.message = e.message();
+    }
+    store->setEventSink(nullptr);
+    result.rows = sink->snapshot();
+    return result;
+}
+
+}
+
+/// A rebuild over an undecodable `gc/state` that fails throws an exception that names the decode error, and writes no
+/// `system.cas_log` row.
+/// Here it fails because the newest fold seal, the source of the holds, does not decode either.
+TEST(CASGCRebuild, FailedRebuildOverAnUndecodableStateNamesTheDecodeError)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = openPoolWithOneRound(backend);
+    const GcState adopted = decodeGcState(readObj(*backend, store->layout().gcStateKey())->bytes);
+    {
+        const String seal_key = store->layout().foldSealKey(adopted.snap_generation, adopted.snap_attempt);
+        OperationForTest op(*backend);
+        const auto seal = (*op).read(seal_key, Retry::once());
+        ASSERT_TRUE(seal.has_value());
+        ASSERT_TRUE(std::holds_alternative<Committed>((*op).replace(seal_key, "not a fold seal\n", seal->etag, Retry::once())));
+    }
+    const String garbage = "not a gc state\n";
+    overwriteGcState(*backend, store->layout(), garbage);
+    const String decode_error = decodeErrorOf(garbage);
+    ASSERT_FALSE(decode_error.empty());
+
+    for (const bool force : {false, true})
+    {
+        SCOPED_TRACE(force ? "FORCE" : "no FORCE");
+        const ThrownRebuild thrown = rebuildExpectingThrow(store, force);
+        EXPECT_EQ(thrown.code, DB::ErrorCodes::CORRUPTED_DATA) << thrown.message;
+        EXPECT_NE(thrown.message.find("newest fold seal"), String::npos) << thrown.message;
+        EXPECT_NE(thrown.message.find(decode_error), String::npos) << thrown.message;
+        EXPECT_TRUE(thrown.rows.empty());
+    }
+    EXPECT_EQ(readObj(*backend, store->layout().gcStateKey())->bytes, garbage);
+}
+
+/// A store error on the `GET` of `gc/state` propagates as itself; the exception does not call the state undecodable.
+TEST(CASGCRebuild, StoreErrorOnTheStateReadIsNotUndecodable)
+{
+    auto backend = std::make_shared<SweepReadHookBackend>();
+    auto store = openPoolWithOneRound(backend);
+    overwriteGcState(*backend, store->layout(), "not a gc state\n");
+    backend->arm(store->layout().gcStateKey(), 1, []
+    {
+        throw DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "injected refusal of the gc/state read");
+    });
+
+    const ThrownRebuild thrown = rebuildExpectingThrow(store, /*force*/ true);
+    ASSERT_TRUE(backend->didFire());
+    EXPECT_EQ(thrown.code, DB::ErrorCodes::NOT_IMPLEMENTED) << thrown.message;
+    EXPECT_NE(thrown.message.find("injected refusal of the gc/state read"), String::npos) << thrown.message;
+    EXPECT_EQ(thrown.message.find("did not decode"), String::npos) << thrown.message;
+    EXPECT_TRUE(thrown.rows.empty());
+}
+
+/// A `gc/state` written by a newer build is a version refusal, not undecodable bytes.
+TEST(CASGCRebuild, NewerStateVersionIsNotUndecodable)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = openPoolWithOneRound(backend);
+    GcState newer = decodeGcState(readObj(*backend, store->layout().gcStateKey())->bytes);
+    newer.header_generation = G_BUILD + 1;
+    overwriteGcState(*backend, store->layout(), encodeGcState(newer));
+
+    const ThrownRebuild thrown = rebuildExpectingThrow(store, /*force*/ true);
+    EXPECT_EQ(thrown.code, DB::ErrorCodes::UNKNOWN_FORMAT_VERSION) << thrown.message;
+    EXPECT_EQ(thrown.message.find("did not decode"), String::npos) << thrown.message;
+    EXPECT_TRUE(thrown.rows.empty());
+}
+
+/// A forced rebuild that refuses inside `ReplayOwners`, here over a committed ref whose manifest is gone, still reports
+/// the flags it knew before the replay. The counts are written only when the replay finishes.
+TEST(CASGCRebuild, RefusalInsideReplayOwnersReportsItsFlags)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = openPoolWithOneRound(backend);
+    {
+        OperationForTest op(*backend);
+        std::vector<String> manifests;
+        (*op).forEachListedKey(store->layout().manifestNamespacePrefix(RootNamespace{"00/aa@cas@"}),
+            [&](const ListedKey & k) { manifests.push_back(k.key); return true; }, Retry::standard());
+        ASSERT_FALSE(manifests.empty());
+        for (const String & key : manifests)
+            ASSERT_EQ((*op).removeCurrent(key, Retry::standard()), Removal::Removed);
+    }
+    Gc rebuild(store, kGc);
+    const auto metrics = captureReplayOwnersMetrics(rebuild);
+    const RebuildReport rep = rebuild.rebuildBaseline(/*force*/ true);
+    ASSERT_FALSE(rep.performed);
+    ASSERT_NE(rep.refusal.find("names a missing or invalid part manifest"), String::npos) << rep.refusal;
+
+    ASSERT_TRUE(metrics->has_value());
+    EXPECT_EQ((*metrics)->at("is_forced"), 1u);
+    EXPECT_EQ((*metrics)->at("is_baseline_absent"), 0u);
+    EXPECT_GT((*metrics)->at("adopted_seal_generation"), 0u);
+    EXPECT_FALSE((*metrics)->contains("refs_committed"));
+}
+
+/// The two refusals a healthy pool meets return the refusal text and write no `system.cas_log` row.
+TEST(CASGCRebuild, ReturnedRefusalsWriteNoRow)
+{
+    struct Case
+    {
+        const char * name;
+        bool second_identity;
+        bool force;
+    };
+    for (const Case & c : {Case{"lease held", true, true}, Case{"healthy, no FORCE", false, false}})
+    {
+        SCOPED_TRACE(c.name);
+        auto backend = std::make_shared<InMemoryBackend>();
+        auto store = openPoolWithOneRound(backend);
+        auto sink = std::make_shared<SharedEventLog>();
+        store->setEventSink([sink](CasEvent e) { sink->push(std::move(e)); });
+        Gc rebuild(store, c.second_identity ? hexToU128("00000000000000000000000000000002") : kGc);
+        const RebuildReport rep = rebuild.rebuildBaseline(c.force);
+        store->setEventSink(nullptr);
+        EXPECT_FALSE(rep.performed);
+        EXPECT_FALSE(rep.refusal.empty());
+        EXPECT_TRUE(sink->snapshot().empty());
+    }
 }
 
 /// A rebuild CONDEMNS NOTHING (spec §7). The zero-edge condemnation that used to live here — a
@@ -685,10 +1024,10 @@ TEST(CASGCClampSuppression, LandedEdgeBehindClampNeverDeleted)
 
     /// Rounds with acks current: X reaches folded in-degree 0 and is condemned, but every pass is
     /// CLAMPED (the bodiless precommit persists), so nothing may graduate or delete.
-    /// Observability (2026-07-03): every clamp emits a gc_fold_clamp event with the reason.
+    /// Every clamped pass writes a hold row naming the manifest it waits for.
     store->setEventSink([seen](const CasEvent & e)
     {
-        if (e.type == CasEventType::GcFoldClamp)
+        if (e.event_type == CasLogEventType::NamespaceFoldHold)
             seen->push(e);
     });
     const String blob_key = store->layout().blobKey(BlobRef{BlobHashAlgo::CityHash128, BlobDigest::fromU128(DB::UInt128(1))});
@@ -701,14 +1040,18 @@ TEST(CASGCClampSuppression, LandedEdgeBehindClampNeverDeleted)
     }
 
     const std::vector<CasEvent> observed_events = seen->snapshot();
-    ASSERT_FALSE(observed_events.empty()) << "each clamped pass must emit a gc_fold_clamp event";
-    EXPECT_NE(observed_events.front().reason.find("fold barrier"), String::npos);
-    /// Snapshot+log ref model: the clamp is per-table (one ref-log stream per namespace, no ref shards),
-    /// so the event names the clamped `log` and the `resolved_through` cursor rather than a shard number.
-    EXPECT_TRUE(observed_events.front().detail.contains("log"))
-        << "clamp event must name the clamped log id";
-    EXPECT_TRUE(observed_events.front().detail.contains("resolved_through"))
-        << "clamp event must name the cursor it resolved through";
+    ASSERT_EQ(observed_events.size(), 6u) << "each clamped pass must write one hold row";
+    const CasEvent & first = observed_events.front();
+    EXPECT_EQ(first.status, CasEventStatus::Deferred);
+    EXPECT_EQ(first.reason, CasReasonCode::PrecommitManifestPending);
+    EXPECT_EQ(first.namespace_, ns.string());
+    EXPECT_EQ(first.manifest_id, manifestRefDebugString(pre));
+    /// The clamp is per namespace: the row names the clamped log, and the cursor it resolved through is in `error`.
+    EXPECT_TRUE(parseRefTxnId(first.ref_log_id).has_value()) << first.ref_log_id;
+    EXPECT_NE(first.error.find("resolved through"), String::npos) << first.error;
+    EXPECT_EQ(first.attempts, 1u);
+    EXPECT_EQ(observed_events.back().attempts, observed_events.size()) << "the same clamp is counted across rounds";
+    EXPECT_EQ(first.ref_log_id, observed_events.back().ref_log_id);
     store->setEventSink(nullptr);
 
     /// Release the clamp: the precommit's body lands (the build finished staging). The next rounds
@@ -777,7 +1120,8 @@ TEST(CASGCRebuild, RebuildFollowsASkippedEpoch)
     EXPECT_EQ(row->second.coverage.last_folded_ref_id, (RefTxnId{5, 1}));
 }
 
-TEST(CASGCRebuild, RebuildFailsWhenTheBaseMoves)
+/// A checkpoint that moves while the life's chain is replayed is read again, and the life is replayed from it.
+TEST(CASGCRebuild, RebuildReplaysTheLifeAgainWhenItsBaseMoves)
 {
     auto backend = std::make_shared<SweepReadHookBackend>();
     auto store = openPoolForTest(backend);
@@ -794,11 +1138,12 @@ TEST(CASGCRebuild, RebuildFailsWhenTheBaseMoves)
     });
 
     Gc gc(store, kGc);
-    expectThrowsCode(DB::ErrorCodes::NETWORK_ERROR, [&] { (void)gc.rebuildBaseline(/*force=*/false); });
+    const RebuildReport report = gc.rebuildBaseline(/*force=*/false);
     EXPECT_TRUE(backend->didFire());
-    const auto state = readObj(*backend, layout.gcStateKey());
-    ASSERT_TRUE(state);
-    EXPECT_EQ(decodeGcState(state->bytes).snap_generation, 0u) << "a moved base must not adopt a new baseline";
+    ASSERT_TRUE(report.performed) << report.refusal;
+    const GcState st = decodeGcState(readObj(*backend, layout.gcStateKey())->bytes);
+    const CasFoldSeal seal = decodeFoldSeal(readObj(*backend, layout.foldSealKey(st.snap_generation, st.snap_attempt))->bytes);
+    EXPECT_EQ(seal.ref_lives.at(life.incarnation).coverage.last_folded_ref_id, (RefTxnId{5, 1}));
 }
 
 namespace
@@ -826,100 +1171,6 @@ std::vector<String> writesAfterLastProbeOf(const std::vector<JournalEntry> & jou
     return written;
 }
 
-/// A pool whose `gc/state` is lost and whose committed `tbl_b` names a manifest that is gone: the rebuild
-/// refuses after its lease claim. Returns the missing manifest's id.
-ManifestId seedLostStateWithMissingCommittedManifest(Backend & backend, const PoolPtr & store)
-{
-    const RootNamespace ns{"00/aa@cas@"};
-    const ManifestRef a = ref(1, 0xA1);
-    const ManifestRef b = ref(2, 0xB2);
-    writeBlobBody(backend, store->layout(), DB::UInt128(1));
-    writeManifestRaw(backend, store->layout(), ns, a, {blobEntryFor("a", DB::UInt128(1))});
-    writeManifestRaw(backend, store->layout(), ns, b, {blobEntryFor("b", DB::UInt128(1))});
-    publishCommittedTransition(backend, store->layout(), ns, "tbl_a", std::nullopt, a);
-    publishCommittedTransition(backend, store->layout(), ns, "tbl_b", std::nullopt, b);
-    Gc gc(store, kGc);
-    gc.runRegularRound();
-    gc.runRegularRound();
-    const auto st = headObj(backend, store->layout().gcStateKey());
-    EXPECT_TRUE(st.has_value());
-    removeExact(backend, store->layout().gcStateKey(), st->etag);
-    const ManifestId id{ns, b};
-    deleteManifestBody(backend, store->layout(), id);
-    return id;
-}
-
-}
-
-/// Each `SYSTEM CAS GC REBUILD` takes a fresh GC identity and never steals, so a refusal that kept its
-/// lease claim would make every retry refuse as a competing leader.
-TEST(CASGCRebuild, RefusedRebuildGivesBackItsLeaseClaim)
-{
-    auto backend = std::make_shared<CountingBackend>();
-    auto store = openPoolForTest(backend);
-    const Layout & layout = store->layout();
-    const ManifestId missing = seedLostStateWithMissingCommittedManifest(*backend, store);
-    ASSERT_FALSE(readObj(*backend, layout.gcStateKey()).has_value());
-
-    backend->clearJournal();
-    Gc first(store, hexToU128("00000000000000000000000000000011"));
-    const RebuildReport refused = first.rebuildBaseline(/*force*/ false);
-    ASSERT_FALSE(refused.performed);
-    EXPECT_NE(refused.refusal.find("tbl_b"), String::npos) << refused.refusal;
-    EXPECT_EQ(writesAfterLastProbeOf(backend->journal(), layout.manifestKey(missing)),
-              std::vector<String>{layout.gcStateKey()}) << "the only write after the refusal is the give-back";
-    const auto given_back = readObj(*backend, layout.gcStateKey());
-    ASSERT_TRUE(given_back.has_value()) << "the claim created gc/state, and the give-back keeps the object";
-    const GcState given_back_state = decodeGcState(given_back->bytes);
-    EXPECT_EQ(given_back_state.lease.owner, DB::UInt128(0));
-    EXPECT_EQ(given_back_state.lease.seq, 0u);
-    EXPECT_EQ(given_back_state.snap_generation, 0u);
-
-    /// Over a present state with the never-held lease, a refusal leaves the bytes as they were. That state
-    /// is generation 0 and looks healthy, so from here on the rebuild needs FORCE.
-    Gc second(store, hexToU128("00000000000000000000000000000012"));
-    const RebuildReport refused_again = second.rebuildBaseline(/*force*/ true);
-    ASSERT_FALSE(refused_again.performed);
-    EXPECT_NE(refused_again.refusal.find("tbl_b"), String::npos) << refused_again.refusal;
-    const auto after_second = readObj(*backend, layout.gcStateKey());
-    ASSERT_TRUE(after_second.has_value());
-    EXPECT_EQ(after_second->bytes, given_back->bytes);
-    EXPECT_NE(tokenText(after_second->etag), tokenText(given_back->etag)) << "the claim and the give-back both wrote";
-
-    writeManifestRaw(*backend, layout, missing.root_namespace, missing.ref, {blobEntryFor("b", DB::UInt128(1))});
-    Gc retry(store, hexToU128("00000000000000000000000000000013"));
-    const RebuildReport rep = retry.rebuildBaseline(/*force*/ true);
-    ASSERT_TRUE(rep.performed) << rep.refusal;
-    EXPECT_EQ(rep.committed_refs, 2u);
-}
-
-/// The give-back is one conditional write: when `gc/state` moved after the claim, it is not retried, the
-/// original refusal stands, and the lease left behind is named in a warning.
-TEST(CASGCRebuild, LostLeaseGiveBackKeepsTheRefusalAndWarns)
-{
-    auto backend = std::make_shared<SweepReadHookBackend>();
-    auto store = openPoolForTest(backend);
-    const Layout & layout = store->layout();
-    const ManifestId missing = seedLostStateWithMissingCommittedManifest(*backend, store);
-    backend->arm(layout.manifestKey(missing), 1, [&]
-    {
-        OperationForTest op(*backend);
-        const auto current = (*op).read(layout.gcStateKey(), Retry::once());
-        ASSERT_TRUE(current.has_value());
-        ASSERT_TRUE(std::holds_alternative<Committed>(
-            (*op).replace(layout.gcStateKey(), current->bytes, current->etag, Retry::once())));
-    });
-
-    const UInt128 rebuild_id = hexToU128("00000000000000000000000000000014");
-    ScopedLogCapture capture("CasGc", "warning");
-    Gc gc(store, rebuild_id);
-    const RebuildReport refused = gc.rebuildBaseline(/*force*/ false);
-    ASSERT_TRUE(backend->didFire());
-    EXPECT_FALSE(refused.performed);
-    EXPECT_NE(refused.refusal.find("tbl_b"), String::npos) << refused.refusal;
-    EXPECT_EQ(capture.count("could not give back its GC lease"), 1u) << capture.captured();
-    EXPECT_EQ(decodeGcState(readObj(*backend, layout.gcStateKey())->bytes).lease.owner, rebuild_id)
-        << "a lost give-back leaves the claim in place";
 }
 
 namespace
@@ -980,9 +1231,13 @@ TEST(CASGCRebuild, RefusesABaselineThatCannotCountALivePrecommit)
 
     const auto after = readObj(*backend, layout.gcStateKey());
     ASSERT_TRUE(after.has_value());
-    EXPECT_EQ(after->bytes, before->bytes) << "a refused rebuild changed gc/state";
-    EXPECT_EQ(writesAfterLastProbeOf(backend->journal(), layout.manifestKey(ManifestId{kWriterNs, pre})),
-              std::vector<String>{layout.gcStateKey()}) << "the only write after the refusal is the lease give-back";
+    GcState after_state = decodeGcState(after->bytes);
+    EXPECT_EQ(after_state.lease.owner, hexToU128("00000000000000000000000000000021")) << "the claim stays";
+    EXPECT_EQ(after_state.lease.seq, 1u);
+    after_state.lease = GcLease{};
+    EXPECT_EQ(encodeGcState(after_state), before->bytes) << "a refused rebuild changed gc/state beyond its lease claim";
+    EXPECT_TRUE(writesAfterLastProbeOf(backend->journal(), layout.manifestKey(ManifestId{kWriterNs, pre})).empty())
+        << "a refused rebuild wrote after the refusal";
 }
 
 /// The loss sequence behind the refusal: the precommit's manifest lands, X promotes, and another part
@@ -1010,119 +1265,6 @@ TEST(CASGCRebuild, LivePrecommitWithoutAManifestKeepsItsBodyThroughARebuild)
 
     EXPECT_FALSE(runRoundsUntilAbsent(store, gc, *backend, layout, kReusedBody))
         << "the body committed part_x names was deleted";
-}
-
-/// An error thrown after the claim, not a returned refusal, still reaches the caller when `gc/state` moved after the
-/// claim.
-TEST(CASGCRebuild, LostLeaseGiveBackKeepsAThrownErrorAndWarns)
-{
-    auto backend = std::make_shared<SweepReadHookBackend>();
-    auto store = openPoolForTest(backend);
-    const Layout & layout = store->layout();
-    const NamespaceLifeId life = seedSkippedEpochChain(
-        *backend, layout, RootNamespace{"00/rebuild-lost-give-back@cas@"}, UInt128{0xF103}, store->poolConfig().gc_shards);
-    /// The moved checkpoint makes the rebuild throw; the moved `gc/state` makes its give-back lose.
-    backend->arm(layout.refLogKey(life, RefTxnId{1, 1}), 1, [&]
-    {
-        OperationForTest op(*backend);
-        for (const String & key : {layout.refCkptKey(life), layout.gcStateKey()})
-        {
-            const auto current = (*op).read(key, Retry::once());
-            ASSERT_TRUE(current.has_value());
-            ASSERT_TRUE(std::holds_alternative<Committed>((*op).replace(key, current->bytes, current->etag, Retry::once())));
-        }
-    });
-
-    const UInt128 rebuild_id = hexToU128("00000000000000000000000000000024");
-    ScopedLogCapture capture("CasGc", "warning");
-    Gc gc(store, rebuild_id);
-    expectThrowsCode(DB::ErrorCodes::NETWORK_ERROR, [&] { (void)gc.rebuildBaseline(/*force*/ false); });
-    ASSERT_TRUE(backend->didFire());
-    EXPECT_EQ(capture.count("could not give back its GC lease"), 1u) << capture.captured();
-    EXPECT_EQ(decodeGcState(readObj(*backend, layout.gcStateKey())->bytes).lease.owner, rebuild_id);
-}
-
-namespace
-{
-
-/// Fails every conditional write to `gc/state` while `fail_gc_state_replace` is set.
-class GcStateReplaceFailsBackend final : public CountingBackend
-{
-public:
-    std::atomic<bool> fail_gc_state_replace{false};
-    String gc_state_key;
-
-    std::expected<String, RawConflict> write(const String & key, const String & bytes,
-                                             const std::optional<String> & expected_value,
-                                             DB::Cas::TransportAccess & access) override
-    {
-        if (fail_gc_state_replace && expected_value && key == gc_state_key)
-            throw std::runtime_error("GcStateReplaceFailsBackend: the give-back write fails");
-        return CountingBackend::write(key, bytes, expected_value, access);
-    }
-};
-
-}
-
-/// The give-back never throws: when its own write fails, the caller still gets the refusal, with a warning.
-TEST(CASGCRebuild, FailingLeaseGiveBackLeavesTheRefusalToTheCaller)
-{
-    auto backend = std::make_shared<GcStateReplaceFailsBackend>();
-    auto store = openPoolForTest(backend);
-    const Layout & layout = store->layout();
-    backend->gc_state_key = layout.gcStateKey();
-    backend->fail_gc_state_replace = true;
-    seedBodilessPrecommitOverReusedBody(*backend, layout);
-
-    const UInt128 rebuild_id = hexToU128("00000000000000000000000000000025");
-    ScopedLogCapture capture("CasGc", "warning");
-    Gc gc(store, rebuild_id);
-    const RebuildReport refused = gc.rebuildBaseline(/*force*/ false);
-    EXPECT_FALSE(refused.performed);
-    EXPECT_NE(refused.refusal.find("live precommit '00/aa@cas@/part_x'"), String::npos) << refused.refusal;
-    EXPECT_EQ(capture.count("could not give back its GC lease"), 1u) << capture.captured();
-    EXPECT_EQ(capture.count("the give-back write fails"), 1u) << capture.captured();
-    EXPECT_EQ(decodeGcState(readObj(*backend, layout.gcStateKey())->bytes).lease.owner, rebuild_id)
-        << "a failed give-back leaves the claim in place";
-}
-
-/// A rebuild whose query is killed after its lease claim still gives the claim back: the give-back is owed
-/// to the claimed resource, so the next rebuild is not refused as a competing leader.
-TEST(CASGCRebuild, KilledRebuildGivesBackClaimedLease)
-{
-    auto backend = std::make_shared<SweepReadHookBackend>();
-    auto store = openPoolForTest(backend);
-    const Layout & layout = store->layout();
-    const ManifestId missing = seedLostStateWithMissingCommittedManifest(*backend, store);
-    ASSERT_FALSE(readObj(*backend, layout.gcStateKey()).has_value());
-
-    std::thread rebuild_thread([&]
-    {
-        std::optional<DB::ThreadStatus> thread_status;
-        thread_status.emplace();
-        CasKillableQuery query(getContext().context);
-        backend->arm(layout.manifestKey(missing), 1, [&] { query.kill(); });
-        Gc killed(store, hexToU128("00000000000000000000000000000026"));
-        try
-        {
-            const RebuildReport refused = killed.rebuildBaseline(/*force*/ false);
-            EXPECT_FALSE(refused.performed);
-        }
-        catch (const DB::Exception & e)
-        {
-            EXPECT_EQ(e.code(), DB::ErrorCodes::QUERY_WAS_CANCELLED) << e.message();
-        }
-    });
-    rebuild_thread.join();
-
-    ASSERT_TRUE(backend->didFire()) << "the query was not killed after the lease claim";
-    const auto given_back = readObj(*backend, layout.gcStateKey());
-    ASSERT_TRUE(given_back.has_value()) << "the claim created gc/state";
-    EXPECT_EQ(decodeGcState(given_back->bytes).lease.owner, DB::UInt128(0)) << "the claim was given back";
-
-    Gc next(store, hexToU128("00000000000000000000000000000027"));
-    const RebuildReport rep = next.rebuildBaseline(/*force*/ true);
-    EXPECT_EQ(rep.refusal.find("another GC leader holds the lease"), String::npos) << rep.refusal;
 }
 
 /// A rebuild whose query is killed while it reads a fold seal reports the read's own failure, not an undecodable
@@ -1184,8 +1326,8 @@ TEST(CASGCRebuild, KilledRebuildIsNotUndecodableSeal)
     }
 }
 
-/// The refusal is a wait, not a verdict: once the manifest is readable, a rebuild with a fresh GC identity,
-/// as each run of `clickhouse-disks cas-gc-rebuild` takes, counts the precommit.
+/// The refusal is a wait, not a verdict: once the manifest is readable, a rebuild with a fresh GC identity
+/// counts the precommit.
 TEST(CASGCRebuild, RebuildRefusedForAnUnreadableManifestSucceedsOnceItIsReadable)
 {
     auto backend = std::make_shared<InMemoryBackend>();
@@ -1199,10 +1341,294 @@ TEST(CASGCRebuild, RebuildRefusedForAnUnreadableManifestSucceedsOnceItIsReadable
     ASSERT_NE(refusal.refusal.find("live precommit '00/aa@cas@/part_x'"), String::npos) << refusal.refusal;
 
     writeManifestRaw(*backend, layout, kWriterNs, pre, {blobEntryFor("x", kReusedBody)});
-    /// The refused attempt left a generation-0 `gc/state` with the never-held lease, which looks healthy.
-    Gc retry(store, hexToU128("00000000000000000000000000000023"));
-    const RebuildReport rep = retry.rebuildBaseline(/*force*/ true);
+    /// The refused attempt left a generation-0 `gc/state` under its own lease, which looks healthy; the same
+    /// identity retries.
+    const RebuildReport rep = refused.rebuildBaseline(/*force*/ true);
     ASSERT_TRUE(rep.performed) << rep.refusal;
     EXPECT_EQ(rep.live_precommits, 1u);
-    EXPECT_EQ(rep.clamped_shards, 0u);
+    EXPECT_TRUE(rep.is_forced);
+}
+
+namespace
+{
+
+const RootNamespace kDroppedNs{"00/dropped@cas@"};
+
+void publishBlobPart(const PoolPtr & store, const RootNamespace & ns, const String & ref_name, const String & payload)
+{
+    ManifestEntry entry;
+    entry.path = "data.bin";
+    entry.placement = EntryPlacement::Blob;
+    entry.ref = idOf(payload);
+    entry.blob_size = payload.size();
+    PartWriteInfo info;
+    info.intended_ref = ns.string() + "/" + ref_name;
+    auto build = store->beginPartWrite(info);
+    const ManifestId id = build->stageManifest({entry});
+    build->precommitAdd(ns, ref_name, id);
+    build->putBlob(idOf(payload), BlobSource::fromString(payload));
+    build->promote(ns, ref_name, build->buildId(), id);
+}
+
+void runReclaimingRounds(const PoolPtr & store, Gc & gc, int rounds)
+{
+    for (int i = 0; i < rounds; ++i)
+    {
+        runRegularRoundReclaiming(gc);
+        store->renewWatermarkOnce();
+    }
+}
+
+/// Every key except those of the GC plane, of the manifests of `ns` and of the blobs.
+std::set<String> keysOutsideGcPlaneManifestsAndBlobs(Backend & backend, const Layout & layout, const RootNamespace & ns)
+{
+    const String gc_prefix = layout.gcHbKey().substr(0, layout.gcHbKey().size() - String("hb").size());
+    const String manifest_prefix = layout.manifestNamespacePrefix(ns);
+    const String blob_prefix = layout.blobsPrefix();
+    std::set<String> keys;
+    OperationForTest op(backend);
+    (*op).forEachListedKey("", [&](const ListedKey & k)
+    {
+        if (!k.key.starts_with(gc_prefix) && !k.key.starts_with(manifest_prefix) && !k.key.starts_with(blob_prefix))
+            keys.insert(k.key);
+        return true;
+    }, Retry::standard());
+    return keys;
+}
+
+bool anyKeyUnder(Backend & backend, const String & prefix)
+{
+    OperationForTest op(backend);
+    return !(*op).list(prefix, "", /*limit=*/1, Retry::standard()).keys.empty();
+}
+
+/// The adopted seal's row of `life_id`.
+std::optional<RefLifeFoldState> adoptedSealRow(Backend & backend, const Layout & layout, const UInt128 & life_id)
+{
+    const GcState st = decodeGcState(readObj(backend, layout.gcStateKey())->bytes);
+    const CasFoldSeal seal = decodeFoldSeal(readObj(backend, layout.foldSealKey(st.snap_generation, st.snap_attempt))->bytes);
+    const auto it = seal.ref_lives.find(life_id);
+    if (it == seal.ref_lives.end())
+        return std::nullopt;
+    return it->second;
+}
+
+std::optional<CatalogEntry> catalogRowOf(Backend & backend, const Layout & layout, const RootNamespace & ns)
+{
+    OperationForTest op(backend);
+    for (const CatalogEntry & entry : CasRefCatalog::read(*op, layout).catalog.entries)
+        if (entry.ns == ns)
+            return entry;
+    return std::nullopt;
+}
+
+}
+
+/// A rebuild that replays a dropped table's removal record leaves the removal to finish as it does without a
+/// rebuild: the catalog row is drained and the table's ref objects are reclaimed. Not compared: the dropped part's
+/// manifest and blob. They stay behind only because this namespace's root has no mount slot, so the orphan-manifest
+/// sweep has no floor for it (see `RebuildLeavesNoResidueOfADroppedTableUnderTheMountedRoot`).
+TEST(CASGCRebuild, RebuildFinishesTheRemovalOfADroppedTable)
+{
+    enum class Script
+    {
+        NoRebuild,
+        RebuildAfterDrop,
+        RebuildTwiceAfterDrop,
+        RebuildAfterTheRemovalFolded,
+    };
+    struct Outcome
+    {
+        std::set<String> keys;
+        std::optional<CatalogEntry> row;
+        bool blob_present = false;
+        bool stream_listed = false;
+    };
+    const String payload = "the only blob of the dropped table";
+    const auto run = [&](Script script) -> Outcome
+    {
+        auto backend = std::make_shared<InMemoryBackend>();
+        auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
+        const Layout & layout = store->layout();
+        publishBlobPart(store, kDroppedNs, "p", payload);
+        Gc gc(store, kGc);
+        runReclaimingRounds(store, gc, 1);
+        store->dropNamespace(kDroppedNs);
+        if (script == Script::RebuildAfterTheRemovalFolded)
+            runReclaimingRounds(store, gc, 1);
+        const int rebuilds = script == Script::NoRebuild ? 0 : (script == Script::RebuildTwiceAfterDrop ? 2 : 1);
+        for (int i = 0; i < rebuilds; ++i)
+        {
+            const RebuildReport rep = gc.rebuildBaseline(/*force*/ true);
+            EXPECT_TRUE(rep.performed) << rep.refusal;
+        }
+        runReclaimingRounds(store, gc, 12);
+        return Outcome{
+            .keys = keysOutsideGcPlaneManifestsAndBlobs(*backend, layout, kDroppedNs),
+            .row = catalogRowOf(*backend, layout, kDroppedNs),
+            .blob_present = !blobAbsent(*backend, layout, u128Of(payload)),
+            .stream_listed = anyKeyUnder(*backend, layout.namespaceStreamRootPrefix())};
+    };
+
+    const Outcome oracle = run(Script::NoRebuild);
+    ASSERT_FALSE(oracle.row.has_value()) << "positive control: without a rebuild the removal drains its catalog row";
+    ASSERT_FALSE(oracle.blob_present) << "positive control: without a rebuild the dropped table's blob is reclaimed";
+    ASSERT_FALSE(oracle.stream_listed) << "positive control: without a rebuild the dropped table's ref log is reclaimed";
+
+    for (const Script script : {Script::RebuildAfterDrop, Script::RebuildTwiceAfterDrop, Script::RebuildAfterTheRemovalFolded})
+    {
+        SCOPED_TRACE(static_cast<int>(script));
+        const Outcome rebuilt = run(script);
+        EXPECT_FALSE(rebuilt.row.has_value()) << "the catalog row stayed in state "
+            << (rebuilt.row ? static_cast<int>(rebuilt.row->state) : -1);
+        EXPECT_FALSE(rebuilt.stream_listed);
+        std::vector<String> only_rebuilt;
+        std::vector<String> only_oracle;
+        std::set_difference(rebuilt.keys.begin(), rebuilt.keys.end(), oracle.keys.begin(), oracle.keys.end(),
+                            std::back_inserter(only_rebuilt));
+        std::set_difference(oracle.keys.begin(), oracle.keys.end(), rebuilt.keys.begin(), rebuilt.keys.end(),
+                            std::back_inserter(only_oracle));
+        EXPECT_TRUE(only_rebuilt.empty()) << fmt::format("left only after the rebuild: {}", fmt::join(only_rebuilt, ", "));
+        EXPECT_TRUE(only_oracle.empty()) << fmt::format("left only without the rebuild: {}", fmt::join(only_oracle, ", "));
+    }
+}
+
+/// Under the pool's own mounted server root the orphan-manifest sweep has a floor to judge by, so a rebuild after
+/// a drop leaves nothing behind: the whole listing outside the GC plane, manifest and blob included, equals the one
+/// without a rebuild. The sweep runs once per simulated interval.
+TEST(CASGCRebuild, RebuildLeavesNoResidueOfADroppedTableUnderTheMountedRoot)
+{
+    enum class Script
+    {
+        NoRebuild,
+        RebuildAfterDrop,
+        RebuildAfterTheRemovalFolded,
+    };
+    const RootNamespace mounted_ns{"test/dropped@cas@"};
+    const String payload = "the only blob of the dropped table";
+    const auto run = [&](Script script) -> std::set<String>
+    {
+        auto backend = std::make_shared<InMemoryBackend>();
+        auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
+        const Layout & layout = store->layout();
+        uint64_t now_ms = 1000;
+        Gc gc(store, kGc, [&now_ms] { return now_ms; });
+        const uint64_t interval_ms = store->poolConfig().orphan_manifest_sweep_interval_sec * 1000 + 1;
+        const auto reclaiming_rounds = [&](int rounds)
+        {
+            for (int i = 0; i < rounds; ++i)
+            {
+                now_ms += interval_ms;
+                runRegularRoundReclaiming(gc);
+                store->renewWatermarkOnce();
+            }
+        };
+        publishBlobPart(store, mounted_ns, "p", payload);
+        reclaiming_rounds(1);
+        store->dropNamespace(mounted_ns);
+        if (script == Script::RebuildAfterTheRemovalFolded)
+            reclaiming_rounds(1);
+        if (script != Script::NoRebuild)
+        {
+            const RebuildReport rep = gc.rebuildBaseline(/*force*/ true);
+            EXPECT_TRUE(rep.performed) << rep.refusal;
+        }
+        reclaiming_rounds(12);
+
+        const String gc_prefix = layout.gcHbKey().substr(0, layout.gcHbKey().size() - String("hb").size());
+        std::set<String> keys;
+        OperationForTest op(*backend);
+        (*op).forEachListedKey("", [&](const ListedKey & k)
+        {
+            if (!k.key.starts_with(gc_prefix))
+                keys.insert(k.key);
+            return true;
+        }, Retry::standard());
+        return keys;
+    };
+
+    const std::set<String> oracle = run(Script::NoRebuild);
+    for (const Script script : {Script::RebuildAfterDrop, Script::RebuildAfterTheRemovalFolded})
+    {
+        SCOPED_TRACE(static_cast<int>(script));
+        const std::set<String> rebuilt = run(script);
+        std::vector<String> only_rebuilt;
+        std::vector<String> only_oracle;
+        std::set_difference(rebuilt.begin(), rebuilt.end(), oracle.begin(), oracle.end(), std::back_inserter(only_rebuilt));
+        std::set_difference(oracle.begin(), oracle.end(), rebuilt.begin(), rebuilt.end(), std::back_inserter(only_oracle));
+        EXPECT_TRUE(only_rebuilt.empty()) << fmt::format("left only after the rebuild: {}", fmt::join(only_rebuilt, ", "));
+        EXPECT_TRUE(only_oracle.empty()) << fmt::format("left only without the rebuild: {}", fmt::join(only_oracle, ", "));
+    }
+}
+
+/// A `Removing` row whose removal record is not in the log yet gets no cleanup evidence from a rebuild, so it
+/// stays `Removing`.
+TEST(CASGCRebuild, RemovingLifeWithoutItsRemovalRecordStaysRemoving)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
+    const Layout & layout = store->layout();
+    publishBlobPart(store, kDroppedNs, "p", "a blob of a table whose removal has not logged");
+    Gc gc(store, kGc);
+    runReclaimingRounds(store, gc, 1);
+    {
+        OperationForTest op(*backend);
+        CasRefCatalog::casUpdate(*op, layout, [](const RefCatalog & current)
+        {
+            RefCatalog next = current;
+            for (CatalogEntry & entry : next.entries)
+                if (entry.ns == kDroppedNs)
+                {
+                    entry.state = NsState::Removing;
+                    entry.removal_started_round = 1;
+                }
+            return next;
+        });
+    }
+    const UInt128 life_id = catalogRowOf(*backend, layout, kDroppedNs)->incarnation;
+
+    const RebuildReport rep = gc.rebuildBaseline(/*force*/ true);
+    ASSERT_TRUE(rep.performed) << rep.refusal;
+    const auto row = adoptedSealRow(*backend, layout, life_id);
+    ASSERT_TRUE(row.has_value());
+    EXPECT_FALSE(row->cleanup_evidence.has_value());
+
+    runReclaimingRounds(store, gc, 3);
+    const auto catalog_row = catalogRowOf(*backend, layout, kDroppedNs);
+    ASSERT_TRUE(catalog_row.has_value());
+    EXPECT_EQ(catalog_row->state, NsState::Removing);
+    EXPECT_EQ(catalog_row->incarnation, life_id);
+}
+
+/// A table created again under a dropped table's name is a new life: a rebuild gives it no cleanup evidence and
+/// keeps its blob.
+TEST(CASGCRebuild, RebornNamespaceGetsNoCleanupEvidence)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
+    const Layout & layout = store->layout();
+    publishBlobPart(store, kDroppedNs, "p", "a blob of the first life");
+    Gc gc(store, kGc);
+    runReclaimingRounds(store, gc, 1);
+    store->dropNamespace(kDroppedNs);
+    ASSERT_TRUE(gc.rebuildBaseline(/*force*/ true).performed);
+    runReclaimingRounds(store, gc, 3);
+    ASSERT_FALSE(catalogRowOf(*backend, layout, kDroppedNs).has_value());
+
+    const String reborn_payload = "a blob of the second life";
+    publishBlobPart(store, kDroppedNs, "p", reborn_payload);
+    runReclaimingRounds(store, gc, 1);
+    const RebuildReport rep = gc.rebuildBaseline(/*force*/ true);
+    ASSERT_TRUE(rep.performed) << rep.refusal;
+    const auto reborn = catalogRowOf(*backend, layout, kDroppedNs);
+    ASSERT_TRUE(reborn.has_value());
+    const auto row = adoptedSealRow(*backend, layout, reborn->incarnation);
+    ASSERT_TRUE(row.has_value());
+    EXPECT_FALSE(row->cleanup_evidence.has_value());
+
+    runReclaimingRounds(store, gc, 6);
+    const auto after = catalogRowOf(*backend, layout, kDroppedNs);
+    ASSERT_TRUE(after.has_value());
+    EXPECT_EQ(after->state, NsState::Live);
+    EXPECT_FALSE(blobAbsent(*backend, layout, u128Of(reborn_payload)));
 }

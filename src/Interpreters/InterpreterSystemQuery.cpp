@@ -28,6 +28,7 @@
 /// breaks THIS build when a finding is added. Depending on another header's include list for that would
 /// make the coverage silently removable.
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Tools/CasFsck.h>
+#include <Interpreters/ContentAddressedCommandResult.h>
 #include <Disks/IDisk.h>
 #include <Formats/FormatSchemaInfo.h>
 #include <Functions/UserDefined/ExternalUserDefinedExecutableFunctionsLoader.h>
@@ -1197,41 +1198,17 @@ BlockIO InterpreterSystemQuery::execute()
 
             const auto & host_store = ca->store();
             const auto report = Cas::decommissionPoolMember(
-                host_store->poolBackendPtr(), host_store->poolConfig(), query.replica, {},
+                host_store->poolBackendPtr(), host_store->poolConfig(), query.replica, ca->makeCasEventSink(),
                 [ca] { ca->requestGcRoundSoon(); });
 
-            /// One-row summary result set (precedent: SYNC_FILESYSTEM_CACHE's MutableColumns/
-            /// SourceFromSingleChunk construction above).
-            ColumnsDescription columns{NamesAndTypesList{
-                {"server_root_id", std::make_shared<DataTypeString>()},
-                {"namespaces_removed", std::make_shared<DataTypeUInt64>()},
-                {"namespaces_already_removed", std::make_shared<DataTypeUInt64>()},
-                {"committed_refs_removed", std::make_shared<DataTypeUInt64>()},
-                {"precommits_removed", std::make_shared<DataTypeUInt64>()},
-                {"manifest_debris_removed", std::make_shared<DataTypeUInt64>()},
-                {"staging_objects_removed", std::make_shared<DataTypeUInt64>()},
-                {"mountpoint_objects_removed", std::make_shared<DataTypeUInt64>()},
-                {"member_retired", std::make_shared<DataTypeUInt8>()},
-                {"warnings", std::make_shared<DataTypeString>()},
-                {"namespaces_pending_gc", std::make_shared<DataTypeUInt64>()},
-            }};
+            const auto fields = Cas::decommissionReportFields();
+            const ColumnsDescription columns = casReportColumns<Cas::DecommissionReport>(fields);
             Block sample_block;
             for (const auto & column : columns)
                 sample_block.insert({column.type->createColumn(), column.type, column.name});
 
             MutableColumns res_columns = sample_block.cloneEmptyColumns();
-            size_t i = 0;
-            res_columns[i++]->insert(report.srid);
-            res_columns[i++]->insert(report.namespaces_removed);
-            res_columns[i++]->insert(report.namespaces_already_removed);
-            res_columns[i++]->insert(report.committed_refs_removed);
-            res_columns[i++]->insert(report.precommits_removed);
-            res_columns[i++]->insert(report.manifest_debris_removed);
-            res_columns[i++]->insert(report.staging_objects_removed);
-            res_columns[i++]->insert(report.mountpoint_objects_removed);
-            res_columns[i++]->insert(static_cast<UInt8>(report.member_retired));
-            res_columns[i++]->insert(fmt::format("{}", fmt::join(report.warnings, "; ")));
-            res_columns[i++]->insert(report.namespaces_pending_gc);
+            appendCasReportRow<Cas::DecommissionReport>(res_columns, query.disk, fields, report);
 
             size_t num_rows = res_columns[0]->size();
             auto source = std::make_shared<SourceFromSingleChunk>(std::make_shared<const Block>(std::move(sample_block)), Chunk(std::move(res_columns), num_rows));
@@ -2532,110 +2509,6 @@ void InterpreterSystemQuery::syncMerges()
 namespace
 {
 
-/// One-row-per-disk result-set builders for the CAS GC verbs, mirroring the SYSTEM CAS
-/// DROP POOL MEMBER precedent (ColumnsDescription + MutableColumns + SourceFromSingleChunk; see also
-/// SYNC_FILESYSTEM_CACHE above).
-ColumnsDescription contentAddressedGcRoundColumns()
-{
-    return ColumnsDescription{NamesAndTypesList{
-        {"disk", std::make_shared<DataTypeString>()},
-        {"acquired_lease", std::make_shared<DataTypeUInt8>()},
-        {"deferred", std::make_shared<DataTypeUInt8>()},
-        {"round", std::make_shared<DataTypeUInt64>()},
-        {"candidates_marked", std::make_shared<DataTypeUInt64>()},
-        {"objects_deleted", std::make_shared<DataTypeUInt64>()},
-        {"objects_absent", std::make_shared<DataTypeUInt64>()},
-        {"objects_replaced", std::make_shared<DataTypeUInt64>()},
-        {"objects_spared", std::make_shared<DataTypeUInt64>()},
-        {"manifests_deleted", std::make_shared<DataTypeUInt64>()},
-        {"entries_condemned", std::make_shared<DataTypeUInt64>()},
-        {"entries_intent_confirmed", std::make_shared<DataTypeUInt64>()},
-        {"entries_bodies_deleted", std::make_shared<DataTypeUInt64>()},
-        {"entries_body_delete_failed", std::make_shared<DataTypeUInt64>()},
-        {"fence_outs", std::make_shared<DataTypeUInt64>()},
-        {"anomalies", std::make_shared<DataTypeUInt64>()},
-        /// Task 7: the retire pipeline's REMAINING (not this-round-delta) sizes, read from the gc/state
-        /// this round's single CAS just published -- see `Cas::RoundReport`'s field comments. Zero on a
-        /// non-authoritative row (!acquired_lease or deferred), same as every other counter above.
-        {"pending_candidates", std::make_shared<DataTypeUInt64>()},
-        {"pending_condemned", std::make_shared<DataTypeUInt64>()},
-        {"pending_retired", std::make_shared<DataTypeUInt64>()},
-        /// Compatibility names for tools that read the row: same values as `entries_intent_confirmed`,
-        /// `entries_bodies_deleted` and `entries_body_delete_failed`.
-        {"entries_graduated", std::make_shared<DataTypeUInt64>()},
-        {"entries_redeleted", std::make_shared<DataTypeUInt64>()},
-        {"entries_redelete_failed", std::make_shared<DataTypeUInt64>()},
-    }};
-}
-
-void appendContentAddressedGcRoundRow(MutableColumns & res_columns, const String & disk_name, const Cas::RoundReport & rep)
-{
-    size_t i = 0;
-    res_columns[i++]->insert(disk_name);
-    res_columns[i++]->insert(static_cast<UInt8>(rep.acquired_lease));
-    res_columns[i++]->insert(static_cast<UInt8>(rep.deferred));
-    res_columns[i++]->insert(rep.round);
-    res_columns[i++]->insert(rep.candidates);
-    res_columns[i++]->insert(rep.deleted);
-    res_columns[i++]->insert(rep.absent);
-    res_columns[i++]->insert(rep.replaced);
-    res_columns[i++]->insert(rep.spared);
-    res_columns[i++]->insert(rep.manifests_deleted);
-    res_columns[i++]->insert(rep.condemned);
-    res_columns[i++]->insert(rep.intent_confirmed);
-    res_columns[i++]->insert(rep.bodies_deleted);
-    res_columns[i++]->insert(rep.body_delete_failed);
-    res_columns[i++]->insert(rep.fence_outs);
-    res_columns[i++]->insert(rep.anomalies.size());
-    res_columns[i++]->insert(rep.pending_candidates);
-    res_columns[i++]->insert(rep.pending_condemned);
-    res_columns[i++]->insert(rep.pending_retired);
-    res_columns[i++]->insert(rep.intent_confirmed);
-    res_columns[i++]->insert(rep.bodies_deleted);
-    res_columns[i++]->insert(rep.body_delete_failed);
-}
-
-ColumnsDescription contentAddressedGcRebuildColumns()
-{
-    return ColumnsDescription{NamesAndTypesList{
-        {"disk", std::make_shared<DataTypeString>()},
-        {"performed", std::make_shared<DataTypeUInt8>()},
-        {"round", std::make_shared<DataTypeUInt64>()},
-        {"generation", std::make_shared<DataTypeUInt64>()},
-        {"namespaces", std::make_shared<DataTypeUInt64>()},
-        {"shards", std::make_shared<DataTypeUInt64>()},
-        {"committed_refs", std::make_shared<DataTypeUInt64>()},
-        {"live_precommits", std::make_shared<DataTypeUInt64>()},
-        {"unowned_alive_manifests", std::make_shared<DataTypeUInt64>()},
-        {"edges", std::make_shared<DataTypeUInt64>()},
-        {"clamped_shards", std::make_shared<DataTypeUInt64>()},
-        /// 1 => the rebuild found no fold seal at all and carried NO durable hold forward, having
-        /// concluded from enumeration alone that the pool never sealed a baseline. On a pool that has
-        /// ever completed a GC round this means the object listing lied.
-        {"virgin_by_enumeration", std::make_shared<DataTypeUInt8>()},
-        /// Which generation's fold seal the rebuild carried holds from; 0 when it carried none.
-        {"adopted_seal_generation", std::make_shared<DataTypeUInt64>()},
-    }};
-}
-
-void appendContentAddressedGcRebuildRow(MutableColumns & res_columns, const String & disk_name, const Cas::RebuildReport & rep)
-{
-    size_t i = 0;
-    res_columns[i++]->insert(disk_name);
-    res_columns[i++]->insert(static_cast<UInt8>(rep.performed));
-    res_columns[i++]->insert(rep.round);
-    res_columns[i++]->insert(rep.generation);
-    res_columns[i++]->insert(rep.namespaces);
-    res_columns[i++]->insert(rep.shards);
-    res_columns[i++]->insert(rep.committed_refs);
-    res_columns[i++]->insert(rep.live_precommits);
-    res_columns[i++]->insert(rep.unowned_alive_manifests);
-    res_columns[i++]->insert(rep.edges);
-    res_columns[i++]->insert(rep.clamped_shards);
-    res_columns[i++]->insert(static_cast<UInt8>(rep.virgin_by_enumeration));
-    res_columns[i++]->insert(rep.adopted_seal_generation);
-}
-
 ColumnsDescription contentAddressedFsckColumns()
 {
     NamesAndTypesList columns{{"disk", std::make_shared<DataTypeString>()}};
@@ -2656,7 +2529,8 @@ void appendContentAddressedFsckRow(MutableColumns & res_columns, const String & 
 
 BlockIO InterpreterSystemQuery::runContentAddressedGcRun(const String & disk_name)
 {
-    ColumnsDescription columns = contentAddressedGcRoundColumns();
+    const auto fields = Cas::roundReportFields();
+    ColumnsDescription columns = casReportColumns<Cas::RoundReport>(fields);
     Block sample_block;
     for (const auto & column : columns)
         sample_block.insert({column.type->createColumn(), column.type, column.name});
@@ -2668,16 +2542,16 @@ BlockIO InterpreterSystemQuery::runContentAddressedGcRun(const String & disk_nam
         auto * ca = ContentAddressedMetadataStorage::tryFromDisk(disk);
         if (!ca)
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "Disk '{}' is not a content-addressed disk", disk_name);
-        appendContentAddressedGcRoundRow(res_columns, disk_name, ca->runGarbageCollectionRoundNow());   /// synchronous, one round
+        appendCasReportRow<Cas::RoundReport>(res_columns, disk_name, fields, ca->runGarbageCollectionRoundNow());   /// synchronous, one round
     }
     else
     {
         size_t ran = 0;
         for (const auto & [name, disk] : getContext()->getDisksMap())
         {
-            if (auto * ca = ContentAddressedMetadataStorage::tryFromDisk(disk))
+            if (auto * ca = ContentAddressedMetadataStorage::tryFromOwningDisk(disk))
             {
-                appendContentAddressedGcRoundRow(res_columns, name, ca->runGarbageCollectionRoundNow());   /// synchronous, one round
+                appendCasReportRow<Cas::RoundReport>(res_columns, name, fields, ca->runGarbageCollectionRoundNow());   /// synchronous, one round
                 ++ran;
             }
         }
@@ -2706,23 +2580,16 @@ BlockIO InterpreterSystemQuery::runContentAddressedGcRebuild(const String & disk
     if (!ca)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Disk '{}' is not a content-addressed disk", disk_name);
 
-    Cas::RebuildReport rep = ca->runGcRebuildNow(force);   /// synchronous, one rebuild
-    if (!rep.performed)
-        throw Exception(ErrorCodes::BAD_ARGUMENTS, "CAS GC rebuild refused: {}", rep.refusal);
-    LOG_INFO(log,
-        "CAS GC rebuild on disk '{}' completed: round={} generation={} namespaces={} shards={} "
-        "committed_refs={} live_precommits={} unowned_alive_manifests={} edges={} clamped_shards={} "
-        "virgin_by_enumeration={} adopted_seal_generation={}",
-        disk_name, rep.round, rep.generation, rep.namespaces, rep.shards, rep.committed_refs,
-        rep.live_precommits, rep.unowned_alive_manifests, rep.edges, rep.clamped_shards,
-        rep.virgin_by_enumeration, rep.adopted_seal_generation);
+    const Cas::RebuildRequestReport rep = ca->queueGcRebuild(force);
+    const auto fields = Cas::rebuildRequestReportFields();
+    LOG_INFO(log, "CAS GC rebuild on disk '{}' queued: {}", disk_name, formatReportKeyValues<Cas::RebuildRequestReport>(fields, rep));
 
-    ColumnsDescription columns = contentAddressedGcRebuildColumns();
+    ColumnsDescription columns = casReportColumns<Cas::RebuildRequestReport>(fields);
     Block sample_block;
     for (const auto & column : columns)
         sample_block.insert({column.type->createColumn(), column.type, column.name});
     MutableColumns res_columns = sample_block.cloneEmptyColumns();
-    appendContentAddressedGcRebuildRow(res_columns, disk_name, rep);
+    appendCasReportRow<Cas::RebuildRequestReport>(res_columns, disk_name, fields, rep);
 
     size_t num_rows = res_columns[0]->size();
     auto source = std::make_shared<SourceFromSingleChunk>(std::make_shared<const Block>(std::move(sample_block)), Chunk(std::move(res_columns), num_rows));
