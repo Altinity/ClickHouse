@@ -76,7 +76,7 @@ double secondsBetween(uint64_t earlier_ms, uint64_t later_ms)
 
 const char * poolMetricDescription(std::string_view key)
 {
-    static constexpr std::array<std::pair<std::string_view, const char *>, 14> descriptions{{
+    static constexpr std::array<std::pair<std::string_view, const char *>, 20> descriptions{{
         {"namespaces_live", "Namespaces in state `Live` in the catalog at the last adopted GC fold of the pool."},
         {"namespaces_creating", "Namespaces in state `Creating` in the catalog at the last adopted GC fold of the pool."},
         {"namespaces_removing", "Namespaces in state `Removing` in the catalog at the last adopted GC fold of the pool."},
@@ -89,8 +89,14 @@ const char * poolMetricDescription(std::string_view key)
         {"blobs_condemned", "Blobs in the deletion pipeline of the pool at the last adopted GC fold: candidates, pending and standing rows."},
         {"blobs_condemned_stored_bytes", "Stored bytes, blob header included, of the blobs in the deletion pipeline of the pool at the last adopted GC fold. Standing rows, whose body is gone, add nothing."},
         {"blobs_condemned_oldest_age_rounds", "GC rounds since the oldest condemned blob without a confirmed deletion intent was condemned, at the last adopted GC fold of the pool. Absent when there is none."},
-        {"blobs_referenced", "Blob keys of the pool with at least one surviving reference at the last adopted GC fold. Absent while a GC shard has no count."},
-        {"blob_references", "Surviving references to blobs at the last adopted GC fold of the pool, one per file entry of a manifest. Absent while a GC shard has no count."},
+        {"blobs_referenced", "Blob keys of the pool with at least one surviving reference at the last adopted GC fold. Absent until a rebuild after a fold that could not keep it exact."},
+        {"blob_references", "Surviving references to blobs at the last adopted GC fold of the pool, one per file entry of a manifest. Absent like `blobs_referenced`."},
+        {"blobs_referenced_payload_bytes", "Payload bytes of the blobs with at least one surviving reference, blob header excluded, at the last adopted GC fold."},
+        {"blob_references_payload_bytes", "Payload bytes summed over surviving references: a blob referenced twice counts twice. At the last adopted GC fold."},
+        {"manifests_owned", "Part manifests whose owner the last adopted GC fold applied and has not released."},
+        {"manifests_owned_stored_bytes", "Stored bytes of those part manifests."},
+        {"inline_files", "Files stored inline in those part manifests."},
+        {"inline_payload_bytes", "Bytes of the files stored inline in those part manifests."},
     }};
     for (const auto & [name, description] : descriptions)
         if (name == key)

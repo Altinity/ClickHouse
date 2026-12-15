@@ -6350,6 +6350,14 @@ std::optional<Gc::StatisticsCandidate> Gc::writePoolStatistics(const FoldStatsSh
     head->generation = sealed.generation;
     head->attempt = sealed.attempt;
     head->seal_checksum = *seal_checksum;
+    head->blobs_referenced = sealed_sums.blobs_referenced;
+    head->blob_references = sealed_sums.blob_references;
+    head->blobs_referenced_payload_bytes = sealed_sums.blobs_referenced_payload_bytes;
+    head->blob_references_payload_bytes = sealed_sums.blob_references_payload_bytes;
+    head->manifests_owned = sealed_sums.manifests_owned;
+    head->manifests_owned_stored_bytes = sealed_sums.manifests_owned_stored_bytes;
+    head->inline_files = sealed_sums.inline_files;
+    head->inline_payload_bytes = sealed_sums.inline_payload_bytes;
     FoldStats next;
     String body;
     if (!tryStatisticsStep("the encode", [&]

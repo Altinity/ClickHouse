@@ -62,6 +62,12 @@ constexpr HeadCount kHeadCounts[] =
     {WireKey{"oldest_candidate_condemn_round"}, &FoldStatsHead::oldest_candidate_condemn_round},
     {WireKey{"blobs_referenced"}, &FoldStatsHead::blobs_referenced},
     {WireKey{"blob_references"}, &FoldStatsHead::blob_references},
+    {WireKey{"blobs_referenced_payload_bytes"}, &FoldStatsHead::blobs_referenced_payload_bytes},
+    {WireKey{"blob_references_payload_bytes"}, &FoldStatsHead::blob_references_payload_bytes},
+    {WireKey{"manifests_owned"}, &FoldStatsHead::manifests_owned},
+    {WireKey{"manifests_owned_stored_bytes"}, &FoldStatsHead::manifests_owned_stored_bytes},
+    {WireKey{"inline_files"}, &FoldStatsHead::inline_files},
+    {WireKey{"inline_payload_bytes"}, &FoldStatsHead::inline_payload_bytes},
 };
 
 void writeOptionalU64(CasJsonWriter & out, WireKey key, const std::optional<uint64_t> & value, bool & first)

@@ -49,6 +49,12 @@ FoldStatsHead fullHead()
     head.oldest_candidate_condemn_round = 8;
     head.blobs_referenced = 100;
     head.blob_references = 250;
+    head.blobs_referenced_payload_bytes = 4096;
+    head.blob_references_payload_bytes = 9000;
+    head.manifests_owned = 11;
+    head.manifests_owned_stored_bytes = 2200;
+    head.inline_files = 0;
+    head.inline_payload_bytes = 0;
     return head;
 }
 
@@ -99,6 +105,12 @@ TEST(CASDiskMetrics, PoolStatisticsOfAFullHead)
         {"CASBlobsCondemnedOldestAgeRounds", 4},
         {"CASBlobsReferenced", 100},
         {"CASBlobReferences", 250},
+        {"CASBlobsReferencedPayloadBytes", 4096},
+        {"CASBlobReferencesPayloadBytes", 9000},
+        {"CASManifestsOwned", 11},
+        {"CASManifestsOwnedStoredBytes", 2200},
+        {"CASInlineFiles", 0},
+        {"CASInlinePayloadBytes", 0},
         {"CASPoolStatisticsGeneration", 7},
         {"CASPoolStatisticsAgeSeconds", 90},
     };

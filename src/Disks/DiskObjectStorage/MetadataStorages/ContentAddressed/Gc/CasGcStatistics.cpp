@@ -12,16 +12,6 @@ namespace DB::Cas
 namespace
 {
 
-/// Adds `value` to `total`; `total` becomes unset on overflow or when it already was.
-void addToTotal(std::optional<uint64_t> & total, uint64_t value)
-{
-    uint64_t sum = 0;
-    if (!total || __builtin_add_overflow(*total, value, &sum))
-        total.reset();
-    else
-        total = sum;
-}
-
 const FoldStatsShard * findShard(const FoldStats & stats, uint64_t shard)
 {
     const auto it = std::lower_bound(stats.shards.begin(), stats.shards.end(), shard,
@@ -43,8 +33,6 @@ FoldStats continueFrom(const FoldStats * parent, FoldStatsHead head, std::span<c
 
     FoldStats next;
     next.shards.reserve(shards.size());
-    std::optional<uint64_t> blobs_total = 0;
-    std::optional<uint64_t> references_total = 0;
 
     for (size_t shard = 0; shard < shards.size(); ++shard)
     {
@@ -73,21 +61,9 @@ FoldStats continueFrom(const FoldStats * parent, FoldStatsHead head, std::span<c
         if (!line.blobs_referenced || !line.blob_references)
             line.blobs_referenced = line.blob_references = std::nullopt;
 
-        if (line.blobs_referenced)
-        {
-            addToTotal(blobs_total, *line.blobs_referenced);
-            addToTotal(references_total, *line.blob_references);
-        }
-        else
-        {
-            blobs_total.reset();
-            references_total.reset();
-        }
         next.shards.push_back(line);
     }
 
-    head.blobs_referenced = blobs_total;
-    head.blob_references = references_total;
     next.head = std::move(head);
     next.is_complete = true;
     return next;

@@ -339,6 +339,26 @@ String renderRefCoverage(const RefCoverage & c)
         .str();
 }
 
+String jsonOptionalUInt(const std::optional<uint64_t> & v)
+{
+    return v ? jsonUInt(*v) : "null";
+}
+
+/// An unset figure renders as `null`: the seal says "unknown", never zero.
+String renderPayloadSums(const PoolPayloadSums & sums)
+{
+    return JsonObj()
+        .add("blobs_referenced", jsonOptionalUInt(sums.blobs_referenced))
+        .add("blob_references", jsonOptionalUInt(sums.blob_references))
+        .add("blobs_referenced_payload_bytes", jsonOptionalUInt(sums.blobs_referenced_payload_bytes))
+        .add("blob_references_payload_bytes", jsonOptionalUInt(sums.blob_references_payload_bytes))
+        .add("manifests_owned", jsonOptionalUInt(sums.manifests_owned))
+        .add("manifests_owned_stored_bytes", jsonOptionalUInt(sums.manifests_owned_stored_bytes))
+        .add("inline_files", jsonOptionalUInt(sums.inline_files))
+        .add("inline_payload_bytes", jsonOptionalUInt(sums.inline_payload_bytes))
+        .str();
+}
+
 String renderFoldSeal(const CasFoldSeal & seal)
 {
     JsonObj ref_lives;
@@ -372,6 +392,7 @@ String renderFoldSeal(const CasFoldSeal & seal)
         .add("ref_lives", ref_lives.str())
         .add("blob_target_runs", jsonArray(blob_target_runs))
         .add("condemned_summary", condemned_summary.str())
+        .add("payload_sums", renderPayloadSums(seal.payload_sums))
         .str();
 }
 
@@ -495,10 +516,6 @@ String renderBlobTargetRun(const ParsedBlobTargetRunKey & parsed, std::string_vi
         .str();
 }
 
-String jsonOptionalUInt(const std::optional<uint64_t> & v)
-{
-    return v ? jsonUInt(*v) : "null";
-}
 
 /// An absent count renders as `null`: the object says "unknown", never zero.
 String renderFoldStats(const FoldStats & stats)

@@ -49,11 +49,10 @@ struct FoldStatsShardInputs
 };
 
 /// Builds the object of the next fold. `shards` has one entry per GC shard, in shard order; `head`
-/// supplies identity, time, ids and the counts the caller computed, and its two totals are overwritten.
+/// supplies identity, time, ids and the figures the caller computed, including the pool totals, which it keeps as given.
 ///
 /// A carried shard keeps the parent's line, and is unknown when the parent has no known line for it.
-/// A parent that is null or not `is_complete` (a head-only snapshot) contributes nothing. Totals are
-/// set only when every shard is known and the sums do not overflow.
+/// A parent that is null or not `is_complete` (a head-only snapshot) contributes nothing.
 FoldStats continueFrom(const FoldStats * parent, FoldStatsHead head, std::span<const FoldStatsShardInput> shards);
 
 /// A snapshot that holds only a head, as a follower keeps it. It is not complete.

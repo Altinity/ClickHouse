@@ -367,18 +367,22 @@ All of them describe the last adopted fold and are written by the GC leader.
 | `CASBlobsCondemned` | Blobs in the deletion pipeline: candidates, pending and standing rows. Replaces `CASGCPendingReclaim` | No statistics |
 | `CASBlobsCondemnedStoredBytes` | Stored bytes of those blobs, header included. Standing rows add nothing: their body is gone | No statistics |
 | `CASBlobsCondemnedOldestAgeRounds` | GC rounds since the oldest candidate, a blob without a confirmed deletion intent, was condemned. A value that keeps growing means the queue is stuck | No statistics, or no candidate |
-| `CASBlobsReferenced` | Blob keys with at least one surviving reference | No statistics, or a GC shard has no count yet |
-| `CASBlobReferences` | Surviving references: one per file entry of a manifest. A blob listed twice in one manifest counts twice | Same as `CASBlobsReferenced` |
+| `CASBlobsReferenced` | Blob keys with at least one surviving reference | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
+| `CASBlobReferences` | Surviving references: one per file entry of a manifest. A blob listed twice in one manifest counts twice | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
+| `CASBlobsReferencedPayloadBytes` | Payload bytes of the blobs with at least one surviving reference, blob header excluded | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
+| `CASBlobReferencesPayloadBytes` | Payload bytes summed over surviving references: a blob referenced twice counts twice | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
+| `CASManifestsOwned` | Part manifests whose owner the fold applied and has not released | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
+| `CASManifestsOwnedStoredBytes` | Stored bytes of those part manifests | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
+| `CASInlineFiles` | Files stored inline in those part manifests | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
+| `CASInlinePayloadBytes` | Bytes of the files stored inline in those part manifests | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
 | `CASPoolStatisticsGeneration` | GC generation of the fold the statistics belong to | No statistics |
 | `CASPoolStatisticsAgeSeconds` | Seconds since the leader wrote them | No statistics |
 
-`CASBlobReferences / CASBlobsReferenced` is the deduplication by count. Bytes after deduplication are not in the
-statistics: `SYSTEM CAS FSCK` returns them as `blobs_reachable_stored_bytes` and `blob_references_payload_bytes`.
+`CASBlobReferences / CASBlobsReferenced` is the deduplication by count, and
+`CASBlobReferencesPayloadBytes / CASBlobsReferencedPayloadBytes` is the deduplication by bytes.
 
-The counts of referenced blobs and references are per GC shard. They appear shard by shard after the first fold that
-changes anything and are absent while any shard has no count. The leader continues the counts of its own last fold from
-memory. A new leader, or a leader after a restart, starts over: a shard has no count until a fold changes it. The round
-that `SYSTEM CAS GC REBUILD` queues writes a count for every shard.
+The eight figures are the sums stored in the fold seal. A new leader, or a leader after a restart, shows the sums of the
+adopted seal and does not start over. A figure is absent, never 0, while the seal does not know it.
 
 ### Duration of the last round {#pool-statistics-duration}
 

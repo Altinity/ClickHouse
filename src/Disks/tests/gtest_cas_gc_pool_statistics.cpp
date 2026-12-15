@@ -707,8 +707,8 @@ TEST(CASGCPoolStatistics, CandidateRowsGiveTheOldestRoundAndTheirBytes)
 }
 
 /// Spec test 20: a shard with no run is zero, a carried shard keeps its line from the parent, and a shard whose parent
-/// line is unknown hides the totals until a round reduces it.
-TEST(CASGCPoolStatistics, CarriedShardKeepsItsLineAndAnUnknownShardHidesTotals)
+/// line is unknown stays unknown until a round reduces it. The pool totals come from the seal and stay known.
+TEST(CASGCPoolStatistics, CarriedShardKeepsItsLineAndTheSealKeepsTheTotals)
 {
     Scenario s;
     const std::vector<uint64_t> zero = blobsInShard(0, 4);
@@ -730,7 +730,7 @@ TEST(CASGCPoolStatistics, CarriedShardKeepsItsLineAndAnUnknownShardHidesTotals)
     EXPECT_EQ(carried.shards[0], only_zero.shards[0]) << "shard 0 was carried twice";
     expectReferencedAsCounted(carried, s);
 
-    /// A restarted leader finds no parent object: the carried shard is unknown and hides the totals.
+    /// A restarted leader finds no parent object: the carried shard is unknown, the totals are the seal's.
     removeKey(*s.backend, statsKeyOf(s.layout(), adoptedOf(*s.backend, s.layout())));
     Gc restarted(s.store, kGc);
     restarted.setPhaseSink(phases.sink());
@@ -740,8 +740,8 @@ TEST(CASGCPoolStatistics, CarriedShardKeepsItsLineAndAnUnknownShardHidesTotals)
     EXPECT_EQ(unknown.shards[0].blobs_referenced, std::nullopt);
     EXPECT_EQ(unknown.shards[0].blob_references, std::nullopt);
     EXPECT_EQ(unknown.shards[1].blobs_referenced, std::optional<uint64_t>(s.referenced(1).first));
-    EXPECT_EQ(unknown.head.blobs_referenced, std::nullopt);
-    EXPECT_EQ(unknown.head.blob_references, std::nullopt);
+    EXPECT_EQ(unknown.head.blobs_referenced, std::optional<uint64_t>(s.referenced().first));
+    EXPECT_EQ(unknown.head.blob_references, std::optional<uint64_t>(s.referenced().second));
     EXPECT_EQ(unknown.head.namespaces_live, std::optional<uint64_t>(2)) << "tier A is complete without a parent";
     EXPECT_EQ(phases.last().at(GcKey::gc_shards_without_counts), 1u);
     EXPECT_EQ(phases.last().at(GcKey::is_parent_statistics_loaded), 0u);
@@ -784,7 +784,8 @@ TEST(CASGCPoolStatistics, RegainedLeaseDoesNotReuseTheHeldSnapshot)
     const FoldStats regained = adoptedStats(*s.backend, s.layout());
     EXPECT_EQ(regained.shards[0].blobs_referenced, std::optional<uint64_t>(s.referenced(0).first));
     EXPECT_EQ(regained.shards[1].blobs_referenced, std::nullopt);
-    EXPECT_EQ(regained.head.blobs_referenced, std::nullopt);
+    EXPECT_EQ(regained.head.blobs_referenced, std::optional<uint64_t>(s.referenced().first));
+    EXPECT_EQ(regained.head.blob_references, std::optional<uint64_t>(s.referenced().second));
 }
 
 /// Spec test 8: a failed write, then the next fold of the same leader continues from memory and writes a full object.
@@ -1563,7 +1564,8 @@ TEST(CASGCPoolStatistics, LeaderWithoutAHeldSnapshotReadsNoObject)
     const FoldStats after_takeover = adoptedStats(*s.backend, s.layout());
     EXPECT_EQ(after_takeover.shards[0].blobs_referenced, std::nullopt);
     EXPECT_EQ(after_takeover.shards[1].blobs_referenced, std::optional<uint64_t>(s.referenced(1).first));
-    EXPECT_EQ(after_takeover.head.blobs_referenced, std::nullopt);
+    EXPECT_EQ(after_takeover.head.blobs_referenced, std::optional<uint64_t>(s.referenced().first));
+    EXPECT_EQ(after_takeover.head.blob_references, std::optional<uint64_t>(s.referenced().second));
     EXPECT_EQ(after_takeover.head.namespaces_live, std::optional<uint64_t>(2));
     EXPECT_EQ(phases.last().at(GcKey::is_parent_statistics_loaded), 0u);
 
@@ -2544,4 +2546,111 @@ TEST(CASGCRebuild, TwoRebuildsOfIdenticalPoolsWriteTheSameSeal)
         return *bytesAt(*s.backend, s.layout().foldSealKey(fold.generation, fold.attempt));
     };
     EXPECT_EQ(sealOf(), sealOf());
+}
+
+namespace
+{
+
+/// The metrics `poolStatisticsMetrics` shows for `head`, by name.
+std::map<String, double> sumsMetricsOf(const FoldStatsHead & head)
+{
+    std::map<String, double> shown;
+    for (const DiskMetric & metric : poolStatisticsMetrics(head, head.written_at_ms))
+        shown[metric.name] = metric.value;
+    return shown;
+}
+
+const std::pair<const char *, std::optional<uint64_t> PoolPayloadSums::*> kSumMetrics[] = {
+    {"CASBlobsReferenced", &PoolPayloadSums::blobs_referenced},
+    {"CASBlobReferences", &PoolPayloadSums::blob_references},
+    {"CASBlobsReferencedPayloadBytes", &PoolPayloadSums::blobs_referenced_payload_bytes},
+    {"CASBlobReferencesPayloadBytes", &PoolPayloadSums::blob_references_payload_bytes},
+    {"CASManifestsOwned", &PoolPayloadSums::manifests_owned},
+    {"CASManifestsOwnedStoredBytes", &PoolPayloadSums::manifests_owned_stored_bytes},
+    {"CASInlineFiles", &PoolPayloadSums::inline_files},
+    {"CASInlinePayloadBytes", &PoolPayloadSums::inline_payload_bytes},
+};
+
+PoolPayloadSums headSums(const FoldStatsHead & head)
+{
+    return PoolPayloadSums{
+        .blobs_referenced = head.blobs_referenced,
+        .blob_references = head.blob_references,
+        .blobs_referenced_payload_bytes = head.blobs_referenced_payload_bytes,
+        .blob_references_payload_bytes = head.blob_references_payload_bytes,
+        .manifests_owned = head.manifests_owned,
+        .manifests_owned_stored_bytes = head.manifests_owned_stored_bytes,
+        .inline_files = head.inline_files,
+        .inline_payload_bytes = head.inline_payload_bytes};
+}
+
+}
+
+TEST(CASGCPoolStatistics, HeadShowsTheSealFigures)
+{
+    Scenario s;
+    Gc gc(s.store, kGc);
+    s.publishSized(kNsA, "t1", {1, 2}, {"abc"});
+    foldRound(gc);
+
+    const PoolPayloadSums sealed = adoptedSums(s);
+    ASSERT_EQ(sealed, s.oracle());
+    EXPECT_EQ(headSums(adoptedStats(*s.backend, s.layout()).head), sealed) << "the written object";
+    const auto shown = gc.poolStatistics().head();
+    ASSERT_TRUE(shown.has_value());
+    EXPECT_EQ(headSums(*shown), sealed) << "the head this server shows";
+
+    const auto metrics = sumsMetricsOf(*shown);
+    for (const auto & [name, member] : kSumMetrics)
+    {
+        ASSERT_TRUE((sealed.*member).has_value()) << name;
+        ASSERT_TRUE(metrics.contains(name)) << name;
+        EXPECT_EQ(metrics.at(name), static_cast<double>(*(sealed.*member))) << name;
+    }
+}
+
+/// A known zero is published as 0 and an unknown figure is not published at all.
+TEST(CASGCPoolStatistics, UnknownSealFiguresAreNotPublishedAndZerosAre)
+{
+    Scenario known;
+    Gc known_gc(known.store, kGc);
+    known.publishSized(kNsA, "t1", {1}, {});
+    foldRound(known_gc);
+    const auto known_metrics = sumsMetricsOf(*known_gc.poolStatistics().head());
+    EXPECT_EQ(known_metrics.at("CASInlineFiles"), 0.0) << "a known zero";
+    EXPECT_EQ(known_metrics.at("CASInlinePayloadBytes"), 0.0);
+
+    Scenario unknown;
+    Gc unknown_gc(unknown.store, kGc);
+    unknown_gc.setStatisticsStepHookForTest([](Gc::StatisticsStepForTest step)
+    {
+        if (step == Gc::StatisticsStepForTest::SealSums)
+            throw std::runtime_error("injected");
+    });
+    unknown.publishSized(kNsA, "t1", {1}, {});
+    foldRound(unknown_gc);
+    const auto head = unknown_gc.poolStatistics().head();
+    ASSERT_TRUE(head.has_value());
+    EXPECT_EQ(headSums(*head), PoolPayloadSums{});
+    EXPECT_EQ(headSums(adoptedStats(*unknown.backend, unknown.layout()).head), PoolPayloadSums{});
+    const auto unknown_metrics = sumsMetricsOf(*head);
+    for (const auto & [name, member] : kSumMetrics)
+        EXPECT_FALSE(unknown_metrics.contains(name)) << name;
+    EXPECT_TRUE(unknown_metrics.contains("CASNamespacesLive")) << "the other figures stay";
+
+    /// Only the manifest group fails: the blob figures stay published.
+    Scenario mixed;
+    Gc mixed_gc(mixed.store, kGc);
+    bool failed = false;
+    mixed_gc.setStatisticsStepHookForTest([&](Gc::StatisticsStepForTest step)
+    {
+        if (step == Gc::StatisticsStepForTest::SealSums && !std::exchange(failed, true))
+            throw std::runtime_error("injected");
+    });
+    mixed.publishSized(kNsA, "t1", {1}, {"a"});
+    foldRound(mixed_gc);
+    const auto mixed_metrics = sumsMetricsOf(*mixed_gc.poolStatistics().head());
+    EXPECT_TRUE(mixed_metrics.contains("CASBlobReferencesPayloadBytes"));
+    EXPECT_FALSE(mixed_metrics.contains("CASManifestsOwned"));
+    EXPECT_FALSE(mixed_metrics.contains("CASInlineFiles"));
 }

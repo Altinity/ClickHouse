@@ -58,7 +58,7 @@ TEST(CASGcStatistics, IsBoundToNeedsGenerationAttemptAndChecksum)
     EXPECT_FALSE(isBoundTo(head, 10, 5, UInt128{0xC0FFEF}));
 }
 
-TEST(CASGcStatistics, ReducedShardsTakeTheNewCountsAndSetTheTotals)
+TEST(CASGcStatistics, ReducedShardsTakeTheNewCounts)
 {
     const std::vector<Input> shards{reduced(10, 25), reduced(4, 6)};
     const FoldStats next = continueFrom(nullptr, sampleHead(), shards);
@@ -67,8 +67,8 @@ TEST(CASGcStatistics, ReducedShardsTakeTheNewCountsAndSetTheTotals)
     ASSERT_EQ(next.shards.size(), 2u);
     EXPECT_EQ(next.shards[0], (FoldStatsShard{0, 10, 25}));
     EXPECT_EQ(next.shards[1], (FoldStatsShard{1, 4, 6}));
-    EXPECT_EQ(next.head.blobs_referenced, 14u);
-    EXPECT_EQ(next.head.blob_references, 31u);
+    EXPECT_FALSE(next.head.blobs_referenced.has_value()) << "the totals come from the seal, not the shard lines";
+    EXPECT_FALSE(next.head.blob_references.has_value());
 }
 
 TEST(CASGcStatistics, CarriedShardKeepsTheParentsLine)
@@ -80,11 +80,9 @@ TEST(CASGcStatistics, CarriedShardKeepsTheParentsLine)
     ASSERT_EQ(next.shards.size(), 2u);
     EXPECT_EQ(next.shards[0], (FoldStatsShard{0, 100, 250}));
     EXPECT_EQ(next.shards[1], (FoldStatsShard{1, 4, 6}));
-    EXPECT_EQ(next.head.blobs_referenced, 104u);
-    EXPECT_EQ(next.head.blob_references, 256u);
 }
 
-TEST(CASGcStatistics, UnknownShardHidesTheTotalsButNotTheOtherShards)
+TEST(CASGcStatistics, UnknownShardIsUnknownAndTheOthersAreNot)
 {
     /// No parent: the carried shard has no line to keep.
     {
@@ -93,8 +91,6 @@ TEST(CASGcStatistics, UnknownShardHidesTheTotalsButNotTheOtherShards)
         ASSERT_EQ(next.shards.size(), 2u);
         EXPECT_EQ(next.shards[0], (FoldStatsShard{0, std::nullopt, std::nullopt}));
         EXPECT_EQ(next.shards[1], (FoldStatsShard{1, 4, 6}));
-        EXPECT_FALSE(next.head.blobs_referenced.has_value());
-        EXPECT_FALSE(next.head.blob_references.has_value());
     }
     /// The parent has a line for the shard, but it is itself unknown: stays unknown, not zero.
     {
@@ -103,8 +99,6 @@ TEST(CASGcStatistics, UnknownShardHidesTheTotalsButNotTheOtherShards)
         const FoldStats next = continueFrom(&parent, sampleHead(), shards);
         EXPECT_EQ(next.shards[0], (FoldStatsShard{0, std::nullopt, std::nullopt}));
         EXPECT_EQ(next.shards[1], (FoldStatsShard{1, 7, 9}));
-        EXPECT_FALSE(next.head.blobs_referenced.has_value());
-        EXPECT_FALSE(next.head.blob_references.has_value());
     }
     /// The parent has no line for a shard the pool now has (gc_shards grew).
     {
@@ -113,7 +107,6 @@ TEST(CASGcStatistics, UnknownShardHidesTheTotalsButNotTheOtherShards)
         const FoldStats next = continueFrom(&parent, sampleHead(), shards);
         EXPECT_EQ(next.shards[0], (FoldStatsShard{0, 1, 2}));
         EXPECT_FALSE(next.shards[1].blobs_referenced.has_value());
-        EXPECT_FALSE(next.head.blobs_referenced.has_value());
     }
 }
 
@@ -133,8 +126,7 @@ TEST(CASGcStatistics, ShardWithNoRunIsZeroWithoutAParent)
     const std::vector<Input> shards{noRun(), reduced(4, 6)};
     const FoldStats next = continueFrom(nullptr, sampleHead(), shards);
     EXPECT_EQ(next.shards[0], (FoldStatsShard{0, 0, 0}));
-    EXPECT_EQ(next.head.blobs_referenced, 4u);
-    EXPECT_EQ(next.head.blob_references, 6u);
+    EXPECT_EQ(next.shards[1], (FoldStatsShard{1, 4, 6}));
 }
 
 TEST(CASGcStatistics, ShardWithNoRunIsZeroEvenWhenTheParentHadACount)
@@ -143,7 +135,6 @@ TEST(CASGcStatistics, ShardWithNoRunIsZeroEvenWhenTheParentHadACount)
     const std::vector<Input> shards{noRun()};
     const FoldStats next = continueFrom(&parent, sampleHead(), shards);
     EXPECT_EQ(next.shards[0], (FoldStatsShard{0, 0, 0}));
-    EXPECT_EQ(next.head.blobs_referenced, 0u);
 }
 
 TEST(CASGcStatistics, HeadOnlySnapshotIsNotCompleteAndIsRefusedAsAParent)
@@ -159,37 +150,27 @@ TEST(CASGcStatistics, HeadOnlySnapshotIsNotCompleteAndIsRefusedAsAParent)
     const std::vector<Input> shards{carried()};
     const FoldStats next = continueFrom(&incomplete, sampleHead(), shards);
     EXPECT_FALSE(next.shards[0].blobs_referenced.has_value());
-    EXPECT_FALSE(next.head.blobs_referenced.has_value());
     EXPECT_TRUE(next.is_complete);
 
     const FoldStats from_head_only = continueFrom(&head_only, sampleHead(), shards);
     EXPECT_FALSE(from_head_only.shards[0].blobs_referenced.has_value());
 }
 
-TEST(CASGcStatistics, CallerTotalsAreOverwritten)
+TEST(CASGcStatistics, CallerTotalsAreKept)
 {
     FoldStatsHead head = sampleHead();
     head.blobs_referenced = 999;
-    head.blob_references = 999;
+    head.blob_references = 998;
 
     const std::vector<Input> unknown_shard{carried()};
     const FoldStats hidden = continueFrom(nullptr, head, unknown_shard);
-    EXPECT_FALSE(hidden.head.blobs_referenced.has_value());
-    EXPECT_FALSE(hidden.head.blob_references.has_value());
+    EXPECT_EQ(hidden.head.blobs_referenced, 999u);
+    EXPECT_EQ(hidden.head.blob_references, 998u);
 
     const std::vector<Input> known_shard{reduced(1, 2)};
     const FoldStats shown = continueFrom(nullptr, head, known_shard);
-    EXPECT_EQ(shown.head.blobs_referenced, 1u);
-    EXPECT_EQ(shown.head.blob_references, 2u);
-}
-
-TEST(CASGcStatistics, TotalsAreHiddenWhenTheSumOverflows)
-{
-    constexpr uint64_t max = std::numeric_limits<uint64_t>::max();
-    const std::vector<Input> shards{reduced(max, 1), reduced(1, 1)};
-    const FoldStats next = continueFrom(nullptr, sampleHead(), shards);
-    EXPECT_FALSE(next.head.blobs_referenced.has_value());
-    EXPECT_EQ(next.head.blob_references, 2u) << "an overflow of one total does not hide the other";
+    EXPECT_EQ(shown.head.blobs_referenced, 999u);
+    EXPECT_EQ(shown.head.blob_references, 998u);
 }
 
 TEST(CASGcStatistics, KeepsIdentityAndTierACountsOfTheCallersHead)

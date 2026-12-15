@@ -77,6 +77,12 @@ ARRAY JOIN [
     ('blobs_condemned_stored_bytes', 'CASBlobsCondemnedStoredBytes', blobs_condemned_stored_bytes),
     ('blobs_referenced', 'CASBlobsReferenced', blobs_referenced),
     ('blob_references', 'CASBlobReferences', blob_references),
+    ('blobs_referenced_payload_bytes', 'CASBlobsReferencedPayloadBytes', blobs_referenced_payload_bytes),
+    ('blob_references_payload_bytes', 'CASBlobReferencesPayloadBytes', blob_references_payload_bytes),
+    ('manifests_owned', 'CASManifestsOwned', manifests_owned),
+    ('manifests_owned_stored_bytes', 'CASManifestsOwnedStoredBytes', manifests_owned_stored_bytes),
+    ('inline_files', 'CASInlineFiles', inline_files),
+    ('inline_payload_bytes', 'CASInlinePayloadBytes', inline_payload_bytes),
     ('statistics_generation', 'CASPoolStatisticsGeneration', statistics_generation)] AS t
 """
 

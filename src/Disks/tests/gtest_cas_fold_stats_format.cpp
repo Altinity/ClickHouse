@@ -49,6 +49,12 @@ FoldStatsHead fullHead()
     head.oldest_candidate_condemn_round = 8;
     head.blobs_referenced = 100;
     head.blob_references = 250;
+    head.blobs_referenced_payload_bytes = 4096;
+    head.blob_references_payload_bytes = 9000;
+    head.manifests_owned = 11;
+    head.manifests_owned_stored_bytes = 2200;
+    head.inline_files = 0;
+    head.inline_payload_bytes = 0;
     return head;
 }
 
@@ -68,7 +74,10 @@ constexpr std::string_view kGoldenBody =
     "\"namespaces_removing\":\"2\",\"namespaces_stuck_removing\":\"0\",\"oldest_removing_round\":\"9\",\"namespaces_held\":\"1\","
     "\"server_roots_live\":\"3\",\"server_roots_fenced\":\"1\",\"ref_log_objects\":\"40\","
     "\"blobs_condemned\":\"9\",\"blobs_condemned_bytes\":\"123456\",\"oldest_candidate_condemn_round\":\"8\","
-    "\"blobs_referenced\":\"100\",\"blob_references\":\"250\"}\n"
+    "\"blobs_referenced\":\"100\",\"blob_references\":\"250\","
+    "\"blobs_referenced_payload_bytes\":\"4096\",\"blob_references_payload_bytes\":\"9000\","
+    "\"manifests_owned\":\"11\",\"manifests_owned_stored_bytes\":\"2200\","
+    "\"inline_files\":\"0\",\"inline_payload_bytes\":\"0\"}\n"
     "{\"shard\":\"0\",\"blobs_referenced\":\"60\",\"blob_references\":\"150\"}\n"
     "{\"shard\":\"1\",\"blobs_referenced\":\"40\",\"blob_references\":\"100\"}\n"
     "{\"head_end\":2}\n"
@@ -151,6 +160,29 @@ TEST(CASFoldStatsFormat, RegistryRow)
     EXPECT_EQ(traits.line_cap, traitsFor(FormatId::FoldSeal).line_cap);
     EXPECT_EQ(storedSuffix(FormatId::FoldStats), ".zst");
     EXPECT_EQ(traitsForType("cas_fold_stats"), &traits);
+}
+
+TEST(CASFoldStatsFormat, PayloadSumsRoundTripInTheHead)
+{
+    const FoldStats full = decodeFoldStats(encodeFoldStats(fullStats()));
+    EXPECT_EQ(full.head.blobs_referenced_payload_bytes, std::optional<uint64_t>(4096));
+    EXPECT_EQ(full.head.blob_references_payload_bytes, std::optional<uint64_t>(9000));
+    EXPECT_EQ(full.head.manifests_owned, std::optional<uint64_t>(11));
+    EXPECT_EQ(full.head.manifests_owned_stored_bytes, std::optional<uint64_t>(2200));
+    EXPECT_EQ(full.head.inline_files, std::optional<uint64_t>(0)) << "a known zero stays a zero";
+    EXPECT_EQ(full.head.inline_payload_bytes, std::optional<uint64_t>(0));
+
+    FoldStats partial = fullStats();
+    partial.head.manifests_owned.reset();
+    partial.head.inline_payload_bytes.reset();
+    const String text = encodeFoldStats(partial);
+    EXPECT_EQ(text.find("\"manifests_owned\""), String::npos) << "an unset figure has no key";
+    EXPECT_EQ(text.find("\"inline_payload_bytes\""), String::npos);
+    const FoldStats back = decodeFoldStats(text);
+    EXPECT_EQ(back.head.manifests_owned, std::nullopt);
+    EXPECT_EQ(back.head.inline_payload_bytes, std::nullopt);
+    EXPECT_EQ(back.head.manifests_owned_stored_bytes, std::optional<uint64_t>(2200));
+    EXPECT_EQ(back, partial);
 }
 
 TEST(CASFoldStatsFormat, GoldenBodyIsByteExact)
@@ -423,7 +455,9 @@ TEST(CASFoldStatsFormat, WidestLinesFitTheLineCapAndAreMeasured)
                          &widest.head.namespaces_stuck_removing, &widest.head.oldest_removing_round, &widest.head.namespaces_held, &widest.head.server_roots_live,
                          &widest.head.server_roots_fenced, &widest.head.ref_log_objects, &widest.head.blobs_condemned,
                          &widest.head.blobs_condemned_bytes, &widest.head.oldest_candidate_condemn_round,
-                         &widest.head.blobs_referenced, &widest.head.blob_references})
+                         &widest.head.blobs_referenced, &widest.head.blob_references, &widest.head.blobs_referenced_payload_bytes,
+                         &widest.head.blob_references_payload_bytes, &widest.head.manifests_owned,
+                         &widest.head.manifests_owned_stored_bytes, &widest.head.inline_files, &widest.head.inline_payload_bytes})
         *count = kMax;
     widest.shards = {{kMax, kMax, kMax}};
     widest.is_complete = true;

@@ -47,9 +47,15 @@ struct FoldStatsHead
     std::optional<uint64_t> blobs_condemned_bytes;
     /// Unset also when no condemned row is waiting for its delete.
     std::optional<uint64_t> oldest_candidate_condemn_round;
-    /// Pool totals over the shard lines; unset while any shard is unknown.
+    /// The pool sums of the fold seal this object describes; each is unset while the seal does not know it.
     std::optional<uint64_t> blobs_referenced;
     std::optional<uint64_t> blob_references;
+    std::optional<uint64_t> blobs_referenced_payload_bytes;
+    std::optional<uint64_t> blob_references_payload_bytes;
+    std::optional<uint64_t> manifests_owned;
+    std::optional<uint64_t> manifests_owned_stored_bytes;
+    std::optional<uint64_t> inline_files;
+    std::optional<uint64_t> inline_payload_bytes;
 
     bool operator==(const FoldStatsHead &) const = default;
 };

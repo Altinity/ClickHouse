@@ -302,6 +302,33 @@ TEST(CASInspect, RendersRefCkptAbsencesAsExplicitNulls)
     EXPECT_NE(json.find(R"("last_epoch_seal":null)"), String::npos) << json;
 }
 
+/// An unset figure renders as `null`, never as 0, and a known zero as 0.
+TEST(CASInspect, RendersPayloadSums)
+{
+    const Layout layout("p");
+    CasFoldSeal seal;
+    seal.generation = 3;
+    seal.parent_generation = 2;
+    seal.payload_sums.manifests_owned = 4;
+    seal.payload_sums.inline_payload_bytes = 0;
+
+    const String json = caInspectToJson(layout, layout.foldSealKey(/*generation*/3, /*attempt*/0), encodeFoldSeal(seal));
+    Poco::JSON::Parser parser;
+    const auto root = parser.parse(json).extract<Poco::JSON::Object::Ptr>();
+    const auto sums = root->getObject("payload_sums");
+    ASSERT_TRUE(sums) << json;
+    EXPECT_NE(json.find(R"("manifests_owned":4)"), String::npos) << json;
+    EXPECT_NE(json.find(R"("inline_files":null)"), String::npos) << json;
+    EXPECT_EQ(sums->getValue<UInt64>("manifests_owned"), 4u) << json;
+    EXPECT_EQ(sums->getValue<UInt64>("inline_payload_bytes"), 0u) << json;
+    for (const char * unset : {"blobs_referenced", "blob_references", "blobs_referenced_payload_bytes",
+                               "blob_references_payload_bytes", "manifests_owned_stored_bytes", "inline_files"})
+    {
+        EXPECT_TRUE(sums->has(unset)) << unset << " is rendered";
+        EXPECT_TRUE(sums->isNull(unset)) << unset << " is unknown, not 0";
+    }
+}
+
 /// `CoverageClass` renders as its full wire word, not the enumerator's numeric value: `cas-inspect` is
 /// exactly the tool an operator reaches for to read a fold seal directly, so a coverage row that still
 /// printed a bare integer would send them back to this file's comment to decode it.
