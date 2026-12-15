@@ -755,6 +755,7 @@ TEST(CASMountAudit, RenewerAdoptEmitsClaimAndTerminateEmitsRelease)
     EXPECT_TRUE(isTypedEvent(seen[0], CasLogEventType::MountClaim, CasEventStatus::Ok));
     EXPECT_EQ(seen[0].reason, CasReasonCode::SlotOwnedBySelf);
     EXPECT_EQ(seen[0].writer_epoch, 9u);
+    EXPECT_FALSE(seen[0].attempts.has_value()) << "claims are not counted";
 
     seen.clear();
     now_ms = 2000;
@@ -764,6 +765,37 @@ TEST(CASMountAudit, RenewerAdoptEmitsClaimAndTerminateEmitsRelease)
     EXPECT_TRUE(isTypedEvent(seen[0], CasLogEventType::MountRelease, CasEventStatus::Ok));
     EXPECT_EQ(seen[0].reason, CasReasonCode::ServerStopping);
     EXPECT_EQ(seen[0].writer_epoch, 9u);
+    EXPECT_EQ(seen[0].attempts, std::optional<UInt64>(1));
+}
+
+/// The farewell write is reissued after a timeout; the row counts both attempts. The lease is long, so the
+/// jittered pause between the attempts never reaches its deadline.
+TEST(CASMountAudit, RenewerReleaseRowCountsTheReissuedWrite)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    Layout layout("pool");
+    const String srid = "test";
+    const UInt128 uuid(0x1234);
+    uint64_t now_ms = 1000;
+    uint64_t boot_ms = 100;
+    Ops ops(backend, &boot_ms);
+    seedOwnClaim(ops.op, layout, srid, uuid, /*epoch=*/9, now_ms, /*ttl_ms=*/600'000);
+
+    std::vector<CasEvent> seen;
+    CasEventSink sink = [&](const CasEvent & e) { seen.push_back(e); };
+    MountLeaseRenewer renewer(ops.mount, ops.farewell, layout, srid, uuid, /*writer_epoch=*/9, /*last_unclean_epoch=*/0,
+                            std::chrono::milliseconds(600'000), [&] { return now_ms; },
+                            [] { return uint64_t{5}; }, sink, std::chrono::milliseconds(0),
+                            [&] { return boot_ms; });
+    renewer.start();
+    seen.clear();
+    now_ms = 2000;
+    backend->failNextWriteWith(layout.mountKey(srid), std::make_exception_ptr(Poco::TimeoutException("the write timed out")));
+    renewer.release();
+
+    ASSERT_EQ(seen.size(), 1u);
+    EXPECT_TRUE(isTypedEvent(seen[0], CasLogEventType::MountRelease, CasEventStatus::Ok));
+    EXPECT_EQ(seen[0].attempts, std::optional<UInt64>(2));
 }
 
 /// Renewer-level foreign-conflict refusal: the mount slot is already held by a FOREIGN uuid (X) when

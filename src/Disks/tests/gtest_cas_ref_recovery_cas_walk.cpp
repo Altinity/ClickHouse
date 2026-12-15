@@ -1963,14 +1963,33 @@ TEST(CASRefRecoveryCasWalk, UndecodableOccupantAtTheSealSlotFailsClosedAndLeaves
 /// already the most expensive one in the system.
 TEST(CASRefRecoveryCasWalk, ASecondCallerWaitsForTheWalkInsteadOfRacingIt)
 {
-    auto backend = std::make_shared<GetSeamBackend>();
     const Layout layout("p");
     const RootNamespace ns{"srv1/serialized"};
+    const auto seed = [&](const std::shared_ptr<GetSeamBackend> & target)
+    {
+        burnEpochsUpTo(target, layout, /*target_live_epoch=*/2);
+        seedCkpt(*target, layout, ns, lifeEpochCkpt(1, RefTxnId{1, 1}));
+        seedTxn(*target, layout, ns, RefTxnId{1, 1}, "a", /*birth=*/true);
+    };
 
-    burnEpochsUpTo(backend, layout, /*target_live_epoch=*/2);
-    seedCkpt(*backend, layout, ns, lifeEpochCkpt(1, RefTxnId{1, 1}));
-    seedTxn(*backend, layout, ns, RefTxnId{1, 1}, "a", /*birth=*/true);
+    /// One caller alone reads the first log key this many times.
+    uint64_t baseline = 0;
+    String first_log_key;
+    {
+        auto control_backend = std::make_shared<GetSeamBackend>();
+        seed(control_backend);
+        auto control_store = openWalkPool(control_backend);
+        ASSERT_TRUE(control_store);
+        control_backend->watched_substr = "_log/";
+        control_backend->on_key = [&](const String & key) { first_log_key = key; };
+        control_store->listRefs(ns);
+        ASSERT_FALSE(first_log_key.empty()) << "positive control: the walk read a log key";
+        baseline = control_backend->getCount(first_log_key);
+    }
+    ASSERT_GT(baseline, 0u);
 
+    auto backend = std::make_shared<GetSeamBackend>();
+    seed(backend);
     auto store = openWalkPool(backend);
     ASSERT_TRUE(store);
 
@@ -1980,9 +1999,10 @@ TEST(CASRefRecoveryCasWalk, ASecondCallerWaitsForTheWalkInsteadOfRacingIt)
     bool release = false;
 
     backend->watched_substr = "_log/";
-    backend->on_key = [&](const String &)
+    backend->on_key = [&](const String & key)
     {
         std::unique_lock lock(m);
+        EXPECT_EQ(key, first_log_key);
         parked = true;
         cv.notify_all();
         cv.wait(lock, [&] { return release; });
@@ -2013,6 +2033,7 @@ TEST(CASRefRecoveryCasWalk, ASecondCallerWaitsForTheWalkInsteadOfRacingIt)
     first.join();
     second.join();
 
+    EXPECT_EQ(backend->getCount(first_log_key), baseline) << "a second caller re-read the chain";
     EXPECT_TRUE(store->refTableRecoveredForTest(ns));
     const auto seal = readLogTxn(*backend, layout, ns, RefTxnId{1, 2});
     ASSERT_TRUE(seal.has_value());

@@ -4252,6 +4252,7 @@ TEST(CASMountClaim, EveryDecisionWritesItsTypedRow)
         EXPECT_EQ(e.writer_epoch, 8u);
         EXPECT_EQ(e.old_writer_epoch, c.holder_writer_epoch);
         EXPECT_EQ(e.error_code, c.error_code);
+        EXPECT_FALSE(e.attempts.has_value()) << "claims are not counted";
         /// A refusal names the holder; a claim that took the slot says nothing more.
         if (c.status == CasEventStatus::Ok)
             EXPECT_TRUE(e.error.empty()) << e.error;
@@ -4283,4 +4284,5 @@ TEST(CASMount, RecheckSelfFenceWritesARelease)
     EXPECT_EQ(events[0].status, CasEventStatus::Ok);
     EXPECT_EQ(events[0].reason, CasReasonCode::None);
     EXPECT_EQ(events[0].writer_epoch, 7u);
+    EXPECT_EQ(events[0].attempts, std::optional<UInt64>(1));
 }

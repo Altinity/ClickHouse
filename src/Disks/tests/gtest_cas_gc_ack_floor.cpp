@@ -843,6 +843,7 @@ void runExpiredMountFenceOutScenario(const PoolConfig & config)
             EXPECT_EQ(e.reason, CasReasonCode::HolderObservedDead);
             EXPECT_EQ(e.server_root_id, srid2);
             EXPECT_GT(e.gc_round_number, 0u);
+            EXPECT_FALSE(e.attempts.has_value()) << "fences are not counted";
         }
     EXPECT_EQ(fence_out_rows, 1u);
 

@@ -14,11 +14,18 @@ CAS_REQUEST_CELLS = {
     "intent_put_ok": ("intent", "put", "ok"),
     "intent_put_exists": ("intent", "put", "exists"),
 }
-# Sums of `cas_requests_total` cells over every outcome, by (object, requests).
+# Sums of `cas_requests_total` cells over every outcome, by (object, requests). An object of `None` sums all objects.
 CAS_REQUEST_SUMS = {
     "blob_head": ("blob", ("head",)),
     "blob_put": ("blob", ("put", "compare_and_swap")),
     "intent_get": ("intent", ("get",)),
+    "list_any": (None, ("list",)),
+    "ref_put": ("ref", ("put",)),
+    "ref_cas": ("ref", ("compare_and_swap",)),
+    "ref_get": ("ref", ("get",)),
+    "manifest_put": ("manifest", ("put",)),
+    "manifest_get": ("manifest", ("get",)),
+    "other_get": ("other", ("get",)),
 }
 
 
@@ -63,7 +70,7 @@ def cas_publication_events(node):
         values[name] = sum(
             value
             for (row_object, request, _), value in by_labels.items()
-            if row_object == cas_object and request in requests
+            if (cas_object is None or row_object == cas_object) and request in requests
         )
     return values
 
@@ -269,6 +276,75 @@ def test_blob_requests_per_insert():
     node.query("DROP TABLE t_requests_3 SYNC")
 
 
+def test_attach_lists_do_not_grow_with_parts():
+    """The LIST count of `ATTACH TABLE` does not depend on the number of parts.
+
+    The node is the only client, merges are off and no background GC round runs, so the process-wide `list`
+    cells change only with the statement under test. A LIST per part would add the difference of the part counts.
+    """
+    node = cluster.instances["node"]
+    lists = {}
+    for n in (10, 60):
+        table = "t_attach_{}".format(n)
+        node.query("DROP TABLE IF EXISTS {} SYNC".format(table))
+        node.query(
+            "CREATE TABLE {} (a UInt64) ENGINE = MergeTree ORDER BY a "
+            "SETTINGS storage_policy = 'cas_s3_requests', max_bytes_to_merge_at_max_space_in_pool = 1".format(table)
+        )
+        node.query(
+            "INSERT INTO {} SELECT number FROM numbers({}) "
+            "SETTINGS max_block_size = 1, min_insert_block_size_rows = 1, min_insert_block_size_bytes = 1".format(table, n)
+        )
+        assert int(node.query("SELECT count() FROM system.parts WHERE table = '{}' AND active".format(table))) == n
+        node.query("DETACH TABLE {}".format(table))
+        before = cas_publication_events(node)
+        node.query("ATTACH TABLE {}".format(table))
+        lists[n] = event_delta(before, cas_publication_events(node))["list_any"]
+        assert int(node.query("SELECT count() FROM {}".format(table))) == n
+        node.query("DROP TABLE {} SYNC".format(table))
+    assert lists[10] > 0, lists
+    assert lists[60] - lists[10] <= 2, lists
+    assert lists == {10: 5, 60: 5}, lists
+
+
+def test_ref_and_manifest_requests_per_insert_and_merge():
+    """The ref, manifest and catalog requests of one `INSERT` and of one merge.
+
+    Both write one manifest and three ref-log creates (precommit, publish under the temporary name, move) and read
+    nothing from the ref store and the catalog. An extra read, a checkpoint overwrite or a second manifest create
+    changes a count. The node is the only client, no background GC round runs, and both statements are synchronous.
+    """
+    node = cluster.instances["node"]
+    node.query("DROP TABLE IF EXISTS t_ref_req SYNC")
+    node.query(
+        "CREATE TABLE t_ref_req (a UInt64) ENGINE = MergeTree ORDER BY a "
+        "SETTINGS storage_policy = 'cas_s3_requests', max_bytes_to_merge_at_max_space_in_pool = 1"
+    )
+    # The first insert creates the namespace; the measured ones do not.
+    node.query("INSERT INTO t_ref_req SELECT number FROM numbers(10)")
+
+    def statement_requests(statement):
+        before = cas_publication_events(node)
+        node.query(statement)
+        delta = event_delta(before, cas_publication_events(node))
+        return {name: delta[name] for name in ("ref_put", "ref_cas", "ref_get", "other_get", "manifest_put", "manifest_get")}
+
+    insert = statement_requests("INSERT INTO t_ref_req SELECT number FROM numbers(10)")
+    assert insert == {
+        "ref_put": 3, "ref_cas": 0, "ref_get": 0, "other_get": 0, "manifest_put": 1, "manifest_get": 0,
+    }, insert
+    assert int(node.query("SELECT count() FROM system.parts WHERE table = 't_ref_req' AND active")) == 2
+
+    merge = statement_requests("OPTIMIZE TABLE t_ref_req FINAL")
+    assert int(node.query("SELECT count() FROM system.parts WHERE table = 't_ref_req' AND active")) == 1
+    # One `GET` per source part: the writer does not fill the manifest decode cache, so the merge reads both.
+    assert merge == {
+        "ref_put": 3, "ref_cas": 0, "ref_get": 0, "other_get": 0, "manifest_put": 1, "manifest_get": 2,
+    }, merge
+
+    node.query("DROP TABLE t_ref_req SYNC")
+
+
 def test_cas_s3_packed_parts():
     node = cluster.instances["node"]
 
@@ -394,3 +470,59 @@ def test_mutations_and_patch_parts_survive_restart():
         ).strip()
         == "0"
     )
+
+
+def test_missing_blob_is_reported():
+    """A part file whose blob the store lost fails the query and leaves one `BlobRead` row naming the blob.
+
+    The test deletes the object in the store behind the disk's back; a store that loses an acknowledged object is
+    what the row is for. The disk has no filesystem cache, so the next `SELECT` goes to the store.
+    """
+    node = cluster.instances["node"]
+    node.query("DROP TABLE IF EXISTS t_blob_lost SYNC")
+    node.query(
+        "CREATE TABLE t_blob_lost (id UInt64, data String) ENGINE = MergeTree ORDER BY id "
+        "SETTINGS storage_policy = 'cas_s3_blob_lost', min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0"
+    )
+    try:
+        node.query("INSERT INTO t_blob_lost SELECT number, randomPrintableASCII(100) FROM numbers(20000)")
+        assert int(node.query("SELECT count() FROM t_blob_lost WHERE cityHash64(data) != 0")) == 20000
+
+        node.query("SYSTEM FLUSH LOGS cas_log")
+        # A `BlobWrite` row carries only the hash; the manifest row lists the blob of each file.
+        blob_hash = node.query(
+            "SELECT files.blob_hash[indexOf(files.name, 'data.bin')] FROM system.cas_log "
+            "WHERE disk_name = 'disk_cas_s3_blob_lost' AND event_type = 'ManifestWrite' AND has(files.name, 'data.bin')"
+        ).strip()
+        assert blob_hash.startswith("ch128:"), blob_hash
+        digest = blob_hash.split(":")[1]
+
+        client = cluster.rustfs_client
+        stored = [
+            obj.object_name
+            for obj in client.list_objects(cluster.rustfs_bucket, prefix="cas_blob_lost/", recursive=True)
+            if obj.object_name.endswith(digest)
+        ]
+        assert len(stored) == 1, (digest, stored)
+        client.remove_object(cluster.rustfs_bucket, stored[0])
+
+        absent_before = int(
+            node.query("SELECT value FROM system.events WHERE event = 'CASBlobReadAbsent'").strip() or 0
+        )
+        error = node.query_and_get_error("SELECT sum(cityHash64(data)) FROM t_blob_lost")
+        assert "NoSuchKey" in error or "does not exist" in error, error
+
+        node.query("SYSTEM FLUSH LOGS cas_log")
+        rows = node.query(
+            "SELECT blob_hash, object_key, error FROM system.cas_log "
+            "WHERE disk_name = 'disk_cas_s3_blob_lost' AND event_type = 'BlobRead' "
+            "AND status = 'Failed' AND reason = 'ObjectAbsent' FORMAT TSV"
+        ).splitlines()
+        assert len(rows) == 1, rows
+        row_hash, row_key = rows[0].split("\t")[:2]
+        assert row_hash == blob_hash, (rows, blob_hash)
+        assert stored[0].endswith(row_key), (row_key, stored)
+        absent_after = int(node.query("SELECT value FROM system.events WHERE event = 'CASBlobReadAbsent'"))
+        assert absent_after - absent_before >= 1, (absent_before, absent_after)
+    finally:
+        node.query("DROP TABLE IF EXISTS t_blob_lost SYNC")

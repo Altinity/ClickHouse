@@ -49,6 +49,9 @@ namespace ProfileEvents
 extern const Event CASGCIntentTokenRejected;
 extern const Event CASGCIntentCreatesUnconfirmed;
 extern const Event CASGCUndecodableBlobBody;
+extern const Event CASGCReadAheadHits;
+extern const Event CASGCReadAheadMisses;
+extern const Event CASGCReadAheadWasted;
 extern const Event CASGCIntentStandingAnomaly;
 extern const Event CASBlobsDeleted;
 extern const Event CASBlobsDeletedBytes;
@@ -951,11 +954,13 @@ namespace
 
 /// Counts the jobs the round has scheduled since the cut when the first row of `ordered` sends its `HEAD`. That
 /// `HEAD` waits until one of the rows behind it reaches the store, and their workers wait until it is sent, so every
-/// job the scan scheduled is still counted there. `on_cut` runs at the cut.
+/// job the scan scheduled is still counted there. `on_cut` runs at the cut; `on_phase` sees every phase record.
 class ReadAheadWindowProbe
 {
 public:
-    ReadAheadWindowProbe(IntentPool<> & pool, const std::vector<uint64_t> & ordered, std::function<void()> on_cut = {})
+    ReadAheadWindowProbe(
+        IntentPool<> & pool, const std::vector<uint64_t> & ordered, std::function<void()> on_cut = {},
+        std::function<void(const GcPhaseRecord &)> on_phase = {})
     {
         std::set<String> read_ahead;
         for (size_t i = 1; i < ordered.size(); ++i)
@@ -967,8 +972,10 @@ public:
             first_read_ahead_->open();
             workers_->wait();
         };
-        pool.gc->setPhaseSink([this, at_cut = std::move(on_cut)](const GcPhaseRecord & record)
+        pool.gc->setPhaseSink([this, at_cut = std::move(on_cut), at_phase = std::move(on_phase)](const GcPhaseRecord & record)
         {
+            if (at_phase)
+                at_phase(record);
             if (record.phase == gcPhaseName(GcPhase::ReadRefChanges))
             {
                 scheduled_at_cut = CurrentMetrics::get(CurrentMetrics::LocalThreadScheduled);
@@ -4165,12 +4172,21 @@ TEST(CASGcIntents, SpareHeadsAreReadAheadAfterTheCut)
     }
     pool.commit("again", cohort);
 
-    ReadAheadWindowProbe probe(pool, ordered, [&] { pool.backend->mark("cut_complete"); });
+    std::map<String, UInt64> reduce;
+    ReadAheadWindowProbe probe(pool, ordered, [&] { pool.backend->mark("cut_complete"); }, [&](const GcPhaseRecord & record)
+    {
+        if (record.phase == gcPhaseName(GcPhase::ReduceBlobReferences))
+            reduce = record.metrics;
+    });
     pool.backend->clearJournal();
 
     const RoundReport report = pool.round();
 
     EXPECT_EQ(report.spared, cohort.size());
+    EXPECT_EQ(metricOr(reduce, GcKey::spare_head_reads_ahead), cohort.size());
+    EXPECT_EQ(metricOr(reduce, GcKey::spare_head_reads_ahead_used), cohort.size()) << "a HEAD was read ahead and not taken";
+    EXPECT_EQ(metricOr(reduce, GcKey::spare_head_reads_inline), 0u);
+    EXPECT_EQ(metricOr(reduce, GcKey::spare_head_hinted_at_settle), 1u) << "only the first row of the stretch is reached before it was offered";
     ASSERT_TRUE(probe.outstanding.has_value()) << "the first spared row never sent its HEAD";
     EXPECT_GE(*probe.outstanding, 2) << "no spare HEAD was read ahead";
     EXPECT_LE(*probe.outstanding, window) << "the read-ahead ran past its window";
@@ -4315,6 +4331,8 @@ TEST(CASGcIntents, ReadAheadBlobSetsAreKeptOnlyForPendingParentRows)
             EXPECT_EQ(report.spared, cohort.size());
             ASSERT_EQ(folds.size(), 1u);
             EXPECT_EQ(metricOr(folds[0].reduce, GcKey::read_ahead_blobs), cohort.size()) << "each referenced blob once";
+            EXPECT_EQ(metricOr(folds[0].reduce, GcKey::spare_head_reads_ahead_used), cohort.size());
+            EXPECT_EQ(metricOr(folds[0].reduce, GcKey::spare_head_reads_inline), 0u);
         }
         /// The probe gates the HEAD of the first row in run order, which only one shard guarantees to come first.
         if (shards == 1)
@@ -4352,6 +4370,80 @@ TEST(CASGcIntents, NoBlobSetIsKeptAtWidthOne)
         EXPECT_EQ(report.spared, cohort.size()) << "positive control: every pending row was spared";
         ASSERT_EQ(folds.size(), 1u);
         EXPECT_EQ(metricOr(folds[0].reduce, "read_ahead_blobs"), 0u);
+        EXPECT_EQ(metricOr(folds[0].reduce, GcKey::spare_head_reads_ahead), 0u);
+        EXPECT_EQ(metricOr(folds[0].reduce, GcKey::spare_head_reads_ahead_used), 0u);
+        EXPECT_EQ(metricOr(folds[0].reduce, GcKey::spare_head_reads_inline), cohort.size());
+        EXPECT_EQ(metricOr(folds[0].reduce, GcKey::spare_head_hinted_at_settle), 0u);
+    }
+}
+
+/// One shard of a four-shard pool sees the whole stretch of spared rows, so its HEADs are read ahead as at one shard.
+TEST(CASGcIntents, SpareHeadsOfOneShardAreReadAheadAtFourShards)
+{
+    auto pool = makePool({.gc_shards = 4, .io_concurrency = 4});
+    const std::vector<uint64_t> cohort = blobsInShard(0, 4, 6);
+    ASSERT_NO_FATAL_FAILURE(pool.makePending(cohort));
+    pool.commit("again", cohort);
+    std::vector<FoldMetrics> folds;
+    recordFolds(pool, folds);
+
+    const RoundReport report = pool.round();
+
+    EXPECT_EQ(report.spared, cohort.size());
+    ASSERT_EQ(folds.size(), 1u);
+    EXPECT_EQ(metricOr(folds[0].reduce, GcKey::spare_head_reads_ahead_used), cohort.size());
+    EXPECT_EQ(metricOr(folds[0].reduce, GcKey::spare_head_reads_inline), 0u);
+    EXPECT_EQ(metricOr(folds[0].reduce, GcKey::spare_head_hinted_at_settle), 1u) << "only the first row of the stretch is reached before it was offered";
+}
+
+/// A round adds to the read-ahead events what the per-family phase metrics of the same round sum to. Pending rows
+/// have no `*_reads_inline` key: their `HEAD`s are all hinted above width 1 and all inline at width 1.
+TEST(CASGcIntents, ReadAheadEventsAreTheSumsOfTheFamilyMetrics)
+{
+    const std::vector<uint64_t> cohort{1, 2, 3, 4, 5, 6, 7, 8};
+    const std::vector<uint64_t> spared{1, 2, 3, 4};
+    for (const uint64_t concurrency : {uint64_t{1}, uint64_t{4}})
+    {
+        SCOPED_TRACE(concurrency);
+        auto pool = makePool({.io_concurrency = concurrency});
+        ASSERT_NO_FATAL_FAILURE(pool.makePending(cohort));
+        pool.commit("again", spared);
+        std::vector<FoldMetrics> folds;
+        recordFolds(pool, folds);
+        const uint64_t hits_before = counter(ProfileEvents::CASGCReadAheadHits);
+        const uint64_t misses_before = counter(ProfileEvents::CASGCReadAheadMisses);
+        const uint64_t wasted_before = counter(ProfileEvents::CASGCReadAheadWasted);
+
+        const RoundReport report = pool.round();
+
+        EXPECT_EQ(report.spared, spared.size()) << "positive control: the spared rows were spared";
+        EXPECT_EQ(report.bodies_deleted, cohort.size() - spared.size()) << "positive control: the others were decided at zero";
+        ASSERT_EQ(folds.size(), 1u);
+        const auto & intake = folds[0].intake;
+        const auto & reduce = folds[0].reduce;
+        const uint64_t pending_issued = metricOr(reduce, GcKey::pending_head_reads_issued);
+        const uint64_t pending_takes = metricOr(reduce, GcKey::pending_head_takes);
+        uint64_t hits = concurrency > 1 ? pending_takes : 0;
+        uint64_t misses = concurrency > 1 ? 0 : pending_takes;
+        uint64_t wasted = pending_issued - pending_takes;
+        for (const char * family : {"checkpoint", "ref_log", "manifest"})
+        {
+            hits += metricOr(intake, String(family) + "_reads_ahead_used");
+            misses += metricOr(intake, String(family) + "_reads_inline");
+            wasted += metricOr(intake, String(family) + "_reads_ahead") - metricOr(intake, String(family) + "_reads_ahead_used");
+        }
+        hits += metricOr(reduce, GcKey::spare_head_reads_ahead_used);
+        misses += metricOr(reduce, GcKey::spare_head_reads_inline);
+        wasted += metricOr(reduce, GcKey::spare_head_reads_ahead) - metricOr(reduce, GcKey::spare_head_reads_ahead_used);
+
+        EXPECT_EQ(counter(ProfileEvents::CASGCReadAheadHits) - hits_before, hits);
+        EXPECT_EQ(counter(ProfileEvents::CASGCReadAheadMisses) - misses_before, misses);
+        EXPECT_EQ(counter(ProfileEvents::CASGCReadAheadWasted) - wasted_before, wasted);
+        EXPECT_GT(hits + misses, 0u) << "positive control: the round read through the families";
+        if (concurrency > 1)
+            EXPECT_GT(hits, 0u) << "positive control: some read was started ahead";
+        else
+            EXPECT_EQ(hits, 0u);
     }
 }
 

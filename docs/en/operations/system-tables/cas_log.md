@@ -69,12 +69,16 @@ guarantee: rows kept by a log that never starts, and rows lost to a full queue o
 - `payload_bytes` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Data bytes the object carries. On a manifest row with `is_files_truncated = 0`, `payload_bytes = arraySum(files.payload_bytes)`.
 - `stored_bytes` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Bytes stored: for a blob `payload_bytes` plus the blob header, for a manifest its encoded body.
 - `duration_microseconds` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Duration of the operation, measured with millisecond precision.
-- `attempts` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Attempts the operation took. `NULL` when not counted. By event:
-    - `BlobWrite`, `BlobReuse`, `BlobIntentObserve`: publications (`PUT`, multipart upload or server-side copy) the part write sent for the blob so far. `NULL` when it sent none. A `BlobReuse` with `attempts = 1` means an earlier publication of this write failed and the next `HEAD` found the body: that publication landed, or another writer's did.
+- `attempts` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Attempts made for the thing the row reports; `NULL` when not counted. A read or `HEAD` counts requests sent, a write counts write attempts (the reads that settle a write are not counted), and a `NamespaceFoldHold` row counts hold attempts. By event:
+    - `ManifestWrite`: write attempts of the manifest `PUT`.
+    - `ManifestRead`: `GET` requests sent for the manifest. Rows exist only for reads that failed; a read that needed retries and then succeeded leaves no row.
+    - `BlobWrite`, `BlobReuse`, `BlobIntentObserve`: publications (`PUT`, multipart upload or server-side copy) the part write sent for the blob so far. `NULL` when it sent none. A `BlobReuse` with `attempts = 1` means an earlier publication of this write failed and the next `HEAD` found the body: that publication landed, or another writer's did. `HEAD` requests are not counted here; see `BlobProbe`.
+    - `BlobProbe`: `HEAD` requests sent. At least `2` on an `Ok` row.
     - `NamespaceFoldHold`: hold attempts. `1` on the first round of a hold, and two more than the carried retry count while the hold stays at one position.
+    - `PrecommitAdd`, `RefPublish`, `RefRepoint`, `RefMove`, `RefDrop`, `PrecommitRemove`: write attempts of the ref-log append that carried the change. Rows with the same `ref_log_id` share the value; do not sum it over rows. `NULL` on `PrecommitRemove` with `reason` `ObjectAbsent` or `WriterSuperseded`.
+    - `MountRelease`: write attempts of the slot write.
     - `MountLeaseRenew`: write attempts of the renewal.
-- `head_attempts` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — `BlobWrite`, `BlobReuse` and `BlobIntentObserve` only: `HEAD` requests sent before the upload, summed over all upload attempts of the blob. Not counted: the read of the deletion intent. `1` is the normal case. `2` does not imply a timeout: an ordinary store error gives it too, and so does a lost `PUT` that is retried. `NULL` on other events and on a `BlobReuse` coded `BlobReferencedByManifest`.
-- `is_head_first_attempt_timed_out` ([Nullable(UInt8)](/sql-reference/data-types/nullable)) — `BlobWrite`, `BlobReuse` and `BlobIntentObserve` only: `1` if the first attempt of a `HEAD` of the blob was cut by the first-attempt timeout and reissued at once, `0` if not. Set only for the S3 client. `NULL` where `head_attempts` is `NULL`.
+    - `MountClaim`, `MountFence`: `NULL`; not counted.
 - `transport` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — How a `BlobWrite` sent the body: `streaming` or `server_side_copy`.
 - `files_count` ([UInt64](/sql-reference/data-types/int-uint)) — Files of the manifest. The full count, also when `files` is cut.
 - `is_files_truncated` ([UInt8](/sql-reference/data-types/int-uint)) — `1` when `files` was cut to [`cas_log_max_manifest_entries`](/antalya/cas/configuration#server-settings).
@@ -90,6 +94,8 @@ guarantee: rows kept by a log that never starts, and rows lost to a full queue o
 |---|---|
 | `BuildStart` | A part write began. |
 | `BlobIntentObserve` | A part write found a body marked for deletion and will not reuse it. |
+| `BlobProbe` | A blob `HEAD` before an upload needed retries, or gave up. |
+| `BlobRead` | A read of a blob body that a part manifest names failed because the store does not have the body. |
 | `BlobReuse` | A part write found the body present and uploaded nothing. |
 | `BlobWrite` | A part write uploaded a blob body. |
 | `ManifestWrite` | A part manifest was written. |
@@ -223,24 +229,36 @@ of that version and writes one of these rows:
 | `BlobWrite` | `IntentPresent` | The writer uploaded a fresh body because the present one has a deletion intent |
 | `BlobWrite` | `VersionUnrecognized` | The writer uploaded a fresh body because the present one's version names no incarnation, so it can never be reused |
 
-## Request counts of a blob upload {#blob-request-counts}
+## Retried blob `HEAD` {#blob-head-retries}
 
-The three event types above also say how many requests the writer sent for the blob: `head_attempts` counts `HEAD` requests, `attempts` counts publications (`PUT`, multipart upload or server-side copy), and `is_head_first_attempt_timed_out` marks a `HEAD` whose first attempt hit the first-attempt timeout.
+Before it uploads a blob, a part write sends a `HEAD`. A `HEAD` answered on its first attempt, found or absent, writes no row.
 
-A failed `HEAD` leaves no row. A `BlobIntentObserve` row is written before the publication and stays if that upload later fails.
-
-To list the blobs whose `HEAD` was cut and reissued in a time window:
+- A `HEAD` that failed and was retried writes an `Ok` / `AttemptRetried` row with `attempts >= 2`. Any store error that is not a definite refusal is retried: an attempt timeout, throttling, a 5xx or a connection error. A first-attempt timeout that is reissued at once counts too.
+- A `HEAD` that failed on every attempt and gave up writes a `Failed` / `RequestDeadlineExceeded` row. `attempts` is the number of attempts made, `error_code` and `error` are set, and the part write then fails with that error. A lost fence or a stopped query writes no row.
+- A blob whose upload is retried can have several rows.
 
 ```sql
-SELECT event_time_microseconds, query_id, event_type, blob_hash, head_attempts, attempts
+SELECT event_time_microseconds, query_id, blob_hash, status, attempts, duration_microseconds, error
 FROM system.cas_log
-WHERE event_type IN ('BlobWrite', 'BlobReuse', 'BlobIntentObserve')
-  AND is_head_first_attempt_timed_out = 1
-  AND event_time BETWEEN {from:DateTime} AND {to:DateTime}
+WHERE event_type = 'BlobProbe' AND event_time BETWEEN {from:DateTime} AND {to:DateTime}
 ORDER BY event_time_microseconds
 ```
 
-The result is a list of candidates, not of lost blobs. A blob whose `HEAD` timed out and whose upload went through normally has the same row. Confirm a loss with a later `HEAD` or read of the blob.
+On a healthy store the table has no `BlobProbe` rows. When the upload continues, the next row of the same `(query_id, blob_hash)` is `BlobWrite` (the `HEAD` saw the body absent) or `BlobReuse` / `BlobIntentObserve`. An upload that ends after the `HEAD`, for example on a size mismatch, writes none of them.
+
+## Missing blob bodies {#missing-blob-bodies}
+
+A read of a part file whose blob body the store reports as absent writes one `BlobRead` / `Failed` / `ObjectAbsent` row, and the reader still gets its original exception. `error` holds the store's message with the bucket and key. `query_id` is empty on background threads such as merges and part checks.
+
+- A mounted pool writes at most 16 rows in each fixed 60-second window, so up to 32 rows can fall within one minute when it straddles a window boundary. A remount starts a new budget. `CASBlobReadAbsent` counts every failed read; `CASBlobReadAbsentRowsSuppressed` counts the rows not written. One key that is retried can use the whole minute's budget; the counter still counts every read.
+- A body that the filesystem cache still serves is not a failed read.
+- Only S3-compatible stores are covered.
+- Not covered: reads inside a write transaction, `BACKUP` to S3 by server-side copy or by its raw-object fallback, manifest and GC reads (they have their own events), Azure, and a prefetch that failed and that nobody consumed (the server logs it at `Error` level).
+
+```sql
+SELECT event_time, disk_name, namespace, ref_name, files.name, blob_hash, object_key, error_code, query_id
+FROM system.cas_log WHERE event_type = 'BlobRead' AND reason = 'ObjectAbsent' ORDER BY event_time
+```
 
 ## Order and time of the condemn chain {#condemn-chain-order}
 
@@ -281,6 +299,9 @@ One sentence for each (`event_type`, `status`, `reason`) the server writes.
 | `BlobIntentDelete` | `Ok` | `BlobReferencedAgain` | GC deleted a deletion intent because the blob is referenced again. |
 | `BlobIntentDelete` | `Ok` |  | GC deleted a deletion intent whose body is gone. |
 | `BlobIntentObserve` | `Ok` |  | A part write found a body marked for deletion and will not reuse it. |
+| `BlobProbe` | `Failed` | `RequestDeadlineExceeded` | The `HEAD` of a blob failed on every attempt until its request window or lease budget ran out (a lost fence or a stopped query writes no row); the part write fails with the same error. |
+| `BlobProbe` | `Ok` | `AttemptRetried` | The `HEAD` of a blob needed more than one attempt; when the upload continues, the next row of the same blob in this query shows what it found. |
+| `BlobRead` | `Failed` | `ObjectAbsent` | The store answered that the body of a blob named by a part manifest is absent. One row per failed read; the reader's exception is unchanged. |
 | `BlobReuse` | `Ok` | `BlobReferencedByManifest` | A part write reused a blob that a published manifest already references, without a request. |
 | `BlobReuse` | `Ok` |  | A part write found the body present and uploaded nothing. |
 | `BlobSpare` | `Ok` |  | A condemned blob was referenced again and GC left it alone. |

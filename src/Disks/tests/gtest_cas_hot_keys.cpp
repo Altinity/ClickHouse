@@ -32,6 +32,9 @@ namespace ProfileEvents
 {
     extern const Event CASHotKeyQueueWaitMicroseconds;
     extern const Event CASRequestGaveUp;
+    extern const Event CASHotKeyCacheStarts;
+    extern const Event CASHotKeyReadStarts;
+    extern const Event CASHotKeyCacheVerdictsReread;
 }
 
 namespace DB::ErrorCodes
@@ -492,6 +495,8 @@ TEST(CASHotKeys, TheNextHoldStartsFromTheLandedObjectWithoutARead)
     CasHotKeys hot_keys(16ULL << 20);
     CasRequests requests(backend, Fence::open(), clock.nowFn(), clock.sleepFn(), &hot_keys, DB::Cas::kDefaultRequestWindowMs);
     auto op = requests.admit();
+    const uint64_t cache_starts_before = ProfileEvents::global_counters[ProfileEvents::CASHotKeyCacheStarts];
+    const uint64_t read_starts_before = ProfileEvents::global_counters[ProfileEvents::CASHotKeyReadStarts];
 
     ASSERT_TRUE(std::holds_alternative<Committed>(hot_keys.submit("k", op, Retry::standard(), appendTicket(1))));
     EXPECT_EQ(backend->getCount("k"), 1u);
@@ -501,6 +506,8 @@ TEST(CASHotKeys, TheNextHoldStartsFromTheLandedObjectWithoutARead)
     /// Under `once` the one attempt is on fresh state: a read, no cached start.
     ASSERT_TRUE(std::holds_alternative<Committed>(hot_keys.submit("k", op, Retry::once(), appendTicket(3))));
     EXPECT_EQ(backend->getCount("k"), 2u);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASHotKeyCacheStarts] - cache_starts_before, 1u);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASHotKeyReadStarts] - read_starts_before, 2u);
     /// `expectBytes` issues its own read, so it comes after every count assertion, not between them.
     DB::Cas::tests::expectBytes(*backend, "k", "1,2,3");
 }
@@ -762,9 +769,11 @@ TEST(CASHotKeys, ADeclineOnAHintIsRerenderedOnARead)
     const auto current = external.read("k", Retry::standard());
     (void)orThrow(external.replace("k", "0", current->etag, Retry::standard()), "external");
     const uint64_t gets_before = backend->getCount("k");
+    const uint64_t rereads_before = ProfileEvents::global_counters[ProfileEvents::CASHotKeyCacheVerdictsReread];
     WriteResult result = hot_keys.submit("k", op, Retry::standard(), idempotent);
     ASSERT_TRUE(std::holds_alternative<Committed>(result));
     EXPECT_EQ(backend->getCount("k") - gets_before, 1u);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASHotKeyCacheVerdictsReread] - rereads_before, 1u);
     DB::Cas::tests::expectBytes(*backend, "k", "1");
     /// On an absent key the decline names absence.
     WriteResult absent = hot_keys.submit("missing", op, Retry::standard(),
