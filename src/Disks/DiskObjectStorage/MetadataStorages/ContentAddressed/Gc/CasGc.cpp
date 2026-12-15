@@ -6056,7 +6056,7 @@ bool Gc::rowDecisionDue(const GcState & state, uint64_t current_round)
     return false;
 }
 
-RefScanSummary Gc::enumerateRefPrefix(GcPhaseTimer * progress)
+RefScanSummary Gc::enumerateRefPrefix(GcPhaseTimer * progress, const std::function<void()> & throw_if_stopped)
 {
     /// One full enumeration of `cas/ns/stream/`: the raw keys, plus a lenient per-life index of the
     /// Log-kind ids among them. Lenient is deliberate — a malformed key is kept in `keys` and left
@@ -6096,7 +6096,7 @@ RefScanSummary Gc::enumerateRefPrefix(GcPhaseTimer * progress)
             }
         }
         return true;
-    }, Retry::standard(), kListPageLimit, on_page_fetched);
+    }, Retry::standard(), kListPageLimit, on_page_fetched, throw_if_stopped);
     publish_walked(pages_fetched);
     return scan;
 }

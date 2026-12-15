@@ -388,9 +388,11 @@ public:
     /// Walks every key under `prefix` exactly once. The policy governs EACH PAGE, not the walk: a walk
     /// is an unbounded number of requests, and a silently truncated enumeration is the error a
     /// coverage record exists to prevent. `on_page_fetched` fires once per page DELIVERED; a page that
-    /// took several reissues still fires once.
+    /// took several reissues still fires once. `before_next_page` runs before each request after the first; it
+    /// throws to end the walk, which a growing prefix would otherwise keep going.
     void forEachListedKey(const String & prefix, const ListedKeyFn & fn, const Retry & per_page,
-                          size_t page_limit = kCasListPageKeys, const std::function<void()> & on_page_fetched = {});
+                          size_t page_limit = kCasListPageKeys, const std::function<void()> & on_page_fetched = {},
+                          const std::function<void()> & before_next_page = {});
     Removal remove(const String & key, const Etag & seen, const Retry & policy);
     /// `head` then `remove` of what it saw, repeating on `Mismatch`. `Gone` when the key is already
     /// absent; never returns `Mismatch` -- under `once`, where there is no reissue to resolve one, a

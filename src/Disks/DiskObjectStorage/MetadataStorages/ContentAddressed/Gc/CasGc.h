@@ -1412,8 +1412,9 @@ private:
     /// the fold does the strict validation and the round-abort. This never throws on a malformed key,
     /// including the one shape `parseRefObjectKey` refuses by name -- see
     /// `parseRefObjectKeyForEnumeration`.
-    /// `progress`, when set, shows the pages listed so far.
-    RefScanSummary enumerateRefPrefix(GcPhaseTimer * progress = nullptr);
+    /// `progress`, when set, shows the pages listed so far. `throw_if_stopped` runs before each page after the first;
+    /// it throws to end the enumeration.
+    RefScanSummary enumerateRefPrefix(GcPhaseTimer * progress = nullptr, const std::function<void()> & throw_if_stopped = {});
 
     /// The round's ONE hint enumeration (`enumerateRefPrefix`), followed by its one fresh catalog cut
     /// and the validated adopted-parent rows. Its `RoundInput` can only be moved into the authoritative
