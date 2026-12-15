@@ -636,6 +636,7 @@ TEST(S3ExpectedAnswers, DeclaredConditionalDeleteAnswered412IsNotARequestError)
 
         EXPECT_EQ(result.outcome, DB::ConditionalRemoveOutcome::TokenMismatch);
         expectRequestErrorDeltas(before, after, for_disk_s3, /*read=*/0, /*write=*/0);
+        EXPECT_EQ(after.s3_error - before.s3_error, 0u);
         EXPECT_FALSE(DB::ExpectPreconditionFailedResponseScope::isPreconditionFailedExpected());
         EXPECT_TRUE(server.scriptConsumedExactly());
         EXPECT_EQ(server.methods(), std::vector<std::string>{"DELETE"});
@@ -859,6 +860,82 @@ TEST(S3ExpectedAnswers, DeclaredIfMatchNoSuchKeyIsSilent)
     expectS3ErrorThrown(result);
     EXPECT_TRUE(server.scriptConsumedExactly());
     EXPECT_EQ(server.methods(), single_put);
+}
+
+/// The token-conditional delete returns a 404 `NoSuchKey` as the `NotFound` outcome, so it declares that answer too.
+TEST(S3ExpectedAnswers, DeclaredConditionalDeleteAnswered404NoSuchKeyIsNotARequestError)
+{
+    (void)getContext();
+    for (bool for_disk_s3 : {false, true})
+    {
+        SCOPED_TRACE(for_disk_s3 ? "disk client" : "plain client");
+        ScriptedS3Server server({no_such_key});
+        DB::S3::URI uri;
+        uri.bucket = bucket;
+        auto object_storage = std::make_shared<DB::S3ObjectStorage>(
+            makeExpectedAnswersUniqueClient(server.getUrl(), for_disk_s3, /*sdk_retries=*/0),
+            std::make_unique<DB::S3Settings>(),
+            uri,
+            DB::S3Capabilities{},
+            DB::ObjectStorageKeyGeneratorPtr{},
+            "expected-answers-disk");
+
+        const auto before = snapshotS3ErrorCounters();
+        const auto result = object_storage->removeObjectIfTokenMatches(DB::StoredObject(key), "\"etag\"");
+        const auto after = snapshotS3ErrorCounters();
+
+        EXPECT_EQ(result.outcome, DB::ConditionalRemoveOutcome::NotFound);
+        expectRequestErrorDeltas(before, after, for_disk_s3, /*read=*/0, /*write=*/0);
+        EXPECT_EQ(after.s3_error - before.s3_error, 0u);
+        EXPECT_FALSE(DB::Expect404ResponseScope::is404Expected());
+        EXPECT_TRUE(server.scriptConsumedExactly());
+        EXPECT_EQ(server.methods(), std::vector<std::string>{"DELETE"});
+    }
+}
+
+/// Control: a 404 `NoSuchBucket` is not the `NotFound` outcome, so the delete throws and `S3_ERROR` counts it.
+/// The 404 scope declares every 404 at the request layer, so the write request counters stay at zero.
+TEST(S3ExpectedAnswers, ConditionalDeleteAnswered404NoSuchBucketThrowsAndCountsInS3Error)
+{
+    (void)getContext();
+    const ScriptedAnswer no_such_bucket{
+        404,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>NoSuchBucket</Code>"
+        "<Message>The specified bucket does not exist.</Message></Error>",
+        {}};
+    for (bool for_disk_s3 : {false, true})
+    {
+        SCOPED_TRACE(for_disk_s3 ? "disk client" : "plain client");
+        ScriptedS3Server server({no_such_bucket});
+        DB::S3::URI uri;
+        uri.bucket = bucket;
+        auto object_storage = std::make_shared<DB::S3ObjectStorage>(
+            makeExpectedAnswersUniqueClient(server.getUrl(), for_disk_s3, /*sdk_retries=*/0),
+            std::make_unique<DB::S3Settings>(),
+            uri,
+            DB::S3Capabilities{},
+            DB::ObjectStorageKeyGeneratorPtr{},
+            "expected-answers-disk");
+
+        const auto before = snapshotS3ErrorCounters();
+        std::optional<Aws::S3::S3Errors> thrown_type;
+        try
+        {
+            object_storage->removeObjectIfTokenMatches(DB::StoredObject(key), "\"etag\"");
+        }
+        catch (const DB::S3Exception & e)
+        {
+            thrown_type = e.getS3ErrorCode();
+        }
+        const auto after = snapshotS3ErrorCounters();
+
+        ASSERT_TRUE(thrown_type.has_value()) << "the delete did not throw an S3Exception";
+        EXPECT_EQ(*thrown_type, Aws::S3::S3Errors::NO_SUCH_BUCKET);
+        expectRequestErrorDeltas(before, after, for_disk_s3, /*read=*/0, /*write=*/0);
+        EXPECT_EQ(after.s3_error - before.s3_error, 1u);
+        EXPECT_TRUE(server.scriptConsumedExactly());
+        EXPECT_EQ(server.methods(), std::vector<std::string>{"DELETE"});
+    }
 }
 
 /// The Iceberg and backup shape: a condition without the declaration counts at both layers.
