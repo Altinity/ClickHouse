@@ -140,15 +140,19 @@ inline bool isPreconditionFailedError(const Aws::Client::AWSError<ErrorType> & e
         || error.GetMessage().find("PreconditionFailed") != std::string::npos;
 }
 
-/// True when `error` is the store saying a write condition did not hold: a 412 named `PreconditionFailed`
-/// (by `<Code>` or in the message), or a 404 `NoSuchKey` to an `If-Match` write.
+/// True when `error` is the store saying a write condition did not hold: a 412 whose `<Code>` is `PreconditionFailed`
+/// (the message is consulted only when the SDK parsed no `<Code>`), or a 404 `NoSuchKey` to an `If-Match` write.
 /// Stricter than `isPreconditionFailedError`: a match here keeps the error out of `system.errors`, so the status
 /// must agree with the name; text alone in a 403 or 503 must not hide it.
 inline bool isWriteConditionFailedAnswer(const Aws::S3::S3Error & error, bool is_if_match_write)
 {
     const auto status = error.GetResponseCode();
     if (status == Aws::Http::HttpResponseCode::PRECONDITION_FAILED)
-        return error.GetExceptionName() == "PreconditionFailed" || error.GetMessage().find("PreconditionFailed") != std::string::npos;
+    {
+        if (!error.GetExceptionName().empty())
+            return error.GetExceptionName() == "PreconditionFailed";
+        return error.GetMessage().find("PreconditionFailed") != std::string::npos;
+    }
     if (status == Aws::Http::HttpResponseCode::NOT_FOUND)
         return is_if_match_write && error.GetErrorType() == Aws::S3::S3Errors::NO_SUCH_KEY;
     return false;

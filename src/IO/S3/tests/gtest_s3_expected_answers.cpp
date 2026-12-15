@@ -1186,6 +1186,13 @@ const ScriptedAnswer invalid_part_mentioning_precondition{
     "<Message>Part of upload PreconditionFailed/1 could not be found.</Message></Error>",
     {}};
 
+/// A 412 whose `<Code>` contradicts the token in its message: the parsed code decides.
+const ScriptedAnswer precondition_failed_coded_no_such_key{
+    412,
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>NoSuchKey</Code>"
+    "<Message>The key PreconditionFailed/object does not exist.</Message></Error>",
+    {}};
+
 const ScriptedAnswer no_such_key_mentioning_precondition{
     404,
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>NoSuchKey</Code>"
@@ -1227,6 +1234,21 @@ TEST(S3ExpectedAnswers, DeclaredIfNoneMatchNoSuchKeyMentioningPreconditionCounts
     const auto result = writeThroughBuffer(
         server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true), .write_retries = 1});
     EXPECT_EQ(result.request_write, 1u);
+    EXPECT_EQ(result.buffer_write, 1u);
+    EXPECT_EQ(result.s3_error, 1u);
+    expectS3ErrorThrown(result);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), single_put);
+}
+
+/// The request layer skips a declared 412 by status, method and header alone; the operation layers need the parsed
+/// `<Code>` to say `PreconditionFailed`, and a token in the message does not override a different code.
+TEST(S3ExpectedAnswers, Declared412WithAContradictoryCodeCountsAtTheOperationLayer)
+{
+    ScriptedS3Server server({precondition_failed_coded_no_such_key});
+    const auto result = writeThroughBuffer(
+        server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true), .write_retries = 1});
+    EXPECT_EQ(result.request_write, 0u);
     EXPECT_EQ(result.buffer_write, 1u);
     EXPECT_EQ(result.s3_error, 1u);
     expectS3ErrorThrown(result);
