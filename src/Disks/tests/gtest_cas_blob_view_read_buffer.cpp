@@ -17,6 +17,7 @@
 #include <Common/Exception.h>
 #include <Common/MemoryTracker.h>
 #include <Common/ProfileEvents.h>
+#include <Common/ThreadStatus.h>
 
 #include <cstring>
 #include <functional>
@@ -577,6 +578,7 @@ OverLimitProbe allocateOverTheGlobalLimit()
 /// The sink runs inside the report, so an allocation made by the sink sees the limit the report would.
 TEST(CASBlobViewReadBuffer, MemoryLimitDoesNotReachTheReportPath)
 {
+    ThreadStatus thread_status;
     std::optional<OverLimitProbe> probe;
     Fixture f(CasEventSink([&](CasEvent) { probe = allocateOverTheGlobalLimit(); }));
     auto buf = f.makeBuffer();
