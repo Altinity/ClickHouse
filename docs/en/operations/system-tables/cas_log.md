@@ -36,9 +36,9 @@ guarantee: rows kept by a log that never starts, and rows lost to a full queue o
 - `event_date` ([Date](/sql-reference/data-types/date)) — Event date.
 - `event_time` ([DateTime](/sql-reference/data-types/datetime)) — Event time.
 - `event_time_microseconds` ([DateTime64(6)](/sql-reference/data-types/datetime64)) — Event time with microseconds precision.
-- `query_id` ([String](/sql-reference/data-types/string)) — Query of the thread that emitted the row, for correlation with [`system.query_log`](/operations/system-tables/query_log); empty on a background thread such as GC or the lease renewer. A row of work done on another thread can carry a different or no query id; use `build_id` and `gc_round_attempt_id`.
-- `thread_id` ([UInt64](/sql-reference/data-types/int-uint)) — OS thread that made the row.
-- `thread_name` ([String](/sql-reference/data-types/string)) — Name of the thread that made the row.
+- `query_id` ([String](/sql-reference/data-types/string)) — Query of the thread that emitted the row, for correlation with [`system.query_log`](/operations/system-tables/query_log); empty on a background thread such as GC or the lease renewer. A row of work done on another thread, and a row another thread delivered, can carry a different or no query id; use `build_id` and `gc_round_attempt_id`.
+- `thread_id` ([UInt64](/sql-reference/data-types/int-uint)) — OS thread that delivered the row. When several threads emit at once, one of them delivers the rows of the others.
+- `thread_name` ([String](/sql-reference/data-types/string)) — Name of the thread that delivered the row; see `thread_id`.
 - `event_type` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — What happened; see [event types](#event-types).
 - `status` ([Enum8](/sql-reference/data-types/enum)) — `Ok`, `Skipped`, `Conflict`, `Deferred` or `Failed`; see [statuses](#statuses).
 - `reason` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — The condition that gave the event its status; empty when there is none beyond the event itself. See [reasons](#reasons).
@@ -270,7 +270,7 @@ One sentence for each (`event_type`, `status`, `reason`) the server writes.
 | `GCStateRebuild` | `Conflict` | `GcLeaseHeld` | The GC state was not rebuilt because another GC leader holds the lease. |
 | `GCStateRebuild` | `Conflict` |  | The GC state was not rebuilt because another writer changed it during the rebuild. |
 | `GCStateRebuild` | `Failed` | `GcStateInvalid` | The GC state rebuild stopped with an error; the GC state it found cannot be decoded. |
-| `GCStateRebuild` | `Failed` |  | The GC state rebuild stopped with an error or a refusal; nothing was installed. |
+| `GCStateRebuild` | `Failed` |  | The GC state rebuild stopped with an error or a refusal; no installed state was confirmed. After an `unresolved` error, read [`system.cas_gc`](/operations/system-tables/cas_gc) to see what is installed. |
 | `GCStateRebuild` | `Ok` |  | The GC state was rebuilt from the refs. |
 | `GCStateRebuild` | `Skipped` | `GcStateHealthy` | The GC state was not rebuilt because it is healthy and `FORCE` was not given. |
 | `ManifestActivate` | `Ok` |  | GC accepted, in this attempt, a record that makes a part use the manifest. |

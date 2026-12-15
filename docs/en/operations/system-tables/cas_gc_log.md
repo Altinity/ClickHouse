@@ -49,7 +49,7 @@ and rows lost to a full queue or a failed flush, are not counted.
 - `gc_id` ([String](/sql-reference/data-types/string)) — Id of the GC scheduler that ran the round.
 - `gc_round_attempt_id` ([String](/sql-reference/data-types/string)) — Id of the round attempt. Every row of one attempt carries it, and so do its rows in [`system.cas_log`](/operations/system-tables/cas_log). It exists also for an attempt that never led and for one that never committed.
 - `gc_round_number` ([UInt64](/sql-reference/data-types/int-uint)) — The GC round the attempt works toward; `0` until the attempt holds the GC lease. Attempts that did not commit can share a number. A `TooFewChanges` round has the number of the round it would have committed.
-- `gc_generation` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — On a `RoundFinish` row, the generation the attempt wrote with the GC state; `NULL` when it wrote none. A `Failed` or `Cancelled` row can have it: the exception came after the commit.
+- `gc_generation` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — On a `RoundFinish` row, the generation the attempt wrote with the GC state; `NULL` when no state write was confirmed. After an unresolved write (the error says `unresolved`) the state may have changed: read [`system.cas_gc`](/operations/system-tables/cas_gc) or run another round. A `Failed` or `Cancelled` row can have it: the exception came after the commit.
 - `trigger` ([Enum8](/sql-reference/data-types/enum)) — `Scheduled` (background tick) or `Manual` (`SYSTEM CAS GC RUN`).
 - `blobs_condemned` ([UInt64](/sql-reference/data-types/int-uint)) — Blobs the attempt marked for deletion.
 - `blobs_scheduled_for_deletion` ([UInt64](/sql-reference/data-types/int-uint)) — Condemned blobs whose deletion intent the attempt confirmed. A later round deletes their bodies.
@@ -225,7 +225,7 @@ probes.
 - `ProfileEvents` of the failed phase row counts the requests the phase made up to the exception.
 - The counters of the `RoundFinish` row count the work the attempt did before the exception, also after the commit.
 - `blobs_scheduled_for_deletion`, `blobs_pending_delete` and the columns of what the fold found describe the GC state
-  the attempt wrote. That state is durable only when `gc_generation` is set.
+  the attempt wrote. That state is confirmed durable only when `gc_generation` is set.
 - A request that the fold read-ahead started can finish after its phase ended. It then counts in the `ProfileEvents`
   of a later phase. The `RoundFinish` row counts it.
 

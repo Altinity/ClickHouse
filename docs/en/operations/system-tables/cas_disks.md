@@ -12,7 +12,7 @@ doc_type: 'reference'
 The `system.cas_disks` table has one row per content-addressed (CAS) disk of the server, in every state: never
 mounted, failed to start, live, writes paused, identity lost, pool replaced, pool forgotten or shut down. A row is what this server
 knows about the disk in memory. Reading the table sends no request to the store and does not wait for a request
-that is running, so it answers during a store outage.
+that is running, so it answers during a store outage. It can wait while a configuration reload creates a new disk.
 A cache disk over a CAS disk has no row of its own: its pool shows under the CAS disk's name.
 
 In `system.disks` a CAS disk has no capacity of its own. `free_space`, `total_space` and `unreserved_space` read `18446744073709551615` (the largest `UInt64`), which means "unknown", not a size. Do not alert on free space of a CAS disk. Use the bucket's own size.
