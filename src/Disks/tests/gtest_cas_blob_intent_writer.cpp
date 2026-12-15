@@ -21,6 +21,7 @@
 #endif
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -53,6 +54,7 @@ public:
     WriterBackend() : EtagFaithfulPublicationBackend(FaultScript::None) {}
 
     std::atomic<bool> land_then_lose_first_publication{false};
+    std::function<void()> after_lost_publication_landed;
     std::atomic<IntentReadFault> intent_read_fault{IntentReadFault::None};
     std::optional<String> blob_head_value;
 
@@ -60,7 +62,11 @@ public:
     {
         EtagFaithfulPublicationBackend::publish(request, access);
         if (land_then_lose_first_publication.exchange(false))
+        {
+            if (after_lost_publication_landed)
+                after_lost_publication_landed();
             throw Poco::TimeoutException("the publication landed and its answer was lost");
+        }
     }
 
     std::optional<Raw> read(const String & key, TransportAccess & access) override
@@ -619,6 +625,32 @@ TEST(CASBlobWriteEvents, BlobIntentObserveCountsTheHeadAndTheLaterWriteTheOnePut
     const auto writes = events->typed(CasLogEventType::BlobWrite);
     ASSERT_EQ(writes.size(), 1u);
     expectRequestCounts(writes[0], 1, false, 1);
+}
+
+/// A publication was lost after it landed, and a deletion intent for it appeared before the next `HEAD`: the observe
+/// row already carries the lost publication.
+TEST(CASBlobWriteEvents, BlobIntentObserveCountsThePublicationsLostBeforeIt)
+{
+    auto backend = std::make_shared<WriterBackend>();
+    auto pool = openPool(backend);
+    const String payload = "events-counts-intent-after-lost-put-payload";
+    auto build = precommittedBuild(pool, payload);
+    backend->land_then_lose_first_publication = true;
+    backend->after_lost_publication_landed = [&]
+    {
+        plantIntent(*backend, intentKeyOfBody(*backend, pool->layout(), idOf(payload)));
+    };
+    auto events = captureEvents(pool);
+
+    static_cast<void>(upload(*build, idOf(payload), BlobSource::fromString(payload)));
+    pool->setEventSink(nullptr);
+
+    const auto observed = events->typed(CasLogEventType::BlobIntentObserve);
+    ASSERT_EQ(observed.size(), 1u);
+    expectRequestCounts(observed[0], 2, false, 1);
+    const auto writes = events->typed(CasLogEventType::BlobWrite);
+    ASSERT_EQ(writes.size(), 1u);
+    expectRequestCounts(writes[0], 2, false, 2);
 }
 
 #if USE_AWS_S3

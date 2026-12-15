@@ -359,7 +359,7 @@ public:
     /// The verdict point: is this operation still admitted? For the sites that guard a decision rather
     /// than a request.
     bool admitted() const { return gate(0) == Gate::Ok; }
-    /// Requests the latest read-class request (read, head, list, remove, publish) sent. Overwritten by the next
+    /// Requests the latest request that went through `readLoop` sent. Overwritten by the next
     /// one, so a caller reads it right after the request it means; stale if that request threw.
     uint32_t lastReadAttempts() const { return last_read_attempts; }
     /// Whether the first attempt of that request hit the first-attempt timeout and was reissued at once.

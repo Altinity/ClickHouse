@@ -4220,7 +4220,7 @@ TEST(CASRequestsAttempts, SingleAttemptRequestThatTimesOutReportsNoFuse)
 {
     HeadRig rig;
     rig.backend->failNextHeadWith("k", fuseTimeout());
-    EXPECT_ANY_THROW(static_cast<void>(rig.op.head("k", Retry::once())));
+    EXPECT_THROW(static_cast<void>(rig.op.head("k", Retry::once())), DB::S3Exception);
     EXPECT_EQ(rig.op.lastReadAttempts(), 1u);
     EXPECT_FALSE(rig.op.lastReadFuse());
 }
