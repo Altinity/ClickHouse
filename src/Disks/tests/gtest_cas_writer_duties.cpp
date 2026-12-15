@@ -434,6 +434,68 @@ TEST(CASWriterDuties, AbandonReportsAbsentPrecommitWhenPromoteWasNeverAttempted)
     DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { build->abandon(); });
 }
 
+/// A strict `abandon` that reported an absent precommit appended nothing, so a retry must report it again
+/// instead of settling the absence it already called corruption.
+TEST(CASWriterDuties, AbandonRetryAfterStrictAbsenceReportsItAgain)
+{
+    auto backend = std::make_shared<DB::Cas::InMemoryBackend>();
+    auto store = openFrozenSingleAttemptPool(backend);
+    const RootNamespace ns{"srv1/abandon_strict_absent_retry"};
+
+    ManifestId id;
+    auto build = stageEmptyManifest(store, ns, "r", id);
+    build->precommitAdd(ns, "r", id);
+    store->appendRefOps(ns, MutationScope::ref("r"),
+        [ref = String("r"), manifest = id.ref](const RefTableState &) -> std::vector<RefOp>
+        {
+            RefOp op;
+            op.kind = RefOpKind::OwnerTransition;
+            op.old_binding = RefOwnerBinding{RefOwnerKind::Precommit, ref, manifest};
+            return {op};
+        },
+        RootMutationOrigin::Writer, RootMutationKind::Abandon);
+    ASSERT_EQ(store->livePrecommitsForTest(ns).count({"r", id.ref}), 0u);
+
+    DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { build->abandon(); });
+    DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { build->abandon(); });
+}
+
+/// A precommit of a manifest that is already committed at the ref appends no binding, so the same build's
+/// `abandon` has nothing to remove and must not report the missing binding as corruption.
+void expectAbandonAfterIdempotentPrecommitIsANoOp(const bool with_sink)
+{
+    auto backend = std::make_shared<DB::Cas::InMemoryBackend>();
+    auto store = openFrozenSingleAttemptPool(backend);
+    const RootNamespace ns{"srv1/abandon_after_idempotent_precommit"};
+
+    ManifestId id;
+    auto first = stageEmptyManifest(store, ns, "r", id);
+    first->precommitAdd(ns, "r", id);
+    first->promote(ns, "r", first->buildId(), id);
+
+    if (with_sink)
+        store->setEventSink([](const CasEvent &) {});
+    auto second = store->beginPartWrite(PartWriteInfo{.intended_ref = ns.string() + "/r", .intended_namespace = ns});
+    second->precommitAdd(ns, "r", id);
+    EXPECT_NO_THROW(second->abandon());
+    store->setEventSink(nullptr);
+
+    EXPECT_EQ(second->precommitState(), PartWriteTxn::PrecommitState::Settled);
+    const auto committed = store->resolveRef(ns, "r");
+    ASSERT_TRUE(committed.has_value());
+    EXPECT_EQ(committed->manifest_id.ref, id.ref);
+}
+
+TEST(CASWriterDuties, AbandonAfterIdempotentPrecommitIsANoOpWithSink)
+{
+    expectAbandonAfterIdempotentPrecommitIsANoOp(true);
+}
+
+TEST(CASWriterDuties, AbandonAfterIdempotentPrecommitIsANoOpWithoutSink)
+{
+    expectAbandonAfterIdempotentPrecommitIsANoOp(false);
+}
+
 /// Removing `mutateRefsAfterWriterCleanup` from the `dropRef` delegate leaves the rejected build at
 /// `minActive` even though the ref removal succeeds. The observable floor proves the direct API
 /// serviced the inherited cleanup duty before performing its own mutation.

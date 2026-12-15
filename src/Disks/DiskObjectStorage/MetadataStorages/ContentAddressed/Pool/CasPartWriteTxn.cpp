@@ -848,6 +848,8 @@ void PartWriteTxn::precommitAdd(const RootNamespace & target_ns, const String & 
 
     /// Whether the builder's last invocation appended the binding; an already committed manifest appends nothing.
     const std::shared_ptr<bool> appended = makeAuditFlag(*store);
+    /// Unlike `appended`, set whether or not a sink is attached: `abandon` depends on it.
+    const auto already_committed = std::make_shared<bool>(false);
     RefTxnId txn_id;
     try
     {
@@ -856,11 +858,12 @@ void PartWriteTxn::precommitAdd(const RootNamespace & target_ns, const String & 
             /// and manifest id) rather than `[&]`: defense-in-depth so a closure that ever outlives this
             /// stack frame (e.g. if the append lane stranded its item) never dereferences a dead stack. The
             /// ref-lane leadership guard is the real fix; this makes the closure self-contained regardless.
-            [pool = store, target_ns, final_ref_name, id, id_staged_by_this_txn, txn_build_id = build_id, appended](
+            [pool = store, target_ns, final_ref_name, id, id_staged_by_this_txn, txn_build_id = build_id, appended, already_committed](
                 const RefTableState & state) -> std::vector<RefOp>
             {
                 if (appended)
                     *appended = false;
+                *already_committed = false;
                 /// Idempotent re-add: the target ref is ALREADY committed to this EXACT manifest_ref (a
                 /// legitimate re-drive calling precommitAdd+promote again for content that is already
                 /// live -- see `promote`'s matching no-op guard). Nothing to append: re-adding a precommit
@@ -881,7 +884,10 @@ void PartWriteTxn::precommitAdd(const RootNamespace & target_ns, const String & 
                 /// re-ownership of a dropped identity this check exists to prevent.
                 if (const auto it = state.getCommitted().find(final_ref_name);
                     it != state.getCommitted().end() && it->second.manifest_ref == id.ref)
+                {
+                    *already_committed = true;
                     return {};
+                }
                 if (!id_staged_by_this_txn)
                     throw Exception(ErrorCodes::LOGICAL_ERROR,
                         "precommitAdd: manifest '{}' was not staged by this transaction (build {}) and is not the current "
@@ -921,6 +927,7 @@ void PartWriteTxn::precommitAdd(const RootNamespace & target_ns, const String & 
     /// The append returned: the precommit binding is durably this build's, so the duty settles from
     /// `Uncertain` to `Durable` and `ensureBlobPresent`'s materialization gate opens.
     precommit_state = PrecommitState::Durable;
+    precommit_binding_not_appended = *already_committed;
 
     if (!appended || !*appended)
         return;
@@ -1279,29 +1286,51 @@ void PartWriteTxn::abandon()
         /// either attempt the append may have landed and consumed the binding, so absence is expected.
         const bool tolerate_absent = precommit_state == PrecommitState::Uncertain
             || commit_state == CommitState::Uncertain
-            || precommit_removal_attempted;
+            || precommit_removal_attempted
+            || precommit_binding_not_appended;
+        const bool previous_removal_attempted = precommit_removal_attempted;
         precommit_removal_attempted = true;
         /// Whether the builder's last invocation appended the removal.
         const std::shared_ptr<bool> removed = makeAuditFlag(*store);
-        const RefTxnId txn_id = store->appendRefOps(precommit_target_ns, MutationScope::ref(precommit_final_ref),
-            /// By-value capture of the values the closure reads (ref name, manifest and the tolerance
-            /// flag) rather than `[&]`: defense-in-depth so the closure is self-contained if it ever
-            /// outlives this stack.
-            [ref_name = precommit_final_ref, manifest = precommit_manifest, tolerate_absent, removed]
-            (const RefTableState & state) -> std::vector<RefOp>
-            {
-                if (removed)
-                    *removed = false;
-                if (tolerate_absent && !state.getPrecommits().contains({ref_name, manifest}))
-                    return {};
-                RefOp op;
-                op.kind = RefOpKind::OwnerTransition;
-                op.old_binding = RefOwnerBinding{RefOwnerKind::Precommit, ref_name, manifest};
-                if (removed)
-                    *removed = true;
-                return {op};
-            },
-            RootMutationOrigin::Writer, RootMutationKind::Abandon);
+        /// Whether the last invocation found the binding absent where absence is an anomaly. Such a removal
+        /// is rejected before any request, so it must not make a retry tolerant.
+        const auto strict_absent = std::make_shared<bool>(false);
+        RefTxnId txn_id;
+        try
+        {
+            txn_id = store->appendRefOps(precommit_target_ns, MutationScope::ref(precommit_final_ref),
+                /// By-value capture of the values the closure reads (ref name, manifest and the tolerance
+                /// flag) rather than `[&]`: defense-in-depth so the closure is self-contained if it ever
+                /// outlives this stack.
+                [ref_name = precommit_final_ref, manifest = precommit_manifest, tolerate_absent, removed, strict_absent]
+                (const RefTableState & state) -> std::vector<RefOp>
+                {
+                    if (removed)
+                        *removed = false;
+                    const bool absent = !state.getPrecommits().contains({ref_name, manifest});
+                    *strict_absent = absent && !tolerate_absent;
+                    if (tolerate_absent && absent)
+                        return {};
+                    RefOp op;
+                    op.kind = RefOpKind::OwnerTransition;
+                    op.old_binding = RefOwnerBinding{RefOwnerKind::Precommit, ref_name, manifest};
+                    if (removed)
+                        *removed = true;
+                    return {op};
+                },
+                RootMutationOrigin::Writer, RootMutationKind::Abandon);
+        }
+        catch (const RefAdmissionRefusedException &)
+        {
+            precommit_removal_attempted = previous_removal_attempted;
+            throw;
+        }
+        catch (...)
+        {
+            if (*strict_absent)
+                precommit_removal_attempted = previous_removal_attempted;
+            throw;
+        }
         precommit_state = PrecommitState::Settled;
 
         try
