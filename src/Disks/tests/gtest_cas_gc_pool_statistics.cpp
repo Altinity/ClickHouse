@@ -2521,6 +2521,7 @@ TEST(CASGCRebuild, RebuildAfterALostStateLogsNoDrift)
     churnOwners(s);
     foldRound(gc);
     CasFoldSeal seal = adoptedSeal(s);
+    ASSERT_TRUE(seal.payload_sums.blob_references);
     *seal.payload_sums.blob_references += 5;
     const AdoptedFold adopted = adoptedOf(*s.backend, s.layout());
     putRaw(*s.backend, s.layout().foldSealKey(adopted.generation, adopted.attempt), encodeFoldSeal(seal));
@@ -3029,6 +3030,7 @@ TEST(CASGCRebuild, TamperedManifestFigureIsReportedAndRepairedAfterChurn)
     Churn h(4, 5);
     scriptedHistory(h);
     CasFoldSeal seal = adoptedSeal(h.s);
+    ASSERT_TRUE(seal.payload_sums.inline_payload_bytes);
     const uint64_t true_bytes = *seal.payload_sums.inline_payload_bytes;
     *seal.payload_sums.inline_payload_bytes += 3;
     const AdoptedFold adopted = adoptedOf(*h.s.backend, h.s.layout());
