@@ -60,8 +60,9 @@ check_fsck()
     local output_name=$2
 
     ${CLICKHOUSE_CLIENT} --query "SYSTEM CAS FSCK '${disk_name}'" --format TSVWithNames \
-        | awk -F'\t' -v name="${output_name}" 'NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
-            { print name "_fsck_unreachable", $col["blobs_unreferenced"]; print name "_fsck_dangling", $col["blobs_missing"] + $col["manifests_missing_or_mismatched"] }'
+        | awk -F'\t' -v name="${output_name}" 'function total(a, b) { return ($col[a] == "\\N" || $col[b] == "\\N") ? "NULL" : $col[a] + $col[b] }
+                                               NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
+            { print name "_fsck_unreachable", $col["blobs_unreferenced"]; print name "_fsck_dangling", total("blobs_missing", "manifests_missing_or_mismatched") }'
 }
 
 check_table()
