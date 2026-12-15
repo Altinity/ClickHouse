@@ -20,6 +20,12 @@ CAS_REQUEST_SUMS = {
     "blob_put": ("blob", ("put", "compare_and_swap")),
     "intent_get": ("intent", ("get",)),
     "list_any": (None, ("list",)),
+    "ref_put": ("ref", ("put",)),
+    "ref_cas": ("ref", ("compare_and_swap",)),
+    "ref_get": ("ref", ("get",)),
+    "manifest_put": ("manifest", ("put",)),
+    "manifest_get": ("manifest", ("get",)),
+    "other_get": ("other", ("get",)),
 }
 
 
@@ -299,6 +305,44 @@ def test_attach_lists_do_not_grow_with_parts():
     assert lists[10] > 0, lists
     assert lists[60] - lists[10] <= 2, lists
     assert lists == {10: 5, 60: 5}, lists
+
+
+def test_ref_and_manifest_requests_per_insert_and_merge():
+    """The ref, manifest and catalog requests of one `INSERT` and of one merge.
+
+    Both write one manifest and three ref-log creates (precommit, publish under the temporary name, move) and read
+    nothing from the ref store and the catalog. An extra read, a checkpoint overwrite or a second manifest create
+    changes a count. The node is the only client, no background GC round runs, and both statements are synchronous.
+    """
+    node = cluster.instances["node"]
+    node.query("DROP TABLE IF EXISTS t_ref_req SYNC")
+    node.query(
+        "CREATE TABLE t_ref_req (a UInt64) ENGINE = MergeTree ORDER BY a "
+        "SETTINGS storage_policy = 'cas_s3_requests', max_bytes_to_merge_at_max_space_in_pool = 1"
+    )
+    # The first insert creates the namespace; the measured ones do not.
+    node.query("INSERT INTO t_ref_req SELECT number FROM numbers(10)")
+
+    def statement_requests(statement):
+        before = cas_publication_events(node)
+        node.query(statement)
+        delta = event_delta(before, cas_publication_events(node))
+        return {name: delta[name] for name in ("ref_put", "ref_cas", "ref_get", "other_get", "manifest_put", "manifest_get")}
+
+    insert = statement_requests("INSERT INTO t_ref_req SELECT number FROM numbers(10)")
+    assert insert == {
+        "ref_put": 3, "ref_cas": 0, "ref_get": 0, "other_get": 0, "manifest_put": 1, "manifest_get": 0,
+    }, insert
+    assert int(node.query("SELECT count() FROM system.parts WHERE table = 't_ref_req' AND active")) == 2
+
+    merge = statement_requests("OPTIMIZE TABLE t_ref_req FINAL")
+    assert int(node.query("SELECT count() FROM system.parts WHERE table = 't_ref_req' AND active")) == 1
+    # One `GET` per source part: the writer does not fill the manifest decode cache, so the merge reads both.
+    assert merge == {
+        "ref_put": 3, "ref_cas": 0, "ref_get": 0, "other_get": 0, "manifest_put": 1, "manifest_get": 2,
+    }, merge
+
+    node.query("DROP TABLE t_ref_req SYNC")
 
 
 def test_cas_s3_packed_parts():
