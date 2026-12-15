@@ -4,6 +4,7 @@
 #include <Common/ErrorCodes.h>
 #include <Disks/tests/cas_format_test_battery.h>
 #include <Disks/tests/cas_test_helpers.h>
+#include <fmt/format.h>
 #include <limits>
 
 using namespace DB::Cas;
@@ -109,6 +110,27 @@ TEST(CASFoldSealCodec, MalformedSumValueIsUnknown)
     EXPECT_FALSE(decoded.payload_sums.manifests_owned);
     EXPECT_FALSE(decoded.payload_sums.blob_references);
     EXPECT_EQ(decoded.payload_sums.blobs_referenced, std::optional<uint64_t>(7));
+}
+
+TEST(CASFoldSealCodec, OutOfRangeSumValueIsUnknown)
+{
+    for (const char * value : {"18446744073709551616", "123456789012345678901", "-1"})
+    {
+        const CasFoldSeal decoded = decodeFoldSeal(sealWithMeta(
+            fmt::format("{{\"generation\":\"5\",\"parent_generation\":\"4\",\"inline_files\":\"{}\","
+                        "\"blobs_referenced\":\"7\"}}", value)));
+        EXPECT_FALSE(decoded.payload_sums.inline_files) << value;
+        EXPECT_EQ(decoded.payload_sums.blobs_referenced, std::optional<uint64_t>(7)) << value;
+    }
+}
+
+TEST(CASFoldSealCodec, DuplicateSumKeyIsCorrupted)
+{
+    tests::expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&]
+    {
+        decodeFoldSeal(sealWithMeta(
+            "{\"generation\":\"5\",\"parent_generation\":\"4\",\"inline_files\":\"1\",\"inline_files\":\"2\"}"));
+    });
 }
 
 TEST(CASFoldSealCodec, NonStringSumValueIsUnknown)
