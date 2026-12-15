@@ -6,15 +6,20 @@ cluster = ClickHouseCluster(__file__)
 
 STORAGE_POLICY = "cas_s3"
 NUM_ROWS = 1000
-CAS_PUBLICATION_EVENTS = (
-    "CASBlobBodyPutAvoided",
-    "CASBlobHead",
-    "CASBlobHeadMiss",
-    "CASBlobPut",
-    "CASBlobUploadFanoutTasks",
-    "CASBlobIntentGet",
-    "CASBlobIntentPut",
-)
+CAS_PUBLICATION_EVENTS = ("CASBlobsReused",)
+# Cells of `cas_requests_total` in `system.dimensional_metrics`, by (object, request, outcome).
+CAS_REQUEST_CELLS = {
+    "blob_head_ok": ("blob", "head", "ok"),
+    "blob_head_miss": ("blob", "head", "miss"),
+    "intent_put_ok": ("intent", "put", "ok"),
+    "intent_put_exists": ("intent", "put", "exists"),
+}
+# Sums of `cas_requests_total` cells over every outcome, by (object, requests).
+CAS_REQUEST_SUMS = {
+    "blob_head": ("blob", ("head",)),
+    "blob_put": ("blob", ("put", "compare_and_swap")),
+    "intent_get": ("intent", ("get",)),
+}
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -34,7 +39,7 @@ def start_cluster():
 
 
 def cas_publication_events(node):
-    """Return process-wide CAS publication counters for an isolated before/after budget."""
+    """Return process-wide CAS publication counters and request cells for an isolated before/after budget."""
     rows = node.query(
         "SELECT event, value FROM system.events WHERE event IN ({}) FORMAT TSV".format(
             ", ".join("'{}'".format(event) for event in CAS_PUBLICATION_EVENTS)
@@ -44,11 +49,27 @@ def cas_publication_events(node):
     for row in rows.splitlines():
         event, value = row.split("\t")
         values[event] = int(value)
+    cells = node.query(
+        "SELECT labels['object'], labels['request'], labels['outcome'], value "
+        "FROM system.dimensional_metrics WHERE metric = 'cas_requests_total' FORMAT TSV"
+    )
+    by_labels = {}
+    for row in cells.splitlines():
+        cas_object, request, outcome, value = row.split("\t")
+        by_labels[(cas_object, request, outcome)] = int(float(value))
+    for name, labels in CAS_REQUEST_CELLS.items():
+        values[name] = by_labels.get(labels, 0)
+    for name, (cas_object, requests) in CAS_REQUEST_SUMS.items():
+        values[name] = sum(
+            value
+            for (row_object, request, _), value in by_labels.items()
+            if row_object == cas_object and request in requests
+        )
     return values
 
 
 def event_delta(before, after):
-    return {event: after[event] - before[event] for event in CAS_PUBLICATION_EVENTS}
+    return {name: after[name] - before[name] for name in after}
 
 
 def test_disk_accepts_backend_settings_that_used_to_be_rejected():
@@ -100,17 +121,17 @@ def test_cas_s3():
         )
     )
     fresh = event_delta(before_fresh, cas_publication_events(node))
-    assert fresh["CASBlobUploadFanoutTasks"] > 0, fresh
+    assert fresh["blob_head"] > 0, fresh
     assert (
-        fresh["CASBlobHead"] + fresh["CASBlobHeadMiss"]
-        == fresh["CASBlobUploadFanoutTasks"]
+        fresh["blob_head_ok"] + fresh["blob_head_miss"]
+        == fresh["blob_head"]
     ), fresh
-    assert fresh["CASBlobHeadMiss"] == fresh["CASBlobUploadFanoutTasks"], fresh
-    assert fresh["CASBlobBodyPutAvoided"] == 0, fresh
+    assert fresh["blob_head_miss"] == fresh["blob_head"], fresh
+    assert fresh["CASBlobsReused"] == 0, fresh
     # A fresh blob costs one `HEAD` and one `PUT`, and no intent request.
-    assert fresh["CASBlobPut"] == fresh["CASBlobUploadFanoutTasks"], fresh
-    assert fresh["CASBlobIntentGet"] == 0, fresh
-    assert fresh["CASBlobIntentPut"] == 0, fresh
+    assert fresh["blob_put"] == fresh["blob_head"], fresh
+    assert fresh["intent_get"] == 0, fresh
+    assert fresh["intent_put_ok"] + fresh["intent_put_exists"] == 0, fresh
 
     expected_sum = (NUM_ROWS - 1) * NUM_ROWS // 2
     assert int(node.query("SELECT count() FROM cas_test")) == NUM_ROWS
@@ -125,18 +146,18 @@ def test_cas_s3():
         )
     )
     duplicate = event_delta(before_duplicate, cas_publication_events(node))
-    assert duplicate["CASBlobUploadFanoutTasks"] > 0, duplicate
+    assert duplicate["blob_head"] > 0, duplicate
     assert (
-        duplicate["CASBlobHead"] + duplicate["CASBlobHeadMiss"]
-        == duplicate["CASBlobUploadFanoutTasks"]
+        duplicate["blob_head_ok"] + duplicate["blob_head_miss"]
+        == duplicate["blob_head"]
     ), duplicate
-    assert duplicate["CASBlobHead"] == duplicate["CASBlobUploadFanoutTasks"], duplicate
-    assert duplicate["CASBlobHeadMiss"] == 0, duplicate
-    assert duplicate["CASBlobPut"] == 0, duplicate
-    assert duplicate["CASBlobBodyPutAvoided"] == duplicate["CASBlobHead"], duplicate
+    assert duplicate["blob_head_ok"] == duplicate["blob_head"], duplicate
+    assert duplicate["blob_head_miss"] == 0, duplicate
+    assert duplicate["blob_put"] == 0, duplicate
+    assert duplicate["CASBlobsReused"] == duplicate["blob_head_ok"], duplicate
     # A duplicate costs one `HEAD` and one intent `GET` that finds no intent.
-    assert duplicate["CASBlobIntentGet"] == duplicate["CASBlobHead"], duplicate
-    assert duplicate["CASBlobIntentPut"] == 0, duplicate
+    assert duplicate["intent_get"] == duplicate["blob_head_ok"], duplicate
+    assert duplicate["intent_put_ok"] + duplicate["intent_put_exists"] == 0, duplicate
     assert int(node.query("SELECT count() FROM cas_test")) == 2 * NUM_ROWS
     assert int(node.query("SELECT sum(id) FROM cas_test")) == 2 * expected_sum
 
@@ -159,6 +180,86 @@ def test_cas_s3():
         ).strip()
         == "0"
     )
+
+
+def gc_round(node, disk):
+    rows = node.query("SYSTEM CAS GC RUN '{}'".format(disk), parse="dict")
+    assert len(rows) == 1, rows
+    return rows[0]
+
+
+def test_blob_requests_per_insert():
+    """The blob requests of one `INSERT`, per blob, through the life of a body.
+
+    A writer publishes a new body with a `HEAD` (miss) and one `PUT`, and reuses an existing body after a
+    `HEAD` and a `GET` of its deletion intent: no intent means adopt, an intent means publish a fresh body.
+      1. new content:                    HEAD miss, PUT, no intent request
+      2. the same content again:         HEAD hit, intent GET (absent), no PUT
+      3. after DROP and the condemning round, the body is still there with its intent:
+                                         HEAD hit, intent GET (present), PUT
+      4. after DROP and the rounds that delete the body:
+                                         HEAD miss, PUT, no intent request
+    The node is the only client of the server, merges are stopped and no background GC round runs, so the
+    process-wide request cells change only with the statement under test.
+    """
+    node = cluster.instances["node"]
+    disk = "disk_cas_s3_requests"
+    insert = "SELECT number, number * 7, toString(number) FROM numbers({})".format(NUM_ROWS)
+    for table in ("t_requests_1", "t_requests_2", "t_requests_3"):
+        node.query("DROP TABLE IF EXISTS {} SYNC".format(table))
+        node.query(
+            "CREATE TABLE {} (a UInt64, b UInt64, c String) ENGINE = MergeTree ORDER BY a "
+            "SETTINGS storage_policy = 'cas_s3_requests', min_bytes_for_wide_part = 0".format(table)
+        )
+        node.query("SYSTEM STOP MERGES {}".format(table))
+
+    def insert_requests(table):
+        before = cas_publication_events(node)
+        node.query("INSERT INTO {} {}".format(table, insert))
+        delta = event_delta(before, cas_publication_events(node))
+        return {
+            name: delta[name]
+            for name in ("blob_head_miss", "blob_head_ok", "blob_head", "intent_get", "blob_put")
+        }
+
+    def expected(head_miss, head_ok, intent_get, put):
+        return {
+            "blob_head_miss": head_miss,
+            "blob_head_ok": head_ok,
+            "blob_head": head_miss + head_ok,
+            "intent_get": intent_get,
+            "blob_put": put,
+        }
+
+    fresh = insert_requests("t_requests_1")
+    blobs = fresh["blob_put"]
+    assert blobs > 1, fresh
+    assert fresh == expected(blobs, 0, 0, blobs)
+
+    duplicate = insert_requests("t_requests_1")
+    assert duplicate == expected(0, blobs, blobs, 0)
+
+    node.query("DROP TABLE t_requests_1 SYNC")
+    condemned = 0
+    for _ in range(40):
+        condemned = gc_round(node, disk)["blobs_condemned"]
+        if condemned > 0:
+            break
+    assert condemned == blobs
+    after_condemn = insert_requests("t_requests_2")
+    assert after_condemn == expected(0, blobs, blobs, blobs)
+
+    node.query("DROP TABLE t_requests_2 SYNC")
+    deleted = 0
+    for _ in range(40):
+        deleted += gc_round(node, disk)["blob_deletes_answered"]
+        if deleted >= blobs:
+            break
+    assert deleted >= blobs
+    after_delete = insert_requests("t_requests_3")
+    assert after_delete == expected(blobs, 0, 0, blobs)
+
+    node.query("DROP TABLE t_requests_3 SYNC")
 
 
 def test_cas_s3_packed_parts():

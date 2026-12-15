@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tags: no-fasttest, no-random-settings, no-random-merge-tree-settings
 # One manifest per part on a content-addressed disk: the part is published once under its
-# temporary name and renamed with one owner move. ref_drop is not counted: outdated parts are removed by
+# temporary name and renamed with one owner move. `RefDrop` is not counted: outdated parts are removed by
 # the cleanup thread on its own schedule. `min_bytes_for_full_part_storage = 0` pins off packed parts:
 # packed parts on a content-addressed disk are a known separate defect.
 
@@ -11,20 +11,20 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 DISK="disk(type = object_storage, object_storage_type = local, metadata_type = cas, cas_unsafe_remount_no_delay = 1, cas_server_root_id = '${CLICKHOUSE_DATABASE}_pc1', name = '${CLICKHOUSE_DATABASE}_pc1', path = '${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_pc1_pool/')"
 
-# Per manifest (the object_hash shared by manifest_put, build_publish and ref_move): exactly one of each,
+# Per manifest (the `manifest_id` shared by `ManifestWrite`, `RefPublish` and `RefMove`): exactly one of each,
 # and the publish is under a temporary name. Background merges may add parts between the steps, so the
 # part count is a lower bound.
 counts() {
     ${CLICKHOUSE_CLIENT} -q "SYSTEM FLUSH LOGS cas_log"
     ${CLICKHOUSE_CLIENT} -q "SELECT '$1', count() >= $2 AS parts_ok, min(bp = 1 AND mp = 1 AND mv = 1) AS all_one FROM
-        (SELECT object_hash,
-                countIf(event_type = 'build_publish' AND startsWith(ref_name, 'tmp_')) AS bp,
-                countIf(event_type = 'manifest_put') AS mp,
-                countIf(event_type = 'ref_move') AS mv
+        (SELECT manifest_id,
+                countIf(event_type = 'RefPublish' AND startsWith(ref_name, 'tmp_')) AS bp,
+                countIf(event_type = 'ManifestWrite') AS mp,
+                countIf(event_type = 'RefMove') AS mv
          FROM system.cas_log
          WHERE disk_name = '${CLICKHOUSE_DATABASE}_pc1'
-           AND event_type IN ('build_publish', 'manifest_put', 'ref_move')
-         GROUP BY object_hash)"
+           AND event_type IN ('RefPublish', 'ManifestWrite', 'RefMove')
+         GROUP BY manifest_id)"
 }
 
 ${CLICKHOUSE_CLIENT} -q "DROP TABLE IF EXISTS t_pc1 SYNC"
@@ -49,7 +49,7 @@ ${CLICKHOUSE_CLIENT} -q "DROP TABLE t_pc1 SYNC"
 PENDING=1
 for _ in $(seq 1 60); do
     PENDING=$(${CLICKHOUSE_CLIENT} --query "SYSTEM CAS GC RUN '${CLICKHOUSE_DATABASE}_pc1'" --format TSVWithNames \
-        | awk -F'\t' 'NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next } { print $col["pending_condemned"] }')
+        | awk -F'\t' 'NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next } { print $col["blobs_in_pipeline"] }')
     [ "${PENDING}" = "0" ] && break
     sleep 0.5
 done

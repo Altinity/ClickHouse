@@ -1,1 +1,1 @@
-root_put_per_insert	[3]	3
+publish_rows_per_insert	[(1,1,1)]	3

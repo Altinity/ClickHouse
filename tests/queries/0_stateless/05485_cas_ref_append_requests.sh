@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Tags: no-fasttest, no-random-settings, no-random-merge-tree-settings
 # ^ cas is an object-storage metadata type; keep it off the minimal fasttest image. Randomized settings could
-#   move the requests out of the measured query.
+#   move the steps out of the measured query.
 
-# An ordinary ref-log append is one create of `_log/{epoch,seq}`: no `_ckpt` write, no read of `_ckpt` or of a
-# log. Per query: `_ckpt` writes, `_ckpt` and log reads, root `PUT`s and other `GET`s. A query whose requests
-# were not counted prints zero root `PUT`s and fails the reference.
-# The insert also prints its manifest reads and its manifest creates: a part publish reads no manifest back.
+# The publish steps of an insert and of a merge, per query, from `system.cas_log`: manifests written, parts
+# published, moved, repointed and dropped. That an ordinary ref-log append is one create of `_log/{epoch,seq}`,
+# with no `_ckpt` write and no read of `_ckpt` or of a log, is pinned by `CASRefWriterAppendLane`
+# (`PositiveAppendIsOneCreate`, `MoveAppendIsOneCreate`, `PartPublishCostsTwoLogCreatesAndNoCatalogOrCkptRequest`).
 # The first insert creates the namespace and is not measured.
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -21,31 +21,25 @@ DISK="disk(type = object_storage, object_storage_type = local, metadata_type = c
     path = '${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_05485_cas_pool/')"
 
 Q1="${CLICKHOUSE_DATABASE}_05485_insert"
-Q2="${CLICKHOUSE_DATABASE}_05485_optimize"
 
 ${CLICKHOUSE_CLIENT} -q "DROP TABLE IF EXISTS t"
 ${CLICKHOUSE_CLIENT} -q "CREATE TABLE t (a UInt64) ENGINE = MergeTree ORDER BY a SETTINGS disk = $DISK"
 ${CLICKHOUSE_CLIENT} -q "INSERT INTO t SELECT number FROM numbers(10)"
 ${CLICKHOUSE_CLIENT} --query_id "$Q1" -q "INSERT INTO t SELECT number FROM numbers(10)"
-${CLICKHOUSE_CLIENT} --query_id "$Q2" -q "OPTIMIZE TABLE t FINAL"
-${CLICKHOUSE_CLIENT} -q "SYSTEM FLUSH LOGS query_log"
+${CLICKHOUSE_CLIENT} -q "OPTIMIZE TABLE t FINAL"
+${CLICKHOUSE_CLIENT} -q "SYSTEM FLUSH LOGS cas_log"
 
-for q in "$Q1" "$Q2"
+# A merge writes its rows under the query id `<table uuid>::<result part>`, not under the id of `OPTIMIZE`.
+MERGED=$(${CLICKHOUSE_CLIENT} -q "SELECT name FROM system.parts WHERE database = currentDatabase() AND table = 't' AND active")
+
+for condition in "query_id = '$Q1'" "endsWith(query_id, '::${MERGED}')"
 do
     ${CLICKHOUSE_CLIENT} -q "
-        SELECT ProfileEvents['CASRootOverwrite'] + ProfileEvents['CASRootCompareSwapConflict'],
-               ProfileEvents['CASRootGet'],
-               ProfileEvents['CASRootPut'],
-               ProfileEvents['CASOtherGet']
-        FROM system.query_log
-        WHERE current_database = currentDatabase() AND query_id = '$q' AND type = 'QueryFinish'"
+        SELECT countIf(event_type = 'ManifestWrite'), countIf(event_type = 'RefPublish'), countIf(event_type = 'RefMove'),
+               countIf(event_type = 'RefRepoint'), countIf(event_type = 'RefDrop')
+        FROM system.cas_log
+        WHERE disk_name = '${DISK_NAME}' AND $condition"
 done
-
-${CLICKHOUSE_CLIENT} -q "
-    SELECT ProfileEvents['CASManifestGet'] + ProfileEvents['CASManifestGetStream'],
-           ProfileEvents['CASManifestPut']
-    FROM system.query_log
-    WHERE current_database = currentDatabase() AND query_id = '$Q1' AND type = 'QueryFinish'"
 
 ${CLICKHOUSE_CLIENT} -q "DROP TABLE t"
 

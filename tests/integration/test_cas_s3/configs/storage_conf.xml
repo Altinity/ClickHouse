@@ -22,7 +22,20 @@
                 <s3_retry_attempts>7</s3_retry_attempts>
                 <s3_max_single_read_retries>3</s3_max_single_read_retries>
                 <header>X-Cas-Test: 1</header>
+                <!-- No background GC round, so GC adds no blob request to what a test counts. -->
+                <cas_gc_interval_sec>86400</cas_gc_interval_sec>
             </disk_cas_s3>
+            <!-- A pool of its own, so `test_blob_requests_per_insert` controls every GC round that touches it. -->
+            <disk_cas_s3_requests>
+                <type>object_storage</type>
+                <object_storage_type>s3</object_storage_type>
+                <metadata_type>cas</metadata_type>
+                <cas_server_root_id>itest-content-addressed-s3-requests</cas_server_root_id>
+                <endpoint>http://rustfs1:11121/test/cas_requests/</endpoint>
+                <access_key_id>clickhouse</access_key_id>
+                <secret_access_key>clickhouse</secret_access_key>
+                <cas_gc_interval_sec>86400</cas_gc_interval_sec>
+            </disk_cas_s3_requests>
         </disks>
         <policies>
             <cas_s3>
@@ -32,6 +45,13 @@
                     </main>
                 </volumes>
             </cas_s3>
+            <cas_s3_requests>
+                <volumes>
+                    <main>
+                        <disk>disk_cas_s3_requests</disk>
+                    </main>
+                </volumes>
+            </cas_s3_requests>
         </policies>
     </storage_configuration>
 </clickhouse>

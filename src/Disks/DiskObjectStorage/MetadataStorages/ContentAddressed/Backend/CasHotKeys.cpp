@@ -14,9 +14,6 @@
 namespace ProfileEvents
 {
     extern const Event CASHotKeyQueueWaitMicroseconds;
-    extern const Event CASHotKeyCacheStarts;
-    extern const Event CASHotKeyReadStarts;
-    extern const Event CASHotKeyCacheVerdictsReread;
 }
 
 namespace CurrentMetrics
@@ -209,12 +206,10 @@ WriteResult CasHotKeys::hold(const String & key, CasOperation & op, const Retry 
         {
             base = std::move(remembered);
             from_cache = true;
-            ProfileEvents::increment(ProfileEvents::CASHotKeyCacheStarts);
         }
     }
     const auto read_base = [&]() -> std::optional<WriteResult>
     {
-        ProfileEvents::increment(ProfileEvents::CASHotKeyReadStarts);
         CasOperation::Resolved resolved = op.observe(key, policy);
         state.last_seen = resolved.seen;
         base.reset();
@@ -254,7 +249,6 @@ WriteResult CasHotKeys::hold(const String & key, CasOperation & op, const Retry 
         /// the key is read, and what the `decide` does on the read is the result. A read the caller's
         /// own gate refuses is that give-up, as for any caller that cannot read.
         forget(key);
-        ProfileEvents::increment(ProfileEvents::CASHotKeyCacheVerdictsReread);
         if (auto refused = read_base())
             return *refused;
         from_cache = false;
