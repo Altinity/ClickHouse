@@ -14,11 +14,12 @@ CAS_REQUEST_CELLS = {
     "intent_put_ok": ("intent", "put", "ok"),
     "intent_put_exists": ("intent", "put", "exists"),
 }
-# Sums of `cas_requests_total` cells over every outcome, by (object, requests).
+# Sums of `cas_requests_total` cells over every outcome, by (object, requests). An object of `None` sums all objects.
 CAS_REQUEST_SUMS = {
     "blob_head": ("blob", ("head",)),
     "blob_put": ("blob", ("put", "compare_and_swap")),
     "intent_get": ("intent", ("get",)),
+    "list_any": (None, ("list",)),
 }
 
 
@@ -63,7 +64,7 @@ def cas_publication_events(node):
         values[name] = sum(
             value
             for (row_object, request, _), value in by_labels.items()
-            if row_object == cas_object and request in requests
+            if (cas_object is None or row_object == cas_object) and request in requests
         )
     return values
 
@@ -267,6 +268,37 @@ def test_blob_requests_per_insert():
     assert after_delete == expected(blobs, 0, 0, blobs)
 
     node.query("DROP TABLE t_requests_3 SYNC")
+
+
+def test_attach_lists_do_not_grow_with_parts():
+    """The LIST count of `ATTACH TABLE` does not depend on the number of parts.
+
+    The node is the only client, merges are off and no background GC round runs, so the process-wide `list`
+    cells change only with the statement under test. A LIST per part would add the difference of the part counts.
+    """
+    node = cluster.instances["node"]
+    lists = {}
+    for n in (10, 60):
+        table = "t_attach_{}".format(n)
+        node.query("DROP TABLE IF EXISTS {} SYNC".format(table))
+        node.query(
+            "CREATE TABLE {} (a UInt64) ENGINE = MergeTree ORDER BY a "
+            "SETTINGS storage_policy = 'cas_s3_requests', max_bytes_to_merge_at_max_space_in_pool = 1".format(table)
+        )
+        node.query(
+            "INSERT INTO {} SELECT number FROM numbers({}) "
+            "SETTINGS max_block_size = 1, min_insert_block_size_rows = 1, min_insert_block_size_bytes = 1".format(table, n)
+        )
+        assert int(node.query("SELECT count() FROM system.parts WHERE table = '{}' AND active".format(table))) == n
+        node.query("DETACH TABLE {}".format(table))
+        before = cas_publication_events(node)
+        node.query("ATTACH TABLE {}".format(table))
+        lists[n] = event_delta(before, cas_publication_events(node))["list_any"]
+        assert int(node.query("SELECT count() FROM {}".format(table))) == n
+        node.query("DROP TABLE {} SYNC".format(table))
+    assert lists[10] > 0, lists
+    assert lists[60] - lists[10] <= 2, lists
+    assert lists == {10: 5, 60: 5}, lists
 
 
 def test_cas_s3_packed_parts():
