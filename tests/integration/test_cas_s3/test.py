@@ -486,30 +486,30 @@ def test_missing_blob_is_reported():
     )
     try:
         node.query("INSERT INTO t_blob_lost SELECT number, randomPrintableASCII(100) FROM numbers(20000)")
-        assert int(node.query("SELECT count() FROM t_blob_lost WHERE length(data) > 0")) == 20000
+        assert int(node.query("SELECT count() FROM t_blob_lost WHERE cityHash64(data) != 0")) == 20000
 
         node.query("SYSTEM FLUSH LOGS cas_log")
-        written = node.query(
-            "SELECT blob_hash, object_key FROM system.cas_log "
-            "WHERE disk_name = 'disk_cas_s3_blob_lost' AND event_type = 'BlobWrite' AND has(files.name, 'data.bin') "
-            "FORMAT TSV"
-        ).strip().split("\n")
-        assert len(written) == 1, written
-        blob_hash, object_key = written[0].split("\t")
+        # A `BlobWrite` row carries only the hash; the manifest row lists the blob of each file.
+        blob_hash = node.query(
+            "SELECT files.blob_hash[indexOf(files.name, 'data.bin')] FROM system.cas_log "
+            "WHERE disk_name = 'disk_cas_s3_blob_lost' AND event_type = 'ManifestWrite' AND has(files.name, 'data.bin')"
+        ).strip()
+        assert blob_hash.startswith("ch128:"), blob_hash
+        digest = blob_hash.split(":")[1]
 
         client = cluster.rustfs_client
         stored = [
             obj.object_name
             for obj in client.list_objects(cluster.rustfs_bucket, prefix="cas_blob_lost/", recursive=True)
-            if obj.object_name.endswith(object_key)
+            if obj.object_name.endswith(digest)
         ]
-        assert len(stored) == 1, (object_key, stored)
+        assert len(stored) == 1, (digest, stored)
         client.remove_object(cluster.rustfs_bucket, stored[0])
 
         absent_before = int(
             node.query("SELECT value FROM system.events WHERE event = 'CASBlobReadAbsent'").strip() or 0
         )
-        error = node.query_and_get_error("SELECT sum(length(data)) FROM t_blob_lost")
+        error = node.query_and_get_error("SELECT sum(cityHash64(data)) FROM t_blob_lost")
         assert "NoSuchKey" in error or "does not exist" in error, error
 
         node.query("SYSTEM FLUSH LOGS cas_log")
@@ -519,7 +519,9 @@ def test_missing_blob_is_reported():
             "AND status = 'Failed' AND reason = 'ObjectAbsent' FORMAT TSV"
         ).strip().split("\n")
         assert len(rows) == 1, rows
-        assert rows[0].split("\t")[:2] == [blob_hash, object_key], (rows, blob_hash, object_key)
+        row_hash, row_key = rows[0].split("\t")[:2]
+        assert row_hash == blob_hash, (rows, blob_hash)
+        assert stored[0].endswith(row_key), (row_key, stored)
         absent_after = int(node.query("SELECT value FROM system.events WHERE event = 'CASBlobReadAbsent'"))
         assert absent_after - absent_before >= 1, (absent_before, absent_after)
     finally:
