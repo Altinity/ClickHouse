@@ -470,3 +470,57 @@ def test_mutations_and_patch_parts_survive_restart():
         ).strip()
         == "0"
     )
+
+
+def test_missing_blob_is_reported():
+    """A part file whose blob the store lost fails the query and leaves one `BlobRead` row naming the blob.
+
+    The test deletes the object in the store behind the disk's back; a store that loses an acknowledged object is
+    what the row is for. The disk has no filesystem cache, so the next `SELECT` goes to the store.
+    """
+    node = cluster.instances["node"]
+    node.query("DROP TABLE IF EXISTS t_blob_lost SYNC")
+    node.query(
+        "CREATE TABLE t_blob_lost (id UInt64, data String) ENGINE = MergeTree ORDER BY id "
+        "SETTINGS storage_policy = 'cas_s3_blob_lost', min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0"
+    )
+    try:
+        node.query("INSERT INTO t_blob_lost SELECT number, randomPrintableASCII(100) FROM numbers(20000)")
+        assert int(node.query("SELECT count() FROM t_blob_lost WHERE length(data) > 0")) == 20000
+
+        node.query("SYSTEM FLUSH LOGS cas_log")
+        written = node.query(
+            "SELECT blob_hash, object_key FROM system.cas_log "
+            "WHERE disk_name = 'disk_cas_s3_blob_lost' AND event_type = 'BlobWrite' AND has(files.name, 'data.bin') "
+            "FORMAT TSV"
+        ).strip().split("\n")
+        assert len(written) == 1, written
+        blob_hash, object_key = written[0].split("\t")
+
+        client = cluster.rustfs_client
+        stored = [
+            obj.object_name
+            for obj in client.list_objects(cluster.rustfs_bucket, prefix="cas_blob_lost/", recursive=True)
+            if obj.object_name.endswith(object_key)
+        ]
+        assert len(stored) == 1, (object_key, stored)
+        client.remove_object(cluster.rustfs_bucket, stored[0])
+
+        absent_before = int(
+            node.query("SELECT value FROM system.events WHERE event = 'CASBlobReadAbsent'").strip() or 0
+        )
+        error = node.query_and_get_error("SELECT sum(length(data)) FROM t_blob_lost")
+        assert "NoSuchKey" in error or "does not exist" in error, error
+
+        node.query("SYSTEM FLUSH LOGS cas_log")
+        rows = node.query(
+            "SELECT blob_hash, object_key, error FROM system.cas_log "
+            "WHERE disk_name = 'disk_cas_s3_blob_lost' AND event_type = 'BlobRead' "
+            "AND status = 'Failed' AND reason = 'ObjectAbsent' FORMAT TSV"
+        ).strip().split("\n")
+        assert len(rows) == 1, rows
+        assert rows[0].split("\t")[:2] == [blob_hash, object_key], (rows, blob_hash, object_key)
+        absent_after = int(node.query("SELECT value FROM system.events WHERE event = 'CASBlobReadAbsent'"))
+        assert absent_after - absent_before >= 1, (absent_before, absent_after)
+    finally:
+        node.query("DROP TABLE IF EXISTS t_blob_lost SYNC")
