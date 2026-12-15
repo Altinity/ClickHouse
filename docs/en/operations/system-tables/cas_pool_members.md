@@ -76,8 +76,8 @@ servers of two versions answer.
 | Whether this server leads GC, and when GC last succeeded | [`system.cas_gc`](/operations/system-tables/cas_gc): `is_leader`, `last_success_time` |
 | Backlog of blobs waiting for deletion | [`system.cas_gc_log`](/operations/system-tables/cas_gc_log): `blobs_pending_delete` of the last committed `RoundFinish` row |
 
-The operator questions and the monitoring recipe are on the
-[monitoring page](/antalya/cas/operations/monitoring#operator-questions).
+The monitoring recipe is on the
+[monitoring page](/antalya/cas/operations/monitoring#system-tables).
 
 ## Example {#example}
 
