@@ -24,6 +24,9 @@ using namespace DB::Cas::tests;
 
 namespace
 {
+/// Blob sizes of the candidate manifest's entries are `kBlobSizeBase + entry index`.
+constexpr uint64_t kBlobSizeBase = 4000;
+
 
 constexpr uint64_t kCandidateEpoch = 1;
 constexpr uint64_t kCandidateBuild = 5;
@@ -162,7 +165,7 @@ ReadyFixture makeReadyFixture()
         f.blobs.push_back(blob);
         writeBlobBody(*f.backend, f.store->layout(), digest);
         const String path = "blob-" + std::to_string(i);
-        entries.push_back(blobEntryFor(path, digest));
+        entries.push_back(blobEntryFor(path, digest, kBlobSizeBase + i));
         seeded_edges.push_back(BlobDelta{
             .ref = blob,
             .source_id = sourceEdgeId(f.candidate, path),
@@ -242,6 +245,19 @@ TEST(CASOrphanNomination, RetiresExactManifestSourcesBeforeDelete)
 /// A page reads the body of a candidate only. Five live manifests share the namespace with the one
 /// orphan candidate; they are active under the floor, are retained from their keys alone, and cost no
 /// GET. The candidate costs exactly one.
+TEST(CASOrphanNomination, RetirementCarriesTheBlobSizeOfItsEntry)
+{
+    ReadyFixture f = makeReadyFixture();
+    const ManifestSweepResult result = planManifestCursorPage(
+        *f.store, "", /*list_budget=*/100, /*nomination_budget=*/100, /*catalog_recovery_authoritative=*/true, nullptr);
+
+    ASSERT_EQ(result.nominations.size(), 1u);
+    const auto & retirements = result.nominations[0].source_retirements;
+    ASSERT_EQ(retirements.size(), 6u);
+    for (size_t i = 0; i < retirements.size(); ++i)
+        EXPECT_EQ(retirements[i].size, kBlobSizeBase + i) << i;
+}
+
 TEST(CASOrphanNomination, OnlyCandidatesCostABodyRead)
 {
     ReadyFixture f = makeReadyFixture();
