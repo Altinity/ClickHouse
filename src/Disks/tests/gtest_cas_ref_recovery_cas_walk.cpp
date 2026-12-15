@@ -1584,8 +1584,21 @@ TEST(CASRefRecoveryCasWalk, RemountBarrierBlocksUntilAPausedRecoveryAcknowledges
     recovery.join();
     EXPECT_TRUE(barrier_returned.load());
 
-    EXPECT_TRUE(recovery_error)
+    ASSERT_TRUE(recovery_error)
         << "the released recovery must observe the cancellation rather than run to completion";
+    try
+    {
+        std::rethrow_exception(recovery_error);
+    }
+    catch (const DB::Exception & e)
+    {
+        EXPECT_NE(e.message().find("cancelled by a self-remount"), String::npos)
+            << "the recovery must end by the cancellation, not by another error: " << e.message();
+    }
+    catch (...)
+    {
+        ADD_FAILURE() << "the recovery must end with the cancellation exception";
+    }
     EXPECT_EQ(backend->writeCount(ckpt_key), ckpt_writes_before)
         << "a cancelled recovery performs ZERO _ckpt CASes";
     EXPECT_FALSE(store->refTableRecoveredForTest(ns)) << "and ZERO installs";
