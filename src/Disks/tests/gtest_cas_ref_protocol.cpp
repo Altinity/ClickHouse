@@ -506,8 +506,8 @@ TEST(CASRefProtocol, ReadOnlyRecoveryWithoutAFrontierHintsAFewKeysPastTheEnd)
     for (const RefTxnId id : {RefTxnId{1, 1}, RefTxnId{1, 2}, RefTxnId{2, 1}, RefTxnId{2, 2}})
         chain_reads += f.backend->getCount(f.logKey(id));
     std::set<String> log_keys;
-    for (const JournalEntry & entry : f.backend->journal())
-        if (entry.verb == JournalVerb::Read)
+    for (const DB::Cas::tests::JournalEntry & entry : f.backend->journal())
+        if (entry.verb == DB::Cas::tests::JournalVerb::Read)
             for (const String & key : entry.keys)
                 if (key.contains("/_log/"))
                     log_keys.insert(key);
