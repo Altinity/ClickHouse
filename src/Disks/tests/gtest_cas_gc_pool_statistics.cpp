@@ -19,11 +19,16 @@
 
 #include <base/hex.h>
 
+#include <fmt/format.h>
+
+#include <algorithm>
 #include <atomic>
 #include <functional>
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 using namespace DB::Cas;
@@ -68,6 +73,14 @@ String gcObjectsChecksum(Backend & backend, const Layout & layout)
 {
     std::map<String, String> objects = objectsUnder(backend, "p/gc/gen/");
     std::erase_if(objects, [](const auto & item) { return item.first.contains("/fold_stats"); });
+    /// The sums are the only addition to the seal since the goldens were recorded; hash the seal without them.
+    for (auto & [key, bytes] : objects)
+        if (key.ends_with("/fold_seal"))
+        {
+            CasFoldSeal seal = decodeFoldSeal(bytes);
+            seal.payload_sums = PoolPayloadSums{};
+            bytes = encodeFoldSeal(seal);
+        }
     objects.merge(objectsUnder(backend, "p/cas/ns/"));
     {
         OperationForTest op(backend);
@@ -223,9 +236,9 @@ std::vector<uint64_t> blobsInShard(uint64_t shard, size_t count, uint64_t from =
 }
 
 PoolPtr openStatsPool(const std::shared_ptr<InMemoryBackend> & backend, const String & server_root_id = "test",
-                      uint64_t max_defer_rounds = 0, uint64_t intent_create_budget = 0)
+                      uint64_t max_defer_rounds = 0, uint64_t intent_create_budget = 0, uint64_t gc_shards = kShards)
 {
-    return Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = server_root_id, .gc_shards = kShards,
+    return Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = server_root_id, .gc_shards = gc_shards,
         .gc_round_intent_create_budget = intent_create_budget, .gc_fold_max_defer_rounds = max_defer_rounds});
 }
 
@@ -332,11 +345,14 @@ struct Scenario
     uint64_t next_sequence = 1;
     std::map<String, TestManifest> live;
     std::set<uint64_t> written_blobs;
+    /// Manifests with an owner, precommit or committed, by build sequence.
+    std::map<uint64_t, std::pair<RootNamespace, ManifestRef>> owned;
 
     explicit Scenario(uint64_t max_defer_rounds = 0, uint64_t intent_create_budget = 0,
-                      std::shared_ptr<CountingBackend> backend_ = std::make_shared<CountingBackend>())
+                      std::shared_ptr<CountingBackend> backend_ = std::make_shared<CountingBackend>(),
+                      uint64_t gc_shards = kShards)
         : backend(std::move(backend_))
-        , store(openStatsPool(backend, "test", max_defer_rounds, intent_create_budget))
+        , store(openStatsPool(backend, "test", max_defer_rounds, intent_create_budget, gc_shards))
     {
     }
 
@@ -355,6 +371,7 @@ struct Scenario
         writeManifestRaw(*backend, layout(), ns, manifest_ref, entries);
         publishCommittedTransition(*backend, layout(), ns, table, std::nullopt, manifest_ref);
         live[table] = TestManifest{.ns = ns, .table = table, .manifest_ref = manifest_ref, .blobs = std::move(blobs)};
+        owned[manifest_ref.build_sequence] = {ns, manifest_ref};
     }
 
     void drop(const String & table)
@@ -362,6 +379,114 @@ struct Scenario
         const TestManifest dropped = live.at(table);
         dropRefTransition(*backend, layout(), dropped.ns, table, dropped.manifest_ref);
         live.erase(table);
+        owned.erase(dropped.manifest_ref.build_sequence);
+    }
+
+    static constexpr uint64_t kBlobSizeBase = 1000;
+
+    /// Writes the body of a new manifest: blob `n` has size `kBlobSizeBase + n`, one `Inline` entry per string.
+    ManifestRef writeSized(const RootNamespace & ns, const std::vector<uint64_t> & blobs, const std::vector<String> & inline_files,
+                           std::optional<ManifestRef> at = std::nullopt)
+    {
+        std::vector<ManifestEntry> entries;
+        for (size_t i = 0; i < blobs.size(); ++i)
+        {
+            if (written_blobs.insert(blobs[i]).second)
+                writeBlobBody(*backend, layout(), hashOf(blobs[i]));
+            entries.push_back(blobEntryFor(fmt::format("f{:02}", i), hashOf(blobs[i]), kBlobSizeBase + blobs[i]));
+        }
+        for (size_t i = 0; i < inline_files.size(); ++i)
+        {
+            ManifestEntry entry;
+            entry.path = fmt::format("i{:02}", i);
+            entry.placement = EntryPlacement::Inline;
+            entry.inline_bytes = inline_files[i];
+            entries.push_back(std::move(entry));
+        }
+        const ManifestRef manifest_ref = at ? *at : ref(next_sequence++, 1);
+        writeManifestRaw(*backend, layout(), ns, manifest_ref, entries);
+        return manifest_ref;
+    }
+
+    void publishSized(const RootNamespace & ns, const String & table, std::vector<uint64_t> blobs, const std::vector<String> & inline_files)
+    {
+        const ManifestRef manifest_ref = writeSized(ns, blobs, inline_files);
+        publishCommittedTransition(*backend, layout(), ns, table, std::nullopt, manifest_ref);
+        live[table] = TestManifest{.ns = ns, .table = table, .manifest_ref = manifest_ref, .blobs = std::move(blobs)};
+        owned[manifest_ref.build_sequence] = {ns, manifest_ref};
+    }
+
+    ManifestRef addPrecommit(const RootNamespace & ns, const String & table, const std::vector<uint64_t> & blobs,
+                             const std::vector<String> & inline_files)
+    {
+        const ManifestRef manifest_ref = writeSized(ns, blobs, inline_files);
+        addPrecommitTransition(*backend, layout(), ns, UInt128(0), table, std::nullopt, manifest_ref);
+        owned[manifest_ref.build_sequence] = {ns, manifest_ref};
+        return manifest_ref;
+    }
+
+    void promote(const RootNamespace & ns, const String & table, const ManifestRef & manifest_ref)
+    {
+        promoteTransition(*backend, layout(), ns, UInt128(0), table, manifest_ref);
+    }
+
+    /// The committed binding `from` becomes `to` at the same manifest.
+    void moveCommitted(const RootNamespace & ns, const String & from, const String & to, const ManifestRef & manifest_ref)
+    {
+        const uint64_t sequence = appendRefLogSeed(*backend, layout(), ns,
+            {ownerTransitionOp(RefOwnerBinding{RefOwnerKind::Committed, from, manifest_ref},
+                               RefOwnerBinding{RefOwnerKind::Committed, to, manifest_ref})});
+        publishRecoverableCkptForSemanticWrapper(*backend, layout(), ns, RefTxnId{1, sequence});
+    }
+
+    void removePrecommit(const RootNamespace & ns, const String & table, const ManifestRef & manifest_ref)
+    {
+        const uint64_t sequence = appendRefLogSeed(*backend, layout(), ns,
+            {ownerTransitionOp(RefOwnerBinding{RefOwnerKind::Precommit, table, manifest_ref}, std::nullopt)});
+        publishRecoverableCkptForSemanticWrapper(*backend, layout(), ns, RefTxnId{1, sequence});
+        owned.erase(manifest_ref.build_sequence);
+    }
+
+    /// The eight figures computed from scratch: each owned manifest is read back, its stored size taken and its body decoded.
+    PoolPayloadSums oracle() const
+    {
+        ManifestFigures manifests;
+        uint64_t references = 0;
+        uint64_t reference_bytes = 0;
+        std::map<String, uint64_t> distinct;
+        OperationForTest op(*backend);
+        for (const auto & [sequence, owner] : owned)
+        {
+            const auto got = (*op).read(layout().manifestKey(ManifestId{owner.first, owner.second}), Retry::standard());
+            if (!got)
+                throw std::runtime_error("an owned manifest has no body");
+            const PartManifest body = decodePartManifest(openObject(FormatId::PartManifest, got->bytes));
+            const ManifestFigures figures = manifestFiguresOf(body, got->bytes.size());
+            manifests.manifests += figures.manifests;
+            manifests.stored_bytes += figures.stored_bytes;
+            manifests.inline_files += figures.inline_files;
+            manifests.inline_bytes += figures.inline_bytes;
+            for (const ManifestEntry & entry : body.entries)
+                if (entry.placement == EntryPlacement::Blob)
+                {
+                    ++references;
+                    reference_bytes += entry.blob_size;
+                    distinct[layout().blobKey(entry.ref)] = entry.blob_size;
+                }
+        }
+        uint64_t distinct_bytes = 0;
+        for (const auto & [key, size] : distinct)
+            distinct_bytes += size;
+        PoolPayloadSums sums;
+        sums.blobs_referenced = distinct.size();
+        sums.blob_references = references;
+        sums.blobs_referenced_payload_bytes = distinct_bytes;
+        sums.blob_references_payload_bytes = reference_bytes;
+        sums.manifests_owned = manifests.manifests;
+        sums.manifests_owned_stored_bytes = manifests.stored_bytes;
+        sums.inline_files = manifests.inline_files;
+        sums.inline_payload_bytes = manifests.inline_bytes;
+        return sums;
     }
 
     /// The drop of the namespace `ns` as the pool records it, with `round` as the stamp, and without the
@@ -1505,4 +1630,453 @@ TEST(CASGCPoolStatistics, KeyCountsAsGcState)
 {
     const Layout layout{"p"};
     EXPECT_EQ(classifyCasObject(layout.foldStatsKey(3, 7), "p"), CasObject::GcState);
+}
+
+namespace
+{
+
+/// The sums the adopted fold seal carries.
+PoolPayloadSums adoptedSums(Scenario & s)
+{
+    const AdoptedFold fold = adoptedOf(*s.backend, s.layout());
+    return decodeFoldSeal(*bytesAt(*s.backend, s.layout().foldSealKey(fold.generation, fold.attempt))).payload_sums;
+}
+
+CasFoldSeal adoptedSeal(Scenario & s)
+{
+    const AdoptedFold fold = adoptedOf(*s.backend, s.layout());
+    return decodeFoldSeal(*bytesAt(*s.backend, s.layout().foldSealKey(fold.generation, fold.attempt)));
+}
+
+uint64_t manifestStoredSize(Scenario & s, const RootNamespace & ns, const ManifestRef & manifest_ref)
+{
+    return storedSize(*s.backend, s.layout().manifestKey(ManifestId{ns, manifest_ref}));
+}
+
+constexpr uint64_t kBlobSizeBase = Scenario::kBlobSizeBase;
+
+}
+
+TEST(CASGCPoolStatistics, PrecommitAddCountsManifestAndInline)
+{
+    Scenario s;
+    Gc gc(s.store, kGc);
+    const ManifestRef manifest_ref = s.addPrecommit(kNsA, "t1", {1, 2}, {"abc", ""});
+    foldRound(gc);
+    const PoolPayloadSums sums = adoptedSums(s);
+    EXPECT_EQ(sums, s.oracle());
+    EXPECT_EQ(sums.manifests_owned, std::optional<uint64_t>(1));
+    EXPECT_EQ(sums.inline_files, std::optional<uint64_t>(2)) << "an empty inline file is a file";
+    EXPECT_EQ(sums.inline_payload_bytes, std::optional<uint64_t>(3));
+    EXPECT_EQ(sums.manifests_owned_stored_bytes, std::optional<uint64_t>(manifestStoredSize(s, kNsA, manifest_ref)));
+    EXPECT_EQ(sums.blobs_referenced, std::optional<uint64_t>(2));
+    EXPECT_EQ(sums.blob_references_payload_bytes, std::optional<uint64_t>(2 * kBlobSizeBase + 3));
+}
+
+TEST(CASGCPoolStatistics, PromoteAndMoveChangeNothing)
+{
+    Scenario s;
+    Gc gc(s.store, kGc);
+    const ManifestRef manifest_ref = s.addPrecommit(kNsA, "t1", {1, 2}, {"abc"});
+    foldRound(gc);
+    const PoolPayloadSums before = adoptedSums(s);
+    ASSERT_EQ(before, s.oracle());
+
+    s.promote(kNsA, "t1", manifest_ref);
+    foldRound(gc);
+    EXPECT_EQ(adoptedSums(s), before) << "promote";
+
+    s.moveCommitted(kNsA, "t1", "t1_moved", manifest_ref);
+    foldRound(gc);
+    EXPECT_EQ(adoptedSums(s), before) << "move";
+    EXPECT_EQ(adoptedSums(s), s.oracle());
+}
+
+TEST(CASGCPoolStatistics, PrecommitRemovalReleases)
+{
+    Scenario s;
+    Gc gc(s.store, kGc);
+    s.publishSized(kNsB, "keep", {1}, {"xy"});
+    const ManifestRef manifest_ref = s.addPrecommit(kNsA, "t1", {2, 3}, {"abc"});
+    foldRound(gc);
+    ASSERT_EQ(adoptedSums(s), s.oracle());
+
+    s.removePrecommit(kNsA, "t1", manifest_ref);
+    foldRound(gc);
+    const PoolPayloadSums sums = adoptedSums(s);
+    EXPECT_EQ(sums, s.oracle());
+    EXPECT_EQ(sums.manifests_owned, std::optional<uint64_t>(1));
+    EXPECT_EQ(sums.inline_files, std::optional<uint64_t>(1));
+    EXPECT_EQ(sums.blob_references, std::optional<uint64_t>(1));
+}
+
+
+namespace
+{
+
+/// A namespace under the server root `srv`, whose floor `dead_build_floor` raises so that every precommit build is provably dead.
+const RootNamespace kDeadNs{"srv/tbl"};
+
+void raiseFloorOfSrv(Scenario & s)
+{
+    setWatermarkMinActive(*s.backend, s.layout(), "srv", /*writer_epoch=*/1, /*min_active_build_sequence=*/1000);
+}
+
+}
+
+TEST(CASGCPoolStatistics, RemovedPrecommitWithoutBodyChangesNothing)
+{
+    Scenario s;
+    raiseFloorOfSrv(s);
+    Gc gc(s.store, kGc);
+    s.publishSized(kNsB, "keep", {1}, {"xy"});
+    const ManifestRef never_written = ref(s.next_sequence++, 1);
+    addPrecommitTransition(*s.backend, s.layout(), kDeadNs, UInt128(0), "t1", std::nullopt, never_written);
+    foldRound(gc);
+    const PoolPayloadSums before = adoptedSums(s);
+    ASSERT_EQ(before, s.oracle());
+
+    s.removePrecommit(kDeadNs, "t1", never_written);
+    foldRound(gc);
+    EXPECT_EQ(adoptedSums(s), before);
+}
+
+TEST(CASGCPoolStatistics, DeadBuildSkipChangesNothing)
+{
+    Scenario s;
+    raiseFloorOfSrv(s);
+    Gc gc(s.store, kGc);
+    s.publishSized(kNsB, "keep", {1}, {"xy"});
+    foldRound(gc);
+    const PoolPayloadSums before = adoptedSums(s);
+
+    addPrecommitTransition(*s.backend, s.layout(), kDeadNs, UInt128(0), "t1", std::nullopt, ref(s.next_sequence++, 1));
+    const RoundReport report = foldRound(gc);
+    EXPECT_FALSE(report.hasAnomaly(kDeadNs, 0)) << "the dead build is skipped, not held";
+    EXPECT_EQ(adoptedSums(s), before);
+    EXPECT_EQ(adoptedSums(s), s.oracle());
+}
+
+/// A skipped add leaves no trace, so the removal that follows once the body has landed subtracts a manifest the sums never held.
+TEST(CASGCPoolStatistics, DeadBuildSkipThenLateBodyReadsLowByOne)
+{
+    Scenario s;
+    raiseFloorOfSrv(s);
+    Gc gc(s.store, kGc);
+    s.publishSized(kNsB, "keep", {1, 2, 3}, {"0123456789"});
+    const ManifestRef dead = ref(s.next_sequence++, 1);
+    addPrecommitTransition(*s.backend, s.layout(), kDeadNs, UInt128(0), "t1", std::nullopt, dead);
+    foldRound(gc);
+    ASSERT_EQ(adoptedSums(s), s.oracle());
+
+    s.writeSized(kDeadNs, {1}, {}, dead);
+    s.removePrecommit(kDeadNs, "t1", dead);
+    foldRound(gc);
+    const PoolPayloadSums sums = adoptedSums(s);
+    const PoolPayloadSums expected = s.oracle();
+    EXPECT_EQ(sums.manifests_owned, std::optional<uint64_t>(*expected.manifests_owned - 1)) << "the documented limit";
+    EXPECT_EQ(sums.blobs_referenced, expected.blobs_referenced);
+    EXPECT_EQ(sums.blob_references, expected.blob_references);
+    EXPECT_EQ(sums.blobs_referenced_payload_bytes, expected.blobs_referenced_payload_bytes);
+    EXPECT_EQ(sums.blob_references_payload_bytes, expected.blob_references_payload_bytes);
+}
+
+TEST(CASGCPoolStatistics, CommittedRemovalReleases)
+{
+    Scenario s;
+    Gc gc(s.store, kGc);
+    s.publishSized(kNsA, "t1", {1, 2}, {"ab"});
+    s.publishSized(kNsB, "t2", {2, 3}, {});
+    foldRound(gc);
+    ASSERT_EQ(adoptedSums(s), s.oracle());
+
+    s.drop("t1");
+    foldRound(gc);
+    const PoolPayloadSums sums = adoptedSums(s);
+    EXPECT_EQ(sums, s.oracle());
+    EXPECT_EQ(sums.manifests_owned, std::optional<uint64_t>(1));
+    EXPECT_EQ(sums.inline_files, std::optional<uint64_t>(0));
+    EXPECT_EQ(sums.blobs_referenced, std::optional<uint64_t>(2));
+}
+
+TEST(CASGCPoolStatistics, RemoveNamespaceReleasesEveryOwner)
+{
+    Scenario s;
+    Gc gc(s.store, kGc);
+    s.publishSized(kNsB, "keep", {1}, {"k"});
+    s.publishSized(kNsA, "t1", {1, 2}, {"ab"});
+    s.publishSized(kNsA, "t2", {3}, {"cde"});
+    const ManifestRef precommit = s.addPrecommit(kNsA, "t3", {4}, {"f"});
+    foldRound(gc);
+    ASSERT_EQ(adoptedSums(s), s.oracle());
+    ASSERT_EQ(*adoptedSums(s).manifests_owned, 4u);
+
+    RefOp remove_namespace;
+    remove_namespace.kind = RefOpKind::RemoveNamespace;
+    const uint64_t sequence = appendRefLogSeed(*s.backend, s.layout(), kNsA,
+        {ownerTransitionOp(RefOwnerBinding{RefOwnerKind::Committed, "t1", s.live.at("t1").manifest_ref}, std::nullopt),
+         ownerTransitionOp(RefOwnerBinding{RefOwnerKind::Committed, "t2", s.live.at("t2").manifest_ref}, std::nullopt),
+         ownerTransitionOp(RefOwnerBinding{RefOwnerKind::Precommit, "t3", precommit}, std::nullopt),
+         remove_namespace});
+    publishRecoverableCkptForSemanticWrapper(*s.backend, s.layout(), kNsA, RefTxnId{1, sequence});
+    s.owned.erase(s.live.at("t1").manifest_ref.build_sequence);
+    s.owned.erase(s.live.at("t2").manifest_ref.build_sequence);
+    s.owned.erase(precommit.build_sequence);
+    foldRound(gc);
+    const PoolPayloadSums sums = adoptedSums(s);
+    EXPECT_EQ(sums, s.oracle());
+    EXPECT_EQ(sums.manifests_owned, std::optional<uint64_t>(1)) << "the three owners of the namespace are released";
+    EXPECT_EQ(sums.inline_files, std::optional<uint64_t>(1));
+}
+
+/// A log whose second body is absent is held whole, so its first add does not count either; it counts once when its body lands.
+TEST(CASGCPoolStatistics, ClampedLogContributesNothing)
+{
+    Scenario s;
+    Gc gc(s.store, kGc);
+    s.publishSized(kNsB, "keep", {1}, {"k"});
+    foldRound(gc);
+    const PoolPayloadSums before = adoptedSums(s);
+
+    const ManifestRef first = s.writeSized(kNsA, {2}, {"ab"});
+    const ManifestRef second = ref(s.next_sequence++, 1);
+    std::vector<RefOp> ops = publishCommittedOps("t1", first);
+    const std::vector<RefOp> second_ops = publishCommittedOps("t2", second);
+    ops.insert(ops.end(), second_ops.begin(), second_ops.end());
+    const uint64_t sequence = appendRefLogSeed(*s.backend, s.layout(), kNsA, std::move(ops));
+    publishRecoverableCkptForSemanticWrapper(*s.backend, s.layout(), kNsA, RefTxnId{1, sequence});
+    s.owned[first.build_sequence] = {kNsA, first};
+    s.owned[second.build_sequence] = {kNsA, second};
+
+    foldRound(gc);
+    EXPECT_EQ(adoptedSums(s), before) << "nothing of the held log counts";
+
+    s.writeSized(kNsA, {3}, {"c"}, second);
+    foldRound(gc);
+    EXPECT_EQ(adoptedSums(s), s.oracle()) << "the log counts once, when its body lands";
+}
+
+TEST(CASGCPoolStatistics, AbortedRefFoldingContributesNothing)
+{
+    Scenario s;
+    Gc gc(s.store, kGc);
+    s.publishSized(kNsA, "t1", {1}, {"a"});
+    foldRound(gc);
+    const PoolPayloadSums parent = adoptedSums(s);
+    ASSERT_EQ(parent, s.oracle());
+
+    s.publishSized(kNsA, "t2", {2}, {"bc"});
+    {
+        OperationForTest op(*s.backend);
+        (*op).create(s.layout().namespaceStreamPrefix(s.store->namespaceLife(kNsA)) + "_log/not-a-valid-txn-id", "garbage",
+                     Retry::once());
+    }
+    foldRound(gc);
+    EXPECT_EQ(adoptedSums(s), parent);
+}
+
+TEST(CASGCPoolStatistics, FreshPoolStartsAtZero)
+{
+    Scenario s;
+    Gc gc(s.store, kGc);
+    foldRound(gc);
+    PoolPayloadSums zero;
+    zero.blobs_referenced = zero.blob_references = zero.blobs_referenced_payload_bytes = zero.blob_references_payload_bytes = 0;
+    zero.manifests_owned = zero.manifests_owned_stored_bytes = zero.inline_files = zero.inline_payload_bytes = 0;
+    EXPECT_EQ(adoptedSums(s), zero);
+}
+
+TEST(CASGCPoolStatistics, PureCarriedShardsStayExact)
+{
+    constexpr uint64_t shards = 4;
+    Scenario s(/*max_defer_rounds=*/0, /*intent_create_budget=*/0, std::make_shared<CountingBackend>(), shards);
+    const auto blobInShard = [&](uint64_t shard, uint64_t from)
+    {
+        uint64_t n = from;
+        while (blobShard(blobOf(n), shards) != shard)
+            ++n;
+        return n;
+    };
+    Gc gc(s.store, kGc);
+    std::vector<uint64_t> first;
+    for (uint64_t shard = 0; shard < shards; ++shard)
+        first.push_back(blobInShard(shard, 1));
+    s.publishSized(kNsA, "t0", first, {"x"});
+    foldRound(gc);
+    ASSERT_EQ(adoptedSums(s), s.oracle());
+
+    const auto carriedRuns = [&]
+    {
+        std::vector<RunRef> runs;
+        for (const RunRef & run : adoptedSeal(s).blob_target_runs)
+            if (run.shard != 2)
+                runs.push_back(run);
+        return runs;
+    };
+    std::vector<RunRef> previous = carriedRuns();
+    ASSERT_EQ(previous.size(), 3u) << "each carried shard holds a run";
+
+    uint64_t next = 100;
+    for (int round = 1; round <= 10; ++round)
+    {
+        const uint64_t a = blobInShard(2, next);
+        const uint64_t b = blobInShard(2, a + 1);
+        next = b + 1;
+        s.publishSized(kNsA, "t" + std::to_string(round), {a, b}, {});
+        s.drop("t" + std::to_string(round - 1));
+        foldRound(gc);
+        EXPECT_EQ(adoptedSums(s), s.oracle()) << "round " << round;
+        EXPECT_EQ(carriedRuns(), previous) << "round " << round;
+    }
+}
+
+TEST(CASGCPoolStatistics, NewLeaderContinuesFromSeal)
+{
+    Scenario s;
+    Gc first(s.store, kGcA);
+    Gc second(s.store, kGcB);
+    s.publishSized(kNsA, "t1", {1, 2}, {"a"});
+    foldRound(first);
+    s.publishSized(kNsB, "t2", {2, 3}, {"bc"});
+    foldRound(first);
+    ASSERT_EQ(adoptedSums(s), s.oracle());
+
+    EXPECT_FALSE(runRegularRoundReclaiming(second).acquired_lease);
+    s.publishSized(kNsA, "t3", {4}, {"def"});
+    s.drop("t1");
+    stealLease(second);
+    ASSERT_EQ(stateOf(*s.backend, s.layout()).lease.owner, kGcB);
+    EXPECT_EQ(adoptedSums(s), s.oracle());
+}
+
+TEST(CASGCPoolStatistics, OneBlobTwiceInAManifestCountsTwoReferences)
+{
+    Scenario s;
+    Gc gc(s.store, kGc);
+    s.publishSized(kNsA, "t1", {5, 5}, {});
+    foldRound(gc);
+    const PoolPayloadSums sums = adoptedSums(s);
+    EXPECT_EQ(sums, s.oracle());
+    EXPECT_EQ(sums.blob_references, std::optional<uint64_t>(2));
+    EXPECT_EQ(sums.blobs_referenced, std::optional<uint64_t>(1));
+    EXPECT_EQ(sums.blob_references_payload_bytes, std::optional<uint64_t>(2 * (kBlobSizeBase + 5)));
+    EXPECT_EQ(sums.blobs_referenced_payload_bytes, std::optional<uint64_t>(kBlobSizeBase + 5));
+}
+
+TEST(CASGCPoolStatistics, DeferredRoundKeepsTheSums)
+{
+    Scenario s(/*max_defer_rounds=*/8);
+    Gc gc(s.store, kGc);
+    s.publishSized(kNsA, "t1", {1}, {"a"});
+    foldRound(gc);
+    const AdoptedFold adopted = adoptedOf(*s.backend, s.layout());
+    const PoolPayloadSums before = adoptedSums(s);
+
+    ASSERT_TRUE(runRegularRoundReclaiming(gc).deferred);
+    EXPECT_EQ(adoptedOf(*s.backend, s.layout()), adopted) << "a deferred round writes no seal";
+    EXPECT_EQ(adoptedSums(s), before);
+
+    s.publishSized(kNsA, "t2", {2}, {"bc"});
+    bool folded = false;
+    for (int round = 0; round < 10 && !folded; ++round)
+        folded = !runRegularRoundReclaiming(gc).deferred;
+    ASSERT_TRUE(folded);
+    EXPECT_NE(adoptedOf(*s.backend, s.layout()), adopted);
+    EXPECT_EQ(adoptedSums(s), s.oracle());
+}
+
+TEST(CASGCPoolStatistics, SealWithoutSumsGivesNull)
+{
+    Scenario s;
+    Gc gc(s.store, kGc);
+    s.publishSized(kNsA, "t1", {1}, {"a"});
+    foldRound(gc);
+    ASSERT_EQ(adoptedSums(s), s.oracle());
+
+    CasFoldSeal seal = adoptedSeal(s);
+    seal.payload_sums = PoolPayloadSums{};
+    const AdoptedFold adopted = adoptedOf(*s.backend, s.layout());
+    putRaw(*s.backend, s.layout().foldSealKey(adopted.generation, adopted.attempt), encodeFoldSeal(seal));
+
+    s.publishSized(kNsA, "t2", {2}, {"bc"});
+    foldRound(gc);
+    EXPECT_EQ(adoptedSums(s), PoolPayloadSums{}) << "an unknown parent stays unknown";
+}
+
+namespace
+{
+
+/// The requests of `rounds` folds over a fixed script, as sorted journal entries, with `hook` set on the `Gc`.
+std::vector<std::tuple<int, std::vector<String>, String>> requestsOfScript(std::function<void(Gc::StatisticsStepForTest)> hook)
+{
+    Scenario s;
+    Gc gc(s.store, kGc);
+    gc.setStatisticsStepHookForTest(std::move(hook));
+    s.publishSized(kNsA, "t1", {1, 2}, {"a"});
+    s.publishSized(kNsB, "t2", {2, 3}, {"bc"});
+    s.backend->clearJournal();
+    foldRound(gc);
+    s.drop("t1");
+    foldRound(gc);
+    std::vector<std::tuple<int, std::vector<String>, String>> requests;
+    for (const JournalEntry & entry : s.backend->journal())
+        requests.emplace_back(static_cast<int>(entry.verb), entry.keys, entry.detail);
+    std::sort(requests.begin(), requests.end());
+    return requests;
+}
+
+}
+
+/// The sums are computed from what the round already holds: a round whose sums step fails issues the same requests.
+TEST(CASGCPoolStatistics, SealSumsAddNoStoreRequest)
+{
+    const auto with_sums = requestsOfScript({});
+    const auto without_sums = requestsOfScript([](Gc::StatisticsStepForTest step)
+    {
+        if (step == Gc::StatisticsStepForTest::SealSums)
+            throw std::runtime_error("injected");
+    });
+    EXPECT_FALSE(with_sums.empty());
+    EXPECT_EQ(with_sums, without_sums);
+}
+
+TEST(CASGCPoolStatistics, SealSumsFailureEverywhereGivesUnknownAndTheRoundContinues)
+{
+    Scenario s;
+    Gc gc(s.store, kGc);
+    gc.setStatisticsStepHookForTest([](Gc::StatisticsStepForTest step)
+    {
+        if (step == Gc::StatisticsStepForTest::SealSums)
+            throw std::runtime_error("injected");
+    });
+    s.publishSized(kNsA, "t1", {1, 2}, {"a"});
+    EXPECT_NO_THROW(foldRound(gc));
+    EXPECT_EQ(adoptedSums(s), PoolPayloadSums{});
+    EXPECT_EQ(adoptedOf(*s.backend, s.layout()).generation, 1u) << "the round adopted its fold";
+}
+
+/// The first sums step of a round is the merge of a log's manifest figures; its failure hides the manifest figures only.
+TEST(CASGCPoolStatistics, SealSumsIntakeFailureHidesOnlyTheManifestFigures)
+{
+    Scenario s;
+    Gc gc(s.store, kGc);
+    bool failed = false;
+    gc.setStatisticsStepHookForTest([&](Gc::StatisticsStepForTest step)
+    {
+        if (step == Gc::StatisticsStepForTest::SealSums && !std::exchange(failed, true))
+            throw std::runtime_error("injected");
+    });
+    s.publishSized(kNsA, "t1", {1, 2}, {"a"});
+    foldRound(gc);
+    ASSERT_TRUE(failed);
+    const PoolPayloadSums sums = adoptedSums(s);
+    const PoolPayloadSums expected = s.oracle();
+    EXPECT_EQ(sums.blobs_referenced, expected.blobs_referenced);
+    EXPECT_EQ(sums.blob_references, expected.blob_references);
+    EXPECT_EQ(sums.blobs_referenced_payload_bytes, expected.blobs_referenced_payload_bytes);
+    EXPECT_EQ(sums.blob_references_payload_bytes, expected.blob_references_payload_bytes);
+    EXPECT_EQ(sums.manifests_owned, std::nullopt);
+    EXPECT_EQ(sums.manifests_owned_stored_bytes, std::nullopt);
+    EXPECT_EQ(sums.inline_files, std::nullopt);
+    EXPECT_EQ(sums.inline_payload_bytes, std::nullopt);
 }

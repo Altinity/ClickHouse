@@ -1008,6 +1008,8 @@ public:
         PhaseMetrics,
         /// The log line of a statistics failure.
         FailureReport,
+        /// One step of the pool payload sums: a log's manifest figures, a shard's blob figures, or the composition.
+        SealSums,
     };
 
     /// Runs `hook` on the round thread at every `StatisticsStepForTest` of every later round, inside the step, so an
