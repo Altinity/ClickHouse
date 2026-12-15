@@ -2558,7 +2558,8 @@ bool Gc::foldManifestEdges(GcReadAhead & reads, const ManifestId & id, int sign,
                 .ref = entry.ref,
                 .source_id = sourceEdgeId(id, entry.path),
                 .remove = (sign < 0),
-                .txn_ordinal = txn_ordinal});
+                .txn_ordinal = txn_ordinal,
+                .size = entry.blob_size});
         }
 
     if (staged_events && store->hasEventSink())
