@@ -41,6 +41,14 @@ do
         WHERE disk_name = '${DISK_NAME}' AND $condition"
 done
 
+# An insert publishes its part without reading a manifest back: with the decode cache on, every manifest read
+# that sends a request is a miss.
+${CLICKHOUSE_CLIENT} -q "SYSTEM FLUSH LOGS query_log"
+${CLICKHOUSE_CLIENT} -q "
+    SELECT ProfileEvents['CASManifestDecodeCacheMisses']
+    FROM system.query_log
+    WHERE current_database = currentDatabase() AND query_id = '$Q1' AND type = 'QueryFinish'"
+
 ${CLICKHOUSE_CLIENT} -q "DROP TABLE t"
 
 # FORGET logs an operator WARNING; the harness runs the client at --send_logs_level=warning, which would
