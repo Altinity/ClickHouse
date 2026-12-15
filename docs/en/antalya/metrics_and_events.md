@@ -227,6 +227,15 @@ These counters cover the caches on the read path: the part-folder view cache and
 | `CASPartFolderCacheInvalidations` | `Number` | Number of CAS part-folder view cache erases after writes, ref drops, or namespace drops. Growth indicates metadata changes. |
 | `CASPartFolderCacheValidationMismatches` | `Number` | Number of CAS part-folder view lookups that found a retained view of another manifest and rebuilt it. Counted in addition to `CASPartFolderCacheMisses`. A non-zero value indicates concurrent manifest changes or stale views. |
 
+#### Missing blob bodies {#cas-blob-read}
+
+These counters cover reads of a part file whose blob body the store answered as absent. See [`system.cas_log`](/operations/system-tables/cas_log#missing-blob-bodies).
+
+| Event | Type | Description |
+| --- | --- | --- |
+| `CASBlobReadAbsent` | `Number` | Number of reads of a CAS blob body, named by a part manifest, that the object store answered as absent. Counted for every failed read, with or without a `system.cas_log` row. |
+| `CASBlobReadAbsentRowsSuppressed` | `Number` | Number of `BlobRead` rows not written because the mounted pool had already written 16 such rows in the current fixed 60-second window. |
+
 #### Relink confirmation {#cas-relink}
 
 These counters cover fetch-by-relink confirms that this server answered `Unknown`.

@@ -16,7 +16,8 @@ namespace DB::Cas
 {
 
 /// Turns the object store's "no such key" answer to a read of a blob body into a `BlobRead` row of
-/// `system.cas_log` and two counters. Shared by every read buffer of a pool; holds no lock.
+/// `system.cas_log` and two counters. Shared by every read buffer of a mounted pool, so the row budget is the
+/// pool's; a remount builds a new reporter and a new budget. Takes no lock of its own.
 class BlobReadReporter
 {
 public:
@@ -28,6 +29,7 @@ public:
     void report(const std::exception & e, const PartFolderView & view, const ManifestEntry & entry) noexcept;
 
     /// True when one more row fits the budget of the window that contains `now_ms` (steady clock, milliseconds).
+    /// The windows are fixed: a span that straddles two of them can pass up to twice the budget.
     bool admit(Int64 now_ms) noexcept;
 
 private:

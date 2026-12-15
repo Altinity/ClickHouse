@@ -42,8 +42,8 @@ BlobReadReporter::BlobReadReporter(CasEventSink sink_, Layout layout_, String di
 {
 }
 
-/// A rollover can admit up to `2 * ROWS_PER_WINDOW` rows within one window: the old window's leftover before the
-/// thread that wins the swap resets the count, then a full new window.
+/// Each window admits `ROWS_PER_WINDOW` rows. A span that straddles a boundary can pass up to
+/// `2 * ROWS_PER_WINDOW`: a full old window, then a full new one.
 bool BlobReadReporter::admit(Int64 now_ms) noexcept
 {
     Int64 start = window_start_ms.load(std::memory_order_relaxed);
@@ -137,6 +137,8 @@ IContentAddressedExchange::BlobViewFactory makeBlobViewFactory(
 {
     if (!reporter_)
         return {};
+    /// An open buffer keeps the whole decoded manifest alive. In the default configuration the manifest decode cache
+    /// shares it, so nothing extra is held; with the cache disabled each open buffer holds its own decode.
     return [view = std::move(view_), entry = entry_, reporter = std::move(reporter_)](
                std::unique_ptr<ReadBufferFromFileBase> impl, const String & file_name, size_t left_bound, size_t right_bound)
                -> std::unique_ptr<ReadBufferFromFileView>

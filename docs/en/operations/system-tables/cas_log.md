@@ -250,10 +250,10 @@ On a healthy store the table has no `BlobProbe` rows. When the upload continues,
 
 A read of a part file whose blob body the store reports as absent writes one `BlobRead` / `Failed` / `ObjectAbsent` row, and the reader still gets its original exception. `error` holds the store's message with the bucket and key. `query_id` is empty on background threads such as merges and part checks.
 
-- At most 16 rows per minute per disk are written. `CASBlobReadAbsent` counts every failed read; `CASBlobReadAbsentRowsSuppressed` counts the rows not written. One key that is retried can use the whole minute's budget; the counter still counts every read.
+- A mounted pool writes at most 16 rows in each fixed 60-second window, so up to 32 rows can fall within one minute when it straddles a window boundary. A remount starts a new budget. `CASBlobReadAbsent` counts every failed read; `CASBlobReadAbsentRowsSuppressed` counts the rows not written. One key that is retried can use the whole minute's budget; the counter still counts every read.
 - A body that the filesystem cache still serves is not a failed read.
 - Only S3-compatible stores are covered.
-- Not covered: reads of staged payloads of transactions still in flight, `BACKUP` to S3 by server-side copy, manifest and GC reads (they have their own events), Azure, and a prefetch that failed and that nobody consumed (the server logs it at `Error` level).
+- Not covered: reads inside a write transaction, `BACKUP` to S3 by server-side copy or by its raw-object fallback, manifest and GC reads (they have their own events), Azure, and a prefetch that failed and that nobody consumed (the server logs it at `Error` level).
 
 ```sql
 SELECT event_time, disk_name, namespace, ref_name, files.name, blob_hash, object_key, error_code, query_id

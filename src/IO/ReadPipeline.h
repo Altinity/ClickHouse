@@ -176,12 +176,12 @@ public:
     /// backends and url or external reads leave it null, so a reused key cannot serve a stale header.
     void needEncryptionHeaderCache(std::shared_ptr<EncryptionHeaderCache> cache) { encryption_header_cache = std::move(cache); }
 
+    /// -- File view stage --
     /// Builds the file-view stage's buffer in place of the default `ReadBufferFromFileView`. Receives the chain
     /// below the view and the name and bounds given to `needFileView`; returns a view over `impl`.
     using FileViewFactory = std::function<std::unique_ptr<ReadBufferFromFileView>(
         std::unique_ptr<ReadBufferFromFileBase> impl, const String & file_name, size_t left_bound, size_t right_bound)>;
 
-    /// -- File view stage --
     /// Exposes ONLY the byte window [left_bound, right_bound) of the underlying chain as a
     /// standalone file named `file_name` (ReadBufferFromFileView). Used by content-addressed
     /// blob reads, where a logical file is a payload window inside a shared blob (the blob's
