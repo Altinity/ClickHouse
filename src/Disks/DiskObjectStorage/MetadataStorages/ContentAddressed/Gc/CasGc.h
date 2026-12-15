@@ -1143,6 +1143,9 @@ private:
         FoldStatsShardInputs shard_statistics;
         /// `foldSealChecksum` of the seal the fold wrote; unset when it could not be computed.
         std::optional<UInt128> seal_checksum;
+        /// The seal's sums as written, with the causes of unknown groups, and the parent's, for the log after the commit.
+        ComposedSums sealed_sums;
+        PoolPayloadSums parent_sums;
         /// The round's one global ref LIST, grouped per table. Reused post-CAS for
         /// ref-object cleanup (covered logs / superseded snapshots) so a second LIST is never issued.
         std::map<String, RefTableListing> ref_tables;
@@ -1583,15 +1586,16 @@ private:
     uint64_t foldSealObjectCapForWrite() const;
 
     /// Encodes `seal` under the object cap. Sums that do not fit are dropped from `seal`, and `composed` then says
-    /// `SealOverCap` for each group that was known. Logs the known-to-unknown changes. Rounds and rebuilds share it.
-    String encodeSealAndReportSums(CasFoldSeal & seal, ComposedSums & composed, uint64_t generation);
+    /// `SealOverCap` for each group that was known. Rounds and rebuilds share it.
+    String encodeSealFittingSums(CasFoldSeal & seal, ComposedSums & composed);
 
-    /// Logs, per figure, the adopted seal's known value when the rebuild counted a different one, and each group
-    /// that became known. Log lines only: the figures differ legitimately on a pool that changed meanwhile.
-    void reportRebuildSumsDrift(const PoolPayloadSums & adopted, const PoolPayloadSums & rebuilt, uint64_t generation) noexcept;
+    /// Logs, per figure, the adopted seal's known value when the rebuild counted a different one. Log lines only: the
+    /// figures differ legitimately on a pool that changed meanwhile.
+    void reportRebuildSumsDrift(const PoolPayloadSums & adopted, const PoolPayloadSums & rebuilt) noexcept;
 
-    /// Logs once per group when its figures change from known to unknown; `generation` is the seal's.
-    void reportSumsTransitions(const ComposedSums & composed, uint64_t generation) noexcept;
+    /// Called after the commit of the seal of `generation`. Warns once per group that is unknown although this `Gc`
+    /// last logged it known or the `parent` seal had it known; logs when a group becomes known.
+    void reportSumsTransitions(const ComposedSums & composed, const PoolPayloadSums & parent, uint64_t generation) noexcept;
 
     /// Runs one statistics step. A failure returns false after `reportStatisticsFailure`. It propagates only while the
     /// round's owner asked to stop or the pool's teardown began: a statistics failure alone never ends a round.
@@ -1636,7 +1640,7 @@ private:
     LoggerPtr logger;
     uint64_t rebuild_edge_budget_override = 0;   /// tests force tiny batches
     uint64_t fold_seal_object_cap_for_test = 0;
-    /// What `reportSumsTransitions` last logged for each group; a change to unknown is logged once.
+    /// What `reportSumsTransitions` last logged for each group.
     bool blob_sums_logged_known = true;
     bool manifest_sums_logged_known = true;
     std::function<uint64_t()> now_ms_fn;   /// wall-clock ms; injected (tests), defaults to system_clock

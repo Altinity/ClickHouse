@@ -2211,6 +2211,7 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
     state_etag = orThrow(std::move(commit), "CAS gc round commit");
     state = std::move(next);
     adoptStatistics(std::move(statistics_candidate));
+    reportSumsTransitions(folded.sealed_sums, folded.parent_sums, generation);
     creates_resume_after_ = round_work_budget.intent_creates.nextResumeAfter();
     /// A suppressed round takes no redelete slot, so its empty budget would look like the end of the queue.
     if (!suppress_destructive)
@@ -5635,7 +5636,9 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     {
         GcPhaseTimer t(phase_hooks, GcPhase::WriteFoldSeal);
         validateFoldSealForWrite(result.fold_seal, layout, store->poolConfig().gc_shards);
-        const String seal_body = encodeSealAndReportSums(result.fold_seal, composed, new_generation);
+        const String seal_body = encodeSealFittingSums(result.fold_seal, composed);
+        result.sealed_sums = composed;
+        result.parent_sums = parent_sums;
         t.metric(GcKey::seal_bytes, seal_body.size());
         t.metric(GcKey::seal_runs, result.fold_seal.blob_target_runs.size());
         t.metric(GcKey::seal_namespaces, result.fold_seal.ref_lives.size());
@@ -6220,7 +6223,7 @@ uint64_t Gc::foldSealObjectCapForWrite() const
     return fold_seal_object_cap_for_test ? fold_seal_object_cap_for_test : foldSealCaps().object_cap;
 }
 
-String Gc::encodeSealAndReportSums(CasFoldSeal & seal, ComposedSums & composed, uint64_t generation)
+String Gc::encodeSealFittingSums(CasFoldSeal & seal, ComposedSums & composed)
 {
     const bool blob_sums_known_before = isBlobSumsKnown(composed.sums);
     const bool manifest_sums_known_before = isManifestSumsKnown(composed.sums);
@@ -6233,11 +6236,10 @@ String Gc::encodeSealAndReportSums(CasFoldSeal & seal, ComposedSums & composed, 
         if (manifest_sums_known_before)
             composed.manifest_cause = SumsUnknownCause::SealOverCap;
     }
-    reportSumsTransitions(composed, generation);
     return std::move(encoded.bytes);
 }
 
-void Gc::reportRebuildSumsDrift(const PoolPayloadSums & adopted, const PoolPayloadSums & rebuilt, uint64_t generation) noexcept
+void Gc::reportRebuildSumsDrift(const PoolPayloadSums & adopted, const PoolPayloadSums & rebuilt) noexcept
 {
     try
     {
@@ -6257,14 +6259,6 @@ void Gc::reportRebuildSumsDrift(const PoolPayloadSums & adopted, const PoolPaylo
         report("manifests_owned_stored_bytes", adopted.manifests_owned_stored_bytes, rebuilt.manifests_owned_stored_bytes);
         report("inline_files", adopted.inline_files, rebuilt.inline_files);
         report("inline_payload_bytes", adopted.inline_payload_bytes, rebuilt.inline_payload_bytes);
-
-        const auto known_again = [&](std::string_view group, bool was_known, bool is_known)
-        {
-            if (!was_known && is_known)
-                LOG_INFO(logger, "CAS GC rebuild: the {} sums of the pool are known again from generation {}", group, generation);
-        };
-        known_again("blob", isBlobSumsKnown(adopted), isBlobSumsKnown(rebuilt));
-        known_again("manifest", isManifestSumsKnown(adopted), isManifestSumsKnown(rebuilt));
     }
     catch (...)
     {
@@ -6272,19 +6266,26 @@ void Gc::reportRebuildSumsDrift(const PoolPayloadSums & adopted, const PoolPaylo
     }
 }
 
-void Gc::reportSumsTransitions(const ComposedSums & composed, uint64_t generation) noexcept
+void Gc::reportSumsTransitions(const ComposedSums & composed, const PoolPayloadSums & parent, uint64_t generation) noexcept
 {
-    const auto report = [&](std::string_view group, bool known, bool & logged_known, const std::optional<SumsUnknownCause> & cause)
+    /// A group was known when this `Gc` last logged it so, or when the parent seal says so: another leader or a
+    /// rebuild may have restored it since.
+    const auto report = [&](std::string_view group, bool known, bool parent_known, bool & logged_known,
+                            const std::optional<SumsUnknownCause> & cause)
     {
-        if (!known && logged_known)
+        chassert(known || cause);
+        if (!known && (logged_known || parent_known))
             LOG_WARNING(logger,
                 "CAS GC: the {} sums of the pool are unknown from generation {} on, cause `{}`; "
                 "`SYSTEM CAS GC REBUILD FORCE` restores them",
-                group, generation, cause ? sumsUnknownCauseName(*cause) : std::string_view("unrecorded"));
+                group, generation, cause ? sumsUnknownCauseName(*cause) : std::string_view());
+        else if (known && (!logged_known || !parent_known))
+            LOG_INFO(logger, "CAS GC: the {} sums of the pool are known again from generation {} on", group, generation);
         logged_known = known;
     };
-    report("blob", isBlobSumsKnown(composed.sums), blob_sums_logged_known, composed.blob_cause);
-    report("manifest", isManifestSumsKnown(composed.sums), manifest_sums_logged_known, composed.manifest_cause);
+    report("blob", isBlobSumsKnown(composed.sums), isBlobSumsKnown(parent), blob_sums_logged_known, composed.blob_cause);
+    report("manifest", isManifestSumsKnown(composed.sums), isManifestSumsKnown(parent), manifest_sums_logged_known,
+           composed.manifest_cause);
 }
 
 std::optional<Gc::StatisticsCandidate> Gc::writePoolStatistics(const FoldStatsShardInputs & shard_statistics,
@@ -7328,6 +7329,7 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
     /// Seal (deterministic artifact) + the single state CAS, under the last `seq` this round reserved.
     const uint64_t seal_attempt = without_lease ? std::max<uint64_t>(attempts_without_lease, 1) : state.lease.seq;
     std::optional<UInt128> seal_checksum;
+    ComposedSums sealed_sums;
     {
         GcPhaseTimer t(phase_hooks, GcPhase::WriteFoldSeal);
         /// Absolute figures are the round's composition over a parent of zero with every owner as a delta.
@@ -7339,14 +7341,15 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
         });
         seal.payload_sums = composed.sums;
         validateFoldSealForWrite(seal, layout, gc_shards);
-        const String seal_body = encodeSealAndReportSums(seal, composed, generation);
+        const String seal_body = encodeSealFittingSums(seal, composed);
+        sealed_sums = composed;
         t.metric(GcKey::seal_bytes, seal_body.size());
         t.metric(GcKey::seal_runs, seal.blob_target_runs.size());
         t.metric(GcKey::seal_namespaces, seal.ref_lives.size());
         putDeterministicArtifact(op, layout.foldSealKey(generation, seal_attempt), seal_body);
         seal_checksum = statisticsSealChecksum(seal_body);
         if (prior_seal_is_adopted)
-            reportRebuildSumsDrift(prior_seal->payload_sums, seal.payload_sums, generation);
+            reportRebuildSumsDrift(prior_seal->payload_sums, seal.payload_sums);
     }
     throw_unless_may_continue();
 
@@ -7415,6 +7418,7 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
         lease_acquired();
     }
     adoptStatistics(std::move(statistics_candidate));
+    reportSumsTransitions(sealed_sums, prior_seal ? prior_seal->payload_sums : zeroPoolPayloadSums(), generation);
     /// They point into the replaced baseline: its cursors and its queues of condemned rows.
     ref_fold_memo.clear();
     creates_resume_after_.reset();
