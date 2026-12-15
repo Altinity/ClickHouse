@@ -1,7 +1,7 @@
 ---
 description: 'Adding a content-addressed disk to an existing deployment, moving a partition onto it with ALTER TABLE MOVE PARTITION, rolling back, and decommissioning a pool member.'
 sidebar_label: 'Migration'
-sidebar_position: 1
+sidebar_position: 2
 slug: /antalya/cas/operations/migration
 title: 'CAS Operations — Migration'
 doc_type: 'guide'
@@ -202,11 +202,8 @@ Dashboards and scripts that read these names need a look:
 
 | Name | Change |
 |---|---|
-| `CASRefCheckpointPublished` | Counts `_ckpt` writes by snapshot publication only. Earlier builds also counted the `_ckpt` writes of appends and of namespace creation |
-| `CASRefCheckpointIdenticalSkip` | Counts snapshot publications whose snapshot id was already in `_ckpt`. Its ratio to `CASRefCheckpointPublished` no longer describes appends |
 | `CASRefRecoveryEpochSealed` | Counts tombstones written by recovery, which happens only after an unclean predecessor. Earlier builds counted one seal per closed epoch, unwritten epochs included |
 | `CASRefCheckpointFrontierRefused` | Removed |
-| `CASRefCheckpointStamped` | New: `_ckpt` objects replaced by their generation 3 form, about once per namespace an older build created, when it is first written after the upgrade |
 | `CASRefAppendTombstoneWritten` | New: tombstones written by an append lane before the first record of its epoch |
 | `cas-inspect` output | A `_ckpt` body prints `committed_through` and `last_epoch_seal` under `old_format`; both are `null` for a generation 3 body. A ref log prints `next_epoch` |
 
@@ -230,11 +227,11 @@ Mixed versions on one pool are not supported. Fetch-by-relink stays off between 
 
 ## Migrating a pool to generation 4 {#migrate-generation-4}
 
-A pool moves to blob deletion intents, generation 4, once, with `clickhouse-disks cas-migrate-pool`. Bodies stay
+A pool moves to blob deletion intents, generation 4, once, with `clickhouse-disks --query 'cas-migrate-pool'`. Bodies stay
 where they are; nothing is copied. Only the conversion is offline; removing the legacy markers is not.
 
 1. Check the pool with the older build, before you stop its servers. Run its `cas-fsck` (`SYSTEM CAS FSCK '<disk>'`
-   on a running server, or `clickhouse-disks cas-fsck`) and resolve every hard finding first, `dangling` above all.
+   on a running server, or `clickhouse-disks --query 'cas-fsck'`) and resolve every hard finding first, missing blobs and manifests above all.
    The tool reads no references, and `cas-fsck` of this build refuses a pool below generation 4, so this is the
    last check before the conversion.
 2. Grant the rights the servers of this build need under `<pool>/blob-intents/` (see
@@ -259,7 +256,7 @@ where they are; nothing is copied. Only the conversion is offline; removing the 
 The command must run through `--query`, alone: every content-addressed disk of the process then skips its own pool
 open, which would refuse the pool, so no other command can run in the same query. It prints one line per step,
 progress lines with an estimate of the time left during the long steps, a summary line of counts
-(`floor_read=... legacy_markers_changed=...`), and `migration complete` at the end. It exits with `0` after
+(`status=... reason_code=... min_reader_generation=... is_completed=...`; the keys are in [command output](/antalya/cas/operations/debugging#output-migrate-pool)), and `migration complete` at the end. It exits with `0` after
 `migration complete`, also when it printed the notice of [a member seen after the floor](#migrate-generation-4-late-member);
 every refusal exits non-zero.
 
@@ -307,7 +304,7 @@ probe. The tool runs this probe, and checks the token form with a `HEAD` of `_po
 | M6 | Raises a pool below generation 3 to 3, then rewrites `gc/state` at generation 4 |
 | M7 | Reads every mount slot, both GC leases and `gc/state` again |
 | M8 | Raises `_pool_meta` to generation 4 and records the token dialect, then reads every slot and both GC leases once more. A member that moved is an error |
-| M9 | Deletes every legacy marker, each after a `HEAD` and only at the token that `HEAD` saw, concurrently; then reads every slot and both GC leases once more. A member that moved is listed, not an error |
+| M9 | Deletes every legacy marker, each after a `HEAD` and only at the token that `HEAD` saw, concurrently. The progress line counts markers processed; the final line also counts markers already gone. In the run that raised the floor it then reads every mount slot, `gc/state` and `gc/hb` once more; a run that starts at generation 4 ends after the removal. A member that moved is listed, not an error |
 
 A marker that changed between its `HEAD` and its delete stays; a rerun or `cas-fsck --fix legacy-markers` removes it.
 
@@ -361,29 +358,33 @@ Dashboards and scripts that read these names need a look.
 
 | Name | Change |
 |---|---|
-| `CASGCRetiredGraduated` | Kept, with the same value as its new name `CASGCRetiredIntentConfirmed`: rows committed `pending` after an intent was created or found and confirmed for a condemned blob |
-| `CASGCRetiredRedeleted` | Kept, with the same value as its new name `CASGCRetiredBodyDeleted`: exact-token deletes of blob bodies of `pending` rows, answered |
-| `CASGCRetiredRedeleteFailed` | Kept with the same value as `CASGCRetiredBodyDeleteFailed`. Counts one per pending row whose `HEAD` failed, one per row left unanswered by a body-delete request that failed for good, and one per row not sent after a failure or a refused enqueue. The round fails before commit. |
-| `system.cas_gc_log` `entries_graduated`, `entries_redeleted`, `entries_redelete_failed` | Renamed to `entries_intent_confirmed`, `entries_bodies_deleted`, `entries_body_delete_failed`. The old names stay as `ALIAS` columns of the table, so queries keep working; `SELECT *` does not return them |
-| `pending_deletes` phase metrics `jobs_scheduled`, `jobs_failed` | `jobs_scheduled` counts body-delete workers enqueued on the I/O pool; one more worker runs on the round thread, so a shard that needs one worker enqueues none. `jobs_failed` counts the rows left unanswered by body-delete requests that failed for good and the rows not sent after a failure or a refused enqueue |
-| `pending_deletes` phase metrics `delete_blob_attempts_no_response`, `delete_blob_keys_resent`, `delete_blob_keys_per_chunk`, `delete_blob_keys_ceiling`, `delete_blob_throttle_answers`, `delete_blob_wave_microseconds` | New: see [per-phase rows](/operations/system-tables/cas_gc_log#per-phase-rows). Conditional batch blob deletes write nothing new to the store, so servers with and without them can share a pool and upgrade in any order |
-| `SYSTEM CAS GC RUN` output, the same three columns | Renamed as above. The old names stay as extra columns after `pending_retired`, with the same values |
-| `phase_metrics` keys `graduated`, `redeleted`, `redelete_pending`, `graduation_due` | Renamed to `intents_confirmed` (on `fold_reduce` and `pending_deletes`), `bodies_deleted` (on `pending_deletes`), `body_deletes_decided` (on `fold_reduce`), `row_decision_due` (on `defer_decision`) |
+| `system.cas_gc_log` `entries_graduated`, `entries_redeleted`, `entries_redelete_failed` | Now `blobs_scheduled_for_deletion`, `blob_deletes_answered`, `blob_delete_failures`; see [the `system.cas_gc_log` columns](#cas-gc-log-columns) |
+| `pending_deletes` phase metrics `jobs_scheduled`, `jobs_failed` | Now `blob_delete_jobs_scheduled` and `blob_delete_errors` on `DeleteScheduledBlobs`. `blob_delete_jobs_scheduled` counts body-delete workers enqueued on the I/O pool; one more worker runs on the round thread, so a shard that needs one worker enqueues none. `blob_delete_errors` counts the rows left unanswered by body-delete requests that failed for good and the rows not sent after a failure or a refused enqueue |
+| `DeleteScheduledBlobs` phase metrics `delete_blob_attempts_no_response`, `delete_blob_keys_resent`, `delete_blob_keys_per_chunk`, `delete_blob_keys_ceiling`, `delete_blob_throttle_answers`, `delete_blob_wave_microseconds` | New: see [per-phase rows](/operations/system-tables/cas_gc_log#phase-metrics). Conditional batch blob deletes write nothing new to the store, so servers with and without them can share a pool and upgrade in any order |
+| `SYSTEM CAS GC RUN` output, the same three columns | Renamed as above. The old names are gone: no compatibility columns |
+| `SYSTEM CAS GC RUN` output, the other columns | Named as in `system.cas_gc_log`: `disk` is `disk_name`, `round` is `gc_round_number`, `acquired_lease` and `deferred` are `status`, `candidates_marked` is gone, `objects_*` are `blobs_*`, `fence_outs` is `mounts_fenced`. `pending_retired` is `blobs_pending_delete`, `NULL` on a round that did not fold. `pending_condemned` is `blobs_in_pipeline`, also `NULL` on a round that did not fold. `pending_candidates` is gone. `gc_round_attempt_id` and `duration_microseconds` are new |
+| `SYSTEM CAS GC REBUILD` output and `cas-gc-rebuild` line | Named as in the other commands: `disk` is `disk_name`, `round` is `round_number`, `generation` is `gc_generation`, `namespaces` is `namespaces_read`, `shards` is `gc_shards`, `committed_refs` is `refs_committed`, `live_precommits` is `precommits_live`, `unowned_alive_manifests` is `manifests_unowned`, `edges` is `blob_references`, `virgin_by_enumeration` is `is_baseline_absent`, `adopted_seal_generation` is `adopted_gc_generation`. `performed` and `clamped_shards` are gone: a refusal raises an exception. See [command output](/antalya/cas/operations/debugging#output-gc-rebuild) |
+| `SYSTEM CAS DROP POOL MEMBER` output | `committed_refs_removed` is `refs_removed`, `manifest_debris_removed` is `manifests_deleted`, `staging_objects_removed` is `staging_objects_deleted`, `mountpoint_objects_removed` is `mount_objects_deleted`. `member_retired` is `status`: `Ok` or `RetirementUnverified`. `warnings` is an `Array(String)` and follows `status`. `cas-drop-member` prints the same names in the same order, one `name=value` line each and one `warnings=` line per warning |
+| `SYSTEM CAS FSCK` output and `cas-fsck` summary line, verdict | `disk` is `disk_name`. `status`, `first_failure_reason` and `is_partial` are new and lead the row and the line; `partial=1 reason='<text>'` on the line is `is_partial=1`, and the text stays in the exception of a partial scan. `dedup_ratio` is gone from the line |
+| `SYSTEM CAS FSCK` output and `cas-fsck` summary line, blobs | `reachable` is `blobs_reachable`. `unreachable` is `blobs_unreferenced` and `manifests_unreferenced`: their sum is the old value, `pending_gc` is `blobs_unreferenced_scheduled_for_deletion`, `awaiting_gc` is `blobs_awaiting_fold`, `unaccounted` is `blobs_unaccounted`, `stale_edge` is `blobs_with_stale_references`, `stale_edge_superseded` is `blobs_with_stale_references_superseded`, `distinct_blobs` is `blobs_referenced`, `total_blob_refs` is `blob_references`. `dangling` is `blobs_missing` and `manifests_missing_or_mismatched`: their sum is the old value. A count the scan did not measure is `NULL` in SQL and absent from the line, not `0` |
+| `SYSTEM CAS FSCK` output and `cas-fsck` summary line, bytes | `physical_bytes` is `blobs_listed_stored_bytes` and `intents_stored_bytes`: their sum is the old value. `referenced_logical_bytes` is `blob_references_payload_bytes`. `blobs_reachable_stored_bytes` is new |
+| `SYSTEM CAS FSCK` output and `cas-fsck` summary line, intents | `intent_current`, `intent_replaced`, `intent_body_gone`, `intent_malformed`, `intent_unread` are `intents_current`, `intents_replaced`, `intents_body_gone`, `intents_malformed`, `checks_failed`. `pending_without_intent`, `pending_intent_absent`, `pending_token_rejected`, `standing_present` are `blobs_pending_without_intent`, `blobs_pending_intent_absent`, `blobs_pending_token_rejected`, `blobs_standing_present`; the last three are on the line only. `intents_verified` is `is_intents_verified`, `legacy_marker` is `legacy_markers` |
+| `SYSTEM CAS FSCK` output and `cas-fsck` summary line, findings and namespaces | `corrupted_runs` is `gc_runs_corrupted`, `chain_broken` is `namespaces_chain_broken`, `lifeless_keys` is `keys_unparsable`, `unchecked` is `namespaces_unchecked` and now fails the scan as partial, `stalled_creating` is `namespaces_creating_stalled`, `creating_unproven` is `namespaces_creating_unproven`. `janitor_pending` is `namespace_objects_pending_cleanup`, `janitor_pending_bytes` is `namespace_objects_pending_cleanup_stored_bytes`, `janitor_pending_lives` is `namespace_lives_pending_cleanup`. `ref_records_walked` is unchanged |
+| `cas-gc-dryrun` output | `preview_deletes` is `blobs_previewed`; `snapshot=none` and `snapshot=adopted` are `is_snapshot_adopted=0` and `is_snapshot_adopted=1`. `gc_shard_deletes=<shard>:<count>` is `gc_shard=<shard> blobs_previewed=<count> status=Ok reason_code=None`; `refused` in place of the count is `status=Failed reason_code=GCRunCorrupted` with no `blobs_previewed`, with the refusal text as `detail`. The trailing `refused_shards=N` line and the `refused` text lines are gone. The row columns `reason`, `key` and `size` are `blob_state`, `object_key` and `stored_bytes`, and the `blob_state` values are `Unreachable`, `Standing`, `Pending` and `Candidate` (were lowercase) |
+| `cas-migrate-pool` summary line | `floor_read` is `min_reader_generation`, `floor_raised` is `is_min_reader_generation_raised`, `condemned_rows` is `blobs_condemned_read`, `markers_read` is `legacy_markers_read`, `bodies_listed` is `blobs_listed`. `intents_confirmed` is unchanged. `status` and `reason_code` are new and come first. `is_migrated` and `is_completed` are new on the line; they were only in the closing sentences |
+| `phase_metrics` keys `graduated`, `redeleted`, `redelete_pending`, `graduation_due` | `redelete_pending` is now `blob_deletes_decided` on `ReduceBlobReferences`, and `graduation_due` is gone. The other two are the `blobs_scheduled_for_deletion` and `blob_deletes_answered` columns |
 | `CASGCCondemnMarkerUnconfirmedCarry`, `CASGCMetaWriteAnomaly`, `CASGCMetaOps`, `CASMetaPut`, `CASMetaCompareSwap`, `CASMetaDelete`, `CASMetaCreateClean`, `CASMetaAbsentRepublish`, `CASMetaResurrectClean` | Removed: nothing writes or reads a marker |
-| `CASGCRetiredSparedByReref` | Counts a `pending` or `standing` row dropped because a reference returned |
 | `meta_pool_wait` phase of `system.cas_gc_log` | Removed |
-| `intent_sweep_list` phase | New: one `LIST` page of `blob-intents/` per round whose destruction is not suppressed |
-| `CASBlobIntentGet`, `CASBlobIntentPut`, `CASBlobIntentDelete`, `CASBlobIntentList`, `CASGCIntentCreated`, `CASGCIntentConfirmedExisting`, `CASGCIntentUnconfirmedCarry`, `CASGCIntentDeleted`, `CASGCIntentLeftOnSpare`, `CASGCIntentDeletedOnSpare`, `CASGCIntentAdopted`, `CASGCIntentTokenRejected`, `CASBlobReuseIntentPresent`, `CASBlobReuseTokenRejected`, `CASBlobPublishDigestMismatch` | New: see [Antalya profile events](/antalya/metrics-and-events#cas-deletion-intents) |
+| `ListDeletionIntents` phase | New: one `LIST` page of `blob-intents/` per round whose destruction is not suppressed |
+| `CASGCIntentCreatesUnconfirmed`, `CASGCIntentTokenRejected`, `CASBlobReuseTokenRejected`, `CASBlobPublishDigestMismatch` | New: see [Antalya profile events](/antalya/metrics-and-events#cas-deletion-intents) |
 | `CASGCIntentStandingAnomaly`, `CASGCUndecodableBlobBody` | New: a `standing` row whose body is back under its own token, and a body shorter than the blob envelope. Both are logged with the blob's key; see [a body `GC` cannot decode](/antalya/cas/architecture/garbage-collection#undecodable-body) |
-| `system.cas_log` events `blob_intent_adopt`, `blob_intent_delete`, `corrupt_decode` on a blob, and `gc_recheck_verdict` with outcome `standing` | New: see [GC decisions on deletion intents](/operations/system-tables/cas_log#gc-intent-events) |
-| `nominations_waiting` in the `fold_reduce` phase metrics | New: nominated intents left for a later fold |
-| `read_ahead_blobs` in the `fold_reduce` phase metrics | New: blobs the fold holds to read the `HEAD`s of `pending` and `standing` rows ahead |
+| `system.cas_log` event types `BlobIntentAdopt`, `BlobIntentDelete`, `BlobHeaderValidate`, and `BlobDelete` with `status` `Skipped` | New: see [GC decisions on deletion intents](/operations/system-tables/cas_log#gc-intent-events) |
 
 To detect failed body-delete requests, use `phase_metrics['delete_chunk_jobs_failed'] > 0` on
-`pending_deletes` phase rows. Enqueue refusals appear in
+`DeleteScheduledBlobs` `PhaseFinish` rows. Enqueue refusals appear in
 `phase_metrics['delete_chunk_job_schedule_failures']`.
 For a round-level alert covering failed blob `HEAD` requests, failed delete requests and enqueue refusals,
-use `entries_body_delete_failed > 0` on `Finish` rows.
+use `blob_delete_failures > 0` on `RoundFinish` rows.
 
 A server logs a warning at start when `cas_gc_meta_pool_size` or `cas_gc_round_graduation_budget` is set, whatever
 the value. The value of `cas_gc_round_graduation_budget` applies to `cas_gc_round_intent_create_budget`
@@ -443,6 +444,87 @@ These cases can leave a committed ref with no body. `cas-fsck` reports such a re
 - **A server started during the run.** The tool sees a slot that appears before its last check. A server that reads
   `_pool_meta` before M8 and claims its slot after M7 is not seen.
 
+## `system.cas_gc_log` columns {#cas-gc-log-columns}
+
+`system.cas_gc_log` names its phases and phase metrics by what they do and count. A server with the new structure renames the old table to `cas_gc_log_N`. Queries and
+dashboards need these changes.
+
+| Old | New |
+|---|---|
+| `event_type` `Start`, `Phase`, `Finish` | `RoundStart`, `PhaseFinish`, `RoundFinish` |
+| `round_id` | `gc_round_attempt_id`; `system.cas_log` joins on it under the same name |
+| `round` | `gc_round_number` |
+| `outcome` `Success` | `status = 'Ok'` |
+| `outcome` `NotALeader` | `status = 'NotLeader'` |
+| `outcome` `Deferred` | `status = 'TooFewChanges'` |
+| `outcome` `Aborted` | `status = 'Failed'` |
+| `outcome` `Stopped` | `status = 'Cancelled'` |
+| `outcome` `Error` | `status = 'Failed'` |
+| `duration_ms`, `phase_duration_microseconds` | `duration_microseconds` |
+| `candidates_marked`, `entries_condemned` | `blobs_condemned` |
+| `entries_intent_confirmed` | `blobs_scheduled_for_deletion` |
+| `objects_deleted`, `objects_absent`, `objects_replaced`, `objects_spared` | `blobs_deleted`, `blobs_already_absent`, `blobs_replaced`, `blobs_spared` |
+| `entries_bodies_deleted` | `blob_deletes_answered` |
+| `entries_body_delete_failed` | `blob_delete_failures` |
+| `fence_outs` | `mounts_fenced` |
+| alias columns `entries_graduated`, `entries_redeleted`, `entries_redelete_failed` | Removed |
+
+New columns: `query_id`, `thread_id`, `thread_name`, `phase_number`, `gc_generation`, `is_deletion_suppressed`, `namespaces_held`,
+`namespaces_in_frontier`, `namespaces_proven` and `blobs_pending_delete`.
+
+Phases:
+
+| Old | New |
+|---|---|
+| `lease` | `AcquireLease` |
+| `pre_fold_ref_drain` | `ReconcileNamespaceCatalog` |
+| `heartbeat_floor` | `CheckMountLeases` |
+| `defer_decision` | `PlanFold` |
+| `parent_seal_read` | `LoadParentRuns` |
+| `fold_ref_group` | `GroupRefObjects` |
+| `fold_seal_read` | `LoadFoldState` |
+| `fold_ref_intake` | `ReadRefChanges` |
+| `intent_sweep_list` | `ListDeletionIntents` |
+| `fold_reduce` | `ReduceBlobReferences` |
+| `fold_seal_write` | `WriteFoldSeal` |
+| `pending_deletes` | `DeleteScheduledBlobs` |
+| `round_commit` | `CommitRound` |
+| `handoff_reclaim` | `ReclaimUnusedGenerations` |
+| `manifest_deletes` | `DeleteRemovedPartManifests` |
+| `orphan_sweep` | `DeleteOrphanManifests` |
+| `namespace_cleanup` | `DeleteRemovedNamespaceObjects` |
+| `ref_object_cleanup` | `DeleteFoldedRefObjects` |
+
+The [phase metrics](/operations/system-tables/cas_gc_log#phase-metrics) list the keys of every phase. A key that a
+query reads and that is not in that list is gone; reading it returns `0`.
+
+## Asynchronous metrics of a disk {#cas-disk-async-metrics}
+
+| 26.8 | Now |
+|---|---|
+| `CASGCWedgedNamespaces_<disk>` | `CASNamespacesWedged_<disk>`, shown from mount on every disk that holds its pool |
+| A series per cache disk over a CAS disk | Gone: the series is under the name of the CAS disk only |
+
+## `system.cas_log` columns {#cas-log-columns}
+
+`system.cas_log` has a new structure. A server with it renames the 26.8 table to `cas_log_N`.
+
+| 26.8 | Now |
+|---|---|
+| `event_type` in `snake_case`, such as `blob_put` or `gc_fold_begin` | New values in `CamelCase`, the object first and the action second; see [event types](/operations/system-tables/cas_log#event-types) |
+| `outcome` | `status`: `Ok`, `Skipped`, `Conflict`, `Deferred` or `Failed` |
+| `reason`, free text | `reason` names the condition as a fixed word. Runtime text, such as an exception message, is in `error`, and its code in `error_code` |
+| `object_kind` | Removed: `event_type` names the object |
+| `object_hash` | `blob_hash`, as `<algorithm>:<hex>`. A manifest is named by `manifest_id` |
+| `token` | `object_version`, as `<dialect>:<value>`. On part-write events, `build_id` |
+| `round` | `gc_round_number`. `gc_round_attempt_id` joins the row to `system.cas_gc_log` |
+| `generation`, `at_version` | Removed |
+| `detail` | Removed. Its facts are typed columns, such as `server_root_id`, `writer_epoch`, `payload_bytes`, `stored_bytes`, `attempts` and `files.*` |
+| `namespace` | Unchanged name, now `LowCardinality(String)` |
+
+`hostname`, `event_date`, `event_time`, `event_time_microseconds`, `disk_name`, `ref_name`, `thread_id` and `query_id`
+keep their names. The other columns are new.
+
 ## Removing a pool member {#decommission}
 
 A `CAS` pool can be shared by several servers (see [`server_root_id`](/antalya/cas/architecture/mounts-and-leases#server-root-id)).
@@ -460,43 +542,44 @@ objects (`owner`, `epoch`, `mount`) are kept: the epoch counter keeps epochs fro
 transition: it does not synchronously reclaim shared blob content, it only makes the now-unreferenced
 blobs eligible for an ordinary GC round to reclaim later.
 
+The statement leaves its trace in [`system.cas_log`](/operations/system-tables/cas_log) on the server that ran it: a `PoolMemberRemoveStart` row, one `NamespaceRemove` row per namespace and a `PoolMemberRemove` row with the outcome, all under the removed member's `server_root_id`.
+
 ```sql
 SYSTEM CAS DROP POOL MEMBER 'server_root_id' FROM DISK 'disk_name' [ON CLUSTER cluster_name]
 ```
 
 Both `server_root_id` and `disk_name` are required string literals. The offline CLI twin,
-`clickhouse-disks cas-drop-member <server_root_id>`, does the same work against a disk opened
+`clickhouse-disks --query "cas-drop-member '<server_root_id>'"`, does the same work against a disk opened
 read-only — the pool-admin claim happens internally, so the disk it runs against must not be the
 live server's own mount. The claim mounts the pool writable, so a pool below generation 4 is refused with the
 command line of the migration tool (see [Migrating a pool to generation 4](#migrate-generation-4)):
 
 ```bash
-clickhouse-disks -C config.xml --disk cas cas-drop-member 'replica-2'
+clickhouse-disks -C config.xml --disk cas --query "cas-drop-member 'replica-2'"
 ```
 
-The command returns one row (or, offline, one line per field) with `namespaces_removed`,
-`namespaces_already_removed`, `committed_refs_removed`, `precommits_removed`, `manifest_debris_removed`,
-`staging_objects_removed`, `mountpoint_objects_removed`, `member_retired`, `warnings` and
-`namespaces_pending_gc`; the SQL row ends with `namespaces_pending_gc`. It is resumable: a rerun skips namespaces already marked removed and reports them
+The command returns one row (or, offline, one line per field); the columns are in [command output](/antalya/cas/operations/debugging#output-drop-pool-member). It is resumable: a rerun skips namespaces whose catalog row is already `Removing` and reports them
 under `namespaces_already_removed` rather than redoing the work. A per-object drain failure is recorded as
 a `warning`; the owner keeps an unverified tombstone and the next run resumes over it. So does a run that
-loses its claim during the drain; only a claim lost before the drain rolls the tombstone back. `member_retired = 1`
+loses its claim during the drain; only a claim lost before the drain rolls the tombstone back. `status = 'Ok'`
 means the owner carries a verified retirement; rows still listed under `namespaces_pending_gc` are deleted
 by GC and need no rerun. See [troubleshooting](/antalya/cas/operations/troubleshooting) for
-`member_retired = 0`.
+`status = 'RetirementUnverified'`.
 
 **Preconditions.** Confirm the member is actually dead before running this: the
 operation deletes namespace and drain state that cannot be recovered, and a server that comes back under
 that id after the run starts empty. The command claims the slot without waiting
-and trusts no wall clock, so it accepts only a terminal slot in `system.cas_mounts`:
-`state = 'terminated'` (clean stop) or `state = 'fenced'` (GC fenced the lease). A `live` or `expired`
-row is refused with `alive or contended`; a hard-killed member stays `expired` until the disk's GC leader fences it at the start of a GC round, once it has seen the lease unchanged for about one
-`cas_mount_lease_ttl_ms` plus one `cas_mount_renew_period_ms` (about 52 s with the default 40 s lease: 40 s + 2 s for the 5 % term + 10 s for one renewal period, from the formula, not measured); the wait can be up to two GC intervals longer. `SYSTEM CAS GC RUN` on the leader
-(`is_leader = 1` in `system.cas_mounts`) can trigger the fence, but the run that fences must come at
+and trusts no wall clock, so it accepts only a terminal slot in `system.cas_pool_members`:
+`state = 'Terminated'` (clean stop) or `state = 'Fenced'` (the lease was durably revoked, by GC). A `Live` or `Expired`
+row is refused with `alive or contended`; a hard-killed member stays `Expired` until the disk's GC leader fences it at the start of a GC round. The leader fences only after it has watched the lease unchanged for about one
+`cas_mount_lease_ttl_ms` plus one `cas_mount_renew_period_ms` (52 s at the earliest with the default 40 s lease). It checks only at round starts, so the wait has no fixed upper bound. `SYSTEM CAS GC RUN` on the leader
+(`is_leader = 1` in `system.cas_gc`) can trigger the fence, but the run that fences must come at
 least that long after the first run that saw the lease; two back-to-back runs do not fence.
 
-**Verification.** After `member_retired = 1`, `system.cas_mounts` shows the member's
-row as `retired` with `retirement_verified = 1` (an unfinished run leaves `retirement_verified = 0`); a `SYSTEM CAS GC RUN` no longer waits on its heartbeat. Run it on the GC leader (`is_leader = 1` in `system.cas_mounts`); on another node it does nothing. See
+A `Terminated` or `Fenced` slot says only that the slot is terminal. It means a possible **new** removal, and each new removal needs a fresh check of the identity, the shutdown and the intent. It is never a reason to repeat an earlier removal: for that, use the [rerun rule](#rejoin-rerun-rule).
+
+**Verification.** After `status = 'Ok'`, `system.cas_pool_members` shows the member's
+row as `Retired` with `is_retirement_verified = 1` (an unfinished run leaves `is_retirement_verified = 0`); a `SYSTEM CAS GC RUN` no longer waits on its heartbeat. Run it on the GC leader (`is_leader = 1` in `system.cas_gc`); on another node it does nothing. See
 [mount, unmount, crash](/antalya/cas/architecture/mounts-and-leases#mount-lifecycle) for how the
 claim, drain, and retirement steps fit into the mount-slot lifecycle.
 
@@ -507,17 +590,17 @@ with the same or a new `server_uuid`. It comes back empty: its local table defin
 
 The start rejoins only after the decommission finished:
 
-- the last run reported `member_retired = 1`, and `system.cas_mounts` shows the member as `retired` with
-  `retirement_verified = 1`;
+- the last run reported `status = 'Ok'`, and `system.cas_pool_members` shows the member as `Retired` with
+  `is_retirement_verified = 1`;
 - GC removed the catalog rows and manifests of the old life: run `SYSTEM CAS GC RUN '<disk>'` on the GC leader
-  (`is_leader = 1` in `system.cas_mounts`) after the verified run; it can take several rounds.
+  (`is_leader = 1` in `system.cas_gc`) after the verified run; it can take several rounds.
 
 | Start fails with | Action |
 |---|---|
 | `cannot rejoin` | `epoch` or `mount` is missing: the id was retired by 26.6.4 or the object was deleted by hand. Configure a new `cas_server_root_id` |
-| `decommission is not finished` | finish the decommission under the [rerun rule](#rejoin-rerun-rule) until `member_retired = 1`, then restart |
+| `decommission is not finished` | finish the decommission under the [rerun rule](#rejoin-rerun-rule) until it returns `status = 'Ok'`, then restart |
 | `previous life remains` | the message names the part left, and for catalog rows the first namespaces and their state. Catalog rows or manifests: run `SYSTEM CAS GC RUN '<disk>'` on the GC leader, `is_leader = 1` (it can take several rounds) and restart. A row that stays `removing` for many rounds is held by GC: the leader counts it in `CASGCStuckRemovals` and its stuck-removal warning names the reason. An object under `roots/<server_root_id>/`: delete it by hand and restart |
-| `still running` | a decommission run, a killed run or an interrupted restart holds the slot: wait for the run to finish, or for the lease to lapse and GC to fence it (up to two GC intervals after the lease threshold), then restart |
+| `still running` | a decommission run, a killed run or an interrupted restart holds the slot: wait for the run to finish, or for the lease to lapse and GC to fence it (at a round start, after it has watched the lease unchanged for the threshold), then restart |
 | `kept changing` | other starts or a decommission run kept rewriting the owner or the slot during this start: restart |
 | `no server uuid` | the process (for example `clickhouse disks` before a uuid file exists) has no server uuid and never rejoins: start the server that should own the id |
 
@@ -527,16 +610,20 @@ different server, and a decommissioned one is rejoined under the new `server_uui
 
 #### Rerun rule {#rejoin-rerun-rule}
 
-Rerun `SYSTEM CAS DROP POOL MEMBER` to finish a decommission only while both hold:
+This is the one rule for repeating `SYSTEM CAS DROP POOL MEMBER`. Other pages link here.
 
-- `system.cas_mounts` shows the id as `retired` with `retirement_verified = 0`;
-- no decommission of that id is running.
+A first removal starts from a `Terminated` or `Fenced` row, after fresh checks of the identity, the shutdown and the intent. Only the **resume** of an interrupted retirement is restricted. Resume only while all three hold:
 
-A run killed after its tombstone leaves the row `live`, then `expired`, then `retired` with
-`retirement_verified = 0` once GC fences its lease, up to two GC intervals after the lease threshold. A run killed
-before its tombstone ends `fenced` with the owner not retired. Do not rerun on any other state. `retired` with
-`retirement_verified = 1` is finished: restart the member to rejoin. A `live`, `expired`, `terminated` or
-`fenced` row belongs to whoever owns the id now, a rejoined member included, and a rerun would delete its data.
+- `system.cas_pool_members` shows the id as `Retired` with `is_retirement_verified = 0`;
+- no decommission of that id is running;
+- no server has used the id since the removal began.
+
+The command acts on the owner the id has when it runs. A `Terminated` or `Fenced` row, on its own, is not an unfinished retirement: it is a new removal, with the checks above.
+
+A run killed after its tombstone leaves the row `Live`, then `Expired`, then `Retired` with
+`is_retirement_verified = 0` once GC fences its lease, at a round start after the lease threshold. A run killed
+before its tombstone ends `Fenced` with the owner not retired. That run deleted nothing: treat the next run as a new removal, with the checks above. Do not resume on any other state. `Retired` with
+`is_retirement_verified = 1` is finished: restart the member to rejoin. A `Live` or `Expired` row belongs to whoever owns the id now, a rejoined member included, and the command refuses it. If a server has used the id since the removal began, a `Terminated` or `Fenced` row is that server's, and a run deletes its data.
 A run that warns `the tombstone was rolled back` lost its claim and left the id unretired: running the command
 again is a new decommission of the id. A run that warns `the admin claim was lost during the drain` keeps its tombstone and
 is finished by a rerun under this rule.
@@ -575,5 +662,5 @@ server back:
 2. Restart the server. The disk claims the new id over an empty subtree.
 
 Data stored under the old id is not visible under the new id. The old id's objects stay in the pool
-and keep their blobs referenced. `SYSTEM CAS DROP POOL MEMBER` and `clickhouse-disks cas-drop-member`
+and keep their blobs referenced. `SYSTEM CAS DROP POOL MEMBER` and `clickhouse-disks --query "cas-drop-member '<server_root_id>'"`
 refuse an id with `/`, so they cannot reclaim them.
