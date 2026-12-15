@@ -15,6 +15,7 @@
 #include <Interpreters/ActionsDAG.h>
 #include <Interpreters/Context.h>
 #include <Storages/System/StorageSystemCasPoolMembers.h>
+#include <Storages/VirtualColumnUtils.h>
 #include <Common/Exception.h>
 #include <base/scope_guard.h>
 #include <Common/tests/gtest_global_context.h>
@@ -159,7 +160,8 @@ std::map<String, TableRow> bySlot(const std::vector<TableRow> & rows)
 const ActionsDAG::Node & equalsDiskName(ActionsDAG & dag, const String & name)
 {
     tryRegisterFunctions();
-    const auto & input = dag.addInput("disk_name", std::make_shared<DataTypeString>());
+    /// The type the planner gives the column: the table's declared one.
+    const auto & input = dag.addInput("disk_name", StorageSystemCasPoolMembers::getColumnsDescription().get("disk_name").type);
     MutableColumnPtr value = ColumnString::create();
     value->insert(name);
     const auto & constant = dag.addColumn(ColumnConst::create(std::move(value), 1), std::make_shared<DataTypeString>(), "name");
@@ -361,6 +363,16 @@ TEST(CASPoolMembersTable, SlotThatDisappearsBetweenListAndGetIsSkipped)
     const auto mounts = Cas::listMounts(op, layout, 1'000'000, 5'000);
     ASSERT_EQ(mounts.size(), 1u);
     EXPECT_EQ(mounts[0].srid, "real");
+}
+
+/// The planner keeps a `disk_name` filter for the table only when the filter's input has the sample block's type.
+TEST(CASPoolMembersTable, DiskNameFilterIsRecognisedByThePlanner)
+{
+    ActionsDAG dag;
+    dag.getOutputs().push_back(&equalsDiskName(dag, "a"));
+    const Block sample = StorageSystemCasPoolMembers::filterSampleBlock();
+    const auto split = VirtualColumnUtils::splitFilterDagForAllowedInputs(dag.getOutputs().front(), &sample, getContext().context);
+    EXPECT_TRUE(split.has_value());
 }
 
 TEST(CASPoolMembersTable, FilterListsOnlyTheDisksItKeeps)

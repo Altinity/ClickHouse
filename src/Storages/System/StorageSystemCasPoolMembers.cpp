@@ -28,6 +28,18 @@ namespace ErrorCodes
     extern const int INVALID_STATE;
 }
 
+namespace
+{
+
+/// The declared type of `disk_name`. The filter block and its sample must have it, or the planner's filter on
+/// the column is not recognised and every disk is listed.
+DataTypePtr diskNameType()
+{
+    return std::make_shared<DataTypeLowCardinality>(std::make_shared<DataTypeString>());
+}
+
+}
+
 UUID casServerIdToUuid(const UInt128 & server_id)
 {
     /// `UUID(server_id)` would swap the 64-bit halves: the id keeps the text's digits in numeric order.
@@ -46,7 +58,7 @@ ColumnsDescription StorageSystemCasPoolMembers::getColumnsDescription()
 
     return ColumnsDescription
     {
-        {"disk_name", std::make_shared<DataTypeLowCardinality>(std::make_shared<DataTypeString>()), "The content-addressed disk whose pool was listed."},
+        {"disk_name", diskNameType(), "The content-addressed disk whose pool was listed."},
         {"pool_id", std::make_shared<DataTypeString>(), "Identity of the pool the slot belongs to. Tells pools apart across servers."},
         {"server_root_id", std::make_shared<DataTypeLowCardinality>(std::make_shared<DataTypeString>()), "The slot: a server root in the pool."},
         {"is_local", std::make_shared<DataTypeUInt8>(), "1 for the slot whose root id is this server's for the disk. It does not prove the stored lease belongs to this process: `server_uuid` and `writer_epoch` do."},
@@ -146,13 +158,14 @@ void StorageSystemCasPoolMembers::fillFromDisks(
     const ActionsDAG::Node * predicate,
     ContextPtr context)
 {
-    MutableColumnPtr names = ColumnString::create();
+    const DataTypePtr name_type = diskNameType();
+    MutableColumnPtr names = name_type->createColumn();
     for (const auto & [disk_name, _] : disks)
         names->insert(disk_name);
 
     ColumnPtr names_to_list = std::move(names);
     {
-        Block filtered{{names_to_list, std::make_shared<DataTypeString>(), "disk_name"}};
+        Block filtered{{names_to_list, name_type, "disk_name"}};
         VirtualColumnUtils::filterBlockWithPredicate(predicate, filtered, context);
         if (!filtered.rows())
             return;
@@ -168,9 +181,14 @@ void StorageSystemCasPoolMembers::fillFromDisks(
     }
 }
 
+Block StorageSystemCasPoolMembers::filterSampleBlock()
+{
+    return {{{}, diskNameType(), "disk_name"}};
+}
+
 Block StorageSystemCasPoolMembers::getFilterSampleBlock() const
 {
-    return {{{}, std::make_shared<DataTypeString>(), "disk_name"}};
+    return filterSampleBlock();
 }
 
 void StorageSystemCasPoolMembers::fillData(
