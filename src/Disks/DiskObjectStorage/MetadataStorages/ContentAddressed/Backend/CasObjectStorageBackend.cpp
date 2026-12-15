@@ -268,6 +268,21 @@ std::expected<String, Backend::RawConflict> ObjectStorageBackend::nativeConditio
     return normalizeTokenValue(buf->getResultObjectETag().value_or(String{}));
 }
 
+bool isStoreKeyAbsentAnswer(const std::exception & e)
+{
+    /// A stopped query's stored cause can carry a not-found code and says nothing about the key. Any other miss
+    /// is the store's answer: the S3 client replaces a miss it sees under a killed query with the query's exception.
+    if (isQueryStoredCause(std::current_exception()))
+        return false;
+#if USE_AWS_S3
+    if (const auto * s3e = dynamic_cast<const S3Exception *>(&e))
+        return s3e->getS3ErrorCode() == Aws::S3::S3Errors::NO_SUCH_KEY
+            || s3e->getS3ErrorCode() == Aws::S3::S3Errors::RESOURCE_NOT_FOUND
+            || s3e->getExceptionName() == "NoSuchKey";
+#endif
+    return false;
+}
+
 /// True when an exception from a read means "the KEY is simply not there".
 /// Two surfaces:
 ///   1. S3/RustFS: `S3Exception` with `S3Errors::NO_SUCH_KEY` (the modeled enum — the primary
@@ -284,16 +299,10 @@ std::expected<String, Backend::RawConflict> ObjectStorageBackend::nativeConditio
 /// Any other error (network, auth, throttle, corruption) propagates unchanged — fail-closed.
 static bool isObjectNotFound(const std::exception & e)
 {
-    /// A stopped query's stored cause can carry a not-found code and says nothing about the key. Any other miss
-    /// is the store's answer: the S3 client replaces a miss it sees under a killed query with the query's exception.
+    if (isStoreKeyAbsentAnswer(e))
+        return true;
     if (isQueryStoredCause(std::current_exception()))
         return false;
-#if USE_AWS_S3
-    if (const auto * s3e = dynamic_cast<const S3Exception *>(&e))
-        return s3e->getS3ErrorCode() == Aws::S3::S3Errors::NO_SUCH_KEY
-            || s3e->getS3ErrorCode() == Aws::S3::S3Errors::RESOURCE_NOT_FOUND
-            || s3e->getExceptionName() == "NoSuchKey";
-#endif
     if (const auto * dbe = dynamic_cast<const Exception *>(&e))
         return dbe->code() == ErrorCodes::FILE_DOESNT_EXIST;
     return false;
