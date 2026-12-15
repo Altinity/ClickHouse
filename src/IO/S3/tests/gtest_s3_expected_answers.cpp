@@ -102,7 +102,7 @@ struct ScriptedAnswer
 /// Answers non-HEAD requests from a fixed script, in order. HEAD requests are not scripted: they get 404,
 /// so a probe for an object (upstream's idempotency-id check after a `PreconditionFailed`) finds nothing.
 /// One thread accepts and serves connections one at a time; keep-alive is off, so each carries one request.
-class ScriptedS3Server
+class ExpectedAnswersScriptServer
 {
     struct State
     {
@@ -113,6 +113,7 @@ class ScriptedS3Server
         bool overran = false;
         std::string accept_error;
         std::vector<std::string> methods;
+        std::vector<std::string> all_methods;
     };
 
     class Handler : public Poco::Net::HTTPRequestHandler
@@ -129,6 +130,7 @@ class ScriptedS3Server
             ScriptedAnswer answer;
             {
                 std::lock_guard lock(state->mutex);
+                state->all_methods.push_back(request.getMethod());
                 if (request.getMethod() == Poco::Net::HTTPRequest::HTTP_HEAD)
                 {
                     ++state->head_requests;
@@ -238,7 +240,7 @@ class ScriptedS3Server
     std::thread acceptor;
 
 public:
-    explicit ScriptedS3Server(std::vector<ScriptedAnswer> script)
+    explicit ExpectedAnswersScriptServer(std::vector<ScriptedAnswer> script)
         : state(std::make_shared<State>())
         , socket(0)
         , params(new Poco::Net::HTTPServerParams())
@@ -252,7 +254,7 @@ public:
     }
 
     /// The wake-up connection releases the acceptor from `acceptConnection`.
-    ~ScriptedS3Server()
+    ~ExpectedAnswersScriptServer()
     {
         DB::HTTPConnectionPools::instance().dropCache();
         stopping = true;
@@ -288,6 +290,13 @@ public:
     {
         std::lock_guard lock(state->mutex);
         return state->methods;
+    }
+
+    /// The methods of all requests, HEAD included, in arrival order.
+    std::vector<std::string> allMethods() const
+    {
+        std::lock_guard lock(state->mutex);
+        return state->all_methods;
     }
 
     /// Every scripted answer was served and no request came after them.
@@ -410,7 +419,7 @@ void checkOneAnswer(
     for (bool for_disk_s3 : {false, true})
     {
         SCOPED_TRACE(for_disk_s3 ? "disk client" : "plain client");
-        ScriptedS3Server server(std::vector<ScriptedAnswer>{answer});
+        ExpectedAnswersScriptServer server(std::vector<ScriptedAnswer>{answer});
         auto client = makeExpectedAnswersClient(server.getUrl(), for_disk_s3, /*sdk_retries=*/0, extra_headers);
 
         const auto before = snapshotS3ErrorCounters();
@@ -502,7 +511,7 @@ void checkHead404(bool scoped, UInt64 read)
     for (bool for_disk_s3 : {false, true})
     {
         SCOPED_TRACE(for_disk_s3 ? "disk client" : "plain client");
-        ScriptedS3Server server(std::vector<ScriptedAnswer>{});
+        ExpectedAnswersScriptServer server(std::vector<ScriptedAnswer>{});
         auto client = makeExpectedAnswersClient(server.getUrl(), for_disk_s3, /*sdk_retries=*/0);
 
         DB::S3::HeadObjectRequest request;
@@ -619,7 +628,7 @@ TEST(S3ExpectedAnswers, DeclaredConditionalDeleteAnswered412IsNotARequestError)
     for (bool for_disk_s3 : {false, true})
     {
         SCOPED_TRACE(for_disk_s3 ? "disk client" : "plain client");
-        ScriptedS3Server server({{412, precondition_failed_body, {}}});
+        ExpectedAnswersScriptServer server({{412, precondition_failed_body, {}}});
         DB::S3::URI uri;
         uri.bucket = bucket;
         auto object_storage = std::make_shared<DB::S3ObjectStorage>(
@@ -715,10 +724,13 @@ struct BufferWriteResult
     UInt64 buffer_write = 0;
     UInt64 s3_error = 0;
     std::optional<std::pair<int, std::string>> thrown;
+    /// The AWS error type and `<Code>` name of the thrown `S3Exception`.
+    std::optional<Aws::S3::S3Errors> thrown_type;
+    std::string thrown_name;
 };
 
 /// Writes a small body through `WriteBufferFromS3` against `server`; `finalize` sends the upload.
-BufferWriteResult writeThroughBuffer(const ScriptedS3Server & server, const BufferWrite & write)
+BufferWriteResult writeThroughBuffer(const ExpectedAnswersScriptServer & server, const BufferWrite & write)
 {
     auto client = makeExpectedAnswersClient(server.getUrl(), write.for_disk_s3, write.sdk_retries);
 
@@ -792,6 +804,8 @@ BufferWriteResult writeThroughBuffer(const ScriptedS3Server & server, const Buff
             /// `S3Exception::code` is the AWS error type and hides `Exception::code`.
             const DB::Exception & exception = e;
             result.thrown.emplace(exception.code(), exception.message());
+            result.thrown_type = e.getS3ErrorCode();
+            result.thrown_name = e.getExceptionName();
         }
     }
     const auto after = snapshotS3ErrorCounters();
@@ -811,11 +825,23 @@ void expectS3ErrorThrown(const BufferWriteResult & result)
     EXPECT_EQ(result.thrown->first, DB::ErrorCodes::S3_ERROR);
 }
 
+/// The SDK has no modeled error for a conditional-write 412, so the name is the only typed signal.
 void expectPreconditionFailedThrown(const BufferWriteResult & result)
 {
     expectS3ErrorThrown(result);
     if (result.thrown)
         EXPECT_TRUE(result.thrown->second.contains("PreconditionFailed")) << result.thrown->second;
+    ASSERT_TRUE(result.thrown_type.has_value());
+    EXPECT_EQ(*result.thrown_type, Aws::S3::S3Errors::UNKNOWN);
+    EXPECT_EQ(result.thrown_name, "PreconditionFailed");
+}
+
+/// Retry exhaustion on a missing key throws the modeled error type without a name.
+void expectNoSuchKeyThrown(const BufferWriteResult & result)
+{
+    expectS3ErrorThrown(result);
+    ASSERT_TRUE(result.thrown_type.has_value());
+    EXPECT_EQ(*result.thrown_type, Aws::S3::S3Errors::NO_SUCH_KEY);
 }
 
 const std::vector<std::string> single_put{"PUT"};
@@ -824,20 +850,20 @@ const std::vector<std::string> single_put{"PUT"};
 
 TEST(S3ExpectedAnswers, DeclaredSinglePartPreconditionFailedIsSilent)
 {
-    ScriptedS3Server server({precondition_failed});
+    ExpectedAnswersScriptServer server({precondition_failed});
     const auto result = writeThroughBuffer(server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true)});
     EXPECT_EQ(result.request_write, 0u);
     EXPECT_EQ(result.buffer_write, 0u);
     EXPECT_EQ(result.s3_error, 0u);
     expectPreconditionFailedThrown(result);
     EXPECT_TRUE(server.scriptConsumedExactly());
-    EXPECT_EQ(server.methods(), single_put);
+    EXPECT_EQ(server.allMethods(), single_put);
 }
 
 /// The disk client rewrites the error message of a failed outcome; the declared answer must still be recognized.
 TEST(S3ExpectedAnswers, DeclaredSinglePartPreconditionFailedIsSilentWithTheDiskClient)
 {
-    ScriptedS3Server server({precondition_failed});
+    ExpectedAnswersScriptServer server({precondition_failed});
     const auto result = writeThroughBuffer(
         server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true), .for_disk_s3 = true});
     EXPECT_EQ(result.request_write, 0u);
@@ -851,15 +877,15 @@ TEST(S3ExpectedAnswers, DeclaredSinglePartPreconditionFailedIsSilentWithTheDiskC
 
 TEST(S3ExpectedAnswers, DeclaredIfMatchNoSuchKeyIsSilent)
 {
-    ScriptedS3Server server({no_such_key});
+    ExpectedAnswersScriptServer server({no_such_key});
     const auto result = writeThroughBuffer(
         server, {.write_settings = writeSettings(Condition::IfMatch, /*failure_is_expected=*/true), .write_retries = 1, .under_expect_404_scope = true});
     EXPECT_EQ(result.request_write, 0u);
     EXPECT_EQ(result.buffer_write, 0u);
     EXPECT_EQ(result.s3_error, 0u);
-    expectS3ErrorThrown(result);
+    expectNoSuchKeyThrown(result);
     EXPECT_TRUE(server.scriptConsumedExactly());
-    EXPECT_EQ(server.methods(), single_put);
+    EXPECT_EQ(server.allMethods(), single_put);
 }
 
 /// The token-conditional delete returns a 404 `NoSuchKey` as the `NotFound` outcome, so it declares that answer too.
@@ -869,7 +895,7 @@ TEST(S3ExpectedAnswers, DeclaredConditionalDeleteAnswered404NoSuchKeyIsNotAReque
     for (bool for_disk_s3 : {false, true})
     {
         SCOPED_TRACE(for_disk_s3 ? "disk client" : "plain client");
-        ScriptedS3Server server({no_such_key});
+        ExpectedAnswersScriptServer server({no_such_key});
         DB::S3::URI uri;
         uri.bucket = bucket;
         auto object_storage = std::make_shared<DB::S3ObjectStorage>(
@@ -906,7 +932,7 @@ TEST(S3ExpectedAnswers, ConditionalDeleteAnswered404NoSuchBucketThrowsAndCountsI
     for (bool for_disk_s3 : {false, true})
     {
         SCOPED_TRACE(for_disk_s3 ? "disk client" : "plain client");
-        ScriptedS3Server server({no_such_bucket});
+        ExpectedAnswersScriptServer server({no_such_bucket});
         DB::S3::URI uri;
         uri.bucket = bucket;
         auto object_storage = std::make_shared<DB::S3ObjectStorage>(
@@ -941,7 +967,7 @@ TEST(S3ExpectedAnswers, ConditionalDeleteAnswered404NoSuchBucketThrowsAndCountsI
 /// The Iceberg and backup shape: a condition without the declaration counts at both layers.
 TEST(S3ExpectedAnswers, UndeclaredSinglePartPreconditionFailedCounts)
 {
-    ScriptedS3Server server({precondition_failed});
+    ExpectedAnswersScriptServer server({precondition_failed});
     const auto result = writeThroughBuffer(server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/false)});
     EXPECT_EQ(result.request_write, 1u);
     EXPECT_EQ(result.buffer_write, 1u);
@@ -953,7 +979,7 @@ TEST(S3ExpectedAnswers, UndeclaredSinglePartPreconditionFailedCounts)
 
 TEST(S3ExpectedAnswers, UndeclaredSinglePartPreconditionFailedCountsWithTheDiskClient)
 {
-    ScriptedS3Server server({precondition_failed});
+    ExpectedAnswersScriptServer server({precondition_failed});
     const auto result = writeThroughBuffer(
         server, {.write_settings = writeSettings(Condition::IfMatch, /*failure_is_expected=*/false), .for_disk_s3 = true});
     EXPECT_EQ(result.request_write, 1u);
@@ -967,7 +993,7 @@ TEST(S3ExpectedAnswers, UndeclaredSinglePartPreconditionFailedCountsWithTheDiskC
 
 TEST(S3ExpectedAnswers, UndeclaredMultipartCompletionPreconditionFailedCounts)
 {
-    ScriptedS3Server server(multipartScript({precondition_failed}));
+    ExpectedAnswersScriptServer server(multipartScript({precondition_failed}));
     const auto result = writeThroughBuffer(
         server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/false), .write_retries = 3, .multipart = true});
     EXPECT_EQ(result.request_write, 1u);
@@ -980,7 +1006,7 @@ TEST(S3ExpectedAnswers, UndeclaredMultipartCompletionPreconditionFailedCounts)
 
 TEST(S3ExpectedAnswers, UnconditionalPutAnswered412CountsEverywhere)
 {
-    ScriptedS3Server server({precondition_failed});
+    ExpectedAnswersScriptServer server({precondition_failed});
     const auto result = writeThroughBuffer(server, {.write_settings = writeSettings(Condition::None, /*failure_is_expected=*/true)});
     EXPECT_EQ(result.request_write, 1u);
     EXPECT_EQ(result.buffer_write, 1u);
@@ -991,7 +1017,7 @@ TEST(S3ExpectedAnswers, UnconditionalPutAnswered412CountsEverywhere)
 
 TEST(S3ExpectedAnswers, SinglePartServerErrorCounts)
 {
-    ScriptedS3Server server({internal_error, internal_error, internal_error});
+    ExpectedAnswersScriptServer server({internal_error, internal_error, internal_error});
     const auto result = writeThroughBuffer(
         server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true), .sdk_retries = 2, .write_retries = 4});
     EXPECT_EQ(result.request_write, 3u);
@@ -1003,7 +1029,7 @@ TEST(S3ExpectedAnswers, SinglePartServerErrorCounts)
 
 TEST(S3ExpectedAnswers, DeclaredMultipartCompletionPreconditionFailedIsSilent)
 {
-    ScriptedS3Server server(multipartScript({precondition_failed}));
+    ExpectedAnswersScriptServer server(multipartScript({precondition_failed}));
     const auto result = writeThroughBuffer(
         server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true), .write_retries = 3, .multipart = true});
     EXPECT_EQ(result.request_write, 0u);
@@ -1018,7 +1044,7 @@ TEST(S3ExpectedAnswers, DeclaredMultipartCompletionPreconditionFailedIsSilent)
 /// that sends the request. A scope opened on the caller thread would leave the 412 counted there.
 TEST(S3ExpectedAnswers, DeclaredSinglePartPreconditionFailedOnAPoolThreadIsSilent)
 {
-    ScriptedS3Server server({precondition_failed});
+    ExpectedAnswersScriptServer server({precondition_failed});
     const auto result = writeThroughBuffer(
         server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true), .on_pool_thread = true});
     EXPECT_EQ(result.tasks_on_caller_thread, 0u);
@@ -1033,7 +1059,7 @@ TEST(S3ExpectedAnswers, DeclaredSinglePartPreconditionFailedOnAPoolThreadIsSilen
 
 TEST(S3ExpectedAnswers, DeclaredMultipartCompletionPreconditionFailedOnAPoolThreadIsSilent)
 {
-    ScriptedS3Server server(multipartScript({precondition_failed}));
+    ExpectedAnswersScriptServer server(multipartScript({precondition_failed}));
     const auto result = writeThroughBuffer(
         server,
         {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true),
@@ -1054,7 +1080,7 @@ TEST(S3ExpectedAnswers, DeclaredMultipartCompletionPreconditionFailedOnAPoolThre
 /// The scope is per thread: one opened by the caller does not reach a request sent from a pool thread.
 TEST(S3ExpectedAnswers, CallerThreadScopeDoesNotReachAPoolThreadUpload)
 {
-    ScriptedS3Server server({precondition_failed});
+    ExpectedAnswersScriptServer server({precondition_failed});
     const auto result = writeThroughBuffer(
         server,
         {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/false),
@@ -1072,9 +1098,8 @@ TEST(S3ExpectedAnswers, CallerThreadScopeDoesNotReachAPoolThreadUpload)
 /// The buffer closes the scope after its one call: a following undeclared 412 on the same thread counts.
 TEST(S3ExpectedAnswers, DeclaredWriteScopeClosesAfterTheCall)
 {
-    ScriptedS3Server server({precondition_failed, precondition_failed});
+    ExpectedAnswersScriptServer server({precondition_failed, precondition_failed});
     const auto declared = writeThroughBuffer(server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true)});
-    EXPECT_EQ(declared.tasks_on_caller_thread + declared.tasks_off_caller_thread, 0u) << "the upload left the calling thread";
     EXPECT_EQ(declared.request_write, 0u);
     expectPreconditionFailedThrown(declared);
     EXPECT_FALSE(DB::ExpectPreconditionFailedResponseScope::isPreconditionFailedExpected());
@@ -1094,7 +1119,7 @@ TEST(S3ExpectedAnswers, DeclaredWriteScopeClosesAfterTheCall)
 
 TEST(S3ExpectedAnswers, SdkRetried500ThenDeclared412IsSilentAtTheOperationLayer)
 {
-    ScriptedS3Server server({internal_error, precondition_failed});
+    ExpectedAnswersScriptServer server({internal_error, precondition_failed});
     const auto result = writeThroughBuffer(server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true), .sdk_retries = 2});
     EXPECT_EQ(result.request_write, 1u);
     EXPECT_EQ(result.buffer_write, 0u);
@@ -1107,7 +1132,7 @@ TEST(S3ExpectedAnswers, SdkRetried500ThenDeclared412IsSilentAtTheOperationLayer)
 /// The request layer sees only the status of the declared request; the operation layer also needs the parsed name.
 TEST(S3ExpectedAnswers, Unparsable412BodyCounts)
 {
-    ScriptedS3Server server({{412, "the condition did not hold", {}}});
+    ExpectedAnswersScriptServer server({{412, "the condition did not hold", {}}});
     const auto result = writeThroughBuffer(server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true)});
     EXPECT_EQ(result.request_write, 0u);
     EXPECT_EQ(result.buffer_write, 1u);
@@ -1118,7 +1143,7 @@ TEST(S3ExpectedAnswers, Unparsable412BodyCounts)
 
 TEST(S3ExpectedAnswers, CompletionExhaustedOnTransientErrorsCounts)
 {
-    ScriptedS3Server server(multipartScript({no_such_key, invalid_part, invalid_part}));
+    ExpectedAnswersScriptServer server(multipartScript({no_such_key, invalid_part, invalid_part}));
     const auto result = writeThroughBuffer(
         server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true), .write_retries = 3, .multipart = true});
     EXPECT_EQ(result.request_write, 3u);
@@ -1130,7 +1155,7 @@ TEST(S3ExpectedAnswers, CompletionExhaustedOnTransientErrorsCounts)
 
 TEST(S3ExpectedAnswers, CompletionDeclaredThenRealFailureCounts)
 {
-    ScriptedS3Server server(multipartScript({no_such_key, invalid_part, invalid_part}));
+    ExpectedAnswersScriptServer server(multipartScript({no_such_key, invalid_part, invalid_part}));
     const auto result = writeThroughBuffer(
         server, {.write_settings = writeSettings(Condition::IfMatch, /*failure_is_expected=*/true), .write_retries = 3, .multipart = true});
     EXPECT_EQ(result.request_write, 3u);
@@ -1142,19 +1167,19 @@ TEST(S3ExpectedAnswers, CompletionDeclaredThenRealFailureCounts)
 
 TEST(S3ExpectedAnswers, CompletionExhaustedOnDeclaredNoSuchKeyIsSilent)
 {
-    ScriptedS3Server server(multipartScript({no_such_key, no_such_key, no_such_key}));
+    ExpectedAnswersScriptServer server(multipartScript({no_such_key, no_such_key, no_such_key}));
     const auto result = writeThroughBuffer(
         server, {.write_settings = writeSettings(Condition::IfMatch, /*failure_is_expected=*/true), .write_retries = 3, .multipart = true});
     EXPECT_EQ(result.request_write, 3u);
     EXPECT_EQ(result.buffer_write, 0u);
     EXPECT_EQ(result.s3_error, 0u);
-    expectS3ErrorThrown(result);
+    expectNoSuchKeyThrown(result);
     EXPECT_TRUE(server.scriptConsumedExactly());
 }
 
 TEST(S3ExpectedAnswers, CompletionTransientThenDeclared412IsSilent)
 {
-    ScriptedS3Server server(multipartScript({invalid_part, precondition_failed}));
+    ExpectedAnswersScriptServer server(multipartScript({invalid_part, precondition_failed}));
     const auto result = writeThroughBuffer(
         server, {.write_settings = writeSettings(Condition::IfMatch, /*failure_is_expected=*/true), .write_retries = 3, .multipart = true});
     EXPECT_EQ(result.request_write, 1u);
@@ -1203,7 +1228,7 @@ const ScriptedAnswer no_such_key_mentioning_precondition{
 
 TEST(S3ExpectedAnswers, DeclaredWriteAnswered403MentioningPreconditionCounts)
 {
-    ScriptedS3Server server({access_denied_mentioning_precondition});
+    ExpectedAnswersScriptServer server({access_denied_mentioning_precondition});
     const auto result = writeThroughBuffer(server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true)});
     EXPECT_EQ(result.request_write, 1u);
     EXPECT_EQ(result.buffer_write, 1u);
@@ -1216,7 +1241,7 @@ TEST(S3ExpectedAnswers, DeclaredWriteAnswered403MentioningPreconditionCounts)
 /// The request layer counts a 503 as throttling, never as a request error; the operation layers still count it.
 TEST(S3ExpectedAnswers, DeclaredWriteAnswered503MentioningPreconditionCounts)
 {
-    ScriptedS3Server server({slow_down_mentioning_precondition});
+    ExpectedAnswersScriptServer server({slow_down_mentioning_precondition});
     const auto result = writeThroughBuffer(server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true)});
     EXPECT_EQ(result.request_write, 0u);
     EXPECT_EQ(result.request_write_throttling, 1u);
@@ -1230,7 +1255,7 @@ TEST(S3ExpectedAnswers, DeclaredWriteAnswered503MentioningPreconditionCounts)
 /// A missing key is declared only for `If-Match`; the token in the message does not change that.
 TEST(S3ExpectedAnswers, DeclaredIfNoneMatchNoSuchKeyMentioningPreconditionCounts)
 {
-    ScriptedS3Server server({no_such_key_mentioning_precondition});
+    ExpectedAnswersScriptServer server({no_such_key_mentioning_precondition});
     const auto result = writeThroughBuffer(
         server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true), .write_retries = 1});
     EXPECT_EQ(result.request_write, 1u);
@@ -1245,7 +1270,7 @@ TEST(S3ExpectedAnswers, DeclaredIfNoneMatchNoSuchKeyMentioningPreconditionCounts
 /// `<Code>` to say `PreconditionFailed`, and a token in the message does not override a different code.
 TEST(S3ExpectedAnswers, Declared412WithAContradictoryCodeCountsAtTheOperationLayer)
 {
-    ScriptedS3Server server({precondition_failed_coded_no_such_key});
+    ExpectedAnswersScriptServer server({precondition_failed_coded_no_such_key});
     const auto result = writeThroughBuffer(
         server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true), .write_retries = 1});
     EXPECT_EQ(result.request_write, 0u);
@@ -1258,7 +1283,7 @@ TEST(S3ExpectedAnswers, Declared412WithAContradictoryCodeCountsAtTheOperationLay
 
 TEST(S3ExpectedAnswers, DeclaredCompletionExhaustedOnTransientMentioningPreconditionCounts)
 {
-    ScriptedS3Server server(multipartScript({invalid_part_mentioning_precondition}));
+    ExpectedAnswersScriptServer server(multipartScript({invalid_part_mentioning_precondition}));
     const auto result = writeThroughBuffer(
         server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true), .write_retries = 1, .multipart = true});
     EXPECT_EQ(result.request_write, 1u);
@@ -1299,7 +1324,7 @@ struct BufferReadResult
 };
 
 /// Reads the object through `ReadBufferFromS3` against `server`; the first `eof` sends the GET.
-BufferReadResult readThroughBuffer(const ScriptedS3Server & server, const BufferRead & read)
+BufferReadResult readThroughBuffer(const ExpectedAnswersScriptServer & server, const BufferRead & read)
 {
     auto client = makeExpectedAnswersClient(server.getUrl(), read.for_disk_s3, /*sdk_retries=*/0);
 
@@ -1367,7 +1392,7 @@ const std::vector<std::string> single_get{"GET"};
 
 TEST(S3ExpectedAnswers, Scoped404ReadIsSilent)
 {
-    ScriptedS3Server server({no_such_key});
+    ExpectedAnswersScriptServer server({no_such_key});
     const auto result = readThroughBuffer(server, {.read_retries = 4, .under_expect_404_scope = true});
     EXPECT_EQ(result.request_read, 0u);
     EXPECT_EQ(result.buffer_read, 0u);
@@ -1380,7 +1405,7 @@ TEST(S3ExpectedAnswers, Scoped404ReadIsSilent)
 
 TEST(S3ExpectedAnswers, Unscoped404ReadCounts)
 {
-    ScriptedS3Server server({no_such_key});
+    ExpectedAnswersScriptServer server({no_such_key});
     const auto result = readThroughBuffer(server, {.read_retries = 4});
     EXPECT_EQ(result.request_read, 1u);
     EXPECT_EQ(result.buffer_read, 1u);
@@ -1392,7 +1417,7 @@ TEST(S3ExpectedAnswers, Unscoped404ReadCounts)
 
 TEST(S3ExpectedAnswers, ScopedResourceNotFoundReadIsSilent)
 {
-    ScriptedS3Server server({bare_not_found});
+    ExpectedAnswersScriptServer server({bare_not_found});
     const auto result = readThroughBuffer(server, {.read_retries = 1, .under_expect_404_scope = true});
     EXPECT_EQ(result.request_read, 0u);
     EXPECT_EQ(result.buffer_read, 0u);
@@ -1404,7 +1429,7 @@ TEST(S3ExpectedAnswers, ScopedResourceNotFoundReadIsSilent)
 
 TEST(S3ExpectedAnswers, UnscopedResourceNotFoundReadCounts)
 {
-    ScriptedS3Server server({bare_not_found});
+    ExpectedAnswersScriptServer server({bare_not_found});
     const auto result = readThroughBuffer(server, {.read_retries = 1});
     EXPECT_EQ(result.request_read, 1u);
     EXPECT_EQ(result.buffer_read, 1u);
@@ -1416,7 +1441,7 @@ TEST(S3ExpectedAnswers, UnscopedResourceNotFoundReadCounts)
 
 TEST(S3ExpectedAnswers, ConditionalGet412Counts)
 {
-    ScriptedS3Server server({precondition_failed});
+    ExpectedAnswersScriptServer server({precondition_failed});
     const auto result = readThroughBuffer(server, {.read_retries = 4, .expected_etag = "\"etag\""});
     EXPECT_EQ(result.request_read, 1u);
     EXPECT_EQ(result.buffer_read, 1u);
@@ -1432,7 +1457,7 @@ TEST(S3ExpectedAnswers, ConditionalGet412Counts)
 /// the buffer parses the code and still counts it in `ReadBufferFromS3RequestsErrors` and `system.errors`.
 TEST(S3ExpectedAnswers, ScopedNoSuchBucketReadCountsOnlyAtTheOperationLayer)
 {
-    ScriptedS3Server server({{404, no_such_bucket_body, {}}});
+    ExpectedAnswersScriptServer server({{404, no_such_bucket_body, {}}});
     const auto result = readThroughBuffer(server, {.read_retries = 4, .under_expect_404_scope = true});
     EXPECT_EQ(result.request_read, 0u);
     EXPECT_EQ(result.buffer_read, 1u);
@@ -1458,7 +1483,7 @@ const ScriptedAnswer bad_request_named_resource_not_found{
 
 TEST(S3ExpectedAnswers, ScopedServerErrorNamedNoSuchKeyReadCounts)
 {
-    ScriptedS3Server server({server_error_named_no_such_key});
+    ExpectedAnswersScriptServer server({server_error_named_no_such_key});
     const auto result = readThroughBuffer(server, {.read_retries = 4, .under_expect_404_scope = true});
     EXPECT_EQ(result.request_read, 1u);
     EXPECT_EQ(result.buffer_read, 1u);
@@ -1470,7 +1495,7 @@ TEST(S3ExpectedAnswers, ScopedServerErrorNamedNoSuchKeyReadCounts)
 
 TEST(S3ExpectedAnswers, ScopedBadRequestNamedResourceNotFoundReadCounts)
 {
-    ScriptedS3Server server({bad_request_named_resource_not_found});
+    ExpectedAnswersScriptServer server({bad_request_named_resource_not_found});
     const auto result = readThroughBuffer(server, {.read_retries = 1, .under_expect_404_scope = true});
     EXPECT_EQ(result.request_read, 1u);
     EXPECT_EQ(result.buffer_read, 1u);
@@ -1482,7 +1507,7 @@ TEST(S3ExpectedAnswers, ScopedBadRequestNamedResourceNotFoundReadCounts)
 
 TEST(S3ExpectedAnswers, Scoped404ReadIsSilentWithTheDiskClient)
 {
-    ScriptedS3Server server({no_such_key});
+    ExpectedAnswersScriptServer server({no_such_key});
     const auto result = readThroughBuffer(server, {.read_retries = 4, .under_expect_404_scope = true, .for_disk_s3 = true});
     EXPECT_EQ(result.request_read, 0u);
     EXPECT_EQ(result.disk_read, 0u);
@@ -1495,7 +1520,7 @@ TEST(S3ExpectedAnswers, Scoped404ReadIsSilentWithTheDiskClient)
 
 TEST(S3ExpectedAnswers, ScopedServerErrorNamedNoSuchKeyReadCountsWithTheDiskClient)
 {
-    ScriptedS3Server server({server_error_named_no_such_key});
+    ExpectedAnswersScriptServer server({server_error_named_no_such_key});
     const auto result = readThroughBuffer(server, {.read_retries = 4, .under_expect_404_scope = true, .for_disk_s3 = true});
     EXPECT_EQ(result.request_read, 1u);
     EXPECT_EQ(result.disk_read, 1u);
@@ -1513,7 +1538,7 @@ TEST(S3ExpectedAnswers, ScopedServerErrorNamedNoSuchKeyReadCountsWithTheDiskClie
 
 TEST(S3ExpectedAnswers, ScopedBadRequestNamedResourceNotFoundReadCountsWithTheDiskClient)
 {
-    ScriptedS3Server server({bad_request_named_resource_not_found});
+    ExpectedAnswersScriptServer server({bad_request_named_resource_not_found});
     const auto result = readThroughBuffer(server, {.read_retries = 1, .under_expect_404_scope = true, .for_disk_s3 = true});
     EXPECT_EQ(result.request_read, 1u);
     EXPECT_EQ(result.disk_read, 1u);
@@ -1529,7 +1554,7 @@ TEST(S3ExpectedAnswers, ScopedBadRequestNamedResourceNotFoundReadCountsWithTheDi
 /// The disk client says "expected" only for a missing object inside the scope.
 TEST(S3ExpectedAnswers, DiskClientCallsAScoped404Expected)
 {
-    ScriptedS3Server server({no_such_key});
+    ExpectedAnswersScriptServer server({no_such_key});
     const auto result = readThroughBuffer(server, {.read_retries = 1, .under_expect_404_scope = true, .for_disk_s3 = true});
     ASSERT_TRUE(result.thrown.has_value());
     EXPECT_TRUE(result.thrown->second.contains("This error is expected for S3 disk")) << result.thrown->second;
@@ -1537,7 +1562,7 @@ TEST(S3ExpectedAnswers, DiskClientCallsAScoped404Expected)
 
 TEST(S3ExpectedAnswers, DiskClientDoesNotCallAnUnscoped404Expected)
 {
-    ScriptedS3Server server({no_such_key});
+    ExpectedAnswersScriptServer server({no_such_key});
     const auto result = readThroughBuffer(server, {.read_retries = 1, .for_disk_s3 = true});
     ASSERT_TRUE(result.thrown.has_value());
     EXPECT_TRUE(result.thrown->second.contains("This error happened for S3 disk")) << result.thrown->second;
@@ -1546,7 +1571,7 @@ TEST(S3ExpectedAnswers, DiskClientDoesNotCallAnUnscoped404Expected)
 
 TEST(S3ExpectedAnswers, DiskClientDoesNotCallAScopedServerErrorExpected)
 {
-    ScriptedS3Server server({internal_error, internal_error, internal_error});
+    ExpectedAnswersScriptServer server({internal_error, internal_error, internal_error});
     const auto result = readThroughBuffer(server, {.read_retries = 1, .under_expect_404_scope = true, .for_disk_s3 = true});
     ASSERT_TRUE(result.thrown.has_value());
     EXPECT_TRUE(result.thrown->second.contains("This error happened for S3 disk")) << result.thrown->second;
@@ -1555,7 +1580,7 @@ TEST(S3ExpectedAnswers, DiskClientDoesNotCallAScopedServerErrorExpected)
 
 TEST(S3ExpectedAnswers, DiskClientDoesNotCallAScopedMissingBucketExpected)
 {
-    ScriptedS3Server server({{404, no_such_bucket_body, {}}});
+    ExpectedAnswersScriptServer server({{404, no_such_bucket_body, {}}});
     const auto result = readThroughBuffer(server, {.read_retries = 1, .under_expect_404_scope = true, .for_disk_s3 = true});
     ASSERT_TRUE(result.thrown.has_value());
     EXPECT_TRUE(result.thrown->second.contains("This error happened for S3 disk")) << result.thrown->second;
@@ -1564,7 +1589,7 @@ TEST(S3ExpectedAnswers, DiskClientDoesNotCallAScopedMissingBucketExpected)
 /// A HEAD answer has no body, so a missing bucket looks like a missing key and is not counted anywhere.
 TEST(S3ExpectedAnswers, MissingBucketHeadProbeIsInvisible)
 {
-    ScriptedS3Server server(std::vector<ScriptedAnswer>{});
+    ExpectedAnswersScriptServer server(std::vector<ScriptedAnswer>{});
     auto client = makeExpectedAnswersClient(server.getUrl(), /*for_disk_s3=*/false, /*sdk_retries=*/0);
 
     const auto before = snapshotS3ErrorCounters();

@@ -1430,14 +1430,14 @@ TEST(CASS3Signal, FinalizeClassifierCountsAnUnmappedUncountedAnswer)
     using DB::Cas::detail::finalizeConditionalWrite;
     auto s3_errors = [] { return static_cast<UInt64>(DB::ErrorCodes::values[DB::ErrorCodes::S3_ERROR].get().local.count); };
 
-    ThrowOnFinalizeBuffer unmapped(DB::S3::constructNotCounted([] { return DB::S3Exception("503", Aws::S3::S3Errors::UNKNOWN, "SlowDown"); }));
     const auto before_unmapped = s3_errors();
+    ThrowOnFinalizeBuffer unmapped(DB::S3::constructNotCounted([] { return DB::S3Exception("503", Aws::S3::S3Errors::UNKNOWN, "SlowDown"); }));
     EXPECT_THROW(finalizeConditionalWrite(unmapped), DB::S3Exception);
     EXPECT_EQ(s3_errors() - before_unmapped, 1u);
 
+    const auto before_mapped = s3_errors();
     ThrowOnFinalizeBuffer mapped(
         DB::S3::constructNotCounted([] { return DB::S3Exception("412", Aws::S3::S3Errors::UNKNOWN, "PreconditionFailed"); }));
-    const auto before_mapped = s3_errors();
     EXPECT_EQ(finalizeConditionalWrite(mapped), DB::Cas::detail::ConditionalWriteOutcome::PreconditionLost);
     EXPECT_EQ(s3_errors() - before_mapped, 0u);
 }
