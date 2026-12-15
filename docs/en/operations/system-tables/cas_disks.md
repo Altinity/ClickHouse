@@ -28,7 +28,7 @@ Zero counts and false flags are valid measured values. NULL means no value is av
 - `disk_name` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — Content-addressed disk.
 - `pool_id` ([String](/sql-reference/data-types/string)) — Identity of the pool the disk is mounted on. Empty before the first successful start. Kept after shutdown.
 - `server_root_id` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — This server's root in the pool.
-- `state` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — Whether the disk serves requests, and if not, why. See [States](#states).
+- `state` ([Enum8](/sql-reference/data-types/enum)) — Whether the disk serves requests, and if not, why. See [States](#states).
 - `state_detail` ([String](/sql-reference/data-types/string)) — Why the disk is not `Live`, and what clears it. Empty when `state` is `Live`, `Constructing` or `Shutdown`.
 - `non_live_start_time` ([Nullable(DateTime)](/sql-reference/data-types/nullable)) — When the current non-`Live` condition began. For `WritesPaused` because the lease has too little time left, when writes paused. `NULL` while `Live`, when no pool is mounted, and for `WritesPaused` because the mount fence is lost.
 - `is_read_only` ([UInt8](/sql-reference/data-types/int-uint)) — `1` if the disk was opened without a writable incarnation (the `readonly` setting of the disk). Such a disk can be `Live` and still refuse writes.

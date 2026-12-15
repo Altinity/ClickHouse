@@ -38,7 +38,7 @@ Zero counts and false flags are valid measured values. NULL means no value is av
 - `leader_last_progress_time` ([Nullable(DateTime)](/sql-reference/data-types/nullable)) — When this server last saw the lease owner renew its lease, or advance the heartbeat under its own id. `NULL` until this server read the same owner twice, and again after the owner changed.
 - `gc_round_attempt_id` ([String](/sql-reference/data-types/string)) — Id of the round attempt in flight, as in `system.cas_gc_log`. Empty unless `state` is `Running`.
 - `gc_round_number` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — The round number the attempt works toward. `NULL` until its `AcquireLease` phase ends, and unless `Running`.
-- `trigger` ([Nullable(Enum8)](/sql-reference/data-types/nullable)) — `Scheduled` or `Manual` for the attempt in flight. `NULL` unless `state` is `Running`.
+- `trigger` ([Nullable(LowCardinality(String))](/sql-reference/data-types/nullable)) — `Scheduled` or `Manual` for the attempt in flight. `NULL` unless `state` is `Running`.
 - `query_id` ([String](/sql-reference/data-types/string)) — Query that runs a manual round.
 - `round_start_time` ([Nullable(DateTime64(6))](/sql-reference/data-types/nullable)) — Start of the attempt in flight.
 - `round_elapsed_microseconds` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Time since the attempt started, at the time of the query.
@@ -50,7 +50,7 @@ Zero counts and false flags are valid measured values. NULL means no value is av
 - `phase_work_total` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Units of work the phase has. `NULL` when the phase does not know it in advance; `0` when it has nothing to do.
 - `phase_metrics` ([Map(LowCardinality(String), UInt64)](/sql-reference/data-types/map)) — Counts of the phase that move while it runs. Each is a key of the phase's row in `system.cas_gc_log`.
 - `ProfileEvents` ([Map(LowCardinality(String), UInt64)](/sql-reference/data-types/map)) — Counters of the attempt in flight so far, including its I/O workers. For a manual round, without what its query counted before the round. Empty unless `state` is `Running`.
-- `last_round_status` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — `status` of the `RoundFinish` row of the last finished attempt on this server: `Ok`, `NotLeader`, `TooFewChanges`, `Failed` or `Cancelled`, as described in [statuses](/operations/system-tables/cas_gc_log#statuses). Empty before one.
+- `last_round_status` ([Nullable(Enum8)](/sql-reference/data-types/nullable)) — `status` of the `RoundFinish` row of the last finished attempt on this server: `Ok`, `NotLeader`, `TooFewChanges`, `Failed` or `Cancelled`, as described in [statuses](/operations/system-tables/cas_gc_log#statuses). `NULL` before one.
 - `last_round_end_time` ([Nullable(DateTime)](/sql-reference/data-types/nullable)) — End of the last finished attempt.
 - `last_round_duration_microseconds` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Duration of the last finished attempt.
 - `last_error_code` ([Int32](/sql-reference/data-types/int-uint)) — Exception code of the last finished attempt when it was `Failed` or `Cancelled`. `0` otherwise.

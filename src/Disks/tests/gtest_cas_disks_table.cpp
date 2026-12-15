@@ -143,7 +143,9 @@ TEST(CASDisksTable, ColumnsAndEnumNumbersAreFixed)
         {"disk_name", "LowCardinality(String)"},
         {"pool_id", "String"},
         {"server_root_id", "LowCardinality(String)"},
-        {"state", "LowCardinality(String)"},
+        {"state",
+            "Enum8('Live' = 0, 'WritesPaused' = 1, 'IdentityLost' = 2, 'PoolReplaced' = 3, 'PoolForgotten' = 4, "
+            "'Constructing' = 5, 'Shutdown' = 6)"},
         {"state_detail", "String"},
         {"non_live_start_time", "Nullable(DateTime)"},
         {"is_read_only", "UInt8"},
@@ -185,7 +187,7 @@ TEST(CASDisksTable, RowCarriesTheNumbersAndNullsOfItsSnapshot)
     EXPECT_EQ(row.at("disk_name"), Field("ca"));
     EXPECT_EQ(row.at("pool_id"), Field("pool-1"));
     EXPECT_EQ(row.at("server_root_id"), Field("root-1"));
-    EXPECT_EQ(row.at("state"), Field("PoolForgotten"));
+    EXPECT_EQ(row.at("state"), Field(static_cast<Int8>(CasDiskState::PoolForgotten)));
     EXPECT_EQ(row.at("state_detail"), Field("gone"));
     EXPECT_EQ(row.at("non_live_start_time"), Field(UInt64{1700000000}));
     EXPECT_EQ(row.at("is_read_only"), Field(UInt64{1}));
@@ -202,7 +204,7 @@ TEST(CASDisksTable, RowCarriesTheNumbersAndNullsOfItsSnapshot)
     EXPECT_TRUE(empty_row.at("writer_epoch").isNull());
     EXPECT_TRUE(empty_row.at("write_admission_remaining_milliseconds").isNull());
     EXPECT_EQ(empty_row.at("lease_renewal_state"), Field(Int8{1}));
-    EXPECT_EQ(empty_row.at("state"), Field("Constructing"));
+    EXPECT_EQ(empty_row.at("state"), Field(static_cast<Int8>(CasDiskState::Constructing)));
 }
 
 TEST(CASDisksTable, DiskThatNeverMountedHasARow)
@@ -218,7 +220,7 @@ TEST(CASDisksTable, DiskThatNeverMountedHasARow)
     EXPECT_FALSE(snapshot.write_admission_remaining_milliseconds.has_value());
     EXPECT_EQ(snapshot.lease_renewal_state, Cas::RenewalDriverState::Dormant);
     EXPECT_EQ(snapshot.namespaces_wedged, 0u);
-    EXPECT_EQ(tableRow(snapshot).at("state"), Field("Constructing"));
+    EXPECT_EQ(tableRow(snapshot).at("state"), Field(static_cast<Int8>(CasDiskState::Constructing)));
 }
 
 TEST(CASDisksTable, DiskWhoseStartupFailedHasARowAndNoException)
@@ -263,7 +265,7 @@ TEST(CASDisksTable, DiskWithTooLittleLeaseLeftIsWritesPausedUntilRenewed)
     const CasDiskSnapshot paused = storage->diskSnapshot();
     EXPECT_TRUE(pool->mayMutate()) << "the deadline has not passed";
     EXPECT_EQ(paused.state, CasDiskState::WritesPaused);
-    EXPECT_EQ(tableRow(paused).at("state"), Field("WritesPaused"));
+    EXPECT_EQ(tableRow(paused).at("state"), Field(static_cast<Int8>(CasDiskState::WritesPaused)));
     EXPECT_EQ(tableRow(paused).at("state_detail"),
         Field("the remaining mount lease is too short for a write; writes resume when a renewal restores it"));
     EXPECT_TRUE(paused.non_live_start_time.has_value());
@@ -273,7 +275,7 @@ TEST(CASDisksTable, DiskWithTooLittleLeaseLeftIsWritesPausedUntilRenewed)
     pool->setMountDeadline(pool->bootMsNow() + 60'000);
     const CasDiskSnapshot renewed = storage->diskSnapshot();
     EXPECT_EQ(renewed.state, CasDiskState::Live);
-    EXPECT_EQ(tableRow(renewed).at("state"), Field("Live"));
+    EXPECT_EQ(tableRow(renewed).at("state"), Field(static_cast<Int8>(CasDiskState::Live)));
     EXPECT_TRUE(renewed.state_detail.empty());
     EXPECT_FALSE(renewed.non_live_start_time.has_value());
 }
@@ -287,7 +289,7 @@ TEST(CASDisksTable, LostLeaseIsWritesPaused)
     pool->setLifecycleForTest(PoolLifecycle::TransientNotLive);
     const CasDiskSnapshot snapshot = storage->diskSnapshot();
     EXPECT_EQ(snapshot.state, CasDiskState::WritesPaused);
-    EXPECT_EQ(tableRow(snapshot).at("state"), Field("WritesPaused"));
+    EXPECT_EQ(tableRow(snapshot).at("state"), Field(static_cast<Int8>(CasDiskState::WritesPaused)));
     EXPECT_EQ(tableRow(snapshot).at("state_detail"),
         Field("the mount lease was lost and the server is remounting; writes resume when the remount succeeds"));
     EXPECT_TRUE(snapshot.non_live_start_time.has_value());
@@ -304,7 +306,7 @@ TEST(CASDisksTable, IdentityLostDiskHasItsCauseAndNoAdmissionBudget)
     pool->setLifecycleForTest(PoolLifecycle::IdentityLost);
     const CasDiskSnapshot snapshot = storage->diskSnapshot();
     EXPECT_EQ(snapshot.state, CasDiskState::IdentityLost);
-    EXPECT_EQ(tableRow(snapshot).at("state"), Field("IdentityLost"));
+    EXPECT_EQ(tableRow(snapshot).at("state"), Field(static_cast<Int8>(CasDiskState::IdentityLost)));
     EXPECT_NE(snapshot.state_detail.find("identity lost"), std::string::npos) << snapshot.state_detail;
     EXPECT_TRUE(snapshot.non_live_start_time.has_value());
     EXPECT_FALSE(snapshot.write_admission_remaining_milliseconds.has_value()) << "no write is admitted in a terminal state";
@@ -320,7 +322,7 @@ TEST(CASDisksTable, DiskOfAReplacedPoolIsPoolReplacedWithItsCause)
     pool->setLifecycleForTest(PoolLifecycle::VanishedReplaced);
     const CasDiskSnapshot snapshot = storage->diskSnapshot();
     EXPECT_EQ(snapshot.state, CasDiskState::PoolReplaced);
-    EXPECT_EQ(tableRow(snapshot).at("state"), Field("PoolReplaced"));
+    EXPECT_EQ(tableRow(snapshot).at("state"), Field(static_cast<Int8>(CasDiskState::PoolReplaced)));
     EXPECT_NE(snapshot.state_detail.find("replaced by a foreign pool"), std::string::npos) << snapshot.state_detail;
     EXPECT_TRUE(snapshot.non_live_start_time.has_value());
     EXPECT_FALSE(snapshot.write_admission_remaining_milliseconds.has_value());
@@ -335,7 +337,7 @@ TEST(CASDisksTable, ForgottenDiskIsPoolForgottenWithTheDecommissionText)
 
     const CasDiskSnapshot snapshot = storage->diskSnapshot();
     EXPECT_EQ(snapshot.state, CasDiskState::PoolForgotten);
-    EXPECT_EQ(tableRow(snapshot).at("state"), Field("PoolForgotten"));
+    EXPECT_EQ(tableRow(snapshot).at("state"), Field(static_cast<Int8>(CasDiskState::PoolForgotten)));
     EXPECT_NE(snapshot.state_detail.find("SYSTEM CAS FORGET at "), std::string::npos) << snapshot.state_detail;
     EXPECT_TRUE(snapshot.non_live_start_time.has_value());
     EXPECT_EQ(snapshot.pool_id, pool_id);
@@ -350,7 +352,7 @@ TEST(CASDisksTable, ShutdownDiskKeepsItsPoolId)
 
     const CasDiskSnapshot snapshot = storage->diskSnapshot();
     EXPECT_EQ(snapshot.state, CasDiskState::Shutdown);
-    EXPECT_EQ(tableRow(snapshot).at("state"), Field("Shutdown"));
+    EXPECT_EQ(tableRow(snapshot).at("state"), Field(static_cast<Int8>(CasDiskState::Shutdown)));
     EXPECT_EQ(snapshot.pool_id, pool_id);
     EXPECT_FALSE(snapshot.non_live_start_time.has_value());
     EXPECT_FALSE(snapshot.writer_epoch.has_value());

@@ -83,7 +83,7 @@ TEST(CASCommandOutput, GcRunColumnsAreGolden)
         "disk_name String",
         "gc_round_attempt_id String",
         "gc_round_number Nullable(UInt64)",
-        "status LowCardinality(String)",
+        "status Enum8('Ok' = 0, 'NotLeader' = 1, 'TooFewChanges' = 2, 'Failed' = 3, 'Cancelled' = 4)",
         "duration_microseconds UInt64",
         "blobs_condemned UInt64",
         "blobs_scheduled_for_deletion UInt64",
@@ -109,15 +109,15 @@ TEST(CASCommandOutput, GcRunStatusValuesAreTheValuesOfTheGcLog)
     RoundReport deferred = ledRound();
     deferred.deferred = true;
     for (const RoundReport & report : {ledRound(), not_leader, deferred})
-        EXPECT_EQ(rowOf<RoundReport>(roundReportFields(), report).at("status").safeGet<String>(),
-            ContentAddressedGarbageCollectionLogElement::statusName(roundVerdict(report)));
+        EXPECT_EQ(rowOf<RoundReport>(roundReportFields(), report).at("status"),
+            Field(static_cast<Int64>(roundVerdict(report))));
 }
 
 TEST(CASCommandOutput, GcRunLeaderRowCarriesTheMeasuredGauges)
 {
     const auto row = rowOf<RoundReport>(roundReportFields(), ledRound());
     EXPECT_EQ(row.at("disk_name").safeGet<String>(), "disk_a");
-    EXPECT_EQ(row.at("status").safeGet<String>(), "Ok");
+    EXPECT_EQ(row.at("status"), Field(static_cast<Int64>(GcRoundLogRecord::Status::Ok)));
     EXPECT_EQ(row.at("gc_round_attempt_id").safeGet<String>(), "attempt-1");
     EXPECT_EQ(row.at("gc_round_number").safeGet<UInt64>(), 7u);
     EXPECT_EQ(row.at("duration_microseconds").safeGet<UInt64>(), 1234u);
@@ -155,7 +155,7 @@ TEST(CASCommandOutput, GcRunNotLeaderRowHasNullRoundNumberAndGauges)
     report.blobs_pending_delete = 99;
     report.pending_condemned = 99;
     const auto row = rowOf<RoundReport>(roundReportFields(), report);
-    EXPECT_EQ(row.at("status").safeGet<String>(), "NotLeader");
+    EXPECT_EQ(row.at("status"), Field(static_cast<Int64>(GcRoundLogRecord::Status::NotLeader)));
     EXPECT_TRUE(row.at("gc_round_number").isNull());
     EXPECT_EQ(row.at("gc_round_attempt_id").safeGet<String>(), "attempt-2");
     EXPECT_TRUE(row.at("blobs_pending_delete").isNull());
@@ -169,7 +169,7 @@ TEST(CASCommandOutput, GcRunDeferredRowKeepsTheRoundNumberAndNullGauges)
     report.deferred = true;
     report.round = 5;
     const auto row = rowOf<RoundReport>(roundReportFields(), report);
-    EXPECT_EQ(row.at("status").safeGet<String>(), "TooFewChanges");
+    EXPECT_EQ(row.at("status"), Field(static_cast<Int64>(GcRoundLogRecord::Status::TooFewChanges)));
     EXPECT_EQ(row.at("gc_round_number").safeGet<UInt64>(), 5u);
     EXPECT_TRUE(row.at("blobs_pending_delete").isNull());
     EXPECT_TRUE(row.at("blobs_in_pipeline").isNull());
@@ -380,7 +380,7 @@ TEST(CASDryRunOutput, FieldListsAreGolden)
     EXPECT_EQ(columnList<Gc::PreviewShardLine>(Gc::previewShardFields()),
         (std::vector<String>{"disk_name String", "gc_shard UInt64", "blobs_previewed Nullable(UInt64)",
             "status Enum8('Ok' = 1, 'Skipped' = 2, 'Conflict' = 3, 'Deferred' = 4, 'Failed' = 5)",
-            "reason_code Enum8('None' = 0, 'GCRunCorrupted' = 1)", "detail String"}));
+            "reason_code LowCardinality(String)", "detail String"}));
     EXPECT_EQ(columnList<Gc::PreviewEntry>(Gc::previewRowFields()),
         (std::vector<String>{"disk_name String", "blob_state Enum8('Unreachable' = 1, 'Standing' = 2, 'Pending' = 3, 'Candidate' = 4)",
             "object_key String", "stored_bytes UInt64"}));
@@ -410,7 +410,7 @@ TEST(CASMigrateOutput, FieldsAreGoldenAndLineCarriesIsMigratedAndIsCompleted)
 {
     const std::vector<String> expected{"disk_name String",
         "status Enum8('Ok' = 1, 'Skipped' = 2, 'Conflict' = 3, 'Deferred' = 4, 'Failed' = 5)",
-        "reason_code Enum8('None' = 0, 'DryRun' = 1, 'MarkersKept' = 2)",
+        "reason_code LowCardinality(String)",
         "min_reader_generation UInt64", "probes_run UInt64", "slots_read UInt64", "blobs_condemned_read UInt64",
         "legacy_markers_read UInt64", "blobs_listed UInt64", "intents_confirmed UInt64",
         "control_objects_written UInt64", "slots_reread UInt64", "is_min_reader_generation_raised UInt8",
