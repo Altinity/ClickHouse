@@ -35,6 +35,7 @@ namespace ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
     extern const int CORRUPTED_DATA;
+    extern const int LIMIT_EXCEEDED;
     extern const int LOGICAL_ERROR;
     extern const int TIMEOUT_EXCEEDED;
     extern const int UNKNOWN_FORMAT_VERSION;
@@ -677,9 +678,7 @@ void classifyIntents(CasOperation & op, const Layout & layout, bool verify, bool
             }
             catch (const Exception & e)
             {
-                if (e.code() == ErrorCodes::TIMEOUT_EXCEEDED || e.code() == ErrorCodes::LOGICAL_ERROR)
-                    throw;
-                rethrowIfStoppedOwnersFailure();
+                rethrowIfNotAboutTheNamespace(e);
                 deadline.rethrowIfOutOfTime(op, e, reading.phaseName());
                 report.intents_listed += !counted;
                 cls = FsckClass::IntentUnread;
@@ -1066,9 +1065,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                 }
                 catch (const Exception & e)
                 {
-                    if (e.code() == ErrorCodes::TIMEOUT_EXCEEDED || e.code() == ErrorCodes::LOGICAL_ERROR)
-                        throw;
-                    rethrowIfStoppedOwnersFailure();
+                    rethrowIfNotAboutTheNamespace(e);
                     deadline.rethrowIfOutOfTime(op, e, "reading creator mount slots");
                     slot_read->second.error = e.message();
                 }
@@ -1573,7 +1570,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
     FsckPhase snapshot_phase(on_progress, "reading gc snapshot runs", "rows", kSnapshotTickRows);
     const GcSnapshotView snapshot = readGcSnapshot(op, layout, unref_hashes, detail, snapshot_phase, deadline, report);
     snapshot_phase.end();
-    report.coverage.gc_snapshot_rows_read = !snapshot.unread_all;
+    report.coverage.gc_snapshot_rows_read = !snapshot.unread_all && snapshot.unread_shards.empty();
     const bool have_gc_state = snapshot.have_state;
     const auto & retired_by_hash = snapshot.retired_by_hash;
     const auto & in_run_hashes = snapshot.in_run_hashes;
@@ -1636,7 +1633,8 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                 catch (const Exception & e)
                 {
                     rethrowIfNotAboutTheNamespace(e);
-                    if (e.code() != ErrorCodes::CORRUPTED_DATA)
+                    if (e.code() != ErrorCodes::CORRUPTED_DATA && e.code() != ErrorCodes::UNKNOWN_FORMAT_VERSION
+                        && e.code() != ErrorCodes::LIMIT_EXCEEDED)
                         throw;
                     countIntentUnread(report, "the stale-edge check was abandoned: the manifest body " + mkey + " does not decode: "
                         + e.message());

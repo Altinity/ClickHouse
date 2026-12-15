@@ -2079,6 +2079,7 @@ class FsckFaultBackend : public CountingBackend
 public:
     std::set<String> refused_reads;
     std::set<String> timed_out_reads;
+    std::set<String> memory_limited_reads;
     std::set<String> refused_read_prefixes;
     std::set<String> refused_heads;
     std::set<String> refused_deletes;
@@ -2115,6 +2116,8 @@ public:
             throw DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "injected refusal of the read of {}", key);
         if (timed_out_reads.contains(key))
             throw Poco::TimeoutException("injected timeout of the read of " + key);
+        if (memory_limited_reads.contains(key))
+            throw DB::Exception(DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED, "injected memory limit on the read of {}", key);
         for (const String & prefix : refused_read_prefixes)
             if (key.starts_with(prefix))
                 throw DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "injected refusal (403) of the read of {}", key);
@@ -2427,6 +2430,25 @@ TEST(CASFsck, BodyGoneIntentKeepsTheReportClean)
     EXPECT_EQ(rep.intent_body_gone, 1u) << "positive control: the intent was classified";
     EXPECT_TRUE(rep.clean());
     EXPECT_EQ(rep.dangling(), 0u);
+}
+
+/// A memory limit on the read of an intent is no answer about the intent: it ends the scan instead of becoming an
+/// `intent_unread` finding.
+TEST(CASFsck, MemoryLimitOnAnIntentReadEndsTheScan)
+{
+    FsckIntentFixture f;
+    f.body(1);
+    f.backend->memory_limited_reads.insert(f.currentIntent(1));
+
+    try
+    {
+        f.fsck(/*detail=*/false, /*fix_legacy_markers=*/ false, /*verify=*/true);
+        ADD_FAILURE() << "the scan went on after the memory limit";
+    }
+    catch (const DB::Exception & e)
+    {
+        EXPECT_EQ(e.code(), DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED) << e.message();
+    }
 }
 
 /// A read of the intent or a `HEAD` of its body that fails is `intent_unread`: a hard finding that carries the
@@ -4662,6 +4684,29 @@ TEST(CASFsck, CreatingRowsOfOneCreatorShareOneFailedSlotRead)
     }
 }
 
+/// A memory limit is no answer about a creator's slot: it ends the scan instead of becoming a `slot_read_error`.
+TEST(CASFsck, MemoryLimitOnACreatorSlotReadEndsTheScan)
+{
+    auto backend = std::make_shared<FsckFaultBackend>();
+    PoolPtr store = openPoolForTest(backend);
+    const Layout & layout = store->layout();
+    CasOperation op = store->openRequests().admit();
+    CasRefCatalog::casAdmitEntry(op, layout, store->poolConfig().gc_shards, CatalogEntry{
+        .ns = RootNamespace{"00/a-first@cas@"}, .state = NsState::Creating, .incarnation = UInt128{0xc1},
+        .creator = CreatorFence{.server_root_id = "creator", .writer_epoch = 1, .fence_generation = 1}});
+    backend->memory_limited_reads.insert(layout.mountKey("creator"));
+
+    try
+    {
+        runFsckReadingCreatorSlots(*store);
+        ADD_FAILURE() << "the scan went on after the memory limit";
+    }
+    catch (const DB::Exception & e)
+    {
+        EXPECT_EQ(e.code(), DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED) << e.message();
+    }
+}
+
 /// `SYSTEM CAS FSCK` has no column for `Creating` rows, so its scan reads no creator's mount slot; the scan
 /// `cas-fsck` runs reads each one and reports the rows.
 TEST(CASFsck, OnlyTheCliScanReadsCreatorSlots)
@@ -6599,8 +6644,9 @@ bool sameCell(const ReportCell & a, const ReportCell & b)
     }, a);
 }
 
-/// A request after the interruption is at most the one that was already on its way plus the catalog read that
-/// precedes a phase, so the bound is small and independent of the pool size.
+/// A request after the interruption is at most the one already on its way plus the one that no check precedes (the
+/// confirm-end `_ckpt` read of a ref walk, or the manifest read of a late recheck), so the bound is small and
+/// independent of the pool size.
 constexpr uint64_t kRequestsAfterInterruption = 2;
 
 }
@@ -6890,7 +6936,7 @@ TEST(CASFsckCoverage, AChainBrokenNamespaceLeavesTheBacklogNull)
 
 /// The two listings that can show a key no parser accepts are the namespace tree and `blobs/`: a scan that ran neither
 /// leaves the count `NULL`; a whole-pool scan shows the keys it found.
-TEST(CASFsckCoverage, AScopedScanLeavesTheUnparsableKeyCountNullUnlessItFoundOne)
+TEST(CASFsckCoverage, TheUnparsableKeyCountIsNullWhenNoListingRanAndCountedWhenAWholeScanFoundOne)
 {
     auto backend = std::make_shared<InMemoryBackend>();
     auto store = openPoolForTest(backend);
@@ -6988,8 +7034,8 @@ std::pair<std::shared_ptr<RequestCountingBackend>, PoolPtr> makeLateRecheckPool(
 
 }
 
-/// Whatever request a stop is noticed at, the scan sends at most a few more: every request, the late recheck's replay
-/// of a ref log included, is preceded by the check.
+/// Whatever request a stop is noticed at, the scan sends at most `kRequestsAfterInterruption` more, the late
+/// recheck's replay of a ref log included.
 TEST(CASFsckInterrupt, AStopNoticedAfterAnyRequestEndsTheScanWithinAFewRequests)
 {
     uint64_t requests_in_a_full_scan = 0;
@@ -7031,8 +7077,8 @@ TEST(CASFsckInterrupt, AStopNoticedAfterAnyRequestEndsTheScanWithinAFewRequests)
     }
 }
 
-/// A stop is no answer about the namespace: a check that throws once, inside the late recheck, ends the scan instead
-/// of leaving that namespace unchecked and going on.
+/// A stop is no answer about the namespace: a check that throws once, right after the late recheck's first `_ckpt`
+/// read, ends the scan instead of leaving that namespace unchecked and going on.
 TEST(CASFsckInterrupt, AStopInsideTheLateRecheckEndsTheScanEvenIfTheCheckThrowsOnlyOnce)
 {
     uint64_t late_checkpoint_read = 0;
@@ -7040,11 +7086,14 @@ TEST(CASFsckInterrupt, AStopInsideTheLateRecheckEndsTheScanEvenIfTheCheckThrowsO
         const auto fixture = makeLateRecheckPool();
         const uint64_t before = fixture.first->requests.load();
         runFsck(*fixture.second, /*detail=*/false);
+        std::vector<uint64_t> checkpoint_reads;
         for (const auto & [number, key] : fixture.first->read_trace)
             if (number > before && key.find("/_ckpt") != String::npos)
-                late_checkpoint_read = number - before;
+                checkpoint_reads.push_back(number - before);
+        /// The late recheck ends with two `_ckpt` reads: the sample, then the confirmation of the walk's end.
+        ASSERT_GE(checkpoint_reads.size(), 2u) << "positive control: the late recheck reads `_ckpt` after the walk did";
+        late_checkpoint_read = checkpoint_reads[checkpoint_reads.size() - 2];
     }
-    ASSERT_GT(late_checkpoint_read, 0u) << "positive control: the late recheck reads `_ckpt` after the walk did";
 
     const auto fixture = makeLateRecheckPool();
     const uint64_t before = fixture.first->requests.load();
@@ -7068,5 +7117,41 @@ TEST(CASFsckInterrupt, AStopInsideTheLateRecheckEndsTheScanEvenIfTheCheckThrowsO
     catch (const DB::Exception & e)
     {
         EXPECT_EQ(e.code(), DB::ErrorCodes::TIMEOUT_EXCEEDED) << e.message();
+    }
+}
+
+/// A memory limit on the late recheck's first `_ckpt` read is no answer about the namespace: it ends the scan instead
+/// of leaving the namespace unchecked.
+TEST(CASFsckInterrupt, AMemoryLimitInsideTheLateRecheckEndsTheScan)
+{
+    uint64_t late_checkpoint_read = 0;
+    {
+        const auto fixture = makeLateRecheckPool();
+        const uint64_t before = fixture.first->requests.load();
+        runFsck(*fixture.second, /*detail=*/false);
+        std::vector<uint64_t> checkpoint_reads;
+        for (const auto & [number, key] : fixture.first->read_trace)
+            if (number > before && key.find("/_ckpt") != String::npos)
+                checkpoint_reads.push_back(number - before);
+        ASSERT_GE(checkpoint_reads.size(), 2u) << "positive control: the late recheck reads `_ckpt` after the walk did";
+        late_checkpoint_read = checkpoint_reads[checkpoint_reads.size() - 2];
+    }
+
+    const auto fixture = makeLateRecheckPool();
+    const uint64_t before = fixture.first->requests.load();
+    fixture.first->on_request = [&](uint64_t number)
+    {
+        if (number - before == late_checkpoint_read)
+            throw DB::Exception(DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED, "injected memory limit");
+    };
+
+    try
+    {
+        const FsckReport report = runFsck(*fixture.second, /*detail=*/false);
+        ADD_FAILURE() << "the scan went on after the memory limit and returned: " << formatFsckSummary(report);
+    }
+    catch (const DB::Exception & e)
+    {
+        EXPECT_EQ(e.code(), DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED) << e.message();
     }
 }

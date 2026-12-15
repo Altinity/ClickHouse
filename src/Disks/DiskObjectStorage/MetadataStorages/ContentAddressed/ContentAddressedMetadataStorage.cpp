@@ -1305,6 +1305,7 @@ Cas::FsckReport ContentAddressedMetadataStorage::runFsckNow(bool detail, const s
     /// A scan can run for a long time; a log line every 30 s shows that it is alive and where it is.
     Stopwatch scan_watch;
     const LoggerPtr scan_log = getLogger("ContentAddressedMetadataStorage");
+    Cas::FsckMetricsSample sample;
     try
     {
         report = Cas::runFsck(
@@ -1320,6 +1321,8 @@ Cas::FsckReport ContentAddressedMetadataStorage::runFsckNow(bool detail, const s
             deadline.check("finishing");
         /// The rate limit may drop the last progress line, so the end of the scan is logged on its own.
         LOG_INFO(scan_log, "cas-fsck: scan finished in {:.1f} s", scan_watch.elapsedSeconds());
+        sample = Cas::makeFsckMetricsSample(report, static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count()));
     }
     catch (...)
     {
@@ -1330,13 +1333,13 @@ Cas::FsckReport ContentAddressedMetadataStorage::runFsckNow(bool detail, const s
             throw;
         }
         /// An operator stopping a scan is not a failed scan, and the caller gets the stop, not the store error it met.
-        LOG_INFO(scan_log, "cas-fsck: scan interrupted after {:.1f} s", scan_watch.elapsedSeconds());
+        const bool met_other_error = std::current_exception() != stopped;
+        LOG_INFO(scan_log, "cas-fsck: scan interrupted after {:.1f} s{}{}", scan_watch.elapsedSeconds(),
+            met_other_error ? ", the request that met the stop failed with: " : "",
+            met_other_error ? getCurrentExceptionMessage(false) : "");
         std::rethrow_exception(stopped);
     }
 
-    const uint64_t finished_at_ms = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
-    Cas::FsckMetricsSample sample = Cas::makeFsckMetricsSample(report, finished_at_ms);
     {
         std::lock_guard sample_lock(last_fsck_mutex);
         last_fsck = std::move(sample);

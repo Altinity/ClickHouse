@@ -790,9 +790,9 @@ TEST(CASDiskStatisticsMetrics, AStoppedQueryStopsRightAfterTheLifecycleLock)
     storage->store()->setLifecycleForTest(PoolLifecycle::Live);
 }
 
-/// A stop that only the last check sees still publishes nothing: a catch that records a finding can swallow the
-/// checks before it.
-TEST(CASDiskStatisticsMetrics, AStopSeenOnlyByTheFinalCheckEndsTheScan)
+/// The stop that the last check throws is the one the caller gets: no report is published, the query is not asked
+/// again and the run is not counted as failed.
+TEST(CASDiskStatisticsMetrics, AStopThrownByTheFinalCheckIsNotAskedAgainOrCounted)
 {
     const auto storage = openStorage();
     const auto failed = [] { return ProfileEvents::global_counters[ProfileEvents::CASFsckRunsFailed]; };

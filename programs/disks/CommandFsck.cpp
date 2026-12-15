@@ -32,7 +32,7 @@ public:
                       "except `--fix legacy-markers`. "
                       "Exits 1 on a hard finding: a reachable object missing (blobs_missing, manifests_missing_or_mismatched), a hole in a ref-log "
                       "stream (namespaces_chain_broken), a corrupted GC run (gc_runs_corrupted), a malformed key (keys_unparsable), a malformed "
-                      "deletion intent (intents_malformed), a deletion intent or its body that could not be read "
+                      "deletion intent (intents_malformed), a deletion intent, its body, a manifest body or the GC snapshot that could not be read "
                       "(checks_failed), or a `pending` GC row whose deletion intent is absent while its body is "
                       "present (blobs_pending_without_intent). The summary line carries `status` and `first_failure_reason`. "
                       "Also exits 1 with TIMEOUT_EXCEEDED when `--partial` cut the scan short at its deadline, "

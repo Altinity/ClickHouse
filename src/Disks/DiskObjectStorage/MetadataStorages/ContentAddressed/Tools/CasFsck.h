@@ -152,7 +152,7 @@ struct FsckCoverage
     bool reachable_checked = false;         /// the presence check of the referenced blobs started
     bool blobs_listed = false;              /// `blobs/` was listed in full: a scan of the whole pool only
     bool gc_snapshot_read = false;          /// the read of the GC snapshot runs started
-    bool gc_snapshot_rows_read = false;     /// the snapshot rows were read, or no snapshot exists: the classes below it can be told
+    bool gc_snapshot_rows_read = false;     /// every snapshot row was read (no shard unread), or no snapshot exists: the classes below it can be told
     bool unreferenced_classified = false;   /// the classification of the unreferenced blobs started
     bool intents_listed = false;            /// the intent classification started
     bool manifests_listed = false;          /// the manifest bodies of every namespace in scope were listed
