@@ -412,6 +412,7 @@ EncodedFoldSeal encodeFoldSealFittingSums(CasFoldSeal & seal, uint64_t object_ca
         return EncodedFoldSeal{.bytes = std::move(text), .is_sums_dropped = false};
 
     seal.payload_sums = {};
+    String().swap(text);   /// the seal is near the cap: do not hold two encodings at once
     text = encodeFoldSealUncapped(seal);
     checkFoldSealObjectBytesAgainst(text.size(), object_cap);
     return EncodedFoldSeal{.bytes = std::move(text), .is_sums_dropped = true};
