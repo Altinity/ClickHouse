@@ -3,6 +3,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasTypes.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasPartManifestFormat.h>
 #include <Common/IThrottler.h>
+#include <Core/LogsLevel.h>
 #include <atomic>
 #include <functional>
 #include <map>
@@ -15,6 +16,9 @@ namespace DB { class WriteBuffer; }
 
 namespace DB::Cas
 {
+
+/// Level at which a failed blob publication is logged: only a repeated failure (`attempt` counts from 0) is a warning.
+LogsLevel publicationFailureLogLevel(int attempt);
 
 inline constexpr uint64_t kMaxManifestInlineEntryBytes = 1ULL << 20;  /// 1 MiB
 inline constexpr uint64_t kMaxManifestInlineBytesTotal = 16ULL << 20; /// 16 MiB

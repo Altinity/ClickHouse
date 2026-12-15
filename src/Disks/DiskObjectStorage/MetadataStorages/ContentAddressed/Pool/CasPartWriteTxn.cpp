@@ -57,6 +57,11 @@ namespace ErrorCodes
 namespace DB::Cas
 {
 
+LogsLevel publicationFailureLogLevel(int attempt)
+{
+    return attempt == 0 ? LogsLevel::information : LogsLevel::warning;
+}
+
 namespace
 {
 
@@ -124,7 +129,7 @@ void recordFailedPublicationAttempt(
     ProfileEvents::increment(ProfileEvents::CASBlobPublishAttemptFailed);
     LogSeriesLimiter log(getLogger("CasBlobPublishAttempt"), /*allowed_count=*/5, /*interval_s=*/30);
     const char * transport_name = transport == BlobPublicationTransport::Streaming ? "streaming" : "server-side copy";
-    if (attempt == 0)
+    if (publicationFailureLogLevel(attempt) == LogsLevel::information)
         LOG_INFO(log, "Publication of CAS blob {} ({}) failed, attempt {} of {}: {}", key, transport_name, attempt + 1, max_attempts, error);
     else
         LOG_WARNING(log, "Publication of CAS blob {} ({}) failed, attempt {} of {}: {}", key, transport_name, attempt + 1, max_attempts, error);
