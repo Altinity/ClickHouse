@@ -768,7 +768,8 @@ TEST(CASMountAudit, RenewerAdoptEmitsClaimAndTerminateEmitsRelease)
     EXPECT_EQ(seen[0].attempts, std::optional<UInt64>(1));
 }
 
-/// The farewell write is reissued after a timeout; the row counts both attempts.
+/// The farewell write is reissued after a timeout; the row counts both attempts. The lease is long, so the
+/// jittered pause between the attempts never reaches its deadline.
 TEST(CASMountAudit, RenewerReleaseRowCountsTheReissuedWrite)
 {
     auto backend = std::make_shared<InMemoryBackend>();
@@ -778,12 +779,12 @@ TEST(CASMountAudit, RenewerReleaseRowCountsTheReissuedWrite)
     uint64_t now_ms = 1000;
     uint64_t boot_ms = 100;
     Ops ops(backend, &boot_ms);
-    seedOwnClaim(ops.op, layout, srid, uuid, /*epoch=*/9, now_ms, /*ttl_ms=*/100);
+    seedOwnClaim(ops.op, layout, srid, uuid, /*epoch=*/9, now_ms, /*ttl_ms=*/600'000);
 
     std::vector<CasEvent> seen;
     CasEventSink sink = [&](const CasEvent & e) { seen.push_back(e); };
     MountLeaseRenewer renewer(ops.mount, ops.farewell, layout, srid, uuid, /*writer_epoch=*/9, /*last_unclean_epoch=*/0,
-                            std::chrono::milliseconds(100), [&] { return now_ms; },
+                            std::chrono::milliseconds(600'000), [&] { return now_ms; },
                             [] { return uint64_t{5}; }, sink, std::chrono::milliseconds(0),
                             [&] { return boot_ms; });
     renewer.start();
