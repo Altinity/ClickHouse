@@ -2001,7 +2001,19 @@ TEST(CASGCPoolStatistics, DeferredRoundKeepsTheSums)
     EXPECT_EQ(adoptedSums(s), s.oracle());
 }
 
-TEST(CASGCPoolStatistics, SealWithoutSumsGivesNull)
+namespace
+{
+
+/// Forces a rebuild round and requires it to commit.
+void rebuildRound(Gc & gc)
+{
+    const RebuildReport report = gc.runRebuildRound(true, {}, nullptr, {});
+    ASSERT_TRUE(report.performed) << report.refusal;
+}
+
+}
+
+TEST(CASGCPoolStatistics, SealWithoutSumsGivesNullUntilRebuild)
 {
     Scenario s;
     Gc gc(s.store, kGc);
@@ -2017,6 +2029,9 @@ TEST(CASGCPoolStatistics, SealWithoutSumsGivesNull)
     s.publishSized(kNsA, "t2", {2}, {"bc"});
     foldRound(gc);
     EXPECT_EQ(adoptedSums(s), PoolPayloadSums{}) << "an unknown parent stays unknown";
+
+    rebuildRound(gc);
+    EXPECT_EQ(adoptedSums(s), s.oracle()) << "a rebuild makes every figure known";
 }
 
 namespace
@@ -2260,4 +2275,181 @@ TEST(CASGCPoolStatistics, KnownFlagsAreOneOnAHealthyRound)
     EXPECT_EQ(rows.of(GcPhase::WritePoolStatistics).at(GcKey::is_manifest_sums_known), 1u);
     EXPECT_EQ(rows.of(GcPhase::ReduceBlobReferences).at(GcKey::retirements_matched), 0u);
     EXPECT_EQ(capture.count("are unknown from generation"), 0u) << capture.captured();
+}
+
+namespace
+{
+
+/// Owners spread over both shards, with blob 2 shared between two manifests and blob 4 referenced twice by one.
+void churnOwners(Scenario & s)
+{
+    s.publishSized(kNsA, "t1", {1, 2, 4, 4}, {"a", ""});
+    s.publishSized(kNsB, "t2", {2, 3, 5}, {"bc"});
+    s.addPrecommit(kNsA, "t3", {3, 6, 7}, {"xyz"});
+}
+
+}
+
+TEST(CASGCRebuild, RebuildWritesAbsoluteSums)
+{
+    Scenario s(0, 0, std::make_shared<CountingBackend>(), 2);
+    Gc gc(s.store, kGc);
+    churnOwners(s);
+    gc.setRebuildEdgeBudgetForTest(3);
+    rebuildRound(gc);
+    EXPECT_EQ(adoptedSums(s), s.oracle());
+    EXPECT_TRUE(isBlobSumsKnown(adoptedSums(s)));
+    EXPECT_TRUE(isManifestSumsKnown(adoptedSums(s)));
+}
+
+TEST(CASGCRebuild, RebuildRestoresKnownSums)
+{
+    Scenario s;
+    Gc gc(s.store, kGc);
+    churnOwners(s);
+    foldRound(gc);
+    CasFoldSeal seal = adoptedSeal(s);
+    seal.payload_sums = PoolPayloadSums{};
+    const AdoptedFold adopted = adoptedOf(*s.backend, s.layout());
+    putRaw(*s.backend, s.layout().foldSealKey(adopted.generation, adopted.attempt), encodeFoldSeal(seal));
+    s.publishSized(kNsA, "t4", {8}, {"d"});
+    foldRound(gc);
+    ASSERT_EQ(adoptedSums(s), PoolPayloadSums{});
+
+    ScopedLogCapture capture("CasGc", "information");
+    LastPhaseRows rows;
+    gc.setPhaseSink(rows.sink());
+    rebuildRound(gc);
+    EXPECT_EQ(adoptedSums(s), s.oracle());
+    EXPECT_EQ(rows.of(GcPhase::WritePoolStatistics).at(GcKey::is_blob_sums_known), 1u);
+    EXPECT_EQ(rows.of(GcPhase::WritePoolStatistics).at(GcKey::is_manifest_sums_known), 1u);
+    EXPECT_EQ(capture.count("sums of the pool are known again"), 2u) << capture.captured();
+
+    s.publishSized(kNsB, "t5", {9}, {"e"});
+    foldRound(gc);
+    EXPECT_EQ(adoptedSums(s), s.oracle()) << "the next regular round continues from the rebuilt figures";
+}
+
+TEST(CASGCRebuild, RebuildLogsTheDriftOfEachKnownFigure)
+{
+    Scenario s;
+    Gc gc(s.store, kGc);
+    churnOwners(s);
+    foldRound(gc);
+    CasFoldSeal seal = adoptedSeal(s);
+    ASSERT_TRUE(seal.payload_sums.blob_references);
+    const uint64_t true_references = *seal.payload_sums.blob_references;
+    ++*seal.payload_sums.blobs_referenced;
+    *seal.payload_sums.blob_references += 5;
+    const AdoptedFold adopted = adoptedOf(*s.backend, s.layout());
+    putRaw(*s.backend, s.layout().foldSealKey(adopted.generation, adopted.attempt), encodeFoldSeal(seal));
+
+    ScopedLogCapture capture("CasGc", "information");
+    rebuildRound(gc);
+    EXPECT_EQ(adoptedSums(s), s.oracle());
+    EXPECT_EQ(capture.count("CAS GC rebuild: `"), 2u) << capture.captured();
+    EXPECT_EQ(capture.count(fmt::format("`blob_references` was {} in the adopted fold seal and is {} after", true_references + 5,
+                                        true_references)), 1u) << capture.captured();
+    EXPECT_EQ(capture.count("`blobs_referenced` was"), 1u) << capture.captured();
+    EXPECT_EQ(capture.count("sums of the pool are known again"), 0u) << "the figures were known before";
+}
+
+TEST(CASGCRebuild, RebuildOfAnUnchangedPoolLogsNoDrift)
+{
+    Scenario s;
+    Gc gc(s.store, kGc);
+    churnOwners(s);
+    foldRound(gc);
+    ScopedLogCapture capture("CasGc", "information");
+    rebuildRound(gc);
+    EXPECT_EQ(adoptedSums(s), s.oracle());
+    EXPECT_EQ(capture.count("CAS GC rebuild: `"), 0u) << capture.captured();
+}
+
+TEST(CASGCRebuild, SumsStepsFailingLeaveTheRebuildCommittedWithUnknownFigures)
+{
+    Scenario plain;
+    Scenario hooked;
+    Gc plain_gc(plain.store, kGc);
+    Gc hooked_gc(hooked.store, kGc);
+    hooked_gc.setStatisticsStepHookForTest([](Gc::StatisticsStepForTest step)
+    {
+        if (step == Gc::StatisticsStepForTest::SealSums)
+            throw std::runtime_error("injected");
+    });
+    churnOwners(plain);
+    churnOwners(hooked);
+    ScopedLogCapture capture("CasGc", "warning");
+    rebuildRound(plain_gc);
+    rebuildRound(hooked_gc);
+    EXPECT_EQ(adoptedOf(*hooked.backend, hooked.layout()), adoptedOf(*plain.backend, plain.layout()));
+    EXPECT_EQ(sealWithoutSums(hooked), sealWithoutSums(plain));
+    EXPECT_EQ(adoptedSums(plain), plain.oracle());
+    EXPECT_EQ(adoptedSums(hooked), PoolPayloadSums{});
+    EXPECT_EQ(capture.count("`step_failed`"), 2u) << capture.captured();
+}
+
+TEST(CASGCRebuild, SumsStepsIssueNoStoreRequest)
+{
+    const auto requests = [](bool fail_sums)
+    {
+        Scenario s(0, 0, std::make_shared<CountingBackend>(), 2);
+        Gc gc(s.store, kGc);
+        gc.setRebuildEdgeBudgetForTest(3);
+        if (fail_sums)
+            gc.setStatisticsStepHookForTest([](Gc::StatisticsStepForTest step)
+            {
+                if (step == Gc::StatisticsStepForTest::SealSums)
+                    throw std::runtime_error("injected");
+            });
+        churnOwners(s);
+        s.backend->clearJournal();
+        rebuildRound(gc);
+        std::vector<std::tuple<int, std::vector<String>, String>> journal;
+        for (const JournalEntry & entry : s.backend->journal())
+            journal.emplace_back(static_cast<int>(entry.verb), entry.keys, entry.detail);
+        std::sort(journal.begin(), journal.end());
+        return journal;
+    };
+    const auto with_sums = requests(false);
+    const auto without_sums = requests(true);
+    ASSERT_FALSE(with_sums.empty());
+    EXPECT_EQ(with_sums, without_sums);
+    std::cout << "[rebuild requests] " << with_sums.size() << std::endl;
+}
+
+TEST(CASGCRebuild, RebuildSealOverCapIsWrittenWithoutSums)
+{
+    Scenario with;
+    Gc with_gc(with.store, kGc);
+    churnOwners(with);
+    rebuildRound(with_gc);
+    const AdoptedFold with_fold = adoptedOf(*with.backend, with.layout());
+    const uint64_t with_sums_bytes = bytesAt(*with.backend, with.layout().foldSealKey(with_fold.generation, with_fold.attempt))->size();
+    ASSERT_EQ(adoptedSums(with), with.oracle());
+
+    Scenario capped;
+    Gc capped_gc(capped.store, kGc);
+    capped_gc.setFoldSealObjectCapForTest(with_sums_bytes - 1);
+    churnOwners(capped);
+    ScopedLogCapture capture("CasGc", "warning");
+    rebuildRound(capped_gc);
+    EXPECT_EQ(adoptedSums(capped), PoolPayloadSums{});
+    EXPECT_EQ(sealWithoutSums(capped), sealWithoutSums(with));
+    EXPECT_EQ(capture.count("`seal_over_cap`"), 2u) << capture.captured();
+}
+
+TEST(CASGCRebuild, TwoRebuildsOfIdenticalPoolsWriteTheSameSeal)
+{
+    const auto sealOf = []
+    {
+        Scenario s(0, 0, std::make_shared<CountingBackend>(), 2);
+        Gc gc(s.store, kGc);
+        gc.setRebuildEdgeBudgetForTest(3);
+        churnOwners(s);
+        rebuildRound(gc);
+        const AdoptedFold fold = adoptedOf(*s.backend, s.layout());
+        return *bytesAt(*s.backend, s.layout().foldSealKey(fold.generation, fold.attempt));
+    };
+    EXPECT_EQ(sealOf(), sealOf());
 }
