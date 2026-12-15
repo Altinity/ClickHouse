@@ -4040,6 +4040,26 @@ TEST(CASPartWriteTxn, BlobProbeIgnoresFailuresThatAreNotAGiveUp)
     EXPECT_TRUE(events->typed(CasLogEventType::BlobProbe).empty());
 }
 
+TEST(CASPartWriteTxn, ManifestWriteRowCarriesAttempts)
+{
+    for (const int faults : {0, 1})
+    {
+        SCOPED_TRACE(faults);
+        auto b = std::make_shared<ManifestPutFaultBackend>();
+        auto s = openPool(b);
+        useVirtualMountRequestClock(s);
+        auto events = captureEvents(s);
+        b->fault_count = faults;
+        auto build = startBuildFor(s, RootNamespace{"srv/tbl"}, "part_attempts");
+        (void)build->stageManifest({blobManifestEntry("a.bin", "a")});
+        s->setEventSink(nullptr);
+
+        const auto rows = events->typed(CasLogEventType::ManifestWrite);
+        ASSERT_EQ(rows.size(), 1u);
+        EXPECT_EQ(rows[0].attempts, std::optional<UInt64>(1 + faults));
+    }
+}
+
 TEST(CASPartWriteEvents, PublishWritesTypedBuildManifestPrecommitAndPublishRows)
 {
     auto b = std::make_shared<InMemoryBackend>();

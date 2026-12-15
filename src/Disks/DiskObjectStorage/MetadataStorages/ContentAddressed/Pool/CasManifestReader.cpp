@@ -77,6 +77,7 @@ std::shared_ptr<const PartManifest> CasManifestReader::readManifestShared(const 
             e.namespace_ = id.root_namespace.string();
             e.manifest_id = manifestRefDebugString(id.ref);
             e.object_key = key;
+            e.attempts = op.lastReadAttempts();
             if (object)
             {
                 e.object_version = object->etag.render();

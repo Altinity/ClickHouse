@@ -69,11 +69,15 @@ guarantee: rows kept by a log that never starts, and rows lost to a full queue o
 - `payload_bytes` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Data bytes the object carries. On a manifest row with `is_files_truncated = 0`, `payload_bytes = arraySum(files.payload_bytes)`.
 - `stored_bytes` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Bytes stored: for a blob `payload_bytes` plus the blob header, for a manifest its encoded body.
 - `duration_microseconds` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Duration of the operation, measured with millisecond precision.
-- `attempts` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Attempts the operation took. `NULL` when not counted. By event:
+- `attempts` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Requests sent for the thing the row reports; `NULL` when not counted. A read or `HEAD` counts requests sent, a write counts write attempts (the reads that settle a write are not counted). By event:
+    - `ManifestWrite`: write attempts of the manifest `PUT`.
+    - `ManifestRead`: `GET` requests sent for the manifest. Rows exist only for reads that failed; a read that needed retries and then succeeded leaves no row.
     - `BlobWrite`, `BlobReuse`, `BlobIntentObserve`: publications (`PUT`, multipart upload or server-side copy) the part write sent for the blob so far. `NULL` when it sent none. A `BlobReuse` with `attempts = 1` means an earlier publication of this write failed and the next `HEAD` found the body: that publication landed, or another writer's did. `HEAD` requests are not counted here; see `BlobProbe`.
     - `BlobProbe`: `HEAD` requests sent. At least `2` on an `Ok` row.
     - `NamespaceFoldHold`: hold attempts. `1` on the first round of a hold, and two more than the carried retry count while the hold stays at one position.
+    - `MountRelease`: write attempts of the slot write.
     - `MountLeaseRenew`: write attempts of the renewal.
+    - `MountClaim`, `MountFence`: `NULL`; not counted.
 - `transport` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — How a `BlobWrite` sent the body: `streaming` or `server_side_copy`.
 - `files_count` ([UInt64](/sql-reference/data-types/int-uint)) — Files of the manifest. The full count, also when `files` is cut.
 - `is_files_truncated` ([UInt8](/sql-reference/data-types/int-uint)) — `1` when `files` was cut to [`cas_log_max_manifest_entries`](/antalya/cas/configuration#server-settings).

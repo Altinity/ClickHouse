@@ -798,6 +798,7 @@ ManifestId PartWriteTxn::stageManifest(std::vector<ManifestEntry> entries)
     /// `encodePartManifest` is canonical/deterministic), so the engine's resolve read can prove whether
     /// an ambiguous attempt landed. Still NO preliminary HEAD.
     WriteResult staged = store->stagingPutIfAbsent(key, encoded);
+    const uint32_t put_attempts = attemptsSent(staged);
     const Etag manifest_incarnation = std::visit(detail::Overload{
         [](Committed & committed) -> Etag { return std::move(committed.etag); },
         [&](Conflict & conflict) -> Etag
@@ -840,6 +841,8 @@ ManifestId PartWriteTxn::stageManifest(std::vector<ManifestEntry> entries)
     EventEmitter{*store}.emitContained([&](CasEvent & e)
     {
         classifyEvent(e, CasLogEventType::ManifestWrite, CasEventStatus::Ok);
+        if (put_attempts)
+            e.attempts = put_attempts;
         e.namespace_ = owning_ns.string();
         e.manifest_id = manifestRefDebugString(id.ref);
         e.object_version = manifest_incarnation.render();

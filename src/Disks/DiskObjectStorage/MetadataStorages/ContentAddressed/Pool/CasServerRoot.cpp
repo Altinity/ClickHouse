@@ -987,7 +987,8 @@ String describeMountHolder(const MountLease & m)
 /// reclaim or a refusal; a refusal without an exception names it in `error`. No-op without a sink, and
 /// failures are contained: the row cannot replace the protocol decision made at the call site.
 void emitMountEvent(const CasEventSink & sink, CasLogEventType type, CasEventStatus status, CasReasonCode reason_code,
-                    uint64_t writer_epoch, const MountLease * holder = nullptr, const Exception * error = nullptr) noexcept
+                    uint64_t writer_epoch, const MountLease * holder = nullptr, const Exception * error = nullptr,
+                    std::optional<uint64_t> attempts = std::nullopt) noexcept
 {
     try
     {
@@ -996,6 +997,7 @@ void emitMountEvent(const CasEventSink & sink, CasLogEventType type, CasEventSta
         CasEvent e;
         classifyEvent(e, type, status, reason_code);
         e.writer_epoch = writer_epoch;
+        e.attempts = attempts;
         if (holder)
             e.old_writer_epoch = holder->writer_epoch;
         if (error)
@@ -1187,8 +1189,9 @@ void fenceOwnClaim(CasOperation & op, const Layout & l, const String & srid, UIn
             return encodeMountLease(body.fencedCopy());
         },
         Retry::standard());
-    if (std::holds_alternative<Committed>(fenced))
-        emitMountEvent(sink, CasLogEventType::MountRelease, CasEventStatus::Ok, CasReasonCode::None, our_epoch);
+    if (const auto * committed = std::get_if<Committed>(&fenced))
+        emitMountEvent(sink, CasLogEventType::MountRelease, CasEventStatus::Ok, CasReasonCode::None, our_epoch,
+                       nullptr, nullptr, committed->attempts_sent);
     else if (!std::holds_alternative<Declined>(fenced))
         LOG_WARNING(getLogger("CasMountLease"),
             "CAS server-root '{}': the refused claim's mount body could not be fenced; its lease expires on its own", srid);
@@ -2268,7 +2271,8 @@ void MountLeaseRenewer::terminate(CasOperation & op)
         seq += 1;
         last_etag = std::move(committed->etag);
         last_body = body;
-        emitMountEvent(event_sink, CasLogEventType::MountRelease, CasEventStatus::Ok, CasReasonCode::ServerStopping, writer_epoch);
+        emitMountEvent(event_sink, CasLogEventType::MountRelease, CasEventStatus::Ok, CasReasonCode::ServerStopping, writer_epoch,
+                       nullptr, nullptr, committed->attempts_sent);
         return;
     }
 
