@@ -37,6 +37,7 @@ namespace ProfileEvents
     extern const Event CASConditionalWriteAttempts;
     extern const Event CASConditionalWriteCommitted;
     extern const Event CASConditionalWriteDefiniteFailure;
+    extern const Event CASConditionalWriteRejected;
     extern const Event CASConditionalWriteUnresolved;
 }
 
@@ -63,12 +64,15 @@ namespace
 ///   - Committed: the attempt's own request completed successfully (2xx).
 ///   - DefiniteFailure: a synchronous rejection that PROVES the request was never applied server-side
 ///     -- a WHITELISTED malformed-request / entity-too-large / access-denied error ONLY.
-///   - Unresolved: everything else -- a lost precondition, a client-side timeout, a connection loss, a
-///     5xx, or any error this classifier does not recognize.
+///   - Rejected: the store answered that the write's precondition no longer holds (a lost
+///     compare-and-swap race), so another writer got there first.
+///   - Unresolved: everything else -- a client-side timeout, a connection loss, a 5xx, a conflict
+///     response, or any error this classifier does not recognize.
 enum class CasWriteOutcome : uint8_t
 {
     Committed,
     DefiniteFailure,
+    Rejected,
     Unresolved,
 };
 
@@ -77,9 +81,8 @@ enum class CasWriteOutcome : uint8_t
 CasWriteOutcome classifyConditionalWriteResult([[maybe_unused]] const std::exception & e)
 {
 #if USE_AWS_S3
-    /// `PreconditionFailed`/`NoSuchKey` (a lost If-None-Match/If-Match), any 5xx
-    /// (InternalError/ServiceUnavailable/SlowDown/RequestTimeout), and any S3 error this function does
-    /// not recognize all fall through to the fail-safe default below: Unresolved. Only the WHITELIST
+    /// Any 5xx (InternalError/ServiceUnavailable/SlowDown/RequestTimeout) and any S3 error this function
+    /// does not recognize fall through to the fail-safe default below: Unresolved. Only the WHITELIST
     /// below proves the request was never applied.
     if (const auto * s3e = dynamic_cast<const S3Exception *>(&e))
     {
@@ -116,6 +119,9 @@ void recordConditionalWriteOutcome(CasWriteOutcome outcome)
             return;
         case CasWriteOutcome::DefiniteFailure:
             ProfileEvents::increment(ProfileEvents::CASConditionalWriteDefiniteFailure);
+            return;
+        case CasWriteOutcome::Rejected:
+            ProfileEvents::increment(ProfileEvents::CASConditionalWriteRejected);
             return;
         case CasWriteOutcome::Unresolved:
             ProfileEvents::increment(ProfileEvents::CASConditionalWriteUnresolved);
@@ -284,7 +290,7 @@ static detail::ConditionalWriteOutcome finalizeConditionalWrite(WriteBuffer & bu
 }
 
 /// Instrument the same single `finalize` call used by both Native write paths without changing their
-/// Applied/PreconditionLost-or-rethrow contract. A classified precondition loss is `Unresolved`, not
+/// Applied/PreconditionLost-or-rethrow contract. A classified precondition loss is `Rejected`, not
 /// `Committed` or a definite exception, because the response does not prove who created or replaced
 /// the object -- the caller's own retry loop resolves it with exact-key state.
 static detail::ConditionalWriteOutcome finalizeConditionalWriteInstrumented(WriteBuffer & buf)
@@ -294,7 +300,7 @@ static detail::ConditionalWriteOutcome finalizeConditionalWriteInstrumented(Writ
     {
         const detail::ConditionalWriteOutcome outcome = finalizeConditionalWrite(buf);
         recordConditionalWriteOutcome(
-            outcome == detail::ConditionalWriteOutcome::Applied ? classifyConditionalWriteResult() : CasWriteOutcome::Unresolved);
+            outcome == detail::ConditionalWriteOutcome::Applied ? classifyConditionalWriteResult() : CasWriteOutcome::Rejected);
         return outcome;
     }
     catch (const std::exception & e)

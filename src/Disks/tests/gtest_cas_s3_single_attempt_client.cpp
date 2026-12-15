@@ -63,6 +63,9 @@ namespace ProfileEvents
 {
 extern const Event S3PutObject;
 extern const Event CASConditionalWriteUnresolved;
+extern const Event CASConditionalWriteRejected;
+extern const Event CASConditionalWriteCommitted;
+extern const Event CASConditionalWriteAttempts;
 }
 
 namespace
@@ -897,6 +900,38 @@ TEST(CASBackend, ConditionalMultipartNoSuchUploadIsUnresolved)
         << "variant " << result.index() << "; another writer's object must not be taken for this upload";
     EXPECT_EQ(server.count(CountingS3::Verb::CompleteMultipartUpload), 1u);
     EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASConditionalWriteUnresolved].load() - unresolved_before, 1u);
+}
+
+/// A conditional `PUT` answered with `PreconditionFailed` is a lost compare-and-swap race: it is counted
+/// as rejected, never as unresolved, so `CASConditionalWriteRejected` alone measures contention.
+TEST(CASBackend, LostPreconditionIsCountedAsRejectedNotUnresolved)
+{
+    (void)contextForTest();
+    CountingS3::ObjectStore store([](const CountingS3::Request & request, Poco::Net::HTTPServerResponse & response)
+    {
+        if (request.verb != CountingS3::Verb::PutObject)
+            return false;
+        CountingS3::sendError(response, Poco::Net::HTTPResponse::HTTP_PRECONDITION_FAILED, "PreconditionFailed");
+        return true;
+    });
+    store.put("/test-bucket/key", "another writer's bytes");
+    CountingS3::CountingS3Server server(store.responder());
+    auto backend = conditionalBackendForTest(S3ObjectCreationTestStorage::makeRetryingStorage(server.getUrl()));
+    DB::Cas::CasRequests requests(DB::Cas::BackendPtr(backend), DB::Cas::Fence::open());
+    const auto & counters = ProfileEvents::global_counters;
+    const auto attempts_before = counters[ProfileEvents::CASConditionalWriteAttempts].load();
+    const auto rejected_before = counters[ProfileEvents::CASConditionalWriteRejected].load();
+    const auto committed_before = counters[ProfileEvents::CASConditionalWriteCommitted].load();
+    const auto unresolved_before = counters[ProfileEvents::CASConditionalWriteUnresolved].load();
+
+    auto op = requests.admit();
+    const auto result = op.create("key", std::string(100, 'c'), DB::Cas::Retry::once());
+
+    EXPECT_TRUE(std::holds_alternative<DB::Cas::Conflict>(result)) << "variant " << result.index();
+    EXPECT_EQ(counters[ProfileEvents::CASConditionalWriteAttempts].load() - attempts_before, 1u);
+    EXPECT_EQ(counters[ProfileEvents::CASConditionalWriteRejected].load() - rejected_before, 1u);
+    EXPECT_EQ(counters[ProfileEvents::CASConditionalWriteCommitted].load() - committed_before, 0u);
+    EXPECT_EQ(counters[ProfileEvents::CASConditionalWriteUnresolved].load() - unresolved_before, 0u);
 }
 
 #endif
