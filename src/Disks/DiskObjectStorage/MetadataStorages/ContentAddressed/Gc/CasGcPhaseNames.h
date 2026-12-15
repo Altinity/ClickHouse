@@ -308,9 +308,10 @@ inline std::span<const char * const> gcPublishedPhaseKeys(GcPhase phase)
     static constexpr const char * reduce[] = {
         blob_deletes_decided, intents_adopted, blobs_spared_by_merge, is_frontier_complete, is_parent_unconfirmed,
         candidate_head_takes, pending_head_reads_issued, pending_head_takes, pending_head_hinted_at_settle,
-        reduce_wait_us};
+        reduce_wait_us, retirements_matched};
     static constexpr const char * seal[] = {seal_bytes};
-    static constexpr const char * statistics[] = {statistics_bytes, is_statistics_written, gc_shards_without_counts};
+    static constexpr const char * statistics[] = {
+        statistics_bytes, is_statistics_written, gc_shards_without_counts, is_blob_sums_known, is_manifest_sums_known};
     static constexpr const char * blob_deletes[] = {
         blob_delete_jobs_scheduled, blob_delete_errors, delete_chunks, delete_chunk_jobs_failed,
         delete_chunk_job_schedule_failures, delete_blob_attempts_no_response, delete_blob_keys_resent,
@@ -386,10 +387,12 @@ inline std::span<const char * const> gcPhaseKeys(GcPhase phase)
     static constexpr const char * reduce[] = {
         blob_deletes_decided, intents_adopted, blobs_spared_by_merge, is_frontier_complete, is_parent_unconfirmed,
         candidate_head_takes, pending_head_reads_issued, pending_head_takes, pending_head_hinted_at_settle,
-        reduce_wait_us, gc_shards_carried, intent_nominations_waiting, read_ahead_blobs, seal_blobs_condemned};
+        reduce_wait_us, retirements_matched, gc_shards_carried, intent_nominations_waiting, read_ahead_blobs,
+        seal_blobs_condemned};
     static constexpr const char * seal[] = {seal_bytes, seal_runs, seal_namespaces};
     static constexpr const char * statistics[] = {
-        statistics_bytes, is_statistics_written, gc_shards_without_counts, is_parent_statistics_loaded};
+        statistics_bytes, is_statistics_written, gc_shards_without_counts, is_blob_sums_known, is_manifest_sums_known,
+        is_parent_statistics_loaded};
     static constexpr const char * blob_deletes[] = {
         blob_delete_jobs_scheduled, blob_delete_errors, delete_chunks, delete_chunk_jobs_failed,
         delete_chunk_job_schedule_failures, delete_blob_attempts_no_response, delete_blob_keys_resent,

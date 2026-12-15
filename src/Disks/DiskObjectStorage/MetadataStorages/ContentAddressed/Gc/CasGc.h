@@ -1577,7 +1577,13 @@ private:
     /// `tryStatisticsStep` does. `seal_checksum` is `statisticsSealChecksum` of the seal just written.
     std::optional<StatisticsCandidate> writePoolStatistics(const FoldStatsShardInputs & shard_statistics,
         const std::optional<UInt128> & seal_checksum, AdoptedFold parent, const std::optional<UInt128> & parent_seal_checksum,
-        AdoptedFold sealed, std::optional<FoldStatsHead> head);
+        AdoptedFold sealed, const PoolPayloadSums & sealed_sums, std::optional<FoldStatsHead> head);
+
+    /// The object cap fold seals are written against.
+    uint64_t foldSealObjectCapForWrite() const;
+
+    /// Logs once per group when its figures change from known to unknown; `generation` is the seal's.
+    void reportSumsTransitions(const ComposedSums & composed, uint64_t generation) noexcept;
 
     /// Runs one statistics step. A failure returns false after `reportStatisticsFailure`. It propagates only while the
     /// round's owner asked to stop or the pool's teardown began: a statistics failure alone never ends a round.
@@ -1622,6 +1628,9 @@ private:
     LoggerPtr logger;
     uint64_t rebuild_edge_budget_override = 0;   /// tests force tiny batches
     uint64_t fold_seal_object_cap_for_test = 0;
+    /// What `reportSumsTransitions` last logged for each group; a change to unknown is logged once.
+    bool blob_sums_logged_known = true;
+    bool manifest_sums_logged_known = true;
     std::function<uint64_t()> now_ms_fn;   /// wall-clock ms; injected (tests), defaults to system_clock
     /// The heartbeat gate's own observation clock —
     /// monotonic on this process, injected (tests), defaults to `Pool::bootMs()`. Never compared

@@ -1886,7 +1886,7 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
         collected_head = std::move(statistics_head);
     });
     statistics_candidate = writePoolStatistics(folded.shard_statistics, folded.seal_checksum, parent_fold, parent_seal_checksum,
-        AdoptedFold{.generation = generation, .attempt = attempt}, std::move(collected_head));
+        AdoptedFold{.generation = generation, .attempt = attempt}, folded.fold_seal.payload_sums, std::move(collected_head));
 
     /// PRE-CAS deletes: the body deletes of `pending` rows read from the adopted state, then the intent deletes
     /// of incarnations observed gone, plus outcome bookkeeping for every settled entry. THE SINGLE
@@ -5537,11 +5537,13 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         uint64_t spared = 0;
         uint64_t body_deletes_decided = 0;
         uint64_t adopted = 0;
+        uint64_t retirements_matched = 0;
         for (const RetiredMergeResult & merge : result.retired_merge)
         {
             spared += merge.spared.size();
             body_deletes_decided += merge.body_deletes.size();
             adopted += merge.adopted.size();
+            retirements_matched += merge.retirements_matched;
         }
         reduce_timer->metric(GcKey::gc_shards_carried, shards_pure_carry);
         reduce_timer->metric(GcKey::intent_nominations_waiting, nominations_waiting);
@@ -5549,6 +5551,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         reduce_timer->metric(GcKey::blobs_spared_by_merge, spared);
         reduce_timer->metric(GcKey::blob_deletes_decided, body_deletes_decided);
         reduce_timer->metric(GcKey::intents_adopted, adopted);
+        reduce_timer->metric(GcKey::retirements_matched, retirements_matched);
         /// Published separately from the deletion gate so a reader can tell the frontier term apart
         /// from the anomaly and hold terms without re-deriving the formula from the tally.
         reduce_timer->metric(GcKey::is_frontier_complete, result.frontier_complete ? 1 : 0);
@@ -5632,7 +5635,19 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     {
         GcPhaseTimer t(phase_hooks, GcPhase::WriteFoldSeal);
         validateFoldSealForWrite(result.fold_seal, layout, store->poolConfig().gc_shards);
-        const String seal_body = encodeFoldSeal(result.fold_seal);
+        const bool blob_sums_known_before = isBlobSumsKnown(composed.sums);
+        const bool manifest_sums_known_before = isManifestSumsKnown(composed.sums);
+        const EncodedFoldSeal encoded = encodeFoldSealFittingSums(result.fold_seal, foldSealObjectCapForWrite());
+        const String & seal_body = encoded.bytes;
+        if (encoded.is_sums_dropped)
+        {
+            composed.sums = result.fold_seal.payload_sums;
+            if (blob_sums_known_before)
+                composed.blob_cause = SumsUnknownCause::SealOverCap;
+            if (manifest_sums_known_before)
+                composed.manifest_cause = SumsUnknownCause::SealOverCap;
+        }
+        reportSumsTransitions(composed, new_generation);
         t.metric(GcKey::seal_bytes, seal_body.size());
         t.metric(GcKey::seal_runs, result.fold_seal.blob_target_runs.size());
         t.metric(GcKey::seal_namespaces, result.fold_seal.ref_lives.size());
@@ -6212,9 +6227,29 @@ void Gc::addShardStatistics(FoldStatsShardInputs & into, const FoldStatsShardInp
     }
 }
 
+uint64_t Gc::foldSealObjectCapForWrite() const
+{
+    return fold_seal_object_cap_for_test ? fold_seal_object_cap_for_test : foldSealCaps().object_cap;
+}
+
+void Gc::reportSumsTransitions(const ComposedSums & composed, uint64_t generation) noexcept
+{
+    const auto report = [&](std::string_view group, bool known, bool & logged_known, const std::optional<SumsUnknownCause> & cause)
+    {
+        if (!known && logged_known)
+            LOG_WARNING(logger,
+                "CAS GC: the {} sums of the pool are unknown from generation {} on, cause `{}`; "
+                "`SYSTEM CAS GC REBUILD FORCE` restores them",
+                group, generation, cause ? sumsUnknownCauseName(*cause) : std::string_view("unrecorded"));
+        logged_known = known;
+    };
+    report("blob", isBlobSumsKnown(composed.sums), blob_sums_logged_known, composed.blob_cause);
+    report("manifest", isManifestSumsKnown(composed.sums), manifest_sums_logged_known, composed.manifest_cause);
+}
+
 std::optional<Gc::StatisticsCandidate> Gc::writePoolStatistics(const FoldStatsShardInputs & shard_statistics,
     const std::optional<UInt128> & seal_checksum, AdoptedFold parent, const std::optional<UInt128> & parent_seal_checksum,
-    AdoptedFold sealed, std::optional<FoldStatsHead> head)
+    AdoptedFold sealed, const PoolPayloadSums & sealed_sums, std::optional<FoldStatsHead> head)
 {
     GcPhaseTimer t(phase_hooks, GcPhase::WritePoolStatistics);
     std::optional<StatisticsCandidate> candidate;
@@ -6231,6 +6266,8 @@ std::optional<Gc::StatisticsCandidate> Gc::writePoolStatistics(const FoldStatsSh
             t.metric(GcKey::is_statistics_written, candidate && candidate->is_written ? 1 : 0);
             t.metric(GcKey::is_parent_statistics_loaded, parent_used ? 1 : 0);
             t.metric(GcKey::gc_shards_without_counts, shards_without_counts);
+            t.metric(GcKey::is_blob_sums_known, isBlobSumsKnown(sealed_sums) ? 1 : 0);
+            t.metric(GcKey::is_manifest_sums_known, isManifestSumsKnown(sealed_sums) ? 1 : 0);
         }
         catch (...)
         {
@@ -7264,7 +7301,7 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
         collected_head = std::move(statistics_head);
     });
     std::optional<StatisticsCandidate> statistics_candidate = writePoolStatistics(shard_statistics, seal_checksum,
-        AdoptedFold{}, std::nullopt, AdoptedFold{.generation = generation, .attempt = seal_attempt}, std::move(collected_head));
+        AdoptedFold{}, std::nullopt, AdoptedFold{.generation = generation, .attempt = seal_attempt}, seal.payload_sums, std::move(collected_head));
 
     GcState next = state;
     next.round = round;
