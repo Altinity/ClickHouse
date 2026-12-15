@@ -2561,7 +2561,14 @@ void verifyForeignConflictSinkIsNonInterfering(ForeignConflictSinkBehavior behav
     const uint64_t heads_before_teardown = backend->headCount(key);
     const uint64_t gets_before_teardown = backend->getCount(key);
     const uint64_t writes_before_teardown = backend->putOverwriteCount(key);
+    const auto mount_rows = [&](CasLogEventType type)
+    {
+        return std::count_if(events.begin(), events.end(), [type](const CasEvent & event) { return isTypedEvent(event, type); });
+    };
+    const auto releases_before_teardown = mount_rows(CasLogEventType::MountRelease);
     runtime.finishTeardown(true);
+    EXPECT_EQ(mount_rows(CasLogEventType::MountLeaseRenew), renewals) << "the teardown must not report the foreign successor again";
+    EXPECT_EQ(mount_rows(CasLogEventType::MountRelease), releases_before_teardown) << "the teardown must not release a slot it lost";
     EXPECT_EQ(backend->headCount(key), heads_before_teardown);
     EXPECT_EQ(backend->getCount(key), gets_before_teardown);
     EXPECT_EQ(backend->putOverwriteCount(key), writes_before_teardown);
