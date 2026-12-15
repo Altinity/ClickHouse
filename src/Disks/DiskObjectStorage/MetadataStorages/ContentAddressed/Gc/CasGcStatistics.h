@@ -1,8 +1,13 @@
 #pragma once
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFoldStatsFormat.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFoldSealFormat.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasPartManifestFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasRefCatalogFormat.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasBlobInDegree.h>
 #include <cstdint>
+#include <optional>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace DB::Cas
@@ -56,5 +61,78 @@ FoldStats headOnlySnapshot(FoldStatsHead head);
 
 /// The checksum a statistics object names its seal by, over the seal's stored bytes.
 UInt128 foldSealChecksum(std::string_view stored_bytes);
+
+/// Figures of one manifest object, or a sum of them.
+struct ManifestFigures
+{
+    uint64_t manifests = 0;
+    uint64_t stored_bytes = 0;
+    uint64_t inline_files = 0;
+    uint64_t inline_bytes = 0;
+};
+
+/// One manifest object: 1, its stored bytes, its `Inline` entries and their `ManifestEntry::size`.
+ManifestFigures manifestFiguresOf(const PartManifest & body, uint64_t stored_bytes) noexcept;
+
+/// Manifest figures a round added and removed, kept apart so each half stays unsigned.
+struct ManifestSumsDelta
+{
+    ManifestFigures added;
+    ManifestFigures removed;
+    bool overflow = false;
+
+    /// `sign > 0` adds to `added`, anything else to `removed`.
+    void add(int sign, const ManifestFigures & figures) noexcept;
+    void merge(const ManifestSumsDelta & other) noexcept;
+};
+
+/// Blob figures of a round, summed over its reduced shards.
+struct BlobSumsDelta
+{
+    uint64_t blobs_referenced = 0;
+    uint64_t prior_blobs_referenced = 0;
+    uint64_t blob_references = 0;
+    uint64_t prior_blob_references = 0;
+    uint64_t reference_bytes_added = 0;
+    uint64_t reference_bytes_removed = 0;
+    uint64_t distinct_bytes_added = 0;
+    uint64_t distinct_bytes_removed = 0;
+    uint64_t retirements_matched = 0;
+    bool doubt = false;
+    bool overflow = false;
+
+    void addShard(const RetiredMergeResult & merged) noexcept;
+};
+
+enum class SumsUnknownCause : uint8_t
+{
+    ParentSealWithoutSums,
+    SizeDoubt,
+    MatchedRetirement,
+    SealOverCap,
+    StepFailed,
+    Arithmetic,
+};
+
+/// `parent_seal_without_sums`, `size_doubt`, `matched_retirement`, `seal_over_cap`, `step_failed`, `arithmetic`.
+std::string_view sumsUnknownCauseName(SumsUnknownCause cause);
+
+struct ComposedSums
+{
+    PoolPayloadSums sums;
+    std::optional<SumsUnknownCause> blob_cause;       /// set when a blob figure is unknown
+    std::optional<SumsUnknownCause> manifest_cause;   /// set when a manifest figure is unknown
+};
+
+/// New figures are the parent's plus the deltas. A `nullopt` delta is a failed step. A figure that cannot be
+/// computed is unknown, never wrapped or clamped. Never throws.
+ComposedSums composeSealSums(const PoolPayloadSums & parent, const std::optional<BlobSumsDelta> & blobs,
+                             const std::optional<ManifestSumsDelta> & manifests) noexcept;
+
+/// The parent of generation 0: an empty pool has all eight figures zero.
+PoolPayloadSums zeroPoolPayloadSums();
+
+bool isBlobSumsKnown(const PoolPayloadSums & sums);       /// all four blob figures set
+bool isManifestSumsKnown(const PoolPayloadSums & sums);   /// all four manifest figures set
 
 }

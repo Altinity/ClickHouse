@@ -134,4 +134,14 @@ FoldStats headOnlySnapshot(FoldStatsHead head)
     return snapshot;
 }
 
+ManifestFigures manifestFiguresOf(const PartManifest &, uint64_t) noexcept { return {}; }
+void ManifestSumsDelta::add(int, const ManifestFigures &) noexcept {}
+void ManifestSumsDelta::merge(const ManifestSumsDelta &) noexcept {}
+void BlobSumsDelta::addShard(const RetiredMergeResult &) noexcept {}
+std::string_view sumsUnknownCauseName(SumsUnknownCause) { return {}; }
+ComposedSums composeSealSums(const PoolPayloadSums &, const std::optional<BlobSumsDelta> &, const std::optional<ManifestSumsDelta> &) noexcept { return {}; }
+PoolPayloadSums zeroPoolPayloadSums() { return {}; }
+bool isBlobSumsKnown(const PoolPayloadSums &) { return false; }
+bool isManifestSumsKnown(const PoolPayloadSums &) { return false; }
+
 }
