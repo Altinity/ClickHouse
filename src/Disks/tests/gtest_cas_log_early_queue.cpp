@@ -12,6 +12,7 @@
 #include <Interpreters/ContentAddressedLog.h>
 
 #include <Poco/AutoPtr.h>
+#include <Poco/Logger.h>
 #include <Poco/Util/XMLConfiguration.h>
 
 #include <atomic>
@@ -20,6 +21,7 @@
 #include <exception>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -407,6 +409,30 @@ TEST(CASLogEarlyQueue, QueueForLogNamesEachDifferingKey)
     }
 }
 
+TEST(CASLogEarlyQueue, TheLogAloneOwnsTheQueueItTook)
+{
+    LogQueue log_queue("cas_log", ProfileEvents::CASLogEarlyLimitReached);
+    auto taken = log_queue.queueForLog(smallQueueSettings());
+    const std::weak_ptr<LogQueue::Queue> watch = taken;
+    ASSERT_EQ(log_queue.queue(), taken);
+
+    taken.reset();
+
+    EXPECT_TRUE(watch.expired()) << "the holder still owns the queue of a destroyed log";
+    EXPECT_EQ(log_queue.queue(), nullptr);
+}
+
+TEST(CASLogEarlyQueue, ALaterLogGetsALiveQueue)
+{
+    LogQueue log_queue("cas_log", ProfileEvents::CASLogEarlyLimitReached);
+    log_queue.queueForLog(smallQueueSettings());
+
+    const auto second = log_queue.queueForLog(smallQueueSettings());
+
+    ASSERT_NE(second, nullptr);
+    EXPECT_EQ(log_queue.queue(), second);
+}
+
 /// Wiring tests touch the process-wide queues and set the shared context's config, so each runs in a
 /// fresh re-executed child ("threadsafe" style) that ends with `std::_Exit`.
 
@@ -720,4 +746,234 @@ TEST(CASLogEarlyQueueExitTest, CasGcLogPublishedWithoutTheLogKeepsAdmittingToThe
             checks, "cas_gc_log", ProfileEvents::CASGCLogEarlyLimitReached,
             [](const DB::ContextPtr & context) { return context->getContentAddressedGarbageCollectionLog() != nullptr; });
     }), ::testing::ExitedWithCode(0), "");
+}
+
+namespace
+{
+
+std::string queueLoggerName(const std::string & section)
+{
+    return "SystemLogQueue (system." + section + ")";
+}
+
+enum class LogFate : uint8_t
+{
+    /// Constructed and destroyed in `Early`, as when `SystemLogs` throws before its startup loop.
+    NeverStarted,
+    DestroyedAfterStartup,
+    ShutDown,
+};
+
+/// An early row reaches the log, and once the log is gone nothing keeps its queue or the queue's logger.
+template <typename Log>
+void checkQueueDiesWithTheLog(ChildChecks & checks, const std::string & section, LogFate fate)
+{
+    auto context = makeTestContext();
+    setServerConfig(context, "<" + section + "/>");
+    DB::SystemLogSettings settings;
+    settings.queue_settings = smallQueueSettings();
+    settings.queue_settings.table = section;
+    settings.queue_settings.flush_interval_milliseconds = 7500;
+    settings.engine = "ENGINE = MergeTree ORDER BY (event_date, event_time)";
+    auto & log_queue = Log::logQueue();
+    log_queue.initEarlyOnce(*context);
+
+    size_t early_index = 0;
+    {
+        const auto early_queue = log_queue.queue();
+        checks.expect(early_queue != nullptr, "the section installs the early queue");
+        if (!early_queue)
+            return;
+        checks.expect(log_queue.admit(), "the early queue admits a row");
+        early_queue->add([](auto &) {});
+        early_index = early_queue->getLastLogIndex();
+    }
+    checks.expect(Poco::Logger::has(queueLoggerName(section)) != nullptr, "the early queue owns its logger");
+    /// Taken here so that the log's final flush has nothing to write; the index survives the pop.
+    checks.expect(drain(log_queue).size() == 1, "the early row is in the queue");
+
+    std::weak_ptr<typename std::remove_reference_t<decltype(log_queue)>::Queue> watch;
+    {
+        auto log = std::make_shared<Log>(context, settings);
+        checks.expect(log->getLastLogIndex() == early_index, "the log took the early queue with its row");
+        watch = log_queue.queue();
+        checks.expect(!watch.expired(), "the queue is reachable while the log lives");
+        if (fate != LogFate::NeverStarted)
+            log->startup();
+        if (fate == LogFate::ShutDown)
+            log->shutdown();
+    }
+
+    checks.expect(watch.expired(), "the queue died with the log");
+    checks.expect(log_queue.queue() == nullptr, "the holder has no queue once the log is gone");
+    checks.expect(Poco::Logger::has(queueLoggerName(section)) == nullptr, "no logger of the queue outlives the log");
+}
+
+}
+
+TEST(CASLogEarlyQueueExitTest, QueueDiesWithANeverStartedLog)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(runChild([](ChildChecks & checks)
+    {
+        checkQueueDiesWithTheLog<DB::ContentAddressedLog>(checks, "cas_log", LogFate::NeverStarted);
+    }), ::testing::ExitedWithCode(0), "");
+}
+
+TEST(CASLogEarlyQueueExitTest, QueueDiesWithALogDestroyedAfterStartup)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(runChild([](ChildChecks & checks)
+    {
+        checkQueueDiesWithTheLog<DB::ContentAddressedLog>(checks, "cas_log", LogFate::DestroyedAfterStartup);
+    }), ::testing::ExitedWithCode(0), "");
+}
+
+TEST(CASLogEarlyQueueExitTest, QueueDiesWithAShutDownLog)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(runChild([](ChildChecks & checks)
+    {
+        checkQueueDiesWithTheLog<DB::ContentAddressedLog>(checks, "cas_log", LogFate::ShutDown);
+    }), ::testing::ExitedWithCode(0), "");
+}
+
+TEST(CASLogEarlyQueueExitTest, GcQueueDiesWithANeverStartedLog)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(runChild([](ChildChecks & checks)
+    {
+        checkQueueDiesWithTheLog<DB::ContentAddressedGarbageCollectionLog>(checks, "cas_gc_log", LogFate::NeverStarted);
+    }), ::testing::ExitedWithCode(0), "");
+}
+
+TEST(CASLogEarlyQueueExitTest, GcQueueDiesWithAShutDownLog)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(runChild([](ChildChecks & checks)
+    {
+        checkQueueDiesWithTheLog<DB::ContentAddressedGarbageCollectionLog>(checks, "cas_gc_log", LogFate::ShutDown);
+    }), ::testing::ExitedWithCode(0), "");
+}
+
+/// A log destroyed in `Early` leaves the producers admitted, so `deliver` reaches the missing queue.
+TEST(CASLogEarlyQueueExitTest, EventAfterTheLogIsGoneIsDropped)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(runChild([](ChildChecks & checks)
+    {
+        auto context = makeTestContext();
+        setServerConfig(context, "<cas_log/>");
+        auto storage = openStorage(context, /*gc_enabled=*/false);
+        auto pool = storage->poolForTest();
+        drain(DB::ContentAddressedLog::logQueue());
+        {
+            DB::SystemLogSettings settings;
+            settings.queue_settings = smallQueueSettings();
+            settings.engine = "ENGINE = MergeTree ORDER BY (event_date, event_time)";
+            DB::ContentAddressedLog log(context, settings);
+        }
+        checks.expect(pool->hasEventSink(), "the gate still lets the producer through");
+
+        EventEmitter{*pool}.emit([](CasEvent & event)
+        {
+            event.type = CasEventType::MountClaim;
+            event.outcome = "mint";
+            event.reason = "test event";
+        });
+
+        checks.expect(DB::ContentAddressedLog::logQueue().queue() == nullptr, "the producer recreated no queue");
+        checks.expect(Poco::Logger::has(queueLoggerName("cas_log")) == nullptr, "no logger of the queue is left");
+    }), ::testing::ExitedWithCode(0), "");
+}
+
+TEST(CASLogEarlyQueueExitTest, GcRoundAfterTheLogIsGoneIsDropped)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(runChild([](ChildChecks & checks)
+    {
+        auto context = makeTestContext();
+        setServerConfig(context, "<cas_gc_log/>");
+        std::atomic<size_t> hook_rows{0};
+        auto storage = openStorage(context, /*gc_enabled=*/false, /*startup=*/false);
+        storage->setGcRoundRowHookForTest([&](const GcRoundLogRecord &)
+        {
+            hook_rows.fetch_add(1);
+        });
+        storage->startup();
+        /// The first round installs the early queue; its rows are taken so that the log has none to flush.
+        storage->runOneGcRoundForTest();
+        drain(DB::ContentAddressedGarbageCollectionLog::logQueue());
+        {
+            DB::SystemLogSettings settings;
+            settings.queue_settings = smallQueueSettings();
+            settings.queue_settings.table = "cas_gc_log";
+            settings.engine = "ENGINE = MergeTree ORDER BY (event_date, event_time)";
+            DB::ContentAddressedGarbageCollectionLog log(context, settings);
+        }
+        const auto rows_before = hook_rows.load();
+
+        storage->runOneGcRoundForTest();
+
+        checks.expect(hook_rows.load() > rows_before, "the round reached the producer");
+        checks.expect(DB::ContentAddressedGarbageCollectionLog::logQueue().queue() == nullptr, "the producer recreated no queue");
+        checks.expect(Poco::Logger::has(queueLoggerName("cas_gc_log")) == nullptr, "no logger of the queue is left");
+    }), ::testing::ExitedWithCode(0), "");
+}
+
+TEST(CASLogEarlyQueueExitTest, MountAfterTheLogIsGoneInstallsNothing)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(runChild([](ChildChecks & checks)
+    {
+        auto context = makeTestContext();
+        LogQueue log_queue("cas_log", ProfileEvents::CASLogEarlyLimitReached);
+        log_queue.queueForLog(smallQueueSettings());
+
+        /// After shutdown the shared context has no system logs, so only the holder can refuse this.
+        setServerConfig(context, "<cas_log/>");
+        log_queue.initEarlyOnce(*context);
+
+        checks.expect(log_queue.queue() == nullptr, "no queue is installed after a log took one");
+    }), ::testing::ExitedWithCode(0), "");
+}
+
+TEST(CASLogEarlyQueueExitTest, ReleaseDropsAnUntakenQueueAndItsLogger)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(runChild([](ChildChecks & checks)
+    {
+        auto context = makeTestContext();
+        setServerConfig(context, "<cas_log/>");
+        LogQueue log_queue("cas_log", ProfileEvents::CASLogEarlyLimitReached);
+        log_queue.initEarlyOnce(*context);
+        const std::weak_ptr<LogQueue::Queue> watch = log_queue.queue();
+        checks.expect(!watch.expired(), "the section installs the early queue");
+        checks.expect(Poco::Logger::has(queueLoggerName("cas_log")) != nullptr, "the early queue owns its logger");
+
+        log_queue.releaseUntakenQueue();
+
+        checks.expect(watch.expired(), "the release drops the queue");
+        checks.expect(Poco::Logger::has(queueLoggerName("cas_log")) == nullptr, "and its logger");
+        checks.expect(!log_queue.gate() && !log_queue.admit(), "no row is built or admitted after the release");
+
+        /// A release before the first mount is final too.
+        LogQueue released_first("cas_log", ProfileEvents::CASLogEarlyLimitReached);
+        released_first.releaseUntakenQueue();
+        released_first.initEarlyOnce(*context);
+        checks.expect(released_first.queue() == nullptr, "no queue is installed after the release");
+    }), ::testing::ExitedWithCode(0), "");
+}
+
+/// A log took the queue; the release at exit leaves it to the log.
+TEST(CASLogEarlyQueue, ReleaseKeepsATakenQueue)
+{
+    LogQueue log_queue("cas_log", ProfileEvents::CASLogEarlyLimitReached);
+    const auto taken = log_queue.queueForLog(smallQueueSettings());
+    log_queue.markConsuming();
+
+    log_queue.releaseUntakenQueue();
+
+    EXPECT_EQ(log_queue.queue(), taken);
+    EXPECT_TRUE(log_queue.admit());
 }

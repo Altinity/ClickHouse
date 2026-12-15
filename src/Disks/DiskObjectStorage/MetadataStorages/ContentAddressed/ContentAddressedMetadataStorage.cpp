@@ -503,6 +503,10 @@ Cas::GcRoundLogger ContentAddressedMetadataStorage::makeGcRoundLogger() const
         auto & log_queue = ContentAddressedGarbageCollectionLog::logQueue();
         if (!log_queue.admit())
             return;
+        /// Held until `add` returns, so a log destroyed meanwhile cannot free the queue under it.
+        const auto queue = log_queue.queue();
+        if (!queue)
+            return;
         ContentAddressedGarbageCollectionLogElement e;
         const auto now = std::chrono::system_clock::now();
         e.event_time = std::chrono::system_clock::to_time_t(now);
@@ -571,7 +575,7 @@ Cas::GcRoundLogger ContentAddressedMetadataStorage::makeGcRoundLogger() const
         e.phase_duration_microseconds = r.phase_duration_microseconds;
         e.phase_metrics = r.phase_metrics;
         /// Best-effort: `add` does not wait for a flush; a full queue drops the row and logs an aggregate error when the queue is next drained.
-        log_queue.queue()->add([&](ContentAddressedGarbageCollectionLogElement & element)
+        queue->add([&](ContentAddressedGarbageCollectionLogElement & element)
         {
             element = std::move(e);
         });
@@ -601,6 +605,10 @@ Cas::CasEventSink ContentAddressedMetadataStorage::makeCasEventSink() const
         auto & log_queue = ContentAddressedLog::logQueue();
         if (!log_queue.admit())
             return;
+        /// Held until `add` returns, so a log destroyed meanwhile cannot free the queue under it.
+        const auto queue = log_queue.queue();
+        if (!queue)
+            return;
         ContentAddressedLogElement e;
         const auto now = std::chrono::system_clock::now();
         e.event_time = std::chrono::system_clock::to_time_t(now);
@@ -621,7 +629,7 @@ Cas::CasEventSink ContentAddressedMetadataStorage::makeCasEventSink() const
         e.query_id = CurrentThread::getQueryId();
         e.detail = std::move(ev.detail);
         /// Best-effort: `add` does not wait for a flush; a full queue drops the row and logs an aggregate error when the queue is next drained.
-        log_queue.queue()->add([&](ContentAddressedLogElement & element)
+        queue->add([&](ContentAddressedLogElement & element)
         {
             element = std::move(e);
         });

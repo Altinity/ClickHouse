@@ -21,7 +21,9 @@ namespace DB
 {
 
 /// The process-wide queue of one CAS system log and its admission state.
-/// The queue is shared by every sink and by the log object, so no row changes hands.
+/// The queue is shared by every sink and by the log object, so no row changes hands. Once a log takes the queue,
+/// the log alone owns it: the queue's logger keeps the server log channel, and a compressed server log is closed
+/// only when that channel is destroyed.
 ///
 /// A disk mounts before `Context::initializeSystemLogs`, so its rows wait in this queue until the log's flush
 /// thread drains it. A process may never create the log (`clickhouse-disks`), so until the log consumes, at most
@@ -50,8 +52,9 @@ public:
     /// published. A failed read logs one error and leaves no queue; the decision is not retried.
     void initEarlyOnce(const Context & context) noexcept;
 
-    /// For the log constructor: the existing queue, or a new one with `settings`. Warns naming each key whose
-    /// early value differs; the queue keeps its early values, because queue settings are fixed at construction.
+    /// For the log constructor: the queue the log will own, from then on held here only weakly. It is the early
+    /// queue, the queue of a log that is still alive, or a new one. Warns naming each key whose early value
+    /// differs; a queue keeps the early values, because queue settings are fixed at construction.
     std::shared_ptr<Queue> queueForLog(const SystemLogQueueSettings & settings);
 
     /// From the log's `startup`, after its flush thread exists. A `Closed` state stays `Closed`.
@@ -67,7 +70,31 @@ public:
     /// queue, `Closed`, and `Early` at the limit.
     bool admit() noexcept;
 
+    /// Null once the log that took the queue is destroyed: a producer must check, and hold the result for its `add`.
     std::shared_ptr<Queue> queue() const;
+
+    /// Drops a queue that no log took and refuses any later one. A log's queue stays with the log.
+    void releaseUntakenQueue() noexcept;
+
+    /// A static of this type calls `releaseUntakenQueue` at exit, because the holder itself is never destroyed.
+    class ReleaseAtExit
+    {
+    public:
+        explicit ReleaseAtExit(CasSystemLogQueue & holder_) noexcept
+            : holder(holder_)
+        {
+        }
+        ~ReleaseAtExit()
+        {
+            holder.releaseUntakenQueue();
+        }
+
+        ReleaseAtExit(const ReleaseAtExit &) = delete;
+        ReleaseAtExit & operator=(const ReleaseAtExit &) = delete;
+
+    private:
+        CasSystemLogQueue & holder;
+    };
 
     State state() const noexcept
     {
@@ -102,7 +129,8 @@ private:
     }
 
     SystemLogQueueSettings readEarlySettings(const Poco::Util::AbstractConfiguration & config) const;
-    /// Creates the queue unless one exists. Holds `mutex` while allocating, so two full reserves never coexist.
+    /// Creates the early queue unless one exists or installs are closed. Holds `mutex` while allocating, so two
+    /// full reserves never coexist.
     void installQueue(const SystemLogQueueSettings & settings);
     void runEarlyPathHook() const noexcept;
     /// Increments `limit_reached_event` on the first refusal at the limit only.
@@ -116,7 +144,10 @@ private:
     std::once_flag init_flag;
 
     mutable std::mutex mutex;
-    std::shared_ptr<Queue> queue_holder TSA_GUARDED_BY(mutex);
+    std::shared_ptr<Queue> early_queue TSA_GUARDED_BY(mutex);
+    std::weak_ptr<Queue> taken_queue TSA_GUARDED_BY(mutex);
+    /// Set once a log took a queue or the untaken one was released; no early queue is installed after that.
+    bool installs_closed TSA_GUARDED_BY(mutex) = false;
     SystemLogQueueSettings queue_settings TSA_GUARDED_BY(mutex);
     std::atomic<bool> has_queue{false};
 
