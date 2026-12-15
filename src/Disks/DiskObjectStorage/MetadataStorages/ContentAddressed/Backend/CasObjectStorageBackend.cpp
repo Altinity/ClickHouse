@@ -262,11 +262,13 @@ std::optional<Backend::RawMeta> ObjectStorageBackend::nativeHead(const String & 
 }
 
 #if USE_AWS_S3
-/// The classification behind `detail::finalizeConditionalWrite`, which also reports whether the loss was
-/// signalled by `NoSuchKey` alone, so the profile events can tell it from a `PreconditionFailed`.
-static detail::ConditionalWriteOutcome finalizeConditionalWriteClassified(WriteBuffer & buf, bool & lost_to_missing_key)
+/// The classification behind `detail::finalizeConditionalWrite`, which also reports whether the lost race is
+/// confirmed by the error NAME alone, for the profile events. `S3Exception::isPreconditionFailed` also searches
+/// the message, which embeds the object key, so it decides the outcome but cannot be trusted for accounting.
+static detail::ConditionalWriteOutcome
+finalizeConditionalWriteClassified(WriteBuffer & buf, bool creates_object, bool & lost_race_confirmed)
 {
-    lost_to_missing_key = false;
+    lost_race_confirmed = false;
     try
     {
         buf.finalize();
@@ -276,11 +278,11 @@ static detail::ConditionalWriteOutcome finalizeConditionalWriteClassified(WriteB
         /// A stopped query's stored cause can be a `412` and says nothing about the write; any other `412` is the store's.
         if (isQueryStoredCause(std::current_exception()))
             throw;
-        const auto precondition_failed = e.isPreconditionFailed();
+        const auto precondition_failed_name = e.getExceptionName() == "PreconditionFailed";
         const auto missing_key = e.getExceptionName() == "NoSuchKey" || e.getS3ErrorCode() == Aws::S3::S3Errors::NO_SUCH_KEY;
-        if (precondition_failed || missing_key)
+        if (precondition_failed_name || missing_key || e.isPreconditionFailed())
         {
-            lost_to_missing_key = !precondition_failed;
+            lost_race_confirmed = precondition_failed_name || (missing_key && !creates_object);
             return detail::ConditionalWriteOutcome::PreconditionLost;
         }
         throw;
@@ -309,19 +311,20 @@ static detail::ConditionalWriteOutcome finalizeConditionalWriteClassified(WriteB
 #if USE_AWS_S3
 detail::ConditionalWriteOutcome detail::finalizeConditionalWrite(WriteBuffer & buf)
 {
-    auto lost_to_missing_key = false;
-    return finalizeConditionalWriteClassified(buf, lost_to_missing_key);
+    auto lost_race_confirmed = false;
+    return finalizeConditionalWriteClassified(buf, /*creates_object=*/false, lost_race_confirmed);
 }
 #endif
 
 /// Build-dispatching shim for the write paths below: without the AWS SDK there is no S3Exception
 /// to classify, so the errors of finalize simply propagate.
-static detail::ConditionalWriteOutcome finalizeConditionalWriteWithCause(WriteBuffer & buf, bool & lost_to_missing_key)
+static detail::ConditionalWriteOutcome
+finalizeConditionalWriteWithCause(WriteBuffer & buf, bool creates_object, bool & lost_race_confirmed)
 {
 #if USE_AWS_S3
-    return finalizeConditionalWriteClassified(buf, lost_to_missing_key);
+    return finalizeConditionalWriteClassified(buf, creates_object, lost_race_confirmed);
 #else
-    lost_to_missing_key = false;
+    lost_race_confirmed = false;
     buf.finalize();
     return detail::ConditionalWriteOutcome::Applied;
 #endif
@@ -330,20 +333,21 @@ static detail::ConditionalWriteOutcome finalizeConditionalWriteWithCause(WriteBu
 /// Instrument the same single `finalize` call used by both Native write paths without changing their
 /// Applied/PreconditionLost-or-rethrow contract. A classified precondition loss is `Rejected`, not
 /// `Committed` or a definite exception, because the response does not prove who created or replaced
-/// the object -- the caller's own retry loop resolves it with exact-key state. A `NoSuchKey` on a create
-/// (`If-None-Match`) is no lost race, since there is no key to be missing: it is a backend error that
-/// the caller still treats as a lost precondition, so it stays `Unresolved`.
+/// the object -- the caller's own retry loop resolves it with exact-key state. It is counted as `Rejected`
+/// only when the error name confirms the race. A `NoSuchKey` on a create (`If-None-Match`) is no lost race,
+/// since there is no key to be missing, and a loss recognized only from the message text may be an unrelated
+/// error whose key contains the token: both stay `Unresolved` although the caller treats them as a lost precondition.
 static detail::ConditionalWriteOutcome finalizeConditionalWriteInstrumented(WriteBuffer & buf, bool creates_object)
 {
     recordConditionalWriteAttemptStarted();
     try
     {
-        auto lost_to_missing_key = false;
-        const auto outcome = finalizeConditionalWriteWithCause(buf, lost_to_missing_key);
+        auto lost_race_confirmed = false;
+        const auto outcome = finalizeConditionalWriteWithCause(buf, creates_object, lost_race_confirmed);
         if (outcome == detail::ConditionalWriteOutcome::Applied)
             recordConditionalWriteOutcome(classifyConditionalWriteResult());
         else
-            recordConditionalWriteOutcome(lost_to_missing_key && creates_object ? CasWriteOutcome::Unresolved : CasWriteOutcome::Rejected);
+            recordConditionalWriteOutcome(lost_race_confirmed ? CasWriteOutcome::Rejected : CasWriteOutcome::Unresolved);
         return outcome;
     }
     catch (const std::exception & e)
