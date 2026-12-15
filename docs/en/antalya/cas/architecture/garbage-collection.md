@@ -1482,7 +1482,7 @@ outcome `standing`, and `corrupt_decode` for a body `GC` cannot decode (see
 present-but-unreferenced family. The latter is reported as one `blobs_unreferenced` total, broken down into
 `blobs_unreferenced_scheduled_for_deletion` (already in the retired pipeline, deletion scheduled), `blobs_awaiting_fold` (the drop is not
 folded yet, or `GC` never ran), `blobs_with_stale_references_superseded` (a round that committed during the scan folded the
-edges that looked stale), `blobs_unaccounted` (absent from the whole `GC` view, or a malformed key under `blobs/`; keys ending in `.meta` are not examined by this class) and pre-precommit
+edges that looked stale), `blobs_unaccounted` (absent from the whole `GC` view; keys ending in `.meta` are not examined by this class) and pre-precommit
 manifest debris. `blobs_unreferenced_scheduled_for_deletion` and `blobs_awaiting_fold` are ordinary backlog; `blobs_unaccounted` that persists
 across rounds is an anomaly; and two further classes are hard findings rather than backlog:
 `blobs_with_stale_references` (every remaining source edge on the blob names a missing manifest, so incremental
