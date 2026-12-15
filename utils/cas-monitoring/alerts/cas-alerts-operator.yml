@@ -1,0 +1,214 @@
+# CAS alert rules for the Kubernetes operator's metrics exporter.
+# Metric names: chi_clickhouse_metric_<metric>_<disk> (system.metrics and system.asynchronous_metrics),
+# chi_clickhouse_event_<event> (system.events). Labels: `hostname`, `chi`, `namespace`.
+# The exporter does not export system.dimensional_metrics or histograms, so no rule here uses `cas_requests_total`.
+# The exporter may skip events whose count is 0 (`system.events` hides them by default). Then the first occurrence of an
+# event is a series that starts above 0, and the `increase` based rules miss that first burst. `CasGcRoundsFailed` and
+# `CasFsckRunFailed` also match a series that is positive now, was absent 10 minutes ago, and whose host was exported then.
+#
+# Placeholders to change before use:
+#   * Disk name: every per-disk metric ends in `_cas`. Replace `_cas` with your CAS disk name; characters outside
+#     [a-zA-Z0-9_:] become `_` (disk `my-disk` gives `_my_disk`). With several CAS disks, copy once per disk only the rules whose
+#     metric name ends in the disk name, and rename the copies. Rules on events or `up` are per server: keep one copy.
+#   * Selectors: add `chi="..."` or `namespace="..."` to the selectors if several installations share one Prometheus.
+#   * Thresholds assume a 15 s scrape interval, the default 60 s GC interval (`cas_gc_interval_sec`)
+#     and 40 s mount lease (`cas_mount_lease_ttl_ms`).
+#   * `CasServerDown` reads `chi_clickhouse_metric_fetch_errors{fetch_type="system_metrics"}`, which only the operator
+#     exporter provides. With the built-in endpoint scraped as in scrape-config-example.yml, replace it with
+#     `up{job="clickhouse_chi"} == 0`.
+#
+# If GC is disabled on every server, no server reports the GC metrics. `CasNoGcLeader`, `CasGcStopped` and
+# `CasGcSuccessStale` then stay silent (an empty `sum`, `max` or `min` returns no series). `CasGcSchedulerMissing` and
+# `CasGcNoFirstSuccess` cover a pool that is expected to run GC. Remove them for a pool without GC.
+groups:
+  - name: cas-write-path
+    rules:
+      - alert: CasWritesPaused
+        expr: min by (hostname) (chi_clickhouse_metric_CASDiskIsLive_cas) == 0 or max by (hostname) (chi_clickhouse_metric_CASDiskWritesPaused_cas) == 1
+        for: 30s
+        labels:
+          severity: page
+        annotations:
+          summary: "CAS disk cas refuses writes on {{ $labels.hostname }}"
+          description: "This server does not accept writes to the CAS disk: its mount lease has too little time left or is lost (CASDiskWritesPaused is 1), or the disk is not Live: identity lost, forgotten, starting or stopping (CASDiskIsLive is 0). INSERTs into CAS tables fail on this server. First check: SELECT state, state_detail, last_lease_renewal_error FROM system.cas_disks; then the object store. A pause shorter than 30 s never fires this rule. Repeated short pauses show in CASMountWritePauses, and can fire CasRequestGaveUp."
+  - name: cas-store
+    rules:
+      - alert: CasConnectFailures
+        expr: sum by (hostname) (increase(chi_clickhouse_event_CASRequestConnectFailureHint[1m])) > 2
+        for: 0m
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.hostname }} cannot connect to the object store"
+          description: "More than 2 failed connection attempts in a minute. The count covers write attempts only; read timeouts show as errors in cas_requests_total and in system.errors. The store is down, blocked or its address is wrong. First check: the store endpoint from this server (for example with curl)."
+      - alert: CasRequestGaveUp
+        expr: sum by (hostname) (increase(chi_clickhouse_event_CASRequestGaveUp[5m])) > 0
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "A CAS request ran out of retries on {{ $labels.hostname }}"
+          description: "A request to the object store failed after all retries, so a query or background task failed. The usual cause is a store outage or lease trouble; a heavy insert burst can also trigger it. The alert stays true for 5 minutes after recovery. First check: errors in system.cas_log and the store's status."
+      - alert: CasBlobPublishGaveUp
+        expr: sum by (hostname) (increase(chi_clickhouse_event_CASBlobPublishGaveUp[5m])) > 0
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "A CAS blob upload gave up on {{ $labels.hostname }}"
+          description: "An INSERT, merge or mutation could not store a data blob: the upload was still unconfirmed after repeated attempts, so that query failed. CasRequestGaveUp does not count these. Usual cause: the store fails, throttles or times out on blob `PUT` requests. The alert stays true for 5 minutes after recovery. First check: SELECT event_time, query_id, exception FROM system.query_log WHERE exception_code != 0 AND exception LIKE '%CAS%' AND event_time > now() - INTERVAL 10 MINUTE ORDER BY event_time DESC; then the store's status. Details: monitoring.md, section Key metrics."
+      - alert: CasStoreErrorShare
+        expr: (((((sum by (hostname) (increase(chi_clickhouse_event_S3ReadRequestsErrors[2m]))) or (0 * (sum by (hostname) (increase(chi_clickhouse_event_S3WriteRequestsErrors[2m]))))) + ((sum by (hostname) (increase(chi_clickhouse_event_S3WriteRequestsErrors[2m]))) or (0 * (sum by (hostname) (increase(chi_clickhouse_event_S3ReadRequestsErrors[2m])))))) or (0 * (((sum by (hostname) (increase(chi_clickhouse_event_S3ReadRequestsThrottling[2m]))) or (0 * (sum by (hostname) (increase(chi_clickhouse_event_S3WriteRequestsThrottling[2m]))))) + ((sum by (hostname) (increase(chi_clickhouse_event_S3WriteRequestsThrottling[2m]))) or (0 * (sum by (hostname) (increase(chi_clickhouse_event_S3ReadRequestsThrottling[2m])))))))) + ((((sum by (hostname) (increase(chi_clickhouse_event_S3ReadRequestsThrottling[2m]))) or (0 * (sum by (hostname) (increase(chi_clickhouse_event_S3WriteRequestsThrottling[2m]))))) + ((sum by (hostname) (increase(chi_clickhouse_event_S3WriteRequestsThrottling[2m]))) or (0 * (sum by (hostname) (increase(chi_clickhouse_event_S3ReadRequestsThrottling[2m])))))) or (0 * (((sum by (hostname) (increase(chi_clickhouse_event_S3ReadRequestsErrors[2m]))) or (0 * (sum by (hostname) (increase(chi_clickhouse_event_S3WriteRequestsErrors[2m]))))) + ((sum by (hostname) (increase(chi_clickhouse_event_S3WriteRequestsErrors[2m]))) or (0 * (sum by (hostname) (increase(chi_clickhouse_event_S3ReadRequestsErrors[2m]))))))))) / ((((sum by (hostname) (increase(chi_clickhouse_event_S3ReadRequestsCount[2m]))) or (0 * (sum by (hostname) (increase(chi_clickhouse_event_S3WriteRequestsCount[2m]))))) + ((sum by (hostname) (increase(chi_clickhouse_event_S3WriteRequestsCount[2m]))) or (0 * (sum by (hostname) (increase(chi_clickhouse_event_S3ReadRequestsCount[2m])))))) > 20) > 0.25
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "Over a quarter of object-store requests fail on {{ $labels.hostname }}"
+          description: "More than 25% of S3 requests failed or were throttled (429, 503) over 2 minutes, with at least 20 requests. A healthy server stays under 5%. The counters cover all S3 use of the server, not only CAS. First check: object-store status and the network path from this server."
+      # Sums the counters first: `increase` drops metric names, so a selector over several names would return duplicate label sets.
+      - alert: CasStoreErrorRatioHigh
+        expr: increase(sum by (hostname) ({__name__=~"chi_clickhouse_event_S3(Read|Write)Requests(Errors|Throttling)"})[5m:15s]) / (increase(sum by (hostname) ({__name__=~"chi_clickhouse_event_S3(Read|Write)RequestsCount"})[5m:15s]) >= 100) > 0.05 and increase(sum by (hostname) ({__name__=~"chi_clickhouse_event_S3(Read|Write)Requests(Errors|Throttling)"})[1m:15s]) >= 10
+        for: 1m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "More than 5% of object-store requests fail or are throttled on {{ $labels.hostname }}"
+          description: "In the last 5 minutes more than 5% of this server's S3 requests (at least 100) ended in an error or in throttling (429, 503), and at least 10 did so in the last minute. The count is server-wide, not only CAS. The 5% threshold was calibrated on a local S3 emulator; a real store may need another value. First check: SELECT name, code, value, last_error_time, last_error_message FROM system.errors ORDER BY last_error_time DESC LIMIT 10; then the object store's status. The alert clears about a minute after the failures stop."
+  - name: cas-gc
+    rules:
+      # `for` of CasNoGcLeader is 3 x `cas_gc_interval_sec` (3m at the default 60 s).
+      # After a leader stops, another server takes over only after two observations of the frozen lease at least one
+      # interval apart. A pool is normally without a leader for 1 to 2 minutes after a restart of the leader and during
+      # the first interval after start. Such a pause is harmless: garbage only waits.
+      - alert: CasNoGcLeader
+        expr: sum(chi_clickhouse_metric_CASGCIsLeader_cas) == 0
+        for: 3m
+        labels:
+          severity: page
+        annotations:
+          summary: "No server leads CAS GC"
+          description: "No server holds the GC lease for over 3 minutes, so no garbage is collected. Causes: the leader died and no server took over, or SYSTEM CAS GC STOP on every server. First check: SELECT * FROM system.cas_gc on any server."
+      - alert: CasGcSchedulerMissing
+        expr: absent(chi_clickhouse_metric_CASGCIsStopped_cas)
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "No server reports a CAS GC scheduler"
+          description: "No server exports the GC scheduler metrics: GC is disabled, the CAS disk is not mounted anywhere, or the scrape fails. CasNoGcLeader and CasGcSuccessStale stay silent without data. Also true while all servers are down for a planned rebuild: silence it for that window. Remove this rule for a pool that runs without GC. First check: system.cas_disks and system.cas_gc on any server."
+      - alert: CasGcNoFirstSuccess
+        expr: max(chi_clickhouse_metric_CASGCIsLeader_cas) == 1 and absent(chi_clickhouse_metric_CASGCLastSuccessAgeSeconds_cas)
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A CAS GC leader has not finished a good round"
+          description: "A server holds the GC lease but no server has reported a good round since start. CasGcSuccessStale cannot fire before the first success. First check: last_error in system.cas_gc."
+      - alert: CasGcStopped
+        expr: chi_clickhouse_metric_CASGCIsStopped_cas == 1
+        for: 2m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "CAS GC is stopped on this server"
+          description: "SYSTEM CAS GC STOP was run, or the GC scheduler exited. A scheduler also stays attached while the disk is not Live: check system.cas_disks.state first. Garbage piles up while no server runs GC: measure garbage with SYSTEM CAS FSCK. First check: state in system.cas_gc; who stopped it is in system.query_log; last_error is only for failed rounds. Start GC with SYSTEM CAS GC START."
+      - alert: CasGcStoppedEverywhere
+        expr: min(chi_clickhouse_metric_CASGCIsStopped_cas) == 1
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "CAS GC is stopped on every server"
+          description: "Every server reports GC stopped, so no garbage is collected anywhere. First check: state in system.cas_gc; who stopped it is in system.query_log. Start GC with SYSTEM CAS GC START on each server."
+      - alert: CasGcSuccessStale
+        expr: min(chi_clickhouse_metric_CASGCLastSuccessAgeSeconds_cas) > 120
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "No good CAS GC round for over 2 minutes"
+          description: "No server finished a good GC round recently. The age is the freshest over all servers: aggregate with `min`, because a former leader's own age keeps growing. First check: state in system.cas_gc (Stopped means SYSTEM CAS GC STOP; find who in system.query_log), then last_error for failed rounds and the failed rounds table on the GC dashboard. Garbage counters do not advance while GC is stopped: measure with SYSTEM CAS FSCK."
+      - alert: CasGcRoundsFailed
+        expr: sum by (hostname) (increase(chi_clickhouse_event_CASGCRoundsFailed[10m])) > 0 or ((max by (hostname) (chi_clickhouse_event_CASGCRoundsFailed) > 0 and on (hostname) (max by (hostname) (chi_clickhouse_metric_fetch_errors{fetch_type="system_metrics"} offset 10m) == 0)) unless on (hostname) max by (hostname) (chi_clickhouse_event_CASGCRoundsFailed offset 10m))
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A CAS GC round failed on {{ $labels.hostname }}"
+          description: "A GC round ended Failed. One failure after a store error is retried later; repeated failures mean GC makes no progress. First check: last_error in system.cas_gc. The alert stays true for 10 minutes after the last event. To read the failure: SELECT event_time, hostname, error_code, error FROM system.cas_gc_log WHERE event_type = 'RoundFinish' AND status = 'Failed' ORDER BY event_time DESC LIMIT 5. The failing phase is the PhaseFinish row of the same gc_round_attempt_id."
+      - alert: CasGcRoundSlow
+        expr: max(chi_clickhouse_metric_CASGCLastSuccessfulRoundDurationSeconds_cas and on (hostname) (chi_clickhouse_metric_CASGCIsLeader_cas == 1)) > 60
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The last CAS GC round of the leader took over 60 s"
+          description: "The last good round of the current GC leader was slow, usually because the object store is slow or failing. Servers that no longer lead are ignored. First check: phase times on the GC dashboard."
+      - alert: CasGcRoundRunningTooLong
+        expr: max by (hostname) (chi_clickhouse_metric_CASGCRoundRunningSeconds_cas) > 900
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "A CAS GC round has run over 15 minutes on {{ $labels.hostname }}"
+          description: "The round in flight is stuck in a request or a phase, or the pool is very large. First check: phase and phase_work_done in system.cas_gc, twice a minute apart."
+  - name: cas-members
+    rules:
+      - alert: CasServerDown
+        expr: max by (hostname) (chi_clickhouse_metric_fetch_errors{fetch_type="system_metrics"}) == 1
+        for: 30s
+        labels:
+          severity: page
+        annotations:
+          summary: "The exporter cannot read metrics from {{ $labels.hostname }}"
+          description: "The operator's exporter failed to query system.metrics on this host: it is down, restarting or unreachable. First check: is the pod running."
+      - alert: CasMountsFencedByGC
+        expr: sum(increase(chi_clickhouse_event_CASMountsFencedByGC[5m])) > 0
+        for: 0m
+        labels:
+          severity: page
+        annotations:
+          summary: "GC fenced a pool member whose lease expired"
+          description: "GC found a member that missed its lease and fenced it. That server cannot write until it remounts. First check: MountFence rows in system.cas_log (reason tells who was fenced and why) and the state of that server. The alert stays true for 5 minutes after the last event."
+  - name: cas-guards
+    rules:
+      - alert: CasMountLeaseTrouble
+        expr: sum by (hostname) (increase(chi_clickhouse_event_CASMountLeasesLost[10m])) > 0 or sum by (hostname) (increase(chi_clickhouse_event_CASMountRemountsFailed[10m])) > 0 or sum by (hostname) (increase(chi_clickhouse_event_CASMountRenewalDeadlineExceeded[10m])) > 0
+        for: 0m
+        labels:
+          severity: page
+        annotations:
+          summary: "Mount lease lost, remount failed or renewal too slow on {{ $labels.hostname }}"
+          description: "The server lost its mount lease, failed to remount, or missed a renewal deadline. First check: MountRemount and MountFence rows in system.cas_log. The alert stays true for 10 minutes after the last event."
+      - alert: CasRefAppendStuck
+        expr: sum by (hostname) (increase(chi_clickhouse_event_CASRefAppendWedged[10m])) > 0 or sum by (hostname) (increase(chi_clickhouse_event_CASRefNeedsRecovery[10m])) > 0 or max by (hostname) (chi_clickhouse_metric_CASNamespacesWedged_cas) > 0
+        for: 0m
+        labels:
+          severity: page
+        annotations:
+          summary: "Ref-log append wedged or needs recovery on {{ $labels.hostname }}"
+          description: "A table's ref log cannot be appended or needs recovery. Writes to that table are blocked. First check: namespaces_wedged in system.cas_disks. The two counter conditions stay true for 10 minutes after the last event."
+      - alert: CasFsckProblem
+        expr: max(sum by (hostname) ({__name__=~"chi_clickhouse_metric_CASFsck(BlobsMissing|ManifestsMissingOrMismatched|NamespacesChainBroken|GCRunsCorrupted)_cas"}) and on (hostname) (chi_clickhouse_metric_CASFsckAgeSeconds_cas == scalar(min(chi_clickhouse_metric_CASFsckAgeSeconds_cas)))) > 0
+        for: 0m
+        labels:
+          severity: page
+        annotations:
+          summary: "FSCK found missing blobs or a broken ref chain"
+          description: "The newest FSCK scan on any server reported lost data, a broken chain or corrupted GC runs. Each server keeps only its own last scan, so the newest one decides. First check: the Last fsck tiles on the overview dashboard and the output of SYSTEM CAS FSCK."
+      - alert: CasFsckIncomplete
+        expr: max(((chi_clickhouse_metric_CASFsckStatus_cas == 5) or (chi_clickhouse_metric_CASFsckIsPartial_cas == 1)) and on (hostname) (chi_clickhouse_metric_CASFsckAgeSeconds_cas == scalar(min(chi_clickhouse_metric_CASFsckAgeSeconds_cas)))) > 0
+        for: 0m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "The newest stored CAS FSCK result is Failed or partial"
+          description: "The newest stored FSCK result has the verdict Failed or did not cover the whole pool. A scan that threw an exception is not stored: CasFsckRunFailed covers that. This is not proof of missing data: CasFsckProblem covers that. First check: SYSTEM CAS FSCK output on the server that ran it."
+      - alert: CasFsckRunFailed
+        expr: sum by (hostname) (increase(chi_clickhouse_event_CASFsckRunsFailed[10m])) > 0 or ((max by (hostname) (chi_clickhouse_event_CASFsckRunsFailed) > 0 and on (hostname) (max by (hostname) (chi_clickhouse_metric_fetch_errors{fetch_type="system_metrics"} offset 10m) == 0)) unless on (hostname) max by (hostname) (chi_clickhouse_event_CASFsckRunsFailed offset 10m))
+        for: 0m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "A CAS FSCK run failed on {{ $labels.hostname }}"
+          description: "SYSTEM CAS FSCK ended with an exception, so that check did not finish and its result is unknown. The last shown FSCK result is from an older run. First check: run SYSTEM CAS FSCK again and read the exception. The alert stays true for 10 minutes after the last event."
