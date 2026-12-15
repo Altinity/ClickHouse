@@ -1,6 +1,8 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcStatistics.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasRecordStreamFormat.h>
 
+#include <base/defines.h>
+
 #include <algorithm>
 #include <limits>
 
@@ -150,7 +152,7 @@ uint8_t causeRank(SumsUnknownCause cause)
         case SumsUnknownCause::SealOverCap: return 3;
         case SumsUnknownCause::Arithmetic: return 4;
     }
-    return 4;
+    UNREACHABLE();
 }
 
 void raiseCause(std::optional<SumsUnknownCause> & group, SumsUnknownCause cause)
@@ -271,7 +273,7 @@ std::string_view sumsUnknownCauseName(SumsUnknownCause cause)
         case SumsUnknownCause::StepFailed: return "step_failed";
         case SumsUnknownCause::Arithmetic: return "arithmetic";
     }
-    return "arithmetic";
+    UNREACHABLE();
 }
 
 ComposedSums composeSealSums(const PoolPayloadSums & parent, const std::optional<BlobSumsDelta> & blobs,

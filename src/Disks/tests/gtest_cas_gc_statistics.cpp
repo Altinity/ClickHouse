@@ -353,6 +353,17 @@ TEST(CASGcStatistics, ComposeDeltaFlagOverflowIsArithmetic)
     EXPECT_EQ(composed.manifest_cause, std::optional<SumsUnknownCause>(SumsUnknownCause::Arithmetic));
 }
 
+TEST(CASGcStatistics, ComposeManifestOverflowFlagLeavesTheBlobFiguresKnown)
+{
+    ManifestSumsDelta manifests = sampleManifestDelta();
+    manifests.overflow = true;
+    const ComposedSums composed = composeSealSums(allFigures(100), sampleBlobDelta(), manifests);
+    EXPECT_TRUE(isBlobSumsKnown(composed.sums));
+    EXPECT_FALSE(isManifestSumsKnown(composed.sums));
+    EXPECT_FALSE(composed.blob_cause);
+    EXPECT_EQ(composed.manifest_cause, std::optional<SumsUnknownCause>(SumsUnknownCause::Arithmetic));
+}
+
 TEST(CASGcStatistics, ComposeDistinctAboveReferencesHidesBoth)
 {
     BlobSumsDelta bytes = sampleBlobDelta();

@@ -87,7 +87,7 @@ String gcObjectsChecksum(Backend & backend, const Layout & layout)
 {
     std::map<String, String> objects = objectsUnder(backend, "p/gc/gen/");
     std::erase_if(objects, [](const auto & item) { return item.first.contains("/fold_stats"); });
-    /// The sums are the only addition to the seal since the goldens were recorded; hash the seal without them.
+    /// The goldens pin every seal byte except the payload sums, which the sums tests check.
     for (auto & [key, bytes] : objects)
         if (key.ends_with("/fold_seal"))
         {
@@ -1728,7 +1728,7 @@ TEST(CASGCPoolStatistics, PrecommitRemovalReleases)
 namespace
 {
 
-/// A namespace under the server root `srv`, whose floor `dead_build_floor` raises so that every precommit build is provably dead.
+/// A namespace under the server root `srv`, whose watermark floor `raiseFloorOfSrv` raises so that every precommit build there is provably dead.
 const RootNamespace kDeadNs{"srv/tbl"};
 
 void raiseFloorOfSrv(Scenario & s)
@@ -1885,7 +1885,8 @@ TEST(CASGCPoolStatistics, AbortedRefFoldingContributesNothing)
         (*op).create(s.layout().namespaceStreamPrefix(s.store->namespaceLife(kNsA)) + "_log/not-a-valid-txn-id", "garbage",
                      Retry::once());
     }
-    foldRound(gc);
+    const RoundReport report = foldRound(gc);
+    EXPECT_TRUE(report.hasAnomaly(RootNamespace{}, 0));
     EXPECT_EQ(adoptedSums(s), parent);
 }
 
@@ -2042,8 +2043,8 @@ std::vector<std::tuple<int, std::vector<String>, String>> requestsOfScript(std::
 
 }
 
-/// The sums are computed from what the round already holds: a round whose sums step fails issues the same requests.
-TEST(CASGCPoolStatistics, SealSumsAddNoStoreRequest)
+/// The three sums steps issue no store request: a round whose sums steps fail issues the same requests.
+TEST(CASGCPoolStatistics, SealSumsStepsIssueNoStoreRequest)
 {
     const auto with_sums = requestsOfScript({});
     const auto without_sums = requestsOfScript([](Gc::StatisticsStepForTest step)
