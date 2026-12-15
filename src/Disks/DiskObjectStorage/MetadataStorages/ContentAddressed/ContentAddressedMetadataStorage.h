@@ -255,7 +255,7 @@ public:
     /// lifecycle-control verb (FORGET / GC STOP / GC START) cannot race it.
     ///
     /// `check_interrupted` runs before every request of the scan; the exception it throws (`QUERY_WAS_CANCELLED` or
-    /// `TIMEOUT_EXCEEDED`) ends the scan.
+    /// `TIMEOUT_EXCEEDED`) ends the scan, publishes no report and is not counted as a failed run.
     Cas::FsckReport runFsckNow(bool detail, const std::function<void()> & check_interrupted = {}) const;
 
     /// Returns per-disk GC health. Returns nullopt when this
@@ -269,9 +269,10 @@ public:
     /// stop and does no store I/O.
     std::optional<Cas::GcLiveState> gcLiveState() const;
 
-    /// The wedged namespaces and the duration of the last GC round this server led as asynchronous metrics of this
-    /// disk. An unknown value is left out. A disk that no longer holds its pool identity has none. Same locking as
-    /// `gcLiveState`; no store I/O.
+    /// The wedged namespaces, the duration of the last GC round this server led and the last `fsck` of this server as
+    /// asynchronous metrics of this disk. An unknown value is left out. A disk that no longer holds its pool
+    /// identity has none and forgets its `fsck` report. Same locking as `gcLiveState`, plus the short
+    /// `last_fsck_mutex`; no store I/O.
     std::vector<Cas::DiskMetric> statisticsMetrics() const;
 
     /// Metrics of the disk's own lifecycle and GC scheduler, not behind the pool-identity gate of `statisticsMetrics`:
@@ -279,7 +280,8 @@ public:
     /// no store I/O.
     std::vector<Cas::DiskMetric> stateMetrics() const;
 
-    /// Whether a pool is published and not in a terminal lifecycle (`IdentityLost`, `Vanished*`).
+    /// Whether a pool is published and not in a terminal lifecycle (`IdentityLost`, `Vanished*`). The `fsck` report
+    /// describes one mounted identity and is not shown past it.
     bool holdsMountedPoolIdentity() const;
 
     /// The local state of this disk for `system.cas_disks`. Not gated by `checkOpAdmitted`, reachable in every
@@ -779,6 +781,9 @@ private:
     /// `lifecycle_mutex` first (if held at all), then `gc_scheduler_mutex`, then `pointer_mutex`
     /// nested inside, never the reverse.
     mutable std::mutex pointer_mutex;
+    /// The numbers of the last `fsck` this server ran on the disk, for the `CASFsck*` metrics. In memory only.
+    mutable std::mutex last_fsck_mutex;
+    mutable std::optional<Cas::FsckMetricsSample> last_fsck TSA_GUARDED_BY(last_fsck_mutex);
     /// Derived from object_storage->isReadOnly() at startup (the disk's <readonly> config). When set:
     /// the probe is skipped, no watermark, no GC scheduler, and the mutating surface fails closed.
     bool read_only = false;

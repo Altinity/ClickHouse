@@ -44,6 +44,7 @@ namespace fs = std::filesystem;
 namespace ProfileEvents
 {
     extern const Event CASDetachedWorkDrainTimeouts;
+    extern const Event CASFsckRunsFailed;
 }
 
 namespace DB
@@ -60,6 +61,8 @@ namespace ErrorCodes
     extern const int NETWORK_ERROR;
     extern const int NOT_IMPLEMENTED;
     extern const int INVALID_STATE;
+    extern const int QUERY_WAS_CANCELLED;
+    extern const int TIMEOUT_EXCEEDED;
 }
 
 namespace ServerSetting
@@ -473,7 +476,14 @@ bool ContentAddressedMetadataStorage::holdsMountedPoolIdentity() const
 std::vector<Cas::DiskMetric> ContentAddressedMetadataStorage::statisticsMetrics() const
 {
     if (!holdsMountedPoolIdentity())
+    {
+        std::lock_guard lock(last_fsck_mutex);
+        last_fsck.reset();
         return {};
+    }
+
+    const uint64_t now_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
 
     std::vector<Cas::DiskMetric> metrics;
     const auto append = [&](std::vector<Cas::DiskMetric> more)
@@ -484,6 +494,10 @@ std::vector<Cas::DiskMetric> ContentAddressedMetadataStorage::statisticsMetrics(
     append(Cas::namespacesWedgedMetrics(diskSnapshot().namespaces_wedged));
     if (const auto live = gcLiveState())
         append(Cas::lastSuccessfulRoundDurationMetrics(live->last_led_round_duration_microseconds));
+    {
+        std::lock_guard lock(last_fsck_mutex);
+        append(Cas::fsckMetrics(last_fsck, now_ms));
+    }
     return metrics;
 }
 
@@ -1217,6 +1231,27 @@ void ContentAddressedMetadataStorage::gcStart()
     snapshot->start();
 }
 
+namespace
+{
+
+/// Asks the query itself, not the exception code: a store request can fail with the same codes while the query is alive.
+bool queryWasStopped(const std::function<void()> & check_interrupted)
+{
+    if (!check_interrupted)
+        return false;
+    try
+    {
+        check_interrupted();
+    }
+    catch (const Exception & e)
+    {
+        return e.code() == ErrorCodes::QUERY_WAS_CANCELLED || e.code() == ErrorCodes::TIMEOUT_EXCEEDED;
+    }
+    return false;
+}
+
+}
+
 Cas::FsckReport ContentAddressedMetadataStorage::runFsckNow(bool detail, const std::function<void()> & check_interrupted) const
 {
     /// Outermost lock (see its own doc comment): held for the WHOLE scan, so a concurrent lifecycle-control
@@ -1229,26 +1264,56 @@ Cas::FsckReport ContentAddressedMetadataStorage::runFsckNow(bool detail, const s
     /// revalidated against a fresh authoritative read (`CasFsck`'s Dangling / missing-manifest rechecks),
     /// so concurrent writers never yield a phantom finding.
     checkOpAdmitted(CasOpClass::Admin);
+    /// Taken before the `try` and counted only after admission: a refused run never started a scan.
+    /// The last stored report is left alone.
     const Cas::PoolPtr pool = store();
+    Cas::FsckReport report;
     Cas::ToolDeadline deadline;
     if (check_interrupted)
         deadline = deadline.withInterrupt(check_interrupted);
     /// A scan can run for a long time; a log line every 30 s shows that it is alive and where it is.
     Stopwatch scan_watch;
     const LoggerPtr scan_log = getLogger("ContentAddressedMetadataStorage");
-    Cas::FsckReport report = Cas::runFsck(
-        *pool,
-        detail,
-        Cas::makeRateLimitedFsckProgress(
-            30.0,
-            [&scan_watch] { return scan_watch.elapsedSeconds(); },
-            [scan_log](const String & line) { LOG_INFO(scan_log, "{}", line); }),
-        deadline);
-    /// A check swallowed by a catch that records a finding fires again here, so a stopped scan returns no report.
-    if (check_interrupted)
-        deadline.check("finishing");
-    /// The rate limit may drop the last progress line, so the end of the scan is logged on its own.
-    LOG_INFO(scan_log, "cas-fsck: scan finished in {:.1f} s", scan_watch.elapsedSeconds());
+    try
+    {
+        report = Cas::runFsck(
+            *pool,
+            detail,
+            Cas::makeRateLimitedFsckProgress(
+                30.0,
+                [&scan_watch] { return scan_watch.elapsedSeconds(); },
+                [scan_log](const String & line) { LOG_INFO(scan_log, "{}", line); }),
+            deadline);
+        /// A check swallowed by a catch that records a finding fires again here, so a stopped scan never publishes.
+        if (check_interrupted)
+            deadline.check("finishing");
+        /// The rate limit may drop the last progress line, so the end of the scan is logged on its own.
+        LOG_INFO(scan_log, "cas-fsck: scan finished in {:.1f} s", scan_watch.elapsedSeconds());
+    }
+    catch (const Exception &)
+    {
+        if (!queryWasStopped(check_interrupted))
+        {
+            ProfileEvents::increment(ProfileEvents::CASFsckRunsFailed);
+            throw;
+        }
+        /// An operator stopping a scan is not a failed scan.
+        LOG_INFO(scan_log, "cas-fsck: scan interrupted after {:.1f} s", scan_watch.elapsedSeconds());
+        throw;
+    }
+    catch (...)
+    {
+        ProfileEvents::increment(ProfileEvents::CASFsckRunsFailed);
+        throw;
+    }
+
+    const uint64_t finished_at_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+    Cas::FsckMetricsSample sample = Cas::makeFsckMetricsSample(report, finished_at_ms);
+    {
+        std::lock_guard sample_lock(last_fsck_mutex);
+        last_fsck = std::move(sample);
+    }
     return report;
 }
 

@@ -130,7 +130,7 @@ off `system.events`.
 
 Asynchronous metrics `<metric>_<disk>` of a CAS disk. `<disk>` is the CAS disk: a cache disk over it gets no metrics of its own.
 
-After `SYSTEM CAS FORGET`, a shutdown, or an identity loss or replacement of the pool, the disk no longer holds its pool. The `CASGCLastSuccessfulRoundDurationSeconds` and `CASNamespacesWedged` metrics of the disk then disappear at the next asynchronous metrics update. On a remounted pool, `CASNamespacesWedged` returns at mount; `CASGCLastSuccessfulRoundDurationSeconds` returns after this server leads an attempt that ends `Ok` or `TooFewChanges`.
+After `SYSTEM CAS FORGET`, a shutdown, or an identity loss or replacement of the pool, the disk no longer holds its pool. The `CASGCLastSuccessfulRoundDurationSeconds`, `CASNamespacesWedged` and `CASFsck*` metrics of the disk then disappear at the next asynchronous metrics update. On a remounted pool, `CASNamespacesWedged` returns at mount; `CASGCLastSuccessfulRoundDurationSeconds` returns after this server leads an attempt that ends `Ok` or `TooFewChanges`; `CASFsck*` return after the next `SYSTEM CAS FSCK`.
 
 ### Duration of the last round {#disk-metrics-duration}
 
@@ -145,6 +145,28 @@ A pool has no round duration: a follower cannot measure it. Read it on the serve
 | Metric | Counts | Written by | Absent when |
 |---|---|---|---|
 | `CASNamespacesWedged` | Namespaces whose ref appends are stopped until an uncertain write resolves; `namespaces_wedged` in `system.cas_disks` | This server | The disk does not hold its pool |
+
+### The last `fsck` {#disk-metrics-fsck}
+
+The server that runs `SYSTEM CAS FSCK` keeps some numbers of the last scan in memory and shows them as metrics. Each
+metric is `CASFsck` plus a field of the statement's result in PascalCase, with the word `gc` as `GC`; the fields are
+described in [command output](/antalya/cas/operations/debugging#output-fsck). Only the fields below are metrics; the
+rest of the result is in SQL only. The metrics are written by the server that ran the scan, are absent until it runs
+one, and are lost at a restart. Other servers of the pool never have them. A scan that fails with an exception keeps
+the previous numbers and raises `CASFsckRunsFailed`; a scan stopped by `KILL QUERY` or `max_execution_time` keeps them and raises nothing. A field that the scan did not measure has no metric.
+
+| Metric | Field of the result |
+|---|---|
+| `CASFsckAgeSeconds` | Seconds since the scan finished |
+| `CASFsckStatus` | `status` as its `Enum8` number: `Ok` = 1, `Failed` = 5 |
+| `CASFsckIsPartial` | `is_partial` |
+| `CASFsckBlobsMissing` | `blobs_missing` |
+| `CASFsckManifestsMissingOrMismatched` | `manifests_missing_or_mismatched` |
+| `CASFsckNamespacesChainBroken` | `namespaces_chain_broken` |
+| `CASFsckGCRunsCorrupted` | `gc_runs_corrupted` |
+| `CASFsckBlobsUnaccounted` | `blobs_unaccounted` |
+| `CASFsckBlobsUnreferenced` | `blobs_unreferenced` |
+| `CASFsckBlobsListedStoredBytes` | `blobs_listed_stored_bytes` |
 
 ## Reading GC health from cas_gc_log {#gc-health}
 

@@ -15,6 +15,19 @@ using namespace DB::Cas;
 namespace
 {
 
+constexpr uint64_t kWrittenAtMs = 1'700'000'000'000;
+
+/// A report of a scan that reached every phase.
+FsckReport coveredFsckReport()
+{
+    FsckReport report;
+    report.coverage = FsckCoverage{.namespaces_listed = true, .refs_walked = true, .reachable_checked = true, .blobs_listed = true,
+        .gc_snapshot_read = true, .unreferenced_classified = true, .intents_listed = true, .manifests_listed = true,
+        .legacy_markers_fixed = true};
+    report.stale_edge_measured = true;
+    return report;
+}
+
 std::map<String, double> byName(const std::vector<DiskMetric> & metrics)
 {
     std::map<String, double> result;
@@ -33,9 +46,22 @@ std::set<String> namesOf(const std::vector<DiskMetric> & metrics)
 
 }
 
+TEST(CASDiskMetrics, PascalCase)
+{
+    EXPECT_EQ(pascalCase("blobs_reachable"), "BlobsReachable");
+    EXPECT_EQ(pascalCase("is_partial"), "IsPartial");
+    EXPECT_EQ(pascalCase("blobs"), "Blobs");
+    EXPECT_EQ(pascalCase(""), "");
+    EXPECT_EQ(pascalCase("gc_runs_corrupted"), "GCRunsCorrupted");
+    EXPECT_EQ(pascalCase("blobs_gc"), "BlobsGC");
+    EXPECT_EQ(pascalCase("gcs"), "Gcs");
+}
+
 TEST(CASDiskMetrics, EveryMetricHasADescription)
 {
+    const FsckReport report = coveredFsckReport();
     for (const auto & metrics : {
+             fsckMetrics(makeFsckMetricsSample(report, kWrittenAtMs), kWrittenAtMs),
              lastSuccessfulRoundDurationMetrics(1),
              namespacesWedgedMetrics(0)})
     {
@@ -54,6 +80,80 @@ TEST(CASDiskMetrics, LastSuccessfulRoundDuration)
     const auto metrics = byName(lastSuccessfulRoundDurationMetrics(2'500'000));
     EXPECT_EQ(metrics, (std::map<String, double>{{"CASGCLastSuccessfulRoundDurationSeconds", 2.5}}));
     EXPECT_EQ(byName(lastSuccessfulRoundDurationMetrics(0)).at("CASGCLastSuccessfulRoundDurationSeconds"), 0);
+}
+
+/// Only the allowlisted fields become metrics; the rest of the result stays in SQL.
+TEST(CASDiskMetrics, FsckMetricsAreTheAllowlist)
+{
+    FsckReport report = coveredFsckReport();
+    report.reachable = 11;
+    report.blobs_missing = 2;
+    report.manifests_missing = 3;
+    report.chain_broken = 4;
+    report.corrupted_runs = 1;
+    report.unaccounted = 5;
+    report.blobs_unreferenced = 6;
+    report.blobs_listed_stored_bytes = 700;
+    report.distinct_blobs = 9;
+
+    const auto metrics = byName(fsckMetrics(makeFsckMetricsSample(report, kWrittenAtMs), kWrittenAtMs + 61'000));
+    EXPECT_EQ(metrics, (std::map<String, double>{
+        {"CASFsckAgeSeconds", 61},
+        {"CASFsckStatus", 5},
+        {"CASFsckIsPartial", 0},
+        {"CASFsckBlobsMissing", 2},
+        {"CASFsckManifestsMissingOrMismatched", 3},
+        {"CASFsckNamespacesChainBroken", 4},
+        {"CASFsckGCRunsCorrupted", 1},
+        {"CASFsckBlobsUnaccounted", 5},
+        {"CASFsckBlobsUnreferenced", 6},
+        {"CASFsckBlobsListedStoredBytes", 700},
+    }));
+}
+
+/// A field the scan did not measure is `NULL` in SQL and has no metric here, not 0: a scan scoped to namespaces runs
+/// neither the stale-edge cross-check nor the classification of the unreferenced blobs.
+TEST(CASDiskMetrics, FieldsThatWereNotMeasuredHaveNoMetric)
+{
+    FsckReport report;
+    report.coverage.refs_walked = true;
+    report.coverage.reachable_checked = true;
+    const auto names = namesOf(fsckMetrics(makeFsckMetricsSample(report, kWrittenAtMs), kWrittenAtMs));
+    EXPECT_FALSE(names.contains("CASFsckBlobsUnreferenced"));
+    EXPECT_FALSE(names.contains("CASFsckBlobsListedStoredBytes"));
+    EXPECT_TRUE(names.contains("CASFsckBlobsMissing"));
+}
+
+/// `status` is its `Enum8` number, and the description lists every number with its name.
+TEST(CASDiskMetrics, FsckStatusIsItsNumber)
+{
+    FsckReport clean;
+    const auto clean_metrics = byName(fsckMetrics(makeFsckMetricsSample(clean, kWrittenAtMs), kWrittenAtMs));
+    EXPECT_EQ(clean_metrics.at("CASFsckStatus"), 1);
+
+    FsckReport missing;
+    missing.blobs_missing = 1;
+    const auto missing_metrics = byName(fsckMetrics(makeFsckMetricsSample(missing, kWrittenAtMs), kWrittenAtMs));
+    EXPECT_EQ(missing_metrics.at("CASFsckStatus"), 5);
+
+    FsckReport partial;
+    partial.partial = true;
+    const auto partial_metrics = byName(fsckMetrics(makeFsckMetricsSample(partial, kWrittenAtMs), kWrittenAtMs));
+    EXPECT_EQ(partial_metrics.at("CASFsckIsPartial"), 1);
+
+    for (const DiskMetric & metric : fsckMetrics(makeFsckMetricsSample(clean, kWrittenAtMs), kWrittenAtMs))
+    {
+        if (metric.name == "CASFsckStatus")
+        {
+            EXPECT_NE(String(metric.description).find("`Ok` = 1"), String::npos) << metric.description;
+            EXPECT_NE(String(metric.description).find("`Failed` = 5"), String::npos) << metric.description;
+        }
+    }
+}
+
+TEST(CASDiskMetrics, NoFsckSampleNoMetrics)
+{
+    EXPECT_TRUE(fsckMetrics(std::nullopt, kWrittenAtMs).empty());
 }
 
 namespace
@@ -82,8 +182,10 @@ String monitoringPage()
 /// metric only if some producer emits it. It does not check what a row says.
 TEST(CASDiskMetricsDocs, EveryMetricHasARowInTheDiskMetricsSection)
 {
+    const FsckReport report = coveredFsckReport();
     std::set<String> emitted = namesOf(lastSuccessfulRoundDurationMetrics(1));
     emitted.merge(namesOf(namespacesWedgedMetrics(0)));
+    emitted.merge(namesOf(fsckMetrics(makeFsckMetricsSample(report, kWrittenAtMs), kWrittenAtMs)));
 
     std::set<String> documented;
     std::stringstream lines(monitoringPage());

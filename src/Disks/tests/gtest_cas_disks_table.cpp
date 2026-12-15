@@ -10,6 +10,8 @@
 #include <base/scope_guard.h>
 #include <Common/Exception.h>
 
+#include <Common/ProfileEvents.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -22,10 +24,23 @@
 #include <thread>
 #include <vector>
 
+#include "config.h"
+#if USE_AWS_S3
+#include <IO/S3Common.h>
+#include <aws/s3/S3Errors.h>
+#endif
+
+namespace ProfileEvents
+{
+extern const Event CASFsckRunsFailed;
+}
+
 namespace DB::ErrorCodes
 {
 extern const int LOGICAL_ERROR;
 extern const int NOT_IMPLEMENTED;
+extern const int QUERY_WAS_CANCELLED;
+extern const int TIMEOUT_EXCEEDED;
 }
 
 namespace DB::ContentAddressedSetting
@@ -63,6 +78,29 @@ std::shared_ptr<ContentAddressedMetadataStorage> openStorage(bool start = true)
         storage->startup();
     return storage;
 }
+
+/// A local object storage whose listings fail on request, as a store that refuses mid-scan.
+class ListingRefusingObjectStorage : public LocalObjectStorage
+{
+public:
+    using LocalObjectStorage::LocalObjectStorage;
+
+    void listObjects(const std::string & path, RelativePathsWithMetadata & children, size_t max_keys) const override
+    {
+#if USE_AWS_S3
+        if (on_listing)
+            on_listing();
+        /// A refusal is a definitive answer; a transport error would be retried until the request window ends.
+        if (refuse_listings)
+            throw S3Exception("injected listing refusal", Aws::S3::S3Errors::ACCESS_DENIED, "AccessDenied");
+#endif
+        LocalObjectStorage::listObjects(path, children, max_keys);
+    }
+
+    std::atomic<bool> refuse_listings{false};
+    /// Runs before every listing; may throw to stand in for a store attempt that fails with a chosen code.
+    std::function<void()> on_listing;
+};
 
 /// The row `system.cas_disks` writes for a snapshot, by column name.
 std::map<String, Field> tableRow(const CasDiskSnapshot & snapshot)
@@ -516,43 +554,225 @@ TEST(CASDiskStatisticsMetrics, OnlyTheWedgedCountIsKnownOnAFreshDisk)
     EXPECT_EQ(metrics.front().value, 0);
 }
 
+TEST(CASDiskStatisticsMetrics, FsckMetricsAppearAfterTheFirstScanAndSurviveAFailedOne)
+{
+    const auto storage = openStorage();
+    EXPECT_FALSE(hasStatisticsMetric(*storage, "CASFsckStatus"));
+
+    storage->runFsckNow(/*detail=*/false);
+    EXPECT_TRUE(hasStatisticsMetric(*storage, "CASFsckStatus"));
+    EXPECT_TRUE(hasStatisticsMetric(*storage, "CASFsckBlobsMissing"));
+    EXPECT_TRUE(hasStatisticsMetric(*storage, "CASFsckAgeSeconds"));
+
+    storage->store()->setLifecycleForTest(PoolLifecycle::TransientNotLive);
+    EXPECT_ANY_THROW(storage->runFsckNow(/*detail=*/false));
+    EXPECT_TRUE(hasStatisticsMetric(*storage, "CASFsckStatus")) << "a refused scan must keep the previous report";
+    storage->store()->setLifecycleForTest(PoolLifecycle::Live);
+}
+
+/// A scan that throws mid-way is counted once, rethrown, and leaves the previous report in place.
+/// A scan refused before it starts is not a failed run.
+TEST(CASDiskStatisticsMetrics, FailedFsckRunIsCountedAndKeepsThePreviousReport)
+{
+#if USE_AWS_S3
+    static std::atomic<uint64_t> counter{0};
+    const auto root = std::filesystem::temp_directory_path()
+        / ("cas_disks_table_fsck_" + std::to_string(::getpid()) + "_" + std::to_string(counter.fetch_add(1)));
+    std::filesystem::remove_all(root);
+    std::filesystem::create_directories(root);
+    LocalObjectStorageSettings object_settings("test", root.string(), /*read_only_=*/false);
+    auto refusing = Cas::tests::ownedByDirectory(std::make_shared<ListingRefusingObjectStorage>(std::move(object_settings)), root);
+    const auto storage = makeStorage(refusing);
+    storage->startup();
+
+    const auto failed = [] { return ProfileEvents::global_counters[ProfileEvents::CASFsckRunsFailed]; };
+
+    storage->runFsckNow(/*detail=*/false);
+    const auto previous = storage->statisticsMetrics();
+    const uint64_t before = failed();
+
+    refusing->refuse_listings = true;
+    EXPECT_ANY_THROW(storage->runFsckNow(/*detail=*/false));
+    refusing->refuse_listings = false;
+    EXPECT_EQ(failed() - before, 1u);
+
+    const auto after = storage->statisticsMetrics();
+    ASSERT_EQ(after.size(), previous.size());
+    for (size_t i = 0; i < previous.size(); ++i)
+    {
+        EXPECT_EQ(after[i].name, previous[i].name);
+        if (previous[i].name != "CASFsckAgeSeconds")
+            EXPECT_EQ(after[i].value, previous[i].value) << previous[i].name;
+    }
+
+    storage->store()->setLifecycleForTest(PoolLifecycle::TransientNotLive);
+    EXPECT_ANY_THROW(storage->runFsckNow(/*detail=*/false));
+    storage->store()->setLifecycleForTest(PoolLifecycle::Live);
+    EXPECT_EQ(failed() - before, 1u) << "a refused scan is not a failed run";
+#else
+    GTEST_SKIP() << "needs S3Exception";
+#endif
+}
+
+/// An operator stopping a scan is not a failed scan: the profile event stays, the previous report stays, and the
+/// exception reaches the caller. The same codes from a store failure are still counted.
+TEST(CASDiskStatisticsMetrics, InterruptedFsckRunIsNotCountedAndKeepsThePreviousReport)
+{
+#if USE_AWS_S3
+    static std::atomic<uint64_t> counter{0};
+    const auto root = std::filesystem::temp_directory_path()
+        / ("cas_disks_table_fsck_interrupt_" + std::to_string(::getpid()) + "_" + std::to_string(counter.fetch_add(1)));
+    std::filesystem::remove_all(root);
+    std::filesystem::create_directories(root);
+    LocalObjectStorageSettings object_settings("test", root.string(), /*read_only_=*/false);
+    auto refusing = Cas::tests::ownedByDirectory(std::make_shared<ListingRefusingObjectStorage>(std::move(object_settings)), root);
+    const auto storage = makeStorage(refusing);
+    storage->startup();
+
+    const auto failed = [] { return ProfileEvents::global_counters[ProfileEvents::CASFsckRunsFailed]; };
+
+    storage->runFsckNow(/*detail=*/false);
+    const auto previous = storage->statisticsMetrics();
+    const uint64_t before = failed();
+
+    for (const int code : {ErrorCodes::QUERY_WAS_CANCELLED, ErrorCodes::TIMEOUT_EXCEEDED})
+    {
+        SCOPED_TRACE(code);
+        uint64_t calls = 0;
+        try
+        {
+            storage->runFsckNow(/*detail=*/false, [&]
+            {
+                ++calls;
+                throw Exception(code, "interrupted");
+            });
+            ADD_FAILURE() << "the interrupted scan returned a report";
+        }
+        catch (const Exception & e)
+        {
+            EXPECT_EQ(e.code(), code);
+        }
+        EXPECT_EQ(calls, 2u) << "the check of the scan, then the one that asks the query's state";
+        EXPECT_EQ(failed() - before, 0u) << "an interrupted scan is not a failed run";
+    }
+
+    const auto after = storage->statisticsMetrics();
+    ASSERT_EQ(after.size(), previous.size());
+    for (size_t i = 0; i < previous.size(); ++i)
+        if (previous[i].name != "CASFsckAgeSeconds")
+            EXPECT_EQ(after[i].value, previous[i].value) << previous[i].name;
+
+    refusing->refuse_listings = true;
+    EXPECT_ANY_THROW(storage->runFsckNow(/*detail=*/false, [] {}));
+    refusing->refuse_listings = false;
+    EXPECT_EQ(failed() - before, 1u) << "a store failure is a failed run even when a check is installed";
+#else
+    GTEST_SKIP() << "needs S3Exception";
+#endif
+}
+
+/// The run is judged by asking the query, not by the exception code: a `TIMEOUT_EXCEEDED` that the query does not
+/// stand behind is a failed run, and a kill that reaches a failed store attempt is not.
+TEST(CASDiskStatisticsMetrics, FsckRunIsJudgedByTheStateOfTheQueryNotByTheCode)
+{
+#if USE_AWS_S3
+    static std::atomic<uint64_t> counter{0};
+    const auto root = std::filesystem::temp_directory_path()
+        / ("cas_disks_table_fsck_judged_" + std::to_string(::getpid()) + "_" + std::to_string(counter.fetch_add(1)));
+    std::filesystem::remove_all(root);
+    std::filesystem::create_directories(root);
+    LocalObjectStorageSettings object_settings("test", root.string(), /*read_only_=*/false);
+    auto refusing = Cas::tests::ownedByDirectory(std::make_shared<ListingRefusingObjectStorage>(std::move(object_settings)), root);
+    const auto storage = makeStorage(refusing);
+    storage->startup();
+
+    const auto failed = [] { return ProfileEvents::global_counters[ProfileEvents::CASFsckRunsFailed]; };
+
+    /// A timeout raised on the scan while the query stays alive: the check fires once, then reports no stop.
+    {
+        const uint64_t before = failed();
+        bool fired = false;
+        try
+        {
+            storage->runFsckNow(/*detail=*/false, [&]
+            {
+                if (std::exchange(fired, true))
+                    return;
+                throw Exception(ErrorCodes::TIMEOUT_EXCEEDED, "timed out");
+            });
+            ADD_FAILURE() << "the scan returned a report";
+        }
+        catch (const Exception & e)
+        {
+            EXPECT_EQ(e.code(), ErrorCodes::TIMEOUT_EXCEEDED);
+        }
+        EXPECT_EQ(failed() - before, 1u) << "a timeout with a live query is a failed run";
+    }
+
+    /// The kill arrives while a store attempt is failing, so no check of the scan ever threw.
+    {
+        const uint64_t before = failed();
+        std::atomic<bool> killed{false};
+        refusing->on_listing = [&] { killed = true; };
+        refusing->refuse_listings = true;
+        EXPECT_ANY_THROW(storage->runFsckNow(/*detail=*/false, [&]
+        {
+            if (killed)
+                throw Exception(ErrorCodes::QUERY_WAS_CANCELLED, "killed");
+        }));
+        refusing->refuse_listings = false;
+        refusing->on_listing = {};
+        EXPECT_EQ(failed() - before, 0u) << "a kill that reaches a failed store attempt is not a failed run";
+    }
+#else
+    GTEST_SKIP() << "needs S3Exception";
+#endif
+}
+
 namespace
 {
 
-void expectMetricsPresent(const ContentAddressedMetadataStorage & storage)
+void expectFsckMetricsPresent(const ContentAddressedMetadataStorage & storage)
 {
-    EXPECT_TRUE(hasStatisticsMetric(storage, "CASNamespacesWedged"));
+    EXPECT_TRUE(hasStatisticsMetric(storage, "CASFsckStatus"));
 }
 
 void expectNoMetrics(const ContentAddressedMetadataStorage & storage)
 {
+    EXPECT_FALSE(hasStatisticsMetric(storage, "CASFsckStatus"));
     EXPECT_TRUE(storage.statisticsMetrics().empty());
 }
 
+void produceFsck(ContentAddressedMetadataStorage & storage)
+{
+    storage.runFsckNow(/*detail=*/false);
+    expectFsckMetricsPresent(storage);
 }
 
-TEST(CASDiskStatisticsMetrics, ForgetDropsTheMetrics)
+}
+
+TEST(CASDiskStatisticsMetrics, ForgetDropsTheFsckReport)
 {
     const auto storage = openStorage();
-    expectMetricsPresent(*storage);
+    produceFsck(*storage);
     storage->forgetDisk();
     expectNoMetrics(*storage);
 }
 
-TEST(CASDiskStatisticsMetrics, ShutdownDropsTheMetrics)
+TEST(CASDiskStatisticsMetrics, ShutdownDropsTheFsckReport)
 {
     const auto storage = openStorage();
-    expectMetricsPresent(*storage);
+    produceFsck(*storage);
     storage->shutdown();
     expectNoMetrics(*storage);
 }
 
-TEST(CASDiskStatisticsMetrics, TerminalLifecycleDropsTheMetrics)
+TEST(CASDiskStatisticsMetrics, TerminalLifecycleDropsTheFsckReport)
 {
     for (const auto lifecycle : {PoolLifecycle::IdentityLost, PoolLifecycle::VanishedReplaced, PoolLifecycle::VanishedForgotten})
     {
         const auto storage = openStorage();
-        expectMetricsPresent(*storage);
+        produceFsck(*storage);
         const auto pool = storage->store();
         pool->setLifecycleForTest(lifecycle);
         expectNoMetrics(*storage);
@@ -560,12 +780,32 @@ TEST(CASDiskStatisticsMetrics, TerminalLifecycleDropsTheMetrics)
     }
 }
 
-TEST(CASDiskStatisticsMetrics, TransientLifecycleKeepsTheMetrics)
+TEST(CASDiskStatisticsMetrics, TransientLifecycleKeepsTheFsckReport)
 {
     const auto storage = openStorage();
+    produceFsck(*storage);
     storage->store()->setLifecycleForTest(PoolLifecycle::TransientNotLive);
-    expectMetricsPresent(*storage);
+    expectFsckMetricsPresent(*storage);
     storage->store()->setLifecycleForTest(PoolLifecycle::Live);
+}
+
+TEST(CASDiskStatisticsMetrics, RemountedPoolStartsWithoutTheOldFsckReportAndScansAgain)
+{
+    auto object_storage = Cas::tests::makeLocalObjectStorageForTest();
+    {
+        const auto first = makeStorage(object_storage);
+        first->startup();
+        produceFsck(*first);
+        first->shutdown();
+        expectNoMetrics(*first);
+    }
+    const auto second = makeStorage(object_storage);
+    second->startup();
+    const auto metrics = second->statisticsMetrics();
+    ASSERT_EQ(metrics.size(), 1u);
+    EXPECT_EQ(metrics.front().name, "CASNamespacesWedged");
+    second->runFsckNow(/*detail=*/false);
+    EXPECT_TRUE(hasStatisticsMetric(*second, "CASFsckStatus"));
 }
 
 namespace
