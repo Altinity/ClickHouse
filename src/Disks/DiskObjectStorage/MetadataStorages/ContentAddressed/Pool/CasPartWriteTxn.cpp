@@ -417,14 +417,12 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
     int failed_attempts = 0;
     /// The latest failed publication: what a query stopped before the next one ends with.
     std::exception_ptr last_failure;
-    /// `HEAD` requests sent over every iteration, and whether one had its first attempt cut by the timeout.
+    /// `HEAD` requests sent over every iteration.
     uint64_t head_attempts = 0;
-    bool head_first_attempt_timed_out = false;
     /// The facts of the publication so far, common to the three events emitted after a `HEAD`.
     auto reportRequests = [&](CasEvent & event, int puts_sent)
     {
         event.head_attempts = head_attempts;
-        event.is_head_first_attempt_timed_out = head_first_attempt_timed_out;
         if (puts_sent > 0)
             event.attempts = static_cast<UInt64>(puts_sent);
     };
@@ -444,9 +442,8 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
         if (attempt > 0 && !sleepUnlessQueryStops(Retry::backoff(attempt), [&op](uint64_t ms) { op.sleepFor(ms); }))
             rethrowVetoedPublicationFailure(key, last_failure);
         const std::optional<Meta> present = op.head(key, Retry::standard());
-        /// Read before any other request of `op`, which overwrites both.
+        /// Read before any other request of `op`, which overwrites it.
         head_attempts += op.lastReadAttempts();
-        head_first_attempt_timed_out |= op.lastReadFuse();
         BlobPublicationReason reason = BlobPublicationReason::Absent;
 
         if (present)

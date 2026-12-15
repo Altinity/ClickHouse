@@ -4099,6 +4099,5 @@ TEST(CASPartWriteEvents, TrustedReuseRowIsCodedReferencedByManifest)
     EXPECT_TRUE(reuses[0].object_version.empty()) << "no request was made";
     EXPECT_FALSE(reuses[0].attempts.has_value()) << "no request was made";
     EXPECT_FALSE(reuses[0].head_attempts.has_value()) << "no request was made";
-    EXPECT_FALSE(reuses[0].is_head_first_attempt_timed_out.has_value()) << "no request was made";
     EXPECT_EQ(reuses[0].build_id, u128ToHex(build->buildId()));
 }

@@ -184,8 +184,6 @@ struct CasEvent
     std::optional<UInt64> attempts;
     /// Blob events only: `HEAD` requests sent before the upload, over all publication attempts of the blob.
     std::optional<UInt64> head_attempts;
-    /// Blob events only: some `HEAD` of the blob had its first attempt cut by the first-attempt timeout.
-    std::optional<bool> is_head_first_attempt_timed_out;
     String transport;
     /// Count of all files of the manifest, also when `files` is cut to `CasEventSink::maxFileListEntries`.
     UInt64 files_count = 0;

@@ -238,7 +238,6 @@ TEST(CASBlobPublishTransport, LostPutIsRepublishedWithAFreshEnvelope)
     const auto writes = events->typed(DB::Cas::CasLogEventType::BlobWrite);
     ASSERT_EQ(writes.size(), 1u);
     EXPECT_EQ(writes[0].head_attempts, std::optional<UInt64>(2));
-    EXPECT_EQ(writes[0].is_head_first_attempt_timed_out, std::optional<bool>(false));
     EXPECT_EQ(writes[0].attempts, std::optional<UInt64>(2));
 
     const auto puts = requestsTo(store, Verb::PutObject, path);

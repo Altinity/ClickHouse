@@ -264,7 +264,6 @@ TEST(CASBlobIntentWriter, LandedAmbiguousPublicationIsAdoptedInThreeReads)
     const auto reuses = events->typed(CasLogEventType::BlobReuse);
     ASSERT_EQ(reuses.size(), 1u);
     EXPECT_EQ(reuses[0].head_attempts, std::optional<UInt64>(2));
-    EXPECT_EQ(reuses[0].is_head_first_attempt_timed_out, std::optional<bool>(false));
     EXPECT_EQ(reuses[0].attempts, std::optional<UInt64>(1));
 }
 
@@ -564,10 +563,9 @@ namespace
 {
 
 void expectRequestCounts(
-    const CasEvent & event, std::optional<UInt64> head_attempts, std::optional<bool> head_timed_out, std::optional<UInt64> puts)
+    const CasEvent & event, std::optional<UInt64> head_attempts, std::optional<UInt64> puts)
 {
     EXPECT_EQ(event.head_attempts, head_attempts);
-    EXPECT_EQ(event.is_head_first_attempt_timed_out, head_timed_out);
     EXPECT_EQ(event.attempts, puts);
 }
 
@@ -586,7 +584,7 @@ TEST(CASBlobWriteEvents, BlobWriteReportsOneHeadAndOnePut)
 
     const auto writes = events->typed(CasLogEventType::BlobWrite);
     ASSERT_EQ(writes.size(), 1u);
-    expectRequestCounts(writes[0], 1, false, 1);
+    expectRequestCounts(writes[0], 1, 1);
 }
 
 TEST(CASBlobWriteEvents, BlobReuseWithoutAnyPutHasNoAttempts)
@@ -603,7 +601,7 @@ TEST(CASBlobWriteEvents, BlobReuseWithoutAnyPutHasNoAttempts)
 
     const auto reuses = events->typed(CasLogEventType::BlobReuse);
     ASSERT_EQ(reuses.size(), 1u);
-    expectRequestCounts(reuses[0], 1, false, std::nullopt);
+    expectRequestCounts(reuses[0], 1, std::nullopt);
 }
 
 TEST(CASBlobWriteEvents, BlobIntentObserveCountsTheHeadAndTheLaterWriteTheOnePut)
@@ -621,10 +619,10 @@ TEST(CASBlobWriteEvents, BlobIntentObserveCountsTheHeadAndTheLaterWriteTheOnePut
 
     const auto observed = events->typed(CasLogEventType::BlobIntentObserve);
     ASSERT_EQ(observed.size(), 1u);
-    expectRequestCounts(observed[0], 1, false, std::nullopt);
+    expectRequestCounts(observed[0], 1, std::nullopt);
     const auto writes = events->typed(CasLogEventType::BlobWrite);
     ASSERT_EQ(writes.size(), 1u);
-    expectRequestCounts(writes[0], 1, false, 1);
+    expectRequestCounts(writes[0], 1, 1);
 }
 
 /// A publication was lost after it landed, and a deletion intent for it appeared before the next `HEAD`: the observe
@@ -647,10 +645,10 @@ TEST(CASBlobWriteEvents, BlobIntentObserveCountsThePublicationsLostBeforeIt)
 
     const auto observed = events->typed(CasLogEventType::BlobIntentObserve);
     ASSERT_EQ(observed.size(), 1u);
-    expectRequestCounts(observed[0], 2, false, 1);
+    expectRequestCounts(observed[0], 2, 1);
     const auto writes = events->typed(CasLogEventType::BlobWrite);
     ASSERT_EQ(writes.size(), 1u);
-    expectRequestCounts(writes[0], 2, false, 2);
+    expectRequestCounts(writes[0], 2, 2);
 }
 
 #if USE_AWS_S3
@@ -666,7 +664,7 @@ std::exception_ptr firstAttemptTimeout()
 
 }
 
-TEST(CASBlobWriteEvents, FirstAttemptTimeoutOfTheHeadReachesTheBlobWriteRow)
+TEST(CASBlobWriteEvents, HeadAttemptsCountsTheReissueAfterAFirstAttemptTimeout)
 {
     auto backend = std::make_shared<WriterBackend>();
     auto pool = openPool(backend);
@@ -680,12 +678,12 @@ TEST(CASBlobWriteEvents, FirstAttemptTimeoutOfTheHeadReachesTheBlobWriteRow)
 
     const auto writes = events->typed(CasLogEventType::BlobWrite);
     ASSERT_EQ(writes.size(), 1u);
-    expectRequestCounts(writes[0], 2, true, 1);
+    expectRequestCounts(writes[0], 2, 1);
 }
 
-/// The intent read between the `HEAD` and the row is itself a read-class request: reading the flag after it
-/// would report `false`.
-TEST(CASBlobWriteEvents, FirstAttemptTimeoutOfTheHeadSurvivesTheIntentRead)
+/// The intent read between the `HEAD` and the row is itself a read-class request: reading the attempt count
+/// after it would report the intent read's count instead.
+TEST(CASBlobWriteEvents, HeadAttemptsSurvivesTheIntentRead)
 {
     auto backend = std::make_shared<WriterBackend>();
     auto pool = openPool(backend);
@@ -701,7 +699,7 @@ TEST(CASBlobWriteEvents, FirstAttemptTimeoutOfTheHeadSurvivesTheIntentRead)
 
     const auto observed = events->typed(CasLogEventType::BlobIntentObserve);
     ASSERT_EQ(observed.size(), 1u);
-    expectRequestCounts(observed[0], 2, true, std::nullopt);
+    expectRequestCounts(observed[0], 2, std::nullopt);
 }
 
 #endif
