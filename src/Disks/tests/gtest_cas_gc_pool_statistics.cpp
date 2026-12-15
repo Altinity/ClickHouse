@@ -2271,6 +2271,24 @@ TEST(CASGCPoolStatistics, StopDuringSealSumsEndsTheRound)
     EXPECT_EQ(failures_reported, 0u) << "a stop is not a statistics failure";
 }
 
+namespace
+{
+
+PoolPayloadSums headSums(const FoldStatsHead & head)
+{
+    return PoolPayloadSums{
+        .blobs_referenced = head.blobs_referenced,
+        .blob_references = head.blob_references,
+        .blobs_referenced_payload_bytes = head.blobs_referenced_payload_bytes,
+        .blob_references_payload_bytes = head.blob_references_payload_bytes,
+        .manifests_owned = head.manifests_owned,
+        .manifests_owned_stored_bytes = head.manifests_owned_stored_bytes,
+        .inline_files = head.inline_files,
+        .inline_payload_bytes = head.inline_payload_bytes};
+}
+
+}
+
 /// A catalog admitted without room for the sums can produce a seal that fits only without them. The round then
 /// writes it without them instead of failing on every attempt, and unknown stays unknown.
 TEST(CASGCPoolStatistics, SealOverCapWithSumsIsWrittenWithout)
@@ -2295,6 +2313,9 @@ TEST(CASGCPoolStatistics, SealOverCapWithSumsIsWrittenWithout)
     EXPECT_EQ(adoptedOf(*capped.backend, capped.layout()), with_fold);
     EXPECT_EQ(adoptedSums(capped), PoolPayloadSums{});
     EXPECT_EQ(sealWithoutSums(capped), sealWithoutSums(with));
+    EXPECT_EQ(headSums(adoptedStats(*capped.backend, capped.layout()).head), PoolPayloadSums{}) << "the written object has no sum keys";
+    ASSERT_TRUE(capped_gc.poolStatistics().head().has_value());
+    EXPECT_EQ(headSums(*capped_gc.poolStatistics().head()), PoolPayloadSums{}) << "the published head carries no sums";
     EXPECT_EQ(rows.of(GcPhase::WritePoolStatistics).at(GcKey::is_blob_sums_known), 0u);
     EXPECT_EQ(rows.of(GcPhase::WritePoolStatistics).at(GcKey::is_manifest_sums_known), 0u);
     EXPECT_EQ(capture.count("`seal_over_cap`"), 2u) << capture.captured();
@@ -2588,6 +2609,9 @@ TEST(CASGCRebuild, RebuildSealOverCapIsWrittenWithoutSums)
     rebuildRound(capped_gc);
     EXPECT_EQ(adoptedSums(capped), PoolPayloadSums{});
     EXPECT_EQ(sealWithoutSums(capped), sealWithoutSums(with));
+    EXPECT_EQ(headSums(adoptedStats(*capped.backend, capped.layout()).head), PoolPayloadSums{}) << "the written object has no sum keys";
+    ASSERT_TRUE(capped_gc.poolStatistics().head().has_value());
+    EXPECT_EQ(headSums(*capped_gc.poolStatistics().head()), PoolPayloadSums{}) << "the published head carries no sums";
     EXPECT_EQ(capture.count("`seal_over_cap`"), 2u) << capture.captured();
 }
 
@@ -2628,19 +2652,6 @@ const std::pair<const char *, std::optional<uint64_t> PoolPayloadSums::*> kSumMe
     {"CASInlineFiles", &PoolPayloadSums::inline_files},
     {"CASInlinePayloadBytes", &PoolPayloadSums::inline_payload_bytes},
 };
-
-PoolPayloadSums headSums(const FoldStatsHead & head)
-{
-    return PoolPayloadSums{
-        .blobs_referenced = head.blobs_referenced,
-        .blob_references = head.blob_references,
-        .blobs_referenced_payload_bytes = head.blobs_referenced_payload_bytes,
-        .blob_references_payload_bytes = head.blob_references_payload_bytes,
-        .manifests_owned = head.manifests_owned,
-        .manifests_owned_stored_bytes = head.manifests_owned_stored_bytes,
-        .inline_files = head.inline_files,
-        .inline_payload_bytes = head.inline_payload_bytes};
-}
 
 }
 

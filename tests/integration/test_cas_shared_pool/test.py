@@ -365,6 +365,12 @@ STATISTICS_METRICS = {
     "blobs_condemned_stored_bytes": "CASBlobsCondemnedStoredBytes",
     "blobs_referenced": "CASBlobsReferenced",
     "blob_references": "CASBlobReferences",
+    "blobs_referenced_payload_bytes": "CASBlobsReferencedPayloadBytes",
+    "blob_references_payload_bytes": "CASBlobReferencesPayloadBytes",
+    "manifests_owned": "CASManifestsOwned",
+    "manifests_owned_stored_bytes": "CASManifestsOwnedStoredBytes",
+    "inline_files": "CASInlineFiles",
+    "inline_payload_bytes": "CASInlinePayloadBytes",
 }
 STATISTICS_COLUMNS = ["statistics_time", "blobs_condemned_oldest_age_rounds", "namespaces_removing_oldest_age_rounds"] + list(STATISTICS_METRICS)
 
