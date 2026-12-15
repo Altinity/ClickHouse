@@ -1809,6 +1809,53 @@ bool sameContent(DB::Cas::ManifestEntry a, const DB::Cas::ManifestEntry & b)
     return a == b;
 }
 
+void expectCommittedBlob(DB::ContentAddressedMetadataStorage & storage, const std::string & part,
+                         const std::string & file, const std::string & expected)
+{
+    const auto path = kLivenessTable + "/" + part + "/" + file;
+    const auto entry = committedEntry(storage, storage.liveNamespace(kLivenessUuid), part, file);
+    ASSERT_TRUE(entry) << path;
+    ASSERT_EQ(entry->placement, DB::Cas::EntryPlacement::Blob) << path;
+    auto buf = storage.readBlobPayload(storage.store()->locate(*entry), path, {});
+    std::string bytes;
+    DB::readStringUntilEOF(bytes, *buf);
+    EXPECT_EQ(bytes, expected) << path;
+}
+
+}
+
+TEST(CASTransactionStagedCopies, MoveFilePreservesNestedDestinationFiles)
+{
+    auto storage = openTxStorage();
+    const std::string table = kLivenessTable + "/";
+    commitPartTx(*storage, table, "all_2_2_0", {{"p.proj/data.bin", "projection"}});
+
+    auto tx = storage->createTransaction();
+    writeFileTx(*tx, table + "all_1_1_0/keep.bin", "keep");
+    writeFileTx(*tx, table + "all_1_1_0/data.bin", "moved");
+    tx->moveFile(table + "all_1_1_0/data.bin", table + "all_2_2_0/data.bin");
+    tx->commit(DB::NoCommitOptions{});
+
+    expectCommittedBlob(*storage, "all_2_2_0", "p.proj/data.bin", "projection");
+    expectCommittedBlob(*storage, "all_2_2_0", "data.bin", "moved");
+    EXPECT_FALSE(storage->existsFile(table + "all_1_1_0/data.bin"));
+    expectCommittedBlob(*storage, "all_1_1_0", "keep.bin", "keep");
+}
+
+TEST(CASTransactionStagedCopies, CreateHardLinkPreservesNestedDestinationFiles)
+{
+    auto storage = openTxStorage();
+    const std::string table = kLivenessTable + "/";
+    commitPartTx(*storage, table, "all_2_2_0", {{"p.proj/data.bin", "projection"}});
+
+    auto tx = storage->createTransaction();
+    writeFileTx(*tx, table + "all_1_1_0/data.bin", "linked");
+    tx->createHardLink(table + "all_1_1_0/data.bin", table + "all_2_2_0/data.bin");
+    tx->commit(DB::NoCommitOptions{});
+
+    expectCommittedBlob(*storage, "all_2_2_0", "p.proj/data.bin", "projection");
+    expectCommittedBlob(*storage, "all_2_2_0", "data.bin", "linked");
+    expectCommittedBlob(*storage, "all_1_1_0", "data.bin", "linked");
 }
 
 /// A rewrite of a committed file that is then removed removes the committed file too.

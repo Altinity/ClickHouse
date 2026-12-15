@@ -341,6 +341,9 @@ void ContentAddressedTransaction::putEntryForHardLinkOrMove(
 
     if (staged_payload)
     {
+        /// A file finalized in another part does not set `has_finalized_file_write` here.
+        /// Otherwise `publishStaging` could discard the destination's nested files as temporary
+        /// index segments. Only `moveDirectory` carries the flag when moving the whole part.
         putEntryWithStagedPayload(part_staging, std::move(entry), std::move(staged_payload));
         return;
     }
