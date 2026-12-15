@@ -2096,3 +2096,168 @@ TEST(CASGCPoolStatistics, SealSumsIntakeFailureHidesOnlyTheManifestFigures)
     EXPECT_EQ(sums.inline_files, std::nullopt);
     EXPECT_EQ(sums.inline_payload_bytes, std::nullopt);
 }
+
+namespace
+{
+
+/// The last row of each phase a `Gc` emits.
+struct LastPhaseRows
+{
+    std::map<String, std::map<String, UInt64>> rows;
+
+    GcPhaseSink sink()
+    {
+        return [this](const GcPhaseRecord & record) { rows[record.phase] = record.metrics; };
+    }
+    const std::map<String, UInt64> & of(GcPhase phase) const { return rows.at(String(gcPhaseName(phase))); }
+};
+
+/// The seal with its sums cleared, as bytes: what two pools must share whatever their sums are.
+String sealWithoutSums(Scenario & s)
+{
+    CasFoldSeal seal = adoptedSeal(s);
+    seal.payload_sums = PoolPayloadSums{};
+    return encodeFoldSeal(seal);
+}
+
+void publishTwoTables(Scenario & s)
+{
+    s.publishSized(kNsA, "t1", {1, 2}, {"a"});
+    s.publishSized(kNsB, "t2", {2, 3}, {"bc"});
+}
+
+}
+
+TEST(CASGCPoolStatistics, ForcedThrowInSealSumsKeepsFoldGoing)
+{
+    Scenario plain;
+    Scenario hooked;
+    Gc plain_gc(plain.store, kGc);
+    Gc hooked_gc(hooked.store, kGc);
+    hooked_gc.setStatisticsStepHookForTest([](Gc::StatisticsStepForTest step)
+    {
+        if (step == Gc::StatisticsStepForTest::SealSums)
+            throw std::runtime_error("injected");
+    });
+    LastPhaseRows rows;
+    hooked_gc.setPhaseSink(rows.sink());
+    publishTwoTables(plain);
+    publishTwoTables(hooked);
+
+    foldRound(plain_gc);
+    ScopedLogCapture capture("CasGc", "warning");
+    foldRound(hooked_gc);
+
+    EXPECT_EQ(adoptedOf(*hooked.backend, hooked.layout()), adoptedOf(*plain.backend, plain.layout()));
+    EXPECT_EQ(sealWithoutSums(hooked), sealWithoutSums(plain)) << "the fold itself is the same";
+    EXPECT_EQ(adoptedSums(hooked), PoolPayloadSums{});
+    EXPECT_EQ(adoptedSums(plain), plain.oracle());
+    EXPECT_EQ(rows.of(GcPhase::WritePoolStatistics).at(GcKey::is_blob_sums_known), 0u);
+    EXPECT_EQ(rows.of(GcPhase::WritePoolStatistics).at(GcKey::is_manifest_sums_known), 0u);
+    EXPECT_EQ(capture.count("`step_failed`"), 2u) << capture.captured();
+}
+
+TEST(CASGCPoolStatistics, StopDuringSealSumsEndsTheRound)
+{
+    Scenario s;
+    s.publishSized(kNsA, "t1", {1}, {"a"});
+    Gc gc(s.store, kGc);
+    foldRound(gc);
+    const AdoptedFold adopted = adoptedOf(*s.backend, s.layout());
+
+    std::atomic<bool> stopped{false};
+    gc.setStatisticsStepHookForTest([&](Gc::StatisticsStepForTest at)
+    {
+        if (at != Gc::StatisticsStepForTest::SealSums)
+            return;
+        stopped = true;
+        throw DB::Exception(DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED, "injected by the test");
+    });
+    s.publishSized(kNsA, "t2", {2}, {"bc"});
+    {
+        const auto owner = OwnerScope::background([&stopped]
+        {
+            if (stopped)
+                throw DB::Exception(DB::ErrorCodes::ABORTED, "stopped by the test");
+        });
+        expectThrowsCode(DB::ErrorCodes::ABORTED, [&] { (void)runRegularRoundReclaiming(gc); });
+    }
+    gc.setStatisticsStepHookForTest({});
+    EXPECT_EQ(adoptedOf(*s.backend, s.layout()), adopted);
+}
+
+/// A seal that fit under the cap before the sums existed may not fit with them. The round then writes it without
+/// them instead of failing on every attempt, and unknown stays unknown.
+TEST(CASGCPoolStatistics, SealOverCapWithSumsIsWrittenWithout)
+{
+    Scenario with;
+    Gc with_gc(with.store, kGc);
+    publishTwoTables(with);
+    foldRound(with_gc);
+    const AdoptedFold with_fold = adoptedOf(*with.backend, with.layout());
+    const uint64_t with_sums_bytes = bytesAt(*with.backend, with.layout().foldSealKey(with_fold.generation, with_fold.attempt))->size();
+    ASSERT_EQ(adoptedSums(with), with.oracle());
+
+    Scenario capped;
+    Gc capped_gc(capped.store, kGc);
+    capped_gc.setFoldSealObjectCapForTest(with_sums_bytes - 1);
+    LastPhaseRows rows;
+    capped_gc.setPhaseSink(rows.sink());
+    publishTwoTables(capped);
+    ScopedLogCapture capture("CasGc", "warning");
+    foldRound(capped_gc);
+
+    EXPECT_EQ(adoptedOf(*capped.backend, capped.layout()), with_fold);
+    EXPECT_EQ(adoptedSums(capped), PoolPayloadSums{});
+    EXPECT_EQ(sealWithoutSums(capped), sealWithoutSums(with));
+    EXPECT_EQ(rows.of(GcPhase::WritePoolStatistics).at(GcKey::is_blob_sums_known), 0u);
+    EXPECT_EQ(rows.of(GcPhase::WritePoolStatistics).at(GcKey::is_manifest_sums_known), 0u);
+    EXPECT_EQ(capture.count("`seal_over_cap`"), 2u) << capture.captured();
+
+    /// With room again, the next round has an unknown parent and stays unknown, without a second warning.
+    capped_gc.setFoldSealObjectCapForTest(0);
+    capped.publishSized(kNsA, "t3", {4}, {"d"});
+    foldRound(capped_gc);
+    EXPECT_EQ(adoptedSums(capped), PoolPayloadSums{}) << "unknown is sticky";
+    EXPECT_EQ(capture.count("`parent_seal_without_sums`"), 0u) << capture.captured();
+    EXPECT_EQ(capture.count("are unknown from generation"), 2u) << capture.captured();
+}
+
+TEST(CASGCPoolStatistics, UnknownSumsWarnOncePerChange)
+{
+    Scenario s;
+    Gc gc(s.store, kGc);
+    s.publishSized(kNsA, "t1", {1}, {"a"});
+    foldRound(gc);
+    CasFoldSeal seal = adoptedSeal(s);
+    seal.payload_sums = PoolPayloadSums{};
+    const AdoptedFold adopted = adoptedOf(*s.backend, s.layout());
+    putRaw(*s.backend, s.layout().foldSealKey(adopted.generation, adopted.attempt), encodeFoldSeal(seal));
+
+    ScopedLogCapture capture("CasGc", "warning");
+    s.publishSized(kNsA, "t2", {2}, {"bc"});
+    foldRound(gc);
+    EXPECT_EQ(capture.count("`parent_seal_without_sums`"), 2u) << capture.captured();
+    for (const char * table : {"t3", "t4"})
+    {
+        s.publishSized(kNsA, table, {3}, {"d"});
+        foldRound(gc);
+    }
+    EXPECT_EQ(capture.count("`parent_seal_without_sums`"), 2u) << capture.captured();
+    EXPECT_EQ(capture.count("are unknown from generation"), 2u) << capture.captured();
+}
+
+TEST(CASGCPoolStatistics, KnownFlagsAreOneOnAHealthyRound)
+{
+    Scenario s;
+    Gc gc(s.store, kGc);
+    LastPhaseRows rows;
+    gc.setPhaseSink(rows.sink());
+    publishTwoTables(s);
+    ScopedLogCapture capture("CasGc", "warning");
+    foldRound(gc);
+    EXPECT_EQ(rows.of(GcPhase::WritePoolStatistics).at(GcKey::is_blob_sums_known), 1u);
+    EXPECT_EQ(rows.of(GcPhase::WritePoolStatistics).at(GcKey::is_manifest_sums_known), 1u);
+    EXPECT_EQ(rows.of(GcPhase::ReduceBlobReferences).at(GcKey::retirements_matched), 0u);
+    EXPECT_EQ(capture.count("are unknown from generation"), 0u) << capture.captured();
+}

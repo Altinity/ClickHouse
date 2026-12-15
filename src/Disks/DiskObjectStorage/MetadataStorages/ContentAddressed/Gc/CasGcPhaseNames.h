@@ -146,12 +146,15 @@ inline constexpr const char * pending_head_reads_issued = "pending_head_reads_is
 inline constexpr const char * pending_head_takes = "pending_head_takes";
 inline constexpr const char * pending_head_hinted_at_settle = "pending_head_hinted_at_settle";
 inline constexpr const char * reduce_wait_us = "reduce_wait_us";
+inline constexpr const char * retirements_matched = "retirements_matched";
 
 inline constexpr const char * seal_bytes = "seal_bytes";
 
 inline constexpr const char * statistics_bytes = "statistics_bytes";
 inline constexpr const char * is_statistics_written = "is_statistics_written";
 inline constexpr const char * gc_shards_without_counts = "gc_shards_without_counts";
+inline constexpr const char * is_blob_sums_known = "is_blob_sums_known";
+inline constexpr const char * is_manifest_sums_known = "is_manifest_sums_known";
 
 inline constexpr const char * blob_delete_jobs_scheduled = "blob_delete_jobs_scheduled";
 inline constexpr const char * blob_delete_errors = "blob_delete_errors";

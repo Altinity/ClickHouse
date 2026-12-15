@@ -945,6 +945,9 @@ public:
 
     void setRebuildEdgeBudgetForTest(uint64_t n) { rebuild_edge_budget_override = n; }
 
+    /// TEST SEAM: the object cap a fold seal is written against; 0 keeps the format's cap.
+    void setFoldSealObjectCapForTest(uint64_t cap) { fold_seal_object_cap_for_test = cap; }
+
     /// TEST SEAM: disable the round's journal trim so a folded event stays in the journal
     /// across rounds — exactly the lazy-trim / partial-trim-after-crash condition under which the
     /// next round's fold MUST recover the exact sealed cursor (else it re-folds the event and double-counts
@@ -1618,6 +1621,7 @@ private:
     /// comment) so multi-disk processes can attribute GC logs to the disk/srid that produced them.
     LoggerPtr logger;
     uint64_t rebuild_edge_budget_override = 0;   /// tests force tiny batches
+    uint64_t fold_seal_object_cap_for_test = 0;
     std::function<uint64_t()> now_ms_fn;   /// wall-clock ms; injected (tests), defaults to system_clock
     /// The heartbeat gate's own observation clock —
     /// monotonic on this process, injected (tests), defaults to `Pool::bootMs()`. Never compared
