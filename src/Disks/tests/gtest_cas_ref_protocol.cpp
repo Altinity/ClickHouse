@@ -500,6 +500,21 @@ TEST(CASRefProtocol, ReadOnlyRecoveryWithoutAFrontierHintsAFewKeysPastTheEnd)
     RecordProperty("absent_gets_past_end", std::to_string(past_end));
     EXPECT_LE(past_tombstone, kHintDepth) << "absent GETs past the tombstone " << past_tombstone;
     EXPECT_LE(past_end, 1 + kHintDepth) << "absent GETs past the end " << past_end;
+
+    /// Every log GET is on a chain key or counted above: a hint that wasted a request elsewhere fails here.
+    uint64_t chain_reads = 0;
+    for (const RefTxnId id : {RefTxnId{1, 1}, RefTxnId{1, 2}, RefTxnId{2, 1}, RefTxnId{2, 2}})
+        chain_reads += f.backend->getCount(f.logKey(id));
+    std::set<String> log_keys;
+    for (const JournalEntry & entry : f.backend->journal())
+        if (entry.verb == JournalVerb::Read)
+            for (const String & key : entry.keys)
+                if (key.contains("/_log/"))
+                    log_keys.insert(key);
+    uint64_t total_log_reads = 0;
+    for (const String & key : log_keys)
+        total_log_reads += f.backend->getCount(key);
+    EXPECT_EQ(total_log_reads, chain_reads + past_tombstone + past_end);
 }
 
 namespace
