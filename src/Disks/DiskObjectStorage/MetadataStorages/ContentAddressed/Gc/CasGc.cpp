@@ -2496,9 +2496,9 @@ uint64_t Gc::reportStuckRemovals(const RefPlan & plan, uint64_t current_round)
     return stuck;
 }
 
-bool Gc::foldManifestEdges(GcReadAhead & reads, const ManifestId & id, int sign, std::vector<BlobDelta> & deltas,
-                           std::map<ManifestId, Etag> & mf_cleanup, uint32_t txn_ordinal,
-                           std::vector<CasEvent> * staged_events)
+std::optional<ManifestFigures> Gc::foldManifestEdges(GcReadAhead & reads, const ManifestId & id, int sign, std::vector<BlobDelta> & deltas,
+                                                     std::map<ManifestId, Etag> & mf_cleanup, uint32_t txn_ordinal,
+                                                     std::vector<CasEvent> * staged_events)
 {
     const Layout & layout = store->layout();
 
@@ -2515,7 +2515,7 @@ bool Gc::foldManifestEdges(GcReadAhead & reads, const ManifestId & id, int sign,
     /// order, exactly as they always did.
     const auto got = reads.takeRead(key, ReadFamily::Manifest);
     if (!got)
-        return false;   /// absent body: caller decides (missing-body precommit OK; committed => fail closed)
+        return std::nullopt;   /// absent body: caller decides (missing-body precommit OK; committed => fail closed)
 
     const PartManifest body = decodePartManifest(openObject(FormatId::PartManifest, got->bytes));
     if (!refMatchesBody(id.ref, body))
@@ -2575,7 +2575,7 @@ bool Gc::foldManifestEdges(GcReadAhead & reads, const ManifestId & id, int sign,
 
     if (sign < 0)
         mf_cleanup.emplace(id, got->etag);   /// owner removed: defer the exact body delete to recheck
-    return true;
+    return manifestFiguresOf(body, got->bytes.size());
 }
 
 Gc::CheckpointWitnesses Gc::readCheckpointWitnesses(GcReadAhead & reads,
@@ -3540,6 +3540,8 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     result.fold_seal.parent_generation = state.snap_generation;
 
     std::vector<BlobDelta> deltas;
+    /// Manifest figures of the logs folded this round; unset once a sums step failed.
+    std::optional<ManifestSumsDelta> manifest_sums = ManifestSumsDelta{};
     /// PROBE B2's round-local ledger (see `TxnApplyLedger`). Grows one entry per ref log the intake
     /// opens; the reducers mark `applied` through `&ledger.applied` at the point they consume a delta.
     TxnApplyLedger ledger;
@@ -4438,13 +4440,17 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
             std::vector<BlobDelta> log_deltas;
             std::map<ManifestId, Etag> log_mf_cleanup;
             std::vector<CasEvent> log_manifest_events;
+            ManifestSumsDelta log_manifest_sums;
             for (size_t edge_index = 0; edge_index < edges.size(); ++edge_index)
             {
                 const RefManifestEdge & edge = edges[edge_index];
                 s.manifest_ahead.erase(edge_keys[edge_index]);
-                if (foldManifestEdges(reads, edge.manifest_id, edge.change, log_deltas, log_mf_cleanup,
-                                      txn_ordinal, &log_manifest_events))
+                if (const auto figures = foldManifestEdges(reads, edge.manifest_id, edge.change, log_deltas, log_mf_cleanup,
+                                                           txn_ordinal, &log_manifest_events))
+                {
+                    log_manifest_sums.add(edge.change, *figures);
                     continue;
+                }
 
                 if (edge.change < 0 && edge.owner_kind == RefOwnerKind::Precommit)
                     continue;   /// removed precommit that never activated: no edge to mirror, no clamp
@@ -4531,6 +4537,13 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
                 deltas.push_back(std::move(d));
             for (const auto & [mid, tok] : log_mf_cleanup)
                 result.mf_cleanup.emplace(mid, tok);
+            if (manifest_sums
+                && !tryStatisticsStep("the manifest sums", [&]
+                {
+                    runStatisticsStepHookForTest(StatisticsStepForTest::SealSums);
+                    manifest_sums->merge(log_manifest_sums);
+                }))
+                manifest_sums.reset();
             for (CasEvent & ev : log_manifest_events)
             {
                 event_round.stamp(ev);
@@ -4808,6 +4821,8 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     if (ref_folding_aborted)
     {
         deltas.clear();
+        if (manifest_sums)
+            manifest_sums = ManifestSumsDelta{};
         ledger = TxnApplyLedger{};   /// the deltas are gone, so nothing can be unapplied
         result.mf_cleanup.clear();
         folded_any = false;
@@ -5407,6 +5422,8 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
             retirement_buckets[blobShard(retirement.ref, state.gc_shards)].push_back(std::move(retirement));
     }
 
+    /// Blob figures of the shards reduced this round; a carried shard changes none. Unset once a sums step failed.
+    std::optional<BlobSumsDelta> blob_sums = BlobSumsDelta{};
     /// A shard that is only carried reads nothing, so it is shown with the next shard that merges, or after the loop.
     std::optional<UInt64> reduce_done_published;
     const auto publishReduce = [&](UInt64 shards_done)
@@ -5474,6 +5491,13 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         addShardStatistics(result.shard_statistics, FoldStatsShardInput{.source = FoldStatsShardInput::Source::Reduced,
             .blobs_referenced = result.retired_merge[shard].blobs_referenced,
             .blob_references = result.retired_merge[shard].blob_references});
+        if (blob_sums
+            && !tryStatisticsStep("the blob sums of a shard", [&]
+            {
+                runStatisticsStepHookForTest(StatisticsStepForTest::SealSums);
+                blob_sums->addShard(result.retired_merge[shard]);
+            }))
+            blob_sums.reset();
         publishReduce(shard + 1);
     }
     if (reduce_done_published != state.gc_shards)
@@ -5593,6 +5617,16 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
             "CAS GC fold: the round sealed coverage over {} ref log(s) but only {} fully folded -- "
             "a cursor advanced past a log this round never applied. {}",
             logs_accounted_this_round, logs_applied_this_round, kCorruptBookkeeping);
+
+    /// A new pool has no seal to continue from, so its figures start at zero. Without a composed result all eight are unknown.
+    const PoolPayloadSums parent_sums = state.snap_generation == 0 ? zeroPoolPayloadSums() : discover_ref_seal.payload_sums;
+    ComposedSums composed = composeSealSums(PoolPayloadSums{}, std::nullopt, std::nullopt);
+    tryStatisticsStep("the seal sums", [&]
+    {
+        runStatisticsStepHookForTest(StatisticsStepForTest::SealSums);
+        composed = composeSealSums(parent_sums, blob_sums, manifest_sums);
+    });
+    result.fold_seal.payload_sums = composed.sums;
 
     /// Phase `WriteFoldSeal`: one PUT (or, on a deterministic replay, a byte-compare GET).
     {

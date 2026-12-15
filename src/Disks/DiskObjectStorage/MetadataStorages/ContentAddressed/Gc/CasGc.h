@@ -1451,15 +1451,15 @@ private:
                                                                    const std::function<void()> & throw_if_stopped);
 
     /// Read ONE part manifest named by `id`, validate it, and append sign*(+1) blob deltas for each
-    /// blob entry to `deltas`. On sign<0 queue (id -> incarnation) into mf_cleanup. Returns whether a body was
-    /// read+validated: false => ABSENT body (404; the caller decides per the 404 rule). A body that is
+    /// blob entry to `deltas`. On sign<0 queue (id -> incarnation) into mf_cleanup. Returns the figures of the body
+    /// read+validated: `nullopt` => ABSENT body (404; the caller decides per the 404 rule). A body that is
     /// PRESENT but fails refMatchesBody / manifestNamespaceMatches throws CORRUPTED_DATA.
     /// `txn_ordinal` stamps every delta this call pushes with the round-local ordinal of the ref
     /// transaction that emitted it (probe B2 — see `TxnApplyLedger`).
     /// `staged_events`, when set and the store has an event sink, gets the manifest's `ManifestActivate` or
     /// `ManifestRelease` event with what the body alone tells; the caller completes and emits it once the
     /// transaction merges.
-    bool foldManifestEdges(GcReadAhead & reads, const ManifestId & id, int sign, std::vector<BlobDelta> & deltas,
+    std::optional<ManifestFigures> foldManifestEdges(GcReadAhead & reads, const ManifestId & id, int sign, std::vector<BlobDelta> & deltas,
                            std::map<ManifestId, Etag> & mf_cleanup, uint32_t txn_ordinal,
                            std::vector<CasEvent> * staged_events = nullptr);
 

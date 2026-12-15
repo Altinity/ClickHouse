@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <atomic>
 #include <functional>
+#include <ostream>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -33,6 +34,19 @@
 
 using namespace DB::Cas;
 using namespace DB::Cas::tests;
+
+namespace DB::Cas
+{
+/// Readable failures: a `PoolPayloadSums` prints its eight figures, `-` for an unknown one.
+static void PrintTo(const PoolPayloadSums & sums, std::ostream * out)
+{
+    const auto text = [](const std::optional<uint64_t> & figure) { return figure ? std::to_string(*figure) : String("-"); };
+    *out << "{blobs " << text(sums.blobs_referenced) << ", refs " << text(sums.blob_references)
+         << ", blob_bytes " << text(sums.blobs_referenced_payload_bytes) << ", ref_bytes " << text(sums.blob_references_payload_bytes)
+         << ", manifests " << text(sums.manifests_owned) << ", stored " << text(sums.manifests_owned_stored_bytes)
+         << ", inline_files " << text(sums.inline_files) << ", inline_bytes " << text(sums.inline_payload_bytes) << "}";
+}
+}
 
 namespace DB::ErrorCodes
 {
