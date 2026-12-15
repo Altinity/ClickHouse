@@ -200,7 +200,7 @@ ReadyFixture makeReadyFixture()
         std::move(seeded_edges),
         {.current_round = state.round, .condemn_round = state.round + 1, .out_retired = &retired}));
     /// The seeded edges belong to the sums too: 6 blobs, 10 references, every size `kBlobSizeBase + i`.
-    if (seal.payload_sums.blobs_referenced)
+    if (isBlobSumsKnown(seal.payload_sums))
     {
         uint64_t distinct_bytes = 0;
         uint64_t reference_bytes = 0;

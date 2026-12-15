@@ -1522,9 +1522,10 @@ TEST(CASGCPoolStatistics, StatisticsFailureAfterAStopEndsTheRound)
     });
     s.publish(kNsA, "t2", {zero[1]});
     {
+        /// The stop is seen once, by the check inside the failed step: a step that swallowed it would let the round commit.
         const auto owner = OwnerScope::background([&stopped]
         {
-            if (stopped)
+            if (stopped.exchange(false))
                 throw DB::Exception(DB::ErrorCodes::ABORTED, "stopped by the test");
         });
         expectThrowsCode(DB::ErrorCodes::ABORTED, [&] { (void)runRegularRoundReclaiming(gc); });
@@ -2190,9 +2191,10 @@ TEST(CASGCPoolStatistics, StopDuringSealSumsEndsTheRound)
     });
     s.publishSized(kNsA, "t2", {2}, {"bc"});
     {
+        /// The stop is seen once, by the check inside the failed step: a step that swallowed it would let the round commit.
         const auto owner = OwnerScope::background([&stopped]
         {
-            if (stopped)
+            if (stopped.exchange(false))
                 throw DB::Exception(DB::ErrorCodes::ABORTED, "stopped by the test");
         });
         expectThrowsCode(DB::ErrorCodes::ABORTED, [&] { (void)runRegularRoundReclaiming(gc); });
@@ -2201,8 +2203,8 @@ TEST(CASGCPoolStatistics, StopDuringSealSumsEndsTheRound)
     EXPECT_EQ(adoptedOf(*s.backend, s.layout()), adopted);
 }
 
-/// A seal that fit under the cap before the sums existed may not fit with them. The round then writes it without
-/// them instead of failing on every attempt, and unknown stays unknown.
+/// A catalog admitted without room for the sums can produce a seal that fits only without them. The round then
+/// writes it without them instead of failing on every attempt, and unknown stays unknown.
 TEST(CASGCPoolStatistics, SealOverCapWithSumsIsWrittenWithout)
 {
     Scenario with;
@@ -2260,6 +2262,46 @@ TEST(CASGCPoolStatistics, UnknownSumsWarnOncePerChange)
     }
     EXPECT_EQ(capture.count("`parent_seal_without_sums`"), 2u) << capture.captured();
     EXPECT_EQ(capture.count("are unknown from generation"), 2u) << capture.captured();
+
+    /// Another leader restored the figures: this `Gc` did not see it, and the next change to unknown is still reported.
+    CasFoldSeal restored = adoptedSeal(s);
+    restored.payload_sums = s.oracle();
+    const AdoptedFold now = adoptedOf(*s.backend, s.layout());
+    putRaw(*s.backend, s.layout().foldSealKey(now.generation, now.attempt), encodeFoldSeal(restored));
+    gc.setStatisticsStepHookForTest([](Gc::StatisticsStepForTest step)
+    {
+        if (step == Gc::StatisticsStepForTest::SealSums)
+            throw std::runtime_error("injected");
+    });
+    s.publishSized(kNsA, "t5", {4}, {"e"});
+    foldRound(gc);
+    EXPECT_EQ(capture.count("`step_failed`"), 2u) << capture.captured();
+}
+
+TEST(CASGCPoolStatistics, UnknownAgainAfterARebuildWarns)
+{
+    Scenario s;
+    Gc gc(s.store, kGc);
+    s.publishSized(kNsA, "t1", {1}, {"a"});
+    foldRound(gc);
+    CasFoldSeal seal = adoptedSeal(s);
+    seal.payload_sums = PoolPayloadSums{};
+    const AdoptedFold adopted = adoptedOf(*s.backend, s.layout());
+    putRaw(*s.backend, s.layout().foldSealKey(adopted.generation, adopted.attempt), encodeFoldSeal(seal));
+    s.publishSized(kNsA, "t2", {2}, {"bc"});
+    foldRound(gc);
+    rebuildRound(gc);
+    ASSERT_EQ(adoptedSums(s), s.oracle());
+
+    ScopedLogCapture capture("CasGc", "warning");
+    gc.setStatisticsStepHookForTest([](Gc::StatisticsStepForTest step)
+    {
+        if (step == Gc::StatisticsStepForTest::SealSums)
+            throw std::runtime_error("injected");
+    });
+    s.publishSized(kNsA, "t3", {3}, {"d"});
+    foldRound(gc);
+    EXPECT_EQ(capture.count("`step_failed`"), 2u) << capture.captured();
 }
 
 TEST(CASGCPoolStatistics, KnownFlagsAreOneOnAHealthyRound)
