@@ -51,6 +51,8 @@ const VersionToSettingsChangesMap & getSettingsChangesHistory()
         });
         addSettingsChanges(settings_changes_history, "26.8.39.20001.altinityantalya",
         {
+            {"object_storage_cluster_local_read_max_tasks", 0, 0, "New setting. Read an object-storage cluster query locally when planning can list at most this many tasks (files, or buckets when split granularity is bucket) before the probe budget ends."},
+            {"object_storage_cluster_local_read_probe_ms", 50, 50, "New setting. Time budget in milliseconds for `object_storage_cluster_local_read_max_tasks`."},
             {"allow_aggregate_function_states_in_open_formats", false, false, "New setting allowing aggregate function states in Parquet files and Iceberg tables. With it disabled, the ClickHouse types recorded in them are not applied, a state column reads as `String`, and writing a state throws `SUPPORT_IS_DISABLED`."},
             {"export_merge_tree_part_check_destination_schema_staleness_ms", 0, 5000, "New setting: how stale the latest Iceberg destination metadata version may be when each part export task checks that the destination schema and partition spec did not change since the export was scheduled."},
             {"export_merge_tree_part_allow_lossy_cast", false, false, "The setting is obsolete. `EXPORT PART` and `EXPORT PARTITION` cast values the way `INSERT ... SELECT` does."},
