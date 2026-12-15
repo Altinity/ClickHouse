@@ -23,9 +23,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <functional>
-#include <ostream>
+#include <iostream>
 #include <map>
+#include <memory>
+#include <ostream>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <tuple>
@@ -362,6 +367,15 @@ struct Scenario
     /// Manifests with an owner, precommit or committed, by build sequence.
     std::map<uint64_t, std::pair<RootNamespace, ManifestRef>> owned;
 
+    /// What the test wrote into a manifest body, kept so a recount needs no decoder.
+    struct WrittenManifest
+    {
+        std::vector<uint64_t> blobs;
+        std::vector<String> inline_files;
+        uint64_t stored_bytes = 0;
+    };
+    std::map<uint64_t, WrittenManifest> written;
+
     explicit Scenario(uint64_t max_defer_rounds = 0, uint64_t intent_create_budget = 0,
                       std::shared_ptr<CountingBackend> backend_ = std::make_shared<CountingBackend>(),
                       uint64_t gc_shards = kShards)
@@ -419,6 +433,9 @@ struct Scenario
         }
         const ManifestRef manifest_ref = at ? *at : ref(next_sequence++, 1);
         writeManifestRaw(*backend, layout(), ns, manifest_ref, entries);
+        written[manifest_ref.build_sequence] = WrittenManifest{
+            .blobs = blobs, .inline_files = inline_files,
+            .stored_bytes = storedSize(*backend, layout().manifestKey(ManifestId{ns, manifest_ref}))};
         return manifest_ref;
     }
 
@@ -475,18 +492,22 @@ struct Scenario
             if (!got)
                 throw std::runtime_error("an owned manifest has no body");
             const PartManifest body = decodePartManifest(openObject(FormatId::PartManifest, got->bytes));
-            const ManifestFigures figures = manifestFiguresOf(body, got->bytes.size());
-            manifests.manifests += figures.manifests;
-            manifests.stored_bytes += figures.stored_bytes;
-            manifests.inline_files += figures.inline_files;
-            manifests.inline_bytes += figures.inline_bytes;
+            ++manifests.manifests;
+            manifests.stored_bytes += got->bytes.size();
             for (const ManifestEntry & entry : body.entries)
+            {
+                if (entry.placement == EntryPlacement::Inline)
+                {
+                    ++manifests.inline_files;
+                    manifests.inline_bytes += entry.inline_bytes.size();
+                }
                 if (entry.placement == EntryPlacement::Blob)
                 {
                     ++references;
                     reference_bytes += entry.blob_size;
                     distinct[layout().blobKey(entry.ref)] = entry.blob_size;
                 }
+            }
         }
         uint64_t distinct_bytes = 0;
         for (const auto & [key, size] : distinct)
@@ -501,6 +522,43 @@ struct Scenario
         sums.inline_files = manifests.inline_files;
         sums.inline_payload_bytes = manifests.inline_bytes;
         return sums;
+    }
+
+    /// The eight figures from what the test itself wrote, with no decoder and no production helper.
+    PoolPayloadSums modelOracle() const
+    {
+        uint64_t manifests = 0;
+        uint64_t stored = 0;
+        uint64_t inline_files = 0;
+        uint64_t inline_bytes = 0;
+        uint64_t references = 0;
+        uint64_t reference_bytes = 0;
+        std::set<uint64_t> distinct;
+        for (const auto & [sequence, owner] : owned)
+        {
+            const WrittenManifest & manifest = written.at(sequence);
+            ++manifests;
+            stored += manifest.stored_bytes;
+            for (const String & file : manifest.inline_files)
+            {
+                ++inline_files;
+                inline_bytes += file.size();
+            }
+            for (const uint64_t blob : manifest.blobs)
+            {
+                ++references;
+                reference_bytes += kBlobSizeBase + blob;
+                distinct.insert(blob);
+            }
+        }
+        uint64_t distinct_bytes = 0;
+        for (const uint64_t blob : distinct)
+            distinct_bytes += kBlobSizeBase + blob;
+        return PoolPayloadSums{
+            .blobs_referenced = distinct.size(), .blob_references = references,
+            .blobs_referenced_payload_bytes = distinct_bytes, .blob_references_payload_bytes = reference_bytes,
+            .manifests_owned = manifests, .manifests_owned_stored_bytes = stored,
+            .inline_files = inline_files, .inline_payload_bytes = inline_bytes};
     }
 
     /// The drop of the namespace `ns` as the pool records it, with `round` as the stamp, and without the
@@ -2653,4 +2711,483 @@ TEST(CASGCPoolStatistics, UnknownSealFiguresAreNotPublishedAndZerosAre)
     EXPECT_TRUE(mixed_metrics.contains("CASBlobReferencesPayloadBytes"));
     EXPECT_FALSE(mixed_metrics.contains("CASManifestsOwned"));
     EXPECT_FALSE(mixed_metrics.contains("CASInlineFiles"));
+}
+
+namespace
+{
+
+/// A pool history driven by the test, with its own record of every owner so the expected figures never come from the
+/// code under test.
+class Churn
+{
+public:
+    Scenario s;
+    std::unique_ptr<Gc> gc;
+    UInt128 leader = kGcA;
+
+    Churn(uint64_t shards, uint64_t edge_budget)
+        : s(0, 0, std::make_shared<CountingBackend>(), shards)
+        , rebuild_edge_budget(edge_budget)
+        , shard_count(shards)
+    {
+        startGc();
+    }
+
+    struct Precommit
+    {
+        RootNamespace ns;
+        ManifestRef manifest_ref;
+        std::vector<uint64_t> blobs;
+    };
+
+    String add(const RootNamespace & ns, std::vector<uint64_t> blobs, const std::vector<String> & inline_files)
+    {
+        const String table = "t" + std::to_string(next_table++);
+        s.publishSized(ns, table, std::move(blobs), inline_files);
+        return table;
+    }
+
+    void drop(const String & table) { s.drop(table); }
+
+    String addPrecommit(const RootNamespace & ns, std::vector<uint64_t> blobs, const std::vector<String> & inline_files)
+    {
+        const String table = "t" + std::to_string(next_table++);
+        const ManifestRef manifest_ref = s.addPrecommit(ns, table, blobs, inline_files);
+        precommits[table] = Precommit{ns, manifest_ref, std::move(blobs)};
+        return table;
+    }
+
+    void promote(const String & table)
+    {
+        const Precommit precommit = precommits.at(table);
+        s.promote(precommit.ns, table, precommit.manifest_ref);
+        s.live[table] = TestManifest{.ns = precommit.ns, .table = table, .manifest_ref = precommit.manifest_ref, .blobs = precommit.blobs};
+        precommits.erase(table);
+    }
+
+    void removePrecommit(const String & table)
+    {
+        const Precommit precommit = precommits.at(table);
+        s.removePrecommit(precommit.ns, table, precommit.manifest_ref);
+        precommits.erase(table);
+    }
+
+    String rename(const String & from)
+    {
+        const String to = "t" + std::to_string(next_table++);
+        TestManifest moved = s.live.at(from);
+        s.moveCommitted(moved.ns, from, to, moved.manifest_ref);
+        moved.table = to;
+        s.live.erase(from);
+        s.live[to] = std::move(moved);
+        return to;
+    }
+
+    /// One log removes the namespace together with every owner in it.
+    void removeNamespace(const RootNamespace & ns)
+    {
+        std::vector<RefOp> ops;
+        std::vector<String> committed;
+        std::vector<String> precommitted;
+        for (const auto & [table, manifest] : s.live)
+            if (manifest.ns == ns)
+            {
+                ops.push_back(ownerTransitionOp(RefOwnerBinding{RefOwnerKind::Committed, table, manifest.manifest_ref}, std::nullopt));
+                committed.push_back(table);
+            }
+        for (const auto & [table, precommit] : precommits)
+            if (precommit.ns == ns)
+            {
+                ops.push_back(ownerTransitionOp(RefOwnerBinding{RefOwnerKind::Precommit, table, precommit.manifest_ref}, std::nullopt));
+                precommitted.push_back(table);
+            }
+        RefOp remove_namespace;
+        remove_namespace.kind = RefOpKind::RemoveNamespace;
+        ops.push_back(remove_namespace);
+        const uint64_t sequence = appendRefLogSeed(*s.backend, s.layout(), ns, ops);
+        publishRecoverableCkptForSemanticWrapper(*s.backend, s.layout(), ns, RefTxnId{1, sequence});
+        for (const String & table : committed)
+        {
+            s.owned.erase(s.live.at(table).manifest_ref.build_sequence);
+            s.live.erase(table);
+        }
+        for (const String & table : precommitted)
+        {
+            s.owned.erase(precommits.at(table).manifest_ref.build_sequence);
+            precommits.erase(table);
+        }
+    }
+
+    /// A new `Pool` and `Gc` over the same store, as after a server restart.
+    void restart()
+    {
+        gc.reset();
+        s.store = openStatsPool(s.backend, "test", 0, 0, shard_count);
+        startGc();
+    }
+
+    /// A second `Gc`, with the other identity, steals the lease from the idle first one.
+    void takeover()
+    {
+        const UInt128 next = leader == kGcA ? kGcB : kGcA;
+        auto second = std::make_unique<Gc>(s.store, next);
+        EXPECT_FALSE(runRegularRoundReclaiming(*second).acquired_lease);
+        stealLease(*second);
+        gc = std::move(second);
+        leader = next;
+        gc->setRebuildEdgeBudgetForTest(rebuild_edge_budget);
+    }
+
+    RoundReport fold() { return foldRound(*gc); }
+
+    /// The adopted sums equal both independent counts, and every figure is known.
+    void expectEqualsOracles(const String & when)
+    {
+        const PoolPayloadSums adopted = adoptedSums(s);
+        EXPECT_EQ(adopted, s.modelOracle()) << when;
+        EXPECT_EQ(adopted, s.oracle()) << when;
+        EXPECT_TRUE(isBlobSumsKnown(adopted)) << when;
+        EXPECT_TRUE(isManifestSumsKnown(adopted)) << when;
+    }
+
+    std::map<String, Precommit> precommits;
+    uint64_t next_table = 0;
+
+private:
+    void startGc()
+    {
+        gc = std::make_unique<Gc>(s.store, leader);
+        gc->setRebuildEdgeBudgetForTest(rebuild_edge_budget);
+    }
+
+    uint64_t rebuild_edge_budget;
+    uint64_t shard_count;
+};
+
+RootNamespace churnNamespace(uint64_t index)
+{
+    return RootNamespace{fmt::format("00/{:02x}@cas@", 0xa0 + index)};
+}
+
+/// Every kind of change the fold sees, on four shards, with several folds between them.
+void scriptedHistory(Churn & h)
+{
+    const RootNamespace a = churnNamespace(0);
+    const RootNamespace b = churnNamespace(1);
+    const RootNamespace c = churnNamespace(2);
+
+    /// Inserts, with an empty inline file and one blob used twice in one manifest.
+    const String t1 = h.add(a, {1, 2, 3, 3}, {"abc", ""});
+    const String t2 = h.add(a, {4, 5}, {});
+    const String t3 = h.add(b, {2, 6, 7}, {"xy"});
+    h.fold();
+    h.expectEqualsOracles("inserts");
+
+    /// A round that touches blobs of one shard only.
+    h.add(b, {8, 12}, {});
+    h.fold();
+    h.expectEqualsOracles("one shard changes");
+
+    /// A merge: the new part references blobs of both sources, then both sources go.
+    h.add(a, {1, 2, 4, 5}, {"merged"});
+    h.fold();
+    h.expectEqualsOracles("merge result added");
+    h.drop(t1);
+    h.drop(t2);
+    h.fold();
+    h.expectEqualsOracles("merge sources dropped");
+
+    /// Blob 9 is shared by four manifests and loses them one per round.
+    std::vector<String> sharers;
+    for (int i = 0; i < 4; ++i)
+        sharers.push_back(h.add(i % 2 ? a : b, {9, 10 + static_cast<uint64_t>(i)}, {}));
+    h.fold();
+    h.expectEqualsOracles("shared blob added");
+    for (size_t i = 0; i < sharers.size(); ++i)
+    {
+        h.drop(sharers[i]);
+        h.fold();
+        h.expectEqualsOracles("shared blob loses reference " + std::to_string(i));
+    }
+
+    /// Its count reached zero and the blob is referenced again.
+    h.fold();
+    h.add(c, {9, 14}, {"again"});
+    h.fold();
+    h.expectEqualsOracles("blob referenced again after zero");
+
+    /// Precommit adds, a promotion, a precommit that never commits, and a rename.
+    const String p1 = h.addPrecommit(c, {15, 16}, {"p"});
+    const String p2 = h.addPrecommit(c, {16, 17}, {});
+    h.fold();
+    h.expectEqualsOracles("precommit adds");
+    h.promote(p1);
+    h.removePrecommit(p2);
+    h.fold();
+    h.expectEqualsOracles("promote and precommit removal");
+    const String renamed = h.rename(t3);
+    h.fold();
+    h.expectEqualsOracles("rename");
+
+    /// A restart, then a takeover, each between rounds that change the pool.
+    h.restart();
+    h.add(a, {18, 19, 20}, {"r"});
+    h.fold();
+    h.expectEqualsOracles("after restart");
+    h.takeover();
+    h.drop(renamed);
+    h.add(b, {21}, {"t"});
+    h.fold();
+    h.expectEqualsOracles("after takeover");
+
+    /// A namespace goes with its owners, one of them a precommit.
+    h.addPrecommit(c, {22, 23}, {"q"});
+    h.fold();
+    h.removeNamespace(c);
+    h.fold();
+    h.expectEqualsOracles("namespace removed");
+    h.fold();
+    h.expectEqualsOracles("quiet round");
+}
+
+/// What a rebuild logged about drift, and whether it compared at all.
+struct RebuildLog
+{
+    size_t drift_lines = 0;
+    size_t not_compared = 0;
+    String text;
+};
+
+RebuildLog rebuildAndLog(Churn & h)
+{
+    ScopedLogCapture capture("CasGc", "information");
+    rebuildRound(*h.gc);
+    return RebuildLog{capture.count("CAS GC rebuild: `"), capture.count("not compared"), capture.captured()};
+}
+
+}
+
+TEST(CASGCRebuild, ModelOracleAgreesWithTheDecodedOne)
+{
+    Scenario s;
+    s.publishSized(kNsA, "t1", {1, 2, 2}, {"abc", ""});
+    s.addPrecommit(kNsB, "t2", {2, 3}, {"x"});
+    EXPECT_EQ(s.modelOracle(), s.oracle());
+    EXPECT_EQ(s.modelOracle().blob_references, std::optional<uint64_t>(5));
+    EXPECT_EQ(s.modelOracle().blobs_referenced, std::optional<uint64_t>(3));
+    EXPECT_EQ(s.modelOracle().inline_files, std::optional<uint64_t>(3));
+    EXPECT_EQ(s.modelOracle().inline_payload_bytes, std::optional<uint64_t>(4));
+}
+
+TEST(CASGCRebuild, RebuildEqualsIncrementalAfterChurn)
+{
+    Churn h(4, 5);
+    scriptedHistory(h);
+    const PoolPayloadSums incremental = adoptedSums(h.s);
+    ASSERT_EQ(incremental, h.s.modelOracle());
+    for (const auto & figure : {incremental.blobs_referenced, incremental.blob_references, incremental.blobs_referenced_payload_bytes,
+                                incremental.blob_references_payload_bytes, incremental.manifests_owned,
+                                incremental.manifests_owned_stored_bytes, incremental.inline_files, incremental.inline_payload_bytes})
+    {
+        ASSERT_TRUE(figure.has_value());
+        EXPECT_GT(*figure, 0u) << "the pool holds data, so no figure is zero";
+    }
+
+    const RebuildLog log = rebuildAndLog(h);
+    EXPECT_EQ(adoptedSums(h.s), incremental);
+    EXPECT_EQ(adoptedSums(h.s), h.s.modelOracle());
+    EXPECT_EQ(log.not_compared, 0u) << "the rebuild compared over the same ref logs: " << log.text;
+    EXPECT_EQ(log.drift_lines, 0u) << log.text;
+
+    /// The regular rounds go on from the rebuilt figures.
+    h.add(churnNamespace(0), {30, 31}, {"z"});
+    h.fold();
+    h.expectEqualsOracles("round after the rebuild");
+}
+
+/// Control: the comparison is not vacuous when a figure of the adopted seal is wrong.
+TEST(CASGCRebuild, TamperedManifestFigureIsReportedAndRepairedAfterChurn)
+{
+    Churn h(4, 5);
+    scriptedHistory(h);
+    CasFoldSeal seal = adoptedSeal(h.s);
+    const uint64_t true_bytes = *seal.payload_sums.inline_payload_bytes;
+    *seal.payload_sums.inline_payload_bytes += 3;
+    const AdoptedFold adopted = adoptedOf(*h.s.backend, h.s.layout());
+    putRaw(*h.s.backend, h.s.layout().foldSealKey(adopted.generation, adopted.attempt), encodeFoldSeal(seal));
+
+    ScopedLogCapture capture("CasGc", "warning");
+    rebuildRound(*h.gc);
+    EXPECT_EQ(capture.count("CAS GC rebuild: `"), 1u) << capture.captured();
+    EXPECT_EQ(capture.count(fmt::format("`inline_payload_bytes` was {} in the adopted fold seal and is {} after the rebuild",
+                                        true_bytes + 3, true_bytes)), 1u) << capture.captured();
+    EXPECT_EQ(adoptedSums(h.s), h.s.modelOracle());
+}
+
+/// Control: a figure that became unknown stays unknown through rounds of churn, and only a rebuild restores it.
+TEST(CASGCRebuild, UnknownSumsAfterChurnStayUnknownUntilARebuild)
+{
+    Churn h(4, 5);
+    scriptedHistory(h);
+    CasFoldSeal seal = adoptedSeal(h.s);
+    seal.payload_sums = PoolPayloadSums{};
+    const AdoptedFold adopted = adoptedOf(*h.s.backend, h.s.layout());
+    putRaw(*h.s.backend, h.s.layout().foldSealKey(adopted.generation, adopted.attempt), encodeFoldSeal(seal));
+
+    for (int round = 0; round < 4; ++round)
+    {
+        const String t = h.add(churnNamespace(0), {40 + static_cast<uint64_t>(round)}, {"u"});
+        h.fold();
+        if (round % 2)
+            h.drop(t);
+        h.fold();
+        EXPECT_EQ(adoptedSums(h.s), PoolPayloadSums{}) << "round " << round;
+        const auto head = h.gc->poolStatistics().head();
+        ASSERT_TRUE(head.has_value());
+        EXPECT_EQ(headSums(*head), PoolPayloadSums{}) << "published as unknown, round " << round;
+    }
+    h.restart();
+    h.add(churnNamespace(1), {50}, {"v"});
+    h.fold();
+    EXPECT_EQ(adoptedSums(h.s), PoolPayloadSums{}) << "a restart does not make them known";
+
+    rebuildRound(*h.gc);
+    h.expectEqualsOracles("after the rebuild");
+    const auto head = h.gc->poolStatistics().head();
+    ASSERT_TRUE(head.has_value());
+    EXPECT_EQ(headSums(*head), h.s.modelOracle());
+}
+
+/// A seeded random history: after every fold the adopted figures equal the independent count, and a rebuild at the end
+/// gives the same figures. `CAS_SUMS_SEED` replays another history.
+TEST(CASGCRebuild, RandomHistoryRebuildEqualsIncremental)
+{
+    const auto started = std::chrono::steady_clock::now();
+    uint64_t seed = 20261215;
+    if (const char * from_env = std::getenv("CAS_SUMS_SEED"))
+        seed = std::strtoull(from_env, nullptr, 10);
+    std::cout << "[random history seed] " << seed << std::endl;
+    std::mt19937_64 rng(seed);
+    const auto below = [&](uint64_t n) { return static_cast<uint64_t>(rng() % n); };
+
+    constexpr uint64_t namespace_count = 5;
+    Churn h(4, 5);
+    uint64_t removed_namespaces = 0;
+    std::vector<String> history;
+    const auto liveTables = [&]
+    {
+        std::vector<String> tables;
+        for (const auto & [table, manifest] : h.s.live)
+            tables.push_back(table);
+        return tables;
+    };
+    const auto blobs = [&]
+    {
+        std::vector<uint64_t> out;
+        const uint64_t count = 1 + below(5);
+        for (uint64_t i = 0; i < count; ++i)
+            out.push_back(1 + below(24));
+        return out;
+    };
+    const auto inlineFiles = [&]
+    {
+        std::vector<String> out;
+        const uint64_t count = below(3);
+        for (uint64_t i = 0; i < count; ++i)
+            out.emplace_back(below(5), 'x');
+        return out;
+    };
+    const auto activeNamespace = [&] { return churnNamespace(removed_namespaces + below(namespace_count - removed_namespaces)); };
+
+    constexpr int operations = 300;
+    for (int op = 0; op < operations; ++op)
+    {
+        const uint64_t kind = below(16);
+        const std::vector<String> tables = liveTables();
+        if (kind < 4)
+        {
+            history.push_back("add");
+            h.add(activeNamespace(), blobs(), inlineFiles());
+        }
+        else if (kind < 6 && !tables.empty())
+        {
+            history.push_back("drop");
+            h.drop(tables[below(tables.size())]);
+        }
+        else if (kind < 8 && tables.size() >= 2)
+        {
+            history.push_back("merge");
+            const String first = tables[below(tables.size())];
+            const String second = tables[below(tables.size())];
+            std::vector<uint64_t> merged = h.s.live.at(first).blobs;
+            const std::vector<uint64_t> more = h.s.live.at(second).blobs;
+            merged.insert(merged.end(), more.begin(), more.end());
+            const RootNamespace ns = h.s.live.at(first).ns;
+            h.add(ns, merged, inlineFiles());
+            if (below(2))
+                h.fold();
+            h.drop(first);
+            if (second != first)
+                h.drop(second);
+        }
+        else if (kind < 10)
+        {
+            history.push_back("precommit");
+            h.addPrecommit(activeNamespace(), blobs(), inlineFiles());
+        }
+        else if (kind < 11 && !h.precommits.empty())
+        {
+            history.push_back("promote");
+            h.promote(h.precommits.begin()->first);
+        }
+        else if (kind < 12 && !h.precommits.empty())
+        {
+            history.push_back("remove precommit");
+            h.removePrecommit(std::prev(h.precommits.end())->first);
+        }
+        else if (kind < 14 && !tables.empty())
+        {
+            history.push_back("rename");
+            h.rename(tables[below(tables.size())]);
+        }
+        else if (kind < 15 && removed_namespaces + 1 < namespace_count && below(8) == 0)
+        {
+            history.push_back("remove namespace");
+            h.removeNamespace(churnNamespace(removed_namespaces));
+            ++removed_namespaces;
+        }
+
+        if (below(3) != 0)
+            continue;
+        if (below(12) == 0)
+        {
+            history.push_back("restart");
+            h.restart();
+        }
+        else if (below(12) == 0)
+        {
+            history.push_back("takeover");
+            h.takeover();
+        }
+        history.push_back("fold");
+        h.fold();
+        SCOPED_TRACE("seed " + std::to_string(seed) + ", operation " + std::to_string(op) + ", last " + history.back());
+        h.expectEqualsOracles("operation " + std::to_string(op));
+        if (::testing::Test::HasFailure())
+            break;
+    }
+
+    h.fold();
+    h.fold();
+    h.expectEqualsOracles("end");
+    const PoolPayloadSums incremental = adoptedSums(h.s);
+    const RebuildLog log = rebuildAndLog(h);
+    EXPECT_EQ(adoptedSums(h.s), incremental) << "seed " << seed;
+    EXPECT_EQ(adoptedSums(h.s), h.s.modelOracle()) << "seed " << seed;
+    EXPECT_EQ(log.not_compared, 0u) << log.text;
+    EXPECT_EQ(log.drift_lines, 0u) << log.text;
+
+    const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    std::cout << "[random history] " << elapsed << " s" << std::endl;
+    EXPECT_LT(elapsed, 10.0);
 }
