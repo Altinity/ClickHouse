@@ -263,7 +263,6 @@ TEST(CASBlobIntentWriter, LandedAmbiguousPublicationIsAdoptedInThreeReads)
     EXPECT_TRUE(events->typed(CasLogEventType::BlobWrite).empty());
     const auto reuses = events->typed(CasLogEventType::BlobReuse);
     ASSERT_EQ(reuses.size(), 1u);
-    EXPECT_EQ(reuses[0].head_attempts, std::optional<UInt64>(2));
     EXPECT_EQ(reuses[0].attempts, std::optional<UInt64>(1));
 }
 
@@ -558,14 +557,12 @@ TEST(CASBlobWriteEvents, ServerSideCopyIsTheTransport)
     expectBlobWrite(*events, pool, *build, payload, CasReasonCode::None, "server_side_copy");
 }
 
-/// How many requests each blob event reports: `HEAD` requests in `head_attempts`, publications in `attempts`.
+/// The publications each blob event reports in `attempts`.
 namespace
 {
 
-void expectRequestCounts(
-    const CasEvent & event, std::optional<UInt64> head_attempts, std::optional<UInt64> puts)
+void expectRequestCounts(const CasEvent & event, std::optional<UInt64> puts)
 {
-    EXPECT_EQ(event.head_attempts, head_attempts);
     EXPECT_EQ(event.attempts, puts);
 }
 
@@ -584,7 +581,7 @@ TEST(CASBlobWriteEvents, BlobWriteReportsOneHeadAndOnePut)
 
     const auto writes = events->typed(CasLogEventType::BlobWrite);
     ASSERT_EQ(writes.size(), 1u);
-    expectRequestCounts(writes[0], 1, 1);
+    expectRequestCounts(writes[0], 1);
 }
 
 TEST(CASBlobWriteEvents, BlobReuseWithoutAnyPutHasNoAttempts)
@@ -601,7 +598,7 @@ TEST(CASBlobWriteEvents, BlobReuseWithoutAnyPutHasNoAttempts)
 
     const auto reuses = events->typed(CasLogEventType::BlobReuse);
     ASSERT_EQ(reuses.size(), 1u);
-    expectRequestCounts(reuses[0], 1, std::nullopt);
+    expectRequestCounts(reuses[0], std::nullopt);
 }
 
 TEST(CASBlobWriteEvents, BlobIntentObserveCountsTheHeadAndTheLaterWriteTheOnePut)
@@ -619,10 +616,10 @@ TEST(CASBlobWriteEvents, BlobIntentObserveCountsTheHeadAndTheLaterWriteTheOnePut
 
     const auto observed = events->typed(CasLogEventType::BlobIntentObserve);
     ASSERT_EQ(observed.size(), 1u);
-    expectRequestCounts(observed[0], 1, std::nullopt);
+    expectRequestCounts(observed[0], std::nullopt);
     const auto writes = events->typed(CasLogEventType::BlobWrite);
     ASSERT_EQ(writes.size(), 1u);
-    expectRequestCounts(writes[0], 1, 1);
+    expectRequestCounts(writes[0], 1);
 }
 
 /// A publication was lost after it landed, and a deletion intent for it appeared before the next `HEAD`: the observe
@@ -645,10 +642,10 @@ TEST(CASBlobWriteEvents, BlobIntentObserveCountsThePublicationsLostBeforeIt)
 
     const auto observed = events->typed(CasLogEventType::BlobIntentObserve);
     ASSERT_EQ(observed.size(), 1u);
-    expectRequestCounts(observed[0], 2, 1);
+    expectRequestCounts(observed[0], 1);
     const auto writes = events->typed(CasLogEventType::BlobWrite);
     ASSERT_EQ(writes.size(), 1u);
-    expectRequestCounts(writes[0], 2, 2);
+    expectRequestCounts(writes[0], 2);
 }
 
 #if USE_AWS_S3
@@ -678,7 +675,7 @@ TEST(CASBlobWriteEvents, HeadAttemptsCountsTheReissueAfterAFirstAttemptTimeout)
 
     const auto writes = events->typed(CasLogEventType::BlobWrite);
     ASSERT_EQ(writes.size(), 1u);
-    expectRequestCounts(writes[0], 2, 1);
+    expectRequestCounts(writes[0], 1);
 }
 
 /// The intent read between the `HEAD` and the row is itself a read-class request: reading the attempt count
@@ -699,7 +696,7 @@ TEST(CASBlobWriteEvents, HeadAttemptsSurvivesTheIntentRead)
 
     const auto observed = events->typed(CasLogEventType::BlobIntentObserve);
     ASSERT_EQ(observed.size(), 1u);
-    expectRequestCounts(observed[0], 2, std::nullopt);
+    expectRequestCounts(observed[0], std::nullopt);
 }
 
 #endif

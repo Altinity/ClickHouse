@@ -237,7 +237,6 @@ TEST(CASBlobPublishTransport, LostPutIsRepublishedWithAFreshEnvelope)
     /// Both `HEAD`s and both `PUT`s are on the row of the publication that landed.
     const auto writes = events->typed(DB::Cas::CasLogEventType::BlobWrite);
     ASSERT_EQ(writes.size(), 1u);
-    EXPECT_EQ(writes[0].head_attempts, std::optional<UInt64>(2));
     EXPECT_EQ(writes[0].attempts, std::optional<UInt64>(2));
 
     const auto puts = requestsTo(store, Verb::PutObject, path);

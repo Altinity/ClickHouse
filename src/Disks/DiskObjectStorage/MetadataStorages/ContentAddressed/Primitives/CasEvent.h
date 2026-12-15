@@ -182,8 +182,6 @@ struct CasEvent
     std::optional<UInt64> duration_microseconds;
     /// Meaning per event is in the `cas_log` docs. On a blob event: publications (`PUT`) sent so far, `NULL` when none.
     std::optional<UInt64> attempts;
-    /// Blob events only: `HEAD` requests sent before the upload, over all publication attempts of the blob.
-    std::optional<UInt64> head_attempts;
     String transport;
     /// Count of all files of the manifest, also when `files` is cut to `CasEventSink::maxFileListEntries`.
     UInt64 files_count = 0;

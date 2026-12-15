@@ -110,7 +110,6 @@ ColumnsDescription ContentAddressedLogElement::getColumnsDescription()
         {"stored_bytes", nullable_uint64, "Bytes stored: for a blob `payload_bytes` plus the blob header, for a manifest its encoded body. NULL when not known."},
         {"duration_microseconds", nullable_uint64, "Duration of the operation; measured with millisecond precision. NULL when not measured."},
         {"attempts", nullable_uint64, "Attempts the operation took. On a `BlobWrite`, `BlobReuse` and `BlobIntentObserve`: publications (`PUT`, multipart upload or server-side copy) sent so far, NULL when none. On a `NamespaceFoldHold`: hold attempts. NULL when not counted."},
-        {"head_attempts", nullable_uint64, "Blob events only: `HEAD` requests sent before the upload, over all publication attempts of the blob; `2` also follows an ordinary store error. NULL on other events."},
         {"transport", lc_string, "How a `BlobWrite` sent the body: `streaming` or `server_side_copy`."},
         {"files_count", uint64, "Files of the manifest; the full count, also when `files` is cut."},
         {"is_files_truncated", uint8, "1 when `files` was cut to `cas_log_max_manifest_entries`."},
@@ -163,7 +162,6 @@ void ContentAddressedLogElement::appendToBlock(MutableColumns & columns) const
     insertNullable(*columns[i++], e.stored_bytes);
     insertNullable(*columns[i++], e.duration_microseconds);
     insertNullable(*columns[i++], e.attempts);
-    insertNullable(*columns[i++], e.head_attempts);
     columns[i++]->insert(e.transport);
     columns[i++]->insert(e.files_count);
     columns[i++]->insert(static_cast<UInt8>(e.is_files_truncated));

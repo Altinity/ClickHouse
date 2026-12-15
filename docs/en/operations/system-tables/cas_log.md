@@ -73,7 +73,6 @@ guarantee: rows kept by a log that never starts, and rows lost to a full queue o
     - `BlobWrite`, `BlobReuse`, `BlobIntentObserve`: publications (`PUT`, multipart upload or server-side copy) the part write sent for the blob so far. `NULL` when it sent none. A `BlobReuse` with `attempts = 1` means an earlier publication of this write failed and the next `HEAD` found the body: that publication landed, or another writer's did.
     - `NamespaceFoldHold`: hold attempts. `1` on the first round of a hold, and two more than the carried retry count while the hold stays at one position.
     - `MountLeaseRenew`: write attempts of the renewal.
-- `head_attempts` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — `BlobWrite`, `BlobReuse` and `BlobIntentObserve` only: `HEAD` requests sent before the upload, summed over all upload attempts of the blob. Not counted: the read of the deletion intent. `1` is the normal case. `2` does not imply a timeout: an ordinary store error gives it too, and so does a lost `PUT` that is retried. `NULL` on other events and on a `BlobReuse` coded `BlobReferencedByManifest`.
 - `transport` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — How a `BlobWrite` sent the body: `streaming` or `server_side_copy`.
 - `files_count` ([UInt64](/sql-reference/data-types/int-uint)) — Files of the manifest. The full count, also when `files` is cut.
 - `is_files_truncated` ([UInt8](/sql-reference/data-types/int-uint)) — `1` when `files` was cut to [`cas_log_max_manifest_entries`](/antalya/cas/configuration#server-settings).
@@ -221,25 +220,6 @@ of that version and writes one of these rows:
 | `BlobWrite` | | The writer uploaded a body that was absent |
 | `BlobWrite` | `IntentPresent` | The writer uploaded a fresh body because the present one has a deletion intent |
 | `BlobWrite` | `VersionUnrecognized` | The writer uploaded a fresh body because the present one's version names no incarnation, so it can never be reused |
-
-## Request counts of a blob upload {#blob-request-counts}
-
-The three event types above also say how many requests the writer sent for the blob: `head_attempts` counts `HEAD` requests and `attempts` counts publications (`PUT`, multipart upload or server-side copy).
-
-A failed `HEAD` leaves no row. A `BlobIntentObserve` row is written before the publication and stays if that upload later fails.
-
-To list the blobs that needed more than one `HEAD` in a time window:
-
-```sql
-SELECT event_time_microseconds, query_id, event_type, blob_hash, head_attempts, attempts
-FROM system.cas_log
-WHERE event_type IN ('BlobWrite', 'BlobReuse', 'BlobIntentObserve')
-  AND head_attempts >= 2
-  AND event_time BETWEEN {from:DateTime} AND {to:DateTime}
-ORDER BY event_time_microseconds
-```
-
-The result is a list of candidates, not of lost blobs. A blob whose first `HEAD` failed with an ordinary store error, or whose upload was retried after a lost `PUT`, has the same row. Confirm a loss with a later `HEAD` or read of the blob.
 
 ## Order and time of the condemn chain {#condemn-chain-order}
 
