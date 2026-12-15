@@ -2806,15 +2806,41 @@ TEST(CASGcIntents, InheritedCandidateConfirmsOnTheToolsIntent)
     f.rows({f.row(1, /*pending*/ false)});
     ASSERT_TRUE(f.run().completed);
     ASSERT_TRUE(f.hasIntent(1, f.identity(1))) << "positive control: the tool created the intent";
+    const String intent_key = f.layout.blobIntentKey(blobRefOf(1), f.identity(1));
+    const auto intent_before = [&]
+    {
+        OperationForTest op(*f.backend);
+        return (*op).head(intent_key, Retry::standard());
+    }();
+    ASSERT_TRUE(intent_before.has_value());
 
     auto server = openServer(f);
     Gc gc(server, hexToU128("000000000000000000000000000000c1"));
+    f.backend->clearJournal();
     ASSERT_TRUE(roundAfterMigration(server, gc).acquired_lease);
 
     const auto rows = currentRetiredSet(*f.backend, f.layout, 0);
     ASSERT_EQ(rows.size(), 1u);
     EXPECT_TRUE(rows[0].delete_pending) << "the inherited candidate did not confirm on the tool's intent";
     EXPECT_TRUE(f.current(1).has_value()) << "nothing is deleted in the confirming round";
+
+    /// The round's create on the intent key meets the tool's intent and is confirmed against it: one create, no
+    /// remove, and the intent it leaves is the tool's own incarnation.
+    size_t creates = 0;
+    size_t removes = 0;
+    for (const JournalEntry & entry : f.backend->journal())
+    {
+        if (std::find(entry.keys.begin(), entry.keys.end(), intent_key) == entry.keys.end())
+            continue;
+        creates += entry.verb == JournalVerb::Write && entry.detail == "create";
+        removes += entry.verb == JournalVerb::Remove || entry.verb == JournalVerb::RemoveMany;
+    }
+    EXPECT_EQ(creates, 1u);
+    EXPECT_EQ(removes, 0u);
+    OperationForTest op(*f.backend);
+    const auto intent_after = (*op).head(intent_key, Retry::standard());
+    ASSERT_TRUE(intent_after.has_value());
+    EXPECT_EQ(tokenText(intent_after->etag), tokenText(intent_before->etag)) << "the tool's intent must not be replaced";
 }
 
 /// The tool creates an absent `gc/state` with the never-held lease; a manual round takes it at once.

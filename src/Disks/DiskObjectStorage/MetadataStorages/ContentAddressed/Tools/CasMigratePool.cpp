@@ -821,8 +821,7 @@ std::span<const ReportField<MigratePoolReport>> migratePoolReportFields()
     static const std::vector<ReportField<R>> fields{
         {"status", ReportKind::Enum, [](const R & report) { return reportEnumCell(migratePoolStatus(report)); },
             reportEnumLabels<CasEventStatus>()},
-        {"reason_code", ReportKind::Enum, [](const R & report) { return reportEnumCell(migratePoolReasonCode(report)); },
-            reportEnumLabels<MigratePoolReasonCode>()},
+        {"reason_code", ReportKind::Label, [](const R & report) { return reportLabelCell(migratePoolReasonCode(report)); }},
         {"min_reader_generation", ReportKind::Count, reportCount<R, &R::floor_read>},
         {"probes_run", ReportKind::Count, reportCount<R, &R::probes_run>},
         {"slots_read", ReportKind::Count, reportCount<R, &R::slots_read>},

@@ -77,6 +77,19 @@ def gc_manifest_delete_totals(node):
     return tuple(totals) + (expected_requests,)
 
 
+def manifest_delete_requests(node):
+    """Calls the engine made to delete manifests in batches, from the `cas_requests_total` cells of every outcome."""
+    return int(
+        float(
+            node.query(
+                "SELECT sum(value) FROM system.dimensional_metrics WHERE metric = 'cas_requests_total' "
+                "AND labels['object'] = 'manifest' AND labels['request'] = 'delete_batch'"
+            ).strip()
+            or 0
+        )
+    )
+
+
 def test_manifest_deletes_go_in_one_request_per_chunk():
     """
     A dropped table's owner-removed manifest bodies are deleted through `DeleteRemovedPartManifests` in
@@ -98,6 +111,7 @@ def test_manifest_deletes_go_in_one_request_per_chunk():
     manifests_before = list_manifests()
     assert len(manifests_before) >= NUM_INSERTS
 
+    requests_before = manifest_delete_requests(node)
     node.query("DROP TABLE t SYNC")
 
     attempted = accepted = s3_deletes = expected_requests = 0
@@ -115,6 +129,9 @@ def test_manifest_deletes_go_in_one_request_per_chunk():
     assert attempted >= NUM_INSERTS, "DeleteRemovedPartManifests never reported the dropped table's manifests"
 
     assert accepted == attempted, "every owner-removed manifest body is deleted or already absent"
+    assert manifest_delete_requests(node) - requests_before == expected_requests, (
+        "the engine's own request count must match the chunking math too"
+    )
     assert s3_deletes == expected_requests, (
         f"chunking is per round, so {attempted} keys at {CHUNK_KEYS} per chunk across however "
         f"many rounds it took should sum to {expected_requests} requests, got {s3_deletes}"

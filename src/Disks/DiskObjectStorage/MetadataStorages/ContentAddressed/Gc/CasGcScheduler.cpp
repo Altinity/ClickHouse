@@ -418,9 +418,17 @@ Cas::RoundReport CasGcScheduler::runRoundLogged(Cas::Gc & round_gc, GcRoundLogRe
         fin.status = Cas::roundVerdict(rep);
         fill_counters();
         fin.duration_microseconds = elapsedMicroseconds(t0);
-        rep.round_attempt_id = round_attempt_id;
         rep.duration_microseconds = fin.duration_microseconds;
-        fin.profile_events = collect_profile_events();
+        /// Reporting only: running out of memory here must not turn a committed round into a failed one.
+        try
+        {
+            rep.round_attempt_id = round_attempt_id;
+            fin.profile_events = collect_profile_events();
+        }
+        catch (...)
+        {
+            tryLogCurrentException(log, "CA GC round counters dropped");
+        }
         publishAttemptEnd(fin);
         attempt_end_published = true;
         log_finish();

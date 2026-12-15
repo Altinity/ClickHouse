@@ -57,7 +57,7 @@ struct MigratePoolReport
     bool dry_run = false;
 };
 
-/// The `reason_code` of a run that returned. The numbers never change.
+/// The `reason_code` of a run that returned, reported by name.
 enum class MigratePoolReasonCode : int8_t
 {
     None = 0,

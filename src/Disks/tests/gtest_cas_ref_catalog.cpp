@@ -2772,12 +2772,22 @@ TEST(CASRefCatalog, CreateNamespaceStep1RetryAfterALostResponseMintsAFreshIncarn
 {
     Step1Fixture t;
     t.backend->failNextWriteWith(t.backend->catalog_key, lostResponse());
+    t.backend->clearJournal();
 
     ASSERT_EQ(t.createA(), CasRefCatalog::NamespaceCreationOutcome::Live);
     t.expectDistinctIncarnationsAndTheLastOneLive();
     ASSERT_GE(t.backend->attempt_numbers.size(), 2u);
     EXPECT_EQ(t.backend->attempt_numbers[0], 1u);
     EXPECT_EQ(t.backend->attempt_numbers[1], 2u);
+
+    /// Two reads between the first and the second write: the engine's settle read, and the fresh read the
+    /// second decision starts from. A retry from the cached catalog would leave only the settle read.
+    const String requests = DB::Cas::tests::renderOwnRequests(*t.backend, t.backend->catalog_key);
+    const size_t first_write = requests.find('W');
+    ASSERT_NE(first_write, String::npos) << requests;
+    const size_t second_write = requests.find('W', first_write + 1);
+    ASSERT_NE(second_write, String::npos) << requests;
+    EXPECT_GE(std::count(requests.begin() + first_write, requests.begin() + second_write, 'R'), 2) << requests;
 }
 
 /// A lost response of a write that DID apply is settled by the engine's read as our own commit: no

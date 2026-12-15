@@ -456,7 +456,7 @@ One row per disk. There is no offline tool for it. A failed round raises its exc
 | `disk_name` | `String` | Disk the round ran on. |
 | `gc_round_attempt_id` | `String` | Id of the attempt. Joins the row to `gc_round_attempt_id` of the round's rows in `system.cas_gc_log` and `system.cas_log`. |
 | `gc_round_number` | `Nullable(UInt64)` | Round the attempt tried, as in `system.cas_gc_log`; a `TooFewChanges` round does not commit it. `NULL` when `NotLeader`. |
-| `status` | `LowCardinality(String)` | A `status` value of `system.cas_gc_log`. `Ok`: the round folded. `NotLeader`: another server leads. `TooFewChanges`: the round did not fold. A failed round raises instead. |
+| `status` | `Enum8` | A `status` value of `system.cas_gc_log`. `Ok`: the round folded. `NotLeader`: another server leads. `TooFewChanges`: the round did not fold. `Failed` and `Cancelled` do not occur: a failed or stopped round raises instead. |
 | `duration_microseconds` | `UInt64` | Duration of the round. |
 | `blobs_condemned` | `UInt64` | Blobs condemned by this round. |
 | `blobs_scheduled_for_deletion` | `UInt64` | Condemned blobs whose deletion intent this round confirmed. |
@@ -589,7 +589,7 @@ One line per GC shard, `name=value` separated by spaces:
 | `gc_shard` | `UInt64` | GC shard of `gc/state`. |
 | `blobs_previewed` | `Nullable(UInt64)` | Rows of this shard among the rows below. Absent from the line of a refused shard. |
 | `status` | `Enum8` | `Ok` or `Failed`. `Skipped`, `Conflict` and `Deferred` do not occur. |
-| `reason_code` | `Enum8` | `None` with `Ok`. `GCRunCorrupted` with `Failed`: a round refuses the shard's runs as corrupt. |
+| `reason_code` | `LowCardinality(String)` | `None` with `Ok`. `GCRunCorrupted` with `Failed`: a round refuses the shard's runs as corrupt. |
 | `detail` | `String` | Printed only for a refused shard: the refusal text, which names the run key. Last on the line. |
 
 #### Rows {#output-gc-dryrun-row}
@@ -609,7 +609,7 @@ Offline only. Progress lines go to stdout before the summary line. The summary l
 | Key | Type | Meaning |
 |---|---|---|
 | `status` | `Enum8` | `Skipped` for a dry run, else `Ok`. `Conflict`, `Deferred` and `Failed` do not occur: a run that cannot migrate the pool throws. |
-| `reason_code` | `Enum8` | `None` when the run completed. `DryRun` for a dry run. `MarkersKept` when the pool is migrated and `--keep-markers` left the legacy markers. |
+| `reason_code` | `LowCardinality(String)` | `None` when the run completed. `DryRun` for a dry run. `MarkersKept` when the pool is migrated and `--keep-markers` left the legacy markers. |
 | `min_reader_generation` | `UInt64` | Reader generation floor of the pool, read at the start of the run. `4` means an earlier run migrated the pool. |
 | `probes_run` | `UInt64` | `1` when the run sent the capability probe write, else `0`. |
 | `slots_read` | `UInt64` | Mount slots listed when the run checked that no member renews. |

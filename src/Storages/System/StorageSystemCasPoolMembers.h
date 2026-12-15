@@ -45,6 +45,9 @@ public:
         const ActionsDAG::Node * predicate,
         ContextPtr context);
 
+    /// The columns a filter may use to pick disks; their types are the table's declared ones.
+    static Block filterSampleBlock();
+
 protected:
     using IStorageSystemOneBlock::IStorageSystemOneBlock;
 

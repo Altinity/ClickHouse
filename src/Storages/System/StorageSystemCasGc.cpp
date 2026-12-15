@@ -85,11 +85,11 @@ ColumnsDescription StorageSystemCasGc::getColumnsDescription()
         {"phase_work_total", nullable_uint64, "Units of work the phase has. NULL when not known in advance; 0 when the phase has nothing to do."},
         {"phase_metrics", counters_map, "Counts of the phase that move while it runs."},
         {"ProfileEvents", counters_map, "Counters of the attempt in flight so far; for a manual round, without what its query counted before. Empty unless `Running`."},
-        {"last_round_status", ContentAddressedGarbageCollectionLogElement::statusDataType(),
+        {"last_round_status", std::make_shared<DataTypeNullable>(ContentAddressedGarbageCollectionLogElement::statusDataType()),
             "How the last finished attempt here ended, as `status` in `system.cas_gc_log`. `Ok`: it folded and committed. "
             "`NotLeader`: another server holds the GC lease. `TooFewChanges`: it led but did not fold. `Failed`: an exception "
             "ended it. `Cancelled`: a stop ended it. "
-            "Empty before one."},
+            "NULL before one."},
         {"last_round_end_time", nullable_date_time, "End of the last finished attempt."},
         {"last_round_duration_microseconds", nullable_uint64, "Duration of the last finished attempt."},
         {"last_error_code", std::make_shared<DataTypeInt32>(), "Exception code of the last finished attempt when it was `Failed` or `Cancelled`; 0 otherwise."},
@@ -128,7 +128,7 @@ void StorageSystemCasGc::appendRow(MutableColumns & res_columns, const String & 
     res_columns[i++]->insert(nullableDateTime(s.leader_last_progress_time));
     res_columns[i++]->insert(running ? s.gc_round_attempt_id : String());
     res_columns[i++]->insert(running ? optional_uint64(s.gc_round_number) : Field());
-    res_columns[i++]->insert(running ? Field(static_cast<Int8>(s.trigger)) : Field());
+    res_columns[i++]->insert(running ? Field(ContentAddressedGarbageCollectionLogElement::triggerName(s.trigger)) : Field());
     res_columns[i++]->insert(running ? s.query_id : String());
     if (running && s.round_start_time)
     {
@@ -146,7 +146,7 @@ void StorageSystemCasGc::appendRow(MutableColumns & res_columns, const String & 
     res_columns[i++]->insert(in_phase ? optional_uint64(s.phase.work_total) : Field());
     res_columns[i++]->insert(in_phase ? map_of(s.phase.keys) : Map());
     res_columns[i++]->insert(running ? map_of(s.roundProfileEvents()) : Map());
-    res_columns[i++]->insert(s.last_round_status ? ContentAddressedGarbageCollectionLogElement::statusName(*s.last_round_status) : String());
+    res_columns[i++]->insert(s.last_round_status ? Field(static_cast<Int8>(*s.last_round_status)) : Field());
     res_columns[i++]->insert(nullableDateTime(s.last_round_end_time));
     res_columns[i++]->insert(optional_uint64(s.last_round_duration_microseconds));
     res_columns[i++]->insert(s.last_error_code);

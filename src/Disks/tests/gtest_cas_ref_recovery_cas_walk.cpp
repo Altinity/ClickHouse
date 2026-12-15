@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -1997,8 +1998,11 @@ TEST(CASRefRecoveryCasWalk, ASecondCallerWaitsForTheWalkInsteadOfRacingIt)
     /// walk holds no lock while parked, so nothing but the serialization flag can be keeping it out.
     std::atomic<bool> second_done{false};
     std::thread second([&] { store->listRefs(ns); second_done.store(true); });
-    for (int i = 0; i < 50 && !second_done.load(); ++i)
+    /// Positive evidence, not an absence of progress: the second caller is counted as parked on the in-flight walk.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (store->refRecoveryWaitersForTest(ns) < 1 && !second_done.load() && std::chrono::steady_clock::now() < deadline)
         std::this_thread::yield();
+    EXPECT_GE(store->refRecoveryWaitersForTest(ns), 1u) << "a second caller must wait out the in-flight walk, not race it";
     EXPECT_FALSE(second_done.load()) << "a second caller must wait out the in-flight walk, not race it";
 
     {

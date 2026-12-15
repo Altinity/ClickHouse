@@ -4,10 +4,11 @@
 #   move the steps out of the measured query.
 
 # The publish steps of an insert and of a merge, per query, from `system.cas_log`: manifests written, parts
-# published, moved, repointed and dropped. That an ordinary ref-log append is one create of `_log/{epoch,seq}`,
-# with no `_ckpt` write and no read of `_ckpt` or of a log, is pinned by `CASRefWriterAppendLane`
-# (`PositiveAppendIsOneCreate`, `MoveAppendIsOneCreate`, `PartPublishCostsTwoLogCreatesAndNoCatalogOrCkptRequest`).
-# The first insert creates the namespace and is not measured.
+# precommitted, published, moved, repointed and dropped. That an ordinary ref-log append is one create of
+# `_log/{epoch,seq}`, with no `_ckpt` write and no read of `_ckpt` or of a log, is pinned by `CASRefWriterAppendLane`
+# (`PositiveAppendIsOneCreate`, `MoveAppendIsOneCreate`, `InsertIsOneManifestCreateAndThreeLogCreates`); requests
+# added above that layer are not.
+# The first insert is not measured.
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
@@ -35,17 +36,17 @@ MERGED=$(${CLICKHOUSE_CLIENT} -q "SELECT name FROM system.parts WHERE database =
 for condition in "query_id = '$Q1'" "endsWith(query_id, '::${MERGED}')"
 do
     ${CLICKHOUSE_CLIENT} -q "
-        SELECT countIf(event_type = 'ManifestWrite'), countIf(event_type = 'RefPublish'), countIf(event_type = 'RefMove'),
+        SELECT countIf(event_type = 'ManifestWrite'), countIf(event_type = 'PrecommitAdd'), countIf(event_type = 'RefPublish'), countIf(event_type = 'RefMove'),
                countIf(event_type = 'RefRepoint'), countIf(event_type = 'RefDrop')
         FROM system.cas_log
         WHERE disk_name = '${DISK_NAME}' AND $condition"
 done
 
-# An insert publishes its part without reading a manifest back: with the decode cache on, every manifest read
-# that sends a request is a miss.
+# An insert publishes its part without reading a manifest back: no manifest body is fetched from the store, with
+# the decode cache on or off.
 ${CLICKHOUSE_CLIENT} -q "SYSTEM FLUSH LOGS query_log"
 ${CLICKHOUSE_CLIENT} -q "
-    SELECT ProfileEvents['CASManifestDecodeCacheMisses']
+    SELECT ProfileEvents['CASPartFolderManifestGets']
     FROM system.query_log
     WHERE current_database = currentDatabase() AND query_id = '$Q1' AND type = 'QueryFinish'"
 

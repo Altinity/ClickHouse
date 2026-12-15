@@ -2082,6 +2082,33 @@ TEST(CASHeartbeatFloor, StableIncarnationPastThresholdIsFenced)
     EXPECT_EQ(fenced.seq, before.seq + 1);
 }
 
+/// A fence that landed is reported through `on_fenced` even when a later slot read throws and no floor is returned.
+TEST(CASHeartbeatFloor, FenceIsReportedWhenALaterSlotFailsTheWalk)
+{
+    auto b = std::make_shared<InMemoryBackend>();
+    Layout l("p");
+    Ops ops(b);
+    seedMount(ops.op, l, "s1", /*expires*/ 10, /*fenced*/ false, /*min_active_build_sequence*/ 0);
+    seedMount(ops.op, l, "s2", /*expires*/ 10, /*fenced*/ false, /*min_active_build_sequence*/ 0);
+
+    MountObservationMap obs;
+    std::set<String> warned;
+    computeHeartbeatFloor(ops.op, l, kNowMs, frozenClock(0), kObserverLeaseMs, kCadenceMs, obs, warned);
+
+    const auto got = ops.op.read(l.mountKey("s2"), Retry::standard());
+    ASSERT_TRUE(got.has_value());
+    mustCommit(ops.op.replace(l.mountKey("s2"), "not a mount body", got->etag, Retry::standard()), "s2 damaged");
+
+    std::vector<String> reported;
+    DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&]
+    {
+        computeHeartbeatFloor(ops.op, l, kNowMs, frozenClock(kStableThresholdMs),
+            kObserverLeaseMs, kCadenceMs, obs, warned, {}, [&](const String & srid) { reported.push_back(srid); });
+    });
+    EXPECT_EQ(reported, std::vector<String>{"s1"});
+    EXPECT_TRUE(decodeMountLease(ops.op.read(l.mountKey("s1"), Retry::standard())->bytes).gc_fenced);
+}
+
 TEST(CASHeartbeatFloor, RenewalBetweenRoundsRestartsObservation)
 {
     auto b = std::make_shared<InMemoryBackend>();

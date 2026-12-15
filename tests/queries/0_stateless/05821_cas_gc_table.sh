@@ -37,7 +37,7 @@ ${CLIENT} -q "SYSTEM CAS GC RUN '${DISK_NAME}'" > /dev/null
 
 echo "after a round"
 ${CLIENT} -q "
-    SELECT state, is_leader, last_round_status != '', last_round_end_time IS NOT NULL, gc_round_attempt_id, phase_number, phase, gc_id = leader_gc_id
+    SELECT state, is_leader, last_round_status IS NOT NULL, last_round_end_time IS NOT NULL, gc_round_attempt_id, phase_number, phase, gc_id = leader_gc_id
     FROM system.cas_gc WHERE disk_name = '${DISK_NAME}'"
 
 echo "columns"

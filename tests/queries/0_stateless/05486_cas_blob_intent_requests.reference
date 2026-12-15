@@ -1,5 +1,5 @@
 condemning round: status blobs_condemned blobs_scheduled_for_deletion blob_deletes_answered = ok
-bodies deleted by the rounds: ok
+bodies deleted by the first deleting round (answered, failures): ok
 new content	ok
 duplicate	ok
 duplicate after the condemning round	ok

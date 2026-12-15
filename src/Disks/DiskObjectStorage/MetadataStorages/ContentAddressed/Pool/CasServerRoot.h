@@ -474,12 +474,14 @@ struct HeartbeatFloor
 };
 
 /// `throw_if_stopped` runs before each page of the slot listing after the first, with the slots counted and fenced so
-/// far; it throws to end the walk.
+/// far; it throws to end the walk. `on_fenced` runs with the srid right after each fence is written, so a fence is
+/// reported even when a later slot read throws and no `HeartbeatFloor` is returned.
 HeartbeatFloor computeHeartbeatFloor(CasOperation & op, const Layout & l, uint64_t now_ms,
                                      const std::function<uint64_t()> & mono_ms_fn,
                                      uint64_t observer_lease_ms, uint64_t cadence_ms, MountObservationMap & obs,
                                      std::set<String> & lease_mismatch_warned,
-                                     const std::function<void(const HeartbeatFloor & so_far)> & throw_if_stopped = {});
+                                     const std::function<void(const HeartbeatFloor & so_far)> & throw_if_stopped = {},
+                                     const std::function<void(const String & srid)> & on_fenced = {});
 
 /// One `gc/server-roots/<srid>/mount` slot whose holder is not provably finished with the prefix.
 struct NonTerminalMountSlot

@@ -63,11 +63,11 @@ public:
     GcPhaseTimer & operator=(const GcPhaseTimer &) = delete;
 
     /// Record one phase-specific count. Overwrites a previous value for the same key. Without memory the count is lost.
-    void metric(const String & key, UInt64 value) noexcept
+    void metric(std::string_view key, UInt64 value) noexcept
     {
         try
         {
-            metrics[key] = value;
+            metrics[String(key)] = value;
         }
         catch (...) // NOLINT(bugprone-empty-catch)
         {

@@ -54,6 +54,13 @@ public:
         return it == refusal_counts.end() ? 0 : it->second;
     }
 
+    /// Whether the request this backend refused for `key` was a mutation (write, remove or publish).
+    bool refusedMutation(const String & key) const
+    {
+        std::lock_guard lock(mutex);
+        return refused_mutation_keys.contains(key);
+    }
+
     /// Every key (or list prefix / publish destination) this backend has ever decided a request for, in
     /// `FirstPerKey` mode every one of them by construction (`refused_keys` records the key whether or
     /// not this particular call refused it), sorted. Lets a coverage test enumerate what it must check
@@ -84,14 +91,14 @@ public:
 
     RawRemoval remove(const String & key, const String & expected_value, TransportAccess & access) override
     {
-        refuseOrPass(key);
+        refuseOrPass(key, /*is_mutation=*/true);
         return inner->remove(key, expected_value, access);
     }
 
     void removeManyWriteOnce(const std::vector<WriteOnceKey> & keys, TransportAccess & access) override
     {
         for (const WriteOnceKey & key : keys)
-            refuseOrPass(key.str());
+            refuseOrPass(key.str(), /*is_mutation=*/true);
         inner->removeManyWriteOnce(keys, access);
     }
 
@@ -99,14 +106,14 @@ public:
         const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
     {
         for (const RawConditionalRemove & removal : removals)
-            refuseOrPass(removal.key);
+            refuseOrPass(removal.key, /*is_mutation=*/true);
         return inner->removeManyIfTokensMatch(removals, access);
     }
 
     std::expected<String, RawConflict> write(const String & key, const String & bytes,
                                              const std::optional<String> & expected_value, TransportAccess & access) override
     {
-        refuseOrPass(key);
+        refuseOrPass(key, /*is_mutation=*/true);
         return inner->write(key, bytes, expected_value, access);
     }
 
@@ -118,7 +125,7 @@ public:
 
     void publish(const BlobPublishRequest & request, TransportAccess & access) override
     {
-        refuseOrPass(request.destination_key);
+        refuseOrPass(request.destination_key, /*is_mutation=*/true);
         inner->publish(request, access);
     }
 
@@ -143,14 +150,18 @@ public:
 
 private:
     /// Decide this request and record a refusal, then throw outside the lock.
-    void refuseOrPass(const String & key)
+    void refuseOrPass(const String & key, const bool is_mutation = false)
     {
         bool refusing = false;
         {
             std::lock_guard lock(mutex);
             refusing = mode == Mode::FirstPerKey ? refused_keys.insert(key).second : (++requests % every_nth) == 0;
             if (refusing)
+            {
                 ++refusal_counts[key];
+                if (is_mutation)
+                    refused_mutation_keys.insert(key);
+            }
         }
         if (refusing)
             throw S3Exception(error, "throttled by ThrottlingBackend: {}", key);
@@ -164,6 +175,7 @@ private:
     mutable std::mutex mutex;
     std::set<String> refused_keys;
     std::map<String, size_t> refusal_counts;
+    std::set<String> refused_mutation_keys;
     size_t requests = 0;
 };
 

@@ -310,13 +310,13 @@ namespace
     }
 
     /// Answers the caller declared it handles, so they are not request errors:
-    /// - 404 inside `Expect404ResponseScope`;
+    /// - 404 inside an `Expect404ResponseScope` opened with `Skip`;
     /// - 412 to a conditional write inside `ExpectPreconditionFailedResponseScope`. The method and header test keeps
     ///   any other request sent inside the scope counted, such as a HEAD the client issues on its own.
     bool isExpectedErrorAnswer(int status_code, const Poco::Net::HTTPRequest & poco_request)
     {
         if (status_code == Poco::Net::HTTPResponse::HTTP_NOT_FOUND)
-            return Expect404ResponseScope::is404Expected();
+            return Expect404ResponseScope::is404SkippedInErrorCounters();
 
         if (status_code != Poco::Net::HTTPResponse::HTTP_PRECONDITION_FAILED
             || !ExpectPreconditionFailedResponseScope::isPreconditionFailedExpected())

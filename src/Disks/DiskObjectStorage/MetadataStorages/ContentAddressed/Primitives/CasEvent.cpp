@@ -9,8 +9,15 @@ namespace DB::Cas
 
 void logDroppedEvent() noexcept
 {
-    LockMemoryExceptionInThread lock_memory_tracker(VariableContext::Global);
-    tryLogCurrentException(getLogger("CasEventSink"), "CAS audit row dropped");
+    /// `getLogger` allocates on first use and `LockMemoryExceptionInThread` does not stop `std::bad_alloc`.
+    try
+    {
+        LockMemoryExceptionInThread lock_memory_tracker(VariableContext::Global);
+        tryLogCurrentException(getLogger("CasEventSink"), "CAS audit row dropped");
+    }
+    catch (...) // NOLINT(bugprone-empty-catch)
+    {
+    }
 }
 
 }

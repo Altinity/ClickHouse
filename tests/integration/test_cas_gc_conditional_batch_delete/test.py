@@ -68,6 +68,19 @@ def gc_pending_delete_rows(node, disk_name, after_round):
     return [json.loads(row) for row in rows.splitlines()]
 
 
+def cas_request_total(node, cas_object, request):
+    """Sum of the `cas_requests_total` cells of one object and request over every outcome."""
+    return int(
+        float(
+            node.query(
+                "SELECT sum(value) FROM system.dimensional_metrics WHERE metric = 'cas_requests_total' "
+                f"AND labels['object'] = '{cas_object}' AND labels['request'] = '{request}'"
+            ).strip()
+            or 0
+        )
+    )
+
+
 def reclaim_blob_bodies(pool_prefix, blob_chunk_keys, intent_chunk_keys):
     node = cluster.instances["node"]
     disk_name = f"disk_{pool_prefix}"
@@ -89,6 +102,7 @@ def reclaim_blob_bodies(pool_prefix, blob_chunk_keys, intent_chunk_keys):
     created_blobs = list_keys(pool_prefix, "blobs")
     assert len(created_blobs) > BLOB_REQUEST_START_KEYS
     first_round = latest_gc_round(node, disk_name)
+    intent_requests_before = cas_request_total(node, "intent", "delete_batch")
     before_drop_us = int(node.query("SELECT toUnixTimestamp64Micro(now64(6))"))
     node.query(f"DROP TABLE {table} SYNC")
 
@@ -101,6 +115,7 @@ def reclaim_blob_bodies(pool_prefix, blob_chunk_keys, intent_chunk_keys):
         pytest.fail(f"{disk_name}: GC left blobs {remaining} or intents {list_keys(pool_prefix, 'blob-intents')}")
 
     total_deleted = total_body_requests = total_intent_requests = 0
+    total_s3_requests = total_expected_intent_requests = 0
     max_single_blob_requests = single_intent_tails = 0
     saw_intent_request_over_blob_start = False
     for row in gc_pending_delete_rows(node, disk_name, first_round):
@@ -127,6 +142,8 @@ def reclaim_blob_bodies(pool_prefix, blob_chunk_keys, intent_chunk_keys):
         body_requests = chunks
         row["intent_requests"] = row["s3_requests"] - body_requests
         assert row["intent_requests"] == expected_intent_requests, row
+        total_s3_requests += row["s3_requests"]
+        total_expected_intent_requests += expected_intent_requests
         total_deleted += row["deleted"]
         total_body_requests += body_requests
         total_intent_requests += row["intent_requests"]
@@ -138,6 +155,15 @@ def reclaim_blob_bodies(pool_prefix, blob_chunk_keys, intent_chunk_keys):
             saw_intent_request_over_blob_start = True
     assert total_deleted == len(created_blobs)
     assert total_intent_requests > 0
+    # Two equations that do not share a derived term: the engine's own count of intent requests, and the store's
+    # request count minus the blob chunks. Per-round errors that cancel each other cannot satisfy both.
+    intent_request_delta = cas_request_total(node, "intent", "delete_batch") - intent_requests_before
+    assert intent_request_delta == total_expected_intent_requests, (intent_request_delta, total_expected_intent_requests)
+    assert total_s3_requests - intent_request_delta == total_body_requests, (
+        total_s3_requests,
+        intent_request_delta,
+        total_body_requests,
+    )
     if blob_chunk_keys > 1:
         assert total_body_requests < total_deleted, "expected a multi-key blob delete request"
     # The intent request size does not follow the blob request size.
