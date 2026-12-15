@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Tags: no-fasttest, no-random-settings, no-random-merge-tree-settings
 # Publish steps of one INSERT into a warm namespace on a content-addressed disk, from `system.cas_log`: the
-# manifest, the ref-log append that publishes the part under its temporary name, and the ref-log append that
-# moves it to its final name. Their request counts are pinned by
-# `CASRefWriterAppendLane.PartPublishCostsTwoLogCreatesAndNoCatalogOrCkptRequest`.
+# manifest, the ref-log append that precommits it, the one that publishes the part under its temporary name, and
+# the one that moves it to its final name. The request counts of the store-level sequence are pinned by
+# `CASRefWriterAppendLane.InsertIsOneManifestCreateAndThreeLogCreates`; requests added above that layer are not.
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
@@ -25,7 +25,7 @@ ${CLICKHOUSE_CLIENT} -q "
     SELECT 'publish_rows_per_insert', groupUniqArray(rows), count()
     FROM
     (
-        SELECT (countIf(c.event_type = 'ManifestWrite'), countIf(c.event_type = 'RefPublish'), countIf(c.event_type = 'RefMove')) AS rows
+        SELECT (countIf(c.event_type = 'ManifestWrite'), countIf(c.event_type = 'PrecommitAdd'), countIf(c.event_type = 'RefPublish'), countIf(c.event_type = 'RefMove')) AS rows
         FROM system.query_log AS q
         LEFT JOIN (SELECT query_id, event_type FROM system.cas_log WHERE disk_name = '${D}') AS c ON c.query_id = q.query_id
         WHERE q.type = 'QueryFinish' AND q.current_database = currentDatabase() AND q.log_comment LIKE '${D}_insert_%'
