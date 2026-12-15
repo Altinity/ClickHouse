@@ -1478,15 +1478,15 @@ deletion intents have their own events: `blob_intent_adopt`, `blob_intent_delete
 outcome `standing`, and `corrupt_decode` for a body `GC` cannot decode (see
 [GC decisions on deletion intents](/operations/system-tables/cas_log#gc-intent-events)).
 
-`cas-fsck` separates `dangling` — referenced but missing, i.e. data loss — from the
-present-but-unreferenced family. The latter is reported as one `unreachable` total, broken down into
-`pending_gc` (already in the retired pipeline, deletion scheduled), `awaiting_gc` (the drop is not
-folded yet, or `GC` never ran), `stale_edge_superseded` (a round that committed during the scan folded the
-edges that looked stale), `unaccounted` (absent from the whole `GC` view, or a malformed key under `blobs/`; keys ending in `.meta` are not examined by this class) and pre-precommit
-manifest debris. `pending_gc` and `awaiting_gc` are ordinary backlog; `unaccounted` that persists
+`cas-fsck` separates `blobs_missing` — referenced but missing, i.e. data loss — from the
+present-but-unreferenced family. The latter is reported as one `blobs_unreferenced` total, broken down into
+`blobs_unreferenced_scheduled_for_deletion` (already in the retired pipeline, deletion scheduled), `blobs_awaiting_fold` (the drop is not
+folded yet, or `GC` never ran), `blobs_with_stale_references_superseded` (a round that committed during the scan folded the
+edges that looked stale), `blobs_unaccounted` (absent from the whole `GC` view, or a malformed key under `blobs/`; keys ending in `.meta` are not examined by this class) and pre-precommit
+manifest debris. `blobs_unreferenced_scheduled_for_deletion` and `blobs_awaiting_fold` are ordinary backlog; `blobs_unaccounted` that persists
 across rounds is an anomaly; and two further classes are hard findings rather than backlog:
-`stale_edge` (every remaining source edge on the blob names a missing manifest, so incremental
-`GC` can never reclaim it) and `corrupted_runs` (a source-edge run or fold seal
+`blobs_with_stale_references` (every remaining source edge on the blob names a missing manifest, so incremental
+`GC` can never reclaim it) and `gc_runs_corrupted` (a source-edge run or fold seal
 that a `GC` round refuses as corrupt).
 
 ## Operational surface {#operational-surface}
@@ -1501,5 +1501,5 @@ that a `GC` round refuses as corrupt).
 `SYSTEM CAS DROP POOL MEMBER '<server_root_id>' FROM DISK '<disk>'` — removal of a dead
 replica, distinct from ordinary `GC` — is covered on the
 [mounts-and-leases page](/antalya/cas/architecture/mounts-and-leases#mount-lifecycle).
-`SYSTEM CAS FSCK <disk>` (`clickhouse-disks cas-fsck`) and its `dangling`/`unreachable` vocabulary
+`SYSTEM CAS FSCK <disk>` (`clickhouse-disks cas-fsck`) and its `blobs_missing` and `blobs_unreferenced` columns
 are a read-only diagnostic pass, not part of the `GC` protocol itself.

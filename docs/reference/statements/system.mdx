@@ -669,7 +669,7 @@ SYSTEM CAS FSCK [ON CLUSTER cluster_name] disk_name
 covered every namespace, else `Failed`; `first_failure_reason` names the first hard finding, and `is_partial` is `1` when
 the scan did not cover the pool. The columns are listed in the
 [CAS operations guide](/antalya/cas/operations/debugging#output-fsck). Counts the scan did not measure are `NULL`.
-`blobs_missing` is the count that means data loss. Three intent columns are findings that make a scan fail:
+`blobs_missing` and `manifests_missing_or_mismatched` are the counts that mean data loss. Three intent columns are findings that make a scan fail:
 `intents_malformed` (a key under `blob-intents/` that is no intent key), `checks_failed` (a read of a deletion intent
 failed, among other checks) and `blobs_pending_without_intent` (a `pending` GC row whose deletion intent is absent while
 its body is present: GC would delete that body without warning any writer, so stop GC on the pool and report it).
@@ -678,6 +678,7 @@ through the normal pipeline (condemn, delete the body, remove the intent), not a
 deletion intents from the listing and reads the intent of each `pending` GC row; the per-intent verification
 (`intents_current`, `intents_replaced`, `intents_body_gone`, and the check of an intent's bytes) is available only as
 `cas-fsck --verify-intents`.
+A read that hits the query's memory limit is retried until `cas_request_window_ms` ends, then fails with `NETWORK_ERROR`; see [the CAS operations guide](/antalya/cas/operations/debugging#sql-fsck).
 This is a summary-only scan; per-object detail requires the offline `clickhouse-disks cas-fsck --detail`.
 
 ### SYSTEM CAS FORGET {#system-cas-forget}

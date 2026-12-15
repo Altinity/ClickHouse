@@ -271,11 +271,11 @@ SYSTEM CAS FSCK cas;
 
 Returns one row. `status` is `Ok` or `Failed`, `first_failure_reason` names the first hard finding and `is_partial` is `1`
 when the scan did not cover the pool; the columns are listed under [the FSCK result row](#output-fsck).
-`blobs_missing` is the column that means data loss. `blobs_unreferenced`,
+`blobs_missing` and `manifests_missing_or_mismatched` are the columns that mean data loss. `blobs_unreferenced`,
 `blobs_unreferenced_scheduled_for_deletion` and `blobs_awaiting_fold` are objects still moving through the normal
 intent, body-delete and intent-delete rounds, not a problem on their own. The other hard findings are
-`manifests_missing_or_mismatched`, `namespaces_chain_broken`, `gc_runs_corrupted`, `keys_unparsable`,
-`intents_malformed`, `checks_failed` and `blobs_pending_without_intent`. `namespaces_chain_broken` counts namespaces whose
+`namespaces_chain_broken`, `gc_runs_corrupted`, `keys_unparsable`,
+`intents_malformed`, `checks_failed`, `blobs_pending_without_intent` and `blobs_with_stale_references` (`NULL` in the SQL scan). `namespaces_chain_broken` counts namespaces whose
 ref-log chain ends below a log listed above that end, or whose snapshot base, records or links are corrupt
 while `_ckpt` is unchanged. `gc_runs_corrupted` counts GC source-edge runs and fold seals that a `GC` round refuses as
 corrupt; under `--detail` its row names the finding and the reason. A refused shard that has no run is named
@@ -312,16 +312,16 @@ accept an intent with other bytes as a confirmation.
 | Class | State | Finding? | Action |
 |---|---|---|---|
 | `intents_listed` | A key under `blob-intents/` that parses | No | None. A count, not a verdict |
-| `intent_current` | `--verify-intents` only. The body now at the blob's key is the incarnation the intent names | No | None. The intent of a `pending` row, or of a blob that is referenced again |
-| `intent_replaced` | `--verify-intents` only. The body now at the key is another incarnation | No | None. `GC` removes the intent once no part references the blob; until then it stays |
-| `intent_body_gone` | `--verify-intents` only. No body at the key | No | None. This is the normal state of a deleted blob until `GC` removes the intent |
+| `intents_current` | `--verify-intents` only. The body now at the blob's key is the incarnation the intent names | No | None. The intent of a `pending` row, or of a blob that is referenced again |
+| `intents_replaced` | `--verify-intents` only. The body now at the key is another incarnation | No | None. `GC` removes the intent once no part references the blob; until then it stays |
+| `intents_body_gone` | `--verify-intents` only. No body at the key | No | None. This is the normal state of a deleted blob until `GC` removes the intent |
 | `intents_malformed` | The key is not an intent key; with `--verify-intents` also: the bytes are not the intent record | **Yes**: the report is unclean and `cas-fsck` exits 1 | No build writes such an object. Keep the key from the `--detail` output and file a bug; do not delete it by hand while `GC` runs |
 | `checks_failed` | A read of an intent (a `pending` row's, or any with `--verify-intents`) or a `HEAD` of its body failed, the body's token has no canonical identity, the fold seal `gc/state` names is absent, `gc/state` moved at every read of the `GC` snapshot, or `gc/state` is below generation 4, which every `GC` round refuses, so the `pending` rows were not checked; `cas-fsck` also counts a creator's mount slot it could not read | **Yes**: the report is unclean and `cas-fsck` exits 1, naming the first failure | The scan could not check what it was asked to. A refused `blob-intents/` prefix (a 403) lands here. Fix the store or the credential's rights and run again |
-| `pending_without_intent` | A `pending` row, its intent absent, its body present with the row's token | **Yes**: the report is unclean and `cas-fsck` exits 1 | `GC` would delete this body without warning any writer. Stop `GC` on this pool and report it with the `--detail` output. The scan repairs nothing |
-| `pending_intent_absent` | A `pending` row, its intent absent, and its body gone or replaced (or the row moved on while the scan ran) | No | None. The row is about to become `standing` or to move; nothing is at risk |
-| `pending_token_rejected` | A `pending` row whose token has no canonical identity, so no intent key exists for it | No | None. `GC` never deletes such a body |
-| `standing_present` | A `standing` row, with the body present again under the row's token | No | `GC` records it and deletes nothing, and the intent is present, so a writer publishes fresh. Investigate only if it persists |
-| `legacy_marker` | A `.meta` object beside a body, left from the marker protocol | No | None needed: nothing reads it. `cas-migrate-pool` removes them; `cas-fsck --fix legacy-markers` removes any that remain |
+| `blobs_pending_without_intent` | A `pending` row, its intent absent, its body present with the row's token | **Yes**: the report is unclean and `cas-fsck` exits 1 | `GC` would delete this body without warning any writer. Stop `GC` on this pool and report it with the `--detail` output. The scan repairs nothing |
+| `blobs_pending_intent_absent` | A `pending` row, its intent absent, and its body gone or replaced (or the row moved on while the scan ran) | No | None. The row is about to become `standing` or to move; nothing is at risk |
+| `blobs_pending_token_rejected` | A `pending` row whose token has no canonical identity, so no intent key exists for it | No | None. `GC` never deletes such a body |
+| `blobs_standing_present` | A `standing` row, with the body present again under the row's token | No | `GC` records it and deletes nothing, and the intent is present, so a writer publishes fresh. Investigate only if it persists |
+| `legacy_markers` | A `.meta` object beside a body, left from the marker protocol | No | None needed: nothing reads it. `cas-migrate-pool` removes them; `cas-fsck --fix legacy-markers` removes any that remain |
 
 On a local object storage, which `cas-fsck` opens read-only and which then refuses every delete, `--fix
 legacy-markers` is refused before the scan; run `cas-migrate-pool` instead, which removes the markers of a migrated
@@ -509,7 +509,7 @@ A count is `NULL` where the scan did not run the phase that measures it. A scan 
 | `status` | `Enum8` | `Ok` or `Failed`; `Skipped`, `Conflict` and `Deferred` do not occur. `Ok` when no hard finding is nonzero and the scan is complete, else `Failed`. Stale references are checked only by `cas-fsck --detail`, so `Ok` from `SYSTEM CAS FSCK` says nothing about them: `blobs_with_stale_references` is `NULL` there. |
 | `first_failure_reason` | `LowCardinality(String)` | Empty on `Ok`. Else the first hard finding in the order of the list above: `BlobMissing`, `ManifestMissingOrMismatched`, `ChainBroken`, `GCRunCorrupted`, `KeyUnparsable`, `IntentMalformed`, `CheckFailed`, `PendingWithoutIntent` or `StaleReferences`. A partial scan with no finding is `ScanPartial`. Several findings can apply at once; the counts show all of them. |
 | `is_partial` | `UInt8` | `1` when the scan did not cover the pool: it hit its deadline under `--partial`, or `namespaces_unchecked` is nonzero. |
-| `blobs_missing` | `Nullable(UInt64)` | Hard finding. Blobs a live ref names that the pool does not hold, after a recheck by `HEAD`. |
+| `blobs_missing` | `Nullable(UInt64)` | Hard finding. Blobs a live ref names that the pool does not hold, after a recheck against the ref's current manifest. If that recheck cannot read the manifest, the blob stays counted and its namespace is also counted in `namespaces_unchecked`. |
 | `manifests_missing_or_mismatched` | `Nullable(UInt64)` | Hard finding. Committed refs whose manifest body is absent or is not that ref's own. |
 | `namespaces_chain_broken` | `Nullable(UInt64)` | Hard finding. Namespaces whose ref-log chain has a proven hole. |
 | `gc_runs_corrupted` | `Nullable(UInt64)` | Hard finding. GC source-edge runs and fold seals a GC round refuses as corrupt. |
@@ -519,7 +519,7 @@ A count is `NULL` where the scan did not run the phase that measures it. A scan 
 | `blobs_pending_without_intent` | `Nullable(UInt64)` | Hard finding. Condemned `pending` rows whose intent is absent while the body is present: GC would delete a body no writer is warned about. |
 | `blobs_with_stale_references` | `Nullable(UInt64)` | Hard finding. Blobs whose every remaining source edge names a manifest that no longer exists, so no round can reclaim them. `NULL` where the cross-check did not finish: it needs `--detail` over the whole pool, a GC snapshot read in full, every manifest body decoded, and a conclusive second snapshot read. |
 | `blobs_with_stale_references_superseded` | `Nullable(UInt64)` | Tool line only. Candidates for `blobs_with_stale_references` that a later read of the GC snapshot no longer shows. Not a finding. `NULL` where the cross-check did not finish. |
-| `namespaces_unchecked` | `Nullable(UInt64)` | Namespaces the walk could prove neither way. Not a finding, but the scan is partial: `status` is `Failed` and `first_failure_reason` is `ScanPartial` unless a hard finding comes first. Rerun and treat a repeat as a finding. |
+| `namespaces_unchecked` | `Nullable(UInt64)` | Namespaces the scan could prove neither way. Not a finding, but the scan is partial: `status` is `Failed` and `first_failure_reason` is `ScanPartial` unless a hard finding comes first. Rerun and treat a repeat as a finding. |
 | `ref_records_walked` | `Nullable(UInt64)` | Ref-log records the walk read and proved. |
 | `intents_listed` | `Nullable(UInt64)` | Keys under `blob-intents/` that parse. |
 | `intents_stored_bytes` | `Nullable(UInt64)` | Stored bytes of every listed deletion intent. |
