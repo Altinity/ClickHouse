@@ -108,6 +108,19 @@ TEST(CASThrottlingGate, EveryUserVisibleStatementSucceedsUnderFirstPerKeyThrottl
     EXPECT_GT(keys_needing_more_than_one_request, 0u)
         << "no throttled key needed more than one post-refusal request -- every refusal landed on a "
            "trivially-retried read/list/head";
+
+    /// A refused ref-log create is ambiguous, so the engine reads the key before it writes again. The ordinary
+    /// append sends one create and no read, so a read followed by a write on a log key is that settle read.
+    size_t log_keys_settled_by_read = 0;
+    for (const String & key : throttled->decidedKeys())
+    {
+        if (!key.contains("/_log/"))
+            continue;
+        const String requests = DB::Cas::tests::renderOwnRequests(*inner, key);
+        if (requests.starts_with('R') && requests.find('W', 1) != String::npos)
+            ++log_keys_settled_by_read;
+    }
+    EXPECT_GT(log_keys_settled_by_read, 0u) << "no refused ref-log create was settled by a read before it was resent";
 }
 
 #endif
