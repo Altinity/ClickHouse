@@ -102,15 +102,22 @@ TEST(CASCommandOutput, GcRunColumnsAreGolden)
     EXPECT_EQ(columnList<RoundReport>(roundReportFields()), expected);
 }
 
-/// The `status` of each verdict is the value `system.cas_gc_log` writes for it.
+/// The `status` column has the type of `system.cas_gc_log.status`, and each verdict's value names the same status there.
 TEST(CASCommandOutput, GcRunStatusValuesAreTheValuesOfTheGcLog)
 {
+    const auto log_type = ContentAddressedGarbageCollectionLogElement::statusDataType();
+    EXPECT_EQ(casReportColumns<RoundReport>(roundReportFields()).getPhysical("status").type->getName(), log_type->getName());
+    const auto & log_enum = dynamic_cast<const DataTypeEnum8 &>(*log_type);
+
     RoundReport not_leader;
     RoundReport deferred = ledRound();
     deferred.deferred = true;
-    for (const RoundReport & report : {ledRound(), not_leader, deferred})
-        EXPECT_EQ(rowOf<RoundReport>(roundReportFields(), report).at("status"),
-            Field(static_cast<Int64>(roundVerdict(report))));
+    const std::vector<std::pair<RoundReport, String>> verdicts{{ledRound(), "Ok"}, {not_leader, "NotLeader"}, {deferred, "TooFewChanges"}};
+    for (const auto & [report, name] : verdicts)
+    {
+        const Int64 value = rowOf<RoundReport>(roundReportFields(), report).at("status").safeGet<Int64>();
+        EXPECT_EQ(String(log_enum.getNameForValue(static_cast<Int8>(value))), name);
+    }
 }
 
 TEST(CASCommandOutput, GcRunLeaderRowCarriesTheMeasuredGauges)
