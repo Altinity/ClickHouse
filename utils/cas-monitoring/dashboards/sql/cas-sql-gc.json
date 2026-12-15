@@ -467,7 +467,7 @@
   {
    "type": "timeseries",
    "title": "Round length by kind and outcome (s)",
-   "description": "Longest leader round per interval, split by trigger (Scheduled, Manual) and outcome. Followers that are not leader (NotLeader) are left out.",
+   "description": "Longest leader round per interval, split by trigger (Scheduled, Manual, Rebuild) and outcome. Followers that are not leader (NotLeader) are left out.",
    "targets": [
     {
      "refId": "A",

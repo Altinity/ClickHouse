@@ -955,8 +955,9 @@ named in that line:
 `orphan_manifest_sweep_completed_at_ms`, `intent_sweep_cursor`, and the lease. A
 folding round publishes it with exactly one commit `CAS` in phase 13, `CommitRound`; the fold
 itself performs no `CAS` of its own, and within a round execution phase 1's lease `CAS` over the
-same object is the only other writer. Outside the round, `SYSTEM CAS GC REBUILD` replaces the
-baseline with a `CAS` of its own.
+same object is the only other writer. The rebuild round that `SYSTEM CAS GC REBUILD` queues renews the lease
+before each flush of its runs and replaces the baseline with one commit `CAS`. Over an absent or undecodable
+`gc/state` it holds no lease and writes `gc/state` only at that commit.
 
 The orphan-sweep cursor and completion timestamp control pacing, not deletion authority. A nonempty
 cursor denotes an unfinished traversal; its next page can run on the next ordinary fold without an interval wait.
@@ -1411,10 +1412,12 @@ planning `LIST` and `GET` cost is paid in phase 10.
 A `RoundFinish` row of `system.cas_gc_log` carries a `status`: `Ok` (folded and committed), `TooFewChanges` (phase 4
 chose not to fold), `NotLeader` (returned after phase 1), `Failed` or `Cancelled`. `Cancelled`: a manual round whose
 query was killed or timed out, or a round that ended with a transient error after the disk began tearing down or
-after it saw `SYSTEM CAS GC STOP`. `Failed`: any other exception, with its code in `error_code`. After a transient code (the object
+after it saw `SYSTEM CAS GC STOP`. `Failed`: any other exception, with its code in `error_code`, or a refused
+rebuild, with the refusal in `error` (`error_code` is `0` unless the refusal threw). After a transient code (the object
 storage refused or timed out, another leader moved `gc/state`, or a manual round hit its memory limit; the list is
 `isTransientGcRoundError` in `CasGcScheduler.cpp`), this `Gc` keeps its leadership and heartbeat; after
-any other code it drops leadership. Either way the next scheduled round folds again. A failed round may
+any other code it drops leadership. Either way the next scheduled round folds again. A refused rebuild consumes its
+request and is not retried. A failed round may
 already have committed its `gc/state` (`gc_generation` is set): see [post-commit failures](#post-commit-failures).
 
 `system.cas_gc_log` emits `RoundStart`, `PhaseFinish` and `RoundFinish` rows, correlated by `gc_round_attempt_id`.
@@ -1454,7 +1457,7 @@ that a `GC` round refuses as corrupt).
 |---|---|
 | `SYSTEM CAS GC RUN [<disk>]` | One synchronous round execution on the contacted node; only the lease holder (the GC leader, `is_leader = 1` in `system.cas_gc`) makes progress, and on any other node the command returns `status = 'NotLeader'`, zero counts and no error. The disk is optional: without it every content-addressed disk on the node runs one round. It runs even while the scheduler is stopped |
 | `SYSTEM CAS GC STOP <disk>` / `SYSTEM CAS GC START <disk>` | Stop or resume future background rounds on that disk's scheduler, preserving its identity. The disk is required |
-| `SYSTEM CAS GC REBUILD [FORCE] <disk>` (`clickhouse-disks cas-gc-rebuild`) | Rebuilds the `GC` baseline from the ref logs, the ref snapshots and the part manifests they name, and returns one row when it is done. It runs synchronously on the server that received the command, outside the scheduler, and has no time limit. It runs when `gc/state` is absent or does not decode, or when its lease was never held; a readable `gc/state` is then refused unless `FORCE` is given. A `gc/state` whose lease was held is refused, with or without `FORCE`, with `another GC leader holds the lease`; one that names a missing fold seal is refused before the lease is tried, with a message that says the pool must be recreated (see [GC refuses its bookkeeping](/antalya/cas/operations/debugging#gc-bookkeeping-corrupt)). It deletes nothing and condemns nothing, carries the holds of the newest fold seal, and resets `intent_sweep_cursor`, so the intent sweep then re-adopts every intent of the pool. It deliberately over-protects: it prefers bounded leaks to an under-count. A manifest no ref log names is not counted; the [orphan-manifest sweep](/antalya/cas/architecture/manifests-and-refs#orphan-sweep) deletes it once its build is retired. An `ABORTED` commit conflict or `CAS_DELETE_MARKER` from a delete request is not a reason to rebuild. Refusals and when `FORCE` is needed: [`SYSTEM CAS GC REBUILD`](/antalya/cas/operations/debugging#sql-gc-rebuild). The disk is required |
+| `SYSTEM CAS GC REBUILD [FORCE] <disk>` | Refused with `BAD_ARGUMENTS` while the scheduler is stopped. Queues a rebuild of the `GC` reference accounting from the ref logs, the ref snapshots and the part manifests they name, and returns one row with status `Queued`. The GC lease holder runs it as its next round, under its own lease and heartbeat, with `trigger = 'Rebuild'`; the pool stays in service. The round reads each table's ref log up to the end it found when it started reading that table, then commits; the next regular round folds later records. It has no time limit; `SYSTEM CAS GC STOP` stops it. It deletes nothing and condemns nothing, carries the holds of the newest fold seal that lie past that end, drops every condemned row and resets `intent_sweep_cursor`, so the intent sweep then re-adopts every intent of the pool. It does not reclaim a body that no reference names afterwards. A manifest no ref log names is not counted; the [orphan-manifest sweep](/antalya/cas/architecture/manifests-and-refs#orphan-sweep) deletes it once its build is retired. When `gc/state` is absent or does not decode, no server holds the lease: the round runs on the server the command ran on and writes `gc/state` once, at its commit, conditional on the object it read. An `ABORTED` commit conflict or `CAS_DELETE_MARKER` from a delete request is not a reason to rebuild. Where to run it, when `FORCE` is needed and the refusals: [`SYSTEM CAS GC REBUILD`](/antalya/cas/operations/debugging#sql-gc-rebuild). The disk is required |
 | `clickhouse-disks --query 'cas-gc-dryrun'` | Opens the disk read-only, constructs a non-leader `GC`, and prints what would be deleted with a reason per entry. Write-free, resolves runs through the seal's references, and leaves out a GC shard a round refuses as corrupt, naming it instead. Prints its header, shard and row lines as described in [command output](/antalya/cas/operations/debugging#output-gc-dryrun) (a shard a round would refuse is a `Failed` line; no shard lines when `gc/state` is absent), and fails with `CORRUPTED_DATA` when `gc/state` names a fold seal that is absent. Documented caveat: it does not fold new owner events, so away from quiescence it can **over-report** — the subset guarantee holds only at quiescence, and its output must never feed a real delete |
 
 `SYSTEM CAS DROP POOL MEMBER '<server_root_id>' FROM DISK '<disk>'` — removal of a dead

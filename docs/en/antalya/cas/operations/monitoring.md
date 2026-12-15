@@ -405,7 +405,7 @@ GC round finished: gc_round_number=42 status=Ok trigger=Scheduled duration_micro
 ```
 
 The line is written for every finished round except `NotLeader` and `TooFewChanges`: `Ok`, `Failed` and `Cancelled`,
-scheduled or started by `SYSTEM CAS GC RUN`. `RoundFinish` is the structured source. Every field except `keys_listed` is the column of the same name of
+scheduled, started by `SYSTEM CAS GC RUN`, or a rebuild. `RoundFinish` is the structured source. Every field except `keys_listed` is the column of the same name of
 the `RoundFinish` row. `keys_listed` is the `ref_keys_listed` metric of the `PlanFold` row; `0` when the round ends
 before that phase.
 

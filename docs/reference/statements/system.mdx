@@ -595,7 +595,7 @@ A manual run always executes, regardless of [`SYSTEM CAS GC STOP`](#system-cas-g
 
 ### SYSTEM CAS GC REBUILD {#system-cas-gc-rebuild}
 
-Rebuilds the reference accounting of the content-addressed (CAS) MergeTree garbage collector on one disk.
+Queues a rebuild of the reference accounting of the content-addressed (CAS) MergeTree garbage collector on one disk.
 The rebuild reads the ref logs, ref snapshots and part manifests and writes a new `gc/state` baseline. It deletes
 nothing and condemns nothing. Use it when regular GC rounds fail on their own bookkeeping, not routinely: it drops
 every condemned row, so the pending deletions of the pool start over.
@@ -606,14 +606,17 @@ SYSTEM CAS GC REBUILD [FORCE] [ON CLUSTER cluster_name] disk_name
 
 `disk_name` is required; targeting a non-content-addressed disk raises an exception.
 
-The command runs the rebuild on the server that received it and returns one row when it is done; the columns are
-listed in [CAS command output](/antalya/cas/operations/debugging#output-gc-rebuild). The rebuild has no time limit.
-The disk stays in service meanwhile.
+Run it on the server that holds the disk's GC lease (`is_leader = 1` in [`system.cas_gc`](/operations/system-tables/cas_gc)).
+When `gc/state` is absent or does not decode, no server holds the lease and any server runs it. The command returns one
+row with `status = 'Queued'` and does not wait; the columns are listed in
+[CAS command output](/antalya/cas/operations/debugging#output-gc-rebuild). The GC scheduler runs the rebuild as its next
+round, with `trigger = 'Rebuild'` in [`system.cas_gc_log`](/operations/system-tables/cas_gc_log). The disk stays in
+service meanwhile.
 
-The command never takes a GC lease over. It runs when `gc/state` is absent or does not decode, or when no GC leader ever
-held its lease. Without `FORCE` it refuses a readable `gc/state`. It refuses with an exception when another GC leader
-holds the lease, with or without `FORCE`, and when `gc/state` was written by a newer build. See
-[`SYSTEM CAS GC REBUILD`](/antalya/cas/operations/debugging#sql-gc-rebuild) for what the rebuild does and its errors.
+Without `FORCE` the command accepts only an absent or undecodable `gc/state`. It refuses with an exception when GC is
+stopped on this server, when another server holds the lease (the message names it), and when `gc/state` was written by
+a newer build. See [`SYSTEM CAS GC REBUILD`](/antalya/cas/operations/debugging#sql-gc-rebuild) for what the rebuild
+does, its time limit and its errors.
 
 ### SYSTEM CAS GC STOP / SYSTEM CAS GC START {#system-cas-gc-stop-start}
 
