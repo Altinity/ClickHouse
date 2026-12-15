@@ -2039,6 +2039,14 @@ TEST(CASTransactionStagedCopies, TheSecondPartThatNamesAStagedBodyChecksItAndDoe
 namespace
 {
 
+DB::MetadataTransactionPtr commitBlobFile(DB::ContentAddressedMetadataStorage & storage, const std::string & path)
+{
+    auto tx = storage.createTransaction();
+    writeFileTx(*tx, path, "committed bytes");
+    tx->commit(DB::NoCommitOptions{});
+    return tx;
+}
+
 /// Commits a part holding a blob entry with no pending upload and no copy source.
 void commitUnprovenBlobEntry(DB::ContentAddressedMetadataStorage & storage)
 {
@@ -2051,6 +2059,17 @@ void commitUnprovenBlobEntry(DB::ContentAddressedMetadataStorage & storage)
 }
 
 #ifndef DEBUG_OR_SANITIZER_BUILD
+TEST(CASTransactionStagedCopies, MoveFileAfterCommitRejectsReleasedBlob)
+{
+    auto storage = openTxStorage();
+    const std::string part = kLivenessTable + "/all_1_1_0/";
+    auto tx = commitBlobFile(*storage, part + "data.bin");
+    DB::Cas::tests::expectThrowsCodeWithMessage(DB::ErrorCodes::LOGICAL_ERROR, "no staged payload or borrowed source",
+        [&] { tx->moveFile(part + "data.bin", part + "renamed.bin"); });
+    EXPECT_TRUE(storage->existsFile(part + "data.bin"));
+    EXPECT_FALSE(storage->existsFile(part + "renamed.bin"));
+}
+
 /// A blob entry whose body nothing uploads or confirms is refused before its part precommits.
 TEST(CASTransactionStagedCopies, ABlobEntryWithNoUploadAndNoSourceThrows)
 {
@@ -2068,6 +2087,16 @@ TEST(CASTransactionStagedCopies, ABlobEntryWithNoUploadAndNoSourceThrows)
     EXPECT_TRUE(storage->store()->livePrecommitsForTest(storage->liveNamespace(kLivenessUuid)).empty());
 }
 #else
+TEST(CASTransactionStagedCopiesDeathTest, MoveFileAfterCommitRejectsReleasedBlob)
+{
+    CAS_EXPECT_DEATH({
+        auto storage = openTxStorage();
+        const std::string part = kLivenessTable + "/all_1_1_0/";
+        auto tx = commitBlobFile(*storage, part + "data.bin");
+        tx->moveFile(part + "data.bin", part + "renamed.bin");
+    }, "no staged payload or borrowed source");
+}
+
 /// The storage is built inside the child, so the parent of this death suite constructs none.
 TEST(CASTransactionStagedCopiesDeathTest, ABlobEntryWithNoUploadAndNoSourceAborts)
 {

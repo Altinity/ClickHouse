@@ -357,7 +357,8 @@ void ContentAddressedTransaction::putEntryForHardLinkOrMove(
         return;
     }
 
-    UNREACHABLE();
+    throw Exception(ErrorCodes::LOGICAL_ERROR,
+        "ContentAddressed: cannot link or move blob entry '{}' with no staged payload or borrowed source", entry.path);
 }
 
 void ContentAddressedTransaction::eraseEntry(PartStaging & st, const std::string & path)
