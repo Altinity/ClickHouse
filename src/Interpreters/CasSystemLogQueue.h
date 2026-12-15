@@ -22,8 +22,8 @@ namespace DB
 
 /// The process-wide queue of one CAS system log and its admission state.
 /// The queue is shared by every sink and by the log object, so no row changes hands. Once a log takes the queue,
-/// the log alone owns it: the queue's logger keeps the server log channel, and a compressed server log is closed
-/// only when that channel is destroyed.
+/// the log is its only lasting owner; producers hold it only while they add a row. The queue's logger keeps the
+/// server log channel, and a compressed server log is closed only when that channel is destroyed.
 ///
 /// A disk mounts before `Context::initializeSystemLogs`, so its rows wait in this queue until the log's flush
 /// thread drains it. A process may never create the log (`clickhouse-disks`), so until the log consumes, at most
@@ -63,14 +63,17 @@ public:
     void markClosed() noexcept;
 
     /// Whether a producer should build a row at all: false in `Closed`, and in `Early` without a queue or at the
-    /// limit. Takes no lock; the first refusal at the limit also reports it.
+    /// limit. A queue that was taken and has died still counts as present, so the producer builds the row and
+    /// drops it at `queue`. Takes no lock; the first refusal at the limit also reports it.
     bool gate() const noexcept;
 
-    /// Whether one more row may be added. In `Early` it reserves one of the limited slots. It refuses a missing
-    /// queue, `Closed`, and `Early` at the limit.
+    /// Whether one more row may be added. In `Early` it reserves one of the limited slots. It refuses `Closed`, `Early`
+    /// at the limit, and a queue that never existed or was released. After the log that took the queue is destroyed
+    /// in `Early` it still admits, and the producer drops the row when `queue` is null.
     bool admit() noexcept;
 
-    /// Null once the log that took the queue is destroyed: a producer must check, and hold the result for its `add`.
+    /// Null when no queue exists yet, after a failed early read or `releaseUntakenQueue`, and once the log that took
+    /// the queue is destroyed: a producer must check, and hold the result for its `add`.
     std::shared_ptr<Queue> queue() const;
 
     /// Drops a queue that no log took and refuses any later one. A log's queue stays with the log.
