@@ -506,7 +506,37 @@ TEST(S3ExpectedAnswers, ScopedConditionalGetAnswered412IsARequestError)
 namespace
 {
 
-void checkHead404(bool scoped, UInt64 read)
+using ScopeMode = DB::Expect404ResponseScope::ErrorCounters;
+
+/// How a test opens an `Expect404ResponseScope`; `Default` passes no argument.
+enum class OpenScope
+{
+    None,
+    Default,
+    Count,
+    Skip,
+};
+
+void openScope(std::optional<DB::Expect404ResponseScope> & slot, OpenScope how)
+{
+    switch (how)
+    {
+        case OpenScope::None:
+            break;
+        case OpenScope::Default:
+            slot.emplace();
+            break;
+        case OpenScope::Count:
+            slot.emplace(ScopeMode::Count);
+            break;
+        case OpenScope::Skip:
+            slot.emplace(ScopeMode::Skip);
+            break;
+    }
+}
+
+/// Sends a HEAD answered 404 under `outer` and, nested in it, `inner`; expects `read` counted errors.
+void checkHead404(OpenScope outer, OpenScope inner, UInt64 read)
 {
     for (bool for_disk_s3 : {false, true})
     {
@@ -520,9 +550,10 @@ void checkHead404(bool scoped, UInt64 read)
 
         const auto before = snapshotS3ErrorCounters();
         {
-            std::optional<DB::Expect404ResponseScope> scope;
-            if (scoped)
-                scope.emplace();
+            std::optional<DB::Expect404ResponseScope> outer_scope;
+            std::optional<DB::Expect404ResponseScope> inner_scope;
+            openScope(outer_scope, outer);
+            openScope(inner_scope, inner);
             auto outcome = client->HeadObject(request);
             ASSERT_FALSE(outcome.IsSuccess());
             EXPECT_EQ(outcome.GetError().GetResponseCode(), Aws::Http::HttpResponseCode::NOT_FOUND);
@@ -538,14 +569,67 @@ void checkHead404(bool scoped, UInt64 read)
 
 }
 
-TEST(S3ExpectedAnswers, Scoped404IsNotARequestError)
+TEST(S3ExpectedAnswers, SkipScoped404IsNotARequestError)
 {
-    checkHead404(/*scoped=*/true, /*read=*/0);
+    checkHead404(OpenScope::Skip, OpenScope::None, /*read=*/0);
+}
+
+TEST(S3ExpectedAnswers, DefaultScoped404IsARequestError)
+{
+    checkHead404(OpenScope::Default, OpenScope::None, /*read=*/1);
+    DB::Expect404ResponseScope default_scope;
+    EXPECT_TRUE(DB::Expect404ResponseScope::is404Expected());
+    EXPECT_FALSE(DB::Expect404ResponseScope::is404SkippedInErrorCounters());
+}
+
+TEST(S3ExpectedAnswers, CountScoped404IsARequestError)
+{
+    checkHead404(OpenScope::Count, OpenScope::None, /*read=*/1);
 }
 
 TEST(S3ExpectedAnswers, Unscoped404IsARequestError)
 {
-    checkHead404(/*scoped=*/false, /*read=*/1);
+    checkHead404(OpenScope::None, OpenScope::None, /*read=*/1);
+}
+
+TEST(S3ExpectedAnswers, CountScopeInsideSkipScopeStillSkips)
+{
+    checkHead404(OpenScope::Skip, OpenScope::Default, /*read=*/0);
+}
+
+TEST(S3ExpectedAnswers, SkipScopeInsideCountScopeSkips)
+{
+    checkHead404(OpenScope::Default, OpenScope::Skip, /*read=*/0);
+}
+
+TEST(S3ExpectedAnswers, ScopeQueriesFollowTheScopesOnTheThread)
+{
+    using Scope = DB::Expect404ResponseScope;
+    EXPECT_FALSE(Scope::is404Expected());
+    EXPECT_FALSE(Scope::is404SkippedInErrorCounters());
+    {
+        Scope skip(ScopeMode::Skip);
+        EXPECT_TRUE(Scope::is404Expected());
+        EXPECT_TRUE(Scope::is404SkippedInErrorCounters());
+        {
+            Scope count(ScopeMode::Count);
+            EXPECT_TRUE(Scope::is404SkippedInErrorCounters());
+        }
+        EXPECT_TRUE(Scope::is404SkippedInErrorCounters());
+    }
+    EXPECT_FALSE(Scope::is404Expected());
+    EXPECT_FALSE(Scope::is404SkippedInErrorCounters());
+    {
+        Scope count(ScopeMode::Count);
+        EXPECT_TRUE(Scope::is404Expected());
+        EXPECT_FALSE(Scope::is404SkippedInErrorCounters());
+        {
+            Scope skip(ScopeMode::Skip);
+            EXPECT_TRUE(Scope::is404SkippedInErrorCounters());
+        }
+        EXPECT_FALSE(Scope::is404SkippedInErrorCounters());
+    }
+    EXPECT_FALSE(Scope::is404Expected());
 }
 
 TEST(S3ExpectedAnswers, DeclaredGcsGenerationMatchAnswered412IsNotARequestError)
@@ -709,6 +793,7 @@ struct BufferWrite
     UInt64 write_retries = 1;
     bool multipart = false;
     bool under_expect_404_scope = false;
+    ScopeMode expect_404_counters = ScopeMode::Skip;
     bool on_pool_thread = false;
     /// Opened on the calling thread around `finalize`.
     bool under_precondition_failed_scope = false;
@@ -791,7 +876,7 @@ BufferWriteResult writeThroughBuffer(const ExpectedAnswersScriptServer & server,
 
         std::optional<DB::Expect404ResponseScope> scope;
         if (write.under_expect_404_scope)
-            scope.emplace();
+            scope.emplace(write.expect_404_counters);
         std::optional<DB::ExpectPreconditionFailedResponseScope> precondition_failed_scope;
         if (write.under_precondition_failed_scope)
             precondition_failed_scope.emplace();
@@ -888,8 +973,25 @@ TEST(S3ExpectedAnswers, DeclaredIfMatchNoSuchKeyIsSilent)
     EXPECT_EQ(server.allMethods(), single_put);
 }
 
-/// The token-conditional delete returns a 404 `NoSuchKey` as the `NotFound` outcome; `S3::Client::DeleteObject` declares every 404.
-TEST(S3ExpectedAnswers, DeclaredConditionalDeleteAnswered404NoSuchKeyIsNotARequestError)
+/// A default scope still counts the 404 in the request counters, and only the request counters see the scope mode.
+TEST(S3ExpectedAnswers, CountScopedIfMatchNoSuchKeyWriteIsARequestError)
+{
+    ExpectedAnswersScriptServer server({no_such_key});
+    const auto result = writeThroughBuffer(
+        server,
+        {.write_settings = writeSettings(Condition::IfMatch, /*failure_is_expected=*/true),
+         .write_retries = 1,
+         .under_expect_404_scope = true,
+         .expect_404_counters = ScopeMode::Count});
+    EXPECT_EQ(result.request_write, 1u);
+    expectNoSuchKeyThrown(result);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.allMethods(), single_put);
+}
+
+/// The token-conditional delete returns a 404 `NoSuchKey` as the `NotFound` outcome. `S3::Client::DeleteObject` opens a
+/// default scope, so the 404 is a request error and does not reach `system.errors`.
+TEST(S3ExpectedAnswers, ConditionalDeleteAnswered404NoSuchKeyCountsAsARequestError)
 {
     (void)getContext();
     for (bool for_disk_s3 : {false, true})
@@ -911,7 +1013,7 @@ TEST(S3ExpectedAnswers, DeclaredConditionalDeleteAnswered404NoSuchKeyIsNotAReque
         const auto after = snapshotS3ErrorCounters();
 
         EXPECT_EQ(result.outcome, DB::ConditionalRemoveOutcome::NotFound);
-        expectRequestErrorDeltas(before, after, for_disk_s3, /*read=*/0, /*write=*/0);
+        expectRequestErrorDeltas(before, after, for_disk_s3, /*read=*/0, /*write=*/1);
         EXPECT_EQ(after.s3_error - before.s3_error, 0u);
         EXPECT_FALSE(DB::Expect404ResponseScope::is404Expected());
         EXPECT_TRUE(server.scriptConsumedExactly());
@@ -920,7 +1022,7 @@ TEST(S3ExpectedAnswers, DeclaredConditionalDeleteAnswered404NoSuchKeyIsNotAReque
 }
 
 /// Control: a 404 `NoSuchBucket` is not the `NotFound` outcome, so the delete throws and `S3_ERROR` counts it.
-/// The 404 scope declares every 404 at the request layer, so the write request counters stay at zero.
+/// The delete scope is a default one, so the request layer counts the 404 as a write error.
 TEST(S3ExpectedAnswers, ConditionalDeleteAnswered404NoSuchBucketThrowsAndCountsInS3Error)
 {
     (void)getContext();
@@ -957,7 +1059,7 @@ TEST(S3ExpectedAnswers, ConditionalDeleteAnswered404NoSuchBucketThrowsAndCountsI
 
         ASSERT_TRUE(thrown_type.has_value()) << "the delete did not throw an S3Exception";
         EXPECT_EQ(*thrown_type, Aws::S3::S3Errors::NO_SUCH_BUCKET);
-        expectRequestErrorDeltas(before, after, for_disk_s3, /*read=*/0, /*write=*/0);
+        expectRequestErrorDeltas(before, after, for_disk_s3, /*read=*/0, /*write=*/1);
         EXPECT_EQ(after.s3_error - before.s3_error, 1u);
         EXPECT_TRUE(server.scriptConsumedExactly());
         EXPECT_EQ(server.methods(), std::vector<std::string>{"DELETE"});
@@ -1308,6 +1410,9 @@ struct BufferRead
 {
     UInt64 read_retries = 1;
     bool under_expect_404_scope = false;
+    ScopeMode expect_404_counters = ScopeMode::Skip;
+    /// Opened inside the scope above.
+    std::optional<ScopeMode> nested_404_counters = std::nullopt;
     std::string expected_etag = {};
     bool for_disk_s3 = false;
 };
@@ -1351,8 +1456,11 @@ BufferReadResult readThroughBuffer(const ExpectedAnswersScriptServer & server, c
             read.expected_etag);
 
         std::optional<DB::Expect404ResponseScope> scope;
+        std::optional<DB::Expect404ResponseScope> nested_scope;
         if (read.under_expect_404_scope)
-            scope.emplace();
+            scope.emplace(read.expect_404_counters);
+        if (read.nested_404_counters)
+            nested_scope.emplace(*read.nested_404_counters);
         try
         {
             buffer.eof();
@@ -1390,7 +1498,7 @@ const std::vector<std::string> single_get{"GET"};
 
 }
 
-TEST(S3ExpectedAnswers, Scoped404ReadIsSilent)
+TEST(S3ExpectedAnswers, SkipScoped404ReadIsSilent)
 {
     ExpectedAnswersScriptServer server({no_such_key});
     const auto result = readThroughBuffer(server, {.read_retries = 4, .under_expect_404_scope = true});
@@ -1399,6 +1507,59 @@ TEST(S3ExpectedAnswers, Scoped404ReadIsSilent)
     EXPECT_EQ(result.s3_error, 0u);
     expectS3ErrorThrown(result, Aws::S3::S3Errors::NO_SUCH_KEY);
     /// `NO_SUCH_KEY` is not retried even though the limit allows four attempts.
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), single_get);
+}
+
+/// A default scope counts the 404 at every layer, as no scope does.
+TEST(S3ExpectedAnswers, CountScoped404ReadCounts)
+{
+    ExpectedAnswersScriptServer server({no_such_key});
+    const auto result = readThroughBuffer(server, {.read_retries = 4, .under_expect_404_scope = true, .expect_404_counters = ScopeMode::Count});
+    EXPECT_EQ(result.request_read, 1u);
+    EXPECT_EQ(result.buffer_read, 1u);
+    EXPECT_EQ(result.s3_error, 1u);
+    expectS3ErrorThrown(result, Aws::S3::S3Errors::NO_SUCH_KEY);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), single_get);
+}
+
+TEST(S3ExpectedAnswers, CountScoped404ReadCountsWithTheDiskClient)
+{
+    ExpectedAnswersScriptServer server({no_such_key});
+    const auto result = readThroughBuffer(
+        server, {.read_retries = 4, .under_expect_404_scope = true, .expect_404_counters = ScopeMode::Count, .for_disk_s3 = true});
+    EXPECT_EQ(result.request_read, 1u);
+    EXPECT_EQ(result.disk_read, 1u);
+    EXPECT_EQ(result.buffer_read, 1u);
+    EXPECT_EQ(result.s3_error, 1u);
+    expectS3ErrorThrown(result, Aws::S3::S3Errors::NO_SUCH_KEY);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), single_get);
+}
+
+TEST(S3ExpectedAnswers, CountScopeInsideSkipScope404ReadIsSilent)
+{
+    ExpectedAnswersScriptServer server({no_such_key});
+    const auto result = readThroughBuffer(
+        server, {.read_retries = 4, .under_expect_404_scope = true, .expect_404_counters = ScopeMode::Skip, .nested_404_counters = ScopeMode::Count});
+    EXPECT_EQ(result.request_read, 0u);
+    EXPECT_EQ(result.buffer_read, 0u);
+    EXPECT_EQ(result.s3_error, 0u);
+    expectS3ErrorThrown(result, Aws::S3::S3Errors::NO_SUCH_KEY);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), single_get);
+}
+
+TEST(S3ExpectedAnswers, SkipScopeInsideCountScope404ReadIsSilent)
+{
+    ExpectedAnswersScriptServer server({no_such_key});
+    const auto result = readThroughBuffer(
+        server, {.read_retries = 4, .under_expect_404_scope = true, .expect_404_counters = ScopeMode::Count, .nested_404_counters = ScopeMode::Skip});
+    EXPECT_EQ(result.request_read, 0u);
+    EXPECT_EQ(result.buffer_read, 0u);
+    EXPECT_EQ(result.s3_error, 0u);
+    expectS3ErrorThrown(result, Aws::S3::S3Errors::NO_SUCH_KEY);
     EXPECT_TRUE(server.scriptConsumedExactly());
     EXPECT_EQ(server.methods(), single_get);
 }
@@ -1453,7 +1614,7 @@ TEST(S3ExpectedAnswers, ConditionalGet412Counts)
     EXPECT_EQ(server.methods(), single_get);
 }
 
-/// The request layer sees only the status, so a scoped 404 for a missing bucket stays out of `S3ReadRequestsErrors`;
+/// The request layer sees only the status, so a `Skip`-scoped 404 for a missing bucket stays out of `S3ReadRequestsErrors`;
 /// the buffer parses the code and still counts it in `ReadBufferFromS3RequestsErrors` and `system.errors`.
 TEST(S3ExpectedAnswers, ScopedNoSuchBucketReadCountsOnlyAtTheOperationLayer)
 {
@@ -1586,8 +1747,9 @@ TEST(S3ExpectedAnswers, DiskClientDoesNotCallAScopedMissingBucketExpected)
     EXPECT_TRUE(result.thrown->second.contains("This error happened for S3 disk")) << result.thrown->second;
 }
 
-/// A HEAD answer has no body, so a missing bucket looks like a missing key and is not counted anywhere.
-TEST(S3ExpectedAnswers, MissingBucketHeadProbeIsInvisible)
+/// A HEAD answer has no body, so a missing bucket looks like a missing key. `objectExists` opens a scope that
+/// counts, so the 404 is a read request error and nothing else.
+TEST(S3ExpectedAnswers, MissingBucketHeadProbeIsOnlyARequestError)
 {
     ExpectedAnswersScriptServer server(std::vector<ScriptedAnswer>{});
     auto client = makeExpectedAnswersClient(server.getUrl(), /*for_disk_s3=*/false, /*sdk_retries=*/0);
@@ -1596,7 +1758,7 @@ TEST(S3ExpectedAnswers, MissingBucketHeadProbeIsInvisible)
     EXPECT_FALSE(DB::S3::objectExists(*client, "missing-bucket", key));
     const auto after = snapshotS3ErrorCounters();
 
-    expectRequestErrorDeltas(before, after, /*for_disk_s3=*/false, /*read=*/0, /*write=*/0);
+    expectRequestErrorDeltas(before, after, /*for_disk_s3=*/false, /*read=*/1, /*write=*/0);
     EXPECT_EQ(after.buffer_read - before.buffer_read, 0u);
     EXPECT_EQ(after.s3_error - before.s3_error, 0u);
     EXPECT_TRUE(server.scriptConsumedExactly());
@@ -1604,10 +1766,10 @@ TEST(S3ExpectedAnswers, MissingBucketHeadProbeIsInvisible)
     EXPECT_TRUE(server.methods().empty());
 }
 
-/// A DELETE 404 is not counted, whatever the body names.
-TEST(S3ExpectedAnswers, MissingBucketDeleteIsInvisible)
+/// A DELETE 404 is counted as a write error, whatever the body names.
+TEST(S3ExpectedAnswers, MissingBucketDeleteIsARequestError)
 {
-    checkOneAnswer({404, no_such_bucket_body, {}}, "DELETE", /*read=*/0, /*write=*/0, [](const DB::S3::Client & client)
+    checkOneAnswer({404, no_such_bucket_body, {}}, "DELETE", /*read=*/0, /*write=*/1, [](const DB::S3::Client & client)
     {
         DB::S3::DeleteObjectRequest request;
         request.SetBucket(bucket);

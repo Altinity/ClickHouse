@@ -250,12 +250,13 @@ std::expected<String, Backend::RawConflict> ObjectStorageBackend::nativeConditio
     /// `finalizeConditionalWrite` maps to a lost precondition: an ordinary answer, as for the GET in
     /// `readUnder`. Without the scope the HTTP client logs it at Error and counts it in
     /// `S3WriteRequestsErrors`, and a stateless test whose stderr is checked fails on the log line alone.
+    /// `Skip` keeps the lost precondition out of the error counters, as for the conditional 412.
     /// The request runs on this thread:
     /// `conditionalWriteSettings` turns the parallel part upload off. An `If-None-Match` write names
     /// no existing object, so a 404 there stays loud.
     std::optional<Expect404ResponseScope> absent_key_is_a_lost_precondition;
     if (!ws.object_storage_write_if_match.empty())
-        absent_key_is_a_lost_precondition.emplace();
+        absent_key_is_a_lost_precondition.emplace(Expect404ResponseScope::ErrorCounters::Skip);
 
     if (finalizeConditionalWrite(*buf) == detail::ConditionalWriteOutcome::PreconditionLost)
         return std::unexpected(RawConflict{});
@@ -574,7 +575,7 @@ std::optional<Backend::Raw> ObjectStorageBackend::readUnder(const String & key, 
             /// An absent key is an ordinary answer here, exactly as for the HEAD helpers this GET
             /// replaced: without the scope the HTTP client logs the 404 at Error, and a stateless
             /// test whose stderr is checked fails on the log line alone.
-            Expect404ResponseScope scope;
+            Expect404ResponseScope scope(Expect404ResponseScope::ErrorCounters::Skip);
             auto got = object_storage->readSmallObjectAndGetObjectMetadata(
                 StoredObject(key), readSettingsFor(request), casMaxStoredObjectBytes());
             return Raw{std::move(got.data), normalizeTokenValue(got.metadata.etag)};
@@ -628,7 +629,7 @@ std::unique_ptr<ReadBuffer> ObjectStorageBackend::stream(const String & key, Tra
     try
     {
         /// Same reason as `readUnder`: a not-found is an ordinary answer, not an error to log.
-        Expect404ResponseScope scope;
+        Expect404ResponseScope scope(Expect404ResponseScope::ErrorCounters::Skip);
         std::unique_ptr<ReadBufferFromFileBase> buf;
         if (mode == Mode::Native)
             buf = object_storage->readObject(StoredObject(key), getReadSettings(), /*read_hint=*/std::nullopt);

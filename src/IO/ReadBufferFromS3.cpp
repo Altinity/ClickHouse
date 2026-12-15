@@ -74,7 +74,7 @@ namespace ErrorCodes
 namespace
 {
 
-/// Thrown only for a 404 of the buffer's own GET inside `Expect404ResponseScope`, so `processException` can tell it
+/// Thrown only for a 404 of the buffer's own GET inside an `Expect404ResponseScope` opened with `Skip`, so `processException` can tell it
 /// from another `S3Exception` with the same error type.
 class DeclaredMissingObject : public S3Exception
 {
@@ -774,7 +774,7 @@ Aws::S3::Model::GetObjectResult ReadBufferFromS3::sendRequest(size_t attempt, si
             "retry the query, or set s3_validate_etag_on_read=0 to disable this check",
             bucket, key, expected_etag);
 
-    if (Expect404ResponseScope::is404Expected() && S3::isMissingObjectAnswer(error))
+    if (Expect404ResponseScope::is404SkippedInErrorCounters() && S3::isMissingObjectAnswer(error))
         throw S3::constructNotCounted([&] { return DeclaredMissingObject(error.GetMessage(), error.GetErrorType()); });
 
     throw S3Exception(error.GetMessage(), error.GetErrorType());
