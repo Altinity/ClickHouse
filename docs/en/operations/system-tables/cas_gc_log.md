@@ -26,6 +26,12 @@ command (`trigger = 'Manual'`).
 The table is created only if the `cas_gc_log` server setting is
 specified (it is enabled by default in the shipped `config.xml`).
 
+Rows of a round that runs before the server creates its system logs are kept and written once the log starts. At
+most 256 such rows are kept, for all disks together; later rows are not kept. If the log never starts, the kept rows
+are never written. The event `CASGCLogEarlyLimitReached` becomes 1 when the limit refuses a row, so the value 1
+means at least one row is missing. The value 0 is not a delivery guarantee: rows kept by a log that never starts,
+and rows lost to a full queue or a failed flush, are not counted.
+
 ## Columns {#columns}
 
 - `hostname` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — Host name of the server executing the round.

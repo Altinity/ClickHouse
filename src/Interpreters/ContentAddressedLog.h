@@ -1,4 +1,5 @@
 #pragma once
+#include <Interpreters/CasSystemLogQueue.h>
 #include <Interpreters/SystemLog.h>
 #include <Core/NamesAndTypes.h>
 #include <Core/NamesAndAliases.h>
@@ -41,7 +42,22 @@ struct ContentAddressedLogElement
 
 class ContentAddressedLog : public SystemLog<ContentAddressedLogElement>
 {
-    using SystemLog<ContentAddressedLogElement>::SystemLog;
+public:
+    ContentAddressedLog(ContextPtr context_, const SystemLogSettings & settings_);
+    /// Marks the queue `Closed` if the log started: `SystemLogs` can unwind after its startup loop without `shutdown`.
+    ~ContentAddressedLog() override;
+
+    /// The queue admits rows without the early limit once the flush thread exists.
+    void startup() override;
+    void shutdown() override;
+    /// Early rows can wake the flush thread while `SystemLogs` prepares the same table, so the two are serialized.
+    void prepareTable() override;
+
+    /// Defined out of line: a static local in a header gives every shared object its own copy.
+    static CasSystemLogQueue<ContentAddressedLogElement> & logQueue();
+
+private:
+    std::mutex prepare_mutex;
 };
 
 }

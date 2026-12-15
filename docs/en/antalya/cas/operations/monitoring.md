@@ -26,6 +26,12 @@ Content-addressed (`CAS`) storage exposes three system tables and a family of `C
 so a transient backend error on one disk is skipped rather than blinding the whole query. The other
 two are ordinary `system.*_log` tables and follow the usual flush/retention settings.
 
+Both log tables keep the rows emitted before the logs exist, and write them once the log starts. At most 256 rows
+are kept per log, for all disks together. If a log never starts, its kept rows are never written. After a restart,
+check the events `CASLogEarlyLimitReached` and `CASGCLogEarlyLimitReached`. The value 1 means the limit refused at
+least one row. The value 0 is not a delivery guarantee: rows kept by a log that never starts, and rows lost to a
+full queue or a failed flush, are not counted.
+
 ## Key metrics {#key-metrics}
 
 Every `CAS`-related profile event carries a `CAS` or `CASGC` prefix. This table is a curated
