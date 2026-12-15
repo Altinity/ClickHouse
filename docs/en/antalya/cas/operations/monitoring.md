@@ -367,22 +367,114 @@ All of them describe the last adopted fold and are written by the GC leader.
 | `CASBlobsCondemned` | Blobs in the deletion pipeline: candidates, pending and standing rows. Replaces `CASGCPendingReclaim` | No statistics |
 | `CASBlobsCondemnedStoredBytes` | Stored bytes of those blobs, header included. Standing rows add nothing: their body is gone | No statistics |
 | `CASBlobsCondemnedOldestAgeRounds` | GC rounds since the oldest candidate, a blob without a confirmed deletion intent, was condemned. A value that keeps growing means the queue is stuck | No statistics, or no candidate |
-| `CASBlobsReferenced` | Blob keys with at least one surviving reference | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
-| `CASBlobReferences` | Surviving references: one per file entry of a manifest. A blob listed twice in one manifest counts twice | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
-| `CASBlobsReferencedPayloadBytes` | Payload bytes of the blobs with at least one surviving reference, blob header excluded | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
-| `CASBlobReferencesPayloadBytes` | Payload bytes summed over surviving references: a blob referenced twice counts twice | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
-| `CASManifestsOwned` | Part manifests whose owner the fold applied and has not released | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
-| `CASManifestsOwnedStoredBytes` | Stored bytes of those part manifests | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
-| `CASInlineFiles` | Files stored inline in those part manifests | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
-| `CASInlinePayloadBytes` | Bytes of the files stored inline in those part manifests | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
+| `CASBlobsReferenced` | Blobs with at least one surviving reference. A blob counts once | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
+| `CASBlobReferences` | Surviving references, one per file entry of a manifest. A blob listed twice in one manifest counts twice | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
+| `CASBlobsReferencedPayloadBytes` | Bytes: payload size of each blob with at least one surviving reference, counted once per blob. Blob header excluded | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
+| `CASBlobReferencesPayloadBytes` | Bytes: payload size summed over surviving references. A blob referenced twice counts twice | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
+| `CASManifestsOwned` | Part manifests that a committed or an unfinished part owns | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
+| `CASManifestsOwnedStoredBytes` | Bytes: size of the owned part manifests as stored | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
+| `CASInlineFiles` | Files stored inline in the owned part manifests instead of as blobs | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
+| `CASInlinePayloadBytes` | Bytes: summed size of the inline files of the owned part manifests | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
 | `CASPoolStatisticsGeneration` | GC generation of the fold the statistics belong to | No statistics |
 | `CASPoolStatisticsAgeSeconds` | Seconds since the leader wrote them | No statistics |
 
-`CASBlobReferences / CASBlobsReferenced` is the deduplication by count, and
-`CASBlobReferencesPayloadBytes / CASBlobsReferencedPayloadBytes` is the deduplication by bytes.
+### Byte figures {#pool-statistics-bytes}
 
-The eight figures are the sums stored in the fold seal. A new leader, or a leader after a restart, shows the sums of the
-adopted seal and does not start over. A figure is absent, never 0, while the seal does not know it.
+The eight rows from `CASBlobsReferenced` to `CASInlinePayloadBytes` are running sums. The fold seal stores them, so they survive a restart and a change
+of leader. A fold adds the changes it applied to the sums of the previous seal.
+
+- `CASBlobReferences / CASBlobsReferenced` is the deduplication by count.
+  `CASBlobReferencesPayloadBytes / CASBlobsReferencedPayloadBytes` is the deduplication by bytes.
+- The stored bytes of the referenced blobs are `CASBlobsReferencedPayloadBytes + CASBlobsReferenced * blob_header_len`.
+  `blob_header_len` is a pool constant, 256 bytes unless the pool was created with another value. The sum counts a
+  referenced blob whose body is missing. `SYSTEM CAS FSCK` measures the bucket and returns the stored bytes of the
+  reachable blobs that exist as `blobs_reachable_stored_bytes`.
+- A new pool starts every figure at 0. `SYSTEM CAS GC REBUILD FORCE` recounts all eight from the parts and writes
+  them as the new starting point.
+
+How ownership changes move the four manifest figures:
+
+| Change the fold applies | Effect |
+|---|---|
+| An unfinished part is registered and its manifest is readable | The manifest is added |
+| An unfinished part is registered, its manifest is missing and its build is provably dead | Nothing. The fold skips the part |
+| An unfinished part becomes committed, or a part moves to another owner | Nothing. The manifest keeps its owner |
+| A part is removed, committed or unfinished, and its manifest is readable | The manifest is subtracted |
+| An unfinished part is removed and its manifest is missing | Nothing. An add that was counted stays counted |
+| A table is dropped and its namespace removed | The manifest of every owner of the table is subtracted |
+| An unfinished part is skipped as dead, its manifest lands later, and its removal then folds | The removal subtracts a manifest that was never added. The manifest figures read low by one until a rebuild |
+
+Limits:
+
+- Payload bytes exclude the blob header.
+- Whether a file is stored inline or as a blob is fixed when the part is written. The inline figures can differ
+  between parts written by different server versions.
+- Disks that mount one pool show the same figures. Do not add them across disks.
+
+### Unknown sums {#pool-statistics-unknown-sums}
+
+`NULL` in `system.cas_gc`, and no metric, means unknown. It never means 0. A known 0 is shown as 0.
+
+The figures form two groups. A group can be unknown while the other is known.
+
+| Group | Figures |
+|---|---|
+| Blob | `blobs_referenced`, `blob_references`, `blobs_referenced_payload_bytes`, `blob_references_payload_bytes` |
+| Manifest | `manifests_owned`, `manifests_owned_stored_bytes`, `inline_files`, `inline_payload_bytes` |
+
+`is_blob_sums_known` and `is_manifest_sums_known` in `phase_metrics` of the `WritePoolStatistics` row of
+[`system.cas_gc_log`](/operations/system-tables/cas_gc_log#phase-metrics) are `1` when all four figures of the group
+are known. A group with `0` has at least one `NULL` figure.
+
+When a group turns from known to unknown, the GC leader logs one WARNING:
+
+```text
+CAS GC: the blob sums of the pool are unknown from generation 41 on, cause `size_doubt`; `SYSTEM CAS GC REBUILD FORCE` restores them
+```
+
+The text names the group (`blob` or `manifest`) and one cause. A group that is already unknown logs nothing more. A
+new leader over an unknown group logs it once, with the cause `parent_seal_without_sums`. When the group is known again
+the leader logs an information line: `CAS GC: the blob sums of the pool are known again from generation 42 on`.
+
+| Cause | Group | What happened | What you see |
+|---|---|---|---|
+| `parent_seal_without_sums` | Either | The fold seal that the fold continued from has no value for the figure. An older server wrote it, or an earlier fold left the figure unknown | `NULL` from the first fold after an upgrade, or after a leader that did not know the figure |
+| `size_doubt` | Blob | The reducer saw no size for a blob whose references changed, two sizes for one blob, or an overflow | The two byte figures are `NULL`. The two counts stay known, and `is_blob_sums_known` is `0` |
+| `matched_retirement` | Manifest | The orphan-manifest sweep deleted a manifest whose references the fold still counted. Its release can no longer be subtracted | The four manifest figures are `NULL`. `retirements_matched` in the `ReduceBlobReferences` row is above `0` |
+| `seal_over_cap` | Both | The seal with the figures was above the size limit of a fold seal (256 MiB), so the fold wrote it without any figure | All eight figures are `NULL` |
+| `step_failed` | Either | A statistics step threw an exception. The fold goes on. An earlier WARNING `CAS GC pool statistics: ... failed, the statistics of this fold are unknown` has the exception. When the blob sums fail, the manifest group is unknown too | Figures of the group are `NULL` |
+| `arithmetic` | Either | A figure overflowed, or fell below 0, or a figure that cannot exceed another did: referenced blobs above references, or the payload bytes of distinct blobs above the payload bytes of references | The affected figures are `NULL`. Both figures of a pair that broke the check are `NULL` |
+
+Action: run `SYSTEM CAS GC REBUILD FORCE <disk>` on the leader. It makes all eight figures known again, except for
+`seal_over_cap`, where the rebuild writes a seal of the same size and drops the figures again.
+
+A figure stays unknown across later folds until a rebuild: a later fold adds to a figure it does not have.
+
+#### What a rebuild does to the figures {#pool-statistics-rebuild}
+
+The rebuild runs as the next GC round, with `trigger = 'Rebuild'`. See [`SYSTEM CAS GC REBUILD`](/antalya/cas/operations/debugging#sql-gc-rebuild).
+
+- It recounts the eight figures from every committed and unfinished part and writes them into its seal. They do not
+  depend on the earlier figures. The next regular round continues from them.
+- It condemns and deletes nothing. It drops every condemned row, and the orphan-manifest sweep and the intent sweep
+  start from the beginning. Reclaim of garbage waits until later rounds and those sweeps find it again.
+- The pool stays in service, but no regular round runs until the rebuild ends.
+
+When `gc/state` is readable, the rebuild compares its figures with those of the adopted fold seal. It compares them
+only on an equal cut: the same ref-log lives, each ending at the same last folded reference.
+
+- Equal cut, and a figure that is known in both seals differs: one WARNING per figure, for example
+  ``CAS GC rebuild: `manifests_owned` was 12 in the adopted fold seal and is 11 after the rebuild over the same ref logs``.
+  The running sum had drifted, and the rebuild corrected it. A drift of one manifest in the manifest figures can be the
+  last row of the table above. Report any other drift with both values and the log lines.
+- Different cut, and the adopted seal has a known figure: one information line, ``CAS GC rebuild: the figures of the adopted fold seal were not compared with the rebuilt ones: the pool changed since that seal``.
+  The figures are not compared because writes since that seal explain a difference.
+- A figure that is unknown in the adopted seal is not compared. Without a readable `gc/state` nothing is compared.
+
+#### Upgrade {#pool-statistics-upgrade}
+
+After an upgrade the figures are `NULL` until every server that can lead GC runs this version and one
+`SYSTEM CAS GC REBUILD FORCE` has run. This includes `CASBlobsReferenced` and `CASBlobReferences`. One round by an older leader writes a seal without the figures and makes them `NULL` again.
 
 ### Duration of the last round {#pool-statistics-duration}
 
