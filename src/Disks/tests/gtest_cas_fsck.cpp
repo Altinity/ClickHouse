@@ -4655,6 +4655,7 @@ TEST(CASFsck, CreatingRowsOfOneCreatorShareOneFailedSlotRead)
     EXPECT_EQ(backend->getCount(layout.mountKey("other-creator")), 1u) << "control: another creator costs its own read";
     ASSERT_EQ(rep.creating_rows.size(), 4u);
     EXPECT_EQ(rep.creating_unproven, 4u);
+    EXPECT_EQ(rep.intent_unread, 2u) << "one failed check per distinct creator, not per row";
     for (const FsckCreatingRow & row : rep.creating_rows)
     {
         EXPECT_FALSE(row.slot) << row.ns;
