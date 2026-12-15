@@ -35,20 +35,18 @@ ${CLICKHOUSE_CLIENT} --query "
 CREATE TABLE t_fsck (id UInt64) ENGINE = MergeTree ORDER BY id
 SETTINGS disk = ${DISK_CA}"
 
-# --- GC RUN's result set carries the pipeline gauge while the disk is mounted, and it reads 0 or NULL
-#     on this fresh pool (nothing was ever written, so nothing was ever condemned) ---
+# --- GC RUN's result set carries the pipeline gauges while the disk is mounted. On this fresh pool nothing was
+#     ever condemned: a round that folded reports 0 for both, any other round NULL for both ---
 ${CLICKHOUSE_CLIENT} --format TSVWithNames --query "SYSTEM CAS GC RUN '${DISK_NAME}'" \
     | tr '\t' '\n' | grep -c "blobs_pending_delete"
 ${CLICKHOUSE_CLIENT} --format TSVWithNames --query "SYSTEM CAS GC RUN '${DISK_NAME}'" \
     | awk -F'\t' 'NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
-                   { split("blobs_pending_delete", names, " ")
-                     out = ""
-                     for (j = 1; j <= 1; j++)
-                     {
-                         v = (names[j] in col) ? $col[names[j]] : "missing:" names[j]
-                         out = out (j > 1 ? " " : "") ((v == "0" || v == "\\N") ? "empty" : v)
-                     }
-                     print out }'
+                   { pending = $col["blobs_pending_delete"]; pipeline = $col["blobs_in_pipeline"]
+                     owed = ($col["status"] == "Ok") ? "0" : "\\N"
+                     if (pending == owed && pipeline == owed)
+                         print "empty"
+                     else
+                         print "status=" $col["status"] " blobs_pending_delete=" pending " blobs_in_pipeline=" pipeline }'
 
 # --- FSCK on the RUNNING, healthy pool (T13: FSCK runs on a mounted disk): a clean one-row summary,
 #     no dangling/unreachable ---
