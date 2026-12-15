@@ -130,9 +130,12 @@ TEST(CASObservability, RenewalReportsItsAttemptsAndHowItRecovered)
         auto events = std::make_shared<DB::Cas::tests::SharedEventLog>();
         store->setEventSink([events](CasEvent e) { events->push(std::move(e)); });
         backend->fault = fault;
+        const uint64_t deadlines_before = ProfileEvents::global_counters[ProfileEvents::CASMountRenewalDeadlineExceeded];
         EXPECT_NO_THROW(store->renewWatermarkOnce());
         store->setEventSink(nullptr);
 
+        EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASMountRenewalDeadlineExceeded] - deadlines_before, 0u)
+            << "a renewal that recovers within its deadline must not count a missed deadline";
         EXPECT_EQ(static_cast<uint64_t>(store->renewalProgress().attempts_sent), attempts);
         const std::vector<CasEvent> rows = events->typed(CasLogEventType::MountLeaseRenew);
         if (!recovered_by)
@@ -585,6 +588,9 @@ TEST(CASObservability, IntentRequestsCountInTheirOwnClass)
         {CasObject::Blob, CasRequest::Put, CasRequestOutcome::Ok},
         {CasObject::Blob, CasRequest::DeleteBatch, CasRequestOutcome::Ok},
         {CasObject::Blob, CasRequest::List, CasRequestOutcome::Ok},
+        {CasObject::Blob, CasRequest::Get, CasRequestOutcome::Ok},
+        {CasObject::Blob, CasRequest::Get, CasRequestOutcome::Miss},
+        {CasObject::Blob, CasRequest::Put, CasRequestOutcome::Exists},
     };
     const auto value = [](const Cell & cell) { return std::apply(casRequestCount, cell); };
     std::vector<double> before;
@@ -602,7 +608,7 @@ TEST(CASObservability, IntentRequestsCountInTheirOwnClass)
     op.removeManyWriteOnce({layout.writeOnceBlobIntentKey(ref, identity)}, Retry::once());
     EXPECT_FALSE(op.read(key, Retry::once()).has_value()) << "positive control: the delete happened";
 
-    const std::vector<double> expected = {1, 1, 2, 1, 1, 1, 0, 0, 0, 0};
+    const std::vector<double> expected = {1, 1, 2, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0};
     for (size_t i = 0; i < cells.size(); ++i)
         EXPECT_EQ(value(cells[i]) - before[i], expected[i]) << "cell " << i;
 }
