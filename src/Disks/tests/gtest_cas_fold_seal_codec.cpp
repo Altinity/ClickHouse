@@ -124,7 +124,7 @@ TEST(CASFoldSealCodec, NonStringSumValueIsUnknown)
 
 TEST(CASFoldSealCodec, BrokenJsonInSumIsCorrupted)
 {
-    expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&]
+    tests::expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&]
     {
         decodeFoldSeal(sealWithMeta("{\"generation\":\"5\",\"parent_generation\":\"4\",\"inline_files\":\"12"));
     });
@@ -162,5 +162,5 @@ TEST(CASFoldSealCodec, SealOverCapWithSumsIsEncodedWithout)
     EXPECT_EQ(fits.payload_sums, original.payload_sums);
 
     CasFoldSeal too_small = original;
-    expectThrowsCode(DB::ErrorCodes::LIMIT_EXCEEDED, [&] { encodeFoldSealFittingSums(too_small, without - 1); });
+    tests::expectThrowsCode(DB::ErrorCodes::LIMIT_EXCEEDED, [&] { encodeFoldSealFittingSums(too_small, without - 1); });
 }
