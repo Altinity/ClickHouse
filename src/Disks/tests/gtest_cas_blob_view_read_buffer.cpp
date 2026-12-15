@@ -410,13 +410,14 @@ TEST(CASBlobViewReadBuffer, OnlyAbsentKeyAnswersAreReported)
 TEST(CASBlobViewReadBuffer, RowBudgetBoundsRowsAndCountsEverything)
 {
     Fixture f;
-    auto buf = f.makeBuffer();
     f.control->on_next = [] { throwNoSuchKey(); };
 
     const UInt64 absent_before = absentCount();
     const UInt64 suppressed_before = suppressedCount();
     for (size_t i = 0; i < 20; ++i)
     {
+        /// A buffer is cancelled by the exception of a read, so each failing read gets its own.
+        auto buf = f.makeBuffer();
         String s;
         EXPECT_THROW(readStringUntilEOF(s, *buf), S3Exception);
     }
