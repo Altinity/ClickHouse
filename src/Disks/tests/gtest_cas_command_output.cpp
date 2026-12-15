@@ -231,7 +231,7 @@ TEST(CASCommandOutput, DropPoolMemberColumnsAreGolden)
     const std::vector<String> expected{
         "disk_name String",
         "server_root_id String",
-        "status LowCardinality(String)",
+        "status Enum8('Ok' = 0, 'RetirementUnverified' = 1)",
         "warnings Array(String)",
         "namespaces_removed UInt64",
         "namespaces_already_removed UInt64",
@@ -271,7 +271,7 @@ DecommissionReport decommissionReport(bool retired)
 TEST(CASCommandOutput, DropPoolMemberVerifiedRetirementIsOk)
 {
     const auto row = rowOf<DecommissionReport>(decommissionReportFields(), decommissionReport(true));
-    EXPECT_EQ(row.at("status").safeGet<String>(), "Ok");
+    EXPECT_EQ(row.at("status"), Field(Int64(DropPoolMemberStatus::Ok)));
     EXPECT_EQ(row.at("server_root_id").safeGet<String>(), "victim");
     EXPECT_EQ(row.at("namespaces_removed").safeGet<UInt64>(), 2u);
     EXPECT_EQ(row.at("namespaces_already_removed").safeGet<UInt64>(), 1u);
@@ -287,7 +287,7 @@ TEST(CASCommandOutput, DropPoolMemberVerifiedRetirementIsOk)
 TEST(CASCommandOutput, DropPoolMemberUnverifiedRetirementFailsWithItsCountsPresent)
 {
     const auto row = rowOf<DecommissionReport>(decommissionReportFields(), decommissionReport(false));
-    EXPECT_EQ(row.at("status").safeGet<String>(), "RetirementUnverified");
+    EXPECT_EQ(row.at("status"), Field(Int64(DropPoolMemberStatus::RetirementUnverified)));
     EXPECT_EQ(row.at("namespaces_removed").safeGet<UInt64>(), 2u);
     EXPECT_EQ(row.at("manifests_deleted").safeGet<UInt64>(), 6u);
     const Array & warnings = row.at("warnings").safeGet<Array>();
