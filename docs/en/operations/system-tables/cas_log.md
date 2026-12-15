@@ -152,7 +152,7 @@ writes the same rows again; `gc_round_attempt_id` tells the attempts apart.
 | `ErrorPermanent` | a retry cannot fix the error |
 | `FenceLost` | the mount fence was already lost |
 | `ForgetInProgress` | the disk is being forgotten |
-| `GcLeaseHeld` | another server holds the GC lease |
+| `GcLeaseHeld` | another GC leader holds the GC lease |
 | `GcStateHealthy` | the GC state is healthy and `FORCE` was not given |
 | `GcStateInvalid` | the GC state cannot be decoded |
 | `HeldManifestMissing` | a carried hold names a manifest body missing in an earlier round |
@@ -267,11 +267,11 @@ One sentence for each (`event_type`, `status`, `reason`) the server writes.
 | `BuildAbort` | `Ok` |  | A part write ended without publishing. |
 | `BuildStart` | `Ok` |  | A part write began. |
 | `ForeignInterferenceDetect` | `Conflict` |  | The server found an object that only another writer in its slot could have made; it fences itself and remounts. |
-| `GCStateRebuild` | `Conflict` | `GcLeaseHeld` | The GC state was not rebuilt because another server holds the GC lease. |
+| `GCStateRebuild` | `Conflict` | `GcLeaseHeld` | The GC state was not rebuilt because another GC leader holds the lease. |
 | `GCStateRebuild` | `Conflict` |  | The GC state was not rebuilt because another writer changed it during the rebuild. |
-| `GCStateRebuild` | `Failed` | `GcStateInvalid` | The GC state rebuild ended with an exception; the GC state it found cannot be decoded. |
-| `GCStateRebuild` | `Failed` |  | The GC state rebuild ended with an exception or a refusal. |
-| `GCStateRebuild` | `Ok` |  | The GC state was rebuilt from the refs; `gc_round_number` is the round it wrote. |
+| `GCStateRebuild` | `Failed` | `GcStateInvalid` | The GC state rebuild stopped with an error; the GC state it found cannot be decoded. |
+| `GCStateRebuild` | `Failed` |  | The GC state rebuild stopped with an error or a refusal; nothing was installed. |
+| `GCStateRebuild` | `Ok` |  | The GC state was rebuilt from the refs. |
 | `GCStateRebuild` | `Skipped` | `GcStateHealthy` | The GC state was not rebuilt because it is healthy and `FORCE` was not given. |
 | `ManifestActivate` | `Ok` |  | GC accepted, in this attempt, a record that makes a part use the manifest. |
 | `ManifestDelete` | `Failed` |  | A manifest body changed after it was written; manifests are written once, so this is corruption. |

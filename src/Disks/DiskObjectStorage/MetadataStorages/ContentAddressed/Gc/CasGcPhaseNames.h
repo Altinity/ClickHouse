@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <iterator>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -61,13 +62,8 @@ constexpr const char * gcPhaseName(GcPhase phase)
     return "";
 }
 
-enum class GcRoundKind : uint8_t
-{
-    Folding,
-};
-
-/// The phases of each round kind in the order they run. A round can end before the last one.
-inline constexpr GcPhase kFoldingRoundPhases[] = {
+/// The phases of a round in the order they run. A round can end before the last one.
+inline constexpr GcPhase kRoundPhases[] = {
     GcPhase::AcquireLease, GcPhase::ReconcileNamespaceCatalog, GcPhase::CheckMountLeases, GcPhase::PlanFold,
     GcPhase::LoadParentRuns, GcPhase::GroupRefObjects, GcPhase::LoadFoldState, GcPhase::ReadRefChanges,
     GcPhase::ListDeletionIntents, GcPhase::ReduceBlobReferences, GcPhase::WriteFoldSeal, GcPhase::DeleteScheduledBlobs,
@@ -75,17 +71,11 @@ inline constexpr GcPhase kFoldingRoundPhases[] = {
     GcPhase::DeleteRemovedPartManifests, GcPhase::DeleteOrphanManifests, GcPhase::DeleteRemovedNamespaceObjects,
     GcPhase::DeleteFoldedRefObjects};
 
-constexpr std::span<const GcPhase> gcRoundPhases(GcRoundKind)
+/// Position of `phase` in `kRoundPhases`, from 1.
+constexpr uint8_t gcPhaseNumber(GcPhase phase)
 {
-    return kFoldingRoundPhases;
-}
-
-/// Position of `phase` in the phase list of `kind`, from 1; 0 when that kind does not run it.
-constexpr uint8_t gcPhaseNumber(GcPhase phase, GcRoundKind kind)
-{
-    const std::span<const GcPhase> phases = gcRoundPhases(kind);
-    for (size_t i = 0; i < phases.size(); ++i)
-        if (phases[i] == phase)
+    for (size_t i = 0; i < std::size(kRoundPhases); ++i)
+        if (kRoundPhases[i] == phase)
             return static_cast<uint8_t>(i + 1);
     return 0;
 }

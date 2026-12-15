@@ -836,14 +836,11 @@ ListPage CasOperation::list(const String & prefix, const String & cursor, size_t
 }
 
 void CasOperation::forEachListedKey(const String & prefix, const ListedKeyFn & fn, const Retry & per_page,
-                                    size_t page_limit, const std::function<void()> & on_page_fetched,
-                                    const std::function<void()> & before_next_page)
+                                    size_t page_limit, const std::function<void()> & on_page_fetched)
 {
     String cursor;
     for (;;)
     {
-        if (!cursor.empty() && before_next_page)
-            before_next_page();
         ListPage page = list(prefix, cursor, page_limit, per_page);
         if (on_page_fetched)
             on_page_fetched();

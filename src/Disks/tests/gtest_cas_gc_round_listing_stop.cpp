@@ -79,7 +79,8 @@ DB::Exception refusalOf(F && f)
     return DB::Exception();
 }
 
-/// Caps the keys of each listed page and runs a hook after each `LIST` and before each write.
+/// Serves at most `page_cap` keys per `LIST` page when it is set, and runs the hooks on the requesting thread: `after_list`
+/// after each page and `before_write` before each write.
 class ScanHookBackend final : public CountingBackend
 {
 public:
@@ -107,7 +108,7 @@ public:
 
 /// A pool of three tables with a part each, whose regular round adopted a baseline, and a `Gc` the test stops through
 /// `stop`.
-struct ScanPool
+struct StoppableRound
 {
     std::shared_ptr<ScanHookBackend> backend = std::make_shared<ScanHookBackend>();
     PoolPtr store;
@@ -117,7 +118,7 @@ struct ScanPool
     std::vector<RootNamespace> tables{RootNamespace{"test/scan_a@cas@"}, RootNamespace{"test/scan_b@cas@"},
                                       RootNamespace{"test/scan_c@cas@"}};
 
-    ScanPool()
+    StoppableRound()
     {
         PoolConfig config{.pool_prefix = "p", .server_root_id = "test", .gc_fold_max_defer_rounds = 0};
         config.gc_io_concurrency = 1;
@@ -145,7 +146,7 @@ TEST(CASGCRegularRound, StopBetweenListingPagesEndsTheRound)
     for (const auto & [name, prefix_of] : listings)
     {
         SCOPED_TRACE(name);
-        ScanPool s;
+        StoppableRound s;
         const String prefix = prefix_of(s.store->layout());
         {
             OperationForTest op(*s.backend);

@@ -13,7 +13,6 @@
 #include <functional>
 #include <map>
 #include <mutex>
-#include <optional>
 
 namespace DB::Cas
 {
@@ -139,32 +138,19 @@ private:
     /// The same hook is used by scheduled and manual rounds so both acquisition paths are protected.
     void onLeaseAcquired();
 
-    /// Runs the round of one attempt into `report` and returns how it ended. Fills `error` when the round returned
-    /// without doing what it was run for.
-    using RoundBody = std::function<GcRoundLogRecord::Status(Cas::RoundReport & report, const String & round_attempt_id, String & error)>;
-
-    /// One round attempt: the kind of round its body runs, known before the body's first request, and the body.
-    struct Round
-    {
-        Cas::GcRoundKind kind;
-        RoundBody body;
-    };
-
     /// Run one round through the full logging path (Start record, phase records, Finish record with the
     /// attempt's `ProfileEvents` difference). Used by BOTH loop() and runOneRoundNow. Logging is best-effort - the logger sink
     /// never throws into the round. Rethrows a round exception (after emitting an Aborted Finish).
-    Cas::RoundReport runRoundLogged(GcRoundLogRecord::Trigger trigger, const Round & round);
-
-    /// A regular round: `Folding` kind and its body. `allow_steal` is forwarded to `Cas::Gc::runRegularRound` verbatim (see its doc
-    /// comment).
-    Round regularRound(bool allow_steal);
+    /// `allow_steal` is forwarded to `Cas::Gc::runRegularRound` verbatim (see its doc comment).
+    Cas::RoundReport runRoundLogged(Cas::Gc & round_gc, GcRoundLogRecord::Trigger trigger,
+                                     std::function<void()> on_lease_acquired = {}, bool allow_steal = true);
 
     /// Writes the phase of the attempt in flight into `live`.
     class LivePublisher final : public GcLivePublisher
     {
     public:
         explicit LivePublisher(CasGcScheduler & scheduler_) : scheduler(scheduler_) {}
-        void phaseStarted(Cas::GcPhase phase, Cas::GcRoundKind round_kind) noexcept override;
+        void phaseStarted(Cas::GcPhase phase) noexcept override;
         void phaseEnded() noexcept override;
         void roundNumberKnown(UInt64 round) noexcept override;
         void phaseProgress(std::optional<UInt64> done, std::optional<UInt64> total,

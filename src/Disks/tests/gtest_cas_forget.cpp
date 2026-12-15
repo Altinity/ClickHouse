@@ -567,12 +567,13 @@ TEST(CASForget, GcRunAdmittedWhileLiveRefusesAfterConcurrentForget)
     EXPECT_EQ(pool->lifecycle(), PoolLifecycle::VanishedForgotten);
 }
 
-/// A `SYSTEM CAS GC REBUILD` holds `gc_scheduler_mutex` for its whole
+/// (I-2 regression) A `SYSTEM CAS GC REBUILD` holds `gc_scheduler_mutex` for its whole
 /// duration, so a concurrent FORGET must SERIALIZE behind it — FORGET cannot report the disk decommissioned
 /// while the rebuild is still issuing durable `gc/`-plane writes. Deterministic (bounded cv waits + a bounded
 /// negative future poll anchored by a positive control, never a sleep-to-fix-a-race): the in-lock seam parks
 /// the rebuild WHILE it holds the mutex; a FORGET launched in that window must NOT complete until the rebuild
-/// releases the lock.
+/// releases the lock. The pre-fix `runGcRebuildNow` took NO lock, so an in-flight rebuild was invisible to
+/// FORGET and FORGET would complete immediately. Verified RED against the pre-fix code (see task-17-report.md).
 TEST(CASForget, GcRebuildInFlightSerializesForget)
 {
     auto storage = openForgetStorage();

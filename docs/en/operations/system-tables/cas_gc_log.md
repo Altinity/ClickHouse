@@ -38,7 +38,7 @@ and rows lost to a full queue or a failed flush, are not counted.
 - `thread_id` ([UInt64](/sql-reference/data-types/int-uint)) — OS thread that made the row.
 - `thread_name` ([String](/sql-reference/data-types/string)) — Name of the thread that made the row.
 - `event_type` ([Enum8](/sql-reference/data-types/enum)) — `RoundStart`, `PhaseFinish` (one per phase the attempt reached) or `RoundFinish`.
-- `phase_number` ([UInt8](/sql-reference/data-types/int-uint)) — Position of the phase in the phase list of the round, from `1`, see [Phases](#phases). `0` on round rows. Phases the round did not run have no row, so numbers can skip.
+- `phase_number` ([UInt8](/sql-reference/data-types/int-uint)) — Position of the phase in the phase list of a round, from `1`; see [Phases](#phases). `0` on round rows. Phases the round did not run have no row, so numbers can skip.
 - `phase` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — The phase a `PhaseFinish` row describes; empty on round rows. See [Phases](#phases).
 - `status` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — How the round or phase ended: `Ok`, `NotLeader`, `TooFewChanges`, `Failed` or `Cancelled`. See [Statuses](#statuses).
 - `error_code` ([Int32](/sql-reference/data-types/int-uint)) — Exception code of a `Failed` or `Cancelled` round; `0` on other rows and on phase rows. Monitor this column rather than `error`.
@@ -80,7 +80,7 @@ and rows lost to a full queue or a failed flush, are not counted.
 | `RoundFinish` | `Ok` | The round led, folded and committed. |
 | `RoundFinish` | `NotLeader` | Another server holds the GC lease. |
 | `RoundFinish` | `TooFewChanges` | The round led but did not fold: too few namespaces changed and no row decision was due. |
-| `RoundFinish` | `Failed` | An exception ended the round. `error` always says why. The next scheduled round retries a failed fold. These codes clear without intervention: `S3_ERROR`, `NETWORK_ERROR`, `TIMEOUT_EXCEEDED` and `SOCKET_TIMEOUT` (the object storage refused or timed out), `ABORTED` (another GC leader moved the GC state) and `MEMORY_LIMIT_EXCEEDED` (a manual round hit the query's memory limit). Any other code needs a look. |
+| `RoundFinish` | `Failed` | An exception ended the round. `error` says why. The next scheduled round retries a failed fold. These codes clear without intervention: `S3_ERROR`, `NETWORK_ERROR`, `TIMEOUT_EXCEEDED` and `SOCKET_TIMEOUT` (the object storage refused or timed out), `ABORTED` (another GC leader moved the GC state) and `MEMORY_LIMIT_EXCEEDED` (a manual round hit the query's memory limit). Any other code needs a look. |
 | `RoundFinish` | `Cancelled` | A stop ended the round: `SYSTEM CAS GC STOP`, a killed or timed-out manual query, or the disk's shutdown. |
 
 A round with deletion suppressed is still `Ok`; see `is_deletion_suppressed`.
@@ -125,8 +125,8 @@ round stops after `PlanFold` and `DeleteRemovedNamespaceObjects`, and a round th
 
 ## Phase metrics {#phase-metrics}
 
-A phase row carries every key of its phase in the table below, with these exceptions. A phase that throws lacks the
-keys it had not recorded yet. Keys ending in `_microseconds` are durations; keys starting with `is_` are `0` or `1`.
+A phase row carries every key of its phase in the table below. A phase that throws lacks the keys it had not recorded
+yet. Keys ending in `_microseconds` are durations; keys starting with `is_` are `0` or `1`.
 Request counts are in the `ProfileEvents` column of the same row.
 
 `AcquireLease`, `LoadParentRuns`, `GroupRefObjects`, `LoadFoldState` and `CommitRound` have no keys.

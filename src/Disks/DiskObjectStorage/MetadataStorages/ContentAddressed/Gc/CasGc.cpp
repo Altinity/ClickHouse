@@ -1635,7 +1635,6 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
     RoundReport & report = progress ? *progress : local_report;
     report = RoundReport{};
     round_stop_observed = false;
-    phase_hooks.round_kind = GcRoundKind::Folding;
     GcState state;
     std::optional<Etag> state_etag;
 
@@ -6057,7 +6056,7 @@ bool Gc::rowDecisionDue(const GcState & state, uint64_t current_round)
     return false;
 }
 
-RefScanSummary Gc::enumerateRefPrefix(GcPhaseTimer * progress, const std::function<void()> & throw_if_stopped)
+RefScanSummary Gc::enumerateRefPrefix(GcPhaseTimer * progress)
 {
     /// One full enumeration of `cas/ns/stream/`: the raw keys, plus a lenient per-life index of the
     /// Log-kind ids among them. Lenient is deliberate — a malformed key is kept in `keys` and left
@@ -6097,7 +6096,7 @@ RefScanSummary Gc::enumerateRefPrefix(GcPhaseTimer * progress, const std::functi
             }
         }
         return true;
-    }, Retry::standard(), kListPageLimit, on_page_fetched, throw_if_stopped);
+    }, Retry::standard(), kListPageLimit, on_page_fetched);
     publish_walked(pages_fetched);
     return scan;
 }
@@ -6149,7 +6148,12 @@ RoundInput Gc::listRefPrefix(const GcState & state, const std::optional<Etag> & 
 RebuildReport Gc::rebuildBaseline(bool force)
 {
     std::optional<String> state_decode_error;
-    const auto emit_failure = [&]
+    RebuildReport rep;
+    try
+    {
+        rep = rebuildBaselineUnlogged(force, state_decode_error);
+    }
+    catch (...)
     {
         EventEmitter{*store}.emitContained([&](CasEvent & e)
         {
@@ -6157,23 +6161,9 @@ RebuildReport Gc::rebuildBaseline(bool force)
                 state_decode_error ? CasReasonCode::GcStateInvalid : CasReasonCode::None);
             e.error_code = getCurrentExceptionCode();
             e.error = getCurrentExceptionMessage(/*with_stacktrace=*/false);
+            if (state_decode_error && e.error.find(*state_decode_error) == String::npos)
+                e.error = fmt::format("{}; gc/state did not decode: {}", e.error, *state_decode_error);
         });
-    };
-    RebuildReport rep;
-    try
-    {
-        rep = rebuildBaselineBody(force, state_decode_error);
-    }
-    catch (Exception & e)
-    {
-        if (state_decode_error && e.message().find(*state_decode_error) == String::npos)
-            e.addMessage("gc/state did not decode: {}", *state_decode_error);
-        emit_failure();
-        throw;
-    }
-    catch (...)
-    {
-        emit_failure();
         throw;
     }
 
@@ -6194,7 +6184,7 @@ RebuildReport Gc::rebuildBaseline(bool force)
     return rep;
 }
 
-RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_decode_error)
+RebuildReport Gc::rebuildBaselineUnlogged(bool force, std::optional<String> & state_decode_error)
 {
     /// The `gc/state` disaster-recovery command.
     /// DRY: the engine is the round's own bricks — one catalog cut for the universe,
@@ -6206,10 +6196,16 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
     rep.is_forced = force;
     CasOperation op = store->openRequests().admit();
     const Layout & layout = store->layout();
-    /// The fold's read-ahead: checkpoints, the owned manifests of one life and the unowned manifests of one
-    /// listing page are hinted before they are taken in order. At most `reads.window()` bodies are pending.
-    /// Ref chains are walked without it: with no checkpoint frontier the walk hints keys past the chain's
-    /// end, so the rebuild would send `GET`s a sequential rebuild does not.
+    /// The rebuild reads through the same seam the fold does, so the two share one implementation of
+    /// "read this key" rather than growing a second.
+    ///
+    /// WHAT THAT MEANS HERE, exactly: `readCheckpointWitnesses` hints its own keys and does not ask who
+    /// called it, so the rebuild's checkpoint reads ARE fetched ahead, on the same pool and by the same
+    /// rule as the fold's. That is a gain and not an accident -- a rebuild reads every namespace's
+    /// checkpoint too. Nothing on THIS path hints a manifest key, so `foldManifestEdges` below takes
+    /// them one at a time, exactly as it did before: a rebuild walks a plan it already holds rather
+    /// than discovering its next key from the body it just read, so a lookahead would have nothing to
+    /// hide behind.
     GcReadAhead reads(op, store->openRequests(), *io_pool, store->poolConfig().gc_io_concurrency);
 
     /// Read bookkeeping health before the lease (the lease acquire on an absent state CREATES a
@@ -6498,7 +6494,8 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
         RunRef run = foldDeltasIntoGeneration(op, layout, prior_runs[shard],
                                               AdoptedRunContext{.gc_shards = gc_shards, .parent_round = state.round,
                                                                 .summary = CondemnedSummary{}},
-                                              generation, ++attempt_of[shard], shard, std::move(buckets[shard]));
+                                              generation, ++attempt_of[shard], shard, std::move(buckets[shard]),
+                                              ShardFoldOptions{});
         buckets[shard].clear();
         prior_runs[shard] = {std::move(run)};
     };
@@ -6532,7 +6529,10 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
         const RootNamespace & ns = life.ns;
         seen_ns.insert(ns.string());
 
-        /// Recover from the exact catalog row and exact checkpoint paired with this plan, never from a stream LIST.
+        /// Recover from the exact catalog row and exact checkpoint paired with this plan. A visible
+        /// log above `committed_through` is not logical history yet, and a Live/Removing row without a
+        /// readable checkpoint has no bounded recovery frontier; both cases must refuse rather than
+        /// letting a stream LIST decide what this baseline protects.
         const auto entry_it = std::lower_bound(
             rebuild_walk_plan.catalogCut().catalog.entries.begin(), rebuild_walk_plan.catalogCut().catalog.entries.end(), ns,
             [](const CatalogEntry & entry, const RootNamespace & needle) { return entry.ns < needle; });
@@ -6561,25 +6561,12 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
 
         std::vector<BlobDelta> deltas;
 
-        std::vector<String> owned_keys;
-        for (const auto [ref_name, row] : st.getCommitted())
-            owned_keys.push_back(layout.manifestKey(ManifestId{ns, row.manifest_ref}));
-        for (const auto & [ref_name, manifest_ref] : st.getPrecommits())
-            owned_keys.push_back(layout.manifestKey(ManifestId{ns, manifest_ref}));
-        size_t next_owned_hint = 0;
-        const auto hint_owned = [&]
-        {
-            while (next_owned_hint < owned_keys.size() && reads.pending() < reads.window())
-                reads.hintRead(owned_keys[next_owned_hint++], ReadFamily::Manifest);
-        };
-
         /// Committed owners: a missing/invalid body under a committed ref is DATA LOSS the rebuild must
         /// not bless -- refuse.
         for (const auto [ref_name, row] : st.getCommitted())
         {
             const ManifestId id{ns, row.manifest_ref};
             owned_manifest_keys.insert(layout.manifestKey(id));
-            hint_owned();
             if (!foldManifestEdges(reads, id, +1, deltas, mf_cleanup_unused, /*txn_ordinal=*/0))
             {
                 rep.refusal = "committed ref '" + ns.string() + "/" + ref_name
@@ -6597,7 +6584,6 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
         {
             const ManifestId id{ns, manifest_ref};
             owned_manifest_keys.insert(layout.manifestKey(id));
-            hint_owned();
             if (!foldManifestEdges(reads, id, +1, deltas, mf_cleanup_unused, /*txn_ordinal=*/0))
             {
                 rep.refusal = "live precommit '" + ns.string() + "/" + ref_name + "' names part manifest "
@@ -6629,10 +6615,6 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
 
         RefLifeFoldState & row = seal.ref_lives.at(life.incarnation);
         row.coverage = cov;
-        /// The cursor is past the removal record, so no later fold reads it: record the evidence a fold of that
-        /// record records, or the catalog row is never drained.
-        if (st.isTerminal())
-            row.cleanup_evidence = RefCleanupEvidence{.remove_txn_id = *st.getRemoveTxnId()};
     }
     rep.namespaces = seen_ns.size();
 
@@ -6645,60 +6627,40 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
     {
         const RootNamespace ns{ns_str};
         std::vector<BlobDelta> deltas;
-        String cursor;
-        do
+        op.forEachListedKey(layout.manifestNamespacePrefix(ns), [&](const ListedKey & k)
         {
-            ListPage page = op.list(layout.manifestNamespacePrefix(ns), cursor, CasOperation::kCasListPageKeys, Retry::standard());
-            /// The page's unowned manifests are chosen before any body is read, so the reads overlap. A key
-            /// whose choice throws ends the page there and throws after the bodies before it are folded, which
-            /// is the order a key-by-key pass reaches it in.
-            std::vector<ManifestId> unowned;
-            std::exception_ptr choice_error;
-            for (const ListedKey & k : page.keys)
+            if (owned_manifest_keys.contains(k.key))
+                return true;
+            /// The one shared manifest-path parser for the canonical hexadecimal manifest identifier,
+            /// also used by fsck's parseBuildPrefix and the orphan sweep's parseListedManifestObject.
+            const auto parsed = layout.parseManifestKey(k.key);
+            if (!parsed)
+                return true;   /// foreign key shape — debris
+            const ManifestRef & mref = parsed->ref;
+            if (buildPrefixEligibleUnderFloor(*store, ns, BuildPrefix{mref.writer_epoch, mref.build_sequence}))
+                return true;   /// provably dead — the orphan sweep's territory, never an edge
+            const ManifestId id{ns, mref};
+            if (foldManifestEdges(reads, id, +1, deltas, mf_cleanup_unused, /*txn_ordinal=*/0))
             {
-                if (owned_manifest_keys.contains(k.key))
-                    continue;
-                /// The one shared manifest-path parser for the canonical hexadecimal manifest identifier,
-                /// also used by fsck's parseBuildPrefix and the orphan sweep's parseListedManifestObject.
-                const auto parsed = layout.parseManifestKey(k.key);
-                if (!parsed)
-                    continue;   /// foreign key shape — debris
-                const ManifestRef & mref = parsed->ref;
-                try
-                {
-                    if (buildPrefixEligibleUnderFloor(*store, ns, BuildPrefix{mref.writer_epoch, mref.build_sequence}))
-                        continue;   /// provably dead — the orphan sweep's territory, never an edge
-                }
-                catch (...)
-                {
-                    choice_error = std::current_exception();
-                    break;
-                }
-                unowned.push_back(ManifestId{ns, mref});
+                ++rep.unowned_alive_manifests;
+                route_deltas(deltas);
             }
-
-            size_t next_unowned_hint = 0;
-            for (const ManifestId & id : unowned)
-            {
-                while (next_unowned_hint < unowned.size() && reads.pending() < reads.window())
-                    reads.hintRead(layout.manifestKey(unowned[next_unowned_hint++]), ReadFamily::Manifest);
-                if (foldManifestEdges(reads, id, +1, deltas, mf_cleanup_unused, /*txn_ordinal=*/0))
-                {
-                    ++rep.unowned_alive_manifests;
-                    route_deltas(deltas);
-                }
-                /// A missing/invalid UNOWNED body is debris (no owner claims it) — skip, never refuse.
-            }
-            if (choice_error)
-                std::rethrow_exception(choice_error);
-            cursor = std::move(page.next_cursor);
-        } while (!cursor.empty());
+            /// A missing/invalid UNOWNED body is debris (no owner claims it) — skip, never refuse.
+            return true;
+        }, Retry::standard());
     }
 
-    /// A REBUILD CONDEMNS NOTHING. Condemning every listed body under `blobs/` that the traversal did not
-    /// reach would trust two enumerations to be complete: that LIST, and the manifest LIST of the
-    /// trimmed-but-live pass above. A store that omits one durable manifest hides a LIVE owner, and the
-    /// blob it pins would be scheduled for deletion.
+    /// A REBUILD CONDEMNS NOTHING.
+    ///
+    /// It used to end here with a LIST of `blobs/`, condemning every listed body its traversal had not
+    /// reached ("pipeline blindness repair": the fold discovers candidates by TRANSITIONS to zero, so a
+    /// blob whose edges were already gone by rebuild time would have no row and never be reclaimed).
+    /// The premise was that a full traversal knows every live blob. It does not. BOTH legs of the
+    /// traversal above are listing-driven -- the owner replay reads the ref prefix, the trimmed-but-live
+    /// pass reads the manifest prefix -- so a store that omits a durable key from one enumeration hides
+    /// a LIVE owner, and this pass would then condemn the very blob that owner pins: one lying
+    /// enumeration, and acked data is scheduled for deletion. Hiding is not
+    /// hypothetical here; it is the observed `0x1430c` shape that made every ref walk arithmetic.
     ///
     /// The residual this leaves: a blob whose manifest no
     /// longer exists anywhere is unreclaimable -- nothing can enumerate it safely -- until the
@@ -6732,7 +6694,7 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
         seal.condemned_summary[shard] = CondemnedSummary{};
 
     /// Seal (deterministic artifact) + the single state CAS. attempt = the max per-shard attempt
-    /// (>= 1 so the seal key is stable even for an empty universe).
+    /// (>= 1 so the seal key is stable даже for an empty universe).
     uint64_t seal_attempt = 1;
     for (uint64_t a : attempt_of)
         seal_attempt = std::max(seal_attempt, a);
@@ -7356,7 +7318,7 @@ std::span<const ReportField<RebuildReport>> rebuildReportFields()
 {
     using R = RebuildReport;
     static const std::vector<ReportField<R>> fields{
-        {"gc_round_number", ReportKind::Count, reportCount<R, &R::round>},
+        {"round_number", ReportKind::Count, reportCount<R, &R::round>},
         {"gc_generation", ReportKind::Count, reportCount<R, &R::generation>},
         {"namespaces_read", ReportKind::Count, reportCount<R, &R::namespaces>},
         {"gc_shards", ReportKind::Count, reportCount<R, &R::gc_shards>},

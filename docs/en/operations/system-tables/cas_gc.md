@@ -42,8 +42,8 @@ Zero counts and false flags are valid measured values. NULL means no value is av
 - `query_id` ([String](/sql-reference/data-types/string)) — Query that runs a manual round.
 - `round_start_time` ([Nullable(DateTime64(6))](/sql-reference/data-types/nullable)) — Start of the attempt in flight.
 - `round_elapsed_microseconds` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Time since the attempt started, at the time of the query.
-- `phase_number` ([UInt8](/sql-reference/data-types/int-uint)) — Place of the running phase in the phase list of the round, from `1`. `0` unless a phase runs.
-- `phases_in_round` ([UInt8](/sql-reference/data-types/int-uint)) — Phases in the phase list of the round. An upper bound: a round can end before its last phase. `0` unless `state` is `Running`.
+- `phase_number` ([UInt8](/sql-reference/data-types/int-uint)) — Place of the running phase in the phase list of a round, from `1`. `0` unless a phase runs.
+- `phases_in_round` ([UInt8](/sql-reference/data-types/int-uint)) — Phases in the phase list of a round. An upper bound: a round can end before its last phase. `0` unless `state` is `Running`.
 - `phase` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — The GC phase running now, named as in `system.cas_gc_log`. Empty between phases.
 - `phase_elapsed_microseconds` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Time since the phase started, at the time of the query.
 - `phase_work_done` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Units of work the phase finished. `NULL` for a phase that reports no progress, and until the phase first reports. See [Progress by phase](#progress-by-phase).

@@ -438,7 +438,7 @@ Columns of `SYSTEM CAS GC RUN`, `GC REBUILD` and `DROP POOL MEMBER`, and keys of
 
 Rules that hold for all of them:
 
-- A SQL row starts with `disk_name`. `status` is the verdict. `GC RUN` uses the `status` values of `system.cas_gc_log`; `GC REBUILD` has no `status`; `DROP POOL MEMBER` returns `Ok` or `RetirementUnverified`. The shard lines of `cas-gc-dryrun` and the line of `cas-migrate-pool` carry `status` and a `reason_code` that is `None` when there is nothing to add.
+- A SQL row starts with `disk_name`. `status` is the verdict. `GC RUN` uses the `status` values of `system.cas_gc_log`; `DROP POOL MEMBER` returns `Ok` or `RetirementUnverified`. The shard lines of `cas-gc-dryrun` and the line of `cas-migrate-pool` carry `status` and a `reason_code` that is `None` when there is nothing to add.
 - A name is the name of the same fact in `system.cas_gc_log` and `system.cas_log` where one exists.
 - Counts are `UInt64`. A flag is a `UInt8` that starts with `is_`. A byte count ends in `_bytes` and says `stored` (bytes as stored, envelope included) or `payload`. A duration ends in `_microseconds`.
 - Zero counts and false flags are valid measured values. NULL means no value is available for this row, including unmeasured, unknown, or inapplicable values. Non-nullable coordinates may use documented zero or empty sentinels. Partial-scan counts may be lower bounds.
@@ -479,7 +479,7 @@ One row, or one line. A refusal raises an exception and returns no row. The colu
 | Column | Type | Meaning |
 |---|---|---|
 | `disk_name` | `String` | SQL result only. Disk the rebuild ran on. |
-| `gc_round_number` | `UInt64` | Round number minted for the rebuild, above every surviving round. |
+| `round_number` | `UInt64` | Round number minted for the rebuild, above every surviving round. |
 | `gc_generation` | `UInt64` | Generation of the rebuilt baseline. |
 | `namespaces_read` | `UInt64` | Distinct namespaces the rebuild found. |
 | `gc_shards` | `UInt64` | GC shards of the rebuilt `gc/state`. |

@@ -179,7 +179,7 @@ TEST(CASCommandOutput, GcRebuildColumnsAreGoldenAndHaveNoDeadColumns)
 {
     const std::vector<String> expected{
         "disk_name String",
-        "gc_round_number UInt64",
+        "round_number UInt64",
         "gc_generation UInt64",
         "namespaces_read UInt64",
         "gc_shards UInt64",
@@ -210,7 +210,7 @@ TEST(CASCommandOutput, GcRebuildRowCarriesIsForced)
     report.virgin_by_enumeration = true;
     report.adopted_seal_generation = 2;
     const auto row = rowOf<RebuildReport>(rebuildReportFields(), report);
-    EXPECT_EQ(row.at("gc_round_number").safeGet<UInt64>(), 3u);
+    EXPECT_EQ(row.at("round_number").safeGet<UInt64>(), 3u);
     EXPECT_EQ(row.at("gc_generation").safeGet<UInt64>(), 4u);
     EXPECT_EQ(row.at("namespaces_read").safeGet<UInt64>(), 5u);
     EXPECT_EQ(row.at("gc_shards").safeGet<UInt64>(), 6u);
