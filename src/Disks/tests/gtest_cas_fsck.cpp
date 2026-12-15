@@ -7252,25 +7252,40 @@ TEST(CASFsck, AnUnreadableCreatorSlotIsACountedFailedCheck)
 /// as in every other recheck that cannot finish, because its absence was shown by `HEAD`.
 TEST(CASFsck, AnUnreadableManifestInTheLateBlobRecheckLeavesTheNamespaceUnchecked)
 {
-    auto backend = std::make_shared<FsckFaultBackend>();
-    PoolPtr store = openPoolForTest(backend);
-    const Layout & layout = store->layout();
-    const RootNamespace ns{"00/late_unreadable@cas@"};
-    const ManifestRef r = ref(1, 0xA2);
-    const ManifestId id = writeManifestRaw(*backend, layout, ns, r, {blobEntryFor("a", numberedBlobHash(1))});
-    writeFsckCheckpoint(*backend, layout, ns, RefTxnId{1, publishCommittedTransition(*backend, layout, ns, "tbl", std::nullopt, r)});
-    const String manifest_key = layout.manifestKey(id);
+    /// A fresh pool for each scan: a manifest the first scan read is cached, so the recheck of the second would not
+    /// reach the backend.
+    struct LatePool
+    {
+        std::shared_ptr<FsckFaultBackend> backend = std::make_shared<FsckFaultBackend>();
+        PoolPtr store = openPoolForTest(backend);
+        String manifest_key;
 
-    const size_t reads_before = backend->getCount(manifest_key);
-    const FsckReport control = runFsck(*store, /*detail=*/false);
-    ASSERT_EQ(control.blobs_missing, 1u) << "positive control: the late recheck confirms the loss";
-    ASSERT_EQ(control.unchecked, 0u) << formatFsckSummary(control);
-    const size_t recheck_read = backend->getCount(manifest_key) - reads_before;
-    ASSERT_GE(recheck_read, 2u) << "positive control: the walk reads the manifest, then the recheck reads it again";
+        LatePool()
+        {
+            const Layout & layout = store->layout();
+            const RootNamespace ns{"00/late_unreadable@cas@"};
+            const ManifestRef r = ref(1, 0xA2);
+            manifest_key = layout.manifestKey(writeManifestRaw(*backend, layout, ns, r, {blobEntryFor("a", numberedBlobHash(1))}));
+            writeFsckCheckpoint(*backend, layout, ns,
+                RefTxnId{1, publishCommittedTransition(*backend, layout, ns, "tbl", std::nullopt, r)});
+        }
+    };
 
-    backend->beforeRead(manifest_key, /*skip=*/recheck_read - 1, [&] { backend->refused_reads.insert(manifest_key); });
-    const FsckReport rep = runFsck(*store, /*detail=*/false);
+    uint64_t manifest_reads = 0;
+    {
+        LatePool control_pool;
+        const FsckReport control = runFsck(*control_pool.store, /*detail=*/false);
+        ASSERT_EQ(control.blobs_missing, 1u) << "positive control: the late recheck confirms the loss";
+        ASSERT_EQ(control.unchecked, 0u) << formatFsckSummary(control);
+        manifest_reads = control_pool.backend->getCount(control_pool.manifest_key);
+        ASSERT_EQ(manifest_reads, 2u) << "positive control: the walk reads the manifest, then the recheck reads it again";
+    }
 
+    LatePool pool;
+    pool.backend->beforeRead(pool.manifest_key, /*skip=*/manifest_reads - 1, [&] { pool.backend->refused_reads.insert(pool.manifest_key); });
+    const FsckReport rep = runFsck(*pool.store, /*detail=*/false);
+
+    EXPECT_EQ(pool.backend->getCount(pool.manifest_key), manifest_reads) << "the recheck's read was the refused one";
     EXPECT_EQ(rep.blobs_missing, 1u);
     EXPECT_EQ(rep.unchecked, 1u) << formatFsckSummary(rep);
     EXPECT_TRUE(rep.incomplete());
