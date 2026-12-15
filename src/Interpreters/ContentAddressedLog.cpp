@@ -110,7 +110,7 @@ ColumnsDescription ContentAddressedLogElement::getColumnsDescription()
         {"payload_bytes", nullable_uint64, "Data bytes the object carries. On a manifest row whose `files` is not cut, `payload_bytes = arraySum(files.payload_bytes)`. NULL when not known."},
         {"stored_bytes", nullable_uint64, "Bytes stored: for a blob `payload_bytes` plus the blob header, for a manifest its encoded body. NULL when not known."},
         {"duration_microseconds", nullable_uint64, "Duration of the operation; measured with millisecond precision. NULL when not measured."},
-        {"attempts", nullable_uint64, "Attempts the operation took. On a `BlobWrite`, `BlobReuse` and `BlobIntentObserve`: publication requests (`PUT`) sent so far, NULL when none. NULL when not counted."},
+        {"attempts", nullable_uint64, "Attempts the operation took. On a `BlobWrite`, `BlobReuse` and `BlobIntentObserve`: publications (`PUT`, multipart upload or server-side copy) sent so far, NULL when none. On a `NamespaceFoldHold`: hold attempts. NULL when not counted."},
         {"head_attempts", nullable_uint64, "Blob events only: `HEAD` requests sent before the upload, over all publication attempts of the blob; `2` also follows an ordinary store error. NULL on other events."},
         {"is_head_first_attempt_timed_out", nullable_uint8, "Blob events only: 1 if the first attempt of a `HEAD` of the blob was cut by the first-attempt timeout and reissued at once, 0 if not. NULL on other events."},
         {"transport", lc_string, "How a `BlobWrite` sent the body: `streaming` or `server_side_copy`."},

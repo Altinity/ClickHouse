@@ -70,7 +70,8 @@ guarantee: rows kept by a log that never starts, and rows lost to a full queue o
 - `stored_bytes` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Bytes stored: for a blob `payload_bytes` plus the blob header, for a manifest its encoded body.
 - `duration_microseconds` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Duration of the operation, measured with millisecond precision.
 - `attempts` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Attempts the operation took. `NULL` when not counted. By event:
-    - `BlobWrite`, `BlobReuse`, `BlobIntentObserve`: upload requests (`PUT`) the part write sent for the blob so far. `NULL` when it sent none. A `BlobReuse` with `attempts = 1` means an earlier `PUT` whose answer was lost had landed.
+    - `BlobWrite`, `BlobReuse`, `BlobIntentObserve`: publications (`PUT`, multipart upload or server-side copy) the part write sent for the blob so far. `NULL` when it sent none. A `BlobReuse` with `attempts = 1` means an earlier publication of this write failed and the next `HEAD` found the body: that publication landed, or another writer's did.
+    - `NamespaceFoldHold`: hold attempts. `1` on the first round of a hold, and two more than the carried retry count while the hold stays at one position.
     - `MountLeaseRenew`: write attempts of the renewal.
 - `head_attempts` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — `BlobWrite`, `BlobReuse` and `BlobIntentObserve` only: `HEAD` requests sent before the upload, summed over all upload attempts of the blob. Not counted: the read of the deletion intent. `1` is the normal case. `2` does not imply a timeout: an ordinary store error gives it too, and so does a lost `PUT` that is retried. `NULL` on other events and on a `BlobReuse` coded `BlobReferencedByManifest`.
 - `is_head_first_attempt_timed_out` ([Nullable(UInt8)](/sql-reference/data-types/nullable)) — `BlobWrite`, `BlobReuse` and `BlobIntentObserve` only: `1` if the first attempt of a `HEAD` of the blob was cut by the first-attempt timeout and reissued at once, `0` if not. Set only for the S3 client. `NULL` where `head_attempts` is `NULL`.
@@ -224,9 +225,9 @@ of that version and writes one of these rows:
 
 ## Request counts of a blob upload {#blob-request-counts}
 
-The three rows above also say how many requests the writer sent for the blob: `head_attempts` counts `HEAD` requests, `attempts` counts `PUT` requests, and `is_head_first_attempt_timed_out` marks a `HEAD` whose first attempt hit the first-attempt timeout.
+The three event types above also say how many requests the writer sent for the blob: `head_attempts` counts `HEAD` requests, `attempts` counts publications (`PUT`, multipart upload or server-side copy), and `is_head_first_attempt_timed_out` marks a `HEAD` whose first attempt hit the first-attempt timeout.
 
-These columns describe successful uploads only. A `HEAD` or `PUT` that failed for good leaves no row, only a failed statement in [`system.query_log`](/operations/system-tables/query_log).
+A failed `HEAD` leaves no row. A `BlobIntentObserve` row is written before the publication and stays if that upload later fails.
 
 To list the blobs whose `HEAD` was cut and reissued in a time window:
 
