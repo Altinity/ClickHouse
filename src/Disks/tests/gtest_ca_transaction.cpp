@@ -281,8 +281,7 @@ TEST(CASTransactionLockScope, PartPublishedWhileStagedStillConflicts)
     EXPECT_TRUE(storage->existsFile(scratch_tmp_part + "/checksums.txt"));
 }
 
-/// The staged-source rename applies the same rule as the commit: a scratch at the staged name is dropped,
-/// a part another writer published there after staging began is a conflict, never a silent drop.
+/// A complete staged part can replace temporary segments, but not another writer's complete part.
 TEST(CASTransactionLockScope, RenameOfStagedPartOverACommittedPartConflicts)
 {
     auto storage = openTxStorage();
@@ -297,6 +296,38 @@ TEST(CASTransactionLockScope, RenameOfStagedPartOverACommittedPartConflicts)
         [&] { tx->moveDirectory(scratch_tmp_part, scratch_table + "all_1_1_0"); });
     EXPECT_TRUE(storage->existsFile(scratch_tmp_part + "/checksums.txt"));
     EXPECT_FALSE(storage->existsDirectory(scratch_table + "all_1_1_0"));
+}
+
+TEST(CASTransactionLockScope, RenameWithOnlyNestedWritesConflictsWithScratchPublishedAfterStaging)
+{
+    auto storage = openTxStorage();
+    const std::string dst = scratch_table + "all_1_1_0";
+    auto tx = storage->createTransaction();
+    writeFileTx(*tx, scratch_tmp_part + "/text_index_tmp/scratch2.bin", "scratch2");
+    commitNestedScratch(*storage);
+
+    DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::CAS_OWNERSHIP_CONFLICT,
+        [&] { tx->moveDirectory(scratch_tmp_part, dst); });
+    EXPECT_TRUE(storage->existsFile(scratch_tmp_part + "/text_index_tmp/scratch.bin"));
+    EXPECT_FALSE(storage->existsDirectory(dst));
+}
+
+TEST(CASTransactionLockScope, RenameWithOnlyNestedWritesPreservesScratchBase)
+{
+    auto storage = openTxStorage();
+    const std::string dst = scratch_table + "all_1_1_0";
+    commitNestedScratch(*storage);
+    auto tx = storage->createTransaction();
+    writeFileTx(*tx, scratch_tmp_part + "/text_index_tmp/scratch2.bin", "scratch2");
+
+    tx->moveDirectory(scratch_tmp_part, dst);
+    EXPECT_FALSE(storage->existsDirectory(scratch_tmp_part));
+    EXPECT_TRUE(storage->existsFile(dst + "/text_index_tmp/scratch.bin"));
+    EXPECT_FALSE(storage->existsFile(dst + "/text_index_tmp/scratch2.bin"));
+
+    tx->commit(DB::NoCommitOptions{});
+    EXPECT_TRUE(storage->existsFile(dst + "/text_index_tmp/scratch.bin"));
+    EXPECT_TRUE(storage->existsFile(dst + "/text_index_tmp/scratch2.bin"));
 }
 
 /// A second scratch commit onto a scratch ref stages no top-level file, so it merges as an ordinary

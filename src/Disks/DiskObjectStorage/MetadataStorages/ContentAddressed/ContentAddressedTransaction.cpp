@@ -1808,12 +1808,9 @@ void ContentAddressedTransaction::moveDirectory(const std::string & path_from, c
 
         if (had_staged_source)
         {
-            /// A nested text-index sub-storage (MergeTask/MutateTask createTemporaryTextIndexStorage)
-            /// may have DURABLY published a committed scratch ref at THIS part's own path holding only
-            /// `<part>/text_index_tmp/` files. That ref is not ours and is not staged; drop it now so the
-            /// overlay we publish in commit() is the authoritative manifest. The same goes for the base of
-            /// our own staged edits (its content now rides the destination staging). Anything else committed
-            /// under the staged name is another writer's part: refuse, as `publishStaging` does for the same state.
+            /// A separate transaction can publish `text_index_tmp/` segments under the temporary part name.
+            /// Only a staged part with a finalized write and a top-level file can replace those segments.
+            /// With nested writes alone, rename the base we staged against or reject a competing publication.
             const auto committed_at_src = metadata_storage.partAccess()->getView(src->refKey(), Cas::Freshness::ForceFresh);
             if (staged_source_base && !committed_at_src)
                 Cas::throwCasOwnershipConflict("ContentAddressedTransaction: {} was dropped while its staged edits were being renamed; "
