@@ -221,17 +221,8 @@ void CasGcScheduler::onLeaseAcquired()
     }
 }
 
-CasGcScheduler::Round CasGcScheduler::regularRound(bool allow_steal)
-{
-    return {Cas::GcRoundKind::Folding, [this, allow_steal](Cas::RoundReport & report, const String & round_attempt_id, String &)
-    {
-        (void)gc.runRegularRound([this] { onLeaseAcquired(); }, allow_steal, Cas::UniversePolicy::kDefault, &report,
-            round_attempt_id);
-        return Cas::roundVerdict(report);
-    }};
-}
-
-Cas::RoundReport CasGcScheduler::runRoundLogged(GcRoundLogRecord::Trigger trigger, const Round & round)
+Cas::RoundReport CasGcScheduler::runRoundLogged(Cas::Gc & round_gc, GcRoundLogRecord::Trigger trigger,
+                                                 std::function<void()> on_lease_acquired, bool allow_steal)
 {
     using Rec = GcRoundLogRecord;
 
@@ -305,7 +296,7 @@ Cas::RoundReport CasGcScheduler::runRoundLogged(GcRoundLogRecord::Trigger trigge
     /// exception path too), so it never outlives the locals it captures -- this guard is declared after
     /// them, so it is destroyed before them.
     UInt64 keys_listed = 0;
-    gc.setPhaseSink([&](const Cas::GcPhaseRecord & p)
+    round_gc.setPhaseSink([&](const Cas::GcPhaseRecord & p)
     {
         if (p.phase == gcPhaseName(Cas::GcPhase::PlanFold))
         {
@@ -316,16 +307,16 @@ Cas::RoundReport CasGcScheduler::runRoundLogged(GcRoundLogRecord::Trigger trigge
         row.event_type = Rec::EventType::PhaseFinish;
         row.gc_round_number = known_round_number();
         row.status = p.failed ? Rec::Status::Failed : Rec::Status::Ok;
-        row.phase_number = Cas::gcPhaseNumber(p.kind, p.round_kind);
+        row.phase_number = Cas::gcPhaseNumber(p.kind);
         row.phase = p.phase;
         row.duration_microseconds = p.duration_us;
         row.phase_metrics = Cas::publishedPhaseMetrics(p.kind, p.metrics);
         row.profile_events = p.profile_events;
         emit(row);
     });
-    SCOPE_EXIT({ gc.setPhaseSink({}); });
-    gc.setLivePublisher(&live_publisher);
-    SCOPE_EXIT({ gc.setLivePublisher(nullptr); });
+    SCOPE_EXIT({ round_gc.setPhaseSink({}); });
+    round_gc.setLivePublisher(&live_publisher);
+    SCOPE_EXIT({ round_gc.setLivePublisher(nullptr); });
 
     const auto t0 = std::chrono::steady_clock::now();
     auto collect_profile_events = [&]() -> std::map<String, UInt64>
@@ -401,7 +392,7 @@ Cas::RoundReport CasGcScheduler::runRoundLogged(GcRoundLogRecord::Trigger trigge
         live.round_start_time = start_time;
         live.round_start = t0;
         live.phase = {};
-        live.phases_in_round = static_cast<UInt8>(Cas::gcRoundPhases(round.kind).size());
+        live.phases_in_round = static_cast<UInt8>(std::size(Cas::kRoundPhases));
         live.round_group = std::move(group);
         live.round_baseline = std::move(baseline);
         live.attempt_in_flight = true;
@@ -411,9 +402,8 @@ Cas::RoundReport CasGcScheduler::runRoundLogged(GcRoundLogRecord::Trigger trigge
     bool attempt_end_published = false;
     try
     {
-        String error;
-        const Rec::Status verdict = round.body(rep, round_attempt_id, error);
-        if (verdict == Rec::Status::Ok || verdict == Rec::Status::TooFewChanges)
+        (void)round_gc.runRegularRound(std::move(on_lease_acquired), allow_steal, Cas::UniversePolicy::kDefault, &rep, round_attempt_id);
+        if (rep.acquired_lease)
         {
             /// Keep health state per scheduler. Process-global gauges cannot distinguish multiple
             /// content-addressed disks in one server process.
@@ -425,8 +415,7 @@ Cas::RoundReport CasGcScheduler::runRoundLogged(GcRoundLogRecord::Trigger trigge
                     std::chrono::steady_clock::now().time_since_epoch()).count()),
                 std::memory_order_relaxed);
         }
-        fin.status = verdict;
-        fin.error = std::move(error);
+        fin.status = Cas::roundVerdict(rep);
         fill_counters();
         fin.duration_microseconds = elapsedMicroseconds(t0);
         rep.round_attempt_id = round_attempt_id;
@@ -449,7 +438,7 @@ Cas::RoundReport CasGcScheduler::runRoundLogged(GcRoundLogRecord::Trigger trigge
         const bool query_stopped = fin.error_code == ErrorCodes::QUERY_WAS_CANCELLED
             || (isTransientGcRoundError(fin.error_code) && Cas::queryStopRequested());
         const bool stopped = query_stopped
-            || (isTransientGcRoundError(fin.error_code) && (store->teardownBegun() || gc.roundStopObserved()));
+            || (isTransientGcRoundError(fin.error_code) && (store->teardownBegun() || round_gc.roundStopObserved()));
         fin.status = stopped ? Rec::Status::Cancelled : Rec::Status::Failed;
         fin.duration_microseconds = elapsedMicroseconds(t0);
         /// The error text and the counters allocate; the attempt must still end exactly once, with the original exception.
@@ -515,7 +504,7 @@ void CasGcScheduler::publishAttemptEnd(const GcRoundLogRecord & fin) noexcept
     live.deferred_rounds = fin.status == Status::TooFewChanges ? live.deferred_rounds + 1 : 0;
 }
 
-void CasGcScheduler::LivePublisher::phaseStarted(Cas::GcPhase phase, Cas::GcRoundKind round_kind) noexcept
+void CasGcScheduler::LivePublisher::phaseStarted(Cas::GcPhase phase) noexcept
 {
     current_phase = phase;
     GcLivePhase started;
@@ -528,7 +517,7 @@ void CasGcScheduler::LivePublisher::phaseStarted(Cas::GcPhase phase, Cas::GcRoun
         /// Ok: without memory for the name the phase is not shown; the round goes on.
         return;
     }
-    started.number = Cas::gcPhaseNumber(phase, round_kind);
+    started.number = Cas::gcPhaseNumber(phase);
     started.start = std::chrono::steady_clock::now();
     std::lock_guard lock(scheduler.mutex);
     std::swap(scheduler.live.phase, started);
@@ -594,7 +583,7 @@ Cas::RoundReport CasGcScheduler::runOneRoundNow(GcRoundLogRecord::Trigger trigge
     /// allow_steal=false: a manual round may acquire a FREE lease or renew ITS OWN, but must never
     /// steal a live incumbent — see Cas::Gc::runRegularRound's doc comment. Dead-incumbent recovery
     /// stays the loop's job (bounded ~2*interval; loop() below passes the default allow_steal=true).
-    const Cas::RoundReport report = runRoundLogged(trigger, regularRound(/*allow_steal=*/false));
+    const Cas::RoundReport report = runRoundLogged(gc, trigger, [this] { onLeaseAcquired(); }, /*allow_steal=*/false);
     i_am_leader.store(report.acquired_lease, std::memory_order_relaxed);
     return report;
 }
@@ -717,7 +706,7 @@ void CasGcScheduler::loop()
             {
                 try
                 {
-                    return runRoundLogged(GcRoundLogRecord::Trigger::Scheduled, regularRound(/*allow_steal=*/true));
+                    return runRoundLogged(gc, GcRoundLogRecord::Trigger::Scheduled, [this] { onLeaseAcquired(); });
                 }
                 catch (...)
                 {

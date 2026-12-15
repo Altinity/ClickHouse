@@ -422,9 +422,10 @@ TEST(CASLogEarlyQueueExitTest, MountRowQueuedBeforeLogs)
         checks.expect(storage->poolForTest()->hasEventSink(), "the sink is installed before the system logs exist");
         size_t claims = 0;
         for (const auto & row : drain(DB::ContentAddressedLog::logQueue()))
-            if (row.event_type == "mount_claim" && row.outcome == "mint" && row.reason == "fresh mount slot minted")
+            if (row.event.event_type == CasLogEventType::MountClaim && row.event.status == CasEventStatus::Ok
+                && row.event.reason == CasReasonCode::SlotAbsent)
                 ++claims;
-        checks.expect(claims == 1, "one `mount_claim` `mint` row of the claim is queued, got " + std::to_string(claims));
+        checks.expect(claims == 1, "one `MountClaim` `Ok` `SlotAbsent` row of the claim is queued, got " + std::to_string(claims));
     }), ::testing::ExitedWithCode(0), "");
 }
 
@@ -479,9 +480,7 @@ TEST(CASLogEarlyQueueExitTest, SerialOverflowThroughTheRealGate)
         for (size_t i = 0; i < 300; ++i)
             EventEmitter{*pool}.emit([](CasEvent & event)
             {
-                event.type = CasEventType::MountClaim;
-                event.outcome = "mint";
-                event.reason = "test event";
+                classifyEvent(event, CasLogEventType::MountClaim, CasEventStatus::Ok);
             });
 
         /// Read before any probe: the gate itself can report the limit.
@@ -538,9 +537,9 @@ TEST(CASLogEarlyQueueExitTest, GcRoundQueuedBeforeLogs)
         const auto rows = drain(DB::ContentAddressedGarbageCollectionLog::logQueue());
         for (const auto & row : rows)
         {
-            starts += row.event_type == DB::ContentAddressedGarbageCollectionLogElement::START;
-            phases += row.event_type == DB::ContentAddressedGarbageCollectionLogElement::PHASE;
-            finishes += row.event_type == DB::ContentAddressedGarbageCollectionLogElement::FINISH;
+            starts += row.record.event_type == GcRoundLogRecord::EventType::RoundStart;
+            phases += row.record.event_type == GcRoundLogRecord::EventType::PhaseFinish;
+            finishes += row.record.event_type == GcRoundLogRecord::EventType::RoundFinish;
         }
         checks.expect(starts == 1 && phases >= 1 && finishes == 1,
             "start, phase and finish rows are queued, got " + std::to_string(starts) + "/" + std::to_string(phases) + "/"
@@ -597,9 +596,7 @@ TEST(CASLogEarlyQueueExitTest, FailedReadThenStartedLogDelivers)
         const auto before = queue ? queue->getLastLogIndex() : 0;
         EventEmitter{*pool}.emit([](CasEvent & event)
         {
-            event.type = CasEventType::MountClaim;
-            event.outcome = "mint";
-            event.reason = "test event";
+            classifyEvent(event, CasLogEventType::MountClaim, CasEventStatus::Ok);
         });
         checks.expect(queue && queue->getLastLogIndex() == before + 1, "the row reached the log's queue");
     }), ::testing::ExitedWithCode(0), "");

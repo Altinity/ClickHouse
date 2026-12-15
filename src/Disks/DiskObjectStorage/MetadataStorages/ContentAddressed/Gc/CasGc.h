@@ -221,8 +221,6 @@ GcRoundLogRecord::Status roundVerdict(const RoundReport & report);
 /// Columns of `SYSTEM CAS GC RUN` (after `disk_name`). The gauges of a round
 /// are `NULL` unless the round led and folded.
 std::span<const ReportField<RoundReport>> roundReportFields();
-
-/// Columns of `SYSTEM CAS GC REBUILD` (after `disk_name`).
 std::span<const ReportField<RebuildReport>> rebuildReportFields();
 
 /// One phase of one GC round. Pure data with no Interpreters dependency -- the same discipline
@@ -241,7 +239,6 @@ std::span<const ReportField<RebuildReport>> rebuildReportFields();
 struct GcPhaseRecord
 {
     GcPhase kind = GcPhase::AcquireLease;
-    GcRoundKind round_kind = GcRoundKind::Folding;
     /// `gcPhaseName(kind)`; `GcPhaseTimer` is the only writer of a record, so the two cannot disagree.
     String phase;
     UInt64 duration_us = 0;
@@ -263,7 +260,7 @@ class GcLivePublisher
 {
 public:
     virtual ~GcLivePublisher() = default;
-    virtual void phaseStarted(GcPhase phase, GcRoundKind round_kind) = 0;
+    virtual void phaseStarted(GcPhase phase) = 0;
     virtual void phaseEnded() noexcept = 0;
     /// The round number the round works toward, once the lease is held.
     virtual void roundNumberKnown(UInt64 round) noexcept = 0;
@@ -280,8 +277,6 @@ struct GcPhaseHooks
 {
     GcPhaseSink sink;
     GcLivePublisher * live = nullptr;
-    /// The kind of the round whose phases run now; set by the round entry points.
-    GcRoundKind round_kind = GcRoundKind::Folding;
 };
 
 /// The round attempt a GC row of `system.cas_log` belongs to. Built once per `runRegularRound` and passed by
@@ -841,7 +836,6 @@ public:
     /// the in-degree snapshot from raw owner state (committed refs + live precommits + the unowned
     /// not-provably-dead over-protection), mints round/generation above every surviving ack/number,
     /// publishes EMPTY retired lists, and CASes gc/state. Live-conservative; fail-closed refusals.
-    /// Writes one `GCStateRebuild` row per call, whether it rebuilt, returned a refusal or threw.
     RebuildReport rebuildBaseline(bool force);
 
     /// Install (or clear) the per-phase sink for the round that is about to run. `CasGcScheduler`
@@ -855,9 +849,8 @@ public:
 
     /// Install (or clear) the stop signal of the rounds that follow, like `setPhaseSink`. The drain, the pre-listing
     /// poll and the pages of the mount-slot and ref listings throw `ABORTED` and set `roundStopObserved`. During
-    /// intake, a stop ends reads and suppresses deletion. Reduce and commit still run. Checkpoint reads and cold
-    /// cursor resolution do not poll. The callback may run under a CAS mutex, so it must be lock-free or take only a
-    /// leaf lock.
+    /// intake, a stop ends reads and suppresses deletion. Reduce and commit still run. Checkpoint reads and cold cursor
+    /// resolution do not poll. The callback may run under a CAS mutex, so it must be lock-free or take only a leaf lock.
     void setStopSignal(std::function<bool()> signal) { stop_signal = std::move(signal); }
 
     /// Whether the current or last `runRegularRound` found the stop signal true before or during its hot listing.
@@ -978,7 +971,7 @@ private:
                              bool * claimed_never_held = nullptr);
 
     /// `rebuildBaseline` without its row. `state_decode_error` receives the error of an undecodable `gc/state`.
-    RebuildReport rebuildBaselineBody(bool force, std::optional<String> & state_decode_error);
+    RebuildReport rebuildBaselineUnlogged(bool force, std::optional<String> & state_decode_error);
 
     /// Phase `CheckMountLeases`: fences the mounts whose lease this instance watched expire, with one
     /// `MountFence` row each. Adds the fenced mounts to `report`.

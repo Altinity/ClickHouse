@@ -1923,7 +1923,7 @@ struct PhaseStartThrowingPublisher final : GcLivePublisher
     const char * throw_at = nullptr;
     int thrown = 0;
 
-    void phaseStarted(GcPhase phase, GcRoundKind) override
+    void phaseStarted(GcPhase phase) override
     {
         if (std::string_view(gcPhaseName(phase)) == throw_at)
         {

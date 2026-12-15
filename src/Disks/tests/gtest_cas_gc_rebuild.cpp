@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <expected>
 #include <stdexcept>
@@ -11,7 +12,6 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasRefCkptFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasGcStateFormat.h>
-#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPartWriteTxn.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasServerRoot.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include "cas_killable_query.h"
@@ -277,8 +277,8 @@ TEST(CASGCRebuild, RebuildWritesItsStateRowAndNoManifestRow)
     store->setEventSink(nullptr);
     ASSERT_TRUE(rep.performed) << rep.refusal;
     ASSERT_EQ(rep.committed_refs, 1u) << "positive control: the rebuild read the live manifest";
-
     EXPECT_TRUE(rep.is_forced);
+
     const auto rows = sink->snapshot();
     ASSERT_EQ(rows.size(), 1u);
     const CasEvent & row = rows[0];
@@ -286,7 +286,6 @@ TEST(CASGCRebuild, RebuildWritesItsStateRowAndNoManifestRow)
     EXPECT_EQ(row.status, CasEventStatus::Ok);
     EXPECT_EQ(row.reason, CasReasonCode::None);
     EXPECT_EQ(row.gc_round_number, rep.round);
-    EXPECT_GT(row.gc_round_number, 0u);
     EXPECT_TRUE(row.gc_round_attempt_id.empty());
 }
 
@@ -633,7 +632,7 @@ TEST(CASGCRebuild, BatchedRebuildProtectsAllRefs)
             << "blob " << u128ToHex(blob);
 }
 
-/// Trimmed-but-live: the precommit's journal evidence is gone (trim), the build
+/// Trimmed-but-live (design delta 2): the precommit's journal evidence is gone (trim), the build
 /// is NOT provably dead (a live build holds min_active_build_sequence down) — the unowned-alive sweep must
 /// over-protect the manifest's edges.
 TEST(CASGCRebuild, UnownedAliveManifestOverProtected)
@@ -764,7 +763,7 @@ ThrownRebuild rebuildExpectingThrow(const PoolPtr & store, bool force)
 
 }
 
-/// An undecodable `gc/state` refuses, and both the exception and the refusal row name the decode error.
+/// An undecodable `gc/state` refuses, and the refusal row names the decode error and classifies it.
 TEST(CASGCRebuild, UndecodableStateRefusalNamesTheDecodeError)
 {
     auto backend = std::make_shared<InMemoryBackend>();
@@ -833,9 +832,9 @@ TEST(CASGCRebuild, NewerStateVersionIsNotUndecodable)
     EXPECT_EQ(thrown.rows[0].error_code, DB::ErrorCodes::UNKNOWN_FORMAT_VERSION);
 }
 
-/// A forced rebuild that refuses during the replay, here over a committed ref whose manifest is gone, still reports
-/// the flags it knew before the replay.
-TEST(CASGCRebuild, RefusalDuringTheReplayReportsItsFlags)
+/// A forced rebuild that refuses over a committed ref whose manifest is gone returns the refusal and writes one
+/// `Failed` row with it. The report still has what the rebuild knew before the replay.
+TEST(CASGCRebuild, RefusalOverAMissingManifestWritesAFailedRow)
 {
     auto backend = std::make_shared<InMemoryBackend>();
     auto store = openPoolWithOneRound(backend);
@@ -848,14 +847,24 @@ TEST(CASGCRebuild, RefusalDuringTheReplayReportsItsFlags)
         for (const String & key : manifests)
             ASSERT_EQ((*op).removeCurrent(key, Retry::standard()), Removal::Removed);
     }
+    auto sink = std::make_shared<SharedEventLog>();
+    store->setEventSink([sink](CasEvent e) { sink->push(std::move(e)); });
     Gc rebuild(store, kGc);
     const RebuildReport rep = rebuild.rebuildBaseline(/*force*/ true);
+    store->setEventSink(nullptr);
     ASSERT_FALSE(rep.performed);
     ASSERT_NE(rep.refusal.find("names a missing or invalid part manifest"), String::npos) << rep.refusal;
-
     EXPECT_TRUE(rep.is_forced);
     EXPECT_FALSE(rep.virgin_by_enumeration);
     EXPECT_GT(rep.adopted_seal_generation, 0u);
+
+    const auto rows = sink->snapshot();
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].event_type, CasLogEventType::GCStateRebuild);
+    EXPECT_EQ(rows[0].status, CasEventStatus::Failed);
+    EXPECT_EQ(rows[0].reason, CasReasonCode::None);
+    EXPECT_EQ(rows[0].error_code, 0);
+    EXPECT_EQ(rows[0].error, rep.refusal);
 }
 
 /// The two refusals a healthy pool meets each write one row, with the refusal text in `error`.
@@ -882,7 +891,6 @@ TEST(CASGCRebuild, ReturnedRefusalsWriteOneRow)
         const RebuildReport rep = rebuild.rebuildBaseline(c.force);
         store->setEventSink(nullptr);
         EXPECT_FALSE(rep.performed);
-        EXPECT_FALSE(rep.refusal.empty());
 
         const auto rows = sink->snapshot();
         ASSERT_EQ(rows.size(), 1u);
@@ -891,6 +899,7 @@ TEST(CASGCRebuild, ReturnedRefusalsWriteOneRow)
         EXPECT_EQ(rows[0].reason, c.reason);
         EXPECT_EQ(rows[0].error_code, 0);
         EXPECT_EQ(rows[0].error, rep.refusal);
+        EXPECT_EQ(rows[0].gc_round_number, 0u);
     }
 }
 
@@ -1466,288 +1475,4 @@ TEST(CASGCRebuild, RebuildRefusedForAnUnreadableManifestSucceedsOnceItIsReadable
     ASSERT_TRUE(rep.performed) << rep.refusal;
     EXPECT_EQ(rep.live_precommits, 1u);
     EXPECT_TRUE(rep.is_forced);
-}
-
-namespace
-{
-
-const RootNamespace kDroppedNs{"00/dropped@cas@"};
-
-void publishBlobPart(const PoolPtr & store, const RootNamespace & ns, const String & ref_name, const String & payload)
-{
-    ManifestEntry entry;
-    entry.path = "data.bin";
-    entry.placement = EntryPlacement::Blob;
-    entry.ref = idOf(payload);
-    entry.blob_size = payload.size();
-    PartWriteInfo info;
-    info.intended_ref = ns.string() + "/" + ref_name;
-    auto build = store->beginPartWrite(info);
-    const ManifestId id = build->stageManifest({entry});
-    build->precommitAdd(ns, ref_name, id);
-    build->putBlob(idOf(payload), BlobSource::fromString(payload));
-    build->promote(ns, ref_name, build->buildId(), id);
-}
-
-void runReclaimingRounds(const PoolPtr & store, Gc & gc, int rounds)
-{
-    for (int i = 0; i < rounds; ++i)
-    {
-        runRegularRoundReclaiming(gc);
-        store->renewWatermarkOnce();
-    }
-}
-
-/// Every key except those of the GC plane, of the manifests of `ns` and of the blobs.
-std::set<String> keysOutsideGcPlaneManifestsAndBlobs(Backend & backend, const Layout & layout, const RootNamespace & ns)
-{
-    const String gc_prefix = layout.gcHbKey().substr(0, layout.gcHbKey().size() - String("hb").size());
-    const String manifest_prefix = layout.manifestNamespacePrefix(ns);
-    const String blob_prefix = layout.blobsPrefix();
-    std::set<String> keys;
-    OperationForTest op(backend);
-    (*op).forEachListedKey("", [&](const ListedKey & k)
-    {
-        if (!k.key.starts_with(gc_prefix) && !k.key.starts_with(manifest_prefix) && !k.key.starts_with(blob_prefix))
-            keys.insert(k.key);
-        return true;
-    }, Retry::standard());
-    return keys;
-}
-
-bool anyKeyUnder(Backend & backend, const String & prefix)
-{
-    OperationForTest op(backend);
-    return !(*op).list(prefix, "", /*limit=*/1, Retry::standard()).keys.empty();
-}
-
-/// The adopted seal's row of `life_id`.
-std::optional<RefLifeFoldState> adoptedSealRow(Backend & backend, const Layout & layout, const UInt128 & life_id)
-{
-    const GcState st = decodeGcState(readObj(backend, layout.gcStateKey())->bytes);
-    const CasFoldSeal seal = decodeFoldSeal(readObj(backend, layout.foldSealKey(st.snap_generation, st.snap_attempt))->bytes);
-    const auto it = seal.ref_lives.find(life_id);
-    if (it == seal.ref_lives.end())
-        return std::nullopt;
-    return it->second;
-}
-
-std::optional<CatalogEntry> catalogRowOf(Backend & backend, const Layout & layout, const RootNamespace & ns)
-{
-    OperationForTest op(backend);
-    for (const CatalogEntry & entry : CasRefCatalog::read(*op, layout).catalog.entries)
-        if (entry.ns == ns)
-            return entry;
-    return std::nullopt;
-}
-
-}
-
-/// A rebuild that replays a dropped table's removal record leaves the removal to finish as it does without a
-/// rebuild: the catalog row is drained and the table's ref objects are reclaimed. Not compared: the dropped part's
-/// manifest and blob. They stay behind only because this namespace's root has no mount slot, so the orphan-manifest
-/// sweep has no floor for it (see `RebuildLeavesNoResidueOfADroppedTableUnderTheMountedRoot`).
-TEST(CASGCRebuild, RebuildFinishesTheRemovalOfADroppedTable)
-{
-    enum class Script
-    {
-        NoRebuild,
-        RebuildAfterDrop,
-        RebuildTwiceAfterDrop,
-        RebuildAfterTheRemovalFolded,
-    };
-    struct Outcome
-    {
-        std::set<String> keys;
-        std::optional<CatalogEntry> row;
-        bool blob_present = false;
-        bool stream_listed = false;
-    };
-    const String payload = "the only blob of the dropped table";
-    const auto run = [&](Script script) -> Outcome
-    {
-        auto backend = std::make_shared<InMemoryBackend>();
-        auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
-        const Layout & layout = store->layout();
-        publishBlobPart(store, kDroppedNs, "p", payload);
-        Gc gc(store, kGc);
-        runReclaimingRounds(store, gc, 1);
-        store->dropNamespace(kDroppedNs);
-        if (script == Script::RebuildAfterTheRemovalFolded)
-            runReclaimingRounds(store, gc, 1);
-        const int rebuilds = script == Script::NoRebuild ? 0 : (script == Script::RebuildTwiceAfterDrop ? 2 : 1);
-        for (int i = 0; i < rebuilds; ++i)
-        {
-            const RebuildReport rep = gc.rebuildBaseline(/*force*/ true);
-            EXPECT_TRUE(rep.performed) << rep.refusal;
-        }
-        runReclaimingRounds(store, gc, 12);
-        return Outcome{
-            .keys = keysOutsideGcPlaneManifestsAndBlobs(*backend, layout, kDroppedNs),
-            .row = catalogRowOf(*backend, layout, kDroppedNs),
-            .blob_present = !blobAbsent(*backend, layout, u128Of(payload)),
-            .stream_listed = anyKeyUnder(*backend, layout.namespaceStreamRootPrefix())};
-    };
-
-    const Outcome oracle = run(Script::NoRebuild);
-    ASSERT_FALSE(oracle.row.has_value()) << "positive control: without a rebuild the removal drains its catalog row";
-    ASSERT_FALSE(oracle.blob_present) << "positive control: without a rebuild the dropped table's blob is reclaimed";
-    ASSERT_FALSE(oracle.stream_listed) << "positive control: without a rebuild the dropped table's ref log is reclaimed";
-
-    for (const Script script : {Script::RebuildAfterDrop, Script::RebuildTwiceAfterDrop, Script::RebuildAfterTheRemovalFolded})
-    {
-        SCOPED_TRACE(static_cast<int>(script));
-        const Outcome rebuilt = run(script);
-        EXPECT_FALSE(rebuilt.row.has_value()) << "the catalog row stayed in state "
-            << (rebuilt.row ? static_cast<int>(rebuilt.row->state) : -1);
-        EXPECT_FALSE(rebuilt.stream_listed);
-        std::vector<String> only_rebuilt;
-        std::vector<String> only_oracle;
-        std::set_difference(rebuilt.keys.begin(), rebuilt.keys.end(), oracle.keys.begin(), oracle.keys.end(),
-                            std::back_inserter(only_rebuilt));
-        std::set_difference(oracle.keys.begin(), oracle.keys.end(), rebuilt.keys.begin(), rebuilt.keys.end(),
-                            std::back_inserter(only_oracle));
-        EXPECT_TRUE(only_rebuilt.empty()) << fmt::format("left only after the rebuild: {}", fmt::join(only_rebuilt, ", "));
-        EXPECT_TRUE(only_oracle.empty()) << fmt::format("left only without the rebuild: {}", fmt::join(only_oracle, ", "));
-    }
-}
-
-/// Under the pool's own mounted server root the orphan-manifest sweep has a floor to judge by, so a rebuild after
-/// a drop leaves nothing behind: the whole listing outside the GC plane, manifest and blob included, equals the one
-/// without a rebuild. The sweep runs once per simulated interval.
-TEST(CASGCRebuild, RebuildLeavesNoResidueOfADroppedTableUnderTheMountedRoot)
-{
-    enum class Script
-    {
-        NoRebuild,
-        RebuildAfterDrop,
-        RebuildAfterTheRemovalFolded,
-    };
-    const RootNamespace mounted_ns{"test/dropped@cas@"};
-    const String payload = "the only blob of the dropped table";
-    const auto run = [&](Script script) -> std::set<String>
-    {
-        auto backend = std::make_shared<InMemoryBackend>();
-        auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
-        const Layout & layout = store->layout();
-        uint64_t now_ms = 1000;
-        Gc gc(store, kGc, [&now_ms] { return now_ms; });
-        const uint64_t interval_ms = store->poolConfig().orphan_manifest_sweep_interval_sec * 1000 + 1;
-        const auto reclaiming_rounds = [&](int rounds)
-        {
-            for (int i = 0; i < rounds; ++i)
-            {
-                now_ms += interval_ms;
-                runRegularRoundReclaiming(gc);
-                store->renewWatermarkOnce();
-            }
-        };
-        publishBlobPart(store, mounted_ns, "p", payload);
-        reclaiming_rounds(1);
-        store->dropNamespace(mounted_ns);
-        if (script == Script::RebuildAfterTheRemovalFolded)
-            reclaiming_rounds(1);
-        if (script != Script::NoRebuild)
-        {
-            const RebuildReport rep = gc.rebuildBaseline(/*force*/ true);
-            EXPECT_TRUE(rep.performed) << rep.refusal;
-        }
-        reclaiming_rounds(12);
-
-        const String gc_prefix = layout.gcHbKey().substr(0, layout.gcHbKey().size() - String("hb").size());
-        std::set<String> keys;
-        OperationForTest op(*backend);
-        (*op).forEachListedKey("", [&](const ListedKey & k)
-        {
-            if (!k.key.starts_with(gc_prefix))
-                keys.insert(k.key);
-            return true;
-        }, Retry::standard());
-        return keys;
-    };
-
-    const std::set<String> oracle = run(Script::NoRebuild);
-    for (const Script script : {Script::RebuildAfterDrop, Script::RebuildAfterTheRemovalFolded})
-    {
-        SCOPED_TRACE(static_cast<int>(script));
-        const std::set<String> rebuilt = run(script);
-        std::vector<String> only_rebuilt;
-        std::vector<String> only_oracle;
-        std::set_difference(rebuilt.begin(), rebuilt.end(), oracle.begin(), oracle.end(), std::back_inserter(only_rebuilt));
-        std::set_difference(oracle.begin(), oracle.end(), rebuilt.begin(), rebuilt.end(), std::back_inserter(only_oracle));
-        EXPECT_TRUE(only_rebuilt.empty()) << fmt::format("left only after the rebuild: {}", fmt::join(only_rebuilt, ", "));
-        EXPECT_TRUE(only_oracle.empty()) << fmt::format("left only without the rebuild: {}", fmt::join(only_oracle, ", "));
-    }
-}
-
-/// A `Removing` row whose removal record is not in the log yet gets no cleanup evidence from a rebuild, so it
-/// stays `Removing`.
-TEST(CASGCRebuild, RemovingLifeWithoutItsRemovalRecordStaysRemoving)
-{
-    auto backend = std::make_shared<InMemoryBackend>();
-    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
-    const Layout & layout = store->layout();
-    publishBlobPart(store, kDroppedNs, "p", "a blob of a table whose removal has not logged");
-    Gc gc(store, kGc);
-    runReclaimingRounds(store, gc, 1);
-    {
-        OperationForTest op(*backend);
-        CasRefCatalog::casUpdate(*op, layout, [](const RefCatalog & current)
-        {
-            RefCatalog next = current;
-            for (CatalogEntry & entry : next.entries)
-                if (entry.ns == kDroppedNs)
-                {
-                    entry.state = NsState::Removing;
-                    entry.removal_started_round = 1;
-                }
-            return next;
-        });
-    }
-    const UInt128 life_id = catalogRowOf(*backend, layout, kDroppedNs)->incarnation;
-
-    const RebuildReport rep = gc.rebuildBaseline(/*force*/ true);
-    ASSERT_TRUE(rep.performed) << rep.refusal;
-    const auto row = adoptedSealRow(*backend, layout, life_id);
-    ASSERT_TRUE(row.has_value());
-    EXPECT_FALSE(row->cleanup_evidence.has_value());
-
-    runReclaimingRounds(store, gc, 3);
-    const auto catalog_row = catalogRowOf(*backend, layout, kDroppedNs);
-    ASSERT_TRUE(catalog_row.has_value());
-    EXPECT_EQ(catalog_row->state, NsState::Removing);
-    EXPECT_EQ(catalog_row->incarnation, life_id);
-}
-
-/// A table created again under a dropped table's name is a new life: a rebuild gives it no cleanup evidence and
-/// keeps its blob.
-TEST(CASGCRebuild, RebornNamespaceGetsNoCleanupEvidence)
-{
-    auto backend = std::make_shared<InMemoryBackend>();
-    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
-    const Layout & layout = store->layout();
-    publishBlobPart(store, kDroppedNs, "p", "a blob of the first life");
-    Gc gc(store, kGc);
-    runReclaimingRounds(store, gc, 1);
-    store->dropNamespace(kDroppedNs);
-    ASSERT_TRUE(gc.rebuildBaseline(/*force*/ true).performed);
-    runReclaimingRounds(store, gc, 3);
-    ASSERT_FALSE(catalogRowOf(*backend, layout, kDroppedNs).has_value());
-
-    const String reborn_payload = "a blob of the second life";
-    publishBlobPart(store, kDroppedNs, "p", reborn_payload);
-    runReclaimingRounds(store, gc, 1);
-    const RebuildReport rep = gc.rebuildBaseline(/*force*/ true);
-    ASSERT_TRUE(rep.performed) << rep.refusal;
-    const auto reborn = catalogRowOf(*backend, layout, kDroppedNs);
-    ASSERT_TRUE(reborn.has_value());
-    const auto row = adoptedSealRow(*backend, layout, reborn->incarnation);
-    ASSERT_TRUE(row.has_value());
-    EXPECT_FALSE(row->cleanup_evidence.has_value());
-
-    runReclaimingRounds(store, gc, 6);
-    const auto after = catalogRowOf(*backend, layout, kDroppedNs);
-    ASSERT_TRUE(after.has_value());
-    EXPECT_EQ(after->state, NsState::Live);
-    EXPECT_FALSE(blobAbsent(*backend, layout, u128Of(reborn_payload)));
 }

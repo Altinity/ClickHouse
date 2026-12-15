@@ -33,8 +33,12 @@ namespace DB::ErrorCodes
     extern const int LOGICAL_ERROR;
 }
 
-/// Pure measurement, no pass/fail assertions. Build with `-DENABLE_BENCHMARKS=ON` and run the
-/// resulting `benchmark_cas_ref_protocol` binary directly; never wired into `ninja test` or CI.
+/// Pure measurement, no pass/fail assertions -- see the cas-gc-rebuild BACKLOG.md entries
+/// "OPTIMIZATION OPPORTUNITY -- ref-ledger JSON encoding writes byte-by-byte" and the (now
+/// RESOLVED) "admits() re-encodes the WHOLE ref table once per state-growing op" entry for the
+/// investigation these benchmarks measure. Build with `-DENABLE_BENCHMARKS=ON` and run the
+/// resulting `benchmark_cas_ref_protocol` binary directly; never wired into `ninja test`
+/// or CI.
 ///
 /// BM_Admits history (synthetic RefTableState, time/call, this binary):
 ///   Before incremental admits() (2026-07-19) -- full O(N) rebuild+encode per call:

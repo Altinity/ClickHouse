@@ -29,7 +29,7 @@ struct GcRoundLogRecord
         NotLeader,
         /// The ref changes since the last fold are below the fold threshold and no row decision is due.
         TooFewChanges,
-        /// An exception ended it; `error` says why.
+        /// An exception ended it; `error` and `error_code` say why.
         Failed,
         /// A stop ended the round: `SYSTEM CAS GC STOP`, a killed manual query, or the disk's teardown.
         Cancelled,

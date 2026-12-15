@@ -83,7 +83,7 @@ ColumnsDescription ContentAddressedGarbageCollectionLogElement::getColumnsDescri
         {"event_type", enumDataType<Rec::EventType>(),
             "`RoundStart`, `PhaseFinish` (one per phase the attempt reached) or `RoundFinish`."},
         {"phase_number", uint8,
-            "Position of the phase in the phase list of the round kind, from 1; 0 on round rows."},
+            "Position of the phase in the phase list of a round, from 1; 0 on round rows."},
         {"phase", lc_string, "The phase a `PhaseFinish` row describes; empty on round rows."},
         {"status", statusDataType(),
             "How the round or phase ended. `Ok`: it returned. `NotLeader`: another server holds the GC lease. "
@@ -104,7 +104,7 @@ ColumnsDescription ContentAddressedGarbageCollectionLogElement::getColumnsDescri
         {"gc_generation", std::make_shared<DataTypeNullable>(uint64),
             "On a `RoundFinish` row, the generation the attempt wrote with the GC state; NULL when it wrote none. "
             "A `Failed` or `Cancelled` row can have it: the exception came after the commit."},
-        {"trigger", triggerDataType(), "`Scheduled` (background tick) or `Manual` (`SYSTEM CAS GC RUN`)."},
+        {"trigger", triggerDataType(), "`Scheduled` (background tick), `Manual` (`SYSTEM CAS GC RUN`)."},
         {"blobs_condemned", uint64, "Blobs the attempt marked for deletion."},
         {"blobs_scheduled_for_deletion", uint64, "Condemned blobs whose deletion intent the attempt confirmed."},
         {"blobs_deleted", uint64, "Blob deletes the store answered as removed."},

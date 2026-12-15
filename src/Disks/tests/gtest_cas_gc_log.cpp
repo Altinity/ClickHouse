@@ -1058,7 +1058,7 @@ TEST(CASGCLog, PhaseNumberCountsThePhasesOfTheRound)
     }
     std::vector<UInt8> expected(numbers.size());
     std::iota(expected.begin(), expected.end(), UInt8{1});
-    EXPECT_EQ(numbers.size(), magic_enum::enum_count<GcPhase>()) << "a folding round runs every phase";
+    EXPECT_EQ(numbers.size(), magic_enum::enum_count<GcPhase>());
     EXPECT_EQ(numbers, expected);
 }
 
