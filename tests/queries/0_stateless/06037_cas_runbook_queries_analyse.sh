@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+
+# Extracts every fenced `sql` block of the CAS runbook and system-table pages and analyses each SELECT against
+# the real system tables, so a renamed column, a removed table or an unknown event in a page fails here.
+# Analysis only: `EXPLAIN QUERY TREE` resolves tables and columns and runs nothing, and no CAS disk is needed.
+# Statements that change state (SYSTEM, BACKUP, RESTORE, ALTER, CREATE, DROP, INSERT) are counted and not run.
+# Not covered: a literal of an `Enum8` column inside `IN (...)` is not checked at analysis time.
+
+CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=../shell_config.sh
+. "$CUR_DIR"/../shell_config.sh
+
+DOCS="$CUR_DIR/../../../docs/en"
+
+PAGES=(
+    antalya/cas/quick-start.md
+    antalya/cas/tuning.md
+    antalya/cas/operations/backup.md
+    antalya/cas/operations/debugging.md
+    antalya/cas/operations/health.md
+    antalya/cas/operations/migration.md
+    antalya/cas/operations/monitoring.md
+    antalya/cas/operations/troubleshooting.md
+    operations/system-tables/cas_disks.md
+    operations/system-tables/cas_gc.md
+    operations/system-tables/cas_gc_log.md
+    operations/system-tables/cas_log.md
+    operations/system-tables/cas_pool_members.md
+)
+
+# Statements of a page that cannot be analysed, as "<page>|<first line>|<reason>". An entry that matches no
+# statement fails the test.
+SKIP=()
+
+WORK="${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}"
+rm -rf "$WORK"
+mkdir -p "$WORK"
+
+# Table the examples of the pages query (`FROM events`): a user table in the test's own database.
+${CLICKHOUSE_CLIENT} -q "CREATE TABLE events (event_date Date, event_id UInt64, payload String) ENGINE = MergeTree ORDER BY event_id"
+
+# One file per statement: <page index>_<fence line>_<statement index>.sql. A statement ends at a line that ends
+# with `;` or at the end of the fence.
+for i in "${!PAGES[@]}"
+do
+    page="${PAGES[$i]}"
+    if [ ! -f "$DOCS/$page" ]
+    then
+        echo "MISSING PAGE $page"
+        continue
+    fi
+    awk -v dir="$WORK" -v idx="$i" '
+        function flush() { if (buf != "") { close(file); buf = ""; n++ } }
+        /^```sql/ { infence = 1; n = 0; start = NR; next }
+        /^```/ { if (infence) { flush(); infence = 0 } next }
+        infence {
+            file = sprintf("%s/%02d_%05d_%03d.sql", dir, idx, start, n)
+            print >> file
+            buf = buf $0
+            if ($0 ~ /;[ \t]*$/) flush()
+        }
+    ' "$DOCS/$page"
+done
+
+analysed=0
+not_run=0
+declare -A failed
+declare -A skip_used
+for i in "${!PAGES[@]}"
+do
+    failed[$i]=0
+done
+
+for f in "$WORK"/*.sql
+do
+    [ -e "$f" ] || continue
+    grep -q -v -E '^\s*(--|$)' "$f" || continue
+    idx=$((10#$(basename "$f" | cut -d_ -f1)))
+    page="${PAGES[$idx]}"
+    # Placeholders such as <part_name> become a plain literal. A trailing `;` is dropped.
+    stmt=$(sed -E "s/<[a-z_][^<>'\"]*>/x/g; s/;[ \t]*\$//" "$f")
+    first=$(grep -v -E '^\s*(--|$)' "$f" | head -n 1 | sed -E 's/^\s+//')
+    keyword=$(echo "$first" | awk '{print toupper($1)}')
+
+    skipped=0
+    for entry in "${SKIP[@]}"
+    do
+        if [ "${entry%%|*}" = "$page" ] && [ "$(echo "$entry" | cut -d'|' -f2)" = "$first" ]
+        then
+            skip_used["$entry"]=1
+            skipped=1
+        fi
+    done
+    [ $skipped = 1 ] && continue
+
+    case "$keyword" in
+        SELECT|WITH)
+            analysed=$((analysed + 1))
+            params=()
+            while read -r name
+            do
+                [ -n "$name" ] && params+=("--param_${name}=2020-01-01 00:00:00")
+            done < <(grep -o -E '\{[a-z_]+:DateTime\}' <<< "$stmt" | sed -E 's/[{}]//g; s/:.*//' | sort -u)
+            if ! err=$(${CLICKHOUSE_CLIENT} --enable_analyzer=1 "${params[@]}" -q "EXPLAIN QUERY TREE $stmt" 2>&1 >/dev/null)
+            then
+                failed[$idx]=$((failed[$idx] + 1))
+                echo "FAIL $page: $first"
+                echo "$err" | head -n 1
+            fi
+            # An event name in a query over `system.events` must exist: `IN (...)` does not fail the analysis.
+            if grep -q 'system\.events' <<< "$stmt"
+            then
+                for name in $(grep -o -E "'CAS[A-Za-z0-9]+'" <<< "$stmt" | tr -d "'" | sort -u)
+                do
+                    known=$(${CLICKHOUSE_CLIENT} -q "SELECT count() FROM system.events WHERE event = '$name' SETTINGS system_events_show_zero_values = 1")
+                    if [ "$known" != "1" ]
+                    then
+                        failed[$idx]=$((failed[$idx] + 1))
+                        echo "FAIL $page: unknown event $name"
+                    fi
+                done
+            fi
+            ;;
+        SYSTEM|BACKUP|RESTORE|ALTER|CREATE|DROP|INSERT)
+            not_run=$((not_run + 1))
+            ;;
+        *)
+            echo "FAIL $page: statement kind not handled by the test: $first"
+            failed[$idx]=$((failed[$idx] + 1))
+            ;;
+    esac
+done
+
+for entry in "${SKIP[@]}"
+do
+    [ -n "${skip_used[$entry]:-}" ] || echo "STALE SKIP $entry"
+done
+
+for i in "${!PAGES[@]}"
+do
+    echo "${PAGES[$i]}: failed ${failed[$i]}"
+done
+echo "analysed >= 30: $([ $analysed -ge 30 ] && echo 1 || echo 0)"
+echo "not run >= 10: $([ $not_run -ge 10 ] && echo 1 || echo 0)"
+
+${CLICKHOUSE_CLIENT} -q "DROP TABLE events"
+rm -rf "$WORK"
