@@ -218,16 +218,49 @@ void expectRowOfTheMissingBlob(const Fixture & f, const CasEvent & row, const S3
 
 }
 
+namespace
+{
+
+struct SurfacingCase
+{
+    const char * name;
+    std::function<void(StubControl &)> arm;
+    std::function<void(CasBlobViewReadBuffer &)> call;
+};
+
+void checkAbsentKeyIsReported(const SurfacingCase & test_case)
+{
+    Fixture f;
+    auto buf = f.makeBuffer();
+    test_case.arm(*f.control);
+
+    const UInt64 absent_before = absentCount();
+    const UInt64 suppressed_before = suppressedCount();
+    bool caught = false;
+    try
+    {
+        test_case.call(*buf);
+    }
+    catch (const S3Exception & e)
+    {
+        caught = true;
+        EXPECT_EQ(static_cast<const Exception &>(e).code(), ErrorCodes::S3_ERROR);
+        EXPECT_EQ(e.getS3ErrorCode(), Aws::S3::S3Errors::NO_SUCH_KEY);
+        EXPECT_EQ(e.message(), "The specified key does not exist: bucket pool-bucket key blobs/a");
+        ASSERT_EQ(f.collected->size(), 1u);
+        expectRowOfTheMissingBlob(f, f.collected->rows[0], e);
+    }
+    EXPECT_TRUE(caught) << "the original S3Exception must reach the caller";
+    EXPECT_EQ(absentCount() - absent_before, 1u);
+    EXPECT_EQ(suppressedCount() - suppressed_before, 0u);
+}
+
+}
+
 /// Each of the four calls that reach the chain below the view must report, so each gets its own case.
 TEST(CASBlobViewReadBuffer, AbsentKeyIsReportedAtEverySurfacingPoint)
 {
-    struct Case
-    {
-        const char * name;
-        std::function<void(StubControl &)> arm;
-        std::function<void(CasBlobViewReadBuffer &)> call;
-    };
-    const std::vector<Case> cases = {
+    const std::vector<SurfacingCase> cases = {
         {"nextImpl",
          [](StubControl & c) { c.on_next = [] { throwNoSuchKey(); }; },
          [](CasBlobViewReadBuffer & b) { String s; readStringUntilEOF(s, b); }},
@@ -245,96 +278,86 @@ TEST(CASBlobViewReadBuffer, AbsentKeyIsReportedAtEverySurfacingPoint)
     for (const auto & test_case : cases)
     {
         SCOPED_TRACE(test_case.name);
-        Fixture f;
-        auto buf = f.makeBuffer();
-        test_case.arm(*f.control);
-
-        const UInt64 absent_before = absentCount();
-        const UInt64 suppressed_before = suppressedCount();
-        bool caught = false;
-        try
-        {
-            test_case.call(*buf);
-        }
-        catch (const S3Exception & e)
-        {
-            caught = true;
-            EXPECT_EQ(static_cast<const Exception &>(e).code(), ErrorCodes::S3_ERROR);
-            EXPECT_EQ(e.getS3ErrorCode(), Aws::S3::S3Errors::NO_SUCH_KEY);
-            EXPECT_EQ(e.message(), "The specified key does not exist: bucket pool-bucket key blobs/a");
-            ASSERT_EQ(f.collected->size(), 1u);
-            expectRowOfTheMissingBlob(f, f.collected->rows[0], e);
-        }
-        EXPECT_TRUE(caught) << "the original S3Exception must reach the caller";
-        EXPECT_EQ(absentCount() - absent_before, 1u);
-        EXPECT_EQ(suppressedCount() - suppressed_before, 0u);
-    }
-}
-
-/// A prefetch that failed on a pool thread surfaces on the consumer thread; the row is written there, once.
-TEST(CASBlobViewReadBuffer, FailedPrefetchIsReportedOnceOnTheConsumerThread)
-{
-    enum class Surface
-    {
-        SetReadUntilPosition,
-        Seek,
-        Read,
-    };
-    for (const auto surface : {Surface::SetReadUntilPosition, Surface::Seek, Surface::Read})
-    {
-        SCOPED_TRACE(static_cast<int>(surface));
-        Fixture f;
-        ThreadPoolRemoteFSReader remote_fs_reader(2, 0);
-        auto control = std::make_shared<StubControl>();
-        auto async_buffer = std::make_unique<AsynchronousBoundedReadBuffer>(
-            std::make_unique<StubBuffer>(PAYLOAD, control), remote_fs_reader,
-            /*buffer_size=*/64, /*min_bytes_for_seek=*/0, Priority{0}, /*page_cache_block_size=*/0, /*enable_prefetches_log=*/false);
-        /// Window `[0, PAYLOAD.size())`: the async stage sits right below the view.
-        CasBlobViewReadBuffer buf(
-            std::move(async_buffer), "data.bin", 0, PAYLOAD.size(), f.view, f.entry, f.reporter);
-
-        control->on_next = [] { throwNoSuchKey(); };
-        buf.prefetch(Priority{0});
-        remote_fs_reader.wait();
-
-        const UInt64 absent_before = absentCount();
-        bool caught = false;
-        try
-        {
-            switch (surface)
-            {
-                case Surface::SetReadUntilPosition:
-                    buf.setReadUntilPosition(5);
-                    break;
-                case Surface::Seek:
-                    buf.seek(5, SEEK_SET);
-                    break;
-                case Surface::Read:
-                {
-                    String s;
-                    readStringUntilEOF(s, buf);
-                    break;
-                }
-            }
-        }
-        catch (const S3Exception & e)
-        {
-            caught = true;
-            EXPECT_EQ(e.getS3ErrorCode(), Aws::S3::S3Errors::NO_SUCH_KEY);
-        }
-        EXPECT_TRUE(caught);
-        ASSERT_EQ(f.collected->size(), 1u);
-        EXPECT_EQ(f.collected->threads[0], std::this_thread::get_id());
-        EXPECT_EQ(f.collected->rows[0].event_type, CasLogEventType::BlobRead);
-        EXPECT_EQ(absentCount() - absent_before, 1u);
+        checkAbsentKeyIsReported(test_case);
     }
 }
 
 namespace
 {
 
-void expectReportedOrIgnored(const std::function<void()> & thrower, bool expect_report)
+enum class Surface
 {
+    SetReadUntilPosition,
+    Seek,
+    Read,
+};
+
+void checkFailedPrefetchIsReported(Surface surface)
+{
+    Fixture f;
+    ThreadPoolRemoteFSReader remote_fs_reader(2, 0);
+    auto control = std::make_shared<StubControl>();
+    auto async_buffer = std::make_unique<AsynchronousBoundedReadBuffer>(
+        std::make_unique<StubBuffer>(PAYLOAD, control), remote_fs_reader,
+        /*buffer_size=*/64, /*min_bytes_for_seek=*/0, Priority{0}, /*page_cache_block_size=*/0, /*enable_prefetches_log=*/false);
+    /// Window `[0, PAYLOAD.size())`: the async stage sits right below the view.
+    CasBlobViewReadBuffer buf(std::move(async_buffer), "data.bin", 0, PAYLOAD.size(), f.view, f.entry, f.reporter);
+
+    control->on_next = [] { throwNoSuchKey(); };
+    buf.prefetch(Priority{0});
+    remote_fs_reader.wait();
+
+    const UInt64 absent_before = absentCount();
+    bool caught = false;
+    try
+    {
+        switch (surface)
+        {
+            case Surface::SetReadUntilPosition:
+                buf.setReadUntilPosition(5);
+                break;
+            case Surface::Seek:
+                buf.seek(5, SEEK_SET);
+                break;
+            case Surface::Read:
+            {
+                String s;
+                readStringUntilEOF(s, buf);
+                break;
+            }
+        }
+    }
+    catch (const S3Exception & e)
+    {
+        caught = true;
+        EXPECT_EQ(e.getS3ErrorCode(), Aws::S3::S3Errors::NO_SUCH_KEY);
+    }
+    EXPECT_TRUE(caught);
+    ASSERT_EQ(f.collected->size(), 1u);
+    EXPECT_EQ(f.collected->threads[0], std::this_thread::get_id());
+    EXPECT_EQ(f.collected->rows[0].event_type, CasLogEventType::BlobRead);
+    EXPECT_EQ(absentCount() - absent_before, 1u);
+}
+
+}
+
+/// A prefetch that failed on a pool thread surfaces on the consumer thread; the row is written there, once.
+TEST(CASBlobViewReadBuffer, FailedPrefetchIsReportedOnceOnTheConsumerThread)
+{
+    SCOPED_TRACE("setReadUntilPosition");
+    checkFailedPrefetchIsReported(Surface::SetReadUntilPosition);
+    SCOPED_TRACE("seek");
+    checkFailedPrefetchIsReported(Surface::Seek);
+    SCOPED_TRACE("read");
+    checkFailedPrefetchIsReported(Surface::Read);
+}
+
+namespace
+{
+
+void expectReportedOrIgnored(const char * label, const std::function<void()> & thrower, bool expect_report)
+{
+    SCOPED_TRACE(label);
     Fixture f;
     auto buf = f.makeBuffer();
     f.control->on_next = thrower;
@@ -351,15 +374,15 @@ void expectReportedOrIgnored(const std::function<void()> & thrower, bool expect_
 
 TEST(CASBlobViewReadBuffer, OnlyAbsentKeyAnswersAreReported)
 {
-    expectReportedOrIgnored([] { throw S3Exception("no key", Aws::S3::S3Errors::NO_SUCH_KEY); }, true);
-    expectReportedOrIgnored([] { throw S3Exception("not found", Aws::S3::S3Errors::RESOURCE_NOT_FOUND); }, true);
-    expectReportedOrIgnored([] { throw S3Exception("named", Aws::S3::S3Errors::UNKNOWN, "NoSuchKey"); }, true);
+    expectReportedOrIgnored("NO_SUCH_KEY", [] { throw S3Exception("no key", Aws::S3::S3Errors::NO_SUCH_KEY); }, true);
+    expectReportedOrIgnored("RESOURCE_NOT_FOUND", [] { throw S3Exception("not found", Aws::S3::S3Errors::RESOURCE_NOT_FOUND); }, true);
+    expectReportedOrIgnored("UNKNOWN named NoSuchKey", [] { throw S3Exception("named", Aws::S3::S3Errors::UNKNOWN, "NoSuchKey"); }, true);
 
-    expectReportedOrIgnored([] { throw S3Exception("no bucket", Aws::S3::S3Errors::NO_SUCH_BUCKET); }, false);
-    expectReportedOrIgnored([] { throw S3Exception("network", Aws::S3::S3Errors::NETWORK_CONNECTION); }, false);
-    expectReportedOrIgnored([] { throw Exception(ErrorCodes::S3_OBJECT_CHANGED_DURING_READ, "changed"); }, false);
-    expectReportedOrIgnored([] { throw Exception(ErrorCodes::FILE_DOESNT_EXIST, "cache segment is gone"); }, false);
-    expectReportedOrIgnored([] { throw std::runtime_error("not a DB exception"); }, false);
+    expectReportedOrIgnored("NO_SUCH_BUCKET", [] { throw S3Exception("no bucket", Aws::S3::S3Errors::NO_SUCH_BUCKET); }, false);
+    expectReportedOrIgnored("NETWORK_CONNECTION", [] { throw S3Exception("network", Aws::S3::S3Errors::NETWORK_CONNECTION); }, false);
+    expectReportedOrIgnored("S3_OBJECT_CHANGED_DURING_READ", [] { throw Exception(ErrorCodes::S3_OBJECT_CHANGED_DURING_READ, "changed"); }, false);
+    expectReportedOrIgnored("FILE_DOESNT_EXIST", [] { throw Exception(ErrorCodes::FILE_DOESNT_EXIST, "cache segment is gone"); }, false);
+    expectReportedOrIgnored("std::runtime_error", [] { throw std::runtime_error("not a DB exception"); }, false);
 }
 
 TEST(CASBlobViewReadBuffer, RowBudgetBoundsRowsAndCountsEverything)
@@ -389,8 +412,7 @@ TEST(CASBlobViewReadBuffer, RowBudgetBoundsRowsAndCountsEverything)
     EXPECT_TRUE(timed.admit(t + 60'000));
 }
 
-/// `emitContained` is what keeps a failing sink from replacing the read's exception; the reporter's own `try`
-/// protects only the formatting of the log line.
+/// A failing sink must not replace the read's exception, and the counter still counts.
 TEST(CASBlobViewReadBuffer, SinkFailureNeverReplacesTheReadException)
 {
     Fixture f(CasEventSink([](CasEvent) { throw std::runtime_error("sink is broken"); }));
