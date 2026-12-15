@@ -128,6 +128,9 @@ struct RebuildReport
     bool performed = false;
     bool is_forced = false;
     String refusal;
+    /// How the `GCStateRebuild` row classifies a returned refusal.
+    CasEventStatus refusal_status = CasEventStatus::Failed;
+    CasReasonCode refusal_reason = CasReasonCode::None;
     uint64_t round = 0;
     uint64_t generation = 0;
     uint64_t namespaces = 0;
@@ -838,6 +841,7 @@ public:
     /// the in-degree snapshot from raw owner state (committed refs + live precommits + the unowned
     /// not-provably-dead over-protection), mints round/generation above every surviving ack/number,
     /// publishes EMPTY retired lists, and CASes gc/state. Live-conservative; fail-closed refusals.
+    /// Writes one `GCStateRebuild` row per call, whether it rebuilt, returned a refusal or threw.
     RebuildReport rebuildBaseline(bool force);
 
     /// Install (or clear) the per-phase sink for the round that is about to run. `CasGcScheduler`
@@ -973,7 +977,7 @@ private:
     bool acquireOrRenewLease(GcState & state, std::optional<Etag> & state_etag, bool allow_steal,
                              bool * claimed_never_held = nullptr);
 
-    /// The rebuild. `state_decode_error` receives the error of an undecodable `gc/state`.
+    /// `rebuildBaseline` without its row. `state_decode_error` receives the error of an undecodable `gc/state`.
     RebuildReport rebuildBaselineBody(bool force, std::optional<String> & state_decode_error);
 
     /// Phase `CheckMountLeases`: fences the mounts whose lease this instance watched expire, with one

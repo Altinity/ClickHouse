@@ -6149,16 +6149,49 @@ RoundInput Gc::listRefPrefix(const GcState & state, const std::optional<Etag> & 
 RebuildReport Gc::rebuildBaseline(bool force)
 {
     std::optional<String> state_decode_error;
+    const auto emit_failure = [&]
+    {
+        EventEmitter{*store}.emitContained([&](CasEvent & e)
+        {
+            classifyEvent(e, CasLogEventType::GCStateRebuild, CasEventStatus::Failed,
+                state_decode_error ? CasReasonCode::GcStateInvalid : CasReasonCode::None);
+            e.error_code = getCurrentExceptionCode();
+            e.error = getCurrentExceptionMessage(/*with_stacktrace=*/false);
+        });
+    };
+    RebuildReport rep;
     try
     {
-        return rebuildBaselineBody(force, state_decode_error);
+        rep = rebuildBaselineBody(force, state_decode_error);
     }
     catch (Exception & e)
     {
         if (state_decode_error && e.message().find(*state_decode_error) == String::npos)
             e.addMessage("gc/state did not decode: {}", *state_decode_error);
+        emit_failure();
         throw;
     }
+    catch (...)
+    {
+        emit_failure();
+        throw;
+    }
+
+    if (!rep.performed)
+    {
+        EventEmitter{*store}.emitContained([&](CasEvent & e)
+        {
+            classifyEvent(e, CasLogEventType::GCStateRebuild, rep.refusal_status, rep.refusal_reason);
+            e.error = rep.refusal;
+        });
+        return rep;
+    }
+    EventEmitter{*store}.emit([&](CasEvent & e)
+    {
+        classifyEvent(e, CasLogEventType::GCStateRebuild, CasEventStatus::Ok);
+        e.gc_round_number = rep.round;
+    });
+    return rep;
 }
 
 RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_decode_error)
@@ -6324,6 +6357,8 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
     }
     if (healthy && !force && !validate_generation_zero_ref_baseline)
     {
+        rep.refusal_status = CasEventStatus::Skipped;
+        rep.refusal_reason = CasReasonCode::GcStateHealthy;
         rep.refusal = "gc/state and every referenced artifact are healthy — a rebuild would discard "
                       "live bookkeeping; re-run with FORCE to rebuild deliberately";
         return rep;
@@ -6340,6 +6375,8 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
     bool claimed_never_held = false;
     if (!acquireOrRenewLease(state, state_etag, /*allow_steal=*/false, &claimed_never_held))
     {
+        rep.refusal_status = CasEventStatus::Conflict;
+        rep.refusal_reason = CasReasonCode::GcLeaseHeld;
         rep.refusal = "another GC leader holds the lease";
         return rep;
     }
@@ -6408,6 +6445,8 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
         }
         if (healthy && !force)
         {
+            rep.refusal_status = CasEventStatus::Skipped;
+            rep.refusal_reason = CasReasonCode::GcStateHealthy;
             rep.refusal = "gc/state and every referenced artifact are healthy — a rebuild would discard "
                           "live bookkeeping; re-run with FORCE to rebuild deliberately";
             return rep;
@@ -6716,6 +6755,7 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
                                     Retry::standard());
     if (std::holds_alternative<Conflict>(commit))
     {
+        rep.refusal_status = CasEventStatus::Conflict;
         rep.refusal = "gc/state changed under the rebuild (a competing writer) — re-run";
         return rep;
     }
