@@ -526,14 +526,13 @@ struct ScriptedBatchFixture
     CasOperation op = requests.admit();
     String first_key = kLayout.blobKey(kRef);
     String second_key = kLayout.blobKey(BlobRef{BlobHashAlgo::CityHash128, BlobDigest::fromU128(UInt128(8))});
-    Etag first_token;
-    Etag second_token;
+    /// `Etag` has no default state: each token is minted by the create it belongs to.
+    Etag first_token = std::get<Committed>(op.create(first_key, "payload", Retry::once())).etag;
+    Etag second_token = std::get<Committed>(op.create(second_key, "payload", Retry::once())).etag;
 
     ScriptedBatchFixture()
     {
         inner->pinConditionalBatchDeleteSupport(true);
-        first_token = std::get<Committed>(op.create(first_key, "payload", Retry::once())).etag;
-        second_token = std::get<Committed>(op.create(second_key, "payload", Retry::once())).etag;
     }
 };
 
