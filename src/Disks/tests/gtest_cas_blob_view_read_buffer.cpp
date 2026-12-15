@@ -11,14 +11,21 @@
 #include <IO/ReadBufferFromFileBase.h>
 #include <IO/ReadHelpers.h>
 #include <IO/S3Common.h>
+#include <base/scope_guard.h>
+#include <Common/CurrentMemoryTracker.h>
+#include <Common/CurrentThread.h>
 #include <Common/Exception.h>
+#include <Common/MemoryTracker.h>
 #include <Common/ProfileEvents.h>
 
 #include <cstring>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
+#include <typeinfo>
+#include <type_traits>
 #include <vector>
 
 namespace ProfileEvents
@@ -30,7 +37,6 @@ extern const Event CASBlobReadAbsentRowsSuppressed;
 namespace DB::ErrorCodes
 {
 extern const int FILE_DOESNT_EXIST;
-extern const int NETWORK_ERROR;
 extern const int S3_ERROR;
 extern const int S3_OBJECT_CHANGED_DURING_READ;
 }
@@ -355,16 +361,31 @@ TEST(CASBlobViewReadBuffer, FailedPrefetchIsReportedOnceOnTheConsumerThread)
 namespace
 {
 
-void expectReportedOrIgnored(const char * label, const std::function<void()> & thrower, bool expect_report)
+/// The read must fail with a copy of `thrown` of the same dynamic type, code and message.
+template <typename E>
+void expectReportedOrIgnored(const char * label, const E & thrown, bool expect_report)
 {
     SCOPED_TRACE(label);
     Fixture f;
     auto buf = f.makeBuffer();
-    f.control->on_next = thrower;
+    f.control->on_next = [thrown] { throw thrown; };
     const UInt64 absent_before = absentCount();
     const UInt64 suppressed_before = suppressedCount();
     String sink;
-    EXPECT_ANY_THROW(readStringUntilEOF(sink, *buf));
+    bool caught = false;
+    try
+    {
+        readStringUntilEOF(sink, *buf);
+    }
+    catch (const std::exception & e)
+    {
+        caught = true;
+        EXPECT_EQ(typeid(e), typeid(E));
+        EXPECT_STREQ(e.what(), thrown.what());
+        if constexpr (std::is_base_of_v<Exception, E>)
+            EXPECT_EQ(dynamic_cast<const Exception &>(e).code(), thrown.code());
+    }
+    EXPECT_TRUE(caught);
     EXPECT_EQ(f.collected->size(), expect_report ? 1u : 0u);
     EXPECT_EQ(absentCount() - absent_before, expect_report ? 1u : 0u);
     EXPECT_EQ(suppressedCount() - suppressed_before, 0u);
@@ -374,15 +395,15 @@ void expectReportedOrIgnored(const char * label, const std::function<void()> & t
 
 TEST(CASBlobViewReadBuffer, OnlyAbsentKeyAnswersAreReported)
 {
-    expectReportedOrIgnored("NO_SUCH_KEY", [] { throw S3Exception("no key", Aws::S3::S3Errors::NO_SUCH_KEY); }, true);
-    expectReportedOrIgnored("RESOURCE_NOT_FOUND", [] { throw S3Exception("not found", Aws::S3::S3Errors::RESOURCE_NOT_FOUND); }, true);
-    expectReportedOrIgnored("UNKNOWN named NoSuchKey", [] { throw S3Exception("named", Aws::S3::S3Errors::UNKNOWN, "NoSuchKey"); }, true);
+    expectReportedOrIgnored("NO_SUCH_KEY", S3Exception("no key", Aws::S3::S3Errors::NO_SUCH_KEY), true);
+    expectReportedOrIgnored("RESOURCE_NOT_FOUND", S3Exception("not found", Aws::S3::S3Errors::RESOURCE_NOT_FOUND), true);
+    expectReportedOrIgnored("UNKNOWN named NoSuchKey", S3Exception("named", Aws::S3::S3Errors::UNKNOWN, "NoSuchKey"), true);
 
-    expectReportedOrIgnored("NO_SUCH_BUCKET", [] { throw S3Exception("no bucket", Aws::S3::S3Errors::NO_SUCH_BUCKET); }, false);
-    expectReportedOrIgnored("NETWORK_CONNECTION", [] { throw S3Exception("network", Aws::S3::S3Errors::NETWORK_CONNECTION); }, false);
-    expectReportedOrIgnored("S3_OBJECT_CHANGED_DURING_READ", [] { throw Exception(ErrorCodes::S3_OBJECT_CHANGED_DURING_READ, "changed"); }, false);
-    expectReportedOrIgnored("FILE_DOESNT_EXIST", [] { throw Exception(ErrorCodes::FILE_DOESNT_EXIST, "cache segment is gone"); }, false);
-    expectReportedOrIgnored("std::runtime_error", [] { throw std::runtime_error("not a DB exception"); }, false);
+    expectReportedOrIgnored("NO_SUCH_BUCKET", S3Exception("no bucket", Aws::S3::S3Errors::NO_SUCH_BUCKET), false);
+    expectReportedOrIgnored("NETWORK_CONNECTION", S3Exception("network", Aws::S3::S3Errors::NETWORK_CONNECTION), false);
+    expectReportedOrIgnored("S3_OBJECT_CHANGED_DURING_READ", Exception(ErrorCodes::S3_OBJECT_CHANGED_DURING_READ, "changed"), false);
+    expectReportedOrIgnored("FILE_DOESNT_EXIST", Exception(ErrorCodes::FILE_DOESNT_EXIST, "cache segment is gone"), false);
+    expectReportedOrIgnored("std::runtime_error", std::runtime_error("not a DB exception"), false);
 }
 
 TEST(CASBlobViewReadBuffer, RowBudgetBoundsRowsAndCountsEverything)
@@ -481,24 +502,102 @@ TEST(CASBlobViewReadBuffer, HealthyReadMatchesThePlainView)
     EXPECT_EQ(f.collected->size(), 0u);
 }
 
-/// The buffer keeps the view (hence the manifest the entry points into) and the reporter alive on its own.
-/// Meaningful under ASan, where a dangling `entry` would be reported.
+/// The buffer keeps the view (hence the manifest the entry points into) and the reporter alive on its own,
+/// and releases them when it is destroyed. Weak pointers make a raw-pointer buffer fail without a sanitizer.
 TEST(CASBlobViewReadBuffer, BufferOutlivesItsOwners)
 {
     auto collected = std::make_shared<CollectedRows>();
     auto control = std::make_shared<StubControl>();
     std::unique_ptr<CasBlobViewReadBuffer> buf;
+    std::weak_ptr<const PartFolderView> weak_view;
+    std::weak_ptr<BlobReadReporter> weak_reporter;
     {
         Fixture f;
         f.reporter = std::make_shared<BlobReadReporter>(collectingSink(collected), f.layout, "disk1");
+        weak_view = f.view;
+        weak_reporter = f.reporter;
         buf = f.makeBuffer(std::make_unique<StubBuffer>(BLOB_BODY, control));
     }
+    EXPECT_FALSE(weak_view.expired());
+    EXPECT_FALSE(weak_reporter.expired());
+
     control->on_next = [] { throwNoSuchKey(); };
     String s;
     EXPECT_THROW(readStringUntilEOF(s, *buf), S3Exception);
     ASSERT_EQ(collected->size(), 1u);
     EXPECT_EQ(collected->rows[0].ref_name, "all_1_1_0");
     EXPECT_EQ(collected->rows[0].blob_hash, blobIdOf(testBlobRef()));
+
+    buf.reset();
+    EXPECT_TRUE(weak_view.expired());
+    EXPECT_TRUE(weak_reporter.expired());
+}
+
+namespace
+{
+
+/// Allocates through the enforcing path while a `Global`-level tracker above this thread is over its hard limit,
+/// by splicing that tracker in between this thread's tracker and its parent.
+struct OverLimitProbe
+{
+    bool threw = false;
+    Int64 counted = 0;
+};
+
+OverLimitProbe allocateOverTheGlobalLimit()
+{
+    constexpr Int64 bytes = 8 * 1024 * 1024;
+    CurrentThread::flushUntrackedMemory();
+    MemoryTracker & thread_tracker = *CurrentThread::getMemoryTracker();
+    MemoryTracker * const parent = thread_tracker.getParent();
+    MemoryTracker over_limit(parent, VariableContext::Global);
+    over_limit.setHardLimit(1);
+    thread_tracker.setParent(&over_limit);
+    SCOPE_EXIT({ thread_tracker.setParent(parent); });
+
+    OverLimitProbe result;
+    const Int64 before = thread_tracker.get();
+    try
+    {
+        std::ignore = CurrentMemoryTracker::alloc(bytes);
+    }
+    catch (...)
+    {
+        result.threw = true;
+        return result;
+    }
+    result.counted = thread_tracker.get() - before;
+    std::ignore = CurrentMemoryTracker::free(bytes);
+    return result;
+}
+
+}
+
+/// The report runs while the reader's exception is in flight; a memory limit hit there must not replace it.
+/// The sink runs inside the report, so an allocation made by the sink sees the limit the report would.
+TEST(CASBlobViewReadBuffer, MemoryLimitDoesNotReachTheReportPath)
+{
+    std::optional<OverLimitProbe> probe;
+    Fixture f(CasEventSink([&](CasEvent) { probe = allocateOverTheGlobalLimit(); }));
+    auto buf = f.makeBuffer();
+    f.control->on_next = [] { throwNoSuchKey(); };
+
+    bool caught = false;
+    try
+    {
+        String s;
+        readStringUntilEOF(s, *buf);
+    }
+    catch (const S3Exception & e)
+    {
+        caught = true;
+        EXPECT_EQ(e.getS3ErrorCode(), Aws::S3::S3Errors::NO_SUCH_KEY);
+        EXPECT_EQ(e.message(), "The specified key does not exist: bucket pool-bucket key blobs/a");
+    }
+    EXPECT_TRUE(caught) << "the read's own exception must reach the caller";
+    ASSERT_TRUE(probe.has_value());
+    EXPECT_FALSE(probe->threw);
+    EXPECT_EQ(probe->counted, 8 * 1024 * 1024);
 }
 
 #endif
