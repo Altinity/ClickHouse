@@ -319,7 +319,14 @@ TEST(CASWriterDuties, AbandonAfterLandedPromoteWithUnknownOutcomeIsANoOp)
     ASSERT_TRUE(committed.has_value()) << "the promote landed, so the ref is committed";
     EXPECT_EQ(committed->manifest_id.ref, id.ref);
 
+    const uint64_t writes_before = backend->writeTotal();
+    const uint64_t deletes_before = backend->deleteTotal();
     EXPECT_NO_THROW(build->abandon());
+    EXPECT_EQ(backend->writeTotal(), writes_before) << "abandoning a consumed precommit writes nothing";
+    EXPECT_EQ(backend->deleteTotal(), deletes_before) << "abandoning a consumed precommit deletes nothing";
+    const auto after = store->resolveRef(ns, "r");
+    ASSERT_TRUE(after.has_value());
+    EXPECT_EQ(after->manifest_id.ref, id.ref) << "the published part is still the ref's";
     EXPECT_EQ(build->precommitState(), PartWriteTxn::PrecommitState::Settled);
     EXPECT_GT(store->minActive(), build->buildSeq()) << "abandon itself must retire the build";
 }
@@ -379,7 +386,11 @@ TEST(CASWriterDuties, SecondAbandonAfterLandedRemovalWithUnknownOutcomeIsANoOp)
     ASSERT_FALSE(store->refLaneWedgedForTest(ns));
     EXPECT_EQ(store->livePrecommitsForTest(ns).count({"r", id.ref}), 0u) << "the landed removal consumed the precommit";
 
+    const uint64_t writes_before = backend->writeTotal();
+    const uint64_t deletes_before = backend->deleteTotal();
     EXPECT_NO_THROW(build->abandon());
+    EXPECT_EQ(backend->writeTotal(), writes_before) << "the retry of a landed removal writes nothing";
+    EXPECT_EQ(backend->deleteTotal(), deletes_before) << "the retry of a landed removal deletes nothing";
     EXPECT_EQ(build->precommitState(), PartWriteTxn::PrecommitState::Settled);
     EXPECT_GT(store->minActive(), build->buildSeq()) << "the settled build no longer holds the active-build floor";
 }
