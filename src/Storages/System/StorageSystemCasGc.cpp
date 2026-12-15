@@ -70,7 +70,8 @@ ColumnsDescription StorageSystemCasGc::getColumnsDescription()
             "NULL until it read the same owner twice, and after the owner changed."},
         {"gc_round_attempt_id", std::make_shared<DataTypeString>(), "Id of the round attempt in flight, as in `system.cas_gc_log`. Empty unless `Running`."},
         {"gc_round_number", nullable_uint64, "The round number the attempt works toward. NULL until it holds the GC lease, and unless `Running`."},
-        {"trigger", std::make_shared<DataTypeNullable>(ContentAddressedGarbageCollectionLogElement::triggerDataType()),
+        /// `Nullable` cannot wrap `LowCardinality`, so the nullability goes inside.
+        {"trigger", std::make_shared<DataTypeLowCardinality>(std::make_shared<DataTypeNullable>(std::make_shared<DataTypeString>())),
             "`Scheduled` or `Manual` for the attempt in flight. NULL unless `Running`."},
         {"query_id", std::make_shared<DataTypeString>(), "Query that runs a manual round."},
         {"round_start_time", std::make_shared<DataTypeNullable>(std::make_shared<DataTypeDateTime64>(6)), "Start of the attempt in flight."},

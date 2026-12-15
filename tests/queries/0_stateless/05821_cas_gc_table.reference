@@ -15,7 +15,7 @@ leader_gc_id	String
 leader_last_progress_time	Nullable(DateTime)
 gc_round_attempt_id	String
 gc_round_number	Nullable(UInt64)
-trigger	Nullable(LowCardinality(String))
+trigger	LowCardinality(Nullable(String))
 query_id	String
 round_start_time	Nullable(DateTime64(6))
 round_elapsed_microseconds	Nullable(UInt64)
