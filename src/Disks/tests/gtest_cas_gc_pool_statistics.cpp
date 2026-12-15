@@ -3188,6 +3188,17 @@ TEST(CASGCRebuild, RandomHistoryRebuildEqualsIncremental)
     EXPECT_EQ(log.not_compared, 0u) << log.text;
     EXPECT_EQ(log.drift_lines, 0u) << log.text;
 
+    std::map<String, size_t> kinds;
+    for (const String & entry : history)
+        ++kinds[entry];
+    std::cout << "[random history ops]";
+    for (const auto & [name, count] : kinds)
+        std::cout << " " << name << "=" << count;
+    std::cout << std::endl;
+    EXPECT_GE(kinds["fold"], 30u) << "the history must fold often enough to compare";
+    for (const char * name : {"add", "drop", "merge", "precommit", "promote", "remove precommit", "rename"})
+        EXPECT_GT(kinds[name], 0u) << name << " never happened";
+
     const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     std::cout << "[random history] " << elapsed << " s" << std::endl;
     EXPECT_LT(elapsed, 10.0);
