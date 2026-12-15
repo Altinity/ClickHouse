@@ -498,6 +498,43 @@ Phases:
 The [phase metrics](/operations/system-tables/cas_gc_log#phase-metrics) list the keys of every phase. A key that a
 query reads and that is not in that list is gone; reading it returns `0`.
 
+## `system.cas_mounts` and the disk tables {#cas-mounts-columns}
+
+In 26.8, `system.cas_mounts` held both the mount slots of the pool and this server's state of each disk. Now there
+are three tables:
+
+- `system.cas_pool_members`: one row per mount slot.
+- `system.cas_disks`: one row per CAS disk, with this server's state of it.
+- `system.cas_gc`: one row per CAS disk, with this server's GC scheduler.
+
+| 26.8 `system.cas_mounts` | Now |
+|---|---|
+| `disk` | `disk_name` in every table. A cache disk over a CAS disk no longer gets rows of its own: rows name the CAS disk |
+| `server_root_id`, `hostname` | `system.cas_pool_members`, as `LowCardinality(String)` |
+| `server_uuid`, `process_id`, `writer_epoch` | Unchanged, in `system.cas_pool_members` |
+| `renewal_sequence` | `lease_renewal_number` |
+| `started_at` | `lease_renewal_time`. The value is the same: the time of the last claim, renewal or farewell, not the start of the lease |
+| `expires_at` | `lease_expiration_time` |
+| `min_active_build_sequence` | `build_sequence_watermark`. It is `NULL` after a farewell, where 26.8 showed `18446744073709551615` (`UINT64_MAX`) |
+| `gc_fenced` | `is_fenced` |
+| `state` `live`, `expired`, `terminated`, `fenced`, `retired`, `corrupt` | `Enum8` values `Live`, `Expired`, `Terminated`, `Fenced`, `Retired`, `Corrupt` |
+| `retirement_verified` | `is_retirement_verified` |
+| `is_leader` | `system.cas_gc.is_leader`, not `Nullable` |
+| `last_success_age_seconds` | `now() - system.cas_gc.last_success_time` |
+| `pending_reclaim` | Removed. Read the asynchronous metric `CASGCPendingReclaim_<disk>` |
+| `wedged_namespace_count` | `system.cas_disks.namespaces_wedged` |
+| `lifecycle` and `lifecycle_reason` | `system.cas_disks.state`: `live` is `Live`, `not_live` is `WritesPaused`, `identity_lost` is `IdentityLost`, `vanished` with `replaced` is `PoolReplaced`, `vanished` with `forgotten` is `PoolForgotten`, `constructing` is `Constructing`, `shutdown` is `Shutdown` |
+| `lifecycle_detail` | `system.cas_disks.state_detail` |
+| `lifecycle_since` | `system.cas_disks.non_live_start_time` |
+| `renewal_in_progress`, `renewal_attempts`, `last_renewal_error` | `system.cas_disks.is_lease_renewal_in_progress`, `lease_renewal_attempts`, `last_lease_renewal_error`. Not `Nullable`: `0` or an empty string where 26.8 showed `NULL` |
+
+In 26.8, a disk had one row with empty slot columns in four cases: it was not mounted, its pool was terminal, the
+listing found no slot, or the listing failed. Now `system.cas_pool_members` has no row for a disk that is not mounted
+or whose pool is terminal, and an error while listing the slots fails the query. The state of every disk is in
+`system.cas_disks`.
+
+Asynchronous metrics:
+
 ## Asynchronous metrics of a disk {#cas-disk-async-metrics}
 
 | 26.8 | Now |
