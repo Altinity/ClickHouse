@@ -322,6 +322,7 @@ namespace
             || !ExpectPreconditionFailedResponseScope::isPreconditionFailedExpected())
             return false;
 
+        /// PATCH is left out on purpose: no S3 operation uses it, so no conditional PATCH is sent.
         const auto & method = poco_request.getMethod();
         const bool is_write = method == Poco::Net::HTTPRequest::HTTP_PUT || method == Poco::Net::HTTPRequest::HTTP_POST
             || method == Poco::Net::HTTPRequest::HTTP_DELETE;

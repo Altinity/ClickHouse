@@ -91,6 +91,7 @@ public:
         }
         if (remove)
             fs::remove(fs::path(getPath()) / path);
+        /// Models the recording contract of a declared missing object, not its exception type.
         if (fail)
             throw S3::constructRecordedUnless(
                 is_404_expected, [] { return S3Exception("The specified key does not exist.", Aws::S3::S3Errors::NO_SUCH_KEY); });

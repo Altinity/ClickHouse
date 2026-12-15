@@ -948,6 +948,7 @@ ConditionalRemoveResult S3ObjectStorage::removeObjectIfTokenMatchesImpl(
                                        object.local_path, object.bytes_size, elapsed, code, message);
     };
     /// A 412 is the token mismatch this function returns as an outcome, so it is declared for this one call.
+    /// A 404 needs no scope here: `S3::Client::DeleteObject` opens `Expect404ResponseScope` itself.
     const auto [outcome, elapsed] = S3::measureDeleteRequest(1, [&]
     {
         ExpectPreconditionFailedResponseScope token_mismatch_is_an_outcome;
