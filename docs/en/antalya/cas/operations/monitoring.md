@@ -126,6 +126,26 @@ shown". A server restart resets `system.events` to zero, so a cumulative `CAS` t
 restart has to be computed from summed per-second deltas in `system.metric_log`, not read directly
 off `system.events`.
 
+## Disk metrics {#disk-metrics}
+
+Asynchronous metrics `<metric>_<disk>` of a CAS disk. `<disk>` is the CAS disk: a cache disk over it gets no metrics of its own.
+
+After `SYSTEM CAS FORGET`, a shutdown, or an identity loss or replacement of the pool, the disk no longer holds its pool. The `CASGCLastSuccessfulRoundDurationSeconds` and `CASNamespacesWedged` metrics of the disk then disappear at the next asynchronous metrics update. On a remounted pool, `CASNamespacesWedged` returns at mount; `CASGCLastSuccessfulRoundDurationSeconds` returns after this server leads an attempt that ends `Ok` or `TooFewChanges`.
+
+### Duration of the last round {#disk-metrics-duration}
+
+| Metric | Counts | Written by | Absent when |
+|---|---|---|---|
+| `CASGCLastSuccessfulRoundDurationSeconds` | Duration of the last round this server led that ended `Ok` or `TooFewChanges` | This server | This server has not led such a round since it started |
+
+A pool has no round duration: a follower cannot measure it. Read it on the server with `CASGCIsLeader` = 1.
+
+### Wedged namespaces {#disk-metrics-wedged}
+
+| Metric | Counts | Written by | Absent when |
+|---|---|---|---|
+| `CASNamespacesWedged` | Namespaces whose ref appends are stopped until an uncertain write resolves; `namespaces_wedged` in `system.cas_disks` | This server | The disk does not hold its pool |
+
 ## Reading GC health from cas_gc_log {#gc-health}
 
 Round outcomes over the last day, per disk:

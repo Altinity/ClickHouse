@@ -1,0 +1,36 @@
+before a round
+1	1
+after a round
+Idle	1	1	1		0		1
+columns
+disk_name	LowCardinality(String)
+server_root_id	LowCardinality(String)
+gc_id	String
+state	Enum8(\'Running\' = 1, \'Idle\' = 2, \'Follower\' = 3, \'Stopped\' = 4, \'Disabled\' = 5)
+gc_stopped_since	Nullable(DateTime)
+is_leader	UInt8
+last_tick_time	Nullable(DateTime)
+next_tick_time	Nullable(DateTime)
+leader_gc_id	String
+leader_last_progress_time	Nullable(DateTime)
+gc_round_attempt_id	String
+gc_round_number	Nullable(UInt64)
+trigger	Nullable(Enum8(\'Scheduled\' = 1, \'Manual\' = 2, \'Rebuild\' = 3))
+query_id	String
+round_start_time	Nullable(DateTime64(6))
+round_elapsed_microseconds	Nullable(UInt64)
+phase_number	UInt8
+phases_in_round	UInt8
+phase	LowCardinality(String)
+phase_elapsed_microseconds	Nullable(UInt64)
+phase_work_done	Nullable(UInt64)
+phase_work_total	Nullable(UInt64)
+phase_metrics	Map(LowCardinality(String), UInt64)
+ProfileEvents	Map(LowCardinality(String), UInt64)
+last_round_status	LowCardinality(String)
+last_round_end_time	Nullable(DateTime)
+last_round_duration_microseconds	Nullable(UInt64)
+last_error_code	Int32
+last_error	String
+last_success_time	Nullable(DateTime)
+deferred_rounds	UInt64
