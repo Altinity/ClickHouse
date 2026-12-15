@@ -962,4 +962,65 @@ TEST(CASBackend, CreatePathNoSuchKeyStaysUnresolved)
     EXPECT_EQ(counters[ProfileEvents::CASConditionalWriteUnresolved].load() - unresolved_before, 1u);
 }
 
+namespace
+{
+
+struct CreateAccounting
+{
+    bool conflict = false;
+    uint64_t rejected = 0;
+    uint64_t unresolved = 0;
+};
+
+CreateAccounting createAnsweredWith(Poco::Net::HTTPResponse::HTTPStatus status, const std::string & code, const std::string & key)
+{
+    CountingS3::ObjectStore store([status, code](const CountingS3::Request & request, Poco::Net::HTTPServerResponse & response)
+    {
+        if (request.verb != CountingS3::Verb::PutObject)
+            return false;
+        CountingS3::sendError(response, status, code);
+        return true;
+    });
+    store.put("/test-bucket/" + key, "another writer's bytes");
+    CountingS3::CountingS3Server server(store.responder());
+    auto backend = conditionalBackendForTest(S3ObjectCreationTestStorage::makeRetryingStorage(server.getUrl()));
+    DB::Cas::CasRequests requests(DB::Cas::BackendPtr(backend), DB::Cas::Fence::open());
+    const auto & counters = ProfileEvents::global_counters;
+    const auto rejected_before = counters[ProfileEvents::CASConditionalWriteRejected].load();
+    const auto unresolved_before = counters[ProfileEvents::CASConditionalWriteUnresolved].load();
+
+    auto op = requests.admit();
+    const auto result = op.create(key, std::string(100, 'c'), DB::Cas::Retry::once());
+
+    return {
+        std::holds_alternative<DB::Cas::Conflict>(result),
+        counters[ProfileEvents::CASConditionalWriteRejected].load() - rejected_before,
+        counters[ProfileEvents::CASConditionalWriteUnresolved].load() - unresolved_before};
+}
+
+}
+
+/// The exception message embeds the object key, so a key containing `PreconditionFailed` must not turn an
+/// unrelated error into a counted lost race, or a create-path `NoSuchKey` into a rejection.
+TEST(CASBackend, KeyNamedPreconditionFailedDoesNotMakeAnUnrelatedErrorARejection)
+{
+    (void)contextForTest();
+
+    const auto accounting = createAnsweredWith(Poco::Net::HTTPResponse::HTTP_SERVICE_UNAVAILABLE, "SlowDown", "PreconditionFailed-key");
+
+    EXPECT_EQ(accounting.rejected, 0u);
+    EXPECT_EQ(accounting.unresolved, 1u);
+}
+
+TEST(CASBackend, KeyNamedPreconditionFailedDoesNotTurnCreatePathNoSuchKeyIntoARejection)
+{
+    (void)contextForTest();
+
+    const auto accounting = createAnsweredWith(Poco::Net::HTTPResponse::HTTP_NOT_FOUND, "NoSuchKey", "PreconditionFailed-key");
+
+    EXPECT_TRUE(accounting.conflict);
+    EXPECT_EQ(accounting.rejected, 0u);
+    EXPECT_EQ(accounting.unresolved, 1u);
+}
+
 #endif
