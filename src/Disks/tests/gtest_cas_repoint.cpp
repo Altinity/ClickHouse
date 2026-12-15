@@ -25,6 +25,14 @@ ManifestEntry inlineEntry(const String & path, const String & bytes)
     return e;
 }
 
+/// Collects the typed events of `store` from now on.
+std::shared_ptr<DB::Cas::tests::SharedEventLog> recordEvents(const PoolPtr & store)
+{
+    auto events = std::make_shared<DB::Cas::tests::SharedEventLog>();
+    store->setEventSink([events](CasEvent e) { events->push(std::move(e)); });
+    return events;
+}
+
 /// Publish `entries` as committed ref `ns/ref` through the real writer protocol.
 ManifestId publishPart(const PoolPtr & store, const RootNamespace & ns, const String & ref,
                        std::vector<ManifestEntry> entries)
@@ -55,7 +63,10 @@ TEST(CASRepoint, ByteEqualIsNoOp)
     const DB::Cas::PartRefKey key{ns, "part_1"};
 
     backend->resetCounts();
+    const auto events = recordEvents(store);
     const DB::Cas::CommitOutcome oc = access.repointRef(key, {inlineEntry("checksums.txt", "cs")}, ProvenanceOp::Other, id.ref);
+    store->setEventSink(nullptr);
+    EXPECT_EQ(events->typed(CasLogEventType::RefRepoint).size(), 0u) << "a byte-equal repoint must not be reported";
     EXPECT_FALSE(oc.created);
     EXPECT_EQ(oc.manifest_ref, id.ref) << "the byte-equal outcome must name the manifest ALREADY committed, unchanged";
 
@@ -82,7 +93,10 @@ TEST(CASRepoint, AddFileRepoints)
     ASSERT_NE(access.getView(key, DB::Cas::Freshness::CachedForLoad), nullptr);
 
     const std::vector<ManifestEntry> new_entries{inlineEntry("checksums.txt", "cs"), inlineEntry("metadata_version.txt", "7")};
+    const auto events = recordEvents(store);
     const DB::Cas::CommitOutcome oc = access.repointRef(key, new_entries, ProvenanceOp::Other, id_before.ref);
+    store->setEventSink(nullptr);
+    EXPECT_EQ(events->typed(CasLogEventType::RefRepoint).size(), 1u) << "a repoint that changes the manifest is reported once";
     EXPECT_FALSE(oc.created);
     EXPECT_NE(oc.manifest_ref, id_before.ref);
 
