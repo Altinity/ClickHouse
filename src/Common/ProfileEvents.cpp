@@ -944,7 +944,7 @@ The server successfully detected this situation and will download merged part fr
     \
     M(WriteBufferFromS3Microseconds, "Time spent on writing to S3.", ValueType::Microseconds) \
     M(WriteBufferFromS3Bytes, "Bytes written to S3.", ValueType::Bytes) \
-    M(WriteBufferFromS3RequestsErrors, "Number of exceptions while writing to S3. A failed `If-Match` or `If-None-Match` that the caller declared expected does not count.", ValueType::Number) \
+    M(WriteBufferFromS3RequestsErrors, "Number of exceptions while writing to S3. A 412 `PreconditionFailed` to a conditional write and a 404 `NoSuchKey` to an `If-Match` write do not count when the caller declared them expected.", ValueType::Number) \
     M(WriteBufferFromS3WaitInflightLimitMicroseconds, "Time spent on waiting while some of the current requests are done when its number reached the limit defined by s3_max_inflight_parts_for_one_file.", ValueType::Microseconds) \
     M(QueryMemoryLimitExceeded, "Number of times when memory limit exceeded for query.", ValueType::Number) \
     M(GlobalMemoryLimitExceeded, "Number of times the global memory limit was exceeded.", ValueType::Number) \

@@ -61,13 +61,12 @@ struct WriteSettings
     std::string object_storage_write_if_none_match;
     std::string object_storage_write_if_match;
 
-    /// The caller handles a failed condition of this write. `WriteBufferFromS3` still throws, but these answers
-    /// count in neither `system.errors` (`S3_ERROR`) nor `WriteBufferFromS3RequestsErrors`:
-    /// - a 412 `PreconditionFailed`;
-    /// - a 404 `NoSuchKey` to an `If-Match` write.
-    /// Every other answer still counts there, including a 412 whose body names no `PreconditionFailed`, a `NoSuchKey`
-    /// to an `If-None-Match` write, and any answer to a write without this flag.
-    /// It also keeps a 412 to this write out of `S3WriteRequestsErrors` and `DiskS3WriteRequestsErrors`.
+    /// The caller handles a failed condition of this write. `WriteBufferFromS3` still throws, but:
+    /// - a 412 to this write skips `S3WriteRequestsErrors` and `DiskS3WriteRequestsErrors` by status, method and header alone;
+    /// - `system.errors` (`S3_ERROR`) and `WriteBufferFromS3RequestsErrors` are skipped only when the body names
+    ///   `PreconditionFailed`, or for a 404 `NoSuchKey` to an `If-Match` write.
+    /// So a 412 with an unparsable body skips the request counters and counts in the other two. Every other answer counts
+    /// everywhere, including a `NoSuchKey` to an `If-None-Match` write and any answer to a write without this flag.
     bool object_storage_write_condition_failure_is_expected = false;
 
     /// Store a file of at most this many bytes inline in its metadata instead of uploading a blob.
