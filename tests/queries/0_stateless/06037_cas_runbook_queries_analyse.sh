@@ -36,6 +36,9 @@ WORK="${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}"
 rm -rf "$WORK"
 mkdir -p "$WORK"
 
+# System log tables are created on the first flush; without a CAS disk `cas_log` and `cas_gc_log` have no other trigger.
+${CLICKHOUSE_CLIENT} -q "SYSTEM FLUSH LOGS"
+
 # Table the examples of the pages query (`FROM events`): a user table in the test's own database.
 ${CLICKHOUSE_CLIENT} -q "CREATE TABLE events (event_date Date, event_id UInt64, payload String) ENGINE = MergeTree ORDER BY event_id"
 
