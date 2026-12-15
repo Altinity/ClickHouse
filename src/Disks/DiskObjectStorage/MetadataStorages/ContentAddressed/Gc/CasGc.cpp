@@ -2495,13 +2495,24 @@ bool Gc::foldManifestEdges(GcReadAhead & reads, const ManifestId & id, int sign,
 
     if (staged_events && store->hasEventSink())
     {
-        CasEvent & ev = staged_events->emplace_back();
-        classifyEvent(ev, sign > 0 ? CasLogEventType::ManifestActivate : CasLogEventType::ManifestRelease, CasEventStatus::Ok);
-        ev.namespace_ = id.root_namespace.string();
-        ev.manifest_id = manifestRefDebugString(id.ref);
-        ev.object_version = got->etag.render();
-        ev.stored_bytes = got->bytes.size();
-        fillManifestContents(ev, body.entries, store->maxEventFileListEntries());
+        /// A row that cannot be built is dropped; it must not fail the fold.
+        const size_t staged_before = staged_events->size();
+        try
+        {
+            CasEvent & ev = staged_events->emplace_back();
+            classifyEvent(ev, sign > 0 ? CasLogEventType::ManifestActivate : CasLogEventType::ManifestRelease, CasEventStatus::Ok);
+            ev.namespace_ = id.root_namespace.string();
+            ev.manifest_id = manifestRefDebugString(id.ref);
+            ev.object_version = got->etag.render();
+            ev.stored_bytes = got->bytes.size();
+            fillManifestContents(ev, body.entries, store->maxEventFileListEntries());
+        }
+        catch (...)
+        {
+            if (staged_events->size() > staged_before)
+                staged_events->pop_back();
+            logDroppedEvent();
+        }
     }
 
     if (sign < 0)
@@ -4434,10 +4445,17 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
                 result.mf_cleanup.emplace(mid, tok);
             for (CasEvent & ev : log_manifest_events)
             {
-                event_round.stamp(ev);
-                ev.namespace_life_id = renderIncarnation(s.life.incarnation);
-                ev.ref_log_id = renderRefTxnId(log_id);
-                store->emitEvent(std::move(ev));
+                try
+                {
+                    event_round.stamp(ev);
+                    ev.namespace_life_id = renderIncarnation(s.life.incarnation);
+                    ev.ref_log_id = renderRefTxnId(log_id);
+                    store->emitEvent(std::move(ev));
+                }
+                catch (...)
+                {
+                    logDroppedEvent();
+                }
             }
 
             /// A fully-folded `remove_namespace` transaction hands its `{ns, remove_txn_id}` to the
@@ -6176,7 +6194,7 @@ RebuildReport Gc::rebuildBaseline(bool force)
         });
         return rep;
     }
-    EventEmitter{*store}.emit([&](CasEvent & e)
+    EventEmitter{*store}.emitContained([&](CasEvent & e)
     {
         classifyEvent(e, CasLogEventType::GCStateRebuild, CasEventStatus::Ok);
         e.gc_round_number = rep.round;
