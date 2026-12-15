@@ -737,7 +737,15 @@ BufferWriteResult writeThroughBuffer(const ScriptedS3Server & server, const Buff
         DB::ThreadPoolCallbackRunnerUnsafe<void> schedule;
         if (write.on_pool_thread)
         {
-            pool.emplace(CurrentMetrics::LocalThread, CurrentMetrics::LocalThreadActive, CurrentMetrics::LocalThreadScheduled, 1);
+            /// Unlimited queue: an upload task schedules the final task from the pool thread,
+            /// and a queue of one would block that call on the task that makes it.
+            pool.emplace(
+                CurrentMetrics::LocalThread,
+                CurrentMetrics::LocalThreadActive,
+                CurrentMetrics::LocalThreadScheduled,
+                /*max_threads_=*/1,
+                /*max_free_threads_=*/1,
+                /*queue_size_=*/0);
             auto runner = DB::threadPoolCallbackRunnerUnsafe<void>(*pool, DB::ThreadName::UNKNOWN);
             schedule = [runner, caller = std::this_thread::get_id(), on_caller_thread, off_caller_thread](
                            std::function<void()> && task, Priority priority) mutable
