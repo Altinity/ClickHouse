@@ -843,6 +843,7 @@ TEST(CASOrphanManifestSweepScheduleGc, CorruptCheckpointLimitsFoldReads)
     ASSERT_TRUE(suppressed.acquired_lease);
     ASSERT_FALSE(suppressed.deferred);
     EXPECT_TRUE(suppressed.deletion_suppressed);
+    EXPECT_EQ(f.metric(gcPhaseName(GcPhase::DeleteOrphanManifests), GcKey::is_deletion_suppressed), 1);
     const auto held = f.state();
     expectSameSchedule(held, completed);
 
@@ -864,6 +865,7 @@ TEST(CASOrphanManifestSweepScheduleGc, CorruptCheckpointLimitsFoldReads)
     EXPECT_GT(f.backend->getCount(checkpoint_key), 0);
     EXPECT_EQ(f.backend->listCount(f.backend->manifests_prefix), 0);
     EXPECT_TRUE(retry.deletion_suppressed);
+    EXPECT_EQ(f.metric(gcPhaseName(GcPhase::DeleteOrphanManifests), GcKey::is_deletion_suppressed), 1);
     expectSameSchedule(f.state(), completed);
 }
 
@@ -889,6 +891,7 @@ TEST(CASOrphanManifestSweepScheduleGc, RepairedCheckpointResumesSweepAtBoundedFo
     const auto corrupted_round = f.run();
     ASSERT_TRUE(corrupted_round.acquired_lease);
     ASSERT_TRUE(corrupted_round.deletion_suppressed);
+    ASSERT_EQ(f.metric(gcPhaseName(GcPhase::DeleteOrphanManifests), GcKey::is_deletion_suppressed), 1);
     const auto corrupted = (*op).read(checkpoint_key, Retry::once());
     ASSERT_TRUE(corrupted.has_value());
     orThrow((*op).replace(checkpoint_key, checkpoint->bytes, corrupted->etag, Retry::once()), "test restore checkpoint");
@@ -900,6 +903,7 @@ TEST(CASOrphanManifestSweepScheduleGc, RepairedCheckpointResumesSweepAtBoundedFo
     ASSERT_TRUE(recovered.acquired_lease);
     EXPECT_FALSE(recovered.deferred);
     EXPECT_FALSE(recovered.deletion_suppressed);
+    EXPECT_EQ(f.metric(gcPhaseName(GcPhase::DeleteOrphanManifests), GcKey::is_deletion_suppressed), 0);
     EXPECT_EQ(f.backend->listCount(f.backend->manifests_prefix), 1);
     EXPECT_EQ(f.state().orphan_manifest_sweep_completed_at_ms, 3601000);
 }

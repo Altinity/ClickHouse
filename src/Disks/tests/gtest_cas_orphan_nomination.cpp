@@ -318,6 +318,7 @@ TEST(CASOrphanNomination, SuppressedRoundNominatesNothing)
 
     ASSERT_TRUE(orphan_sweep.has_value());
     EXPECT_TRUE(round.deletion_suppressed);
+    EXPECT_EQ(orphan_sweep->metrics.at(GcKey::is_deletion_suppressed), 1u) << "the sweep phase must report the suppression";
     EXPECT_EQ(orphan_sweep->metrics.at(GcKey::manifest_keys_listed), 0u)
         << "planning is gated on !suppress_destructive; a suppressed pass must not even LIST candidates";
     EXPECT_EQ(orphan_sweep->metrics.at(GcKey::orphan_manifests_deleted), 0u);
