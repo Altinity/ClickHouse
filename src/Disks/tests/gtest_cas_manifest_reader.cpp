@@ -3,6 +3,8 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasManifestReader.h>
 #include "cas_test_helpers.h"
 
+#include <Poco/Exception.h>
+
 #include <utility>
 
 namespace DB
@@ -77,4 +79,34 @@ TEST(CASManifestReader, FailureSurvivesAThrowingSink)
     }
     expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { (void)reader.readManifest(malformed); });
     EXPECT_EQ(deliveries, 2u) << "positive control: the sink was reached";
+}
+
+/// `attempts` counts the `GET`s of the read that failed, including the ones that timed out before the answer.
+TEST(CASManifestReader, FailedReadRowCarriesAttempts)
+{
+    FakeClock clock;
+    auto backend = std::make_shared<CountingBackend>();
+    Layout layout("pool");
+    PoolMeta meta;
+    std::vector<CasEvent> rows;
+    CasEventSink sink([&](CasEvent event) { rows.push_back(std::move(event)); });
+    auto requests = makeRequests(backend, clock);
+    CasManifestReader reader(requests, layout, meta, sink, /*manifest_decode_cache_bytes=*/0);
+
+    const ManifestId absent{RootNamespace("t"), ManifestRef{1, 1, 1}};
+    expectThrowsCode(DB::ErrorCodes::FILE_DOESNT_EXIST, [&] { (void)reader.readManifest(absent); });
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].event_type, CasLogEventType::ManifestRead);
+    EXPECT_EQ(rows[0].attempts, std::optional<UInt64>(1));
+
+    const ManifestId malformed{RootNamespace("t"), ManifestRef{1, 1, 2}};
+    {
+        DB::Cas::tests::OperationForTest op(*backend);
+        ASSERT_TRUE(std::holds_alternative<Committed>((*op).create(layout.manifestKey(malformed), "not a manifest", Retry::once())));
+    }
+    backend->failNextReadWith(
+        layout.manifestKey(malformed), std::make_exception_ptr(Poco::TimeoutException("the read timed out")));
+    expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { (void)reader.readManifest(malformed); });
+    ASSERT_EQ(rows.size(), 2u);
+    EXPECT_EQ(rows[1].attempts, std::optional<UInt64>(2));
 }

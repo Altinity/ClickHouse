@@ -447,13 +447,18 @@ decision, decode, counter and event stays on the round thread. For the same comp
 not depend on the setting, except the ones that describe the read-ahead itself. In the intake phases these are the
 `*_reads_ahead`, `*_reads_ahead_used`, `*_reads_inline` and `*_wait_microseconds` keys; for each family,
 `*_reads_ahead_used` plus `*_reads_inline` does not depend on it. In `ReduceBlobReferences` they are
-`reduce_wait_us`, `pending_head_reads_issued` and `pending_head_hinted_at_settle`. The two kinds of `HEAD`
+`reduce_wait_us`, `pending_head_reads_issued`, `pending_head_hinted_at_settle` and the `spare_head_*` keys. The two kinds of `HEAD`
 the merge reads ahead (`pending` rows and spared rows) each keep a window of their own, so a run of one kind cannot
 hold the look-ahead of the other. The `HEAD` of a blob that reached zero in the round and has no row is not read
 ahead: it is sent in the blob's create job (phase 10). Two more things differ. A request read ahead counts in the
 `ProfileEvents` of the phase during which it ran, which can be a later phase. A hinted key the walk never takes is a wasted request: ref logs
 and manifests of later ref logs read ahead of a walk that stops at a hold, at the end of its time slice or at a stop
 request.
+
+Each round adds its read-ahead totals, summed over the families, to the profile events `CASGCReadAheadHits` (takes
+whose request was started ahead), `CASGCReadAheadMisses` (takes read inline) and `CASGCReadAheadWasted` (requests
+started ahead and never taken). A low `CASGCReadAheadHits` share or a high `CASGCReadAheadWasted` rate points at
+`cas_gc_io_concurrency` or at walks that stop early; the per-family phase keys name the family.
 
 ## Phase 9 — intent sweep list {#phase-9-intent-sweep-list}
 

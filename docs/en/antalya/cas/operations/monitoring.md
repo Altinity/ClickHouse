@@ -590,6 +590,8 @@ GROUP BY phase
 ORDER BY p99_microseconds DESC;
 ```
 
+A slow round with a low used share, or a high wasted rate, of GC reads points at `cas_gc_io_concurrency` (`1` reads one request at a time) or at walks that stop early, so reads started ahead are dropped. The panels `GC read-ahead: used, inline, wasted per second` and `GC read-ahead: used share` on the GC dashboard show it; the SQL dashboard also has `GC read-ahead by family`, which names the family.
+
 Whether this server leads GC and when its GC last succeeded, from the live GC state:
 
 ```sql

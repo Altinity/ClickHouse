@@ -873,6 +873,7 @@ TEST(CASEvent, LifecycleReconstructionFromRows)
     EXPECT_EQ(drops[0].namespace_, ns.string());
     EXPECT_EQ(drops[0].ref_name, ref);
     EXPECT_FALSE(drops[0].manifest_id.empty());
+    EXPECT_EQ(drops[0].attempts, std::optional<UInt64>(1));
     EXPECT_TRUE(parseRefTxnId(drops[0].ref_log_id).has_value()) << drops[0].ref_log_id;
 
     /// (b) completeness mandate: every emitted event is a known triple, which the documentation explains.

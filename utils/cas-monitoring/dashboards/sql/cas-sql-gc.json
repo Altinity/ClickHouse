@@ -2829,6 +2829,248 @@
     "type": "vertamedia-clickhouse-datasource",
     "uid": "${ds}"
    }
+  },
+  {
+   "type": "row",
+   "title": "GC read-ahead",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 120
+   },
+   "id": 38,
+   "description": ""
+  },
+  {
+   "type": "timeseries",
+   "title": "GC read-ahead per second",
+   "description": "Used: reads whose request was started ahead of the fold and that it took (CASGCReadAheadHits). Inline: reads the fold made itself (CASGCReadAheadMisses). Wasted: requests started ahead and never taken (CASGCReadAheadWasted). All read families are summed. At cas_gc_io_concurrency 1 every read is inline.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT $timeSeries AS t,\n       sum(ProfileEvent_CASGCReadAheadHits) / $interval AS used,\n       sum(ProfileEvent_CASGCReadAheadMisses) / $interval AS inline,\n       sum(ProfileEvent_CASGCReadAheadWasted) / $interval AS wasted\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host)\nGROUP BY t\nORDER BY t",
+     "rawQuery": "SELECT $timeSeries AS t,\n       sum(ProfileEvent_CASGCReadAheadHits) / $interval AS used,\n       sum(ProfileEvent_CASGCReadAheadMisses) / $interval AS inline,\n       sum(ProfileEvent_CASGCReadAheadWasted) / $interval AS wasted\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host)\nGROUP BY t\nORDER BY t",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "ops",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 39,
+   "gridPos": {
+    "h": 7,
+    "w": 12,
+    "x": 0,
+    "y": 121
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "GC read-ahead: used share",
+   "description": "Used over used plus inline, from 0 to 1. Low means most reads wait on the store one by one: check cas_gc_io_concurrency. No line in an interval without GC reads.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT $timeSeries AS t,\n       sum(ProfileEvent_CASGCReadAheadHits) / nullIf(sum(ProfileEvent_CASGCReadAheadHits) + sum(ProfileEvent_CASGCReadAheadMisses), 0) AS used_share\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host)\nGROUP BY t\nORDER BY t",
+     "rawQuery": "SELECT $timeSeries AS t,\n       sum(ProfileEvent_CASGCReadAheadHits) / nullIf(sum(ProfileEvent_CASGCReadAheadHits) + sum(ProfileEvent_CASGCReadAheadMisses), 0) AS used_share\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host)\nGROUP BY t\nORDER BY t",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     },
+     "max": 1
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 40,
+   "gridPos": {
+    "h": 7,
+    "w": 12,
+    "x": 12,
+    "y": 121
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "table",
+   "title": "GC read-ahead by family",
+   "description": "Per read family over the range: reads started ahead, of them used, reads made inline, wasted (ahead minus used) and the used share. The families are namespace checkpoints, ref logs, manifests and the HEADs of spared rows (spare_head). The HEADs of pending rows are not listed. Everything is inline at cas_gc_io_concurrency 1.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT family, sum(ahead) AS reads_ahead, sum(used) AS reads_ahead_used, sum(inl) AS reads_inline,\n       reads_ahead - reads_ahead_used AS wasted,\n       round(reads_ahead_used / nullIf(reads_ahead_used + reads_inline, 0), 3) AS used_share\nFROM (\n    SELECT arrayJoin([\n    ('checkpoint', phase_metrics['checkpoint_reads_ahead'], phase_metrics['checkpoint_reads_ahead_used'], phase_metrics['checkpoint_reads_inline']),\n    ('ref_log', phase_metrics['ref_log_reads_ahead'], phase_metrics['ref_log_reads_ahead_used'], phase_metrics['ref_log_reads_inline']),\n    ('manifest', phase_metrics['manifest_reads_ahead'], phase_metrics['manifest_reads_ahead_used'], phase_metrics['manifest_reads_inline']),\n    ('spare_head', phase_metrics['spare_head_reads_ahead'], phase_metrics['spare_head_reads_ahead_used'], phase_metrics['spare_head_reads_inline'])]) AS tp, tp.1 AS family, tp.2 AS ahead, tp.3 AS used, tp.4 AS inl\n    FROM clusterAllReplicas('$cluster', system.cas_gc_log)\n    WHERE $timeFilter AND event_type = 'PhaseFinish' AND disk_name IN ($disk) AND hostname IN ($host)\n)\nGROUP BY family\nORDER BY family",
+     "rawQuery": "SELECT family, sum(ahead) AS reads_ahead, sum(used) AS reads_ahead_used, sum(inl) AS reads_inline,\n       reads_ahead - reads_ahead_used AS wasted,\n       round(reads_ahead_used / nullIf(reads_ahead_used + reads_inline, 0), 3) AS used_share\nFROM (\n    SELECT arrayJoin([\n    ('checkpoint', phase_metrics['checkpoint_reads_ahead'], phase_metrics['checkpoint_reads_ahead_used'], phase_metrics['checkpoint_reads_inline']),\n    ('ref_log', phase_metrics['ref_log_reads_ahead'], phase_metrics['ref_log_reads_ahead_used'], phase_metrics['ref_log_reads_inline']),\n    ('manifest', phase_metrics['manifest_reads_ahead'], phase_metrics['manifest_reads_ahead_used'], phase_metrics['manifest_reads_inline']),\n    ('spare_head', phase_metrics['spare_head_reads_ahead'], phase_metrics['spare_head_reads_ahead_used'], phase_metrics['spare_head_reads_inline'])]) AS tp, tp.1 AS family, tp.2 AS ahead, tp.3 AS used, tp.4 AS inl\n    FROM clusterAllReplicas('$cluster', system.cas_gc_log)\n    WHERE $timeFilter AND event_type = 'PhaseFinish' AND disk_name IN ($disk) AND hostname IN ($host)\n)\nGROUP BY family\nORDER BY family",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     }
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 24,
+    "x": 0,
+    "y": 128
+   },
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm"
+   },
+   "id": 41
   }
  ]
 }

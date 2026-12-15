@@ -56,6 +56,7 @@ namespace ProfileEvents
     extern const Event CASRefBatchedMutations;
     extern const Event CASRefQueueWaitMicroseconds;
     extern const Event CASRefRecoveryRetries;
+    extern const Event CASRefSnapshotPublishBackoffs;
     extern const Event CASRefAppendWedged;
     extern const Event CASRefAppendUnwedged;
     extern const Event CASRefAppendOccupantUnreadable;
@@ -2432,7 +2433,7 @@ bool CasRefLedger::drainRefLanesForShutdown(uint64_t wait_budget_ms)
 RefTxnId CasRefLedger::appendRefOps(const RootNamespace & ns, MutationScope scope,
                              std::function<std::vector<RefOp>(const RefTableState &)> build_ops,
                              RootMutationOrigin origin, RootMutationKind kind,
-                             bool skip_stale_precommit_sweep)
+                             bool skip_stale_precommit_sweep, uint32_t * write_attempts)
 {
     if (kind == RootMutationKind::DropNamespace)
         throw Exception(ErrorCodes::CORRUPTED_DATA,
@@ -2444,7 +2445,7 @@ RefTxnId CasRefLedger::appendRefOps(const RootNamespace & ns, MutationScope scop
         append_after_runtime_capture_hook_for_test();
     return appendRefOpsOnRuntime(
         ns, rt, std::move(scope), std::move(build_ops), origin, kind, skip_stale_precommit_sweep,
-        /*terminal_removal_authorized=*/false);
+        /*terminal_removal_authorized=*/false, write_attempts);
 }
 
 
@@ -2493,7 +2494,7 @@ RefTxnId CasRefLedger::appendRefOpsOnRuntime(
     const RootNamespace & ns, const std::shared_ptr<RefTableRuntime> & rt, MutationScope scope,
     std::function<std::vector<RefOp>(const RefTableState &)> build_ops,
     RootMutationOrigin origin, RootMutationKind kind, bool skip_stale_precommit_sweep,
-    bool terminal_removal_authorized)
+    bool terminal_removal_authorized, uint32_t * write_attempts)
 {
     const auto refuse_if_removing = [&]
     {
@@ -2609,6 +2610,8 @@ RefTxnId CasRefLedger::appendRefOpsOnRuntime(
     /// One failure can complete several items, each rethrown on its own caller's thread.
     if (item->error)
         rethrowOwnCopy(item->error);
+    if (write_attempts)
+        *write_attempts = item->committed_attempts;
     return item->committed_id;
 }
 
@@ -4823,11 +4826,13 @@ bool CasRefLedger::commitRefChunk(const RootNamespace & ns, const std::shared_pt
             carve_hook_for_test(CarvePhaseForTest::PostInstallPreAck);
         ProfileEvents::increment(ProfileEvents::CASRefBatchFlushes);
         ProfileEvents::increment(ProfileEvents::CASRefBatchedMutations, chunk_survivors.size());
+        const uint32_t append_attempts = attemptsSent(*written);
         {
             std::lock_guard<std::mutex> g(ref_queue_mutex);
             for (const auto & it : chunk_survivors)
             {
                 it->committed_id = id;
+                it->committed_attempts = append_attempts;
                 it->done = true;
             }
             rt->cv.notify_all();
@@ -5039,6 +5044,7 @@ void CasRefLedger::advancePublishBackoff(RefTableRuntime & rt)
         ? config.snapshot_publish_backoff_initial_ms
         : std::min<uint64_t>(rt.publish_backoff_ms * 2, config.snapshot_publish_backoff_max_ms);
     rt.publish_backoff_until_ms = boot_ms_now_fn() + rt.publish_backoff_ms;
+    ProfileEvents::increment(ProfileEvents::CASRefSnapshotPublishBackoffs);
 }
 
 void CasRefLedger::resetPublishBackoff(RefTableRuntime & rt)
@@ -5573,6 +5579,7 @@ void CasRefLedger::dropRef(const RootNamespace & ns, const String & ref_name)
     /// exact committed binding must exist; `build_ops` reads it off the CURRENT batch-validation state,
     /// so a concurrently-co-batched publish/drop of a DIFFERENT ref sees a consistent view.
     ManifestRef dropped_ref;
+    uint32_t append_attempts = 0;
     const RefTxnId txn_id = appendRefOps(ns, MutationScope::ref(ref_name),
         [&](const RefTableState & state) -> std::vector<RefOp>
         {
@@ -5588,13 +5595,15 @@ void CasRefLedger::dropRef(const RootNamespace & ns, const String & ref_name)
             op.old_binding = RefOwnerBinding{RefOwnerKind::Committed, ref_name, dropped_ref};
             return {op};
         },
-        RootMutationOrigin::Writer, RootMutationKind::Drop);
+        RootMutationOrigin::Writer, RootMutationKind::Drop, /*skip_stale_precommit_sweep=*/false, &append_attempts);
 
     /// The ref was dropped (a removal operation GC folds as a true removal). `object_hash` is the
     /// manifest the ref named, so a part's "publish -> drop" life is reconstructable from the rows.
     EventEmitter{*this}.emitContained([&](CasEvent & e)
     {
         classifyEvent(e, CasLogEventType::RefDrop, CasEventStatus::Ok);
+        if (append_attempts)
+            e.attempts = append_attempts;
         e.namespace_ = ns.string();
         e.ref_name = ref_name;
         e.manifest_id = manifestRefDebugString(dropped_ref);

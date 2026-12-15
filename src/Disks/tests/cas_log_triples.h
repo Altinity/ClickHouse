@@ -119,6 +119,9 @@ inline const std::vector<std::tuple<CasLogEventType, CasEventStatus, CasReasonCo
         {T::PoolMemberRemove, S::Ok, R::None},
         {T::PoolMemberRemove, S::Failed, R::RetirementUnverified},
         {T::PoolMemberRemove, S::Failed, R::None},
+        {T::BlobProbe, S::Ok, R::AttemptRetried},
+        {T::BlobProbe, S::Failed, R::RequestDeadlineExceeded},
+        {T::BlobRead, S::Failed, R::ObjectAbsent},
     };
     return triples;
 }
