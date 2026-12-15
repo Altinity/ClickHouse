@@ -5663,7 +5663,13 @@ TEST(CASPool, ConcurrentNamespaceCreationsNeverRaceEachOtherOnTheCatalog)
     /// Drain whatever the pool's own bootstrap touched on the catalog key before measuring.
     (void)pool->namespaceLife(DB::Cas::RootNamespace{"warmup"});
 
+    /// The catalog reads of one creation on its own, to bound the concurrent ones by it.
+    const uint64_t single_reads_before = backend->getCount(key);
+    (void)pool->namespaceLife(DB::Cas::RootNamespace{"single"});
+    const uint64_t reads_per_creation = backend->getCount(key) - single_reads_before;
+
     const uint64_t writes_before = backend->writeCount(key);
+    const uint64_t reads_before = backend->getCount(key);
     std::vector<std::thread> threads;
     for (int i = 0; i < N; ++i)
         threads.emplace_back([&, i] { (void)pool->namespaceLife(DB::Cas::RootNamespace{"ns" + std::to_string(i)}); });
@@ -5672,6 +5678,8 @@ TEST(CASPool, ConcurrentNamespaceCreationsNeverRaceEachOtherOnTheCatalog)
 
     EXPECT_EQ(backend->writeCount(key) - writes_before, 2u * N)
         << "two catalog steps per creation, each one write: no write was refused";
+    EXPECT_LE(backend->getCount(key) - reads_before, N * reads_per_creation + 1)
+        << "a creation that holds the lane starts from the cache and does not read the catalog again per hold";
 
     /// Another server writes the catalog between two of this pool's mutations: one write is refused and
     /// retried.
@@ -5682,8 +5690,10 @@ TEST(CASPool, ConcurrentNamespaceCreationsNeverRaceEachOtherOnTheCatalog)
             DB::Cas::CatalogEntry{.ns = DB::Cas::RootNamespace{"zz"}, .state = DB::Cas::NsState::Live, .incarnation = UInt128{99}});
     }
     const uint64_t writes_mid = backend->writeCount(key);
+    const uint64_t reads_mid = backend->getCount(key);
     (void)pool->namespaceLife(DB::Cas::RootNamespace{"after"});
     EXPECT_EQ(backend->writeCount(key) - writes_mid, 3u) << "one refused, two landed";
+    EXPECT_LE(backend->getCount(key) - reads_mid, reads_per_creation + 1) << "the refusal costs one more read, not a read per step";
 }
 
 namespace
