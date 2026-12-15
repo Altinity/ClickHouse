@@ -975,6 +975,7 @@ RunRef foldDeltasIntoGeneration(CasOperation & op, const Layout & layout, const 
             const uint64_t edge_change = is_added ? cur_edges - prior_edges : prior_edges - cur_edges;
             uint64_t & reference_bytes = is_added ? rmr.reference_bytes_added : rmr.reference_bytes_removed;
             uint64_t & distinct_bytes = is_added ? rmr.distinct_bytes_added : rmr.distinct_bytes_removed;
+            /// Every edge change consumes a delta or a retirement, and each offers a size; a missing one never reads as 0.
             if (!cur_size)
                 rmr.doubt = true;
             else

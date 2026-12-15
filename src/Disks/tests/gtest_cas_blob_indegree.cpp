@@ -2769,6 +2769,38 @@ TEST(CASBlobInDegree, DuplicateAddAndUnmatchedRemoveChangeNoBytes)
     EXPECT_FALSE(rmr.doubt);
 }
 
+TEST(CASBlobInDegree, UntouchedAndAddedThenRemovedBlobsChangeNoBytes)
+{
+    /// Blob 2 keeps its edge untouched; blob 1 is added and removed in one merge.
+    const RetiredMergeResult rmr = foldTwoGenerations(
+        {BlobDelta{.ref = bh(2), .source_id = s(1), .size = 700}},
+        {BlobDelta{.ref = bh(1), .source_id = s(1), .size = 700},
+         BlobDelta{.ref = bh(1), .source_id = s(1), .remove = true, .size = 700}});
+    EXPECT_EQ(rmr.reference_bytes_added, 0u);
+    EXPECT_EQ(rmr.reference_bytes_removed, 0u);
+    EXPECT_EQ(rmr.distinct_bytes_added, 0u);
+    EXPECT_EQ(rmr.distinct_bytes_removed, 0u);
+    EXPECT_FALSE(rmr.doubt);
+}
+
+TEST(CASBlobInDegree, ReferenceBytesMultiplyOverflowSetsDoubt)
+{
+    const RetiredMergeResult rmr = foldTwoGenerations(
+        {},
+        {BlobDelta{.ref = bh(1), .source_id = s(1), .size = UINT64_MAX}, BlobDelta{.ref = bh(1), .source_id = s(2), .size = UINT64_MAX}});
+    EXPECT_TRUE(rmr.doubt);
+    EXPECT_EQ(rmr.blob_references, 2u);
+}
+
+TEST(CASBlobInDegree, ReferenceBytesSumOverflowSetsDoubt)
+{
+    /// Blob 2 gains a second edge (distinct bytes unchanged); blob 1 is new. Only the reference sum can overflow.
+    const RetiredMergeResult rmr = foldTwoGenerations(
+        {BlobDelta{.ref = bh(2), .source_id = s(1), .size = 1}},
+        {BlobDelta{.ref = bh(2), .source_id = s(2), .size = 1}, BlobDelta{.ref = bh(1), .source_id = s(1), .size = UINT64_MAX}});
+    EXPECT_TRUE(rmr.doubt);
+}
+
 TEST(CASBlobInDegree, MatchedRetirementSubtractsBytesAndCounts)
 {
     const RetiredMergeResult rmr = foldTwoGenerations(

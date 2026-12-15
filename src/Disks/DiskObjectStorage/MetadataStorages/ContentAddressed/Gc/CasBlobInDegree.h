@@ -277,7 +277,7 @@ struct BlobDelta
     bool remove = false;
     /// Round-local index of the ref transaction that emitted this delta, into `Cas::TxnApplyLedger`.
     /// NEVER persisted and never part of any comparator: it exists only so the reducer can prove it
-    /// consumed at least one delta from every transaction the round declared covered (probe B2).
+    /// consumed at least one delta from every transaction the round declared covered.
     ///
     /// New fields go LAST: tests brace-initialise a `BlobDelta` positionally as `{ref, source_id, remove}`, and a
     /// field inserted ahead of `remove` silently turns every removal delta into an activation.
@@ -393,7 +393,7 @@ struct RetiredMergeResult
     uint64_t reference_bytes_removed = 0;   /// per blob with fewer edges than before: edges lost * size
     uint64_t distinct_bytes_added = 0;      /// size of each blob that went from no edge to some
     uint64_t distinct_bytes_removed = 0;    /// size of each blob that went from some edges to none
-    /// A size was missing, two sizes of one blob differed, or a sum overflowed: the four byte figures are not to be trusted.
+    /// Two sizes of one blob differed, or a sum overflowed: the four byte figures are not to be trusted.
     bool doubt = false;
     uint64_t retirements_matched = 0;       /// source retirements that found their edge present
     /// The prior run's totals over the blobs this merge touched or passed: `blobs_referenced` and `blob_references`

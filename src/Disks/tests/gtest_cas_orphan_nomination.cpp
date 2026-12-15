@@ -27,7 +27,6 @@ namespace
 /// Blob sizes of the candidate manifest's entries are `kBlobSizeBase + entry index`.
 constexpr uint64_t kBlobSizeBase = 4000;
 
-
 constexpr uint64_t kCandidateEpoch = 1;
 constexpr uint64_t kCandidateBuild = 5;
 const UInt128 kGcId = hexToU128("000000000000000000000000000000d8");
@@ -242,9 +241,6 @@ TEST(CASOrphanNomination, RetiresExactManifestSourcesBeforeDelete)
         << "the orphan source retirements are exact removes against a present edge, never an unmatched one";
 }
 
-/// A page reads the body of a candidate only. Five live manifests share the namespace with the one
-/// orphan candidate; they are active under the floor, are retained from their keys alone, and cost no
-/// GET. The candidate costs exactly one.
 TEST(CASOrphanNomination, RetirementCarriesTheBlobSizeOfItsEntry)
 {
     ReadyFixture f = makeReadyFixture();
@@ -258,6 +254,9 @@ TEST(CASOrphanNomination, RetirementCarriesTheBlobSizeOfItsEntry)
         EXPECT_EQ(retirements[i].size, kBlobSizeBase + i) << i;
 }
 
+/// A page reads the body of a candidate only. Five live manifests share the namespace with the one
+/// orphan candidate; they are active under the floor, are retained from their keys alone, and cost no
+/// GET. The candidate costs exactly one.
 TEST(CASOrphanNomination, OnlyCandidatesCostABodyRead)
 {
     ReadyFixture f = makeReadyFixture();
