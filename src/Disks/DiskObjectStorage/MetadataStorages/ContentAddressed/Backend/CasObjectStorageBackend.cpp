@@ -261,6 +261,34 @@ std::optional<Backend::RawMeta> ObjectStorageBackend::nativeHead(const String & 
     return RawMeta{metadata->size_bytes, normalizeTokenValue(metadata->etag)};
 }
 
+#if USE_AWS_S3
+/// The classification behind `detail::finalizeConditionalWrite`, which also reports whether the loss was
+/// signalled by `NoSuchKey` alone, so the profile events can tell it from a `PreconditionFailed`.
+static detail::ConditionalWriteOutcome finalizeConditionalWriteClassified(WriteBuffer & buf, bool & lost_to_missing_key)
+{
+    lost_to_missing_key = false;
+    try
+    {
+        buf.finalize();
+    }
+    catch (const S3Exception & e)
+    {
+        /// A stopped query's stored cause can be a `412` and says nothing about the write; any other `412` is the store's.
+        if (isQueryStoredCause(std::current_exception()))
+            throw;
+        const auto precondition_failed = e.isPreconditionFailed();
+        const auto missing_key = e.getExceptionName() == "NoSuchKey" || e.getS3ErrorCode() == Aws::S3::S3Errors::NO_SUCH_KEY;
+        if (precondition_failed || missing_key)
+        {
+            lost_to_missing_key = !precondition_failed;
+            return detail::ConditionalWriteOutcome::PreconditionLost;
+        }
+        throw;
+    }
+    return detail::ConditionalWriteOutcome::Applied;
+}
+#endif
+
 /// Finalize a conditional write (the condition rode on the buffer's WriteSettings) and map a
 /// precondition loss to an OUTCOME — anything else propagates.
 ///
@@ -281,32 +309,19 @@ std::optional<Backend::RawMeta> ObjectStorageBackend::nativeHead(const String & 
 #if USE_AWS_S3
 detail::ConditionalWriteOutcome detail::finalizeConditionalWrite(WriteBuffer & buf)
 {
-    try
-    {
-        buf.finalize();
-    }
-    catch (const S3Exception & e)
-    {
-        /// A stopped query's stored cause can be a `412` and says nothing about the write; any other `412` is the store's.
-        if (isQueryStoredCause(std::current_exception()))
-            throw;
-        if (e.isPreconditionFailed()
-            || e.getExceptionName() == "NoSuchKey"
-            || e.getS3ErrorCode() == Aws::S3::S3Errors::NO_SUCH_KEY)
-            return ConditionalWriteOutcome::PreconditionLost;
-        throw;
-    }
-    return ConditionalWriteOutcome::Applied;
+    auto lost_to_missing_key = false;
+    return finalizeConditionalWriteClassified(buf, lost_to_missing_key);
 }
 #endif
 
 /// Build-dispatching shim for the write paths below: without the AWS SDK there is no S3Exception
 /// to classify, so the errors of finalize simply propagate.
-static detail::ConditionalWriteOutcome finalizeConditionalWrite(WriteBuffer & buf)
+static detail::ConditionalWriteOutcome finalizeConditionalWriteWithCause(WriteBuffer & buf, bool & lost_to_missing_key)
 {
 #if USE_AWS_S3
-    return detail::finalizeConditionalWrite(buf);
+    return finalizeConditionalWriteClassified(buf, lost_to_missing_key);
 #else
+    lost_to_missing_key = false;
     buf.finalize();
     return detail::ConditionalWriteOutcome::Applied;
 #endif
@@ -315,15 +330,20 @@ static detail::ConditionalWriteOutcome finalizeConditionalWrite(WriteBuffer & bu
 /// Instrument the same single `finalize` call used by both Native write paths without changing their
 /// Applied/PreconditionLost-or-rethrow contract. A classified precondition loss is `Rejected`, not
 /// `Committed` or a definite exception, because the response does not prove who created or replaced
-/// the object -- the caller's own retry loop resolves it with exact-key state.
-static detail::ConditionalWriteOutcome finalizeConditionalWriteInstrumented(WriteBuffer & buf)
+/// the object -- the caller's own retry loop resolves it with exact-key state. A `NoSuchKey` on a create
+/// (`If-None-Match`) is no lost race, since there is no key to be missing: it is a backend error that
+/// the caller still treats as a lost precondition, so it stays `Unresolved`.
+static detail::ConditionalWriteOutcome finalizeConditionalWriteInstrumented(WriteBuffer & buf, bool creates_object)
 {
     recordConditionalWriteAttemptStarted();
     try
     {
-        const detail::ConditionalWriteOutcome outcome = finalizeConditionalWrite(buf);
-        recordConditionalWriteOutcome(
-            outcome == detail::ConditionalWriteOutcome::Applied ? classifyConditionalWriteResult() : CasWriteOutcome::Rejected);
+        auto lost_to_missing_key = false;
+        const auto outcome = finalizeConditionalWriteWithCause(buf, lost_to_missing_key);
+        if (outcome == detail::ConditionalWriteOutcome::Applied)
+            recordConditionalWriteOutcome(classifyConditionalWriteResult());
+        else
+            recordConditionalWriteOutcome(lost_to_missing_key && creates_object ? CasWriteOutcome::Unresolved : CasWriteOutcome::Rejected);
         return outcome;
     }
     catch (const std::exception & e)
@@ -355,7 +375,7 @@ std::expected<String, Backend::RawConflict> ObjectStorageBackend::nativeConditio
     if (!ws.object_storage_write_if_match.empty())
         absent_key_is_a_lost_precondition.emplace();
 
-    if (finalizeConditionalWriteInstrumented(*buf) == detail::ConditionalWriteOutcome::PreconditionLost)
+    if (finalizeConditionalWriteInstrumented(*buf, !ws.object_storage_write_if_none_match.empty()) == detail::ConditionalWriteOutcome::PreconditionLost)
         return std::unexpected(RawConflict{});
 
     /// The response's own value for what it just wrote, normalized and otherwise untouched. An S3

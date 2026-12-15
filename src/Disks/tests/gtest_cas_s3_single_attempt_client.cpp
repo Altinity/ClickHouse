@@ -1043,4 +1043,32 @@ TEST(CASBackend, LostPreconditionIsCountedAsRejectedNotUnresolved)
     EXPECT_EQ(counters[ProfileEvents::CASConditionalWriteUnresolved].load() - unresolved_before, 0u);
 }
 
+/// MinIO can answer a create with `NoSuchKey`: there is no key to be missing under `If-None-Match`, so that
+/// is a backend error, not a lost race. The engine still settles it as a conflict, but it stays unresolved.
+TEST(CASBackend, CreatePathNoSuchKeyStaysUnresolved)
+{
+    (void)contextForTest();
+    CountingS3::ObjectStore store([](const CountingS3::Request & request, Poco::Net::HTTPServerResponse & response)
+    {
+        if (request.verb != CountingS3::Verb::PutObject)
+            return false;
+        CountingS3::sendError(response, Poco::Net::HTTPResponse::HTTP_NOT_FOUND, "NoSuchKey");
+        return true;
+    });
+    store.put("/test-bucket/key", "another writer's bytes");
+    CountingS3::CountingS3Server server(store.responder());
+    auto backend = conditionalBackendForTest(S3ObjectCreationTestStorage::makeRetryingStorage(server.getUrl()));
+    DB::Cas::CasRequests requests(DB::Cas::BackendPtr(backend), DB::Cas::Fence::open());
+    const auto & counters = ProfileEvents::global_counters;
+    const auto rejected_before = counters[ProfileEvents::CASConditionalWriteRejected].load();
+    const auto unresolved_before = counters[ProfileEvents::CASConditionalWriteUnresolved].load();
+
+    auto op = requests.admit();
+    const auto result = op.create("key", std::string(100, 'c'), DB::Cas::Retry::once());
+
+    EXPECT_TRUE(std::holds_alternative<DB::Cas::Conflict>(result)) << "variant " << result.index();
+    EXPECT_EQ(counters[ProfileEvents::CASConditionalWriteRejected].load() - rejected_before, 0u);
+    EXPECT_EQ(counters[ProfileEvents::CASConditionalWriteUnresolved].load() - unresolved_before, 1u);
+}
+
 #endif
