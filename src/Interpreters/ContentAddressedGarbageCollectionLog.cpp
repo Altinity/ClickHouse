@@ -209,6 +209,8 @@ CasSystemLogQueue<ContentAddressedGarbageCollectionLogElement> & ContentAddresse
     /// Never destroyed: a pool thread can still deliver a row while statics are destroyed at exit.
     alignas(CasSystemLogQueue<ContentAddressedGarbageCollectionLogElement>) static std::byte storage[sizeof(CasSystemLogQueue<ContentAddressedGarbageCollectionLogElement>)];
     static auto * const instance = new (storage) CasSystemLogQueue<ContentAddressedGarbageCollectionLogElement>("cas_gc_log", ProfileEvents::CASGCLogEarlyLimitReached);
+    /// A queue no log took must not outlive statics: its logger would keep the server log channel open forever.
+    static const CasSystemLogQueue<ContentAddressedGarbageCollectionLogElement>::ReleaseAtExit release_at_exit(*instance);
     return *instance;
 }
 
