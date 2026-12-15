@@ -1004,6 +1004,8 @@ Backend::RawRemoval ObjectStorageBackend::removeUnder(
     {
         /// `NOT_IMPLEMENTED` from a storage that does not enforce conditional removal propagates —
         /// fail-closed by construction.
+        /// A key that is already gone answers 404, which maps to `RawRemoval::Gone`: an ordinary answer, not a request error.
+        Expect404ResponseScope absent_key_is_already_removed(Expect404ResponseScope::ErrorCounters::Skip);
         return toRawRemoval(object_storage->removeObjectIfTokenMatches(StoredObject(key), expected_value, request));
     }
 
@@ -1081,6 +1083,12 @@ void ObjectStorageBackend::removeManyWriteOnce(const std::vector<WriteOnceKey> &
 std::vector<Backend::RawBatchRemoveResult> ObjectStorageBackend::removeManyIfTokensMatch(
     const std::vector<RawConditionalRemove> & removals, TransportAccess & access)
 {
+    return removeManyIfTokensMatchUnder(removals, controlRequest(access.attemptNo()));
+}
+
+std::vector<Backend::RawBatchRemoveResult> ObjectStorageBackend::removeManyIfTokensMatchUnder(
+    const std::vector<RawConditionalRemove> & removals, const ObjectStorageControlRequest & request)
+{
     if (removals.empty())
         return {};
     if (mode != Mode::Native)
@@ -1088,7 +1096,7 @@ std::vector<Backend::RawBatchRemoveResult> ObjectStorageBackend::removeManyIfTok
         std::vector<RawBatchRemoveResult> results;
         results.reserve(removals.size());
         for (const RawConditionalRemove & removal : removals)
-            results.push_back(removeUnder(removal.key, removal.expected_token, controlRequest(access.attemptNo())));
+            results.push_back(removeUnder(removal.key, removal.expected_token, request));
         return results;
     }
 
@@ -1112,9 +1120,11 @@ std::vector<Backend::RawBatchRemoveResult> ObjectStorageBackend::removeManyIfTok
             results.push_back(result.transform(toRawRemoval));
         return std::move(results);
     };
+    /// Covers the one-key requests a storage sends for this batch: an absent key answers 404 there.
+    Expect404ResponseScope absent_key_is_already_removed(Expect404ResponseScope::ErrorCounters::Skip);
     try
     {
-        return to_raw(object_storage->removeObjectsIfTokensMatch(std::move(objects), controlRequest(access.attemptNo())));
+        return to_raw(object_storage->removeObjectsIfTokensMatch(std::move(objects), request));
     }
     catch (const ConditionalBatchDeleteMarker & marker)
     {

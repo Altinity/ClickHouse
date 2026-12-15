@@ -1330,6 +1330,39 @@ public:
     std::vector<bool> expected_404_at_finalize;
 };
 
+/// Answers every conditional removal with `NotFound` and records whether the request was sent under a
+/// 404-skipping scope.
+class Skip404RecordingRemoveStorage final : public DB::LocalObjectStorage
+{
+public:
+    using DB::LocalObjectStorage::LocalObjectStorage;
+    using DB::LocalObjectStorage::removeObjectIfTokenMatches;
+
+    DB::ConditionalRemoveResult removeObjectIfTokenMatches(
+        const DB::StoredObject &, const std::string &, const DB::ObjectStorageControlRequest &) override
+    {
+        single_removals_skip_404.push_back(skipsAbsentKeyAnswer());
+        return DB::ConditionalRemoveResult{.outcome = DB::ConditionalRemoveOutcome::NotFound};
+    }
+
+    std::vector<DB::ConditionalBatchRemoveResult> removeObjectsIfTokensMatch(
+        std::vector<DB::ConditionalRemoveObject> && objects, const DB::ObjectStorageControlRequest &) override
+    {
+        batch_removals_skip_404.push_back(skipsAbsentKeyAnswer());
+        return std::vector<DB::ConditionalBatchRemoveResult>(
+            objects.size(), DB::ConditionalRemoveResult{.outcome = DB::ConditionalRemoveOutcome::NotFound});
+    }
+
+    std::vector<bool> single_removals_skip_404;
+    std::vector<bool> batch_removals_skip_404;
+
+private:
+    static bool skipsAbsentKeyAnswer()
+    {
+        return DB::Expect404ResponseScope::is404Expected() && DB::Expect404ResponseScope::is404SkippedInErrorCounters();
+    }
+};
+
 }
 
 /// An `If-Match` write of a key that a concurrent delete removed answers 404, and
@@ -1356,6 +1389,42 @@ TEST(CASObjectStorageBackend, IfMatchWriteDeclaresAnAbsentKeyExpected)
     ASSERT_EQ(storage->expected_404_at_finalize.size(), 2u);
     EXPECT_TRUE(storage->expected_404_at_finalize[0]);
     EXPECT_FALSE(storage->expected_404_at_finalize[1]);
+    EXPECT_FALSE(DB::Expect404ResponseScope::is404Expected());
+}
+
+/// A conditional delete of a key that is already gone answers 404, which the backend maps to `Gone`. The
+/// request is sent under a scope that skips the error counters, so the answer is not counted as a request error.
+TEST(CASObjectStorageBackend, ConditionalRemoveDeclaresAnAbsentKeyExpected)
+{
+    const auto root_owner = tests::makeLocalObjectStorageForTest();
+    DB::LocalObjectStorageSettings settings("test", root_owner->getCommonKeyPrefix(), /*read_only_=*/false);
+    auto storage = std::make_shared<Skip404RecordingRemoveStorage>(std::move(settings));
+    auto backend = std::make_shared<ObjectStorageBackend>(storage, ObjectStorageBackend::Mode::Native);
+
+    EXPECT_EQ(backend->removeForTest("k/marker", "\"etag\""), Backend::RawRemoval::Gone);
+
+    ASSERT_EQ(storage->single_removals_skip_404.size(), 1u);
+    EXPECT_TRUE(storage->single_removals_skip_404[0]);
+    EXPECT_FALSE(DB::Expect404ResponseScope::is404Expected());
+}
+
+TEST(CASObjectStorageBackend, ConditionalBatchRemoveDeclaresAnAbsentKeyExpected)
+{
+    const auto root_owner = tests::makeLocalObjectStorageForTest();
+    DB::LocalObjectStorageSettings settings("test", root_owner->getCommonKeyPrefix(), /*read_only_=*/false);
+    auto storage = std::make_shared<Skip404RecordingRemoveStorage>(std::move(settings));
+    auto backend = std::make_shared<ObjectStorageBackend>(storage, ObjectStorageBackend::Mode::Native);
+
+    const auto results = backend->removeManyIfTokensMatchForTest({{"k/first", "\"etag-1\""}, {"k/second", "\"etag-2\""}});
+
+    ASSERT_EQ(results.size(), 2u);
+    for (const auto & result : results)
+    {
+        ASSERT_TRUE(result.has_value());
+        EXPECT_EQ(*result, Backend::RawRemoval::Gone);
+    }
+    ASSERT_EQ(storage->batch_removals_skip_404.size(), 1u);
+    EXPECT_TRUE(storage->batch_removals_skip_404[0]);
     EXPECT_FALSE(DB::Expect404ResponseScope::is404Expected());
 }
 
