@@ -12,7 +12,8 @@ doc_type: 'guide'
 This page walks through moving `MergeTree` data onto a content-addressed (`CAS`) disk from an
 existing disk, and the reverse. `metadata_type = cas` is opt-in per disk (see the
 [overview](/antalya/cas)), so this is an additive change to a running deployment: the existing
-disk and its data are untouched until a partition is explicitly moved.
+disk and its data are untouched until a partition is moved: by `MOVE PARTITION`, by a move TTL, or
+by the free-space rule below.
 
 ## Add a CAS disk alongside an existing one {#add-disk}
 
@@ -59,11 +60,17 @@ under [recommended keep-alive settings](/antalya/cas/configuration#recommended-k
                         <disk>cas_cache</disk>
                     </cas_volume>
                 </volumes>
+                <move_factor>0</move_factor>
             </tiered>
         </policies>
     </storage_configuration>
 </clickhouse>
 ```
+
+A policy with more than one volume defaults to `move_factor` 0.1: when the free space of a disk in a
+non-last volume falls below 10 %, `MergeTree` moves parts to the next volume in the background. The
+example sets `<move_factor>0</move_factor>` to keep the trial under your control. Check the table's
+move TTLs before you widen its policy.
 
 See [configuration](/antalya/cas/configuration) for the full disk-level settings surface and
 [bucket requirements](/antalya/cas/bucket-requirements) for what the target bucket needs to
@@ -85,7 +92,7 @@ SETTINGS storage_policy = 'tiered';
 
 INSERT INTO events VALUES ('2026-08-04', 1, 'hello'), ('2026-08-04', 2, 'world');
 
-SELECT name, partition, disk_name FROM system.parts WHERE table = 'events' AND active;
+SELECT name, partition, disk_name FROM system.parts WHERE database = currentDatabase() AND table = 'events' AND active;
 ```
 
 ```text
@@ -101,13 +108,12 @@ each part's files as content-addressed blobs, writes a part manifest, and publis
 write path an `INSERT` directly onto `CAS` takes (see
 [what just happened](/antalya/cas/quick-start#what-happened) in the quick start). `TO DISK` names the
 disk actually listed in the policy's volume — with a cache layered in front, that is the **cache**
-disk's name (`cas_cache`), not the raw `CAS` disk's name (`cas`) underneath it; naming the raw disk
-is refused, because it is not a member of the table's storage policy:
+disk's name (`cas_cache`). The raw `CAS` disk's name (`cas`) resolves to the same cache disk:
 
 ```sql
 ALTER TABLE events MOVE PARTITION '2026-08-04' TO DISK 'cas_cache';
 
-SELECT name, partition, disk_name FROM system.parts WHERE table = 'events' AND active;
+SELECT name, partition, disk_name FROM system.parts WHERE database = currentDatabase() AND table = 'events' AND active;
 ```
 
 ```text
@@ -140,7 +146,7 @@ partition to its previous location, with the data intact throughout:
 ```sql
 ALTER TABLE events MOVE PARTITION '2026-08-04' TO DISK 'local_disk';
 
-SELECT name, partition, disk_name FROM system.parts WHERE table = 'events' AND active;
+SELECT name, partition, disk_name FROM system.parts WHERE database = currentDatabase() AND table = 'events' AND active;
 ```
 
 ```text
@@ -155,14 +161,9 @@ Moving a partition off `CAS` does not itself delete the blobs it stops referenci
 old ref makes them eligible for reclamation by the next
 [GC round](/antalya/cas/architecture/garbage-collection), the same as dropping a part.
 
-This exact three-disk, cache-over-`CAS` configuration and the forward/rollback `ALTER TABLE ... MOVE
-PARTITION` sequence above were run against a live server before publication, using the `local`
-object-storage backend for the `cas` disk: `CREATE TABLE`, `INSERT`, both `MOVE PARTITION`
-directions, the `system.parts` checks, the `system.filesystem_cache` check, and the `SELECT` all
-completed with zero errors and the shown output. A prior attempt to move onto `TO DISK 'cas'`
-directly (the raw disk, not the cache) was refused with `All parts of partition '20260804' are
-already on disk 'cas_cache'. (UNKNOWN_DISK)` — a real error message from the run, kept here because
-it is exactly what an operator sees after guessing the wrong disk name.
+`UNKNOWN_DISK` with `All parts of partition '<id>' are already on disk '<disk>'` means no part of the
+partition is left to move to that disk. Check `disk_name` in `system.parts`. `TO DISK 'cas'` gives
+the same message once the partition is on `cas_cache`.
 
 ## Upgrading a pool to the 40 s lease default {#upgrade-lease-default}
 
@@ -320,8 +321,9 @@ each of the writes below.
 | M6, `gc/state` at generation 4 | A GC of an older build is refused: an older server still mounts and writes, and nothing is reclaimed |
 | M8, `_pool_meta` at generation 4 | An older build is refused at every open |
 
-None of these can be undone. A server whose slot or GC lease moves between M6 and the recheck after M8 is named with
-the words `the pool is already migrated and the tool cannot undo it`: stop it at once if it runs an older build.
+None of these can be undone. A server whose slot or GC lease moves between M6 and the recheck at M7 stops the run:
+stop it and run the tool again. A move between M7 and the recheck after M8 is named with the words
+`the pool is already migrated and the tool cannot undo it`: stop that server at once if it runs an older build.
 
 ### A member seen after the floor {#migrate-generation-4-late-member}
 
@@ -342,8 +344,8 @@ tool takes the grace interval, plus one mount lease for a slot that did not say 
 
 | Step | Requests |
 |---|---|
-| M4 | one `GET` per marker, and one `LIST` per 1000 keys under `blobs/`; without `--trust-clean-markers` also one `HEAD` and one `PUT` per body no marker or row condemns, and one `HEAD` per marker whose body is absent |
-| M5 | one `HEAD` and one `PUT` per condemned body |
+| M4 | one `GET` per marker, and one `LIST` per 999 keys under `blobs/`; without `--trust-clean-markers` also one `HEAD` per body no marker or row condemns, plus one `PUT` when that `HEAD` returns a token the tool can name, and one `HEAD` per marker whose body is absent |
+| M5 | one `HEAD` and one `PUT` per condemned body, plus one `PUT` per pending row whose own token differs from the body's current token |
 | M9, after the line | one `HEAD` and one `DELETE` per marker |
 
 With `B` bodies, `K` markers, a request latency `L` and `--concurrency C`, the requests of the downtime take about
@@ -410,20 +412,24 @@ of a pool (see [protocol version and retired settings](/antalya/cas/configuratio
 | `reading the legacy marker ... at M4` | A marker needs a newer reader, or its read failed | Only fences (M2) and the intents of earlier pages were written; find out which build wrote the marker before you go on |
 | `gc/state changed under the migration ... times` | `gc/state` kept changing: a GC of an older build still runs | Stop it, run the tool again |
 | `M3: gc/state is absent, but GC has run on this pool: ...` | `gc/state` was lost while GC's runs, fold seals, heartbeat or janitor cursor remain. A state created now would name none of GC's runs and holds | See below |
-| `M3: gc/state names no fold seal and GC owner ... holds its lease, but ... exists: ...` | `gc/state` is at generation 0 and holds a GC lease while runs or fold seals remain under `gc/gen/`: an interrupted `cas-gc-rebuild`, or a GC round stopped before its commit | Restore a consistent backup; see below |
+| `M3: gc/state names no fold seal and GC owner ... holds its lease, but ... exists: ...` | `gc/state` is at generation 0 and holds a GC lease while runs or fold seals remain under `gc/gen/`: an interrupted `cas-gc-rebuild`, or a GC round stopped before its commit | Restore a copy of the pool; see below |
 | `M3: gc/state names <n> GC shard(s), but _pool_meta names <m>; ...` | `gc/state` and `_pool_meta` disagree on the GC shard count; GC of this build refuses such a state | The floor was not raised to 4. Find out which configuration wrote `gc/state` before you go on |
 | `... M3: GC of this build refuses the fold seal ...` | The fold seal `gc/state` adopts fails the checks GC of this build applies, for example a missing shard summary | The floor was not raised to 4: servers of the older build can still open the pool. The tool cannot migrate the pool while `gc/state` adopts that seal |
-| `... M3: GC of this build refuses a source-edge run ...` | A run the adopted fold seal names fails the checks GC of this build applies to inherited rows: a row of a blob that belongs to another GC shard, rows out of `(blob, source)` order, a condemned row stamped after the round of `gc/state`, a broken row rule, a checksum that differs from the seal, or condemned rows that differ from the seal's summary of their shard. The message names the run | The floor was not raised to 4: servers of the older build can still use the pool. This build has no repair for the run: to migrate the pool, restore it from a backup |
+| `... M3: GC of this build refuses a source-edge run ...` | A run the adopted fold seal names fails the checks GC of this build applies to inherited rows: a row of a blob that belongs to another GC shard, rows out of `(blob, source)` order, a condemned row stamped after the round of `gc/state`, a broken row rule, a checksum that differs from the seal, or condemned rows that differ from the seal's summary of their shard. The message names the run | The floor was not raised to 4: servers of the older build can still use the pool. This build has no repair for the run: to migrate the pool, restore a copy of the pool; see below |
 | `M3: gc/state names no fold seal, but ... exists: ...` | `gc/state` is at generation 0 while runs or fold seals remain under `gc/gen/`: an interrupted `cas-gc-rebuild`, or a GC round stopped before its commit. The state names none of them | See below |
 
 To recover from an `M3` refusal whose `gc/state` is absent or holds no lease, run the build that last ran GC on the pool:
 `clickhouse-disks --config-file READ_ONLY_CONFIG_FILE --disk DISK_NAME --query 'cas-gc-rebuild'`. The configuration must
 open the disk read-only (`<readonly>true</readonly>`), because `cas-gc-rebuild` refuses a writable disk. Then run the
 tool again without `--trust-clean-markers`. On local object storage the rebuild cannot complete, because a read-only
-local store refuses its writes: restore the pool from a consistent backup taken while its `gc/state` was intact.
+local store refuses its writes: restore a copy of the pool.
 
-When the `gc/state` at generation 0 holds a lease, restore a consistent backup on any store. The older `cas-gc-rebuild`
+When the `gc/state` at generation 0 holds a lease, restore a copy of the pool on any store. The older `cas-gc-rebuild`
 refuses that state with `another GC leader holds the lease`: it takes a fresh identity each run and does not steal.
+
+A copy of the pool comes from your own bucket tooling (object versioning, replication or a prefix copy), made while
+`gc/state` was intact. It must hold `_pool_meta`, everything under `gc/` and the blobs, from one point in time. A SQL
+`BACKUP` holds table files only and cannot restore these objects.
 
 Until `gc/state` is recovered, keep the pool offline or serve it read-only. A writable older server with GC enabled
 starts folding at generation zero without the lost holds.
@@ -441,8 +447,10 @@ These cases can leave a committed ref with no body. `cas-fsck` reports such a re
 - **An older reference.** A ref that an older server committed while a delete of its body was outstanding stays
   exposed, and so does a copy of that ref made later without a read of the body. Intents protect reuse of a body,
   not refs that already name it.
-- **A server started during the run.** The tool sees a slot that appears before its last check. A server that reads
-  `_pool_meta` before M8 and claims its slot after M7 is not seen.
+- **A server started during the run.** A server that reads `_pool_meta` before M8 and claims its slot after M7 is
+  reported by the recheck after M8, once the floor is raised. A claim after that recheck is reported only by the check
+  after M9, which `--keep-markers` skips. Keep older builds stopped until the tool prints the
+  `M8: the pool is migrated` line.
 
 ## `system.cas_gc_log` columns {#cas-gc-log-columns}
 
@@ -512,7 +520,7 @@ are three tables:
 
 | 26.8 `system.cas_mounts` | Now |
 |---|---|
-| `disk` | `disk_name` in every table. A cache disk over a CAS disk no longer gets rows of its own: rows name the CAS disk |
+| `disk` | `disk_name` in every table. A cache disk over a CAS disk has no rows of its own: rows name the CAS disk |
 | `server_root_id`, `hostname` | `system.cas_pool_members`, as `LowCardinality(String)` |
 | `server_uuid`, `process_id`, `writer_epoch` | Unchanged, in `system.cas_pool_members` |
 | `renewal_sequence` | `lease_renewal_number` |
@@ -560,7 +568,7 @@ Asynchronous metrics:
 | `round` | `gc_round_number`. `gc_round_attempt_id` joins the row to `system.cas_gc_log` |
 | `generation`, `at_version` | Removed |
 | `detail` | Removed. Its facts are typed columns, such as `server_root_id`, `writer_epoch`, `payload_bytes`, `stored_bytes`, `attempts` and `files.*` |
-| `namespace` | Unchanged name, now `LowCardinality(String)` |
+| `namespace` | Same name, type `LowCardinality(String)` |
 
 `hostname`, `event_date`, `event_time`, `event_time_microseconds`, `disk_name`, `ref_name`, `thread_id` and `query_id`
 keep their names. The other columns are new.
@@ -577,7 +585,7 @@ only to it. The data is gone for good; the `server_root_id` can rejoin later as 
 ([rejoin](#rejoin)).
 
 `SYSTEM CAS DROP POOL MEMBER` claims the victim's mount slot as an administrative writer (refusing
-immediately if the member is still alive), tombstones its owner, drops every table namespace the member
+immediately if the slot is held), tombstones its owner, drops every table namespace the member
 owned, drains its debris and marks the retirement verified; the steps are in
 [mount, unmount, crash](/antalya/cas/architecture/mounts-and-leases#mount-lifecycle). The member's control
 objects (`owner`, `epoch`, `mount`) are kept: the epoch counter keeps epochs from being reused when the
@@ -587,8 +595,24 @@ blobs eligible for an ordinary GC round to reclaim later.
 
 The statement leaves its trace in [`system.cas_log`](/operations/system-tables/cas_log) on the server that ran it: a `PoolMemberRemoveStart` row, one `NamespaceRemove` row per namespace and a `PoolMemberRemove` row with the outcome, all under the removed member's `server_root_id`.
 
+**Preconditions.** Check all of these before you run the command:
+
+- **The member is dead.** The command deletes namespace and drain state that cannot be recovered, and a
+  server that comes back under that id after the run starts empty.
+- **No other member's id starts with this id followed by `/`.** The command selects the member's data by
+  the key prefix `<server_root_id>/`, so removing `a` also deletes the tables, staging and mountpoint
+  objects of a member `a/b`. Pools written by earlier builds can hold such ids. If
+  `SELECT server_root_id, state FROM system.cas_pool_members WHERE disk_name = '<disk>' AND startsWith(server_root_id, '<server_root_id>/')`
+  returns a row, do not remove the id.
+- **Never use `ON CLUSTER`.** Run the command once, on one server of the pool. `ON CLUSTER` runs it on
+  every host against that host's own disk of that name: it can remove a member with the same id in another
+  pool, a host that was down runs it when it comes back, and you get the distributed DDL status instead
+  of the command's row.
+- **A rerun follows the [rerun rule](#rejoin-rerun-rule).** Before you run the command again for the
+  same id, check that rule's three conditions.
+
 ```sql
-SYSTEM CAS DROP POOL MEMBER 'server_root_id' FROM DISK 'disk_name' [ON CLUSTER cluster_name]
+SYSTEM CAS DROP POOL MEMBER 'server_root_id' FROM DISK 'disk_name'
 ```
 
 Both `server_root_id` and `disk_name` are required string literals. The offline CLI twin,
@@ -601,21 +625,26 @@ command line of the migration tool (see [Migrating a pool to generation 4](#migr
 clickhouse-disks -C config.xml --disk cas --query "cas-drop-member 'replica-2'"
 ```
 
-The command returns one row (or, offline, one line per field); the columns are in [command output](/antalya/cas/operations/debugging#output-drop-pool-member). It is resumable: a rerun skips namespaces whose catalog row is already `Removing` and reports them
-under `namespaces_already_removed` rather than redoing the work. A per-object drain failure is recorded as
+The command returns one row (or, offline, one line per field); the columns are in [command output](/antalya/cas/operations/debugging#output-drop-pool-member). It is resumable. A rerun finishes a namespace whose catalog row is already `Removing` and counts it in
+`namespaces_already_removed`; `refs_removed`, `precommits_removed` and the `NamespaceRemove` rows cover
+only namespaces this run moved to `Removing`. The offline command exits 0 also with
+`status = 'RetirementUnverified'`: read `status` and `warnings` after every run. A per-object drain failure is recorded as
 a `warning`; the owner keeps an unverified tombstone and the next run resumes over it. So does a run that
 loses its claim during the drain; only a claim lost before the drain rolls the tombstone back. `status = 'Ok'`
 means the owner carries a verified retirement; rows still listed under `namespaces_pending_gc` are deleted
 by GC and need no rerun. See [troubleshooting](/antalya/cas/operations/troubleshooting) for
 `status = 'RetirementUnverified'`.
 
-**Preconditions.** Confirm the member is actually dead before running this: the
-operation deletes namespace and drain state that cannot be recovered, and a server that comes back under
-that id after the run starts empty. The command claims the slot without waiting
-and trusts no wall clock, so it accepts only a terminal slot in `system.cas_pool_members`:
-`state = 'Terminated'` (clean stop) or `state = 'Fenced'` (the lease was durably revoked, by GC). A `Live` or `Expired`
-row is refused with `alive or contended`; a hard-killed member stays `Expired` until the disk's GC leader fences it at the start of a GC round. The leader fences only after it has watched the lease unchanged for about one
-`cas_mount_lease_ttl_ms` plus one `cas_mount_renew_period_ms` (52 s at the earliest with the default 40 s lease). It checks only at round starts, so the wait has no fixed upper bound. `SYSTEM CAS GC RUN` on the leader
+**Slot state.** The command claims the slot without waiting and trusts no wall clock. It accepts a
+terminal slot in `system.cas_pool_members`: `state = 'Terminated'` (clean stop) or `state = 'Fenced'`
+(the lease was durably revoked, by GC). It also claims a member whose `mount` object is absent while its
+`owner` and `epoch` exist. Such a member has no row in `system.cas_pool_members`, and the command cannot
+tell it from a dead one: confirm that no server runs under the id. Do not delete a `mount` object to make
+the command succeed. A `Live` or `Expired` row is refused with `alive or contended`. A hard-killed member
+is `Expired` or `Live` until the disk's GC leader fences it at the start of a GC round. The leader fences
+only after it has watched the lease unchanged for the longer of its own `cas_mount_lease_ttl_ms` and the
+lease the holder declares, plus 5 % of that, plus its own `cas_mount_renew_period_ms`: 52 s with the
+defaults. It checks only at round starts, so the wait has no fixed upper bound. `SYSTEM CAS GC RUN` on the leader
 (`is_leader = 1` in `system.cas_gc`) can trigger the fence, but the run that fences must come at
 least that long after the first run that saw the lease; two back-to-back runs do not fence.
 
@@ -642,7 +671,7 @@ The start rejoins only after the decommission finished:
 |---|---|
 | `cannot rejoin` | `epoch` or `mount` is missing: the id was retired by 26.6.4 or the object was deleted by hand. Configure a new `cas_server_root_id` |
 | `decommission is not finished` | finish the decommission under the [rerun rule](#rejoin-rerun-rule) until it returns `status = 'Ok'`, then restart |
-| `previous life remains` | the message names the part left, and for catalog rows the first namespaces and their state. Catalog rows or manifests: run `SYSTEM CAS GC RUN '<disk>'` on the GC leader, `is_leader = 1` (it can take several rounds) and restart. A row that stays `removing` for many rounds is held by GC: the leader counts it in `CASGCStuckRemovals` and its stuck-removal warning names the reason. An object under `roots/<server_root_id>/`: delete it by hand and restart |
+| `previous life remains` | the message names the part left, and for catalog rows the first namespaces and their state. Catalog rows or manifests: run `SYSTEM CAS GC RUN '<disk>'` on the GC leader, `is_leader = 1` (it can take several rounds) and restart. A row that stays `removing` for many rounds is held by GC: the leader counts it in `CASGCStuckRemovals` and its stuck-removal warning names the reason. An object under `roots/<server_root_id>/`: if no `server_root_id` in `system.cas_pool_members` starts with `<server_root_id>/`, delete it by hand and restart; otherwise it can belong to that member, so do not delete it |
 | `still running` | a decommission run, a killed run or an interrupted restart holds the slot: wait for the run to finish, or for the lease to lapse and GC to fence it (at a round start, after it has watched the lease unchanged for the threshold), then restart |
 | `kept changing` | other starts or a decommission run kept rewriting the owner or the slot during this start: restart |
 | `no server uuid` | the process (for example `clickhouse disks` before a uuid file exists) has no server uuid and never rejoins: start the server that should own the id |
@@ -684,15 +713,9 @@ and restart that member.
 | A `server_root_id` retired by 26.6.4 (its `epoch` and `mount` deleted) | not repaired: a decommission rerun refuses the absent counter and it cannot rejoin; use a new `server_root_id` |
 | A 26.6.4 decommission that stopped midway | the same refusal; use a new `server_root_id` |
 | Flat 26.6.4 staging keys `staging/<srid>/<name>.tmp` | swept as epoch 0 at the next mount |
-| Downgrade to 26.6.4 with a retired `server_root_id` kept by this version | 26.6.4 refuses to start it and its GC treats the farewell as terminal |
-| Downgrade: `owner_life`, `retirement_verified`, epoch staging keys | skipped by 26.6.4 readers; staging swept recursively |
-| Mixed versions: a 26.6.4 decommission tool rewrites an owner | the life drops to 0; servers of this version fail their owner check and stop (fail-closed) |
-| Downgrade: a `server_root_id` rejoined under a new `server_uuid` | start it once on this version before downgrading; 26.6.4 then starts it normally |
-| Downgrade: a `server_root_id` rejoined under the same `server_uuid` | 26.6.4 starts it and continues the counter |
-| Mixed versions: a 26.6.4 server starts with a retired `server_root_id` | refused, as in 26.6.4: it cannot rejoin |
-| Mixed versions: a 26.6.4 member restarts during a decommission | its owner check refuses after the tombstone; before it there is no recheck, as in 26.6.4 |
 
-Rolling upgrades keep the old races on the old binaries; decommission from an upgraded server.
+A pool this build opens is at reader generation 4, and a 26.6 build refuses it, whether or not a member
+rejoined with the same `server_uuid`. Do not plan a downgrade of a migrated pool.
 
 ## Recreating a member whose id contains `/` {#recreate-id-with-slash}
 
@@ -706,4 +729,6 @@ server back:
 
 Data stored under the old id is not visible under the new id. The old id's objects stay in the pool
 and keep their blobs referenced. `SYSTEM CAS DROP POOL MEMBER` and `clickhouse-disks --query "cas-drop-member '<server_root_id>'"`
-refuse an id with `/`, so they cannot reclaim them.
+refuse an id with `/`, so they cannot reclaim them. Do not remove a member whose id is the part of such an
+old id before a `/`, for example `shard-01` for `shard-01/replica-a`: the removal deletes the old id's
+data too.

@@ -589,15 +589,15 @@ Each round is recorded in [`system.cas_gc_log`](/operations/system-tables/cas_gc
 
 The command returns one row per disk it ran on (multiple rows when `disk_name` is omitted). The columns are listed in [CAS command output](/antalya/cas/operations/debugging#output-gc-run); `gc_round_attempt_id` joins the row to the round's `RoundFinish` row in [`system.cas_gc_log`](/operations/system-tables/cas_gc_log). A round that fails raises its exception and returns no row.
 
-The `blobs_pending_delete` and `blobs_in_pipeline` gauges describe the pipeline after the round, not the round's own work, and are `NULL` unless `status = 'Ok'`: a round that did not fold measured nothing. A loop that waits for the pipeline to drain therefore waits for `blobs_in_pipeline = 0`. Counts of a round that did no work are `0`. One node leads each pool, and a non-leader returns `NotLeader`, a `NULL` `gc_round_number`, zero counts and no error. The `status` column is part of the node-local result only, not of an `ON CLUSTER` status.
+The `blobs_pending_delete` and `blobs_in_pipeline` gauges describe the pipeline after the round, not the round's own work, and are `NULL` unless `status = 'Ok'`: a round that did not fold measured nothing. `blobs_in_pipeline = 0` over several rounds in a row, with `blobs_awaiting_fold = 0` in a complete `cas-fsck --detail` scan, shows that the pipeline is empty. Counts of a round that did no work are `0`. One node leads each pool, and a non-leader returns `NotLeader`, a `NULL` `gc_round_number`, zero counts and no error. The `status` column is part of the node-local result only, not of an `ON CLUSTER` status.
 
-A manual run always executes, regardless of [`SYSTEM CAS GC STOP`](#system-cas-gc-stop-start): `STOP` pauses only the background scheduler on that disk.
+A manual run always executes, regardless of [`SYSTEM CAS GC STOP`](#system-cas-gc-stop-start): `STOP` pauses only the background scheduler on that disk. A manual run never takes a lease another server holds, but it renews its own lease and takes a free one, also on a stopped scheduler.
 
 ### SYSTEM CAS GC REBUILD {#system-cas-gc-rebuild}
 
 Rebuilds the reference accounting of the content-addressed (CAS) MergeTree garbage collector on one disk.
 The rebuild reads the ref logs, ref snapshots and part manifests and writes a new `gc/state` baseline. It deletes
-nothing and condemns nothing. Use it when regular GC rounds fail on their own bookkeeping, not routinely: it drops
+no blob and no manifest and condemns nothing. It can erase catalog rows of lives whose removal is complete. Use it when regular GC rounds fail on their own bookkeeping, not routinely: it drops
 every condemned row, so the pending deletions of the pool start over.
 
 ```sql
@@ -610,9 +610,11 @@ The command runs the rebuild on the server that received it and returns one row 
 listed in [CAS command output](/antalya/cas/operations/debugging#output-gc-rebuild). The rebuild has no time limit.
 The disk stays in service meanwhile.
 
-The command never takes a GC lease over. It runs when `gc/state` is absent or does not decode, or when no GC leader ever
-held its lease. Without `FORCE` it refuses a readable `gc/state`. It refuses with an exception when another GC leader
-holds the lease, with or without `FORCE`, and when `gc/state` was written by a newer build. See
+The command never takes a GC lease over. It runs when `gc/state` is absent, or when no GC leader ever held its lease.
+Without `FORCE` it refuses a readable `gc/state` with a healthy adopted baseline. It refuses with an exception when
+another GC leader holds the lease, and when `gc/state` was written by a newer build or is below generation 4. A
+`gc/state` that does not decode fails the command with `CORRUPTED_DATA`, with or without `FORCE`: the command does not
+repair it. See
 [`SYSTEM CAS GC REBUILD`](/antalya/cas/operations/debugging#sql-gc-rebuild) for what the rebuild does and its errors.
 
 ### SYSTEM CAS GC STOP / SYSTEM CAS GC START {#system-cas-gc-stop-start}
@@ -644,9 +646,10 @@ Neither command returns a result set.
 
 ### SYSTEM CAS FSCK {#system-cas-fsck}
 
-Independently verifies content-addressed pool reachability against a **running, mounted** disk — the
-scan re-validates every finding against a fresh authoritative read, so unlike the offline
-`clickhouse-disks --query 'cas-fsck'` tool it needs no quiesce and no read-only mount.
+Independently verifies content-addressed pool reachability against a **running, mounted** disk. The
+scan runs against live traffic and rechecks a missing blob before it reports it, so unlike the offline
+`clickhouse-disks --query 'cas-fsck'` tool it needs no quiesce and no read-only mount. Counters come from
+different moments of the scan.
 
 ```sql
 SYSTEM CAS FSCK [ON CLUSTER cluster_name] disk_name
@@ -687,10 +690,13 @@ eligible manifest debris, staging objects, and mountpoint objects belonging to i
 farewell and marks the retirement verified. The control objects (`owner`, `epoch`, `mount`) stay. This is a **destructive** operation: run it only once the member is confirmed dead, since the
 namespace and drain state it deletes cannot be recovered.
 
-The claim accepts only a terminal mount slot (`state` `Terminated` or `Fenced` in
-`system.cas_pool_members`). A hard-killed member shows `Expired` until the disk's GC leader fences it at the start of a GC round, once it has
-seen the lease unchanged for about one lease TTL plus one renew period; the wait can be one GC round longer. Until then the command
-refuses with `alive or contended`. `SYSTEM CAS GC RUN` on the leader (`is_leader = 1` in
+The claim accepts a terminal mount slot (`state` `Terminated` or `Fenced` in `system.cas_pool_members`). It also
+claims a member whose `mount` object is absent while its `owner` and `epoch` exist: such a member has no row in
+`system.cas_pool_members`, so confirm that no server runs under the id. A hard-killed member shows `Live` or `Expired`
+until the disk's GC leader fences it at the start of a GC round. The leader fences only after it has watched the lease
+unchanged for the longer of its own `cas_mount_lease_ttl_ms` and the lease the holder declares, plus 5 % of that, plus
+its own `cas_mount_renew_period_ms`: 52 s with the defaults. It checks only at round starts, so the wait has no fixed
+upper bound. Until then the command refuses with `alive or contended`. `SYSTEM CAS GC RUN` on the leader (`is_leader = 1` in
 `system.cas_gc`) can trigger the fence, but the run that fences must come at least that long after
 the first run that saw the lease; two back-to-back runs do not fence.
 
@@ -698,16 +704,28 @@ It is a writer operation, not GC: it emits ordinary ref-edge deltas rather than 
 transitions, and it does not synchronously reclaim shared blob content — removing the ref edges only
 makes the now-unreferenced blobs eligible for an ordinary GC round to reclaim later.
 
+Before you run it:
+
+- Never use `ON CLUSTER`; run it once, on one server of the pool. `ON CLUSTER` runs it on every host against that
+  host's own disk of that name: it can remove a member with the same id in another pool, a host that was down runs
+  it when it comes back, and you get the distributed DDL status instead of the command's row.
+- Check that no other member's id starts with this id followed by `/`. The command selects the member's data by the
+  key prefix `<server_root_id>/`, so removing `a` also deletes the tables, staging and mountpoint objects of a member
+  `a/b` that a pool written by an earlier build can hold. If
+  `SELECT server_root_id FROM system.cas_pool_members WHERE disk_name = '<disk>' AND startsWith(server_root_id, '<server_root_id>/')`
+  returns a row, do not remove the id.
+- Before a rerun, check the [rerun rule](/antalya/cas/operations/migration#rejoin-rerun-rule).
+
 ```sql
-SYSTEM CAS DROP POOL MEMBER 'server_root_id' FROM DISK 'disk_name' [ON CLUSTER cluster_name]
+SYSTEM CAS DROP POOL MEMBER 'server_root_id' FROM DISK 'disk_name'
 ```
 
 Both `server_root_id` and `disk_name` are required string literals (a `server_root_id` is an opaque string, not a
 plain identifier, so it cannot be written unquoted). A `server_root_id` that contains `/` is refused with
 `BAD_ARGUMENTS`.
 
-The operation is resumable: a rerun skips namespaces already marked `Removed` and reports them
-separately from namespaces newly removed by this invocation. Per-object drain failures are recorded
+The operation is resumable: a rerun finishes namespaces already marked `Removing` and reports them
+separately, in `namespaces_already_removed`. Per-object drain failures are recorded
 as warnings; the owner keeps an unverified tombstone that a later invocation resumes over, rather than
 raising an exception.
 

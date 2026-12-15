@@ -149,10 +149,12 @@ watermark — there is no separate watermark object. `MountLease` fields: `serve
   response.
 - **Per-write recheck.** Every durable write or delete captures the fence generation at admission
   and rechecks it immediately before the object-store call and on every conditional retry. Reads
-  are not gated.
+  are gated too: an ordinary store read starts only while more than one envelope plus the safety margin
+  remain, and a streamed body is rechecked at every refill.
 - **Request-budget admission.** `refAppendFenceOk` refuses to *start* a ref-log attempt unless
-  `2 × envelope + safety_margin` fits inside the remaining lease (a write and its settlement read),
-  rejecting with `BAD_ARGUMENTS` at request-admission time rather than mid-flight.
+  `2 × envelope + safety_margin` fits inside the remaining lease (a write and its settlement read).
+  The refusal is `NETWORK_ERROR` (retry later) and nothing is sent. `BAD_ARGUMENTS` is raised only when
+  the configuration cannot satisfy the budget at open.
 
 **Losing the lease is neither read-only mode nor a process abort.** `MountLeaseRenewer` is a
 synchronous durable-slot state machine. A committed result advances its token, sequence, confirmed
@@ -194,9 +196,9 @@ are compared only with each other, never with the observer's clock. `expires_at_
 writer-stamped diagnostic used by `system.cas_pool_members`. Local fencing is derived from the confirmed request's pre-I/O `BOOTTIME`
 anchor plus the TTL, and wall-clock `now` stays audit-only.
 
-`cas_mount_lease_ttl_ms` is local to each server. It is how long this server may write after its last
-confirmed renewal, and every other server waits at least this long before fencing or reclaiming its
-slot. A configured value above 10 minutes (600000 ms) is clamped to 10 minutes with a warning at startup, so no holder declares a longer lease. When every server of the pool runs a build with this rule, mixed
+`cas_mount_lease_ttl_ms` is local to each server. It is the lease length. A server admits a write only while
+more than two attempt envelopes plus `cas_lease_safety_margin_ms` remain (24 s after the last renewal with
+defaults); every other server waits at least the TTL before fencing or reclaiming its slot. A configured value above 10 minutes (600000 ms) is clamped to 10 minutes with a warning at startup, so no holder declares a longer lease. When every server of the pool runs a build with this rule, mixed
 values are safe, and so is changing the value one server at a time in any order. A longer
 lease on one server delays recovery after that server's crash, and the GC leader logs one `WARNING` per
 slot whose declared lease differs from its own. A server built without the rule waits only its own
@@ -231,7 +233,7 @@ To add a server, give it its own `cas_server_root_id` and a fresh `uuid` file.
 
 | Counter | Storage | Scope | Protects against |
 |---|---|---|---|
-| `writer_epoch` | durable, `gc/server-roots/<server_root_id>/epoch` (`ServerEpoch::next_writer_epoch`, CAS-bumped by `allocateWriterEpoch`); never deleted: a retired `server_root_id` keeps its counter | across crashes and restarts | a same-`(uuid, epoch)` twin: a present mount under a normal claim attempt is `CORRUPTED_DATA` |
+| `writer_epoch` | durable, `gc/server-roots/<server_root_id>/epoch` (`ServerEpoch::next_writer_epoch`, CAS-bumped by `allocateWriterEpoch`); never deleted: a retired `server_root_id` keeps its counter | across crashes and restarts | a same-`(uuid, epoch)` twin: a claim that finds the same pair in the slot is refused with `ABORTED` (`LiveDoubleStart`) and the slot is not replaced; a fenced slot of the same pair (`FencedSelf`) makes the claimer allocate a new epoch |
 | `build_seq` | in-memory only, `CasMountRuntime::next_build_seq`, reset to 1 on every process start | one process incarnation | orders builds *within* an epoch; combined with `writer_epoch` it gives GC a total order |
 
 Each bump of the `epoch` counter also writes a fresh random 128-bit `allocation_nonce`. When a
@@ -260,7 +262,7 @@ a `MountClaimResult::Kind` together with a `MountPriorState` describing which ce
 | `Kind` | Meaning |
 |---|---|
 | `Claimed` | fresh claim (absent slot), or a certified reclaim of an older `writer_epoch` |
-| `LiveDoubleStart` | same `server_uuid` with an older `writer_epoch` and no certificate of death yet — a live twin, wait it out; or the same `(uuid, epoch)` already in the slot — two starts got one epoch, refused at once |
+| `LiveDoubleStart` | same `server_uuid` with an older `writer_epoch` and no certificate of death yet — a live twin, wait it out; or the same `(uuid, epoch)` in a slot that is not fenced, clean-stopped included — refused at once |
 | `ForeignOwner` | different `server_uuid` — refused, except a terminal body below the claimer's epoch when a fresh owner read shows the claimer's uuid and life (a server start or self-remount after a rejoin) |
 | `FencedSelf` | same `(uuid, epoch)`, but `gc_fenced` — terminal for *this* epoch; the caller must mint a fresh one |
 
@@ -380,7 +382,9 @@ which any reclaim is instant.
 keeps `owner`, `epoch` and `mount` and removes only data, in six steps:
 
 1. Claim the victim's slot as an administrative writer with a no-wait policy. The claim needs a terminal
-   slot (`terminated` or `fenced`); an `expired` slot is refused until the disk's GC leader fences it. A
+   slot (`terminated` or `fenced`) or an absent `mount` object; an `expired` slot is refused until the disk's
+   GC leader fences it. An absent `mount` object cannot be told from a dead member: confirm that no server
+   runs under the id. A
    member without an epoch counter is refused.
 2. Tombstone the owner at the next `owner_life`, on the admin's fenced mount plane: no attempt is sent
    after the admin's lease deadline, but the store may apply a sent one later. When the outcome is unknown and

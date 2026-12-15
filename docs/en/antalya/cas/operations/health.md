@@ -137,7 +137,7 @@ Healthy:
 - Rounds succeed (check 4).
 - `blobs_pending_delete` does not keep growing over rounds. A growing value means `GC` does not keep up with reclaim.
 
-Prometheus: `ClickHouseAsyncMetrics_CASGCPendingReclaim_cas`: blobs condemned minus blobs deleted by the `GC` rounds this server led since it started. It is not a pool-wide count.
+Prometheus: `ClickHouseAsyncMetrics_CASGCPendingReclaim_cas`: blobs condemned minus blobs whose delete the store answered (removed, absent or replaced), in the `GC` rounds this server led since it started. It is not a pool-wide count.
 
 Warnings:
 
@@ -151,7 +151,7 @@ Warnings:
 - `system.cas_disks`: `state` = `WritesPaused`, `write_admission_remaining_milliseconds` = `0`.
 - Prometheus: `CASDiskIsLive_cas` = `0`, `CASDiskWritesPaused_cas` = `1`. The event `CASMountWritePauses` rises.
 - `INSERT` fails with code 210 (`NETWORK_ERROR`). A `SELECT` that reads column data can fail the same way, but later than writes: ordinary store reads stop 7 s after writes with the default lease on S3, and resident table refs 14 s after (24 s, 31 s and 38 s after the last renewal started, derived from the defaults). `SELECT count()` can still work.
-- A read of table refs is refused for the last `lease_safety_margin_ms` before the lease deadline, and until a renewal is confirmed, even when it needs no store request. The message ends with `reads and writes of this disk are refused until the mount lease renewal is confirmed`; the code is 210, and a retry after the renewal works. `CASAdmissionRefusedReads` counts the read refusals. `CASAdmissionRefusedWrites` counts a write refused at the ref-table admission check only. An `INSERT` refused at the upload of the part manifest (`was not sent: the mount lease has too little time left`) is counted in `CASRequestGaveUp` and `CASRetryLater`, so `CASAdmissionRefusedWrites` can stay at `0` while inserts fail.
+- A read of table refs is refused for the last `cas_lease_safety_margin_ms` before the lease deadline, and until a renewal is confirmed, even when it needs no store request. The message contains `reads and writes of this disk are refused until the mount lease renewal is confirmed; retry the query then`; the code is 210, and a retry after the renewal works. `CASAdmissionRefusedReads` counts the read refusals. `CASAdmissionRefusedWrites` counts a write refused at the ref-table admission check only. An `INSERT` refused at the upload of the part manifest (`was not sent: the mount lease has too little time left`) is counted in `CASRequestGaveUp` and `CASRetryLater`, so `CASAdmissionRefusedWrites` can stay at `0` while inserts fail.
 - The error text can contain `TRANSIENT unavailability, not damage`. Some refusals say `no lease budget` instead.
 - `last_lease_renewal_error` in `system.cas_disks` names the failing request, for example `PUT pool/gc/server-roots/node1/mount: ... No route to host`. A refused renewal is listed there too.
 - Check 2 fails while the store is unreachable.
@@ -188,16 +188,16 @@ A renewal that needed retries but succeeded leaves one `MountLeaseRenew` row in 
 
 Do not retry an `INSERT` only because it failed. A retry can duplicate rows, or skip rows that were never written.
 
-**Deduplication warning.** `MergeTree` records the block IDs of an insert before it commits and keeps them when the commit fails. While deduplication is on and the block ID is still in its log, resubmitting the same block reports success and skips its rows. Check `non_replicated_deduplication_window` before you resubmit anything. `ReplicatedMergeTree` differs: the block ID never reached `Keeper`, so a retry is not deduplicated.
+**Deduplication warning.** `MergeTree` records the block IDs of an insert before it commits and keeps them when the commit fails. While deduplication is on and the block ID is still in its log, resubmitting the same block reports success and skips its rows. Check `non_replicated_deduplication_window` before you resubmit anything. `ReplicatedMergeTree` differs: the block whose `CAS` commit failed never reached `Keeper`, so a retry of that block is not deduplicated.
 
 Then branch on the full error message:
 
 1. **It contains `the part is never published`.** The failure came at the precommit step. The part never appears, so the rows are not in the table. Resubmit only when the block is not in the deduplication log, or deduplication is off. Otherwise the retry is skipped and the rows are lost.
 2. **It contains `nothing is durable` or `CLOSED by a successor's tombstone`.** The write cannot take effect later.
 3. **It contains `outcome is unknown`, or `is durable but was not acknowledged` without `the part is never published`.** The write can still take effect. Do not resubmit yet. Wait until the disk is `Live`. Then compare the table with the source data. A count taken right after the error can miss a part that becomes visible later. On `ReplicatedMergeTree` a durable part is moved to `detached/ignored_<part>` at the next restart, so also look there.
-4. **It contains `is UNCERTAIN`, `was not sent` or `was refused` (a manifest upload), or none of the phrases** (lost mount lease, `did not converge after 100 decisions`). No ref-log write was acknowledged, and the part cannot appear from the upload alone. Resubmit after the disk is `Live`, subject to the deduplication warning.
+4. **It contains `is UNCERTAIN`, `was not sent` or `was refused` (a manifest upload), or it is a `CAS` commit error with none of the phrases** (lost mount lease, `did not converge after 100 decisions`). No ref-log write was acknowledged, and the part cannot appear from the upload alone. Resubmit after the disk is `Live`, subject to the deduplication warning. An error from another layer after the commit, such as `UNKNOWN_STATUS_OF_INSERT`, is not in this case: the part can exist.
 
-In a multi-partition insert, earlier parts stay committed. Reconcile each affected block, including the earlier ones, before you resubmit.
+In an insert that writes several parts (several partitions, or more rows than one block), earlier parts stay committed. Reconcile each affected block, including the earlier ones, before you resubmit.
 
 The full table of messages, and what a retry does in each case, is in [troubleshooting](/antalya/cas/operations/troubleshooting#cas-commit-errors).
 
@@ -241,21 +241,22 @@ A manual `SYSTEM CAS GC RUN` and a server restart both bypass a stop.
 
 **What you see:**
 
-- `system.cas_pool_members`: the slot of a server is `Expired` after about 60 s with default settings. A later `GC` round can fence it, and it then shows `Fenced`.
+- `system.cas_pool_members`: the slot of a server is `Expired` about 60 s after its last renewal with default settings. A `GC` round can fence it first or later; the row then shows `Fenced`.
 - The server does not answer.
 
 **The server will come back.** Start it.
 
 - After a restart, `system.cas_log` has a new `MountClaim` row with a higher `writer_epoch`; `old_writer_epoch` is the earlier one. The `reason` is `HolderShutDown` after a clean shutdown, and another one after a hard kill, such as `HolderObservedDead` or `HolderFenced`.
-- After a hard kill and a quick restart, the server waits for its old lease to run out. This is up to about one lease period (47 s plus the start time with default settings). Queries can fail with code 210 meanwhile.
+- After a hard kill and a quick restart, the server watches its old slot unchanged for 47 s with default settings (40 s lease + 2 s + 5 s poll step), sampling every 5 s: about 50 s plus the start time. It waits longer if the old lease was longer or the slot keeps changing. Queries can fail with code 210 meanwhile.
 - A server that was down for a long time can still wait. With no other server to fence its old slot, it must first observe the slot unchanged.
 
 **The server is gone for good.** Remove it from the pool only after these checks:
 
 1. The pool, the disk and the `server_root_id` are the ones you mean. Run check 2 and read the row.
 2. You mean to retire this identity. A server that restarts later under the same id can rejoin the pool empty.
-3. The slot is `Terminated` or `Fenced`. A `Live` or `Expired` slot is refused with `alive or contended` (code 236, `ABORTED`). A hard-killed server stays `Expired` until a `GC` round fences it. `GC` fences only after it has watched the lease unchanged for the whole threshold, so the wait has no fixed upper bound.
-4. No other removal of this id runs.
+3. The slot is `Terminated` or `Fenced`. A `Live` or `Expired` slot is refused with `alive or contended` (code 236, `ABORTED`). A hard-killed server is `Expired` or `Live` until a `GC` round fences it. A member with no row here but with `owner` and `epoch` objects in the bucket is also claimed: confirm that no server runs under the id. `GC` fences only after it has watched the lease unchanged for the whole threshold, so the wait has no fixed upper bound.
+4. No `ON CLUSTER`: run the command once, on one server. A concurrent run on another server is refused at the claim, but an `ON CLUSTER` copy that runs later can meet the rerun rule below.
+5. No member id starts with this id followed by `/`. Removing `a` also deletes the data of a member `a/b`. Check with `SELECT server_root_id FROM system.cas_pool_members WHERE disk_name = 'cas' AND startsWith(server_root_id, 'replica-2/')`.
 
 Then run:
 
@@ -292,7 +293,7 @@ If a server ran under that id after the tombstone time, stop and investigate. A 
 
 **What to do:** check the bucket's request-rate limits against the pool's request rate (see [bucket requirements](/antalya/cas/bucket-requirements)).
 
-## Privileges for SYSTEM CAS statements {#privileges}
+## Privileges for `SYSTEM CAS` statements {#privileges}
 
 Each statement needs its own global privilege, with the same name as the statement.
 

@@ -85,7 +85,7 @@ Expected output:
    └───────────┴───────┴──────────────┴───────────┘
 ```
 
-- `Live` means the disk serves reads and writes.
+- `Live` means the disk is open and not paused. A read-only disk is `Live` too: check `is_read_only` in `system.cas_disks`.
 - Any other `state` means a problem. `state_detail` says why. See [health in five minutes](/antalya/cas/operations/health).
 
 ## Step 4. Create a table and insert rows {#create-table}
