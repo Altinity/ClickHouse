@@ -359,8 +359,8 @@ public:
     /// The verdict point: is this operation still admitted? For the sites that guard a decision rather
     /// than a request.
     bool admitted() const { return gate(0) == Gate::Ok; }
-    /// Requests the latest request that went through `readLoop` sent. Overwritten by the next
-    /// one, so a caller reads it right after the request it means; stale if that request threw.
+    /// Requests sent by the latest `readLoop` request of this operation, whether it returned or threw;
+    /// overwritten by the next one.
     uint32_t lastReadAttempts() const { return last_read_attempts; }
     enum class AdmissionLoss : uint8_t { Fence, Lease };
     /// Why this operation is no longer admitted, or nullopt while it is. A loop asks at its count cap: a

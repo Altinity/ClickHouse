@@ -16,6 +16,7 @@
 #include <Common/LoggingHelpers.h>
 #include <Common/logger_useful.h>
 #include <Common/ProfileEvents.h>
+#include <Common/Stopwatch.h>
 #include <Common/thread_local_rng.h>
 #include <Common/config_version.h>
 #include <base/defines.h>
@@ -423,6 +424,48 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
         if (puts_sent > 0)
             event.attempts = static_cast<UInt64>(puts_sent);
     };
+    /// A `HEAD` answered on its first attempt writes nothing. A retried one leaves a row, and a give-up leaves a
+    /// row before its exception propagates unchanged.
+    auto probeBlob = [&]() -> std::optional<Meta>
+    {
+        Stopwatch watch;
+        auto describe = [&](CasEvent & event, uint32_t sent)
+        {
+            event.attempts = sent;
+            event.blob_hash = blobIdOf(ref);
+            event.object_key = key;
+            event.duration_microseconds = watch.elapsedMicroseconds();
+            event.build_id = u128ToHex(build_id);
+        };
+        try
+        {
+            std::optional<Meta> found = op.head(key, Retry::standard());
+            const uint32_t sent = op.lastReadAttempts();
+            if (sent > 1)
+            {
+                EventEmitter{*store}.emitContained([&](CasEvent & event)
+                {
+                    classifyEvent(event, CasLogEventType::BlobProbe, CasEventStatus::Ok, CasReasonCode::AttemptRetried);
+                    describe(event, sent);
+                });
+            }
+            return found;
+        }
+        catch (const Exception & error)
+        {
+            if (error.code() == ErrorCodes::NETWORK_ERROR && op.lastReadAttempts() >= 1)
+            {
+                EventEmitter{*store}.emitContained([&](CasEvent & event)
+                {
+                    classifyEvent(event, CasLogEventType::BlobProbe, CasEventStatus::Failed, CasReasonCode::RequestDeadlineExceeded);
+                    describe(event, op.lastReadAttempts());
+                    event.error_code = error.code();
+                    event.error = error.message();
+                });
+            }
+            throw;
+        }
+    };
     const int exceptions_at_entry = std::uncaught_exceptions();
     SCOPE_EXIT({
         if (failed_attempts > 0 && std::uncaught_exceptions() > exceptions_at_entry)
@@ -438,7 +481,7 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
         /// pause ends the upload with the failed publication's own error.
         if (attempt > 0 && !sleepUnlessQueryStops(Retry::backoff(attempt), [&op](uint64_t ms) { op.sleepFor(ms); }))
             rethrowVetoedPublicationFailure(key, last_failure);
-        const std::optional<Meta> present = op.head(key, Retry::standard());
+        const std::optional<Meta> present = probeBlob();
         BlobPublicationReason reason = BlobPublicationReason::Absent;
 
         if (present)

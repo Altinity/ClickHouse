@@ -2600,6 +2600,10 @@ public:
     int publish_stream_attempts = 0;     /// unconditional streaming publications observed
     int publish_copy_attempts = 0;       /// unconditional native-copy publications observed
     int blob_head_attempts = 0;          /// transaction-level blob observations
+    /// Blob-body `HEAD`s answered normally before the faults start, and how many then time out; negative: all of them.
+    int head_fault_skip = 0;
+    int head_fault_count = 0;
+    std::exception_ptr head_fault;       /// thrown instead of the timeout when set
     std::function<void()> on_publish;    /// runs before each publication, for a test that spends time in one
     /// The envelope of every streaming publication the store was asked to make, in order. A test reads
     /// it to prove two physical publications were two DIFFERENT bodies.
@@ -2610,7 +2614,19 @@ public:
     std::optional<RawMeta> head(const String & key, TransportAccess & access) override
     {
         if (isBlobBodyKey(key))
+        {
             ++blob_head_attempts;
+            if (head_fault_skip > 0)
+                --head_fault_skip;
+            else if (head_fault_count != 0)
+            {
+                if (head_fault_count > 0)
+                    --head_fault_count;
+                if (head_fault)
+                    std::rethrow_exception(head_fault);
+                throw Poco::TimeoutException("BlobPutFaultBackend: simulated HEAD timeout");
+            }
+        }
         return InMemoryBackend::head(key, access);
     }
 
@@ -3823,6 +3839,205 @@ std::shared_ptr<DB::Cas::tests::SharedEventLog> captureEvents(const PoolPtr & s)
     return events;
 }
 
+}
+
+namespace
+{
+
+/// A pool, a build with a durable precommit for `payload`, and the part the blob belongs to.
+struct BlobProbeFixture
+{
+    std::shared_ptr<BlobPutFaultBackend> backend = std::make_shared<BlobPutFaultBackend>();
+    PoolPtr pool;
+    PartWriteTxnPtr build;
+
+    explicit BlobProbeFixture(const String & payload, uint64_t clock_step_ms = 0)
+    {
+        pool = openBlobFaultPool(backend);
+        if (clock_step_ms)
+            useVirtualMountRequestClock(pool, clock_step_ms);
+        const RootNamespace ns{"srv/tbl"};
+        build = startBuildFor(pool, ns, "part_probe");
+        build->precommitAdd(ns, "part_probe", build->stageManifest({blobManifestEntry("a.bin", payload)}));
+    }
+};
+
+/// The `ProbeRows` of `events`, with the invariants every `BlobProbe` row shares checked on the way.
+std::vector<CasEvent> probeRows(const DB::Cas::tests::SharedEventLog & events, const String & payload, const PoolPtr & pool)
+{
+    const std::vector<CasEvent> rows = events.typed(CasLogEventType::BlobProbe);
+    for (const CasEvent & row : rows)
+    {
+        EXPECT_EQ(row.blob_hash, blobIdOf(BlobRef{BlobHashAlgo::CityHash128, DB::Cas::BlobDigest::fromU128(u128Of(payload))}));
+        EXPECT_EQ(row.object_key, pool->layout().blobKey(idOf(payload)));
+        EXPECT_TRUE(row.duration_microseconds.has_value());
+        EXPECT_FALSE(row.build_id.empty());
+    }
+    return rows;
+}
+
+}
+
+TEST(CASPartWriteTxn, BlobProbeRowWhenHeadRetried)
+{
+    const String payload = "probe-retried-payload";
+    BlobProbeFixture f(payload);
+    auto events = captureEvents(f.pool);
+    f.backend->head_fault_count = 1;
+
+    int streams = 0;
+    (void)f.build->putBlob(idOf(payload), countingSource(payload, streams));
+    f.pool->setEventSink(nullptr);
+
+    const auto rows = probeRows(*events, payload, f.pool);
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].status, CasEventStatus::Ok);
+    EXPECT_EQ(rows[0].reason, CasReasonCode::AttemptRetried);
+    EXPECT_EQ(rows[0].attempts, std::optional<UInt64>(2));
+    EXPECT_EQ(rows[0].error_code, 0);
+    EXPECT_TRUE(rows[0].error.empty());
+    EXPECT_EQ(f.backend->blob_head_attempts, 2);
+    const auto writes = events->typed(CasLogEventType::BlobWrite);
+    ASSERT_EQ(writes.size(), 1u);
+    EXPECT_EQ(writes[0].attempts, std::optional<UInt64>(1));
+}
+
+TEST(CASPartWriteTxn, NoBlobProbeRowOnFirstAttemptHead)
+{
+    const String payload = "probe-first-attempt-payload";
+
+    /// (b) body absent, first-attempt answer 404.
+    {
+        BlobProbeFixture f(payload);
+        auto events = captureEvents(f.pool);
+        int streams = 0;
+        (void)f.build->putBlob(idOf(payload), countingSource(payload, streams));
+        EXPECT_TRUE(events->typed(CasLogEventType::BlobProbe).empty());
+        EXPECT_EQ(rowsOf(*events, CasLogEventType::BlobWrite), 1u);
+
+        /// (a) the same body is now present: first-attempt answer 200.
+        auto reused = captureEvents(f.pool);
+        (void)f.build->putBlob(idOf(payload), countingSource(payload, streams));
+        f.pool->setEventSink(nullptr);
+        EXPECT_TRUE(reused->typed(CasLogEventType::BlobProbe).empty());
+        EXPECT_EQ(rowsOf(*reused, CasLogEventType::BlobReuse), 1u);
+    }
+
+    /// (c) seven lost publications: eight iterations, each with a first-attempt `HEAD`.
+    {
+        BlobProbeFixture f(payload);
+        auto events = captureEvents(f.pool);
+        f.backend->fault_count = 7;
+        int streams = 0;
+        (void)f.build->putBlob(idOf(payload), countingSource(payload, streams));
+        f.pool->setEventSink(nullptr);
+        EXPECT_EQ(f.backend->blob_head_attempts, 8);
+        EXPECT_TRUE(events->typed(CasLogEventType::BlobProbe).empty());
+    }
+
+    /// (d) the same, with one retried `HEAD` in the second iteration: one row, with that request's count only.
+    {
+        BlobProbeFixture f(payload);
+        auto events = captureEvents(f.pool);
+        f.backend->fault_count = 7;
+        f.backend->head_fault_skip = 1;
+        f.backend->head_fault_count = 1;
+        int streams = 0;
+        (void)f.build->putBlob(idOf(payload), countingSource(payload, streams));
+        f.pool->setEventSink(nullptr);
+        EXPECT_EQ(f.backend->blob_head_attempts, 9);
+        const auto rows = probeRows(*events, payload, f.pool);
+        ASSERT_EQ(rows.size(), 1u);
+        EXPECT_EQ(rows[0].attempts, std::optional<UInt64>(2));
+    }
+}
+
+namespace
+{
+
+struct ProbeFailure
+{
+    int code = 0;
+    String message;
+};
+
+/// Runs an upload whose every blob `HEAD` times out, with `sink` installed after the precommit.
+ProbeFailure failedProbeUpload(
+    const String & payload, std::function<void(const PoolPtr &)> install_sink, size_t * heads_sent = nullptr)
+{
+    BlobProbeFixture f(payload, /*clock_step_ms=*/10'000);
+    f.backend->head_fault_count = -1;
+    install_sink(f.pool);
+    ProbeFailure failure;
+    int streams = 0;
+    try
+    {
+        (void)f.build->putBlob(idOf(payload), countingSource(payload, streams));
+        ADD_FAILURE() << "the upload must fail";
+    }
+    catch (const DB::Exception & e)
+    {
+        failure.code = e.code();
+        failure.message = e.message();
+    }
+    f.pool->setEventSink(nullptr);
+    if (heads_sent)
+        *heads_sent = static_cast<size_t>(f.backend->blob_head_attempts);
+    return failure;
+}
+
+}
+
+TEST(CASPartWriteTxn, BlobProbeFailedRowAndTheOriginalExceptionPropagates)
+{
+    const String payload = "probe-gave-up-payload";
+    auto events = std::make_shared<DB::Cas::tests::SharedEventLog>();
+    size_t heads = 0;
+    const ProbeFailure recorded = failedProbeUpload(
+        payload, [&](const PoolPtr & pool) { pool->setEventSink([events](CasEvent e) { events->push(std::move(e)); }); }, &heads);
+
+    EXPECT_EQ(recorded.code, DB::ErrorCodes::NETWORK_ERROR);
+    ASSERT_GE(heads, 2u);
+    const auto rows = events->typed(CasLogEventType::BlobProbe);
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].status, CasEventStatus::Failed);
+    EXPECT_EQ(rows[0].reason, CasReasonCode::RequestDeadlineExceeded);
+    EXPECT_EQ(rows[0].attempts, std::optional<UInt64>(heads));
+    EXPECT_EQ(rows[0].error_code, recorded.code);
+    EXPECT_EQ(rows[0].error, recorded.message);
+    EXPECT_TRUE(rows[0].duration_microseconds.has_value());
+    EXPECT_FALSE(rows[0].blob_hash.empty());
+    EXPECT_FALSE(rows[0].object_key.empty());
+
+    const ProbeFailure without_sink = failedProbeUpload(payload, [](const PoolPtr &) {});
+    const ProbeFailure throwing_sink = failedProbeUpload(
+        payload, [](const PoolPtr & pool) { pool->setEventSink([](CasEvent) { throw std::runtime_error("the sink is broken"); }); });
+    EXPECT_EQ(without_sink.code, recorded.code);
+    EXPECT_EQ(without_sink.message, recorded.message);
+    EXPECT_EQ(throwing_sink.code, recorded.code);
+    EXPECT_EQ(throwing_sink.message, recorded.message);
+}
+
+TEST(CASPartWriteTxn, BlobProbeIgnoresFailuresThatAreNotAGiveUp)
+{
+    const String payload = "probe-local-fault-payload";
+    BlobProbeFixture f(payload);
+    auto events = captureEvents(f.pool);
+    f.backend->head_fault_count = 1;
+    f.backend->head_fault = std::make_exception_ptr(std::runtime_error("a local fault"));
+
+    int streams = 0;
+    try
+    {
+        (void)f.build->putBlob(idOf(payload), countingSource(payload, streams));
+        ADD_FAILURE() << "the upload must fail";
+    }
+    catch (const std::exception & e)
+    {
+        EXPECT_NE(String(e.what()).find("a local fault"), String::npos) << e.what();
+    }
+    f.pool->setEventSink(nullptr);
+    EXPECT_TRUE(events->typed(CasLogEventType::BlobProbe).empty());
 }
 
 TEST(CASPartWriteEvents, PublishWritesTypedBuildManifestPrecommitAndPublishRows)

@@ -1529,6 +1529,50 @@ TEST(CASRequests, ProbeSentinelWithNoWindowThrowsBeforeAnyProbe)
     EXPECT_EQ(backend->probes, 0u);
 }
 
+namespace
+{
+
+/// Every `HEAD` times out, so a retried one runs until its window closes.
+struct AlwaysTimingOutHeadBackend : InMemoryBackend
+{
+    using InMemoryBackend::head;
+
+    size_t heads = 0;
+
+    std::optional<RawMeta> head(const String &, TransportAccess &) override
+    {
+        ++heads;
+        throw Poco::TimeoutException("the head timed out");
+    }
+};
+
+}
+
+TEST(CASRequestsAttempts, HeadThatGaveUpReportsSentAttempts)
+{
+    FakeClock clock;
+    auto backend = std::make_shared<AlwaysTimingOutHeadBackend>();
+    auto requests = makeRequests(backend, clock);
+    auto op = requests.admit();
+
+    expectThrowsCode(DB::ErrorCodes::NETWORK_ERROR, [&] { (void)op.head("k", Retry::standard()); });
+    EXPECT_GE(backend->heads, 2u);
+    EXPECT_EQ(op.lastReadAttempts(), backend->heads) << "the count after a throw is the requests sent";
+}
+
+TEST(CASRequestsAttempts, HeadRefusedBeforeItsFirstSendReportsZero)
+{
+    FakeClock clock;
+    auto backend = std::make_shared<AlwaysTimingOutHeadBackend>();
+    auto requests = makeRequests(backend, clock);
+    requests.setAttemptReservationForTest(0);
+    auto op = requests.admit();
+
+    expectThrowsCode(DB::ErrorCodes::NETWORK_ERROR, [&] { (void)op.head("k", Retry::within(0)); });
+    EXPECT_EQ(backend->heads, 0u);
+    EXPECT_EQ(op.lastReadAttempts(), 0u);
+}
+
 TEST(CASRequests, AdmissionIsCheckedAtThreePoints)
 {
     FakeClock clock;

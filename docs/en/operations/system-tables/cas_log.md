@@ -70,7 +70,8 @@ guarantee: rows kept by a log that never starts, and rows lost to a full queue o
 - `stored_bytes` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Bytes stored: for a blob `payload_bytes` plus the blob header, for a manifest its encoded body.
 - `duration_microseconds` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Duration of the operation, measured with millisecond precision.
 - `attempts` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Attempts the operation took. `NULL` when not counted. By event:
-    - `BlobWrite`, `BlobReuse`, `BlobIntentObserve`: publications (`PUT`, multipart upload or server-side copy) the part write sent for the blob so far. `NULL` when it sent none. A `BlobReuse` with `attempts = 1` means an earlier publication of this write failed and the next `HEAD` found the body: that publication landed, or another writer's did.
+    - `BlobWrite`, `BlobReuse`, `BlobIntentObserve`: publications (`PUT`, multipart upload or server-side copy) the part write sent for the blob so far. `NULL` when it sent none. A `BlobReuse` with `attempts = 1` means an earlier publication of this write failed and the next `HEAD` found the body: that publication landed, or another writer's did. `HEAD` requests are not counted here; see `BlobProbe`.
+    - `BlobProbe`: `HEAD` requests sent. At least `2` on an `Ok` row.
     - `NamespaceFoldHold`: hold attempts. `1` on the first round of a hold, and two more than the carried retry count while the hold stays at one position.
     - `MountLeaseRenew`: write attempts of the renewal.
 - `transport` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — How a `BlobWrite` sent the body: `streaming` or `server_side_copy`.
@@ -88,6 +89,7 @@ guarantee: rows kept by a log that never starts, and rows lost to a full queue o
 |---|---|
 | `BuildStart` | A part write began. |
 | `BlobIntentObserve` | A part write found a body marked for deletion and will not reuse it. |
+| `BlobProbe` | A blob `HEAD` before an upload needed retries, or gave up. |
 | `BlobReuse` | A part write found the body present and uploaded nothing. |
 | `BlobWrite` | A part write uploaded a blob body. |
 | `ManifestWrite` | A part manifest was written. |
@@ -221,6 +223,23 @@ of that version and writes one of these rows:
 | `BlobWrite` | `IntentPresent` | The writer uploaded a fresh body because the present one has a deletion intent |
 | `BlobWrite` | `VersionUnrecognized` | The writer uploaded a fresh body because the present one's version names no incarnation, so it can never be reused |
 
+## Retried blob `HEAD` {#blob-head-retries}
+
+Before it uploads a blob, a part write sends a `HEAD`. A `HEAD` answered on its first attempt, found or absent, writes no row.
+
+- A `HEAD` that failed and was retried writes an `Ok` / `AttemptRetried` row with `attempts >= 2`. The failure was an attempt timeout, a 5xx or a connection error; a first-attempt timeout that is reissued at once counts too.
+- A `HEAD` that failed on every attempt and gave up writes a `Failed` / `RequestDeadlineExceeded` row. `attempts` is the number of attempts made, `error_code` and `error` are set, and the part write then fails with that error.
+- A blob whose upload is retried can have several rows.
+
+```sql
+SELECT event_time_microseconds, query_id, blob_hash, status, attempts, duration_microseconds, error
+FROM system.cas_log
+WHERE event_type = 'BlobProbe' AND event_time BETWEEN {from:DateTime} AND {to:DateTime}
+ORDER BY event_time_microseconds
+```
+
+On a healthy store the table has no `BlobProbe` rows. The next row of the same `(query_id, blob_hash)` is `BlobWrite` (the `HEAD` saw the body absent) or `BlobReuse` / `BlobIntentObserve`.
+
 ## Order and time of the condemn chain {#condemn-chain-order}
 
 The events of one blob's condemn chain keep their order. A chain's events are written together. Above `1` in `cas_gc_io_concurrency`, events of a later blob can precede the chain of an earlier blob whose job has not answered. The `event_time` of a chain is the time the round thread takes the blob's answer, not the time of the request. A job that failed leaves no event. See [`cas_gc_io_concurrency`](/antalya/cas/configuration).
@@ -260,6 +279,8 @@ One sentence for each (`event_type`, `status`, `reason`) the server writes.
 | `BlobIntentDelete` | `Ok` | `BlobReferencedAgain` | GC deleted a deletion intent because the blob is referenced again. |
 | `BlobIntentDelete` | `Ok` |  | GC deleted a deletion intent whose body is gone. |
 | `BlobIntentObserve` | `Ok` |  | A part write found a body marked for deletion and will not reuse it. |
+| `BlobProbe` | `Failed` | `RequestDeadlineExceeded` | The `HEAD` of a blob failed on every attempt until its request window or lease budget ran out; the part write fails with the same error. |
+| `BlobProbe` | `Ok` | `AttemptRetried` | The `HEAD` of a blob needed more than one attempt; the next row of the same blob in this query shows what it found. |
 | `BlobReuse` | `Ok` | `BlobReferencedByManifest` | A part write reused a blob that a published manifest already references, without a request. |
 | `BlobReuse` | `Ok` |  | A part write found the body present and uploaded nothing. |
 | `BlobSpare` | `Ok` |  | A condemned blob was referenced again and GC left it alone. |

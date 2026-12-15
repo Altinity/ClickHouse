@@ -50,6 +50,7 @@ enum class CasLogEventType : int8_t
     PoolMemberRemoveStart = 33,
     NamespaceRemove = 34,
     PoolMemberRemove = 35,
+    BlobProbe = 36,
 };
 
 /// The `status` column of `system.cas_log`. `Ok`: the operation was done. `Skipped`: not attempted,
@@ -180,7 +181,7 @@ struct CasEvent
     std::optional<UInt64> payload_bytes;
     std::optional<UInt64> stored_bytes;
     std::optional<UInt64> duration_microseconds;
-    /// Meaning per event is in the `cas_log` docs. On a blob event: publications (`PUT`) sent so far, `NULL` when none.
+    /// Requests sent for the thing the event reports; `NULL` when not counted. Meaning per event is in the `cas_log` docs.
     std::optional<UInt64> attempts;
     String transport;
     /// Count of all files of the manifest, also when `files` is cut to `CasEventSink::maxFileListEntries`.

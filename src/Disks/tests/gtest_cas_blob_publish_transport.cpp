@@ -234,7 +234,8 @@ TEST(CASBlobPublishTransport, LostPutIsRepublishedWithAFreshEnvelope)
     EXPECT_EQ(build->putBlob(DB::Cas::tests::idOf(payload), std::move(source)).size, payload.size());
     pool->setEventSink(nullptr);
 
-    /// Both `HEAD`s and both `PUT`s are on the row of the publication that landed.
+    /// Both `PUT`s are on the row of the publication that landed; both `HEAD`s were answered on their first attempt.
+    EXPECT_TRUE(events->typed(DB::Cas::CasLogEventType::BlobProbe).empty());
     const auto writes = events->typed(DB::Cas::CasLogEventType::BlobWrite);
     ASSERT_EQ(writes.size(), 1u);
     EXPECT_EQ(writes[0].attempts, std::optional<UInt64>(2));

@@ -261,6 +261,7 @@ TEST(CASBlobIntentWriter, LandedAmbiguousPublicationIsAdoptedInThreeReads)
 
     /// The publication that landed is still counted on the reuse row that found it.
     EXPECT_TRUE(events->typed(CasLogEventType::BlobWrite).empty());
+    EXPECT_TRUE(events->typed(CasLogEventType::BlobProbe).empty()) << "both HEADs were answered on their first attempt";
     const auto reuses = events->typed(CasLogEventType::BlobReuse);
     ASSERT_EQ(reuses.size(), 1u);
     EXPECT_EQ(reuses[0].attempts, std::optional<UInt64>(1));
@@ -646,6 +647,7 @@ TEST(CASBlobWriteEvents, BlobIntentObserveCountsThePublicationsLostBeforeIt)
     const auto writes = events->typed(CasLogEventType::BlobWrite);
     ASSERT_EQ(writes.size(), 1u);
     expectRequestCounts(writes[0], 2);
+    EXPECT_TRUE(events->typed(CasLogEventType::BlobProbe).empty()) << "both HEADs were answered on their first attempt";
 }
 
 #if USE_AWS_S3
@@ -661,7 +663,7 @@ std::exception_ptr firstAttemptTimeout()
 
 }
 
-TEST(CASBlobWriteEvents, HeadAttemptsCountsTheReissueAfterAFirstAttemptTimeout)
+TEST(CASBlobWriteEvents, BlobProbeCountsTheReissueAfterAFirstAttemptTimeout)
 {
     auto backend = std::make_shared<WriterBackend>();
     auto pool = openPool(backend);
@@ -673,6 +675,11 @@ TEST(CASBlobWriteEvents, HeadAttemptsCountsTheReissueAfterAFirstAttemptTimeout)
     static_cast<void>(upload(*build, idOf(payload), BlobSource::fromString(payload)));
     pool->setEventSink(nullptr);
 
+    const auto probes = events->typed(CasLogEventType::BlobProbe);
+    ASSERT_EQ(probes.size(), 1u);
+    EXPECT_EQ(probes[0].status, CasEventStatus::Ok);
+    EXPECT_EQ(probes[0].reason, CasReasonCode::AttemptRetried);
+    EXPECT_EQ(probes[0].attempts, std::optional<UInt64>(2));
     const auto writes = events->typed(CasLogEventType::BlobWrite);
     ASSERT_EQ(writes.size(), 1u);
     expectRequestCounts(writes[0], 1);
@@ -680,7 +687,7 @@ TEST(CASBlobWriteEvents, HeadAttemptsCountsTheReissueAfterAFirstAttemptTimeout)
 
 /// The intent read between the `HEAD` and the row is itself a read-class request: reading the attempt count
 /// after it would report the intent read's count instead.
-TEST(CASBlobWriteEvents, HeadAttemptsSurvivesTheIntentRead)
+TEST(CASBlobWriteEvents, BlobProbeCountSurvivesTheIntentRead)
 {
     auto backend = std::make_shared<WriterBackend>();
     auto pool = openPool(backend);
@@ -694,6 +701,9 @@ TEST(CASBlobWriteEvents, HeadAttemptsSurvivesTheIntentRead)
     static_cast<void>(upload(*build, idOf(payload), BlobSource::fromString(payload)));
     pool->setEventSink(nullptr);
 
+    const auto probes = events->typed(CasLogEventType::BlobProbe);
+    ASSERT_EQ(probes.size(), 1u);
+    EXPECT_EQ(probes[0].attempts, std::optional<UInt64>(2));
     const auto observed = events->typed(CasLogEventType::BlobIntentObserve);
     ASSERT_EQ(observed.size(), 1u);
     expectRequestCounts(observed[0], std::nullopt);
