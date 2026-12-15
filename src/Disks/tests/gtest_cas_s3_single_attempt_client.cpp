@@ -1026,21 +1026,53 @@ TEST(CASBackend, LostPreconditionIsCountedAsRejectedNotUnresolved)
     store.put("/test-bucket/key", "another writer's bytes");
     CountingS3::CountingS3Server server(store.responder());
     auto backend = conditionalBackendForTest(S3ObjectCreationTestStorage::makeRetryingStorage(server.getUrl()));
-    DB::Cas::CasRequests requests(DB::Cas::BackendPtr(backend), DB::Cas::Fence::open());
+    DB::Cas::CasRequests requests(DB::Cas::BackendPtr(backend), DB::Cas::Fence::open(), {}, {}, nullptr, DB::Cas::kDefaultRequestWindowMs);
     const auto & counters = ProfileEvents::global_counters;
-    const auto attempts_before = counters[ProfileEvents::CASConditionalWriteAttempts].load();
-    const auto rejected_before = counters[ProfileEvents::CASConditionalWriteRejected].load();
-    const auto committed_before = counters[ProfileEvents::CASConditionalWriteCommitted].load();
-    const auto unresolved_before = counters[ProfileEvents::CASConditionalWriteUnresolved].load();
+    const auto attempts_before = counters[ProfileEvents::CASConditionalWriteAttempts];
+    const auto rejected_before = counters[ProfileEvents::CASConditionalWriteRejected];
+    const auto committed_before = counters[ProfileEvents::CASConditionalWriteCommitted];
+    const auto unresolved_before = counters[ProfileEvents::CASConditionalWriteUnresolved];
 
     auto op = requests.admit();
     const auto result = op.create("key", std::string(100, 'c'), DB::Cas::Retry::once());
 
     EXPECT_TRUE(std::holds_alternative<DB::Cas::Conflict>(result)) << "variant " << result.index();
-    EXPECT_EQ(counters[ProfileEvents::CASConditionalWriteAttempts].load() - attempts_before, 1u);
-    EXPECT_EQ(counters[ProfileEvents::CASConditionalWriteRejected].load() - rejected_before, 1u);
-    EXPECT_EQ(counters[ProfileEvents::CASConditionalWriteCommitted].load() - committed_before, 0u);
-    EXPECT_EQ(counters[ProfileEvents::CASConditionalWriteUnresolved].load() - unresolved_before, 0u);
+    EXPECT_EQ(counters[ProfileEvents::CASConditionalWriteAttempts] - attempts_before, 1u);
+    EXPECT_EQ(counters[ProfileEvents::CASConditionalWriteRejected] - rejected_before, 1u);
+    EXPECT_EQ(counters[ProfileEvents::CASConditionalWriteCommitted] - committed_before, 0u);
+    EXPECT_EQ(counters[ProfileEvents::CASConditionalWriteUnresolved] - unresolved_before, 0u);
+}
+
+/// A `NoSuchKey` answer to an `If-Match` replacement is the key vanishing under the writer, which is a lost race.
+/// `WriteBufferFromS3` surfaces it with the typed code and no error name, so this pins the classification.
+TEST(CASBackend, ReplacePathNoSuchKeyIsCountedAsRejected)
+{
+    (void)contextForTest();
+    std::atomic<size_t> puts = 0;
+    CountingS3::ObjectStore store([&puts](const CountingS3::Request & request, Poco::Net::HTTPServerResponse & response)
+    {
+        if (request.verb != CountingS3::Verb::PutObject)
+            return false;
+        if (puts.fetch_add(1) == 0)
+            return false;
+        CountingS3::sendError(response, Poco::Net::HTTPResponse::HTTP_NOT_FOUND, "NoSuchKey");
+        return true;
+    });
+    CountingS3::CountingS3Server server(store.responder());
+    auto backend = conditionalBackendForTest(S3ObjectCreationTestStorage::makeRetryingStorage(server.getUrl()));
+    DB::Cas::CasRequests requests(DB::Cas::BackendPtr(backend), DB::Cas::Fence::open(), {}, {}, nullptr, DB::Cas::kDefaultRequestWindowMs);
+    auto op = requests.admit();
+    const auto created = op.create("key", std::string(100, 'c'), DB::Cas::Retry::once());
+    ASSERT_TRUE(std::holds_alternative<DB::Cas::Committed>(created)) << "variant " << created.index();
+    const auto & counters = ProfileEvents::global_counters;
+    const auto rejected_before = counters[ProfileEvents::CASConditionalWriteRejected];
+    const auto unresolved_before = counters[ProfileEvents::CASConditionalWriteUnresolved];
+
+    const auto result = op.replace("key", std::string(100, 'd'), std::get<DB::Cas::Committed>(created).etag, DB::Cas::Retry::once());
+
+    EXPECT_TRUE(std::holds_alternative<DB::Cas::Conflict>(result)) << "variant " << result.index();
+    EXPECT_EQ(counters[ProfileEvents::CASConditionalWriteRejected] - rejected_before, 1u);
+    EXPECT_EQ(counters[ProfileEvents::CASConditionalWriteUnresolved] - unresolved_before, 0u);
 }
 
 /// MinIO can answer a create with `NoSuchKey`: there is no key to be missing under `If-None-Match`, so that
@@ -1058,17 +1090,17 @@ TEST(CASBackend, CreatePathNoSuchKeyStaysUnresolved)
     store.put("/test-bucket/key", "another writer's bytes");
     CountingS3::CountingS3Server server(store.responder());
     auto backend = conditionalBackendForTest(S3ObjectCreationTestStorage::makeRetryingStorage(server.getUrl()));
-    DB::Cas::CasRequests requests(DB::Cas::BackendPtr(backend), DB::Cas::Fence::open());
+    DB::Cas::CasRequests requests(DB::Cas::BackendPtr(backend), DB::Cas::Fence::open(), {}, {}, nullptr, DB::Cas::kDefaultRequestWindowMs);
     const auto & counters = ProfileEvents::global_counters;
-    const auto rejected_before = counters[ProfileEvents::CASConditionalWriteRejected].load();
-    const auto unresolved_before = counters[ProfileEvents::CASConditionalWriteUnresolved].load();
+    const auto rejected_before = counters[ProfileEvents::CASConditionalWriteRejected];
+    const auto unresolved_before = counters[ProfileEvents::CASConditionalWriteUnresolved];
 
     auto op = requests.admit();
     const auto result = op.create("key", std::string(100, 'c'), DB::Cas::Retry::once());
 
     EXPECT_TRUE(std::holds_alternative<DB::Cas::Conflict>(result)) << "variant " << result.index();
-    EXPECT_EQ(counters[ProfileEvents::CASConditionalWriteRejected].load() - rejected_before, 0u);
-    EXPECT_EQ(counters[ProfileEvents::CASConditionalWriteUnresolved].load() - unresolved_before, 1u);
+    EXPECT_EQ(counters[ProfileEvents::CASConditionalWriteRejected] - rejected_before, 0u);
+    EXPECT_EQ(counters[ProfileEvents::CASConditionalWriteUnresolved] - unresolved_before, 1u);
 }
 
 namespace
@@ -1093,18 +1125,18 @@ CreateAccounting createAnsweredWith(Poco::Net::HTTPResponse::HTTPStatus status, 
     store.put("/test-bucket/" + key, "another writer's bytes");
     CountingS3::CountingS3Server server(store.responder());
     auto backend = conditionalBackendForTest(S3ObjectCreationTestStorage::makeRetryingStorage(server.getUrl()));
-    DB::Cas::CasRequests requests(DB::Cas::BackendPtr(backend), DB::Cas::Fence::open());
+    DB::Cas::CasRequests requests(DB::Cas::BackendPtr(backend), DB::Cas::Fence::open(), {}, {}, nullptr, DB::Cas::kDefaultRequestWindowMs);
     const auto & counters = ProfileEvents::global_counters;
-    const auto rejected_before = counters[ProfileEvents::CASConditionalWriteRejected].load();
-    const auto unresolved_before = counters[ProfileEvents::CASConditionalWriteUnresolved].load();
+    const auto rejected_before = counters[ProfileEvents::CASConditionalWriteRejected];
+    const auto unresolved_before = counters[ProfileEvents::CASConditionalWriteUnresolved];
 
     auto op = requests.admit();
     const auto result = op.create(key, std::string(100, 'c'), DB::Cas::Retry::once());
 
     return {
         std::holds_alternative<DB::Cas::Conflict>(result),
-        counters[ProfileEvents::CASConditionalWriteRejected].load() - rejected_before,
-        counters[ProfileEvents::CASConditionalWriteUnresolved].load() - unresolved_before};
+        counters[ProfileEvents::CASConditionalWriteRejected] - rejected_before,
+        counters[ProfileEvents::CASConditionalWriteUnresolved] - unresolved_before};
 }
 
 }

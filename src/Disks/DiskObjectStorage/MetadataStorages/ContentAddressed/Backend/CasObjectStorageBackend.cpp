@@ -319,7 +319,7 @@ detail::ConditionalWriteOutcome detail::finalizeConditionalWrite(WriteBuffer & b
 /// Build-dispatching shim for the write paths below: without the AWS SDK there is no S3Exception
 /// to classify, so the errors of finalize simply propagate.
 static detail::ConditionalWriteOutcome
-finalizeConditionalWriteWithCause(WriteBuffer & buf, bool creates_object, bool & lost_race_confirmed)
+finalizeConditionalWriteWithCause(WriteBuffer & buf, [[maybe_unused]] bool creates_object, bool & lost_race_confirmed)
 {
 #if USE_AWS_S3
     return finalizeConditionalWriteClassified(buf, creates_object, lost_race_confirmed);
