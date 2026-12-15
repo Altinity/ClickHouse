@@ -1,4 +1,5 @@
 #include <Interpreters/ContentAddressedLog.h>
+#include <Interpreters/ContentAddressedEnumDataType.h>
 #include <base/EnumReflection.h>
 #include <base/getFQDNOrHostName.h>
 #include <Columns/ColumnArray.h>
@@ -30,19 +31,11 @@ namespace
 
 using Cas::CasReasonCode;
 
-template <typename E>
-DataTypePtr enumDataType()
-{
-    DataTypeEnum8::Values values;
-    for (const auto & [value, name] : magic_enum::enum_entries<E>())
-        values.emplace_back(String(name), static_cast<Int8>(value));
-    return std::make_shared<DataTypeEnum8>(std::move(values));
-}
-
-void insertNullable(IColumn & column, const std::optional<UInt64> & value)
+template <typename T>
+void insertNullable(IColumn & column, const std::optional<T> & value)
 {
     if (value)
-        column.insert(*value);
+        column.insert(static_cast<UInt64>(*value));
     else
         column.insertDefault();
 }
@@ -76,18 +69,17 @@ ColumnsDescription ContentAddressedLogElement::getColumnsDescription()
     auto uint64 = std::make_shared<DataTypeUInt64>();
     auto uint8 = std::make_shared<DataTypeUInt8>();
     auto nullable_uint64 = std::make_shared<DataTypeNullable>(uint64);
-    auto file_storage = std::make_shared<DataTypeEnum8>(DataTypeEnum8::Values{
-        {"inline", static_cast<Int8>(Cas::CasLogFileStorage::Inline)},
-        {"blob", static_cast<Int8>(Cas::CasLogFileStorage::Blob)}});
+    auto nullable_uint8 = std::make_shared<DataTypeNullable>(uint8);
+    auto file_storage = enumDataType<Cas::CasLogFileStorage, /*lower_case=*/true>();
     return ColumnsDescription
     {
         {"hostname", lc_string, "Host name of the server that made the row."},
         {"event_date", std::make_shared<DataTypeDate>(), "Event date."},
-        {"event_time", std::make_shared<DataTypeDateTime>(), "Event time."},
-        {"event_time_microseconds", std::make_shared<DataTypeDateTime64>(6), "Event time with microseconds."},
+        {"event_time", std::make_shared<DataTypeDateTime>(), "Time the row was delivered; see `thread_id`."},
+        {"event_time_microseconds", std::make_shared<DataTypeDateTime64>(6), "Delivery time with microseconds precision."},
         {"query_id", string, "Query that caused the event; empty on a background thread (GC, lease renewer)."},
-        {"thread_id", uint64, "OS thread that made the row."},
-        {"thread_name", string, "Name of the thread that made the row."},
+        {"thread_id", uint64, "OS thread that delivered the row. When several threads emit at once, one of them delivers the rows of the others."},
+        {"thread_name", string, "Name of the thread that delivered the row; see `thread_id`."},
         {"event_type", lc_string, "What happened: the object first, the action second."},
         {"status", enumDataType<Cas::CasEventStatus>(), "Ok: done. Skipped: not attempted, for `reason`. Conflict: another actor's state prevented it. Deferred: not done now, retried without intervention. Failed: an error, including established corruption."},
         {"reason", lc_string, "The condition that gave the event its status; empty when there is none beyond the event itself."},
@@ -118,7 +110,9 @@ ColumnsDescription ContentAddressedLogElement::getColumnsDescription()
         {"payload_bytes", nullable_uint64, "Data bytes the object carries. On a manifest row whose `files` is not cut, `payload_bytes = arraySum(files.payload_bytes)`. NULL when not known."},
         {"stored_bytes", nullable_uint64, "Bytes stored: for a blob `payload_bytes` plus the blob header, for a manifest its encoded body. NULL when not known."},
         {"duration_microseconds", nullable_uint64, "Duration of the operation; measured with millisecond precision. NULL when not measured."},
-        {"attempts", nullable_uint64, "Attempts the operation took. NULL when not counted."},
+        {"attempts", nullable_uint64, "Attempts the operation took. On a `BlobWrite`, `BlobReuse` and `BlobIntentObserve`: publication requests (`PUT`) sent so far, NULL when none. NULL when not counted."},
+        {"head_attempts", nullable_uint64, "Blob events only: `HEAD` requests sent before the upload, over all publication attempts of the blob; `2` also follows an ordinary store error. NULL on other events."},
+        {"is_head_first_attempt_timed_out", nullable_uint8, "Blob events only: 1 if the first attempt of a `HEAD` of the blob was cut by the first-attempt timeout and reissued at once, 0 if not. NULL on other events."},
         {"transport", lc_string, "How a `BlobWrite` sent the body: `streaming` or `server_side_copy`."},
         {"files_count", uint64, "Files of the manifest; the full count, also when `files` is cut."},
         {"is_files_truncated", uint8, "1 when `files` was cut to `cas_log_max_manifest_entries`."},
@@ -171,6 +165,8 @@ void ContentAddressedLogElement::appendToBlock(MutableColumns & columns) const
     insertNullable(*columns[i++], e.stored_bytes);
     insertNullable(*columns[i++], e.duration_microseconds);
     insertNullable(*columns[i++], e.attempts);
+    insertNullable(*columns[i++], e.head_attempts);
+    insertNullable(*columns[i++], e.is_head_first_attempt_timed_out);
     columns[i++]->insert(e.transport);
     columns[i++]->insert(e.files_count);
     columns[i++]->insert(static_cast<UInt8>(e.is_files_truncated));

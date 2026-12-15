@@ -9,6 +9,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasServerRoot.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/Local/LocalObjectStorage.h>
+#include <Disks/tests/cas_enum_column_check.h>
 #include <Disks/tests/cas_test_helpers.h>
 #include <Functions/FunctionFactory.h>
 #include <Common/tests/gtest_global_register.h>
@@ -169,6 +170,11 @@ const ActionsDAG::Node & equalsDiskName(ActionsDAG & dag, const String & name)
     return dag.addFunction(equals, {&input, &constant}, {});
 }
 
+}
+
+TEST(CASPoolMembersTable, EveryStateEnumeratorIsAValueOfTheStateColumn)
+{
+    DB::Cas::tests::expectEnum8CoversEnumerators<MountSlotState>(StorageSystemCasPoolMembers::getColumnsDescription().get("state").type);
 }
 
 TEST(CASPoolMembersTable, ColumnsAndEnumNumbersAreFixed)

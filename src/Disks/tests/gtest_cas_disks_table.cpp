@@ -6,6 +6,7 @@
 #include <Disks/DiskObjectStorage/ObjectStorages/Local/LocalObjectStorage.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasOwner.h>
 #include <Disks/tests/cas_killable_query.h>
+#include <Disks/tests/cas_enum_column_check.h>
 #include <Disks/tests/cas_test_helpers.h>
 #include <Storages/System/StorageSystemCasDisks.h>
 #include <base/defines.h>
@@ -21,6 +22,7 @@
 #include <filesystem>
 #include <future>
 #include <map>
+#include <set>
 #include <memory>
 #include <optional>
 #include <string>
@@ -207,6 +209,22 @@ TEST(CASDisksTable, ColumnsAndEnumNumbersAreFixed)
     for (const auto & column : StorageSystemCasDisks::getColumnsDescription())
         actual.emplace_back(column.name, column.type->getName());
     EXPECT_EQ(actual, expected);
+}
+
+TEST(CASDisksTable, EveryStateEnumeratorIsAValueOfItsColumn)
+{
+    const ColumnsDescription columns = StorageSystemCasDisks::getColumnsDescription();
+    DB::Cas::tests::expectEnum8CoversEnumerators<CasDiskState>(columns.get("state").type);
+
+    /// The renewal numbers are the table's contract, so only the names are tied to the enumerators.
+    const auto & renewal = dynamic_cast<const DataTypeEnum8 &>(*columns.get("lease_renewal_state").type);
+    std::set<String> column_names;
+    for (const auto & [name, value] : renewal.getValues())
+        column_names.insert(name);
+    std::set<String> enumerator_names;
+    for (const auto & name : magic_enum::enum_names<Cas::RenewalDriverState>())
+        enumerator_names.insert(String(name));
+    EXPECT_EQ(column_names, enumerator_names);
 }
 
 TEST(CASDisksTable, RowCarriesTheNumbersAndNullsOfItsSnapshot)

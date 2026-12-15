@@ -32,8 +32,8 @@ public:
                       "except `--fix legacy-markers`. "
                       "Exits 1 on a hard finding: a reachable object missing (blobs_missing, manifests_missing_or_mismatched), a hole in a ref-log "
                       "stream (namespaces_chain_broken), a corrupted GC run (gc_runs_corrupted), a malformed key (keys_unparsable), a malformed "
-                      "deletion intent (intents_malformed), a deletion intent, its body, a manifest body or the GC snapshot that could not be read "
-                      "(checks_failed), or a `pending` GC row whose deletion intent is absent while its body is "
+                      "deletion intent (intents_malformed), a deletion intent, its body, a creator's mount slot, a manifest body or the GC "
+                      "snapshot that could not be read (checks_failed), or a `pending` GC row whose deletion intent is absent while its body is "
                       "present (blobs_pending_without_intent). The summary line carries `status` and `first_failure_reason`. "
                       "Also exits 1 with TIMEOUT_EXCEEDED when `--partial` cut the scan short at its deadline, "
                       "unless a finding already failed it, and exits 1 when a namespace could not be checked (namespaces_unchecked). "
@@ -266,7 +266,7 @@ public:
         if (report.intent_unread > 0)
             throw Exception(
                 ErrorCodes::BAD_ARGUMENTS,
-                "cas-fsck: {} check(s) could not be completed (a deletion intent, its body or the GC snapshot could not be "
+                "cas-fsck: {} check(s) could not be completed (a deletion intent, its body, a creator's mount slot or the GC snapshot could not be "
                 "read), so the pool could not be fully checked; first failure: {}",
                 report.intent_unread, report.intent_unread_reason);
         /// `pending` is the one GC state a body is deleted from without re-reading the intent.

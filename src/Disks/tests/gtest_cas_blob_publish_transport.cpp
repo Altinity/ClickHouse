@@ -225,11 +225,21 @@ TEST(CASBlobPublishTransport, LostPutIsRepublishedWithAFreshEnvelope)
     auto build = startBuild(pool, payload);
     const std::string path = s3Path(pool->layout().blobKey(DB::Cas::tests::idOf(payload)));
     const uint64_t failed_before = failedPublicationAttempts();
+    auto events = std::make_shared<DB::Cas::tests::SharedEventLog>();
+    pool->setEventSink([events](DB::Cas::CasEvent e) { events->push(std::move(e)); });
 
     DB::Cas::BlobSource source;
     source.size = payload.size();
     source.open = [payload] { return std::make_unique<DB::ReadBufferFromOwnString>(payload); };
     EXPECT_EQ(build->putBlob(DB::Cas::tests::idOf(payload), std::move(source)).size, payload.size());
+    pool->setEventSink(nullptr);
+
+    /// Both `HEAD`s and both `PUT`s are on the row of the publication that landed.
+    const auto writes = events->typed(DB::Cas::CasLogEventType::BlobWrite);
+    ASSERT_EQ(writes.size(), 1u);
+    EXPECT_EQ(writes[0].head_attempts, std::optional<UInt64>(2));
+    EXPECT_EQ(writes[0].is_head_first_attempt_timed_out, std::optional<bool>(false));
+    EXPECT_EQ(writes[0].attempts, std::optional<UInt64>(2));
 
     const auto puts = requestsTo(store, Verb::PutObject, path);
     ASSERT_EQ(puts.size(), 2u);

@@ -114,7 +114,7 @@ owns no data, but it stays in the catalog. Once every table of a pool is dropped
 from deleting anything: an emptied pool is proven empty only by a catalog with no rows.
 
 `cas-fsck` prints one line per `Creating` row: the namespace, the creator's `server_root_id` and writer epoch,
-and what the creator's mount slot says; a slot it cannot read is listed as `unreadable` with the error, and the
+and what the creator's mount slot says; a slot it cannot read is listed as `unreadable` with the error and counted in `checks_failed`, and the
 scan goes on. `namespaces_creating_stalled` counts the `terminal` rows, `namespaces_creating_unproven` the others. The `GC` leader
 cancels a row in the catalog cleanup each round runs before its fold. For each cancel it observes as successful
 it writes one INFO line; this is not an exact audit of which
@@ -274,6 +274,12 @@ Returns one row. `clickhouse-client` prints it as one line without column names.
 the scan covered every namespace and has no hard finding, else `Failed`. `first_failure_reason` names the first hard
 finding, and is `ScanPartial` when the scan was incomplete and no hard finding came first. The `SYSTEM` form
 returns the row whatever the verdict. `cas-fsck` throws on most hard findings, but not on stale references: see the exit code note in [offline tools](#offline-tools).
+
+`blobs_missing` and `manifests_missing_or_mismatched` are the columns that mean data loss. The other hard findings are
+`namespaces_chain_broken`, `gc_runs_corrupted`, `keys_unparsable`, `intents_malformed`, `checks_failed`,
+`blobs_pending_without_intent` and `blobs_with_stale_references` (`NULL` in the SQL scan). `namespaces_unchecked` counts
+namespaces the scan could prove neither way, for example because the checkpoint changed during the scan; the scan is
+then partial. Rerun it and treat only a repeat as a finding.
 This summary-only form has no per-object `--detail` equivalent yet — for that, the offline `cas-fsck --detail`
 below is still needed.
 
@@ -320,6 +326,8 @@ After a scan, the `CASFsck*` gauges exist only on the server that ran it and res
 No field counts the bytes of a single class. The bytes of all unreferenced blobs are estimated by
 `blobs_listed_stored_bytes - blobs_reachable_stored_bytes`, which has weaker coverage gates than the counts. While `GC` is stopped, `blobs_awaiting_fold` grows as parts are dropped.
 
+A read of `SYSTEM CAS FSCK` that hits the query's memory limit is retried until its request window (`cas_request_window_ms`, 120 s by default) ends, then fails with a retryable `NETWORK_ERROR` that names the memory error. A scan under a held limit takes about two minutes per failed read and reports the failure as a failed check or an unchecked namespace, not as `MEMORY_LIMIT_EXCEEDED`. `KILL QUERY` and `max_execution_time` stop the retries after the attempt in flight. Raise `max_memory_usage` for the query and run it again.
+
 ### Reading the intent classes {#fsck-intent-classes}
 
 A scan of the whole pool lists `blob-intents/` and classifies each intent from its key alone: it counts the
@@ -349,7 +357,7 @@ accept an intent with other bytes as a confirmation.
 | `intents_replaced` | `--verify-intents` only. The body now at the key is another incarnation | No | None. `GC` removes the intent once no part references the blob; until then it stays |
 | `intents_body_gone` | `--verify-intents` only. No body at the key | No | None. This is the normal state of a deleted blob until `GC` removes the intent |
 | `intents_malformed` | The key is not an intent key; with `--verify-intents` also: the bytes are not the intent record | **Yes**: the report is unclean and `cas-fsck` exits 1 | No build writes such an object. Keep the key from the `--detail` output and file a bug; do not delete it by hand while `GC` runs |
-| `checks_failed` | A read of an intent (a `pending` row's, or any with `--verify-intents`) or a `HEAD` of its body failed, the body's token has no canonical identity, the fold seal `gc/state` names is absent, `gc/state` moved at every read of the `GC` snapshot, or `gc/state` is below generation 4, which every `GC` round refuses, so the `pending` rows were not checked | **Yes**: the report is unclean and `cas-fsck` exits 1, naming the first failure | The scan could not check what it was asked to. A denied `GET` or `HEAD` of one object lands here. A denied `LIST` of `blob-intents/` fails the whole scan with the store's error, and no summary is printed. Fix the store or the credential's rights and run again |
+| `checks_failed` | A read of an intent (a `pending` row's, or any with `--verify-intents`) or a `HEAD` of its body failed, the body's token has no canonical identity, the fold seal `gc/state` names is absent, `gc/state` moved at every read of the `GC` snapshot, or `gc/state` is below generation 4, which every `GC` round refuses, so the `pending` rows were not checked; a creator's mount slot that could not be read also counts | **Yes**: the report is unclean and `cas-fsck` exits 1, naming the first failure | The scan could not check what it was asked to. A denied `GET` or `HEAD` of one object lands here. A denied `LIST` of `blob-intents/` fails the whole scan with the store's error, and no summary is printed. Fix the store or the credential's rights and run again |
 | `blobs_pending_without_intent` | A `pending` row, its intent absent, its body present with the row's token | **Yes**: the report is unclean and `cas-fsck` exits 1 | `GC` would delete this body without warning any writer. Stop `GC` on every server of the pool before you scan again, and report it with the `--detail` output. The scan repairs nothing |
 | `blobs_pending_intent_absent` | A `pending` row, its intent absent, and its body gone or replaced (or the row moved on while the scan ran) | No | None. The row is about to become `standing` or to move; nothing is at risk |
 | `blobs_pending_token_rejected` | A `pending` row whose token has no canonical identity, so no intent key exists for it | No | None. `GC` never deletes such a body |
@@ -637,13 +645,13 @@ A count is `NULL` where the scan did not run the phase that measures it. A scan 
 | `status` | `Enum8` | `Ok` or `Failed`; `Skipped`, `Conflict` and `Deferred` do not occur. `Ok` when no hard finding is nonzero and the scan is complete, else `Failed`. Stale references are checked only by `cas-fsck --detail`, so `Ok` from `SYSTEM CAS FSCK` says nothing about them: `blobs_with_stale_references` is `NULL` there. `Ok` does not mean the payloads were read. With `--namespace PREFIX`, a prefix that matches no namespace also gives `Ok`: check the prefix against the catalog. `ref_records_walked` does not show coverage. |
 | `first_failure_reason` | `LowCardinality(String)` | Empty on `Ok`. Else the first hard finding in the order of the list above: `BlobMissing`, `ManifestMissingOrMismatched`, `ChainBroken`, `GCRunCorrupted`, `KeyUnparsable`, `IntentMalformed`, `CheckFailed`, `PendingWithoutIntent` or `StaleReferences`. A partial scan with no finding is `ScanPartial`. Several findings can apply at once; the counts show all of them. |
 | `is_partial` | `UInt8` | `1` when the scan did not cover the pool: it hit its deadline under `--partial`, or `namespaces_unchecked` is nonzero. |
-| `blobs_missing` | `Nullable(UInt64)` | Hard finding. Blobs a live ref names that the pool does not hold, after a recheck by `HEAD`. |
+| `blobs_missing` | `Nullable(UInt64)` | Hard finding. Blobs a live ref names that the pool does not hold, after a recheck against the ref's current manifest. If that recheck cannot read the manifest, the blob stays counted and its namespace is also counted in `namespaces_unchecked`. |
 | `manifests_missing_or_mismatched` | `Nullable(UInt64)` | Hard finding. Committed refs whose manifest body is absent or is not that ref's own. |
 | `namespaces_chain_broken` | `Nullable(UInt64)` | Hard finding. Namespaces whose ref-log chain has a proven hole. |
 | `gc_runs_corrupted` | `Nullable(UInt64)` | Hard finding. GC source-edge runs and fold seals a GC round refuses as corrupt. |
 | `keys_unparsable` | `Nullable(UInt64)` | Hard finding. Keys no `Layout` parser accepts, keys under `blobs/` included, `.meta` keys that are no legacy marker among them, plus ambiguous catalog lives. `NULL` when the scan did not list both the namespace tree and `blobs/` and found no such key. |
 | `intents_malformed` | `Nullable(UInt64)` | Hard finding. Keys under `blob-intents/` that are no intent key; with `--verify-intents` also intents whose bytes are not the intent record. |
-| `checks_failed` | `UInt64` | Hard finding. Reads of an intent or its body that failed, manifest bodies that did not decode for the stale-edge check, re-reads of the GC snapshot that gave no answer, and GC snapshots the scan could not read. |
+| `checks_failed` | `UInt64` | Hard finding. Reads of an intent or its body that failed, manifest bodies that did not decode for the stale-edge check, re-reads of the GC snapshot that gave no answer, GC snapshots the scan could not read, and creator mount slots `cas-fsck` could not read. |
 | `blobs_pending_without_intent` | `Nullable(UInt64)` | Hard finding. Condemned `pending` rows whose intent is absent while the body is present: GC would delete a body no writer is warned about. |
 | `blobs_with_stale_references` | `Nullable(UInt64)` | Hard finding. Blobs whose every remaining source edge names a manifest that no longer exists, so no round can reclaim them. `NULL` where the cross-check did not finish: it needs `--detail` over the whole pool, a GC snapshot read in full, every manifest body decoded, and a conclusive second snapshot read. |
 | `blobs_with_stale_references_superseded` | `Nullable(UInt64)` | Tool line only. Candidates for `blobs_with_stale_references` that a later read of the GC snapshot no longer shows. Not a finding. `NULL` where the cross-check did not finish. |
@@ -686,7 +694,7 @@ One row, or one line per key. The counts describe the work this run did, whateve
 |---|---|---|
 | `disk_name` | `String` | SQL result only. Disk the command ran on. |
 | `server_root_id` | `String` | Pool member the command decommissioned. |
-| `status` | `LowCardinality(String)` | `Ok` when the owner carries a verified retirement. `RetirementUnverified` when the run stopped before its verified mark; `warnings` say why. |
+| `status` | `Enum8` | `Ok` when the owner carries a verified retirement. `RetirementUnverified` when the run stopped before its verified mark; `warnings` say why. |
 | `warnings` | `Array(String)` | Per-object drain failures and other notes. Offline, one `warnings=` pair per element, and none when empty. |
 | `namespaces_removed` | `UInt64` | Namespaces this run dropped. The catalog row of a `Live` namespace stays `Removing` until GC deletes it; see `namespaces_pending_gc`. |
 | `namespaces_already_removed` | `UInt64` | Catalog rows that were already `Removing` when this run reached them. The run completes their removal if it was unfinished; their refs and precommits are not in `refs_removed` or `precommits_removed`. |

@@ -7,6 +7,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcShardPlan.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasInMemoryBackend.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFoldSealFormat.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasGcStateFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasRefSnapshotFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasRefProtocol.h>
@@ -4654,6 +4655,7 @@ TEST(CASFsck, CreatingRowsOfOneCreatorShareOneFailedSlotRead)
     EXPECT_EQ(backend->getCount(layout.mountKey("other-creator")), 1u) << "control: another creator costs its own read";
     ASSERT_EQ(rep.creating_rows.size(), 4u);
     EXPECT_EQ(rep.creating_unproven, 4u);
+    EXPECT_EQ(rep.intent_unread, 2u) << "one failed check per distinct creator, not per row";
     for (const FsckCreatingRow & row : rep.creating_rows)
     {
         EXPECT_FALSE(row.slot) << row.ns;
@@ -7073,4 +7075,220 @@ TEST(CASFsckInterrupt, AnErrorThatIsNoAnswerInsideTheLateRecheckEndsTheScanEvenI
     {
         EXPECT_EQ(e.code(), DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED) << e.message();
     }
+}
+
+/// A scan with one GC shard unread shows the GC-derived cells as `NULL`: the shards it did read say nothing about the
+/// unread one. The refused run itself is still a finding.
+TEST(CASFsck, AnUnreadGcShardLeavesTheGcClassCellsNull)
+{
+    const std::vector<uint64_t> in_shard = firstBlobOfEachShard(2);
+    FsckGcFixture f(/*create_budget=*/0, {in_shard[0], in_shard[1]}, /*gc_shards=*/2);
+    f.drop();
+    f.round();
+    const FsckReport control = runFsck(*f.store, /*detail=*/true);
+    ASSERT_TRUE(control.coverage.gc_snapshot_rows_read) << "positive control: every shard is read while no run is missing";
+    ASSERT_FALSE(isNullCell(control, "blobs_unreferenced_scheduled_for_deletion"));
+    for (const RunRef & run : adoptedRunsOf(f))
+        if (run.shard == 1)
+            removeFsckFixtureKey(*f.backend, run.key);
+
+    const FsckReport rep = runFsck(*f.store, /*detail=*/true);
+
+    EXPECT_FALSE(rep.coverage.gc_snapshot_rows_read);
+    const ReportCell corrupted = fsckCell(rep, "gc_runs_corrupted");
+    ASSERT_TRUE(std::holds_alternative<uint64_t>(corrupted)) << "a nonzero finding is shown from an unfinished phase";
+    EXPECT_EQ(std::get<uint64_t>(corrupted), 1u);
+    for (const char * name : {"blobs_pending_without_intent", "blobs_unreferenced_scheduled_for_deletion",
+                              "blobs_pending_intent_absent", "blobs_pending_token_rejected", "blobs_standing_present",
+                              "blobs_awaiting_fold", "blobs_unaccounted"})
+        EXPECT_TRUE(isNullCell(rep, name)) << name << ": " << formatFsckSummary(rep);
+}
+
+/// A manifest of a newer format abandons the stale-edge check as a failed check, like one that is corrupt, instead of
+/// aborting the `--detail` scan.
+TEST(CASFsck, ManifestOfANewerFormatAbandonsTheStaleEdgeCheckAsAFailedCheck)
+{
+    StaleEdgeFixture f;
+    f.publish("live", {2});
+    f.publish("stale", {1});
+    f.publish("other", {3}, kBaitNs);
+    f.gc.runRegularRound();
+    f.drop("stale");
+    f.removeManifestBody("stale");
+    const FsckReport control = runFsck(*f.store, /*detail=*/true);
+    ASSERT_EQ(control.stale_edge, 1u) << "positive control: the check finds the stale edge when it can run";
+
+    const String newer_key = f.layout().manifestKey(ManifestId{kBaitNs, ref(90, 0xF0)});
+    {
+        OperationForTest op(*f.backend);
+        const String newer = "{\"type\":\"cas_part_manifest\",\"v\":" + std::to_string(G_BUILD + 1) + "}\n";
+        ASSERT_TRUE(std::holds_alternative<Committed>((*op).create(newer_key, newer, Retry::standard())));
+    }
+
+    FsckReport report;
+    ASSERT_NO_THROW(report = runFsck(*f.store, /*detail=*/true));
+
+    EXPECT_EQ(report.stale_edge, 0u);
+    EXPECT_EQ(report.intent_unread, 1u) << formatFsckSummary(report);
+    EXPECT_NE(report.intent_unread_reason.find(newer_key), String::npos) << report.intent_unread_reason;
+    EXPECT_FALSE(report.stale_edge_measured);
+    EXPECT_TRUE(isNullCell(report, "blobs_with_stale_references"));
+    EXPECT_FALSE(report.clean());
+}
+
+/// A memory limit raised once inside the read of a deletion intent ends the scan: it is no answer about the intent,
+/// and counting it as a failed check would let the scan go on past the limit. The interruption check raises it, since
+/// a limit hit by a store read is reissued by the request layer.
+TEST(CASFsckInterrupt, AMemoryLimitInsideAnIntentReadEndsTheScanInsteadOfCountingAFailedCheck)
+{
+    FsckIntentFixture f;
+    f.body(1);
+    const String intent = f.currentIntent(1);
+    const FsckReport control = f.fsck(/*detail=*/false, /*fix=*/false, /*verify=*/true);
+    ASSERT_EQ(control.intent_current, 1u) << "positive control: the intent is read and found current";
+
+    std::atomic<bool> limit_due{false};
+    f.backend->beforeRead(intent, /*skip=*/0, [&] { limit_due = true; });
+    const ToolDeadline once = ToolDeadline().withInterrupt([&]
+    {
+        if (limit_due.exchange(false))
+            throw DB::Exception(DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED, "memory limit once");
+    });
+
+    try
+    {
+        const FsckReport report = runFsck(*f.store, /*detail=*/false, {}, once, /*partial_on_deadline=*/false, /*namespace_prefix=*/{},
+                                          /*fix_legacy_markers=*/false, /*verify_intents=*/true);
+        ADD_FAILURE() << "the scan went on after the error and returned: " << formatFsckSummary(report);
+    }
+    catch (const DB::Exception & e)
+    {
+        EXPECT_EQ(e.code(), DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED) << e.message();
+    }
+}
+
+/// The same for the read of a creator's mount slot, which only the scan of `cas-fsck` makes.
+TEST(CASFsckInterrupt, AMemoryLimitInsideACreatorSlotReadEndsTheScanInsteadOfMarkingTheRow)
+{
+    const auto makePool = []
+    {
+        auto backend = std::make_shared<RequestCountingBackend>();
+        PoolPtr store = openPoolForTest(backend);
+        const Layout & layout = store->layout();
+        CasOperation op = store->openRequests().admit();
+        CasRefCatalog::casAdmitEntry(op, layout, store->poolConfig().gc_shards, CatalogEntry{
+            .ns = RootNamespace{"00/slot_limit@cas@"}, .state = NsState::Creating, .incarnation = UInt128{0xc1},
+            .creator = CreatorFence{.server_root_id = "slot-creator", .writer_epoch = 1, .fence_generation = 1}});
+        setWatermarkMinActive(*backend, layout, "slot-creator", /*writer_epoch*/ 1, /*min_active_build_sequence*/ 1);
+        return std::pair{backend, store};
+    };
+
+    uint64_t slot_read = 0;
+    {
+        const auto [backend, store] = makePool();
+        const uint64_t before = backend->requests.load();
+        const FsckReport control = runFsckReadingCreatorSlots(*store);
+        ASSERT_EQ(control.creating_unproven, 1u);
+        for (const auto & [number, key] : backend->read_trace)
+            if (number > before && key == store->layout().mountKey("slot-creator") && !slot_read)
+                slot_read = number - before;
+        ASSERT_GT(slot_read, 1u) << "positive control: the scan reads the creator's slot";
+    }
+
+    const auto [backend, store] = makePool();
+    const uint64_t before = backend->requests.load();
+    std::atomic<bool> limit_due{false};
+    backend->on_request = [&](uint64_t number)
+    {
+        if (number - before == slot_read - 1)
+            limit_due = true;
+    };
+    const ToolDeadline once = ToolDeadline().withInterrupt([&]
+    {
+        if (limit_due.exchange(false))
+            throw DB::Exception(DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED, "memory limit once");
+    });
+
+    try
+    {
+        const FsckReport report = runFsck(*store, /*detail=*/false, {}, once, /*partial_on_deadline=*/false, /*namespace_prefix=*/{},
+                                          /*fix_legacy_markers=*/false, /*verify_intents=*/false, /*fix_concurrency=*/1,
+                                          /*read_creator_slots=*/true);
+        ADD_FAILURE() << "the scan went on after the error and returned: " << formatFsckSummary(report);
+    }
+    catch (const DB::Exception & e)
+    {
+        EXPECT_EQ(e.code(), DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED) << e.message();
+    }
+}
+
+/// A creator slot the scan could not read is a check that did not happen: the report is unclean and the failure is
+/// counted, though the row itself stays a soft finding.
+TEST(CASFsck, AnUnreadableCreatorSlotIsACountedFailedCheck)
+{
+    auto backend = std::make_shared<FsckFaultBackend>();
+    PoolPtr store = openPoolForTest(backend);
+    const Layout & layout = store->layout();
+    CasOperation op = store->openRequests().admit();
+    CasRefCatalog::casAdmitEntry(op, layout, store->poolConfig().gc_shards, CatalogEntry{
+        .ns = RootNamespace{"00/slot_unread@cas@"}, .state = NsState::Creating, .incarnation = UInt128{0xc1},
+        .creator = CreatorFence{.server_root_id = "unread-creator", .writer_epoch = 1, .fence_generation = 1}});
+    setWatermarkMinActive(*backend, layout, "unread-creator", /*writer_epoch*/ 1, /*min_active_build_sequence*/ 1);
+    const FsckReport control = runFsckReadingCreatorSlots(*store);
+    ASSERT_EQ(control.creating_unproven, 1u) << "positive control: the row is reported";
+    ASSERT_EQ(control.intent_unread, 0u) << formatFsckSummary(control);
+    ASSERT_TRUE(control.clean()) << "positive control: a readable slot leaves the report clean: " << formatFsckSummary(control);
+
+    backend->refused_reads.insert(layout.mountKey("unread-creator"));
+    const FsckReport rep = runFsckReadingCreatorSlots(*store);
+
+    EXPECT_EQ(rep.creating_unproven, 1u);
+    EXPECT_EQ(rep.intent_unread, 1u) << formatFsckSummary(rep);
+    EXPECT_NE(rep.intent_unread_reason.find("unread-creator"), String::npos) << rep.intent_unread_reason;
+    EXPECT_FALSE(rep.clean());
+}
+
+/// A manifest the late blob recheck cannot read leaves the recheck unfinished: the namespace is unchecked, so the
+/// report says that the loss was not confirmed against the ref's current manifest. The blob stays reported as missing,
+/// as in every other recheck that cannot finish, because its absence was shown by `HEAD`.
+TEST(CASFsck, AnUnreadableManifestInTheLateBlobRecheckLeavesTheNamespaceUnchecked)
+{
+    /// A fresh pool for each scan: a manifest the first scan read is cached, so the recheck of the second would not
+    /// reach the backend.
+    struct LatePool
+    {
+        std::shared_ptr<FsckFaultBackend> backend = std::make_shared<FsckFaultBackend>();
+        PoolPtr store = openPoolForTest(backend);
+        String manifest_key;
+
+        LatePool()
+        {
+            const Layout & layout = store->layout();
+            const RootNamespace ns{"00/late_unreadable@cas@"};
+            const ManifestRef r = ref(1, 0xA2);
+            manifest_key = layout.manifestKey(writeManifestRaw(*backend, layout, ns, r, {blobEntryFor("a", numberedBlobHash(1))}));
+            writeFsckCheckpoint(*backend, layout, ns,
+                RefTxnId{1, publishCommittedTransition(*backend, layout, ns, "tbl", std::nullopt, r)});
+        }
+    };
+
+    uint64_t manifest_reads = 0;
+    {
+        LatePool control_pool;
+        const FsckReport control = runFsck(*control_pool.store, /*detail=*/false);
+        ASSERT_EQ(control.blobs_missing, 1u) << "positive control: the late recheck confirms the loss";
+        ASSERT_EQ(control.unchecked, 0u) << formatFsckSummary(control);
+        manifest_reads = control_pool.backend->getCount(control_pool.manifest_key);
+        ASSERT_EQ(manifest_reads, 2u) << "positive control: the walk reads the manifest, then the recheck reads it again";
+    }
+
+    LatePool pool;
+    pool.backend->beforeRead(pool.manifest_key, /*skip=*/manifest_reads - 1, [&] { pool.backend->refused_reads.insert(pool.manifest_key); });
+    const FsckReport rep = runFsck(*pool.store, /*detail=*/false);
+
+    EXPECT_EQ(pool.backend->getCount(pool.manifest_key), manifest_reads) << "the recheck's read was the refused one";
+    EXPECT_EQ(rep.blobs_missing, 1u);
+    EXPECT_EQ(rep.unchecked, 1u) << formatFsckSummary(rep);
+    EXPECT_TRUE(rep.incomplete());
+    EXPECT_FALSE(rep.clean());
 }

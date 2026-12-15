@@ -35,7 +35,6 @@ namespace ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
     extern const int CORRUPTED_DATA;
-    extern const int LIMIT_EXCEEDED;
     extern const int LOGICAL_ERROR;
     extern const int TIMEOUT_EXCEEDED;
     extern const int UNKNOWN_FORMAT_VERSION;
@@ -337,11 +336,13 @@ bool blobStillReferenced(CasOperation & op, Pool & store, const Layout & layout,
         catch (const Exception & e)
         {
             rethrowIfNotAboutTheNamespace(e);
+            record_unchecked(RootNamespace{ns_part}, bkey, "late blob recheck: the manifest of the ref is unreadable: " + e.message());
             return true;   /// cannot confirm the ref moved away — keep the conservative verdict
         }
         catch (...)
         {
             rethrowIfStoppedOwnersFailure();
+            record_unchecked(RootNamespace{ns_part}, bkey, "late blob recheck: the manifest of the ref could not be read");
             return true;
         }
     }
@@ -1068,6 +1069,8 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                     rethrowIfNotAboutTheNamespace(e);
                     deadline.rethrowIfOutOfTime(op, e, "reading creator mount slots");
                     slot_read->second.error = e.message();
+                    countIntentUnread(report, "the mount slot of creator " + entry.creator->server_root_id + " could not be read: "
+                        + e.message());
                 }
             }
             FsckCreatingRow row{.ns = entry.ns.string(), .creator_root = entry.creator->server_root_id,
@@ -1633,8 +1636,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                 catch (const Exception & e)
                 {
                     rethrowIfNotAboutTheNamespace(e);
-                    if (e.code() != ErrorCodes::CORRUPTED_DATA && e.code() != ErrorCodes::UNKNOWN_FORMAT_VERSION
-                        && e.code() != ErrorCodes::LIMIT_EXCEEDED)
+                    if (e.code() != ErrorCodes::CORRUPTED_DATA && e.code() != ErrorCodes::UNKNOWN_FORMAT_VERSION)
                         throw;
                     countIntentUnread(report, "the stale-edge check was abandoned: the manifest body " + mkey + " does not decode: "
                         + e.message());
