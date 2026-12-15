@@ -99,7 +99,7 @@ entirely before release. Treat this table as a snapshot of the current build, no
 | `cas_blob_hash_allow_new` | `false` | Explicit opt-in to admit a new hash algorithm into an existing pool. One-way: once admitted, the pool carries both algorithms permanently |
 | `cas_allow_packed_parts` | `false` | Allow creation of new `Packed` MergeTree parts on this disk. The decision uses the actual destination disk, not every disk in its storage policy. A `type=cache` disk inherits this capability from the wrapped `CAS` disk; set the key in the `metadata_type=cas` disk block. Existing `Packed` parts remain readable when this setting is `false` |
 | `skip_access_check` | `false` | Skip the boot-time capability probe (start now, fix later). Only the preflight probe is skipped — the check that the object storage supports single-attempt conditional writes still runs on every ordinary writable start. **Not available on a writable generation-token (GCS) disk**, which refuses to mount with it: there, the probe battery is the only proof that a token-exact delete carries its generation precondition. Mount such a disk read-only if you need to defer the check |
-| `cas_mount_lease_ttl_ms` | `40000` | The lease length. A server admits a write only while more than two attempt envelopes plus `cas_lease_safety_margin_ms` remain (24 s after the last renewal with defaults); every other server waits at least the TTL before fencing or reclaiming its slots slot (≥ 1, at most 600000 — a larger value is clamped to 10 minutes with a warning at startup, so no holder declares a longer lease). Lower values shorten recovery after this server's crash but reduce tolerance for object-storage and scheduling delays. Set `30000` for faster recovery after a crash, at the costs [below](#mount-lease-costs) |
+| `cas_mount_lease_ttl_ms` | `40000` | The lease length. A server admits a write only while more than two attempt envelopes plus `cas_lease_safety_margin_ms` remain (24 s after the last renewal with defaults); every other server waits at least the TTL before fencing or reclaiming its slot (≥ 1, at most 600000 — a larger value is clamped to 10 minutes with a warning at startup, so no holder declares a longer lease). Lower values shorten recovery after this server's crash but reduce tolerance for object-storage and scheduling delays. Set `30000` for faster recovery after a crash, at the costs [below](#mount-lease-costs) |
 | `cas_mount_renew_period_ms` | `10000` | Milliseconds between background mount-lease renewals (≥ 1). It must leave enough time for two attempt envelopes (a renewal write and its settlement read) and the lease safety margin before the TTL expires: `period + 2 × envelope + margin < TTL` |
 | `cas_gc_snapshot_generations_to_keep` | `3` | GC snapshot generations retained. `0` is refused: set a large number instead. `1` is loaded as `2` with a warning: with one generation, a round that loses its commit can delete the generation the pool still adopts |
 | `cas_gc_shards` | `1` | Blob-hash-prefix reducer shards (≥ 1). Recorded in the pool at creation. The pool keeps its recorded count, so a changed value is not a tuning knob for an existing pool. Check the persisted count before you assume a change applied |
@@ -175,7 +175,7 @@ A short-lease pause clears only after a renewal that leaves enough budget for a 
 |---|---|---|---|---|
 | Restart wait of a server that died without releasing its mount | about 43 s | 47 s plus the start time | about 138 s | 30 s and 120 s measured; 40 s derived from the threshold below |
 | GC fence of a dead mount | about 103 s | 52 s at the earliest | about 224 s | 30 s and 120 s measured; 40 s derived from the range below |
-| `system.cas_pool_members` shows `Expired` after | 45 s | 60 s | 180 s | Derived: `lease + lease / 2` |
+| `system.cas_pool_members` shows `Expired` after | 45 s | 60 s | 180 s | Derived: expiry plus half the observer's lease TTL, here equal to the lease |
 | A server whose renewals stop pauses its own writes after the start of its last successful renewal | 14 s | 24 s | 104 s | Derived: `lease − write reserve` |
 | The same server starts no ordinary store read after the same start | 21 s | 31 s | 111 s | Derived: `lease − envelope − cas_lease_safety_margin_ms` |
 | The same server stops serving resident table refs after the same start | 28 s | 38 s | 118 s | Derived: `lease − cas_lease_safety_margin_ms` |
@@ -455,7 +455,7 @@ pool that opens with another dialect than the one it recorded is refused.
 
 ## Migration from unprefixed keys {#migration-from-unprefixed-keys}
 
-The unprefixed spelling of a `CAS` setting is accepted for now and reported at server startup. It
+The unprefixed spelling of a `CAS` setting is accepted and reported at server startup. It
 will stop being accepted; update configurations to the `cas_` names in the table above.
 
 Two keys deliberately remain unprefixed: `skip_access_check`, shared with the generic disk layer,
@@ -477,7 +477,7 @@ requiring a fresh pool.
 
 ## Upgrading to the 40 s lease and request window defaults {#upgrading-lease-defaults}
 
-Builds that include this change move these defaults:
+Compared with older builds, these defaults move:
 
 - `cas_mount_lease_ttl_ms` moves from `30000` to `40000`. The wait after a hard restart grows with it,
   from about 43 s to 47 s plus the start time (see [the lease costs](#mount-lease-costs)).
@@ -508,8 +508,7 @@ the pool runs a build with the rule.
 - An older build started on the holder's own `server_root_id` after a hard kill reclaims the slot after
   30 s + 5 % + half its renewal period: 36.5 s with a 10 s period, inside the holder's lease.
 - The holder learns of a fence or a reclaim only at its next renewal, which the store refuses. New writes
-  stop 24 s after its last renewal; a request admitted before then can still land for up to two envelopes
-  (14 s with defaults).
+  stop 24 s after its last renewal; a request admitted before then can still land, and the store may apply a sent request after its envelope: the reserve does not bound late delivery.
 - Its ref-log appends, catalog writes and checkpoint writes in that window are conditional, but the
   store refuses one only if another writer changed the same key first; the fence changes none of these
   keys. Blob publication has no store precondition, and namespace files are written without looking at
@@ -525,7 +524,7 @@ observer's own lease and the lease the holder declares, so mixed values are safe
 
 **The request window key.** `cas_request_window_ms` is unknown to older builds, which refuse to load
 the disk with `UNKNOWN_SETTING`. Set it only after every server that reads the configuration runs a
-build that includes this change, and remove it before a downgrade.
+build that knows the key, and remove it before a downgrade.
 
 **Long attempt envelopes.** A writable disk opens only when `cas_request_window_ms` is larger than
 twice the attempt envelope, so with the default window an envelope of 60 s or more refuses to open.
@@ -559,7 +558,7 @@ When the disk starts, the server writes one line at `Information` level, with th
 CAS disk 'cas' effective settings: cas_scratch_path=... cas_gc_enabled=1 cas_gc_interval_sec=60 ... skip_access_check=false
 ```
 
-Find it with `SELECT event_time, message FROM system.text_log WHERE message LIKE 'CAS disk ''<disk>'' effective settings:%' ORDER BY event_time DESC LIMIT 1`, with your disk name. The line lists every `cas_*` disk setting in this table, in the order of the source. It does not list the endpoint, any credential or the generic disk key `readonly`, which is read by the disk, not by this settings object. The request budget derived from some of these values has its own line, `CAS request budget in effect`. A change in the configuration file takes effect after the next start of the server. The line is written when the disk is created, before the pool opens: confirm a successful mount in `system.cas_disks` as well.
+Find it with `SELECT event_time, message FROM system.text_log WHERE event_time >= now() - uptime() AND startsWith(message, 'CAS disk ''<disk>'' effective settings:') ORDER BY event_time_microseconds DESC LIMIT 1`, with your disk name. Older lines of earlier starts stay in the table, and `LIKE` would treat an underscore in a disk name as a wildcard. The line lists every `cas_*` disk setting in this table, in the order of the source. It does not list the endpoint, any credential or the generic disk key `readonly`, which is read by the disk, not by this settings object. The request budget derived from some of these values has its own line, `CAS request budget in effect`. A change in the configuration file takes effect after the next start of the server. The line is written when the disk is created, before the pool opens: confirm a successful mount in `system.cas_disks` as well.
 
 ## Server-level settings {#server-settings}
 
@@ -572,7 +571,7 @@ These settings are process-wide rather than scoped to one disk block.
 
 ## Write bandwidth limits {#write-bandwidth-limits}
 
-These limits pace blob bodies and part files staged in the object store with `cas_staging_backend = s3`:
+These limits pace the uploads of blob bodies and part files:
 
 | Setting | Paces |
 |---|---|

@@ -86,8 +86,8 @@ Each server owns the catalog rows under its own identity and writes only its own
 — that part is shared-nothing, same as `ReplicatedMergeTree` today. What CAS adds is a single
 **shared** resource: the blob content space, addressed purely by content hash, which is
 write-once and conflict-free by construction — two servers writing the same content write the
-same key; the stored bytes differ only in the header's fresh incarnation tag, and an existing body is reused after a
-`HEAD`, so there is nothing to reconcile. The only mutual exclusion CAS
+same key; the stored bytes can differ in the header (build, provenance, intended ref and incarnation tag), and a suitable existing body is reused after a
+`HEAD` when no matching deletion intent exists, so there is nothing to reconcile. The only mutual exclusion CAS
 needs anywhere is a conditional write (create-if-absent, or compare-and-swap on a token) against
 a single object.
 

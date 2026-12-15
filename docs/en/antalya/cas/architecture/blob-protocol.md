@@ -142,8 +142,7 @@ The blob content hash is pluggable per pool, fixed at pool creation for new writ
 `cityhash128` (default), `xxh3-128`, or `sha256` (`parseBlobHashAlgo`,
 `Primitives/CasBlobDigest.h`). A blob is identified by the pair `BlobRef = (BlobHashAlgo, digest)`,
 never by a bare digest — a bare digest is ambiguous once more than one algorithm can appear in a
-pool. `cas_blob_hash_allow_new` gates admitting a second algorithm into an already-populated pool's
-`algos_used` set; it defaults to off. Equal payloads under two algorithms are two blobs.
+pool. `cas_blob_hash_allow_new` permits adding another algorithm to the `algos_used` set of an already-populated pool; it defaults to off. A writer picks one of the admitted algorithms. Equal payloads under two algorithms are two blobs.
 
 `cityhash128` is not cryptographically collision-resistant. A pool whose users are mutually
 untrusted, and insert only through trusted servers, should run `sha256` — CAS enforces no policy choice here; the operator picks
@@ -205,9 +204,10 @@ sequenceDiagram
     else intent present
         W->>S3: PUT blob unconditional re-upload, fresh incarnation tag, token t2
     end
+    Note over GC: round n+1 -- the writer's precommit is counted, in-degree >= 1
     end
 
-    Note over GC: round n+1 -- the cut still shows 0
+    Note over GC: round n+1 without a writer -- the cut still shows 0
     GC->>S3: HEAD blob
     alt still t1
         GC->>S3: DELETE blob If-Match t1

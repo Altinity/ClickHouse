@@ -56,7 +56,7 @@ replicas and backups is lost. Within one backup, files with the same size and ch
 
 **An `S3(...)` destination on the same `S3` endpoint as the pool** — the copy of a blob then runs
 inside the `S3` store itself, without sending the bytes through ClickHouse, when the pool disk's own
-credentials can read the source and write the destination. The destination can be another bucket. If the store
+credentials can read the source, start a multipart upload and copy into the destination. The backup's own client must be able to write there too. The destination can be another bucket. If the store
 answers `AccessDenied`, the blob goes through ClickHouse's buffers instead, so plan for the full transfer. The
 server issues one `UploadPartCopy` per upload part, so a payload larger than one part takes several.
 
@@ -82,7 +82,7 @@ the payload is read and written through ClickHouse instead. That is slower, but 
 reads only the payload range of the blob object, directly from the pool, and uploads it to the
 backup. It takes that path on its own in four cases: the blob object is 5 MiB or smaller; the query
 sets `s3_allow_multipart_copy = 0`; the store is recognized as `GCS`, whose current XML API has no
-`UploadPartCopy`; or `UploadPartCopy` is refused with `AccessDenied`.
+`UploadPartCopy`; or `AccessDenied` refuses the multipart upload or `UploadPartCopy`.
 
 The size limit comes from `S3`: it accepts a byte range in `UploadPartCopy` only if the source object
 is greater than 5 MB, and answers `InvalidRequest` otherwise. The limit is on the whole blob object,

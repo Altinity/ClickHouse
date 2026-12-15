@@ -76,7 +76,7 @@ Steps for both follow in the next two sections.
 
 ## Pack small parts into one object {#packed-parts}
 
-By default a `Compact` part has 1 blob: `data.bin`. A `Wide` part has 2 or more blobs per column. A `Packed` part is one blob: one `data.packed` archive.
+By default a `Compact` part has 1 blob: `data.bin`. A `Wide` part has 2 or more blobs per column. A `Packed` part has one main blob, the `data.packed` archive. Projections and separately written files can add objects.
 
 Fewer objects mean fewer requests per part. To pack parts smaller than 150 MiB:
 

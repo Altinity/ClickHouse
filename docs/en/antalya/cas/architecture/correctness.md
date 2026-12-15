@@ -10,7 +10,7 @@ doc_type: 'reference'
 # CAS architecture — correctness {#correctness}
 
 `CAS` treats formal modelling as a pre-implementation gate, not after-the-fact documentation. No
-task that changes safety-relevant behavior starts until the relevant `TLA+` model is green, and
+change to safety-relevant behavior starts until the relevant `TLA+` model is green, and
 "green" means every safety and liveness stage holds **and** every deliberately sabotaged variant
 (`sab_*`) violates the specific rule it targets. A sabotage that fails to reproduce its named
 counterexample is treated as seriously as a real violation — it means the model was not actually
@@ -44,7 +44,7 @@ sabotaged variant produces.
 
 ## Soak and chaos: the empirical oracle {#soak-and-chaos}
 
-Model-checking and the soak/chaos harness (`utils/ca-soak/`) catch different classes of error, and
+Model-checking and the soak/chaos harness (a soak harness outside this repository) catch different classes of error, and
 the design leans on both rather than either alone. `TLA+` proves a protocol's constraints before a
 line of `C++` exists — the two-coordinate namespace-incarnation proof and the build-root necessity
 proof were both design decisions made this way. The soak, running two `ReplicatedMergeTree`
@@ -54,8 +54,8 @@ both first observed live in `system.cas_log` during soak runs, before either got
 quiesced soak checkpoint cross-checks `SQL` results against a model oracle and runs
 `clickhouse-disks --query 'cas-fsck'` plus `cas-gc-dryrun`, asserting `blobs_missing=0` and `manifests_missing_or_mismatched=0`.
 
-The relationship runs in both directions: the historical resurrect-reupload orphan (`utils/ca-soak` scenario
-S30, root-caused via `system.cas_log`) got a focused `TLA+` reproduction that proved the fix and
+The relationship runs in both directions: the historical resurrect-reupload orphan (found in a soak run and
+root-caused via `system.cas_log`) got a focused `TLA+` reproduction that proved the fix and
 was then retired once a deterministic `gtest` (`CASGCLeak.ResurrectReplacedIncarnationReclaimed`)
 covered the same scenario for less ongoing cost — the model did its job as a pre-implementation
 gate and the regression coverage moved to the cheaper, faster tool. A model's proven-safe shape

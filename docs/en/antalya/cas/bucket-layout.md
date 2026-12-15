@@ -43,11 +43,11 @@ All objects of one pool live under one path: the `endpoint` of the `CAS` disk. O
 | Prefix | What it holds | Written by | Deleted by |
 |---|---|---|---|
 | `_pool_meta` | Pool id, hash algorithms, format version | The first server that starts on an empty path. Rewritten when a new hash is admitted (`cas_blob_hash_allow_new`) and by `cas-migrate-pool` | Never |
-| `blobs/<algo>/<xx>/<hash>` | Bytes of one part file, or one whole `Packed` part | Any server, on `INSERT`, merge and mutation. Normally only when the blob is absent. A writer can upload it again when the old one is unusable or a deletion intent exists | The `GC` leader, when no part uses it |
+| `blobs/<algo>/<xx>/<hash>` | Bytes of one part file, or the `data.packed` archive of a `Packed` part | Any server, on `INSERT`, merge and mutation. Normally only when the blob is absent. A writer can upload it again when the old one is unusable or a deletion intent exists | The `GC` leader, when no part uses it |
 | `blob-intents/<algo>/<xx>/<hash>/...` | A deletion note for one blob | The `GC` leader, and `cas-migrate-pool` | The `GC` leader |
 | `cas/ref_catalog` | The list of tables in the pool | Servers, at each step of a table's life: `Creating`, `Live`, `Removing` | One row of a dropped table is removed by the `GC` leader. The object stays |
 | `cas/manifests/<server_root_id>/...` | One manifest per part version | The server that builds the part | The `GC` leader, after the part is gone |
-| `cas/ns/stream/<id>/_log/`, `_snap/` | Ref log and ref snapshots of one table | Servers on commit. Snapshots also by `GC` | The `GC` leader, after a snapshot covers them, or after `DROP TABLE` |
+| `cas/ns/stream/<id>/_log/`, `_snap/` | Ref log and ref snapshots of one table | Servers on commit. Servers also publish the snapshots and advance the checkpoint | The `GC` leader, only after it checks the recovery base of the checkpoint and the fold coverage, or after `DROP TABLE` |
 | `cas/ns/state/<id>/` | Checkpoint of one table, and loose files of the table | Servers | The `GC` leader, after `DROP TABLE`. A server can delete a loose file of a live table earlier |
 | `gc/state`, `gc/hb`, `gc/maintenance_state` | `GC` state and lease, leader heartbeat, cursor of the namespace janitor | The `GC` leader | Never |
 | `gc/gen/<n>/...` | Results of `GC` rounds | The `GC` leader | The `GC` leader. It keeps the last `cas_gc_snapshot_generations_to_keep` (3) |
