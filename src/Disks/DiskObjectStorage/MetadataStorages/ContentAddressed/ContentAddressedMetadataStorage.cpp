@@ -2219,7 +2219,7 @@ std::optional<ContentAddressedMetadataStorage::BlobViewPlan> ContentAddressedMet
     /// `partAccess()` then `store()` pair (each an independent `pointer_mutex` acquisition) -- see
     /// `poolAccess()`.
     const auto snap = poolAccess();
-    const auto manifest_view = snap.part_access->getView(r->refKey(), Cas::Freshness::CachedForLoad);
+    auto manifest_view = snap.part_access->getView(r->refKey(), Cas::Freshness::CachedForLoad);
     if (!manifest_view)
         return std::nullopt;
     if (const auto * entry = manifest_view->findFile(r->file))
@@ -2231,7 +2231,7 @@ std::optional<ContentAddressedMetadataStorage::BlobViewPlan> ContentAddressedMet
         plan.object = StoredObject(physicalKey(location.key), path, location.offset + location.length);
         plan.payload_offset = location.offset;
         plan.payload_end = location.offset + location.length;
-        plan.make_view = Cas::makeBlobViewFactory(manifest_view, entry, snap.pool->poolConfig().blob_read_reporter);
+        plan.make_view = Cas::makeBlobViewFactory(std::move(manifest_view), entry, snap.pool->poolConfig().blob_read_reporter);
         return plan;
     }
     return std::nullopt;
