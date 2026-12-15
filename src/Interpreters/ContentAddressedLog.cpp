@@ -109,7 +109,7 @@ ColumnsDescription ContentAddressedLogElement::getColumnsDescription()
         {"payload_bytes", nullable_uint64, "Data bytes the object carries. On a manifest row whose `files` is not cut, `payload_bytes = arraySum(files.payload_bytes)`. NULL when not known."},
         {"stored_bytes", nullable_uint64, "Bytes stored: for a blob `payload_bytes` plus the blob header, for a manifest its encoded body. NULL when not known."},
         {"duration_microseconds", nullable_uint64, "Duration of the operation; measured with millisecond precision. NULL when not measured."},
-        {"attempts", nullable_uint64, "Requests sent for the thing the event reports; NULL when not counted. Per event in the documentation."},
+        {"attempts", nullable_uint64, "Attempts made for the thing the event reports (requests sent, write attempts or hold attempts); NULL when not counted. Per event in the documentation."},
         {"transport", lc_string, "How a `BlobWrite` sent the body: `streaming` or `server_side_copy`."},
         {"files_count", uint64, "Files of the manifest; the full count, also when `files` is cut."},
         {"is_files_truncated", uint8, "1 when `files` was cut to `cas_log_max_manifest_entries`."},

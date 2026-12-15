@@ -181,7 +181,7 @@ struct CasEvent
     std::optional<UInt64> payload_bytes;
     std::optional<UInt64> stored_bytes;
     std::optional<UInt64> duration_microseconds;
-    /// Requests sent for the thing the event reports; `NULL` when not counted. Meaning per event is in the `cas_log` docs.
+    /// Attempts made for the thing the event reports (requests sent, write attempts or hold attempts); `NULL` when not counted. Meaning per event is in the `cas_log` docs.
     std::optional<UInt64> attempts;
     String transport;
     /// Count of all files of the manifest, also when `files` is cut to `CasEventSink::maxFileListEntries`.
