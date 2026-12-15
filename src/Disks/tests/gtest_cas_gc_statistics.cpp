@@ -316,7 +316,9 @@ TEST(CASGcStatistics, ComposeUnderflowAndOverflowAreArithmetic)
 {
     PoolPayloadSums parent = allFigures(100);
     parent.manifests_owned = 0;
-    const ComposedSums underflow = composeSealSums(parent, sampleBlobDelta(), sampleManifestDelta());
+    ManifestSumsDelta removing;
+    removing.removed = ManifestFigures{1, 0, 0, 0};
+    const ComposedSums underflow = composeSealSums(parent, sampleBlobDelta(), removing);
     EXPECT_FALSE(underflow.sums.manifests_owned);
     EXPECT_EQ(underflow.manifest_cause, std::optional<SumsUnknownCause>(SumsUnknownCause::Arithmetic));
 
