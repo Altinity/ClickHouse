@@ -340,8 +340,9 @@ TEST(CASLogSchema, HeadFlagFalseIsZeroNotNull)
 
 TEST(CASLogSchema, EveryFileStorageEnumeratorIsAValueOfTheFilesStorageColumn)
 {
-    const auto & type = ContentAddressedLogElement::getColumnsDescription().get("files.storage").type;
-    DB::Cas::tests::expectEnum8CoversEnumerators<CasLogFileStorage>(dynamic_cast<const DB::DataTypeArray &>(*type).getNestedType());
+    const auto type = ContentAddressedLogElement::getColumnsDescription().get("files.storage").type;
+    DB::Cas::tests::expectEnum8CoversEnumerators<CasLogFileStorage>(
+        dynamic_cast<const DB::DataTypeArray &>(*type).getNestedType(), /*lower_case=*/true);
 }
 
 TEST(CASLogSchema, TypedEventWithNothingSetWritesTheMissingValues)

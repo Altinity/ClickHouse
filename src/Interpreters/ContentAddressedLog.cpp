@@ -70,7 +70,7 @@ ColumnsDescription ContentAddressedLogElement::getColumnsDescription()
     auto uint8 = std::make_shared<DataTypeUInt8>();
     auto nullable_uint64 = std::make_shared<DataTypeNullable>(uint64);
     auto nullable_uint8 = std::make_shared<DataTypeNullable>(uint8);
-    auto file_storage = enumDataType<Cas::CasLogFileStorage>();
+    auto file_storage = enumDataType<Cas::CasLogFileStorage, /*lower_case=*/true>();
     return ColumnsDescription
     {
         {"hostname", lc_string, "Host name of the server that made the row."},
