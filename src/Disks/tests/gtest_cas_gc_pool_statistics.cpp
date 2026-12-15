@@ -1513,8 +1513,11 @@ TEST(CASGCPoolStatistics, StatisticsFailureAfterAStopEndsTheRound)
     const AdoptedFold adopted = adoptedOf(*s.backend, s.layout());
 
     std::atomic<bool> stopped{false};
+    uint64_t failures_reported = 0;
     gc.setStatisticsStepHookForTest([&](Gc::StatisticsStepForTest at)
     {
+        if (at == Gc::StatisticsStepForTest::FailureReport)
+            ++failures_reported;
         if (at != Gc::StatisticsStepForTest::ShardInput)
             return;
         stopped = true;
@@ -1522,16 +1525,17 @@ TEST(CASGCPoolStatistics, StatisticsFailureAfterAStopEndsTheRound)
     });
     s.publish(kNsA, "t2", {zero[1]});
     {
-        /// The stop is seen once, by the check inside the failed step: a step that swallowed it would let the round commit.
+        /// A step that swallowed the stop would report its failure; the later checks end the round either way.
         const auto owner = OwnerScope::background([&stopped]
         {
-            if (stopped.exchange(false))
+            if (stopped)
                 throw DB::Exception(DB::ErrorCodes::ABORTED, "stopped by the test");
         });
         expectThrowsCode(DB::ErrorCodes::ABORTED, [&] { (void)runRegularRoundReclaiming(gc); });
     }
     gc.setStatisticsStepHookForTest({});
     EXPECT_EQ(adoptedOf(*s.backend, s.layout()), adopted);
+    EXPECT_EQ(failures_reported, 0u) << "a stop is not a statistics failure";
 }
 
 /// The first fold of a leader without a snapshot of the adopted seal, after a takeover or a restart, reads no statistics
@@ -2182,8 +2186,11 @@ TEST(CASGCPoolStatistics, StopDuringSealSumsEndsTheRound)
     const AdoptedFold adopted = adoptedOf(*s.backend, s.layout());
 
     std::atomic<bool> stopped{false};
+    uint64_t failures_reported = 0;
     gc.setStatisticsStepHookForTest([&](Gc::StatisticsStepForTest at)
     {
+        if (at == Gc::StatisticsStepForTest::FailureReport)
+            ++failures_reported;
         if (at != Gc::StatisticsStepForTest::SealSums)
             return;
         stopped = true;
@@ -2191,16 +2198,17 @@ TEST(CASGCPoolStatistics, StopDuringSealSumsEndsTheRound)
     });
     s.publishSized(kNsA, "t2", {2}, {"bc"});
     {
-        /// The stop is seen once, by the check inside the failed step: a step that swallowed it would let the round commit.
+        /// A step that swallowed the stop would report its failure; the later checks end the round either way.
         const auto owner = OwnerScope::background([&stopped]
         {
-            if (stopped.exchange(false))
+            if (stopped)
                 throw DB::Exception(DB::ErrorCodes::ABORTED, "stopped by the test");
         });
         expectThrowsCode(DB::ErrorCodes::ABORTED, [&] { (void)runRegularRoundReclaiming(gc); });
     }
     gc.setStatisticsStepHookForTest({});
     EXPECT_EQ(adoptedOf(*s.backend, s.layout()), adopted);
+    EXPECT_EQ(failures_reported, 0u) << "a stop is not a statistics failure";
 }
 
 /// A catalog admitted without room for the sums can produce a seal that fits only without them. The round then
