@@ -275,7 +275,7 @@ public:
     /// `policy` (see `PublishPolicy`) says how a committed ref that already names a DIFFERENT manifest is
     /// treated. `create()` keeps the unique-ref guard: the promote is refused. `replaceIfCurrent(m)` retires
     /// the old committed binding in the SAME ref-log record as the ordinary precommit->committed promotion,
-    /// plus a `CasEventType::RefRepoint` audit event -- every effective repoint is loud by construction.
+    /// plus a `RefRepoint` row of `system.cas_log` -- every effective repoint is loud by construction.
     ///
     /// Returns `created`: whether `final_ref_name` had NO committed row before this call. Derived
     /// INSIDE the `appendRefOps` builder (the same in-closure-output pattern the builder already uses

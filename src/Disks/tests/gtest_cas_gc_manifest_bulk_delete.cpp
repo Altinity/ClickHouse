@@ -15,7 +15,7 @@
 
 namespace ProfileEvents
 {
-    extern const Event CASBulkDeleteRequests;
+    extern const Event CASManifestsDeleted;
 }
 
 namespace DB::ErrorCodes
@@ -86,14 +86,12 @@ TEST(CASGCManifestBulkDelete, FiveBodiesInChunksOfTwoAreThreeRequests)
     /// The open's intent probe sends one bulk delete of its own.
     const size_t bulk_calls_at_open = backend->bulkRemoveCalls();
     const auto ids = seedDroppedManifests(*backend, store->layout(), 5);
-    const auto requests_before = ProfileEvents::global_counters[ProfileEvents::CASBulkDeleteRequests];
 
     Gc gc(store, kGc);
     const uint64_t deleted = reclaim(gc, store, *backend, ids, 16);
 
     EXPECT_EQ(deleted, 5u);
     EXPECT_EQ(backend->bulkRemoveCalls() - bulk_calls_at_open, 3u) << "2 + 2 + 1";
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASBulkDeleteRequests] - requests_before, 3u);
     OperationForTest op(*backend);
     for (const ManifestId & id : ids)
         EXPECT_FALSE((*op).head(store->layout().manifestKey(id), Retry::once()).has_value());
@@ -140,7 +138,7 @@ TEST(CASGCManifestBulkDelete, AThrowInTheSecondChunkKeepsTheFirstChunksAuditAndA
     Gc gc(store, kGc);
     gc.setPhaseSink([&](const GcPhaseRecord & rec)
     {
-        if (rec.phase == "manifest_deletes")
+        if (rec.phase == gcPhaseName(GcPhase::DeleteRemovedPartManifests))
             manifest_phase_rows.push_back(rec.metrics);
     });
     /// Rounds until the fold has adopted the removals; the first round whose manifest_deletes phase
@@ -213,17 +211,10 @@ TEST(CASGCManifestBulkDelete, StorageLimitCutsTheCohortIntoRequestsOfAtMostThatM
     const size_t calls_at_open = backend->callSizes().size();
     const auto ids = seedDroppedManifests(*backend, store->layout(), 8);
 
-    uint64_t requests_metric = 0;
     Gc gc(store, kGc);
-    gc.setPhaseSink([&](const GcPhaseRecord & rec)
-    {
-        if (rec.phase == "manifest_deletes")
-            requests_metric += rec.metrics.at("requests");
-    });
     const uint64_t deleted = reclaim(gc, store, *backend, ids, 16);
 
     EXPECT_EQ(deleted, 8u);
-    EXPECT_EQ(requests_metric, 3u);
     const std::vector<size_t> all_sizes = backend->callSizes();
     const std::vector<size_t> sizes(all_sizes.begin() + calls_at_open, all_sizes.end());
     ASSERT_FALSE(sizes.empty());
@@ -232,4 +223,100 @@ TEST(CASGCManifestBulkDelete, StorageLimitCutsTheCohortIntoRequestsOfAtMostThatM
     OperationForTest op(*backend);
     for (const ManifestId & id : ids)
         EXPECT_FALSE((*op).head(store->layout().manifestKey(id), Retry::once()).has_value());
+}
+
+namespace
+{
+
+uint64_t manifestsDeleted()
+{
+    return ProfileEvents::global_counters[ProfileEvents::CASManifestsDeleted];
+}
+
+size_t manifestsGone(Backend & backend, const PoolPtr & store, const std::vector<ManifestId> & ids)
+{
+    OperationForTest op(backend);
+    size_t gone = 0;
+    for (const ManifestId & id : ids)
+        gone += !(*op).head(store->layout().manifestKey(id), Retry::once()).has_value();
+    return gone;
+}
+
+/// Rounds until one throws; returns whether one did.
+bool runUntilARoundThrows(Gc & gc, const PoolPtr & store)
+{
+    for (size_t round = 0; round < 16; ++round)
+    {
+        try
+        {
+            static_cast<void>(runRegularRoundReclaiming(gc));
+        }
+        catch (...)
+        {
+            return true;
+        }
+        store->renewWatermarkOnce();
+    }
+    return false;
+}
+
+}
+
+TEST(CASObjectEvents, GCDeletedManifests)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test", .gc_fold_max_defer_rounds = 0});
+    const auto ids = seedDroppedManifests(*backend, store->layout(), 5);
+    const uint64_t before = manifestsDeleted();
+
+    Gc gc(store, kGc);
+    ASSERT_EQ(reclaim(gc, store, *backend, ids, 16), 5u);
+
+    EXPECT_EQ(manifestsDeleted() - before, 5u);
+}
+
+/// The storage limit cuts one cohort into requests of 3, 3 and 2 keys; the second fails, so only the first counts.
+TEST(CASObjectEvents, GCManifestRequestsCountCompletedKeys)
+{
+    auto backend = std::make_shared<BatchCapabilityBackend>();
+    backend->setStorageLimit(3);
+    auto store = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test", .gc_fold_max_defer_rounds = 0});
+    const auto clock = DB::Cas::tests::VirtualRetryClock::installOn(store);
+    const auto ids = seedDroppedManifests(*backend, store->layout(), 8);
+    size_t calls = 0;
+    backend->onBeforeBulkRemove([&]
+    {
+        if (++calls >= 2)
+            throw Poco::TimeoutException("injected into the second request, every attempt");
+    });
+    const uint64_t before = manifestsDeleted();
+
+    Gc gc(store, kGc);
+    ASSERT_TRUE(runUntilARoundThrows(gc, store));
+
+    ASSERT_EQ(manifestsGone(*backend, store, ids), 3u);
+    EXPECT_EQ(manifestsDeleted() - before, 3u);
+}
+
+/// A store without batch delete takes one request per key; the third key fails, so the first two count.
+TEST(CASObjectEvents, GCManifestFallbackCountsCompletedKeys)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test", .gc_fold_max_defer_rounds = 0});
+    const auto clock = DB::Cas::tests::VirtualRetryClock::installOn(store);
+    const auto ids = seedDroppedManifests(*backend, store->layout(), 5);
+    backend->failNextBulkRemoveWith(std::make_exception_ptr(DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "no batch delete")));
+    size_t single_key_calls = 0;
+    backend->onBeforeBulkRemove([&]
+    {
+        if (++single_key_calls >= 3)
+            throw Poco::TimeoutException("injected into the third single-key request, every attempt");
+    });
+    const uint64_t before = manifestsDeleted();
+
+    Gc gc(store, kGc);
+    ASSERT_TRUE(runUntilARoundThrows(gc, store));
+
+    ASSERT_EQ(manifestsGone(*backend, store, ids), 2u);
+    EXPECT_EQ(manifestsDeleted() - before, 2u);
 }

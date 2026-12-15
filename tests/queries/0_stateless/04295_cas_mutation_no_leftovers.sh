@@ -12,7 +12,7 @@
 # DROP, draining the retire pipeline via `SYSTEM CAS GC RUN` then running `FSCK` on the
 # running disk (T13) reads back zero `unreachable`/`dangling` objects (no mutated-away or patch-part
 # blobs left behind), and that `_pool_meta` survives. Teardown is fail-closed (spec rev.8 §5/§9): FORGET
-# the disk, verify `vanished(forgotten)`, then rm.
+# the disk, verify `PoolForgotten`, then rm.
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
@@ -86,14 +86,14 @@ FROM t_cas_mut_leftovers"
 $CLICKHOUSE_CLIENT --query "DROP TABLE t_cas_mut_leftovers SYNC"
 
 # Drain GC deterministically: loop `SYSTEM CAS GC RUN` rounds until the retire
-# pipeline's `pending_*` gauges (Task 7) read back to empty. Bounded (~60 rounds, half-second
+# pipeline's `blobs_in_pipeline` gauge reads 0 (a round that did not fold reads `NULL`, so the loop goes on). Bounded (~60 rounds, half-second
 # spacing), not a fixed sleep; column values are looked up BY HEADER NAME (not position) so the
 # loop keeps working if the result set gains columns.
 PENDING=1
 for _ in $(seq 1 60); do
     PENDING=$($CLICKHOUSE_CLIENT --query "SYSTEM CAS GC RUN '${DISK_NAME}'" --format TSVWithNames \
         | awk -F'\t' 'NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
-                      { print $col["pending_condemned"] }   # already candidates+retired per its doc in Gc/CasGc.h; summing all three double-counts')
+                      { print $col["blobs_in_pipeline"] }')
     [ "${PENDING}" = "0" ] && break
     sleep 0.5
 done
@@ -116,7 +116,7 @@ else
 fi
 
 # Fail-closed teardown (spec rev.8 §5/§9): FORGET the disk (force-Vanish, node-local; the table is
-# already dropped above), verify it reads exactly `vanished(forgotten)` in the mounts table, and only
+# already dropped above), verify it reads exactly `PoolForgotten` in `system.cas_disks`, and only
 # then rm. A failed FORGET or an unexpected lifecycle aborts with the pool dir left in place. FORGET logs
 # an operator WARNING; the harness runs the client at --send_logs_level=warning, so that expected warning
 # would stream to stderr and be flagged as a failure -- suppress it for this call.
@@ -124,9 +124,9 @@ $CLICKHOUSE_CLIENT --allow_repeated_settings --send_logs_level=fatal \
     --query "SYSTEM CAS FORGET '${DISK_NAME}'" || {
     echo "FORGET failed — leaving pool dir in place (fail-closed)"; exit 1; }
 LIFECYCLE=$($CLICKHOUSE_CLIENT --query "
-    SELECT lifecycle || '(' || lifecycle_reason || ')' FROM system.cas_mounts
-    WHERE disk = '${DISK_NAME}'")
-[ "${LIFECYCLE}" = "vanished(forgotten)" ] || {
+    SELECT state FROM system.cas_disks
+    WHERE disk_name = '${DISK_NAME}'")
+[ "${LIFECYCLE}" = "PoolForgotten" ] || {
     echo "unexpected lifecycle after FORGET: ${LIFECYCLE}"; exit 1; }
 
 rm -rf "${POOL_DIR:?}"   # safe: FORGET stopped and joined every CAS thread for this disk

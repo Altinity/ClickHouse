@@ -693,9 +693,9 @@ TEST(CASGCReadAhead, FamilyCountersFollowTheCalls)
 
         const bool hinting = concurrency > 1;
         EXPECT_EQ(reads.familyStats(ReadFamily::RefLog),
-                  (ReadFamilyStats{.issued = 1, .takes = 1, .awaited = hinting ? 0u : 1u}));
+                  (ReadFamilyStats{.issued = 1, .takes = 1, .awaited = hinting ? 0u : 1u, .unhinted = hinting ? 0u : 1u}));
         EXPECT_EQ(reads.familyStats(ReadFamily::Manifest),
-                  (ReadFamilyStats{.issued = 2, .takes = 2, .awaited = hinting ? 1u : 2u}));
+                  (ReadFamilyStats{.issued = 2, .takes = 2, .awaited = hinting ? 1u : 2u, .unhinted = hinting ? 1u : 2u}));
         EXPECT_EQ(reads.familyStats(ReadFamily::RefCheckpoint), ReadFamilyStats{});
         EXPECT_EQ(reads.familyStats(ReadFamily::Other), ReadFamilyStats{});
     }
@@ -1244,8 +1244,8 @@ String canonicalSeal(const String & seal, const IdNames & names)
 struct FoldRun
 {
     std::vector<String> seals;                        /// the fold seal's bytes after each round
-    std::vector<std::map<String, UInt64>> intake;     /// `fold_ref_intake` metrics, per round
-    std::vector<std::map<String, UInt64>> reduce;     /// `fold_reduce` metrics, per round
+    std::vector<std::map<String, UInt64>> intake;     /// `ReadRefChanges` metrics, per round
+    std::vector<std::map<String, UInt64>> reduce;     /// `ReduceBlobReferences` metrics, per round
     std::map<String, uint64_t> gets;                  /// key -> GETs over the whole run
     std::map<String, uint64_t> heads;                 /// key -> HEADs over the whole run
     std::vector<size_t> condemned;
@@ -1273,9 +1273,9 @@ void runFolds(uint64_t concurrency, size_t rounds, FoldRun & out)
     Gc gc(store, kGc);
     gc.setPhaseSink([&](const GcPhaseRecord & rec)
     {
-        if (rec.phase == "fold_ref_intake")
+        if (rec.phase == gcPhaseName(GcPhase::ReadRefChanges))
             out.intake.push_back(rec.metrics);
-        else if (rec.phase == "fold_reduce")
+        else if (rec.phase == gcPhaseName(GcPhase::ReduceBlobReferences))
             out.reduce.push_back(rec.metrics);
     });
 
@@ -1313,18 +1313,30 @@ namespace
 /// Times, and whether a take found its result hinted, differ between the two widths.
 bool isTimeOrHintKey(const String & key)
 {
-    return key.ends_with("_awaited") || key.ends_with("_wait_us")
-        || key.ends_with("_apply_us") || key.ends_with("_hinted_at_settle") || key == "cursor_resolve_us";
+    return key.ends_with("_waited") || key.ends_with("_wait_microseconds") || key.ends_with("_wait_us")
+        || key.ends_with("_between_takes_microseconds") || key.ends_with("_hinted_at_settle")
+        || key.ends_with("_reads_ahead") || key.ends_with("_reads_ahead_used") || key.ends_with("_reads_inline")
+        || key == GcKey::cold_cursor_resolve_microseconds;
 }
 
+/// A read family's reads used, ahead or inline, are the same at both widths; which way each was read is not.
 std::vector<std::map<String, UInt64>> withoutTimes(std::vector<std::map<String, UInt64>> rounds,
                                                    const std::set<String> & width_dependent = {})
 {
     for (std::map<String, UInt64> & metrics : rounds)
+    {
+        for (const char * family : {"checkpoint", "ref_log", "manifest"})
+        {
+            const String used = fmt::format("{}_reads_ahead_used", family);
+            if (metrics.contains(used))
+                metrics[fmt::format("{}_reads_used", family)]
+                    = metrics.at(used) + metrics.at(fmt::format("{}_reads_inline", family));
+        }
         std::erase_if(metrics, [&](const auto & entry)
         {
             return isTimeOrHintKey(entry.first) || width_dependent.contains(entry.first);
         });
+    }
     return rounds;
 }
 
@@ -1375,9 +1387,9 @@ TEST(CASGCReadAhead, FoldIsIdenticalAtConcurrencyOneAndEight)
     /// `populate` hints nothing the walk does not take, so every hint is matched by its take.
     for (const FoldRun * run : {&one, &eight})
         for (size_t i = 0; i < run->intake.size(); ++i)
-            for (const char * family : {"ckpt", "reflog", "manifest"})
-                EXPECT_EQ(run->intake[i].at(fmt::format("{}_reads_issued", family)),
-                          run->intake[i].at(fmt::format("{}_takes", family)))
+            for (const char * family : {"checkpoint", "ref_log", "manifest"})
+                EXPECT_EQ(run->intake[i].at(fmt::format("{}_reads_ahead", family)),
+                          run->intake[i].at(fmt::format("{}_reads_ahead_used", family)))
                     << family << " at round " << i << (run == &one ? " (concurrency 1)" : " (concurrency 8)");
     expectReduceKeysAgreeAcrossWidths(one, eight);
     EXPECT_EQ(one.condemned, eight.condemned);
@@ -1390,7 +1402,7 @@ TEST(CASGCReadAhead, FoldIsIdenticalAtConcurrencyOneAndEight)
     EXPECT_EQ(one.gets, eight.gets);
 
     ASSERT_FALSE(one.intake.empty());
-    EXPECT_GT(one.intake[0].at("logs_applied"), 32u)
+    EXPECT_GT(one.intake[0].at(GcKey::ref_logs_applied), 32u)
         << "the wide namespace must carry more logs than the window, or the lookahead is untested";
 }
 
@@ -1425,7 +1437,7 @@ TEST(CASGCReadAhead, ReduceKeysAreTheKeptSet)
         for (const char * prefix : {"candidate_head_", "pending_head_", "intent_create", "head_discard", "read_ahead_"})
             if (key.starts_with(prefix))
                 return true;
-        for (const char * suffix : {"_wait_us", "_awaited", "_discarded", "_unhinted"})
+        for (const char * suffix : {"_wait_us", "_wait_microseconds", "_waited", "_discarded", "_unhinted"})
             if (key.ends_with(suffix))
                 return true;
         return false;
@@ -1594,19 +1606,25 @@ struct IntakeCapture
     std::map<String, UInt64> metrics;
     UInt64 duration_us = 0;
     size_t rows = 0;
+    /// From the `GroupRefObjects` row of the same round.
+    std::optional<UInt64> namespaces_with_ref_objects;
 };
 
 /// One sink for both jobs: `markCutComplete` would replace a second one. Nothing between the
-/// `fold_seal_read` row and the start of intake reads, so the marks bracket the intake's requests.
+/// `LoadFoldState` row and the start of intake reads, so the marks bracket the intake's requests.
 void captureIntake(Gc & gc, CountingBackend & backend, IntakeCapture & out)
 {
     gc.setPhaseSink([&backend, &out](const GcPhaseRecord & rec)
     {
-        if (rec.phase == "fold_seal_read")
+        if (rec.phase == gcPhaseName(GcPhase::GroupRefObjects))
+        {
+            out.namespaces_with_ref_objects = rec.metrics.at(GcKey::namespaces_with_ref_objects);
+        }
+        else if (rec.phase == gcPhaseName(GcPhase::LoadFoldState))
         {
             backend.mark("intake_begin");
         }
-        else if (rec.phase == "fold_ref_intake")
+        else if (rec.phase == gcPhaseName(GcPhase::ReadRefChanges))
         {
             backend.mark("intake_end");
             out.metrics = rec.metrics;
@@ -1616,15 +1634,16 @@ void captureIntake(Gc & gc, CountingBackend & backend, IntakeCapture & out)
     });
 }
 
-const std::vector<String> kFamilies{"ckpt", "reflog", "manifest"};
-const std::vector<String> kFamilySuffixes{"reads_issued", "takes", "awaited", "wait_us", "apply_us"};
+const std::vector<String> kFamilies{"checkpoint", "ref_log", "manifest"};
+const std::vector<String> kFamilySuffixes{
+    "reads_ahead", "reads_ahead_used", "reads_inline", "takes_waited", "wait_microseconds", "between_takes_microseconds"};
 
 /// The key substring each family's objects carry in the layout.
 String familyKeyPart(const String & family)
 {
-    if (family == "ckpt")
+    if (family == "checkpoint")
         return "_ckpt";
-    if (family == "reflog")
+    if (family == "ref_log")
         return "/_log/";
     return "/cas/manifests/";
 }
@@ -1675,8 +1694,8 @@ TEST(CASGCReadAhead, IntakeCountersMatchTheJournalAtConcurrencyOne)
     for (const String & family : kFamilies)
         for (const String & suffix : kFamilySuffixes)
             ASSERT_TRUE(intake.metrics.contains(family + "_" + suffix)) << family << "_" << suffix;
-    ASSERT_TRUE(intake.metrics.contains("cursor_resolves"));
-    ASSERT_TRUE(intake.metrics.contains("cursor_resolve_us"));
+    ASSERT_TRUE(intake.metrics.contains(GcKey::cold_cursor_resolves));
+    ASSERT_TRUE(intake.metrics.contains(GcKey::cold_cursor_resolve_microseconds));
 
     const std::vector<JournalEntry> journal = backend->journal();
     UInt64 timed_us = 0;
@@ -1685,12 +1704,14 @@ TEST(CASGCReadAhead, IntakeCountersMatchTheJournalAtConcurrencyOne)
         SCOPED_TRACE(family);
         const size_t reads = intakeReadsContaining(journal, familyKeyPart(family));
         EXPECT_GT(reads, 0u);
-        EXPECT_EQ(intakeMetric(intake.metrics, family + "_reads_issued"), reads);
-        EXPECT_EQ(intakeMetric(intake.metrics, family + "_takes"), reads);
-        EXPECT_EQ(intakeMetric(intake.metrics, family + "_awaited"), reads);
-        timed_us += intakeMetric(intake.metrics, family + "_wait_us") + intakeMetric(intake.metrics, family + "_apply_us");
+        EXPECT_EQ(intakeMetric(intake.metrics, family + "_reads_inline"), reads);
+        EXPECT_EQ(intakeMetric(intake.metrics, family + "_reads_ahead"), 0u) << "concurrency 1 reads nothing ahead";
+        EXPECT_EQ(intakeMetric(intake.metrics, family + "_reads_ahead_used"), 0u);
+        EXPECT_EQ(intakeMetric(intake.metrics, family + "_takes_waited"), reads);
+        timed_us += intakeMetric(intake.metrics, family + "_wait_microseconds")
+            + intakeMetric(intake.metrics, family + "_between_takes_microseconds");
     }
-    EXPECT_EQ(intakeMetric(intake.metrics, "cursor_resolves"), 0u);
+    EXPECT_EQ(intakeMetric(intake.metrics, GcKey::cold_cursor_resolves), 0u);
     EXPECT_LE(timed_us, intake.duration_us);
 }
 
@@ -1712,12 +1733,13 @@ TEST(CASGCReadAhead, ADelayedFamilyOwnsTheWait)
         ASSERT_TRUE(gc.runRegularRound().acquired_lease);
         ASSERT_EQ(intake.rows, 1u);
 
-        const UInt64 takes = intakeMetric(intake.metrics, delayed + "_takes");
+        const UInt64 takes = intakeMetric(intake.metrics, delayed + "_reads_ahead_used")
+            + intakeMetric(intake.metrics, delayed + "_reads_inline");
         EXPECT_GT(takes, 0u);
-        EXPECT_EQ(intakeMetric(intake.metrics, delayed + "_wait_us"), takes * kDelayUs);
+        EXPECT_EQ(intakeMetric(intake.metrics, delayed + "_wait_microseconds"), takes * kDelayUs);
         for (const String & other : kFamilies)
             if (other != delayed)
-                EXPECT_EQ(intakeMetric(intake.metrics, other + "_wait_us"), 0u) << other;
+                EXPECT_EQ(intakeMetric(intake.metrics, other + "_wait_microseconds"), 0u) << other;
     }
 }
 
@@ -1738,18 +1760,20 @@ TEST(CASGCReadAhead, ColdCursorResolveIsCounted)
     IntakeCapture intake;
     captureIntake(cold, *backend, intake);
     backend->clearJournal();
-    backend->delayKeysContaining(familyKeyPart("reflog"), kDelayUs * 1000);
+    backend->delayKeysContaining(familyKeyPart("ref_log"), kDelayUs * 1000);
     backend->arm();
     ASSERT_TRUE(cold.runRegularRound().acquired_lease);
     ASSERT_EQ(intake.rows, 1u);
 
-    const UInt64 resolves = intakeMetric(intake.metrics, "cursor_resolves");
+    const UInt64 resolves = intakeMetric(intake.metrics, GcKey::cold_cursor_resolves);
     EXPECT_GE(resolves, 1u);
-    EXPECT_LE(resolves, intakeMetric(intake.metrics, "tables_scanned"));
-    const size_t reflog_reads = intakeReadsContaining(backend->journal(), familyKeyPart("reflog"));
-    const UInt64 resolve_reads = reflog_reads - intakeMetric(intake.metrics, "reflog_reads_issued");
+    ASSERT_TRUE(intake.namespaces_with_ref_objects.has_value());
+    EXPECT_LE(resolves, *intake.namespaces_with_ref_objects);
+    const size_t reflog_reads = intakeReadsContaining(backend->journal(), familyKeyPart("ref_log"));
+    const UInt64 resolve_reads = reflog_reads - intakeMetric(intake.metrics, GcKey::ref_log_reads_ahead)
+        - intakeMetric(intake.metrics, GcKey::ref_log_reads_inline);
     EXPECT_GT(resolve_reads, 0u);
-    EXPECT_EQ(intakeMetric(intake.metrics, "cursor_resolve_us"), resolve_reads * kDelayUs);
+    EXPECT_EQ(intakeMetric(intake.metrics, GcKey::cold_cursor_resolve_microseconds), resolve_reads * kDelayUs);
 }
 
 /// ============================ manifest read-ahead across logs ============================
@@ -2069,8 +2093,8 @@ size_t intakeRequestsOf(const CountingBackend & backend, JournalVerb verb, const
     bool inside = false;
     for (const JournalEntry & entry : backend.journal())
     {
-        if (entry.verb == JournalVerb::Mark && (entry.detail == "fold_seal_read" || entry.detail == "fold_ref_intake"))
-            inside = entry.detail == "fold_seal_read";
+        if (entry.verb == JournalVerb::Mark && (entry.detail == gcPhaseName(GcPhase::LoadFoldState) || entry.detail == gcPhaseName(GcPhase::ReadRefChanges)))
+            inside = entry.detail == gcPhaseName(GcPhase::LoadFoldState);
         else if (entry.verb != JournalVerb::Mark)
             n += inside && entry.verb == verb && entry.keys.front() == key;
     }
@@ -2097,16 +2121,16 @@ struct RoundRows
 };
 
 /// One round of `gc`. Marks the end of each phase in the journal of `backend`, so the requests between the
-/// `fold_seal_read` and `fold_ref_intake` marks are the ref intake's.
+/// `LoadFoldState` and `ReadRefChanges` marks are the ref intake's.
 RoundRows runRoundReadingRows(Gc & gc, CountingBackend & backend)
 {
     RoundRows rows;
     gc.setPhaseSink([&](const GcPhaseRecord & record)
     {
         backend.mark(record.phase);
-        if (record.phase == "fold_ref_intake")
+        if (record.phase == gcPhaseName(GcPhase::ReadRefChanges))
             rows.intake = record.metrics;
-        else if (record.phase == "fold_reduce")
+        else if (record.phase == gcPhaseName(GcPhase::ReduceBlobReferences))
             rows.reduce = record.metrics;
     });
     SCOPE_EXIT({ gc.setPhaseSink({}); });
@@ -2211,8 +2235,8 @@ TEST(CASGCReadAhead, SingleEdgeLogsOverlapWithinPlan)
         out.cursor = lifeCursor(*backend, layout);
         for (uint64_t i = 3; i <= tail; ++i)
             out.degrees.push_back(inDegreeOf(*backend, layout, DB::UInt128(i)));
-        out.manifest_issued = rowMetric(rows.intake, "manifest_reads_issued");
-        out.manifest_takes = rowMetric(rows.intake, "manifest_takes");
+        out.manifest_issued = rowMetric(rows.intake, GcKey::manifest_reads_ahead);
+        out.manifest_takes = rowMetric(rows.intake, GcKey::manifest_reads_ahead_used);
         return out;
     };
     const Outcome sequential = run(1);
@@ -2321,7 +2345,7 @@ TEST(CASGCReadAhead, ManifestsAreAdmittedWhileTheRefWindowIsFull)
     EXPECT_TRUE(refs_ready) << "the ref window was not read before the first take of pass 2";
     EXPECT_TRUE(backend->manifestBarrierFilled()) << "sixteen distinct manifest reads were never in flight at once";
     EXPECT_EQ(lifeCursor(*backend, layout), (RefTxnId{1, tail}));
-    EXPECT_EQ(rowMetric(rows.intake, "frontier_proven"), rowMetric(rows.intake, "frontier_namespaces"));
+    EXPECT_EQ(rows.report.namespaces_proven, rows.report.namespaces_in_frontier);
     for (uint64_t i = 3; i <= tail; ++i)
         ASSERT_EQ(inDegreeOf(*backend, layout, DB::UInt128(i)), 1) << "record " << i << " was not applied";
 }
@@ -2715,7 +2739,7 @@ TEST(CASGCReadAhead, FutureManifestWorkEndsWithTheVisit)
         gc.setStopSignal({});
         EXPECT_TRUE(backend->afterFirstReadFired());
         EXPECT_EQ(backend->readsInFlight(), 0u);
-        EXPECT_EQ(rowMetric(stopped.reduce, "suppress_destructive"), 1u);
+        EXPECT_TRUE(stopped.report.deletion_suppressed);
         const RefTxnId reached = lifeCursor(*backend, layout);
         EXPECT_LE(reached.ref_sequence, 50u);
         expect_prefix_applied(*backend, layout, tail, reached.ref_sequence);
@@ -2740,8 +2764,8 @@ TEST(CASGCReadAhead, FutureManifestWorkEndsWithTheVisit)
         backend->stepClockAfterRead(manifestKeyOf(layout, 1, cut_at));
         const RoundRows cut = runRoundReadingRows(gc, *backend);
         EXPECT_EQ(backend->readsInFlight(), 0u);
-        EXPECT_EQ(rowMetric(cut.intake, "frontier_proven"), 0u);
-        EXPECT_EQ(rowMetric(cut.reduce, "frontier_complete"), 0u);
+        EXPECT_EQ(cut.report.namespaces_proven, 0u);
+        EXPECT_EQ(rowMetric(cut.reduce, GcKey::is_frontier_complete), 0u);
         const RefTxnId reached = lifeCursor(*backend, layout);
         EXPECT_GE(reached.ref_sequence, 2 + 64u) << "pass 1 is never cut";
         EXPECT_LE(reached.ref_sequence, cut_at);
@@ -2771,7 +2795,7 @@ TEST(CASGCReadAhead, FutureManifestWorkEndsWithTheVisit)
         const RoundRows rows = runRoundReadingRows(gc, *backend);
         EXPECT_GT(backend->holesServed(), 0u);
         EXPECT_EQ(lifeCursor(*backend, layout), (RefTxnId{1, tail}));
-        EXPECT_EQ(rowMetric(rows.intake, "manifest_reads_issued"), rowMetric(rows.intake, "manifest_takes"));
+        EXPECT_EQ(rowMetric(rows.intake, GcKey::manifest_reads_ahead), rowMetric(rows.intake, GcKey::manifest_reads_ahead_used));
         for (uint64_t i = 3; i <= tail; ++i)
             ASSERT_EQ(intakeReadsOf(*backend, manifestKeyOf(layout, 1, i)), 1u) << "manifest " << i << " was read more than once";
     }
@@ -3182,7 +3206,7 @@ void runStaleRun(uint64_t concurrency, uint64_t gc_shards, const ShardShape & sh
 
     gc.setPhaseSink([&](const GcPhaseRecord & rec)
     {
-        if (rec.phase == "fold_reduce")
+        if (rec.phase == gcPhaseName(GcPhase::ReduceBlobReferences))
             out.reduce = rec.metrics;
     });
     backend->watch(std::move(watched), std::move(latched));
@@ -3344,7 +3368,7 @@ void runJobTakeRounds(uint64_t concurrency, JobTakeRounds & out)
     gc.setIntakeClockForTest(&fakeClockNs);
     gc.setPhaseSink([&](const GcPhaseRecord & rec)
     {
-        if (rec.phase == "fold_reduce")
+        if (rec.phase == gcPhaseName(GcPhase::ReduceBlobReferences))
             out.reduce.push_back(rec.metrics);
     });
     ASSERT_EQ(gc.runRegularRound().condemned, 0u);
@@ -3570,7 +3594,7 @@ void runInterleavedRounds(uint64_t concurrency, InterleavedOutcome & out)
 
     gc.setPhaseSink([&](const GcPhaseRecord & rec)
     {
-        if (rec.phase == "fold_reduce")
+        if (rec.phase == gcPhaseName(GcPhase::ReduceBlobReferences))
             out.decisions.reduce = rec.metrics;
     });
     const RoundReport report = gc.runRegularRound();

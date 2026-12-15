@@ -5,11 +5,13 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <span>
 #include <thread>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPartWriteTxn.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasOwner.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequestMetrics.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasBlobMetaFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasBlobInDegree.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
@@ -35,11 +37,14 @@
 #include <Poco/Exception.h>
 #include <base/defines.h>
 #include "config.h"
+#include "cas_log_triples.h"
 
 namespace ProfileEvents
 {
-extern const Event CASBlobReuseIntentPresent;
-extern const Event CASBlobAdoptTrusted;
+extern const Event CASBlobsReused;
+extern const Event CASBlobsReusedBytes;
+extern const Event CASBlobsWritten;
+extern const Event CASRetryLater;
 }
 
 namespace DB::ErrorCodes
@@ -350,6 +355,47 @@ TEST(CASPartWrite, WrongSizeSourcePublishesNothing)
     EXPECT_FALSE((*op).head(store->layout().blobKey(ref), Retry::once()).has_value());
 }
 
+TEST(CASRequests, EveryRetryLaterHelperCountsOnce)
+{
+    const auto count = [] { return ProfileEvents::global_counters[ProfileEvents::CASRetryLater]; };
+
+    auto before = count();
+    expectThrowsCode(DB::ErrorCodes::NETWORK_ERROR, [] { throwCasWriteRetryLater("write reason"); });
+    EXPECT_EQ(count() - before, 1);
+
+    before = count();
+    expectThrowsCode(DB::ErrorCodes::NETWORK_ERROR, [] { throwCasRequestRetryLater("request reason"); });
+    EXPECT_EQ(count() - before, 1);
+
+    before = count();
+    const auto exception = makeCasWriteRetryLaterException("exception reason");
+    EXPECT_EQ(exception.code(), DB::ErrorCodes::NETWORK_ERROR);
+    EXPECT_EQ(count() - before, 1);
+
+    before = count();
+    const auto shared = makeCasWriteRetryLaterExceptionPtr("shared reason");
+    EXPECT_EQ(count() - before, 1);
+
+    before = count();
+    const auto waiter_a = shared;
+    const auto waiter_b = shared;
+    const auto waiter_c = shared;
+    EXPECT_EQ(count() - before, 0);
+    EXPECT_TRUE(waiter_a && waiter_b && waiter_c);
+}
+
+TEST(CASPartWriteTxn, ACancelledBuildCountsItsRetryLater)
+{
+    auto s = openPool(std::make_shared<InMemoryBackend>());
+    const RootNamespace ns{"srv1/tbl"};
+    auto build = startBuildFor(s, ns, "part_1");
+    build->cancelForNamespaceRemoval(ns);
+
+    const auto before = ProfileEvents::global_counters[ProfileEvents::CASRetryLater];
+    expectThrowsCodeWithMessage(DB::ErrorCodes::NETWORK_ERROR, "PartWriteTxn cancelled", [&] { build->stageManifest({}); });
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRetryLater] - before, 1);
+}
+
 TEST(CASPartWriteTxn, PutBlobWritesEnvelopeWithFixedHeader)
 {
     auto b = std::make_shared<InMemoryBackend>();
@@ -540,31 +586,6 @@ TEST(CASPartWriteTxn, PutBlobRepublishesWhenTheIntentIsPresent)
 
     EXPECT_FALSE(DB::Cas::tests::objectPresent(*b, *DB::Cas::tests::intentKeyOfCurrentBody(*b, s->layout(), id)))
         << "the fresh incarnation has no intent";
-}
-
-TEST(CASPartWriteTxnMetaCounters, IntentPresentRepublicationIsCounted)
-{
-    const auto before = ProfileEvents::global_counters[ProfileEvents::CASBlobReuseIntentPresent];
-
-    auto b = std::make_shared<InMemoryBackend>();
-    auto s = openPool(b);
-
-    const String payload = "republish-meta-payload-counters";
-    const UInt128 hash = u128Of(payload);
-    const BlobRef id = idOf(payload);
-
-    const uint64_t header_len = s->poolMeta().blob_header_len;
-    String raw_body(header_len, '\0');
-    raw_body += payload;
-    writeRawBlobBody(*b, s->layout(), hash, raw_body);
-    DB::Cas::tests::plantIntentForCurrentBody(*b, s->layout(), id);
-
-    auto build = precommittedBuildForPayload(
-        s, RootNamespace{"srv1/republish-meta-counters"}, "part", payload);
-    auto ref = build->putBlob(id, BlobSource::fromString(payload));
-    EXPECT_EQ(ref.ref, id);
-
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASBlobReuseIntentPresent] - before, 1);
 }
 
 TEST(CASPartWriteTxn, PutBlobWrongSizeFailsClosed)
@@ -930,8 +951,7 @@ TEST(CASPartWriteTxn, PromoteTrustsAdoptedLeafNoProbeManifestTrust)
     /// §4 manifest-trust: a committed-source adoptEvidence leaf is TRUSTED at the promote gate — the live
     /// source pins the blob (in-degree >= 1, not condemnable) and this build's precommit edge is durable,
     /// so promote publishes with NO per-file HEAD (presence) and NO loadMeta GET (the condemned point-read)
-    /// and NO copy-forward. The durable manifest edge is the liveness evidence. `CASBlobAdoptTrusted` counts
-    /// the trusted leaf. A CountingBackend proves zero probes on the blob key and the blob-meta key.
+    /// and NO copy-forward. The durable manifest edge is the liveness evidence. A CountingBackend proves zero probes on the blob key and the blob-meta key.
     auto counting = std::make_shared<DB::Cas::tests::CountingBackend>();
     auto s = Pool::open(counting, PoolConfig{.pool_prefix = "p", .server_root_id = "test"});
     const RootNamespace ns{"srv1/tbl"};
@@ -958,16 +978,61 @@ TEST(CASPartWriteTxn, PromoteTrustsAdoptedLeafNoProbeManifestTrust)
     const ManifestId id = build->stageManifest({entry});
     build->precommitAdd(ns, "part_1", id);
 
-    const auto trusted_before = ProfileEvents::global_counters[ProfileEvents::CASBlobAdoptTrusted];
     const uint64_t head_before = counting->headCount(blob_key);
     const uint64_t meta_get_before = counting->getCount(meta_key);
 
     build->promote(ns, "part_1", build->buildId(), id);
 
     EXPECT_TRUE(s->resolveRef(ns, "part_1").has_value());
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASBlobAdoptTrusted] - trusted_before, 1);
     EXPECT_EQ(counting->headCount(blob_key) - head_before, 0u) << "trust must not HEAD the adopted blob";
     EXPECT_EQ(counting->getCount(meta_key) - meta_get_before, 0u) << "trust must not loadMeta the adopted blob";
+}
+
+/// The setup of `PromoteTrustsAdoptedLeafNoProbeManifestTrust`: a trusted leaf costs no blob or intent request at all.
+TEST(CASRequestMetrics, TrustedAdoptionSendsNoBlobRequests)
+{
+    const auto requests_of = [](CasObject object)
+    {
+        double sum = 0;
+        for (size_t request = 0; request <= static_cast<size_t>(CasRequest::List); ++request)
+            for (size_t outcome = 0; outcome <= static_cast<size_t>(CasRequestOutcome::Error); ++outcome)
+                sum += casRequestCount(object, static_cast<CasRequest>(request), static_cast<CasRequestOutcome>(outcome));
+        return sum;
+    };
+    const auto blob_requests = [&] { return requests_of(CasObject::Blob); };
+
+    auto counting = std::make_shared<DB::Cas::tests::CountingBackend>();
+    auto s = Pool::open(counting, PoolConfig{.pool_prefix = "p", .server_root_id = "test"});
+    const RootNamespace ns{"srv1/tbl"};
+    const double seed_before = blob_requests();
+    {
+        const RootNamespace seed_ns{"srv1/trusted-seed"};
+        auto seed = startBuildFor(s, seed_ns, "part");
+        const ManifestId seed_manifest = durablyPrecommit(
+            seed,
+            seed_ns,
+            "part",
+            {blobManifestEntryStreaming("data.bin", "payload-TR")});
+        seed->putBlob(streamRefOf("payload-TR"), BlobSource::fromString("payload-TR"));
+        seed->promote(seed_ns, "part", seed->buildId(), seed_manifest);
+    }
+    ASSERT_GT(blob_requests() - seed_before, 0) << "positive control: the seed's own publication is counted";
+
+    auto build = startBuildFor(s, ns, "part_1");
+    const ManifestEntry entry = blobManifestEntryStreaming("data.bin", "payload-TR");
+    build->adoptEvidence(entry);
+    ASSERT_EQ(build->dependencyProof(entry.ref), BlobDependencyProof::TrustedManifest);
+    const ManifestId id = build->stageManifest({entry});
+    build->precommitAdd(ns, "part_1", id);
+
+    const double blob_before = blob_requests();
+    const double intent_before = requests_of(CasObject::Intent);
+
+    build->promote(ns, "part_1", build->buildId(), id);
+
+    ASSERT_TRUE(s->resolveRef(ns, "part_1").has_value());
+    EXPECT_EQ(blob_requests() - blob_before, 0);
+    EXPECT_EQ(requests_of(CasObject::Intent) - intent_before, 0);
 }
 
 TEST(CASPartWriteTxn, PromotionAcceptsBothDependencyProofs)
@@ -1089,7 +1154,7 @@ TEST(CASPartWriteTxn, PromoteSwallowsPostDurableEventSinkFailure)
     /// debug/sanitizer builds instead of behaving like a catchable exception.
     s->setEventSink([](const CasEvent & e)
     {
-        if (e.type == CasEventType::BuildPublish)
+        if (e.event_type == CasLogEventType::RefPublish)
             throw DB::Exception(DB::ErrorCodes::UNKNOWN_EXCEPTION, "injected post-durable event sink failure");
     });
 
@@ -1728,11 +1793,11 @@ TEST(CASPartWriteTxnRepoint, PromoteRepointsCommittedRef)
     /// old manifest it replaced.
     size_t repoint_events = 0;
     for (const CasEvent & e : events->snapshot())
-        if (e.type == CasEventType::RefRepoint)
+        if (e.event_type == CasLogEventType::RefRepoint)
         {
             ++repoint_events;
             EXPECT_EQ(e.ref_name, "part_1");
-            EXPECT_EQ(e.detail.at("old_manifest"), manifestRefDebugString(m1_id.ref));
+            EXPECT_EQ(e.old_manifest_id, manifestRefDebugString(m1_id.ref));
         }
     EXPECT_EQ(repoint_events, 1u);
 }
@@ -2428,13 +2493,13 @@ TEST(CASPartWriteTxnStageManifestRetry, AmbiguousLandedWriteResolvesToCommittedW
 
     const std::vector<CasEvent> observed_events = events->snapshot();
     const auto ev = std::find_if(observed_events.begin(), observed_events.end(),
-                                 [](const CasEvent & e) { return e.type == CasEventType::ManifestPut; });
+                                 [](const CasEvent & e) { return e.event_type == CasLogEventType::ManifestWrite; });
     ASSERT_NE(ev, observed_events.end()) << "the stage must still emit its ManifestPut audit event";
     CasRequests probe(b, Fence::open(), {}, {}, nullptr, DB::Cas::kDefaultRequestWindowMs);
     CasOperation probe_op = probe.admit();
     const auto landed = probe_op.head(key, Retry::standard());
     ASSERT_TRUE(landed.has_value());
-    EXPECT_EQ(ev->token, landed->etag.render())
+    EXPECT_EQ(ev->object_version, landed->etag.render())
         << "the audit token must be the landed incarnation, rendered";
 }
 
@@ -2679,9 +2744,9 @@ TEST(CASPartWrite, AmbiguousLandedWriteIsAdoptedByTheNextAttempt)
 
     const std::vector<CasEvent> observed_events = events->snapshot();
     EXPECT_EQ(std::count_if(observed_events.begin(), observed_events.end(),
-                            [](const CasEvent & e) { return e.type == CasEventType::BlobReuseAdopt; }), 1);
+                            [](const CasEvent & e) { return e.event_type == CasLogEventType::BlobReuse; }), 1);
     EXPECT_EQ(std::count_if(observed_events.begin(), observed_events.end(),
-                            [](const CasEvent & e) { return e.type == CasEventType::BlobPut; }), 0);
+                            [](const CasEvent & e) { return e.event_type == CasLogEventType::BlobWrite; }), 0);
 }
 
 /// Every physical publication mints its own envelope, and the request engine never reissues one. Two
@@ -3487,4 +3552,518 @@ TEST(CASPartWrite, KilledQuerysUploadStartsNoPublication)
             EXPECT_EQ(build->dependencyProof(idOf(payload)), std::nullopt);
         }
     }
+}
+
+namespace
+{
+
+uint64_t objectEvent(ProfileEvents::Event event)
+{
+    return ProfileEvents::global_counters[event];
+}
+
+/// A committed part over `payload` in the shared pool, so another build can adopt its blob through the manifest.
+void seedCommittedBlob(const PoolPtr & s, const String & payload)
+{
+    const RootNamespace seed_ns{"srv1/events-trusted-seed"};
+    auto seed = startBuildFor(s, seed_ns, "part");
+    const ManifestId seed_manifest = durablyPrecommit(seed, seed_ns, "part", {blobManifestEntryStreaming("data.bin", payload)});
+    seed->putBlob(streamRefOf(payload), BlobSource::fromString(payload));
+    seed->promote(seed_ns, "part", seed->buildId(), seed_manifest);
+}
+
+/// Promotes a build whose manifest names the seeded blob once per path in `paths`, every entry adopted by trust.
+void promoteTrustedEntries(const PoolPtr & s, const String & payload, const std::vector<String> & paths)
+{
+    const RootNamespace ns{"srv1/events-trusted"};
+    auto build = startBuildFor(s, ns, "part_1");
+    std::vector<ManifestEntry> entries;
+    for (const String & path : paths)
+    {
+        entries.push_back(blobManifestEntryStreaming(path, payload));
+        build->adoptEvidence(entries.back());
+    }
+    const ManifestId id = durablyPrecommit(build, ns, "part_1", entries);
+    build->promote(ns, "part_1", build->buildId(), id);
+}
+
+}
+
+TEST(CASObjectEvents, TrustedBlobCountsAsReused)
+{
+    const String payload = "events-trusted-payload";
+    auto s = openPool(std::make_shared<InMemoryBackend>());
+    seedCommittedBlob(s, payload);
+    const uint64_t reused_before = objectEvent(ProfileEvents::CASBlobsReused);
+    const uint64_t reused_bytes_before = objectEvent(ProfileEvents::CASBlobsReusedBytes);
+    const uint64_t written_before = objectEvent(ProfileEvents::CASBlobsWritten);
+
+    promoteTrustedEntries(s, payload, {"data.bin"});
+
+    EXPECT_EQ(objectEvent(ProfileEvents::CASBlobsReused) - reused_before, 1u);
+    EXPECT_EQ(objectEvent(ProfileEvents::CASBlobsReusedBytes) - reused_bytes_before, payload.size());
+    EXPECT_EQ(objectEvent(ProfileEvents::CASBlobsWritten) - written_before, 0u);
+}
+
+TEST(CASObjectEvents, TrustedDuplicateEntriesEachCount)
+{
+    const String payload = "events-trusted-duplicate-payload";
+    auto s = openPool(std::make_shared<InMemoryBackend>());
+    seedCommittedBlob(s, payload);
+    const uint64_t reused_before = objectEvent(ProfileEvents::CASBlobsReused);
+    const uint64_t reused_bytes_before = objectEvent(ProfileEvents::CASBlobsReusedBytes);
+
+    promoteTrustedEntries(s, payload, {"a.bin", "b.bin"});
+
+    EXPECT_EQ(objectEvent(ProfileEvents::CASBlobsReused) - reused_before, 2u);
+    EXPECT_EQ(objectEvent(ProfileEvents::CASBlobsReusedBytes) - reused_bytes_before, 2 * payload.size());
+}
+
+/// Two queries promote in one ref lane, and the first one's flush builds the second one's promotion: each query
+/// is charged with its own reused blobs.
+TEST(CASObjectEvents, TrustedReuseIsChargedToThePromotingQuery)
+{
+    const String payload = "events-trusted-lane-payload";
+    auto s = openPool(std::make_shared<InMemoryBackend>());
+    seedCommittedBlob(s, payload);
+    const RootNamespace ns{"srv1/events-trusted-lane"};
+
+    struct Promoter
+    {
+        std::vector<String> paths;
+        std::promise<void> precommitted;
+        std::promise<void> go;
+        uint64_t reused = 0;
+        uint64_t reused_bytes = 0;
+        std::exception_ptr error;
+        std::thread thread;
+    };
+    Promoter leader;
+    leader.paths = {"a.bin"};
+    Promoter follower;
+    follower.paths = {"a.bin", "b.bin", "c.bin"};
+
+    const auto run = [&s, &ns, &payload](Promoter & p, const String & ref)
+    {
+        p.thread = std::thread([&p, &s, &ns, &payload, ref]
+        {
+            std::optional<DB::ThreadStatus> thread_status;
+            thread_status.emplace();
+            DB::Cas::tests::CasKillableQuery query(getContext().context);
+            try
+            {
+                auto build = startBuildFor(s, ns, ref);
+                std::vector<ManifestEntry> entries;
+                for (const String & path : p.paths)
+                {
+                    entries.push_back(blobManifestEntryStreaming(path, payload));
+                    build->adoptEvidence(entries.back());
+                }
+                const ManifestId id = durablyPrecommit(build, ns, ref, entries);
+                p.precommitted.set_value();
+                p.go.get_future().wait();
+                build->promote(ns, ref, build->buildId(), id);
+            }
+            catch (...)
+            {
+                p.error = std::current_exception();
+            }
+            p.reused = query.group->performance_counters[ProfileEvents::CASBlobsReused];
+            p.reused_bytes = query.group->performance_counters[ProfileEvents::CASBlobsReusedBytes];
+        });
+    };
+    run(leader, "part_leader");
+    run(follower, "part_follower");
+    leader.precommitted.get_future().wait();
+    follower.precommitted.get_future().wait();
+
+    /// The leader's flush waits before its carve until the follower's promotion is queued behind it.
+    auto entered = std::make_shared<std::promise<void>>();
+    auto entered_future = entered->get_future();
+    auto queued_behind = std::make_shared<std::atomic<bool>>(false);
+    s->setRefPreCarveHookForTest([s, ns, entered, queued_behind, first = std::make_shared<std::atomic<bool>>(true)]
+    {
+        if (!first->exchange(false))
+            return;
+        entered->set_value();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (s->refQueuePendingForTest(ns) < 2 && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        queued_behind->store(s->refQueuePendingForTest(ns) >= 2);
+    });
+    leader.go.set_value();
+    entered_future.wait();
+    follower.go.set_value();
+    leader.thread.join();
+    follower.thread.join();
+    s->setRefPreCarveHookForTest(nullptr);
+
+    ASSERT_FALSE(leader.error);
+    ASSERT_FALSE(follower.error);
+    ASSERT_TRUE(queued_behind->load()) << "the follower's promotion was not queued behind the leader's flush";
+    EXPECT_EQ(leader.reused, 1u);
+    EXPECT_EQ(leader.reused_bytes, payload.size());
+    EXPECT_EQ(follower.reused, 3u);
+    EXPECT_EQ(follower.reused_bytes, 3 * payload.size());
+}
+
+/// A landed publication whose answer was lost: the next attempt finds the body present and adopts it, and a present
+/// body does not say who published it.
+TEST(CASObjectEvents, LostPublicationAnswerCountsAsReusedForStreaming)
+{
+    auto b = std::make_shared<BlobPutFaultBackend>();
+    auto s = openBlobFaultPool(b);
+    const RootNamespace ns{"srv/tbl"};
+    const String payload = "events-landed-streaming";
+    auto build = startBuildFor(s, ns, "part_landed");
+    build->precommitAdd(ns, "part_landed", build->stageManifest({blobManifestEntry("a.bin", payload)}));
+    const uint64_t written_before = objectEvent(ProfileEvents::CASBlobsWritten);
+    const uint64_t reused_before = objectEvent(ProfileEvents::CASBlobsReused);
+
+    int payload_streams = 0;
+    b->fault_count = 1;
+    b->land_despite_fault = true;
+    (void)build->putBlob(idOf(payload), countingSource(payload, payload_streams));
+
+    ASSERT_EQ(b->publish_stream_attempts, 1);
+    EXPECT_EQ(objectEvent(ProfileEvents::CASBlobsWritten) - written_before, 0u);
+    EXPECT_EQ(objectEvent(ProfileEvents::CASBlobsReused) - reused_before, 1u);
+}
+
+TEST(CASObjectEvents, LostPublicationAnswerCountsAsReusedForServerSideCopy)
+{
+    auto b = std::make_shared<BlobPutFaultBackend>();
+    auto s = openBlobFaultPool(b);
+    const RootNamespace ns{"srv/tbl"};
+    const String payload = "events-landed-copy";
+    const String staging_key = "p/staging/test/events-blob";
+    {
+        OperationForTest seed_op(*b);
+        ASSERT_TRUE(std::holds_alternative<Committed>(
+            (*seed_op).create(staging_key, String(s->poolMeta().blob_header_len, 'h') + payload, Retry::once())));
+    }
+    auto build = startBuildFor(s, ns, "part_copy");
+    build->precommitAdd(ns, "part_copy", build->stageManifest({blobManifestEntry("a.bin", payload)}));
+    BlobSource source;
+    source.size = payload.size();
+    source.server_side_copy_from = staging_key;
+    source.open = [payload]() -> std::unique_ptr<DB::ReadBuffer> { return std::make_unique<DB::ReadBufferFromOwnString>(payload); };
+    const uint64_t written_before = objectEvent(ProfileEvents::CASBlobsWritten);
+    const uint64_t reused_before = objectEvent(ProfileEvents::CASBlobsReused);
+
+    b->fault_count = 1;
+    b->land_despite_fault = true;
+    (void)build->putBlob(idOf(payload), std::move(source));
+
+    ASSERT_EQ(b->publish_copy_attempts, 1);
+    ASSERT_EQ(b->publish_stream_attempts, 0);
+    EXPECT_EQ(objectEvent(ProfileEvents::CASBlobsWritten) - written_before, 0u);
+    EXPECT_EQ(objectEvent(ProfileEvents::CASBlobsReused) - reused_before, 1u);
+}
+
+namespace
+{
+
+/// A build whose `PartWriteInfo` names its namespace explicitly, as the wiring does.
+PartWriteTxnPtr startWiredBuild(const PoolPtr & s, const RootNamespace & ns, const String & ref)
+{
+    return s->beginPartWrite(PartWriteInfo{.intended_ref = ns.string() + "/" + ref, .intended_namespace = ns});
+}
+
+ManifestEntry inlineManifestEntry(const String & path, const String & bytes)
+{
+    ManifestEntry e;
+    e.path = path;
+    e.placement = EntryPlacement::Inline;
+    e.inline_bytes = bytes;
+    return e;
+}
+
+size_t rowsOf(const DB::Cas::tests::SharedEventLog & events, CasLogEventType type)
+{
+    return std::ranges::count_if(events.snapshot(), [&](const CasEvent & e) { return e.event_type == type; });
+}
+
+std::shared_ptr<DB::Cas::tests::SharedEventLog> captureEvents(const PoolPtr & s)
+{
+    auto events = std::make_shared<DB::Cas::tests::SharedEventLog>();
+    s->setEventSink([events](CasEvent e) { events->push(std::move(e)); });
+    return events;
+}
+
+}
+
+TEST(CASPartWriteEvents, PublishWritesTypedBuildManifestPrecommitAndPublishRows)
+{
+    auto b = std::make_shared<InMemoryBackend>();
+    auto s = openPool(b);
+    auto events = captureEvents(s);
+    const RootNamespace ns{"srv1/events"};
+    const String payload = "typed-publish-payload";
+
+    auto build = startWiredBuild(s, ns, "all_1_1_0");
+    const String build_hex = u128ToHex(build->buildId());
+    const ManifestId id = build->stageManifest({blobManifestEntry("data.bin", payload), inlineManifestEntry("count.txt", "17")});
+    build->precommitAdd(ns, "all_1_1_0", id);
+    build->putBlob(idOf(payload), BlobSource::fromString(payload));
+    build->promote(ns, "all_1_1_0", build->buildId(), id);
+    s->setEventSink(nullptr);
+
+    const auto starts = events->typed(CasLogEventType::BuildStart);
+    ASSERT_EQ(starts.size(), 1u);
+    EXPECT_EQ(starts[0].status, CasEventStatus::Ok);
+    EXPECT_EQ(starts[0].reason, CasReasonCode::None);
+    EXPECT_EQ(starts[0].namespace_, ns.string());
+    EXPECT_EQ(starts[0].ref_name, "all_1_1_0");
+    EXPECT_EQ(starts[0].build_id, build_hex);
+    EXPECT_EQ(starts[0].writer_epoch, id.ref.writer_epoch);
+
+    const auto manifests = events->typed(CasLogEventType::ManifestWrite);
+    ASSERT_EQ(manifests.size(), 1u);
+    const CasEvent & m = manifests[0];
+    EXPECT_EQ(m.status, CasEventStatus::Ok);
+    EXPECT_EQ(m.reason, CasReasonCode::None);
+    EXPECT_EQ(m.namespace_, ns.string());
+    EXPECT_EQ(m.manifest_id, manifestRefDebugString(id.ref));
+    EXPECT_EQ(m.build_id, build_hex);
+    {
+        OperationForTest op(*b);
+        const auto stored = (*op).head(s->layout().manifestKey(id), Retry::once());
+        ASSERT_TRUE(stored.has_value());
+        EXPECT_EQ(m.object_version, stored->etag.render());
+        EXPECT_EQ(m.stored_bytes, std::optional<UInt64>(stored->size));
+    }
+    EXPECT_EQ(m.payload_bytes, std::optional<UInt64>(payload.size() + 2));
+    EXPECT_EQ(m.files_count, 2u);
+    EXPECT_FALSE(m.is_files_truncated);
+    std::map<String, CasLogFile> files;
+    for (const CasLogFile & file : m.files)
+        files.emplace(file.name, file);
+    ASSERT_EQ(files.size(), 2u);
+    EXPECT_EQ(files.at("data.bin").storage, CasLogFileStorage::Blob);
+    EXPECT_EQ(files.at("data.bin").blob_hash, blobIdOf(idOf(payload)));
+    EXPECT_EQ(files.at("data.bin").payload_bytes, payload.size());
+    EXPECT_EQ(files.at("count.txt").storage, CasLogFileStorage::Inline);
+    EXPECT_EQ(files.at("count.txt").blob_hash, "");
+    EXPECT_EQ(files.at("count.txt").payload_bytes, 2u);
+
+    const auto precommits = events->typed(CasLogEventType::PrecommitAdd);
+    ASSERT_EQ(precommits.size(), 1u);
+    EXPECT_EQ(precommits[0].status, CasEventStatus::Ok);
+    EXPECT_EQ(precommits[0].namespace_, ns.string());
+    EXPECT_EQ(precommits[0].ref_name, "all_1_1_0");
+    EXPECT_EQ(precommits[0].manifest_id, manifestRefDebugString(id.ref));
+    EXPECT_EQ(precommits[0].build_id, build_hex);
+    EXPECT_TRUE(parseRefTxnId(precommits[0].ref_log_id).has_value()) << precommits[0].ref_log_id;
+
+    const auto publishes = events->typed(CasLogEventType::RefPublish);
+    ASSERT_EQ(publishes.size(), 1u);
+    EXPECT_EQ(publishes[0].status, CasEventStatus::Ok);
+    EXPECT_EQ(publishes[0].namespace_, ns.string());
+    EXPECT_EQ(publishes[0].ref_name, "all_1_1_0");
+    EXPECT_EQ(publishes[0].manifest_id, manifestRefDebugString(id.ref));
+    EXPECT_EQ(publishes[0].build_id, build_hex);
+    const auto publish_log_id = parseRefTxnId(publishes[0].ref_log_id);
+    ASSERT_TRUE(publish_log_id.has_value()) << publishes[0].ref_log_id;
+    EXPECT_GT(*publish_log_id, *parseRefTxnId(precommits[0].ref_log_id));
+
+    EXPECT_TRUE(events->typed(CasLogEventType::RefRepoint).empty());
+    for (const CasEvent & e : events->snapshot())
+    {
+        EXPECT_TRUE(DB::Cas::tests::isKnownCasLogTriple(e.event_type, e.status, e.reason))
+            << "unknown triple: event_type " << static_cast<int>(e.event_type) << " status " << static_cast<int>(e.status)
+            << " reason " << static_cast<int>(e.reason);
+    }
+}
+
+TEST(CASPartWriteEvents, ManifestFileListStopsAtTheSinkCap)
+{
+    auto b = std::make_shared<InMemoryBackend>();
+    auto s = openPool(b);
+    auto events = std::make_shared<DB::Cas::tests::SharedEventLog>();
+    s->setEventSink(CasEventSink([events](CasEvent e) { events->push(std::move(e)); }).withMaxFileListEntries(2));
+    EXPECT_EQ(s->maxEventFileListEntries(), 2u);
+    const RootNamespace ns{"srv1/events-cap"};
+
+    auto build = startWiredBuild(s, ns, "all_1_1_0");
+    build->stageManifest({blobManifestEntry("a.bin", "aa"), blobManifestEntry("b.bin", "bbb"),
+                          blobManifestEntry("c.bin", "cccc"), inlineManifestEntry("d.txt", "d")});
+    s->setEventSink(nullptr);
+
+    const auto manifests = events->typed(CasLogEventType::ManifestWrite);
+    ASSERT_EQ(manifests.size(), 1u);
+    const CasEvent & m = manifests[0];
+    EXPECT_EQ(m.files_count, 4u) << "the count is complete";
+    EXPECT_EQ(m.files.size(), 2u);
+    EXPECT_TRUE(m.is_files_truncated);
+    EXPECT_EQ(m.payload_bytes, std::optional<UInt64>(2 + 3 + 4 + 1)) << "the sum is complete";
+}
+
+TEST(CASPartWriteEvents, RepublishOfTheCommittedManifestWritesNoRow)
+{
+    auto b = std::make_shared<InMemoryBackend>();
+    auto s = openPool(b);
+    const RootNamespace ns{"srv1/events-noop"};
+    auto build = startWiredBuild(s, ns, "all_1_1_0");
+    const ManifestId id = build->stageManifest({inlineManifestEntry("f", "x")});
+    build->precommitAdd(ns, "all_1_1_0", id);
+    build->promote(ns, "all_1_1_0", build->buildId(), id);
+
+    auto events = captureEvents(s);
+    auto redrive = startWiredBuild(s, ns, "all_1_1_0");
+    redrive->precommitAdd(ns, "all_1_1_0", id);
+    EXPECT_FALSE(redrive->promote(ns, "all_1_1_0", redrive->buildId(), id));
+    s->setEventSink(nullptr);
+
+    EXPECT_EQ(rowsOf(*events, CasLogEventType::PrecommitAdd), 0u) << "nothing was appended";
+    EXPECT_EQ(rowsOf(*events, CasLogEventType::RefPublish), 0u) << "nothing was appended";
+    EXPECT_EQ(events->typed(CasLogEventType::BuildStart).size(), 1u);
+}
+
+TEST(CASPartWriteEvents, RepointWritesPublishAndRepointRowsOfOneRecord)
+{
+    auto b = std::make_shared<InMemoryBackend>();
+    auto s = openPool(b);
+    const RootNamespace ns{"srv1/events-repoint"};
+    auto first = startWiredBuild(s, ns, "all_1_1_0");
+    const ManifestId m1 = first->stageManifest({inlineManifestEntry("f", "1")});
+    first->precommitAdd(ns, "all_1_1_0", m1);
+    first->promote(ns, "all_1_1_0", first->buildId(), m1);
+
+    auto events = captureEvents(s);
+    auto second = startWiredBuild(s, ns, "all_1_1_0");
+    const ManifestId m2 = second->stageManifest({inlineManifestEntry("f", "2")});
+    second->precommitAdd(ns, "all_1_1_0", m2);
+    second->promote(ns, "all_1_1_0", second->buildId(), m2, PublishPolicy::replaceIfCurrent(m1.ref));
+    s->setEventSink(nullptr);
+
+    const auto publishes = events->typed(CasLogEventType::RefPublish);
+    const auto repoints = events->typed(CasLogEventType::RefRepoint);
+    ASSERT_EQ(publishes.size(), 1u);
+    ASSERT_EQ(repoints.size(), 1u);
+    EXPECT_EQ(repoints[0].status, CasEventStatus::Ok);
+    EXPECT_EQ(repoints[0].reason, CasReasonCode::None);
+    EXPECT_EQ(repoints[0].namespace_, ns.string());
+    EXPECT_EQ(repoints[0].ref_name, "all_1_1_0");
+    EXPECT_EQ(repoints[0].manifest_id, manifestRefDebugString(m2.ref));
+    EXPECT_EQ(repoints[0].old_manifest_id, manifestRefDebugString(m1.ref));
+    EXPECT_EQ(repoints[0].build_id, u128ToHex(second->buildId()));
+    EXPECT_FALSE(repoints[0].ref_log_id.empty());
+    EXPECT_EQ(repoints[0].ref_log_id, publishes[0].ref_log_id);
+}
+
+TEST(CASPartWriteEvents, AbandonWritesPrecommitRemoveAndBuildAbortRows)
+{
+    auto b = std::make_shared<InMemoryBackend>();
+    auto s = openPool(b);
+    const RootNamespace ns{"srv1/events-abandon"};
+    auto build = startWiredBuild(s, ns, "all_1_1_0");
+    const ManifestId id = build->stageManifest({inlineManifestEntry("f", "x")});
+    build->precommitAdd(ns, "all_1_1_0", id);
+
+    auto events = captureEvents(s);
+    build->abandon();
+    s->setEventSink(nullptr);
+
+    const auto removals = events->typed(CasLogEventType::PrecommitRemove);
+    ASSERT_EQ(removals.size(), 1u);
+    EXPECT_EQ(removals[0].status, CasEventStatus::Ok);
+    EXPECT_EQ(removals[0].reason, CasReasonCode::None);
+    EXPECT_EQ(removals[0].namespace_, ns.string());
+    EXPECT_EQ(removals[0].ref_name, "all_1_1_0");
+    EXPECT_EQ(removals[0].manifest_id, manifestRefDebugString(id.ref));
+    EXPECT_EQ(removals[0].writer_epoch, id.ref.writer_epoch);
+    EXPECT_EQ(removals[0].build_id, u128ToHex(build->buildId()));
+    EXPECT_TRUE(parseRefTxnId(removals[0].ref_log_id).has_value()) << removals[0].ref_log_id;
+
+    const auto aborts = events->typed(CasLogEventType::BuildAbort);
+    ASSERT_EQ(aborts.size(), 1u);
+    EXPECT_EQ(aborts[0].status, CasEventStatus::Ok);
+    EXPECT_EQ(aborts[0].reason, CasReasonCode::None);
+    EXPECT_EQ(aborts[0].build_id, u128ToHex(build->buildId()));
+}
+
+TEST(CASPartWriteEvents, NamespaceRemovalAbortIsCodedNamespaceRemoved)
+{
+    auto b = std::make_shared<InMemoryBackend>();
+    auto s = openPool(b);
+    const RootNamespace ns{"srv1/events-drop"};
+    auto build = startWiredBuild(s, ns, "all_1_1_0");
+    const ManifestId id = build->stageManifest({inlineManifestEntry("f", "x")});
+    build->precommitAdd(ns, "all_1_1_0", id);
+    s->dropNamespace(ns);
+
+    auto events = captureEvents(s);
+    build->abandon();
+    s->setEventSink(nullptr);
+
+    const auto aborts = events->typed(CasLogEventType::BuildAbort);
+    ASSERT_EQ(aborts.size(), 1u);
+    EXPECT_EQ(aborts[0].status, CasEventStatus::Ok);
+    EXPECT_EQ(aborts[0].reason, CasReasonCode::NamespaceRemoved);
+    EXPECT_EQ(aborts[0].namespace_, ns.string());
+    EXPECT_EQ(aborts[0].build_id, u128ToHex(build->buildId()));
+    EXPECT_TRUE(events->typed(CasLogEventType::PrecommitRemove).empty());
+}
+
+TEST(CASPartWriteEvents, TrustedReuseRowFollowsTheAppendedPublish)
+{
+    auto b = std::make_shared<InMemoryBackend>();
+    auto s = openPool(b);
+    {
+        const RootNamespace seed_ns{"srv1/trusted-seed"};
+        auto seed = startBuildFor(s, seed_ns, "part");
+        const ManifestId seed_manifest = durablyPrecommit(seed, seed_ns, "part", {blobManifestEntryStreaming("data.bin", "payload-TE")});
+        seed->putBlob(streamRefOf("payload-TE"), BlobSource::fromString("payload-TE"));
+        seed->promote(seed_ns, "part", seed->buildId(), seed_manifest);
+    }
+    const RootNamespace ns{"srv1/trusted-events"};
+    {
+        auto occupant = startWiredBuild(s, ns, "part_1");
+        const ManifestId other = durablyPrecommit(occupant, ns, "part_1", {inlineManifestEntry("g", "y")});
+        occupant->promote(ns, "part_1", occupant->buildId(), other);
+    }
+    auto build = startWiredBuild(s, ns, "part_1");
+    const ManifestEntry entry = blobManifestEntryStreaming("data.bin", "payload-TE");
+    build->adoptEvidence(entry);
+    const ManifestId id = durablyPrecommit(build, ns, "part_1", {entry});
+
+    /// The builder passes the trusted leaf, then refuses the occupied destination: nothing is appended.
+    auto events = captureEvents(s);
+    expectThrowsCode(DB::ErrorCodes::NETWORK_ERROR, [&] { build->promote(ns, "part_1", build->buildId(), id); });
+    s->setEventSink(nullptr);
+    EXPECT_EQ(rowsOf(*events, CasLogEventType::BlobReuse), 0u)
+        << "a reuse row was written for a promote that appended nothing";
+}
+
+TEST(CASPartWriteEvents, TrustedReuseRowIsCodedReferencedByManifest)
+{
+    auto b = std::make_shared<InMemoryBackend>();
+    auto s = openPool(b);
+    {
+        const RootNamespace seed_ns{"srv1/trusted-seed"};
+        auto seed = startBuildFor(s, seed_ns, "part");
+        const ManifestId seed_manifest = durablyPrecommit(seed, seed_ns, "part", {blobManifestEntryStreaming("data.bin", "payload-TR2")});
+        seed->putBlob(streamRefOf("payload-TR2"), BlobSource::fromString("payload-TR2"));
+        seed->promote(seed_ns, "part", seed->buildId(), seed_manifest);
+    }
+    const RootNamespace ns{"srv1/trusted-events"};
+    auto build = startWiredBuild(s, ns, "part_1");
+    const ManifestEntry entry = blobManifestEntryStreaming("data.bin", "payload-TR2");
+    build->adoptEvidence(entry);
+    const ManifestId id = durablyPrecommit(build, ns, "part_1", {entry});
+
+    auto events = captureEvents(s);
+    build->promote(ns, "part_1", build->buildId(), id);
+    s->setEventSink(nullptr);
+
+    const auto reuses = events->typed(CasLogEventType::BlobReuse);
+    ASSERT_EQ(reuses.size(), 1u);
+    EXPECT_EQ(reuses[0].status, CasEventStatus::Ok);
+    EXPECT_EQ(reuses[0].reason, CasReasonCode::BlobReferencedByManifest);
+    EXPECT_EQ(reuses[0].blob_hash, blobIdOf(entry.ref));
+    EXPECT_EQ(reuses[0].payload_bytes, std::optional<UInt64>(entry.blob_size));
+    EXPECT_FALSE(reuses[0].stored_bytes.has_value()) << "no request was made";
+    EXPECT_TRUE(reuses[0].object_version.empty()) << "no request was made";
+    EXPECT_EQ(reuses[0].build_id, u128ToHex(build->buildId()));
 }

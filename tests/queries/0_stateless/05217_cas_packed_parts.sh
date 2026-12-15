@@ -41,7 +41,7 @@ drain_gc()
 
     for _ in $(seq 1 60); do
         pending=$(${CLICKHOUSE_CLIENT} --query "SYSTEM CAS GC RUN '${disk_name}'" --format TSVWithNames \
-            | awk -F'\t' 'NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next } { print $col["pending_condemned"] }')
+            | awk -F'\t' 'NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next } { print $col["blobs_in_pipeline"] }')
         [ "${pending}" = "0" ] && break
         sleep 0.5
     done
@@ -194,10 +194,10 @@ ${CLICKHOUSE_CLIENT} --query "SYSTEM FLUSH LOGS cas_log"
 ${CLICKHOUSE_CLIENT} --multiquery <<EOF
 SELECT 'compact_blob_put', count()
 FROM system.cas_log
-WHERE disk_name = '${PACKED_DISK_NAME}' AND event_type = 'blob_put' AND query_id = '${COMPACT_QUERY_ID}';
+WHERE disk_name = '${PACKED_DISK_NAME}' AND event_type = 'BlobWrite' AND query_id = '${COMPACT_QUERY_ID}';
 SELECT 'wide_blob_put', count()
 FROM system.cas_log
-WHERE disk_name = '${PACKED_DISK_NAME}' AND event_type = 'blob_put' AND query_id = '${WIDE_QUERY_ID}';
+WHERE disk_name = '${PACKED_DISK_NAME}' AND event_type = 'BlobWrite' AND query_id = '${WIDE_QUERY_ID}';
 EOF
 
 ${CLICKHOUSE_CLIENT} --multiquery <<EOF

@@ -6,16 +6,11 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPartWriteTxn.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include <Disks/tests/cas_test_helpers.h>
-#include <Common/ProfileEvents.h>
 
 #include "config.h"
 
 #if USE_AWS_S3
 
-namespace ProfileEvents
-{
-extern const Event CASRequestResolveRead;
-}
 
 using namespace DB::Cas;
 using DB::Cas::tests::CountingBackend;
@@ -69,8 +64,6 @@ TEST(CASThrottlingGate, EveryUserVisibleStatementSucceedsUnderFirstPerKeyThrottl
         PoolConfig{.pool_prefix = "p", .server_root_id = "test", .gc_fold_max_defer_rounds = 8,
                    .retry_sleep_fn = [](uint64_t) {}});
 
-    const auto resolve_reads_before = ProfileEvents::global_counters[ProfileEvents::CASRequestResolveRead];
-
     const RootNamespace ns{"test/throttle_gate"};
 
     /// CREATE-shaped: the namespace's first part write births it.
@@ -102,12 +95,6 @@ TEST(CASThrottlingGate, EveryUserVisibleStatementSucceedsUnderFirstPerKeyThrottl
     /// afterwards (an inner post-refusal count of zero means the caller never retried at all, which the
     /// statements above already ruled out by succeeding), and at least one of them took more than one
     /// post-refusal request.
-    ///
-    /// That count alone does NOT prove a resolve read happened: a key that is read and then written
-    /// reaches two requests through two different verbs. The counter delta below is what pins the
-    /// engine's own ambiguity resolution -- it is incremented at exactly one site, the write loop's
-    /// settle-by-reading step. It does not attribute the reads to any particular key, and it counts a
-    /// refused precondition the same as a throttled ambiguity.
     size_t keys_needing_more_than_one_request = 0;
     for (const String & key : throttled->decidedKeys())
     {
@@ -121,14 +108,6 @@ TEST(CASThrottlingGate, EveryUserVisibleStatementSucceedsUnderFirstPerKeyThrottl
     EXPECT_GT(keys_needing_more_than_one_request, 0u)
         << "no throttled key needed more than one post-refusal request -- every refusal landed on a "
            "trivially-retried read/list/head";
-    /// Under coverage builds ProfileEvents propagate into a thread-local subtree that does not reach
-    /// `global_counters`; deltas read 0 there only (see gtest_unique_key_index_cache).
-#if !WITH_COVERAGE
-    EXPECT_GT(ProfileEvents::global_counters[ProfileEvents::CASRequestResolveRead] - resolve_reads_before, 0u)
-        << "no throttled write was settled by a read -- the engine's ambiguity-resolution path never ran";
-#else
-    (void)resolve_reads_before;
-#endif
 }
 
 #endif

@@ -21,14 +21,8 @@ STORAGE_POLICY = "cas_mount_renewal"
 MOUNT_OBJECT_KEY = "cas_mount_renewal/gc/server-roots/{}/mount".format(SERVER_ROOT_ID)
 MOUNT_REQUEST_PATH = "/test/{}".format(MOUNT_OBJECT_KEY)
 RENEWAL_EVENTS = (
-    "CASMountRenewalAttempts",
-    "CASMountRenewalRetries",
-    "CASMountRenewalResolved",
-    "CASMountRenewalRecovered",
-    "CASMountLeaseLost",
-    "CASRemountAttempts",
-    "CASRemountSucceeded",
-    "CASRemountFailed",
+    "CASMountLeasesLost",
+    "CASMountRemountsFailed",
 )
 
 # The lease timing `configs/storage_conf.xml` compiles into `disk_cas_renewal`. One fixed budget for
@@ -120,20 +114,24 @@ def _event_delta(before, after):
 
 def _mount_snapshot(node, timeout=None):
     row = node.query(
-        "SELECT renewal_sequence, state, lifecycle, gc_fenced "
-        "FROM system.cas_mounts "
-        "WHERE disk = '{}' AND server_root_id = '{}' LIMIT 1 FORMAT TSV".format(
+        "SELECT lease_renewal_number, toString(state), is_fenced "
+        "FROM system.cas_pool_members "
+        "WHERE disk_name = '{}' AND server_root_id = '{}' LIMIT 1 FORMAT TSV".format(
             DISK, SERVER_ROOT_ID
         ),
         timeout=timeout,
     ).strip()
     assert row, "the local CAS mount row must be visible"
-    sequence, state, lifecycle, gc_fenced = row.split("\t")
+    sequence, state, is_fenced = row.split("\t")
+    disk_state = node.query(
+        "SELECT toString(state) FROM system.cas_disks WHERE disk_name = '{}'".format(DISK),
+        timeout=timeout,
+    ).strip()
     return {
         "sequence": int(sequence),
         "state": state,
-        "lifecycle": lifecycle,
-        "gc_fenced": int(gc_fenced),
+        "lifecycle": disk_state,
+        "is_fenced": int(is_fenced),
     }
 
 
@@ -219,11 +217,10 @@ def _renewal_log_rows(node, since, deadline=None):
     # reused from the first, so this whole call cannot spend twice the caller's remaining budget.
     node.query("SYSTEM FLUSH LOGS", timeout=deadline.remaining() if deadline else None)
     rows = node.query(
-        "SELECT outcome, detail['seq'], detail['write_attempt_id'], "
-        "detail['attempts_sent'], detail['classification'] "
+        "SELECT status, lease_renewal_number, lease_write_id, attempts, reason "
         "FROM system.cas_log "
-        "WHERE event_type = 'watermark_renew' AND disk_name = '{}' "
-        "AND detail['server_root_id'] = '{}' "
+        "WHERE event_type = 'MountLeaseRenew' AND disk_name = '{}' "
+        "AND server_root_id = '{}' "
         "AND event_time_microseconds >= toDateTime64('{}', 6) "
         "ORDER BY event_time_microseconds FORMAT TSV".format(
             DISK, SERVER_ROOT_ID, since
@@ -231,6 +228,17 @@ def _renewal_log_rows(node, since, deadline=None):
         timeout=deadline.remaining() if deadline else None,
     )
     return [tuple(row.split("\t")) for row in rows.splitlines() if row]
+
+
+def _remount_rows(node, since):
+    node.query("SYSTEM FLUSH LOGS")
+    return int(
+        node.query(
+            "SELECT count() FROM system.cas_log "
+            "WHERE event_type = 'MountRemount' AND disk_name = '{}' "
+            "AND event_time_microseconds >= toDateTime64('{}', 6)".format(DISK, since)
+        ).strip()
+    )
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -327,57 +335,36 @@ def test_transient_mount_renewal_retries_without_remount(start_cluster):
         },
     )
 
-    def recovered_snapshot(deadline):
-        # Read the counter before the mount row: `CASMountRenewalRecovered` is incremented as soon as
-        # the renewal decides its outcome, strictly before the mount row's `renewal_sequence` (and the
-        # matching cas_log row) is updated to the new sequence. With the shortened renewal period a
-        # background (fault-free) renewal can land between the two reads; reading counters first makes
-        # the subsequent mount read very unlikely to still observe the pre-recovery sequence.
-        # `deadline.remaining()` is read again for the second query rather than reused from the first,
-        # so this probe cannot spend twice its caller's remaining budget.
-        counters = _profile_events(node, timeout=deadline.remaining())
-        mount = _mount_snapshot(node, timeout=deadline.remaining())
-        if (
-            mount["sequence"] > mount_before["sequence"]
-            and counters["CASMountRenewalRecovered"]
-            > counters_before["CASMountRenewalRecovered"]
-        ):
-            return mount, counters
-        return None
-
-    mount_after, counters_after = _wait_until(recovered_snapshot)
-    _control(control_url, "/config", {"rate": 0.0})
-    stats = _control(control_url, "/stats")
-    body_after, token_after = _read_mount_object()
-    mount_body = _decode_mount(body_after)
-    delta = _event_delta(counters_before, counters_after)
     # The engine paces the reissues inside one renewal; what the log records is the renewal's
-    # outcome, and the attempt count on that row is what says a retry happened. Look the row up by
-    # outcome rather than by a snapshot-derived sequence (see _renewal_log_rows): with the shortened
-    # renewal period, background renewals can advance `system.cas_mounts` past the exact sequence this
+    # status, and the attempt count on that row is what says a retry happened. Look the row up by
+    # status rather than by a snapshot-derived sequence (see _renewal_log_rows): with the shortened
+    # renewal period, background renewals can advance `system.cas_pool_members` past the exact sequence this
     # recovery landed on before either of these two reads gets to it.
     rows = _wait_until(
         lambda deadline: (
             found
-            if any(row[0] == "recovered" for row in found)
+            if any(row[0] == "Ok" for row in found)
             else None
         )
         if (found := _renewal_log_rows(node, since, deadline=deadline))
         else None,
-        timeout=20,
+        timeout=60,
     )
-    recovered = next(row for row in rows if row[0] == "recovered")
+    recovered = next(row for row in rows if row[0] == "Ok")
     sequence = int(recovered[1])
+    _control(control_url, "/config", {"rate": 0.0})
+    stats = _control(control_url, "/stats")
+    mount_after = _mount_snapshot(node)
+    body_after, token_after = _read_mount_object()
+    mount_body = _decode_mount(body_after)
+    delta = _event_delta(counters_before, _profile_events(node))
 
-    assert delta["CASMountRenewalAttempts"] > 1, delta
-    assert delta["CASMountRenewalRetries"] > 0, delta
-    assert delta["CASMountRenewalRecovered"] > 0, delta
-    assert delta["CASRemountAttempts"] == 0, delta
-    assert delta["CASRemountSucceeded"] == 0, delta
-    assert delta["CASRemountFailed"] == 0, delta
-    assert mount_after["state"] == "live", mount_after
-    assert mount_after["lifecycle"] == "live", mount_after
-    assert mount_after["gc_fenced"] == 0, mount_after
+    assert _remount_rows(node, since) == 0
+    assert delta["CASMountRemountsFailed"] == 0, delta
+    assert mount_after["sequence"] > mount_before["sequence"], (mount_before, mount_after)
+    assert mount_after["state"] == "Live", mount_after
+    assert mount_after["lifecycle"] == "Live", mount_after
+    assert mount_after["is_fenced"] == 0, mount_after
     # >= rather than == : body_after may reflect a later, unrelated background renewal that landed
     # after the one this test is verifying.
     assert int(mount_body["seq"]) >= sequence
@@ -387,7 +374,7 @@ def test_transient_mount_renewal_retries_without_remount(start_cluster):
     print("targeted request count (transient renewal): {}".format(stats["faults"]), flush=True)
 
     assert int(recovered[3]) > 1, rows
-    assert recovered[4] == "committed_after_retry", rows
+    assert recovered[4] == "AttemptRetried", rows
 
     node.query(
         "ALTER TABLE renewal_probe UPDATE payload = 'after-retry' WHERE id = 0 "
@@ -400,18 +387,18 @@ def test_renewal_progress_is_visible_while_the_renewal_retries(start_cluster):
     node = start_cluster["node"]
     control_url = start_cluster["control_url"]
     _control(control_url, "/config", {"reset": True})
-    # 503s on the mount PUT only: LIST and GET pass, so the table's own listing answers. Four faults
+    # 503s on the mount PUT only. `system.cas_disks` answers from memory with no store request. Four faults
     # back off at most 3 s in total, well inside one renewal's lease budget, so a burst never forces
     # a remount; a burst that ends between two polls is re-armed once its renewal has ended.
     fault_burst = {"rate": 1.0, "modes": ["503"], "methods": ["PUT"], "path_substring": MOUNT_REQUEST_PATH,
                    "remaining_faults": 4, "seed": 802}
     _control(control_url, "/config", fault_burst)
     columns = (
-        "renewal_in_progress, renewal_attempts, last_renewal_error, toTypeName(renewal_in_progress), "
-        "toTypeName(renewal_attempts), toTypeName(last_renewal_error)"
+        "is_lease_renewal_in_progress, lease_renewal_attempts, last_lease_renewal_error, "
+        "toTypeName(is_lease_renewal_in_progress), toTypeName(lease_renewal_attempts), toTypeName(last_lease_renewal_error)"
     )
-    local_row = "FROM system.cas_mounts WHERE disk = '{}' AND server_root_id = '{}'".format(DISK, SERVER_ROOT_ID)
-    query = "SELECT {} {} AND renewal_in_progress = 1 AND renewal_attempts >= 2 LIMIT 1 FORMAT TSV".format(
+    local_row = "FROM system.cas_disks WHERE disk_name = '{}'".format(DISK)
+    query = "SELECT {} {} AND is_lease_renewal_in_progress = 1 AND lease_renewal_attempts >= 2 LIMIT 1 FORMAT TSV".format(
         columns, local_row
     )
 
@@ -421,7 +408,7 @@ def test_renewal_progress_is_visible_while_the_renewal_retries(start_cluster):
             return row
         config = _control(control_url, "/config", {}, timeout=deadline.remaining())["config"]
         exhausted = config["remaining_faults"] == 0
-        idle = node.query("SELECT renewal_in_progress {}".format(local_row), timeout=deadline.remaining()).strip() == "0"
+        idle = node.query("SELECT is_lease_renewal_in_progress {}".format(local_row), timeout=deadline.remaining()).strip() == "0"
         if exhausted and idle:
             _control(control_url, "/config", fault_burst, timeout=deadline.remaining())
         return None
@@ -432,7 +419,7 @@ def test_renewal_progress_is_visible_while_the_renewal_retries(start_cluster):
         _control(control_url, "/config", {"rate": 0.0})
 
     _, _, error, *types = row.split("\t")
-    assert types == ["Nullable(UInt8)", "Nullable(UInt64)", "Nullable(String)"], row
+    assert types == ["UInt8", "UInt64", "String"], row
     assert error.startswith("PUT "), row
     assert "gc/server-roots/{}/mount: transport SlowDown ".format(SERVER_ROOT_ID) in error, row
 
@@ -440,8 +427,8 @@ def test_renewal_progress_is_visible_while_the_renewal_retries(start_cluster):
     # it recovered or remounted.
     _wait_until(
         lambda deadline: node.query(
-            "SELECT lifecycle, renewal_in_progress {} FORMAT TSV".format(local_row), timeout=deadline.remaining()
-        ).strip() == "live\t0",
+            "SELECT state, is_lease_renewal_in_progress {} FORMAT TSV".format(local_row), timeout=deadline.remaining()
+        ).strip() == "Live\t0",
         timeout=60,
     )
 
@@ -491,42 +478,25 @@ def test_landed_response_lost_adopts_exact_mount_write(start_cluster):
     body_after, token_after = _wait_until(matching_object)
     mount_body = _decode_mount(body_after)
 
-    def resolved_snapshot(deadline):
-        # `deadline.remaining()` is read again for the second query rather than reused from the
-        # first, so this probe cannot spend twice its caller's remaining budget.
-        counters = _profile_events(node, timeout=deadline.remaining())
-        mount = _mount_snapshot(node, timeout=deadline.remaining())
-        if (
-            mount["sequence"] > mount_before["sequence"]
-            and counters["CASMountRenewalResolved"]
-            > counters_before["CASMountRenewalResolved"]
-            and counters["CASMountRenewalRecovered"]
-            > counters_before["CASMountRenewalRecovered"]
-        ):
-            return mount, counters
-        return None
-
-    # Polling at the renewal's own period (`MOUNT_RENEW_PERIOD_MS`) can alias with it on a slow host --
-    # a resolved renewal can land and be superseded by the next one between two polls. Poll faster than
-    # the cadence it observes, with a longer timeout to match.
-    mount_after, counters_after = _wait_until(resolved_snapshot, timeout=120, interval=0.05)
-    _control(control_url, "/config", {"rate": 0.0})
-    delta = _event_delta(counters_before, counters_after)
-    # Look the recovered row up by outcome/classification rather than by a snapshot-derived sequence
-    # (see _renewal_log_rows): background renewals can advance `system.cas_mounts` past the exact
+    # Look the recovered row up by status and reason code rather than by a snapshot-derived sequence
+    # (see _renewal_log_rows): background renewals can advance `system.cas_pool_members` past the exact
     # sequence this recovery landed on before either of these reads gets to it.
     rows = _wait_until(
         lambda deadline: (
             found
-            if any(row[0] == "recovered" and row[4] == "committed_by_read" for row in found)
+            if any(row[0] == "Ok" and row[4] == "OutcomeReadBack" for row in found)
             else None
         )
         if (found := _renewal_log_rows(node, since, deadline=deadline))
         else None,
-        timeout=20,
+        timeout=120,
     )
-    recovered = next(row for row in rows if row[0] == "recovered" and row[4] == "committed_by_read")
+    _control(control_url, "/config", {"rate": 0.0})
+    read_back = [row for row in rows if row[0] == "Ok" and row[4] == "OutcomeReadBack"]
+    recovered = read_back[0]
     sequence = int(recovered[1])
+    mount_after = _mount_snapshot(node)
+    delta = _event_delta(counters_before, _profile_events(node))
 
     assert stats["faults"] == 1, stats
     assert stats["by_mode"].get("drop_after_forward") == 1, stats
@@ -540,39 +510,34 @@ def test_landed_response_lost_adopts_exact_mount_write(start_cluster):
     # again between the capture above and this read of the confirmed sequence from the log.
     assert int(mount_body["seq"]) >= sequence
 
-    # >= rather than == : with the shortened renewal period, an unrelated fault-free background
-    # renewal can complete (and count its own single attempt) right before or after this one, in the
-    # gap between configuring the fault and observing this specific renewal's resolution. Resolved and
-    # Recovered stay exact -- only a lost-response renewal like this one increments them.
-    assert delta["CASMountRenewalAttempts"] >= 1, delta
-    assert delta["CASMountRenewalRetries"] == 0, delta
-    assert delta["CASMountRenewalResolved"] == 1, delta
-    assert delta["CASMountRenewalRecovered"] == 1, delta
-    assert delta["CASRemountAttempts"] == 0, delta
-    assert delta["CASRemountSucceeded"] == 0, delta
-    assert delta["CASRemountFailed"] == 0, delta
-    assert mount_after["state"] == "live", mount_after
-    assert mount_after["lifecycle"] == "live", mount_after
-    assert mount_after["gc_fenced"] == 0, mount_after
+    # Only a lost-response renewal like this one writes an `OutcomeReadBack` row.
+    assert len(read_back) == 1, rows
+    assert _remount_rows(node, since) == 0
+    assert delta["CASMountRemountsFailed"] == 0, delta
+    assert mount_after["sequence"] > mount_before["sequence"], (mount_before, mount_after)
+    assert mount_after["state"] == "Live", mount_after
+    assert mount_after["lifecycle"] == "Live", mount_after
+    assert mount_after["is_fenced"] == 0, mount_after
 
     assert recovered[2] and mount_body["write_attempt_id"].startswith(recovered[2]), rows
     assert recovered[3] == "1", rows
-    assert recovered[4] == "committed_by_read", rows
+    assert recovered[4] == "OutcomeReadBack", rows
     print("targeted request count (landed response lost): {}".format(stats["faults"]), flush=True)
 
 
 PAUSE_WARNING = "has too little time left for a write"
+SHORT_LEASE_DETAIL = "the remaining mount lease is too short for a write; writes resume when a renewal restores it"
 
 
 def _lease_state(node, timeout=None):
     row = node.query(
-        "SELECT lifecycle, lifecycle_reason, writer_epoch FROM system.cas_mounts "
-        "WHERE disk = '{}' AND server_root_id = '{}' LIMIT 1 FORMAT TSV".format(DISK, SERVER_ROOT_ID),
+        "SELECT state, state_detail, writer_epoch FROM system.cas_disks "
+        "WHERE disk_name = '{}' FORMAT TSV".format(DISK),
         timeout=timeout,
     ).rstrip("\n")
-    assert row, "the local CAS mount row must be visible"
-    lifecycle, reason, epoch = row.split("\t")
-    return lifecycle, reason, int(epoch)
+    assert row, "the CAS disk row must be visible"
+    state, detail, epoch = row.split("\t")
+    return state, detail, int(epoch)
 
 
 def test_long_mount_put_outage_pauses_under_the_same_epoch(start_cluster):
@@ -582,9 +547,10 @@ def test_long_mount_put_outage_pauses_under_the_same_epoch(start_cluster):
     node = start_cluster["node"]
     control_url = start_cluster["control_url"]
     _control(control_url, "/config", {"reset": True})
-    _wait_until(lambda deadline: _lease_state(node, timeout=deadline.remaining())[0] == "live", timeout=60)
+    _wait_until(lambda deadline: _lease_state(node, timeout=deadline.remaining())[0] == "Live", timeout=60)
     epoch_before = _lease_state(node)[2]
     counters_before = _profile_events(node)
+    since = node.query("SELECT toString(now64(6))").strip()
     warnings_before = _log_count_since_last_restart(node, PAUSE_WARNING)
     outage_s = (MOUNT_LEASE_TTL_MS + MOUNT_RENEW_PERIOD_MS) / 1000.0
 
@@ -596,7 +562,7 @@ def test_long_mount_put_outage_pauses_under_the_same_epoch(start_cluster):
     armed_at = time.monotonic()
     try:
         _wait_until(
-            lambda deadline: _lease_state(node, timeout=deadline.remaining())[:2] == ("not_live", "lease_expired"),
+            lambda deadline: _lease_state(node, timeout=deadline.remaining())[:2] == ("WritesPaused", SHORT_LEASE_DETAIL),
             timeout=30,
         )
         error = node.query_and_get_error("INSERT INTO renewal_probe VALUES (301, 'during-outage')", timeout=60)
@@ -605,12 +571,12 @@ def test_long_mount_put_outage_pauses_under_the_same_epoch(start_cluster):
     finally:
         _control(control_url, "/config", {"rate": 0.0})
 
-    _wait_until(lambda deadline: _lease_state(node, timeout=deadline.remaining())[:2] == ("live", ""), timeout=40)
+    _wait_until(lambda deadline: _lease_state(node, timeout=deadline.remaining())[:2] == ("Live", ""), timeout=40)
     delta = _event_delta(counters_before, _profile_events(node))
     assert _lease_state(node)[2] == epoch_before
-    assert delta["CASRemountAttempts"] == 0, delta
-    assert delta["CASMountLeaseLost"] == 0, delta
-    assert delta["CASMountRenewalRetries"] > 0, delta
+    assert _remount_rows(node, since) == 0
+    assert delta["CASMountLeasesLost"] == 0, delta
+    assert any(int(row[3]) > 1 for row in _renewal_log_rows(node, since)), "the renewal never reissued"
     assert _log_count_since_last_restart(node, PAUSE_WARNING) - warnings_before == 1
 
     node.query("INSERT INTO renewal_probe VALUES (302, 'after-outage')")
@@ -631,7 +597,7 @@ def test_hard_restart_observes_then_the_unsafe_knob_skips_the_observation(start_
     observation = "waiting ~{} ms (token-stability observation)".format(threshold_ms)
     epoch_before = int(
         node.query(
-            "SELECT writer_epoch FROM system.cas_mounts WHERE disk = '{}' LIMIT 1".format(DISK)
+            "SELECT writer_epoch FROM system.cas_disks WHERE disk_name = '{}'".format(DISK)
         ).strip()
     )
 
@@ -643,16 +609,16 @@ def test_hard_restart_observes_then_the_unsafe_knob_skips_the_observation(start_
     # `Pool::open` (which performs the observation wait itself) to finish; reading the log or the mount
     # row before that completes races the very thing being measured. Wait for the mount to report
     # "live" first, then the log line and row are both settled.
-    _wait_until(lambda deadline: _mount_snapshot(node, timeout=deadline.remaining())["state"] == "live", timeout=120)
+    _wait_until(lambda deadline: _mount_snapshot(node, timeout=deadline.remaining())["state"] == "Live", timeout=120)
     assert log_count_since_last_restart(observation) == 1
-    assert _mount_snapshot(node)["state"] == "live"
+    assert _mount_snapshot(node)["state"] == "Live"
     # This restart already reclaims the slot and advances the epoch on its own (via the observation
     # wait, not the knob), so the knob-restart's own advance must be measured from THIS value, not
     # from epoch_before -- otherwise a knob-restart that wrongly reused this same epoch would still
     # pass an `epoch_after > epoch_before` check.
     epoch_after_safe_restart = int(
         node.query(
-            "SELECT writer_epoch FROM system.cas_mounts WHERE disk = '{}' LIMIT 1".format(DISK)
+            "SELECT writer_epoch FROM system.cas_disks WHERE disk_name = '{}'".format(DISK)
         ).strip()
     )
     assert epoch_after_safe_restart > epoch_before
@@ -668,12 +634,12 @@ def test_hard_restart_observes_then_the_unsafe_knob_skips_the_observation(start_
     try:
         node.start_clickhouse()
         # Same race as the safe restart above: wait for the mount to settle before reading the log.
-        _wait_until(lambda deadline: _mount_snapshot(node, timeout=deadline.remaining())["state"] == "live", timeout=120)
+        _wait_until(lambda deadline: _mount_snapshot(node, timeout=deadline.remaining())["state"] == "Live", timeout=120)
         assert log_count_since_last_restart(observation) == 0
-        assert _mount_snapshot(node)["state"] == "live"
+        assert _mount_snapshot(node)["state"] == "Live"
         epoch_after_knob_restart = int(
             node.query(
-                "SELECT writer_epoch FROM system.cas_mounts WHERE disk = '{}' LIMIT 1".format(DISK)
+                "SELECT writer_epoch FROM system.cas_disks WHERE disk_name = '{}'".format(DISK)
             ).strip()
         )
         assert epoch_after_knob_restart > epoch_after_safe_restart

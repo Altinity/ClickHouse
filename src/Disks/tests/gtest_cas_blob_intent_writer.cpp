@@ -20,7 +20,6 @@
 namespace ProfileEvents
 {
 extern const Event CASBlobReuseTokenRejected;
-extern const Event CASBlobReuseIntentPresent;
 }
 
 /// The writer's two reads: `HEAD B`, then `GET I(B,t)` for the token that `HEAD` showed. The journals below keep
@@ -183,7 +182,6 @@ TEST(CASBlobIntentWriter, IntentPresentPublishesFreshOnce)
         plantIntent(*backend, intent, intent_bytes);
         auto build = precommittedBuild(pool, payload);
         backend->clearJournal();
-        const uint64_t before = counter(ProfileEvents::CASBlobReuseIntentPresent);
 
         const BlobUploadResult result = upload(*build, idOf(payload), BlobSource::fromString(payload));
 
@@ -191,7 +189,6 @@ TEST(CASBlobIntentWriter, IntentPresentPublishesFreshOnce)
         EXPECT_EQ(blobRequests(backend->journal()),
                   (Requests{{JournalVerb::Head, key}, {JournalVerb::Read, intent}, {JournalVerb::Publish, key}}));
         EXPECT_EQ(result.diagnostics.reason, BlobPublicationReason::IntentPresent);
-        EXPECT_EQ(counter(ProfileEvents::CASBlobReuseIntentPresent) - before, 1u);
         EXPECT_NE(intentKeyOfBody(*backend, pool->layout(), idOf(payload)), intent) << "the fresh body repeats the condemned token";
     }
 }
@@ -397,4 +394,144 @@ TEST(CASBlobIntentWriter, AdoptionReadsReachTheStoreAfterAPrimedAbsence)
     EXPECT_EQ(blobRequests(backend->journal()),
               (Requests{{JournalVerb::Head, key}, {JournalVerb::Read, intent}, {JournalVerb::Publish, key}}));
     EXPECT_EQ(result.diagnostics.reason, BlobPublicationReason::IntentPresent);
+}
+
+namespace
+{
+
+std::shared_ptr<DB::Cas::tests::SharedEventLog> captureEvents(const PoolPtr & pool)
+{
+    auto events = std::make_shared<DB::Cas::tests::SharedEventLog>();
+    pool->setEventSink([events](CasEvent e) { events->push(std::move(e)); });
+    return events;
+}
+
+void expectBlobWrite(
+    const DB::Cas::tests::SharedEventLog & events, const PoolPtr & pool, const PartWriteTxn & build, const String & payload,
+    CasReasonCode reason_code, const String & transport)
+{
+    const auto writes = events.typed(CasLogEventType::BlobWrite);
+    ASSERT_EQ(writes.size(), 1u);
+    EXPECT_EQ(writes[0].status, CasEventStatus::Ok);
+    EXPECT_EQ(writes[0].reason, reason_code);
+    EXPECT_EQ(writes[0].blob_hash, blobIdOf(idOf(payload)));
+    EXPECT_EQ(writes[0].payload_bytes, std::optional<UInt64>(payload.size()));
+    EXPECT_EQ(writes[0].stored_bytes, std::optional<UInt64>(pool->poolMeta().blob_header_len + payload.size()));
+    EXPECT_EQ(writes[0].build_id, u128ToHex(build.buildId()));
+    EXPECT_EQ(writes[0].transport, transport);
+    EXPECT_TRUE(writes[0].object_version.empty()) << "the publication returns no version";
+}
+
+}
+
+TEST(CASBlobWriteEvents, AbsentBodyWritesBlobWrite)
+{
+    auto backend = std::make_shared<WriterBackend>();
+    auto pool = openPool(backend);
+    const String payload = "events-absent-payload";
+    auto build = precommittedBuild(pool, payload);
+    auto events = captureEvents(pool);
+
+    static_cast<void>(upload(*build, idOf(payload), BlobSource::fromString(payload)));
+    pool->setEventSink(nullptr);
+
+    expectBlobWrite(*events, pool, *build, payload, CasReasonCode::None, "streaming");
+    EXPECT_TRUE(events->typed(CasLogEventType::BlobReuse).empty());
+    EXPECT_TRUE(events->typed(CasLogEventType::BlobIntentObserve).empty());
+}
+
+TEST(CASBlobWriteEvents, PresentBodyWithoutIntentWritesBlobReuse)
+{
+    auto backend = std::make_shared<WriterBackend>();
+    auto pool = openPool(backend);
+    const String payload = "events-reuse-payload";
+    plantBody(*backend, pool, payload);
+    auto build = precommittedBuild(pool, payload);
+    auto events = captureEvents(pool);
+
+    static_cast<void>(upload(*build, idOf(payload), BlobSource::fromString(payload)));
+    pool->setEventSink(nullptr);
+
+    OperationForTest op(*backend);
+    const auto present = (*op).head(pool->layout().blobKey(idOf(payload)), Retry::standard());
+    ASSERT_TRUE(present.has_value());
+    const auto reuses = events->typed(CasLogEventType::BlobReuse);
+    ASSERT_EQ(reuses.size(), 1u);
+    EXPECT_EQ(reuses[0].status, CasEventStatus::Ok);
+    EXPECT_EQ(reuses[0].reason, CasReasonCode::None);
+    EXPECT_EQ(reuses[0].blob_hash, blobIdOf(idOf(payload)));
+    EXPECT_EQ(reuses[0].object_version, present->etag.render());
+    EXPECT_EQ(reuses[0].payload_bytes, std::optional<UInt64>(payload.size()));
+    EXPECT_EQ(reuses[0].stored_bytes, std::optional<UInt64>(present->size));
+    EXPECT_EQ(reuses[0].build_id, u128ToHex(build->buildId()));
+    EXPECT_TRUE(events->typed(CasLogEventType::BlobWrite).empty());
+}
+
+TEST(CASBlobWriteEvents, IntentPresentWritesObserveThenBlobWrite)
+{
+    auto backend = std::make_shared<WriterBackend>();
+    auto pool = openPool(backend);
+    const String payload = "events-intent-payload";
+    plantBody(*backend, pool, payload);
+    plantIntent(*backend, intentKeyOfBody(*backend, pool->layout(), idOf(payload)));
+    OperationForTest op(*backend);
+    const auto condemned = (*op).head(pool->layout().blobKey(idOf(payload)), Retry::standard());
+    ASSERT_TRUE(condemned.has_value());
+    auto build = precommittedBuild(pool, payload);
+    auto events = captureEvents(pool);
+
+    static_cast<void>(upload(*build, idOf(payload), BlobSource::fromString(payload)));
+    pool->setEventSink(nullptr);
+
+    const auto observed = events->typed(CasLogEventType::BlobIntentObserve);
+    ASSERT_EQ(observed.size(), 1u);
+    EXPECT_EQ(observed[0].status, CasEventStatus::Ok);
+    EXPECT_EQ(observed[0].reason, CasReasonCode::None);
+    EXPECT_EQ(observed[0].blob_hash, blobIdOf(idOf(payload)));
+    EXPECT_EQ(observed[0].object_version, condemned->etag.render());
+    EXPECT_EQ(observed[0].payload_bytes, std::optional<UInt64>(payload.size()));
+    EXPECT_EQ(observed[0].stored_bytes, std::optional<UInt64>(condemned->size));
+    EXPECT_EQ(observed[0].build_id, u128ToHex(build->buildId()));
+    expectBlobWrite(*events, pool, *build, payload, CasReasonCode::IntentPresent, "streaming");
+}
+
+TEST(CASBlobWriteEvents, UnrecognizedVersionWritesBlobWriteCodedVersionUnrecognized)
+{
+    auto backend = std::make_shared<WriterBackend>();
+    auto pool = openPool(backend);
+    const String payload = "events-weak-token-payload";
+    plantBody(*backend, pool, payload);
+    backend->blob_head_value = "W/\"x\"";
+    auto build = precommittedBuild(pool, payload);
+    auto events = captureEvents(pool);
+
+    static_cast<void>(upload(*build, idOf(payload), BlobSource::fromString(payload)));
+    pool->setEventSink(nullptr);
+
+    expectBlobWrite(*events, pool, *build, payload, CasReasonCode::VersionUnrecognized, "streaming");
+}
+
+TEST(CASBlobWriteEvents, ServerSideCopyIsTheTransport)
+{
+    auto backend = std::make_shared<WriterBackend>();
+    auto pool = openPool(backend);
+    const String payload = "events-copy-payload";
+    const uint64_t header_len = pool->poolMeta().blob_header_len;
+    const String staging_key = "p/staging/mount1/events-copy.tmp";
+    EnvelopeHeader header;
+    header.kind = ObjectKind::Blob;
+    header.incarnation_tag = DB::UInt128{78};
+    {
+        OperationForTest op(*backend);
+        (*op).create(staging_key, encodeEnvelopeHeader(header, static_cast<uint32_t>(header_len)) + payload, Retry::standard());
+    }
+    auto build = precommittedBuild(pool, payload);
+    BlobSource staged = BlobSource::fromString(payload);
+    staged.server_side_copy_from = staging_key;
+    auto events = captureEvents(pool);
+
+    static_cast<void>(build->putBlob(idOf(payload), staged));
+    pool->setEventSink(nullptr);
+
+    expectBlobWrite(*events, pool, *build, payload, CasReasonCode::None, "server_side_copy");
 }

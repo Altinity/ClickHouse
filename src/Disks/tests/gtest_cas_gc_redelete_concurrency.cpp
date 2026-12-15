@@ -43,6 +43,7 @@
 namespace ProfileEvents
 {
 extern const Event CASGCRetiredBodyDeleteFailed;
+extern const Event CASBlobsDeleted;
 }
 
 namespace DB::ErrorCodes
@@ -406,11 +407,47 @@ struct PendingDeletesRows
     }
 };
 
+/// The blob delete answers of the rounds that follow, from the store's `BlobDelete` rows.
+struct DeleteAnswers
+{
+    std::mutex mutex;
+    UInt64 deleted_count = 0;
+    UInt64 absent_count = 0;
+
+    UInt64 deleted()
+    {
+        std::lock_guard lock(mutex);
+        return deleted_count;
+    }
+
+    UInt64 absent()
+    {
+        std::lock_guard lock(mutex);
+        return absent_count;
+    }
+};
+
+std::shared_ptr<DeleteAnswers> countDeleteAnswers(Pool & store)
+{
+    auto answers = std::make_shared<DeleteAnswers>();
+    store.setEventSink([answers](const CasEvent & event)
+    {
+        if (event.event_type != CasLogEventType::BlobDelete || event.status != CasEventStatus::Ok)
+            return;
+        std::lock_guard lock(answers->mutex);
+        if (event.reason == CasReasonCode::ObjectAbsent)
+            ++answers->absent_count;
+        else
+            ++answers->deleted_count;
+    });
+    return answers;
+}
+
 GcPhaseSink recordPendingDeletes(std::shared_ptr<PendingDeletesRows> rows, GcPhaseSink next_sink = {})
 {
     return [captured_rows = std::move(rows), captured_next_sink = std::move(next_sink)](const GcPhaseRecord & rec)
     {
-        if (rec.phase == "pending_deletes")
+        if (rec.phase == gcPhaseName(GcPhase::DeleteScheduledBlobs))
             captured_rows->rows.push_back(rec.metrics);
         if (captured_next_sink)
             captured_next_sink(rec);
@@ -421,7 +458,7 @@ std::vector<Gc::PreviewEntry> previewPendingDeletes(Gc & gc)
 {
     std::vector<Gc::PreviewEntry> result;
     for (Gc::PreviewEntry entry : gc.previewDeletes().deletes)
-        if (entry.reason == "pending")
+        if (entry.state == Gc::PreviewBlobState::Pending)
             result.push_back(std::move(entry));
     return result;
 }
@@ -463,8 +500,8 @@ TEST(CASGCRedeleteConcurrency, ParallelRedeleteReclaimsEveryBlob)
     EXPECT_EQ(redeleted, kBlobs);
     EXPECT_EQ(deleted, kBlobs);
     EXPECT_EQ(redelete_failed, 0u);
-    EXPECT_EQ(rows->total("jobs_scheduled"), 3u) << "four workers: three on the pool and the round thread";
-    EXPECT_EQ(rows->total("jobs_failed"), 0u);
+    EXPECT_EQ(rows->total(GcKey::blob_delete_jobs_scheduled), 3u) << "four workers: three on the pool and the round thread";
+    EXPECT_EQ(rows->total(GcKey::blob_delete_errors), 0u);
     EXPECT_EQ(rows->total("delete_chunks"), kBlobs);
 }
 
@@ -505,8 +542,8 @@ TEST(CASGCRedeleteConcurrency, ConditionalDeleteBatchesAreRecorded)
     EXPECT_EQ(report.absent, 0u);
     ASSERT_EQ(rows->rows.size(), 1u);
     const auto & metrics = rows->rows.front();
-    EXPECT_EQ(metrics.at("jobs_scheduled"), 2u) << "three chunks of two keys: two workers on the pool and the round thread";
-    EXPECT_EQ(metrics.at("jobs_failed"), 0u);
+    EXPECT_EQ(metrics.at(GcKey::blob_delete_jobs_scheduled), 2u) << "three chunks of two keys: two workers on the pool and the round thread";
+    EXPECT_EQ(metrics.at(GcKey::blob_delete_errors), 0u);
     EXPECT_FALSE(metrics.contains("delete_chunk_jobs_scheduled")) << "`jobs_scheduled` carries the same value";
     EXPECT_EQ(metrics.at("delete_chunk_jobs_failed"), 0u);
     EXPECT_EQ(metrics.at("delete_chunk_job_schedule_failures"), 0u);
@@ -572,7 +609,7 @@ TEST(CASGCRedeleteConcurrency, CountsRefusedAttemptsAcrossInlineAndPooledChunks)
         /// A shard of at most `concurrency` keys sends one key per request, so only the unsharded runs resend chunks.
         if (shards == 1 && concurrency > 1)
             EXPECT_GE(requeued_chunks, 1u);
-        EXPECT_EQ(metrics.at("jobs_failed"), fail_row ? 1u : 0u);
+        EXPECT_EQ(metrics.at(GcKey::blob_delete_errors), fail_row ? 1u : 0u);
     }
 }
 #endif
@@ -591,6 +628,7 @@ TEST(CASGCRedeleteConcurrency, ConfiguredChunkKeysBoundConcurrentRequests)
 
     auto rows = std::make_shared<PendingDeletesRows>();
     gc.setPhaseSink(recordPendingDeletes(rows));
+    const auto answers = countDeleteAnswers(*store);
     backend->arm(/*overlap_keys=*/9, /*full_chunk_keys=*/3);
     for (size_t round = 0; round < 8 && !allBlobsAbsent(*backend, *store, blob_count); ++round)
     {
@@ -602,7 +640,7 @@ TEST(CASGCRedeleteConcurrency, ConfiguredChunkKeysBoundConcurrentRequests)
     std::sort(sizes.begin(), sizes.end());
     EXPECT_EQ(sizes, (std::vector<size_t>{3, 3, 3}));
     EXPECT_EQ(backend->peakInFlight(), 9u);
-    EXPECT_EQ(rows->total("deleted"), blob_count);
+    EXPECT_EQ(answers->deleted(), blob_count);
     EXPECT_EQ(rows->total("delete_chunks"), 3u);
     for (const auto & row : rows->rows)
         EXPECT_EQ(row.at("delete_blob_keys_per_chunk"), row.at("delete_chunks") ? 3u : 0u);
@@ -695,8 +733,8 @@ TEST(CASGCRedeleteConcurrency, ConcurrencyOneDeletesSequentially)
     EXPECT_TRUE(allBlobsAbsent(*backend, *store));
     EXPECT_EQ(backend->requestSizes().size(), kBlobs);
     EXPECT_EQ(backend->peakInFlight(), 1u);
-    ASSERT_TRUE(rows->lastRowHas("jobs_scheduled"));
-    EXPECT_EQ(rows->total("jobs_scheduled"), 0u) << "concurrency 1 must not use the pool";
+    ASSERT_TRUE(rows->lastRowHas(GcKey::blob_delete_jobs_scheduled));
+    EXPECT_EQ(rows->total(GcKey::blob_delete_jobs_scheduled), 0u) << "concurrency 1 must not use the pool";
     EXPECT_EQ(rows->total("delete_chunks"), kBlobs);
 }
 
@@ -781,7 +819,7 @@ TEST(CASGCRedeleteConcurrency, OneKeyFailureIsFinalForItsRowAndTheOtherRowsAreSe
         ASSERT_EQ(rows->rows.size(), 1u);
         EXPECT_EQ(rows->rows.front().at("delete_chunks"), preview.size());
         EXPECT_EQ(rows->rows.front().at("delete_chunk_jobs_failed"), 1u);
-        EXPECT_EQ(rows->rows.front().at("jobs_failed"), 1u);
+        EXPECT_EQ(rows->rows.front().at(GcKey::blob_delete_errors), 1u);
         EXPECT_EQ(rows->rows.front().at("delete_blob_keys_ceiling"), 0u) << "a one-key failure sets no ceiling";
         EXPECT_EQ(capture.count("re-delete entries were not sent after a failure"), 0u);
         for (const auto & entry : preview)
@@ -1078,9 +1116,9 @@ TEST(CASGCRedeleteConcurrency, TwoWorkerFailuresAreEachCountedAndTheRoundThrowsO
     EXPECT_EQ(progress.bodies_deleted, kBlobs - 2);
     EXPECT_EQ(progress.body_delete_failed, 2u);
     ASSERT_EQ(rows->rows.size(), 1u);
-    ASSERT_TRUE(rows->lastRowHas("jobs_failed")) << "the phase metrics must survive the round's exception";
-    EXPECT_EQ(rows->total("jobs_scheduled"), 3u);
-    EXPECT_EQ(rows->total("jobs_failed"), 2u);
+    ASSERT_TRUE(rows->lastRowHas(GcKey::blob_delete_errors)) << "the phase metrics must survive the round's exception";
+    EXPECT_EQ(rows->total(GcKey::blob_delete_jobs_scheduled), 3u);
+    EXPECT_EQ(rows->total(GcKey::blob_delete_errors), 2u);
     EXPECT_EQ(rows->total("delete_chunk_jobs_failed"), 2u);
     expectBodiesPresentOnlyFor(*backend, *store, {kFaultedBlob, kReplacedBlob});
 
@@ -1141,11 +1179,11 @@ TEST(CASGCRedeleteConcurrency, ChunkFailuresAreReportedAfterWorkersFinishAndReth
     EXPECT_EQ(failedCounter() - failed_before, 4u);
     ASSERT_EQ(rows->rows.size(), 1u);
     const auto & metrics = rows->rows.front();
-    EXPECT_EQ(metrics.at("jobs_failed"), 4u) << "rows of both failed chunks";
+    EXPECT_EQ(metrics.at(GcKey::blob_delete_errors), 4u) << "rows of both failed chunks";
     EXPECT_EQ(metrics.at("delete_chunk_jobs_failed"), 2u);
     EXPECT_EQ(metrics.at("delete_chunk_job_schedule_failures"), 0u);
     EXPECT_EQ(metrics.at("delete_chunks"), 3u);
-    EXPECT_EQ(metrics.at("jobs_scheduled"), 2u);
+    EXPECT_EQ(metrics.at(GcKey::blob_delete_jobs_scheduled), 2u);
 
     const String log = capture.captured();
     ASSERT_EQ(capture.count("Test delete chunk finished"), 3u);
@@ -1246,7 +1284,7 @@ TEST(CASGCRedeleteConcurrency, EnqueueRefusalDrainsSubmittedChunksAndReportsUnsu
             EXPECT_NE(log.find(std::to_string(kBlobs) + " re-delete entries were not submitted"), String::npos);
             EXPECT_EQ(progress.bodies_deleted, 0u);
             EXPECT_EQ(progress.body_delete_failed, kBlobs);
-            EXPECT_EQ(metrics.at("jobs_failed"), kBlobs);
+            EXPECT_EQ(metrics.at(GcKey::blob_delete_errors), kBlobs);
             EXPECT_EQ(metrics.at("delete_chunks"), 0u);
         }
         else
@@ -1255,10 +1293,10 @@ TEST(CASGCRedeleteConcurrency, EnqueueRefusalDrainsSubmittedChunksAndReportsUnsu
             EXPECT_NE(log.find("2 of 3 workers delete the shard"), String::npos);
             EXPECT_EQ(progress.bodies_deleted, kBlobs);
             EXPECT_EQ(progress.body_delete_failed, 0u);
-            EXPECT_EQ(metrics.at("jobs_failed"), 0u);
+            EXPECT_EQ(metrics.at(GcKey::blob_delete_errors), 0u);
             EXPECT_EQ(metrics.at("delete_chunks"), kBlobs / chunk_size);
         }
-        EXPECT_EQ(metrics.at("jobs_scheduled"), refused_worker);
+        EXPECT_EQ(metrics.at(GcKey::blob_delete_jobs_scheduled), refused_worker);
         EXPECT_EQ(metrics.at("delete_chunk_jobs_failed"), 0u);
         EXPECT_EQ(metrics.at("delete_chunk_job_schedule_failures"), 1u);
         EXPECT_EQ(metrics.at("delete_blob_keys_per_chunk"), chunk_size);
@@ -1321,12 +1359,12 @@ TEST(CASGCRedeleteConcurrency, SchedulingFailureAttemptsNothingAndTheNextRoundRe
     auto rows = std::make_shared<PendingDeletesRows>();
     gc.setPhaseSink(recordPendingDeletes(rows, [injected](const GcPhaseRecord & rec)
     {
-        if (rec.phase == "fold_seal_write")
+        if (rec.phase == gcPhaseName(GcPhase::WriteFoldSeal))
         {
             CannotAllocateThreadFaultInjector::setFaultProbability(1.0);
             injected->store(true);
         }
-        else if (rec.phase == "pending_deletes")
+        else if (rec.phase == gcPhaseName(GcPhase::DeleteScheduledBlobs))
         {
             CannotAllocateThreadFaultInjector::setFaultProbability(0);
         }
@@ -1353,9 +1391,9 @@ TEST(CASGCRedeleteConcurrency, SchedulingFailureAttemptsNothingAndTheNextRoundRe
     EXPECT_EQ(progress.body_delete_failed, kBlobs) << "every row the refused enqueue did not submit";
     EXPECT_EQ(failedCounter() - failed_before, kBlobs);
     ASSERT_EQ(rows->rows.size(), 1u);
-    ASSERT_TRUE(rows->lastRowHas("jobs_scheduled"));
-    EXPECT_EQ(rows->total("jobs_scheduled"), 0u);
-    EXPECT_EQ(rows->total("jobs_failed"), kBlobs);
+    ASSERT_TRUE(rows->lastRowHas(GcKey::blob_delete_jobs_scheduled));
+    EXPECT_EQ(rows->total(GcKey::blob_delete_jobs_scheduled), 0u);
+    EXPECT_EQ(rows->total(GcKey::blob_delete_errors), kBlobs);
     EXPECT_EQ(rows->total("delete_chunk_job_schedule_failures"), 1u);
     EXPECT_EQ(rows->total("delete_chunk_jobs_failed"), 0u);
     EXPECT_EQ(rows->total("delete_chunks"), 0u);
@@ -1387,12 +1425,12 @@ TEST(CASGCRedeleteConcurrency, WorkerThatCannotJoinTheRoundsQueryFailsTheRoundWh
     gc.setPhaseSink([&](const GcPhaseRecord & rec)
     {
         /// Armed after the round's own attach and its read-ahead, so a re-delete worker's switch is the one that fails.
-        if (rec.phase == "fold_seal_write")
+        if (rec.phase == gcPhaseName(GcPhase::WriteFoldSeal))
         {
             DB::FailPointInjection::enableFailPoint(DB::FailPoints::thread_group_switcher_post_attach_failure);
             armed = true;
         }
-        else if (rec.phase == "pending_deletes")
+        else if (rec.phase == gcPhaseName(GcPhase::DeleteScheduledBlobs))
         {
             DB::FailPointInjection::disableFailPoint(DB::FailPoints::thread_group_switcher_post_attach_failure);
         }
@@ -1457,8 +1495,8 @@ TEST(CASGCRedeleteConcurrency, EnqueueRefusalYieldsToLowerIndexWorkerFailure)
     EXPECT_EQ(progress.body_delete_failed, 1u);
     EXPECT_EQ(progress.bodies_deleted, kBlobs - 1);
     EXPECT_EQ(failedCounter() - failed_before, 1u);
-    EXPECT_EQ(rows->total("jobs_scheduled"), 1u);
-    EXPECT_EQ(rows->total("jobs_failed"), 1u);
+    EXPECT_EQ(rows->total(GcKey::blob_delete_jobs_scheduled), 1u);
+    EXPECT_EQ(rows->total(GcKey::blob_delete_errors), 1u);
     EXPECT_EQ(rows->total("delete_chunk_jobs_failed"), 1u);
     EXPECT_EQ(rows->total("delete_chunk_job_schedule_failures"), 1u);
     EXPECT_TRUE(objectPresent(*backend, first_preview_key));
@@ -1506,8 +1544,8 @@ TEST(CASGCRedeleteConcurrency, SingletonWorkerFailureIsCountedWithoutScheduling)
     EXPECT_TRUE(backend->allFired());
     EXPECT_EQ(progress.body_delete_failed, 1u);
     EXPECT_EQ(failedCounter() - failed_before, 1u);
-    EXPECT_EQ(rows->total("jobs_scheduled"), 0u);
-    EXPECT_EQ(rows->total("jobs_failed"), 1u) << "an inline chunk's failed row counts too";
+    EXPECT_EQ(rows->total(GcKey::blob_delete_jobs_scheduled), 0u);
+    EXPECT_EQ(rows->total(GcKey::blob_delete_errors), 1u) << "an inline chunk's failed row counts too";
     EXPECT_EQ(rows->total("delete_chunk_jobs_failed"), 1u);
     EXPECT_EQ(rows->total("delete_chunks"), 1u);
 }
@@ -1609,29 +1647,39 @@ TEST(CASGCRedeleteConcurrency, ApplyPhaseFaultLeavesEveryEntryForTheNextRound)
 namespace
 {
 
+String blobHashOf(uint64_t blob)
+{
+    return blobIdOf(BlobRef{BlobHashAlgo::CityHash128, BlobDigest::fromU128(numberedBlobHash(blob))});
+}
+
+using DeleteClass = std::pair<CasEventStatus, CasReasonCode>;
+constexpr DeleteClass kDeleted{CasEventStatus::Ok, CasReasonCode::None};
+constexpr DeleteClass kFoundAbsent{CasEventStatus::Skipped, CasReasonCode::ObjectAbsent};
+constexpr DeleteClass kReplaced{CasEventStatus::Conflict, CasReasonCode::None};
+
 struct BlobDeleteEvents
 {
     std::mutex mutex;
-    std::map<String, String> outcome_by_key;
+    std::map<String, DeleteClass> class_by_blob;
     size_t count = 0;
 
     CasEventSink sink()
     {
         return [this](CasEvent event)
         {
-            if (event.type != CasEventType::BlobDelete)
+            if (event.event_type != CasLogEventType::BlobDelete)
                 return;
             std::lock_guard lock(mutex);
-            outcome_by_key[event.detail["key"]] = event.outcome;
+            class_by_blob[event.blob_hash] = {event.status, event.reason};
             ++count;
         };
     }
 
-    std::pair<std::map<String, String>, size_t> take()
+    std::pair<std::map<String, DeleteClass>, size_t> take()
     {
         std::lock_guard lock(mutex);
-        auto result = std::make_pair(std::move(outcome_by_key), count);
-        outcome_by_key.clear();
+        auto result = std::make_pair(std::move(class_by_blob), count);
+        class_by_blob.clear();
         count = 0;
         return result;
     }
@@ -1658,18 +1706,23 @@ TEST(CASGCRedeleteConcurrency, BlobDeleteEventsMatchAppliedEntriesInAFailedRound
 
     auto [failed_round, failed_round_count] = events->take();
     EXPECT_EQ(failed_round_count, progress.bodies_deleted);
-    EXPECT_FALSE(failed_round.contains(blobKeyOf(*store, kFaultedBlob))) << "a failed delete must not be reported";
-    for (const auto & [key, outcome] : failed_round)
+    EXPECT_FALSE(failed_round.contains(blobHashOf(kFaultedBlob))) << "a failed delete must not be reported";
+    for (uint64_t b = 1; b <= kBlobs; ++b)
     {
-        EXPECT_EQ(outcome, "deleted") << key;
-        EXPECT_FALSE(objectPresent(*backend, key)) << key;
+        if (!failed_round.contains(blobHashOf(b)))
+            continue;
+        EXPECT_EQ(failed_round[blobHashOf(b)], kDeleted) << "blob " << b;
+        EXPECT_FALSE(objectPresent(*backend, blobKeyOf(*store, b))) << "blob " << b;
     }
 
-    /// The next round deletes only the bodies the failed round left; the others read absent at their HEAD.
+    /// The next round deletes only the bodies the failed round left; the others read absent at their HEAD and send
+    /// no delete.
     runRegularRoundReclaiming(gc);
     auto [next_round, next_round_count] = events->take();
-    EXPECT_EQ(next_round_count, kBlobs - progress.bodies_deleted);
-    EXPECT_EQ(next_round[blobKeyOf(*store, kFaultedBlob)], "deleted");
+    EXPECT_EQ(next_round_count, kBlobs);
+    EXPECT_EQ(next_round[blobHashOf(kFaultedBlob)], kDeleted);
+    for (uint64_t b = 1; b <= kBlobs; ++b)
+        EXPECT_EQ(next_round[blobHashOf(b)], failed_round.contains(blobHashOf(b)) ? kFoundAbsent : kDeleted) << "blob " << b;
 }
 
 TEST(CASGCRedeleteConcurrency, ExhaustedRetryKeepsPublishedPendingState)
@@ -1747,15 +1800,15 @@ TEST(CASGCRedeleteConcurrency, ExhaustedRetryKeepsPublishedPendingState)
     ASSERT_EQ(rows->rows.size(), 1u);
     EXPECT_EQ(rows->total("delete_blob_keys_resent"), chunk_size);
     EXPECT_EQ(rows->total("delete_chunks"), 7u);
-    EXPECT_EQ(rows->total("jobs_failed"), 1u);
+    EXPECT_EQ(rows->total(GcKey::blob_delete_errors), 1u);
     EXPECT_EQ(rows->total("delete_chunk_jobs_failed"), 1u);
     EXPECT_EQ(progress.body_delete_failed, 1u);
     EXPECT_EQ(failedCounter() - failed_before, 1u);
     EXPECT_EQ(progress.bodies_deleted, pending.size() - 1);
-    /// GC copies per-outcome totals into the report after writing the outcome logs. This round threw before that step.
-    EXPECT_EQ(progress.deleted, 0u);
+    /// The report counts each answer when it is applied, so the round that threw keeps them.
+    EXPECT_EQ(progress.deleted, pending.size() - 2);
     EXPECT_EQ(progress.absent, 0u);
-    EXPECT_EQ(progress.replaced, 0u);
+    EXPECT_EQ(progress.replaced, 1u);
 
     const auto after = read_state();
     EXPECT_EQ(after.round, before.round);
@@ -1768,9 +1821,9 @@ TEST(CASGCRedeleteConcurrency, ExhaustedRetryKeepsPublishedPendingState)
     const auto still_pending = previewPendingDeletes(gc);
     ASSERT_EQ(still_pending.size(), pending.size());
     /// The answered rows were applied before the round's error, so their events were emitted.
-    std::map<String, String> expected_events{{pending[1].key, "replaced"}};
+    std::map<String, DeleteClass> expected_events{{blobIdOf(pending[1].ref), kReplaced}};
     for (size_t i = 2; i < pending.size(); ++i)
-        expected_events.emplace(pending[i].key, "deleted");
+        expected_events.emplace(blobIdOf(pending[i].ref), kDeleted);
     EXPECT_EQ(events->take(), std::make_pair(expected_events, pending.size() - 1));
     for (size_t i = 0; i < pending.size(); ++i)
     {
@@ -1806,7 +1859,7 @@ TEST(CASGCRedeleteConcurrency, ExhaustedRetryKeepsPublishedPendingState)
         const auto body = (*op).head(entry.key, Retry::once());
         if (i == 1)
         {
-            EXPECT_EQ(row.reason, "pending");
+            EXPECT_EQ(row.state, Gc::PreviewBlobState::Pending);
             EXPECT_EQ(row.key, entry.key);
             EXPECT_EQ(row.token.value, *replacement_token);
             ASSERT_TRUE(body);
@@ -1816,13 +1869,18 @@ TEST(CASGCRedeleteConcurrency, ExhaustedRetryKeepsPublishedPendingState)
         }
         else
         {
-            EXPECT_EQ(row.reason, "standing");
+            EXPECT_EQ(row.state, Gc::PreviewBlobState::Standing);
             EXPECT_EQ(row.key, old_intent);
             EXPECT_FALSE(body) << entry.key;
         }
         EXPECT_EQ(objectPresent(*backend, old_intent), i != 1) << entry.key;
     }
-    EXPECT_EQ(events->take().second, 0u);
+    /// The five absent bodies are recorded as found absent; no delete was sent.
+    auto [next_events, next_event_count] = events->take();
+    EXPECT_EQ(next_event_count, pending.size() - 1);
+    for (size_t i = 0; i < pending.size(); ++i)
+        if (i != 1)
+            EXPECT_EQ(next_events[blobIdOf(pending[i].ref)], kFoundAbsent) << pending[i].key;
 }
 
 TEST(CASGCRedeleteConcurrency, OutcomeBudgetCapsAuditRowsButNotDeletes)
@@ -3503,15 +3561,16 @@ TEST(CASGCRedeleteConcurrency, FailedChunkIsResentInSmallerChunks)
     };
     auto rows = std::make_shared<PendingDeletesRows>();
     fixture.gc->setPhaseSink(recordPendingDeletes(rows));
+    const auto answers = countDeleteAnswers(*fixture.store);
 
     /// The failure lowers the size and the ceiling to a quarter of the request, 8, below the half its keys may go back at.
     EXPECT_EQ(fixture.reclaim(failing), repeated({{1, 32}, {12, 8}}));
     EXPECT_EQ(rows->total("delete_blob_keys_resent"), 32u);
     EXPECT_EQ(rows->total("delete_chunks"), 13u);
-    EXPECT_EQ(rows->total("jobs_failed"), 0u);
+    EXPECT_EQ(rows->total(GcKey::blob_delete_errors), 0u);
     EXPECT_EQ(rows->total("delete_chunk_jobs_failed"), 0u);
-    EXPECT_EQ(rows->total("deleted"), 96u);
-    EXPECT_EQ(rows->total("absent"), 0u);
+    EXPECT_EQ(answers->deleted(), 96u);
+    EXPECT_EQ(answers->absent(), 0u);
     EXPECT_EQ(fixture.gc->conditionalDeleteKeysPerChunk(), 8u);
     EXPECT_EQ(rows->last("delete_blob_keys_ceiling"), 8u);
 }
@@ -3530,6 +3589,7 @@ TEST(CASGCRedeleteConcurrency, StoreFailingEveryMultiKeyRequestDeletesKeyByKey)
         };
         auto rows = std::make_shared<PendingDeletesRows>();
         fixture.gc->setPhaseSink(recordPendingDeletes(rows));
+        const auto answers = countDeleteAnswers(*fixture.store);
 
         /// Each failure lowers the size and the ceiling to a quarter of the request: 8, 2, then one key.
         const std::vector<size_t> expected = repeated({{1, 8}, {1, 2}, {40, 1}});
@@ -3539,8 +3599,8 @@ TEST(CASGCRedeleteConcurrency, StoreFailingEveryMultiKeyRequestDeletesKeyByKey)
         /// Two keys of the first request go out again as a pair and twice more alone, its other six once more alone.
         EXPECT_EQ(rows->total("delete_blob_keys_resent"), 2u + 2 + 6);
         EXPECT_EQ(rows->total("delete_chunks"), expected.size());
-        EXPECT_EQ(rows->total("jobs_failed"), 0u);
-        EXPECT_EQ(rows->total("deleted"), 40u);
+        EXPECT_EQ(rows->total(GcKey::blob_delete_errors), 0u);
+        EXPECT_EQ(answers->deleted(), 40u);
     }
     {
         ChunkSizeFixture fixture(/*concurrency=*/4);
@@ -3554,10 +3614,11 @@ TEST(CASGCRedeleteConcurrency, StoreFailingEveryMultiKeyRequestDeletesKeyByKey)
         };
         auto rows = std::make_shared<PendingDeletesRows>();
         fixture.gc->setPhaseSink(recordPendingDeletes(rows));
+        const auto answers = countDeleteAnswers(*fixture.store);
         const auto sizes = fixture.reclaim(set);
         EXPECT_EQ(static_cast<size_t>(std::ranges::count(sizes, 1u)), 40u) << "every key went out alone in the end";
-        EXPECT_EQ(rows->total("jobs_failed"), 0u);
-        EXPECT_EQ(rows->total("deleted"), 40u);
+        EXPECT_EQ(rows->total(GcKey::blob_delete_errors), 0u);
+        EXPECT_EQ(answers->deleted(), 40u);
     }
 }
 
@@ -3575,6 +3636,7 @@ TEST(CASGCRedeleteConcurrency, TrialSizeTheStoreNeverAnswersIsSentByAtMostTwoWor
     };
     auto rows = std::make_shared<PendingDeletesRows>();
     fixture.gc->setPhaseSink(recordPendingDeletes(rows));
+    const auto answers = countDeleteAnswers(*fixture.store);
 
     const auto sizes = fixture.reclaim(set);
     const size_t trials = static_cast<size_t>(std::ranges::count(sizes, 32u));
@@ -3585,8 +3647,8 @@ TEST(CASGCRedeleteConcurrency, TrialSizeTheStoreNeverAnswersIsSentByAtMostTwoWor
         EXPECT_TRUE(keys == 32 || keys <= 8) << keys;
     EXPECT_EQ(fixture.gc->conditionalDeleteKeysPerChunk(), 8u);
     EXPECT_EQ(rows->last("delete_blob_keys_ceiling"), 8u);
-    EXPECT_EQ(rows->total("deleted"), 640u);
-    EXPECT_EQ(rows->total("jobs_failed"), 0u);
+    EXPECT_EQ(answers->deleted(), 640u);
+    EXPECT_EQ(rows->total(GcKey::blob_delete_errors), 0u);
     EXPECT_EQ(rows->total("delete_blob_keys_resent"), trials * 32);
 }
 
@@ -3616,6 +3678,7 @@ TEST(CASGCRedeleteConcurrency, LateFailuresOfLargerChunksOnlyRequeue)
     };
     auto rows = std::make_shared<PendingDeletesRows>();
     fixture.gc->setPhaseSink(recordPendingDeletes(rows));
+    const auto answers = countDeleteAnswers(*fixture.store);
     ScopedLogCapture capture("CasGc", "warning");
 
     const auto sizes = fixture.reclaim(set);
@@ -3628,8 +3691,8 @@ TEST(CASGCRedeleteConcurrency, LateFailuresOfLargerChunksOnlyRequeue)
     EXPECT_EQ(fixture.gc->conditionalDeleteKeysPerChunk(), keys / 4);
     EXPECT_EQ(rows->last("delete_blob_keys_ceiling"), keys / 4);
     EXPECT_EQ(rows->total("delete_blob_keys_resent"), burst * keys);
-    EXPECT_EQ(rows->total("deleted"), 4 * burst * keys);
-    EXPECT_EQ(rows->total("jobs_failed"), 0u);
+    EXPECT_EQ(answers->deleted(), 4 * burst * keys);
+    EXPECT_EQ(rows->total(GcKey::blob_delete_errors), 0u);
 }
 
 TEST(CASGCRedeleteConcurrency, SlowAnswerLowersTheChunkSizeToAQuarter)
@@ -3684,6 +3747,7 @@ TEST(CASGCRedeleteConcurrency, PartlyAnsweredChunkResendsOnlyItsUnansweredKey)
     };
     auto rows = std::make_shared<PendingDeletesRows>();
     fixture.gc->setPhaseSink(recordPendingDeletes(rows));
+    const auto answers = countDeleteAnswers(*fixture.store);
     ScopedLogCapture capture("CasGc", "warning");
 
     fixture.backend->takeRequests();
@@ -3696,11 +3760,11 @@ TEST(CASGCRedeleteConcurrency, PartlyAnsweredChunkResendsOnlyItsUnansweredKey)
     ASSERT_EQ(requests.size(), 2u);
     ASSERT_EQ(requests[0].size(), keys);
     EXPECT_EQ(requests[1], (std::vector<String>{requests[0][failed_key]})) << "the store never sees the answered keys again";
-    EXPECT_EQ(rows->total("deleted"), keys);
-    EXPECT_EQ(rows->total("absent"), 0u);
+    EXPECT_EQ(answers->deleted(), keys);
+    EXPECT_EQ(answers->absent(), 0u);
     EXPECT_EQ(rows->total("delete_blob_keys_resent"), 1u);
     EXPECT_EQ(rows->total("delete_chunks"), 2u);
-    EXPECT_EQ(rows->total("jobs_failed"), 0u);
+    EXPECT_EQ(rows->total(GcKey::blob_delete_errors), 0u);
     EXPECT_EQ(fixture.gc->conditionalDeleteKeysPerChunk(), keys / 4) << "a partial answer lowers the size to a quarter";
 }
 
@@ -3721,7 +3785,7 @@ TEST(CASGCRedeleteConcurrency, PermissionErrorOnAMultiKeyChunkIsFinal)
     EXPECT_TRUE(fixture.failingRound(set));
     EXPECT_EQ(fixture.backend->takeSizes(), (std::vector<size_t>{keys})) << "a refusal is not resent";
     EXPECT_EQ(rows->total("delete_blob_keys_resent"), 0u);
-    EXPECT_EQ(rows->total("jobs_failed"), keys);
+    EXPECT_EQ(rows->total(GcKey::blob_delete_errors), keys);
     EXPECT_EQ(rows->total("delete_chunk_jobs_failed"), 1u);
     EXPECT_EQ(fixture.gc->conditionalDeleteKeysPerChunk(), keys) << "a refusal says nothing about the size";
 }
@@ -3747,11 +3811,12 @@ TEST(CASGCRedeleteConcurrency, ResentKeyThatAnswersGoneAfterALostResponseIsRecor
     };
     auto rows = std::make_shared<PendingDeletesRows>();
     fixture.gc->setPhaseSink(recordPendingDeletes(rows));
+    const auto answers = countDeleteAnswers(*fixture.store);
 
     EXPECT_EQ(fixture.reclaim(set), (std::vector<size_t>{2, 1, 1}));
-    EXPECT_EQ(rows->total("deleted"), 0u);
-    EXPECT_EQ(rows->total("absent"), 2u);
-    EXPECT_EQ(rows->total("jobs_failed"), 0u);
+    EXPECT_EQ(answers->deleted(), 0u);
+    EXPECT_EQ(answers->absent(), 2u);
+    EXPECT_EQ(rows->total(GcKey::blob_delete_errors), 0u);
     EXPECT_EQ(rows->total("delete_blob_keys_resent"), 2u);
 }
 
@@ -3791,19 +3856,20 @@ TEST(CASGCRedeleteConcurrency, OnlyAStoreOrTransportFaultSendsAMultiKeyChunkBack
         };
         auto rows = std::make_shared<PendingDeletesRows>();
         fixture.gc->setPhaseSink(recordPendingDeletes(rows));
+        const auto answers = countDeleteAnswers(*fixture.store);
         if (c.requeued)
         {
             EXPECT_EQ(fixture.reclaim(set), (std::vector<size_t>{2, 1, 1}));
             EXPECT_EQ(rows->total("delete_blob_keys_resent"), 2u);
-            EXPECT_EQ(rows->total("jobs_failed"), 0u);
-            EXPECT_EQ(rows->total("deleted"), 2u);
+            EXPECT_EQ(rows->total(GcKey::blob_delete_errors), 0u);
+            EXPECT_EQ(answers->deleted(), 2u);
         }
         else
         {
             EXPECT_TRUE(fixture.failingRound(set));
             EXPECT_EQ(fixture.backend->takeSizes(), (std::vector<size_t>{2}));
             EXPECT_EQ(rows->total("delete_blob_keys_resent"), 0u);
-            EXPECT_EQ(rows->total("jobs_failed"), 2u);
+            EXPECT_EQ(rows->total(GcKey::blob_delete_errors), 2u);
             EXPECT_EQ(rows->total("delete_chunk_jobs_failed"), 1u);
             EXPECT_FALSE(blobSetAbsent(*fixture.backend, *fixture.store, set));
         }
@@ -3832,7 +3898,7 @@ TEST(CASGCRedeleteConcurrency, LostAdmissionMakesAMultiKeyChunkFailureFinal)
     EXPECT_TRUE(fixture.failingRound(set));
     EXPECT_EQ(fixture.backend->takeSizes(), (std::vector<size_t>{2})) << "a chunk sent before the admission ended is not resent";
     EXPECT_EQ(rows->total("delete_blob_keys_resent"), 0u);
-    EXPECT_EQ(rows->total("jobs_failed"), 2u);
+    EXPECT_EQ(rows->total(GcKey::blob_delete_errors), 2u);
 }
 
 namespace
@@ -4026,11 +4092,12 @@ TEST(CASGCRedeleteConcurrency, StoreWhereBatchesCostMoreEndsALargeWaveAtOneKey)
     fixture.backend->gate.hold_others = true;
     auto rows = std::make_shared<PendingDeletesRows>();
     fixture.gc->setPhaseSink(recordPendingDeletes(rows));
+    const auto answers = countDeleteAnswers(*fixture.store);
 
     fixture.reclaim(set);
     EXPECT_EQ(fixture.gc->conditionalDeleteKeysPerChunk(), 1u);
-    EXPECT_EQ(rows->total("deleted"), 10'000u);
-    EXPECT_EQ(rows->total("jobs_failed"), 0u);
+    EXPECT_EQ(answers->deleted(), 10'000u);
+    EXPECT_EQ(rows->total(GcKey::blob_delete_errors), 0u);
     EXPECT_EQ(rows->total("delete_blob_keys_resent"), 0u);
 }
 
@@ -4046,12 +4113,13 @@ TEST(CASGCRedeleteConcurrency, S3LikeStoreEndsALargeWaveAt64Keys)
     fixture.backend->gate.hold_others = true;
     auto rows = std::make_shared<PendingDeletesRows>();
     fixture.gc->setPhaseSink(recordPendingDeletes(rows));
+    const auto answers = countDeleteAnswers(*fixture.store);
 
     const auto sizes = fixture.reclaim(set);
     EXPECT_EQ(fixture.gc->conditionalDeleteKeysPerChunk(), 64u);
     EXPECT_EQ(histogram(sizes).rbegin()->first, 64u);
-    EXPECT_EQ(rows->total("deleted"), 30'000u);
-    EXPECT_EQ(rows->total("jobs_failed"), 0u);
+    EXPECT_EQ(answers->deleted(), 30'000u);
+    EXPECT_EQ(rows->total(GcKey::blob_delete_errors), 0u);
     EXPECT_EQ(rows->total("delete_blob_keys_resent"), 0u);
 }
 
@@ -4097,6 +4165,7 @@ TEST(CASGCRedeleteConcurrency, SizeRefusedOnceEveryWorkerSendsItFallsBackAndTheW
     };
     auto rows = std::make_shared<PendingDeletesRows>();
     fixture.gc->setPhaseSink(recordPendingDeletes(rows));
+    const auto answers = countDeleteAnswers(*fixture.store);
     ScopedLogCapture capture("CasGc", "warning");
 
     fixture.reclaim(set);
@@ -4105,8 +4174,8 @@ TEST(CASGCRedeleteConcurrency, SizeRefusedOnceEveryWorkerSendsItFallsBackAndTheW
     EXPECT_EQ(capture.count("the first: a request of 64 keys failed: "), 1u) << capture.captured();
     EXPECT_EQ(capture.count("the ceiling is 32 keys for 256 answered requests"), 1u);
     EXPECT_GE(rows->total("delete_blob_keys_resent"), 64u);
-    EXPECT_EQ(rows->total("deleted"), 30'000u);
-    EXPECT_EQ(rows->total("jobs_failed"), 0u);
+    EXPECT_EQ(answers->deleted(), 30'000u);
+    EXPECT_EQ(rows->total(GcKey::blob_delete_errors), 0u);
 }
 
 /// Eight workers and a wave large enough for a trial round. The first trial request of single deletes times out on
@@ -4152,7 +4221,7 @@ TEST(CASGCRedeleteConcurrency, OneKeyTrialRequestThatRunsOutOfRetriesSetsACeilin
     for (uint64_t b = set.first; b < set.first + set.count; ++b)
         present += !blobAbsent(*fixture.backend, fixture.store->layout(), numberedBlobHash(b));
     EXPECT_EQ(present, 1u);
-    EXPECT_EQ(rows->total("jobs_failed"), 1u);
+    EXPECT_EQ(rows->total(GcKey::blob_delete_errors), 1u);
     EXPECT_EQ(fixture.gc->conditionalDeleteKeysPerChunk(), 1u);
     EXPECT_EQ(fixture.gc->conditionalDeleteKeysCeiling(), 1u);
     EXPECT_EQ(capture.count("the first: a trial request of 1 keys failed: "), 1u) << capture.captured();
@@ -4205,14 +4274,15 @@ TEST(CASGCRedeleteConcurrency, EndOfAHoldSendsOneRequestOfTheConfiguredSize)
     };
     auto rows = std::make_shared<PendingDeletesRows>();
     fixture.gc->setPhaseSink(recordPendingDeletes(rows));
+    const auto answers = countDeleteAnswers(*fixture.store);
 
     fixture.reclaim(set);
     EXPECT_EQ(eights, 1u);
     EXPECT_EQ(peak_eights_in_flight, 1u);
     EXPECT_EQ(fixture.gc->conditionalDeleteKeysPerChunk(), 2u);
     EXPECT_EQ(fixture.gc->conditionalDeleteKeysCeiling(), 2u);
-    EXPECT_EQ(rows->total("deleted"), 2000u);
-    EXPECT_EQ(rows->total("jobs_failed"), 0u);
+    EXPECT_EQ(answers->deleted(), 2000u);
+    EXPECT_EQ(rows->total(GcKey::blob_delete_errors), 0u);
 }
 
 /// A trial request of 32 keys that fails for good, or stops the wave, frees its slot: afterwards two trial requests of 32
@@ -4299,7 +4369,7 @@ TEST(CASGCRedeleteConcurrency, RefusalOfEveryRequestLogsOneWarningWithACount)
     EXPECT_TRUE(fixture.failingRound(set));
     EXPECT_EQ(fixture.backend->takeSizes(), (std::vector<size_t>(6, 1)));
     EXPECT_EQ(rows->total("delete_chunk_jobs_failed"), 6u);
-    EXPECT_EQ(rows->total("jobs_failed"), 6u);
+    EXPECT_EQ(rows->total(GcKey::blob_delete_errors), 6u);
     EXPECT_EQ(capture.count("CAS gc: delete chunk job failed"), 1u) << capture.captured();
     EXPECT_EQ(capture.count("row 0, 1 keys"), 1u);
     EXPECT_EQ(capture.count("deletes are denied"), 1u);
@@ -4360,6 +4430,7 @@ TEST(CASGCRedeleteConcurrency, RequeuedKeysAreSentOnceMoreAndNoOtherKeyTwice)
     };
     auto rows = std::make_shared<PendingDeletesRows>();
     fixture.gc->setPhaseSink(recordPendingDeletes(rows));
+    const auto answers = countDeleteAnswers(*fixture.store);
     fixture.backend->takeRequests();
 
     const auto sizes = fixture.reclaim(set);
@@ -4373,8 +4444,8 @@ TEST(CASGCRedeleteConcurrency, RequeuedKeysAreSentOnceMoreAndNoOtherKeyTwice)
         EXPECT_EQ(count, failed_keys.contains(key) ? 2u : 1u) << key;
     EXPECT_EQ(std::accumulate(sizes.begin(), sizes.end(), size_t{0}), 1000 + failed_keys.size());
     EXPECT_EQ(rows->total("delete_blob_keys_resent"), failed_keys.size());
-    EXPECT_EQ(rows->total("deleted"), 1000u);
-    EXPECT_EQ(rows->total("jobs_failed"), 0u);
+    EXPECT_EQ(answers->deleted(), 1000u);
+    EXPECT_EQ(rows->total(GcKey::blob_delete_errors), 0u);
 }
 
 /// 128 keys over 8 workers go out as 8 requests of 16. One of them times out after all 8 were taken: its 16 keys are
@@ -4413,6 +4484,7 @@ TEST(CASGCRedeleteConcurrency, RequeuedKeysAreSplitEvenlyOverTheNextPass)
     };
     auto rows = std::make_shared<PendingDeletesRows>();
     fixture.gc->setPhaseSink(recordPendingDeletes(rows));
+    const auto answers = countDeleteAnswers(*fixture.store);
     fixture.backend->takeRequests();
 
     const auto sizes = fixture.reclaim(set);
@@ -4426,8 +4498,8 @@ TEST(CASGCRedeleteConcurrency, RequeuedKeysAreSplitEvenlyOverTheNextPass)
     for (const auto & [key, count] : sends)
         EXPECT_EQ(count, failed_keys.contains(key) ? 2u : 1u) << key;
     EXPECT_EQ(rows->total("delete_blob_keys_resent"), 16u);
-    EXPECT_EQ(rows->total("deleted"), 128u);
-    EXPECT_EQ(rows->total("jobs_failed"), 0u);
+    EXPECT_EQ(answers->deleted(), 128u);
+    EXPECT_EQ(rows->total(GcKey::blob_delete_errors), 0u);
 }
 
 /// A reply that reports a delete marker for one key and removes the other: the round fails with the marker, and the
@@ -4472,7 +4544,9 @@ TEST(CASGCRedeleteConcurrency, DeleteMarkerKeepsTheOtherAnswersOfItsReply)
         });
         EXPECT_EQ(backend->takeSizes(), (std::vector<size_t>{2})) << "the marker stops the wave";
         EXPECT_EQ(progress.bodies_deleted, 1u);
-        EXPECT_EQ(events->take(), std::make_pair(std::map<String, String>{{removed_key, "deleted"}}, size_t{1}));
+        const auto removed = store->layout().parseBlobKey(removed_key);
+        ASSERT_TRUE(removed);
+        EXPECT_EQ(events->take(), std::make_pair(std::map<String, DeleteClass>{{blobIdOf(*removed), kDeleted}}, size_t{1}));
     }
 }
 
@@ -4695,12 +4769,13 @@ TEST(CASGCRedeleteConcurrency, ThrottledRequestSetsACeilingThatOutlivesTheRound)
     };
     auto rows = std::make_shared<PendingDeletesRows>();
     fixture.gc->setPhaseSink(recordPendingDeletes(rows));
+    const auto answers = countDeleteAnswers(*fixture.store);
 
     EXPECT_EQ(fixture.reclaim(first), repeated({{1, 128}, {31, 32}, {1, 8}}));
     EXPECT_EQ(rows->total("delete_blob_throttle_answers"), 1u);
     EXPECT_EQ(rows->total("delete_blob_keys_resent"), 128u);
-    EXPECT_EQ(rows->total("deleted"), 1000u);
-    EXPECT_EQ(rows->total("jobs_failed"), 0u);
+    EXPECT_EQ(answers->deleted(), 1000u);
+    EXPECT_EQ(rows->total(GcKey::blob_delete_errors), 0u);
     EXPECT_EQ(rows->last("delete_blob_keys_ceiling"), 32u);
 
     EXPECT_EQ(fixture.reclaim(second), repeated({{9, 32}, {1, 12}}));
@@ -4733,6 +4808,7 @@ TEST(CASGCRedeleteConcurrency, PerKeySlowDownSetsTheCeilingAndKeepsTheSettledKey
     };
     auto rows = std::make_shared<PendingDeletesRows>();
     fixture.gc->setPhaseSink(recordPendingDeletes(rows));
+    const auto answers = countDeleteAnswers(*fixture.store);
     fixture.backend->takeRequests();
 
     EXPECT_EQ(fixture.reclaim(set), repeated({{1, 64}, {1, 1}, {8, 16}, {1, 8}}));
@@ -4741,9 +4817,38 @@ TEST(CASGCRedeleteConcurrency, PerKeySlowDownSetsTheCeilingAndKeepsTheSettledKey
     EXPECT_EQ(requests[1], (std::vector<String>{requests[0][throttled]})) << "the store never sees the answered keys again";
     EXPECT_EQ(rows->total("delete_blob_throttle_answers"), 1u);
     EXPECT_EQ(rows->total("delete_blob_keys_resent"), 1u);
-    EXPECT_EQ(rows->total("deleted"), 200u);
-    EXPECT_EQ(rows->total("absent"), 0u);
+    EXPECT_EQ(answers->deleted(), 200u);
+    EXPECT_EQ(answers->absent(), 0u);
     EXPECT_EQ(rows->last("delete_blob_keys_ceiling"), 16u);
     EXPECT_EQ(fixture.gc->conditionalDeleteKeysPerChunk(), 16u);
 }
 #endif
+
+/// Every delete is answered before the apply walk throws: the round fails, and the event keeps the answered deletes.
+TEST(CASObjectEvents, GCFailedRoundKeepsDeletedCounts)
+{
+    auto state = std::make_shared<ApplyHookState>();
+    auto backend = std::make_shared<InMemoryBackend>();
+    PoolConfig config{.pool_prefix = "p", .server_root_id = "test"};
+    config.gc_io_concurrency = 4;
+    config.gc_redelete_apply_hook_for_test = [state](const BlobRef & ref)
+    {
+        if (state->armed.load() && ref == state->target)
+        {
+            state->armed.store(false);
+            throw std::runtime_error("injected apply fault");
+        }
+    };
+    auto store = Pool::open(backend, std::move(config));
+    Gc gc(store, kGc);
+    publishThenDrop(*backend, store, gc);
+    ASSERT_NO_FATAL_FAILURE(driveUntilAllGraduated(*backend, gc, store, kFaultedBlob));
+    state->target = blobRefOf(kFaultedBlob);
+    state->armed.store(true);
+    const uint64_t deleted_before = ProfileEvents::global_counters[ProfileEvents::CASBlobsDeleted];
+
+    EXPECT_ANY_THROW(gc.runRegularRound({}, /*allow_steal*/ true, UniversePolicy::Authoritative));
+
+    ASSERT_TRUE(allBlobsAbsent(*backend, *store));
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASBlobsDeleted] - deleted_before, kBlobs);
+}

@@ -45,7 +45,7 @@ def list_manifests():
 
 def gc_manifest_delete_totals(node):
     """
-    Sum every `manifest_deletes` phase row with work across however many rounds it took: the
+    Sum every `DeleteRemovedPartManifests` phase row with work across however many rounds it took: the
     owner-removed manifests from one DROP TABLE are not guaranteed to fold in a single round, so
     reading only the first row would silently under-count on a slow run.
 
@@ -55,32 +55,34 @@ def gc_manifest_delete_totals(node):
     node.query("SYSTEM FLUSH LOGS")
     rows = (
         node.query(
-            "SELECT phase_metrics['attempted'], phase_metrics['accepted'], phase_metrics['requests'], "
-            "ProfileEvents['CASBulkDeleteRequests'], ProfileEvents['DiskS3DeleteObjects'] "
-            "FROM system.cas_gc_log WHERE event_type = 'Phase' AND phase = 'manifest_deletes' "
-            "AND phase_metrics['attempted'] > 0"
+            "SELECT p.phase_metrics['manifest_deletes_attempted'], f.manifests_deleted, "
+            "p.ProfileEvents['DiskS3DeleteObjects'] "
+            "FROM system.cas_gc_log AS p INNER JOIN "
+            "(SELECT gc_round_attempt_id, manifests_deleted FROM system.cas_gc_log WHERE event_type = 'RoundFinish') AS f "
+            "ON p.gc_round_attempt_id = f.gc_round_attempt_id "
+            "WHERE p.event_type = 'PhaseFinish' AND p.phase = 'DeleteRemovedPartManifests' "
+            "AND p.phase_metrics['manifest_deletes_attempted'] > 0"
         )
         .strip()
         .splitlines()
     )
-    totals = [0, 0, 0, 0, 0]
+    totals = [0, 0, 0]
     expected_requests = 0
     for row in rows:
         values = [int(x) for x in row.split("\t")]
         for i, value in enumerate(values):
             totals[i] += value
         expected_requests += math.ceil(values[0] / CHUNK_KEYS)
-    # attempted, accepted, requests, bulk_requests, s3_deletes, expected_requests
+    # attempted, deleted, s3_deletes, expected_requests
     return tuple(totals) + (expected_requests,)
 
 
 def test_manifest_deletes_go_in_one_request_per_chunk():
     """
-    A dropped table's owner-removed manifest bodies are deleted through `manifest_deletes` in
+    A dropped table's owner-removed manifest bodies are deleted through `DeleteRemovedPartManifests` in
     chunks of `cas_gc_bulk_delete_chunk_keys` write-once keys, one `DeleteObjects` request per
     chunk -- never one request per key. With the chunk size forced down to 2 and >= NUM_INSERTS
-    manifests to delete, this asserts the request count matches the chunking math exactly, and
-    that the engine's own `CASBulkDeleteRequests` / `DiskS3DeleteObjects` counters agree with it.
+    manifests to delete, this asserts the store's `DiskS3DeleteObjects` counter matches the chunking math exactly.
     """
     node = cluster.instances["node"]
     node.query("DROP TABLE IF EXISTS t SYNC")
@@ -98,29 +100,25 @@ def test_manifest_deletes_go_in_one_request_per_chunk():
 
     node.query("DROP TABLE t SYNC")
 
-    attempted = accepted = requests = bulk_requests = s3_deletes = expected_requests = 0
+    attempted = accepted = s3_deletes = expected_requests = 0
     for _ in range(RECLAIM_RETRIES):
         node.query("SYSTEM CAS GC RUN")
         (
             attempted,
             accepted,
-            requests,
-            bulk_requests,
             s3_deletes,
             expected_requests,
         ) = gc_manifest_delete_totals(node)
         if attempted >= NUM_INSERTS:
             break
         time.sleep(RECLAIM_SLEEP)
-    assert attempted >= NUM_INSERTS, "manifest_deletes never reported the dropped table's manifests"
+    assert attempted >= NUM_INSERTS, "DeleteRemovedPartManifests never reported the dropped table's manifests"
 
     assert accepted == attempted, "every owner-removed manifest body is deleted or already absent"
-    assert requests == expected_requests, (
+    assert s3_deletes == expected_requests, (
         f"chunking is per round, so {attempted} keys at {CHUNK_KEYS} per chunk across however "
-        f"many rounds it took should sum to {expected_requests} requests, got {requests}"
+        f"many rounds it took should sum to {expected_requests} requests, got {s3_deletes}"
     )
-    assert bulk_requests == requests
-    assert s3_deletes == requests, "one DeleteObjects per chunk, no singular fallback"
 
     for _ in range(RECLAIM_RETRIES):
         if not list_manifests():

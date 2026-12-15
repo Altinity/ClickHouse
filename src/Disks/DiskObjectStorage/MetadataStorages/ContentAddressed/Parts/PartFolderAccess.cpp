@@ -29,14 +29,9 @@ namespace ErrorCodes
 
 namespace ProfileEvents
 {
-    extern const Event CASPartFolderViewHits;
-    extern const Event CASPartFolderViewValidationMismatches;
-    extern const Event CASPartFolderViewMisses;
-    extern const Event CASPartFolderViewOversizedBypasses;
-    extern const Event CASPartFolderViewInvalidations;
+    extern const Event CASPartFolderCacheHits;
+    extern const Event CASPartFolderCacheMisses;
     extern const Event CASRefRollbackBestEffortDropFailed;
-    extern const Event CASRefRepoint;
-    extern const Event CASRefMove;
 }
 
 namespace CurrentMetrics
@@ -164,7 +159,7 @@ CachedPartFolderAccess::getView(const PartRefKey & key, Freshness freshness) con
     /// Resolve first on every access. Absence is never retained, and the same ref-resolution result
     /// supplies the manifest ID used to validate a retained view. The emit is deferred: a warm
     /// `CachedForLoad` hit below serves the call without doing any real resolve work worth auditing, so
-    /// this call site decides itself, per path, whether to re-emit the identical `RefResolve` event.
+    /// this call site decides itself, per path, whether to report the resolve.
     auto resolved = resolve(key, freshness, Cas::ResolveAudit::Deferred);
     if (!resolved)
         return nullptr;
@@ -179,8 +174,8 @@ CachedPartFolderAccess::getView(const PartRefKey & key, Freshness freshness) con
         if (auto cached = retainedView(cache_key, resolved->manifest_id))
         {
             /// The warm hit: the retained view already reflects this exact manifest, so this access
-            /// did no real resolve work beyond a cache lookup — no `RefResolve` audit row for it.
-            ProfileEvents::increment(ProfileEvents::CASPartFolderViewHits);
+            /// did no real resolve work beyond a cache lookup, so nothing is reported.
+            ProfileEvents::increment(ProfileEvents::CASPartFolderCacheHits);
             recordDecision(cache_key, LastDecision::Hit, cached.get(), /*retained=*/true);
             return cached;
         }
@@ -206,16 +201,15 @@ CachedPartFolderAccess::getView(const PartRefKey & key, Freshness freshness) con
         else
         {
             oversized = true;
-            ProfileEvents::increment(ProfileEvents::CASPartFolderViewOversizedBypasses);
         }
     }
-    ProfileEvents::increment(ProfileEvents::CASPartFolderViewMisses);
+    ProfileEvents::increment(ProfileEvents::CASPartFolderCacheMisses);
     recordDecision(cache_key,
         freshness == Freshness::CachedForLoad ? (oversized ? LastDecision::OversizedBypass : LastDecision::Miss)
         : freshness == Freshness::ForceFresh  ? LastDecision::ForceFreshRead
                                               : LastDecision::StrictBypass,
         view.get(), retained);
-    emitResolveEvent(key, *resolved);
+    store->noteRefResolved(key.ns, key.ref);
     return view;
 }
 
@@ -230,24 +224,7 @@ CachedPartFolderAccess::retainedView(const String & cache_key, const Cas::Manife
     if (cached->manifestId() == manifest_id)
         return cached;
     /// The caller rebuilds; the stale entry is superseded by the new view.
-    ProfileEvents::increment(ProfileEvents::CASPartFolderViewValidationMismatches);
     return nullptr;
-}
-
-void CachedPartFolderAccess::emitResolveEvent(const PartRefKey & key, const Cas::Resolved & resolved) const
-{
-    /// Mirrors `CasRefLedger::resolveRef`'s own (deferred-here) emit exactly: same event type and
-    /// fields, built from the `Resolved` this call already holds.
-    Cas::EventEmitter{*store}.emit([&](Cas::CasEvent & e)
-    {
-        e.type = Cas::CasEventType::RefResolve;
-        e.namespace_ = key.ns.string();
-        e.ref_name = key.ref;
-        e.object_kind = Cas::CasEventObjectKind::Manifest;
-        e.object_hash = Cas::manifestRefDebugString(resolved.manifest_id.ref);
-        e.outcome = "resolved";
-        e.reason = "read-side resolve of a ref to its part manifest";
-    });
 }
 
 std::shared_ptr<const PartFolderView> CachedPartFolderAccess::buildView(
@@ -335,7 +312,6 @@ void CachedPartFolderAccess::eraseView(const PartRefKey & key)
     const String cache_key = key.cacheKey();
     if (view_cache)
         view_cache->remove(cache_key);
-    ProfileEvents::increment(ProfileEvents::CASPartFolderViewInvalidations);
     recordDecision(cache_key, LastDecision::Invalidated, nullptr, /*retained=*/false);
 }
 
@@ -734,19 +710,15 @@ bool CachedPartFolderAccess::moveRefExact(const PartRefKey & src, const PartRefK
         RootMutationOrigin::Writer, RootMutationKind::Move);
     if (!moved)
         return false;
-    ProfileEvents::increment(ProfileEvents::CASRefMove);
     emitAuditBestEffort("moveRefExact: audit event failed after the move landed", [&]
     {
         Cas::CasEvent ev;
-        ev.type = Cas::CasEventType::RefMove;
+        Cas::classifyEvent(ev, Cas::CasLogEventType::RefMove, Cas::CasEventStatus::Ok);
         ev.namespace_ = src.ns.string();
-        ev.ref_name = src.ref;
-        ev.object_kind = Cas::CasEventObjectKind::Manifest;
-        ev.object_hash = Cas::manifestRefDebugString(expected);
-        ev.at_version = txn_id.ref_sequence;
-        ev.outcome = "ok";
-        ev.reason = "committed part renamed by one owner move; the manifest is unchanged";
-        ev.detail["dst_ref"] = dst.ref;
+        ev.ref_name = dst.ref;
+        ev.old_ref_name = src.ref;
+        ev.manifest_id = Cas::manifestRefDebugString(expected);
+        ev.ref_log_id = Cas::renderRefTxnId(txn_id);
         return ev;
     });
     return true;
@@ -786,12 +758,11 @@ Cas::CommitOutcome CachedPartFolderAccess::repointRef(const PartRefKey & key, st
         /// ZERO pool mutations: the outcome describes the manifest ALREADY committed, unchanged.
         return Cas::CommitOutcome{key.ns, key.ref, resolved->manifest_id.ref, /*created=*/false};
     /// `publishEntries` takes `entries` by const reference, so the caller-owned vector remains valid.
-    /// Capture the exact outcome IMMEDIATELY -- before the ProfileEvent/logging below -- so it is
+    /// Capture the exact outcome IMMEDIATELY -- before the logging below -- so it is
     /// published ahead of any further (even if non-throwing in practice) post-commit work.
     const Cas::CommitOutcome oc = publishEntries(key, entries, op, Cas::PublishPolicy::replaceIfCurrent(expected));
-    ProfileEvents::increment(ProfileEvents::CASRefRepoint);
     /// Repoint is the normal mechanism for effective standalone writes/removes on committed parts,
-    /// so this routine event is logged at debug level while the counter remains an operator-facing signal.
+    /// so this routine event is logged at debug level.
     LOG_DEBUG(getLogger("CachedPartFolderAccess"),
         "Repointed committed ref {}/{} ({} entries) — standalone write/remove on a committed part",
         key.ns.string(), key.ref, entries.size());
@@ -911,14 +882,11 @@ Removal CachedPartFolderAccess::dropRefExact(const PartRefKey & key, const Cas::
         emitAuditBestEffort("dropRefExact: audit event failed after the drop landed", [&]
         {
             Cas::CasEvent ev;
-            ev.type = Cas::CasEventType::RefDrop;
+            Cas::classifyEvent(ev, Cas::CasLogEventType::RefDrop, Cas::CasEventStatus::Ok);
             ev.namespace_ = key.ns.string();
             ev.ref_name = key.ref;
-            ev.object_kind = Cas::CasEventObjectKind::Manifest;
-            ev.object_hash = Cas::manifestRefDebugString(expected);
-            ev.at_version = txn_id.ref_sequence;
-            ev.outcome = "ok";
-            ev.reason = "dropRefExact: committed ref removed while it still named the expected manifest";
+            ev.manifest_id = Cas::manifestRefDebugString(expected);
+            ev.ref_log_id = Cas::renderRefTxnId(txn_id);
             return ev;
         });
     return outcome;
@@ -932,7 +900,6 @@ void CachedPartFolderAccess::dropNamespace(const Cas::RootNamespace & ns)
         const String prefix = ns.string() + '\0';
         view_cache->remove([&](const String & k, const auto &) { return k.starts_with(prefix); });
     }
-    ProfileEvents::increment(ProfileEvents::CASPartFolderViewInvalidations);
 }
 
 void CachedPartFolderAccess::recordDecision(const String & cache_key, LastDecision decision,

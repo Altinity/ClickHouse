@@ -15,11 +15,8 @@
 
 namespace ProfileEvents
 {
-    extern const Event CASGCRetiredSparedByReref;
     extern const Event CASGCUnmatchedRemoveDeltas;
-    extern const Event CASGCIntentLeftOnSpare;
     extern const Event CASGCIntentTokenRejected;
-    extern const Event CASGCIntentAdopted;
     extern const Event CASGCIntentStandingAnomaly;
 }
 #include <city.h>
@@ -678,11 +675,8 @@ RunRef foldDeltasIntoGeneration(CasOperation & op, const Layout & layout, const 
                 "again; the row is dropped and {}", layout.poolPrefix(),
                 row.standing ? "standing" : "pending", blobIdOf(row.ref), row.condemn_round, options.current_round,
                 intent_to_delete ? "the body has another incarnation, so its intent is deleted" : "its intent stays");
-            ProfileEvents::increment(ProfileEvents::CASGCRetiredSparedByReref);
             if (intent_to_delete)
                 rmr.spare_intent_deletes.push_back(layout.writeOnceBlobIntentKey(blob, *intent_to_delete));
-            else
-                ProfileEvents::increment(ProfileEvents::CASGCIntentLeftOnSpare);
         }
         rmr.spared.push_back(row);
     };
@@ -835,9 +829,10 @@ RunRef foldDeltasIntoGeneration(CasOperation & op, const Layout & layout, const 
             {
                 RetiredEntry standing = row;
                 standing.standing = true;
-                rmr.to_standing.push_back(standing);
                 if (decision.step == IntentStep::DeleteBody)
                     rmr.body_deletes.push_back(BodyDelete{.entry = row, .observed = input.head->observed()});
+                else
+                    rmr.found_absent.push_back(row);
                 return kept(standing);
             }
             case IntentStep::DeleteIntent:
@@ -880,7 +875,6 @@ RunRef foldDeltasIntoGeneration(CasOperation & op, const Layout & layout, const 
                 row.standing = true;
                 break;
         }
-        ProfileEvents::increment(ProfileEvents::CASGCIntentAdopted);
         rmr.adopted.push_back(row);
         return row;
     };
@@ -1012,8 +1006,14 @@ RunRef foldDeltasIntoGeneration(CasOperation & op, const Layout & layout, const 
         }
     };
 
+    size_t steps_since_stop_check = 0;
     while (cursor.valid() || di < scattered.size() || ri < options.source_retirements.size() || ni < options.intent_nominations.size())
     {
+        if (options.throw_if_stopped && ++steps_since_stop_check == kMergeRowsPerStopCheck)
+        {
+            steps_since_stop_check = 0;
+            options.throw_if_stopped();
+        }
         // Pick the smallest row key across the prior-run cursor and this round's deltas; a tie goes to the earlier input.
         std::optional<SourceEdgeKey> key;
         bool from_prior = false;

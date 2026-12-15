@@ -13,7 +13,6 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcShardPlan.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcKeyReader.h>
 #include <Common/Exception.h>
-#include <Common/ProfileEvents.h>
 #include <Common/ThreadPool.h>
 #include <Common/logger_useful.h>
 #include <algorithm>
@@ -22,23 +21,11 @@
 #include <set>
 #include <limits>
 
-namespace ProfileEvents
-{
-    extern const Event CASGCEnumerationPages;
-}
-
 namespace DB::Cas
 {
 
 namespace
 {
-
-/// Hook used by this file's GC-owned enumeration calls to `forEachListedKey` and `recoverRefTable`.
-/// It increments once per physical LIST page, never once per listed key.
-void onGcEnumerationPage()
-{
-    ProfileEvents::increment(ProfileEvents::CASGCEnumerationPages);
-}
 
 /// The durable build floor is stored in the per-server mount lease together with the writer epoch. A
 /// namespace is rooted by `server_root_id`, but that id is a clean relative path and can contain slashes.
@@ -328,7 +315,8 @@ NamespaceProtection activeManifestKeys(
             .open_transition = std::nullopt,
             .ckpt_token = sample->etag,
             .confirm_base_after_end = true,
-            .old_frontier = old_frontier};
+            .old_frontier = old_frontier,
+            .fixed_end = std::nullopt};
         if (cursor != RefTxnId{})
         {
             const RefCursorResume resume = resolveRefCursorSuccessor(
@@ -700,7 +688,7 @@ uint64_t sweepNamespace(Pool & store, const RootNamespace & ns, const BuildPrefi
             return op.admitted();
         }
         return true;
-    }, Retry::standard(), CasOperation::kCasListPageKeys, onGcEnumerationPage);
+    }, Retry::standard());
     return deleted;
 }
 
@@ -735,9 +723,6 @@ ManifestSweepResult planManifestCursorPage(
         reader = std::make_unique<InlineKeyReader>(op);
     const ListPage page = op.list(layout.casManifestsPrefix(), cursor, list_budget, Retry::standard());
     result.orphan_manifest_sweep_page_listed = true;
-    /// This pass fetches exactly one page per round (the cursor advances across rounds, not within this
-    /// call), so the metric increments once per call, not once per listed key.
-    ProfileEvents::increment(ProfileEvents::CASGCEnumerationPages);
 
     /// One seal and one later catalog cut for the whole page; every namespace joins through those same
     /// immutable observations.

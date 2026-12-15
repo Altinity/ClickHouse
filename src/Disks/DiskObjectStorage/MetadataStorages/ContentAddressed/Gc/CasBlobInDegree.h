@@ -360,11 +360,11 @@ struct RetiredMergeResult
     std::vector<RetiredEntry> confirmed;       /// rows this pass wrote `pending` after a confirmed intent create
     std::vector<RetiredEntry> spared;          /// in-degree above zero: row dropped
     std::vector<BodyDelete> body_deletes;      /// rows written `standing` whose body the caller deletes before the commit
-    std::vector<RetiredEntry> to_standing;     /// rows this pass moved to `standing`: body delete sent, or body absent
+    std::vector<RetiredEntry> found_absent;    /// rows, as they were before this pass, that it moved to `standing` because their body was absent
     std::vector<WriteOnceKey> intent_deletes;  /// intents of incarnations observed gone; the caller deletes them before the commit
     /// Of `spared`, the intents whose `HEAD` showed another incarnation; deleted in the same batch as `intent_deletes`.
     std::vector<WriteOnceKey> spare_intent_deletes;
-    std::vector<ReplacedEntry> replaced;  /// rows moved to the incarnation now at their key; caller emits blob_retire_replaced
+    std::vector<ReplacedEntry> replaced;  /// rows moved to the incarnation now at their key
     std::vector<RetiredEntry> adopted;    /// rows this pass wrote for nominated intents that had no row
     /// Intent creates that were sent and not confirmed; the row stays a candidate. The example is the create's detail.
     CountWithExample unconfirmed_creates;
@@ -562,7 +562,11 @@ struct ShardFoldOptions
     GcRoundWorkBudget * work_budget = nullptr;
     const PendingHeadHints * pending_hints = nullptr;
     std::vector<Layout::ParsedBlobIntentKey> intent_nominations = {};
+    /// Runs every `kMergeRowsPerStopCheck` merge steps; it throws to end the fold before its run is written.
+    std::function<void()> throw_if_stopped = {};
 };
+
+inline constexpr size_t kMergeRowsPerStopCheck = 256;
 
 /// Merge the parent generation's source-edge run segments of `shard` with `scattered` deltas into one
 /// write-once run under `blobTargetRunKey(new_generation, attempt, shard, 0)`, and return its `RunRef`.

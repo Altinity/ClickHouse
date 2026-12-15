@@ -58,14 +58,20 @@ def seed_and_drop(node, disk):
 
 def janitor_rows(node, disk, since):
     node.query("SYSTEM FLUSH LOGS")
-    columns = ["janitor_deleted", "janitor_pages", "leaked", "delete_requests", "budget_exhausted"]
+    columns = [
+        "removed_namespace_objects_deleted",
+        "removed_namespace_objects_listed",
+        "removed_namespace_objects_leaked",
+        "is_time_budget_exhausted",
+    ]
     select = ", ".join(f"phase_metrics['{c}']" for c in columns)
     out = node.query(
-        f"SELECT {select} FROM system.cas_gc_log WHERE event_type = 'Phase' AND phase = 'namespace_cleanup' "
+        f"SELECT {select}, ProfileEvents['DiskS3DeleteObjects'] FROM system.cas_gc_log WHERE event_type = 'PhaseFinish' AND phase = 'DeleteRemovedNamespaceObjects' "
+        f"AND hasAll(mapKeys(phase_metrics), {columns}) "
         f"AND disk_name = '{disk}' AND event_time_microseconds >= toDateTime64('{since}', 6) "
         "ORDER BY event_time_microseconds FORMAT TSV"
     )
-    return [dict(zip(columns, map(int, line.split("\t")))) for line in out.strip().splitlines()]
+    return [dict(zip(columns + ["delete_requests"], map(int, line.split("\t")))) for line in out.strip().splitlines()]
 
 
 @pytest.mark.parametrize("disk", ["cas_batch", "cas_small_chunk", "cas_no_batch"])
@@ -79,17 +85,17 @@ def test_dropped_table_drains_in_one_round(disk):
             break
     assert not stream_keys(disk), f"{disk}: dead ref stream keys left after {MAX_ROUNDS} rounds"
     rows = janitor_rows(node, disk, since)
-    deleting = [r for r in rows if r["janitor_deleted"] > 0]
+    deleting = [r for r in rows if r["removed_namespace_objects_deleted"] > 0]
     assert len(deleting) == 1, f"{disk}: expected one deleting round, got {rows}"
     row = deleting[0]
-    assert row["janitor_deleted"] >= dead_keys, f"{disk}: the round did not drain all {dead_keys} dead keys: {rows}"
-    assert row["janitor_pages"] >= 3
-    assert row["leaked"] == 0
-    assert row["budget_exhausted"] == 0
+    assert row["removed_namespace_objects_deleted"] >= dead_keys, f"{disk}: the round did not drain all {dead_keys} dead keys: {rows}"
+    assert row["removed_namespace_objects_listed"] >= dead_keys
+    assert row["removed_namespace_objects_leaked"] == 0
+    assert row["is_time_budget_exhausted"] == 0
     if disk == "cas_batch":
         assert row["delete_requests"] * 10 < dead_keys, f"{disk}: the dead keys did not go in batches: {rows}"
     elif disk == "cas_small_chunk":
-        # One request per 100 keys, plus at most one short request per page.
-        assert dead_keys // 100 <= row["delete_requests"] <= dead_keys // 100 + row["janitor_pages"], f"{disk}: {rows}"
+        # One request per 100 keys, plus a short request at the end of each listing page.
+        assert dead_keys // 100 <= row["delete_requests"] < dead_keys // 50, f"{disk}: {rows}"
     else:
         assert row["delete_requests"] >= dead_keys, f"{disk}: expected one request per key: {rows}"

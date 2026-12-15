@@ -950,14 +950,14 @@ TEST(CASNamespaceJanitorIntegration, RefusedCursorWriteOfAStoppedQueryEndsTheRou
         const auto out = runRoundWithARefusedCursorWrite(/*kill=*/true);
         EXPECT_EQ(out.code, DB::ErrorCodes::READONLY) << out.message;
         EXPECT_NE(out.message.find("the store is read-only"), String::npos) << out.message;
-        EXPECT_TRUE(out.phases.contains("namespace_cleanup"));
-        EXPECT_FALSE(out.phases.contains("ref_object_cleanup")) << "ref cleanup started";
+        EXPECT_TRUE(out.phases.contains(gcPhaseName(GcPhase::DeleteRemovedNamespaceObjects)));
+        EXPECT_FALSE(out.phases.contains(gcPhaseName(GcPhase::DeleteFoldedRefObjects))) << "ref cleanup started";
     }
     {
         SCOPED_TRACE("live");
         const auto out = runRoundWithARefusedCursorWrite(/*kill=*/false);
         EXPECT_EQ(out.code, 0) << out.message;
-        EXPECT_TRUE(out.phases.contains("ref_object_cleanup"));
+        EXPECT_TRUE(out.phases.contains(gcPhaseName(GcPhase::DeleteFoldedRefObjects)));
     }
 }
 
@@ -978,7 +978,7 @@ TEST(CASNamespaceJanitorIntegration, RegularGcRoundDeletesDeadNamespaceBytes)
     Gc gc(store, UInt128{152});
     gc.setPhaseSink([&](const GcPhaseRecord & record)
     {
-        if (record.phase == "namespace_cleanup")
+        if (record.phase == gcPhaseName(GcPhase::DeleteRemovedNamespaceObjects))
             namespace_cleanup = record.metrics;
     });
     const RoundReport report = runRegularRoundReclaiming(gc);
@@ -987,9 +987,9 @@ TEST(CASNamespaceJanitorIntegration, RegularGcRoundDeletesDeadNamespaceBytes)
     ASSERT_TRUE(report.acquired_lease);
     EXPECT_FALSE(readObj(*backend, dead).has_value());
     ASSERT_FALSE(namespace_cleanup.empty());
-    EXPECT_EQ(namespace_cleanup["janitor_pages"], 1u);
-    EXPECT_GE(namespace_cleanup["janitor_keys"], 1u);
-    EXPECT_EQ(namespace_cleanup["janitor_deleted"], 1u);
+    EXPECT_EQ(namespace_cleanup[GcKey::removed_namespace_pages], 1u);
+    EXPECT_GE(namespace_cleanup[GcKey::removed_namespace_objects_listed], 1u);
+    EXPECT_EQ(namespace_cleanup[GcKey::removed_namespace_objects_deleted], 1u);
 }
 
 /// A page of 1000 keys needs a second store request for its sentinel; the janitor and every GC walk must

@@ -171,14 +171,14 @@ struct PoolConfig
     /// Diagnostic-only threshold for a `Removing` catalog life whose terminal cleanup evidence has
     /// not appeared. Test/config struct seam only; no user-facing setting is registered.
     uint64_t gc_stuck_removal_rounds = 10;
-    /// gc-rebuild: max in-memory edges per gc-shard batch during rebuildBaseline
-    /// (~32 B each => default ~256 MB); each full batch folds into the next attempt number with the
-    /// previous attempt's runs as priors, so memory is O(budget), never O(edges).
+    /// Max in-memory edges per gc-shard batch during a GC rebuild. Each full batch folds into the
+    /// next attempt number with the previous attempt's runs as priors, so memory is bounded by `gc_shards` batches
+    /// of `kBlobDeltaSize` bytes per edge, never by the pool's edge count.
     uint64_t rebuild_edge_budget = 8000000;
     /// Bounded pool size for the GC requests that overlap: the fold's read-ahead of checkpoints, ref
     /// logs, manifest bodies and row HEADs; the fold's jobs (the HEAD and intent create of a blob that
     /// reached zero with no row, and the intent create of a row); the orphan-manifest sweep planning
-    /// reads; the rebuild read-ahead; the `pending_deletes` HEAD + conditional DELETE fan-out; and the
+    /// reads; the rebuild read-ahead; the `DeleteScheduledBlobs` HEAD + conditional DELETE fan-out; and the
     /// namespace janitor's batch deletes. Every other GC request runs on the round thread. `1` sends the
     /// covered requests one at a time.
     uint64_t gc_io_concurrency = 48;
@@ -570,13 +570,13 @@ public:
     /// truth-absent on removes/enumeration — is `checkOpAdmitted`; this covers only the terminal states.
     void throwIfLifecycleTerminal() const;
 
-    /// A non-gated, I/O-free lifecycle snapshot for `system.cas_mounts` (spec §7,
+    /// A non-gated, I/O-free lifecycle snapshot for `system.cas_disks` (spec §7,
     /// Factory class). Reads only the runtime's atomics — NO backend op — so it is truthful in EVERY
-    /// state, including the terminal ones the store()-class surface refuses. `detail` is the same
-    /// reason text `throwIfLifecycleTerminal` throws (empty while `Live`/`TransientNotLive`), which spec §1
-    /// requires appear verbatim in the snapshot; `since` is the wall-clock second the current non-`Live`
+    /// state, including the terminal ones the store()-class surface refuses. `detail` says why the pool is
+    /// not `Live` and what clears it, empty while `Live` with writes admitted; for a terminal state it is
+    /// the reason text `throwIfLifecycleTerminal` throws; `since` is the wall-clock second the current non-`Live`
     /// state was entered (0 while `Live`). The metadata-storage layer maps `lifecycle` to the operator
-    /// vocabulary and derives the enum-clean sub-state word separately (see `CasLifecycleSnapshot`).
+    /// vocabulary and derives the sub-state separately (see `CasDiskSnapshot`).
     struct LifecycleSnapshot
     {
         PoolLifecycle lifecycle = PoolLifecycle::Live;
@@ -587,6 +587,21 @@ public:
     };
     LifecycleSnapshot lifecycleSnapshot() const;
     RenewalProgress renewalProgress() const { return mount_runtime.renewalProgress(); }
+
+    /// What this server knows locally about the pool, for `system.cas_disks`. Sends no store request and takes
+    /// no lock that a store request holds; every member is a snapshot taken on its own, not one instant.
+    struct LocalState
+    {
+        LifecycleSnapshot lifecycle;
+        /// Empty on a read-only open, and while no writer incarnation is claimed.
+        std::optional<uint64_t> writer_epoch;
+        /// `CasMountRuntime::writeAdmissionRemainingMs`; empty on a read-only open and in a terminal lifecycle.
+        std::optional<uint64_t> write_admission_remaining_ms;
+        RenewalDriverState renewal_driver_state = RenewalDriverState::Dormant;
+        RenewalProgress renewal_progress;
+        size_t wedged_namespaces = 0;
+    };
+    LocalState localState();
 
     /// `SYSTEM CAS FORGET` — the operator force-Vanish (spec §5). Drives THIS pool to
     /// `Vanished(forgotten)` with the fence-first protocol, node-locally, regardless of the current
@@ -631,7 +646,7 @@ public:
         const RootNamespace & ns, const String & ref_name, const ManifestRef & manifest, uint64_t build_seq) noexcept;
 
     /// ---- read side ----
-    /// `audit` defaults to `Emit` so every existing caller keeps emitting `RefResolve` unchanged; see
+    /// `audit` defaults to `Emit` so every existing caller reports the resolve unchanged; see
     /// `ResolveAudit`'s doc comment (`CasRefLedger.h`) for the one `Deferred` call site.
     std::optional<Resolved> resolveRef(const RootNamespace & ns, const String & ref_name, bool allow_stale = false,
                                        ResolveAudit audit = ResolveAudit::Emit);
@@ -948,6 +963,8 @@ public:
     /// Cheap predicate so query-frequency hooks can skip constructing the CasEvent (+ its detail map)
     /// entirely when the sink is off (not installed, or its gate refuses) — a true no-op on the production hot path.
     bool hasEventSink() const noexcept { return static_cast<bool>(event_sink_); }
+    /// The cap on a manifest event's file list; see `CasEventSink::maxFileListEntries`.
+    size_t maxEventFileListEntries() const noexcept { return event_sink_.maxFileListEntries(); }
 
     /// Read the current GC round from `gc/state`. Returns 0 when `gc/state` is absent (pool
     /// never GC'd). Best-effort: its one remaining caller is `tryRemountOnce`'s MountRemount audit
@@ -1056,8 +1073,8 @@ public:
     bool needsStalePrecommitSweepForTest(const RootNamespace & ns);
 
     /// Number of ref-append lanes currently wedged (an uncertain PUT exhausted its retry budget and
-    /// the lane blocks until the same key resolves durable or is conclusively rejected). Per-disk GC
-    /// health for system.cas_mounts. O(live tables); takes each runtime state lock.
+    /// the lane blocks until the same key resolves durable or is conclusively rejected).
+    /// O(live tables); takes each runtime state lock.
     size_t wedgedRefLaneCount();
 
     /// test seam: blocks until every background snapshot-publish attempt dispatched so far for
@@ -1073,6 +1090,8 @@ public:
     /// test seam: the id of the newest snapshot this resident runtime has confirmed durable (recovered
     /// or published), or `nullopt` if none.
     std::optional<RefTxnId> newestPublishedSnapshotIdForTest(const RootNamespace & ns);
+    /// test seam: the armed snapshot-publish cooldown of resident `ns`, 0 when none or not resident.
+    uint64_t snapshotPublishBackoffMsForTest(const RootNamespace & ns);
 
     /// test seam: whether `ns` has a RECOVERED cached runtime, WITHOUT forcing a recovery to find out.
     bool refTableRecoveredForTest(const RootNamespace & ns);
@@ -1121,6 +1140,13 @@ public:
     {
         ref_ledger.setAppendAfterRuntimeCaptureHookForTest(std::move(hook));
     }
+    /// Test-only: forwards to `CasRefLedger::setRefResolveHookForTest`.
+    void setRefResolveHookForTest(std::function<void(const RootNamespace &, const String &)> hook)
+    {
+        ref_ledger.setRefResolveHookForTest(std::move(hook));
+    }
+    /// Reports a resolve served from a retained view to the hook above; a no-op without one.
+    void noteRefResolved(const RootNamespace & ns, const String & ref_name) const { ref_ledger.noteRefResolved(ns, ref_name); }
     void setReadBeforeStateLockHookForTest(std::function<void()> hook)
     {
         ref_ledger.setReadBeforeStateLockHookForTest(std::move(hook));
@@ -1427,13 +1453,12 @@ private:
 
     mutable std::atomic<bool> blob_token_rejection_reported{false};
 
-    /// The single home of the per-lifecycle reason detail (spec §1) — the human-readable text that
-    /// names the ACTUAL sub-state, WITHOUT the `content-addressed pool '<id>' ` prefix. Both
-    /// `throwIfLifecycleTerminal` (which prefixes it and throws) and the non-gated `lifecycleSnapshot`
-    /// (which surfaces it verbatim in the system table) read it, so the error message and the introspection
-    /// row can never drift. Empty for `Live`/`TransientNotLive` (no terminal detail); for
-    /// `VanishedForgotten` it prefers the stored `vanishedReason()` (carrying the operator's decommission
-    /// timestamp) and falls back to the static text when none was recorded (a forced-for-test state).
+    /// The reason detail of a lifecycle state, WITHOUT the `content-addressed pool '<id>' ` prefix. It holds the
+    /// terminal texts, which `throwIfLifecycleTerminal` (prefixed, thrown) and `lifecycleSnapshot` (verbatim) both
+    /// read, so the error message and the system table agree. Its `TransientNotLive` case calls
+    /// `writesPausedDetail`. Empty for `Live`. For `VanishedForgotten` it prefers the stored `vanishedReason()`
+    /// (carrying the operator's decommission timestamp) and falls back to the static text when none was recorded
+    /// (a forced-for-test state).
     String lifecycleReasonDetail(PoolLifecycle lc) const;
 
     /// The ref-log is never trimmed here: trimming needs GC's fold state

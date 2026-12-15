@@ -30,7 +30,6 @@
 
 namespace ProfileEvents
 {
-    extern const Event CASMountReleaseSkippedForeignOccupant;
     extern const Event CASMountExclusivityViolation;
 }
 
@@ -137,6 +136,9 @@ struct MountRenewObservabilityContext
     uint64_t initial_confirmed_budget_ms = 0;
     MountRenewOutcome outcome = MountRenewOutcome::NotAttempted;
     MountRenewTerminalClassification terminal_classification = MountRenewTerminalClassification::Unclassified;
+    /// Which occupant a `Conflict` ending met, and that occupant's writer epoch.
+    CasReasonCode conflict_reason = CasReasonCode::None;
+    uint64_t holder_writer_epoch = 0;
     uint32_t attempts_sent = 0;
     bool resolved_by_read = false;
 };
@@ -160,6 +162,9 @@ struct MountRenewObservabilityStack
 {
     static constexpr size_t capacity = 8;
     std::array<MountRenewObservabilityContext, capacity> contexts;
+    /// The terminal failure of each context, kept beside it because an `exception_ptr` is not
+    /// trivially copyable.
+    std::array<std::exception_ptr, capacity> failures;
     size_t depth = 0;
     size_t suppressed_depth = 0;
     MountRenewObservabilityConfiguration pending;
@@ -178,6 +183,16 @@ void markMountRenewTermination(MountRenewTerminalClassification classification) 
 {
     if (MountRenewObservabilityContext * context = currentMountRenewObservability())
         context->terminal_classification = classification;
+}
+
+void markMountRenewConflict(CasReasonCode reason_code, uint64_t holder_writer_epoch) noexcept
+{
+    if (MountRenewObservabilityContext * context = currentMountRenewObservability())
+    {
+        context->terminal_classification = MountRenewTerminalClassification::Conflict;
+        context->conflict_reason = reason_code;
+        context->holder_writer_epoch = holder_writer_epoch;
+    }
 }
 
 enum class MountRenewObservabilityRegistration : uint8_t
@@ -199,6 +214,7 @@ MountRenewObservabilityRegistration beginMountRenewObservabilityCall() noexcept
         return MountRenewObservabilityRegistration::Suppressed;
     }
 
+    mount_renew_observability.failures[mount_renew_observability.depth] = nullptr;
     mount_renew_observability.contexts[mount_renew_observability.depth++] = MountRenewObservabilityContext{
         .deferred = configured.deferred,
         .server_root_id = configured.server_root_id,
@@ -215,7 +231,14 @@ void abandonMountRenewObservabilityCall() noexcept
         return;
     }
     if (mount_renew_observability.depth != 0)
-        --mount_renew_observability.depth;
+        mount_renew_observability.failures[--mount_renew_observability.depth] = nullptr;
+}
+
+/// Pops the top context with its failure, for delivery once nothing on the stack refers to them.
+std::pair<MountRenewObservabilityContext, std::exception_ptr> popMountRenewObservability() noexcept
+{
+    const size_t top = --mount_renew_observability.depth;
+    return {mount_renew_observability.contexts[top], std::exchange(mount_renew_observability.failures[top], nullptr)};
 }
 
 class MountRenewObservabilityCallGuard
@@ -285,13 +308,41 @@ uint64_t remainingConfirmedBudget(const MountRenewObservabilityContext & context
         : 0;
 }
 
+/// The `status` and `reason_code` of a renewal that ended without the lease.
+std::pair<CasEventStatus, CasReasonCode> terminalVerdict(const MountRenewObservabilityContext & context)
+{
+    switch (context.terminal_classification)
+    {
+        case MountRenewTerminalClassification::DeterministicFailure:
+            return {CasEventStatus::Failed, CasReasonCode::ErrorPermanent};
+        case MountRenewTerminalClassification::Conflict:
+            /// No sub-case when the occupant's body could not be decoded: the error says why.
+            if (context.conflict_reason == CasReasonCode::None)
+                return {CasEventStatus::Failed, CasReasonCode::None};
+            return {CasEventStatus::Conflict, context.conflict_reason};
+        case MountRenewTerminalClassification::Vanished:
+            return {CasEventStatus::Conflict, CasReasonCode::ObjectAbsent};
+        case MountRenewTerminalClassification::Cancelled:
+            return {CasEventStatus::Failed, CasReasonCode::ServerStopping};
+        case MountRenewTerminalClassification::FenceOrLifecycleLost:
+            return {CasEventStatus::Failed, CasReasonCode::FenceLost};
+        case MountRenewTerminalClassification::ExternalLeaseDeadline:
+            return {CasEventStatus::Failed, CasReasonCode::LeaseDeadlineExceeded};
+        case MountRenewTerminalClassification::RequestDeadline:
+            return {CasEventStatus::Failed, CasReasonCode::RequestDeadlineExceeded};
+        case MountRenewTerminalClassification::Unresolved:
+            return {CasEventStatus::Failed, CasReasonCode::OutcomeUnresolved};
+        case MountRenewTerminalClassification::Unclassified:
+            break;
+    }
+    return {CasEventStatus::Failed, CasReasonCode::None};
+}
+
 void emitMountRenewEvent(
     const MountRenewObservabilityContext & context,
+    const std::exception_ptr & failure,
     const String & write_attempt_id,
-    std::string_view outcome,
-    uint32_t attempts_sent,
     uint64_t now_boot_ms,
-    std::string_view classification,
     uint64_t remount_attempt_no) noexcept
 {
     if (!context.event_sink || !*context.event_sink || !context.server_root_id)
@@ -299,23 +350,36 @@ void emitMountRenewEvent(
     try
     {
         CasEvent event;
-        event.type = CasEventType::WatermarkRenew;
-        event.outcome = String{outcome};
-        event.reason = outcome == "recovered"
-            ? "CAS mount renewal committed after a retry or a settling read"
-            : "CAS mount renewal ended without retained authority and fenced the mount";
-        event.detail = {
-            {"server_root_id", *context.server_root_id},
-            {"writer_epoch", std::to_string(context.writer_epoch)},
-            {"seq", std::to_string(context.seq)},
-            {"write_attempt_id", write_attempt_id},
-            {"attempts_sent", std::to_string(attempts_sent)},
-            {"elapsed_ms", std::to_string(elapsedSince(context.observability_start_boot_ms, now_boot_ms))},
-            {"remaining_confirmed_budget_ms", std::to_string(remainingConfirmedBudget(context, now_boot_ms))},
-            {"classification", String{classification}},
-        };
-        if (remount_attempt_no != 0)
-            event.detail["remount_attempt_no"] = std::to_string(remount_attempt_no);
+        if (context.outcome == MountRenewOutcome::Committed)
+        {
+            classifyEvent(event, CasLogEventType::MountLeaseRenew, CasEventStatus::Ok,
+                context.resolved_by_read ? CasReasonCode::OutcomeReadBack : CasReasonCode::AttemptRetried);
+        }
+        else
+        {
+            const auto [status, reason_code] = terminalVerdict(context);
+            classifyEvent(event, CasLogEventType::MountLeaseRenew, status, reason_code);
+            if (context.terminal_classification == MountRenewTerminalClassification::Conflict)
+                event.old_writer_epoch = context.holder_writer_epoch;
+        }
+        event.writer_epoch = context.writer_epoch;
+        event.lease_renewal_number = context.seq;
+        event.lease_write_id = write_attempt_id;
+        event.attempts = context.attempts_sent;
+        event.duration_microseconds = elapsedSince(context.observability_start_boot_ms, now_boot_ms) * 1000;
+        event.remount_number = remount_attempt_no;
+        if (failure)
+        {
+            try
+            {
+                std::rethrow_exception(failure);
+            }
+            catch (...)
+            {
+                event.error_code = getCurrentExceptionCode();
+                event.error = getCurrentExceptionMessage(/*with_stacktrace*/ false);
+            }
+        }
         (*context.event_sink)(std::move(event));
     }
     catch (...)
@@ -342,7 +406,7 @@ constexpr std::string_view terminalClassificationName(MountRenewTerminalClassifi
 }
 
 void deliverMountRenewObservability(
-    const MountRenewObservabilityContext & context, uint64_t remount_attempt_no) noexcept
+    const MountRenewObservabilityContext & context, const std::exception_ptr & failure, uint64_t remount_attempt_no) noexcept
 {
     if (!context.active || !context.completed || !context.server_root_id)
         return;
@@ -376,14 +440,7 @@ void deliverMountRenewObservability(
             const std::string_view classification = context.resolved_by_read
                 ? "committed_by_read"
                 : "committed_after_retry";
-            emitMountRenewEvent(
-                context,
-                write_attempt_id,
-                "recovered",
-                context.attempts_sent,
-                now_boot_ms,
-                classification,
-                remount_attempt_no);
+            emitMountRenewEvent(context, failure, write_attempt_id, now_boot_ms, remount_attempt_no);
             try
             {
                 LOG_INFO(
@@ -404,14 +461,7 @@ void deliverMountRenewObservability(
         else if (context.outcome == MountRenewOutcome::Terminal)
         {
             const std::string_view classification = terminalClassificationName(context.terminal_classification);
-            emitMountRenewEvent(
-                context,
-                write_attempt_id,
-                "failed",
-                context.attempts_sent,
-                now_boot_ms,
-                classification,
-                remount_attempt_no);
+            emitMountRenewEvent(context, failure, write_attempt_id, now_boot_ms, remount_attempt_no);
             try
             {
                 LOG_WARNING(
@@ -488,14 +538,14 @@ void reportMountRenewCompletion(const MountRenewResult & result) noexcept
     context->outcome = result.outcome;
     context->attempts_sent = std::max(context->attempts_sent, result.attempts_sent);
     context->resolved_by_read = result.resolved_by_read;
+    mount_renew_observability.failures[mount_renew_observability.depth - 1] = result.failure;
     if (context->deferred)
         return;
 
     /// Pop before invoking any callback. A reentrant sink gets a distinct stack slot and cannot alter
     /// the completed outer snapshot.
-    const MountRenewObservabilityContext completed = *context;
-    --mount_renew_observability.depth;
-    deliverMountRenewObservability(completed, /*remount_attempt_no=*/0);
+    const auto [completed, failure] = popMountRenewObservability();
+    deliverMountRenewObservability(completed, failure, /*remount_attempt_no=*/0);
 }
 
 void deliverDeferredMountRenewObservability(uint64_t remount_attempt_no) noexcept
@@ -503,9 +553,8 @@ void deliverDeferredMountRenewObservability(uint64_t remount_attempt_no) noexcep
     MountRenewObservabilityContext * context = currentMountRenewObservability();
     if (!context || !context->deferred)
         return;
-    const MountRenewObservabilityContext completed = *context;
-    --mount_renew_observability.depth;
-    deliverMountRenewObservability(completed, remount_attempt_no);
+    const auto [completed, failure] = popMountRenewObservability();
+    deliverMountRenewObservability(completed, failure, remount_attempt_no);
 }
 
 ServerRootLeftover serverRootLeftover(
@@ -558,23 +607,16 @@ String accessProbeKey(const Layout & l, const String & srid, UInt128 server_uuid
         hex.substr(0, 8), hex.substr(8, 4), hex.substr(12, 4), hex.substr(16, 4), hex.substr(20));
 }
 
-/// One `MountClaim` event per rejoin write, so the audit trail shows who took the slot and the owner. Delivery
-/// failures are contained: they cannot change the rejoin decision.
-void emitRejoinEvent(const CasEventSink & sink, const String & srid, std::string_view branch, std::string_view reason,
-                     const OwnerObject & retired, UInt128 our_uuid, uint64_t new_life) noexcept
+/// One `MountClaim` row per rejoin write, naming the rejoined server root. Delivery failures are contained: they cannot change the rejoin decision.
+void emitRejoinEvent(const CasEventSink & sink, const String & srid, CasReasonCode reason_code) noexcept
 {
     try
     {
         if (!sink)
             return;
         CasEvent e;
-        e.type = CasEventType::MountClaim;
-        e.object_kind = CasEventObjectKind::None;
-        e.outcome = String{branch};
-        e.reason = String{reason};
-        e.detail = {{"server_root_id", srid}, {"branch", String{branch}},
-                    {"retired_uuid", u128ToHex(retired.server_uuid)}, {"retired_life", std::to_string(retired.owner_life)},
-                    {"server_uuid", u128ToHex(our_uuid)}, {"owner_life", std::to_string(new_life)}};
+        classifyEvent(e, CasLogEventType::MountClaim, CasEventStatus::Ok, reason_code);
+        e.server_root_id = srid;
         sink(std::move(e));
     }
     catch (...)   // NOLINT(bugprone-empty-catch)
@@ -639,14 +681,14 @@ std::optional<uint64_t> rejoinRetiredOwner(
         case ServerRootLeftover::CatalogRows:
             throw Exception(ErrorCodes::ABORTED,
                 "CAS server-root '{}' is retired but data of its previous life remains: catalog rows of the old life are not "
-                "yet removed by GC: {}. Run SYSTEM CAS GC RUN '<disk>' on the GC leader (is_leader = 1 in system.cas_mounts; "
+                "yet removed by GC: {}. Run SYSTEM CAS GC RUN '<disk>' on the GC leader (is_leader = 1 in system.cas_gc; "
                 "it can take several rounds) and restart this server. A row that stays `removing` for many rounds is held "
                 "by GC: the leader counts it in CASGCStuckRemovals and logs a stuck-removal warning naming the reason",
                 srid, leftoverCatalogRows(catalog, srid));
         case ServerRootLeftover::Manifests:
             throw Exception(ErrorCodes::ABORTED,
                 "CAS server-root '{}' is retired but data of its previous life remains: manifests under cas/manifests/{}/ are "
-                "not yet removed by GC. Run SYSTEM CAS GC RUN '<disk>' on the GC leader (is_leader = 1 in system.cas_mounts; "
+                "not yet removed by GC. Run SYSTEM CAS GC RUN '<disk>' on the GC leader (is_leader = 1 in system.cas_gc; "
                 "it can take several rounds) and restart this server", srid, srid);
         case ServerRootLeftover::RootsObjects:
             throw Exception(ErrorCodes::ABORTED,
@@ -672,8 +714,7 @@ std::optional<uint64_t> rejoinRetiredOwner(
                 op.replace(l.mountKey(srid), encodeMountLease(ours), mount->etag, Retry::standard()),
                 fmt::format("CAS server-root '{}' rejoin mount write", srid)))
             return std::nullopt;
-        emitRejoinEvent(sink, srid, "rejoin_mount_rewrite", "a rejoin under a new server uuid rewrote the retired terminal body",
-                        owner, our_uuid, owner.owner_life + 1);
+        emitRejoinEvent(sink, srid, CasReasonCode::MemberRejoined);
     }
 
     const uint64_t life = owner.owner_life + 1;
@@ -684,7 +725,7 @@ std::optional<uint64_t> rejoinRetiredOwner(
                 owner_etag, Retry::standard()),
             fmt::format("CAS server-root '{}' rejoin owner write", srid)))
         return std::nullopt;
-    emitRejoinEvent(sink, srid, "rejoin_owner", "a server start took over the retired owner at its next life", owner, our_uuid, life);
+    emitRejoinEvent(sink, srid, CasReasonCode::OwnerRetired);
     LOG_WARNING(getLogger("CasMountLease"),
         "CAS server-root '{}': rejoined as an empty member under server_uuid {} at owner life {} (retired life {} of {})",
         srid, u128ToHex(our_uuid), life, owner.owner_life, u128ToHex(owner.server_uuid));
@@ -704,8 +745,8 @@ String remountOwnerRefusal(CasOperation & op, const Layout & l, const String & s
     if (owner->retired_at_ms)
         return fmt::format(
             "CAS server-root '{}' was decommissioned while this process was fenced (owner retired at {} ms, owner "
-            "life {}); this process stops for good and a restart refuses this server_root_id, see the CAS "
-            "troubleshooting docs: a decommissioned member refuses to start",
+            "life {}); this process stops for good. A restart rejoins this server_root_id only when the decommission "
+            "finished and left no data of the old life; otherwise the start is refused",
             srid, *owner->retired_at_ms, owner->owner_life);
     if (owner->owner_life != recorded_life)
         return fmt::format(
@@ -767,8 +808,8 @@ uint64_t claimOwnerOrThrow(
             "the same <cas_server_root_id>. Recover by restoring the old uuid file, or by starting this "
             "server under a new <cas_server_root_id>. To reclaim the old id's data once its owning server is "
             "permanently gone, decommission it — SYSTEM CAS DROP POOL MEMBER '{}' FROM DISK '<disk>' on a "
-            "surviving member (offline: clickhouse-disks cas-drop-member) — once its slot in system.cas_mounts is "
-            "'terminated' or 'fenced'. "
+            "surviving member (offline: clickhouse-disks cas-drop-member) — once its slot in system.cas_pool_members is "
+            "'Terminated' or 'Fenced'. "
             "Deleting the owner object '{}' by hand is a last resort, only after verifying that NO server uses this "
             "root; it is refused while the subtree still holds data.",
             srid, u128ToHex(owner.server_uuid), u128ToHex(our_uuid), srid, key);
@@ -942,37 +983,29 @@ String describeMountHolder(const MountLease & m)
         u128ToHex(m.server_uuid), m.hostname, m.pid, m.writer_epoch, m.seq, m.expires_at_ms);
 }
 
-/// The mount-slot "foreign writer" audit instrument: every mount-slot WRITE
-/// (`MountClaim`/`MountRelease`) and every OBSERVED foreign/conflicting body (`MountConflict`)
-/// becomes one `system.cas_log` row. `observed` is the CURRENT decoded body at the
-/// point of decision — for a conflict it carries the identity that made us refuse (holder_uuid/
-/// hostname/pid/epoch/seq/expires); null when no body was observed (e.g. a bare CAS race).
-/// No-op when `sink` is unset, so a disabled log does no per-call work. This is a diagnostic-only,
-/// non-interfering boundary: allocation while constructing the event and every sink failure are
-/// contained so they cannot replace the protocol decision made at the call site. Branch and reason
-/// are views specifically so literal arguments cannot allocate before entering this boundary.
-void emitMountEvent(const CasEventSink & sink, CasEventType type, const String & srid,
-                    std::string_view branch, const MountLease * observed, std::string_view reason) noexcept
+/// One `system.cas_log` row for a mount-slot write or a refused claim. `holder` is the body that decided a
+/// reclaim or a refusal; a refusal without an exception names it in `error`. No-op without a sink, and
+/// failures are contained: the row cannot replace the protocol decision made at the call site.
+void emitMountEvent(const CasEventSink & sink, CasLogEventType type, CasEventStatus status, CasReasonCode reason_code,
+                    uint64_t writer_epoch, const MountLease * holder = nullptr, const Exception * error = nullptr) noexcept
 {
     try
     {
         if (!sink)
             return;
         CasEvent e;
-        e.type = type;
-        e.object_kind = CasEventObjectKind::None;
-        e.outcome = String{branch};
-        e.reason = String{reason};
-        e.detail["server_root_id"] = srid;
-        e.detail["branch"] = String{branch};
-        if (observed)
+        classifyEvent(e, type, status, reason_code);
+        e.writer_epoch = writer_epoch;
+        if (holder)
+            e.old_writer_epoch = holder->writer_epoch;
+        if (error)
         {
-            e.detail["holder_uuid"] = u128ToHex(observed->server_uuid);
-            e.detail["holder_hostname"] = observed->hostname;
-            e.detail["holder_pid"] = std::to_string(observed->pid);
-            e.detail["holder_epoch"] = std::to_string(observed->writer_epoch);
-            e.detail["holder_seq"] = std::to_string(observed->seq);
-            e.detail["holder_expires_at_ms"] = std::to_string(observed->expires_at_ms);
+            e.error_code = error->code();
+            e.error = error->message();
+        }
+        else if (holder && status != CasEventStatus::Ok)
+        {
+            e.error = describeMountHolder(*holder);
         }
         sink(std::move(e));
     }
@@ -1026,7 +1059,7 @@ MountClaimResult claimMount(
             /// Raced with a concurrent writer between the read and the create. Treat as a live double
             /// start — fail closed; never overwrite a slot that appeared under us.
             return racedDoubleStart(*raced);
-        emitMountEvent(sink, CasEventType::MountClaim, srid, "mint", nullptr, "fresh mount slot minted");
+        emitMountEvent(sink, CasLogEventType::MountClaim, CasEventStatus::Ok, CasReasonCode::SlotAbsent, our_epoch);
         return {.kind = MountClaimResult::Claimed, .body = body, .etag = std::nullopt};
     }
 
@@ -1043,8 +1076,8 @@ MountClaimResult claimMount(
             && foreign_reclaim_owner && !ownerRefusal(readOwnerObject(op, l, srid), srid, *foreign_reclaim_owner);
         if (!reclaimable)
         {
-            emitMountEvent(sink, CasEventType::MountConflict, srid, "foreign_owner", &existing,
-                "mount slot is held by a foreign server_uuid — refusing to take over across identities");
+            emitMountEvent(sink, CasLogEventType::MountClaim, CasEventStatus::Conflict, CasReasonCode::HolderForeign,
+                our_epoch, &existing);
             return {.kind = MountClaimResult::ForeignOwner, .body = existing, .etag = std::nullopt};
         }
     }
@@ -1054,13 +1087,14 @@ MountClaimResult claimMount(
     /// never be sealed out.
     if (existing.writer_epoch > our_epoch)
     {
-        emitMountEvent(sink, CasEventType::MountConflict, srid, "newer_epoch", &existing,
-            "same server_uuid, newer writer_epoch in the mount slot — refusing to replace it");
-        throw Exception(ErrorCodes::ABORTED,
+        Exception refusal(ErrorCodes::ABORTED,
             "CAS mount slot '{}' holds writer_epoch {} of this server_uuid, newer than the writer_epoch {} "
             "this claim allocated: another start or a decommission of server_root_id '{}' allocated after "
             "this one. Refusing to replace the newer incarnation ({})",
             key, existing.writer_epoch, our_epoch, srid, describeMountHolder(existing));
+        emitMountEvent(sink, CasLogEventType::MountClaim, CasEventStatus::Conflict, CasReasonCode::HolderEpochNewer,
+            our_epoch, &existing, &refusal);
+        throw refusal;
     }
 
     /// Our own `(uuid, epoch)` is in the slot, but this call has written nothing: the engine settles a
@@ -1070,13 +1104,12 @@ MountClaimResult claimMount(
     {
         if (existing.gc_fenced)
         {
-            emitMountEvent(sink, CasEventType::MountConflict, srid, "fenced_by_gc", &existing,
-                "own (uuid, epoch) mount slot is GC-fenced — terminal for this incarnation; "
-                "recover with a fresh writer_epoch");
+            emitMountEvent(sink, CasLogEventType::MountClaim, CasEventStatus::Conflict, CasReasonCode::SlotFenced,
+                our_epoch, &existing);
             return {.kind = MountClaimResult::FencedSelf, .body = existing, .etag = std::nullopt};
         }
-        emitMountEvent(sink, CasEventType::MountConflict, srid, "same_epoch_occupied", &existing,
-            "own (uuid, epoch) is already in the mount slot, written by another process — refusing to write");
+        emitMountEvent(sink, CasLogEventType::MountClaim, CasEventStatus::Conflict, CasReasonCode::HolderEpochSame,
+            our_epoch, &existing);
         return {.kind = MountClaimResult::LiveDoubleStart, .body = existing, .etag = got->etag};
     }
 
@@ -1117,21 +1150,18 @@ MountClaimResult claimMount(
             /// reclaim. Fail closed, and report what the write's resolve read observed rather than
             /// `got->etag`, which that mismatch just proved stale.
             return racedDoubleStart(*raced);
-        emitMountEvent(sink, CasEventType::MountClaim, srid, "reclaim", &existing,
-            existing.server_uuid != our_uuid ? "terminal body of another server_uuid, the owner is ours — reclaimed"
-            : existing.gc_fenced ? "same server_uuid, different writer_epoch, GC-fenced — reclaimed"
-            : clean_marker     ? "same server_uuid, different writer_epoch, clean farewell — reclaimed"
-            : proven_dead      ? "same server_uuid, different writer_epoch, observed dead by "
-                                 "token-stability observation — reclaimed"
-                               : "same server_uuid, different writer_epoch, reclaimed at once under "
-                                 "cas_unsafe_remount_no_delay — the operator accepted that a live "
-                                 "predecessor with this uuid may still be writing");
+        emitMountEvent(sink, CasLogEventType::MountClaim, CasEventStatus::Ok,
+            existing.server_uuid != our_uuid ? CasReasonCode::HolderRetired
+            : existing.gc_fenced             ? CasReasonCode::HolderFenced
+            : clean_marker                   ? CasReasonCode::HolderShutDown
+            : proven_dead                    ? CasReasonCode::HolderObservedDead
+                                             : CasReasonCode::DelayDisabled,
+            our_epoch, &existing);
         return {.kind = MountClaimResult::Claimed, .body = body, .prior = prior, .etag = std::nullopt};
     }
 
-    emitMountEvent(sink, CasEventType::MountConflict, srid, "live_double_start", &existing,
-        "same server_uuid, different writer_epoch, not fenced/clean/proven-dead — no wall-clock trust; "
-        "the caller must run the token-stability observation wait before reclaiming");
+    emitMountEvent(sink, CasLogEventType::MountClaim, CasEventStatus::Deferred, CasReasonCode::HolderMaybeAlive,
+        our_epoch, &existing);
     /// No write was attempted on this path -- `got->etag` is exactly the CURRENT body's
     /// etag (what we just read is what's still there), so it is safe to hand back for the
     /// caller's observation loop to compare across polls without a redundant re-read.
@@ -1158,8 +1188,7 @@ void fenceOwnClaim(CasOperation & op, const Layout & l, const String & srid, UIn
         },
         Retry::standard());
     if (std::holds_alternative<Committed>(fenced))
-        emitMountEvent(sink, CasEventType::MountRelease, srid, "self_fenced", nullptr,
-            "the owner recheck refused this claim; the slot is fenced so a successor need not wait");
+        emitMountEvent(sink, CasLogEventType::MountRelease, CasEventStatus::Ok, CasReasonCode::None, our_epoch);
     else if (!std::holds_alternative<Declined>(fenced))
         LOG_WARNING(getLogger("CasMountLease"),
             "CAS server-root '{}': the refused claim's mount body could not be fenced; its lease expires on its own", srid);
@@ -1204,7 +1233,7 @@ String mountDoubleStartMessage(const String & srid, const std::optional<MountLea
         " - If the other server is a stale/zombie process, stop it; this server will then reclaim the mount on restart.\n"
         " - LIVENESS: this wait judges the holder alive by its write token holding stable on THIS server's\n"
         "   own clock for the full observation threshold; the stamped expires_at_ms above never enters that\n"
-        "   judgment on its own -- it is a writer-stamped diagnostic (also shown in system.cas_mounts), not\n"
+        "   judgment on its own -- it is a writer-stamped diagnostic (also shown in system.cas_pool_members as lease_expiration_time), not\n"
         "   an authorization. The threshold uses the longer of this server's cas_mount_lease_ttl_ms and the\n"
         "   lease the holder's body declares (expires_at_ms - started_at_ms).\n"
         " - If the local ClickHouse uuid file was regenerated, restore the old uuid file, or remove the stale\n"
@@ -1344,7 +1373,8 @@ void warnOnceIfHolderLeaseDiffers(
 HeartbeatFloor computeHeartbeatFloor(CasOperation & op, const Layout & l, uint64_t now_ms,
                                      const std::function<uint64_t()> & mono_ms_fn,
                                      uint64_t observer_lease_ms, uint64_t cadence_ms, MountObservationMap & obs,
-                                     std::set<String> & lease_mismatch_warned)
+                                     std::set<String> & lease_mismatch_warned,
+                                     const std::function<void(const HeartbeatFloor & so_far)> & throw_if_stopped)
 {
     HeartbeatFloor floor;
     /// Taken before any read: it can confirm that a token held, never date a sighting.
@@ -1441,7 +1471,11 @@ HeartbeatFloor computeHeartbeatFloor(CasOperation & op, const Layout & l, uint64
         if (!std::holds_alternative<Declined>(fenced_out))
             orThrow(std::move(fenced_out), fmt::format("CAS mount fence-out of '{}'", key));
         return true;
-    }, Retry::standard());
+    }, Retry::standard(), CasOperation::kCasListPageKeys, {}, [&]
+    {
+        if (throw_if_stopped)
+            throw_if_stopped(floor);
+    });
 
     /// A slot deleted by a 26.6.4 decommission or by hand is never listed again; without this its srid would
     /// stay in both maps forever on a long-lived leader.
@@ -1524,21 +1558,21 @@ std::vector<MountInfo> listMounts(CasOperation & op, const Layout & layout, uint
         }
         catch (...)
         {
-            info.state = "corrupt";
+            info.state = MountSlotState::Corrupt;
             out.push_back(std::move(info));
             return true;
         }
         if (info.lease.gc_fenced)
-            info.state = "fenced";
+            info.state = MountSlotState::Fenced;
         else if (info.lease.isCleanRelease())
-            info.state = "terminated";
+            info.state = MountSlotState::Terminated;
         else if (now_ms <= info.lease.expires_at_ms + skew_margin_ms)
-            info.state = "live";
+            info.state = MountSlotState::Live;
         else
-            info.state = "expired";
+            info.state = MountSlotState::Expired;
         /// A decommission keeps the slot; the owner says whether the member behind a terminal row is retired, and
         /// whether that retirement is verified: a rerun is for an unverified one only.
-        if (info.state == "terminated" || info.state == "fenced")
+        if (info.state == MountSlotState::Terminated || info.state == MountSlotState::Fenced)
         {
             if (const auto owner_got = op.read(layout.ownerKey(info.srid), Retry::standard()))
             {
@@ -1547,13 +1581,13 @@ std::vector<MountInfo> listMounts(CasOperation & op, const Layout & layout, uint
                     const OwnerObject owner = decodeOwner(owner_got->bytes);
                     if (owner.retired_at_ms)
                     {
-                        info.state = "retired";
+                        info.state = MountSlotState::Retired;
                         info.retirement_verified = owner.retirement_verified;
                     }
                 }
                 catch (...)
                 {
-                    info.state = "corrupt";
+                    info.state = MountSlotState::Corrupt;
                 }
             }
         }
@@ -1600,8 +1634,11 @@ bool isCreatorFenceTerminal(CasOperation & op, const Layout & layout, const Stri
 }
 
 CreatorSlotStatus probeCreatorSlot(CasOperation & op, const Layout & layout, const String & server_root_id,
-                                   uint64_t writer_epoch, const Retry & policy)
+                                   uint64_t writer_epoch, const Retry & policy,
+                                   std::optional<uint64_t> * observed_slot_epoch)
 {
+    if (observed_slot_epoch)
+        observed_slot_epoch->reset();
     const auto got = op.read(layout.mountKey(server_root_id), policy);
     if (!got)
         return CreatorSlotStatus::Absent;   /// absence proves nothing about liveness -- see the header doc
@@ -1615,6 +1652,8 @@ CreatorSlotStatus probeCreatorSlot(CasOperation & op, const Layout & layout, con
     {
         return CreatorSlotStatus::Undecodable;   /// fail closed, never wave through
     }
+    if (observed_slot_epoch)
+        *observed_slot_epoch = lease.writer_epoch;
 
     /// EXHAUSTIVE switch, not a positive allowlist -- mirrors `CasPool.cpp`'s own exhaustive switch over
     /// `MountPriorState` (`claimMount`, in this file, only PRODUCES that classification; the switch
@@ -1756,41 +1795,39 @@ Etag MountLeaseRenewer::claim(CasOperation & op, const String & body)
                 "CAS mount-lease: key '{}' appeared between the read and the create", key);
         const std::optional<Etag> etag
             = orThrow(std::move(minted), fmt::format("CAS mount-lease mint of key '{}'", key));
-        emitMountEvent(
-            event_sink, CasEventType::MountClaim, srid, "mint", nullptr,
-            "mount slot absent -- renewer minted it directly");
+        emitMountEvent(event_sink, CasLogEventType::MountClaim, CasEventStatus::Ok, CasReasonCode::SlotAbsent, writer_epoch);
         return *etag;
     }
 
     const MountLease observed = decodeMountLease(got->bytes);
     if (observed.server_uuid != server_uuid)
     {
-        emitMountEvent(
-            event_sink, CasEventType::MountConflict, srid, "adopt", &observed,
-            "mount slot is held by a foreign server -- failing closed");
-        throw Exception(
+        Exception refusal(
             ErrorCodes::ABORTED,
             "CAS mount-lease: key '{}' is held by a foreign server ({}) -- failing closed",
             key, describeMountHolder(observed));
+        emitMountEvent(event_sink, CasLogEventType::MountClaim, CasEventStatus::Conflict, CasReasonCode::HolderForeign,
+            writer_epoch, &observed, &refusal);
+        throw refusal;
     }
     if (observed.writer_epoch != writer_epoch)
     {
-        emitMountEvent(
-            event_sink, CasEventType::MountConflict, srid, "adopt", &observed,
-            "mount slot is held by a different writer_epoch -- failing closed");
-        throw Exception(
+        Exception refusal(
             ErrorCodes::ABORTED,
             "CAS mount-lease: key '{}' is held by a different writer_epoch {} rather than ours {} -- failing closed",
             key, observed.writer_epoch, writer_epoch);
+        emitMountEvent(event_sink, CasLogEventType::MountClaim, CasEventStatus::Conflict, CasReasonCode::HolderEpochDiffers,
+            writer_epoch, &observed, &refusal);
+        throw refusal;
     }
     if (observed.gc_fenced)
     {
-        emitMountEvent(
-            event_sink, CasEventType::MountConflict, srid, "fenced_by_gc", &observed,
-            "own mount slot was fenced by GC before renewer adoption");
-        throw MountFencedException(fmt::format(
+        MountFencedException refusal(fmt::format(
             "CAS mount-lease: key '{}' was fenced by GC before renewer adoption ({})",
             key, describeMountHolder(observed)));
+        emitMountEvent(event_sink, CasLogEventType::MountClaim, CasEventStatus::Conflict, CasReasonCode::SlotFenced,
+            writer_epoch, &observed, &refusal);
+        throw refusal;
     }
 
     WriteResult adopted = op.replace(key, body, got->etag, Retry::standard());
@@ -1817,9 +1854,7 @@ Etag MountLeaseRenewer::claim(CasOperation & op, const String & body)
     const std::optional<Etag> etag
         = orThrow(std::move(adopted), fmt::format("CAS mount-lease adoption of key '{}'", key));
 
-    emitMountEvent(
-        event_sink, CasEventType::MountClaim, srid, "adopt", &observed,
-        "adopted our own already-live mount slot");
+    emitMountEvent(event_sink, CasLogEventType::MountClaim, CasEventStatus::Ok, CasReasonCode::SlotOwnedBySelf, writer_epoch);
     return *etag;
 }
 
@@ -1858,18 +1893,14 @@ uint64_t MountLeaseRenewer::start(Liveness liveness)
         const MountLease current = decodeMountLease(occupant->bytes);
         if (current.server_uuid == server_uuid && current.gc_fenced)
         {
-            emitMountEvent(
-                event_sink, CasEventType::MountConflict, srid, "fenced_by_gc", &current,
-                "own mount slot was fenced by GC after lease expiry");
+            markMountRenewConflict(CasReasonCode::SlotFenced, current.writer_epoch);
             throw MountFencedException(fmt::format(
                 "CAS mount-lease: key '{}' was fenced by GC after lease expiry ({})",
                 key, describeMountHolder(current)));
         }
         if (current.server_uuid == server_uuid && current.writer_epoch == writer_epoch)
         {
-            emitMountEvent(
-                event_sink, CasEventType::MountConflict, srid, "same_epoch_state_uncertain", &current,
-                "own mount slot advanced past our incarnation -- state uncertain");
+            markMountRenewConflict(CasReasonCode::SlotStateUncertain, current.writer_epoch);
             throw Exception(
                 ErrorCodes::ABORTED,
                 "CAS mount-lease: key '{}' advanced under our own (uuid, epoch); state uncertain ({} vs our seq={})",
@@ -1877,23 +1908,14 @@ uint64_t MountLeaseRenewer::start(Liveness liveness)
         }
         if (current.server_uuid == server_uuid)
         {
-            emitMountEvent(
-                event_sink, CasEventType::MountConflict, srid, "superseded", &current,
-                "mount slot is held by a newer writer epoch");
+            markMountRenewConflict(CasReasonCode::HolderEpochNewer, current.writer_epoch);
             throw Exception(
                 ErrorCodes::ABORTED,
                 "CAS mount-lease: key '{}' was superseded by a newer incarnation ({})",
                 key, describeMountHolder(current));
         }
 
-        /// This decoded authoritative observation is the exact point at which this incarnation learns
-        /// that a foreign successor owns the slot. Terminal teardown intentionally performs no release
-        /// I/O, so account the skipped farewell here, once, before the renewer enters its terminal state.
-        /// The renewal may be parked under `remount_mutex`; keep the increment trace-free.
-        ProfileEvents::incrementNoTrace(ProfileEvents::CASMountReleaseSkippedForeignOccupant);
-        emitMountEvent(
-            event_sink, CasEventType::MountConflict, srid, "foreign_writer", &current,
-            "mount slot is held by a foreign server -- failing closed");
+        markMountRenewConflict(CasReasonCode::HolderForeign, current.writer_epoch);
         throw Exception(
             ErrorCodes::ABORTED,
             "CAS mount-lease: key '{}' is held by a foreign server ({}) -- failing closed",
@@ -1903,9 +1925,6 @@ uint64_t MountLeaseRenewer::start(Liveness liveness)
     if (std::holds_alternative<ProvenAbsent>(seen))
     {
         markMountRenewTermination(MountRenewTerminalClassification::Vanished);
-        emitMountEvent(
-            event_sink, CasEventType::MountConflict, srid, "vanished", nullptr,
-            "mount slot vanished while renewing -- failing closed");
         throw Exception(
             ErrorCodes::FILE_DOESNT_EXIST,
             "CAS mount-lease: key '{}' vanished while renewing -- failing closed", key);
@@ -2245,9 +2264,7 @@ void MountLeaseRenewer::terminate(CasOperation & op)
         seq += 1;
         last_etag = std::move(committed->etag);
         last_body = body;
-        emitMountEvent(
-            event_sink, CasEventType::MountRelease, srid, "farewell", nullptr,
-            "graceful release -- lease stamped already-expired and watermark retired");
+        emitMountEvent(event_sink, CasLogEventType::MountRelease, CasEventStatus::Ok, CasReasonCode::ServerStopping, writer_epoch);
         return;
     }
 
