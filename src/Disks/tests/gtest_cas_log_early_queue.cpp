@@ -874,9 +874,7 @@ TEST(CASLogEarlyQueueExitTest, EventAfterTheLogIsGoneIsDropped)
 
         EventEmitter{*pool}.emit([](CasEvent & event)
         {
-            event.type = CasEventType::MountClaim;
-            event.outcome = "mint";
-            event.reason = "test event";
+            classifyEvent(event, CasLogEventType::MountClaim, CasEventStatus::Ok);
         });
 
         checks.expect(DB::ContentAddressedLog::logQueue().queue() == nullptr, "the producer recreated no queue");

@@ -479,10 +479,9 @@ TEST(CASGCRebuild, DamagedGenerationZeroStatePerformsNoCatalogDrainMutation)
     const RebuildReport report = gc.rebuildBaseline(/*force*/ false);
     ASSERT_TRUE(report.performed) << report.refusal;
     EXPECT_EQ(backend->putOverwriteCount(layout.refCatalogKey()), 0u);
-    /// The same bounds as a healthy rebuild: one enumeration of the namespace streams, and the catalog read for the
-    /// drain and the post-LIST cut only.
+    /// A rebuild that finds no seal lists the namespace streams once and reads the catalog once.
     EXPECT_EQ(backend->listCount(layout.namespaceStreamRootPrefix()), 1u);
-    EXPECT_EQ(backend->getCount(layout.refCatalogKey()), 2u);
+    EXPECT_EQ(backend->getCount(layout.refCatalogKey()), 1u);
     const CasRefCatalog::Snapshot catalog = CasRefCatalog::read(op, layout);
     ASSERT_EQ(catalog.catalog.entries.size(), 1u);
     EXPECT_EQ(catalog.catalog.entries[0].state, NsState::Removing);
