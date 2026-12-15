@@ -35,7 +35,6 @@ namespace ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
     extern const int CORRUPTED_DATA;
-    extern const int LIMIT_EXCEEDED;
     extern const int LOGICAL_ERROR;
     extern const int TIMEOUT_EXCEEDED;
     extern const int UNKNOWN_FORMAT_VERSION;
@@ -1637,8 +1636,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                 catch (const Exception & e)
                 {
                     rethrowIfNotAboutTheNamespace(e);
-                    if (e.code() != ErrorCodes::CORRUPTED_DATA && e.code() != ErrorCodes::UNKNOWN_FORMAT_VERSION
-                        && e.code() != ErrorCodes::LIMIT_EXCEEDED)
+                    if (e.code() != ErrorCodes::CORRUPTED_DATA && e.code() != ErrorCodes::UNKNOWN_FORMAT_VERSION)
                         throw;
                     countIntentUnread(report, "the stale-edge check was abandoned: the manifest body " + mkey + " does not decode: "
                         + e.message());
