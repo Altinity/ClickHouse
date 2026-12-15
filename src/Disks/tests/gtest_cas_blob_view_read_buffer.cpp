@@ -579,6 +579,10 @@ OverLimitProbe allocateOverTheGlobalLimit()
 /// The sink runs inside the report, so an allocation made by the sink sees the limit the report would.
 TEST(CASBlobViewReadBuffer, MemoryLimitDoesNotReachTheReportPath)
 {
+    /// An earlier test of the binary may have left a `ThreadStatus` on this thread, and the constructor asserts there is none.
+    ThreadStatus * const saved_thread = current_thread;
+    current_thread = nullptr;
+    SCOPE_EXIT({ current_thread = saved_thread; });
     ThreadStatus thread_status;
     std::optional<OverLimitProbe> probe;
     Fixture f(CasEventSink([&](CasEvent) { probe = allocateOverTheGlobalLimit(); }));
