@@ -200,11 +200,22 @@ def _remount_attempts(node):
     return int(node.query("SELECT count() FROM system.cas_log WHERE event_type = 'MountRemount'").strip())
 
 
+def _window_disk_mount(node):
+    """Writer epoch and renewal state of the disk of `POLICY`. A `MountRemount` row is written when an attempt
+    ends, so a remount still in flight shows only here, as `RemountCall`."""
+    epoch, state = node.query(
+        "SELECT writer_epoch, lease_renewal_state FROM system.cas_disks WHERE disk_name IN "
+        "(SELECT arrayJoin(disks) FROM system.storage_policies WHERE policy_name = '{}') FORMAT TSV".format(POLICY)
+    ).strip().split("\t")
+    return epoch, state
+
+
 def test_slow_catalog_read_then_drop(node):
     # GC is off for this disk. A remount also reads the catalog, so the test checks that none started.
     _create(node, "slow_catalog")
     node.query("INSERT INTO slow_catalog VALUES (1, 'x')")
     remounts_before = _remount_attempts(node)
+    mount_before = _window_disk_mount(node)
     retries_before = node.count_in_log("Will retry later").strip()
     _arm(
         modes=["trickle"], methods=["GET"], path_substring=CATALOG, remaining_faults=1,
@@ -223,6 +234,8 @@ def test_slow_catalog_read_then_drop(node):
                          or node.count_in_log("Will retry later").strip() != retries_before) and settled(), timeout=60)
     trace = sorted(_stats()["trace"], key=lambda r: r["t_mono_ms"])
     assert _remount_attempts(node) == remounts_before
+    mount_after = _window_disk_mount(node)
+    assert mount_after[0] == mount_before[0] and mount_after[1] != "RemountCall", (mount_before, mount_after)
 
     slowed = trace[0]
     assert slowed["fault"] == "trickle" and slowed["method"] == "GET" and slowed["status"] == 200, trace
