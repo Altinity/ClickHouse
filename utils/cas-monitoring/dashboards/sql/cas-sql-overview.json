@@ -113,7 +113,7 @@
      "type": "vertamedia-clickhouse-datasource",
      "uid": "${ds}"
     },
-    "query": "SELECT DISTINCT hostName() FROM clusterAllReplicas('$cluster', system.one) ORDER BY 1",
+    "query": "SELECT DISTINCT FQDN() FROM clusterAllReplicas('$cluster', system.one) ORDER BY 1",
     "refresh": 2,
     "sort": 1,
     "includeAll": true,
@@ -454,7 +454,7 @@
   {
    "type": "stat",
    "title": "GC stopped",
-   "description": "Servers where GC is stopped by `SYSTEM CAS GC STOP` or whose GC scheduler exited (`CASGCIsStopped` is 1). Start it again with `SYSTEM CAS GC START`. Red above 0.",
+   "description": "Servers where GC is stopped by `SYSTEM CAS GC STOP` or whose GC scheduler exited (`CASGCIsStopped` is 1). Find out why it stopped before you start it again with `SYSTEM CAS GC START <disk>`: a stop can hold an integrity incident. See bad state B in docs/en/antalya/cas/operations/health.md#gc-not-running. Red above 0.",
    "targets": [
     {
      "refId": "A",
@@ -762,7 +762,7 @@
   {
    "type": "stat",
    "title": "Servers with CAS",
-   "description": "Number of servers that have a CAS disk. Compare with the expected server count. A server that cannot answer drops out of clusterAllReplicas.",
+   "description": "Number of servers that have a CAS disk. Compare with the expected server count. An unreachable server fails the query, unless the datasource user sets `skip_unavailable_shards = 1`; then the server drops out.",
    "targets": [
     {
      "refId": "A",
@@ -1062,7 +1062,7 @@
   {
    "type": "stat",
    "title": "Fsck status",
-   "description": "Result of the newest fsck scan: `Ok` when no hard finding is nonzero and the scan is complete, else `Failed`. Failed with no findings means an incomplete scan, not lost data. No data means no scan ran.",
+   "description": "Result of the newest fsck scan: `Ok` when no hard finding is nonzero and the scan is complete, else `Failed`. Failed with `Fsck partial` clear and no findings above means a hard finding that has no metric: read the `SYSTEM CAS FSCK` result. No data means no scan ran.",
    "targets": [
     {
      "refId": "A",
@@ -1238,7 +1238,7 @@
   {
    "type": "stat",
    "title": "Last GC failed",
-   "description": "Servers whose last GC round failed. Failures in a row are in sql-checks.md, check 6.",
+   "description": "Servers whose last GC round failed. Round outcomes per server over the last hour: check 4 in docs/en/antalya/cas/operations/health.md#check-gc-rounds.",
    "targets": [
     {
      "refId": "A",
@@ -1317,12 +1317,12 @@
   {
    "type": "stat",
    "title": "GC back to back",
-   "description": "GC rounds that ran back to back in the range. Leader rounds whose length is at least 90 percent of the gap between two round starts. A growing count means GC does not keep up with its period. Needs at least two rounds in the range.",
+   "description": "Leader rounds in the range after which the next round started at once: the round took at least 90 percent of the time to the next round start. A growing count means GC does not keep up with its period. Needs at least two rounds in the range.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT countIf(duration_s / nullIf(gap_s, 0) >= 0.9 AND gap_s < 86400) AS back_to_back FROM (\nSELECT hostname, disk_name, status, trigger, event_time, duration_microseconds / 1e6 AS duration_s,\n       toUnixTimestamp64Micro(event_time_microseconds) - duration_microseconds AS start_us,\n       (start_us - lagInFrame(start_us, 1) OVER (PARTITION BY hostname, disk_name ORDER BY start_us ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)) / 1e6 AS gap_s\nFROM clusterAllReplicas('$cluster', system.cas_gc_log)\nWHERE event_type = 'RoundFinish' AND status != 'NotLeader' AND disk_name IN ($disk) AND hostname IN ($host)\n  AND $timeFilter)",
-     "rawQuery": "SELECT countIf(duration_s / nullIf(gap_s, 0) >= 0.9 AND gap_s < 86400) AS back_to_back FROM (\nSELECT hostname, disk_name, status, trigger, event_time, duration_microseconds / 1e6 AS duration_s,\n       toUnixTimestamp64Micro(event_time_microseconds) - duration_microseconds AS start_us,\n       (start_us - lagInFrame(start_us, 1) OVER (PARTITION BY hostname, disk_name ORDER BY start_us ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)) / 1e6 AS gap_s\nFROM clusterAllReplicas('$cluster', system.cas_gc_log)\nWHERE event_type = 'RoundFinish' AND status != 'NotLeader' AND disk_name IN ($disk) AND hostname IN ($host)\n  AND $timeFilter)",
+     "query": "SELECT countIf(prev_duration_s / nullIf(gap_s, 0) >= 0.9 AND gap_s < 86400) AS back_to_back FROM (\nSELECT hostname, disk_name, status, trigger, event_time, duration_microseconds / 1e6 AS duration_s,\n       toUnixTimestamp64Micro(event_time_microseconds) - duration_microseconds AS start_us,\n       (start_us - lagInFrame(start_us, 1) OVER (PARTITION BY hostname, disk_name ORDER BY start_us ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)) / 1e6 AS gap_s,\n       lagInFrame(duration_microseconds, 1) OVER (PARTITION BY hostname, disk_name ORDER BY start_us ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) / 1e6 AS prev_duration_s\nFROM clusterAllReplicas('$cluster', system.cas_gc_log)\nWHERE event_type = 'RoundFinish' AND status != 'NotLeader' AND disk_name IN ($disk) AND hostname IN ($host)\n  AND $timeFilter)",
+     "rawQuery": "SELECT countIf(prev_duration_s / nullIf(gap_s, 0) >= 0.9 AND gap_s < 86400) AS back_to_back FROM (\nSELECT hostname, disk_name, status, trigger, event_time, duration_microseconds / 1e6 AS duration_s,\n       toUnixTimestamp64Micro(event_time_microseconds) - duration_microseconds AS start_us,\n       (start_us - lagInFrame(start_us, 1) OVER (PARTITION BY hostname, disk_name ORDER BY start_us ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)) / 1e6 AS gap_s,\n       lagInFrame(duration_microseconds, 1) OVER (PARTITION BY hostname, disk_name ORDER BY start_us ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) / 1e6 AS prev_duration_s\nFROM clusterAllReplicas('$cluster', system.cas_gc_log)\nWHERE event_type = 'RoundFinish' AND status != 'NotLeader' AND disk_name IN ($disk) AND hostname IN ($host)\n  AND $timeFilter)",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -1783,13 +1783,13 @@
   },
   {
    "type": "stat",
-   "title": "Failed commits",
-   "description": "Parts that were not committed in the range. INSERT parts that failed to commit on CAS tables, from system.part_log (NewPart rows with an error). One failed INSERT can show several parts.",
+   "title": "Failed part commits",
+   "description": "`NewPart` rows of `system.part_log` with an error other than deduplication (error 389), on the selected disks, in the range. A non-replicated `INSERT` that fails to commit leaves no row, so 0 does not rule out a failed commit: check `system.query_log` for exceptions. With a cache disk over the CAS disk, rows name the cache disk and are not counted.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT countIf(error != 0) AS failed_parts FROM clusterAllReplicas('$cluster', system.part_log) WHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host) AND event_type = 'NewPart'",
-     "rawQuery": "SELECT countIf(error != 0) AS failed_parts FROM clusterAllReplicas('$cluster', system.part_log) WHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host) AND event_type = 'NewPart'",
+     "query": "SELECT countIf(error NOT IN (0, 389)) AS failed_parts FROM clusterAllReplicas('$cluster', system.part_log) WHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host) AND event_type = 'NewPart'",
+     "rawQuery": "SELECT countIf(error NOT IN (0, 389)) AS failed_parts FROM clusterAllReplicas('$cluster', system.part_log) WHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host) AND event_type = 'NewPart'",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -2219,13 +2219,13 @@
   },
   {
    "type": "table",
-   "title": "Pool members that are not live",
-   "description": "Runs on the server the datasource points to. cas_pool_members LISTs and GETs the pool on every query: do not refresh faster than 1 min and do not wrap it in clusterAllReplicas. Empty means every slot is Live. Expired/Terminated/Fenced never-retired slots can hold GC back. Empty when healthy: every member is live. Reads the object store, so it fails during an outage. One unreachable pool fails the panel for every selected disk: select one disk to read the others.",
+   "title": "Pool members that can hold GC back",
+   "description": "Runs on the server the datasource points to. cas_pool_members LISTs and GETs the pool on every query: do not refresh faster than 1 min and do not wrap it in clusterAllReplicas. Slots in state `Expired` or `Corrupt`: they can hold GC back. `Terminated`, `Fenced` and `Retired` slots are terminal and are not listed. Empty when healthy. Reads the object store, so it fails during an outage. One unreachable pool fails the panel for every selected disk: select one disk to read the others.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT disk_name, server_root_id, state, hostname, writer_epoch, lease_expiration_time,\n       is_fenced, is_retirement_verified\nFROM system.cas_pool_members\nWHERE disk_name IN ($disk) AND state != 'Live'\nORDER BY disk_name, server_root_id",
-     "rawQuery": "SELECT disk_name, server_root_id, state, hostname, writer_epoch, lease_expiration_time,\n       is_fenced, is_retirement_verified\nFROM system.cas_pool_members\nWHERE disk_name IN ($disk) AND state != 'Live'\nORDER BY disk_name, server_root_id",
+     "query": "SELECT disk_name, server_root_id, state, hostname, writer_epoch, lease_expiration_time,\n       is_fenced, is_retirement_verified\nFROM system.cas_pool_members\nWHERE disk_name IN ($disk) AND state IN ('Expired', 'Corrupt')\nORDER BY disk_name, server_root_id",
+     "rawQuery": "SELECT disk_name, server_root_id, state, hostname, writer_epoch, lease_expiration_time,\n       is_fenced, is_retirement_verified\nFROM system.cas_pool_members\nWHERE disk_name IN ($disk) AND state IN ('Expired', 'Corrupt')\nORDER BY disk_name, server_root_id",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -2720,13 +2720,13 @@
   },
   {
    "type": "timeseries",
-   "title": "Parts committed and failed per interval",
-   "description": "NewPart rows of system.part_log on CAS disks: committed and failed. Failed parts also show up as INSERT errors for the client.",
+   "title": "Parts committed, deduplicated and failed per interval",
+   "description": "`NewPart` rows of `system.part_log` per interval on the selected disks: committed, deduplicated (error 389) and failed. A non-replicated `INSERT` that fails to commit leaves no row. With a cache disk over the CAS disk, rows name the cache disk and are not shown.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT $timeSeries AS t, countIf(error = 0) AS committed, countIf(error != 0) AS failed\nFROM clusterAllReplicas('$cluster', system.part_log)\nWHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host) AND event_type = 'NewPart'\nGROUP BY t ORDER BY t",
-     "rawQuery": "SELECT $timeSeries AS t, countIf(error = 0) AS committed, countIf(error != 0) AS failed\nFROM clusterAllReplicas('$cluster', system.part_log)\nWHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host) AND event_type = 'NewPart'\nGROUP BY t ORDER BY t",
+     "query": "SELECT $timeSeries AS t, countIf(error = 0) AS committed, countIf(error = 389) AS deduplicated, countIf(error NOT IN (0, 389)) AS failed\nFROM clusterAllReplicas('$cluster', system.part_log)\nWHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host) AND event_type = 'NewPart'\nGROUP BY t ORDER BY t",
+     "rawQuery": "SELECT $timeSeries AS t, countIf(error = 0) AS committed, countIf(error = 389) AS deduplicated, countIf(error NOT IN (0, 389)) AS failed\nFROM clusterAllReplicas('$cluster', system.part_log)\nWHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host) AND event_type = 'NewPart'\nGROUP BY t ORDER BY t",
      "format": "time_series",
      "intervalFactor": 1,
      "interval": "",

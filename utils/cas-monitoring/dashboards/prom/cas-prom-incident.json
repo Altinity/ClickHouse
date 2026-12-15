@@ -474,7 +474,7 @@
   {
    "type": "timeseries",
    "title": "Ref-write queue wait per mutation (mean, ms)",
-   "description": "Mean time a ref write waits in the queue, as a stand-in for part-write latency. Means only: no percentiles from counters.",
+   "description": "A: mean time from enqueue to batch completion per committed ref mutation, in ms. B: the hot-key lane wait divided by the same mutation count, in ms; not a mean per waiter. Means only: no percentiles from counters.",
    "targets": [
     {
      "refId": "A",
@@ -491,7 +491,7 @@
     {
      "refId": "B",
      "expr": "sum by (hostname) (rate(chi_clickhouse_event_CASHotKeyQueueWaitMicroseconds{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / sum by (hostname) (rate(chi_clickhouse_event_CASRefBatchedMutations{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / 1e3",
-     "legendFormat": "hot-key {{hostname}}",
+     "legendFormat": "hot-key wait per mutation {{hostname}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -1220,7 +1220,7 @@
   {
    "type": "timeseries",
    "title": "Failed or throttled share of S3 requests, read and write (5 min)",
-   "description": "The 5-minute failed-or-throttled share, split by direction, line at 5 %. A slow store (timeouts) shows on reads only; throttling and refused connections show on both. Points with fewer than 100 requests in the window are not drawn. The alert also needs at least 10 failed or throttled requests in the last minute. The alert also needs at least 10 failed or throttled requests in the last minute.",
+   "description": "The 5-minute failed-or-throttled share, split by direction, line at 5 %. Timeouts and refused connections count as errors on reads and writes; HTTP 429 and 503 count as throttling. Points with fewer than 100 requests in the window are not drawn. The alert also needs at least 10 failed or throttled requests in the last minute.",
    "targets": [
     {
      "refId": "A",
