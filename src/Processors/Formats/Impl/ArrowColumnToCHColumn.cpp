@@ -2163,19 +2163,11 @@ static ColumnWithTypeAndName readColumnFromArrowColumn(
         checkValidityBitmap(*arrow_column->chunk(chunk_i), column_name);
 
     bool read_as_nullable_column = (arrow_column->null_count() || is_nullable_column || (type_hint && (type_hint->isNullable() || type_hint->isLowCardinalityNullable()))) && !geo_metadata && settings.allow_inferring_nullable_columns;
-    /// A struct is wrapped into `Nullable` only when `Nullable(Tuple)` is allowed by
-    /// `allow_experimental_nullable_tuple_type` or explicitly requested by the type hint (e.g. an existing
-    /// table with such a column). Otherwise the struct is read as a plain `Tuple`, as it worked before
-    /// `Nullable(Tuple)` was supported. A `Nullable(Tuple)` is not flattened by `Nested::flatten`, so a subcolumn
-    /// of a struct (e.g. `c1.id`) would not be found in it and would be read as `NULL`.
-    bool allow_nullable_struct = settings.format_settings.schema_inference_allow_nullable_tuple_type
-        || (type_hint && isNullableOrLowCardinalityNullable(type_hint));
     if (read_as_nullable_column &&
         arrow_column->type()->id() != arrow::Type::LIST &&
         arrow_column->type()->id() != arrow::Type::LARGE_LIST &&
         arrow_column->type()->id() != arrow::Type::FIXED_SIZE_LIST &&
         arrow_column->type()->id() != arrow::Type::MAP &&
-        (arrow_column->type()->id() != arrow::Type::STRUCT || allow_nullable_struct) &&
         arrow_column->type()->id() != arrow::Type::DICTIONARY)
     {
         DataTypePtr nested_type_hint;
@@ -2513,6 +2505,10 @@ Chunk ArrowColumnToCHColumn::arrowColumnsToCHChunk(
                             parquet_columns_to_clickhouse,
                             clickhouse_columns_to_parquet)
                     };
+
+                    /// A struct is read as `Nullable(Tuple)` when its field or the requested subcolumn is nullable. `Nested::flatten`
+                    /// does not expand `Nullable(Tuple)`, so its subcolumns would not be found and would be read as `NULL`.
+                    cols[0] = Nested::unwrapNullableTuple(cols[0]);
 
                     BlockPtr block_ptr = std::make_shared<Block>(cols);
                     auto column_extractor = std::make_shared<NestedColumnExtractHelper>(*block_ptr, case_insensitive_matching);
