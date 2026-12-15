@@ -135,6 +135,13 @@ uint64_t counter(ProfileEvents::Event event)
 
 using Requests = std::vector<std::pair<JournalVerb, String>>;
 
+std::shared_ptr<DB::Cas::tests::SharedEventLog> captureEvents(const PoolPtr & pool)
+{
+    auto events = std::make_shared<DB::Cas::tests::SharedEventLog>();
+    pool->setEventSink([events](CasEvent e) { events->push(std::move(e)); });
+    return events;
+}
+
 BlobUploadResult upload(const PartWriteTxn & build, const BlobRef & ref, BlobSource source)
 {
     const uint64_t size = source.size;
@@ -415,13 +422,6 @@ TEST(CASBlobIntentWriter, AdoptionReadsReachTheStoreAfterAPrimedAbsence)
 
 namespace
 {
-
-std::shared_ptr<DB::Cas::tests::SharedEventLog> captureEvents(const PoolPtr & pool)
-{
-    auto events = std::make_shared<DB::Cas::tests::SharedEventLog>();
-    pool->setEventSink([events](CasEvent e) { events->push(std::move(e)); });
-    return events;
-}
 
 void expectBlobWrite(
     const DB::Cas::tests::SharedEventLog & events, const PoolPtr & pool, const PartWriteTxn & build, const String & payload,
