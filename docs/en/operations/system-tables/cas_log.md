@@ -75,6 +75,7 @@ guarantee: rows kept by a log that never starts, and rows lost to a full queue o
     - `BlobWrite`, `BlobReuse`, `BlobIntentObserve`: publications (`PUT`, multipart upload or server-side copy) the part write sent for the blob so far. `NULL` when it sent none. A `BlobReuse` with `attempts = 1` means an earlier publication of this write failed and the next `HEAD` found the body: that publication landed, or another writer's did. `HEAD` requests are not counted here; see `BlobProbe`.
     - `BlobProbe`: `HEAD` requests sent. At least `2` on an `Ok` row.
     - `NamespaceFoldHold`: hold attempts. `1` on the first round of a hold, and two more than the carried retry count while the hold stays at one position.
+    - `PrecommitAdd`, `RefPublish`, `RefRepoint`, `RefMove`, `RefDrop`, `PrecommitRemove`: write attempts of the ref-log append that carried the change. Rows with the same `ref_log_id` share the value; do not sum it over rows. `NULL` on `PrecommitRemove` with `reason` `ObjectAbsent` or `WriterSuperseded`.
     - `MountRelease`: write attempts of the slot write.
     - `MountLeaseRenew`: write attempts of the renewal.
     - `MountClaim`, `MountFence`: `NULL`; not counted.

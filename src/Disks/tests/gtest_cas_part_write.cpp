@@ -4060,6 +4060,116 @@ TEST(CASPartWriteTxn, ManifestWriteRowCarriesAttempts)
     }
 }
 
+namespace
+{
+
+/// Loses the response of the next `fault_count` ref-log creates before they land, so the engine sends them again.
+class RefLogCreateTimeoutBackend final : public InMemoryBackend
+{
+public:
+    using InMemoryBackend::write;
+
+    int fault_count = 0;
+
+    std::expected<String, RawConflict> write(const String & key, const String & bytes,
+                                             const std::optional<String> & expected_value,
+                                             TransportAccess & access) override
+    {
+        if (fault_count > 0 && !expected_value && key.find("/_log/") != String::npos)
+        {
+            --fault_count;
+            throw Poco::TimeoutException("RefLogCreateTimeoutBackend: simulated ambiguous result (response lost)");
+        }
+        return InMemoryBackend::write(key, bytes, expected_value, access);
+    }
+};
+
+std::optional<UInt64> onlyAttempts(const DB::Cas::tests::SharedEventLog & events, CasLogEventType type)
+{
+    const auto rows = events.typed(type);
+    EXPECT_EQ(rows.size(), 1u) << static_cast<int>(type);
+    return rows.empty() ? std::nullopt : rows[0].attempts;
+}
+
+}
+
+TEST(CASPartWriteTxn, RefLogRowsCarryAppendAttempts)
+{
+    for (const int faults : {0, 1})
+    {
+        SCOPED_TRACE(faults);
+        const std::optional<UInt64> expected = 1 + faults;
+        auto b = std::make_shared<RefLogCreateTimeoutBackend>();
+        auto s = openPool(b);
+        useVirtualMountRequestClock(s);
+        const RootNamespace ns{"srv1/events-attempts"};
+
+        auto first = startWiredBuild(s, ns, "all_1_1_0");
+        const ManifestId m1 = first->stageManifest({inlineManifestEntry("f", "1")});
+        {
+            auto events = captureEvents(s);
+            b->fault_count = faults;
+            first->precommitAdd(ns, "all_1_1_0", m1);
+            s->setEventSink(nullptr);
+            EXPECT_EQ(onlyAttempts(*events, CasLogEventType::PrecommitAdd), expected);
+        }
+        {
+            auto events = captureEvents(s);
+            b->fault_count = faults;
+            first->promote(ns, "all_1_1_0", first->buildId(), m1);
+            s->setEventSink(nullptr);
+            EXPECT_EQ(onlyAttempts(*events, CasLogEventType::RefPublish), expected);
+            EXPECT_TRUE(events->typed(CasLogEventType::RefRepoint).empty());
+        }
+
+        auto second = startWiredBuild(s, ns, "all_1_1_0");
+        const ManifestId m2 = second->stageManifest({inlineManifestEntry("f", "2")});
+        second->precommitAdd(ns, "all_1_1_0", m2);
+        {
+            auto events = captureEvents(s);
+            b->fault_count = faults;
+            second->promote(ns, "all_1_1_0", second->buildId(), m2, PublishPolicy::replaceIfCurrent(m1.ref));
+            s->setEventSink(nullptr);
+            EXPECT_EQ(onlyAttempts(*events, CasLogEventType::RefPublish), expected);
+            EXPECT_EQ(onlyAttempts(*events, CasLogEventType::RefRepoint), expected) << "one append, one count";
+        }
+
+        auto third = startWiredBuild(s, ns, "all_2_2_0");
+        third->precommitAdd(ns, "all_2_2_0", third->stageManifest({inlineManifestEntry("f", "3")}));
+        {
+            auto events = captureEvents(s);
+            b->fault_count = faults;
+            third->abandon();
+            s->setEventSink(nullptr);
+            EXPECT_EQ(onlyAttempts(*events, CasLogEventType::PrecommitRemove), expected);
+        }
+    }
+}
+
+/// A precommit that appended nothing leaves nothing to remove: that row reports no request.
+TEST(CASPartWriteTxn, SkippedPrecommitRemoveRowHasNoAttempts)
+{
+    auto b = std::make_shared<InMemoryBackend>();
+    auto s = openPool(b);
+    const RootNamespace ns{"srv1/events-attempts-skip"};
+    auto build = startWiredBuild(s, ns, "all_1_1_0");
+    const ManifestId id = build->stageManifest({inlineManifestEntry("f", "x")});
+    build->precommitAdd(ns, "all_1_1_0", id);
+    build->promote(ns, "all_1_1_0", build->buildId(), id);
+
+    auto redrive = startWiredBuild(s, ns, "all_1_1_0");
+    redrive->precommitAdd(ns, "all_1_1_0", id);
+    auto events = captureEvents(s);
+    redrive->abandon();
+    s->setEventSink(nullptr);
+
+    const auto removals = events->typed(CasLogEventType::PrecommitRemove);
+    ASSERT_EQ(removals.size(), 1u);
+    EXPECT_EQ(removals[0].status, CasEventStatus::Skipped);
+    EXPECT_EQ(removals[0].reason, CasReasonCode::ObjectAbsent);
+    EXPECT_FALSE(removals[0].attempts.has_value());
+}
+
 TEST(CASPartWriteEvents, PublishWritesTypedBuildManifestPrecommitAndPublishRows)
 {
     auto b = std::make_shared<InMemoryBackend>();

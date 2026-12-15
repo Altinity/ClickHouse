@@ -670,6 +670,7 @@ bool CachedPartFolderAccess::moveRefExact(const PartRefKey & src, const PartRefK
     /// No completion check after a retry-later failure: the ledger's own resolve-before-reissue read already
     /// proves a landed write that is readable, and an unreadable one wedges the lane until a later append
     /// settles it — nothing this call could read would say more than the ledger did.
+    uint32_t append_attempts = 0;
     const RefTxnId txn_id = store->appendRefOps(src.ns, MutationScope::refs(src.ref, dst.ref),
         [&](const RefTableState & state) -> std::vector<RefOp>
         {
@@ -707,13 +708,15 @@ bool CachedPartFolderAccess::moveRefExact(const PartRefKey & src, const PartRefK
             /// aging and temporary-directory cleanup see the rename time.
             return {op, makeSetPublishedAtOp(dst.ref, expected, Cas::nowMs())};
         },
-        RootMutationOrigin::Writer, RootMutationKind::Move);
+        RootMutationOrigin::Writer, RootMutationKind::Move, /*skip_stale_precommit_sweep=*/false, &append_attempts);
     if (!moved)
         return false;
     emitAuditBestEffort("moveRefExact: audit event failed after the move landed", [&]
     {
         Cas::CasEvent ev;
         Cas::classifyEvent(ev, Cas::CasLogEventType::RefMove, Cas::CasEventStatus::Ok);
+        if (append_attempts)
+            ev.attempts = append_attempts;
         ev.namespace_ = src.ns.string();
         ev.ref_name = dst.ref;
         ev.old_ref_name = src.ref;
@@ -857,6 +860,7 @@ Removal CachedPartFolderAccess::dropRefExact(const PartRefKey & key, const Cas::
     Removal outcome = Removal::Gone;
     /// Erased on every exit: an append that throws after landing must not leave a stale view.
     SCOPE_EXIT_MEMORY_SAFE(eraseView(key));
+    uint32_t append_attempts = 0;
     const RefTxnId txn_id = store->appendRefOps(key.ns, MutationScope::ref(key.ref),
         [&](const RefTableState & state) -> std::vector<RefOp>
         {
@@ -877,12 +881,14 @@ Removal CachedPartFolderAccess::dropRefExact(const PartRefKey & key, const Cas::
             op.old_binding = RefOwnerBinding{RefOwnerKind::Committed, key.ref, expected};
             return {op};
         },
-        RootMutationOrigin::Writer, RootMutationKind::Drop);
+        RootMutationOrigin::Writer, RootMutationKind::Drop, /*skip_stale_precommit_sweep=*/false, &append_attempts);
     if (outcome == Removal::Removed)
         emitAuditBestEffort("dropRefExact: audit event failed after the drop landed", [&]
         {
             Cas::CasEvent ev;
             Cas::classifyEvent(ev, Cas::CasLogEventType::RefDrop, Cas::CasEventStatus::Ok);
+            if (append_attempts)
+                ev.attempts = append_attempts;
             ev.namespace_ = key.ns.string();
             ev.ref_name = key.ref;
             ev.manifest_id = Cas::manifestRefDebugString(expected);

@@ -2774,6 +2774,7 @@ TEST(CASPartFolderAccess, MoveAndDropWriteTypedRowsWithTheirLogRecords)
     EXPECT_EQ(moves[0].ref_name, "dst");
     EXPECT_EQ(moves[0].old_ref_name, "src");
     EXPECT_EQ(moves[0].manifest_id, Cas::manifestRefDebugString(m));
+    EXPECT_EQ(moves[0].attempts, std::optional<UInt64>(1));
     const auto move_log_id = Cas::parseRefTxnId(moves[0].ref_log_id);
     ASSERT_TRUE(move_log_id.has_value()) << moves[0].ref_log_id;
 
@@ -2784,6 +2785,7 @@ TEST(CASPartFolderAccess, MoveAndDropWriteTypedRowsWithTheirLogRecords)
     EXPECT_EQ(drops[0].namespace_, ns.string());
     EXPECT_EQ(drops[0].ref_name, "dst");
     EXPECT_EQ(drops[0].manifest_id, Cas::manifestRefDebugString(m));
+    EXPECT_EQ(drops[0].attempts, std::optional<UInt64>(1));
     const auto drop_log_id = Cas::parseRefTxnId(drops[0].ref_log_id);
     ASSERT_TRUE(drop_log_id.has_value()) << drops[0].ref_log_id;
     EXPECT_GT(*drop_log_id, *move_log_id);

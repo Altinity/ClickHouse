@@ -790,10 +790,13 @@ public:
     /// `dropNamespace`'s later `build_ops` would see it already gone and undercount
     /// `DropNamespaceStats::precommits`. No other caller passes `true` -- the sweep's behavior for
     /// ordinary writers is unchanged.
+    ///
+    /// `write_attempts`: when set, receives the write attempts of the append that carried the change,
+    /// shared by every caller of that append; 0 when this call appended nothing.
     RefTxnId appendRefOps(const RootNamespace & ns, MutationScope scope,
                          std::function<std::vector<RefOp>(const RefTableState &)> build_ops,
                          RootMutationOrigin origin, RootMutationKind kind,
-                         bool skip_stale_precommit_sweep = false);
+                         bool skip_stale_precommit_sweep = false, uint32_t * write_attempts = nullptr);
 
     /// the synchronous core of one publish attempt -- copies
     /// the live `RefTableState` ONCE under `state_mutex` (candidate `X` = the state's `greatest_applied`

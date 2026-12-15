@@ -912,6 +912,7 @@ void PartWriteTxn::precommitAdd(const RootNamespace & target_ns, const String & 
     /// Unlike `appended`, set whether or not a sink is attached: `abandon` depends on it.
     const auto already_committed = std::make_shared<bool>(false);
     RefTxnId txn_id;
+    uint32_t append_attempts = 0;
     try
     {
         txn_id = store->appendRefOps(target_ns, MutationScope::ref(final_ref_name),
@@ -973,7 +974,7 @@ void PartWriteTxn::precommitAdd(const RootNamespace & target_ns, const String & 
                     *appended = true;
                 return ops;
             },
-            RootMutationOrigin::Writer, RootMutationKind::Precommit);
+            RootMutationOrigin::Writer, RootMutationKind::Precommit, /*skip_stale_precommit_sweep=*/false, &append_attempts);
     }
     catch (const RefAdmissionRefusedException &)
     {
@@ -995,6 +996,8 @@ void PartWriteTxn::precommitAdd(const RootNamespace & target_ns, const String & 
     EventEmitter{*store}.emitContained([&](CasEvent & e)
     {
         classifyEvent(e, CasLogEventType::PrecommitAdd, CasEventStatus::Ok);
+        if (append_attempts)
+            e.attempts = append_attempts;
         e.namespace_ = target_ns.string();
         e.ref_name = final_ref_name;
         e.manifest_id = manifestRefDebugString(id.ref);
@@ -1047,6 +1050,7 @@ bool PartWriteTxn::promote(const RootNamespace & target_ns, const String & final
     /// may not.
     commit_state = CommitState::Uncertain;
     destination_occupied = false;
+    uint32_t append_attempts = 0;
     const RefTxnId txn_id = store->appendRefOps(target_ns, MutationScope::ref(final_ref_name),
         /// Capture the closure's INPUTS by value (ref name, manifest id, promote build id, repoint flag,
         /// staged leaves) rather than `[&]`, as defense-in-depth against a closure outliving this stack.
@@ -1215,7 +1219,7 @@ bool PartWriteTxn::promote(const RootNamespace & target_ns, const String & final
             appended = true;
             return ops;
         },
-        RootMutationOrigin::Writer, RootMutationKind::Promote);
+        RootMutationOrigin::Writer, RootMutationKind::Promote, /*skip_stale_precommit_sweep=*/false, &append_attempts);
 
     commit_state = CommitState::Durable;
     /// The owed terminal operation is discharged. `Settled`, not `NotAttempted`: the manifest body now
@@ -1246,6 +1250,8 @@ bool PartWriteTxn::promote(const RootNamespace & target_ns, const String & final
         EventEmitter{*store}.emit([&](CasEvent & e)
         {
             classifyEvent(e, CasLogEventType::RefPublish, CasEventStatus::Ok);
+            if (append_attempts)
+                e.attempts = append_attempts;
             e.namespace_ = target_ns.string();
             e.ref_name = final_ref_name;
             e.manifest_id = manifestRefDebugString(id.ref);
@@ -1266,6 +1272,8 @@ bool PartWriteTxn::promote(const RootNamespace & target_ns, const String & final
             EventEmitter{*store}.emit([&](CasEvent & e)
             {
                 classifyEvent(e, CasLogEventType::RefRepoint, CasEventStatus::Ok);
+                if (append_attempts)
+                    e.attempts = append_attempts;
                 e.namespace_ = target_ns.string();
                 e.ref_name = final_ref_name;
                 e.manifest_id = manifestRefDebugString(id.ref);
@@ -1358,6 +1366,7 @@ void PartWriteTxn::abandon()
         /// is rejected before any request, so it must not make a retry tolerant.
         const auto strict_absent = std::make_shared<bool>(false);
         RefTxnId txn_id;
+        uint32_t append_attempts = 0;
         try
         {
             txn_id = store->appendRefOps(precommit_target_ns, MutationScope::ref(precommit_final_ref),
@@ -1380,7 +1389,7 @@ void PartWriteTxn::abandon()
                         *removed = true;
                     return {op};
                 },
-                RootMutationOrigin::Writer, RootMutationKind::Abandon);
+                RootMutationOrigin::Writer, RootMutationKind::Abandon, /*skip_stale_precommit_sweep=*/false, &append_attempts);
         }
         catch (const RefAdmissionRefusedException &)
         {
@@ -1404,6 +1413,8 @@ void PartWriteTxn::abandon()
                     if (*removed)
                     {
                         classifyEvent(e, CasLogEventType::PrecommitRemove, CasEventStatus::Ok);
+                        if (append_attempts)
+                            e.attempts = append_attempts;
                         e.ref_log_id = renderRefTxnId(txn_id);
                     }
                     else
