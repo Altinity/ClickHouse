@@ -84,7 +84,7 @@ TEST(CASCommandOutput, GcRunColumnsAreGolden)
         "disk_name String",
         "gc_round_attempt_id String",
         "gc_round_number Nullable(UInt64)",
-        "status Enum8('Ok' = 0, 'NotLeader' = 1, 'TooFewChanges' = 2, 'Failed' = 3, 'Cancelled' = 4)",
+        "status Enum8('Ok' = 0, 'NotLeader' = 1, 'TooFewChanges' = 2, 'Failed' = 3, 'Cancelled' = 4, 'Queued' = 5)",
         "duration_microseconds UInt64",
         "blobs_condemned UInt64",
         "blobs_scheduled_for_deletion UInt64",

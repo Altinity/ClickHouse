@@ -609,7 +609,7 @@ One row per disk. There is no offline tool for it. A failed round raises its exc
 | `disk_name` | `String` | Disk the round ran on. |
 | `gc_round_attempt_id` | `String` | Id of the attempt. Joins the row to `gc_round_attempt_id` of the round's rows in `system.cas_gc_log` and `system.cas_log`. |
 | `gc_round_number` | `Nullable(UInt64)` | Round the attempt tried, as in `system.cas_gc_log`; a `TooFewChanges` round does not commit it. `NULL` when `NotLeader`. |
-| `status` | `Enum8` | A `status` value of `system.cas_gc_log`. `Ok`: the round folded. `NotLeader`: another server leads. `TooFewChanges`: the round did not fold. `Failed` and `Cancelled` do not occur: a failed or stopped round raises instead. |
+| `status` | `Enum8` | A `status` value of `system.cas_gc_log`. `Ok`: the round folded. `NotLeader`: another server leads. `TooFewChanges`: the round did not fold. `Failed` and `Cancelled` do not occur: a failed or stopped round raises instead. `Queued` is the answer of `SYSTEM CAS GC REBUILD` and does not occur here. |
 | `duration_microseconds` | `UInt64` | Duration of the round. |
 | `blobs_condemned` | `UInt64` | Blobs condemned by this round. |
 | `blobs_scheduled_for_deletion` | `UInt64` | Condemned blobs whose deletion intent this round confirmed. |

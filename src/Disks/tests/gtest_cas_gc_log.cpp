@@ -1601,7 +1601,7 @@ TEST(CASGCLog, ColumnsAreTheGoldenList)
         "event_type LowCardinality(String)",
         "phase_number UInt8",
         "phase LowCardinality(String)",
-        "status Enum8('Ok' = 0, 'NotLeader' = 1, 'TooFewChanges' = 2, 'Failed' = 3, 'Cancelled' = 4)",
+        "status Enum8('Ok' = 0, 'NotLeader' = 1, 'TooFewChanges' = 2, 'Failed' = 3, 'Cancelled' = 4, 'Queued' = 5)",
         "error_code Int32",
         "error String",
         "duration_microseconds UInt64",

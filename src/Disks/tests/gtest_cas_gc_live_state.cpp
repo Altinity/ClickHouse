@@ -1811,7 +1811,7 @@ TEST(CASGCLiveState, ColumnOrderAndTypes)
     EXPECT_EQ(description.get("phase_number").type->getName(), "UInt8");
     EXPECT_EQ(description.get("phases_in_round").type->getName(), "UInt8");
     EXPECT_EQ(description.get("last_round_status").type->getName(),
-        "Nullable(Enum8('Ok' = 0, 'NotLeader' = 1, 'TooFewChanges' = 2, 'Failed' = 3, 'Cancelled' = 4))");
+        "Nullable(Enum8('Ok' = 0, 'NotLeader' = 1, 'TooFewChanges' = 2, 'Failed' = 3, 'Cancelled' = 4, 'Queued' = 5))");
     EXPECT_EQ(description.get("trigger").type->getName(), "LowCardinality(Nullable(String))");
     EXPECT_EQ(description.get("state").type->getName(),
         "Enum8('Running' = 1, 'Idle' = 2, 'Follower' = 3, 'Stopped' = 4, 'Disabled' = 5)");
