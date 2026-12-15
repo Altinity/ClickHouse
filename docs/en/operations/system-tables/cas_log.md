@@ -95,6 +95,7 @@ guarantee: rows kept by a log that never starts, and rows lost to a full queue o
 | `BuildStart` | A part write began. |
 | `BlobIntentObserve` | A part write found a body marked for deletion and will not reuse it. |
 | `BlobProbe` | A blob `HEAD` before an upload needed retries, or gave up. |
+| `BlobRead` | A read of a blob body that a part manifest names failed because the store does not have the body. |
 | `BlobReuse` | A part write found the body present and uploaded nothing. |
 | `BlobWrite` | A part write uploaded a blob body. |
 | `ManifestWrite` | A part manifest was written. |
@@ -245,6 +246,20 @@ ORDER BY event_time_microseconds
 
 On a healthy store the table has no `BlobProbe` rows. When the upload continues, the next row of the same `(query_id, blob_hash)` is `BlobWrite` (the `HEAD` saw the body absent) or `BlobReuse` / `BlobIntentObserve`. An upload that ends after the `HEAD`, for example on a size mismatch, writes none of them.
 
+## Missing blob bodies {#missing-blob-bodies}
+
+A read of a part file whose blob body the store reports as absent writes one `BlobRead` / `Failed` / `ObjectAbsent` row, and the reader still gets its original exception. `error` holds the store's message with the bucket and key. `query_id` is empty on background threads such as merges and part checks.
+
+- At most 16 rows per minute per disk are written. `CASBlobReadAbsent` counts every failed read; `CASBlobReadAbsentRowsSuppressed` counts the rows not written. One key that is retried can use the whole minute's budget; the counter still counts every read.
+- A body that the filesystem cache still serves is not a failed read.
+- Only S3-compatible stores are covered.
+- Not covered: reads of staged payloads of transactions still in flight, `BACKUP` to S3 by server-side copy, manifest and GC reads (they have their own events), Azure, and a prefetch that failed and that nobody consumed (the server logs it at `Error` level).
+
+```sql
+SELECT event_time, disk_name, namespace, ref_name, files.name, blob_hash, object_key, error_code, query_id
+FROM system.cas_log WHERE event_type = 'BlobRead' AND reason = 'ObjectAbsent' ORDER BY event_time
+```
+
 ## Order and time of the condemn chain {#condemn-chain-order}
 
 The events of one blob's condemn chain keep their order. A chain's events are written together. Above `1` in `cas_gc_io_concurrency`, events of a later blob can precede the chain of an earlier blob whose job has not answered. The `event_time` of a chain is the time the round thread takes the blob's answer, not the time of the request. A job that failed leaves no event. See [`cas_gc_io_concurrency`](/antalya/cas/configuration).
@@ -286,6 +301,7 @@ One sentence for each (`event_type`, `status`, `reason`) the server writes.
 | `BlobIntentObserve` | `Ok` |  | A part write found a body marked for deletion and will not reuse it. |
 | `BlobProbe` | `Failed` | `RequestDeadlineExceeded` | The `HEAD` of a blob failed on every attempt until its request window or lease budget ran out (a lost fence or a stopped query writes no row); the part write fails with the same error. |
 | `BlobProbe` | `Ok` | `AttemptRetried` | The `HEAD` of a blob needed more than one attempt; when the upload continues, the next row of the same blob in this query shows what it found. |
+| `BlobRead` | `Failed` | `ObjectAbsent` | The store answered that the body of a blob named by a part manifest is absent. One row per failed read; the reader's exception is unchanged. |
 | `BlobReuse` | `Ok` | `BlobReferencedByManifest` | A part write reused a blob that a published manifest already references, without a request. |
 | `BlobReuse` | `Ok` |  | A part write found the body present and uploaded nothing. |
 | `BlobSpare` | `Ok` |  | A condemned blob was referenced again and GC left it alone. |

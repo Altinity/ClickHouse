@@ -1,0 +1,89 @@
+#pragma once
+
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/ContentAddressedExchange.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasLayout.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasPartManifestFormat.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Parts/PartFolderAccess.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasEvent.h>
+#include <IO/ReadBufferFromFileView.h>
+#include <Common/Logger.h>
+
+#include <atomic>
+#include <limits>
+#include <memory>
+
+namespace DB::Cas
+{
+
+/// Turns the object store's "no such key" answer to a read of a blob body into a `BlobRead` row of
+/// `system.cas_log` and two counters. Shared by every read buffer of a pool; holds no lock.
+class BlobReadReporter
+{
+public:
+    BlobReadReporter(CasEventSink sink_, Layout layout_, String disk_name_);
+
+    /// Counts `e` and, within the row budget, logs it and writes the row, when it is a store "no such key"
+    /// answer; any other exception is ignored. Call inside the catch handler of `e`: the classifier reads
+    /// the exception being handled. Never throws.
+    void report(const std::exception & e, const PartFolderView & view, const ManifestEntry & entry) noexcept;
+
+    /// True when one more row fits the budget of the window that contains `now_ms` (steady clock, milliseconds).
+    bool admit(Int64 now_ms) noexcept;
+
+private:
+    const CasEventSink sink;
+    const Layout layout;
+    const String disk_name;
+    const LoggerPtr log;
+
+    /// Start of the current budget window; the first call opens one whatever the clock reads.
+    std::atomic<Int64> window_start_ms{std::numeric_limits<Int64>::min() / 2};
+    std::atomic<UInt64> rows_in_window{0};
+};
+
+/// The file-view buffer of a blob body read: a plain `ReadBufferFromFileView` that hands the exception of
+/// every call reaching the chain below it to the reporter and rethrows it unchanged.
+class CasBlobViewReadBuffer final : public ReadBufferFromFileView
+{
+public:
+    /// `entry` points into the manifest owned by `view`.
+    CasBlobViewReadBuffer(
+        std::unique_ptr<ReadBufferFromFileBase> impl,
+        const String & file_name,
+        size_t left_bound,
+        size_t right_bound,
+        std::shared_ptr<const PartFolderView> view_,
+        const ManifestEntry * entry_,
+        std::shared_ptr<BlobReadReporter> reporter_);
+
+    bool nextImpl() override;
+    off_t seek(off_t off, int whence) override;
+    void setReadUntilPosition(size_t position) override;
+    void setReadUntilEnd() override;
+
+private:
+    template <typename F>
+    decltype(auto) guarded(F && f)
+    {
+        try
+        {
+            return f();
+        }
+        catch (const std::exception & e)
+        {
+            reporter->report(e, *view, *entry);
+            throw;
+        }
+    }
+
+    const std::shared_ptr<const PartFolderView> view;
+    const ManifestEntry * const entry;
+    const std::shared_ptr<BlobReadReporter> reporter;
+};
+
+/// The factory `getBlobViewPlan` puts in the plan. Copies `view` and `reporter` into the functor; returns an
+/// empty factory when `reporter` is null.
+IContentAddressedExchange::BlobViewFactory makeBlobViewFactory(
+    std::shared_ptr<const PartFolderView> view, const ManifestEntry * entry, std::shared_ptr<BlobReadReporter> reporter);
+
+}

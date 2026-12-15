@@ -37,7 +37,7 @@ const std::vector<std::string_view> golden_event_types = {
     "ManifestRelease", "BlobCondemn", "BlobDeleteSchedule", "BlobSpare", "BlobDelete", "BlobIntentAdopt",
     "BlobIntentDelete", "BlobHeaderValidate", "ManifestDelete", "NamespaceFoldHold", "PrecommitSkip", "MountFence",
     "GCStateRebuild", "MountClaim", "MountLeaseRenew", "MountRemount", "MountRelease", "ForeignInterferenceDetect",
-    "PoolMemberRemoveStart", "NamespaceRemove", "PoolMemberRemove", "BlobProbe",
+    "PoolMemberRemoveStart", "NamespaceRemove", "PoolMemberRemove", "BlobProbe", "BlobRead",
 };
 
 const std::vector<std::string_view> golden_reasons = {

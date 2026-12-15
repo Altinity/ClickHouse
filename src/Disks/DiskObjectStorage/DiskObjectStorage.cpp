@@ -1012,7 +1012,7 @@ void DiskObjectStorage::prepareRead(
     /// A content-addressed blob-backed file is a payload window inside its blob: bound the
     /// chain to it (and skip the CHCA envelope header in front).
     if (ca_blob_view)
-        pipeline.needFileView(path, ca_blob_view->payload_offset, ca_blob_view->payload_end);
+        pipeline.needFileView(path, ca_blob_view->payload_offset, ca_blob_view->payload_end, std::move(ca_blob_view->make_view));
 }
 
 std::unique_ptr<ReadBufferFromFileBase> DiskObjectStorage::readFileIfExists(

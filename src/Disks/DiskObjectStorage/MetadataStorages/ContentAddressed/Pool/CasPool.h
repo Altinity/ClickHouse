@@ -42,6 +42,8 @@ enum class DetachedDispatchFault
     ThrowBeforeLaunch,
 };
 
+class BlobReadReporter;
+
 /// Configuration supplied when opening a content-addressed pool. The fields remain flat for the
 /// compatibility of existing wiring and tests, while `refLedgerConfig` and `mountConfig` project
 /// the fields owned by those subsystems into typed values passed by value. The projections avoid an
@@ -188,6 +190,8 @@ struct PoolConfig
     bool bounded_background_renewal = false;
     /// Installed on the pool before a writable mount can start its runtime-owned workers.
     CasEventSink event_sink = {};
+    /// Reports store "no such key" answers of blob body reads; built by the metadata storage, shared with the read buffers.
+    std::shared_ptr<BlobReadReporter> blob_read_reporter = {};
 
     /// TEST SEAM: invoked by a detached task's lease at the exact boundary between releasing its pool
     /// reference and decrementing the in-flight count.

@@ -2,6 +2,7 @@
 #include "config.h"
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/ContentAddressedTransaction.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPartWriteTxn.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Parts/CasBlobViewReadBuffer.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasTypes.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasObjectStorageBackend.h>
@@ -870,6 +871,9 @@ ContentAddressedMetadataStorage::PoolView ContentAddressedMetadataStorage::openP
     pool_config.mount_renew_period = mount_renew_period;
     pool_config.unsafe_remount_no_delay = cas_unsafe_remount_no_delay;
     pool_config.event_sink = makeCasEventSink();
+    /// A sink of its own: the pool's sink goes through the pool's event dispatcher, which does not outlive the pool,
+    /// and a read buffer can.
+    pool_config.blob_read_reporter = std::make_shared<Cas::BlobReadReporter>(makeCasEventSink(), Cas::Layout(pool_config.pool_prefix), disk_name);
 
     /// Built here rather than above so it carries the budget the pool was configured with. Only a
     /// WRITABLE Native mount takes the single-attempt profile for its control-plane requests: it owns
@@ -2227,6 +2231,7 @@ std::optional<ContentAddressedMetadataStorage::BlobViewPlan> ContentAddressedMet
         plan.object = StoredObject(physicalKey(location.key), path, location.offset + location.length);
         plan.payload_offset = location.offset;
         plan.payload_end = location.offset + location.length;
+        plan.make_view = Cas::makeBlobViewFactory(manifest_view, entry, snap.pool->poolConfig().blob_read_reporter);
         return plan;
     }
     return std::nullopt;

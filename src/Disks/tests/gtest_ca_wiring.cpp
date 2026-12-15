@@ -10,10 +10,18 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/ContentAddressedTransaction.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPartWriteTxn.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasBackend.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Parts/CasBlobViewReadBuffer.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Tools/CasFsck.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasLayout.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFormat.h>
 #include <Disks/tests/cas_test_helpers.h>
+#include <Common/tests/gtest_global_context.h>
+#include <Core/ServerUUID.h>
+#include <Disks/DiskFactory.h>
+#include <Disks/registerDisks.h>
+#include <Disks/DiskObjectStorage/DiskObjectStorage.h>
+#include <Poco/Util/XMLConfiguration.h>
+#include <sstream>
 #include <IO/ReadHelpers.h>
 #include <IO/ReadPipeline.h>
 #include <Poco/AutoPtr.h>
@@ -597,6 +605,34 @@ TEST(CASWiringRead, BlobViewPlanRidesTheStandardPipeline)
         DB::readStringUntilEOF(last, *buf);
         EXPECT_EQ(last, "A");
     }
+}
+
+/// The plan carries the factory of the reporting view buffer, also when the storage has no context (no sink).
+TEST(CASWiringRead, BlobViewPlanCarriesTheViewFactory)
+{
+    auto object_storage = DB::Cas::tests::makeLocalObjectStorageForTest();
+    auto settings = DB::Cas::tests::makeSettingsForTest(
+        "test", std::filesystem::temp_directory_path() / "ca_wiring_view_factory");
+    auto storage = std::make_shared<DB::ContentAddressedMetadataStorage>(
+        object_storage, "pool", "srv1", "", nullptr, settings);
+    storage->startup();
+    publishWiredPart(*storage, storage->liveNamespace("a11a11a1-1111-4111-8111-111111111111"), "all_1_1_0");
+
+    const std::string path = "a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/data.bin";
+    auto plan = storage->getBlobViewPlan(path);
+    ASSERT_TRUE(plan.has_value());
+    ASSERT_TRUE(static_cast<bool>(plan->make_view));
+    EXPECT_TRUE(plan->object.remote_path.ends_with(storage->store()->layout().blobKey(DB::Cas::tests::idOf("payload-A"))));
+
+    DB::ReadPipeline pipeline;
+    pipeline.setSource(object_storage, {plan->object}, DB::ReadSettings{});
+    pipeline.needGather();
+    pipeline.needFileView(path, plan->payload_offset, plan->payload_end, plan->make_view);
+    auto buf = pipeline.build();
+    EXPECT_NE(dynamic_cast<DB::Cas::CasBlobViewReadBuffer *>(buf.get()), nullptr);
+    String bytes;
+    DB::readStringUntilEOF(bytes, *buf);
+    EXPECT_EQ(bytes, "payload-A");
 }
 
 /// A retained view whose blob the collector has since removed still plans the read (no I/O), and the
@@ -3329,4 +3365,54 @@ TEST(CASWiringMount, OverlongConfiguredLeaseIsDeclaredClamped)
     ASSERT_EQ(mounts.size(), 1u);
     EXPECT_GT(mounts[0].lease.started_at_ms, 0u);
     EXPECT_EQ(mounts[0].lease.expires_at_ms - mounts[0].lease.started_at_ms, 600'000u);
+}
+
+/// A real disk composes the file-view stage with the plan's factory.
+class CASWiringDisk : public ::testing::Test
+{
+public:
+    static void SetUpTestSuite()
+    {
+        DB::ServerUUID::setRandomForUnitTests();
+        DB::clearDiskRegistry();
+        DB::registerDisks(/*global_skip_access_check=*/true);
+    }
+
+    static void TearDownTestSuite() { DB::clearDiskRegistry(); }
+};
+
+TEST_F(CASWiringDisk, DiskObjectStorageUsesTheViewFactory)
+{
+    const auto root = std::filesystem::temp_directory_path() / ("ca_wiring_disk_" + std::to_string(::getpid()));
+    std::filesystem::remove_all(root);
+    std::filesystem::create_directories(root);
+
+    std::ostringstream xml;
+    xml << "<clickhouse><disk><type>object_storage</type><object_storage_type>local</object_storage_type>"
+        << "<metadata_type>cas</metadata_type><path>" << (root / "pool").string() << "/</path>"
+        << "<cas_server_root_id>srv1</cas_server_root_id><cas_scratch_path>" << (root / "scratch").string() << "/</cas_scratch_path>"
+        << "<cas_gc_enabled>0</cas_gc_enabled></disk></clickhouse>";
+    std::istringstream in(xml.str());
+    Poco::AutoPtr<Poco::Util::XMLConfiguration> config(new Poco::Util::XMLConfiguration(in));
+
+    auto disk = DB::DiskFactory::instance().create(
+        "ca_wiring_disk", *config, "disk", getContext().context, {}, /*attach=*/true, /*custom_disk=*/true);
+    auto * object_disk = dynamic_cast<DB::DiskObjectStorage *>(disk.get());
+    ASSERT_NE(object_disk, nullptr);
+    auto storage = std::dynamic_pointer_cast<DB::ContentAddressedMetadataStorage>(object_disk->getMetadataStorage());
+    ASSERT_NE(storage, nullptr);
+    publishWiredPart(*storage, storage->liveNamespace("a11a11a1-1111-4111-8111-111111111111"), "all_1_1_0");
+
+    DB::ReadPipeline pipeline;
+    object_disk->prepareRead(
+        "a11/a11a11a1-1111-4111-8111-111111111111/all_1_1_0/data.bin", DB::ReadSettings{}, std::nullopt, pipeline);
+    auto buf = pipeline.build();
+    EXPECT_NE(dynamic_cast<DB::Cas::CasBlobViewReadBuffer *>(buf.get()), nullptr);
+    String bytes;
+    DB::readStringUntilEOF(bytes, *buf);
+    EXPECT_EQ(bytes, "payload-A");
+
+    buf.reset();
+    disk->shutdown();
+    std::filesystem::remove_all(root);
 }

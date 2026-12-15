@@ -51,6 +51,7 @@ enum class CasLogEventType : int8_t
     NamespaceRemove = 34,
     PoolMemberRemove = 35,
     BlobProbe = 36,
+    BlobRead = 37,
 };
 
 /// The `status` column of `system.cas_log`. `Ok`: the operation was done. `Skipped`: not attempted,
