@@ -109,7 +109,7 @@ enum class FsckClass : uint8_t
                            /// to become `standing` or to move; nothing is at risk
     PendingTokenRejected,  /// a `pending` row whose token has no canonical identity: no intent key exists for it
     StandingPresent,       /// a `standing` row, the body present with the row's token: GC records it and deletes
-                           /// nothing; the intent is present, so a writer publishes fresh
+                           /// nothing; the scan does not read its intent
     /// A `.meta` object left from the marker protocol. Nothing reads it; `cas-migrate-pool` removes it
     /// and `--fix legacy-markers` can.
     LegacyMarker,
