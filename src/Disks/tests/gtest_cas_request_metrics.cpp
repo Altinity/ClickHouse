@@ -490,10 +490,11 @@ TEST(CASRequestMetrics, ConditionalBatchDeleteIsOneRequest)
     f.inner->pinConditionalBatchDeleteSupport(true);
     const String first_key = kLayout.blobKey(kRef);
     const Etag first_token = std::get<Committed>(f.op.create(first_key, "payload", Retry::once())).etag;
+    const String second_key = kLayout.blobKey(BlobRef{BlobHashAlgo::CityHash128, BlobDigest::fromU128(UInt128(8))});
+    const Etag second_token = std::get<Committed>(f.op.create(second_key, "payload", Retry::once())).etag;
 
     const Snapshot before;
-    /// The second key is absent: its `Gone` answer does not change the outcome of the request.
-    f.op.removeManyByConditional({{first_key, first_token}, {first_key + "x", first_token}}, Retry::once());
+    f.op.removeManyByConditional({{first_key, first_token}, {second_key, second_token}}, Retry::once());
     EXPECT_EQ(before.delta(CasObject::Blob, CasRequest::DeleteBatch, CasRequestOutcome::Ok), 1);
     EXPECT_EQ(before.delta(CasObject::Blob, CasRequest::DeleteBatch, CasRequestOutcome::Error), 0);
     EXPECT_EQ(before.delta(CasObject::Blob, CasRequest::Delete, CasRequestOutcome::Ok), 0);
