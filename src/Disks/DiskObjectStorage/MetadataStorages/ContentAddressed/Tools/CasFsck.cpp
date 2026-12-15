@@ -337,11 +337,13 @@ bool blobStillReferenced(CasOperation & op, Pool & store, const Layout & layout,
         catch (const Exception & e)
         {
             rethrowIfNotAboutTheNamespace(e);
+            record_unchecked(RootNamespace{ns_part}, bkey, "late blob recheck: the manifest of the ref is unreadable: " + e.message());
             return true;   /// cannot confirm the ref moved away — keep the conservative verdict
         }
         catch (...)
         {
             rethrowIfStoppedOwnersFailure();
+            record_unchecked(RootNamespace{ns_part}, bkey, "late blob recheck: the manifest of the ref could not be read");
             return true;
         }
     }
@@ -1068,6 +1070,8 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                     rethrowIfNotAboutTheNamespace(e);
                     deadline.rethrowIfOutOfTime(op, e, "reading creator mount slots");
                     slot_read->second.error = e.message();
+                    countIntentUnread(report, "the mount slot of creator " + entry.creator->server_root_id + " could not be read: "
+                        + e.message());
                 }
             }
             FsckCreatingRow row{.ns = entry.ns.string(), .creator_root = entry.creator->server_root_id,

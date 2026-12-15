@@ -7220,3 +7220,59 @@ TEST(CASFsckInterrupt, AMemoryLimitInsideACreatorSlotReadEndsTheScanInsteadOfMar
         EXPECT_EQ(e.code(), DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED) << e.message();
     }
 }
+
+/// A creator slot the scan could not read is a check that did not happen: the report is unclean and the failure is
+/// counted, though the row itself stays a soft finding.
+TEST(CASFsck, AnUnreadableCreatorSlotIsACountedFailedCheck)
+{
+    auto backend = std::make_shared<FsckFaultBackend>();
+    PoolPtr store = openPoolForTest(backend);
+    const Layout & layout = store->layout();
+    CasOperation op = store->openRequests().admit();
+    CasRefCatalog::casAdmitEntry(op, layout, store->poolConfig().gc_shards, CatalogEntry{
+        .ns = RootNamespace{"00/slot_unread@cas@"}, .state = NsState::Creating, .incarnation = UInt128{0xc1},
+        .creator = CreatorFence{.server_root_id = "unread-creator", .writer_epoch = 1, .fence_generation = 1}});
+    setWatermarkMinActive(*backend, layout, "unread-creator", /*writer_epoch*/ 1, /*min_active_build_sequence*/ 1);
+    const FsckReport control = runFsckReadingCreatorSlots(*store);
+    ASSERT_EQ(control.creating_unproven, 1u) << "positive control: the row is reported";
+    ASSERT_EQ(control.intent_unread, 0u) << formatFsckSummary(control);
+    ASSERT_TRUE(control.clean()) << "positive control: a readable slot leaves the report clean: " << formatFsckSummary(control);
+
+    backend->refused_reads.insert(layout.mountKey("unread-creator"));
+    const FsckReport rep = runFsckReadingCreatorSlots(*store);
+
+    EXPECT_EQ(rep.creating_unproven, 1u);
+    EXPECT_EQ(rep.intent_unread, 1u) << formatFsckSummary(rep);
+    EXPECT_NE(rep.intent_unread_reason.find("unread-creator"), String::npos) << rep.intent_unread_reason;
+    EXPECT_FALSE(rep.clean());
+}
+
+/// A manifest the late blob recheck cannot read leaves the recheck unfinished: the namespace is unchecked, so the
+/// report says that the loss was not confirmed against the ref's current manifest. The blob stays reported as missing,
+/// as in every other recheck that cannot finish, because its absence was shown by `HEAD`.
+TEST(CASFsck, AnUnreadableManifestInTheLateBlobRecheckLeavesTheNamespaceUnchecked)
+{
+    auto backend = std::make_shared<FsckFaultBackend>();
+    PoolPtr store = openPoolForTest(backend);
+    const Layout & layout = store->layout();
+    const RootNamespace ns{"00/late_unreadable@cas@"};
+    const ManifestRef r = ref(1, 0xA2);
+    const ManifestId id = writeManifestRaw(*backend, layout, ns, r, {blobEntryFor("a", numberedBlobHash(1))});
+    writeFsckCheckpoint(*backend, layout, ns, RefTxnId{1, publishCommittedTransition(*backend, layout, ns, "tbl", std::nullopt, r)});
+    const String manifest_key = layout.manifestKey(id);
+
+    const size_t reads_before = backend->getCount(manifest_key);
+    const FsckReport control = runFsck(*store, /*detail=*/false);
+    ASSERT_EQ(control.blobs_missing, 1u) << "positive control: the late recheck confirms the loss";
+    ASSERT_EQ(control.unchecked, 0u) << formatFsckSummary(control);
+    const size_t recheck_read = backend->getCount(manifest_key) - reads_before;
+    ASSERT_GE(recheck_read, 2u) << "positive control: the walk reads the manifest, then the recheck reads it again";
+
+    backend->beforeRead(manifest_key, /*skip=*/recheck_read - 1, [&] { backend->refused_reads.insert(manifest_key); });
+    const FsckReport rep = runFsck(*store, /*detail=*/false);
+
+    EXPECT_EQ(rep.blobs_missing, 1u);
+    EXPECT_EQ(rep.unchecked, 1u) << formatFsckSummary(rep);
+    EXPECT_TRUE(rep.incomplete());
+    EXPECT_FALSE(rep.clean());
+}
