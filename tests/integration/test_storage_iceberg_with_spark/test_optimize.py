@@ -82,9 +82,6 @@ def test_optimize(started_cluster_iceberg_with_spark, storage_type):
         f"/var/lib/clickhouse/user_files/iceberg_data/default/{TABLE_NAME}/",
     )
     df = spark.read.format("iceberg").load(f"/var/lib/clickhouse/user_files/iceberg_data/default/{TABLE_NAME}").collect()
-<<<<<<< HEAD
-    assert len(df) == 90
-=======
     assert len(df) == 90
 
 
@@ -384,4 +381,3 @@ def test_optimize_position_delete_other_partition_spec(started_cluster_iceberg_w
     assert "POSITION_DELETE" not in instance.query(
         f"SELECT content FROM system.iceberg_files WHERE database = currentDatabase() AND table = '{TABLE_NAME}'"
     )
->>>>>>> 6382cbf2048 (Merge remote-tracking branch 'origin/master' into HEAD)
