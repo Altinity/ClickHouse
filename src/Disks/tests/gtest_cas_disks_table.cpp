@@ -439,6 +439,9 @@ TEST(CASDisksTable, LocalStateIsServedWhileARenewalIsHeldInARequest)
             renewal_error = std::current_exception();
         }
     });
+    /// Declared before the guard that releases the renewal: on a failed assertion the guard runs first, and the
+    /// future's destructor waits for the snapshot the renewal may still be holding up.
+    std::future<Cas::Pool::LocalState> snapshot_call;
     SCOPE_EXIT(
     {
         in_request.release();
@@ -448,7 +451,7 @@ TEST(CASDisksTable, LocalStateIsServedWhileARenewalIsHeldInARequest)
     });
     in_request.waitUntilArrived();
 
-    auto snapshot_call = std::async(std::launch::async, [pool] { return pool->localState(); });
+    snapshot_call = std::async(std::launch::async, [pool] { return pool->localState(); });
     ASSERT_EQ(snapshot_call.wait_for(std::chrono::seconds(10)), std::future_status::ready)
         << "the snapshot waits for the renewal's request";
     const Cas::Pool::LocalState local = snapshot_call.get();

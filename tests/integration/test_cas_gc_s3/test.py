@@ -198,7 +198,7 @@ def test_gc_reclaims_dropped_blobs():
     suppressed_rounds = gc_log_scalar(
         node,
         "SELECT count() FROM system.cas_gc_log "
-        "WHERE event_type = 'RoundFinish' AND status = 'Ok' AND is_deletion_suppressed = 1",
+        "WHERE event_type = 'RoundFinish' AND is_deletion_suppressed = 1",
     )
     assert suppressed_rounds == 0, "a round suppressed deletion on a pool whose frontier was complete"
 
