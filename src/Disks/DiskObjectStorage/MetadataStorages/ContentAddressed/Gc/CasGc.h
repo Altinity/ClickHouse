@@ -1589,9 +1589,9 @@ private:
     /// `SealOverCap` for each group that was known. Rounds and rebuilds share it.
     String encodeSealFittingSums(CasFoldSeal & seal, ComposedSums & composed);
 
-    /// Logs, per figure, the adopted seal's known value when the rebuild counted a different one. Log lines only: the
-    /// figures differ legitimately on a pool that changed meanwhile.
-    void reportRebuildSumsDrift(const PoolPayloadSums & adopted, const PoolPayloadSums & rebuilt) noexcept;
+    /// Compares the figures of the adopted seal with the rebuilt ones only when both seals have the same ref log
+    /// positions: a difference then is real, one warning per figure. Otherwise one line says nothing was compared.
+    void reportRebuildSumsDrift(const CasFoldSeal & adopted, const CasFoldSeal & rebuilt) noexcept;
 
     /// Called after the commit of the seal of `generation`. Warns once per group that is unknown although this `Gc`
     /// last logged it known or the `parent` seal had it known; logs when a group becomes known.

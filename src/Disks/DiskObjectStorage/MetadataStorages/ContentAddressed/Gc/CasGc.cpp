@@ -6239,26 +6239,44 @@ String Gc::encodeSealFittingSums(CasFoldSeal & seal, ComposedSums & composed)
     return std::move(encoded.bytes);
 }
 
-void Gc::reportRebuildSumsDrift(const PoolPayloadSums & adopted, const PoolPayloadSums & rebuilt) noexcept
+void Gc::reportRebuildSumsDrift(const CasFoldSeal & adopted, const CasFoldSeal & rebuilt) noexcept
 {
     try
     {
-        const auto report = [&](std::string_view figure, const std::optional<uint64_t> & before, const std::optional<uint64_t> & after)
+        const PoolPayloadSums & before = adopted.payload_sums;
+        const PoolPayloadSums & after = rebuilt.payload_sums;
+        /// Equal figures need equal ref log positions; otherwise a write since the adopted seal explains any difference.
+        const bool is_same_cut = std::ranges::equal(adopted.ref_lives, rebuilt.ref_lives,
+            [](const auto & a, const auto & b)
+            {
+                return a.first == b.first && a.second.coverage.last_folded_ref_id == b.second.coverage.last_folded_ref_id;
+            });
+        const auto report = [&](std::string_view figure, const std::optional<uint64_t> & was, const std::optional<uint64_t> & is)
         {
-            if (before && before != after)
-                LOG_INFO(logger,
-                    "CAS GC rebuild: `{}` was {} in the adopted fold seal and is {} after the rebuild. "
-                    "On a busy pool the two differ because the rebuild reads owners at a later point than the last fold",
-                    figure, *before, after ? std::to_string(*after) : std::string("unknown"));
+            if (was && is && *was != *is)
+                LOG_WARNING(logger,
+                    "CAS GC rebuild: `{}` was {} in the adopted fold seal and is {} after the rebuild over the same ref logs",
+                    figure, *was, *is);
         };
-        report("blobs_referenced", adopted.blobs_referenced, rebuilt.blobs_referenced);
-        report("blob_references", adopted.blob_references, rebuilt.blob_references);
-        report("blobs_referenced_payload_bytes", adopted.blobs_referenced_payload_bytes, rebuilt.blobs_referenced_payload_bytes);
-        report("blob_references_payload_bytes", adopted.blob_references_payload_bytes, rebuilt.blob_references_payload_bytes);
-        report("manifests_owned", adopted.manifests_owned, rebuilt.manifests_owned);
-        report("manifests_owned_stored_bytes", adopted.manifests_owned_stored_bytes, rebuilt.manifests_owned_stored_bytes);
-        report("inline_files", adopted.inline_files, rebuilt.inline_files);
-        report("inline_payload_bytes", adopted.inline_payload_bytes, rebuilt.inline_payload_bytes);
+        const bool is_any_known = before.blobs_referenced || before.blob_references || before.blobs_referenced_payload_bytes
+            || before.blob_references_payload_bytes || before.manifests_owned || before.manifests_owned_stored_bytes
+            || before.inline_files || before.inline_payload_bytes;
+        if (!is_same_cut)
+        {
+            if (is_any_known)
+                LOG_INFO(logger,
+                    "CAS GC rebuild: the figures of the adopted fold seal were not compared with the rebuilt ones: "
+                    "the pool changed since that seal");
+            return;
+        }
+        report("blobs_referenced", before.blobs_referenced, after.blobs_referenced);
+        report("blob_references", before.blob_references, after.blob_references);
+        report("blobs_referenced_payload_bytes", before.blobs_referenced_payload_bytes, after.blobs_referenced_payload_bytes);
+        report("blob_references_payload_bytes", before.blob_references_payload_bytes, after.blob_references_payload_bytes);
+        report("manifests_owned", before.manifests_owned, after.manifests_owned);
+        report("manifests_owned_stored_bytes", before.manifests_owned_stored_bytes, after.manifests_owned_stored_bytes);
+        report("inline_files", before.inline_files, after.inline_files);
+        report("inline_payload_bytes", before.inline_payload_bytes, after.inline_payload_bytes);
     }
     catch (...)
     {
@@ -7348,8 +7366,6 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
         t.metric(GcKey::seal_namespaces, seal.ref_lives.size());
         putDeterministicArtifact(op, layout.foldSealKey(generation, seal_attempt), seal_body);
         seal_checksum = statisticsSealChecksum(seal_body);
-        if (prior_seal_is_adopted)
-            reportRebuildSumsDrift(prior_seal->payload_sums, seal.payload_sums);
     }
     throw_unless_may_continue();
 
@@ -7419,6 +7435,8 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
     }
     adoptStatistics(std::move(statistics_candidate));
     reportSumsTransitions(sealed_sums, prior_seal ? prior_seal->payload_sums : zeroPoolPayloadSums(), generation);
+    if (prior_seal_is_adopted)
+        reportRebuildSumsDrift(*prior_seal, seal);
     /// They point into the replaced baseline: its cursors and its queues of condemned rows.
     ref_fold_memo.clear();
     creates_resume_after_.reset();
