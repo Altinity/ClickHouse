@@ -154,7 +154,7 @@ The refusals below fail a round with `CORRUPTED_DATA`, and each message ends wit
 
 | Message starts with | What GC found |
 |---|---|
-| `CAS GC: the adopted fold seal (generation <g>, attempt <a>) is missing under a live gc/state` | `gc/state` names a fold seal that is absent. `cas-gc-dryrun` fails with `CORRUPTED_DATA` and the same text after its `cas-gc-dryrun:` prefix when `gc/state` did not change during the read. `cas-fsck` counts it in `intent_unread` when two reads of `gc/state` name the same absent seal |
+| `CAS GC: the adopted fold seal (generation <g>, attempt <a>) is missing under a live gc/state` | `gc/state` names a fold seal that is absent. `cas-gc-dryrun` fails with `CORRUPTED_DATA` and the same text after its `cas-gc-dryrun:` prefix when `gc/state` did not change during the read. `cas-fsck` counts it in `checks_failed` when two reads of `gc/state` name the same absent seal |
 | `CAS GC baseline guard: table <ns> has snapshot <id> but no surviving log` | A table has no sealed fold cursor, and its logs at or below its snapshot are gone |
 | `CAS GC fold: namespace <ns> sealed a cursor at <id> that does not close the run it walked` | A sealed cursor disagrees with the logs the round walked |
 | `CAS GC fold: <n> ref transaction(s) folded and merged into the round buffers but NONE of their blob deltas reached a shard reducer` | A folded transaction reached no reducer |
@@ -269,26 +269,28 @@ authoritative read, so it needs no quiesce:
 SYSTEM CAS FSCK cas;
 ```
 
-Returns one row: `disk`, `reachable`, `dangling`, `unreachable`, `pending_gc`, `awaiting_gc`,
-`unaccounted`, `stale_edge`, `corrupted_runs`, `chain_broken`, `unchecked`, `lifeless_keys`,
-`namespace_janitor_pending` (+`_bytes`/`_lives`), `ref_records_walked`, `physical_bytes`,
-`referenced_logical_bytes`, `distinct_blobs`, `total_blob_refs`, and the deletion-intent columns `intents_listed`,
-`intent_malformed`, `intent_unread`, `pending_without_intent`, `pending_intent_absent`, `pending_token_rejected`,
-`standing_present` and `legacy_marker` (see [reading the intent classes](#fsck-intent-classes)). `dangling` is the
-one column that means data loss — `unreachable`, `pending_gc`, and `awaiting_gc` are objects still
-moving through the normal intent, body-delete and intent-delete rounds, not a problem on their own.
-`chain_broken`, `corrupted_runs`, `lifeless_keys`, `intent_malformed`, `intent_unread` and `pending_without_intent` are the other hard findings. `chain_broken` is a ref-log stream
-whose chain ends below a log listed above that end, or whose snapshot base, records or links are corrupt
-while `_ckpt` is unchanged. `corrupted_runs` is a GC source-edge run or fold seal that a `GC` round refuses as corrupt; under `--detail` its row names the finding and the reason. A refused shard that has no run is named `<seal key>#shard-N`: only the part before `#` is an object key for `cas-inspect`. `unchecked` means the scan could not prove or
-refute a finding, for example because the checkpoint changed during the scan; rerun `fsck` and treat only
-a repeat as a finding. This summary-only form has
+Returns one row. `status` is `Ok` or `Failed`, `first_failure_reason` names the first hard finding and `is_partial` is `1`
+when the scan did not cover the pool; the columns are listed under [the FSCK result row](#output-fsck).
+`blobs_missing` is the column that means data loss. `blobs_unreferenced`,
+`blobs_unreferenced_scheduled_for_deletion` and `blobs_awaiting_fold` are objects still moving through the normal
+intent, body-delete and intent-delete rounds, not a problem on their own. The other hard findings are
+`manifests_missing_or_mismatched`, `namespaces_chain_broken`, `gc_runs_corrupted`, `keys_unparsable`,
+`intents_malformed`, `checks_failed` and `blobs_pending_without_intent`. `namespaces_chain_broken` counts namespaces whose
+ref-log chain ends below a log listed above that end, or whose snapshot base, records or links are corrupt
+while `_ckpt` is unchanged. `gc_runs_corrupted` counts GC source-edge runs and fold seals that a `GC` round refuses as
+corrupt; under `--detail` its row names the finding and the reason. A refused shard that has no run is named
+`<seal key>#shard-N`: only the part before `#` is an object key for `cas-inspect`. `namespaces_unchecked` counts
+namespaces the scan could prove neither way, for example because the checkpoint changed during the scan; the scan is
+then partial. Rerun it and treat only a repeat as a finding. This summary-only form has
 no per-object `--detail` equivalent yet — for that, the offline `cas-fsck --detail` below is still
 needed.
+
+A read of `SYSTEM CAS FSCK` that hits the query's memory limit is retried until its request window (`cas_request_window_ms`, 120 s by default) ends, then fails with a retryable `NETWORK_ERROR` that names the memory error. A scan under a held limit takes about two minutes per failed read and reports the failure as a failed check or an unchecked namespace, not as `MEMORY_LIMIT_EXCEEDED`. `KILL QUERY` and `max_execution_time` stop the retries after the attempt in flight. Raise `max_memory_usage` for the query and run it again.
 
 ### Reading the intent classes {#fsck-intent-classes}
 
 A scan of the whole pool lists `blob-intents/` and classifies each intent from its key alone: it counts the
-keys that parse (`intents_listed`) and flags the ones that do not (`intent_malformed`). It sends no request per
+keys that parse (`intents_listed`) and flags the ones that do not (`intents_malformed`). It sends no request per
 intent. It deletes no intent and no body, and it decides nothing from an absent body: a deletion intent outlives its
 body until a later `GC` round. A scan with `--namespace` lists no intents.
 
@@ -296,11 +298,11 @@ The one place a default scan reads an intent is a `pending` row of `GC`, the onl
 body without reading the intent again. For each `pending` row whose body is present with the row's token, referenced
 by a ref or not, the scan sends one `GET` of the intent. When the intent is absent it sends a `HEAD` of the body and,
 if the body is still there, reads `gc/state` once more before it reports. Only a complete second read clears the
-row: when the seal it names is missing or a run fails its checksum, the scan reports `intent_unread` with the reason
+row: when the seal it names is missing or a run fails its checksum, the scan reports `checks_failed` with the reason
 `inconclusive`. The first read of the `GC` snapshot is taken again, a bounded number of times, when the fold seal
 `gc/state` names is absent, or when a seal or run is refused and `gc/state` moved since: a newer round may have pruned
-it. Under a `gc/state` that did not move, an absent seal is counted in `intent_unread` and a refused seal or run in
-`corrupted_runs`. A `gc/state` that moved at every read is counted in `intent_unread`. An unreferenced blob whose
+it. Under a `gc/state` that did not move, an absent seal is counted in `checks_failed` and a refused seal or run in
+`gc_runs_corrupted`. A `gc/state` that moved at every read is counted in `checks_failed`. An unreferenced blob whose
 shard's rows were not read is not examined: under `--detail` its row is `unchecked`. A referenced body is not counted in the backlog classes. A default scan does not see an intent whose bytes are not the
 intent record, nor an intent over a replaced or absent body: those need `cas-fsck --verify-intents`, which sends a
 `GET` and a `HEAD` for every intent (two requests per intent; raise `--timeout` for a large pool). `GC` does not
@@ -313,8 +315,8 @@ accept an intent with other bytes as a confirmation.
 | `intent_current` | `--verify-intents` only. The body now at the blob's key is the incarnation the intent names | No | None. The intent of a `pending` row, or of a blob that is referenced again |
 | `intent_replaced` | `--verify-intents` only. The body now at the key is another incarnation | No | None. `GC` removes the intent once no part references the blob; until then it stays |
 | `intent_body_gone` | `--verify-intents` only. No body at the key | No | None. This is the normal state of a deleted blob until `GC` removes the intent |
-| `intent_malformed` | The key is not an intent key; with `--verify-intents` also: the bytes are not the intent record | **Yes**: the report is unclean and `cas-fsck` exits 1 | No build writes such an object. Keep the key from the `--detail` output and file a bug; do not delete it by hand while `GC` runs |
-| `intent_unread` | A read of an intent (a `pending` row's, or any with `--verify-intents`) or a `HEAD` of its body failed, the body's token has no canonical identity, the fold seal `gc/state` names is absent, `gc/state` moved at every read of the `GC` snapshot, or `gc/state` is below generation 4, which every `GC` round refuses, so the `pending` rows were not checked | **Yes**: the report is unclean and `cas-fsck` exits 1, naming the first failure | The scan could not check what it was asked to. A refused `blob-intents/` prefix (a 403) lands here. Fix the store or the credential's rights and run again |
+| `intents_malformed` | The key is not an intent key; with `--verify-intents` also: the bytes are not the intent record | **Yes**: the report is unclean and `cas-fsck` exits 1 | No build writes such an object. Keep the key from the `--detail` output and file a bug; do not delete it by hand while `GC` runs |
+| `checks_failed` | A read of an intent (a `pending` row's, or any with `--verify-intents`) or a `HEAD` of its body failed, the body's token has no canonical identity, the fold seal `gc/state` names is absent, `gc/state` moved at every read of the `GC` snapshot, or `gc/state` is below generation 4, which every `GC` round refuses, so the `pending` rows were not checked | **Yes**: the report is unclean and `cas-fsck` exits 1, naming the first failure | The scan could not check what it was asked to. A refused `blob-intents/` prefix (a 403) lands here. Fix the store or the credential's rights and run again |
 | `pending_without_intent` | A `pending` row, its intent absent, its body present with the row's token | **Yes**: the report is unclean and `cas-fsck` exits 1 | `GC` would delete this body without warning any writer. Stop `GC` on this pool and report it with the `--detail` output. The scan repairs nothing |
 | `pending_intent_absent` | A `pending` row, its intent absent, and its body gone or replaced (or the row moved on while the scan ran) | No | None. The row is about to become `standing` or to move; nothing is at risk |
 | `pending_token_rejected` | A `pending` row whose token has no canonical identity, so no intent key exists for it | No | None. `GC` never deletes such a body |
@@ -423,7 +425,7 @@ A rebuild cannot start while another GC leader holds the lease. This includes a 
 and the lease of a pool migrated from an older generation whose GC ever ran, because the migration keeps the lease.
 
 Exit code of a non-interactive `--query`: 1 when any `cas-*` command in it threw (`cas-fsck` throws on
-`dangling`, `chain_broken`, `corrupted_runs`, `lifeless_keys`, `intent_malformed`, `intent_unread` and `pending_without_intent`; `unreachable` is a soft count that
+`blobs_missing`, `manifests_missing_or_mismatched`, `namespaces_chain_broken`, `gc_runs_corrupted`, `keys_unparsable`, `intents_malformed`, `checks_failed` and `blobs_pending_without_intent`; `blobs_unreferenced` is a soft count that
 includes the GC pipeline and in-flight builds; a `--partial` scan cut short by its deadline also exits 1 with `TIMEOUT_EXCEEDED` unless a finding already failed it; the status is the same as a finding's, so a script tells them apart by the error name on stderr), and so does a `cas-*` command given bad arguments,
 whatever ran after it; the upstream commands keep `clickhouse-disks`'s "always 0" contract, as does an
 unknown command name.
