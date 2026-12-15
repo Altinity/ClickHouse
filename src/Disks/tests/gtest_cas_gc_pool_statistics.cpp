@@ -2394,13 +2394,14 @@ TEST(CASGCRebuild, RebuildLogsTheDriftOfEachKnownFigure)
     const AdoptedFold adopted = adoptedOf(*s.backend, s.layout());
     putRaw(*s.backend, s.layout().foldSealKey(adopted.generation, adopted.attempt), encodeFoldSeal(seal));
 
-    ScopedLogCapture capture("CasGc", "information");
+    ScopedLogCapture capture("CasGc", "warning");
     rebuildRound(gc);
     EXPECT_EQ(adoptedSums(s), s.oracle());
     EXPECT_EQ(capture.count("CAS GC rebuild: `"), 2u) << capture.captured();
-    EXPECT_EQ(capture.count(fmt::format("`blob_references` was {} in the adopted fold seal and is {} after", true_references + 5,
-                                        true_references)), 1u) << capture.captured();
+    EXPECT_EQ(capture.count(fmt::format("`blob_references` was {} in the adopted fold seal and is {} after the rebuild over the same ref logs",
+                                        true_references + 5, true_references)), 1u) << capture.captured();
     EXPECT_EQ(capture.count("`blobs_referenced` was"), 1u) << capture.captured();
+    EXPECT_EQ(capture.count("busy pool"), 0u) << capture.captured();
     EXPECT_EQ(capture.count("sums of the pool are known again"), 0u) << "the figures were known before";
 }
 
@@ -2410,10 +2411,51 @@ TEST(CASGCRebuild, RebuildOfAnUnchangedPoolLogsNoDrift)
     Gc gc(s.store, kGc);
     churnOwners(s);
     foldRound(gc);
+    ASSERT_EQ(adoptedSums(s), s.oracle());
     ScopedLogCapture capture("CasGc", "information");
     rebuildRound(gc);
     EXPECT_EQ(adoptedSums(s), s.oracle());
     EXPECT_EQ(capture.count("CAS GC rebuild: `"), 0u) << capture.captured();
+    EXPECT_EQ(capture.count("not compared"), 0u) << capture.captured();
+}
+
+TEST(CASGCRebuild, RebuildAfterWritesSinceTheLastRoundComparesNothing)
+{
+    Scenario s;
+    Gc gc(s.store, kGc);
+    churnOwners(s);
+    foldRound(gc);
+    s.publishSized(kNsB, "t9", {10, 11}, {"zz"});
+    ScopedLogCapture capture("CasGc", "information");
+    rebuildRound(gc);
+    EXPECT_EQ(adoptedSums(s), s.oracle());
+    EXPECT_EQ(capture.count("not compared"), 1u) << capture.captured();
+    EXPECT_EQ(capture.count("CAS GC rebuild: `"), 0u) << capture.captured();
+}
+
+TEST(CASGCRebuild, RebuildAfterALostStateLogsNoDrift)
+{
+    Scenario s;
+    Gc gc(s.store, kGc);
+    churnOwners(s);
+    foldRound(gc);
+    CasFoldSeal seal = adoptedSeal(s);
+    *seal.payload_sums.blob_references += 5;
+    const AdoptedFold adopted = adoptedOf(*s.backend, s.layout());
+    putRaw(*s.backend, s.layout().foldSealKey(adopted.generation, adopted.attempt), encodeFoldSeal(seal));
+    {
+        OperationForTest op(*s.backend);
+        const auto state = (*op).read(s.layout().gcStateKey(), Retry::standard());
+        ASSERT_TRUE(state.has_value());
+        ASSERT_EQ((*op).remove(s.layout().gcStateKey(), state->etag, Retry::once()), Removal::Removed);
+    }
+
+    Gc fresh(s.store, hexToU128("00000000000000000000000000000003"));
+    ScopedLogCapture capture("CasGc", "information");
+    rebuildRound(fresh);
+    EXPECT_EQ(adoptedSums(s), s.oracle());
+    EXPECT_EQ(capture.count("CAS GC rebuild: `"), 0u) << capture.captured();
+    EXPECT_EQ(capture.count("not compared"), 0u) << capture.captured();
 }
 
 TEST(CASGCRebuild, SumsStepsFailingLeaveTheRebuildCommittedWithUnknownFigures)
