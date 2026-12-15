@@ -9,15 +9,20 @@ doc_type: 'reference'
 
 ## Description {#description}
 
-The `system.cas_log` table contains a per-decision event log for the content-addressed
-(CAS) MergeTree storage engine: blob puts and dedup adoptions, root/ref transitions, in-degree changes,
-garbage-collector retire decisions and recheck verdicts, blob deletes, and dangling-access/corruption
-findings. It is a much finer-grained, per-event complement to
-[`system.cas_gc_log`](/operations/system-tables/cas_gc_log),
-which only records one `Start`/`Finish` row per GC round.
+The `system.cas_log` table has one row per decision of the content-addressed (CAS) MergeTree storage:
+part writes, blob uploads and reuse, ref changes, mount claims and lease renewals, and the garbage
+collector's decisions on blobs, manifests and namespaces. It complements
+[`system.cas_gc_log`](/operations/system-tables/cas_gc_log), which has one row per GC round and phase.
 
-The table is created only if the `cas_log` server setting is
-specified (it is enabled by default in the shipped `config.xml`).
+Every fact of a row is in a typed column. Select rows with `event_type`, `status` and `reason`;
+[sentences](#sentences) explains each combination.
+
+The table is created only if the `cas_log` server setting is specified (it is enabled by default in the
+shipped `config.xml`).
+
+An `INSERT` that gives up at the part-manifest upload or the blob publish writes no row of its own: `CASRequestGaveUp` and `CASBlobPublishGaveUp` count it, and the failed query is in `system.query_log` and `system.text_log`. A mount renewal that gives up writes a failed `MountLeaseRenew` row.
+
+Zero counts and false flags are valid measured values. NULL means no value is available for this row, including unmeasured, unknown, or inapplicable values. Non-nullable coordinates may use documented zero or empty sentinels. Partial-scan counts may be lower bounds.
 
 A disk mounts before the server creates its system logs. The rows emitted before that, such as `mount_claim`,
 are kept and written once the log starts. At most 256 such rows are kept, for all disks together; later rows are
@@ -27,36 +32,187 @@ guarantee: rows kept by a log that never starts, and rows lost to a full queue o
 
 ## Columns {#columns}
 
-- `hostname` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — Host name of the server that emitted the event.
+- `hostname` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — Host name of the server that made the row.
 - `event_date` ([Date](/sql-reference/data-types/date)) — Event date.
 - `event_time` ([DateTime](/sql-reference/data-types/datetime)) — Event time.
 - `event_time_microseconds` ([DateTime64(6)](/sql-reference/data-types/datetime64)) — Event time with microseconds precision.
-- `event_type` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — The CAS decision/event, e.g. `blob_put`, `blob_reuse_adopt`, `root_remove`, `indegree_zero`, `gc_retire_decision`, `gc_recheck_verdict`, `blob_delete`, `dangling_access`, `corrupt_dangle`, `watermark_renew`, `mount_remount`.
-- `disk_name` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — The content-addressed disk / pool the event belongs to.
-- `namespace` ([String](/sql-reference/data-types/string)) — `roots/<namespace>` (server/table); empty if not applicable.
-- `ref_name` ([String](/sql-reference/data-types/string)) — Part name / ref the event concerns; empty if not applicable.
-- `object_kind` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — One of `none`, `blob`, `manifest`, `root`, `snapshot`.
-- `object_hash` ([String](/sql-reference/data-types/string)) — Content hash (lowercase hex) of the object; empty if not applicable.
-- `token` ([String](/sql-reference/data-types/string)) — On events about a stored object, the incarnation involved, rendered uniformly as `<dialect>:<value>` (e.g. `etag:"a1b2c3"` on S3-compatible stores, `generation:1234` on GCS); the part-build lifecycle events reuse the column for the 128-bit build id in hex; empty if not applicable.
-- `round` ([UInt64](/sql-reference/data-types/int-uint)) — GC round (`0` if not applicable). On a GC round, events carry the number the round's commit writes, except `gc_fold_clamp`, `root_add` and `root_remove`, which carry `0`. On a round that defers, `gc_fence_out` and `gc_fence` with outcome `floor` carry the next number, and `gc_fence` with outcome `deferred` carries the last committed one. `gc_fold_begin` and `gc_fold_end` carry the number of the round being attempted; a later attempt carries the same number again if no round commits in between.
-- `generation` ([UInt64](/sql-reference/data-types/int-uint)) — GC snapshot generation (`0` if not applicable).
-- `at_version` ([UInt64](/sql-reference/data-types/int-uint)) — Manifest `shard_version` of the driving journal record (`0` if not applicable).
-- `outcome` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — Decision outcome, e.g. `ok`, `adopt`, `resurrect`, `deleted`, `replaced`, `spared`, `absent`, `zeroed`, `skipped`, and for writer decisions on a present blob `observed`, `intent_present` and `published`.
-- `reason` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — Human-readable rationale for the decision. Templated across rows, so it is `LowCardinality`.
-- `thread_id` ([UInt64](/sql-reference/data-types/int-uint)) — OS thread that emitted the event.
-- `query_id` ([String](/sql-reference/data-types/string)) — Query id for correlation with [`system.query_log`](/operations/system-tables/query_log); empty if not applicable.
-- `detail` ([Map(LowCardinality(String), String)](/sql-reference/data-types/map)) — Structured event-specific facts, e.g. `condemn_round`, `superseded_token`, `code`, `site`, `publication_reason` on a `blob_put` (`absent`, `intent_present` or `token_rejected`: why the writer published instead of adopting), or — on `watermark_renew` — `attempts_sent` and `classification`; see [debugging](/antalya/cas/operations/debugging#trace-renewal-remount) for the mount-renewal detail keys.
+- `query_id` ([String](/sql-reference/data-types/string)) — Query of the thread that emitted the row, for correlation with [`system.query_log`](/operations/system-tables/query_log); empty on a background thread such as GC or the lease renewer. A row of work done on another thread can carry a different or no query id; use `build_id` and `gc_round_attempt_id`.
+- `thread_id` ([UInt64](/sql-reference/data-types/int-uint)) — OS thread that made the row.
+- `thread_name` ([String](/sql-reference/data-types/string)) — Name of the thread that made the row.
+- `event_type` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — What happened; see [event types](#event-types).
+- `status` ([Enum8](/sql-reference/data-types/enum)) — `Ok`, `Skipped`, `Conflict`, `Deferred` or `Failed`; see [statuses](#statuses).
+- `reason` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — The condition that gave the event its status; empty when there is none beyond the event itself. See [reasons](#reasons).
+- `error_code` ([Int32](/sql-reference/data-types/int-uint)) — Exception code of a `Failed` row, or of a `Conflict` row that has one. `0` otherwise, also on a `Failed` row whose `reason` names the failure without an exception.
+- `error` ([String](/sql-reference/data-types/string)) — Runtime detail of the event, such as an exception message.
+- `disk_name` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — Content-addressed disk the event belongs to.
+- `server_root_id` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — Server root the event is about: the fenced or removed member on a row about another pool member, otherwise the server that made the row. The server that made the row is `hostname` with `disk_name`.
+- `namespace` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — Namespace of the table the event concerns. For a table in an `Atomic` database it holds the table UUID: `toUUIDOrNull(extract(namespace, '/store/[0-9a-f]{3}/([0-9a-f-]{36})'))`.
+- `namespace_life_id` ([String](/sql-reference/data-types/string)) — Incarnation of the namespace, 32 lowercase hex characters.
+- `ref_name` ([String](/sql-reference/data-types/string)) — Part name (ref) the event concerns. On a `RefMove`, the new name.
+- `manifest_id` ([String](/sql-reference/data-types/string)) — Manifest, as `<writer_epoch>:<build_sequence>:<manifest_ordinal>`. Unique within `namespace`.
+- `build_id` ([String](/sql-reference/data-types/string)) — Part write the event belongs to, 32 lowercase hex characters.
+- `ref_log_id` ([String](/sql-reference/data-types/string)) — Ref-log record, as `<writer_epoch>-<ref_sequence>` with 16 lowercase hex digits each.
+- `blob_hash` ([String](/sql-reference/data-types/string)) — Blob content hash, as `<algorithm>:<hex>`.
+- `object_key` ([String](/sql-reference/data-types/string)) — Store key of the object involved.
+- `object_version` ([String](/sql-reference/data-types/string)) — Version of the stored object involved, as `<dialect>:<value>` (for example `etag:"a1b2c3"` on S3-compatible stores, `generation:1234` on GCS). A `BlobWrite` row has none: the upload does not return the version it wrote.
+- `writer_epoch` ([UInt64](/sql-reference/data-types/int-uint)) — Writer epoch the operation claims or works in.
+- `old_ref_name` ([String](/sql-reference/data-types/string)) — Previous part name of a `RefMove`. A search by a part's earlier name must match this column.
+- `old_manifest_id` ([String](/sql-reference/data-types/string)) — Manifest a `RefRepoint` replaced, in the form of `manifest_id`.
+- `old_object_version` ([String](/sql-reference/data-types/string)) — Earlier version of the object, in the form of `object_version`.
+- `old_writer_epoch` ([UInt64](/sql-reference/data-types/int-uint)) — Writer epoch that occupied the mount slot, on a mount conflict or reclaim.
+- `gc_round_number` ([UInt64](/sql-reference/data-types/int-uint)) — GC round; `0` outside GC.
+- `gc_round_attempt_id` ([String](/sql-reference/data-types/string)) — GC round attempt; joins the round attempt id of [`system.cas_gc_log`](/operations/system-tables/cas_gc_log).
+- `gc_condemn_round_number` ([UInt64](/sql-reference/data-types/int-uint)) — GC round that condemned the blob.
+- `remount_number` ([UInt64](/sql-reference/data-types/int-uint)) — Ordinal of the remount the event belongs to.
+- `lease_renewal_number` ([UInt64](/sql-reference/data-types/int-uint)) — Sequence of the mount lease renewal.
+- `lease_write_id` ([String](/sql-reference/data-types/string)) — Write attempt of the mount lease renewal.
+- `payload_bytes` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Data bytes the object carries. On a manifest row with `is_files_truncated = 0`, `payload_bytes = arraySum(files.payload_bytes)`.
+- `stored_bytes` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Bytes stored: for a blob `payload_bytes` plus the blob header, for a manifest its encoded body.
+- `duration_microseconds` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Duration of the operation, measured with millisecond precision.
+- `attempts` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Attempts the operation took.
+- `transport` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — How a `BlobWrite` sent the body: `streaming` or `server_side_copy`.
+- `files_count` ([UInt64](/sql-reference/data-types/int-uint)) — Files of the manifest. The full count, also when `files` is cut.
+- `is_files_truncated` ([UInt8](/sql-reference/data-types/int-uint)) — `1` when `files` was cut to [`cas_log_max_manifest_entries`](/antalya/cas/configuration#server-settings).
+- `files` ([Nested](/sql-reference/data-types/nested-data-structures/nested)) — Files of the manifest, at most `cas_log_max_manifest_entries`:
+    - `files.name` ([String](/sql-reference/data-types/string)) — Path of the file in the part.
+    - `files.storage` ([Enum8](/sql-reference/data-types/enum)) — `inline`: the bytes are in the manifest. `blob`: the bytes are in a blob.
+    - `files.payload_bytes` ([UInt64](/sql-reference/data-types/int-uint)) — Data bytes of the file.
+    - `files.blob_hash` ([String](/sql-reference/data-types/string)) — Blob hash of a `blob` file; empty for an `inline` file.
+
+## Event types {#event-types}
+
+| `event_type` | Meaning |
+|---|---|
+| `BuildStart` | A part write began. |
+| `BlobIntentObserve` | A part write found a body marked for deletion and will not reuse it. |
+| `BlobReuse` | A part write found the body present and uploaded nothing. |
+| `BlobWrite` | A part write uploaded a blob body. |
+| `ManifestWrite` | A part manifest was written. |
+| `PrecommitAdd` | An unfinished part was recorded, so GC keeps its blobs. |
+| `RefPublish` | A part became visible under its name. |
+| `RefRepoint` | A committed part was pointed at a new manifest. |
+| `RefMove` | A committed part was renamed. |
+| `RefDrop` | A committed part was removed. |
+| `BuildAbort` | A part write ended without publishing. |
+| `PrecommitRemove` | The record of an unfinished part was removed. |
+| `ManifestRead` | A read could not use a manifest. |
+| `ManifestActivate` | GC accepted, in this attempt, a record that makes a part use the manifest. |
+| `ManifestRelease` | GC accepted, in this attempt, a record after which nothing uses the manifest. |
+| `BlobCondemn` | GC found a blob unreferenced and marked it for deletion. |
+| `BlobDeleteSchedule` | GC confirmed a deletion; a later round deletes the body. |
+| `BlobSpare` | A condemned blob was referenced again and GC left it alone. |
+| `BlobDelete` | GC deleted the body of a condemned blob. |
+| `BlobIntentAdopt` | GC took over a deletion intent it had no record of. |
+| `BlobIntentDelete` | GC deleted a deletion intent. |
+| `BlobHeaderValidate` | GC met a blob body shorter than the blob header. |
+| `ManifestDelete` | GC deleted a manifest body. |
+| `NamespaceFoldHold` | GC stopped reading the reference changes of a namespace at one record. |
+| `PrecommitSkip` | GC ignored the record of an unfinished part whose writer is proven gone. |
+| `MountFence` | The GC leader fenced a mount whose lease expired. |
+| `MountClaim` | A server took, or failed to take, its mount slot. |
+| `MountLeaseRenew` | A lease renewal that needed a retry, or ended without the lease. |
+| `MountRemount` | A server tried to take its mount again after losing the lease. |
+| `MountRelease` | A server gave up its mount. |
+| `ForeignInterferenceDetect` | The server found an object only another writer in its slot could have made. |
+| `PoolMemberRemoveStart` | Removal of a pool member began. |
+| `NamespaceRemove` | A namespace of a removed pool member was marked for removal. |
+| `PoolMemberRemove` | Removal of a pool member ended. |
+
+`SYSTEM CAS DROP POOL MEMBER` writes `PoolMemberRemoveStart`, one `NamespaceRemove` per removed namespace and `PoolMemberRemove`, plus the mount rows of its claim of the member's slot. All of them carry the removed member's `server_root_id`; `hostname` names the server that ran the statement. A failure to write a row is logged and never changes the removal. The offline `cas-drop-member` tool writes no rows.
+
+A failed write statement can leave successful `BlobWrite` and `ManifestWrite` rows: objects are written before the
+part is published. Follow `build_id` to the publish row, and read the statement result in
+[`system.query_log`](/operations/system-tables/query_log).
+
+GC rows describe one round attempt. An attempt that does not commit can be followed by another that
+writes the same rows again; `gc_round_attempt_id` tells the attempts apart.
+
+## Statuses {#statuses}
+
+| `status` | Meaning |
+|---|---|
+| `Ok` | The operation `event_type` names was done. |
+| `Skipped` | The operation was not attempted, for the reason in `reason`. |
+| `Conflict` | Another actor's state prevented the operation. |
+| `Deferred` | The operation was not done now and is retried without intervention. |
+| `Failed` | An error, including every established corruption. |
+
+## Reasons {#reasons}
+
+| `reason` | Because |
+|---|---|
+| empty | no condition beyond the event itself |
+| `AttemptRetried` | the renewal took more than one attempt |
+| `BlobReferencedAgain` | the blob is referenced again |
+| `BlobReferencedByManifest` | a published manifest already references the blob |
+| `BodyAbsentOrReplaced` | the intent's body is gone or has another version |
+| `CheckpointInvalid` | the ref-log checkpoint cannot be decoded |
+| `DelayDisabled` | the operator disabled the reclaim delay |
+| `ErrorPermanent` | a retry cannot fix the error |
+| `FenceLost` | the mount fence was already lost |
+| `ForgetInProgress` | the disk is being forgotten |
+| `HeldManifestMissing` | a carried hold names a manifest body missing in an earlier round |
+| `HolderEpochDiffers` | the slot holds another writer epoch of this server |
+| `HolderEpochNewer` | the slot holds a newer writer epoch of this server |
+| `HolderEpochSame` | another process wrote the slot with this writer epoch |
+| `HolderFenced` | the older holder was fenced by GC |
+| `HolderForeign` | another server holds the slot |
+| `HolderMaybeAlive` | the holder is not proven dead |
+| `HolderObservedDead` | the holder stopped renewing for the observation threshold |
+| `HolderRetired` | the holder is a retired member this server now owns |
+| `HolderShutDown` | the older holder released the slot cleanly |
+| `IntentPresent` | the present body has a deletion intent |
+| `LeaseDeadlineExceeded` | the lease deadline passed |
+| `ManifestIdMismatch` | the body names another manifest |
+| `ManifestInvalid` | the manifest body cannot be decoded |
+| `ManifestMissing` | a manifest a committed part uses is missing |
+| `ManifestNamespaceMismatch` | the body belongs to another namespace |
+| `MemberRejoined` | a server rejoined a removed member under a new UUID |
+| `NamespaceRemoved` | the owning namespace was removed |
+| `ObjectAbsent` | the object is not in the store |
+| `OutcomeReadBack` | the outcome was unknown and a read proved it |
+| `OutcomeUnresolved` | neither the write nor the read established the outcome |
+| `OwnerChanged` | another server or a later start owns the server root |
+| `OwnerRetired` | the owner object belongs to a retired member |
+| `PoolIdentityLost` | the pool identity objects are gone |
+| `PoolReplaced` | another pool lives at the prefix |
+| `PoolStateUnknown` | the pool state could not be established |
+| `PoolUnreachable` | the pool identity could not be read |
+| `PoolVanished` | the pool is gone for good |
+| `PrecommitManifestPending` | an unfinished part's manifest is not uploaded yet |
+| `RefLogGap` | a ref-log record is missing below a witness |
+| `RefLogInvalid` | a ref-log record cannot be decoded |
+| `RefLogSealUnconsumed` | an older incarnation's records end without a closing record |
+| `RefLogWitnessLost` | a record proving later records exist disappeared |
+| `ReleasedManifestMissing` | the manifest of a removed part is missing |
+| `RequestDeadlineExceeded` | the request deadline passed |
+| `RetirementUnverified` | the removal could not confirm the member retired |
+| `ServerStopping` | the server is shutting down |
+| `SlotAbsent` | the mount slot was empty |
+| `SlotFenced` | the GC leader fenced the mount slot |
+| `SlotOwnedBySelf` | the slot holds this server's own fresh claim |
+| `SlotStateUncertain` | the slot advanced past this incarnation's sequence |
+| `VersionUnrecognized` | the body's version names no incarnation |
+| `WriterDead` | the writer is proven gone |
+| `WriterSuperseded` | a newer writer epoch replaced the writer |
+
+One server start can write several `MountClaim` rows. To count claims, use
+`status = 'Ok' AND reason NOT IN ('SlotOwnedBySelf', 'MemberRejoined', 'OwnerRetired')`.
+A `SYSTEM CAS DROP POOL MEMBER` statement also writes a `MountClaim` row under the removed member's `server_root_id`; exclude it by `hostname` or by the `PoolMemberRemoveStart` row of the same run.
 
 ## Writer decisions on a present blob {#writer-decisions}
 
 A writer that finds a blob body already in the pool reads the [deletion intent](/antalya/cas/architecture/blob-protocol#deletion-intent)
-of that incarnation and emits one of three events:
+of that version and writes one of these rows:
 
-| `event_type` | `outcome` | Meaning |
+| `event_type` | `reason` | Meaning |
 |---|---|---|
-| `blob_reuse_adopt` | `observed` | No intent exists for the body's incarnation: the writer adopted the body and published nothing |
-| `blob_reuse_resurrect` | `intent_present` | An intent exists: `GC` may be about to delete the body, so the writer published a fresh body |
-| `blob_put` | `published` | The writer published a body. `detail['publication_reason']` is `absent` (no body), `intent_present` (see above) or `token_rejected` (the body's token names no incarnation, so it can never be adopted) |
+| `BlobReuse` | | No intent exists for the body's version: the writer reused the body and uploaded nothing |
+| `BlobReuse` | `BlobReferencedByManifest` | A published manifest already references the blob: the writer reused it and uploaded nothing |
+| `BlobIntentObserve` | | An intent exists: `GC` may be about to delete the body, so the writer does not reuse it |
+| `BlobWrite` | | The writer uploaded a body that was absent |
+| `BlobWrite` | `IntentPresent` | The writer uploaded a fresh body because the present one has a deletion intent |
+| `BlobWrite` | `VersionUnrecognized` | The writer uploaded a fresh body because the present one's version names no incarnation, so it can never be reused |
 
 ## Order and time of the condemn chain {#condemn-chain-order}
 
@@ -64,15 +220,127 @@ The events of one blob's condemn chain keep their order. A chain's events are wr
 
 ## GC decisions on deletion intents {#gc-intent-events}
 
-`GC` emits these events for the [deletion intents](/antalya/cas/architecture/blob-protocol#deletion-intent) of
-blobs. `object_kind` is `blob`, `object_hash` is the blob's hash and `round` is the round that decided.
+`GC` writes these rows for the [deletion intents](/antalya/cas/architecture/blob-protocol#deletion-intent) of
+blobs. `blob_hash` is the blob and `gc_round_number` is the round that decided.
 
-| `event_type` | `outcome` | Meaning |
-|---|---|---|
-| `blob_intent_delete` | `deleted` | An intent was removed after the incarnation it names was gone from the key; when the blob was referenced again and its body had another incarnation, `reason` says so. `detail['key']` is the intent's key; `token` is the incarnation |
-| `blob_intent_adopt` | `candidate` or `standing` | The sweep gave a row to an intent that had none. `candidate`: the body shows the intent's token; `standing`: the body is absent or has another token. `detail['key']` is the intent's key |
-| `gc_recheck_verdict` | `standing` | A `pending` row moved to `standing` after its body delete was answered or the body was absent |
-| `corrupt_decode` | `carried` or `spared` | `GC` met a blob body shorter than the pool's blob envelope, and recorded nothing for it. `spared`: the blob is referenced again, so its row was dropped and its intent kept. `detail` carries `key`, `size` and `envelope` |
+| `event_type` | `status` | `reason` | Meaning |
+|---|---|---|---|
+| `BlobIntentDelete` | `Ok` | | An intent was removed after the version it names was gone |
+| `BlobIntentDelete` | `Ok` | `BlobReferencedAgain` | An intent was removed because the blob is referenced again |
+| `BlobIntentAdopt` | `Ok` | | `GC` took over an intent it had no record of; the body shows the intent's version |
+| `BlobIntentAdopt` | `Ok` | `BodyAbsentOrReplaced` | `GC` took over an intent whose body is absent or has another version |
+| `BlobDelete` | `Skipped` | `ObjectAbsent` | The body of a condemned blob was already absent, so no delete was sent |
+| `BlobHeaderValidate` | `Failed` | empty or `BlobReferencedAgain` | `GC` met a blob body shorter than the blob header and deletes nothing. `BlobReferencedAgain`: the blob is referenced again, so its row was dropped and its intent kept. `object_version` and `stored_bytes` describe the body |
+
+## Sentences {#sentences}
+
+One sentence for each (`event_type`, `status`, `reason`) the server writes.
+
+| `event_type` | `status` | `reason` | Sentence |
+|---|---|---|---|
+| `BlobCondemn` | `Ok` |  | GC found a blob unreferenced and marked it for deletion. |
+| `BlobCondemn` | `Skipped` | `ObjectAbsent` | GC found an unreferenced blob already absent; nothing to condemn. |
+| `BlobCondemn` | `Skipped` | `VersionUnrecognized` | GC found an unreferenced blob whose version cannot be condemned; it is never deleted. |
+| `BlobDelete` | `Conflict` |  | A writer stored the blob again, so GC deleted nothing. |
+| `BlobDelete` | `Ok` |  | GC deleted the body of a condemned blob. |
+| `BlobDelete` | `Ok` | `ObjectAbsent` | GC sent the delete of a condemned blob and the store answered that the body was already absent. |
+| `BlobDelete` | `Skipped` | `ObjectAbsent` | The body of the condemned blob was already absent. |
+| `BlobDeleteSchedule` | `Ok` |  | GC confirmed the deletion of a condemned blob; a later round deletes the body. |
+| `BlobHeaderValidate` | `Failed` | `BlobReferencedAgain` | GC found a blob body shorter than the blob header; the blob is referenced again, so GC keeps its deletion intent and deletes nothing. |
+| `BlobHeaderValidate` | `Failed` |  | GC found a blob body shorter than the blob header; it neither condemns nor deletes it. |
+| `BlobIntentAdopt` | `Ok` | `BodyAbsentOrReplaced` | GC took over a deletion intent whose body is already gone or replaced. |
+| `BlobIntentAdopt` | `Ok` |  | GC found a deletion intent it had no record of and took it over. |
+| `BlobIntentDelete` | `Ok` | `BlobReferencedAgain` | GC deleted a deletion intent because the blob is referenced again. |
+| `BlobIntentDelete` | `Ok` |  | GC deleted a deletion intent whose body is gone. |
+| `BlobIntentObserve` | `Ok` |  | A part write found a body marked for deletion and will not reuse it. |
+| `BlobReuse` | `Ok` | `BlobReferencedByManifest` | A part write reused a blob that a published manifest already references, without a request. |
+| `BlobReuse` | `Ok` |  | A part write found the body present and uploaded nothing. |
+| `BlobSpare` | `Ok` |  | A condemned blob was referenced again and GC left it alone. |
+| `BlobWrite` | `Ok` | `IntentPresent` | A part write uploaded a fresh blob body because the present one is marked for deletion. |
+| `BlobWrite` | `Ok` |  | A part write uploaded a blob body that was absent. |
+| `BlobWrite` | `Ok` | `VersionUnrecognized` | A part write uploaded a fresh blob body because the present one has a version that cannot be reused. |
+| `BuildAbort` | `Ok` | `NamespaceRemoved` | A part write stopped because its table was removed. |
+| `BuildAbort` | `Ok` |  | A part write ended without publishing. |
+| `BuildStart` | `Ok` |  | A part write began. |
+| `ForeignInterferenceDetect` | `Conflict` |  | The server found an object that only another writer in its slot could have made; it fences itself and remounts. |
+| `ManifestActivate` | `Ok` |  | GC accepted, in this attempt, a record that makes a part use the manifest. |
+| `ManifestDelete` | `Failed` |  | A manifest body changed after it was written; manifests are written once, so this is corruption. |
+| `ManifestDelete` | `Ok` |  | GC deleted a manifest body whose part is gone. |
+| `ManifestDelete` | `Ok` | `ObjectAbsent` | GC sent the delete of a manifest body and the store answered that it was already absent. |
+| `ManifestDelete` | `Skipped` | `ObjectAbsent` | The manifest body was already absent. |
+| `ManifestRead` | `Failed` | `ManifestIdMismatch` | A manifest body names another manifest than the reference that led to it. |
+| `ManifestRead` | `Failed` | `ManifestInvalid` | A manifest body that a ref names cannot be decoded. |
+| `ManifestRead` | `Failed` | `ManifestNamespaceMismatch` | A manifest body belongs to another namespace than the one that references it. |
+| `ManifestRead` | `Failed` | `ObjectAbsent` | A manifest that a ref names is missing from the store. |
+| `ManifestRelease` | `Ok` |  | GC accepted, in this attempt, a record after which nothing uses the manifest. |
+| `ManifestWrite` | `Ok` |  | A part manifest was written. |
+| `MountClaim` | `Conflict` | `HolderEpochDiffers` | The mount slot holds another incarnation of this server. |
+| `MountClaim` | `Conflict` | `HolderEpochNewer` | The mount slot holds a newer incarnation of this server. |
+| `MountClaim` | `Conflict` | `HolderEpochSame` | Another process of this server wrote the mount slot with the same writer epoch. |
+| `MountClaim` | `Conflict` | `HolderForeign` | The mount slot is held by another server. |
+| `MountClaim` | `Conflict` | `SlotFenced` | The GC leader fenced this mount; the server retries with a new writer epoch. |
+| `MountClaim` | `Deferred` | `HolderMaybeAlive` | The mount slot is held by an older incarnation of this server not yet proven dead; the server waits. |
+| `MountClaim` | `Ok` | `DelayDisabled` | A server reclaimed its mount slot at once because the operator allowed it; the older incarnation may still be writing. |
+| `MountClaim` | `Ok` | `HolderFenced` | A server reclaimed its mount slot from an older incarnation fenced by GC. |
+| `MountClaim` | `Ok` | `HolderObservedDead` | A server reclaimed its mount slot after observing the older incarnation stop renewing. |
+| `MountClaim` | `Ok` | `HolderRetired` | A server reclaimed the mount slot of a removed member it now owns. |
+| `MountClaim` | `Ok` | `HolderShutDown` | A server reclaimed its mount slot after a clean shutdown of the older incarnation. |
+| `MountClaim` | `Ok` | `MemberRejoined` | A server rejoined a removed pool member and rewrote its mount slot. |
+| `MountClaim` | `Ok` | `OwnerRetired` | A server rejoined a removed pool member and took over its owner object. |
+| `MountClaim` | `Ok` | `SlotAbsent` | A server took an empty mount slot. |
+| `MountClaim` | `Ok` | `SlotOwnedBySelf` | A server's lease renewer took over the mount slot the server had just claimed. |
+| `MountFence` | `Ok` | `HolderObservedDead` | The GC leader fenced a mount whose holder stopped renewing for the observation threshold. |
+| `MountLeaseRenew` | `Conflict` | `HolderEpochNewer` | The mount slot holds a newer incarnation of this server. |
+| `MountLeaseRenew` | `Conflict` | `HolderForeign` | The mount slot is held by another server. |
+| `MountLeaseRenew` | `Conflict` | `ObjectAbsent` | The mount slot disappeared while renewing; the mount is fenced. |
+| `MountLeaseRenew` | `Conflict` | `SlotFenced` | The GC leader fenced this mount after its lease expired. |
+| `MountLeaseRenew` | `Conflict` | `SlotStateUncertain` | The mount slot advanced under this incarnation; its state is uncertain. |
+| `MountLeaseRenew` | `Failed` | `ErrorPermanent` | The mount lease renewal failed with an error a retry cannot fix; the mount is fenced. |
+| `MountLeaseRenew` | `Failed` | `FenceLost` | The mount lease renewal stopped because the mount fence was already lost. |
+| `MountLeaseRenew` | `Failed` | `LeaseDeadlineExceeded` | The mount lease renewal ran out of lease time; the mount is fenced. |
+| `MountLeaseRenew` | `Failed` |  | The mount lease renewal failed; the mount is fenced. |
+| `MountLeaseRenew` | `Failed` | `OutcomeUnresolved` | The mount lease renewal outcome could not be established; the mount is fenced. |
+| `MountLeaseRenew` | `Failed` | `RequestDeadlineExceeded` | The mount lease renewal ran out of request time; the mount is fenced. |
+| `MountLeaseRenew` | `Failed` | `ServerStopping` | The mount lease renewal stopped because the server is shutting down. |
+| `MountLeaseRenew` | `Ok` | `AttemptRetried` | The mount lease renewal committed after a retry. The row has `attempts` and `duration_microseconds`, and an empty `error`. Filter on `event_type`, not on `status != 'Ok'`. |
+| `MountLeaseRenew` | `Ok` | `OutcomeReadBack` | The mount lease renewal outcome was unknown; a read proved it committed. |
+| `MountRelease` | `Ok` |  | The server gave up a mount claim refused by its owner object and fenced it, so a successor need not wait. |
+| `MountRelease` | `Ok` | `ServerStopping` | The server released its mount slot on a clean shutdown. |
+| `MountRemount` | `Conflict` | `HolderForeign` | The server did not remount because another server holds the mount slot. |
+| `MountRemount` | `Conflict` | `OwnerChanged` | The server did not remount because another server or a later start owns this server root. |
+| `MountRemount` | `Conflict` | `PoolReplaced` | The server did not remount because another pool replaced this one. |
+| `MountRemount` | `Conflict` | `SlotFenced` | The server did not remount because the GC leader fenced its mount slot. |
+| `MountRemount` | `Deferred` | `HolderMaybeAlive` | The mount slot is held by an incarnation of this server not yet proven dead; the remount is retried. |
+| `MountRemount` | `Deferred` | `PoolStateUnknown` | The pool state could not be established; the remount is retried. |
+| `MountRemount` | `Failed` |  | The remount failed with an error; it is retried. |
+| `MountRemount` | `Failed` | `PoolIdentityLost` | The pool identity objects are gone; only a restart can recover. |
+| `MountRemount` | `Failed` | `PoolUnreachable` | The server could not read the pool identity; the remount is retried. |
+| `MountRemount` | `Ok` |  | The server took its mount again after losing the lease. |
+| `MountRemount` | `Skipped` | `ForgetInProgress` | The server did not remount because the disk is being forgotten. |
+| `MountRemount` | `Skipped` | `PoolVanished` | The server did not try to remount because the pool is gone for good. |
+| `NamespaceFoldHold` | `Deferred` | `HeldManifestMissing` | GC still holds the reference changes of a namespace at a record whose manifest body was missing in an earlier round. |
+| `NamespaceFoldHold` | `Deferred` | `PrecommitManifestPending` | GC stopped reading the reference changes of a namespace until an unfinished part's manifest is uploaded. |
+| `NamespaceFoldHold` | `Deferred` | `RefLogGap` | GC stopped reading the reference changes of a namespace at a missing record; it deletes nothing of the pool until the record is readable. |
+| `NamespaceFoldHold` | `Deferred` | `RefLogSealUnconsumed` | GC stopped reading the reference changes of a namespace where an older incarnation's records end without a closing record. |
+| `NamespaceFoldHold` | `Failed` | `CheckpointInvalid` | GC stopped reading the reference changes of a namespace because its checkpoint cannot be decoded. |
+| `NamespaceFoldHold` | `Failed` | `ManifestMissing` | GC stopped reading the reference changes of a namespace because a manifest a part uses is missing. |
+| `NamespaceFoldHold` | `Failed` | `RefLogInvalid` | GC stopped reading the reference changes of a namespace at a record that cannot be decoded. |
+| `NamespaceFoldHold` | `Failed` | `RefLogWitnessLost` | GC stopped reading the reference changes of a namespace because a record that proved later records exist disappeared. |
+| `NamespaceFoldHold` | `Failed` | `ReleasedManifestMissing` | GC stopped reading the reference changes of a namespace because the manifest of a removed part is missing. |
+| `NamespaceRemove` | `Ok` |  | A namespace of a removed pool member was marked for removal. |
+| `PoolMemberRemove` | `Failed` |  | The removal of a pool member stopped with an error. |
+| `PoolMemberRemove` | `Failed` | `RetirementUnverified` | The pool member is not retired. Read the warnings. |
+| `PoolMemberRemove` | `Ok` |  | The pool member is retired. |
+| `PoolMemberRemoveStart` | `Ok` |  | Removal of a pool member began. |
+| `PrecommitAdd` | `Ok` |  | An unfinished part was recorded, so GC keeps its blobs. |
+| `PrecommitRemove` | `Ok` |  | A part write removed the record of its unfinished part. |
+| `PrecommitRemove` | `Ok` | `WriterSuperseded` | The record of an unfinished part of an older incarnation of this server was removed. |
+| `PrecommitRemove` | `Skipped` | `ObjectAbsent` | The record of the unfinished part was not there, so nothing was removed. |
+| `PrecommitSkip` | `Skipped` | `WriterDead` | GC ignored the record of an unfinished part whose writer is proven gone. |
+| `RefDrop` | `Ok` |  | A committed part was removed. |
+| `RefMove` | `Ok` |  | A committed part was renamed; its manifest is unchanged. |
+| `RefPublish` | `Ok` |  | A part became visible under its name. |
+| `RefRepoint` | `Ok` |  | A committed part was pointed at a new manifest. |
 
 ## Example {#example}
 
@@ -80,12 +348,14 @@ blobs. `object_kind` is `blob`, `object_hash` is the blob's hash and `round` is 
 SELECT
     event_time_microseconds,
     event_type,
-    disk_name,
+    status,
+    reason,
     ref_name,
-    object_kind,
-    outcome,
-    reason
+    manifest_id,
+    blob_hash,
+    error
 FROM system.cas_log
+WHERE status != 'Ok'
 ORDER BY event_time_microseconds DESC
 LIMIT 10
 FORMAT Vertical;
@@ -94,5 +364,5 @@ FORMAT Vertical;
 ## See Also {#see-also}
 
 - [`system.cas_gc_log`](/operations/system-tables/cas_gc_log) — per-round GC event log.
-- [`system.cas_mounts`](/operations/system-tables/cas_mounts) — live per-`server_root_id` mount and GC-health state.
+- [`system.cas_pool_members`](/operations/system-tables/cas_pool_members) — mount slots of the pool, one row per `server_root_id`. Join on `disk_name` and `server_root_id`: two pools can use the same root id.
 - [`system.query_log`](/operations/system-tables/query_log) — correlate via `query_id`.

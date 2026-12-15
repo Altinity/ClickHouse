@@ -1,4 +1,5 @@
 #include <Interpreters/ContentAddressedGarbageCollectionLog.h>
+#include <base/EnumReflection.h>
 #include <base/getFQDNOrHostName.h>
 #include <DataTypes/DataTypeDate.h>
 #include <DataTypes/DataTypeDateTime.h>
@@ -6,6 +7,7 @@
 #include <DataTypes/DataTypeEnum.h>
 #include <DataTypes/DataTypeLowCardinality.h>
 #include <DataTypes/DataTypeMap.h>
+#include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/DataTypeString.h>
 #include <DataTypes/DataTypesNumber.h>
 #include <Common/DateLUTImpl.h>
@@ -21,118 +23,155 @@ namespace ProfileEvents
 namespace DB
 {
 
+namespace
+{
+
+using Rec = Cas::GcRoundLogRecord;
+
+template <typename E>
+DataTypePtr enumDataType()
+{
+    DataTypeEnum8::Values values;
+    for (const auto & [value, name] : magic_enum::enum_entries<E>())
+        values.emplace_back(String(name), static_cast<Int8>(value));
+    return std::make_shared<DataTypeEnum8>(std::move(values));
+}
+
+Map mapOf(const std::map<String, UInt64> & entries)
+{
+    Map map;
+    map.reserve(entries.size());
+    for (const auto & [key, value] : entries)
+        map.push_back(Tuple{key, value});
+    return map;
+}
+
+}
+
+DataTypePtr ContentAddressedGarbageCollectionLogElement::statusDataType()
+{
+    return std::make_shared<DataTypeLowCardinality>(std::make_shared<DataTypeString>());
+}
+
+String ContentAddressedGarbageCollectionLogElement::statusName(Cas::GcRoundLogRecord::Status status)
+{
+    return String(magic_enum::enum_name(status));
+}
+
+DataTypePtr ContentAddressedGarbageCollectionLogElement::triggerDataType()
+{
+    return enumDataType<Rec::Trigger>();
+}
+
 ColumnsDescription ContentAddressedGarbageCollectionLogElement::getColumnsDescription()
 {
-    auto type_enum = std::make_shared<DataTypeEnum8>(DataTypeEnum8::Values{
-        {"Start", static_cast<Int8>(START)}, {"Finish", static_cast<Int8>(FINISH)},
-        {"Phase", static_cast<Int8>(PHASE)}});
-    auto outcome_enum = std::make_shared<DataTypeEnum8>(DataTypeEnum8::Values{
-        {"Unknown", static_cast<Int8>(UNKNOWN)}, {"Success", static_cast<Int8>(SUCCESS)},
-        {"NotALeader", static_cast<Int8>(NOT_A_LEADER)}, {"Error", static_cast<Int8>(FAILED)},
-        {"Deferred", static_cast<Int8>(DEFERRED)}, {"Aborted", static_cast<Int8>(ABORTED)},
-        {"Stopped", static_cast<Int8>(STOPPED)}});
-    auto trigger_enum = std::make_shared<DataTypeEnum8>(DataTypeEnum8::Values{
-        {"Scheduled", static_cast<Int8>(SCHEDULED)}, {"Manual", static_cast<Int8>(MANUAL)}});
     auto lc_string = std::make_shared<DataTypeLowCardinality>(std::make_shared<DataTypeString>());
+    auto string = std::make_shared<DataTypeString>();
+    auto uint64 = std::make_shared<DataTypeUInt64>();
+    auto uint8 = std::make_shared<DataTypeUInt8>();
+    auto counters_map = std::make_shared<DataTypeMap>(lc_string, uint64);
 
     return ColumnsDescription
     {
-        {"hostname", lc_string, "Host name of the server executing the round."},
+        {"hostname", lc_string, "Host name of the server that ran the round."},
         {"event_date", std::make_shared<DataTypeDate>(), "Event date."},
         {"event_time", std::make_shared<DataTypeDateTime>(), "Event time."},
         {"event_time_microseconds", std::make_shared<DataTypeDateTime64>(6), "Event time with microseconds."},
-        {"event_type", type_enum, "Start or Finish of a GC round, or one Phase of it."},
+        {"query_id", string, "The `SYSTEM CAS GC RUN` query of a manual round; empty for a scheduled round."},
+        {"thread_id", uint64, "OS thread that made the row."},
+        {"thread_name", string, "Name of the thread that made the row."},
+        {"event_type", enumDataType<Rec::EventType>(),
+            "`RoundStart`, `PhaseFinish` (one per phase the attempt reached) or `RoundFinish`."},
+        {"phase_number", uint8,
+            "Position of the phase in the phase list of the round kind (a folding round or the rebuild), from 1; 0 on round rows."},
+        {"phase", lc_string, "The phase a `PhaseFinish` row describes; empty on round rows."},
+        {"status", statusDataType(),
+            "How the round or phase ended. `Ok`: it returned; a rebuild round is `Ok` when it rebuilt the GC state. `NotLeader`: another server holds the GC lease. "
+            "`TooFewChanges`: too few ref changes to fold and no row decision due. `Failed`: an exception ended it, or a rebuild was refused. "
+            "`Cancelled`: `SYSTEM CAS GC STOP`, a killed query or the disk's teardown stopped it. "
+            "`Queued` is the answer of `SYSTEM CAS GC REBUILD` and never appears here. A `RoundStart` row is `Ok`; "
+            "a phase row is `Ok` or `Failed`."},
+        {"error_code", std::make_shared<DataTypeInt32>(), "Exception code of a `Failed` or `Cancelled` round; 0 on other rows, on phase rows, and on a refusal that did not throw."},
+        {"error", string, "Why the round failed or was refused: the exception message, or the refusal of a rebuild. A rebuild "
+                          "`NotLeader` row says that another GC leader holds the lease. Empty on phase rows."},
+        {"duration_microseconds", uint64, "Duration of the phase or of the round."},
         {"disk_name", lc_string, "Content-addressed disk the round ran on."},
-        {"server_root_id", lc_string, "Identifies the mount whose GC scheduler ran this round. Distinguishes concurrent mounters of the same shared pool; join on this column when correlating rounds against `system.cas_mounts`."},
-        {"gc_id", std::make_shared<DataTypeString>(), "GC scheduler instance id (which mounter)."},
-        {"trigger", trigger_enum, "Scheduled (background tick) or Manual (SYSTEM command)."},
-        {"round", std::make_shared<DataTypeUInt64>(), "GC round number (0 on Start)."},
-        {"outcome", outcome_enum, "Unknown (Start) / Success (led, folded, and completed) / NotALeader (another replica holds the GC lease) / Deferred (led but took the skip-unchanged fast path -- no fold ran) / Aborted (the round threw a transient error -- backend unavailability, a lost lease, a concurrent leader -- and the next scheduled round retries) / Stopped (the round was cut short on request: a transient error after the disk\'s teardown began, a stop by `SYSTEM CAS GC STOP`, or a manual round whose query was killed or timed out; for a teardown this is a correlation, not a cause -- a transient incident that started before the teardown is recorded the same way, and decommission does not arm the flag at all) / Error (the round threw a non-transient error -- during a teardown too)."},
-        {"candidates_marked", std::make_shared<DataTypeUInt64>(), "Objects retired (marked) this round."},
-        {"objects_deleted", std::make_shared<DataTypeUInt64>(), "Objects physically deleted this round."},
-        {"objects_absent", std::make_shared<DataTypeUInt64>(), "Retire candidates found already absent."},
-        {"objects_replaced", std::make_shared<DataTypeUInt64>(), "412-saves (a resurrection won the race)."},
-        {"objects_spared", std::make_shared<DataTypeUInt64>(), "Candidates spared (in-degree > 0 at recheck)."},
-        {"manifests_deleted", std::make_shared<DataTypeUInt64>(), "Owner-removed manifest bodies deleted or found already absent this round (a batch delete of write-once keys cannot tell the two apart), counted separately from blob deletes."},
-        {"entries_condemned", std::make_shared<DataTypeUInt64>(), "Retired entries newly condemned this round (retired-cursor pipeline stage 1)."},
-        {"entries_intent_confirmed", std::make_shared<DataTypeUInt64>(), "Rows committed `pending` this round: blobs whose deletion intent this round created or found and confirmed. A later round whose cut shows in-degree 0 deletes the body."},
-        {"entries_bodies_deleted", std::make_shared<DataTypeUInt64>(), "Exact-token deletes of blob bodies of `pending` rows answered this round."},
-        {"entries_body_delete_failed", std::make_shared<DataTypeUInt64>(), "Counts each pending row with a failed `HEAD` or body-delete job, plus one per refused job enqueue. A failure leaves the round uncommitted."},
-        {"fence_outs", std::make_shared<DataTypeUInt64>(), "Expired mounts fenced out by this round's heartbeat floor."},
-        {"anomalies", std::make_shared<DataTypeUInt64>(), "Fold clamps surfaced (and survived) this round; steady >0 warrants a look at the round log details."},
-        {"duration_ms", std::make_shared<DataTypeUInt64>(), "Round wall-clock duration (Finish)."},
-        {"error", std::make_shared<DataTypeString>(), "Exception text when outcome = Aborted, Stopped or Error. On a Stopped row it is the message of the exception that ended the round: for example `CAS GC round stopped by its scheduler` or the killed query\'s own message; after a teardown it names the engine\'s refusal, not the teardown."},
-        {"error_code", std::make_shared<DataTypeInt32>(), "Exception code when outcome = Aborted, Stopped or Error; 0 otherwise. The structured twin of `error`: key monitoring on this column, not on message text. On a Stopped row it is the code the round ended with: usually ABORTED for SYSTEM CAS GC STOP and QUERY_WAS_CANCELLED or TIMEOUT_EXCEEDED for a manual round, but any transient code can appear, such as NETWORK_ERROR after a write whose outcome is unknown."},
-        {"ProfileEvents", std::make_shared<DataTypeMap>(lc_string, std::make_shared<DataTypeUInt64>()),
-            "On a Start/Finish row: the per-round ProfileEvents delta (the Cas* counters and S3 events for this round). On a Phase row: THAT PHASE's delta, so `GROUP BY phase` over `ProfileEvents['S3ListObjects']` attributes the round's LIST budget to the phase that spent it. Requests issued by GC I/O pool workers (the `pending_deletes` fan-out and the fold read-ahead) are missing from their phase rows; they still count in `system.events`."},
-        {"round_id", std::make_shared<DataTypeString>(),
-            "Correlator for every row of one round attempt (its Start, each Phase, and its Finish). Minted per attempt; unlike `round` it exists even for a round that never committed and for a round that never led. Group by this column to reconstruct one round."},
-        {"phase", lc_string,
-            "The GC phase this row describes (empty on Start/Finish), in execution order: lease, pre_fold_ref_drain, heartbeat_floor, defer_decision, parent_seal_read, fold_ref_group, fold_seal_read, fold_ref_intake, intent_sweep_list, fold_reduce, fold_seal_write, pending_deletes, round_commit, handoff_reclaim, manifest_deletes, orphan_sweep, namespace_cleanup, ref_object_cleanup. A round that defers, or that never acquires the lease, emits only the phases it reached."},
-        {"phase_duration_microseconds", std::make_shared<DataTypeUInt64>(),
-            "Wall-clock duration of this phase in microseconds (Phase rows only). Microseconds because several phases are routinely sub-millisecond and the point is to see when they are not. Phase durations do not sum to the round's `duration_ms`: the round also does untimed bookkeeping between phases."},
-        {"phase_metrics", std::make_shared<DataTypeMap>(lc_string, std::make_shared<DataTypeUInt64>()),
-            "Phase-specific semantic counts a phase computes for itself and no ProfileEvent can supply (Phase rows only) — for example `changed_shards` on defer_decision, `logs_accounted`/`logs_applied` on fold_ref_intake, `transactions_unapplied` on fold_reduce, `jobs_scheduled`/`jobs_failed` on pending_deletes. The verb counts ride the `ProfileEvents` column of the same row."},
-    };
-}
-
-NamesAndAliases ContentAddressedGarbageCollectionLogElement::getNamesAndAliases()
-{
-    /// The old names of the three renamed columns, so queries written against them keep working.
-    return
-    {
-        {"entries_graduated", std::make_shared<DataTypeUInt64>(), "entries_intent_confirmed"},
-        {"entries_redeleted", std::make_shared<DataTypeUInt64>(), "entries_bodies_deleted"},
-        {"entries_redelete_failed", std::make_shared<DataTypeUInt64>(), "entries_body_delete_failed"},
+        {"server_root_id", lc_string, "Server root of the server whose GC scheduler ran the round."},
+        {"gc_id", string, "Id of the GC scheduler that ran the round."},
+        {"gc_round_attempt_id", string,
+            "Id of the round attempt; every row of one attempt carries it, and so do its rows in `system.cas_log`."},
+        {"gc_round_number", uint64,
+            "The GC round the attempt works toward; 0 until it holds the GC lease. Attempts that did not commit can share it."},
+        {"gc_generation", std::make_shared<DataTypeNullable>(uint64),
+            "On a `RoundFinish` row, the generation the attempt wrote with the GC state; NULL when it wrote none. "
+            "A `Failed` or `Cancelled` row can have it: the exception came after the commit."},
+        {"trigger", triggerDataType(), "`Scheduled` (background tick), `Manual` (`SYSTEM CAS GC RUN`) or `Rebuild` (`SYSTEM CAS GC REBUILD`)."},
+        {"blobs_condemned", uint64, "Blobs the attempt marked for deletion."},
+        {"blobs_scheduled_for_deletion", uint64, "Condemned blobs whose deletion intent the attempt confirmed."},
+        {"blobs_deleted", uint64, "Blob deletes the store answered as removed."},
+        {"blobs_already_absent", uint64, "Blob deletes the store answered as already gone."},
+        {"blobs_replaced", uint64, "Blob deletes refused because the body has a newer version."},
+        {"blobs_spared", uint64, "Condemned blobs referenced again and left alone."},
+        {"blob_delete_failures", uint64, "Pending rows with a failed `HEAD` or blob delete job, plus one per refused job enqueue. A failure fails the round."},
+        {"blob_deletes_answered", uint64, "Blob deletes that got any answer."},
+        {"manifests_deleted", uint64, "Manifests of removed parts whose delete request returned; a batch delete does not tell removed from already absent."},
+        {"mounts_fenced", uint64, "Mounts with an expired lease that the attempt fenced."},
+        {"anomalies", uint64, "Fold anomalies the attempt recorded; the round survives them."},
+        {"is_deletion_suppressed", uint8, "1 when the fold closed the gate on deleting blobs and objects for this attempt."},
+        {"namespaces_held", uint64, "Namespaces the fold holds: their ref changes are not folded until the hold clears."},
+        {"namespaces_in_frontier", uint64, "Namespaces the fold had to read to the end of their ref changes."},
+        {"namespaces_proven", uint64, "Namespaces of the frontier the fold read to the end. Fewer than `namespaces_in_frontier` closes the deletion gate."},
+        {"blobs_pending_delete", uint64, "Blobs with a confirmed deletion intent in the GC state the fold wrote; durable only when `gc_generation` is set."},
+        {"phase_metrics", counters_map, "Counts of the phase on a `PhaseFinish` row."},
+        {"ProfileEvents", counters_map,
+            "Counters of the attempt (`RoundFinish`) or of the phase (`PhaseFinish`), requests of GC worker threads included. "
+            "Phase rows do not sum to the round row."},
     };
 }
 
 void ContentAddressedGarbageCollectionLogElement::appendToBlock(MutableColumns & columns) const
 {
+    const Rec & r = record;
     size_t i = 0;
     columns[i++]->insert(getFQDNOrHostName());
     columns[i++]->insert(DateLUT::instance().toDayNum(event_time).toUnderType());
     columns[i++]->insert(event_time);
     columns[i++]->insert(event_time_microseconds);
-    columns[i++]->insert(static_cast<Int8>(event_type));
-    columns[i++]->insert(disk_name);
-    columns[i++]->insert(srid);
-    columns[i++]->insert(gc_id);
-    columns[i++]->insert(static_cast<Int8>(trigger));
-    columns[i++]->insert(round);
-    columns[i++]->insert(static_cast<Int8>(outcome));
-    columns[i++]->insert(candidates_marked);
-    columns[i++]->insert(objects_deleted);
-    columns[i++]->insert(objects_absent);
-    columns[i++]->insert(objects_replaced);
-    columns[i++]->insert(objects_spared);
-    columns[i++]->insert(manifests_deleted);
-    columns[i++]->insert(entries_condemned);
-    columns[i++]->insert(entries_intent_confirmed);
-    columns[i++]->insert(entries_bodies_deleted);
-    columns[i++]->insert(entries_body_delete_failed);
-    columns[i++]->insert(fence_outs);
-    columns[i++]->insert(anomalies);
-    columns[i++]->insert(duration_ms);
-    columns[i++]->insert(error);
-    columns[i++]->insert(error_code);
-    {
-        Map map;
-        map.reserve(profile_events.size());
-        for (const auto & [k, v] : profile_events)
-            map.push_back(Tuple{k, v});
-        columns[i++]->insert(map);
-    }
-    columns[i++]->insert(round_id);
-    columns[i++]->insert(phase);
-    columns[i++]->insert(phase_duration_microseconds);
-    {
-        Map map;
-        map.reserve(phase_metrics.size());
-        for (const auto & [k, v] : phase_metrics)
-            map.push_back(Tuple{k, v});
-        columns[i++]->insert(map);
-    }
+    columns[i++]->insert(r.query_id);
+    columns[i++]->insert(thread_id);
+    columns[i++]->insert(thread_name);
+    columns[i++]->insert(static_cast<Int8>(r.event_type));
+    columns[i++]->insert(r.phase_number);
+    columns[i++]->insert(r.phase);
+    columns[i++]->insert(statusName(r.status));
+    columns[i++]->insert(r.error_code);
+    columns[i++]->insert(r.error);
+    columns[i++]->insert(r.duration_microseconds);
+    columns[i++]->insert(r.disk_name);
+    columns[i++]->insert(r.server_root_id);
+    columns[i++]->insert(r.gc_id);
+    columns[i++]->insert(r.gc_round_attempt_id);
+    columns[i++]->insert(r.gc_round_number);
+    columns[i++]->insert(r.gc_generation ? Field(*r.gc_generation) : Field());
+    columns[i++]->insert(static_cast<Int8>(r.trigger));
+    columns[i++]->insert(r.blobs_condemned);
+    columns[i++]->insert(r.blobs_scheduled_for_deletion);
+    columns[i++]->insert(r.blobs_deleted);
+    columns[i++]->insert(r.blobs_already_absent);
+    columns[i++]->insert(r.blobs_replaced);
+    columns[i++]->insert(r.blobs_spared);
+    columns[i++]->insert(r.blob_delete_failures);
+    columns[i++]->insert(r.blob_deletes_answered);
+    columns[i++]->insert(r.manifests_deleted);
+    columns[i++]->insert(r.mounts_fenced);
+    columns[i++]->insert(r.anomalies);
+    columns[i++]->insert(static_cast<UInt8>(r.is_deletion_suppressed));
+    columns[i++]->insert(r.namespaces_held);
+    columns[i++]->insert(r.namespaces_in_frontier);
+    columns[i++]->insert(r.namespaces_proven);
+    columns[i++]->insert(r.blobs_pending_delete);
+    columns[i++]->insert(mapOf(r.phase_metrics));
+    columns[i++]->insert(mapOf(r.profile_events));
 }
 
 ContentAddressedGarbageCollectionLog::ContentAddressedGarbageCollectionLog(ContextPtr context_, const SystemLogSettings & settings_)
