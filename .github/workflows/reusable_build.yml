@@ -67,6 +67,18 @@ jobs:
     steps:
       - name: Check out repository code
         uses: Altinity/checkout@a6535ac1d2a2cb11b80968b640bcc3a36945892a
+        env:
+          # Altinity/checkout clones the submodules itself with `git submodule update`,
+          # which does not inherit actions/checkout's credentials, so every fetch is
+          # anonymous and GitHub refuses some of them with 401. Authenticate them by
+          # rewriting github.com URLs to carry the job token. Scoped to this step.
+          GIT_CONFIG_COUNT: 2
+          GIT_CONFIG_KEY_0: url.https://x-access-token:${{ github.token }}@github.com/.insteadOf
+          GIT_CONFIG_VALUE_0: https://github.com/
+          # Empty value clears any credential helper on the runner, so git never
+          # saves the token on a static builder.
+          GIT_CONFIG_KEY_1: credential.helper
+          GIT_CONFIG_VALUE_1: ""
         with:
           clear-repository: true
           ref: ${{ fromJson(inputs.data).git_ref }}
