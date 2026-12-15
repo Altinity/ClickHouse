@@ -765,12 +765,22 @@ DB::HTTPHeaderEntries RestCatalog::getAuthHeaders(const AuthContext & auth_conte
 
     if (token_forwarding.forward_user_token)
     {
-        DB::HTTPHeaderEntries headers;
-        headers.emplace_back(
-            "Authorization",
-            "Bearer "
-                + getForwardedToken(catalog_state, auth_context.generation, auth_context.auth_token, auth_context.update_token));
-        return headers;
+        /// Background work without a user session (e.g. export partition) authenticates with the service
+        /// credential below, but only if the database has one. This is never chosen implicitly: a missing user
+        /// token on an ordinary query still fails in `getForwardedToken`.
+        if (DB::isServiceIdentityAuthToken(auth_context.auth_token))
+        {
+            requireServiceIdentity(warehouse);
+        }
+        else
+        {
+            DB::HTTPHeaderEntries headers;
+            headers.emplace_back(
+                "Authorization",
+                "Bearer "
+                    + getForwardedToken(catalog_state, auth_context.generation, auth_context.auth_token, auth_context.update_token));
+            return headers;
+        }
     }
 
     /// Option 2: user provided grant_type and client credentials for OAuthClientCredentialsRequest.
@@ -815,6 +825,18 @@ MultiVersion<AccessToken>::Version RestCatalog::publishServiceToken(AccessToken 
 void RestCatalog::validateForwardedToken(const DB::ForwardedAuthTokenPtr & auth_token) const
 {
     ICatalog::validateForwardedToken(getContext(), auth_token, warehouse);
+}
+
+bool RestCatalog::hasServiceIdentity() const
+{
+    if (!token_forwarding.forward_user_token)
+        return true;
+
+    if (!token_forwarding.background_service_identity)
+        return false;
+
+    const auto catalog_state = getStateSnapshot();
+    return !catalog_state->client_id.empty() || !catalog_state->client_secret.empty();
 }
 
 String RestCatalog::getForwardedToken(
@@ -1008,6 +1030,12 @@ struct RestCatalog::PreparedAuthChanges : ICatalog::PreparedSettingsChanges
 {
     std::unique_ptr<const CatalogState> new_state;
     std::unique_ptr<AccessToken> new_access_token;
+
+    /// The catalog credential changed but no token was minted with the new one (a catalog that forwards user tokens
+    /// does not mint one, unless it also forwards an actor token). The cached service token was minted with the old
+    /// credential, and as long as the catalog still accepts it the refresh on 401/403 never runs, so drop it: the next
+    /// background call mints a token with the new credential.
+    bool drop_cached_service_token = false;
 };
 
 ICatalog::PreparedSettingsChangesPtr RestCatalog::prepareSettingsChanges(
@@ -1021,6 +1049,9 @@ ICatalog::PreparedSettingsChangesPtr RestCatalog::prepareSettingsChanges(
     auto prepared = std::make_unique<PreparedAuthChanges>();
     std::optional<DB::HTTPHeaderEntries> new_auth_headers;
     applySettingsChangesToState(changes, *old_state, new_state, new_auth_headers, prepared->new_access_token);
+
+    prepared->drop_cached_service_token = !prepared->new_access_token
+        && (new_state.client_id != old_state->client_id || new_state.client_secret != old_state->client_secret);
 
     if (token_forwarding.forward_user_token)
     {
@@ -1055,6 +1086,8 @@ void RestCatalog::commitSettingsChanges(ICatalog::PreparedSettingsChangesPtr pre
         state.set(std::move(prepared_auth->new_state));
         if (prepared_auth->new_access_token)
             access_token.set(std::move(prepared_auth->new_access_token));
+        else if (prepared_auth->drop_cached_service_token)
+            access_token.set(std::unique_ptr<const AccessToken>{});
 
         /// Publish the state before its generation; readers load them in the opposite order.
         auth_generation.fetch_add(1, std::memory_order_release);
@@ -1860,7 +1893,7 @@ DB::ReadWriteBufferFromHTTPPtr RestCatalog::createReadBuffer(
     catch (const DB::HTTPException & e)
     {
         const auto status = e.getHTTPStatus();
-        if (!shouldRetryWithFreshToken(status))
+        if (!shouldRetryWithFreshToken(status, auth_token))
             throw;
 
         ProfileEvents::increment(ProfileEvents::DataLakeRestCatalogUnauthorized);
@@ -1869,9 +1902,11 @@ DB::ReadWriteBufferFromHTTPPtr RestCatalog::createReadBuffer(
     }
 }
 
-bool RestCatalog::shouldRetryWithFreshToken(Poco::Net::HTTPResponse::HTTPStatus status) const
+bool RestCatalog::shouldRetryWithFreshToken(
+    Poco::Net::HTTPResponse::HTTPStatus status, const DB::ForwardedAuthTokenPtr & auth_token) const
 {
-    if (token_forwarding.forward_user_token)
+    /// The service identity uses the client-credentials token, which is refreshed like in a non-forwarding catalog.
+    if (token_forwarding.forward_user_token && !DB::isServiceIdentityAuthToken(auth_token))
         return token_forwarding.exchangeEnabled() && status == Poco::Net::HTTPResponse::HTTPStatus::HTTP_UNAUTHORIZED;
 
     return update_token_if_expired
@@ -2614,7 +2649,8 @@ bool RestCatalog::getTableMetadataImpl(
         if (object->has("metadata-location") && !object->get("metadata-location").isEmpty())
         {
             auto metadata_location = object->get("metadata-location").extract<String>();
-            result.setDataLakeSpecificProperties(DataLakeSpecificProperties{ .iceberg_metadata_file_location = metadata_location });
+            result.setDataLakeSpecificProperties(DataLakeSpecificProperties{
+                .iceberg_metadata_file_location = metadata_location, .iceberg_table_uuid = table_uuid});
         }
     }
 
@@ -2702,7 +2738,7 @@ void RestCatalog::sendRequest(
     }
     catch (const DB::HTTPException & e)
     {
-        if (!shouldRetryWithFreshToken(e.getHTTPStatus()))
+        if (!shouldRetryWithFreshToken(e.getHTTPStatus(), auth_token))
             throw;
 
         ProfileEvents::increment(ProfileEvents::DataLakeRestCatalogUnauthorized);

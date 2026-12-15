@@ -423,6 +423,9 @@ public:
     /// startup (see `getClient` and the `s3_load_table_anonymously_if_credentials_restricted` server setting).
     bool is_loading_from_existing_metadata = false;
 
+    /// Set by `initialize` when the arguments come from a named collection.
+    bool initialized_from_named_collection = false;
+
     /// False when the storage is instantiated from anything other than a user-issued `CREATE`
     /// (ATTACH, server startup, RESTORE, replicated-DDL replay). `initPartitionStrategy` must not
     /// apply the `file_like_engine_default_partition_strategy` default to such tables: a pre-26.6
@@ -442,6 +445,13 @@ public:
     /// collection. `initialize` materializes it back into the engine args so that the persisted
     /// DDL does not depend on the setting at attach time.
     String url_overridden_by_base_setting;
+
+    /// The Iceberg `table-uuid` a catalog has already returned for this table together with its metadata
+    /// location, empty if unknown. It is set only by a `DataLakeCatalog` database. The Iceberg metadata
+    /// layer uses it to key the metadata files cache for the very first metadata read, whose uuid
+    /// otherwise could only be learned by reading that file. It does not take part in the resolution
+    /// of the metadata file, which is why it is not an `iceberg_metadata_table_uuid` setting.
+    String catalog_iceberg_table_uuid;
 
 protected:
     void checkFormat() const;

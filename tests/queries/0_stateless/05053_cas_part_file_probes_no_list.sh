@@ -15,7 +15,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 DISK="disk(type = object_storage, object_storage_type = local, metadata_type = cas, cas_unsafe_remount_no_delay = 1,
     cas_server_root_id = '${CLICKHOUSE_DATABASE}_cas95',
     name = '${CLICKHOUSE_DATABASE}_cas95_cas',
-    path = '${CLICKHOUSE_DATABASE}_cas95_cas_pool/')"
+    path = '${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_cas95_cas_pool/')"
 
 for n in 20 200; do
     ${CLICKHOUSE_CLIENT} -q "DROP TABLE IF EXISTS t_$n"

@@ -20,7 +20,7 @@ DISK="disk(type = object_storage, object_storage_type = local, metadata_type = c
     cas_server_root_id = '${CLICKHOUSE_DATABASE}_05054',
     cas_gc_enabled = 0,
     name = '${DISK_NAME}',
-    path = '${CLICKHOUSE_DATABASE}_05054_cas_pool/')"
+    path = '${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_05054_cas_pool/')"
 
 run_case()
 {

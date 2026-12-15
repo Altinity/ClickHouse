@@ -14,8 +14,9 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 DISK_NAME="ca_fsck_partial_${CLICKHOUSE_TEST_UNIQUE_NAME}_${RANDOM}"
 # Fresh directories: a leftover pool of an earlier run may still be mounted by the server and is never touched.
-POOL_DIR=$(mktemp -d "${CLICKHOUSE_USER_FILES_UNIQUE}_fsck_partial_XXXXXX") || { echo "mktemp failed"; exit 1; }
-COPY_DIR=$(mktemp -d "${CLICKHOUSE_USER_FILES_UNIQUE}_fsck_partial_copy_XXXXXX") || { echo "mktemp failed"; exit 1; }
+mkdir -p "${CLICKHOUSE_DISKS_FILES}"
+POOL_DIR=$(mktemp -d "${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_TEST_UNIQUE_NAME}_fsck_partial_XXXXXX") || { echo "mktemp failed"; exit 1; }
+COPY_DIR=$(mktemp -d "${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_TEST_UNIQUE_NAME}_fsck_partial_copy_XXXXXX") || { echo "mktemp failed"; exit 1; }
 chmod 755 "${POOL_DIR}" "${COPY_DIR}"
 OUT="${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}_fsck.out"
 ERR="${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}_fsck.err"

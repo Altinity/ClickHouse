@@ -141,7 +141,7 @@ A query that is killed with `KILL QUERY` or hits its time limit stops `CAS` work
 - A retry after a failed request. The retry is not sent. When a read or a blob upload failed before the stop, the query fails with that request's error, or with a retry-later `NETWORK_ERROR` (210) that names a credential refusal, not with the stop's own error. That request's error can itself be `TIMEOUT_EXCEEDED` (159), when the failed attempt timed out. When a metadata write failed before the stop, the query fails with a retry-later `NETWORK_ERROR` (210) that says the write is unresolved and what a read of the key found; it does not carry the store's error. A metadata write that the store refused, with no earlier attempt left unanswered, keeps the store's error. When such a write was refused for its credentials and the stop cancels its resend with fresh credentials, it fails with a retry-later `NETWORK_ERROR` (210) that names the refusal. When the request fails after the stop, the S3 client reports the stop itself (see below). The pause before a retry notices the stop within 200 ms. A pause inside cleanup that the operation owes after a send runs to its end, and the request is sent once more unless the mount fence, the mount lease or a deadline stops it; if that attempt fails after the stop, it is not retried.
 - The next step of work that `CAS` can resume later: the catalog cleanup of a manual `SYSTEM CAS GC RUN`, the drain of `SYSTEM CAS DROP POOL MEMBER`, and the upload of a blob body the writer has to publish, because the store does not hold the blob or holds one the writer cannot reuse. The query fails with `QUERY_WAS_CANCELLED` or `TIMEOUT_EXCEEDED`. When an earlier upload attempt of the same blob failed, the check before the next upload fails the query with that attempt's error instead. The drain checks the stop before each of the member's namespaces, before the listing of its manifests and after each page of that listing arrives, before each group of its manifests and before each key it deletes. A `SYSTEM CAS DROP POOL MEMBER` stopped after its drain began leaves the member retired; rerun it to finish. Stopped before that, it can leave the member as it was.
 
-Everywhere else the `CAS` requests of a stopped query run as on a plain S3 disk, except the upload of a part that is being built (see below). This covers the first attempt of every other request, a new decision after another writer won a race before the stop, waits for other callers, cleanup after a failed write, transaction rollback, dropping a table or a temporary table, `SYSTEM CAS FORGET`, and the scan of `SYSTEM CAS FSCK`.
+Everywhere else the `CAS` requests of a stopped query run as on a plain S3 disk. This covers the first attempt of every request, a new decision after another writer won a race before the stop, waits for other callers, cleanup after a failed write, transaction rollback, dropping a table or a temporary table, `SYSTEM CAS FORGET`, and the scan of `SYSTEM CAS FSCK`.
 
 The S3 client reports a stopped query's error in place of any failed answer from the store, as on a plain S3 disk. This includes an expected answer of a healthy store, such as `404` for a key that does not exist. So the query can still fail with `QUERY_WAS_CANCELLED` or `TIMEOUT_EXCEEDED` when the store answers with an error after the stop. A bulk delete that the store answers successfully, with an error for one of its keys, keeps that key's error. Writes of several queries to one table's metadata can be sent together by one of them. When that query is stopped, such a failed answer can fail the other queries' writes in the same request too.
 
@@ -154,72 +154,12 @@ Two background owners stop `CAS` work at its next step, with their own error:
 
 A `GC` round that `SYSTEM CAS GC STOP` ends is recorded as `Stopped` in `system.cas_gc_log`. A manual round whose query is killed or timed out is recorded as `Stopped` when it ends with `QUERY_WAS_CANCELLED`, or with one of the transient errors `S3_ERROR`, `NETWORK_ERROR`, `SOCKET_TIMEOUT`, `TIMEOUT_EXCEEDED`, `ABORTED` or `MEMORY_LIMIT_EXCEEDED`. It is recorded as `Error` when it ends with any other error, for example `READONLY`. A stop that comes after the round's last check leaves the round's own outcome.
 
-A stop also ends the upload of a part that is being built:
-
-- The `INSERT` ends with `QUERY_WAS_CANCELLED` after `KILL QUERY`, or with `TIMEOUT_EXCEEDED` when it reaches
-  `max_execution_time` with `timeout_overflow_mode = 'throw'`. It may be retried unchanged.
-- The stop is noticed while a blob body is being sent, usually within a second. A bandwidth limit can add its own
-  wait. No time is promised.
-- With `cas_staging_backend = s3` the write to the staging object is what is stopped, also for a data file written
-  into an existing part.
-- A blob body that was cut may still have reached the store. Cleanup is best effort, and the rest is left to GC. The
-  next mount start removes a staging object.
-- The server aborts the incomplete multipart upload of a cut body. If the abort fails, the upload stays until the
-  bucket's lifecycle rule removes it.
-- A stopped upload may log an error line for each cancelled request of a multipart upload.
-- A fetch or a move that a query runs itself (`ALTER TABLE ... FETCH PARTITION`, `ALTER TABLE ... MOVE PARTITION`)
-  is stopped with that query.
-
-The upload of the result of a merge or a mutation, of a fetched part and of a moved part is stopped too. The stop
-reaches the body being sent at its next check. On a test stand the upload stopped within seconds. That is a measured
-time, not a bound.
-
-| What stops the upload | What does not |
-|---|---|
-| `SYSTEM STOP MERGES`, `SYSTEM STOP FETCHES`, `SYSTEM STOP MOVES` for the table | `KILL QUERY` on a foreground `OPTIMIZE`: the merge runs under its own task. `OPTIMIZE ... DRY RUN PARTS` runs inside the query and stops with it |
-| `KILL MUTATION` | A shutdown while a client connection is still open: it waits for the connection first |
-| `DROP TABLE`, `DETACH TABLE` | Another replica that is already uploading the same result |
-| Server shutdown | `SYSTEM STOP MERGES ... ON VOLUME`: it changes selection and does not cancel a running merge |
-| | A server-side copy: no body is streamed |
-
-What you see after such a stop:
-
-- A cancelled merge or mutation is expected after a stop, not a failure. A `MergeTree` table usually logs an error
-  line "Cancelled merging parts" or "Cancelled mutating parts" with code `ABORTED`. A cut that lands at the final
-  commit can log it at a lower level. A `ReplicatedMergeTree` table logs the cancellation at information level and
-  leaves `last_exception` of the queue entry as it was.
-- A cut with local staging may leave no failed row in `system.part_log`.
-- The source parts of a merge or mutation stay active, as long as the table exists. `DROP TABLE` removes its data.
-- After `SYSTEM STOP MERGES`, `SYSTEM STOP FETCHES` or `SYSTEM STOP MOVES`, work that is still eligible can be
-  selected again after the matching `SYSTEM START`. A `MergeTree` table selects afresh, so an insert made while
-  merges were stopped can change which parts are merged. After a restart, the work is scheduled again. This holds while the table and the work
-  still exist: a killed mutation is gone.
-- A running fetch has a row in `system.replicated_fetches`, also a fetch by relink. A running move has a row in
-  `system.moves`.
-
-A stop can leave:
-
-- The objects of a cancelled merge or mutation whose result part goes to a plain S3 disk of the same storage policy.
-- The objects that a stopped byte fetch onto a plain S3 disk had already written.
-- A `tmp-fetch_` directory or a `moving/` directory, when the stop coincides with a failed request. A later byte fetch of the same part removes
-  a `tmp-fetch_` directory only when it uses the same disk and the same temporary path; a retry can choose another disk. The startup
-  cleanup does not look under `detached/`: there, `ALTER TABLE ... DROP DETACHED PART` removes a named leftover, and it needs the
-  setting `allow_drop_detached`. A `moving/` directory is
-  removed when the table is loaded again, if removal of stale moving parts is enabled (the default).
-
-Known limits:
-
-- A `SYSTEM STOP` followed by a `SYSTEM START` in quick succession can be missed by an upload that is running.
-- Other work can still hold a shutdown, for example a fetch blocked in a read that does not return.
-- A running step of an `EXPORT PART` is not cancelled by a shutdown. It is waited for and can hold the shutdown.
-- Cleanup after a cut retries its requests. A shutdown with the object store unreachable waits for those retries.
-
 No stop interrupts:
 
-- Any other request already in flight.
+- A request already in flight.
 - The first attempt of a read, and a read that only waits for another reader's result.
 - A recovery walk that is already running. On S3 the walk of a stopped query still fails at the first error answer. A walk that looks for a record after its last one ends with such an answer, the `404` for that key; a walk that ends at the table's final removal record looks for none. The failed read is not retried. When the stop cuts short the read that follows a refused write of the walk, the walk ends with a retry-later `NETWORK_ERROR` (210) instead of starting again.
-- Cleanup that the operation owes after a send.
+- Cleanup that the operation owes after a send, and merges.
 
 If the stop lands after a metadata write whose outcome is unknown, the error is the retry-later `NETWORK_ERROR` (210), and its message says the write is unresolved or its outcome is unknown. Check the table before you repeat the write.
 
