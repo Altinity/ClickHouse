@@ -5590,7 +5590,7 @@ void CasRefLedger::dropRef(const RootNamespace & ns, const String & ref_name)
 
     /// The ref was dropped (a removal operation GC folds as a true removal). `object_hash` is the
     /// manifest the ref named, so a part's "publish -> drop" life is reconstructable from the rows.
-    EventEmitter{*this}.emit([&](CasEvent & e)
+    EventEmitter{*this}.emitContained([&](CasEvent & e)
     {
         classifyEvent(e, CasLogEventType::RefDrop, CasEventStatus::Ok);
         e.namespace_ = ns.string();

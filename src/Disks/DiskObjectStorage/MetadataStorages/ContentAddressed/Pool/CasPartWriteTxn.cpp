@@ -456,7 +456,7 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
                 if (readBlobIntent(op, store->layout(), ref, *identity, Retry::standard()))
                 {
                     reason = BlobPublicationReason::IntentPresent;
-                    EventEmitter{*store}.emit([&](CasEvent & event)
+                    EventEmitter{*store}.emitContained([&](CasEvent & event)
                     {
                         classifyEvent(event, CasLogEventType::BlobIntentObserve, CasEventStatus::Ok);
                         event.blob_hash = blobIdOf(ref);
@@ -471,7 +471,7 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
                     requireAdmitted("before the body-put-avoided observation is recorded");
                     ProfileEvents::increment(ProfileEvents::CASBlobsReused);
                     ProfileEvents::increment(ProfileEvents::CASBlobsReusedBytes, source.size);
-                    EventEmitter{*store}.emit([&](CasEvent & event)
+                    EventEmitter{*store}.emitContained([&](CasEvent & event)
                     {
                         classifyEvent(event, CasLogEventType::BlobReuse, CasEventStatus::Ok);
                         event.blob_hash = blobIdOf(ref);
@@ -575,7 +575,7 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
         /// A publication may land just as this mount loses its fence. The bytes are harmless debris,
         /// but they cannot become dependency proof for the fenced transaction.
         requireAdmitted("before the publication is recorded");
-        EventEmitter{*store}.emit([&](CasEvent & event)
+        EventEmitter{*store}.emitContained([&](CasEvent & event)
         {
             classifyEvent(event, CasLogEventType::BlobWrite, CasEventStatus::Ok, publicationReasonCode(reason));
             event.blob_hash = blobIdOf(ref);
@@ -778,7 +778,9 @@ ManifestId PartWriteTxn::stageManifest(std::vector<ManifestEntry> entries)
     ProfileEvents::increment(ProfileEvents::CASManifestsWritten);
     ProfileEvents::increment(ProfileEvents::CASInlineFilesWrittenBytes, inline_total);
 
-    EventEmitter{*store}.emit([&](CasEvent & e)
+    /// Recorded before the row, so a dropped row cannot hide the body from writer cleanup.
+    staged_manifests.push_back(id);
+    EventEmitter{*store}.emitContained([&](CasEvent & e)
     {
         classifyEvent(e, CasLogEventType::ManifestWrite, CasEventStatus::Ok);
         e.namespace_ = owning_ns.string();
@@ -789,7 +791,6 @@ ManifestId PartWriteTxn::stageManifest(std::vector<ManifestEntry> entries)
         fillManifestContents(e, body.entries, store->maxEventFileListEntries());
     });
 
-    staged_manifests.push_back(id);
     staged_manifest_leaves.emplace(id, std::move(leaves));
     return id;
 }
@@ -931,7 +932,7 @@ void PartWriteTxn::precommitAdd(const RootNamespace & target_ns, const String & 
 
     if (!appended || !*appended)
         return;
-    EventEmitter{*store}.emit([&](CasEvent & e)
+    EventEmitter{*store}.emitContained([&](CasEvent & e)
     {
         classifyEvent(e, CasLogEventType::PrecommitAdd, CasEventStatus::Ok);
         e.namespace_ = target_ns.string();
