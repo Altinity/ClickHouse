@@ -268,7 +268,7 @@ std::expected<String, Backend::RawConflict> ObjectStorageBackend::nativeConditio
     return normalizeTokenValue(buf->getResultObjectETag().value_or(String{}));
 }
 
-bool isStoreKeyAbsentAnswer(const std::exception & e)
+bool isStoreKeyAbsentAnswer([[maybe_unused]] const std::exception & e)
 {
     /// A stopped query's stored cause can carry a not-found code and says nothing about the key. Any other miss
     /// is the store's answer: the S3 client replaces a miss it sees under a killed query with the query's exception.
