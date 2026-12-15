@@ -558,7 +558,7 @@ One row, or one line per key. The counts describe the work this run did, whateve
 |---|---|---|
 | `disk_name` | `String` | SQL result only. Disk the command ran on. |
 | `server_root_id` | `String` | Pool member the command decommissioned. |
-| `status` | `LowCardinality(String)` | `Ok` when the owner carries a verified retirement. `RetirementUnverified` when the run stopped before its verified mark; `warnings` say why. |
+| `status` | `Enum8` | `Ok` when the owner carries a verified retirement. `RetirementUnverified` when the run stopped before its verified mark; `warnings` say why. |
 | `warnings` | `Array(String)` | Per-object drain failures and other notes. Offline, one `warnings=` pair per element, and none when empty. |
 | `namespaces_removed` | `UInt64` | Namespaces this run dropped. The catalog row of a `Live` namespace stays `Removing` until GC deletes it; see `namespaces_pending_gc`. |
 | `namespaces_already_removed` | `UInt64` | Catalog rows that were already `Removing` when this run reached them. |

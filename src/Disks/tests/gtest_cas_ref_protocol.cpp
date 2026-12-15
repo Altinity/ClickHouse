@@ -506,7 +506,7 @@ TEST(CASRefProtocol, ReadOnlyRecoveryWithoutAFrontierHintsAFewKeysPastTheEnd)
     for (const RefTxnId id : {RefTxnId{1, 1}, RefTxnId{1, 2}, RefTxnId{2, 1}, RefTxnId{2, 2}})
     {
         const uint64_t reads = f.backend->getCount(f.logKey(id));
-        EXPECT_LE(reads, 1u) << "a hint read an existing log key again: " << f.logKey(id);
+        EXPECT_EQ(reads, 1u) << "log key " << f.logKey(id);
         chain_reads += reads;
     }
     std::set<String> log_keys;

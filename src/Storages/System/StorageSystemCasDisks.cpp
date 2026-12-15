@@ -8,6 +8,7 @@
 #include <DataTypes/DataTypeString.h>
 #include <DataTypes/DataTypesNumber.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/ContentAddressedEnumDataType.h>
 #include <Storages/System/SystemTableSourceRegistry.h>
 #include <Common/Exception.h>
 
@@ -52,14 +53,7 @@ Field nullableUInt64(const std::optional<uint64_t> & value)
 ColumnsDescription StorageSystemCasDisks::getColumnsDescription()
 {
     auto lc_string = std::make_shared<DataTypeLowCardinality>(std::make_shared<DataTypeString>());
-    auto state_enum = std::make_shared<DataTypeEnum8>(DataTypeEnum8::Values{
-        {"Live", static_cast<Int8>(CasDiskState::Live)},
-        {"WritesPaused", static_cast<Int8>(CasDiskState::WritesPaused)},
-        {"IdentityLost", static_cast<Int8>(CasDiskState::IdentityLost)},
-        {"PoolReplaced", static_cast<Int8>(CasDiskState::PoolReplaced)},
-        {"PoolForgotten", static_cast<Int8>(CasDiskState::PoolForgotten)},
-        {"Constructing", static_cast<Int8>(CasDiskState::Constructing)},
-        {"Shutdown", static_cast<Int8>(CasDiskState::Shutdown)}});
+    auto state_enum = enumDataType<CasDiskState>();
     auto renewal_state_enum = std::make_shared<DataTypeEnum8>(DataTypeEnum8::Values{
         {"Dormant", renewalStateValue(RenewalState::Dormant)},
         {"StartupCall", renewalStateValue(RenewalState::StartupCall)},

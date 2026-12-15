@@ -11,6 +11,7 @@
 #include <DataTypes/DataTypesNumber.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/ContentAddressedMetadataStorage.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/ContentAddressedEnumDataType.h>
 #include <Interpreters/ContentAddressedGarbageCollectionLog.h>
 #include <Storages/System/SystemTableSourceRegistry.h>
 
@@ -44,12 +45,7 @@ ColumnsDescription StorageSystemCasGc::getColumnsDescription()
     auto counters_map = std::make_shared<DataTypeMap>(lc_string, std::make_shared<DataTypeUInt64>());
     auto nullable_date_time = std::make_shared<DataTypeNullable>(std::make_shared<DataTypeDateTime>());
     auto nullable_uint64 = std::make_shared<DataTypeNullable>(std::make_shared<DataTypeUInt64>());
-    auto state_enum = std::make_shared<DataTypeEnum8>(DataTypeEnum8::Values{
-        {"Running", static_cast<Int8>(LiveState::State::Running)},
-        {"Idle", static_cast<Int8>(LiveState::State::Idle)},
-        {"Follower", static_cast<Int8>(LiveState::State::Follower)},
-        {"Stopped", static_cast<Int8>(LiveState::State::Stopped)},
-        {"Disabled", static_cast<Int8>(LiveState::State::Disabled)}});
+    auto state_enum = enumDataType<LiveState::State>();
 
     return ColumnsDescription
     {

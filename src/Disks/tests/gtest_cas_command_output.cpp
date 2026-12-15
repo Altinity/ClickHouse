@@ -103,15 +103,22 @@ TEST(CASCommandOutput, GcRunColumnsAreGolden)
     EXPECT_EQ(columnList<RoundReport>(roundReportFields()), expected);
 }
 
-/// The `status` of each verdict is the value `system.cas_gc_log` writes for it.
+/// The `status` column has the type of `system.cas_gc_log.status`, and each verdict's value names the same status there.
 TEST(CASCommandOutput, GcRunStatusValuesAreTheValuesOfTheGcLog)
 {
+    const auto log_type = ContentAddressedGarbageCollectionLogElement::statusDataType();
+    EXPECT_EQ(casReportColumns<RoundReport>(roundReportFields()).getPhysical("status").type->getName(), log_type->getName());
+    const auto & log_enum = dynamic_cast<const DataTypeEnum8 &>(*log_type);
+
     RoundReport not_leader;
     RoundReport deferred = ledRound();
     deferred.deferred = true;
-    for (const RoundReport & report : {ledRound(), not_leader, deferred})
-        EXPECT_EQ(rowOf<RoundReport>(roundReportFields(), report).at("status"),
-            Field(static_cast<Int64>(roundVerdict(report))));
+    const std::vector<std::pair<RoundReport, String>> verdicts{{ledRound(), "Ok"}, {not_leader, "NotLeader"}, {deferred, "TooFewChanges"}};
+    for (const auto & [report, name] : verdicts)
+    {
+        const Int64 value = rowOf<RoundReport>(roundReportFields(), report).at("status").safeGet<Int64>();
+        EXPECT_EQ(String(log_enum.getNameForValue(static_cast<Int8>(value))), name);
+    }
 }
 
 TEST(CASCommandOutput, GcRunLeaderRowCarriesTheMeasuredGauges)
@@ -232,7 +239,7 @@ TEST(CASCommandOutput, DropPoolMemberColumnsAreGolden)
     const std::vector<String> expected{
         "disk_name String",
         "server_root_id String",
-        "status LowCardinality(String)",
+        "status Enum8('Ok' = 0, 'RetirementUnverified' = 1)",
         "warnings Array(String)",
         "namespaces_removed UInt64",
         "namespaces_already_removed UInt64",
@@ -272,7 +279,7 @@ DecommissionReport decommissionReport(bool retired)
 TEST(CASCommandOutput, DropPoolMemberVerifiedRetirementIsOk)
 {
     const auto row = rowOf<DecommissionReport>(decommissionReportFields(), decommissionReport(true));
-    EXPECT_EQ(row.at("status").safeGet<String>(), "Ok");
+    EXPECT_EQ(row.at("status"), Field(Int64(DropPoolMemberStatus::Ok)));
     EXPECT_EQ(row.at("server_root_id").safeGet<String>(), "victim");
     EXPECT_EQ(row.at("namespaces_removed").safeGet<UInt64>(), 2u);
     EXPECT_EQ(row.at("namespaces_already_removed").safeGet<UInt64>(), 1u);
@@ -288,7 +295,7 @@ TEST(CASCommandOutput, DropPoolMemberVerifiedRetirementIsOk)
 TEST(CASCommandOutput, DropPoolMemberUnverifiedRetirementFailsWithItsCountsPresent)
 {
     const auto row = rowOf<DecommissionReport>(decommissionReportFields(), decommissionReport(false));
-    EXPECT_EQ(row.at("status").safeGet<String>(), "RetirementUnverified");
+    EXPECT_EQ(row.at("status"), Field(Int64(DropPoolMemberStatus::RetirementUnverified)));
     EXPECT_EQ(row.at("namespaces_removed").safeGet<UInt64>(), 2u);
     EXPECT_EQ(row.at("manifests_deleted").safeGet<UInt64>(), 6u);
     const Array & warnings = row.at("warnings").safeGet<Array>();

@@ -216,6 +216,14 @@ public:
     {
         return nativeConditionalPut(key, bytes, ws);
     }
+    RawRemoval removeForTest(const String & key, const String & expected_value)
+    {
+        return removeUnder(key, expected_value, controlRequest(/*attempt_no=*/1));
+    }
+    std::vector<RawBatchRemoveResult> removeManyIfTokensMatchForTest(const std::vector<RawConditionalRemove> & removals)
+    {
+        return removeManyIfTokensMatchUnder(removals, controlRequest(/*attempt_no=*/1));
+    }
     /// Override the emulated backend's wall clock for deterministic expiry tests.
     void setEmuNowNsForTest(uint64_t now_ns);
     /// Return the guarded per-key token-state size for expiry tests.
@@ -256,6 +264,8 @@ private:
     RawListPage listUnder(const String & prefix, const String & cursor, size_t limit,
                           const ObjectStorageControlRequest & request);
     RawRemoval removeUnder(const String & key, const String & expected_value, const ObjectStorageControlRequest & request);
+    std::vector<RawBatchRemoveResult> removeManyIfTokensMatchUnder(
+        const std::vector<RawConditionalRemove> & removals, const ObjectStorageControlRequest & request);
     SentinelProbeResult probeSentinelUnder(const String & key, const ObjectStorageControlRequest & request);
     /// EmulatedSingleProcess state: per-key {etag, disambiguator} — see emuMintToken. A successfully
     /// deleted entry is retained only while its etag is recent enough that an immediate recreate could

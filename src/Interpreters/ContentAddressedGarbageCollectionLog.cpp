@@ -1,4 +1,5 @@
 #include <Interpreters/ContentAddressedGarbageCollectionLog.h>
+#include <Interpreters/ContentAddressedEnumDataType.h>
 #include <base/EnumReflection.h>
 #include <base/getFQDNOrHostName.h>
 #include <DataTypes/DataTypeDate.h>
@@ -27,15 +28,6 @@ namespace
 {
 
 using Rec = Cas::GcRoundLogRecord;
-
-template <typename E>
-DataTypePtr enumDataType()
-{
-    DataTypeEnum8::Values values;
-    for (const auto & [value, name] : magic_enum::enum_entries<E>())
-        values.emplace_back(String(name), static_cast<Int8>(value));
-    return std::make_shared<DataTypeEnum8>(std::move(values));
-}
 
 Map mapOf(const std::map<String, UInt64> & entries)
 {

@@ -690,8 +690,7 @@ TEST(CASOrphanSweepRequests, GenerationThreeTailWalksHintAFewKeysPastTheEnd)
     for (uint64_t seq = 1; seq <= kTail; ++seq)
     {
         const uint64_t reads = backend->getCount(layout.refLogKey(life, RefTxnId{2, seq}));
-        /// One read per key per walk: the recovery and the walk above the cursor.
-        EXPECT_LE(reads, 2u) << "log key " << seq << " read " << reads << " times";
+        EXPECT_EQ(reads, 2u) << "log key " << seq;
         chain_reads += reads;
     }
     EXPECT_EQ(totalLogReads(*backend, "/_log/"), chain_reads + past_end);
@@ -749,8 +748,7 @@ TEST(CASOrphanSweepRequests, GcRoundsOverAQuietGenerationThreeNamespaceWasteFewR
     for (uint64_t seq = 1; seq <= kTail; ++seq)
     {
         const uint64_t reads = backend->getCount(layout.refLogKey(life, RefTxnId{2, seq}));
-        /// Per round: one read by the fold and one per sweep walk.
-        EXPECT_LE(reads, kRounds * 3) << "log key " << seq << " read " << reads << " times";
+        EXPECT_EQ(reads, 3u) << "log key " << seq << " over " << kRounds << " rounds";
         chain_reads += reads;
     }
     EXPECT_EQ(totalLogReads(*backend, "/_log/"), chain_reads + past_end);
