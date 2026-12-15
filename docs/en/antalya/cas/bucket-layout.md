@@ -81,7 +81,7 @@ Objects per part with default settings:
 |---|---|---|
 | `Compact` (one `data.bin` for all columns) | 1: `data.bin`. Its marks are in the manifest | 1 |
 | `Wide` (files per column) | At least 2 per column: data and marks. A `String` column adds 2 more | 1 |
-| `Packed` (see [tuning](/antalya/cas/tuning#packed-parts)) | 1: `data.packed` | 1 |
+| `Packed` (see [tuning](/antalya/cas/tuning#packed-parts)) | 1: `data.packed`, plus projections | 1, plus projections |
 
 A blob is shared. When two parts have a file with the same bytes, both use one blob.
 

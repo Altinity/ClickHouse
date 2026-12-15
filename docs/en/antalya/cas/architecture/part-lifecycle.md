@@ -159,7 +159,7 @@ write, whatever the number of files or projections. A crash leaves either the pa
 | Outdated-part removal | One ref drop, see [Part removal](#part-removal) |
 | `DROP PART` | The part becomes outdated and is removed as in [Part removal](#part-removal): one ref drop |
 | `DROP TABLE` / `DETACHED` / `UNFREEZE` | A namespace or prefixed-ref drop. Blobs are never deleted here — removal is pointer-unlink plus deferred `GC` |
-| `RENAME TABLE` | Republishes every ref and verbatim file into the new namespace, then drops the old one. Not atomic across namespaces, but idempotent and re-drivable — true atomicity would need a move journal and is out of scope |
+| `RENAME TABLE` | In an `Atomic` database the table keeps its UUID and namespace; nothing moves. When the namespace changes (a non-`Atomic` layout), every ref and verbatim file is republished into the new namespace and the old one is dropped. The move is not atomic: a failure leaves the table split across both namespaces. Rerunning the same rename completes it only while the source is unchanged; inspect both sides first |
 | `FREEZE` / `BACKUP` / `RESTORE` / cross-disk `MOVE` | Each wraps the whole clone in one disk transaction, because a CAS part is one atomic unit |
 
 `FREEZE` is the one operation that materializes real bytes into a genuinely separate shadow

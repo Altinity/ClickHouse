@@ -45,10 +45,10 @@ So space comes back some time after `DROP`, not at once.
 |---|---|---|
 | One copy of the data for all replicas | Yes | Replicas on one bucket path share blobs. A fetch moves the manifest, with its inline small files. It does not upload the large files again when their blobs exist. |
 | No shared-storage state in `Keeper` | Yes | Refs, leases and `GC` state are objects in the bucket. `ReplicatedMergeTree` still uses `Keeper` for its replication log. |
-| Same data in several tables stored once | Partly | Only large files with identical bytes, the same algorithm and the same pool are shared. Small files are stored inside each manifest. Equal rows inside different parts are not shared. |
+| Same data in several tables stored once | Partly | Equal files are stored once when their payload, the hash algorithm and the pool match. Column data (`.bin`), marks in the `.mrk`–`.mrk3` and `.cmrk`–`.cmrk3` formats and an uncompressed `primary.idx` are always objects. Other small files are stored inside each manifest. Equal rows inside different parts are not shared. |
 | Lower storage bill | Partly | Duplicate files cost nothing. But `GC`, leases and logs send extra requests. Space returns only after `GC` rounds. |
 | Hot data with many small inserts | Partly | It works. But `GC` work grows with the change rate and the number of parts. A cold tier is the better fit. |
-| Backup | Partly | `BACKUP` and `RESTORE` work. The backup is not deduplicated. `FREEZE` is not a backup. |
+| Backup | Partly | `BACKUP` and `RESTORE` work. A backup stores identical files once within itself, not blobs across the pool, so its size follows the logical files. `FREEZE` is not a backup. |
 | Any S3-compatible store | Partly | The store must enforce conditional writes. AWS S3 works. Google Cloud Storage support is implemented, and its release gate is pending. Azure Blob Storage has no `CAS` conditional-write dialect yet. |
 | Encryption | No | `CAS` does not encrypt. An `encrypted` disk cannot wrap a `CAS` disk. Use encryption in the bucket. |
 | Protection from people with write rights on the bucket | No | Anyone who can write or delete under the path can damage the pool. Guard the bucket credential like an admin password. |
@@ -77,7 +77,7 @@ Do not use `CAS` in these cases:
 
 Each pool owns its prefix. Its bucket credential is its trust boundary. See [what must not run on the bucket](/antalya/cas/bucket-requirements#must-not) and [the trust boundary](/antalya/cas/bucket-requirements#trust-boundary).
 
-For replicated tables, set [`execute_merges_on_single_replica_time_threshold`](/operations/settings/merge-tree-settings#execute_merges_on_single_replica_time_threshold) above your usual merge time. The setting makes the choice best effort: a replica can still merge after it waits, or fetch. Budget for repeated merges.
+For replicated tables, set [`execute_merges_on_single_replica_time_threshold`](/reference/settings/merge-tree-settings/other#execute_merges_on_single_replica_time_threshold) above your usual merge time. The setting makes the choice best effort: a replica can still merge after it waits, or fetch. Budget for repeated merges.
 
 ## Compared with zero-copy replication {#zero-copy}
 

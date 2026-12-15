@@ -17,8 +17,8 @@ adversarial verification collects real dead ends — what was tried and delibera
 
 **Storage and object model.** Content-addressed blobs deduplicated across every replica sharing
 a pool; immutable part manifests; a pluggable blob-hash algorithm (`cityhash128` default,
-`xxh3-128`, or `sha256`) fixed per pool at creation; a JSON-text object format end to end (no
-binary framing, no protobuf) so any object can be read with ordinary line-oriented tools.
+`xxh3-128`, or `sha256`) fixed per pool at creation for new writes; a text envelope on every object (JSON Lines for control data),
+with raw payload zones for blobs and manifests.
 
 **Write path.** Conditional writes for mutable metadata/control objects; mandatory blob `HEAD`
 followed by adoption or unconditional, multipart-capable publication; a bounded thread pool
@@ -33,7 +33,7 @@ capability may change `Packed -> Full`; mutation does not provide `Full -> Packe
 a part-folder view cache sitting on that path.
 
 **Replication.** Fetch by relink between replicas sharing a pool — a replicated fetch publishes a
-ref pointing at blobs the pool already has, at zero bytes on the wire — with a publish-then-confirm
+ref pointing at blobs the pool already has, with no blob payload bytes on the wire — with a publish-then-confirm
 protocol that closes the sender-crash and stale-cache races a naive relink would be exposed to.
 
 **Garbage collection.** An 18-phase round built on a causal ack-floor (no separate fence-and-recheck

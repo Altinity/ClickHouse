@@ -9,8 +9,9 @@ doc_type: 'reference'
 
 # CAS architecture — replication {#replication}
 
-When two `ReplicatedMergeTree` replicas share a `CAS` pool, a fetch should move **no bytes** — the
-receiver already has access to the same blobs the sender does. The mechanism is a three-phase
+When two `ReplicatedMergeTree` replicas share a `CAS` pool, a fetch moves **no blob payloads** — the
+receiver already has access to the same blobs the sender does. The sender still sends the part manifest, which
+includes the small inline files, and the receiver sends a confirm request before it promotes. The mechanism is a three-phase
 handshake, fetch by relink, layered directly on the ordinary interserver part-fetch protocol. This
 page covers the handshake, the gates that decide whether it fires, what actually makes it safe
 against a concurrent `GC` round, and how detach/attach/drop reduce to the same primitives. The
@@ -107,7 +108,7 @@ A pool disk that is not live — its mount lease lost, its identity lost, or the
 still the target. The relink's own write gate refuses it and the fetch fails; a replication-queue fetch
 is retried by the queue, while a manual `FETCH PART` or `FETCH PARTITION` reports the error to the user.
 The part is never quietly placed on another disk instead. This is the behaviour a single-disk
-content-addressed policy always had, and a mixed policy now shares it.
+content-addressed policy always had, and a mixed policy shares it.
 
 The byte-fetch fallback after a relink that failed for a mechanism reason (for example a corrupted
 manifest) re-requests the bytes on the same pool disk, where they
@@ -161,5 +162,6 @@ evidence — then drops the source ref while it still names the republished mani
 that already exists with identical entries just drops the source, an idempotent re-drive; one with
 different entries throws.
 
-Manifests are therefore per-ref and never moved: a detach creates a new manifest for
-`detached/<part>` and retires the old one, and the blobs' net in-degree is unchanged.
+Manifests are per-ref. A rename inside one namespace, `DETACH` and `ATTACH` included, moves the ref and keeps its
+manifest. Only a cross-namespace rename or an existing destination republishes a new manifest; the blobs' net
+in-degree is unchanged.

@@ -10,8 +10,8 @@ doc_type: 'reference'
 # CAS architecture — overview {#overview}
 
 `CAS` ("content-addressed storage") is a `MetadataStorage` back-end for object-storage disks
-(`metadata_type = cas`) that stores every `MergeTree` part file once, addressed by the hash of
-its content. Many servers share one object-storage pool with no byte duplication, no zero-copy
+(`metadata_type = cas`) that stores each data and mark file of a `MergeTree` part, and every other large part
+file, once, addressed by the hash of its content. Many servers share one object-storage pool with no byte duplication, no zero-copy
 bookkeeping in `Keeper`, no per-replica local-disk reference state that grows with data volume,
 and no mutable per-blob refcount.
 
@@ -72,7 +72,7 @@ The invariants, in summary:
 |---|---|
 | No silent data loss | No path may delete an object a committed reference still names |
 | Revival is re-upload only | A condemned blob is never revived by copying it — only by re-uploading the original bytes under a fresh identity |
-| Exact-token deletes | Every delete names the exact object incarnation it removes, never "the object at this key" |
+| Exact-token deletes | Every delete of a blob body or a mutable object names the exact object incarnation it removes, never "the object at this key"; write-once metadata is deleted by key |
 | `TOKEN ⟹ CONTENT` | A repeated write token implies unchanged bytes — the backend must never let a token be reused over different content |
 | Fail closed on ambiguity | An operation that may have landed is never treated as one that did not |
 | One content-delete site | Exactly one place in the whole codebase ever deletes a blob body, gated on a previously published `GC` round |
@@ -86,7 +86,8 @@ Each server owns the catalog rows under its own identity and writes only its own
 — that part is shared-nothing, same as `ReplicatedMergeTree` today. What CAS adds is a single
 **shared** resource: the blob content space, addressed purely by content hash, which is
 write-once and conflict-free by construction — two servers writing the same content write the
-same key with the same bytes, so there is nothing to reconcile. The only mutual exclusion CAS
+same key; the stored bytes differ only in the header's fresh incarnation tag, and an existing body is reused after a
+`HEAD`, so there is nothing to reconcile. The only mutual exclusion CAS
 needs anywhere is a conditional write (create-if-absent, or compare-and-swap on a token) against
 a single object.
 
