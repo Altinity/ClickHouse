@@ -517,7 +517,7 @@ def test_missing_blob_is_reported():
             "SELECT blob_hash, object_key, error FROM system.cas_log "
             "WHERE disk_name = 'disk_cas_s3_blob_lost' AND event_type = 'BlobRead' "
             "AND status = 'Failed' AND reason = 'ObjectAbsent' FORMAT TSV"
-        ).strip().split("\n")
+        ).splitlines()
         assert len(rows) == 1, rows
         row_hash, row_key = rows[0].split("\t")[:2]
         assert row_hash == blob_hash, (rows, blob_hash)
