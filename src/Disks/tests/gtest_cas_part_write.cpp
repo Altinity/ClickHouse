@@ -62,6 +62,7 @@ extern const int NETWORK_ERROR;
 extern const int QUERY_WAS_CANCELLED;
 extern const int TIMEOUT_EXCEEDED;
 extern const int UNKNOWN_EXCEPTION;
+extern const int READONLY;
 }
 
 using namespace DB::Cas;
@@ -4021,11 +4022,15 @@ TEST(CASPartWriteTxn, BlobProbeFailedRowAndTheOriginalExceptionPropagates)
     EXPECT_EQ(throwing_sink.message, recorded.message);
 }
 
+/// Each case ends with `NETWORK_ERROR` or another code from a `HEAD` that is not a store failure, and
+/// each must leave no `BlobProbe` row. Exactly one guard of the failure row decides each case.
 TEST(CASPartWriteTxn, BlobProbeWritesNoRowForLocalStops)
 {
     const String payload = "probe-local-stop-payload";
-    enum class Stop : uint8_t { LocalFault, LostFence, StoppedQuery, RefusedBeforeFirstSend };
-    for (const Stop stop : {Stop::LocalFault, Stop::LostFence, Stop::StoppedQuery, Stop::RefusedBeforeFirstSend})
+    enum class Stop : uint8_t { LocalFault, OtherStoreCode, LostFence, StoppedQuery, BackgroundStop, RefusedBeforeFirstSend };
+    const auto network_error = [] { return std::make_exception_ptr(DB::Exception(DB::ErrorCodes::NETWORK_ERROR, "a network error")); };
+    for (const Stop stop :
+         {Stop::LocalFault, Stop::OtherStoreCode, Stop::LostFence, Stop::StoppedQuery, Stop::BackgroundStop, Stop::RefusedBeforeFirstSend})
     {
         SCOPED_TRACE(static_cast<int>(stop));
         BlobProbeFixture f(payload, /*clock_step_ms=*/10'000);
@@ -4041,17 +4046,39 @@ TEST(CASPartWriteTxn, BlobProbeWritesNoRowForLocalStops)
                 code = codeOnQueryThread([&](DB::Cas::tests::CasKillableQuery &) { upload(); });
                 EXPECT_EQ(code, -1) << "a non-store exception propagates unchanged";
                 break;
+            case Stop::OtherStoreCode:
+                /// A refusal propagates on the first attempt with its own code, so only the code check can keep the row out.
+                f.backend->head_fault = std::make_exception_ptr(DB::Exception(DB::ErrorCodes::READONLY, "a read-only store"));
+                expectThrowsCode(DB::ErrorCodes::READONLY, upload);
+                EXPECT_EQ(f.backend->blob_head_attempts, 1);
+                break;
             case Stop::LostFence:
                 f.backend->on_head_fault = [&] { f.pool->tripMountLost(); };
                 expectThrowsCode(DB::ErrorCodes::NETWORK_ERROR, upload);
                 break;
             case Stop::StoppedQuery:
+                f.backend->head_fault = network_error();
                 code = codeOnQueryThread([&](DB::Cas::tests::CasKillableQuery & query)
                 {
                     f.backend->on_head_fault = [&] { query.kill(); };
                     upload();
                 });
-                EXPECT_NE(code, 0);
+                EXPECT_EQ(code, DB::ErrorCodes::NETWORK_ERROR) << "the stopped query keeps the store failure, so the catch is reached";
+                break;
+            case Stop::BackgroundStop:
+                f.backend->head_fault = network_error();
+                code = codeOnQueryThread([&](DB::Cas::tests::CasKillableQuery &)
+                {
+                    std::atomic<bool> stopped{false};
+                    const auto background = DB::Cas::OwnerScope::background([&]
+                    {
+                        if (stopped.load())
+                            throw DB::Exception(DB::ErrorCodes::NETWORK_ERROR, "background owner stopped");
+                    });
+                    f.backend->on_head_fault = [&] { stopped = true; };
+                    upload();
+                });
+                EXPECT_EQ(code, DB::ErrorCodes::NETWORK_ERROR) << "the owner's verdict is a network error, so the catch is reached";
                 break;
             case Stop::RefusedBeforeFirstSend:
                 f.pool->mountRequests().setAttemptReservationForTest(10'000'000'000ULL);

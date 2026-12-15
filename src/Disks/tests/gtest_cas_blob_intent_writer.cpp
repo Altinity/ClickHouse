@@ -569,7 +569,7 @@ void expectRequestCounts(const CasEvent & event, std::optional<UInt64> puts)
 
 }
 
-TEST(CASBlobWriteEvents, BlobWriteReportsOneHeadAndOnePut)
+TEST(CASBlobWriteEvents, BlobWriteReportsOnePutAndNoProbeRowForAFirstAttemptHead)
 {
     auto backend = std::make_shared<WriterBackend>();
     auto pool = openPool(backend);
@@ -583,6 +583,7 @@ TEST(CASBlobWriteEvents, BlobWriteReportsOneHeadAndOnePut)
     const auto writes = events->typed(CasLogEventType::BlobWrite);
     ASSERT_EQ(writes.size(), 1u);
     expectRequestCounts(writes[0], 1);
+    EXPECT_TRUE(events->typed(CasLogEventType::BlobProbe).empty());
 }
 
 TEST(CASBlobWriteEvents, BlobReuseWithoutAnyPutHasNoAttempts)
@@ -602,7 +603,7 @@ TEST(CASBlobWriteEvents, BlobReuseWithoutAnyPutHasNoAttempts)
     expectRequestCounts(reuses[0], std::nullopt);
 }
 
-TEST(CASBlobWriteEvents, BlobIntentObserveCountsTheHeadAndTheLaterWriteTheOnePut)
+TEST(CASBlobWriteEvents, BlobIntentObserveHasNoCountAndTheLaterWriteReportsOnePut)
 {
     auto backend = std::make_shared<WriterBackend>();
     auto pool = openPool(backend);
@@ -621,6 +622,7 @@ TEST(CASBlobWriteEvents, BlobIntentObserveCountsTheHeadAndTheLaterWriteTheOnePut
     const auto writes = events->typed(CasLogEventType::BlobWrite);
     ASSERT_EQ(writes.size(), 1u);
     expectRequestCounts(writes[0], 1);
+    EXPECT_TRUE(events->typed(CasLogEventType::BlobProbe).empty());
 }
 
 /// A publication was lost after it landed, and a deletion intent for it appeared before the next `HEAD`: the observe

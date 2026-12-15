@@ -69,7 +69,7 @@ guarantee: rows kept by a log that never starts, and rows lost to a full queue o
 - `payload_bytes` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Data bytes the object carries. On a manifest row with `is_files_truncated = 0`, `payload_bytes = arraySum(files.payload_bytes)`.
 - `stored_bytes` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Bytes stored: for a blob `payload_bytes` plus the blob header, for a manifest its encoded body.
 - `duration_microseconds` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Duration of the operation, measured with millisecond precision.
-- `attempts` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Requests sent for the thing the row reports; `NULL` when not counted. A read or `HEAD` counts requests sent, a write counts write attempts (the reads that settle a write are not counted). By event:
+- `attempts` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Attempts made for the thing the row reports; `NULL` when not counted. A read or `HEAD` counts requests sent, a write counts write attempts (the reads that settle a write are not counted), and a `NamespaceFoldHold` row counts hold attempts. By event:
     - `ManifestWrite`: write attempts of the manifest `PUT`.
     - `ManifestRead`: `GET` requests sent for the manifest. Rows exist only for reads that failed; a read that needed retries and then succeeded leaves no row.
     - `BlobWrite`, `BlobReuse`, `BlobIntentObserve`: publications (`PUT`, multipart upload or server-side copy) the part write sent for the blob so far. `NULL` when it sent none. A `BlobReuse` with `attempts = 1` means an earlier publication of this write failed and the next `HEAD` found the body: that publication landed, or another writer's did. `HEAD` requests are not counted here; see `BlobProbe`.
@@ -232,8 +232,8 @@ of that version and writes one of these rows:
 
 Before it uploads a blob, a part write sends a `HEAD`. A `HEAD` answered on its first attempt, found or absent, writes no row.
 
-- A `HEAD` that failed and was retried writes an `Ok` / `AttemptRetried` row with `attempts >= 2`. The failure was an attempt timeout, a 5xx or a connection error; a first-attempt timeout that is reissued at once counts too.
-- A `HEAD` that failed on every attempt and gave up writes a `Failed` / `RequestDeadlineExceeded` row. `attempts` is the number of attempts made, `error_code` and `error` are set, and the part write then fails with that error.
+- A `HEAD` that failed and was retried writes an `Ok` / `AttemptRetried` row with `attempts >= 2`. Any store error that is not a definite refusal is retried: an attempt timeout, throttling, a 5xx or a connection error. A first-attempt timeout that is reissued at once counts too.
+- A `HEAD` that failed on every attempt and gave up writes a `Failed` / `RequestDeadlineExceeded` row. `attempts` is the number of attempts made, `error_code` and `error` are set, and the part write then fails with that error. A lost fence or a stopped query writes no row.
 - A blob whose upload is retried can have several rows.
 
 ```sql
@@ -243,7 +243,7 @@ WHERE event_type = 'BlobProbe' AND event_time BETWEEN {from:DateTime} AND {to:Da
 ORDER BY event_time_microseconds
 ```
 
-On a healthy store the table has no `BlobProbe` rows. The next row of the same `(query_id, blob_hash)` is `BlobWrite` (the `HEAD` saw the body absent) or `BlobReuse` / `BlobIntentObserve`.
+On a healthy store the table has no `BlobProbe` rows. When the upload continues, the next row of the same `(query_id, blob_hash)` is `BlobWrite` (the `HEAD` saw the body absent) or `BlobReuse` / `BlobIntentObserve`. An upload that ends after the `HEAD`, for example on a size mismatch, writes none of them.
 
 ## Order and time of the condemn chain {#condemn-chain-order}
 
@@ -285,7 +285,7 @@ One sentence for each (`event_type`, `status`, `reason`) the server writes.
 | `BlobIntentDelete` | `Ok` |  | GC deleted a deletion intent whose body is gone. |
 | `BlobIntentObserve` | `Ok` |  | A part write found a body marked for deletion and will not reuse it. |
 | `BlobProbe` | `Failed` | `RequestDeadlineExceeded` | The `HEAD` of a blob failed on every attempt until its request window or lease budget ran out (a lost fence or a stopped query writes no row); the part write fails with the same error. |
-| `BlobProbe` | `Ok` | `AttemptRetried` | The `HEAD` of a blob needed more than one attempt; the next row of the same blob in this query shows what it found. |
+| `BlobProbe` | `Ok` | `AttemptRetried` | The `HEAD` of a blob needed more than one attempt; when the upload continues, the next row of the same blob in this query shows what it found. |
 | `BlobReuse` | `Ok` | `BlobReferencedByManifest` | A part write reused a blob that a published manifest already references, without a request. |
 | `BlobReuse` | `Ok` |  | A part write found the body present and uploaded nothing. |
 | `BlobSpare` | `Ok` |  | A condemned blob was referenced again and GC left it alone. |
