@@ -122,7 +122,7 @@ All the lease times, with the defaults and the setting that moves each:
 | Resident table refs refused | 38 s | lease minus `cas_lease_safety_margin_ms` (2 s) |
 | Slot shows `Expired` | 60 s | `lease + lease / 2` |
 | `GC` can fence a dead server, at the earliest | 52 s | `lease + lease / 20 + cas_mount_renew_period_ms`, on the observer's clock, from its first look at the slot |
-| Restart wait after a hard kill, plus start time | 47 s | `lease + lease / 20 + renewal period / 2`, on the restarted server's clock, from its start |
+| Restart wait after a hard kill, plus start time | about 50 s | a window of `lease + lease / 20 + renewal period / 2` (47 s), on the restarted server's clock, sampled every `renewal period / 2` |
 
 Renewal and GC have their own admission. A read that resolves the refs of a table (listing the parts, opening the files of a part, checking
 that a table exists) fails when the lease has no time left for it. The exception has code `210` (`NETWORK_ERROR`) and a message
@@ -201,7 +201,7 @@ subset for a first health pass. The full list of Antalya-only profile events and
 | `CASRefCheckpointNotAdvanced` | Zero | A snapshot was published but its `_ckpt` could not be advanced (fenced out, refused, contended or failed); recovery keeps replaying from an older base. Ref-log appends never write `_ckpt` |
 | `CASMountsFencedByGC` | Zero on a healthy pool | GC fenced an expired mount; check `system.cas_pool_members` (`state != 'Live'`) for a member that should have cleanly unmounted |
 | `CASGCUnmatchedRemoveDeltas` | Occasional (benign per-key no-op by design) | A persistent nonzero rate means removal deltas are reaching the reducer without their matching activation — a correctness signal worth a look, not an automatic false deletion |
-| `CASGCIntentCreatesUnconfirmed` | Zero | A deletion-intent create did not confirm (a refused or unanswered request, or other bytes at the intent key); the blob stays a `candidate` and its deletion is postponed. Sustained growth means object-storage errors, or a bucket policy that refuses `PUT` on `blob-intents/` |
+| `CASGCIntentCreatesUnconfirmed` | Zero | A deletion-intent create did not confirm (an unanswered request, or other bytes at the intent key); the blob stays a `candidate` and its deletion is postponed. A refused create fails the round and is not counted here. Sustained growth means object-storage errors |
 | `CASGCIntentTokenRejected` | Zero | `GC` observed a body whose token names no incarnation, so no intent can be keyed by it; such a body is never deleted. Check the store's `ETag` form |
 | `CASBlobReuseTokenRejected` | Zero | A writer found a body whose token names no incarnation and uploaded it again instead of reusing it |
 | `CASGCIntentStandingAnomaly` | Zero | A `standing` row, whose body `GC` had deleted, saw its own token at the key again. The row is carried and nothing is deleted; the log names the first blob |
@@ -213,7 +213,7 @@ subset for a first health pass. The full list of Antalya-only profile events and
 | `CASRequestConnectFailureHint` | Zero | Failed write attempts only, whose transport error names a failed connection (refused or unreachable peer, no free local port, connect timeout). Failed reads and read timeouts are not counted: look for them in `cas_requests_total{outcome="error"}` and in `system.errors`. Growth means the server cannot open connections to the object store |
 | `CASRetryLater` | Follows mount lease loss and object-store trouble; no healthy number is claimed | Callers were asked to retry; counts invocations of the retry-later helper. The warning is rate-limited, so use this count |
 | `CASMountWritePauses` | Zero, or rare after a store blip | The mount lease had too little time left for a write and this server paused writes. A pause is seen at a renewal attempt, an asynchronous metrics update or a read of `system.cas_disks`, so one that ends before any of them is not counted. A renewal that commits a deadline still inside the closing window continues the pause under a new deadline and counts again. A pause that ends in a successful renewal is not a lease loss, so `CASMountLeasesLost` stays flat. Alert on `CASDiskIsLive`; this counter shows how often |
-| `CASAdmissionRefusedReads` | Zero, or a short burst at a lease renewal that ran late | Reads of table refs were refused with code 210 because the lease had too little time left, or was lost. Reads fail in the last `lease_safety_margin_ms` before the deadline even when they need no store request. One query can count more than once. A read of a table that is not loaded yet, which the request engine refuses on its own request, is not counted |
+| `CASAdmissionRefusedReads` | Zero, or a short burst at a lease renewal that ran late | Reads of table refs were refused with code 210 because the lease had too little time left, or was lost. Reads fail in the last `cas_lease_safety_margin_ms` before the deadline even when they need no store request. One query can count more than once. A read of a table that is not loaded yet, which the request engine refuses on its own request, is not counted |
 | `CASAdmissionRefusedWrites` | Zero, or a short burst at a lease renewal that ran late | Write-path admissions were refused with code 210 for the same reasons. A refusal met inside a read that recovers a table is counted here. One insert can count more than once. An `INSERT` refused earlier, at the upload of the part manifest (`was not sent: the mount lease has too little time left`), is counted in `CASRequestGaveUp` and `CASRetryLater`, not here |
 | `CASGCRoundsFailed` | Zero or rare | A GC round attempt on this server ended `Failed`. An isolated failure after a store error is retried at a later tick; a steady rate means GC makes no progress, see `last_error` in `system.cas_gc` |
 | `CASFsckRunsFailed` | Zero | A `SYSTEM CAS FSCK` run on this server ended with an exception, so its result is unknown. A run stopped by `KILL QUERY` or `max_execution_time` is not counted. The `CASFsck*` metrics still show the previous run. A run refused before the scan starts is not counted. First check: run `SYSTEM CAS FSCK` again and read the exception |
@@ -247,8 +247,8 @@ Which outcomes are normal:
 Do not compare this family with the raw S3 request counters such as `S3GetObject`: they count different things.
 
 - Not counted here: reads of part data, staging uploads, mount probes, and the conditional batch deletes of blobs that `GC` sends (`DeleteObjects` with per-key ETags; see `DiskS3ConditionalDeleteObjects`).
-- Retries inside the storage client are not seen here. The S3 counters count every HTTP request.
-- Use `S3GetObject` and the other S3 counters for billed traffic. Do not expect a fixed ratio between the two.
+- Retries inside the storage client are not seen here. The S3 request counters (`S3ReadRequestsCount`, `S3WriteRequestsCount`) count every HTTP attempt of the server, including those retries. `S3GetObject` and the other per-operation S3 counters count calls of the client library, before its retries.
+- None of these equals the provider's billed requests; use the provider's usage report for cost.
 
 A cell appears at its first count, so a pool with no error has no `error` cell, and the first burst of errors creates it already at its final value. `increase` and `rate` need two samples, so they miss that burst: five errors between two scrapes give the series `absent, 5, 5`. `or vector(0)` after `rate` turns a missing cell into zero for a dashboard, but it cannot reconstruct the first increase.
 
@@ -366,7 +366,7 @@ the previous numbers and raises `CASFsckRunsFailed`; a scan stopped by `KILL QUE
 | `CASFsckBlobsUnreferenced` | `blobs_unreferenced` |
 | `CASFsckBlobsListedStoredBytes` | `blobs_listed_stored_bytes` |
 
-## Reading GC health from cas_gc_log {#gc-health}
+## Reading GC health from `cas_gc_log` {#gc-health}
 
 Round statuses over the last day, per disk:
 
@@ -386,14 +386,16 @@ in `system.cas_gc` older than your limit on all servers of the disk. `anomalies`
 it is fold clamps surfaced and survived, so a non-zero value that persists across rounds is more interesting than
 an isolated one.
 
-A round that deletes nothing although rows are `pending` or `standing` has `is_deletion_suppressed = 1`. When its
-parent check failed, the `ReduceBlobReferences` row has `is_parent_unconfirmed = 1` in `phase_metrics`, the server
+A round that deletes nothing although rows are `pending` or `standing` is either carrying them (the next fold
+decides), or has `is_deletion_suppressed = 1`. When its parent check failed, the `ReduceBlobReferences` row has `is_parent_unconfirmed = 1` in `phase_metrics`, the server
 log has a WARNING with that name, and `CASGCFoldsSuppressed` counts the pass. The check does not fail the
 round, but when `gc/state` moved or is absent the round's commit is refused with `ABORTED`.
 
 A backlog that rounds carry without deleting shows in `blobs_pending_delete` of the `RoundFinish` row: the number
 of `pending` and `standing` rows on file after the round. A value that stays the same over many rounds, with
-`blob_deletes_answered` at 0, means the rows are carried, not reclaimed.
+`blob_deletes_answered` at 0, means the rows are carried, not reclaimed. Compare `blob_deletes_answered`,
+`blob_delete_failures`, `is_deletion_suppressed` and `namespaces_held` of the same rounds; a flat
+`blobs_pending_delete` alone does not say which applies.
 
 Page on no successful round across the pool for longer than your limit. Use repeated `Failed` rows for diagnosis. Do not alert on one `error_code`. A round that fails with a transient code again and again
 still deserves attention: it keeps retrying, but the underlying condition (backend unavailability, a lost lease, a
@@ -464,7 +466,7 @@ suffix: `ClickHouseAsyncMetrics_CASGCLastSuccessAgeSeconds_cas` for the disk `ca
 
 Ready-made rule files are in the source repository, in `utils/cas-monitoring/` (path from the repository root; the server packages do not install them). Its `README.md` explains how to install them: one for the server's own Prometheus endpoint, one for the Kubernetes operator's exporter, each with `promtool` tests. The examples below are rules from those files, without the `description` annotations. The files select every series of the metric. If several pools share one Prometheus, add a label that selects exactly one pool (for example `job="cas-pool-a"`) to **every** selector of a rule: the metric names do not name the pool, so a stalled pool hides behind a healthy one.
 
-The Kubernetes operator's exporter reads `system.metrics`, `system.asynchronous_metrics`, `system.events` and `system.errors`. It does not export `system.dimensional_metrics` or histograms. `cas_requests_total` and latency percentiles are available only from the server's own Prometheus endpoint. The operator names series `chi_clickhouse_metric_<metric>` and `chi_clickhouse_event_<event>`; the rule file for the operator uses those names.
+The Kubernetes operator's exporter reads `system.metrics`, `system.asynchronous_metrics`, `system.events` and `system.errors`. It does not export `system.dimensional_metrics` or histograms. `cas_requests_total` and latency percentiles are available only from the server's own Prometheus endpoint. The operator names series `chi_clickhouse_metric_<metric>` and `chi_clickhouse_event_<event>`; the rule file for the operator uses those names. Set `system_events_show_zero_values = 1` in the exporter user's profile: without it a zero event is not exported, and the `increase` rules miss the first burst after each server start.
 
 In `/api/v1/alerts`, `activeAt` is when the condition began. The alert fires `for:` later, so `activeAt` is earlier than the firing time.
 
@@ -490,7 +492,7 @@ none. A follower's own `CASGCLastSuccessAgeSeconds` growing is not a problem by 
     summary: "No server reports a CAS GC scheduler"
 
 - alert: CasGcNoFirstSuccess
-  expr: max(ClickHouseAsyncMetrics_CASGCIsLeader_cas) == 1 and absent(ClickHouseAsyncMetrics_CASGCLastSuccessAgeSeconds_cas)
+  expr: max(ClickHouseAsyncMetrics_CASGCIsLeader_cas) == 1 and on() absent(ClickHouseAsyncMetrics_CASGCLastSuccessAgeSeconds_cas)
   for: 10m
   labels:
     severity: warning
@@ -526,7 +528,7 @@ none. A follower's own `CASGCLastSuccessAgeSeconds` growing is not a problem by 
 - **Threshold of `CasGcSuccessStale`.** `120` is two default GC intervals. Derive it from `cas_gc_interval_sec`: a few intervals plus the longest healthy round duration you see in
   `CASGCLastSuccessfulRoundDurationSeconds`, with a margin for slow storage. A fixed value taken from an example
   detects a stopped GC late when the interval is short. A server can report leadership before its first successful round, so a recent age does not prove that the first round finished.
-- **Scope.** `CasNoGcLeader`, `CasGcStopped` and `CasGcSuccessStale` have no `absent` branch, so a lost scrape does not fire them. Alert on `up` separately. The files do this with `CasServerDown`.
+- **Scope.** `CasNoGcLeader`, `CasGcStopped` and `CasGcSuccessStale` have no `absent` branch. If every scrape is lost, they stay silent. If only the leader's scrape is lost, `CasNoGcLeader` fires after 3 minutes and `CasGcSuccessStale` can fire from a former leader's growing age. Alert on `up` separately and check it first; the files do this with `CasServerDown`.
 - **Restarts.** After a restart of every server the age series is absent until the first good round, so `CasGcSuccessStale` stays silent. `CasGcNoFirstSuccess` covers it after 10 minutes.
 - **Disabled GC.** If GC is disabled on every server (`cas_gc_enabled = false`), no server reports the metrics. An empty `sum`, `max` or `min` returns no series, so `CasNoGcLeader`, `CasGcStopped` and `CasGcSuccessStale` stay silent. For a pool that must run GC, `CasGcSchedulerMissing` fires when no scheduler series exists for 5 minutes, and `CasGcNoFirstSuccess` fires when a leader exists but no server reported a good round for 10 minutes. Scope both to the pool with a label, and remove them for a pool without GC.
 - **`CasGcStoppedEverywhere`.** It takes `min` over the series it sees. A lost scrape of the only server that still runs GC can fire it. A server with GC disabled reports nothing, so the rule means every reporting server. A single-server pool fires both `CasGcStopped` and `CasGcStoppedEverywhere`. With several pools in one Prometheus, `min` spans all pools: it stays silent while any pool runs GC, so scope it with a label. Like `CasGcStopped`, it has no `absent` branch.
@@ -534,7 +536,7 @@ none. A follower's own `CASGCLastSuccessAgeSeconds` growing is not a problem by 
 - **Stopped GC.** `SYSTEM CAS GC STOP` clears `CASGCIsLeader`, so a stop on every server fires `CasNoGcLeader`. A
   stopped server reports `CASGCIsStopped` 1 and a follower reports 0, so `CasGcStopped` tells a stop from a pool whose
   leader is somewhere else. `SYSTEM CAS GC RUN` on a stopped server can still take the lease: `CASGCIsLeader` is then 1
-  while `CASGCIsStopped` is 1, except during the manual round, when `CASGCIsStopped` reads 0. The flag stays 1 until `SYSTEM CAS GC START` or `STOP`, even after another server takes the lease, so a stopped server can hide a leaderless pool from `CasNoGcLeader`; `CasGcStopped` still fires.
+  while `CASGCIsStopped` is 1, except during the manual round, when `CASGCIsStopped` reads 0. The flag stays 1 until the next round attempt on this server finds another leader, or until `STOP`; `START` alone does not refresh it. So a stopped server can hide a leaderless pool from `CasNoGcLeader`; `CasGcStopped` still fires.
 
 ### Alert on paused writes {#writes-paused-alert}
 
