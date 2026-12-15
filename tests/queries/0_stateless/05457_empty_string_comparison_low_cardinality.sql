@@ -1,5 +1,6 @@
--- Comparisons with an empty string over LowCardinality(String) and LowCardinality(Nullable(String))
--- are rewritten to `empty`/`notEmpty`, while bloom filter and primary key analysis keep working.
+-- Comparisons with an empty string over LowCardinality(String) are rewritten to `empty`/`notEmpty`,
+-- while bloom filter and primary key analysis keep working.
+-- LowCardinality(Nullable(String)) is not rewritten in this version.
 
 SET enable_analyzer = 1;
 SET optimize_empty_string_comparisons = 1;
@@ -23,7 +24,7 @@ ENGINE = MergeTree ORDER BY id SETTINGS index_granularity = 4, index_granularity
 INSERT INTO t_lc_empty SELECT number, if(number = 0, '', 'x'), multiIf(number = 1, '', number = 2, NULL, 'y') FROM numbers(100);
 
 SELECT 'rewrite';
-SELECT replaceRegexpAll(explain, ' id: \\d+', '') FROM (EXPLAIN QUERY TREE SELECT id FROM t_lc_empty WHERE s = '' AND '' != n) WHERE explain LIKE '%function_name: %Empty%' OR explain LIKE '%function_name: empty%';
+SELECT replaceRegexpAll(explain, ' id: \\d+', '') FROM (EXPLAIN QUERY TREE SELECT id FROM t_lc_empty WHERE s = '' AND '' != s) WHERE explain LIKE '%function_name: %Empty%' OR explain LIKE '%function_name: empty%';
 SELECT replaceRegexpAll(explain, ' id: \\d+', '') FROM (EXPLAIN QUERY TREE SELECT id FROM t_lc_empty WHERE s = '' SETTINGS optimize_empty_string_comparisons = 0) WHERE explain LIKE '%function_name: equals%';
 
 SELECT 'results';

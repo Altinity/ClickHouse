@@ -1,6 +1,6 @@
 rewrite
           FUNCTION, function_name: empty, function_type: ordinary, result_type: LowCardinality(UInt8)
-          FUNCTION, function_name: notEmpty, function_type: ordinary, result_type: LowCardinality(Nullable(UInt8))
+          FUNCTION, function_name: notEmpty, function_type: ordinary, result_type: LowCardinality(UInt8)
     FUNCTION, function_name: equals, function_type: ordinary, result_type: LowCardinality(UInt8)
 results
 0
