@@ -212,9 +212,18 @@ TEST(CASGCManifestBulkDelete, StorageLimitCutsTheCohortIntoRequestsOfAtMostThatM
     const auto ids = seedDroppedManifests(*backend, store->layout(), 8);
 
     Gc gc(store, kGc);
+    uint64_t requests_metric = 0;
+    gc.setPhaseSink([&](const GcPhaseRecord & rec)
+    {
+        if (rec.phase != gcPhaseName(GcPhase::DeleteRemovedPartManifests))
+            return;
+        if (const auto it = rec.metrics.find(GcKey::delete_requests); it != rec.metrics.end())
+            requests_metric += it->second;
+    });
     const uint64_t deleted = reclaim(gc, store, *backend, ids, 16);
 
     EXPECT_EQ(deleted, 8u);
+    EXPECT_EQ(requests_metric, 3u) << "the phase must report the requests it sent";
     const std::vector<size_t> all_sizes = backend->callSizes();
     const std::vector<size_t> sizes(all_sizes.begin() + calls_at_open, all_sizes.end());
     ASSERT_FALSE(sizes.empty());
