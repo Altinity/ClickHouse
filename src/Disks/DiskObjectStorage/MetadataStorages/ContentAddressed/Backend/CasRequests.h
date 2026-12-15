@@ -359,6 +359,11 @@ public:
     /// The verdict point: is this operation still admitted? For the sites that guard a decision rather
     /// than a request.
     bool admitted() const { return gate(0) == Gate::Ok; }
+    /// Requests the latest request that went through `readLoop` sent. Overwritten by the next
+    /// one, so a caller reads it right after the request it means; stale if that request threw.
+    uint32_t lastReadAttempts() const { return last_read_attempts; }
+    /// Whether the first attempt of that request hit the first-attempt timeout and was reissued at once.
+    bool lastReadFuse() const { return last_read_fuse; }
     enum class AdmissionLoss : uint8_t { Fence, Lease };
     /// Why this operation is no longer admitted, or nullopt while it is. A loop asks at its count cap: a
     /// fence lost or a lease spent during the last request is the answer, not the count.
@@ -642,6 +647,8 @@ private:
     std::optional<ReadStop> last_read_stop;
     /// The source of the bound the latest read-class request was given, for the same reader.
     GaveUp::Source last_read_source = GaveUp::Source::Policy;
+    uint32_t last_read_attempts = 0;
+    bool last_read_fuse = false;
     RequestObserver observer;
 };
 
@@ -652,6 +659,8 @@ auto CasOperation::readLoop(std::string_view verb, const String & subject, const
     const Retry::Bound bound = owner.bindPolicy(policy);
     const GaveUp::Source source = bound.source == Retry::Bound::Source::Lease ? GaveUp::Source::Lease : GaveUp::Source::Policy;
     last_read_source = source;
+    last_read_attempts = 0;
+    last_read_fuse = false;
     bool refresh_attempted = false;
     uint64_t attempt_started_ms = 0;
     std::exception_ptr last_failure;
@@ -675,6 +684,7 @@ auto CasOperation::readLoop(std::string_view verb, const String & subject, const
             }
         }
 
+        last_read_attempts = attempt_no;
         if (policy.attempt_spacing_ms)
             attempt_started_ms = owner.now_ms();
         try
@@ -708,6 +718,7 @@ auto CasOperation::readLoop(std::string_view verb, const String & subject, const
             if (policy.single_attempt)
                 throw;
             last_failure = std::current_exception();
+            last_read_fuse |= fuse;
 
             const auto admit_reissue = [&](uint64_t pause_ms)
             {

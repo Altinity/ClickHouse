@@ -94,6 +94,12 @@ def _observe_boot(node, reason):
         f"WHERE disk_name = '{DISK}' AND writer_epoch = {epoch} "
         f"AND event_type = 'MountClaim' AND status = 'Ok' AND reason = '{reason}' ORDER BY event_time_microseconds",
     )
+    adoptions = _flushed_rows(
+        node,
+        "SELECT toString(event_time_microseconds) FROM system.cas_log "
+        f"WHERE disk_name = '{DISK}' AND writer_epoch = {epoch} "
+        "AND event_type = 'MountClaim' AND status = 'Ok' AND reason = 'SlotOwnedBySelf' ORDER BY event_time_microseconds",
+    )
     table_uuid = node.query(
         f"SELECT uuid FROM system.tables WHERE database = currentDatabase() AND name = '{TABLE}'"
     ).strip()
@@ -112,6 +118,7 @@ def _observe_boot(node, reason):
     return {
         "epoch": epoch,
         "claims": [row[0] for row in claims],
+        "adoptions": [row[0] for row in adoptions],
         "insert_build_start": min(new_builds.values()) if new_builds else None,
         "log_created": _log_created_times(node),
     }
@@ -135,6 +142,11 @@ def test_mount_rows_emitted_before_system_logs_are_kept(start_cluster):
     assert len(second["log_created"]) == 2, observations
     assert first["claims"][0] < second["log_created"][0], observations
     assert second["claims"][0] < second["log_created"][1], observations
+    # The adoption of the slot by the claiming boot is one row, also kept in the early queue.
+    assert len(first["adoptions"]) == 1, observations
+    assert len(second["adoptions"]) == 1, observations
+    assert first["claims"][0] <= first["adoptions"][0] < second["log_created"][0], observations
+    assert second["claims"][0] <= second["adoptions"][0] < second["log_created"][1], observations
     assert first["insert_build_start"] is not None and first["claims"][0] < first["insert_build_start"], observations
     assert second["insert_build_start"] is not None and second["claims"][0] < second["insert_build_start"], observations
 

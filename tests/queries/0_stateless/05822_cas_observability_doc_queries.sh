@@ -2,9 +2,9 @@
 # Tags: no-fasttest
 # ^ cas is an object-storage metadata type; keep it off the minimal fasttest image.
 
-# Runs the queries of the monitoring page (operator questions, monitoring recipe, GC health) against a healthy
-# CAS disk. Each query is the page's text with the disk name `cas` replaced. The output is the row count of each
-# query: the expected shape on a healthy single-server pool after one GC round.
+# Runs operator queries over `system.cas_disks`, `system.cas_pool_members`, `system.cas_gc` and `system.cas_gc_log`
+# against a healthy CAS disk. The output is the row count of each query: the expected shape on a healthy
+# single-server pool after one GC round.
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh

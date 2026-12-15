@@ -3,8 +3,9 @@
 # ^ cas is an object-storage metadata type; keep it off the minimal fasttest image.
 
 # ATTACH of a table on a cas disk reloads every part through checkSize, which asks existsDirectory for
-# every checksum entry of every part. The LIST count of those probes is pinned by
-# `CASDirectoryProbes.CheckSizeProbesOfFiftyPartsAddNoList`; this test checks the parts load.
+# every checksum entry of every part. The LIST count of the `existsDirectory` probes alone is pinned by
+# `CASDirectoryProbes.CheckSizeProbesOfFiftyPartsAddNoList`. This test checks that the parts load; it does not
+# count the requests of the ATTACH.
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh

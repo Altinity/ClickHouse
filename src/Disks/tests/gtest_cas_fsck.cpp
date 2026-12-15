@@ -7,6 +7,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcShardPlan.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasInMemoryBackend.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFoldSealFormat.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasGcStateFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasRefSnapshotFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasRefProtocol.h>
@@ -71,12 +72,27 @@ ReportCell fsckCell(const FsckReport & report, std::string_view name)
     return std::monostate{};
 }
 
+/// Whether the summary-line field `name` is `NULL`.
+bool isNullCell(const FsckReport & report, std::string_view name)
+{
+    return std::holds_alternative<std::monostate>(fsckCell(report, name));
+}
+
+/// The cells that say "checked and none" only when the GC snapshot rows were read.
+void expectGcClassCellsUnmeasured(const FsckReport & report)
+{
+    for (const char * name : {"gc_runs_corrupted", "blobs_pending_without_intent", "blobs_unreferenced_scheduled_for_deletion",
+                              "blobs_pending_intent_absent", "blobs_pending_token_rejected", "blobs_standing_present",
+                              "blobs_awaiting_fold", "blobs_unaccounted"})
+        EXPECT_TRUE(isNullCell(report, name)) << name << ": " << formatFsckSummary(report);
+}
+
 /// A report of a scan that reached every phase, without `--verify-intents`.
 FsckReport coveredReport()
 {
     FsckReport report;
     report.coverage = FsckCoverage{.namespaces_listed = true, .refs_walked = true, .reachable_checked = true, .blobs_listed = true,
-        .gc_snapshot_read = true, .unreferenced_classified = true, .intents_listed = true, .manifests_listed = true,
+        .gc_snapshot_read = true, .gc_snapshot_rows_read = true, .unreferenced_classified = true, .intents_listed = true, .manifests_listed = true,
         .legacy_markers_fixed = true};
     report.stale_edge_measured = true;
     return report;
@@ -86,7 +102,7 @@ FsckReport coveredReport()
 void expectIncompleteCoverage(const FsckReport & report)
 {
     EXPECT_FALSE(report.clean());
-    EXPECT_EQ(fsckStatus(report), FsckStatus::Failed);
+    EXPECT_EQ(fsckStatus(report), CasEventStatus::Failed);
     EXPECT_EQ(fsckReason(report), FsckReason::ScanPartial);
     const ReportCell is_partial = fsckCell(report, "is_partial");
     ASSERT_TRUE(std::holds_alternative<uint64_t>(is_partial));
@@ -646,7 +662,7 @@ TEST(CASFsck, TheCreatingRowNoteNamesTheLeaderAndTheCreatorsOwnCleanup)
     rep.pending_gc = 3;
     rep.catalog_has_no_walkable_row = true;
     const String pipeline = formatFsckPipelineNote(rep);
-    EXPECT_NE(pipeline.find("`stalled_creating` counts terminal rows, which the GC leader cancels"), String::npos) << pipeline;
+    EXPECT_NE(pipeline.find("`namespaces_creating_stalled` counts terminal rows, which the GC leader cancels"), String::npos) << pipeline;
     EXPECT_NE(pipeline.find(owner_clause), String::npos) << pipeline;
 }
 
@@ -2027,6 +2043,7 @@ TEST(CASFsck, GcStateBelowGeneration4IsUnread)
         EXPECT_FALSE(rep.clean());
         EXPECT_EQ(rep.intent_unread, 1u);
         EXPECT_NE(rep.intent_unread_reason.find("gc/state is at generation 3"), String::npos) << rep.intent_unread_reason;
+        expectGcClassCellsUnmeasured(rep);
     }
 }
 
@@ -2564,7 +2581,9 @@ TEST(CASFsck, LegacyMarkersAreDebrisAndTheFixDeletesThem)
     const FsckReport plain = f.fsck();
     EXPECT_EQ(plain.legacy_marker, 3u);
     EXPECT_EQ(plain.legacy_markers_deleted, 0u);
-    EXPECT_TRUE(plain.clean());
+    EXPECT_FALSE(plain.clean()) << "a `.meta` key that is no marker is a foreign key under `blobs/`";
+    EXPECT_EQ(plain.lifeless_keys, 1u);
+    EXPECT_EQ(countVerdictsAtKey(plain, foreign, FsckClass::LifelessKey), 1u);
     EXPECT_EQ(countVerdictsAtKey(plain, f.markerKey(1), FsckClass::LegacyMarker), 1u);
     for (const uint64_t b : {1, 2, 3})
         EXPECT_TRUE(objectPresent(*f.backend, f.markerKey(b))) << "a scan without the fix deletes nothing";
@@ -2654,14 +2673,14 @@ TEST(CASFsck, FixLoopHonoursTheDeadline)
     expectThrowsCodeWithMessage(DB::ErrorCodes::TIMEOUT_EXCEEDED, "0 legacy marker(s) deleted before", [&]
     {
         (void)removeLegacyMarkers(*f.store, keys, *makeBoundedPool(1), fsckDeadlineIn(*f.store, std::chrono::milliseconds(0)),
-                                  [&](uint64_t n) { deleted = n; });
+                                  [&](const LegacyMarkerRemoval & so_far) { deleted = so_far.deleted; });
     });
     EXPECT_EQ(deleted, 0u);
     EXPECT_TRUE(objectPresent(*f.backend, f.markerKey(1)));
     EXPECT_TRUE(objectPresent(*f.backend, f.markerKey(2)));
 
     EXPECT_EQ(removeLegacyMarkers(*f.store, keys, *makeBoundedPool(1), fsckDeadlineIn(*f.store, std::chrono::hours(1)),
-                                  [&](uint64_t n) { deleted = n; }).deleted, 2u) << "positive control: with time left the fix deletes";
+                                  [&](const LegacyMarkerRemoval & so_far) { deleted = so_far.deleted; }).deleted, 2u) << "positive control: with time left the fix deletes";
     EXPECT_EQ(deleted, 2u) << "the callback reports the running count";
 }
 
@@ -2685,7 +2704,7 @@ TEST(CASFsck, FixLoopChecksTheDeadlineBeforeEachRequest)
 
         expectThrowsCodeWithMessage(DB::ErrorCodes::TIMEOUT_EXCEEDED, fmt::format("{} legacy marker(s) deleted before", slow), [&]
         {
-            (void)removeLegacyMarkers(*f.store, keys, *makeBoundedPool(1), deadline, [&](uint64_t n) { reported = n; });
+            (void)removeLegacyMarkers(*f.store, keys, *makeBoundedPool(1), deadline, [&](const LegacyMarkerRemoval & so_far) { reported = so_far.deleted; });
         });
         const auto journal = f.backend->journal();
         EXPECT_EQ(countKeyRequests(journal, JournalVerb::Head, keys[slow]), 1u) << "positive control: the slow HEAD was sent";
@@ -2986,14 +3005,14 @@ TEST(CASFsck, MissingBlobsAndMissingManifestsAreCountedApart)
     EXPECT_EQ(manifest_loss.manifests_missing, 1u);
     EXPECT_EQ(manifest_loss.dangling(), 1u);
     EXPECT_EQ(fsckReason(manifest_loss), FsckReason::ManifestMissingOrMismatched);
-    EXPECT_EQ(fsckStatus(manifest_loss), FsckStatus::Failed);
+    EXPECT_EQ(fsckStatus(manifest_loss), CasEventStatus::Failed);
 }
 
 TEST(CASFsck, CleanPoolHasAnOkVerdictAndNothingMeasuresStaleEdgeWithoutDetail)
 {
     FsckIntentFixture f;
     f.body(1);
-    EXPECT_EQ(fsckStatus(f.fsck(/*detail=*/false)), FsckStatus::Ok);
+    EXPECT_EQ(fsckStatus(f.fsck(/*detail=*/false)), CasEventStatus::Ok);
     EXPECT_EQ(fsckReason(f.fsck(/*detail=*/false)), FsckReason::None);
     EXPECT_FALSE(f.fsck(/*detail=*/false).stale_edge_measured);
     EXPECT_TRUE(f.fsck(/*detail=*/true).stale_edge_measured);
@@ -3615,6 +3634,7 @@ TEST(CASFsck, AdoptedSealMissingUnderAnUnchangedStateIsAnUnreadSnapshot)
     EXPECT_EQ(rep.intent_unread, 1u) << formatFsckSummary(rep);
     EXPECT_NE(rep.intent_unread_reason.find(seal_key), String::npos) << rep.intent_unread_reason;
     EXPECT_FALSE(rep.clean()) << formatFsckSummary(rep);
+    expectGcClassCellsUnmeasured(rep);
 }
 
 /// A round prunes the fold seal of the `gc/state` the scan read before the scan reads the seal: the scan reads the
@@ -3748,6 +3768,7 @@ TEST(CASFsck, StateMovingAtEveryRunReadLeavesTheSnapshotUnread)
     EXPECT_FALSE(rep.clean());
     EXPECT_EQ(rep.unaccounted, 0u) << "a blob the unread snapshot cannot speak for is no anomaly";
     EXPECT_EQ(countVerdictsAtKey(rep, f.bodyKey(2), FsckClass::Unchecked), 1u);
+    expectGcClassCellsUnmeasured(rep);
 }
 
 /// The dry run of a pool whose round prunes the run being read lists the rows of the newer snapshot.
@@ -4634,6 +4655,7 @@ TEST(CASFsck, CreatingRowsOfOneCreatorShareOneFailedSlotRead)
     EXPECT_EQ(backend->getCount(layout.mountKey("other-creator")), 1u) << "control: another creator costs its own read";
     ASSERT_EQ(rep.creating_rows.size(), 4u);
     EXPECT_EQ(rep.creating_unproven, 4u);
+    EXPECT_EQ(rep.intent_unread, 2u) << "one failed check per distinct creator, not per row";
     for (const FsckCreatingRow & row : rep.creating_rows)
     {
         EXPECT_FALSE(row.slot) << row.ns;
@@ -4823,7 +4845,7 @@ TEST(CASFsck, UnparsableBlobKeyWithNoGcStateIsKeyUnparsable)
             EXPECT_EQ(rep.blobs_unreferenced, 1u);
             EXPECT_EQ(rep.unaccounted, 0u);
             EXPECT_EQ(rep.lifeless_keys, 1u);
-            EXPECT_EQ(fsckStatus(rep), DB::Cas::FsckStatus::Failed);
+            EXPECT_EQ(fsckStatus(rep), DB::Cas::CasEventStatus::Failed);
             EXPECT_EQ(fsckReason(rep), FsckReason::KeyUnparsable);
             EXPECT_EQ(rep.awaiting_gc, 1u) << "positive control: body 5 awaits GC";
             expectForeignRow(rep, foreign);
@@ -4996,6 +5018,9 @@ TEST(CASFsck, UnreadableIntentOfAPendingRowIsAHardFinding)
     EXPECT_FALSE(rep.clean());
     EXPECT_NE(rep.intent_unread_reason.find("NOT_IMPLEMENTED"), String::npos) << rep.intent_unread_reason;
     EXPECT_EQ(rep.pending_without_intent, 0u) << "an unanswered read is not an absent intent";
+    EXPECT_EQ(rep.pending_gc, 0u) << "an intent that was not read is not a read-confirmed one";
+    EXPECT_EQ(rep.awaiting_gc + rep.unaccounted + rep.pending_intent_absent + rep.standing_present, 0u) << "the unread row is in no class";
+    EXPECT_EQ(formatFsckPipelineNote(rep), "") << "no `expected` note over a row nobody read";
 }
 
 /// A scan whose deadline is already in the past: partial_on_deadline=false keeps the old
@@ -5148,7 +5173,7 @@ void writeOneHealthyNamespace(Backend & backend, const Layout & layout, const Ro
     writeFsckCheckpoint(backend, layout, ns, RefTxnId{1, publishCommittedTransition(backend, layout, ns, "tbl", std::nullopt, r)});
 }
 
-const std::set<String> kPoolWideFields = {"blobs_unreferenced", "manifests_unreferenced", "blobs_unreferenced_scheduled_for_deletion",
+const std::set<String> kPoolWideFields = {"keys_unparsable", "blobs_unreferenced", "manifests_unreferenced", "blobs_unreferenced_scheduled_for_deletion",
     "blobs_awaiting_fold", "blobs_unaccounted", "blobs_with_stale_references", "blobs_with_stale_references_superseded", "gc_runs_corrupted",
     "intents_listed", "intents_current", "intents_replaced", "intents_body_gone", "intents_malformed",
     "blobs_pending_without_intent", "blobs_pending_intent_absent", "blobs_pending_token_rejected", "blobs_standing_present",
@@ -6490,10 +6515,21 @@ class RequestCountingBackend final : public InMemoryBackend
 public:
     std::atomic<uint64_t> requests{0};
     std::function<void()> on_read;
+    /// Runs on every request with the number of requests so far, the one starting included.
+    std::function<void(uint64_t)> on_request;
+
+    /// The keys read, in order, with the request number of each read.
+    std::vector<std::pair<uint64_t, String>> read_trace;
 
     std::optional<Raw> read(const String & key, TransportAccess & access) override
     {
-        ++requests;
+        const uint64_t number = ++requests;
+        {
+            std::lock_guard lock(trace_mutex);
+            read_trace.emplace_back(number, key);
+        }
+        if (on_request)
+            on_request(number);
         if (on_read)
         {
             /// Moved out first: a hook that destroyed its own `std::function` would read freed captures.
@@ -6506,21 +6542,30 @@ public:
 
     std::optional<RawMeta> head(const String & key, TransportAccess & access) override
     {
-        ++requests;
+        const uint64_t number = ++requests;
+        if (on_request)
+            on_request(number);
         return InMemoryBackend::head(key, access);
     }
 
     RawListPage list(const String & prefix, const String & cursor, size_t limit, TransportAccess & access) override
     {
-        ++requests;
+        const uint64_t number = ++requests;
+        if (on_request)
+            on_request(number);
         return InMemoryBackend::list(prefix, cursor, limit, access);
     }
 
     std::unique_ptr<DB::ReadBuffer> stream(const String & key, TransportAccess & access) override
     {
-        ++requests;
+        const uint64_t number = ++requests;
+        if (on_request)
+            on_request(number);
         return InMemoryBackend::stream(key, access);
     }
+
+private:
+    std::mutex trace_mutex;
 };
 
 /// Three namespaces with one committed ref each, so the scan walks refs, lists blobs and manifests.
@@ -6556,8 +6601,9 @@ bool sameCell(const ReportCell & a, const ReportCell & b)
     }, a);
 }
 
-/// A request after the interruption is at most the one that was already on its way plus the catalog read that
-/// precedes a phase, so the bound is small and independent of the pool size.
+/// A request after the interruption is at most the one already on its way plus the one that no check precedes (the
+/// confirm-end `_ckpt` read of a ref walk, or the manifest read of a late recheck), so the bound is small and
+/// independent of the pool size.
 constexpr uint64_t kRequestsAfterInterruption = 2;
 
 }
@@ -6691,4 +6737,558 @@ TEST(CASFsckInterrupt, AQueryPastItsTimeLimitStopsTheScan)
 TEST(CASFsckInterrupt, NoQueryMeansNoInterruption)
 {
     EXPECT_NO_THROW(makeQueryInterruptCheck(nullptr)());
+}
+
+namespace
+{
+
+/// Answers "absent" to the first `lag` reads of `key`, as a store whose read lags a present object does.
+class LaggingReadBackend final : public InMemoryBackend
+{
+public:
+    void lag(String key_, size_t reads)
+    {
+        key = std::move(key_);
+        remaining = reads;
+    }
+
+    std::optional<Raw> read(const String & requested_key, TransportAccess & access) override
+    {
+        if (requested_key == key && remaining > 0)
+        {
+            --remaining;
+            return std::nullopt;
+        }
+        return InMemoryBackend::read(requested_key, access);
+    }
+
+private:
+    String key;
+    std::atomic<size_t> remaining{0};
+};
+
+/// One committed ref over a present manifest and a present blob, the manifest's `GET` lagging `lag` times.
+struct LaggingManifestPool
+{
+    std::shared_ptr<LaggingReadBackend> backend = std::make_shared<LaggingReadBackend>();
+    PoolPtr store = openPoolForTest(backend);
+
+    explicit LaggingManifestPool(size_t lag)
+    {
+        const Layout & layout = store->layout();
+        const RootNamespace ns{"00/lagging_manifest@cas@"};
+        const ManifestRef r = ref(1, 0xC1);
+        writeBlobBody(*backend, layout, DB::UInt128(1));
+        const ManifestId id = writeManifestRaw(*backend, layout, ns, r, {blobEntryFor("a", DB::UInt128(1))});
+        writeFsckCheckpoint(*backend, layout, ns, RefTxnId{1, publishCommittedTransition(*backend, layout, ns, "tbl", std::nullopt, r)});
+        backend->lag(layout.manifestKey(id), lag);
+    }
+};
+
+}
+
+/// A `GET` that misses a manifest `HEAD` shows present is read once more: its blobs are then checked as usual.
+TEST(CASFsck, ManifestThatReadsAbsentThenPresentIsReadAgain)
+{
+    LaggingManifestPool pool(/*lag=*/1);
+
+    const FsckReport report = runFsck(*pool.store, /*detail=*/false);
+
+    EXPECT_EQ(report.unchecked, 0u) << formatFsckSummary(report);
+    EXPECT_EQ(report.reachable, 1u) << "the blob the manifest names is checked and counted";
+    EXPECT_EQ(report.blobs_unreferenced, 0u) << "the manifest's blob is not backlog";
+    EXPECT_TRUE(report.clean()) << formatFsckSummary(report);
+}
+
+/// A manifest that `GET` keeps missing while `HEAD` shows it present leaves its blobs unchecked: the namespace is
+/// unchecked, and no zero or backlog count claims otherwise.
+TEST(CASFsck, ManifestThatStaysAbsentAtGetButPresentAtHeadLeavesItsNamespaceUnchecked)
+{
+    LaggingManifestPool pool(/*lag=*/1000);
+
+    const FsckReport report = runFsck(*pool.store, /*detail=*/true);
+
+    EXPECT_EQ(report.unchecked, 1u) << formatFsckSummary(report);
+    EXPECT_EQ(report.manifests_missing, 0u) << "the manifest is present";
+    EXPECT_EQ(report.reachable, 0u);
+    expectIncompleteCoverage(report);
+    EXPECT_TRUE(isNullCell(report, "blobs_unreferenced")) << formatFsckSummary(report);
+}
+
+/// A manifest body that does not decode abandons the stale-edge check: that is a failed check naming the body, not a
+/// silent `Ok`.
+TEST(CASFsck, UndecodableUnownedManifestAbandonsTheStaleEdgeCheckAsAFailedCheck)
+{
+    StaleEdgeFixture f;
+    f.publish("live", {2});
+    f.publish("stale", {1});
+    f.publish("other", {3}, kBaitNs);
+    f.gc.runRegularRound();
+    f.drop("stale");
+    f.removeManifestBody("stale");
+    const FsckReport control = runFsck(*f.store, /*detail=*/true);
+    ASSERT_EQ(control.stale_edge, 1u) << "positive control: the check finds the stale edge when it can run";
+
+    const String garbage_key = f.layout().manifestKey(ManifestId{kBaitNs, ref(90, 0xF0)});
+    {
+        OperationForTest op(*f.backend);
+        ASSERT_TRUE(std::holds_alternative<Committed>((*op).create(garbage_key, "not a manifest", Retry::standard())));
+    }
+
+    const FsckReport report = runFsck(*f.store, /*detail=*/true);
+
+    EXPECT_EQ(report.stale_edge, 0u);
+    EXPECT_EQ(report.intent_unread, 1u) << formatFsckSummary(report);
+    EXPECT_NE(report.intent_unread_reason.find(garbage_key), String::npos) << report.intent_unread_reason;
+    EXPECT_FALSE(report.clean());
+    EXPECT_TRUE(isNullCell(report, "blobs_with_stale_references"));
+}
+
+/// A `pending` row without its intent stays open when the second read of `gc/state` is of an older generation than
+/// the first: the row's move cannot be told from a state that was recreated.
+TEST(CASFsck, PendingSuspectIsInconclusiveWhenTheRereadWentBackwards)
+{
+    FsckGcFixture f;
+    f.drop();
+    f.round();
+    f.removeIntent(1);
+    f.backend->beforeRead(f.store->layout().gcStateKey(), 1, [&]
+    {
+        OperationForTest op(*f.backend);
+        const auto current = (*op).read(f.store->layout().gcStateKey(), Retry::standard());
+        GcState fresh;
+        fresh.gc_shards = decodeGcState(current->bytes).gc_shards;
+        ASSERT_TRUE(std::holds_alternative<Committed>(
+            (*op).replace(f.store->layout().gcStateKey(), encodeGcState(fresh), current->etag, Retry::once())));
+    });
+
+    const FsckReport rep = runFsck(*f.store, /*detail=*/false);
+
+    EXPECT_EQ(rep.pending_without_intent, 0u);
+    EXPECT_EQ(rep.pending_intent_absent, 0u) << "the row was not shown to move on";
+    EXPECT_EQ(rep.intent_unread, 1u) << formatFsckSummary(rep);
+    EXPECT_FALSE(rep.clean());
+}
+
+/// A namespace whose chain is broken hides its references like an unchecked one: the backlog and the manifest debris
+/// are `NULL`.
+TEST(CASFsckCoverage, AChainBrokenNamespaceLeavesTheBacklogNull)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = openPoolForTest(backend);
+    const Layout & layout = store->layout();
+    const NamespaceLifeId life = writeFsckFixtureWithTail(*backend, layout, RootNamespace{"00/coverage_broken@cas@"});
+    removeForFsck(*backend, layout.refLogKey(life, RefTxnId{1, 2}));
+    writeBlobBody(*backend, layout, DB::UInt128(7));
+
+    const FsckReport report = runFsck(*store, /*detail=*/false);
+
+    ASSERT_EQ(report.chain_broken, 1u) << formatFsckSummary(report);
+    for (const char * name : {"blobs_unreferenced", "manifests_unreferenced", "blobs_unreferenced_scheduled_for_deletion",
+                              "blobs_awaiting_fold", "blobs_unaccounted", "blobs_pending_intent_absent",
+                              "blobs_pending_token_rejected", "blobs_standing_present"})
+        EXPECT_TRUE(isNullCell(report, name)) << name << ": " << formatFsckSummary(report);
+    EXPECT_FALSE(isNullCell(report, "namespaces_chain_broken"));
+}
+
+/// The two listings that can show a key no parser accepts are the namespace tree and `blobs/`: a scan that ran neither
+/// leaves the count `NULL`; a whole-pool scan shows the keys it found.
+TEST(CASFsckCoverage, TheUnparsableKeyCountIsNullWhenNoListingRanAndCountedWhenAWholeScanFoundOne)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = openPoolForTest(backend);
+    writeOneHealthyNamespace(*backend, store->layout(), RootNamespace{"nsa"}, 1);
+
+    const FsckReport scoped = runFsck(*store, /*detail=*/false, {}, {}, false, /*namespace_prefix=*/"nsa");
+    EXPECT_TRUE(isNullCell(scoped, "keys_unparsable")) << formatFsckSummary(scoped);
+
+    const FsckReport whole = runFsck(*store, /*detail=*/false);
+    EXPECT_EQ(std::get<uint64_t>(fsckCell(whole, "keys_unparsable")), 0u) << formatFsckSummary(whole);
+
+    const String lifeless = store->layout().casRefsPrefix() + "nsa/_log/" + renderRefTxnId(RefTxnId{1, 1}) + ".zst";
+    {
+        OperationForTest op(*backend);
+        ASSERT_TRUE(std::holds_alternative<Committed>((*op).create(lifeless, "garbage", Retry::once())));
+    }
+    const FsckReport whole_with_key = runFsck(*store, /*detail=*/false);
+    EXPECT_EQ(whole_with_key.lifeless_keys, 1u) << "positive control: the whole-pool scan saw the key";
+    EXPECT_EQ(std::get<uint64_t>(fsckCell(whole_with_key, "keys_unparsable")), 1u) << formatFsckSummary(whole_with_key);
+}
+
+/// A scan stopped by its deadline during the ref walk keeps the lives it already knows to be pending cleanup.
+TEST(CASFsckPartial, DeadlineInTheWalkKeepsTheJanitorPendingLivesAlreadyCounted)
+{
+    auto backend = std::make_shared<MutateOnFirstGetBackend>();
+    auto store = openPoolForTest(backend);
+    const Layout & layout = store->layout();
+    const RootNamespace residue_ns{"00/aa_residue@cas@"};
+    store->putNamespaceFile(store->namespaceLife(residue_ns), "format_version.txt", "1\n");
+    {
+        CasOperation op = store->openRequests().admit();
+        CasRefCatalog::Snapshot snapshot = CasRefCatalog::read(op, layout);
+        const auto it = std::find_if(snapshot.catalog.entries.begin(), snapshot.catalog.entries.end(),
+            [&](const CatalogEntry & entry) { return entry.ns == residue_ns; });
+        ASSERT_NE(it, snapshot.catalog.entries.end());
+        snapshot.catalog.entries.erase(it);
+        const auto catalog_head = op.head(layout.refCatalogKey(), Retry::once());
+        ASSERT_TRUE(catalog_head.has_value());
+        ASSERT_TRUE(std::holds_alternative<Committed>(op.replace(
+            layout.refCatalogKey(), encodeRefCatalog(snapshot.catalog), catalog_head->etag, Retry::once())));
+    }
+    const RootNamespace walked{"00/b_walked@cas@"};
+    const NamespaceLifeId life = writeFsckFixtureWithTail(*backend, layout, walked);
+    const auto clock = VirtualRetryClock::installOn(store);
+    const ToolDeadline deadline = fsckDeadlineIn(*store, std::chrono::seconds(2));
+    backend->armOnFirstGet(layout.refLogKey(life, RefTxnId{1, 2}), [&] { advancePast(*clock, deadline); });
+
+    const FsckReport report = runFsck(*store, /*detail=*/false, {}, deadline, /*partial_on_deadline=*/true);
+
+    ASSERT_TRUE(report.partial);
+    EXPECT_GE(report.namespace_janitor_pending, 1u);
+    EXPECT_EQ(std::get<uint64_t>(fsckCell(report, "namespace_lives_pending_cleanup")), 1u) << formatFsckSummary(report);
+}
+
+/// A marker the fix found replaced between its `HEAD` and its delete is counted even when a stop ends the fix before
+/// the run completes.
+TEST(CASFsck, ChangedMarkerIsReportedWhenAStopEndsTheFix)
+{
+    FsckIntentFixture f;
+    f.marker(1);
+    f.marker(2);
+    std::vector<String> keys{f.markerKey(1), f.markerKey(2)};
+    std::sort(keys.begin(), keys.end());
+    const auto clock = VirtualRetryClock::installOn(f.store);
+    const ToolDeadline deadline = fsckDeadlineIn(*f.store, std::chrono::seconds(1));
+    /// The first marker's `HEAD` shows another token, so its delete is refused as a mismatch; the second marker's
+    /// `HEAD` takes the deadline.
+    f.backend->head_values[keys[0]] = "another-token";
+    f.backend->beforeHead(keys[1], [clock, &deadline] { advancePast(*clock, deadline); });
+
+    const FsckReport report = runFsck(*f.store, /*detail=*/false, {}, deadline, /*partial_on_deadline=*/true, {},
+                                      /*fix_legacy_markers=*/true, /*verify_intents=*/false, /*fix_concurrency=*/1);
+
+    ASSERT_TRUE(report.partial);
+    EXPECT_EQ(report.legacy_markers_changed, 1u) << formatFsckSummary(report);
+    EXPECT_EQ(report.legacy_markers_deleted, 0u);
+}
+
+namespace
+{
+
+/// A pool as `makeInterruptPool`, plus a committed ref whose blob is absent: the scan rechecks that ref against a
+/// fresh `_ckpt` and replays its log.
+std::pair<std::shared_ptr<RequestCountingBackend>, PoolPtr> makeLateRecheckPool()
+{
+    auto fixture = makeInterruptPool();
+    const Layout & layout = fixture.second->layout();
+    const RootNamespace ns{"00/interrupt_missing@cas@"};
+    const ManifestRef r = ref(9, 0xB9);
+    writeManifestRaw(*fixture.first, layout, ns, r, {blobEntryFor("a", u128Of("fsck-interrupt-missing"))});
+    writeFsckCheckpoint(*fixture.first, layout, ns,
+        RefTxnId{1, publishCommittedTransition(*fixture.first, layout, ns, "tbl", std::nullopt, r)});
+    return fixture;
+}
+
+}
+
+/// Whatever request a stop is noticed at, the scan sends at most `kRequestsAfterInterruption` more, the late
+/// recheck's replay of a ref log included.
+TEST(CASFsckInterrupt, AStopNoticedAfterAnyRequestEndsTheScanWithinAFewRequests)
+{
+    uint64_t requests_in_a_full_scan = 0;
+    {
+        const auto fixture = makeLateRecheckPool();
+        const uint64_t before = fixture.first->requests.load();
+        const FsckReport report = runFsck(*fixture.second, /*detail=*/false);
+        ASSERT_EQ(report.blobs_missing, 1u) << "positive control: the late recheck ran and confirmed the loss";
+        requests_in_a_full_scan = fixture.first->requests.load() - before;
+    }
+    ASSERT_GT(requests_in_a_full_scan, 30u);
+
+    for (uint64_t stop_after = 1; stop_after <= requests_in_a_full_scan; ++stop_after)
+    {
+        SCOPED_TRACE("the stop is due after request " + std::to_string(stop_after) + " of " + std::to_string(requests_in_a_full_scan));
+        const auto fixture = makeLateRecheckPool();
+        const auto & backend = fixture.first;
+        const uint64_t before = backend->requests.load();
+        std::atomic<bool> stop_due{false};
+        backend->on_request = [&](uint64_t number)
+        {
+            if (number - before >= stop_after)
+                stop_due = true;
+        };
+        const ToolDeadline interruptible = ToolDeadline().withInterrupt([&]
+        {
+            if (stop_due)
+                throw DB::Exception(DB::ErrorCodes::TIMEOUT_EXCEEDED, "interrupted");
+        });
+        try
+        {
+            runFsck(*fixture.second, /*detail=*/false, {}, interruptible);
+        }
+        catch (const DB::Exception & e)
+        {
+            EXPECT_EQ(e.code(), DB::ErrorCodes::TIMEOUT_EXCEEDED) << e.message();
+        }
+        EXPECT_LE(backend->requests.load() - (before + stop_after), kRequestsAfterInterruption);
+    }
+}
+
+/// An error that is no answer about the namespace, raised once right after the late recheck's first `_ckpt` read, ends
+/// the scan instead of leaving the namespace unchecked. The check raises it: a store read would be reissued.
+TEST(CASFsckInterrupt, AnErrorThatIsNoAnswerInsideTheLateRecheckEndsTheScanEvenIfRaisedOnlyOnce)
+{
+    uint64_t late_checkpoint_read = 0;
+    {
+        const auto fixture = makeLateRecheckPool();
+        const uint64_t before = fixture.first->requests.load();
+        runFsck(*fixture.second, /*detail=*/false);
+        std::vector<uint64_t> checkpoint_reads;
+        for (const auto & [number, key] : fixture.first->read_trace)
+            if (number > before && key.find("/_ckpt") != String::npos)
+                checkpoint_reads.push_back(number - before);
+        /// The late recheck ends with two `_ckpt` reads: the sample, then the confirmation of the walk's end.
+        ASSERT_GE(checkpoint_reads.size(), 2u) << "positive control: the late recheck reads `_ckpt` after the walk did";
+        late_checkpoint_read = checkpoint_reads[checkpoint_reads.size() - 2];
+    }
+
+    const auto fixture = makeLateRecheckPool();
+    const uint64_t before = fixture.first->requests.load();
+    std::atomic<bool> stop_due{false};
+    fixture.first->on_request = [&](uint64_t number)
+    {
+        if (number - before == late_checkpoint_read)
+            stop_due = true;
+    };
+    const ToolDeadline once = ToolDeadline().withInterrupt([&]
+    {
+        if (stop_due.exchange(false))
+            throw DB::Exception(DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED, "memory limit once");
+    });
+
+    try
+    {
+        const FsckReport report = runFsck(*fixture.second, /*detail=*/false, {}, once);
+        ADD_FAILURE() << "the scan went on after the error and returned: " << formatFsckSummary(report);
+    }
+    catch (const DB::Exception & e)
+    {
+        EXPECT_EQ(e.code(), DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED) << e.message();
+    }
+}
+
+/// A scan with one GC shard unread shows the GC-derived cells as `NULL`: the shards it did read say nothing about the
+/// unread one. The refused run itself is still a finding.
+TEST(CASFsck, AnUnreadGcShardLeavesTheGcClassCellsNull)
+{
+    const std::vector<uint64_t> in_shard = firstBlobOfEachShard(2);
+    FsckGcFixture f(/*create_budget=*/0, {in_shard[0], in_shard[1]}, /*gc_shards=*/2);
+    f.drop();
+    f.round();
+    const FsckReport control = runFsck(*f.store, /*detail=*/true);
+    ASSERT_TRUE(control.coverage.gc_snapshot_rows_read) << "positive control: every shard is read while no run is missing";
+    ASSERT_FALSE(isNullCell(control, "blobs_unreferenced_scheduled_for_deletion"));
+    for (const RunRef & run : adoptedRunsOf(f))
+        if (run.shard == 1)
+            removeFsckFixtureKey(*f.backend, run.key);
+
+    const FsckReport rep = runFsck(*f.store, /*detail=*/true);
+
+    EXPECT_FALSE(rep.coverage.gc_snapshot_rows_read);
+    const ReportCell corrupted = fsckCell(rep, "gc_runs_corrupted");
+    ASSERT_TRUE(std::holds_alternative<uint64_t>(corrupted)) << "a nonzero finding is shown from an unfinished phase";
+    EXPECT_EQ(std::get<uint64_t>(corrupted), 1u);
+    for (const char * name : {"blobs_pending_without_intent", "blobs_unreferenced_scheduled_for_deletion",
+                              "blobs_pending_intent_absent", "blobs_pending_token_rejected", "blobs_standing_present",
+                              "blobs_awaiting_fold", "blobs_unaccounted"})
+        EXPECT_TRUE(isNullCell(rep, name)) << name << ": " << formatFsckSummary(rep);
+}
+
+/// A manifest of a newer format abandons the stale-edge check as a failed check, like one that is corrupt, instead of
+/// aborting the `--detail` scan.
+TEST(CASFsck, ManifestOfANewerFormatAbandonsTheStaleEdgeCheckAsAFailedCheck)
+{
+    StaleEdgeFixture f;
+    f.publish("live", {2});
+    f.publish("stale", {1});
+    f.publish("other", {3}, kBaitNs);
+    f.gc.runRegularRound();
+    f.drop("stale");
+    f.removeManifestBody("stale");
+    const FsckReport control = runFsck(*f.store, /*detail=*/true);
+    ASSERT_EQ(control.stale_edge, 1u) << "positive control: the check finds the stale edge when it can run";
+
+    const String newer_key = f.layout().manifestKey(ManifestId{kBaitNs, ref(90, 0xF0)});
+    {
+        OperationForTest op(*f.backend);
+        const String newer = "{\"type\":\"cas_part_manifest\",\"v\":" + std::to_string(G_BUILD + 1) + "}\n";
+        ASSERT_TRUE(std::holds_alternative<Committed>((*op).create(newer_key, newer, Retry::standard())));
+    }
+
+    FsckReport report;
+    ASSERT_NO_THROW(report = runFsck(*f.store, /*detail=*/true));
+
+    EXPECT_EQ(report.stale_edge, 0u);
+    EXPECT_EQ(report.intent_unread, 1u) << formatFsckSummary(report);
+    EXPECT_NE(report.intent_unread_reason.find(newer_key), String::npos) << report.intent_unread_reason;
+    EXPECT_FALSE(report.stale_edge_measured);
+    EXPECT_TRUE(isNullCell(report, "blobs_with_stale_references"));
+    EXPECT_FALSE(report.clean());
+}
+
+/// A memory limit raised once inside the read of a deletion intent ends the scan: it is no answer about the intent,
+/// and counting it as a failed check would let the scan go on past the limit. The interruption check raises it, since
+/// a limit hit by a store read is reissued by the request layer.
+TEST(CASFsckInterrupt, AMemoryLimitInsideAnIntentReadEndsTheScanInsteadOfCountingAFailedCheck)
+{
+    FsckIntentFixture f;
+    f.body(1);
+    const String intent = f.currentIntent(1);
+    const FsckReport control = f.fsck(/*detail=*/false, /*fix=*/false, /*verify=*/true);
+    ASSERT_EQ(control.intent_current, 1u) << "positive control: the intent is read and found current";
+
+    std::atomic<bool> limit_due{false};
+    f.backend->beforeRead(intent, /*skip=*/0, [&] { limit_due = true; });
+    const ToolDeadline once = ToolDeadline().withInterrupt([&]
+    {
+        if (limit_due.exchange(false))
+            throw DB::Exception(DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED, "memory limit once");
+    });
+
+    try
+    {
+        const FsckReport report = runFsck(*f.store, /*detail=*/false, {}, once, /*partial_on_deadline=*/false, /*namespace_prefix=*/{},
+                                          /*fix_legacy_markers=*/false, /*verify_intents=*/true);
+        ADD_FAILURE() << "the scan went on after the error and returned: " << formatFsckSummary(report);
+    }
+    catch (const DB::Exception & e)
+    {
+        EXPECT_EQ(e.code(), DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED) << e.message();
+    }
+}
+
+/// The same for the read of a creator's mount slot, which only the scan of `cas-fsck` makes.
+TEST(CASFsckInterrupt, AMemoryLimitInsideACreatorSlotReadEndsTheScanInsteadOfMarkingTheRow)
+{
+    const auto makePool = []
+    {
+        auto backend = std::make_shared<RequestCountingBackend>();
+        PoolPtr store = openPoolForTest(backend);
+        const Layout & layout = store->layout();
+        CasOperation op = store->openRequests().admit();
+        CasRefCatalog::casAdmitEntry(op, layout, store->poolConfig().gc_shards, CatalogEntry{
+            .ns = RootNamespace{"00/slot_limit@cas@"}, .state = NsState::Creating, .incarnation = UInt128{0xc1},
+            .creator = CreatorFence{.server_root_id = "slot-creator", .writer_epoch = 1, .fence_generation = 1}});
+        setWatermarkMinActive(*backend, layout, "slot-creator", /*writer_epoch*/ 1, /*min_active_build_sequence*/ 1);
+        return std::pair{backend, store};
+    };
+
+    uint64_t slot_read = 0;
+    {
+        const auto [backend, store] = makePool();
+        const uint64_t before = backend->requests.load();
+        const FsckReport control = runFsckReadingCreatorSlots(*store);
+        ASSERT_EQ(control.creating_unproven, 1u);
+        for (const auto & [number, key] : backend->read_trace)
+            if (number > before && key == store->layout().mountKey("slot-creator") && !slot_read)
+                slot_read = number - before;
+        ASSERT_GT(slot_read, 1u) << "positive control: the scan reads the creator's slot";
+    }
+
+    const auto [backend, store] = makePool();
+    const uint64_t before = backend->requests.load();
+    std::atomic<bool> limit_due{false};
+    backend->on_request = [&](uint64_t number)
+    {
+        if (number - before == slot_read - 1)
+            limit_due = true;
+    };
+    const ToolDeadline once = ToolDeadline().withInterrupt([&]
+    {
+        if (limit_due.exchange(false))
+            throw DB::Exception(DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED, "memory limit once");
+    });
+
+    try
+    {
+        const FsckReport report = runFsck(*store, /*detail=*/false, {}, once, /*partial_on_deadline=*/false, /*namespace_prefix=*/{},
+                                          /*fix_legacy_markers=*/false, /*verify_intents=*/false, /*fix_concurrency=*/1,
+                                          /*read_creator_slots=*/true);
+        ADD_FAILURE() << "the scan went on after the error and returned: " << formatFsckSummary(report);
+    }
+    catch (const DB::Exception & e)
+    {
+        EXPECT_EQ(e.code(), DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED) << e.message();
+    }
+}
+
+/// A creator slot the scan could not read is a check that did not happen: the report is unclean and the failure is
+/// counted, though the row itself stays a soft finding.
+TEST(CASFsck, AnUnreadableCreatorSlotIsACountedFailedCheck)
+{
+    auto backend = std::make_shared<FsckFaultBackend>();
+    PoolPtr store = openPoolForTest(backend);
+    const Layout & layout = store->layout();
+    CasOperation op = store->openRequests().admit();
+    CasRefCatalog::casAdmitEntry(op, layout, store->poolConfig().gc_shards, CatalogEntry{
+        .ns = RootNamespace{"00/slot_unread@cas@"}, .state = NsState::Creating, .incarnation = UInt128{0xc1},
+        .creator = CreatorFence{.server_root_id = "unread-creator", .writer_epoch = 1, .fence_generation = 1}});
+    setWatermarkMinActive(*backend, layout, "unread-creator", /*writer_epoch*/ 1, /*min_active_build_sequence*/ 1);
+    const FsckReport control = runFsckReadingCreatorSlots(*store);
+    ASSERT_EQ(control.creating_unproven, 1u) << "positive control: the row is reported";
+    ASSERT_EQ(control.intent_unread, 0u) << formatFsckSummary(control);
+    ASSERT_TRUE(control.clean()) << "positive control: a readable slot leaves the report clean: " << formatFsckSummary(control);
+
+    backend->refused_reads.insert(layout.mountKey("unread-creator"));
+    const FsckReport rep = runFsckReadingCreatorSlots(*store);
+
+    EXPECT_EQ(rep.creating_unproven, 1u);
+    EXPECT_EQ(rep.intent_unread, 1u) << formatFsckSummary(rep);
+    EXPECT_NE(rep.intent_unread_reason.find("unread-creator"), String::npos) << rep.intent_unread_reason;
+    EXPECT_FALSE(rep.clean());
+}
+
+/// A manifest the late blob recheck cannot read leaves the recheck unfinished: the namespace is unchecked, so the
+/// report says that the loss was not confirmed against the ref's current manifest. The blob stays reported as missing,
+/// as in every other recheck that cannot finish, because its absence was shown by `HEAD`.
+TEST(CASFsck, AnUnreadableManifestInTheLateBlobRecheckLeavesTheNamespaceUnchecked)
+{
+    /// A fresh pool for each scan: a manifest the first scan read is cached, so the recheck of the second would not
+    /// reach the backend.
+    struct LatePool
+    {
+        std::shared_ptr<FsckFaultBackend> backend = std::make_shared<FsckFaultBackend>();
+        PoolPtr store = openPoolForTest(backend);
+        String manifest_key;
+
+        LatePool()
+        {
+            const Layout & layout = store->layout();
+            const RootNamespace ns{"00/late_unreadable@cas@"};
+            const ManifestRef r = ref(1, 0xA2);
+            manifest_key = layout.manifestKey(writeManifestRaw(*backend, layout, ns, r, {blobEntryFor("a", numberedBlobHash(1))}));
+            writeFsckCheckpoint(*backend, layout, ns,
+                RefTxnId{1, publishCommittedTransition(*backend, layout, ns, "tbl", std::nullopt, r)});
+        }
+    };
+
+    uint64_t manifest_reads = 0;
+    {
+        LatePool control_pool;
+        const FsckReport control = runFsck(*control_pool.store, /*detail=*/false);
+        ASSERT_EQ(control.blobs_missing, 1u) << "positive control: the late recheck confirms the loss";
+        ASSERT_EQ(control.unchecked, 0u) << formatFsckSummary(control);
+        manifest_reads = control_pool.backend->getCount(control_pool.manifest_key);
+        ASSERT_EQ(manifest_reads, 2u) << "positive control: the walk reads the manifest, then the recheck reads it again";
+    }
+
+    LatePool pool;
+    pool.backend->beforeRead(pool.manifest_key, /*skip=*/manifest_reads - 1, [&] { pool.backend->refused_reads.insert(pool.manifest_key); });
+    const FsckReport rep = runFsck(*pool.store, /*detail=*/false);
+
+    EXPECT_EQ(pool.backend->getCount(pool.manifest_key), manifest_reads) << "the recheck's read was the refused one";
+    EXPECT_EQ(rep.blobs_missing, 1u);
+    EXPECT_EQ(rep.unchecked, 1u) << formatFsckSummary(rep);
+    EXPECT_TRUE(rep.incomplete());
+    EXPECT_FALSE(rep.clean());
 }

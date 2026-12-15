@@ -254,12 +254,15 @@ def test_blob_requests_per_insert():
     assert after_condemn == expected(0, blobs, blobs, blobs)
 
     node.query("DROP TABLE t_requests_2 SYNC")
-    deleted = 0
+    first_deleting_round = None
     for _ in range(40):
-        deleted += gc_round(node, disk)["blob_deletes_answered"]
-        if deleted >= blobs:
+        round_report = gc_round(node, disk)
+        if round_report["blob_deletes_answered"] > 0:
+            first_deleting_round = round_report
             break
-    assert deleted >= blobs
+    assert first_deleting_round is not None
+    assert first_deleting_round["blob_deletes_answered"] == blobs, first_deleting_round
+    assert first_deleting_round["blob_delete_failures"] == 0, first_deleting_round
     after_delete = insert_requests("t_requests_3")
     assert after_delete == expected(blobs, 0, 0, blobs)
 

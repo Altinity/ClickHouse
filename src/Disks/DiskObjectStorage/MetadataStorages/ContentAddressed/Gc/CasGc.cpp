@@ -1599,37 +1599,23 @@ void Gc::checkMountLeases(CasOperation & op, const GcEventRound & event_round, R
 
     /// One LIST of `gc/server-roots/`, one GET per mount slot, and a fence PUT per newly-fenced mount.
     GcPhaseTimer t(phase_hooks, GcPhase::CheckMountLeases);
-    /// One row per mount fenced this round, so the log tells which mount was reclaimed.
-    const auto report_fences = [&](const HeartbeatFloor & floor)
+    /// One row per mount fenced this round, so the log tells which mount was reclaimed. Reported as each fence is
+    /// written: a later failure or stop must not hide a fence that already landed.
+    const auto report_fence = [&](const String & srid)
     {
-        report.fence_outs = floor.fenced_now;
-        if (floor.fenced_now > 0)
-            ProfileEvents::increment(ProfileEvents::CASMountsFencedByGC, floor.fenced_now);
-        for (const String & srid : floor.fenced_srids)
-            EventEmitter{*store}.emit([&](CasEvent & e)
-            {
-                classifyEvent(e, CasLogEventType::MountFence, CasEventStatus::Ok, CasReasonCode::HolderObservedDead);
-                event_round.stamp(e);
-                e.server_root_id = srid;
-            });
-    };
-    /// A fence already written stays written, so a stop reports it before it ends the round.
-    const auto report_fences_if_stopped = [&](const HeartbeatFloor & so_far)
-    {
-        try
+        ++report.fence_outs;
+        ProfileEvents::increment(ProfileEvents::CASMountsFencedByGC);
+        EventEmitter{*store}.emitContained([&](CasEvent & e)
         {
-            throw_if_stopped();
-        }
-        catch (...)
-        {
-            report_fences(so_far);
-            throw;
-        }
+            classifyEvent(e, CasLogEventType::MountFence, CasEventStatus::Ok, CasReasonCode::HolderObservedDead);
+            event_round.stamp(e);
+            e.server_root_id = srid;
+        });
     };
+    const auto throw_if_stopped_with_floor = [&](const HeartbeatFloor &) { throw_if_stopped(); };
     const HeartbeatFloor floor = computeHeartbeatFloor(op, store->layout(), now_ms_fn(), mono_ms_fn,
                                                        ttl_ms, renew_period_ms, mount_obs, lease_mismatch_warned,
-                                                       report_fences_if_stopped);
-    report_fences(floor);
+                                                       throw_if_stopped_with_floor, report_fence);
 
     head.server_roots_live = floor.live;
     head.server_roots_fenced = floor.already_fenced + floor.fenced_now;
@@ -2340,23 +2326,27 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
                 /// A backend without `DeleteObjects` (GCS) falls back to one admitted delete per key here;
                 /// `chunk_entries`' per-key bookkeeping below is unaffected either way -- it counts objects
                 /// that are gone after this call returns, not how many requests it took to get them there.
-                requests += removeCohortWriteOnce(op, chunk, request_keys, Retry::standard(), [&report](size_t keys)
+                /// The count and the rows follow each completed request, so a later failing request leaves
+                /// neither a count without rows nor rows without a count.
+                size_t rows_emitted = 0;
+                requests += removeCohortWriteOnce(op, chunk, request_keys, Retry::standard(), [&](size_t keys)
                 {
                     ProfileEvents::increment(ProfileEvents::CASManifestsDeleted, keys);
                     report.manifests_deleted += keys;
-                });
-                for (const auto * entry : chunk_entries)
-                {
-                    /// A batch answer does not tell a deleted key from an absent one.
-                    EventEmitter{*store}.emit([&](CasEvent & e)
+                    for (const auto * entry : std::span(chunk_entries).subspan(rows_emitted, keys))
                     {
-                        classifyEvent(e, CasLogEventType::ManifestDelete, CasEventStatus::Ok);
-                        event_round.stamp(e);
-                        e.namespace_ = entry->first.root_namespace.string();
-                        e.manifest_id = manifestRefDebugString(entry->first.ref);
-                        e.object_version = entry->second.render();
-                    });
-                }
+                        /// A batch answer does not tell a deleted key from an absent one.
+                        EventEmitter{*store}.emitContained([&](CasEvent & e)
+                        {
+                            classifyEvent(e, CasLogEventType::ManifestDelete, CasEventStatus::Ok);
+                            event_round.stamp(e);
+                            e.namespace_ = entry->first.root_namespace.string();
+                            e.manifest_id = manifestRefDebugString(entry->first.ref);
+                            e.object_version = entry->second.render();
+                        });
+                    }
+                    rows_emitted += keys;
+                });
                 chunk.clear();
                 chunk_entries.clear();
                 const uint64_t accepted = report.manifests_deleted - manifests_deleted_before;
@@ -2565,13 +2555,24 @@ std::optional<ManifestFigures> Gc::foldManifestEdges(GcReadAhead & reads, const 
 
     if (staged_events && store->hasEventSink())
     {
-        CasEvent & ev = staged_events->emplace_back();
-        classifyEvent(ev, sign > 0 ? CasLogEventType::ManifestActivate : CasLogEventType::ManifestRelease, CasEventStatus::Ok);
-        ev.namespace_ = id.root_namespace.string();
-        ev.manifest_id = manifestRefDebugString(id.ref);
-        ev.object_version = got->etag.render();
-        ev.stored_bytes = got->bytes.size();
-        fillManifestContents(ev, body.entries, store->maxEventFileListEntries());
+        /// A row that cannot be built is dropped; it must not fail the fold.
+        const size_t staged_before = staged_events->size();
+        try
+        {
+            CasEvent & ev = staged_events->emplace_back();
+            classifyEvent(ev, sign > 0 ? CasLogEventType::ManifestActivate : CasLogEventType::ManifestRelease, CasEventStatus::Ok);
+            ev.namespace_ = id.root_namespace.string();
+            ev.manifest_id = manifestRefDebugString(id.ref);
+            ev.object_version = got->etag.render();
+            ev.stored_bytes = got->bytes.size();
+            fillManifestContents(ev, body.entries, store->maxEventFileListEntries());
+        }
+        catch (...)
+        {
+            if (staged_events->size() > staged_before)
+                staged_events->pop_back();
+            logDroppedEvent();
+        }
     }
 
     if (sign < 0)
@@ -4547,10 +4548,17 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
                 manifest_sums.reset();
             for (CasEvent & ev : log_manifest_events)
             {
-                event_round.stamp(ev);
-                ev.namespace_life_id = renderIncarnation(s.life.incarnation);
-                ev.ref_log_id = renderRefTxnId(log_id);
-                store->emitEvent(std::move(ev));
+                try
+                {
+                    event_round.stamp(ev);
+                    ev.namespace_life_id = renderIncarnation(s.life.incarnation);
+                    ev.ref_log_id = renderRefTxnId(log_id);
+                    store->emitEvent(std::move(ev));
+                }
+                catch (...)
+                {
+                    logDroppedEvent();
+                }
             }
 
             /// A fully-folded `remove_namespace` transaction hands its `{ns, remove_txn_id}` to the
@@ -7469,7 +7477,7 @@ ReportCell previewShardStatus(const Gc::PreviewShardLine & line)
 
 ReportCell previewShardReason(const Gc::PreviewShardLine & line)
 {
-    return reportEnumCell(line.blobs_previewed ? Gc::PreviewReason::None : Gc::PreviewReason::GCRunCorrupted);
+    return reportLabelCell(line.blobs_previewed ? Gc::PreviewReason::None : Gc::PreviewReason::GCRunCorrupted);
 }
 
 ReportCell previewShardCount(const Gc::PreviewShardLine & line)
@@ -7503,7 +7511,7 @@ std::span<const ReportField<Gc::PreviewShardLine>> Gc::previewShardFields()
         {"gc_shard", ReportKind::Count, reportCount<R, &R::gc_shard>},
         {"blobs_previewed", ReportKind::NullableCount, previewShardCount},
         {"status", ReportKind::Enum, previewShardStatus, reportEnumLabels<CasEventStatus>()},
-        {"reason_code", ReportKind::Enum, previewShardReason, reportEnumLabels<PreviewReason>()},
+        {"reason_code", ReportKind::Label, previewShardReason},
         {"detail", ReportKind::Text, reportText<R, &R::detail>},
     };
     return fields;
@@ -7974,7 +7982,7 @@ ReportCell roundGauge(const RoundReport & report)
 
 ReportCell roundStatus(const RoundReport & report)
 {
-    return reportLabelCell(roundVerdict(report));
+    return reportEnumCell(roundVerdict(report));
 }
 
 /// The round this attempt tried; a round that did not take the lease established none.
@@ -7999,7 +8007,7 @@ std::span<const ReportField<RoundReport>> roundReportFields()
     static const std::vector<ReportField<R>> fields{
         {"gc_round_attempt_id", ReportKind::Text, reportText<R, &R::round_attempt_id>},
         {"gc_round_number", ReportKind::NullableCount, roundNumber},
-        {"status", ReportKind::Label, roundStatus},
+        {"status", ReportKind::Enum, roundStatus, reportEnumLabels<GcRoundLogRecord::Status>()},
         {"duration_microseconds", ReportKind::Count, reportCount<R, &R::duration_microseconds>},
         {"blobs_condemned", ReportKind::Count, reportCount<R, &R::condemned>},
         {"blobs_scheduled_for_deletion", ReportKind::Count, reportCount<R, &R::intent_confirmed>},

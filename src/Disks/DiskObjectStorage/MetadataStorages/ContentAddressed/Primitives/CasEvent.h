@@ -176,7 +176,12 @@ struct CasEvent
     std::optional<UInt64> payload_bytes;
     std::optional<UInt64> stored_bytes;
     std::optional<UInt64> duration_microseconds;
+    /// Meaning per event is in the `cas_log` docs. On a blob event: publications (`PUT`) sent so far, `NULL` when none.
     std::optional<UInt64> attempts;
+    /// Blob events only: `HEAD` requests sent before the upload, over all publication attempts of the blob.
+    std::optional<UInt64> head_attempts;
+    /// Blob events only: some `HEAD` of the blob had its first attempt cut by the first-attempt timeout.
+    std::optional<bool> is_head_first_attempt_timed_out;
     String transport;
     /// Count of all files of the manifest, also when `files` is cut to `CasEventSink::maxFileListEntries`.
     UInt64 files_count = 0;
@@ -300,8 +305,8 @@ public:
         store.emitEvent(std::move(event));
     }
 
-    /// `emit` for a failure path: an exception from building or delivering the row is logged and dropped,
-    /// so the failure being reported is the one that propagates.
+    /// `emit` for a path where the row must not change the outcome: an exception from building or delivering
+    /// the row is logged and dropped, so a failure being reported propagates and durable work stays successful.
     template <typename Builder>
     void emitContained(Builder && build) const noexcept
     {

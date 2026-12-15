@@ -3,6 +3,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasTypes.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasPartManifestFormat.h>
 #include <Common/IThrottler.h>
+#include <Core/LogsLevel.h>
 #include <atomic>
 #include <functional>
 #include <map>
@@ -15,6 +16,9 @@ namespace DB { class WriteBuffer; }
 
 namespace DB::Cas
 {
+
+/// Level at which a failed blob publication is logged: only a repeated failure (`attempt` counts from 0) is a warning.
+LogsLevel publicationFailureLogLevel(int attempt);
 
 inline constexpr uint64_t kMaxManifestInlineEntryBytes = 1ULL << 20;  /// 1 MiB
 inline constexpr uint64_t kMaxManifestInlineBytesTotal = 16ULL << 20; /// 16 MiB
@@ -396,7 +400,10 @@ private:
     PrecommitState precommit_state = PrecommitState::NotAttempted;
     CommitState commit_state = CommitState::NotAttempted;
     /// Set before `abandon` appends the precommit removal; a retry may find the binding already consumed.
+    /// Restored when the removal fails as a strict absence or the admission refuses it.
     bool precommit_removal_attempted = false;
+    /// `precommitAdd` found the manifest already committed at the ref and appended no binding, so there is none to remove.
+    bool precommit_binding_not_appended = false;
     bool destination_occupied = false;
 
     /// The precommit's target, recorded by `precommitAdd` BEFORE its append and never cleared

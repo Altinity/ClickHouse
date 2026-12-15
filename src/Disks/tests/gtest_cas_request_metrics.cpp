@@ -196,6 +196,9 @@ TEST(CASRequestMetrics, CellAppearsAtFirstCount)
     };
 
     initCasRequestMetrics();
+    /// A repeat in one process finds the cell the first run created.
+    if (has_cell())
+        GTEST_SKIP() << "the cell was created by an earlier run in this process";
     EXPECT_FALSE(has_cell());
     EXPECT_EQ(casRequestCount(CasObject::ServerRoot, CasRequest::DeleteBatch, CasRequestOutcome::Error), 0);
     EXPECT_FALSE(has_cell()) << "reading a cell must not create it";
@@ -481,6 +484,110 @@ TEST(CASRequestMetrics, BatchDeleteOneKindAndMixed)
     EXPECT_EQ(before.delta(CasObject::Other, CasRequest::DeleteBatch, CasRequestOutcome::Ok), 1);
 }
 
+TEST(CASRequestMetrics, ConditionalBatchDeleteIsOneRequest)
+{
+    Instrumented f;
+    f.inner->pinConditionalBatchDeleteSupport(true);
+    const String first_key = kLayout.blobKey(kRef);
+    const Etag first_token = std::get<Committed>(f.op.create(first_key, "payload", Retry::once())).etag;
+    const String second_key = kLayout.blobKey(BlobRef{BlobHashAlgo::CityHash128, BlobDigest::fromU128(UInt128(8))});
+    const Etag second_token = std::get<Committed>(f.op.create(second_key, "payload", Retry::once())).etag;
+
+    const Snapshot before;
+    f.op.removeManyByConditional({{first_key, first_token}, {second_key, second_token}}, Retry::once());
+    EXPECT_EQ(before.delta(CasObject::Blob, CasRequest::DeleteBatch, CasRequestOutcome::Ok), 1);
+    EXPECT_EQ(before.delta(CasObject::Blob, CasRequest::DeleteBatch, CasRequestOutcome::Error), 0);
+    EXPECT_EQ(before.delta(CasObject::Blob, CasRequest::Delete, CasRequestOutcome::Ok), 0);
+}
+
+namespace
+{
+
+/// A conditional batch backend whose answer is scripted: it throws what `failure` holds, or answers normally.
+class ScriptedBatchBackend final : public InMemoryBackend
+{
+public:
+    std::exception_ptr failure;
+
+    std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
+        const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
+    {
+        if (failure)
+            std::rethrow_exception(failure);
+        return InMemoryBackend::removeManyIfTokensMatch(removals, access);
+    }
+};
+
+struct ScriptedBatchFixture
+{
+    std::shared_ptr<ScriptedBatchBackend> inner = std::make_shared<ScriptedBatchBackend>();
+    std::shared_ptr<InstrumentedBackend> backend = std::make_shared<InstrumentedBackend>(inner, kLayout.poolPrefix());
+    CasRequests requests = openRequestsForTest(backend);
+    CasOperation op = requests.admit();
+    String first_key = kLayout.blobKey(kRef);
+    String second_key = kLayout.blobKey(BlobRef{BlobHashAlgo::CityHash128, BlobDigest::fromU128(UInt128(8))});
+    /// `Etag` has no default state: each token is minted by the create it belongs to.
+    Etag first_token = std::get<Committed>(op.create(first_key, "payload", Retry::once())).etag;
+    Etag second_token = std::get<Committed>(op.create(second_key, "payload", Retry::once())).etag;
+
+    ScriptedBatchFixture()
+    {
+        inner->pinConditionalBatchDeleteSupport(true);
+    }
+};
+
+}
+
+TEST(CASRequestMetrics, ConditionalBatchDeleteCountsOneOkWhateverEachKeyAnswered)
+{
+    ScriptedBatchFixture f;
+    /// The first key changes after its token was read, so the batch answers it as a mismatch.
+    ASSERT_TRUE(std::holds_alternative<Committed>(f.op.replace(f.first_key, "changed", f.first_token, Retry::once())));
+
+    const Snapshot before;
+    f.op.removeManyByConditional({{f.first_key, f.first_token}, {f.second_key, f.second_token}}, Retry::once());
+    EXPECT_EQ(before.delta(CasObject::Blob, CasRequest::DeleteBatch, CasRequestOutcome::Ok), 1);
+    EXPECT_EQ(before.delta(CasObject::Blob, CasRequest::DeleteBatch, CasRequestOutcome::Error), 0);
+    EXPECT_EQ(before.requestDelta(CasObject::Blob, CasRequest::DeleteBatch), 1);
+}
+
+TEST(CASRequestMetrics, ConditionalBatchDeleteThatThrowsCountsOneError)
+{
+    ScriptedBatchFixture f;
+    f.inner->failure = std::make_exception_ptr(Poco::TimeoutException("injected batch delete timeout"));
+
+    const Snapshot before;
+    bool threw = false;
+    try
+    {
+        f.op.removeManyByConditional({{f.first_key, f.first_token}, {f.second_key, f.second_token}}, Retry::once());
+    }
+    catch (...)
+    {
+        threw = true;
+    }
+    EXPECT_TRUE(threw);
+    EXPECT_EQ(before.delta(CasObject::Blob, CasRequest::DeleteBatch, CasRequestOutcome::Error), 1);
+    EXPECT_EQ(before.delta(CasObject::Blob, CasRequest::DeleteBatch, CasRequestOutcome::Ok), 0);
+    EXPECT_EQ(before.requestDelta(CasObject::Blob, CasRequest::DeleteBatch), 1);
+}
+
+TEST(CASRequestMetrics, ConditionalBatchDeleteMarkerCountsOneOk)
+{
+    ScriptedBatchFixture f;
+    f.inner->failure = std::make_exception_ptr(
+        Backend::BatchDeleteMarker(DB::Exception(DB::ErrorCodes::CAS_DELETE_MARKER, "injected delete marker"), {}));
+
+    const Snapshot before;
+    DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::CAS_DELETE_MARKER, [&]
+    {
+        f.op.removeManyByConditional({{f.first_key, f.first_token}, {f.second_key, f.second_token}}, Retry::once());
+    });
+    EXPECT_EQ(before.delta(CasObject::Blob, CasRequest::DeleteBatch, CasRequestOutcome::Ok), 1);
+    EXPECT_EQ(before.delta(CasObject::Blob, CasRequest::DeleteBatch, CasRequestOutcome::Error), 0);
+    EXPECT_EQ(before.requestDelta(CasObject::Blob, CasRequest::DeleteBatch), 1);
+}
+
 TEST(CASRequestMetrics, ListPage)
 {
     Instrumented f;
@@ -535,6 +642,16 @@ TEST(CASRequestMetrics, FailedAttemptThenSuccess)
     EXPECT_EQ(before.delta(CasObject::Blob, CasRequest::Put, CasRequestOutcome::Error), 1);
     EXPECT_EQ(before.delta(CasObject::Blob, CasRequest::Put, CasRequestOutcome::Ok), 1);
     EXPECT_EQ(before.requestDelta(CasObject::Blob, CasRequest::Put), 2);
+}
+
+/// An admin tool opens a second handle on the pool's own backend; the requests it sends must be counted once.
+TEST(CASRequestMetrics, ReopeningThePoolBackendDoesNotWrapItAgain)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto first = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "first"});
+    const BackendPtr counted = first->poolBackendPtr();
+    auto second = Pool::open(counted, PoolConfig{.pool_prefix = "p", .server_root_id = "second"});
+    EXPECT_EQ(second->poolBackendPtr().get(), counted.get());
 }
 
 TEST(CASRequestMetrics, TwoPoolsShareOneFamily)

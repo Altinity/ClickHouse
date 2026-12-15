@@ -4157,6 +4157,74 @@ TEST(CASRequestsFuse, ReadRefreshedCredentialTextIsACredentialReissue)
     EXPECT_TRUE(clock.sleeps.empty());
 }
 
+namespace
+{
+
+std::exception_ptr ordinaryTimeout()
+{
+    return std::make_exception_ptr(Poco::TimeoutException("the head timed out"));
+}
+
+/// A backend holding `k`, a clock and the operation, ready for a `head` whose failures the test arms.
+struct HeadRig
+{
+    FakeClock clock;
+    std::shared_ptr<CountingBackend> backend = std::make_shared<CountingBackend>();
+    CasRequests requests = makeRequests(backend, clock);
+    CasOperation op = requests.admit();
+
+    HeadRig() { orThrow(op.create("k", "v", Retry::standard()), "seed"); }
+};
+
+}
+
+TEST(CASRequestsAttempts, HeadReportsSentAttempts)
+{
+    HeadRig rig;
+    rig.backend->failNextHeadWith("k", ordinaryTimeout());
+    rig.backend->failNextHeadWith("k", ordinaryTimeout());
+
+    EXPECT_TRUE(rig.op.head("k", Retry::standard()).has_value());
+    EXPECT_EQ(rig.op.lastReadAttempts(), 3u);
+    EXPECT_FALSE(rig.op.lastReadFuse());
+
+    EXPECT_TRUE(rig.op.head("k", Retry::standard()).has_value());
+    EXPECT_EQ(rig.op.lastReadAttempts(), 1u) << "the count of the previous request leaked into the next";
+}
+
+TEST(CASRequestsAttempts, HeadFuseIsSetOnlyByAFirstAttemptTimeout)
+{
+    {
+        HeadRig rig;
+        rig.backend->failNextHeadWith("k", fuseTimeout());
+        EXPECT_TRUE(rig.op.head("k", Retry::standard()).has_value());
+        EXPECT_EQ(rig.op.lastReadAttempts(), 2u);
+        EXPECT_TRUE(rig.op.lastReadFuse());
+
+        EXPECT_TRUE(rig.op.head("k", Retry::standard()).has_value());
+        EXPECT_FALSE(rig.op.lastReadFuse()) << "the flag of the previous request leaked into the next";
+    }
+    /// The same text on the second attempt is an ordinary failure.
+    {
+        HeadRig rig;
+        rig.backend->failNextHeadWith("k", ordinaryTimeout());
+        rig.backend->failNextHeadWith("k", fuseTimeout());
+        EXPECT_TRUE(rig.op.head("k", Retry::standard()).has_value());
+        EXPECT_EQ(rig.op.lastReadAttempts(), 3u);
+        EXPECT_FALSE(rig.op.lastReadFuse());
+    }
+}
+
+/// A request that may not be reissued reports no fuse: the timeout ends it, it is not "reissued at once".
+TEST(CASRequestsAttempts, SingleAttemptRequestThatTimesOutReportsNoFuse)
+{
+    HeadRig rig;
+    rig.backend->failNextHeadWith("k", fuseTimeout());
+    EXPECT_THROW(static_cast<void>(rig.op.head("k", Retry::once())), DB::S3Exception);
+    EXPECT_EQ(rig.op.lastReadAttempts(), 1u);
+    EXPECT_FALSE(rig.op.lastReadFuse());
+}
+
 #endif
 
 TEST(CASRequestBudget, EnvelopeIsValidatedNotTheBareAttempt)

@@ -1,4 +1,5 @@
 #include <Interpreters/ContentAddressedGarbageCollectionLog.h>
+#include <Interpreters/ContentAddressedEnumDataType.h>
 #include <base/EnumReflection.h>
 #include <base/getFQDNOrHostName.h>
 #include <DataTypes/DataTypeDate.h>
@@ -28,15 +29,6 @@ namespace
 
 using Rec = Cas::GcRoundLogRecord;
 
-template <typename E>
-DataTypePtr enumDataType()
-{
-    DataTypeEnum8::Values values;
-    for (const auto & [value, name] : magic_enum::enum_entries<E>())
-        values.emplace_back(String(name), static_cast<Int8>(value));
-    return std::make_shared<DataTypeEnum8>(std::move(values));
-}
-
 Map mapOf(const std::map<String, UInt64> & entries)
 {
     Map map;
@@ -50,17 +42,17 @@ Map mapOf(const std::map<String, UInt64> & entries)
 
 DataTypePtr ContentAddressedGarbageCollectionLogElement::statusDataType()
 {
-    return std::make_shared<DataTypeLowCardinality>(std::make_shared<DataTypeString>());
-}
-
-String ContentAddressedGarbageCollectionLogElement::statusName(Cas::GcRoundLogRecord::Status status)
-{
-    return String(magic_enum::enum_name(status));
+    return enumDataType<Rec::Status>();
 }
 
 DataTypePtr ContentAddressedGarbageCollectionLogElement::triggerDataType()
 {
-    return enumDataType<Rec::Trigger>();
+    return std::make_shared<DataTypeLowCardinality>(std::make_shared<DataTypeString>());
+}
+
+String ContentAddressedGarbageCollectionLogElement::triggerName(Cas::GcRoundLogRecord::Trigger trigger)
+{
+    return String(magic_enum::enum_name(trigger));
 }
 
 ColumnsDescription ContentAddressedGarbageCollectionLogElement::getColumnsDescription()
@@ -80,7 +72,7 @@ ColumnsDescription ContentAddressedGarbageCollectionLogElement::getColumnsDescri
         {"query_id", string, "The `SYSTEM CAS GC RUN` query of a manual round; empty for a scheduled round."},
         {"thread_id", uint64, "OS thread that made the row."},
         {"thread_name", string, "Name of the thread that made the row."},
-        {"event_type", enumDataType<Rec::EventType>(),
+        {"event_type", lc_string,
             "`RoundStart`, `PhaseFinish` (one per phase the attempt reached) or `RoundFinish`."},
         {"phase_number", uint8,
             "Position of the phase in the phase list of the round kind (a folding round or the rebuild), from 1; 0 on round rows."},
@@ -140,10 +132,10 @@ void ContentAddressedGarbageCollectionLogElement::appendToBlock(MutableColumns &
     columns[i++]->insert(r.query_id);
     columns[i++]->insert(thread_id);
     columns[i++]->insert(thread_name);
-    columns[i++]->insert(static_cast<Int8>(r.event_type));
+    columns[i++]->insert(String(magic_enum::enum_name(r.event_type)));
     columns[i++]->insert(r.phase_number);
     columns[i++]->insert(r.phase);
-    columns[i++]->insert(statusName(r.status));
+    columns[i++]->insert(static_cast<Int8>(r.status));
     columns[i++]->insert(r.error_code);
     columns[i++]->insert(r.error);
     columns[i++]->insert(r.duration_microseconds);
@@ -153,7 +145,7 @@ void ContentAddressedGarbageCollectionLogElement::appendToBlock(MutableColumns &
     columns[i++]->insert(r.gc_round_attempt_id);
     columns[i++]->insert(r.gc_round_number);
     columns[i++]->insert(r.gc_generation ? Field(*r.gc_generation) : Field());
-    columns[i++]->insert(static_cast<Int8>(r.trigger));
+    columns[i++]->insert(triggerName(r.trigger));
     columns[i++]->insert(r.blobs_condemned);
     columns[i++]->insert(r.blobs_scheduled_for_deletion);
     columns[i++]->insert(r.blobs_deleted);
@@ -210,6 +202,8 @@ CasSystemLogQueue<ContentAddressedGarbageCollectionLogElement> & ContentAddresse
     /// Never destroyed: a pool thread can still deliver a row while statics are destroyed at exit.
     alignas(CasSystemLogQueue<ContentAddressedGarbageCollectionLogElement>) static std::byte storage[sizeof(CasSystemLogQueue<ContentAddressedGarbageCollectionLogElement>)];
     static auto * const instance = new (storage) CasSystemLogQueue<ContentAddressedGarbageCollectionLogElement>("cas_gc_log", ProfileEvents::CASGCLogEarlyLimitReached);
+    /// A queue no log took must not outlive statics: its logger would keep the server log channel open forever.
+    static const CasSystemLogQueue<ContentAddressedGarbageCollectionLogElement>::ReleaseAtExit release_at_exit(*instance);
     return *instance;
 }
 

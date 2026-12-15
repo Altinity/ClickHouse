@@ -22,7 +22,7 @@ FsckReport coveredFsckReport()
 {
     FsckReport report;
     report.coverage = FsckCoverage{.namespaces_listed = true, .refs_walked = true, .reachable_checked = true, .blobs_listed = true,
-        .gc_snapshot_read = true, .unreferenced_classified = true, .intents_listed = true, .manifests_listed = true,
+        .gc_snapshot_read = true, .gc_snapshot_rows_read = true, .unreferenced_classified = true, .intents_listed = true, .manifests_listed = true,
         .legacy_markers_fixed = true};
     report.stale_edge_measured = true;
     return report;
@@ -217,10 +217,13 @@ TEST(CASDiskMetrics, FsckMetricsAreTheAllowlist)
         {"CASFsckManifestsMissingOrMismatched", 3},
         {"CASFsckNamespacesChainBroken", 4},
         {"CASFsckGCRunsCorrupted", 1},
-        {"CASFsckBlobsUnaccounted", 5},
-        {"CASFsckBlobsUnreferenced", 6},
         {"CASFsckBlobsListedStoredBytes", 700},
-    }));
+    })) << "a broken chain hides the backlog, so its gauges have no value";
+
+    report.chain_broken = 0;
+    const auto with_backlog = byName(fsckMetrics(makeFsckMetricsSample(report, kWrittenAtMs), kWrittenAtMs + 61'000));
+    EXPECT_EQ(with_backlog.at("CASFsckBlobsUnaccounted"), 5);
+    EXPECT_EQ(with_backlog.at("CASFsckBlobsUnreferenced"), 6);
 }
 
 /// A field the scan did not measure is `NULL` in SQL and has no metric here, not 0: a scan scoped to namespaces runs

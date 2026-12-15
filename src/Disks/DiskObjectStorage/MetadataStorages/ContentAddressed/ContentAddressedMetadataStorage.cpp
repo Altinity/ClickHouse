@@ -61,8 +61,6 @@ namespace ErrorCodes
     extern const int NETWORK_ERROR;
     extern const int NOT_IMPLEMENTED;
     extern const int INVALID_STATE;
-    extern const int QUERY_WAS_CANCELLED;
-    extern const int TIMEOUT_EXCEEDED;
 }
 
 namespace ServerSetting
@@ -612,6 +610,10 @@ Cas::GcRoundLogger ContentAddressedMetadataStorage::makeGcRoundLogger() const
         auto & log_queue = ContentAddressedGarbageCollectionLog::logQueue();
         if (!log_queue.admit())
             return;
+        /// Held until `add` returns, so a log destroyed meanwhile cannot free the queue under it.
+        const auto queue = log_queue.queue();
+        if (!queue)
+            return;
         ContentAddressedGarbageCollectionLogElement e;
         const auto now = std::chrono::system_clock::now();
         e.event_time = std::chrono::system_clock::to_time_t(now);
@@ -622,7 +624,7 @@ Cas::GcRoundLogger ContentAddressedMetadataStorage::makeGcRoundLogger() const
         if (e.record.disk_name.empty())
             e.record.disk_name = disk;
         /// Best-effort: `add` does not wait for a flush; a full queue drops the row and logs an aggregate error when the queue is next drained.
-        log_queue.queue()->add([&](ContentAddressedGarbageCollectionLogElement & element)
+        queue->add([&](ContentAddressedGarbageCollectionLogElement & element)
         {
             element = std::move(e);
         });
@@ -654,6 +656,10 @@ Cas::CasEventSink ContentAddressedMetadataStorage::makeCasEventSink() const
         auto & log_queue = ContentAddressedLog::logQueue();
         if (!log_queue.admit())
             return;
+        /// Held until `add` returns, so a log destroyed meanwhile cannot free the queue under it.
+        const auto queue = log_queue.queue();
+        if (!queue)
+            return;
         auto e = ContentAddressedLogElement::fromEvent(std::move(ev), srid, max_file_list_entries);
         const auto now = std::chrono::system_clock::now();
         e.event_time = std::chrono::system_clock::to_time_t(now);
@@ -663,7 +669,7 @@ Cas::CasEventSink ContentAddressedMetadataStorage::makeCasEventSink() const
         e.thread_name = String(toString(getThreadName()));
         e.disk_name = disk;
         /// Best-effort: `add` does not wait for a flush; a full queue drops the row and logs an aggregate error when the queue is next drained.
-        log_queue.queue()->add([&](ContentAddressedLogElement & element)
+        queue->add([&](ContentAddressedLogElement & element)
         {
             element = std::move(e);
         });
@@ -1090,6 +1096,11 @@ void ContentAddressedMetadataStorage::stopAndDrainForTeardown() noexcept
     guarded([&] { old_part_access.reset(); }, "CAS storage teardown: releasing part access");
     guarded([&]
     {
+        std::lock_guard sample_lock(last_fsck_mutex);
+        last_fsck.reset();
+    }, "CAS storage teardown: dropping the last scan sample");
+    guarded([&]
+    {
         if (!old_pool)
             return;
         const auto & budget = old_pool->poolConfig().cas_request_budget;
@@ -1130,6 +1141,10 @@ void ContentAddressedMetadataStorage::forgetDisk()
     /// synchronous GC round by `gc_scheduler_mutex` (a round holds the latter, so this waits it out).
     std::lock_guard lifecycle(lifecycle_mutex);
     std::lock_guard round_lock(gc_scheduler_mutex);
+    {
+        std::lock_guard sample_lock(last_fsck_mutex);
+        last_fsck.reset();
+    }
 
     Cas::PoolPtr pool;
     std::shared_ptr<Cas::CasGcScheduler> scheduler;
@@ -1247,32 +1262,14 @@ void ContentAddressedMetadataStorage::gcStart()
     snapshot->start();
 }
 
-namespace
-{
-
-/// Asks the query itself, not the exception code: a store request can fail with the same codes while the query is alive.
-bool queryWasStopped(const std::function<void()> & check_interrupted)
-{
-    if (!check_interrupted)
-        return false;
-    try
-    {
-        check_interrupted();
-    }
-    catch (const Exception & e)
-    {
-        return e.code() == ErrorCodes::QUERY_WAS_CANCELLED || e.code() == ErrorCodes::TIMEOUT_EXCEEDED;
-    }
-    return false;
-}
-
-}
-
 Cas::FsckReport ContentAddressedMetadataStorage::runFsckNow(bool detail, const std::function<void()> & check_interrupted) const
 {
     /// Outermost lock (see its own doc comment): held for the WHOLE scan, so a concurrent lifecycle-control
     /// verb (FORGET / GC STOP / GC START) cannot race the disk out from under an in-flight FSCK.
     std::lock_guard lifecycle(lifecycle_mutex);
+    /// The wait for the lock above is no request, so a query killed while it waited stops here, before any I/O.
+    if (check_interrupted)
+        check_interrupted();
 
     /// FSCK scans the LIVE running pool directly (rev.8). Admin class -- refuse on a transient /
     /// IdentityLost / Vanished / null pool before touching it, exactly like the GC entry points
@@ -1284,12 +1281,46 @@ Cas::FsckReport ContentAddressedMetadataStorage::runFsckNow(bool detail, const s
     /// The last stored report is left alone.
     const Cas::PoolPtr pool = store();
     Cas::FsckReport report;
+    /// The first throw of the check is the stop. A failure with no throw of the check behind it is a stop only if
+    /// the query says so when asked once more, which a kill that arrived during a request does.
+    std::mutex stop_mutex;
+    std::exception_ptr stop;
+    const auto stopOfQuery = [&]() -> std::exception_ptr
+    {
+        std::lock_guard lock(stop_mutex);
+        if (!stop && check_interrupted)
+        {
+            try
+            {
+                check_interrupted();
+            }
+            catch (...)
+            {
+                stop = std::current_exception();
+            }
+        }
+        return stop;
+    };
     Cas::ToolDeadline deadline;
     if (check_interrupted)
-        deadline = deadline.withInterrupt(check_interrupted);
+        deadline = deadline.withInterrupt([&]
+        {
+            try
+            {
+                check_interrupted();
+            }
+            catch (...)
+            {
+                std::lock_guard lock(stop_mutex);
+                if (!stop)
+                    stop = std::current_exception();
+                throw;
+            }
+        });
     /// A scan can run for a long time; a log line every 30 s shows that it is alive and where it is.
     Stopwatch scan_watch;
     const LoggerPtr scan_log = getLogger("ContentAddressedMetadataStorage");
+    Cas::FsckMetricsSample sample;
     try
     {
         report = Cas::runFsck(
@@ -1305,27 +1336,26 @@ Cas::FsckReport ContentAddressedMetadataStorage::runFsckNow(bool detail, const s
             deadline.check("finishing");
         /// The rate limit may drop the last progress line, so the end of the scan is logged on its own.
         LOG_INFO(scan_log, "cas-fsck: scan finished in {:.1f} s", scan_watch.elapsedSeconds());
+        sample = Cas::makeFsckMetricsSample(report, static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count()));
     }
-    catch (const Exception &)
+    catch (...)
     {
-        if (!queryWasStopped(check_interrupted))
+        const std::exception_ptr stopped = stopOfQuery();
+        if (!stopped)
         {
             ProfileEvents::increment(ProfileEvents::CASFsckRunsFailed);
             throw;
         }
-        /// An operator stopping a scan is not a failed scan.
-        LOG_INFO(scan_log, "cas-fsck: scan interrupted after {:.1f} s", scan_watch.elapsedSeconds());
-        throw;
-    }
-    catch (...)
-    {
-        ProfileEvents::increment(ProfileEvents::CASFsckRunsFailed);
-        throw;
+        /// An operator stopping a scan is not a failed scan, and the caller gets the stop, not the store error it met.
+        const String in_flight = getCurrentExceptionMessage(false);
+        const bool met_other_error = in_flight != getExceptionMessage(stopped, false);
+        LOG_INFO(scan_log, "cas-fsck: scan interrupted after {:.1f} s{}{}", scan_watch.elapsedSeconds(),
+            met_other_error ? ", the request that met the stop failed with: " : "",
+            met_other_error ? in_flight : "");
+        std::rethrow_exception(stopped);
     }
 
-    const uint64_t finished_at_ms = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
-    Cas::FsckMetricsSample sample = Cas::makeFsckMetricsSample(report, finished_at_ms);
     {
         std::lock_guard sample_lock(last_fsck_mutex);
         last_fsck = std::move(sample);

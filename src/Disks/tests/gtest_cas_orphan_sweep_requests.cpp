@@ -13,6 +13,8 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <set>
+#include <string_view>
 #include <thread>
 
 namespace CurrentMetrics
@@ -624,6 +626,21 @@ TEST(CASOrphanSweepRequests, EpochCrossingDiscardsAtMostOneWindowAndTheNewEpochI
         EXPECT_EQ(backend->getCount(layout.refLogKey(life, RefTxnId{2, seq})), 2u) << seq;
 }
 
+/// Every GET the backend served on a key under the namespace's ref log.
+static uint64_t totalLogReads(const CountingBackend & backend, std::string_view log_marker)
+{
+    std::set<String> keys;
+    for (const JournalEntry & entry : backend.journal())
+        if (entry.verb == JournalVerb::Read)
+            for (const String & key : entry.keys)
+                if (key.contains(log_marker))
+                    keys.insert(key);
+    uint64_t total = 0;
+    for (const String & key : keys)
+        total += backend.getCount(key);
+    return total;
+}
+
 /// A quiet generation 3 namespace has no frontier, so neither walk of the page knows where its chain
 /// ends. Each hints only a few keys past the record it reads instead of a whole window.
 TEST(CASOrphanSweepRequests, GenerationThreeTailWalksHintAFewKeysPastTheEnd)
@@ -666,6 +683,17 @@ TEST(CASOrphanSweepRequests, GenerationThreeTailWalksHintAFewKeysPastTheEnd)
     /// reads the end key once and wastes at most the hint depth.
     RecordProperty("absent_gets_past_end", std::to_string(past_end));
     EXPECT_LE(past_end, 2 * (1 + kHintDepth)) << "absent GETs past the end " << past_end;
+
+    /// Every log GET the walks sent is either on a key of the chain or counted above: a hint that wasted a
+    /// request on any other key (a window beyond 128 keys, or another epoch) fails here.
+    uint64_t chain_reads = 0;
+    for (uint64_t seq = 1; seq <= kTail; ++seq)
+    {
+        const uint64_t reads = backend->getCount(layout.refLogKey(life, RefTxnId{2, seq}));
+        EXPECT_EQ(reads, 2u) << "log key " << seq;
+        chain_reads += reads;
+    }
+    EXPECT_EQ(totalLogReads(*backend, "/_log/"), chain_reads + past_end);
 }
 
 /// The same namespace through whole GC rounds at a window of 16: the fold reads the first absent key
@@ -713,4 +741,15 @@ TEST(CASOrphanSweepRequests, GcRoundsOverAQuietGenerationThreeNamespaceWasteFewR
     RecordProperty("absent_gets_past_end", std::to_string(past_end));
     /// Per round: one absent read by the fold, and at most two sweep walks of one end key plus the hint depth.
     EXPECT_LE(past_end, kRounds * (1 + 2 * (1 + kHintDepth))) << "absent GETs past the end " << past_end;
+
+    /// Every log GET the walks sent is either on a key of the chain or counted above: a hint that wasted a
+    /// request on any other key (a window beyond 128 keys, or another epoch) fails here.
+    uint64_t chain_reads = 0;
+    for (uint64_t seq = 1; seq <= kTail; ++seq)
+    {
+        const uint64_t reads = backend->getCount(layout.refLogKey(life, RefTxnId{2, seq}));
+        EXPECT_EQ(reads, 3u) << "log key " << seq << " over " << kRounds << " rounds";
+        chain_reads += reads;
+    }
+    EXPECT_EQ(totalLogReads(*backend, "/_log/"), chain_reads + past_end);
 }

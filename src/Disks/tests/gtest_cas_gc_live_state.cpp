@@ -8,6 +8,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcScheduler.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPartWriteTxn.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
+#include <Disks/tests/cas_enum_column_check.h>
 #include <Disks/tests/cas_killable_query.h>
 #include <Disks/tests/cas_test_helpers.h>
 #include <Storages/System/StorageSystemCasGc.h>
@@ -252,7 +253,7 @@ TEST(CASGCLiveState, IdleLeaderBeforeAndAfterARound)
     EXPECT_FALSE(before.is_leader);
     EXPECT_FALSE(before.last_tick_time.has_value());
     EXPECT_FALSE(before.last_round_status.has_value());
-    EXPECT_EQ(tableRow("ca", before).at("last_round_status"), DB::Field(String()));
+    EXPECT_TRUE(tableRow("ca", before).at("last_round_status").isNull());
     EXPECT_FALSE(before.last_success_time.has_value());
     EXPECT_EQ(before.server_root_id, "test");
     EXPECT_FALSE(before.gc_id.empty());
@@ -338,7 +339,7 @@ TEST(CASGCLiveState, ThrowingRoundLeavesNoRunningRow)
     EXPECT_TRUE(failed.gc_round_attempt_id.empty());
     EXPECT_EQ(failed.last_round_status, Rec::Status::Failed);
     const auto failed_row = tableRow("ca", failed);
-    EXPECT_EQ(failed_row.at("last_round_status"), DB::Field(String("Failed")));
+    EXPECT_EQ(failed_row.at("last_round_status"), DB::Field(static_cast<Int8>(Rec::Status::Failed)));
     EXPECT_EQ(failed.last_error_code, DB::ErrorCodes::BAD_ARGUMENTS);
     EXPECT_NE(failed.last_error.find("injected list failure"), String::npos) << failed.last_error;
     EXPECT_TRUE(failed.last_round_end_time.has_value());
@@ -1809,5 +1810,14 @@ TEST(CASGCLiveState, ColumnOrderAndTypes)
     EXPECT_EQ(description.get("leader_server_root_id").type->getName(), "LowCardinality(String)");
     EXPECT_EQ(description.get("phase_number").type->getName(), "UInt8");
     EXPECT_EQ(description.get("phases_in_round").type->getName(), "UInt8");
-    EXPECT_EQ(description.get("last_round_status").type->getName(), "LowCardinality(String)");
+    EXPECT_EQ(description.get("last_round_status").type->getName(),
+        "Nullable(Enum8('Ok' = 0, 'NotLeader' = 1, 'TooFewChanges' = 2, 'Failed' = 3, 'Cancelled' = 4))");
+    EXPECT_EQ(description.get("trigger").type->getName(), "LowCardinality(Nullable(String))");
+    EXPECT_EQ(description.get("state").type->getName(),
+        "Enum8('Running' = 1, 'Idle' = 2, 'Follower' = 3, 'Stopped' = 4, 'Disabled' = 5)");
+}
+
+TEST(CASGCLiveState, EveryStateEnumeratorIsAValueOfTheStateColumn)
+{
+    DB::Cas::tests::expectEnum8CoversEnumerators<State>(DB::StorageSystemCasGc::getColumnsDescription().get("state").type);
 }

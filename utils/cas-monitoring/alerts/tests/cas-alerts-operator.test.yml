@@ -23,6 +23,7 @@ tests:
             exp_annotations:
               summary: "A CAS GC round failed on h1"
               description: "A GC round ended Failed. One failure after a store error is retried later; repeated failures mean GC makes no progress. First check: last_error in system.cas_gc. The alert stays true for 10 minutes after the last event. To read the failure: SELECT event_time, hostname, error_code, error FROM system.cas_gc_log WHERE event_type = 'RoundFinish' AND status = 'Failed' ORDER BY event_time DESC LIMIT 5. The failing phase is the PhaseFinish row of the same gc_round_attempt_id."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#check-gc-rounds"
       - eval_time: 5m
         alertname: CasGcRoundRunningTooLong
         exp_alerts:
@@ -30,6 +31,7 @@ tests:
             exp_annotations:
               summary: "A CAS GC round has run over 15 minutes on h1"
               description: "The round in flight is stuck in a request or a phase, or the pool is very large. First check: phase and phase_work_done in system.cas_gc, twice a minute apart."
+              runbook_url: "docs/en/antalya/cas/operations/debugging.md#gc-round-detail"
       - eval_time: 1m
         alertname: CasGcRoundRunningTooLong
         exp_alerts: []
@@ -40,6 +42,7 @@ tests:
             exp_annotations:
               summary: "Mount lease lost, remount failed or renewal too slow on h2"
               description: "The server lost its mount lease, failed to remount, or missed a renewal deadline. First check: MountRemount and MountFence rows in system.cas_log. The alert stays true for 10 minutes after the last event."
+              runbook_url: "docs/en/antalya/cas/operations/troubleshooting.md#mount-renewal-remount-flow"
       - eval_time: 5m
         alertname: CasServerDown
         exp_alerts:
@@ -47,6 +50,7 @@ tests:
             exp_annotations:
               summary: "The exporter cannot read metrics from h1"
               description: "The operator's exporter failed to query system.metrics on this host: it is down, restarting or unreachable. First check: is the pod running."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#member-gone"
   - interval: 15s
     # healthy start-up: no leader for 60 s, then one. Does not fire
     input_series:
@@ -101,7 +105,8 @@ tests:
           - exp_labels: {severity: page}
             exp_annotations:
               summary: "No server leads CAS GC"
-              description: "No server holds the GC lease for over 3 minutes, so no garbage is collected. Causes: the leader died and no server took over, or SYSTEM CAS GC STOP on every server. First check: SELECT * FROM system.cas_gc on any server."
+              description: "No scraped server reports holding the GC lease for over 3 minutes, so no garbage is collected. Causes: the leader died and no server took over, or SYSTEM CAS GC STOP on every server. First check: SELECT * FROM system.cas_gc on any server. It also fires when only the leader's scrape is missing: check CasServerDown first."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#gc-not-running"
   - interval: 15s
     # no GC series at all: CasNoGcLeader stays silent, CasGcSchedulerMissing fires after 5 min
     input_series:
@@ -121,6 +126,7 @@ tests:
             exp_annotations:
               summary: "No server reports a CAS GC scheduler"
               description: "No server exports the GC scheduler metrics: GC is disabled, the CAS disk is not mounted anywhere, or the scrape fails. CasNoGcLeader and CasGcSuccessStale stay silent without data. Also true while all servers are down for a planned rebuild: silence it for that window. Remove this rule for a pool that runs without GC. First check: system.cas_disks and system.cas_gc on any server."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#gc-not-running"
   - interval: 15s
     # a leader exists, no good round ever: CasGcNoFirstSuccess fires after 10 min
     input_series:
@@ -139,6 +145,7 @@ tests:
             exp_annotations:
               summary: "A CAS GC leader has not finished a good round"
               description: "A server holds the GC lease but no server has reported a good round since start. CasGcSuccessStale cannot fire before the first success. First check: last_error in system.cas_gc."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#check-gc-rounds"
       - eval_time: 12m
         alertname: CasGcSchedulerMissing
         exp_alerts: []
@@ -183,6 +190,7 @@ tests:
             exp_annotations:
               summary: "The last CAS GC round of the leader took over 60 s"
               description: "The last good round of the current GC leader was slow, usually because the object store is slow or failing. Servers that no longer lead are ignored. First check: phase times on the GC dashboard."
+              runbook_url: "docs/en/antalya/cas/operations/debugging.md#gc-round-detail"
   - interval: 15s
     # a stale reporter shows 2 live roots, the newest statistics show 3. Does not fire
     input_series:
@@ -217,6 +225,7 @@ tests:
             exp_annotations:
               summary: "Fewer than 3 live CAS pool members"
               description: "The newest GC statistics count fewer than 3 live server roots: a server of the pool lost its lease or stopped. Change 3 to your pool size, writable members only. It stays on after SYSTEM CAS DROP POOL MEMBER, until the pool size or this rule changes. First check: SELECT * FROM system.cas_pool_members."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#member-gone"
   - interval: 15s
     # an old scan on server 1 found 2 missing blobs, a newer scan on server 2 is clean. Does not fire
     input_series:
@@ -294,6 +303,7 @@ tests:
             exp_annotations:
               summary: "FSCK found missing blobs or a broken ref chain"
               description: "The newest FSCK scan on any server reported lost data, a broken chain or corrupted GC runs. Each server keeps only its own last scan, so the newest one decides. First check: the Last fsck tiles on the overview dashboard and the output of SYSTEM CAS FSCK."
+              runbook_url: "docs/en/antalya/cas/operations/debugging.md#output-fsck"
   - interval: 15s
     # the newest scan found mismatched manifests: fires
     input_series:
@@ -333,6 +343,7 @@ tests:
             exp_annotations:
               summary: "FSCK found missing blobs or a broken ref chain"
               description: "The newest FSCK scan on any server reported lost data, a broken chain or corrupted GC runs. Each server keeps only its own last scan, so the newest one decides. First check: the Last fsck tiles on the overview dashboard and the output of SYSTEM CAS FSCK."
+              runbook_url: "docs/en/antalya/cas/operations/debugging.md#output-fsck"
   - interval: 15s
     # the newest scan found a broken ref chain: fires
     input_series:
@@ -372,6 +383,7 @@ tests:
             exp_annotations:
               summary: "FSCK found missing blobs or a broken ref chain"
               description: "The newest FSCK scan on any server reported lost data, a broken chain or corrupted GC runs. Each server keeps only its own last scan, so the newest one decides. First check: the Last fsck tiles on the overview dashboard and the output of SYSTEM CAS FSCK."
+              runbook_url: "docs/en/antalya/cas/operations/debugging.md#output-fsck"
   - interval: 15s
     # the newest scan found corrupted GC runs: fires
     input_series:
@@ -411,6 +423,7 @@ tests:
             exp_annotations:
               summary: "FSCK found missing blobs or a broken ref chain"
               description: "The newest FSCK scan on any server reported lost data, a broken chain or corrupted GC runs. Each server keeps only its own last scan, so the newest one decides. First check: the Last fsck tiles on the overview dashboard and the output of SYSTEM CAS FSCK."
+              runbook_url: "docs/en/antalya/cas/operations/debugging.md#output-fsck"
   - interval: 15s
     # the newest scan has 3 missing blobs and no GC-runs series (stage not measured): fires
     input_series:
@@ -434,13 +447,15 @@ tests:
             exp_annotations:
               summary: "FSCK found missing blobs or a broken ref chain"
               description: "The newest FSCK scan on any server reported lost data, a broken chain or corrupted GC runs. Each server keeps only its own last scan, so the newest one decides. First check: the Last fsck tiles on the overview dashboard and the output of SYSTEM CAS FSCK."
+              runbook_url: "docs/en/antalya/cas/operations/debugging.md#output-fsck"
       - eval_time: 4m
         alertname: CasFsckIncomplete
         exp_alerts:
           - exp_labels: {severity: ticket}
             exp_annotations:
               summary: "The newest stored CAS FSCK result is Failed or partial"
-              description: "The newest stored FSCK result has the verdict Failed or did not cover the whole pool. A scan that threw an exception is not stored: CasFsckRunFailed covers that. This is not proof of missing data: CasFsckProblem covers that. First check: SYSTEM CAS FSCK output on the server that ran it."
+              description: "The newest stored FSCK result has the verdict Failed or did not cover the whole pool. Failed with is_partial 0 while CasFsckProblem is silent means a hard finding that has no metric: unparsable keys, malformed intents, failed checks or a pending row without its deletion intent. A scan that threw an exception is not stored: CasFsckRunFailed covers that. First check: SYSTEM CAS FSCK output on the server that ran it; if blobs_pending_without_intent is above 0, stop GC on every server of the pool."
+              runbook_url: "docs/en/antalya/cas/operations/debugging.md#output-fsck"
   - interval: 15s
     # the newest scan failed without findings and is complete: only CasFsckIncomplete fires
     input_series:
@@ -468,7 +483,8 @@ tests:
           - exp_labels: {severity: ticket}
             exp_annotations:
               summary: "The newest stored CAS FSCK result is Failed or partial"
-              description: "The newest stored FSCK result has the verdict Failed or did not cover the whole pool. A scan that threw an exception is not stored: CasFsckRunFailed covers that. This is not proof of missing data: CasFsckProblem covers that. First check: SYSTEM CAS FSCK output on the server that ran it."
+              description: "The newest stored FSCK result has the verdict Failed or did not cover the whole pool. Failed with is_partial 0 while CasFsckProblem is silent means a hard finding that has no metric: unparsable keys, malformed intents, failed checks or a pending row without its deletion intent. A scan that threw an exception is not stored: CasFsckRunFailed covers that. First check: SYSTEM CAS FSCK output on the server that ran it; if blobs_pending_without_intent is above 0, stop GC on every server of the pool."
+              runbook_url: "docs/en/antalya/cas/operations/debugging.md#output-fsck"
   - interval: 15s
     # a clean complete scan: nothing fires
     input_series:
@@ -494,7 +510,7 @@ tests:
         alertname: CasFsckIncomplete
         exp_alerts: []
   - interval: 15s
-    # the newest scan was partial and clean: only CasFsckIncomplete fires
+    # the newest scan was partial (so Failed) with no findings: only CasFsckIncomplete fires
     input_series:
       - series: 'chi_clickhouse_metric_CASFsckAgeSeconds_cas{hostname="h1"}'
         values: '30x20'
@@ -507,7 +523,7 @@ tests:
       - series: 'chi_clickhouse_metric_CASFsckGCRunsCorrupted_cas{hostname="h1"}'
         values: '0x20'
       - series: 'chi_clickhouse_metric_CASFsckStatus_cas{hostname="h1"}'
-        values: '1x20'
+        values: '5x20'
       - series: 'chi_clickhouse_metric_CASFsckIsPartial_cas{hostname="h1"}'
         values: '1x20'
     alert_rule_test:
@@ -520,7 +536,8 @@ tests:
           - exp_labels: {severity: ticket}
             exp_annotations:
               summary: "The newest stored CAS FSCK result is Failed or partial"
-              description: "The newest stored FSCK result has the verdict Failed or did not cover the whole pool. A scan that threw an exception is not stored: CasFsckRunFailed covers that. This is not proof of missing data: CasFsckProblem covers that. First check: SYSTEM CAS FSCK output on the server that ran it."
+              description: "The newest stored FSCK result has the verdict Failed or did not cover the whole pool. Failed with is_partial 0 while CasFsckProblem is silent means a hard finding that has no metric: unparsable keys, malformed intents, failed checks or a pending row without its deletion intent. A scan that threw an exception is not stored: CasFsckRunFailed covers that. First check: SYSTEM CAS FSCK output on the server that ran it; if blobs_pending_without_intent is above 0, stop GC on every server of the pool."
+              runbook_url: "docs/en/antalya/cas/operations/debugging.md#output-fsck"
   - interval: 15s
     # only read errors exist (no write error series): the share is 50 %, fires
     input_series:
@@ -535,7 +552,8 @@ tests:
           - exp_labels: {severity: page, hostname: h1}
             exp_annotations:
               summary: "Over a quarter of object-store requests fail on h1"
-              description: "More than 25% of S3 requests failed or were throttled (429, 503) over 2 minutes, with at least 20 requests. A healthy server stays under 5%. The counters cover all S3 use of the server, not only CAS. First check: object-store status and the network path from this server."
+              description: "More than 25% of S3 requests failed or were throttled (429, 503) over 2 minutes, with more than 20 requests. A healthy server stays under 5%. The counters cover all S3 use of the server, not only CAS. First check: object-store status and the network path from this server."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#store-throttling"
   - interval: 15s
     # the store answers 503 to everything: only throttling counters grow, fires
     input_series:
@@ -550,7 +568,8 @@ tests:
           - exp_labels: {severity: page, hostname: h1}
             exp_annotations:
               summary: "Over a quarter of object-store requests fail on h1"
-              description: "More than 25% of S3 requests failed or were throttled (429, 503) over 2 minutes, with at least 20 requests. A healthy server stays under 5%. The counters cover all S3 use of the server, not only CAS. First check: object-store status and the network path from this server."
+              description: "More than 25% of S3 requests failed or were throttled (429, 503) over 2 minutes, with more than 20 requests. A healthy server stays under 5%. The counters cover all S3 use of the server, not only CAS. First check: object-store status and the network path from this server."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#store-throttling"
   - interval: 15s
     # 1 error in 3 requests on a quiet server: below the volume floor, does not fire
     input_series:
@@ -603,7 +622,8 @@ tests:
           - exp_labels: {severity: ticket, hostname: a1}
             exp_annotations:
               summary: "CAS GC is stopped on this server"
-              description: "SYSTEM CAS GC STOP was run, or the GC scheduler exited. A scheduler also stays attached while the disk is not Live: check system.cas_disks.state first. Garbage piles up while no server runs GC, and pool statistics stop advancing (the CASBlobsCondemned counters keep their last value, often 0, and CASPoolStatisticsAgeSeconds keeps growing): measure garbage with SYSTEM CAS FSCK. First check: state in system.cas_gc; who stopped it is in system.query_log; last_error is only for failed rounds. Start GC with SYSTEM CAS GC START."
+              description: "SYSTEM CAS GC STOP was run, or the GC scheduler exited. A scheduler also stays attached while the disk is not Live: check system.cas_disks.state first. Garbage piles up while no server runs GC, and pool statistics stop advancing (the CASBlobsCondemned counters keep their last value, often 0, and CASPoolStatisticsAgeSeconds keeps growing): measure garbage with SYSTEM CAS FSCK. First check: state in system.cas_gc; who stopped it is in system.query_log; last_error is only for failed rounds. Do not start GC before you know why it stopped: a stop can hold an integrity incident, such as nonzero blobs_pending_without_intent. To resume this server on purpose: SYSTEM CAS GC START cas."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#gc-not-running"
   - interval: 15s
     # GC stopped on one server only (1 to 5 min): CasGcStoppedEverywhere stays silent. The other two stop at 5 min; it is pending at 6 min and fires after 1 min.
     input_series:
@@ -629,7 +649,8 @@ tests:
           - exp_labels: {severity: page}
             exp_annotations:
               summary: "CAS GC is stopped on every server"
-              description: "Every server reports GC stopped, so no garbage is collected anywhere and pool statistics freeze. First check: state in system.cas_gc; who stopped it is in system.query_log. Start GC with SYSTEM CAS GC START on each server."
+              description: "Every server reports GC stopped, so no garbage is collected anywhere and pool statistics freeze. First check: state in system.cas_gc; who stopped it is in system.query_log. Do not start GC before you know why it stopped: a stop can hold an integrity incident, such as nonzero blobs_pending_without_intent. Resume only the servers you mean to, with SYSTEM CAS GC START cas."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#gc-not-running"
   - interval: 15s
     # a failed FSCK run (the counter grows once): CasFsckRunFailed fires, then clears after 10 minutes
     input_series:
@@ -646,6 +667,7 @@ tests:
             exp_annotations:
               summary: "A CAS FSCK run failed on h1"
               description: "SYSTEM CAS FSCK ended with an exception, so that check did not finish and its result is unknown. The last shown FSCK result is from an older run. First check: run SYSTEM CAS FSCK again and read the exception. The alert stays true for 10 minutes after the last event."
+              runbook_url: "docs/en/antalya/cas/operations/debugging.md#sql-fsck"
       - eval_time: 18m
         alertname: CasFsckRunFailed
         exp_alerts: []
@@ -664,6 +686,7 @@ tests:
             exp_annotations:
               summary: "A CAS FSCK run failed on h1"
               description: "SYSTEM CAS FSCK ended with an exception, so that check did not finish and its result is unknown. The last shown FSCK result is from an older run. First check: run SYSTEM CAS FSCK again and read the exception. The alert stays true for 10 minutes after the last event."
+              runbook_url: "docs/en/antalya/cas/operations/debugging.md#sql-fsck"
       - eval_time: 14m
         alertname: CasFsckRunFailed
         exp_alerts: []
@@ -693,6 +716,7 @@ tests:
             exp_annotations:
               summary: "A CAS GC round failed on h1"
               description: "A GC round ended Failed. One failure after a store error is retried later; repeated failures mean GC makes no progress. First check: last_error in system.cas_gc. The alert stays true for 10 minutes after the last event. To read the failure: SELECT event_time, hostname, error_code, error FROM system.cas_gc_log WHERE event_type = 'RoundFinish' AND status = 'Failed' ORDER BY event_time DESC LIMIT 5. The failing phase is the PhaseFinish row of the same gc_round_attempt_id."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#check-gc-rounds"
       - eval_time: 14m
         alertname: CasGcRoundsFailed
         exp_alerts: []
@@ -745,7 +769,8 @@ tests:
           - exp_labels: {severity: page, hostname: h1}
             exp_annotations:
               summary: "A CAS blob upload gave up on h1"
-              description: "An INSERT, merge or mutation could not store a data blob: the upload was still unconfirmed after repeated attempts, so that query failed. CasRequestGaveUp does not count these. Usual cause: the store fails, throttles or times out on blob `PUT` requests. The alert stays true for 5 minutes after recovery. First check: SELECT event_time, query_id, exception FROM system.query_log WHERE exception_code != 0 AND exception LIKE '%CAS%' AND event_time > now() - INTERVAL 10 MINUTE ORDER BY event_time DESC; then the store's status. Details: monitoring.md, section Key metrics."
+              description: "An INSERT, merge or mutation could not store a data blob: the upload ended with an exception after at least one failed attempt, so that query failed. A query cancelled after a failed attempt counts too. CasRequestGaveUp does not count these. Usual cause: the store fails, throttles or times out on blob `PUT` requests. The alert stays true for 5 minutes after the last event. First check: SELECT event_time, query_id, exception FROM system.query_log WHERE exception_code != 0 AND exception LIKE '%CAS%' AND event_time > now() - INTERVAL 10 MINUTE ORDER BY event_time DESC; then the store's status."
+              runbook_url: "docs/en/antalya/cas/operations/monitoring.md#key-metrics"
       - eval_time: 12m
         alertname: CasBlobPublishGaveUp
         exp_alerts: []
@@ -773,7 +798,7 @@ tests:
         alertname: CasBlobPublishGaveUp
         exp_alerts: []
   - interval: 15s
-    # a fault from 5 min to 9 min: 30 of every 100 reads throttled (429), 30 of 60 writes fail (503). CasStoreErrorRatioHigh is pending at 6m30s, fires at 8 min, stays silent at 12 min: the 5 minute share is still 24 % but the last minute has no failures
+    # a fault from 5 min to 9 min: 30 of every 100 reads throttled (429), 15 of every 60 writes fail with an error. CasStoreErrorRatioHigh is pending at 6m30s, fires at 8 min, stays silent at 12 min: the 5 minute share is still about 12 % but the last minute has no failures
     input_series:
       - series: 'chi_clickhouse_event_S3ReadRequestsCount{hostname="h1"}'
         values: '0+100x120'
@@ -794,6 +819,7 @@ tests:
             exp_annotations:
               summary: "More than 5% of object-store requests fail or are throttled on h1"
               description: "In the last 5 minutes more than 5% of this server's S3 requests (at least 100) ended in an error or in throttling (429, 503), and at least 10 did so in the last minute. The count is server-wide, not only CAS. The 5% threshold was calibrated on a local S3 emulator; a real store may need another value. First check: SELECT name, code, value, last_error_time, last_error_message FROM system.errors ORDER BY last_error_time DESC LIMIT 10; then the object store's status. The alert clears about a minute after the failures stop."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#store-throttling"
       - eval_time: 12m
         alertname: CasStoreErrorRatioHigh
         exp_alerts: []
@@ -815,6 +841,7 @@ tests:
             exp_annotations:
               summary: "More than 5% of object-store requests fail or are throttled on h1"
               description: "In the last 5 minutes more than 5% of this server's S3 requests (at least 100) ended in an error or in throttling (429, 503), and at least 10 did so in the last minute. The count is server-wide, not only CAS. The 5% threshold was calibrated on a local S3 emulator; a real store may need another value. First check: SELECT name, code, value, last_error_time, last_error_message FROM system.errors ORDER BY last_error_time DESC LIMIT 10; then the object store's status. The alert clears about a minute after the failures stop."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#store-throttling"
   - interval: 15s
     # healthy traffic with 2 % errors: CasStoreErrorRatioHigh stays silent
     input_series:

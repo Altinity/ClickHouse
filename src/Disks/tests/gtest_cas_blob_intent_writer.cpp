@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include "config.h"
+
 #include "cas_publication_test_support.h"
 #include "cas_test_helpers.h"
 
@@ -13,7 +15,13 @@
 
 #include <Poco/Exception.h>
 
+#if USE_AWS_S3
+#    include <IO/S3Common.h>
+#    include <aws/s3/S3Errors.h>
+#endif
+
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -46,6 +54,7 @@ public:
     WriterBackend() : EtagFaithfulPublicationBackend(FaultScript::None) {}
 
     std::atomic<bool> land_then_lose_first_publication{false};
+    std::function<void()> after_lost_publication_landed;
     std::atomic<IntentReadFault> intent_read_fault{IntentReadFault::None};
     std::optional<String> blob_head_value;
 
@@ -53,7 +62,11 @@ public:
     {
         EtagFaithfulPublicationBackend::publish(request, access);
         if (land_then_lose_first_publication.exchange(false))
+        {
+            if (after_lost_publication_landed)
+                after_lost_publication_landed();
             throw Poco::TimeoutException("the publication landed and its answer was lost");
+        }
     }
 
     std::optional<Raw> read(const String & key, TransportAccess & access) override
@@ -127,6 +140,13 @@ uint64_t counter(ProfileEvents::Event event)
 }
 
 using Requests = std::vector<std::pair<JournalVerb, String>>;
+
+std::shared_ptr<DB::Cas::tests::SharedEventLog> captureEvents(const PoolPtr & pool)
+{
+    auto events = std::make_shared<DB::Cas::tests::SharedEventLog>();
+    pool->setEventSink([events](CasEvent e) { events->push(std::move(e)); });
+    return events;
+}
 
 BlobUploadResult upload(const PartWriteTxn & build, const BlobRef & ref, BlobSource source)
 {
@@ -227,8 +247,10 @@ TEST(CASBlobIntentWriter, LandedAmbiguousPublicationIsAdoptedInThreeReads)
     auto build = precommittedBuild(pool, payload);
     backend->land_then_lose_first_publication = true;
     backend->clearJournal();
+    auto events = captureEvents(pool);
 
     const BlobUploadResult result = upload(*build, idOf(payload), BlobSource::fromString(payload));
+    pool->setEventSink(nullptr);
     const auto journal = backend->journal();
 
     const String key = pool->layout().blobKey(idOf(payload));
@@ -236,6 +258,14 @@ TEST(CASBlobIntentWriter, LandedAmbiguousPublicationIsAdoptedInThreeReads)
     EXPECT_EQ(blobRequests(journal),
               (Requests{{JournalVerb::Head, key}, {JournalVerb::Publish, key}, {JournalVerb::Head, key}, {JournalVerb::Read, intent}}));
     EXPECT_EQ(result.diagnostics.action, BlobMaterializationAction::Observed);
+
+    /// The publication that landed is still counted on the reuse row that found it.
+    EXPECT_TRUE(events->typed(CasLogEventType::BlobWrite).empty());
+    const auto reuses = events->typed(CasLogEventType::BlobReuse);
+    ASSERT_EQ(reuses.size(), 1u);
+    EXPECT_EQ(reuses[0].head_attempts, std::optional<UInt64>(2));
+    EXPECT_EQ(reuses[0].is_head_first_attempt_timed_out, std::optional<bool>(false));
+    EXPECT_EQ(reuses[0].attempts, std::optional<UInt64>(1));
 }
 
 TEST(CASBlobIntentWriter, FailedIntentReadIsNotAbsence)
@@ -399,13 +429,6 @@ TEST(CASBlobIntentWriter, AdoptionReadsReachTheStoreAfterAPrimedAbsence)
 namespace
 {
 
-std::shared_ptr<DB::Cas::tests::SharedEventLog> captureEvents(const PoolPtr & pool)
-{
-    auto events = std::make_shared<DB::Cas::tests::SharedEventLog>();
-    pool->setEventSink([events](CasEvent e) { events->push(std::move(e)); });
-    return events;
-}
-
 void expectBlobWrite(
     const DB::Cas::tests::SharedEventLog & events, const PoolPtr & pool, const PartWriteTxn & build, const String & payload,
     CasReasonCode reason_code, const String & transport)
@@ -535,3 +558,150 @@ TEST(CASBlobWriteEvents, ServerSideCopyIsTheTransport)
 
     expectBlobWrite(*events, pool, *build, payload, CasReasonCode::None, "server_side_copy");
 }
+
+/// How many requests each blob event reports: `HEAD` requests in `head_attempts`, publications in `attempts`.
+namespace
+{
+
+void expectRequestCounts(
+    const CasEvent & event, std::optional<UInt64> head_attempts, std::optional<bool> head_timed_out, std::optional<UInt64> puts)
+{
+    EXPECT_EQ(event.head_attempts, head_attempts);
+    EXPECT_EQ(event.is_head_first_attempt_timed_out, head_timed_out);
+    EXPECT_EQ(event.attempts, puts);
+}
+
+}
+
+TEST(CASBlobWriteEvents, BlobWriteReportsOneHeadAndOnePut)
+{
+    auto backend = std::make_shared<WriterBackend>();
+    auto pool = openPool(backend);
+    const String payload = "events-counts-write-payload";
+    auto build = precommittedBuild(pool, payload);
+    auto events = captureEvents(pool);
+
+    static_cast<void>(upload(*build, idOf(payload), BlobSource::fromString(payload)));
+    pool->setEventSink(nullptr);
+
+    const auto writes = events->typed(CasLogEventType::BlobWrite);
+    ASSERT_EQ(writes.size(), 1u);
+    expectRequestCounts(writes[0], 1, false, 1);
+}
+
+TEST(CASBlobWriteEvents, BlobReuseWithoutAnyPutHasNoAttempts)
+{
+    auto backend = std::make_shared<WriterBackend>();
+    auto pool = openPool(backend);
+    const String payload = "events-counts-reuse-payload";
+    plantBody(*backend, pool, payload);
+    auto build = precommittedBuild(pool, payload);
+    auto events = captureEvents(pool);
+
+    static_cast<void>(upload(*build, idOf(payload), BlobSource::fromString(payload)));
+    pool->setEventSink(nullptr);
+
+    const auto reuses = events->typed(CasLogEventType::BlobReuse);
+    ASSERT_EQ(reuses.size(), 1u);
+    expectRequestCounts(reuses[0], 1, false, std::nullopt);
+}
+
+TEST(CASBlobWriteEvents, BlobIntentObserveCountsTheHeadAndTheLaterWriteTheOnePut)
+{
+    auto backend = std::make_shared<WriterBackend>();
+    auto pool = openPool(backend);
+    const String payload = "events-counts-intent-payload";
+    plantBody(*backend, pool, payload);
+    plantIntent(*backend, intentKeyOfBody(*backend, pool->layout(), idOf(payload)));
+    auto build = precommittedBuild(pool, payload);
+    auto events = captureEvents(pool);
+
+    static_cast<void>(upload(*build, idOf(payload), BlobSource::fromString(payload)));
+    pool->setEventSink(nullptr);
+
+    const auto observed = events->typed(CasLogEventType::BlobIntentObserve);
+    ASSERT_EQ(observed.size(), 1u);
+    expectRequestCounts(observed[0], 1, false, std::nullopt);
+    const auto writes = events->typed(CasLogEventType::BlobWrite);
+    ASSERT_EQ(writes.size(), 1u);
+    expectRequestCounts(writes[0], 1, false, 1);
+}
+
+/// A publication was lost after it landed, and a deletion intent for it appeared before the next `HEAD`: the observe
+/// row already carries the lost publication.
+TEST(CASBlobWriteEvents, BlobIntentObserveCountsThePublicationsLostBeforeIt)
+{
+    auto backend = std::make_shared<WriterBackend>();
+    auto pool = openPool(backend);
+    const String payload = "events-counts-intent-after-lost-put-payload";
+    auto build = precommittedBuild(pool, payload);
+    backend->land_then_lose_first_publication = true;
+    backend->after_lost_publication_landed = [&]
+    {
+        plantIntent(*backend, intentKeyOfBody(*backend, pool->layout(), idOf(payload)));
+    };
+    auto events = captureEvents(pool);
+
+    static_cast<void>(upload(*build, idOf(payload), BlobSource::fromString(payload)));
+    pool->setEventSink(nullptr);
+
+    const auto observed = events->typed(CasLogEventType::BlobIntentObserve);
+    ASSERT_EQ(observed.size(), 1u);
+    expectRequestCounts(observed[0], 2, false, 1);
+    const auto writes = events->typed(CasLogEventType::BlobWrite);
+    ASSERT_EQ(writes.size(), 1u);
+    expectRequestCounts(writes[0], 2, false, 2);
+}
+
+#if USE_AWS_S3
+
+namespace
+{
+
+std::exception_ptr firstAttemptTimeout()
+{
+    return std::make_exception_ptr(DB::S3Exception("Poco::Exception. Code: 1000, e.code() = 0, Timeout: the socket",
+                                                   Aws::S3::S3Errors::NETWORK_CONNECTION));
+}
+
+}
+
+TEST(CASBlobWriteEvents, FirstAttemptTimeoutOfTheHeadReachesTheBlobWriteRow)
+{
+    auto backend = std::make_shared<WriterBackend>();
+    auto pool = openPool(backend);
+    const String payload = "events-counts-fuse-write-payload";
+    auto build = precommittedBuild(pool, payload);
+    backend->failNextHeadWith(pool->layout().blobKey(idOf(payload)), firstAttemptTimeout());
+    auto events = captureEvents(pool);
+
+    static_cast<void>(upload(*build, idOf(payload), BlobSource::fromString(payload)));
+    pool->setEventSink(nullptr);
+
+    const auto writes = events->typed(CasLogEventType::BlobWrite);
+    ASSERT_EQ(writes.size(), 1u);
+    expectRequestCounts(writes[0], 2, true, 1);
+}
+
+/// The intent read between the `HEAD` and the row is itself a read-class request: reading the flag after it
+/// would report `false`.
+TEST(CASBlobWriteEvents, FirstAttemptTimeoutOfTheHeadSurvivesTheIntentRead)
+{
+    auto backend = std::make_shared<WriterBackend>();
+    auto pool = openPool(backend);
+    const String payload = "events-counts-fuse-intent-payload";
+    plantBody(*backend, pool, payload);
+    plantIntent(*backend, intentKeyOfBody(*backend, pool->layout(), idOf(payload)));
+    auto build = precommittedBuild(pool, payload);
+    backend->failNextHeadWith(pool->layout().blobKey(idOf(payload)), firstAttemptTimeout());
+    auto events = captureEvents(pool);
+
+    static_cast<void>(upload(*build, idOf(payload), BlobSource::fromString(payload)));
+    pool->setEventSink(nullptr);
+
+    const auto observed = events->typed(CasLogEventType::BlobIntentObserve);
+    ASSERT_EQ(observed.size(), 1u);
+    expectRequestCounts(observed[0], 2, true, std::nullopt);
+}
+
+#endif

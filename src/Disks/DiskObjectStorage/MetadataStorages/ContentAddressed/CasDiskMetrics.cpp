@@ -24,8 +24,8 @@ const char * fsckFieldDescription(std::string_view field)
     static const std::map<std::string_view, String> descriptions = []
     {
         static constexpr std::array<std::pair<std::string_view, const char *>, 9> texts{{
-            {"status", "Result of the last `SYSTEM CAS FSCK` that this server ran on the disk: `Ok` when no hard finding is nonzero and the scan is complete, else `Failed`."},
-            {"is_partial", "1 if the last `SYSTEM CAS FSCK` that this server ran on the disk did not cover the pool: it hit its deadline under `--partial`, or left namespaces unchecked."},
+            {"status", "Result of the last `SYSTEM CAS FSCK` that this server ran on the disk: `Ok` when no hard finding is nonzero and the scan covered every namespace, else `Failed`; no other label occurs. Stale references are checked only by `cas-fsck --detail`, never by this statement."},
+            {"is_partial", "1 if the last `SYSTEM CAS FSCK` that this server ran on the disk did not cover the pool: it left namespaces unchecked."},
             {"blobs_missing", "Hard finding of the last `SYSTEM CAS FSCK`: blobs that a live ref names and the pool does not hold, after a recheck by `HEAD`."},
             {"manifests_missing_or_mismatched", "Hard finding of the last `SYSTEM CAS FSCK`: committed refs whose manifest body is absent or is not that ref's own."},
             {"namespaces_chain_broken", "Hard finding of the last `SYSTEM CAS FSCK`: namespaces whose ref-log chain has a proven hole."},

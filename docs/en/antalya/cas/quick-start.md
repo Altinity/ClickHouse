@@ -85,7 +85,7 @@ Expected output:
    └───────────┴───────┴──────────────┴───────────┘
 ```
 
-- `Live` means the disk serves reads and writes.
+- `Live` means the disk is open and not paused. A read-only disk is `Live` too: check `is_read_only` in `system.cas_disks`.
 - Any other `state` means a problem. `state_detail` says why. See [health in five minutes](/antalya/cas/operations/health).
 
 ## Step 4. Create a table and insert rows {#create-table}
@@ -143,7 +143,7 @@ Expected output on a single server:
 
 - `Running` instead of `Idle` is also fine: a round runs now.
 - `TooFewChanges` instead of `Ok` is also fine: the round had little to do.
-- `Follower`, `0` and an empty `last_round_status` right after the start are fine: no round has run yet. The first round runs within about one minute.
+- `Follower`, `0` and `ᴺᵁᴸᴸ` in `last_round_status` right after the start are fine: no round has run yet. The first round runs within about one minute.
 - On a pool of several servers, one server is the leader. The others show `Follower` and `NotLeader`.
 
 ## Step 6. Clean up {#clean-up}

@@ -254,8 +254,11 @@ public:
     /// never surfaces as a phantom. Held under `lifecycle_mutex` for the whole scan so a concurrent
     /// lifecycle-control verb (FORGET / GC STOP / GC START) cannot race it.
     ///
-    /// `check_interrupted` runs before every request of the scan; the exception it throws (`QUERY_WAS_CANCELLED` or
-    /// `TIMEOUT_EXCEEDED`) ends the scan, publishes no report and is not counted as a failed run.
+    /// `check_interrupted` runs right after the lifecycle lock and between the requests of the scan, so a stop
+    /// ends the scan within two requests: the confirm-end `_ckpt` read of a ref walk and the manifest read of a
+    /// late recheck have no check before them. The exception it
+    /// throws ends the scan, publishes no report, is not counted as a failed run, and is the one the caller receives,
+    /// also when a store failure met the stop. A failure after which the check, asked once more, throws is the same.
     Cas::FsckReport runFsckNow(bool detail, const std::function<void()> & check_interrupted = {}) const;
 
     /// Returns per-disk GC health. Returns nullopt when this

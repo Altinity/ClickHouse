@@ -9,12 +9,14 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasServerRoot.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/Local/LocalObjectStorage.h>
+#include <Disks/tests/cas_enum_column_check.h>
 #include <Disks/tests/cas_test_helpers.h>
 #include <Functions/FunctionFactory.h>
 #include <Common/tests/gtest_global_register.h>
 #include <Interpreters/ActionsDAG.h>
 #include <Interpreters/Context.h>
 #include <Storages/System/StorageSystemCasPoolMembers.h>
+#include <Storages/VirtualColumnUtils.h>
 #include <Common/Exception.h>
 #include <base/scope_guard.h>
 #include <Common/tests/gtest_global_context.h>
@@ -159,7 +161,8 @@ std::map<String, TableRow> bySlot(const std::vector<TableRow> & rows)
 const ActionsDAG::Node & equalsDiskName(ActionsDAG & dag, const String & name)
 {
     tryRegisterFunctions();
-    const auto & input = dag.addInput("disk_name", std::make_shared<DataTypeString>());
+    /// The type the planner gives the column: the table's declared one.
+    const auto & input = dag.addInput("disk_name", StorageSystemCasPoolMembers::getColumnsDescription().get("disk_name").type);
     MutableColumnPtr value = ColumnString::create();
     value->insert(name);
     const auto & constant = dag.addColumn(ColumnConst::create(std::move(value), 1), std::make_shared<DataTypeString>(), "name");
@@ -167,6 +170,11 @@ const ActionsDAG::Node & equalsDiskName(ActionsDAG & dag, const String & name)
     return dag.addFunction(equals, {&input, &constant}, {});
 }
 
+}
+
+TEST(CASPoolMembersTable, EveryStateEnumeratorIsAValueOfTheStateColumn)
+{
+    DB::Cas::tests::expectEnum8CoversEnumerators<MountSlotState>(StorageSystemCasPoolMembers::getColumnsDescription().get("state").type);
 }
 
 TEST(CASPoolMembersTable, ColumnsAndEnumNumbersAreFixed)
@@ -361,6 +369,16 @@ TEST(CASPoolMembersTable, SlotThatDisappearsBetweenListAndGetIsSkipped)
     const auto mounts = Cas::listMounts(op, layout, 1'000'000, 5'000);
     ASSERT_EQ(mounts.size(), 1u);
     EXPECT_EQ(mounts[0].srid, "real");
+}
+
+/// The planner keeps a `disk_name` filter for the table only when the filter's input has the sample block's type.
+TEST(CASPoolMembersTable, DiskNameFilterIsRecognisedByThePlanner)
+{
+    ActionsDAG dag;
+    dag.getOutputs().push_back(&equalsDiskName(dag, "a"));
+    const Block sample = StorageSystemCasPoolMembers::filterSampleBlock();
+    const auto split = VirtualColumnUtils::splitFilterDagForAllowedInputs(dag.getOutputs().front(), &sample, getContext().context);
+    EXPECT_TRUE(split.has_value());
 }
 
 TEST(CASPoolMembersTable, FilterListsOnlyTheDisksItKeeps)

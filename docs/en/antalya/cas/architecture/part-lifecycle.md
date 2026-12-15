@@ -129,7 +129,7 @@ leave only a precommit binding.
 | C10 | `promote` ref-log `PUT` committed, then the install was refused: the mount fence or the install admission failed after the create, or the table changed before installation | A durable promotion this server has not installed; the ref lane needs recovery | The next ref-log recovery installs it. The in-memory part was already rolled back, and part cleanup later drops the ref. A restart before that drop brings the part back on `MergeTree`; on `ReplicatedMergeTree` the part has no Keeper entry and startup detaches it as `ignored_<part>`. The client sees `is durable but was not acknowledged`. When the install was refused at the admission, the message says the write may still take effect; when the table changed before installation, it says only that the lane needs recovery. If a successor's tombstone already holds the slot, the `PUT` conflicts instead and nothing is durable: the client sees `INVALID_STATE` with `was CLOSED by a successor's`, the write was never acknowledged and the lane is closed |
 | C11 | `precommitAdd` ref-log `PUT` committed, then the install was refused, as in C10 | A durable precommit binding this server has not installed | The next ref-log recovery installs the binding; the part is never published. `abandon`, else the stale-precommit sweep, removes it. The client sees `is durable but was not acknowledged` with `the part is never published`. A conflict with a successor's tombstone gives the same result as in C10 |
 
-What each client-visible message means, and when a retry is safe, is in
+What each client-visible message means is in
 [CAS commit errors](/antalya/cas/operations/troubleshooting#cas-commit-errors).
 
 ## The repoint {#repoint}
@@ -159,7 +159,7 @@ write, whatever the number of files or projections. A crash leaves either the pa
 | Outdated-part removal | One ref drop, see [Part removal](#part-removal) |
 | `DROP PART` | The part becomes outdated and is removed as in [Part removal](#part-removal): one ref drop |
 | `DROP TABLE` / `DETACHED` / `UNFREEZE` | A namespace or prefixed-ref drop. Blobs are never deleted here — removal is pointer-unlink plus deferred `GC` |
-| `RENAME TABLE` | Republishes every ref and verbatim file into the new namespace, then drops the old one. Not atomic across namespaces, but idempotent and re-drivable — true atomicity would need a move journal and is out of scope |
+| `RENAME TABLE` | In an `Atomic` database the table keeps its UUID and namespace; nothing moves. When the namespace changes (a non-`Atomic` layout), every ref and verbatim file is republished into the new namespace and the old one is dropped. The move is not atomic: a failure leaves the table split across both namespaces. Keep both sides as they are and escalate: an unchanged source does not make a rerun safe, and an existing destination can block it |
 | `FREEZE` / `BACKUP` / `RESTORE` / cross-disk `MOVE` | Each wraps the whole clone in one disk transaction, because a CAS part is one atomic unit |
 
 `FREEZE` is the one operation that materializes real bytes into a genuinely separate shadow

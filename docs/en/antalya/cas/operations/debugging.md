@@ -45,7 +45,7 @@ detail. A `RefMove` row (a committed part renamed in place) carries the new part
 the old one in `old_ref_name`, so a search by the earlier name must also match that column. See
 [`system.cas_log`](/operations/system-tables/cas_log) for the full column reference.
 
-### A query failed with CAS_OWNERSHIP_CONFLICT {#ownership-conflict}
+### A query failed with `CAS_OWNERSHIP_CONFLICT` {#ownership-conflict}
 
 Error code 1039. The committed reference a writer had read was moved, dropped or repointed by another
 writer before the writer's own change landed: a rename found the destination name already committed
@@ -114,7 +114,7 @@ owns no data, but it stays in the catalog. Once every table of a pool is dropped
 from deleting anything: an emptied pool is proven empty only by a catalog with no rows.
 
 `cas-fsck` prints one line per `Creating` row: the namespace, the creator's `server_root_id` and writer epoch,
-and what the creator's mount slot says; a slot it cannot read is listed as `unreadable` with the error, and the
+and what the creator's mount slot says; a slot it cannot read is listed as `unreadable` with the error and counted in `checks_failed`, and the
 scan goes on. `namespaces_creating_stalled` counts the `terminal` rows, `namespaces_creating_unproven` the others. The `GC` leader
 cancels a row in the catalog cleanup each round runs before its fold. For each cancel it observes as successful
 it writes one INFO line; this is not an exact audit of which
@@ -153,12 +153,13 @@ depends on whether the namespace is still wanted:
 
 ### GC refuses its bookkeeping {#gc-bookkeeping-corrupt}
 
-The refusals below fail a round with `CORRUPTED_DATA`, and each message ends with
+The refusals below fail a round with `CORRUPTED_DATA`, and each message except the pre-fold drain one ends with
 `GC bookkeeping is corrupt: GC stops reclaiming on this pool; stored data is not affected. See /antalya/cas/operations/debugging#gc-bookkeeping-corrupt in the CAS documentation`.
 
 | Message starts with | What GC found |
 |---|---|
 | `CAS GC: the adopted fold seal (generation <g>, attempt <a>) is missing under a live gc/state` | `gc/state` names a fold seal that is absent. `cas-gc-dryrun` fails with `CORRUPTED_DATA` and the same text after its `cas-gc-dryrun:` prefix when `gc/state` did not change during the read. `cas-fsck` counts it in `checks_failed` when two reads of `gc/state` name the same absent seal |
+| `CAS GC pre-fold drain: adopted parent seal (generation <g>, attempt <a>) is missing` | The same absent seal, as a GC round reports it: the round checks the seal before its fold |
 | `CAS GC baseline guard: table <ns> has snapshot <id> but no surviving log` | A table has no sealed fold cursor, and its logs at or below its snapshot are gone |
 | `CAS GC fold: namespace <ns> sealed a cursor at <id> that does not close the run it walked` | A sealed cursor disagrees with the logs the round walked |
 | `CAS GC fold: <n> ref transaction(s) folded and merged into the round buffers but NONE of their blob deltas reached a shard reducer` | A folded transaction reached no reducer |
@@ -217,7 +218,8 @@ ORDER BY event_time_microseconds;
 ```
 
 A renewal that recovers after one or more physical attempts produces one `MountLeaseRenew` row when
-it settles. `attempts` is the number of physical HTTP attempts the whole logical renewal made.
+it settles. `attempts` is the number of write attempts the logical renewal sent; reads that settle an attempt are
+not counted.
 Interpret the rows as follows:
 
 - `status = 'Ok'` means a renewal landed after a retry or a settling read, in the same epoch.
@@ -258,11 +260,11 @@ attempt writes one `MountRemount` row, and each failed attempt increments `CASMo
 
 ## SQL commands for live diagnosis {#sql-commands}
 
-### SYSTEM CAS FSCK {#sql-fsck}
+### `SYSTEM CAS FSCK` {#sql-fsck}
 
 The online consistency check — unlike the offline tools below, this runs against a disk the server
-already has **mounted and serving traffic**; the scan re-validates every finding against a fresh
-authoritative read, so it needs no quiesce:
+already has **mounted and serving traffic**. The scan rechecks a missing blob before it reports it, so it needs no
+quiesce. Counters come from different moments of the scan:
 
 ```sql
 SYSTEM CAS FSCK cas;
@@ -272,6 +274,12 @@ Returns one row. `clickhouse-client` prints it as one line without column names.
 the scan covered every namespace and has no hard finding, else `Failed`. `first_failure_reason` names the first hard
 finding, and is `ScanPartial` when the scan was incomplete and no hard finding came first. The `SYSTEM` form
 returns the row whatever the verdict. `cas-fsck` throws on most hard findings, but not on stale references: see the exit code note in [offline tools](#offline-tools).
+
+`blobs_missing` and `manifests_missing_or_mismatched` are the columns that mean data loss. The other hard findings are
+`namespaces_chain_broken`, `gc_runs_corrupted`, `keys_unparsable`, `intents_malformed`, `checks_failed`,
+`blobs_pending_without_intent` and `blobs_with_stale_references` (`NULL` in the SQL scan). `namespaces_unchecked` counts
+namespaces the scan could prove neither way, for example because the checkpoint changed during the scan; the scan is
+then partial. Rerun it and treat only a repeat as a finding.
 This summary-only form has no per-object `--detail` equivalent yet — for that, the offline `cas-fsck --detail`
 below is still needed.
 
@@ -310,13 +318,15 @@ After a scan, the `CASFsck*` gauges exist only on the server that ran it and res
 
 | Field | Meaning | Reclaimable? |
 |---|---|---|
-| `blobs_unreferenced_scheduled_for_deletion` | The blob has a condemned row in the deletion pipeline. | Yes. `GC` deletes it in a later round. |
-| `blobs_awaiting_fold` | `GC` has not folded the drop of the last reference yet, or no `GC` round has run. | Yes. It enters the pipeline once a round folds it. |
+| `blobs_unreferenced_scheduled_for_deletion` | The blob has a condemned row in the deletion pipeline. | Normally. A candidate can still be spared, replaced or delayed. |
+| `blobs_awaiting_fold` | `GC` has not folded the drop of the last reference yet, or no `GC` round has run. | Normally. Not a blob whose every source edge names a missing manifest: a default scan counts it here, and `--detail` counts it in `blobs_with_stale_references`. |
 | `blobs_unaccounted` | The blob is outside the `GC` view. Transient for a blob created and dropped between two rounds. | Not promised. Investigate when the count persists across rounds. |
 
 `blobs_unreferenced` is an estimate of the garbage, valid only for a complete, successful scan. Some of it may belong to writes in flight, and nothing here promises reclamation.
 No field counts the bytes of a single class. The bytes of all unreferenced blobs are estimated by
 `blobs_listed_stored_bytes - blobs_reachable_stored_bytes`, which has weaker coverage gates than the counts. While `GC` is stopped, `blobs_awaiting_fold` grows as parts are dropped.
+
+A read of `SYSTEM CAS FSCK` that hits the query's memory limit is retried until its request window (`cas_request_window_ms`, 120 s by default) ends, then fails with a retryable `NETWORK_ERROR` that names the memory error. A scan under a held limit takes about two minutes per failed read and reports the failure as a failed check or an unchecked namespace, not as `MEMORY_LIMIT_EXCEEDED`. `KILL QUERY` and `max_execution_time` stop the retries after the attempt in flight. Raise `max_memory_usage` for the query and run it again.
 
 ### Reading the intent classes {#fsck-intent-classes}
 
@@ -326,8 +336,8 @@ intent. It deletes no intent and no body, and it decides nothing from an absent 
 body until a later `GC` round. A scan with `--namespace` lists no intents.
 
 The one place a default scan reads an intent is a `pending` row of `GC`, the only state from which `GC` deletes a
-body without reading the intent again. For each `pending` row whose body is present with the row's token, referenced
-by a ref or not, the scan sends one `GET` of the intent. When the intent is absent it sends a `HEAD` of the body and,
+body without reading the intent again. For each `pending` row whose token has a canonical identity, the scan sends one
+`GET` of the intent, whether or not the body is present or referenced. When the intent is absent it sends a `HEAD` of the body and,
 if the body is still there, reads `gc/state` once more before it reports. Only a complete second read clears the
 row: when the seal it names is missing or a run fails its checksum, the scan reports `checks_failed` with the reason
 `inconclusive`. The first read of the `GC` snapshot is taken again, a bounded number of times, when the fold seal
@@ -336,7 +346,7 @@ it. Under a `gc/state` that did not move, an absent seal is counted in `checks_f
 `gc_runs_corrupted`. A `gc/state` that moved at every read is counted in `checks_failed`. An unreferenced blob whose
 shard's rows were not read is not examined: under `--detail` its row is `unchecked`. A referenced body is not counted in the backlog classes. A default scan does not see an intent whose bytes are not the
 intent record, nor an intent over a replaced or absent body: those need `cas-fsck --verify-intents`, which sends a
-`GET` and a `HEAD` for every intent (two requests per intent; raise `--timeout` for a large pool). `GC` does not
+`GET` for every intent and a `HEAD` of the body for each valid record (up to two requests per intent, on top of the reads for `pending` rows, body probes and rereads; raise `--timeout` for a large pool). `GC` does not
 accept an intent with other bytes as a confirmation.
 `SYSTEM CAS FSCK` never verifies intents.
 
@@ -347,11 +357,11 @@ accept an intent with other bytes as a confirmation.
 | `intents_replaced` | `--verify-intents` only. The body now at the key is another incarnation | No | None. `GC` removes the intent once no part references the blob; until then it stays |
 | `intents_body_gone` | `--verify-intents` only. No body at the key | No | None. This is the normal state of a deleted blob until `GC` removes the intent |
 | `intents_malformed` | The key is not an intent key; with `--verify-intents` also: the bytes are not the intent record | **Yes**: the report is unclean and `cas-fsck` exits 1 | No build writes such an object. Keep the key from the `--detail` output and file a bug; do not delete it by hand while `GC` runs |
-| `checks_failed` | A read of an intent (a `pending` row's, or any with `--verify-intents`) or a `HEAD` of its body failed, the body's token has no canonical identity, the fold seal `gc/state` names is absent, `gc/state` moved at every read of the `GC` snapshot, or `gc/state` is below generation 4, which every `GC` round refuses, so the `pending` rows were not checked | **Yes**: the report is unclean and `cas-fsck` exits 1, naming the first failure | The scan could not check what it was asked to. A refused `blob-intents/` prefix (a 403) lands here. Fix the store or the credential's rights and run again |
-| `blobs_pending_without_intent` | A `pending` row, its intent absent, its body present with the row's token | **Yes**: the report is unclean and `cas-fsck` exits 1 | `GC` would delete this body without warning any writer. Stop `GC` on this pool and report it with the `--detail` output. The scan repairs nothing |
+| `checks_failed` | A read of an intent (a `pending` row's, or any with `--verify-intents`) or a `HEAD` of its body failed, the body's token has no canonical identity, the fold seal `gc/state` names is absent, `gc/state` moved at every read of the `GC` snapshot, or `gc/state` is below generation 4, which every `GC` round refuses, so the `pending` rows were not checked; a creator's mount slot that could not be read also counts | **Yes**: the report is unclean and `cas-fsck` exits 1, naming the first failure | The scan could not check what it was asked to. A denied `GET` or `HEAD` of one object lands here. A denied `LIST` of `blob-intents/` fails the whole scan with the store's error, and no summary is printed. Fix the store or the credential's rights and run again |
+| `blobs_pending_without_intent` | A `pending` row, its intent absent, its body present with the row's token | **Yes**: the report is unclean and `cas-fsck` exits 1 | `GC` would delete this body without warning any writer. Stop `GC` on every server of the pool before you scan again, and report it with the `--detail` output. The scan repairs nothing |
 | `blobs_pending_intent_absent` | A `pending` row, its intent absent, and its body gone or replaced (or the row moved on while the scan ran) | No | None. The row is about to become `standing` or to move; nothing is at risk |
 | `blobs_pending_token_rejected` | A `pending` row whose token has no canonical identity, so no intent key exists for it | No | None. `GC` never deletes such a body |
-| `blobs_standing_present` | A `standing` row, with the body present again under the row's token | No | `GC` records it and deletes nothing, and the intent is present, so a writer publishes fresh. Investigate only if it persists |
+| `blobs_standing_present` | A `standing` row, with the body present again under the row's token | No | `GC` records it and deletes nothing. The scan does not read the intent of a `standing` row. Investigate only if it persists |
 | `legacy_markers` | A `.meta` object beside a body, left from the marker protocol | No | None needed: nothing reads it. `cas-migrate-pool` removes them; `cas-fsck --fix legacy-markers` removes any that remain. It is the only fix mode |
 
 On a local object storage, which `cas-fsck` opens read-only and which then refuses every delete, `--fix
@@ -363,7 +373,7 @@ sends through the scan's own read-only operation: no mount, no lease, no write. 
 stops the run with an error that carries the count deleted so far, and a rerun continues. `SYSTEM CAS FSCK` never
 fixes.
 
-### SYSTEM CAS GC RUN {#sql-gc-run}
+### `SYSTEM CAS GC RUN` {#sql-gc-run}
 
 Runs one round synchronously and returns its result row — driving
 a round on demand while watching its outcome interactively is one of the most direct diagnostics
@@ -375,7 +385,8 @@ SYSTEM CAS GC RUN cas;
 
 Run it on the GC leader (`is_leader = 1` in `system.cas_gc`). One node leads each pool; a non-leader
 returns `status = 'NotLeader'`, zero counts and no error; the lease holder it saw may be a stale incumbent whose lease has not yet expired. On a pool that `cas-migrate-pool` migrated before any GC ran, `gc/state` holds a lease that was
-never held, and a manual run takes it at once; a lease that was ever held is never taken by a manual run.
+never held, and a manual run takes it at once. A manual run never takes a lease another server holds. It renews its own
+lease, takes a free or never-held one and creates an absent `gc/state`, also on a stopped scheduler. Avoid manual runs while GC is held for an investigation, and after `gc/state` was lost.
 
 One row per disk it ran on; the columns are in [command output](#output-gc-run). `status` is `Ok`, `NotLeader` or `TooFewChanges`; a failed round raises its exception.
 `gc_round_attempt_id` joins the row to the round's rows in `system.cas_gc_log`. `blobs_pending_delete` describes the pipeline after the
@@ -386,7 +397,7 @@ regardless of `SYSTEM CAS GC STOP` — `STOP` pauses only the background schedul
 can exceed 30 minutes: the 30-minute slice bounds only its second pass. If the client's `receive_timeout` (300 s by default) expires first, the client
 disconnects but the round continues and may delete: run it with a larger `receive_timeout`.
 
-### SYSTEM CAS GC STOP / START {#sql-gc-stop-start}
+### `SYSTEM CAS GC STOP` / `START` {#sql-gc-stop-start}
 
 Pause the background scheduler of one server while investigating a suspect object, then resume it. One
 stop does not protect the object. Other servers can take over `GC` leadership, and a manual `SYSTEM CAS GC RUN` still runs on a stopped scheduler. A restarted server starts its scheduler again. `SYSTEM CAS GC REBUILD` is refused on a stopped scheduler.
@@ -415,7 +426,7 @@ stopped one reached. `STOP` does not interrupt a manual `SYSTEM CAS GC RUN`; it 
 See [a stop request](/antalya/cas/architecture/garbage-collection#phase-8-fold-ref-intake) for what a stop does not interrupt. See the [operational surface](/antalya/cas/architecture/garbage-collection#operational-surface)
 table for the full command list.
 
-### SYSTEM CAS GC REBUILD {#sql-gc-rebuild}
+### `SYSTEM CAS GC REBUILD` {#sql-gc-rebuild}
 
 Rebuilds the reference accounting of the GC from the ref logs, the ref snapshots and the part manifests they name.
 Run it when regular rounds fail on their own bookkeeping: `gc/state` does not decode, `gc/state is absent on a pool
@@ -426,7 +437,7 @@ SYSTEM CAS GC REBUILD FORCE cas;
 ```
 
 - **Where.** On the server that holds the GC lease (`is_leader = 1` in `system.cas_gc`). When `gc/state` is absent or
-  does not decode, no server holds the lease: run it on any server.
+  does not decode, no server holds the lease: run it on any server. With `ON CLUSTER` the command returns the distributed DDL status, so run it once, on one server.
 - **Answer.** One row with `status = 'Queued'`; the columns are in [command output](#output-gc-rebuild). The command
   does not wait. The scheduler runs the rebuild as its next round, with `trigger = 'Rebuild'`.
 - **The pool stays in service.** Reads, inserts and merges go on. No regular round runs on the pool until the
@@ -455,8 +466,9 @@ When `FORCE` is needed:
 |---|---|---|
 | Absent | queued | queued |
 | Does not decode | queued | queued |
-| Readable | refused | queued |
-| Of a newer format | refused | refused |
+| Readable, its lease free or held by this server | refused | queued |
+| Readable, its lease held by another server | refused | refused |
+| Of a newer format, or below generation 4 | refused | refused |
 
 What the rebuild does:
 
@@ -479,11 +491,8 @@ What it does not do:
   `blobs_unaccounted`.
 - It does not free the body of a `blobs_with_stale_references` blob. It drops the stale edge from the accounting; the bytes stay.
 
-The round has no time limit. [`SYSTEM CAS GC STOP`](#sql-gc-stop-start) stops it: the round commits nothing and the
-adopted baseline stays.
-
-While `gc/state` does not decode, every regular round fails with `CORRUPTED_DATA` and `DROP TABLE` fails too. Both work
-again once the rebuild commits. A rebuild that stops before its commit leaves the adopted baseline as it was.
+While `gc/state` does not decode, every regular round fails with `CORRUPTED_DATA`. A `DROP TABLE` that moves a table from `Live` to `Removing` fails too, but one that resumes a `Removing` table reads no `gc/state`, and an `Atomic` database can drop the table name and queue the cleanup anyway. Do not use `DROP TABLE` to test for corruption.
+Rounds work again once the rebuild commits. A rebuild that stops before its commit leaves the adopted baseline as it was.
 
 The command refuses with an exception and returns no row:
 
@@ -494,7 +503,7 @@ The command refuses with an exception and returns no row:
 | `CAS GC rebuild refused: GC is stopped on this server; run SYSTEM CAS GC START first` | `SYSTEM CAS GC STOP` ran on this server |
 | `CAS GC rebuild refused: gc/state is readable; FORCE replaces a readable baseline` | `FORCE` was not given |
 | `CAS GC rebuild refused: the GC lease is held by <gc_id> on server root '<root>'; run the command on the server that holds it` | Another server leads GC. The server root is named only when this server shows pool statistics that leader wrote |
-| An `UNKNOWN_FORMAT_VERSION` error | `gc/state` was written by a newer build; it is never replaced |
+| An `UNKNOWN_FORMAT_VERSION` error | `gc/state` was written by a newer build (also: it holds a mandatory field this build does not know) or is below generation 4; it is never replaced |
 
 The round fails, and its `RoundFinish` row carries the error:
 
@@ -502,8 +511,8 @@ The round fails, and its `RoundFinish` row carries the error:
 |---|---|---|
 | `committed ref '<ns>/<ref>' names a missing or invalid part manifest` | A committed part has no readable manifest: data loss | Run `SYSTEM CAS FSCK` and collect what [filing a bug](#filing-a-bug) lists |
 | `live precommit '<ns>/<ref>' names part manifest <key>, which cannot be read` | A writer is still uploading the manifest, or stopped before it did | Run the command again after the writer finishes, or after its server mounts the table again |
-| `CAS GC rebuild: the prior fold seal` ... `this pool must be recreated` | The fold seal that `gc/state` adopts is missing or does not decode | Recreate the pool |
-| `CAS GC rebuild: gc/state names no adopted baseline and the newest fold seal` ... `this pool must be recreated` | The newest fold seal does not decode or vanished | Recreate the pool |
+| `CAS GC rebuild: the prior fold seal` ... `this pool must be recreated` | The fold seal that `gc/state` adopts is missing or does not decode | Read the error: `MISSING` means the object is absent; `UNDECODABLE (<error>)` means reading or decoding it failed. When `<error>` is a store error (access denied, timeout, `SlowDown`), fix store access and run the command again. Otherwise keep GC stopped, change nothing on the pool and [file a bug](#filing-a-bug). `FORCE` does not help |
+| `CAS GC rebuild: gc/state names no adopted baseline and the newest fold seal` ... `this pool must be recreated` | The newest fold seal does not decode or vanished | Read the error: `MISSING` means the object is absent; `UNDECODABLE (<error>)` means reading or decoding it failed. When `<error>` is a store error (access denied, timeout, `SlowDown`), fix store access and run the command again. Otherwise keep GC stopped, change nothing on the pool and [file a bug](#filing-a-bug). `FORCE` does not help |
 | `gc/state changed under the rebuild (a competing writer) — re-run` | Another writer replaced `gc/state` before the commit | Run the command again |
 
 The rebuild writes `gc/state`, the fold seal and the runs in the format of a regular round. Any server that opens the
@@ -511,7 +520,7 @@ pool can lead GC after it. A 26.6 build does not open a pool of this build at al
 `min_reader_generation` 4, and a 26.6 build reads up to generation 1. It refuses with `CAS pool meta: pool requires
 reader generation 4 but this build supports at most 1`.
 
-### SYSTEM CAS FORGET {#sql-forget}
+### `SYSTEM CAS FORGET` {#sql-forget}
 
 Node-local operator assertion that a disk is permanently gone — the "fire marshal" verb for a stuck
 disk (a transient/`IdentityLost` pool, an operator-asserted decommission):
@@ -537,10 +546,14 @@ build that writes it, or [migrate it](/antalya/cas/operations/migration#migrate-
 the local object-storage backend on one path are not supported, so an offline tool must not run against the
 data directory of a server that is running on the local backend.
 
+`cas-gc-rebuild [--force]` writes pool metadata through the read-only disk: it claims a GC lease, writes the rebuilt
+runs, the fold seal and `gc/state`, and can erase catalog rows. Run it only when no server of the pool leads GC, with
+the same preconditions as [`SYSTEM CAS GC REBUILD`](#sql-gc-rebuild). On a local object storage it cannot complete.
+
 | Command | Use it for |
 |---|---|
-| `cas-fsck [--detail] [--timeout N] [--namespace PREFIX] [--partial] [--fix legacy-markers] [--concurrency N] [--verify-intents]` | The same reachability scan as `SYSTEM CAS FSCK`, offline. It prints one summary line of `name=value` pairs; the keys are in [command output](#output-fsck). `--verify-intents` also reads every deletion intent and sends a `HEAD` for its body (two requests per intent; see [reading the intent classes](#fsck-intent-classes)); it needs a scan of the whole pool, so it cannot be combined with `--namespace`. `--detail` adds a per-object `<class>\t<key>\t<size>` listing (`reachable`, `dangling`, `unreachable`, `pending-gc`, `awaiting-gc`, `unaccounted`, `stale-edge`, `corrupted-run`, `chain-broken`, `unchecked`, `lifeless-key`, `janitor-pending`, `intent-current`, `intent-replaced`, `intent-body-gone`, `intent-malformed`, `intent-unread`, `pending-without-intent`, `pending-intent-absent`, `pending-token-rejected`, `standing-present`, `legacy-marker`) — the only way to get per-object, not just per-pool, findings. `--timeout`/`--partial` bound a scan on a large pool, the intent loop and the `--fix` loop included; progress goes to stderr: each phase prints a `started` line, periodic count lines and a `done` line, each count with its unit, such as `refs`, `rows` or `keys`; a scan that stops early leaves the interrupted phase as the last line. `--fix legacy-markers` deletes the legacy markers and nothing else, `--concurrency` at a time (default 1); it needs a scan of the whole pool, so it cannot be combined with `--namespace`, and it is refused on a local object storage, where `cas-migrate-pool` removes them |
-| `cas-gc-dryrun` | Previews the next round's deletes, read-only, no lease. Over-reports away from quiescence (does not fold new owner events) — a diagnostic only, never a delete source. A `Standing` row names its deletion intent, with the intent's size; a row whose token names no intent has no row. The preview sends one `HEAD` per zero marker it examines and emits an `Unreachable` row only when that body exists. It sends no body or intent `HEAD` for condemned rows, and can `HEAD` `gc/state` to confirm a shard refusal or a missing seal. The next round keeps the intent when the body is back under the row's token. A GC shard whose runs a round refuses as corrupt adds no row: its shard line is `Failed` with the refusal as `detail`, and the command exits non-zero. A refusal under a `gc/state` that moved meanwhile is not printed: the newer snapshot is read instead. When `gc/state` moves at every read, or vanishes while a read is confirmed, the command prints nothing and fails with `ABORTED`. When `gc/state` names a fold seal that is absent and `gc/state` did not move, the command prints nothing and fails with `CORRUPTED_DATA`. The output lines are described in [command output](#output-gc-dryrun). A drained pool is status 0 with `is_snapshot_adopted=1` and `blobs_previewed=0`; a failure sets status 1 |
+| `cas-fsck [--detail] [--timeout N] [--namespace PREFIX] [--partial] [--fix legacy-markers] [--concurrency N] [--verify-intents]` | The same reachability scan as `SYSTEM CAS FSCK`, offline. It prints one summary line of `name=value` pairs; the keys are in [command output](#output-fsck). `--verify-intents` also reads every deletion intent and sends a `HEAD` for the body of each valid record (up to two requests per intent; see [reading the intent classes](#fsck-intent-classes)); it needs a scan of the whole pool, so it cannot be combined with `--namespace`. `--detail` adds a per-object `<class>\t<key>\t<size>` listing (`reachable`, `missing`, `manifest-unreferenced`, `pending-gc`, `awaiting-gc`, `unaccounted`, `stale-edge`, `corrupted-run`, `chain-broken`, `unchecked`, `key-unparsable`, `janitor-pending`, `intent-current`, `intent-replaced`, `intent-body-gone`, `intent-malformed`, `intent-unread`, `pending-without-intent`, `pending-intent-absent`, `pending-token-rejected`, `standing-present`, `legacy-marker`) — the only way to get per-object, not just per-pool, findings. `--timeout`/`--partial` bound a scan on a large pool, the intent loop and the `--fix` loop included; progress goes to stderr: each phase prints a `started` line, periodic count lines and a `done` line, each count with its unit, such as `refs`, `rows` or `keys`; a scan that stops early leaves the interrupted phase as the last line. `--fix legacy-markers` deletes the legacy markers and nothing else, `--concurrency` at a time (default 1); it needs a scan of the whole pool, so it cannot be combined with `--namespace`, and it is refused on a local object storage, where `cas-migrate-pool` removes them |
+| `cas-gc-dryrun` | Lists the condemned rows the adopted `gc/state` records, read-only, no lease. Over-reports away from quiescence (does not fold new owner events) — a diagnostic only, never a delete source. The next round sends a delete for a row only after a `HEAD` of its body shows the row's token; a body that is gone, replaced or touched in the round's window, or a round with deletion suppressed or out of budget, changes what is sent. A `Standing` row names its deletion intent, with the intent's size; a row whose token names no intent has no row. The preview sends one `HEAD` per zero marker it examines and emits an `Unreachable` row only when that body exists. It sends no body or intent `HEAD` for condemned rows, and can `HEAD` `gc/state` to confirm a shard refusal or a missing seal. The next round keeps the intent when the body is back under the row's token. The listed keys need not be a subset of what the next round deletes, and an empty list does not show that everything was reclaimed. A GC shard whose runs a round refuses as corrupt adds no row: its shard line is `Failed` with the refusal as `detail`, and the command exits non-zero. A refusal under a `gc/state` that moved meanwhile is not printed: the newer snapshot is read instead. When `gc/state` moves at every read, or vanishes while a read is confirmed, the command prints nothing and fails with `ABORTED`. When `gc/state` names a fold seal that is absent and `gc/state` did not move, the command prints nothing and fails with `CORRUPTED_DATA`. The output lines are described in [command output](#output-gc-dryrun). A drained pool is status 0 with `is_snapshot_adopted=1` and `blobs_previewed=0`; a failure sets status 1 |
 | `cas-inspect '<raw-object-key>'` | Decodes one raw object-storage key (as printed by `cas-fsck`/`cas-gc-dryrun`) straight to JSON. A deletion intent key under `blob-intents/` prints the blob and the incarnation it names. A fold seal prints each coverage `last_folded_ref_id` as an object or `null`, plus `never_folded`, and for a `clamped` row `hold` with its reason and offending position |
 
 The program takes one disk as an argument. It reads each command from `--query` or from its prompt. Commands
@@ -564,7 +577,7 @@ Automation must check the exit code and the summary line: accept a result only w
 
 Exit code of a non-interactive `--query`: 1 when any `cas-*` command in it threw (`cas-fsck` throws on
 `blobs_missing` and `manifests_missing_or_mismatched`, `namespaces_chain_broken`, `gc_runs_corrupted`, `keys_unparsable`, `intents_malformed`, `checks_failed` and `blobs_pending_without_intent`; `blobs_unreferenced` is a soft count that
-includes the GC pipeline and in-flight builds; a `--partial` scan cut short by its deadline also exits 1 with `TIMEOUT_EXCEEDED` unless a finding already failed it; a scan that left a namespace unchecked exits 1 when nothing earlier failed it; the status is the same as a finding's, so a script tells them apart by the error name on stderr), and so does a `cas-*` command given bad arguments,
+includes the GC pipeline and in-flight builds; a `--partial` scan cut short by its deadline also exits 1 with `TIMEOUT_EXCEEDED` unless a finding already failed it; a scan that left a namespace unchecked exits 1 with `BAD_ARGUMENTS` when nothing earlier failed it, the same error as a finding, so only the message on stderr tells them apart), and so does a `cas-*` command given bad arguments,
 whatever ran after it; the upstream commands keep `clickhouse-disks`'s "always 0" contract, as does an
 unknown command name.
 
@@ -596,7 +609,7 @@ One row per disk. There is no offline tool for it. A failed round raises its exc
 | `disk_name` | `String` | Disk the round ran on. |
 | `gc_round_attempt_id` | `String` | Id of the attempt. Joins the row to `gc_round_attempt_id` of the round's rows in `system.cas_gc_log` and `system.cas_log`. |
 | `gc_round_number` | `Nullable(UInt64)` | Round the attempt tried, as in `system.cas_gc_log`; a `TooFewChanges` round does not commit it. `NULL` when `NotLeader`. |
-| `status` | `LowCardinality(String)` | A `status` value of `system.cas_gc_log`. `Ok`: the round folded. `NotLeader`: another server leads. `TooFewChanges`: the round did not fold. A failed round raises instead. |
+| `status` | `Enum8` | A `status` value of `system.cas_gc_log`. `Ok`: the round folded. `NotLeader`: another server leads. `TooFewChanges`: the round did not fold. `Failed` and `Cancelled` do not occur: a failed or stopped round raises instead. |
 | `duration_microseconds` | `UInt64` | Duration of the round. |
 | `blobs_condemned` | `UInt64` | Blobs condemned by this round. |
 | `blobs_scheduled_for_deletion` | `UInt64` | Condemned blobs whose deletion intent this round confirmed. |
@@ -609,7 +622,7 @@ One row per disk. There is no offline tool for it. A failed round raises its exc
 | `manifests_deleted` | `UInt64` | Manifests of removed parts whose delete request returned. A batch delete does not tell removed from already absent. |
 | `mounts_fenced` | `UInt64` | Mounts with an expired lease that the round fenced. |
 | `anomalies` | `UInt64` | Fold anomalies the round recorded. |
-| `blobs_pending_delete` | `Nullable(UInt64)` | Blobs with a confirmed deletion intent in the `gc/state` the round committed. `NULL` unless `status` is `Ok`. |
+| `blobs_pending_delete` | `Nullable(UInt64)` | Blobs with a confirmed deletion intent in the `gc/state` the round committed, including `standing` rows, whose body is already gone while their intent remains. `NULL` unless `status` is `Ok`. |
 
 ### `SYSTEM CAS GC REBUILD` {#output-gc-rebuild}
 
@@ -631,26 +644,26 @@ Hard findings: `blobs_missing`, `manifests_missing_or_mismatched`, `namespaces_c
 
 All counters are lower bounds on a partial scan. Counters come from different moments of the scan, so under writes they are not one snapshot.
 
-A count is `NULL` where the scan did not run the phase that measures it. A scan scoped with `--namespace` lists neither `blobs/` nor the namespace tree nor the intents, so their counts are `NULL`. A scan stopped by its deadline leaves the phases it did not reach `NULL`; a phase it started keeps its lower bound. A nonzero hard finding is shown even from a phase that did not finish.
+A count is `NULL` where the scan did not run the phase that measures it. A scan scoped with `--namespace` lists neither `blobs/` nor the namespace tree nor the intents, so their counts are `NULL`. A scan stopped by its deadline leaves the phases it did not reach `NULL`; a phase it started keeps its lower bound. A nonzero hard finding is shown even from a phase that did not finish. When the GC snapshot rows could not be read, `gc_runs_corrupted`, `blobs_pending_without_intent` and the counts of the GC classes are `NULL` too, unless nonzero.
 
 | Column | Type | Meaning |
 |---|---|---|
 | `disk_name` | `String` | SQL result only. Disk the scan ran on. |
-| `status` | `Enum8` | `Ok` when no hard finding is nonzero and the scan is complete, else `Failed`. |
+| `status` | `Enum8` | `Ok` or `Failed`; `Skipped`, `Conflict` and `Deferred` do not occur. `Ok` when no hard finding is nonzero and the scan is complete, else `Failed`. Stale references are checked only by `cas-fsck --detail`, so `Ok` from `SYSTEM CAS FSCK` says nothing about them: `blobs_with_stale_references` is `NULL` there. `Ok` does not mean the payloads were read. With `--namespace PREFIX`, a prefix that matches no namespace also gives `Ok`: check the prefix against the catalog. `ref_records_walked` does not show coverage. |
 | `first_failure_reason` | `LowCardinality(String)` | Empty on `Ok`. Else the first hard finding in the order of the list above: `BlobMissing`, `ManifestMissingOrMismatched`, `ChainBroken`, `GCRunCorrupted`, `KeyUnparsable`, `IntentMalformed`, `CheckFailed`, `PendingWithoutIntent` or `StaleReferences`. A partial scan with no finding is `ScanPartial`. Several findings can apply at once; the counts show all of them. |
 | `is_partial` | `UInt8` | `1` when the scan did not cover the pool: it hit its deadline under `--partial`, or `namespaces_unchecked` is nonzero. |
-| `blobs_missing` | `Nullable(UInt64)` | Hard finding. Blobs a live ref names that the pool does not hold, after a recheck by `HEAD`. |
+| `blobs_missing` | `Nullable(UInt64)` | Hard finding. Blobs a live ref names that the pool does not hold, after a recheck against the ref's current manifest. If that recheck cannot read the manifest, the blob stays counted and its namespace is also counted in `namespaces_unchecked`. |
 | `manifests_missing_or_mismatched` | `Nullable(UInt64)` | Hard finding. Committed refs whose manifest body is absent or is not that ref's own. |
 | `namespaces_chain_broken` | `Nullable(UInt64)` | Hard finding. Namespaces whose ref-log chain has a proven hole. |
 | `gc_runs_corrupted` | `Nullable(UInt64)` | Hard finding. GC source-edge runs and fold seals a GC round refuses as corrupt. |
-| `keys_unparsable` | `UInt64` | Hard finding. Keys no `Layout` parser accepts, keys under `blobs/` included, plus ambiguous catalog lives. |
+| `keys_unparsable` | `Nullable(UInt64)` | Hard finding. Keys no `Layout` parser accepts, keys under `blobs/` included, `.meta` keys that are no legacy marker among them, plus ambiguous catalog lives. `NULL` when the scan did not list both the namespace tree and `blobs/` and found no such key. |
 | `intents_malformed` | `Nullable(UInt64)` | Hard finding. Keys under `blob-intents/` that are no intent key; with `--verify-intents` also intents whose bytes are not the intent record. |
-| `checks_failed` | `UInt64` | Hard finding. Reads of an intent or its body that failed, and GC snapshots the scan could not read. |
+| `checks_failed` | `UInt64` | Hard finding. Reads of an intent or its body that failed, manifest bodies that did not decode for the stale-edge check, re-reads of the GC snapshot that gave no answer, GC snapshots the scan could not read, and creator mount slots `cas-fsck` could not read. |
 | `blobs_pending_without_intent` | `Nullable(UInt64)` | Hard finding. Condemned `pending` rows whose intent is absent while the body is present: GC would delete a body no writer is warned about. |
 | `blobs_with_stale_references` | `Nullable(UInt64)` | Hard finding. Blobs whose every remaining source edge names a manifest that no longer exists, so no round can reclaim them. `NULL` where the cross-check did not finish: it needs `--detail` over the whole pool, a GC snapshot read in full, every manifest body decoded, and a conclusive second snapshot read. |
 | `blobs_with_stale_references_superseded` | `Nullable(UInt64)` | Tool line only. Candidates for `blobs_with_stale_references` that a later read of the GC snapshot no longer shows. Not a finding. `NULL` where the cross-check did not finish. |
 | `namespaces_unchecked` | `Nullable(UInt64)` | Namespaces the walk could prove neither way. Not a finding, but the scan is partial: `status` is `Failed` and `first_failure_reason` is `ScanPartial` unless a hard finding comes first. Rerun and treat a repeat as a finding. |
-| `ref_records_walked` | `Nullable(UInt64)` | Ref-log records the walk read and proved. |
+| `ref_records_walked` | `Nullable(UInt64)` | Ref-log records above the checkpoints that the walk read and proved. A namespace a checkpoint covers adds none. |
 | `intents_listed` | `Nullable(UInt64)` | Keys under `blob-intents/` that parse. |
 | `intents_stored_bytes` | `Nullable(UInt64)` | Stored bytes of every listed deletion intent. |
 | `intents_current` | `Nullable(UInt64)` | Tool line only. With `--verify-intents`: intents whose blob body is the incarnation they name. |
@@ -663,14 +676,14 @@ A count is `NULL` where the scan did not run the phase that measures it. A scan 
 | `blobs_referenced` | `Nullable(UInt64)` | Distinct blobs the refs name, a missing one included. |
 | `blob_references` | `Nullable(UInt64)` | Blob entries over every manifest read, one per reference. |
 | `blob_references_payload_bytes` | `Nullable(UInt64)` | Payload bytes of the referenced blobs, summed once per reference. |
-| `blobs_unreferenced` | `Nullable(UInt64)` | Present blobs no ref names. A total that overlaps `blobs_unreferenced_scheduled_for_deletion`, `blobs_awaiting_fold` and `blobs_unaccounted`. `NULL` in a scoped scan and while `namespaces_unchecked` is nonzero: the blobs of an unchecked namespace would count here. |
+| `blobs_unreferenced` | `Nullable(UInt64)` | Present blobs no ref names. A total that overlaps `blobs_unreferenced_scheduled_for_deletion`, `blobs_awaiting_fold` and `blobs_unaccounted`. `NULL` in a scoped scan and while `namespaces_unchecked` or `namespaces_chain_broken` is nonzero: the blobs of a namespace the walk could not read would count here. |
 | `blobs_unreferenced_scheduled_for_deletion` | `Nullable(UInt64)` | Unreferenced blobs with a condemned row that is a candidate or has a read-confirmed intent. Moving through the normal delete rounds. |
 | `blobs_pending_intent_absent` | `Nullable(UInt64)` | Tool line only. `pending` rows whose intent is absent and whose body is gone or replaced. Not a finding. |
 | `blobs_pending_token_rejected` | `Nullable(UInt64)` | Tool line only. `pending` rows whose token has no canonical identity, so no intent key exists. Not a finding. |
 | `blobs_standing_present` | `Nullable(UInt64)` | Tool line only. `standing` rows whose body is back under the row's token. Not a finding. |
 | `blobs_awaiting_fold` | `Nullable(UInt64)` | Unreferenced blobs whose drop the GC snapshot has not folded yet, or that no GC round has seen. |
 | `blobs_unaccounted` | `Nullable(UInt64)` | Blobs outside the GC view. |
-| `manifests_unreferenced` | `Nullable(UInt64)` | Manifest bodies no committed ref owns: debris of builds that never committed, reclaimable or still in flight. `NULL` while `namespaces_unchecked` is nonzero. |
+| `manifests_unreferenced` | `Nullable(UInt64)` | Manifest bodies no committed ref owns: debris of builds that never committed, reclaimable or still in flight. `NULL` while `namespaces_unchecked` or `namespaces_chain_broken` is nonzero. |
 | `legacy_markers` | `Nullable(UInt64)` | `.meta` markers of the old marker protocol found under `blobs/`. Debris; nothing reads them. |
 | `legacy_markers_deleted` | `Nullable(UInt64)` | Tool line only. Markers `--fix legacy-markers` deleted. `NULL` without the fix. |
 | `legacy_markers_changed` | `Nullable(UInt64)` | Tool line only. Markers replaced between the fix's `HEAD` and its delete, and left. |
@@ -688,10 +701,10 @@ One row, or one line per key. The counts describe the work this run did, whateve
 |---|---|---|
 | `disk_name` | `String` | SQL result only. Disk the command ran on. |
 | `server_root_id` | `String` | Pool member the command decommissioned. |
-| `status` | `LowCardinality(String)` | `Ok` when the owner carries a verified retirement. `RetirementUnverified` when the run stopped before its verified mark; `warnings` say why. |
+| `status` | `Enum8` | `Ok` when the owner carries a verified retirement. `RetirementUnverified` when the run stopped before its verified mark; `warnings` say why. |
 | `warnings` | `Array(String)` | Per-object drain failures and other notes. Offline, one `warnings=` pair per element, and none when empty. |
 | `namespaces_removed` | `UInt64` | Namespaces this run dropped. The catalog row of a `Live` namespace stays `Removing` until GC deletes it; see `namespaces_pending_gc`. |
-| `namespaces_already_removed` | `UInt64` | Catalog rows that were already `Removing` when this run reached them. |
+| `namespaces_already_removed` | `UInt64` | Catalog rows that were already `Removing` when this run reached them. The run completes their removal if it was unfinished; their refs and precommits are not in `refs_removed` or `precommits_removed`. |
 | `namespaces_pending_gc` | `UInt64` | Catalog rows GC still has to delete. They need no rerun. |
 | `refs_removed` | `UInt64` | Committed refs of the member this run removed. |
 | `precommits_removed` | `UInt64` | Precommits of the member this run removed. |
@@ -721,7 +734,7 @@ One line per GC shard, `name=value` separated by spaces:
 | `gc_shard` | `UInt64` | GC shard of `gc/state`. |
 | `blobs_previewed` | `Nullable(UInt64)` | Rows of this shard among the rows below. Absent from the line of a refused shard. |
 | `status` | `Enum8` | `Ok` or `Failed`. `Skipped`, `Conflict` and `Deferred` do not occur. |
-| `reason_code` | `Enum8` | `None` with `Ok`. `GCRunCorrupted` with `Failed`: a round refuses the shard's runs as corrupt. |
+| `reason_code` | `LowCardinality(String)` | `None` with `Ok`. `GCRunCorrupted` with `Failed`: a round refuses the shard's runs as corrupt. |
 | `detail` | `String` | Printed only for a refused shard: the refusal text, which names the run key. Last on the line. |
 
 #### Rows {#output-gc-dryrun-row}
@@ -730,7 +743,7 @@ One row per previewed blob, columns separated by a tab, in this order:
 
 | Column | Type | Meaning |
 |---|---|---|
-| `blob_state` | `Enum8` | Why the blob is eligible. `Unreachable`: no ref and no row name it. `Candidate`: condemned, intent not yet confirmed. `Pending`: condemned with a confirmed intent. `Standing`: condemned and its body is gone; the row names the blob's deletion intent. |
+| `blob_state` | `Enum8` | Why the row is listed. `Unreachable`: no ref and no row name it. `Candidate`: condemned, intent not yet confirmed. `Pending`: condemned with a confirmed intent. `Standing`: condemned, and its body delete was answered; the row names the blob's deletion intent, and the preview reads neither the intent nor the body. |
 | `object_key` | `String` | Key of the body. For `Standing` the key of the deletion intent, since the body is gone. |
 | `stored_bytes` | `UInt64` | Stored bytes, envelope included. `Unreachable`: the body now at the key. `Pending` and `Candidate`: the body as it was when the row was written, which can have changed since. `Standing`: the size of the canonical deletion intent record, whether or not its key exists. |
 
@@ -741,12 +754,12 @@ Offline only. Progress lines go to stdout before the summary line. The summary l
 | Key | Type | Meaning |
 |---|---|---|
 | `status` | `Enum8` | `Skipped` for a dry run, else `Ok`. `Conflict`, `Deferred` and `Failed` do not occur: a run that cannot migrate the pool throws. |
-| `reason_code` | `Enum8` | `None` when the run completed. `DryRun` for a dry run. `MarkersKept` when the pool is migrated and `--keep-markers` left the legacy markers. |
+| `reason_code` | `LowCardinality(String)` | `None` when the run completed. `DryRun` for a dry run. `MarkersKept` when the pool is migrated and `--keep-markers` left the legacy markers. |
 | `min_reader_generation` | `UInt64` | Reader generation floor of the pool, read at the start of the run. `4` means an earlier run migrated the pool. |
 | `probes_run` | `UInt64` | `1` when the run sent the capability probe write, else `0`. |
 | `slots_read` | `UInt64` | Mount slots listed when the run checked that no member renews. |
 | `blobs_condemned_read` | `UInt64` | Condemned rows, candidate or pending, read from the runs of the adopted fold seal. |
-| `legacy_markers_read` | `UInt64` | Legacy `.meta` markers listed under `blobs/`. |
+| `legacy_markers_read` | `UInt64` | Legacy `.meta` markers the run read and recognized; the dry run of a migrated pool counts listed markers. A rerun that only removes markers reports `0` here and in `blobs_listed`: read `legacy_markers_deleted`. |
 | `blobs_listed` | `UInt64` | Blob bodies listed under `blobs/` while the markers were read. |
 | `intents_confirmed` | `UInt64` | Deletion intent creates the store confirmed, an intent that was already present included. A blob can have more than one intent. |
 | `control_objects_written` | `UInt64` | Control objects written before the final floor raise: the raise of the floor to `3` on a pool below it, and the `gc/state` rewrite that landed. |
@@ -780,8 +793,7 @@ The decommission tool opens the pool with the server's CAS disk configuration an
 ## What to collect before filing a bug {#filing-a-bug}
 
 - `SYSTEM CAS FSCK '<disk>'` output (or `clickhouse-disks --query 'cas-fsck --detail'`, if the server cannot
-  answer or a per-object listing is needed) — the authoritative reachability snapshot at the time of
-  the incident.
+  answer or a per-object listing is needed) — the reachability findings at the time of the incident.
 - The `system.cas_gc_log` rows for the relevant `gc_round_attempt_id`(s): `RoundStart`, every `PhaseFinish`, and `RoundFinish`.
 - The `system.cas_log` rows for the specific ref name, blob hash, or object key involved, filtered by
   `event_time` around the incident.

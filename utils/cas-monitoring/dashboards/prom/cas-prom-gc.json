@@ -431,12 +431,12 @@
   {
    "type": "timeseries",
    "title": "Leader changes (1 h)",
-   "description": "Counts flips of each server's own flag; roughly 2 per handover.",
+   "description": "Flips of the servers' own leader flags per disk in the last hour, sampled every 15 s; roughly 2 per handover.",
    "targets": [
     {
      "refId": "A",
-     "expr": "sum by (__name__) (changes({__name__=~\"chi_clickhouse_metric_CASGCIsLeader_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h]))",
-     "legendFormat": "{{__name__}}",
+     "expr": "sum by (disk) (changes(label_replace({__name__=~\"chi_clickhouse_metric_CASGCIsLeader_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASGCIsLeader_(.*)\")[1h:15s]))",
+     "legendFormat": "{{disk}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -502,7 +502,7 @@
   {
    "type": "timeseries",
    "title": "Good rounds per hour",
-   "description": "How often the last-success age dropped back to zero in the last hour, which is the number of good rounds. Works with one disk selected.",
+   "description": "Approximate number of times the last-success age dropped back in the last hour, per server. A first success, or two successes between scrapes, are not counted. Select one disk.",
    "targets": [
     {
      "refId": "A",
@@ -1215,8 +1215,8 @@
   },
   {
    "type": "timeseries",
-   "title": "Blobs reclaimed per second",
-   "description": "Blobs and bytes that GC deleted, per second. Compare with the write rate to see if GC keeps up.",
+   "title": "GC deletions per second",
+   "description": "Blob bodies that the store answered as removed or already absent, and manifest keys in successful delete calls of GC, per second. Objects, not bytes. Compare with the write rate to see if GC keeps up.",
    "targets": [
     {
      "refId": "A",
@@ -2053,11 +2053,11 @@
   {
    "type": "timeseries",
    "title": "Cache hit ratio",
-   "description": "",
+   "description": "Hits over hits plus misses of the manifest decode cache and the part folder cache, from 0 to 1.",
    "targets": [
     {
      "refId": "A",
-     "expr": "sum(rate(chi_clickhouse_event_CASManifestDecodeCacheHits{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / (sum(rate(chi_clickhouse_event_CASManifestDecodeCacheHits{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) + sum(rate(chi_clickhouse_event_CASManifestDecodeCacheMisses{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])))",
+     "expr": "sum(rate(chi_clickhouse_event_CASManifestDecodeCacheHits{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / sum(label_replace(rate(chi_clickhouse_event_CASManifestDecodeCacheHits{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"CASManifestDecodeCacheHits\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_CASManifestDecodeCacheMisses{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"CASManifestDecodeCacheMisses\", \"__name__\", \".*\"))",
      "legendFormat": "manifest decode",
      "instant": false,
      "range": true,
@@ -2069,7 +2069,7 @@
     },
     {
      "refId": "B",
-     "expr": "sum(rate(chi_clickhouse_event_CASPartFolderCacheHits{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / (sum(rate(chi_clickhouse_event_CASPartFolderCacheHits{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) + sum(rate(chi_clickhouse_event_CASPartFolderCacheMisses{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])))",
+     "expr": "sum(rate(chi_clickhouse_event_CASPartFolderCacheHits{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / sum(label_replace(rate(chi_clickhouse_event_CASPartFolderCacheHits{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"CASPartFolderCacheHits\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_CASPartFolderCacheMisses{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"CASPartFolderCacheMisses\", \"__name__\", \".*\"))",
      "legendFormat": "part folder",
      "instant": false,
      "range": true,

@@ -10,12 +10,11 @@ doc_type: 'reference'
 # CAS architecture — storage layout {#storage-layout}
 
 Every key in a pool is built by one class, `Cas::Layout` (`Formats/CasLayout.h`), which owns
-exactly the pool prefix. Every persisted object opens with a one-line JSON envelope header, and
+exactly the pool prefix. Every persisted object has a one-line JSON envelope header. Decode by type:
 control-plane bodies are JSON Lines — one JSON object per line, sorted where the object is a log
-or a set of entries (`Formats/README.md`; see [Envelope format](#envelope-format) below for which
-parts are a single JSON object versus JSON Lines versus raw payload bytes). The format is
-deliberately this plain: any object can be fetched and read with ordinary line-oriented tools
-while debugging, and the format evolves without a migration. A new optional field is a plain key,
+or a set of entries — some types are zstd-compressed (`.zst`), and blobs and part manifests carry a raw
+payload zone after a text descriptor (`Formats/README.md`; see [Envelope format](#envelope-format) below). An
+uncompressed object can be read with ordinary line-oriented tools while debugging, `cas-inspect` decodes the layouts it recognizes (not `_pool_meta` or `cas/ref_catalog`), and the format evolves without a migration. A new optional field is a plain key,
 and an old reader skips it. A field that changes a reader's decisions is written with the `!`
 prefix, and an old reader fails with `UNKNOWN_FORMAT_VERSION` instead of half-reading the object.
 
@@ -115,11 +114,12 @@ Condensed from the authoritative traits table in `CasFormat.cpp` (`TRAITS`, asse
 | `cas_gc_outcomes` | `Control` | always (`.zst`) |
 | `cas_fold_stats` | `Control` | always (`.zst`) |
 | `cas_gc_maintenance_state` | `Control` | never |
+| `cas_blob_intent` | `Control` | pinned raw |
 | `cas_owner` | `Control` | never |
 | `cas_epoch` | `Control` | never |
 | `cas_mount_lease` | `Control` | never |
 
-"Pinned raw" objects (`cas_run`, `cas_fold_seal`) need stable bytes across
+"Pinned raw" objects (`cas_run`, `cas_fold_seal`, `cas_blob_intent`) need stable bytes across
 re-encodes for deterministic-artifact adoption, so their bytes are never recompressed once
 written. `cas_blob` and `cas_part_manifest` are the `PayloadHybrid` family: a text descriptor
 followed by a raw payload zone, rather than a single JSON body.

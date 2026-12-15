@@ -2,10 +2,11 @@
 # Tags: no-fasttest
 # ^ cas is an object-storage metadata type; keep it off the minimal fasttest image.
 
-# `SYSTEM CAS FSCK` checks its query's time limit between requests: a query past `max_execution_time`
+# `SYSTEM CAS FSCK` checks its query's time limit before it publishes a report: a query past `max_execution_time`
 # ends with `TIMEOUT_EXCEEDED`, publishes no `CASFsck*` metrics, and is not counted in `CASFsckRunsFailed`.
 # Without the interruption the scan runs to the end and the server raises the timeout only afterwards,
-# so the error code alone does not tell the two apart; the absent metrics do.
+# so the error code alone does not tell the two apart; the absent metrics do. The check between requests is
+# pinned by the `CASFsckInterrupt` unit tests, not here.
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh

@@ -34,11 +34,11 @@ guarantee: rows kept by a log that never starts, and rows lost to a full queue o
 
 - `hostname` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — Host name of the server that made the row.
 - `event_date` ([Date](/sql-reference/data-types/date)) — Event date.
-- `event_time` ([DateTime](/sql-reference/data-types/datetime)) — Event time.
-- `event_time_microseconds` ([DateTime64(6)](/sql-reference/data-types/datetime64)) — Event time with microseconds precision.
-- `query_id` ([String](/sql-reference/data-types/string)) — Query of the thread that emitted the row, for correlation with [`system.query_log`](/operations/system-tables/query_log); empty on a background thread such as GC or the lease renewer. A row of work done on another thread can carry a different or no query id; use `build_id` and `gc_round_attempt_id`.
-- `thread_id` ([UInt64](/sql-reference/data-types/int-uint)) — OS thread that made the row.
-- `thread_name` ([String](/sql-reference/data-types/string)) — Name of the thread that made the row.
+- `event_time` ([DateTime](/sql-reference/data-types/datetime)) — Time the row was delivered; see `thread_id`.
+- `event_time_microseconds` ([DateTime64(6)](/sql-reference/data-types/datetime64)) — Delivery time with microseconds precision.
+- `query_id` ([String](/sql-reference/data-types/string)) — Query of the thread that emitted the row, for correlation with [`system.query_log`](/operations/system-tables/query_log); empty on a background thread such as GC or the lease renewer. A row of work done on another thread, and a row another thread delivered, can carry a different or no query id; use `build_id` and `gc_round_attempt_id`.
+- `thread_id` ([UInt64](/sql-reference/data-types/int-uint)) — OS thread that delivered the row. When several threads emit at once, one of them delivers the rows of the others.
+- `thread_name` ([String](/sql-reference/data-types/string)) — Name of the thread that delivered the row; see `thread_id`.
 - `event_type` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — What happened; see [event types](#event-types).
 - `status` ([Enum8](/sql-reference/data-types/enum)) — `Ok`, `Skipped`, `Conflict`, `Deferred` or `Failed`; see [statuses](#statuses).
 - `reason` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — The condition that gave the event its status; empty when there is none beyond the event itself. See [reasons](#reasons).
@@ -69,7 +69,12 @@ guarantee: rows kept by a log that never starts, and rows lost to a full queue o
 - `payload_bytes` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Data bytes the object carries. On a manifest row with `is_files_truncated = 0`, `payload_bytes = arraySum(files.payload_bytes)`.
 - `stored_bytes` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Bytes stored: for a blob `payload_bytes` plus the blob header, for a manifest its encoded body.
 - `duration_microseconds` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Duration of the operation, measured with millisecond precision.
-- `attempts` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Attempts the operation took.
+- `attempts` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Attempts the operation took. `NULL` when not counted. By event:
+    - `BlobWrite`, `BlobReuse`, `BlobIntentObserve`: publications (`PUT`, multipart upload or server-side copy) the part write sent for the blob so far. `NULL` when it sent none. A `BlobReuse` with `attempts = 1` means an earlier publication of this write failed and the next `HEAD` found the body: that publication landed, or another writer's did.
+    - `NamespaceFoldHold`: hold attempts. `1` on the first round of a hold, and two more than the carried retry count while the hold stays at one position.
+    - `MountLeaseRenew`: write attempts of the renewal.
+- `head_attempts` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — `BlobWrite`, `BlobReuse` and `BlobIntentObserve` only: `HEAD` requests sent before the upload, summed over all upload attempts of the blob. Not counted: the read of the deletion intent. `1` is the normal case. `2` does not imply a timeout: an ordinary store error gives it too, and so does a lost `PUT` that is retried. `NULL` on other events and on a `BlobReuse` coded `BlobReferencedByManifest`.
+- `is_head_first_attempt_timed_out` ([Nullable(UInt8)](/sql-reference/data-types/nullable)) — `BlobWrite`, `BlobReuse` and `BlobIntentObserve` only: `1` if the first attempt of a `HEAD` of the blob was cut by the first-attempt timeout and reissued at once, `0` if not. Set only for the S3 client. `NULL` where `head_attempts` is `NULL`.
 - `transport` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — How a `BlobWrite` sent the body: `streaming` or `server_side_copy`.
 - `files_count` ([UInt64](/sql-reference/data-types/int-uint)) — Files of the manifest. The full count, also when `files` is cut.
 - `is_files_truncated` ([UInt8](/sql-reference/data-types/int-uint)) — `1` when `files` was cut to [`cas_log_max_manifest_entries`](/antalya/cas/configuration#server-settings).
@@ -93,7 +98,7 @@ guarantee: rows kept by a log that never starts, and rows lost to a full queue o
 | `RefRepoint` | A committed part was pointed at a new manifest. |
 | `RefMove` | A committed part was renamed. |
 | `RefDrop` | A committed part was removed. |
-| `BuildAbort` | A part write ended without publishing. |
+| `BuildAbort` | A part write ended without a confirmed publish. After a lost promote reply the part may have been published anyway; read the ref to tell. |
 | `PrecommitRemove` | The record of an unfinished part was removed. |
 | `ManifestRead` | A read could not use a manifest. |
 | `ManifestActivate` | GC accepted, in this attempt, a record that makes a part use the manifest. |
@@ -214,6 +219,25 @@ of that version and writes one of these rows:
 | `BlobWrite` | `IntentPresent` | The writer uploaded a fresh body because the present one has a deletion intent |
 | `BlobWrite` | `VersionUnrecognized` | The writer uploaded a fresh body because the present one's version names no incarnation, so it can never be reused |
 
+## Request counts of a blob upload {#blob-request-counts}
+
+The three event types above also say how many requests the writer sent for the blob: `head_attempts` counts `HEAD` requests, `attempts` counts publications (`PUT`, multipart upload or server-side copy), and `is_head_first_attempt_timed_out` marks a `HEAD` whose first attempt hit the first-attempt timeout.
+
+A failed `HEAD` leaves no row. A `BlobIntentObserve` row is written before the publication and stays if that upload later fails.
+
+To list the blobs whose `HEAD` was cut and reissued in a time window:
+
+```sql
+SELECT event_time_microseconds, query_id, event_type, blob_hash, head_attempts, attempts
+FROM system.cas_log
+WHERE event_type IN ('BlobWrite', 'BlobReuse', 'BlobIntentObserve')
+  AND is_head_first_attempt_timed_out = 1
+  AND event_time BETWEEN {from:DateTime} AND {to:DateTime}
+ORDER BY event_time_microseconds
+```
+
+The result is a list of candidates, not of lost blobs. A blob whose `HEAD` timed out and whose upload went through normally has the same row. Confirm a loss with a later `HEAD` or read of the blob.
+
 ## Order and time of the condemn chain {#condemn-chain-order}
 
 The events of one blob's condemn chain keep their order. A chain's events are written together. Above `1` in `cas_gc_io_concurrency`, events of a later blob can precede the chain of an earlier blob whose job has not answered. The `event_time` of a chain is the time the round thread takes the blob's answer, not the time of the request. A job that failed leaves no event. See [`cas_gc_io_concurrency`](/antalya/cas/configuration).
@@ -260,7 +284,7 @@ One sentence for each (`event_type`, `status`, `reason`) the server writes.
 | `BlobWrite` | `Ok` |  | A part write uploaded a blob body that was absent. |
 | `BlobWrite` | `Ok` | `VersionUnrecognized` | A part write uploaded a fresh blob body because the present one has a version that cannot be reused. |
 | `BuildAbort` | `Ok` | `NamespaceRemoved` | A part write stopped because its table was removed. |
-| `BuildAbort` | `Ok` |  | A part write ended without publishing. |
+| `BuildAbort` | `Ok` |  | A part write ended without a confirmed publish. After a lost promote reply the part may have been published anyway; read the ref to tell. |
 | `BuildStart` | `Ok` |  | A part write began. |
 | `ForeignInterferenceDetect` | `Conflict` |  | The server found an object that only another writer in its slot could have made; it fences itself and remounts. |
 | `ManifestActivate` | `Ok` |  | GC accepted, in this attempt, a record that makes a part use the manifest. |

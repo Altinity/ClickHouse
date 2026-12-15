@@ -65,7 +65,7 @@ Both recipes below reduce the external blobs of a small part to one. They work d
 | Settings | `cas_allow_packed_parts` on the disk, and `min_bytes_for_full_part_storage` on the table | `min_bytes_for_wide_part` on the table |
 | Server restart | Required for the disk key | Not needed |
 | What changes | The part is stored as one archive, `data.packed`. `part_storage_type` is `Packed` | The part is `Compact`: one `data.bin` for all columns. Its marks go into the manifest |
-| External blobs per part below the limit | 1, in `Wide` and in `Compact` parts | 1 `data.bin` in a typical part. `.cmrk3` marks and an uncompressed `primary.idx` stay external. Marks (`data.cmrk4`) and `primary.cidx` go into the manifest only while each file is at most 1 MiB and the manifest holds at most 16 MiB. Projections and other files add blobs |
+| External blobs per part below the limit | 1 `data.packed`, in `Wide` and in `Compact` parts, plus projections | 1 `data.bin` in a typical part. `.cmrk3` marks and an uncompressed `primary.idx` stay external. Marks (`data.cmrk4`) and `primary.cidx` go into the manifest only while each file is at most 1 MiB and the manifest holds at most 16 MiB. Projections and other files add blobs |
 | Existing parts | Keep their format | Keep their format |
 | Limit compares with | Uncompressed part size | Uncompressed part size |
 | Upgrade and downgrade | Older builds reject the disk key. Downgrade to a build without `Packed` support is not supported | No `CAS`-specific restriction |
@@ -76,7 +76,7 @@ Steps for both follow in the next two sections.
 
 ## Pack small parts into one object {#packed-parts}
 
-By default a `Compact` part has 1 blob: `data.bin`. A `Wide` part has 2 or more blobs per column. A `Packed` part is one blob: one `data.packed` archive.
+By default a `Compact` part has 1 blob: `data.bin`. A `Wide` part has 2 or more blobs per column. A `Packed` part has one main blob, the `data.packed` archive. Projections and separately written files can add objects.
 
 Fewer objects mean fewer requests per part. To pack parts smaller than 150 MiB:
 
@@ -123,14 +123,14 @@ New parts show `part_storage_type` = `Packed`. Parts of 150 MiB or more (uncompr
    └───────────┴───────────┴───────────────────┴─────────────────────────┘
 ```
 
-`part_type` stays `Wide` or `Compact`: the packing is separate. The bucket gets one `blobs/` object for each such part.
+`part_type` stays `Wide` or `Compact`: the packing is separate. The bucket gets one `blobs/` object, `data.packed`, for the main files of each such part. Projections and the files written separately (`txn_version.txt`, `delete-on-destroy.txt`, `invalidated_system_columns.txt`) are outside the archive and can add objects or manifest entries.
 
 What to know:
 
 - The limit compares with the **uncompressed** size of the part. The object in the bucket is smaller.
 - Both settings are needed. With `cas_allow_packed_parts = false`, new parts are `Full` whatever the limit.
 - Existing parts keep their format. A mutation keeps the format of its source part, except when the destination disk does not allow `Packed`. A later merge uses the new limit.
-- A `Packed` part is one blob. A change to any file of the part makes a new blob.
+- A change to any file inside `data.packed` makes a new archive blob. The separately written files change without rewriting it.
 - `Packed` parts stay readable when you set `cas_allow_packed_parts` back to `false`.
 - Rolling upgrade: an older build refuses the unknown key `cas_allow_packed_parts`. Add the key only after every server runs a build that knows it.
 - You cannot downgrade to a build without `Packed` support. Setting the key to `false` does not convert existing parts.
@@ -165,7 +165,7 @@ Times with the default 40 s lease, 10 s renewal and 2 s safety margin, for S3. T
 | The server stops starting ordinary store reads (one attempt and the margin) | 31 s |
 | The server stops serving resident table refs (the margin only) | 38 s |
 | `system.cas_pool_members` shows the slot `Expired` | 60 s |
-| A server killed hard and restarted soon waits for its old lease to run out. Queries fail with code 210 meanwhile | 47 s plus the start time |
+| A server killed hard and restarted soon waits for its old lease to run out. Queries fail with code 210 meanwhile | about 50 s plus the start time (a 47 s window sampled every 5 s) |
 | A short-lease pause ends | only after a confirmed renewal that leaves more than the write reserve (16 s) of lease |
 | `GC` fences a dead server, from its last renewal | 52 s at the earliest. No upper bound: it needs regular observations by a stable leader |
 | A `GC` round starts | after the wait `cas_gc_interval_sec` (60 s) that follows the previous round |

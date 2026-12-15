@@ -55,8 +55,9 @@ SEGMENTS="index_granularity = 5, merge_max_block_size = 5, text_index_max_proces
 
 # The segment count must come from the successful operation that produced the readable part.
 # A manifest over the inline budget moves its largest inline files to blobs until the rest fits: its inline payload
-# ends within one inline file of the budget, and it holds a blob no larger than an inline file. The manifest must be
-# one that operation wrote: a merge or a mutation logs under the same query id in `part_log` and `cas_log`.
+# ends within one inline file of the budget, and it holds a blob no larger than an inline file. The manifest is the
+# commit of the `text_index_tmp/` directory: it is published under the temporary part name and dropped before the
+# part gets its final name, so it is found by its file names. The disk holds this one table.
 segments() {
     local operation="database = currentDatabase() AND table = '$1' AND event_type = '$2' AND error = 0
           AND part_name IN (SELECT name FROM system.parts WHERE database = currentDatabase() AND table = '$1' AND active)"
@@ -65,7 +66,7 @@ segments() {
             max(ProfileEvents['TextIndexTemporarySegmentsWritten']) >= 20,
             (SELECT count() > 0 FROM system.cas_log
                 WHERE disk_name = '${CLICKHOUSE_DATABASE}_${1#t_}' AND event_type = 'ManifestWrite'
-                  AND query_id != '' AND query_id IN (SELECT query_id FROM system.part_log WHERE ${operation})
+                  AND arrayExists(f -> startsWith(f, 'text_index_tmp/'), files.name)
                   AND arraySum((b, s) -> if(s = 'inline', b, 0), files.payload_bytes, files.storage) > 15 * 1048576
                   AND arrayExists((b, s) -> s = 'blob' AND b <= 1048576, files.payload_bytes, files.storage))
         FROM system.part_log

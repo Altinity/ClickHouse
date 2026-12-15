@@ -38,10 +38,10 @@ and rows lost to a full queue or a failed flush, are not counted.
 - `query_id` ([String](/sql-reference/data-types/string)) — The `SYSTEM CAS GC RUN` query of a manual round; empty for a scheduled round.
 - `thread_id` ([UInt64](/sql-reference/data-types/int-uint)) — OS thread that made the row.
 - `thread_name` ([String](/sql-reference/data-types/string)) — Name of the thread that made the row.
-- `event_type` ([Enum8](/sql-reference/data-types/enum)) — `RoundStart`, `PhaseFinish` (one per phase the attempt reached) or `RoundFinish`.
+- `event_type` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — `RoundStart`, `PhaseFinish` (one per phase the attempt reached) or `RoundFinish`.
 - `phase_number` ([UInt8](/sql-reference/data-types/int-uint)) — Position of the phase in the phase list of the round kind, from `1`: the folding round or the rebuild, see [Phases](#phases). `0` on round rows. Phases the round did not run have no row, so numbers can skip.
 - `phase` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — The phase a `PhaseFinish` row describes; empty on round rows. See [Phases](#phases).
-- `status` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — How the round or phase ended: `Ok`, `NotLeader`, `TooFewChanges`, `Failed` or `Cancelled`. `Queued` is the answer of `SYSTEM CAS GC REBUILD` and never appears here. See [Statuses](#statuses).
+- `status` ([Enum8](/sql-reference/data-types/enum)) — How the round or phase ended: `Ok`, `NotLeader`, `TooFewChanges`, `Failed` or `Cancelled`. `Queued` is the answer of `SYSTEM CAS GC REBUILD` and never appears here. See [Statuses](#statuses).
 - `error_code` ([Int32](/sql-reference/data-types/int-uint)) — Exception code of a `Failed` or `Cancelled` round; `0` on other rows, on phase rows, and on a refusal that did not throw. Monitor this column rather than `error`.
 - `error` ([String](/sql-reference/data-types/string)) — Why the round failed or was refused: the exception message, or the refusal of a rebuild. A rebuild `NotLeader` row says that another GC leader holds the lease. Empty on phase rows.
 - `duration_microseconds` ([UInt64](/sql-reference/data-types/int-uint)) — Duration of the phase or of the round. Phase durations do not sum to the round: the round also does untimed work between phases.
@@ -50,8 +50,8 @@ and rows lost to a full queue or a failed flush, are not counted.
 - `gc_id` ([String](/sql-reference/data-types/string)) — Id of the GC scheduler that ran the round.
 - `gc_round_attempt_id` ([String](/sql-reference/data-types/string)) — Id of the round attempt. Every row of one attempt carries it, and so do its rows in [`system.cas_log`](/operations/system-tables/cas_log). It exists also for an attempt that never led and for one that never committed.
 - `gc_round_number` ([UInt64](/sql-reference/data-types/int-uint)) — The GC round the attempt works toward; `0` until the attempt holds the GC lease. Attempts that did not commit can share a number. A `TooFewChanges` round has the number of the round it would have committed.
-- `gc_generation` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — On a `RoundFinish` row, the generation the attempt wrote with the GC state; `NULL` when it wrote none. A `Failed` or `Cancelled` row can have it: the exception came after the commit.
-- `trigger` ([Enum8](/sql-reference/data-types/enum)) — `Scheduled` (background tick), `Manual` (`SYSTEM CAS GC RUN`) or `Rebuild` (`SYSTEM CAS GC REBUILD`).
+- `gc_generation` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — On a `RoundFinish` row, the generation the attempt wrote with the GC state; `NULL` when no state write was confirmed. After an unresolved write (the error says `unresolved`) the state may have changed: read [`system.cas_gc`](/operations/system-tables/cas_gc) or run another round. A `Failed` or `Cancelled` row can have it: the exception came after the commit.
+- `trigger` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — `Scheduled` (background tick), `Manual` (`SYSTEM CAS GC RUN`) or `Rebuild` (`SYSTEM CAS GC REBUILD`).
 - `blobs_condemned` ([UInt64](/sql-reference/data-types/int-uint)) — Blobs the attempt marked for deletion.
 - `blobs_scheduled_for_deletion` ([UInt64](/sql-reference/data-types/int-uint)) — Condemned blobs whose deletion intent the attempt confirmed. A later round deletes their bodies.
 - `blobs_deleted` ([UInt64](/sql-reference/data-types/int-uint)) — Blob deletes the store answered as removed.
@@ -211,6 +211,7 @@ Request counts are in the `ProfileEvents` column of the same row.
 | `DeleteOrphanManifests` | `manifests_undecodable` | Manifests the sweep could not decode and kept. |
 | `DeleteOrphanManifests` | `orphan_manifests_retained` | Listed manifests the deletion premise kept: their namespace has no fold coverage, is held or is being removed, the seal of their writer epoch is not folded yet, or the round's budget of the sweep ran out. |
 | `DeleteRemovedNamespaceObjects` | `namespaces_with_cleanup_evidence` | Namespaces of the new fold seal that carry cleanup evidence. |
+| `DeleteRemovedNamespaceObjects` | `removed_namespace_pages` | Listing pages of removed namespaces the phase read. |
 | `DeleteRemovedNamespaceObjects` | `removed_namespace_objects_listed` | Objects those pages listed. |
 | `DeleteRemovedNamespaceObjects` | `removed_namespace_objects_deleted` | Objects of removed namespaces deleted. |
 | `DeleteRemovedNamespaceObjects` | `removed_namespace_objects_leaked` | Objects whose delete failed or was not sent; a later round retries them. |
@@ -253,7 +254,7 @@ probes.
 - `ProfileEvents` of the failed phase row counts the requests the phase made up to the exception.
 - The counters of the `RoundFinish` row count the work the attempt did before the exception, also after the commit.
 - `blobs_scheduled_for_deletion`, `blobs_pending_delete` and the columns of what the fold found describe the GC state
-  the attempt wrote. That state is durable only when `gc_generation` is set.
+  the attempt wrote. That state is confirmed durable only when `gc_generation` is set.
 - A request that the fold read-ahead started can finish after its phase ended. It then counts in the `ProfileEvents`
   of a later phase. The `RoundFinish` row counts it.
 

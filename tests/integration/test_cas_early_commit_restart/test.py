@@ -61,7 +61,7 @@ def _assert_fsck_clean(node):
     rows = _cli_rows(node, f"SYSTEM CAS FSCK '{DISK}'")
     assert rows, rows
     assert rows[0]["status"] == "Ok", rows
-    for column in ("blobs_unreferenced", "blobs_unaccounted"):
+    for column in ("blobs_unreferenced", "manifests_unreferenced", "blobs_unaccounted"):
         assert rows[0][column] == "0", rows
 
 

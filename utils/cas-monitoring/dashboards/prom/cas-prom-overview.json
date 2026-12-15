@@ -917,7 +917,7 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "sum(increase(chi_clickhouse_event_CASDisksIdentityLost{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h])) + sum(increase(chi_clickhouse_event_CASDisksVanished{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h]))",
+     "expr": "sum(label_replace(increase(chi_clickhouse_event_CASDisksIdentityLost{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h]), \"event\", \"CASDisksIdentityLost\", \"__name__\", \".*\") or label_replace(increase(chi_clickhouse_event_CASDisksVanished{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h]), \"event\", \"CASDisksVanished\", \"__name__\", \".*\"))",
      "legendFormat": "__auto",
      "instant": true,
      "range": false,
@@ -1169,7 +1169,7 @@
   {
    "type": "stat",
    "title": "Fsck status",
-   "description": "Result of the newest fsck scan: `Ok` when no hard finding is nonzero and the scan is complete, else `Failed`. Failed with no findings means an incomplete scan, not lost data. No data means no scan ran. With several CAS disks select one: the metric names carry the disk and cannot be matched per disk.",
+   "description": "Result of the newest fsck scan: `Ok` when no hard finding is nonzero and the scan is complete, else `Failed`. Failed with `Fsck partial` clear and no findings above means a hard finding that has no metric: read the `SYSTEM CAS FSCK` result. No data means no scan ran. With several CAS disks select one: the metric names carry the disk and cannot be matched per disk.",
    "targets": [
     {
      "refId": "A",
@@ -1325,7 +1325,7 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "sum(increase(chi_clickhouse_event_CASBlobPublishDigestMismatch{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h])) + sum(increase(chi_clickhouse_event_CASGCIntentStandingAnomaly{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h])) + sum(increase(chi_clickhouse_event_CASGCUnappliedFoldedTransactions{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h])) + sum(increase(chi_clickhouse_event_CASGCUndecodableBlobBody{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h]))",
+     "expr": "sum(label_replace(increase(chi_clickhouse_event_CASBlobPublishDigestMismatch{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h]), \"event\", \"CASBlobPublishDigestMismatch\", \"__name__\", \".*\") or label_replace(increase(chi_clickhouse_event_CASGCIntentStandingAnomaly{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h]), \"event\", \"CASGCIntentStandingAnomaly\", \"__name__\", \".*\") or label_replace(increase(chi_clickhouse_event_CASGCUnappliedFoldedTransactions{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h]), \"event\", \"CASGCUnappliedFoldedTransactions\", \"__name__\", \".*\") or label_replace(increase(chi_clickhouse_event_CASGCUndecodableBlobBody{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[1h]), \"event\", \"CASGCUndecodableBlobBody\", \"__name__\", \".*\"))",
      "legendFormat": "__auto",
      "instant": true,
      "range": false,
@@ -1451,12 +1451,12 @@
   {
    "type": "stat",
    "title": "GC round time",
-   "description": "Length of the last good GC round of the current leader of each selected disk. Servers that no longer lead are ignored. Orange at 300 s, red at 900 s.",
+   "description": "Length of the last good GC round of the current leader of each selected disk, in seconds. Servers that no longer lead are ignored. Orange at 300 s, red at 900 s.",
    "targets": [
     {
      "refId": "A",
-     "expr": "max(label_replace({__name__=~\"chi_clickhouse_metric_CASGCLastSuccessfulRoundDurationSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASGCLastSuccessfulRoundDurationSeconds_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASGCIsLeader_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASGCIsLeader_(.*)\") == 1))",
-     "legendFormat": "{{__name__}}",
+     "expr": "max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASGCLastSuccessfulRoundDurationSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASGCLastSuccessfulRoundDurationSeconds_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASGCIsLeader_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASGCIsLeader_(.*)\") == 1))",
+     "legendFormat": "{{disk}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -1728,7 +1728,7 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "sum by (hostname) (rate(chi_clickhouse_event_S3ReadRequestsThrottling{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]) + rate(chi_clickhouse_event_S3WriteRequestsThrottling{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "expr": "sum by (hostname) (label_replace(rate(chi_clickhouse_event_S3ReadRequestsThrottling{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"S3ReadRequestsThrottling\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_S3WriteRequestsThrottling{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"S3WriteRequestsThrottling\", \"__name__\", \".*\"))",
      "legendFormat": "{{hostname}}",
      "instant": false,
      "range": true,
@@ -1806,7 +1806,7 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "sum by (hostname) (rate(chi_clickhouse_event_S3ReadRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]) + rate(chi_clickhouse_event_S3WriteRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / sum by (hostname) (rate(chi_clickhouse_event_S3ReadRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]) + rate(chi_clickhouse_event_S3WriteRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "expr": "sum by (hostname) (label_replace(rate(chi_clickhouse_event_S3ReadRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"S3ReadRequestsErrors\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_S3WriteRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"S3WriteRequestsErrors\", \"__name__\", \".*\")) / sum by (hostname) (label_replace(rate(chi_clickhouse_event_S3ReadRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"S3ReadRequestsCount\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_S3WriteRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"S3WriteRequestsCount\", \"__name__\", \".*\"))",
      "legendFormat": "{{hostname}}",
      "instant": false,
      "range": true,

@@ -43,6 +43,7 @@ namespace DB::ErrorCodes
 {
 extern const int ABORTED;
 extern const int BAD_ARGUMENTS;
+extern const int CORRUPTED_DATA;
 extern const int NETWORK_ERROR;
 extern const int UNKNOWN_FORMAT_VERSION;
 }
@@ -1618,6 +1619,61 @@ TEST(CASGCRegularRound, StopAfterAFenceInTheSlotListingStillReportsTheFence)
     EXPECT_TRUE(gc.roundStopObserved());
     ASSERT_TRUE(stop.load()) << "the round did not fence " << stale;
     EXPECT_TRUE(decodeMountLease(bytesAt(*backend, layout.mountKey(stale)).value()).gc_fenced);
+
+    size_t fence_rows = 0;
+    const auto rows = events->snapshot();
+    for (size_t i = rows_before; i < rows.size(); ++i)
+        if (rows[i].event_type == CasLogEventType::MountFence)
+        {
+            ++fence_rows;
+            EXPECT_EQ(rows[i].server_root_id, stale);
+        }
+    EXPECT_EQ(fence_rows, 1u);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASMountsFencedByGC] - fenced_before, 1u);
+}
+
+/// A mount fenced before a later slot fails to decode keeps its `MountFence` row, its count in `CASMountsFencedByGC` and
+/// its place in `fence_outs`, and the round ends with the decode error.
+TEST(CASGCRegularRound, FailureOnALaterSlotStillReportsTheFence)
+{
+    auto backend = std::make_shared<ScanHookBackend>();
+    auto events = std::make_shared<SharedEventLog>();
+    PoolPtr store = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test", .gc_fold_max_defer_rounds = 0});
+    const Layout & layout = store->layout();
+    store->setEventSink([events](const CasEvent & e) { events->push(e); });
+
+    const String stale = "stale-server";
+    CasRequests renewer_requests = openRequestsForTest(backend);
+    MountLeaseRenewer stale_renewer(renewer_requests, renewer_requests, layout, stale, DB::UInt128(0x2222),
+        /*writer_epoch=*/1, /*last_unclean_epoch=*/0,
+        std::chrono::milliseconds(100), [] { return 1000u; }, [] { return 0u; }, {},
+        std::chrono::milliseconds(0), [] { return 0u; });
+    stale_renewer.start();
+
+    const uint64_t ttl_ms = static_cast<uint64_t>(store->poolConfig().mount_lease_ttl_ms.count());
+    const uint64_t threshold_ms = ttl_ms + ttl_ms / 20 + static_cast<uint64_t>(store->poolConfig().mount_renew_period.count());
+    uint64_t gc_mono = 0;
+    Gc gc(store, hexToU128("000000000000000000000000000000e4"), {}, [&] { return gc_mono; });
+    ASSERT_EQ(gc.runRegularRound().fence_outs, 0u);
+    store->renewWatermarkOnce();
+    gc_mono = threshold_ms;
+
+    /// It sorts after `stale-server`, so the walk fences that slot before it reaches this one.
+    {
+        OperationForTest op(*backend);
+        ASSERT_TRUE(std::holds_alternative<Committed>((*op).create(layout.mountKey("zzz-damaged"), "not a mount body", Retry::once())));
+    }
+    const size_t rows_before = events->snapshot().size();
+    const auto fenced_before = ProfileEvents::global_counters[ProfileEvents::CASMountsFencedByGC];
+
+    RoundReport progress;
+    const DB::Exception ended = refusalOf([&]
+    {
+        (void)gc.runRegularRound({}, /*allow_steal*/ true, UniversePolicy::kDefault, &progress);
+    });
+    EXPECT_EQ(ended.code(), DB::ErrorCodes::CORRUPTED_DATA) << ended.message();
+    EXPECT_TRUE(decodeMountLease(bytesAt(*backend, layout.mountKey(stale)).value()).gc_fenced);
+    EXPECT_EQ(progress.fence_outs, 1u);
 
     size_t fence_rows = 0;
     const auto rows = events->snapshot();

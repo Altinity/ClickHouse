@@ -225,11 +225,21 @@ TEST(CASBlobPublishTransport, LostPutIsRepublishedWithAFreshEnvelope)
     auto build = startBuild(pool, payload);
     const std::string path = s3Path(pool->layout().blobKey(DB::Cas::tests::idOf(payload)));
     const uint64_t failed_before = failedPublicationAttempts();
+    auto events = std::make_shared<DB::Cas::tests::SharedEventLog>();
+    pool->setEventSink([events](DB::Cas::CasEvent e) { events->push(std::move(e)); });
 
     DB::Cas::BlobSource source;
     source.size = payload.size();
     source.open = [payload] { return std::make_unique<DB::ReadBufferFromOwnString>(payload); };
     EXPECT_EQ(build->putBlob(DB::Cas::tests::idOf(payload), std::move(source)).size, payload.size());
+    pool->setEventSink(nullptr);
+
+    /// Both `HEAD`s and both `PUT`s are on the row of the publication that landed.
+    const auto writes = events->typed(DB::Cas::CasLogEventType::BlobWrite);
+    ASSERT_EQ(writes.size(), 1u);
+    EXPECT_EQ(writes[0].head_attempts, std::optional<UInt64>(2));
+    EXPECT_EQ(writes[0].is_head_first_attempt_timed_out, std::optional<bool>(false));
+    EXPECT_EQ(writes[0].attempts, std::optional<UInt64>(2));
 
     const auto puts = requestsTo(store, Verb::PutObject, path);
     ASSERT_EQ(puts.size(), 2u);
@@ -260,7 +270,14 @@ TEST(CASBlobPublishTransport, FirstFailedAttemptIsBelowWarning)
     build->putBlob(DB::Cas::tests::idOf(payload), std::move(source));
 
     EXPECT_EQ(capture.count("failed, attempt 1 of"), 0u) << capture.captured();
-    EXPECT_EQ(capture.count("failed, attempt 2 of"), 1u) << capture.captured();
+}
+
+/// The process-wide log limiter can hide a warning, so the level is pinned on the function that picks it.
+TEST(CASBlobPublishTransport, OnlyARepeatedFailedPublicationIsLoggedAsWarning)
+{
+    EXPECT_EQ(DB::Cas::publicationFailureLogLevel(0), DB::LogsLevel::information);
+    EXPECT_EQ(DB::Cas::publicationFailureLogLevel(1), DB::LogsLevel::warning);
+    EXPECT_EQ(DB::Cas::publicationFailureLogLevel(2), DB::LogsLevel::warning);
 }
 
 /// A lost staged `CopyObject` is not resent: the staged copy is spent, so the retry streams.

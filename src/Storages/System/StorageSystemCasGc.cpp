@@ -12,6 +12,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/CasDiskMetrics.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/ContentAddressedMetadataStorage.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/ContentAddressedEnumDataType.h>
 #include <Interpreters/ContentAddressedGarbageCollectionLog.h>
 #include <Storages/System/SystemTableSourceRegistry.h>
 
@@ -53,12 +54,7 @@ ColumnsDescription StorageSystemCasGc::getColumnsDescription()
     auto counters_map = std::make_shared<DataTypeMap>(lc_string, std::make_shared<DataTypeUInt64>());
     auto nullable_date_time = std::make_shared<DataTypeNullable>(std::make_shared<DataTypeDateTime>());
     auto nullable_uint64 = std::make_shared<DataTypeNullable>(std::make_shared<DataTypeUInt64>());
-    auto state_enum = std::make_shared<DataTypeEnum8>(DataTypeEnum8::Values{
-        {"Running", static_cast<Int8>(LiveState::State::Running)},
-        {"Idle", static_cast<Int8>(LiveState::State::Idle)},
-        {"Follower", static_cast<Int8>(LiveState::State::Follower)},
-        {"Stopped", static_cast<Int8>(LiveState::State::Stopped)},
-        {"Disabled", static_cast<Int8>(LiveState::State::Disabled)}});
+    auto state_enum = enumDataType<LiveState::State>();
 
     ColumnsDescription columns
     {
@@ -81,7 +77,8 @@ ColumnsDescription StorageSystemCasGc::getColumnsDescription()
             "NULL until it read the same owner twice, and after the owner changed."},
         {"gc_round_attempt_id", std::make_shared<DataTypeString>(), "Id of the round attempt in flight, as in `system.cas_gc_log`. Empty unless `Running`."},
         {"gc_round_number", nullable_uint64, "The round number the attempt works toward. NULL until it holds the GC lease, and unless `Running`."},
-        {"trigger", std::make_shared<DataTypeNullable>(ContentAddressedGarbageCollectionLogElement::triggerDataType()),
+        /// `Nullable` cannot wrap `LowCardinality`, so the nullability goes inside.
+        {"trigger", std::make_shared<DataTypeLowCardinality>(std::make_shared<DataTypeNullable>(std::make_shared<DataTypeString>())),
             "`Scheduled`, `Manual` or `Rebuild` for the attempt in flight. NULL unless `Running`."},
         {"query_id", std::make_shared<DataTypeString>(), "Query that runs a manual round."},
         {"round_start_time", std::make_shared<DataTypeNullable>(std::make_shared<DataTypeDateTime64>(6)), "Start of the attempt in flight."},
@@ -96,11 +93,11 @@ ColumnsDescription StorageSystemCasGc::getColumnsDescription()
         {"phase_work_total", nullable_uint64, "Units of work the phase has. NULL when not known in advance; 0 when the phase has nothing to do."},
         {"phase_metrics", counters_map, "Counts of the phase that move while it runs."},
         {"ProfileEvents", counters_map, "Counters of the attempt in flight so far; for a manual round, without what its query counted before. Empty unless `Running`."},
-        {"last_round_status", ContentAddressedGarbageCollectionLogElement::statusDataType(),
+        {"last_round_status", std::make_shared<DataTypeNullable>(ContentAddressedGarbageCollectionLogElement::statusDataType()),
             "How the last finished attempt here ended, as `status` in `system.cas_gc_log`. `Ok`: it folded and committed, or a rebuild rebuilt the GC state. "
             "`NotLeader`: another server holds the GC lease. `TooFewChanges`: it led but did not fold. `Failed`: an exception "
             "ended it, or a rebuild was refused. `Cancelled`: a stop ended it. `Queued` is the answer of `SYSTEM CAS GC REBUILD` and never appears here. "
-            "Empty before one."},
+            "NULL before one."},
         {"last_round_end_time", nullable_date_time, "End of the last finished attempt."},
         {"last_round_duration_microseconds", nullable_uint64, "Duration of the last finished attempt."},
         {"last_error_code", std::make_shared<DataTypeInt32>(), "Exception code of the last finished attempt when it was `Failed` or `Cancelled`; 0 otherwise, and for a refusal that did not throw."},
@@ -147,7 +144,7 @@ void StorageSystemCasGc::appendRow(MutableColumns & res_columns, const String & 
     res_columns[i++]->insert(nullableDateTime(s.leader_last_progress_time));
     res_columns[i++]->insert(running ? s.gc_round_attempt_id : String());
     res_columns[i++]->insert(running ? optional_uint64(s.gc_round_number) : Field());
-    res_columns[i++]->insert(running ? Field(static_cast<Int8>(s.trigger)) : Field());
+    res_columns[i++]->insert(running ? Field(ContentAddressedGarbageCollectionLogElement::triggerName(s.trigger)) : Field());
     res_columns[i++]->insert(running ? s.query_id : String());
     if (running && s.round_start_time)
     {
@@ -165,7 +162,7 @@ void StorageSystemCasGc::appendRow(MutableColumns & res_columns, const String & 
     res_columns[i++]->insert(in_phase ? optional_uint64(s.phase.work_total) : Field());
     res_columns[i++]->insert(in_phase ? map_of(s.phase.keys) : Map());
     res_columns[i++]->insert(running ? map_of(s.roundProfileEvents()) : Map());
-    res_columns[i++]->insert(s.last_round_status ? ContentAddressedGarbageCollectionLogElement::statusName(*s.last_round_status) : String());
+    res_columns[i++]->insert(s.last_round_status ? Field(static_cast<Int8>(*s.last_round_status)) : Field());
     res_columns[i++]->insert(nullableDateTime(s.last_round_end_time));
     res_columns[i++]->insert(optional_uint64(s.last_round_duration_microseconds));
     res_columns[i++]->insert(s.last_error_code);

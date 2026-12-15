@@ -24,8 +24,8 @@ Each file has a fixed `uid`, so a second import replaces the first.
 
 - `cluster` must name a cluster that lists every CAS server as a replica: panels use `clusterAllReplicas`.
 - The SQL user needs `SELECT` on `system.cas_*`, `system.asynchronous_metrics`, `system.asynchronous_metric_log`, `system.metric_log`, `system.part_log`, `system.tables`, `system.clusters` and `system.one` (the variables). The incident dashboard also reads `system.dimensional_metrics`, `system.errors` and `system.query_log`. `system.query_log` holds query text: grant it only to roles that may see it. Without a grant the matching panels fail and the rest keeps working.
-- `Pool members that are not live` reads `system.cas_pool_members`, which lists the object store on every query. It runs on the datasource's server only. Refresh at 1 minute or slower.
-- `prom/` expects the Kubernetes operator exporter's names: `chi_clickhouse_metric_*`, `chi_clickhouse_event_*`, labels `chi`, `namespace`, `hostname`. The `disk` variable is the disk name with every character outside `[a-zA-Z0-9_:]` replaced by `_`.
+- `Pool members that can hold GC back` reads `system.cas_pool_members`, which lists the object store on every query. It runs on the datasource's server only. Refresh at 1 minute or slower.
+- `prom/` expects the Kubernetes operator exporter's names: `chi_clickhouse_metric_*`, `chi_clickhouse_event_*`, labels `chi`, `namespace`, `hostname`. Set `system_events_show_zero_values = 1` in the profile of the user the exporter connects as. Without it, `system.events` hides events whose count is 0, so the first burst after a server start is invisible to `increase` and `rate`. The `disk` variable is the disk name with every character outside `[a-zA-Z0-9_:]` replaced by `_`.
 - To use the server's own `/metrics` endpoint with `prom/`, rename the series on scrape: see `scrape-config-example.yml`.
 - The operator exporter does not export `system.dimensional_metrics` or histograms. `cas_requests_total` and latency percentiles exist only on the server's own endpoint. The SQL incident dashboard shows the request outcomes from the system tables.
 
@@ -53,13 +53,13 @@ Before use, change the placeholders listed at the top of each file:
 - Several CAS disks: copy once per disk, and rename the copies, only the rules whose metric name ends in the disk name: `CasWritesPaused`, the GC rules (`CasNoGcLeader`, `CasGcSchedulerMissing`, `CasGcNoFirstSuccess`, `CasGcStopped`, `CasGcStoppedEverywhere`, `CasGcSuccessStale`, `CasGcRoundSlow`, `CasGcRoundRunningTooLong`), `CasPoolMemberMissing`, `CasFsckProblem`, `CasFsckIncomplete`, and the `CASNamespacesWedged` term of `CasRefAppendStuck`. Rules on profile events, `cas_requests_total` (no disk label) or `up` are per server: keep one copy.
 - Pools that must run GC: keep `CasGcSchedulerMissing` and `CasGcNoFirstSuccess`. Without GC data the other GC rules are silent. Remove both rules for a pool that runs without GC.
 - `CasServerDown` in `cas-alerts-prometheus.yml` expects the scrape job `clickhouse`. With `scrape-config-example.yml` (job `clickhouse_chi`) use `cas-alerts-operator.yml` and replace its `CasServerDown` with `up{job="clickhouse_chi"} == 0`: the operator rule needs the operator exporter's `chi_clickhouse_metric_fetch_errors{fetch_type="system_metrics"}`.
-- `CasRequestGaveUp` and `CasBlobPublishGaveUp` count different failures. The first counts engine requests (writes with an unknown outcome, such as ref-log and mount writes) that gave up. The second counts a data blob upload that gave up after repeated attempts: the `INSERT`, merge or mutation fails, and `CASRequestGaveUp` stays flat. Keep both.
-- `CasStoreErrorRatioHigh` (ticket) fires when over 5% of a server's S3 requests fail or are throttled over 5 minutes, with at least 100 requests in the window and at least 10 failures in the last minute. It clears about a minute after the failures stop. The counters are server-wide: they include every S3 use of the server, not only CAS. The 5% threshold and the two guards were calibrated on recorded runs against a local S3 emulator; a real store may need other values. It does not see a short brownout that burst traffic dilutes in the 5 minute window. `cas-alerts-operator.yml` also has `CasStoreErrorShare` (page): over 25% in 2 minutes.
+- `CasRequestGaveUp` and `CasBlobPublishGaveUp` count different failures. The first counts engine writes, such as ref-log and mount writes, that ended without a proven outcome or were refused before sending. The second counts a data blob upload that ended with an exception after at least one failed attempt: the `INSERT`, merge or mutation fails, and `CASRequestGaveUp` stays flat. Keep both.
+- `CasStoreErrorRatioHigh` (ticket) fires when over 5% of a server's S3 requests fail or are throttled over 5 minutes, with at least 100 requests in the window and at least 10 failures in the last minute. It clears about a minute after the failures stop. The counters are server-wide: they include every S3 use of the server, not only CAS. The 5% threshold and the two guards were calibrated on recorded runs against a local S3 emulator; a real store may need other values. It does not see a short brownout that burst traffic dilutes in the 5 minute window. `cas-alerts-operator.yml` also has `CasStoreErrorShare` (page): over 25% of requests fail or are throttled over 2 minutes, with more than 20 requests, for 1 minute.
 - `CasFsckProblem`, `CasFsckIncomplete` and `CasFsckRunFailed` stay silent until someone runs `SYSTEM CAS FSCK`: the server runs no scan by itself, and the `CASFsck*` metrics are absent until the first scan. To get these rules a signal, schedule a scan, for example a cron job that runs `clickhouse-client --query "SYSTEM CAS FSCK <disk>"` on one server. A scan reads and lists the whole pool: run it rarely.
 - Do not alert on `CASPoolStatisticsAgeSeconds` alone. It also grows on a quiet pool, where GC has nothing to fold. Use the GC-stopped rules (`CasGcStopped`, `CasGcStoppedEverywhere`, `CasGcSuccessStale`).
 - Fsck rules and tiles read the newest scan of any server: each server keeps only its own last scan, and the built-in endpoint cannot match scans per disk. Select one disk in a multi-disk pool.
 
-Every rule has `summary` and `description` annotations: what it means and what to check first.
+Every rule has a `summary`, a `description` (what it means and what to check first) and a `runbook_url`: a docs path from the repository root. Replace the paths with your docs URL.
 
 In `/api/v1/alerts`, `activeAt` is when the condition began. The alert fires `for:` later, so `activeAt` is earlier than the firing time.
 
@@ -84,7 +84,7 @@ curl -s http://prometheus:9090/api/v1/rules | grep -c CasWritesPaused   # non-ze
 ```bash
 promtool check rules alerts/cas-alerts-prometheus.yml alerts/cas-alerts-operator.yml
 cd alerts/tests
-promtool test rules cas-alerts-prometheus.test.yml cas-alerts-operator.test.yml
+promtool test rules cas-alerts-prometheus.test.yml cas-alerts-operator.test.yml cas-alerts-scoped.test.yml
 ```
 
 The rules of `cas-alerts-prometheus.yml` are also run against injected faults by the [alert scenarios](alert-scenarios/README.md).
@@ -94,5 +94,7 @@ Rules that only have synthetic tests (no real fault run triggered them):
 - `cas-alerts-prometheus.yml`: none. The alert scenarios fire and clear every rule of this file. `CasGcRoundRunningTooLong` needs the opt-in long scenario (`CASALERT_LONG=1`, about half an hour).
 - `cas-alerts-prometheus.yml`, single cases: an error cell that appears already at 5 or more for `CasServerRootListErrors` and `CasOtherGetErrors`, and the two-errors-in-2-minutes form of `CasServerRootCasErrors`. The scenarios do not tell whether a rule fired on a first burst or on growth.
 - `cas-alerts-operator.yml`: every rule except those fired in the manual run described next. The scenarios scrape the server's own Prometheus endpoint, not the operator's exporter. A separate manual run with the operator's metrics exporter (version 0.28.0, run outside Kubernetes) confirmed that every metric name the rules and the operator-format dashboards read exists, and fired and cleared `CasServerDown`, `CasGcStoppedEverywhere`, `CasGcStopped`, `CasGcSuccessStale`, `CasNoGcLeader`, `CasFsckRunFailed` and `CasGcRoundsFailed`. No run used a real Kubernetes cluster.
+
+Rules without a promtool test: `CasWritesPaused`, `CasConnectFailures`, `CasRequestGaveUp`, `CasMountsFencedByGC`, `CasRefAppendStuck` and `CasGcSuccessStale` in both files, and `CasServerDown` in `cas-alerts-prometheus.yml`. The alert scenarios fire and clear the `cas-alerts-prometheus.yml` rules among them.
 
 `CasNoGcLeader` is unit-tested for a healthy start-up, a 2 minute hand-over, a lasting loss and absent data, and was replayed on recorded runs.

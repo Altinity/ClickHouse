@@ -12,7 +12,7 @@ doc_type: 'reference'
 The `system.cas_disks` table has one row per content-addressed (CAS) disk of the server, in every state: never
 mounted, failed to start, live, writes paused, identity lost, pool replaced, pool forgotten or shut down. A row is what this server
 knows about the disk in memory. Reading the table sends no request to the store and does not wait for a request
-that is running, so it answers during a store outage.
+that is running, so it answers during a store outage. It can wait while a configuration reload creates a new disk.
 A cache disk over a CAS disk has no row of its own: its pool shows under the CAS disk's name.
 
 In `system.disks` a CAS disk has no capacity of its own. `free_space`, `total_space` and `unreserved_space` read `18446744073709551615` (the largest `UInt64`), which means "unknown", not a size. Do not alert on free space of a CAS disk. Use the pool statistics in [monitoring](/antalya/cas/operations/monitoring#pool-statistics) and the bucket's own size.
@@ -28,7 +28,7 @@ Zero counts and false flags are valid measured values. NULL means no value is av
 - `disk_name` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — Content-addressed disk.
 - `pool_id` ([String](/sql-reference/data-types/string)) — Identity of the pool the disk is mounted on. Empty before the first successful start. Kept after shutdown.
 - `server_root_id` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — This server's root in the pool.
-- `state` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — Whether the disk serves requests, and if not, why. See [States](#states).
+- `state` ([Enum8](/sql-reference/data-types/enum)) — Whether the disk serves requests, and if not, why. See [States](#states).
 - `state_detail` ([String](/sql-reference/data-types/string)) — Why the disk is not `Live`, and what clears it. Empty when `state` is `Live`, `Constructing` or `Shutdown`.
 - `non_live_start_time` ([Nullable(DateTime)](/sql-reference/data-types/nullable)) — When the current non-`Live` condition began. For `WritesPaused` because the lease has too little time left, when writes paused. `NULL` while `Live`, when no pool is mounted, and for `WritesPaused` because the mount fence is lost.
 - `is_read_only` ([UInt8](/sql-reference/data-types/int-uint)) — `1` if the disk was opened without a writable incarnation (the `readonly` setting of the disk). Such a disk can be `Live` and still refuse writes.

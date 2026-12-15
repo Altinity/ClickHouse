@@ -8,6 +8,7 @@
 #include <DataTypes/DataTypeString.h>
 #include <DataTypes/DataTypesNumber.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/ContentAddressedEnumDataType.h>
 #include <Storages/System/SystemTableSourceRegistry.h>
 #include <Common/Exception.h>
 
@@ -42,21 +43,6 @@ Int8 renewalStateValue(RenewalState state)
     throw Exception(ErrorCodes::LOGICAL_ERROR, "Unknown CAS renewal driver state {}", static_cast<int>(state));
 }
 
-String stateName(CasDiskState state)
-{
-    switch (state)
-    {
-        case CasDiskState::Live: return "Live";
-        case CasDiskState::WritesPaused: return "WritesPaused";
-        case CasDiskState::IdentityLost: return "IdentityLost";
-        case CasDiskState::PoolReplaced: return "PoolReplaced";
-        case CasDiskState::PoolForgotten: return "PoolForgotten";
-        case CasDiskState::Constructing: return "Constructing";
-        case CasDiskState::Shutdown: return "Shutdown";
-    }
-    throw Exception(ErrorCodes::LOGICAL_ERROR, "Unknown CAS disk state {}", static_cast<int>(state));
-}
-
 Field nullableUInt64(const std::optional<uint64_t> & value)
 {
     return value ? Field(static_cast<UInt64>(*value)) : Field();
@@ -67,6 +53,7 @@ Field nullableUInt64(const std::optional<uint64_t> & value)
 ColumnsDescription StorageSystemCasDisks::getColumnsDescription()
 {
     auto lc_string = std::make_shared<DataTypeLowCardinality>(std::make_shared<DataTypeString>());
+    auto state_enum = enumDataType<CasDiskState>();
     auto renewal_state_enum = std::make_shared<DataTypeEnum8>(DataTypeEnum8::Values{
         {"Dormant", renewalStateValue(RenewalState::Dormant)},
         {"StartupCall", renewalStateValue(RenewalState::StartupCall)},
@@ -83,7 +70,7 @@ ColumnsDescription StorageSystemCasDisks::getColumnsDescription()
         {"disk_name", lc_string, "Content-addressed disk."},
         {"pool_id", std::make_shared<DataTypeString>(), "Identity of the pool the disk is mounted on. Empty before the first successful start; kept after shutdown."},
         {"server_root_id", lc_string, "This server's root in the pool."},
-        {"state", lc_string,
+        {"state", state_enum,
             "Whether the disk serves requests: `Live`, `WritesPaused`, `IdentityLost`, `PoolReplaced`, `PoolForgotten`, "
             "`Constructing` (never started), `Shutdown` (torn down)."},
         {"state_detail", std::make_shared<DataTypeString>(),
@@ -109,7 +96,7 @@ void StorageSystemCasDisks::appendRow(MutableColumns & res_columns, const String
     res_columns[i++]->insert(disk_name);
     res_columns[i++]->insert(snapshot.pool_id);
     res_columns[i++]->insert(snapshot.server_root_id);
-    res_columns[i++]->insert(stateName(snapshot.state));
+    res_columns[i++]->insert(static_cast<Int8>(snapshot.state));
     res_columns[i++]->insert(snapshot.state_detail);
     res_columns[i++]->insert(snapshot.non_live_start_time ? Field(static_cast<UInt64>(*snapshot.non_live_start_time)) : Field());
     res_columns[i++]->insert(static_cast<UInt8>(snapshot.is_read_only));
