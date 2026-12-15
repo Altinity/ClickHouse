@@ -202,10 +202,10 @@ proven its ref history is fully drained.
 | Catalog row (`cas/ref_catalog` entry) | `GC` phase 2, `ReconcileNamespaceCatalog` | The round after the fold that sealed cleanup evidence for this life |
 | Part manifest bodies | Ordinary owner-removal ([phase 15](/antalya/cas/architecture/garbage-collection#the-round)) for anything that had a committed or precommit binding, the [orphan-manifest sweep](/antalya/cas/architecture/manifests-and-refs#orphan-sweep) for anything that never got that far | As each owning ref is dropped by the removal transaction itself, independent of the catalog row |
 | Blob bodies | The ordinary pipeline: condemn, delete the body, remove the intent | Whenever the manifests that named them stop being live, same as any other blob |
-| Ref stream/state objects (`_log`, `_snap`, `_ckpt`, `_files`) under the dead `life_id` | The perpetual namespace janitor ([phase 17](/antalya/cas/architecture/garbage-collection#the-round)) | Best-effort, in bounded `LIST` pages under a per-round time budget, whenever it next lists a key whose `life_id` a fresh catalog cut no longer names — independent of, and not gated on, catalog-row deletion |
+| Ref stream/state objects (`_log`, `_snap`, `_ckpt`, `_files`) under the dead `life_id` | The perpetual namespace janitor ([phase 17](/antalya/cas/architecture/garbage-collection#the-round)) | Best-effort, in bounded `LIST` pages under a per-round time budget, whenever it next lists a key whose `life_id` a fresh catalog cut no longer names. It skips every life the catalog still names |
 
 The janitor is leak-only: an ordinary failure leaves debris for its next page and does not fail the round, and
-it never blocks progress on an unreadable key. A stop request propagates and ends the round `Cancelled`.
+it never blocks progress on an unreadable key. A stop request or the cancellation of a manual round's query propagates and ends the round `Cancelled`.
 
 ### Recreate while removing {#recreate-while-removing}
 
