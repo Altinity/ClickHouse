@@ -888,7 +888,7 @@ TEST(S3ExpectedAnswers, DeclaredIfMatchNoSuchKeyIsSilent)
     EXPECT_EQ(server.allMethods(), single_put);
 }
 
-/// The token-conditional delete returns a 404 `NoSuchKey` as the `NotFound` outcome, so it declares that answer too.
+/// The token-conditional delete returns a 404 `NoSuchKey` as the `NotFound` outcome; `S3::Client::DeleteObject` declares every 404.
 TEST(S3ExpectedAnswers, DeclaredConditionalDeleteAnswered404NoSuchKeyIsNotARequestError)
 {
     (void)getContext();

@@ -947,12 +947,11 @@ ConditionalRemoveResult S3ObjectStorage::removeObjectIfTokenMatchesImpl(
             blob_storage_log->addEvent(BlobStorageLogElement::EventType::Delete, uri.bucket, object.remote_path,
                                        object.local_path, object.bytes_size, elapsed, code, message);
     };
-    /// A 412 is the token mismatch and a 404 `NoSuchKey` is the gone key: both are outcomes this function returns,
-    /// so both are declared for this one call.
+    /// A 412 is the token mismatch this function returns as an outcome, so it is declared for this one call.
+    /// A 404 needs no scope here: `S3::Client::DeleteObject` opens `Expect404ResponseScope` itself.
     const auto [outcome, elapsed] = S3::measureDeleteRequest(1, [&]
     {
         ExpectPreconditionFailedResponseScope token_mismatch_is_an_outcome;
-        Expect404ResponseScope gone_key_is_an_outcome;
         return used_client->DeleteObject(request);
     }, log_object);
 
