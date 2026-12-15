@@ -2838,7 +2838,13 @@ public:
         gc->setRebuildEdgeBudgetForTest(rebuild_edge_budget);
     }
 
-    RoundReport fold() { return foldRound(*gc); }
+    RoundReport fold()
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        auto r = foldRound(*gc);
+        std::cerr << "TMPFOLD " << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() << std::endl;
+        return r;
+    }
 
     /// The adopted sums equal both independent counts, and every figure is known.
     void expectEqualsOracles(const String & when)
