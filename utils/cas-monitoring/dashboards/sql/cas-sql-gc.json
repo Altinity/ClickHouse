@@ -1807,7 +1807,7 @@
   {
    "type": "table",
    "title": "Pool inventory (latest GC statistics)",
-   "description": "NULL/absent counts are unknown, never zero (a GC shard without a count hides blobs_referenced). dedup_by_count = references per referenced blob. Tables by state, server roots live and fenced, ref-log objects, blobs referenced, references, condemned blobs and bytes. Absent counts mean unknown, not zero.",
+   "description": "NULL/absent counts are unknown, never zero (the payload and manifest sums stay unknown until a rebuild after an upgrade). dedup_by_count = references per referenced blob. Tables by state, server roots live and fenced, ref-log objects, blobs referenced, references, condemned blobs and bytes. Absent counts mean unknown, not zero.",
    "targets": [
     {
      "refId": "A",

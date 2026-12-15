@@ -516,7 +516,6 @@ String renderBlobTargetRun(const ParsedBlobTargetRunKey & parsed, std::string_vi
         .str();
 }
 
-
 /// An absent count renders as `null`: the object says "unknown", never zero.
 String renderFoldStats(const FoldStats & stats)
 {

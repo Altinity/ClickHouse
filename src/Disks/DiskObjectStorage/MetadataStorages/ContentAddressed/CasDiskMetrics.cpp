@@ -94,9 +94,9 @@ const char * poolMetricDescription(std::string_view key)
         {"blobs_referenced_payload_bytes", "Payload bytes of the blobs with at least one surviving reference, blob header excluded, at the last adopted GC fold."},
         {"blob_references_payload_bytes", "Payload bytes summed over surviving references: a blob referenced twice counts twice. At the last adopted GC fold."},
         {"manifests_owned", "Part manifests whose owner the last adopted GC fold applied and has not released."},
-        {"manifests_owned_stored_bytes", "Stored bytes of those part manifests."},
-        {"inline_files", "Files stored inline in those part manifests."},
-        {"inline_payload_bytes", "Bytes of the files stored inline in those part manifests."},
+        {"manifests_owned_stored_bytes", "Stored bytes of the part manifests owned at the last adopted GC fold. Absent when the figure is unknown."},
+        {"inline_files", "Files stored inline in the part manifests owned at the last adopted GC fold. Absent when the figure is unknown."},
+        {"inline_payload_bytes", "Bytes of the files stored inline in the part manifests owned at the last adopted GC fold. Absent when the figure is unknown."},
     }};
     for (const auto & [name, description] : descriptions)
         if (name == key)

@@ -764,7 +764,7 @@ TEST(CASGCPoolStatistics, CandidateRowsGiveTheOldestRoundAndTheirBytes)
             + storedSize(*s.backend, s.layout().blobKey(blobOf(zero[1])))));
 }
 
-/// Spec test 20: a shard with no run is zero, a carried shard keeps its line from the parent, and a shard whose parent
+/// A shard with no run is zero, a carried shard keeps its line from the parent, and a shard whose parent
 /// line is unknown stays unknown until a round reduces it. The pool totals come from the seal and stay known.
 TEST(CASGCPoolStatistics, CarriedShardKeepsItsLineAndTheSealKeepsTheTotals)
 {
@@ -1598,7 +1598,7 @@ TEST(CASGCPoolStatistics, StatisticsFailureAfterAStopEndsTheRound)
 }
 
 /// The first fold of a leader without a snapshot of the adopted seal, after a takeover or a restart, reads no statistics
-/// object: its statistics start over, and a shard it carries has no count until a fold reduces it.
+/// object: its shard lines start over, and a shard it carries has no count until a fold reduces it. The pool totals come from the seal.
 TEST(CASGCPoolStatistics, LeaderWithoutAHeldSnapshotReadsNoObject)
 {
     Scenario s;

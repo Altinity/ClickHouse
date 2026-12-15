@@ -1353,7 +1353,6 @@ No writes.
 |---|---|---:|
 | new `fold_seal` | `PUT` | 1 conditional `PUT`; on a deterministic replay the `PUT` fails its precondition and one byte-compare `GET` follows |
 | new `fold_stats` (`WritePoolStatistics`) | `PUT` | 1 conditional `PUT` |
-| parent `fold_stats` (`WritePoolStatistics`) | `GET` | 1 at a leader's first fold after start or takeover, or when its snapshot does not match the adopted seal |
 
 No `CAS`.
 
