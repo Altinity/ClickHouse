@@ -94,7 +94,7 @@ ordinary fold may plan a page. Each manifest on that page must have a build pref
 watermark in its writer's mount lease to be considered for deletion. A missing lease retains the
 manifest regardless of its age. For a namespace in the catalog, the sweep also checks ownership
 and fold coverage. It rereads the catalog before fetching candidate bodies, as described below.
-The fold derives the blob-source retirements from each validated body. Phase 18 can delete that
+The fold derives the blob-source retirements from each validated body. Phase 16 can delete that
 body after the round commits the retirements.
 
 The page reads an initial catalog cut `K0`. The mount floor applies to every candidate, including
@@ -133,15 +133,15 @@ flowchart TD
     Q -->|no| SKIP2
     Q -->|yes| GET["freeze candidate with exact GET"]
     GET --> D{"open and decode<br/>frozen body"}
-    D -->|"cannot open or decode"| U["retain; skipped++ and undecodable++<br/>log exact key; advance decision cursor<br/>continue to later candidates"]
+    D -->|"cannot open or decode"| U["retain, skipped++ and undecodable++<br/>log exact key, advance decision cursor<br/>continue to later candidates"]
     D -->|decoded| I{"body ref and namespace<br/>match key?"}
     I -->|no| BAD["CORRUPTED_DATA<br/>fail-closed round error"]
     I -->|yes| R["derive exact blob-source<br/>retirement records"]
     R --> F["round CAS adopts retirements<br/>and advanced cursor"]
-    F --> X["phase 18: HEAD, compare with the frozen token,<br/>delete conditional on the HEAD token"]
-    X -->|Deleted| E["emit ManifestDelete audit event"]
-    X -->|NotFound| NF["spared"]
-    X -->|"token ABA"| ABA["retain replacement;<br/>CORRUPTED_DATA round error"]
+    F --> X["phase 16: HEAD, compare with the frozen token,<br/>delete conditional on the HEAD token"]
+    X -->|removed| E["emit ManifestDelete audit event"]
+    X -->|absent| NF["spared"]
+    X -->|"token ABA"| ABA["retain replacement<br/>CORRUPTED_DATA round error"]
 ```
 
 The protection view is built from the **same complete replay** that writer recovery uses, and a
@@ -156,10 +156,10 @@ For every legal nomination, the sweep derives exact source-retirement records fo
 entries. The fold places those retirements in the new generation, and the round `CAS` adopts both
 that generation and the advanced sweep cursor before any manifest body is deleted. This is the
 same adopt-before-delete safety ordering as owner removal; here the retirements come directly from
-the frozen body rather than from a ref-log minus-one. Phase 18 then calls `deleteExact` with the
-frozen token. Every outcome emits a `ManifestDelete` audit event: `Deleted` records a physical
-deletion, `NotFound` is spared, and a token ABA retains the replacement and fails the round with
-`CORRUPTED_DATA`.
+the frozen body rather than from a ref-log minus-one. Phase 16 then removes each body with a
+version-checked `remove`. Each outcome emits a `ManifestDelete` row: `Ok` for a removal, `Skipped` with
+`ObjectAbsent` when the `HEAD` finds no body, `Ok` with `ObjectAbsent` when the body is gone at removal, and
+`Failed` when the token changed; the last also fails the round with `CORRUPTED_DATA`.
 
 Operators can find rounds that retained undecodable bodies through
 `system.cas_gc_log` and the `phase_metrics['manifests_undecodable']` count on `PhaseFinish` rows for
@@ -375,8 +375,9 @@ after the durable install. In-flight precommits are visible only through the pre
 through an ordinary ref resolve.
 
 Two cross-process readers see a different, colder view, but only at the discovery boundary: `GC`
-and `cas-fsck` `LIST` once to discover which namespaces exist, staleness-bounded by whatever was
-durable at `LIST` time, so a namespace born after that `LIST` is invisible to this pass. Within
+lists the stream hints and then reads the catalog; `cas-fsck` reads the catalog, picks the lives and then
+lists. The catalog decides which namespaces exist, and a namespace born after the catalog read is not seen by
+that pass. Within
 each discovered namespace, the replay itself is not `LIST`-driven — it is the same exact-`GET`,
 `_ckpt`-grounded chain walk described above, just called from a caller-supplied catalog entry
 instead of a live mount. The relink-confirm handshake (see the

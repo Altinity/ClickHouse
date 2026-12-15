@@ -11,8 +11,8 @@ doc_type: 'reference'
 
 A namespace (`Cas::RootNamespace`) is the opaque, per-table, per-server-root string under which one
 table's part manifests and one ref table live — in practice something the wiring layer composes,
-such as `srv1/<table_uuid>` for an ordinary table or `srv1/shadow/<backup>/<table_uuid>` for a
-`FREEZE` shadow. `CAS` never interprets its contents beyond a shape check (non-empty, no empty or
+such as `srv1/store/<u3>/<uuid>@cas@` for a table of an `Atomic` database (`srv1/data/<db>/<tbl>@cas@`
+otherwise) or `srv1/shadow/<backup>/store/<u3>/<uuid>` for a `FREEZE` shadow. `CAS` never interprets its contents beyond a shape check (non-empty, no empty or
 reserved path segment, at most 512 bytes). The [manifests-and-refs page](/antalya/cas/architecture/manifests-and-refs#ref-table)
 covers the ref table one namespace owns; this page covers the namespace itself — its physical
 identity, the catalog that is the sole authority for whether it exists, and its full lifetime from
@@ -68,8 +68,8 @@ Each row (`CatalogEntry`) carries:
 | `creator` | The mounted writer's fence identity (server root, writer epoch, admission fence generation) that is creating this row — **required** iff `state == Creating`, **forbidden** otherwise |
 | `removal_started_round` | The `GC` round observed when removal began — **required** iff `state == Removing`, absent otherwise |
 
-`NsState`'s three wire values (`Creating = 1`, `Live = 2`, `Removing = 3`) are append-only, exactly
-like every other persisted enum in `CAS`: a catalog object written by one build is read by another,
+The persisted state words `creating`, `live` and `removing` are append-only, exactly like every other
+persisted enum in `CAS`: a catalog object written by one build is read by another,
 so a value is never renumbered or repurposed.
 
 ```mermaid
@@ -144,8 +144,7 @@ positive writers are refused while the in-flight ones drain — then transitions
 `Live` to `Removing` in one token-`CAS` (`beginRemoving`, stamping `removal_started_round` from the
 currently observed `GC` round), then appends **one** ref-log transaction that removes every current
 committed and precommit binding and ends with a terminal `RemoveNamespace` op. Removal is never
-refused by an admission check — Constraint 13 in the catalog's own spec — it always succeeds once
-the fence holds.
+refused by an admission check: it always succeeds once the fence holds.
 
 When the drop fails before the row is `Removing`, what happens to the lane depends on whether a write was sent:
 
@@ -203,10 +202,10 @@ proven its ref history is fully drained.
 | Catalog row (`cas/ref_catalog` entry) | `GC` phase 2, `ReconcileNamespaceCatalog` | The round after the fold that sealed cleanup evidence for this life |
 | Part manifest bodies | Ordinary owner-removal ([phase 15](/antalya/cas/architecture/garbage-collection#the-round)) for anything that had a committed or precommit binding, the [orphan-manifest sweep](/antalya/cas/architecture/manifests-and-refs#orphan-sweep) for anything that never got that far | As each owning ref is dropped by the removal transaction itself, independent of the catalog row |
 | Blob bodies | The ordinary pipeline: condemn, delete the body, remove the intent | Whenever the manifests that named them stop being live, same as any other blob |
-| Ref stream/state objects (`_log`, `_snap`, `_ckpt`, `_files`) under the dead `life_id` | The perpetual namespace janitor ([phase 16](/antalya/cas/architecture/garbage-collection#the-round)) | Best-effort, in bounded `LIST` pages under a per-round time budget, whenever it next lists a key whose `life_id` a fresh catalog cut no longer names — independent of, and not gated on, catalog-row deletion |
+| Ref stream/state objects (`_log`, `_snap`, `_ckpt`, `_files`) under the dead `life_id` | The perpetual namespace janitor ([phase 17](/antalya/cas/architecture/garbage-collection#the-round)) | Best-effort, in bounded `LIST` pages under a per-round time budget, whenever it next lists a key whose `life_id` a fresh catalog cut no longer names — independent of, and not gated on, catalog-row deletion |
 
-The janitor is leak-only: it never fails a round, never blocks progress on an unreadable key, and a
-crash mid-page simply leaves debris for its next page.
+The janitor is leak-only: an ordinary failure leaves debris for its next page and does not fail the round, and
+it never blocks progress on an unreadable key. A stop request propagates and ends the round `Cancelled`.
 
 ### Recreate while removing {#recreate-while-removing}
 
