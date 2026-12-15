@@ -395,6 +395,8 @@ private:
     std::atomic<bool> cancelled{false};
     PrecommitState precommit_state = PrecommitState::NotAttempted;
     CommitState commit_state = CommitState::NotAttempted;
+    /// Set before `abandon` appends the precommit removal; a retry may find the binding already consumed.
+    bool precommit_removal_attempted = false;
     bool destination_occupied = false;
 
     /// The precommit's target, recorded by `precommitAdd` BEFORE its append and never cleared

@@ -1238,9 +1238,13 @@ void PartWriteTxn::abandon()
         /// that in fact never landed would make every `abandon` of this build fail forever, destructor
         /// retries included. Under `Uncertain` the closure therefore reads the CURRENT table state and
         /// emits NO op when the binding is not there: same read, same flush, no race. Under `Durable`
-        /// the binding is known to have been appended, so an absent one is a genuine anomaly and the
-        /// strict form is kept -- a fail-closed error is the right report for it.
-        const bool tolerate_absent = precommit_state == PrecommitState::Uncertain;
+        /// the binding is known to have been appended. If this object has attempted neither a promote
+        /// nor a removal, an absent binding is a genuine anomaly and the strict form is kept. After
+        /// either attempt the append may have landed and consumed the binding, so absence is expected.
+        const bool tolerate_absent = precommit_state == PrecommitState::Uncertain
+            || commit_state == CommitState::Uncertain
+            || precommit_removal_attempted;
+        precommit_removal_attempted = true;
         store->appendRefOps(precommit_target_ns, MutationScope::ref(precommit_final_ref),
             /// By-value capture of the values the closure reads (ref name, manifest and the tolerance
             /// flag) rather than `[&]`: defense-in-depth so the closure is self-contained if it ever
@@ -1278,9 +1282,8 @@ void PartWriteTxn::abandon()
 
     /// `alive` flips to false only AFTER the correctness-bearing precommit removal above is durable: if
     /// `appendRefOps` threw, `alive` stays true and `precommit_state` keeps owing the removal, so a
-    /// caller that catches the failure can retry `abandon()` on this same object. A retry after an
-    /// ambiguous already-appended failure re-validates `old_binding` and errors (or, under the
-    /// `Uncertain` tolerance above, no-ops) -- it never corrupts.
+    /// caller that catches the failure can retry `abandon` on this same object. A retry after a
+    /// removal that landed with an unknown outcome finds the binding absent and is a no-op.
     alive = false;
 
     /// No longer in-flight: retire the seq so the per-server active-build floor (`min_active_build_sequence`) can advance
