@@ -7,11 +7,8 @@
 #include <Common/FieldAccurateComparison.h>
 #include <DataTypes/DataTypeArray.h>
 #include <DataTypes/DataTypeMapHelpers.h>
-<<<<<<< HEAD
-=======
 #include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/DataTypeString.h>
->>>>>>> fec5c39ca98 (Address review: keep index analysis for empty-string comparisons on `LowCardinality`)
 #include <DataTypes/DataTypeTuple.h>
 #include <IO/ReadBufferFromString.h>
 #include <IO/WriteHelpers.h>

@@ -72,10 +72,6 @@ public:
         size_t expr_idx = 1 - const_idx;
         const auto & expr_node = args[expr_idx];
 
-<<<<<<< HEAD
-        const auto expr_type = expr_node->getResultType();
-        if (!expr_type || !isStringOrFixedString(removeLowCardinality(expr_type)))
-=======
         /// For Nullable, both the comparison and the function return NULL for NULL.
         /// Only Nullable(String) is supported, because `empty` and `notEmpty` of Nullable(FixedString)
         /// are neither read from a subcolumn nor analyzed by the primary key.
@@ -90,7 +86,6 @@ public:
                 return;
         }
         else if (expr_type->isNullable() ? !isString(removeNullable(expr_type)) : !isStringOrFixedString(expr_type))
->>>>>>> fec5c39ca98 (Address review: keep index analysis for empty-string comparisons on `LowCardinality`)
             return;
 
         const String replacement_func = (func_name == "equals") ? "empty" : "notEmpty";
