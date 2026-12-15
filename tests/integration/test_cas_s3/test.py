@@ -6,7 +6,7 @@ cluster = ClickHouseCluster(__file__)
 
 STORAGE_POLICY = "cas_s3"
 NUM_ROWS = 1000
-CAS_PUBLICATION_EVENTS = ("CASBlobsReused",)
+CAS_PUBLICATION_EVENTS = ("CASBlobsReused", "CASBlobsWritten")
 # Cells of `cas_requests_total` in `system.dimensional_metrics`, by (object, request, outcome).
 CAS_REQUEST_CELLS = {
     "blob_head_ok": ("blob", "head", "ok"),
@@ -130,6 +130,8 @@ def test_cas_s3():
     assert fresh["CASBlobsReused"] == 0, fresh
     # A fresh blob costs one `HEAD` and one `PUT`, and no intent request.
     assert fresh["blob_put"] == fresh["blob_head"], fresh
+    # The pool counts the bodies it published apart from the request cells: one `HEAD` and one `PUT` per body.
+    assert fresh["CASBlobsWritten"] == fresh["blob_head"], fresh
     assert fresh["intent_get"] == 0, fresh
     assert fresh["intent_put_ok"] + fresh["intent_put_exists"] == 0, fresh
 
@@ -219,7 +221,7 @@ def test_blob_requests_per_insert():
         delta = event_delta(before, cas_publication_events(node))
         return {
             name: delta[name]
-            for name in ("blob_head_miss", "blob_head_ok", "blob_head", "intent_get", "blob_put")
+            for name in ("blob_head_miss", "blob_head_ok", "blob_head", "intent_get", "blob_put", "CASBlobsWritten")
         }
 
     def expected(head_miss, head_ok, intent_get, put):
@@ -229,10 +231,12 @@ def test_blob_requests_per_insert():
             "blob_head": head_miss + head_ok,
             "intent_get": intent_get,
             "blob_put": put,
+            # A body published over its deletion intent counts as written too.
+            "CASBlobsWritten": put,
         }
 
     fresh = insert_requests("t_requests_1")
-    blobs = fresh["blob_put"]
+    blobs = fresh["CASBlobsWritten"]
     assert blobs > 1, fresh
     assert fresh == expected(blobs, 0, 0, blobs)
 
