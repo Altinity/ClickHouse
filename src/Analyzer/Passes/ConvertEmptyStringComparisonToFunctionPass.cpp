@@ -7,11 +7,7 @@
 #include <Analyzer/Utils.h>
 #include <Core/Settings.h>
 #include <DataTypes/DataTypeString.h>
-<<<<<<< HEAD
-=======
 #include <DataTypes/DataTypeLowCardinality.h>
-#include <DataTypes/DataTypeNullable.h>
->>>>>>> 1f4641eb263 (Unwrap LowCardinality in ConvertEmptyStringComparisonToFunctionPass)
 #include <Functions/FunctionFactory.h>
 #include <Parsers/ASTLiteral.h>
 #include <Common/FieldVisitors.h>
@@ -77,15 +73,11 @@ public:
         const auto & expr_node = args[expr_idx];
 
         const auto expr_type = expr_node->getResultType();
-<<<<<<< HEAD
-        if (!expr_type || !isStringOrFixedString(expr_type))
-=======
         if (!expr_type)
             return;
 
         const auto unwrapped_type = removeLowCardinality(expr_type);
-        if (unwrapped_type->isNullable() ? !isString(removeNullable(unwrapped_type)) : !isStringOrFixedString(unwrapped_type))
->>>>>>> 1f4641eb263 (Unwrap LowCardinality in ConvertEmptyStringComparisonToFunctionPass)
+        if (!isStringOrFixedString(unwrapped_type))
             return;
 
         const String replacement_func = (func_name == "equals") ? "empty" : "notEmpty";
