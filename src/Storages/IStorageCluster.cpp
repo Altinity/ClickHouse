@@ -771,6 +771,14 @@ void IStorageCluster::read(
             else
                 sample_block = getHeaderForProcessingStage(column_names, storage_snapshot, query_info_for_header, context, processed_stage);
         }
+        else if (query_to_send == query_info.query && query_info.query_tree)
+        {
+            /// The replicas re-analyze this query, so it must not name CTEs or `grouping` specializations of the initiator's query tree.
+            auto query_tree_to_send = query_info.query_tree->clone();
+            removeGroupingFunctionSpecializations(query_tree_to_send);
+            query_to_send = queryNodeToDistributedSelectQuery(query_tree_to_send);
+            sample_block = InterpreterSelectQueryAnalyzer::getSampleBlock(query_to_send, context, SelectQueryOptions(processed_stage));
+        }
         else
             sample_block = InterpreterSelectQueryAnalyzer::getSampleBlock(query_to_send, context, SelectQueryOptions(processed_stage));
     }
