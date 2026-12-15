@@ -107,10 +107,15 @@ CAS uses batch deletion for write-once keys and conditional batch deletion for b
 | `CASBulkDeleteRequests` | `Number` | Number of CAS batch delete requests: one DeleteObjects carrying up to 1000 write-once keys (manifest bodies, ref logs, ref snapshots). The per-key class counters (CASManifestDelete, CASRootDelete) say how many keys each request carried. |
 | `DiskS3ConditionalDeleteObjects` | `Number` | Number of signed multi-key S3 disk DeleteObjects attempts with per-key ETags, including retries and capability probes. |
 
-#### Manifest inline budget {#cas-manifest-inline-budget}
+#### Inline write and manifest budgets {#cas-manifest-inline-budget}
+
+`CASInlineWriteMemoryBudgetSpills` counts files that spill because of the disk transaction's memory
+budget. Crossing the 1 MiB per-file limit alone does not increment it. A spilled file can still
+be stored inline at commit.
 
 | Event | Type | Description |
 | --- | --- | --- |
+| `CASInlineWriteMemoryBudgetSpills` | `Number` | Number of CAS inline-candidate files spilled to local staging because their transaction could not reserve more payload memory. |
 | `CASManifestInlineEntriesSelectedForBlob` | `Number` | Number of staged CAS file entries selected for blob placement because their manifest exceeded the total inline byte budget. |
 
 #### Manifest requests {#cas-manifest-requests}
