@@ -2,6 +2,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasRecordStreamFormat.h>
 
 #include <algorithm>
+#include <limits>
 
 namespace DB::Cas
 {
@@ -134,14 +135,200 @@ FoldStats headOnlySnapshot(FoldStatsHead head)
     return snapshot;
 }
 
-ManifestFigures manifestFiguresOf(const PartManifest &, uint64_t) noexcept { return {}; }
-void ManifestSumsDelta::add(int, const ManifestFigures &) noexcept {}
-void ManifestSumsDelta::merge(const ManifestSumsDelta &) noexcept {}
-void BlobSumsDelta::addShard(const RetiredMergeResult &) noexcept {}
-std::string_view sumsUnknownCauseName(SumsUnknownCause) { return {}; }
-ComposedSums composeSealSums(const PoolPayloadSums &, const std::optional<BlobSumsDelta> &, const std::optional<ManifestSumsDelta> &) noexcept { return {}; }
-PoolPayloadSums zeroPoolPayloadSums() { return {}; }
-bool isBlobSumsKnown(const PoolPayloadSums &) { return false; }
-bool isManifestSumsKnown(const PoolPayloadSums &) { return false; }
+namespace
+{
+
+/// The cause a group reports when several apply: the lowest rank wins.
+uint8_t causeRank(SumsUnknownCause cause)
+{
+    switch (cause)
+    {
+        case SumsUnknownCause::StepFailed: return 0;
+        case SumsUnknownCause::ParentSealWithoutSums: return 1;
+        case SumsUnknownCause::SizeDoubt:
+        case SumsUnknownCause::MatchedRetirement: return 2;
+        case SumsUnknownCause::SealOverCap: return 3;
+        case SumsUnknownCause::Arithmetic: return 4;
+    }
+    return 4;
+}
+
+void raiseCause(std::optional<SumsUnknownCause> & group, SumsUnknownCause cause)
+{
+    if (!group || causeRank(cause) < causeRank(*group))
+        group = cause;
+}
+
+/// `parent + added - removed`, or unknown on overflow or a result below zero. Wide arithmetic so that a sum
+/// above the type's range that the subtraction brings back is not reported as overflow.
+std::optional<uint64_t> applyDelta(uint64_t parent, uint64_t added, uint64_t removed)
+{
+    const unsigned __int128 total = static_cast<unsigned __int128>(parent) + added;
+    if (total < removed)
+        return std::nullopt;
+    const unsigned __int128 result = total - removed;
+    if (result > std::numeric_limits<uint64_t>::max())
+        return std::nullopt;
+    return static_cast<uint64_t>(result);
+}
+
+/// `hidden` is the cause that forces the figure unknown whatever the parent is, if any.
+std::optional<uint64_t> composeFigure(
+    const std::optional<uint64_t> & parent, uint64_t added, uint64_t removed, bool delta_overflow,
+    std::optional<SumsUnknownCause> hidden, std::optional<SumsUnknownCause> & group_cause)
+{
+    if (!parent)
+        raiseCause(group_cause, SumsUnknownCause::ParentSealWithoutSums);
+    if (hidden)
+        raiseCause(group_cause, *hidden);
+    if (!parent || hidden)
+        return std::nullopt;
+    std::optional<uint64_t> result;
+    if (!delta_overflow)
+        result = applyDelta(*parent, added, removed);
+    if (!result)
+        raiseCause(group_cause, SumsUnknownCause::Arithmetic);
+    return result;
+}
+
+/// An invariant between two figures: when both are set and `smaller` exceeds `larger`, neither can be trusted.
+void enforceNotAbove(std::optional<uint64_t> & smaller, std::optional<uint64_t> & larger, std::optional<SumsUnknownCause> & group_cause)
+{
+    if (smaller && larger && *smaller > *larger)
+    {
+        smaller.reset();
+        larger.reset();
+        raiseCause(group_cause, SumsUnknownCause::Arithmetic);
+    }
+}
+
+}
+
+ManifestFigures manifestFiguresOf(const PartManifest & body, uint64_t stored_bytes) noexcept
+{
+    ManifestFigures figures;
+    figures.manifests = 1;
+    figures.stored_bytes = stored_bytes;
+    for (const auto & entry : body.entries)
+    {
+        if (entry.placement != EntryPlacement::Inline)
+            continue;
+        ++figures.inline_files;
+        figures.inline_bytes += entry.size();
+    }
+    return figures;
+}
+
+namespace
+{
+
+bool addFigures(ManifestFigures & total, const ManifestFigures & figures) noexcept
+{
+    bool overflow = false;
+    overflow |= __builtin_add_overflow(total.manifests, figures.manifests, &total.manifests);
+    overflow |= __builtin_add_overflow(total.stored_bytes, figures.stored_bytes, &total.stored_bytes);
+    overflow |= __builtin_add_overflow(total.inline_files, figures.inline_files, &total.inline_files);
+    overflow |= __builtin_add_overflow(total.inline_bytes, figures.inline_bytes, &total.inline_bytes);
+    return overflow;
+}
+
+}
+
+void ManifestSumsDelta::add(int sign, const ManifestFigures & figures) noexcept
+{
+    overflow |= addFigures(sign > 0 ? added : removed, figures);
+}
+
+void ManifestSumsDelta::merge(const ManifestSumsDelta & other) noexcept
+{
+    overflow |= other.overflow;
+    overflow |= addFigures(added, other.added);
+    overflow |= addFigures(removed, other.removed);
+}
+
+void BlobSumsDelta::addShard(const RetiredMergeResult & merged) noexcept
+{
+    overflow |= __builtin_add_overflow(blobs_referenced, merged.blobs_referenced, &blobs_referenced);
+    overflow |= __builtin_add_overflow(prior_blobs_referenced, merged.prior_blobs_referenced, &prior_blobs_referenced);
+    overflow |= __builtin_add_overflow(blob_references, merged.blob_references, &blob_references);
+    overflow |= __builtin_add_overflow(prior_blob_references, merged.prior_blob_references, &prior_blob_references);
+    overflow |= __builtin_add_overflow(reference_bytes_added, merged.reference_bytes_added, &reference_bytes_added);
+    overflow |= __builtin_add_overflow(reference_bytes_removed, merged.reference_bytes_removed, &reference_bytes_removed);
+    overflow |= __builtin_add_overflow(distinct_bytes_added, merged.distinct_bytes_added, &distinct_bytes_added);
+    overflow |= __builtin_add_overflow(distinct_bytes_removed, merged.distinct_bytes_removed, &distinct_bytes_removed);
+    overflow |= __builtin_add_overflow(retirements_matched, merged.retirements_matched, &retirements_matched);
+    doubt |= merged.doubt;
+}
+
+std::string_view sumsUnknownCauseName(SumsUnknownCause cause)
+{
+    switch (cause)
+    {
+        case SumsUnknownCause::ParentSealWithoutSums: return "parent_seal_without_sums";
+        case SumsUnknownCause::SizeDoubt: return "size_doubt";
+        case SumsUnknownCause::MatchedRetirement: return "matched_retirement";
+        case SumsUnknownCause::SealOverCap: return "seal_over_cap";
+        case SumsUnknownCause::StepFailed: return "step_failed";
+        case SumsUnknownCause::Arithmetic: return "arithmetic";
+    }
+    return "arithmetic";
+}
+
+ComposedSums composeSealSums(const PoolPayloadSums & parent, const std::optional<BlobSumsDelta> & blobs,
+                             const std::optional<ManifestSumsDelta> & manifests) noexcept
+{
+    ComposedSums composed;
+    PoolPayloadSums & sums = composed.sums;
+
+    const std::optional<SumsUnknownCause> blob_hidden = blobs ? std::nullopt : std::optional(SumsUnknownCause::StepFailed);
+    const std::optional<SumsUnknownCause> byte_hidden = blobs && blobs->doubt ? std::optional(SumsUnknownCause::SizeDoubt) : blob_hidden;
+    const BlobSumsDelta no_blobs;
+    const BlobSumsDelta & b = blobs ? *blobs : no_blobs;
+    const bool b_overflow = b.overflow;
+
+    sums.blobs_referenced = composeFigure(parent.blobs_referenced, b.blobs_referenced, b.prior_blobs_referenced,
+                                          b_overflow, blob_hidden, composed.blob_cause);
+    sums.blob_references = composeFigure(parent.blob_references, b.blob_references, b.prior_blob_references,
+                                         b_overflow, blob_hidden, composed.blob_cause);
+    sums.blobs_referenced_payload_bytes = composeFigure(parent.blobs_referenced_payload_bytes, b.distinct_bytes_added,
+                                                        b.distinct_bytes_removed, b_overflow, byte_hidden, composed.blob_cause);
+    sums.blob_references_payload_bytes = composeFigure(parent.blob_references_payload_bytes, b.reference_bytes_added,
+                                                       b.reference_bytes_removed, b_overflow, byte_hidden, composed.blob_cause);
+    enforceNotAbove(sums.blobs_referenced, sums.blob_references, composed.blob_cause);
+    enforceNotAbove(sums.blobs_referenced_payload_bytes, sums.blob_references_payload_bytes, composed.blob_cause);
+
+    std::optional<SumsUnknownCause> manifest_hidden;
+    if (!manifests || !blobs)
+        manifest_hidden = SumsUnknownCause::StepFailed;
+    else if (blobs->retirements_matched > 0)
+        manifest_hidden = SumsUnknownCause::MatchedRetirement;
+    const ManifestSumsDelta no_manifests;
+    const ManifestSumsDelta & m = manifests ? *manifests : no_manifests;
+
+    sums.manifests_owned = composeFigure(parent.manifests_owned, m.added.manifests, m.removed.manifests,
+                                         m.overflow, manifest_hidden, composed.manifest_cause);
+    sums.manifests_owned_stored_bytes = composeFigure(parent.manifests_owned_stored_bytes, m.added.stored_bytes,
+                                                      m.removed.stored_bytes, m.overflow, manifest_hidden, composed.manifest_cause);
+    sums.inline_files = composeFigure(parent.inline_files, m.added.inline_files, m.removed.inline_files,
+                                      m.overflow, manifest_hidden, composed.manifest_cause);
+    sums.inline_payload_bytes = composeFigure(parent.inline_payload_bytes, m.added.inline_bytes, m.removed.inline_bytes,
+                                              m.overflow, manifest_hidden, composed.manifest_cause);
+    return composed;
+}
+
+PoolPayloadSums zeroPoolPayloadSums()
+{
+    return PoolPayloadSums{0, 0, 0, 0, 0, 0, 0, 0};
+}
+
+bool isBlobSumsKnown(const PoolPayloadSums & sums)
+{
+    return sums.blobs_referenced && sums.blob_references && sums.blobs_referenced_payload_bytes && sums.blob_references_payload_bytes;
+}
+
+bool isManifestSumsKnown(const PoolPayloadSums & sums)
+{
+    return sums.manifests_owned && sums.manifests_owned_stored_bytes && sums.inline_files && sums.inline_payload_bytes;
+}
 
 }
