@@ -318,13 +318,6 @@ static Plan getPlan(
         if (partition_index >= plan.partitions.size())
             continue;
 
-<<<<<<< HEAD
-        for (auto & data_file : plan.partitions[partition_index])
-        {
-            if (data_file->data_object_info->info.sequence_number <= delete_file->sequence_number)
-                data_file->data_object_info->addPositionDeleteObject(
-                    delete_file, delete_file->parsed_entry->file_path_key.serialize());
-=======
         if (delete_file->parsed_entry->isDeletionVector())
             throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Compaction of Iceberg tables with deletion vectors is not supported");
 
@@ -351,9 +344,8 @@ static Plan getPlan(
             if (!can_contain_data_file_deletes)
                 continue;
 
-            data_file->data_object_info->addPositionDeleteFile(
-                delete_file, persistent_table_components.path_resolver.resolve(delete_file->parsed_entry->file_path_key));
->>>>>>> 6382cbf2048 (Merge remote-tracking branch 'origin/master' into HEAD)
+            data_file->data_object_info->addPositionDeleteObject(
+                delete_file, delete_file->parsed_entry->file_path_key.serialize());
         }
     }
     plan.history = std::move(snapshots_info);

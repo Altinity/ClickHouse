@@ -190,7 +190,6 @@ def test_optimize_manifest_per_file_stats(started_cluster_iceberg_with_spark):
     assert data_entries_checked > 0
 
 
-<<<<<<< HEAD
 def test_optimize_v3_rejected(started_cluster_iceberg_with_spark):
     """
     Data-file compaction rebuilds the table metadata from a fresh format-version 2 template,
@@ -217,35 +216,6 @@ def test_optimize_v3_rejected(started_cluster_iceberg_with_spark):
         f"INSERT INTO {TABLE_NAME} SELECT id, char(id + ascii('a')) FROM range(10, 100)"
     )
     spark.sql(f"DELETE FROM {TABLE_NAME} WHERE id < 20")
-=======
-def test_optimize_mixed_format_position_delete_reference_bounds(
-    started_cluster_iceberg_with_spark,
-):
-    instance = started_cluster_iceberg_with_spark.instances["node1"]
-    spark = started_cluster_iceberg_with_spark.spark_session
-    storage_type = "local"
-    TABLE_NAME = "test_optimize_mixed_format_bounds_" + get_uuid_str()
-
-    # An ORC data file whose sequence number is below a position delete that references only the
-    # Parquet data file. Every write is Spark's: ClickHouse refuses its own DELETE while a
-    # non-Parquet data file is live in the current snapshot.
-    spark.sql(
-        f"""
-        CREATE TABLE {TABLE_NAME} (id long, data string) USING iceberg TBLPROPERTIES (
-            'format-version' = '2',
-            'write.update.mode' = 'merge-on-read',
-            'write.delete.mode' = 'merge-on-read',
-            'write.merge.mode' = 'merge-on-read',
-            'write.format.default' = 'orc',
-            'write.delete.format.default' = 'parquet'
-        )
-        """
-    )
-    spark.sql(f"INSERT INTO {TABLE_NAME} select id, char(id + ascii('a')) from range(0, 10)")
-    spark.sql(f"ALTER TABLE {TABLE_NAME} SET TBLPROPERTIES ('write.format.default' = 'parquet')")
-    spark.sql(f"INSERT INTO {TABLE_NAME} select id, char(id + ascii('a')) from range(10, 20)")
-    spark.sql(f"DELETE FROM {TABLE_NAME} WHERE id = 15")
->>>>>>> 6382cbf2048 (Merge remote-tracking branch 'origin/master' into HEAD)
 
     default_upload_directory(
         started_cluster_iceberg_with_spark,
@@ -257,7 +227,6 @@ def test_optimize_mixed_format_position_delete_reference_bounds(
         storage_type, instance, TABLE_NAME, started_cluster_iceberg_with_spark
     )
 
-<<<<<<< HEAD
     assert int(instance.query(f"SELECT count() FROM {TABLE_NAME}")) == 80
 
     metadata_dir = (
@@ -298,7 +267,46 @@ def test_optimize_mixed_format_position_delete_reference_bounds(
     assert instance.query(f"SELECT id FROM {TABLE_NAME} ORDER BY id") == instance.query(
         "SELECT number FROM numbers(20, 80)"
     )
-=======
+
+
+def test_optimize_mixed_format_position_delete_reference_bounds(
+    started_cluster_iceberg_with_spark,
+):
+    instance = started_cluster_iceberg_with_spark.instances["node1"]
+    spark = started_cluster_iceberg_with_spark.spark_session
+    storage_type = "local"
+    TABLE_NAME = "test_optimize_mixed_format_bounds_" + get_uuid_str()
+
+    # An ORC data file whose sequence number is below a position delete that references only the
+    # Parquet data file. Every write is Spark's: ClickHouse refuses its own DELETE while a
+    # non-Parquet data file is live in the current snapshot.
+    spark.sql(
+        f"""
+        CREATE TABLE {TABLE_NAME} (id long, data string) USING iceberg TBLPROPERTIES (
+            'format-version' = '2',
+            'write.update.mode' = 'merge-on-read',
+            'write.delete.mode' = 'merge-on-read',
+            'write.merge.mode' = 'merge-on-read',
+            'write.format.default' = 'orc',
+            'write.delete.format.default' = 'parquet'
+        )
+        """
+    )
+    spark.sql(f"INSERT INTO {TABLE_NAME} select id, char(id + ascii('a')) from range(0, 10)")
+    spark.sql(f"ALTER TABLE {TABLE_NAME} SET TBLPROPERTIES ('write.format.default' = 'parquet')")
+    spark.sql(f"INSERT INTO {TABLE_NAME} select id, char(id + ascii('a')) from range(10, 20)")
+    spark.sql(f"DELETE FROM {TABLE_NAME} WHERE id = 15")
+
+    default_upload_directory(
+        started_cluster_iceberg_with_spark,
+        storage_type,
+        f"/iceberg_data/default/{TABLE_NAME}/",
+        f"/iceberg_data/default/{TABLE_NAME}/",
+    )
+    create_iceberg_table(
+        storage_type, instance, TABLE_NAME, started_cluster_iceberg_with_spark
+    )
+
     # Arming condition: the current snapshot mixes one ORC and one Parquet data file, and the ORC
     # one is not newer than the position delete. Without both, compaction never reaches the
     # data-file format restriction and this test would pass whatever the planning pass decides.
@@ -452,4 +460,3 @@ def test_optimize_position_delete_other_partition_spec(started_cluster_iceberg_w
     assert "POSITION_DELETE" not in instance.query(
         f"SELECT content FROM system.iceberg_files WHERE database = currentDatabase() AND table = '{TABLE_NAME}'"
     )
->>>>>>> 6382cbf2048 (Merge remote-tracking branch 'origin/master' into HEAD)
