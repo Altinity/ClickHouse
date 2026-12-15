@@ -39,10 +39,11 @@ DataTypePtr enumDataType()
     return std::make_shared<DataTypeEnum8>(std::move(values));
 }
 
-void insertNullable(IColumn & column, const std::optional<UInt64> & value)
+template <typename T>
+void insertNullable(IColumn & column, const std::optional<T> & value)
 {
     if (value)
-        column.insert(*value);
+        column.insert(static_cast<UInt64>(*value));
     else
         column.insertDefault();
 }
@@ -76,6 +77,7 @@ ColumnsDescription ContentAddressedLogElement::getColumnsDescription()
     auto uint64 = std::make_shared<DataTypeUInt64>();
     auto uint8 = std::make_shared<DataTypeUInt8>();
     auto nullable_uint64 = std::make_shared<DataTypeNullable>(uint64);
+    auto nullable_uint8 = std::make_shared<DataTypeNullable>(uint8);
     auto file_storage = std::make_shared<DataTypeEnum8>(DataTypeEnum8::Values{
         {"inline", static_cast<Int8>(Cas::CasLogFileStorage::Inline)},
         {"blob", static_cast<Int8>(Cas::CasLogFileStorage::Blob)}});
@@ -118,7 +120,9 @@ ColumnsDescription ContentAddressedLogElement::getColumnsDescription()
         {"payload_bytes", nullable_uint64, "Data bytes the object carries. On a manifest row whose `files` is not cut, `payload_bytes = arraySum(files.payload_bytes)`. NULL when not known."},
         {"stored_bytes", nullable_uint64, "Bytes stored: for a blob `payload_bytes` plus the blob header, for a manifest its encoded body. NULL when not known."},
         {"duration_microseconds", nullable_uint64, "Duration of the operation; measured with millisecond precision. NULL when not measured."},
-        {"attempts", nullable_uint64, "Attempts the operation took. NULL when not counted."},
+        {"attempts", nullable_uint64, "Attempts the operation took. On a `BlobWrite`, `BlobReuse` and `BlobIntentObserve`: publication requests (`PUT`) sent so far, NULL when none. NULL when not counted."},
+        {"head_attempts", nullable_uint64, "Blob events only: `HEAD` requests sent before the upload, over all publication attempts of the blob; `2` also follows an ordinary store error. NULL on other events."},
+        {"is_head_first_attempt_timed_out", nullable_uint8, "Blob events only: 1 if the first attempt of a `HEAD` of the blob was cut by the first-attempt timeout and reissued at once, 0 if not. NULL on other events."},
         {"transport", lc_string, "How a `BlobWrite` sent the body: `streaming` or `server_side_copy`."},
         {"files_count", uint64, "Files of the manifest; the full count, also when `files` is cut."},
         {"is_files_truncated", uint8, "1 when `files` was cut to `cas_log_max_manifest_entries`."},
@@ -171,6 +175,8 @@ void ContentAddressedLogElement::appendToBlock(MutableColumns & columns) const
     insertNullable(*columns[i++], e.stored_bytes);
     insertNullable(*columns[i++], e.duration_microseconds);
     insertNullable(*columns[i++], e.attempts);
+    insertNullable(*columns[i++], e.head_attempts);
+    insertNullable(*columns[i++], e.is_head_first_attempt_timed_out);
     columns[i++]->insert(e.transport);
     columns[i++]->insert(e.files_count);
     columns[i++]->insert(static_cast<UInt8>(e.is_files_truncated));

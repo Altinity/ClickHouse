@@ -117,6 +117,8 @@ TEST(CASLogSchema, NewEventHasNoMeasures)
     EXPECT_FALSE(event.stored_bytes.has_value());
     EXPECT_FALSE(event.duration_microseconds.has_value());
     EXPECT_FALSE(event.attempts.has_value());
+    EXPECT_FALSE(event.head_attempts.has_value());
+    EXPECT_FALSE(event.is_head_first_attempt_timed_out.has_value());
     EXPECT_EQ(event.files_count, 0u);
     EXPECT_TRUE(event.files.empty());
 }
@@ -165,6 +167,8 @@ const std::vector<std::pair<std::string_view, std::string_view>> golden_columns 
     {"stored_bytes", "Nullable(UInt64)"},
     {"duration_microseconds", "Nullable(UInt64)"},
     {"attempts", "Nullable(UInt64)"},
+    {"head_attempts", "Nullable(UInt64)"},
+    {"is_head_first_attempt_timed_out", "Nullable(UInt8)"},
     {"transport", "LowCardinality(String)"},
     {"files_count", "UInt64"},
     {"is_files_truncated", "UInt8"},
@@ -270,6 +274,8 @@ TEST(CASLogSchema, TypedEventLandsColumnByColumn)
     event.stored_bytes = 140;
     event.duration_microseconds = 5000;
     event.attempts = 2;
+    event.head_attempts = 3;
+    event.is_head_first_attempt_timed_out = true;
     event.transport = "streaming";
     event.files_count = 3;
     event.files = {
@@ -308,6 +314,8 @@ TEST(CASLogSchema, TypedEventLandsColumnByColumn)
     EXPECT_EQ(row["stored_bytes"], u64(140));
     EXPECT_EQ(row["duration_microseconds"], u64(5000));
     EXPECT_EQ(row["attempts"], u64(2));
+    EXPECT_EQ(row["head_attempts"], u64(3));
+    EXPECT_EQ(row["is_head_first_attempt_timed_out"], u64(1));
     EXPECT_EQ(row["transport"], DB::Field("streaming"));
     EXPECT_EQ(row["files_count"], u64(3));
     EXPECT_EQ(row["is_files_truncated"], u64(0));
@@ -317,12 +325,24 @@ TEST(CASLogSchema, TypedEventLandsColumnByColumn)
     EXPECT_EQ(row["files.blob_hash"], DB::Field(DB::Array{DB::Field("sha256:aa"), DB::Field("sha256:bb"), DB::Field("")}));
 }
 
+TEST(CASLogSchema, HeadFlagFalseIsZeroNotNull)
+{
+    CasEvent event;
+    event.event_type = CasLogEventType::BlobWrite;
+    event.head_attempts = 1;
+    event.is_head_first_attempt_timed_out = false;
+    const Row row(elementOf(std::move(event)));
+    EXPECT_EQ(row["head_attempts"], u64(1));
+    EXPECT_EQ(row["is_head_first_attempt_timed_out"], u64(0));
+}
+
 TEST(CASLogSchema, TypedEventWithNothingSetWritesTheMissingValues)
 {
     CasEvent event;
     event.event_type = CasLogEventType::RefDrop;
     const Row row(elementOf(std::move(event)));
-    for (const auto * name : {"payload_bytes", "stored_bytes", "duration_microseconds", "attempts"})
+    for (const auto * name : {"payload_bytes", "stored_bytes", "duration_microseconds", "attempts",
+                              "head_attempts", "is_head_first_attempt_timed_out"})
         EXPECT_TRUE(row[name].isNull()) << name;
     for (const auto * name : {"reason", "error", "namespace", "namespace_life_id", "ref_name", "manifest_id", "build_id",
                               "ref_log_id", "blob_hash", "object_key", "object_version", "old_ref_name", "old_manifest_id",

@@ -412,6 +412,17 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
     int failed_attempts = 0;
     /// The latest failed publication: what a query stopped before the next one ends with.
     std::exception_ptr last_failure;
+    /// `HEAD` requests sent over every iteration, and whether one had its first attempt cut by the timeout.
+    uint64_t head_attempts = 0;
+    bool head_first_attempt_timed_out = false;
+    /// The facts of the publication so far, common to the three events emitted after a `HEAD`.
+    auto reportRequests = [&](CasEvent & event, int puts_sent)
+    {
+        event.head_attempts = head_attempts;
+        event.is_head_first_attempt_timed_out = head_first_attempt_timed_out;
+        if (puts_sent > 0)
+            event.attempts = static_cast<UInt64>(puts_sent);
+    };
     const int exceptions_at_entry = std::uncaught_exceptions();
     SCOPE_EXIT({
         if (failed_attempts > 0 && std::uncaught_exceptions() > exceptions_at_entry)
@@ -428,6 +439,9 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
         if (attempt > 0 && !sleepUnlessQueryStops(Retry::backoff(attempt), [&op](uint64_t ms) { op.sleepFor(ms); }))
             rethrowVetoedPublicationFailure(key, last_failure);
         const std::optional<Meta> present = op.head(key, Retry::standard());
+        /// Read before any other request of `op`, which overwrites both.
+        head_attempts += op.lastReadAttempts();
+        head_first_attempt_timed_out |= op.lastReadFuse();
         BlobPublicationReason reason = BlobPublicationReason::Absent;
 
         if (present)
@@ -459,6 +473,7 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
                     EventEmitter{*store}.emitContained([&](CasEvent & event)
                     {
                         classifyEvent(event, CasLogEventType::BlobIntentObserve, CasEventStatus::Ok);
+                        reportRequests(event, failed_attempts);
                         event.blob_hash = blobIdOf(ref);
                         event.object_version = present->etag.render();
                         event.payload_bytes = source.size;
@@ -474,6 +489,7 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
                     EventEmitter{*store}.emitContained([&](CasEvent & event)
                     {
                         classifyEvent(event, CasLogEventType::BlobReuse, CasEventStatus::Ok);
+                        reportRequests(event, failed_attempts);
                         event.blob_hash = blobIdOf(ref);
                         event.object_version = present->etag.render();
                         event.payload_bytes = source.size;
@@ -578,6 +594,7 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
         EventEmitter{*store}.emitContained([&](CasEvent & event)
         {
             classifyEvent(event, CasLogEventType::BlobWrite, CasEventStatus::Ok, publicationReasonCode(reason));
+            reportRequests(event, failed_attempts + 1);
             event.blob_hash = blobIdOf(ref);
             event.payload_bytes = source.size;
             event.stored_bytes = pool_meta.blob_header_len + source.size;
