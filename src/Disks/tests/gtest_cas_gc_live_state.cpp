@@ -1685,7 +1685,9 @@ namespace
 const std::vector<String> kStatisticsCountColumns = {
     "namespaces_live", "namespaces_creating", "namespaces_removing", "namespaces_stuck_removing", "namespaces_removing_oldest_age_rounds", "namespaces_held",
     "server_roots_live", "server_roots_fenced", "ref_log_objects", "blobs_condemned", "blobs_condemned_stored_bytes",
-    "blobs_condemned_oldest_age_rounds", "blobs_referenced", "blob_references"};
+    "blobs_condemned_oldest_age_rounds", "blobs_referenced", "blob_references",
+    "blobs_referenced_payload_bytes", "blob_references_payload_bytes", "manifests_owned", "manifests_owned_stored_bytes",
+    "inline_files", "inline_payload_bytes"};
 
 DB::Cas::FoldStatsHead statisticsHead()
 {
@@ -1730,6 +1732,26 @@ TEST(CASGCLiveState, StatisticsColumnsFollowTheHead)
     EXPECT_TRUE(row.at("namespaces_creating").isNull());
     EXPECT_TRUE(row.at("blobs_referenced").isNull());
     EXPECT_TRUE(row.at("blobs_condemned_oldest_age_rounds").isNull()) << "no candidate row";
+}
+
+/// The eight pool sums are `Nullable(UInt64)` columns: an unset figure is `NULL`, a known zero is 0.
+TEST(CASGCLiveState, PayloadSumColumnsKeepUnknownApartFromZero)
+{
+    const DB::ColumnsDescription description = DB::StorageSystemCasGc::getColumnsDescription();
+    DB::Cas::FoldStatsHead head = statisticsHead();
+    head.blobs_referenced = 3;
+    head.inline_files = 0;
+    head.manifests_owned_stored_bytes = 77;
+    const auto row = tableRow("ca", GcLiveState{}, head);
+    for (const char * name : {"blobs_referenced", "blob_references", "blobs_referenced_payload_bytes", "blob_references_payload_bytes",
+                              "manifests_owned", "manifests_owned_stored_bytes", "inline_files", "inline_payload_bytes"})
+        EXPECT_EQ(description.get(name).type->getName(), "Nullable(UInt64)") << name;
+    EXPECT_EQ(row.at("blobs_referenced"), DB::Field(UInt64{3}));
+    EXPECT_EQ(row.at("inline_files"), DB::Field(UInt64{0})) << "a known zero";
+    EXPECT_EQ(row.at("manifests_owned_stored_bytes"), DB::Field(UInt64{77}));
+    for (const char * unknown : {"blob_references", "blobs_referenced_payload_bytes", "blob_references_payload_bytes",
+                                 "manifests_owned", "inline_payload_bytes"})
+        EXPECT_TRUE(row.at(unknown).isNull()) << unknown;
 }
 
 /// The oldest condemned blob shows as its age in rounds at the round of the statistics, not as its condemn round.

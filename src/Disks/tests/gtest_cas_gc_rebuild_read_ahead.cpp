@@ -452,7 +452,7 @@ TEST(CASGCRebuildReadAhead, PinnedObjectsReportAndRequests)
         {"p/gc/gen/1/attempt/2/blob_target/0/0", "184393ccb2135c73fccaf9f59e35c2c9"},
         {"p/gc/gen/1/attempt/3/blob_target/1/0", "d092c04c52bb27be1c1a089ac5916972"},
         {"p/gc/gen/1/attempt/3/fold_seal", "04e1b80a338ff68747e0116af2b42d58"},
-        {"p/gc/gen/1/attempt/3/fold_stats.zst", "f7928b44c55f510e1559f1b083a89dca"},
+        {"p/gc/gen/1/attempt/3/fold_stats.zst", "9f32bb3b84c359af34cef8dc4126a832"},
         {"p/gc/state", "12776d651a7bf10c1780cfe2ec007fa4"},
     };
     const String golden_report
