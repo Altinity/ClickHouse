@@ -191,6 +191,7 @@ Request counts are in the `ProfileEvents` column of the same row.
 | `DeleteOrphanManifests` | `manifests_undecodable` | Manifests the sweep could not decode and kept. |
 | `DeleteOrphanManifests` | `orphan_manifests_retained` | Listed manifests the deletion premise kept: their namespace has no fold coverage, is held or is being removed, the seal of their writer epoch is not folded yet, or the round's budget of the sweep ran out. |
 | `DeleteRemovedNamespaceObjects` | `namespaces_with_cleanup_evidence` | Namespaces of the new fold seal that carry cleanup evidence. |
+| `DeleteRemovedNamespaceObjects` | `removed_namespace_pages` | Listing pages of removed namespaces the phase read. |
 | `DeleteRemovedNamespaceObjects` | `removed_namespace_objects_listed` | Objects those pages listed. |
 | `DeleteRemovedNamespaceObjects` | `removed_namespace_objects_deleted` | Objects of removed namespaces deleted. |
 | `DeleteRemovedNamespaceObjects` | `removed_namespace_objects_leaked` | Objects whose delete failed or was not sent; a later round retries them. |

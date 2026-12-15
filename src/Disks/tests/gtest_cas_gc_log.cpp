@@ -2168,7 +2168,7 @@ const std::map<String, std::set<String>> kPublishedPhaseKeys = {
     {"ReclaimUnusedGenerations", {"generations_reclaim_attempted", "objects_delete_attempted"}},
     {"DeleteRemovedPartManifests", {"manifest_deletes_attempted"}},
     {"DeleteOrphanManifests", {"manifest_keys_listed", "orphan_manifests_deleted", "manifests_undecodable", "orphan_manifests_retained"}},
-    {"DeleteRemovedNamespaceObjects", {"namespaces_with_cleanup_evidence", "removed_namespace_objects_listed", "removed_namespace_objects_deleted", "removed_namespace_objects_leaked", "is_time_budget_exhausted"}},
+    {"DeleteRemovedNamespaceObjects", {"namespaces_with_cleanup_evidence", "removed_namespace_pages", "removed_namespace_objects_listed", "removed_namespace_objects_deleted", "removed_namespace_objects_leaked", "is_time_budget_exhausted"}},
     {"DeleteFoldedRefObjects", {"ref_objects_planned", "ref_objects_deleted", "namespaces_skipped", "is_stopped_by_lease_move", "is_stopped_by_unverified_authority"}},
 };
 

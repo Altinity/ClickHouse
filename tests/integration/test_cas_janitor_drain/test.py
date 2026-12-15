@@ -59,6 +59,7 @@ def seed_and_drop(node, disk):
 def janitor_rows(node, disk, since):
     node.query("SYSTEM FLUSH LOGS")
     columns = [
+        "removed_namespace_pages",
         "removed_namespace_objects_deleted",
         "removed_namespace_objects_listed",
         "removed_namespace_objects_leaked",
@@ -90,6 +91,7 @@ def test_dropped_table_drains_in_one_round(disk):
     row = deleting[0]
     assert row["removed_namespace_objects_deleted"] >= dead_keys, f"{disk}: the round did not drain all {dead_keys} dead keys: {rows}"
     assert row["removed_namespace_objects_listed"] >= dead_keys
+    assert row["removed_namespace_pages"] >= 3, f"{disk}: the janitor listed the dead keys in fewer than three pages: {rows}"
     assert row["removed_namespace_objects_leaked"] == 0
     assert row["is_time_budget_exhausted"] == 0
     if disk == "cas_batch":

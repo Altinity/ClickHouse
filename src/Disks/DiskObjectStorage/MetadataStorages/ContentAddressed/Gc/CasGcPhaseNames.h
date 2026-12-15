@@ -282,8 +282,8 @@ inline std::span<const char * const> gcPublishedPhaseKeys(GcPhase phase)
     static constexpr const char * orphans[] = {
         manifest_keys_listed, orphan_manifests_deleted, manifests_undecodable, orphan_manifests_retained};
     static constexpr const char * namespaces[] = {
-        namespaces_with_cleanup_evidence, removed_namespace_objects_listed, removed_namespace_objects_deleted,
-        removed_namespace_objects_leaked, is_time_budget_exhausted};
+        namespaces_with_cleanup_evidence, removed_namespace_pages, removed_namespace_objects_listed,
+        removed_namespace_objects_deleted, removed_namespace_objects_leaked, is_time_budget_exhausted};
     static constexpr const char * ref_objects[] = {
         ref_objects_planned, ref_objects_deleted, namespaces_skipped, is_stopped_by_lease_move,
         is_stopped_by_unverified_authority};
