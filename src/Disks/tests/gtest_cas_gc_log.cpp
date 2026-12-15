@@ -1032,7 +1032,7 @@ TEST(CASGCLog, CommittedRoundNamesTheGenerationItWrote)
         stored.push_back(decodeGcState(state->bytes).snap_generation);
     }
     EXPECT_EQ(logged, stored);
-    EXPECT_LT(logged[0], logged[1]);
+    EXPECT_EQ(logged[1], logged[0] + 1) << "each folding round writes the next generation";
 }
 
 /// A phase row's `phase_number` is its position among the phases of the round, and a round row has 0. A folding
