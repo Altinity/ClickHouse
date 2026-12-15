@@ -71,40 +71,28 @@ def _count_in_log(node, pattern):
 
 
 def _build_starts(node, epoch, table_uuid):
-    """`build_start` rows of one table in one epoch as {build id: event time}, after one flush."""
-    # `token` holds the build id; `ref_name` is `<namespace>/<ref>`.
+    """`BuildStart` rows of one table in one epoch as {build id: event time}, after one flush."""
     return {
         build_id: event_time
         for build_id, event_time in _flushed_rows(
             node,
-            "SELECT token, toString(event_time_microseconds) FROM system.cas_log "
-            f"WHERE disk_name = '{DISK}' AND detail['epoch'] = '{epoch}' AND event_type = 'build_start' "
-            f"AND position(ref_name, '{table_uuid}') > 0",
+            "SELECT build_id, toString(event_time_microseconds) FROM system.cas_log "
+            f"WHERE disk_name = '{DISK}' AND writer_epoch = {epoch} AND event_type = 'BuildStart' "
+            f"AND position(namespace, '{table_uuid}') > 0",
             timeout=0,
         )
     }
 
 
-def _observe_boot(node, claim_filter):
-    """What one boot left: its writer epoch, its `mount_claim` rows matching `claim_filter`, the renewer's
-    adoption of the slot it claimed, and the `build_start` of an insert."""
-    epoch = int(
-        node.query(
-            f"SELECT writer_epoch FROM system.cas_mounts WHERE disk = '{DISK}' AND server_root_id = 'node1'"
-        ).strip()
-    )
+def _observe_boot(node, reason):
+    """What one boot left: its writer epoch, its `MountClaim` rows with `reason` in that epoch, and the
+    `BuildStart` of an insert."""
+    epoch = int(node.query(f"SELECT writer_epoch FROM system.cas_disks WHERE disk_name = '{DISK}'").strip())
     claims = _flushed_rows(
         node,
         "SELECT toString(event_time_microseconds) FROM system.cas_log "
-        f"WHERE disk_name = '{DISK}' AND event_type = 'mount_claim' AND {claim_filter} "
-        "ORDER BY event_time_microseconds",
-    )
-    # The renewer adopts the slot the claim wrote and names its body, so this row carries the boot's epoch.
-    adoptions = _flushed_rows(
-        node,
-        "SELECT toString(event_time_microseconds) FROM system.cas_log "
-        f"WHERE disk_name = '{DISK}' AND event_type = 'mount_claim' AND outcome = 'adopt' "
-        f"AND detail['holder_epoch'] = '{epoch}' ORDER BY event_time_microseconds",
+        f"WHERE disk_name = '{DISK}' AND writer_epoch = {epoch} "
+        f"AND event_type = 'MountClaim' AND status = 'Ok' AND reason = '{reason}' ORDER BY event_time_microseconds",
     )
     table_uuid = node.query(
         f"SELECT uuid FROM system.tables WHERE database = currentDatabase() AND name = '{TABLE}'"
@@ -124,7 +112,6 @@ def _observe_boot(node, claim_filter):
     return {
         "epoch": epoch,
         "claims": [row[0] for row in claims],
-        "adoptions": [row[0] for row in adoptions],
         "insert_build_start": min(new_builds.values()) if new_builds else None,
         "log_created": _log_created_times(node),
     }
@@ -136,26 +123,18 @@ def test_mount_rows_emitted_before_system_logs_are_kept(start_cluster):
 
     # The disk mounts before the system logs exist, on the first boot and again after a graceful restart, whose
     # clean release lets the claim take the slot at once. Both boots are observed before any assertion.
-    # A `mint` row carries no epoch; the pool is fresh, so its only minting claim is the first boot's.
-    first = _observe_boot(node, "outcome = 'mint' AND reason = 'fresh mount slot minted'")
+    first = _observe_boot(node, "SlotAbsent")
     node.restart_clickhouse()
-    # The second boot's claim takes over the first boot's slot, so it names that epoch as the holder.
-    second = _observe_boot(
-        node,
-        "outcome = 'reclaim' AND position(reason, 'clean farewell') > 0 "
-        f"AND detail['holder_epoch'] = '{first['epoch']}'",
-    )
+    second = _observe_boot(node, "HolderShutDown")
     observations = {"first": first, "second": second}
 
     assert len(first["claims"]) == 1, observations
     assert len(second["claims"]) == 1, observations
     assert second["epoch"] > first["epoch"], observations
-    # The claim of each boot is followed by the adoption that names that boot's epoch, before `system.cas_log` exists.
-    assert len(first["adoptions"]) == 1, observations
-    assert len(second["adoptions"]) == 1, observations
+    # Each claim precedes the creation of `system.cas_log` in its boot, so it went through the early queue.
     assert len(second["log_created"]) == 2, observations
-    assert first["claims"][0] <= first["adoptions"][0] < second["log_created"][0], observations
-    assert second["claims"][0] <= second["adoptions"][0] < second["log_created"][1], observations
+    assert first["claims"][0] < second["log_created"][0], observations
+    assert second["claims"][0] < second["log_created"][1], observations
     assert first["insert_build_start"] is not None and first["claims"][0] < first["insert_build_start"], observations
     assert second["insert_build_start"] is not None and second["claims"][0] < second["insert_build_start"], observations
 
