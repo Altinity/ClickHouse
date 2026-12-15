@@ -93,7 +93,7 @@ guarantee: rows kept by a log that never starts, and rows lost to a full queue o
 | `RefRepoint` | A committed part was pointed at a new manifest. |
 | `RefMove` | A committed part was renamed. |
 | `RefDrop` | A committed part was removed. |
-| `BuildAbort` | A part write ended without publishing. |
+| `BuildAbort` | A part write ended without a confirmed publish. After a lost promote reply the part may have been published anyway; read the ref to tell. |
 | `PrecommitRemove` | The record of an unfinished part was removed. |
 | `ManifestRead` | A read could not use a manifest. |
 | `ManifestActivate` | GC accepted, in this attempt, a record that makes a part use the manifest. |
@@ -264,7 +264,7 @@ One sentence for each (`event_type`, `status`, `reason`) the server writes.
 | `BlobWrite` | `Ok` |  | A part write uploaded a blob body that was absent. |
 | `BlobWrite` | `Ok` | `VersionUnrecognized` | A part write uploaded a fresh blob body because the present one has a version that cannot be reused. |
 | `BuildAbort` | `Ok` | `NamespaceRemoved` | A part write stopped because its table was removed. |
-| `BuildAbort` | `Ok` |  | A part write ended without publishing. |
+| `BuildAbort` | `Ok` |  | A part write ended without a confirmed publish. After a lost promote reply the part may have been published anyway; read the ref to tell. |
 | `BuildStart` | `Ok` |  | A part write began. |
 | `ForeignInterferenceDetect` | `Conflict` |  | The server found an object that only another writer in its slot could have made; it fences itself and remounts. |
 | `GCStateRebuild` | `Conflict` | `GcLeaseHeld` | The GC state was not rebuilt because another GC leader holds the lease. |
