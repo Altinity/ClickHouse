@@ -38,7 +38,7 @@ Zero counts and false flags are valid measured values. NULL means no value is av
 - `leader_last_progress_time` ([Nullable(DateTime)](/sql-reference/data-types/nullable)) — When this server last saw the lease owner renew its lease, or advance the heartbeat under its own id. `NULL` until this server read the same owner twice, and again after the owner changed.
 - `gc_round_attempt_id` ([String](/sql-reference/data-types/string)) — Id of the round attempt in flight, as in `system.cas_gc_log`. Empty unless `state` is `Running`.
 - `gc_round_number` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — The round number the attempt works toward. `NULL` until its `AcquireLease` phase ends, and unless `Running`.
-- `trigger` ([Nullable(LowCardinality(String))](/sql-reference/data-types/nullable)) — `Scheduled` or `Manual` for the attempt in flight. `NULL` unless `state` is `Running`.
+- `trigger` ([LowCardinality(Nullable(String))](/sql-reference/data-types/lowcardinality)) — `Scheduled` or `Manual` for the attempt in flight. `NULL` unless `state` is `Running`.
 - `query_id` ([String](/sql-reference/data-types/string)) — Query that runs a manual round.
 - `round_start_time` ([Nullable(DateTime64(6))](/sql-reference/data-types/nullable)) — Start of the attempt in flight.
 - `round_elapsed_microseconds` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Time since the attempt started, at the time of the query.

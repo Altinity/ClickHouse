@@ -1690,5 +1690,5 @@ TEST(CASGCLiveState, ColumnOrderAndTypes)
     EXPECT_EQ(description.get("phases_in_round").type->getName(), "UInt8");
     EXPECT_EQ(description.get("last_round_status").type->getName(),
         "Nullable(Enum8('Ok' = 0, 'NotLeader' = 1, 'TooFewChanges' = 2, 'Failed' = 3, 'Cancelled' = 4))");
-    EXPECT_EQ(description.get("trigger").type->getName(), "Nullable(LowCardinality(String))");
+    EXPECT_EQ(description.get("trigger").type->getName(), "LowCardinality(Nullable(String))");
 }
