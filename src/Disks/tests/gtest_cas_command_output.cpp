@@ -84,7 +84,7 @@ TEST(CASCommandOutput, GcRunColumnsAreGolden)
         "disk_name String",
         "gc_round_attempt_id String",
         "gc_round_number Nullable(UInt64)",
-        "status LowCardinality(String)",
+        "status Enum8('Ok' = 0, 'NotLeader' = 1, 'TooFewChanges' = 2, 'Failed' = 3, 'Cancelled' = 4)",
         "duration_microseconds UInt64",
         "blobs_condemned UInt64",
         "blobs_scheduled_for_deletion UInt64",
@@ -110,15 +110,15 @@ TEST(CASCommandOutput, GcRunStatusValuesAreTheValuesOfTheGcLog)
     RoundReport deferred = ledRound();
     deferred.deferred = true;
     for (const RoundReport & report : {ledRound(), not_leader, deferred})
-        EXPECT_EQ(rowOf<RoundReport>(roundReportFields(), report).at("status").safeGet<String>(),
-            ContentAddressedGarbageCollectionLogElement::statusName(roundVerdict(report)));
+        EXPECT_EQ(rowOf<RoundReport>(roundReportFields(), report).at("status"),
+            Field(static_cast<Int64>(roundVerdict(report))));
 }
 
 TEST(CASCommandOutput, GcRunLeaderRowCarriesTheMeasuredGauges)
 {
     const auto row = rowOf<RoundReport>(roundReportFields(), ledRound());
     EXPECT_EQ(row.at("disk_name").safeGet<String>(), "disk_a");
-    EXPECT_EQ(row.at("status").safeGet<String>(), "Ok");
+    EXPECT_EQ(row.at("status"), Field(static_cast<Int64>(GcRoundLogRecord::Status::Ok)));
     EXPECT_EQ(row.at("gc_round_attempt_id").safeGet<String>(), "attempt-1");
     EXPECT_EQ(row.at("gc_round_number").safeGet<UInt64>(), 7u);
     EXPECT_EQ(row.at("duration_microseconds").safeGet<UInt64>(), 1234u);
@@ -156,7 +156,7 @@ TEST(CASCommandOutput, GcRunNotLeaderRowHasNullRoundNumberAndGauges)
     report.blobs_pending_delete = 99;
     report.pending_condemned = 99;
     const auto row = rowOf<RoundReport>(roundReportFields(), report);
-    EXPECT_EQ(row.at("status").safeGet<String>(), "NotLeader");
+    EXPECT_EQ(row.at("status"), Field(static_cast<Int64>(GcRoundLogRecord::Status::NotLeader)));
     EXPECT_TRUE(row.at("gc_round_number").isNull());
     EXPECT_EQ(row.at("gc_round_attempt_id").safeGet<String>(), "attempt-2");
     EXPECT_TRUE(row.at("blobs_pending_delete").isNull());
@@ -170,7 +170,7 @@ TEST(CASCommandOutput, GcRunDeferredRowKeepsTheRoundNumberAndNullGauges)
     report.deferred = true;
     report.round = 5;
     const auto row = rowOf<RoundReport>(roundReportFields(), report);
-    EXPECT_EQ(row.at("status").safeGet<String>(), "TooFewChanges");
+    EXPECT_EQ(row.at("status"), Field(static_cast<Int64>(GcRoundLogRecord::Status::TooFewChanges)));
     EXPECT_EQ(row.at("gc_round_number").safeGet<UInt64>(), 5u);
     EXPECT_TRUE(row.at("blobs_pending_delete").isNull());
     EXPECT_TRUE(row.at("blobs_in_pipeline").isNull());
@@ -343,14 +343,14 @@ namespace
 
 const std::vector<String> kFsckSqlColumns{
     "disk_name String",
-    "status Enum8('Ok' = 1, 'Failed' = 5)",
+    "status Enum8('Ok' = 1, 'Skipped' = 2, 'Conflict' = 3, 'Deferred' = 4, 'Failed' = 5)",
     "first_failure_reason LowCardinality(String)",
     "is_partial UInt8",
     "blobs_missing Nullable(UInt64)",
     "manifests_missing_or_mismatched Nullable(UInt64)",
     "namespaces_chain_broken Nullable(UInt64)",
     "gc_runs_corrupted Nullable(UInt64)",
-    "keys_unparsable UInt64",
+    "keys_unparsable Nullable(UInt64)",
     "intents_malformed Nullable(UInt64)",
     "checks_failed UInt64",
     "blobs_pending_without_intent Nullable(UInt64)",
@@ -394,7 +394,7 @@ const std::vector<String> kFsckSummaryKeys{
 String statusOf(const std::map<String, Field> & row)
 {
     const Int64 number = row.at("status").safeGet<Int64>();
-    for (const ReportEnumLabel & label : reportEnumLabels<FsckStatus>())
+    for (const ReportEnumLabel & label : reportEnumLabels<CasEventStatus>())
         if (label.number == number)
             return String(label.label);
     return "?";
@@ -415,7 +415,7 @@ FsckReport coveredReport()
 {
     FsckReport report;
     report.coverage = FsckCoverage{.namespaces_listed = true, .refs_walked = true, .reachable_checked = true, .blobs_listed = true,
-        .gc_snapshot_read = true, .unreferenced_classified = true, .intents_listed = true, .manifests_listed = true,
+        .gc_snapshot_read = true, .gc_snapshot_rows_read = true, .unreferenced_classified = true, .intents_listed = true, .manifests_listed = true,
         .legacy_markers_fixed = true};
     report.stale_edge_measured = true;
     report.intents_verified = true;
@@ -561,7 +561,7 @@ TEST(CASFsckOutput, AReportOfNoPhaseMeasuresNothing)
                               "gc_runs_corrupted", "namespaces_chain_broken", "intents_listed", "legacy_markers",
                               "namespaces_unchecked", "ref_records_walked", "blobs_listed_stored_bytes", "blob_references"})
         EXPECT_TRUE(row.at(name).isNull()) << name;
-    EXPECT_EQ(row.at("keys_unparsable").safeGet<UInt64>(), 0u) << "counted wherever a key is seen";
+    EXPECT_TRUE(row.at("keys_unparsable").isNull()) << "no listing ran";
     EXPECT_EQ(row.at("checks_failed").safeGet<UInt64>(), 0u) << "counted wherever a read fails";
 }
 
@@ -589,7 +589,7 @@ TEST(CASFsckOutput, SummaryLineAndSqlRowUseOneNamePerFactInOneOrder)
 TEST(CASFsckOutput, SummaryLineOfAnUnmeasuredCleanReportIsGolden)
 {
     EXPECT_EQ(formatFsckSummary(FsckReport{}),
-        "status=Ok first_failure_reason= is_partial=0 keys_unparsable=0 checks_failed=0 is_intents_verified=0 "
+        "status=Ok first_failure_reason= is_partial=0 checks_failed=0 is_intents_verified=0 "
         "namespaces_creating_stalled=0 namespaces_creating_unproven=0");
 }
 
@@ -653,7 +653,7 @@ TEST(CASDryRunOutput, FieldListsAreGolden)
     EXPECT_EQ(columnList<Gc::PreviewShardLine>(Gc::previewShardFields()),
         (std::vector<String>{"disk_name String", "gc_shard UInt64", "blobs_previewed Nullable(UInt64)",
             "status Enum8('Ok' = 1, 'Skipped' = 2, 'Conflict' = 3, 'Deferred' = 4, 'Failed' = 5)",
-            "reason_code Enum8('None' = 0, 'GCRunCorrupted' = 1)", "detail String"}));
+            "reason_code LowCardinality(String)", "detail String"}));
     EXPECT_EQ(columnList<Gc::PreviewEntry>(Gc::previewRowFields()),
         (std::vector<String>{"disk_name String", "blob_state Enum8('Unreachable' = 1, 'Standing' = 2, 'Pending' = 3, 'Candidate' = 4)",
             "object_key String", "stored_bytes UInt64"}));
@@ -683,7 +683,7 @@ TEST(CASMigrateOutput, FieldsAreGoldenAndLineCarriesIsMigratedAndIsCompleted)
 {
     const std::vector<String> expected{"disk_name String",
         "status Enum8('Ok' = 1, 'Skipped' = 2, 'Conflict' = 3, 'Deferred' = 4, 'Failed' = 5)",
-        "reason_code Enum8('None' = 0, 'DryRun' = 1, 'MarkersKept' = 2)",
+        "reason_code LowCardinality(String)",
         "min_reader_generation UInt64", "probes_run UInt64", "slots_read UInt64", "blobs_condemned_read UInt64",
         "legacy_markers_read UInt64", "blobs_listed UInt64", "intents_confirmed UInt64",
         "control_objects_written UInt64", "slots_reread UInt64", "is_min_reader_generation_raised UInt8",

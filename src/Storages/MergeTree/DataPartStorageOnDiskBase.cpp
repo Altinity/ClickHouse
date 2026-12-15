@@ -1571,7 +1571,7 @@ std::shared_ptr<const PackedFilesReader> DataPartStorageOnDiskBase::getSkipIndic
         /// path -- after a rename the archive lives at the new path and must not be lost. A part that
         /// genuinely has no archive is cached as a miss via the existsFile-false branch above, so this
         /// does not loop.
-        Expect404ResponseScope scope;
+        Expect404ResponseScope scope(Expect404ResponseScope::ErrorCounters::Skip);
         try
         {
             auto buf = disk->readFile(packed_path, ReadSettings{}.adjustBufferSize(4096));
@@ -1583,7 +1583,7 @@ std::shared_ptr<const PackedFilesReader> DataPartStorageOnDiskBase::getSkipIndic
         {
             if (disk->existsFile(packed_path))
             {
-                /// A 404 under the scope is not recorded; rethrown as a failure, it must be (see `Expect404ResponseScope`).
+                /// A 404 under a `Skip` scope is not recorded; rethrown as a failure, it must be.
                 e.recordToSystemErrors();
                 throw;
             }

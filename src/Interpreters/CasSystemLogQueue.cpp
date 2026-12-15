@@ -76,12 +76,12 @@ template <typename Element>
 void CasSystemLogQueue<Element>::installQueue(const SystemLogQueueSettings & settings)
 {
     std::lock_guard lock(mutex);
-    if (queue_holder)
+    if (early_queue || installs_closed)
         return;
     /// Both copies are made before either member changes, so a throw leaves no half-installed queue.
     auto staged_settings = settings;
     auto staged_queue = std::make_shared<Queue>(settings);
-    queue_holder = std::move(staged_queue);
+    early_queue = std::move(staged_queue);
     queue_settings = std::move(staged_settings);
     has_queue.store(true, std::memory_order_release);
 }
@@ -152,13 +152,23 @@ void CasSystemLogQueue<Element>::initEarlyOnce(const Context & context) noexcept
 template <typename Element>
 std::shared_ptr<typename CasSystemLogQueue<Element>::Queue> CasSystemLogQueue<Element>::queueForLog(const SystemLogQueueSettings & settings)
 {
-    if (!has_queue.load(std::memory_order_acquire))
-        installQueue(settings);
-
     std::vector<std::string_view> differing;
     std::shared_ptr<Queue> result;
     {
         std::lock_guard lock(mutex);
+        result = early_queue ? early_queue : taken_queue.lock();
+        if (!result)
+        {
+            /// The settings are copied before either member changes, so a throw leaves the holder as it was.
+            auto staged_settings = has_queue.load(std::memory_order_relaxed) ? queue_settings : settings;
+            result = std::make_shared<Queue>(staged_settings);
+            queue_settings = std::move(staged_settings);
+            has_queue.store(true, std::memory_order_release);
+        }
+        taken_queue = result;
+        early_queue.reset();
+        installs_closed = true;
+
         if (queue_settings.database != settings.database)
             differing.push_back("database");
         if (queue_settings.table != settings.table)
@@ -175,7 +185,6 @@ std::shared_ptr<typename CasSystemLogQueue<Element>::Queue> CasSystemLogQueue<El
             differing.push_back("flush_on_crash");
         if (queue_settings.turn_off_logger != settings.turn_off_logger)
             differing.push_back("turn_off_logger");
-        result = queue_holder;
     }
     if (!differing.empty())
         LOG_WARNING(
@@ -293,7 +302,22 @@ template <typename Element>
 std::shared_ptr<typename CasSystemLogQueue<Element>::Queue> CasSystemLogQueue<Element>::queue() const
 {
     std::lock_guard lock(mutex);
-    return queue_holder;
+    if (early_queue)
+        return early_queue;
+    return taken_queue.lock();
+}
+
+template <typename Element>
+void CasSystemLogQueue<Element>::releaseUntakenQueue() noexcept
+{
+    /// Destroyed after `mutex` is unlocked; a producer still in `add` frees it instead.
+    std::shared_ptr<Queue> released;
+    std::lock_guard lock(mutex);
+    installs_closed = true;
+    released = std::move(early_queue);
+    /// `gate` and `admit` refuse in `Early` without a queue, so producers stop building rows.
+    if (released)
+        has_queue.store(false, std::memory_order_release);
 }
 
 template class CasSystemLogQueue<ContentAddressedLogElement>;

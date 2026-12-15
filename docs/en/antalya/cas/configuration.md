@@ -567,7 +567,7 @@ These settings are process-wide rather than scoped to one disk block.
 | Setting | Default | Description |
 |---|---|---|
 | `cas_blob_upload_pool_size` | `64` | Size of the dedicated server-wide thread pool used to upload blobs in parallel when committing a `CAS` part. Zero is rejected: the pool must have at least one thread |
-| `cas_log_max_manifest_entries` | `10000` | Most files of one manifest a `system.cas_log` row lists in `files`. A longer list is cut and the row gets `is_files_truncated = 1`; `files_count` keeps the full count. Read when a content-addressed disk starts |
+| `cas_log_max_manifest_entries` | `10000` | Most files of one manifest a [`system.cas_log`](/operations/system-tables/cas_log) row lists in `files`. A longer list is cut and the row gets `is_files_truncated = 1`; `files_count` keeps the full count. Read when a content-addressed disk starts |
 
 ## Write bandwidth limits {#write-bandwidth-limits}
 

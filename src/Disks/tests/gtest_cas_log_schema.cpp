@@ -86,7 +86,7 @@ TEST(CASLogSchema, EveryTripleIsListedOnce)
         EXPECT_TRUE(seen.emplace(type, status, reason).second) << "duplicate triple " << magic_enum::enum_name(type);
 }
 
-TEST(CASLogSchema, EveryEventTypeIsProduced)
+TEST(CASLogSchema, EveryEventTypeIsListed)
 {
     std::set<T> types;
     for (const auto & [type, status, reason] : casLogTriples())
@@ -94,7 +94,7 @@ TEST(CASLogSchema, EveryEventTypeIsProduced)
     EXPECT_EQ(types.size(), magic_enum::enum_count<CasLogEventType>());
 }
 
-TEST(CASLogSchema, EveryReasonIsProduced)
+TEST(CASLogSchema, EveryReasonIsListed)
 {
     std::set<R> reasons;
     for (const auto & [type, status, reason] : casLogTriples())

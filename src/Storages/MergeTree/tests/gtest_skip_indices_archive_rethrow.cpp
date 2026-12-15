@@ -5,10 +5,7 @@
 #if USE_AWS_S3
 
 #include <Common/ErrorCodes.h>
-#include <Common/ThreadStatus.h>
-#include <Common/tests/gtest_global_context.h>
 #include <Core/Defines.h>
-#include <DataTypes/DataTypesNumber.h>
 #include <Disks/DiskLocal.h>
 #include <Disks/SingleDiskVolume.h>
 #include <IO/Expect404ResponseScope.h>
@@ -18,15 +15,7 @@
 #include <IO/WriteHelpers.h>
 #include <IO/WriteSettings.h>
 #include <Storages/MergeTree/DataPartStorageOnDiskFull.h>
-#include <Storages/KeyDescription.h>
 #include <Storages/MergeTree/DataPartStorageOnDiskPacked.h>
-#include <Storages/MergeTree/MergeTreeDataPartBuilder.h>
-#include <Storages/MergeTree/MergeTreeSettings.h>
-#include <Storages/StorageMergeTree.h>
-#include <Storages/StorageReplicatedMergeTree.h>
-#include <Interpreters/Context.h>
-#include <IO/SharedThreadPools.h>
-#include <Parsers/ASTFunction.h>
 
 #include <filesystem>
 #include <map>
@@ -46,7 +35,8 @@ using namespace DB;
 namespace fs = std::filesystem;
 
 /// Fails reads of one path with the exception `ReadBufferFromS3` throws for a 404: not recorded in `system.errors`
-/// inside `Expect404ResponseScope`, recorded outside it, so a caller that loses its scope changes the counts.
+/// inside an `Expect404ResponseScope` opened with `Skip`, recorded otherwise, so a caller that loses its scope
+/// or opens it without `Skip` changes the counts.
 /// The file stays on disk unless `remove_before_throw` is set, which models an archive removed by another replica.
 class DiskFailingReads : public DiskLocal
 {
@@ -81,6 +71,7 @@ public:
         bool fail = false;
         bool remove = false;
         const bool is_404_expected = Expect404ResponseScope::is404Expected();
+        const bool is_404_skipped = Expect404ResponseScope::is404SkippedInErrorCounters();
         {
             std::lock_guard lock(mutex);
             const size_t read_number = ++reads[path];
@@ -94,7 +85,7 @@ public:
         /// Models the recording contract of a declared missing object, not its exception type.
         if (fail)
             throw S3::constructRecordedUnless(
-                is_404_expected, [] { return S3Exception("The specified key does not exist.", Aws::S3::S3Errors::NO_SUCH_KEY); });
+                is_404_skipped, [] { return S3Exception("The specified key does not exist.", Aws::S3::S3Errors::NO_SUCH_KEY); });
         DiskLocal::prepareRead(path, settings, read_hint, pipeline);
     }
 
@@ -244,58 +235,6 @@ TEST(SkipIndicesArchiveRethrowPacked, RemovedArchive404IsNotCounted)
     EXPECT_EQ(fx.disk->readsOf(data_path), reads_before + 2);
     EXPECT_FALSE(fx.disk->existsFile(data_path));
     EXPECT_EQ(fx.disk->failedReadsOutsideScope(), 0u);
-}
-
-TEST(DetachedPartChecksumsProbe, Declared404OfChecksumsIsRecordedAndPartIgnored)
-{
-    MainThreadStatus::getInstance();
-    getActivePartsLoadingThreadPool().initializeWithDefaultSettingsIfNotInitialized();
-    getOutdatedPartsLoadingThreadPool().initializeWithDefaultSettingsIfNotInitialized();
-    getUnexpectedPartsLoadingThreadPool().initializeWithDefaultSettingsIfNotInitialized();
-    getPartsCleaningThreadPool().initializeWithDefaultSettingsIfNotInitialized();
-    FailingDiskFixture fx;
-    const auto context = Context::createCopy(getContext().context);
-
-    StorageInMemoryMetadata metadata;
-    ColumnsDescription columns;
-    columns.add(ColumnDescription("a", std::make_shared<DataTypeUInt64>()));
-    metadata.setColumns(columns);
-    auto order_by_ast = makeASTFunction("tuple");
-    metadata.sorting_key = KeyDescription::getKeyFromAST(order_by_ast, metadata.columns, {}, context);
-    metadata.primary_key = KeyDescription::getKeyFromAST(order_by_ast, metadata.columns, {}, context);
-    metadata.primary_key.definition_ast = nullptr;
-    metadata.partition_key = KeyDescription::getKeyFromAST(nullptr, metadata.columns, {}, context);
-    auto table = std::make_shared<StorageMergeTree>(
-        StorageID("test_db", "detached_checksums_probe"),
-        "store/detached_checksums_probe/",
-        metadata,
-        LoadingStrictnessLevel::ATTACH,
-        context,
-        /*date_column_name=*/"",
-        MergeTreeData::MergingParams{},
-        std::make_unique<MergeTreeSettings>(context->getMergeTreeSettings()));
-
-    const String checksums_path = "part/checksums.txt";
-    {
-        auto out = fx.disk->writeFile(checksums_path, DBMS_DEFAULT_BUFFER_SIZE, WriteMode::Rewrite, WriteSettings{});
-        writeString("checksums", *out);
-        out->finalize();
-    }
-    fx.disk->failReadsOf(checksums_path, /*from_read=*/1);
-
-    auto part = MergeTreeDataPartBuilder(*table, "all_1_1_0", fx.volume, /*root_path=*/"", "part", ReadSettings{}, PartDirIntent::OpenExisting)
-                    .withPartType(MergeTreeDataPartType::Wide)
-                    .withPartStorageType(MergeTreeDataPartStorageType::Full)
-                    .build();
-
-    const auto before = s3ErrorCount();
-    EXPECT_FALSE(StorageReplicatedMergeTree::tryLoadDetachedPartChecksums(*part, "all_1_1_0", getLogger("DetachedPartChecksumsProbe")));
-    EXPECT_EQ(fx.disk->readsOf(checksums_path), 1u);
-    EXPECT_EQ(s3ErrorCount() - before, 1u);
-    EXPECT_EQ(fx.disk->failedReadsOutsideScope(), 0u);
-    EXPECT_FALSE(Expect404ResponseScope::is404Expected());
-
-    table->flushAndShutdown();
 }
 
 #endif

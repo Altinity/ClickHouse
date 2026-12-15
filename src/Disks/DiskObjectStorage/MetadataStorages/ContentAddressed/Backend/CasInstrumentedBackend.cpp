@@ -39,6 +39,19 @@ CasRequestOutcome outcomeOf(Backend::RawRemoval removal)
     UNREACHABLE();
 }
 
+/// One request of keys of several kinds has no single object.
+template <typename Items, typename KeyOf>
+CasObject objectOfBatch(const Items & items, const String & pool_prefix, KeyOf && key_of)
+{
+    if (items.empty())
+        return CasObject::Other;
+    const CasObject object = classifyCasObject(key_of(items.front()), pool_prefix);
+    for (const auto & item : items)
+        if (classifyCasObject(key_of(item), pool_prefix) != object)
+            return CasObject::Other;
+    return object;
+}
+
 }
 
 InstrumentedBackend::InstrumentedBackend(BackendPtr inner_, String pool_prefix_)
@@ -108,11 +121,7 @@ void InstrumentedBackend::publish(const BlobPublishRequest & request, TransportA
 
 void InstrumentedBackend::removeManyWriteOnce(const std::vector<WriteOnceKey> & keys, TransportAccess & access)
 {
-    /// One request of keys of several kinds has no single object.
-    CasObject object = keys.empty() ? CasObject::Other : classifyCasObject(keys.front().str(), pool_prefix);
-    for (const WriteOnceKey & key : keys)
-        if (classifyCasObject(key.str(), pool_prefix) != object)
-            object = CasObject::Other;
+    const CasObject object = objectOfBatch(keys, pool_prefix, [](const WriteOnceKey & key) -> const String & { return key.str(); });
     countingErrors(object, CasRequest::DeleteBatch, [&] { inner->removeManyWriteOnce(keys, access); });
     countCasRequest(object, CasRequest::DeleteBatch, CasRequestOutcome::Ok);
 }
@@ -120,7 +129,27 @@ void InstrumentedBackend::removeManyWriteOnce(const std::vector<WriteOnceKey> & 
 std::vector<Backend::RawBatchRemoveResult> InstrumentedBackend::removeManyIfTokensMatch(
     const std::vector<RawConditionalRemove> & removals, TransportAccess & access)
 {
-    return inner->removeManyIfTokensMatch(removals, access);
+    const CasObject object
+        = objectOfBatch(removals, pool_prefix, [](const RawConditionalRemove & removal) -> const String & { return removal.key; });
+    std::vector<RawBatchRemoveResult> results;
+    try
+    {
+        results = inner->removeManyIfTokensMatch(removals, access);
+    }
+    catch (const BatchDeleteMarker &)
+    {
+        /// The store answered the request; a delete marker is `Ok`, as for one key.
+        countCasRequest(object, CasRequest::DeleteBatch, CasRequestOutcome::Ok);
+        throw;
+    }
+    catch (...)
+    {
+        countCasRequest(object, CasRequest::DeleteBatch, CasRequestOutcome::Error);
+        throw;
+    }
+    /// One request, whatever each key answered.
+    countCasRequest(object, CasRequest::DeleteBatch, CasRequestOutcome::Ok);
+    return results;
 }
 
 }

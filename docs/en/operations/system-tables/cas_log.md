@@ -34,11 +34,11 @@ guarantee: rows kept by a log that never starts, and rows lost to a full queue o
 
 - `hostname` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — Host name of the server that made the row.
 - `event_date` ([Date](/sql-reference/data-types/date)) — Event date.
-- `event_time` ([DateTime](/sql-reference/data-types/datetime)) — Event time.
-- `event_time_microseconds` ([DateTime64(6)](/sql-reference/data-types/datetime64)) — Event time with microseconds precision.
-- `query_id` ([String](/sql-reference/data-types/string)) — Query of the thread that emitted the row, for correlation with [`system.query_log`](/operations/system-tables/query_log); empty on a background thread such as GC or the lease renewer. A row of work done on another thread can carry a different or no query id; use `build_id` and `gc_round_attempt_id`.
-- `thread_id` ([UInt64](/sql-reference/data-types/int-uint)) — OS thread that made the row.
-- `thread_name` ([String](/sql-reference/data-types/string)) — Name of the thread that made the row.
+- `event_time` ([DateTime](/sql-reference/data-types/datetime)) — Time the row was delivered; see `thread_id`.
+- `event_time_microseconds` ([DateTime64(6)](/sql-reference/data-types/datetime64)) — Delivery time with microseconds precision.
+- `query_id` ([String](/sql-reference/data-types/string)) — Query of the thread that emitted the row, for correlation with [`system.query_log`](/operations/system-tables/query_log); empty on a background thread such as GC or the lease renewer. A row of work done on another thread, and a row another thread delivered, can carry a different or no query id; use `build_id` and `gc_round_attempt_id`.
+- `thread_id` ([UInt64](/sql-reference/data-types/int-uint)) — OS thread that delivered the row. When several threads emit at once, one of them delivers the rows of the others.
+- `thread_name` ([String](/sql-reference/data-types/string)) — Name of the thread that delivered the row; see `thread_id`.
 - `event_type` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — What happened; see [event types](#event-types).
 - `status` ([Enum8](/sql-reference/data-types/enum)) — `Ok`, `Skipped`, `Conflict`, `Deferred` or `Failed`; see [statuses](#statuses).
 - `reason` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — The condition that gave the event its status; empty when there is none beyond the event itself. See [reasons](#reasons).
@@ -93,7 +93,7 @@ guarantee: rows kept by a log that never starts, and rows lost to a full queue o
 | `RefRepoint` | A committed part was pointed at a new manifest. |
 | `RefMove` | A committed part was renamed. |
 | `RefDrop` | A committed part was removed. |
-| `BuildAbort` | A part write ended without publishing. |
+| `BuildAbort` | A part write ended without a confirmed publish. After a lost promote reply the part may have been published anyway; read the ref to tell. |
 | `PrecommitRemove` | The record of an unfinished part was removed. |
 | `ManifestRead` | A read could not use a manifest. |
 | `ManifestActivate` | GC accepted, in this attempt, a record that makes a part use the manifest. |
@@ -264,13 +264,13 @@ One sentence for each (`event_type`, `status`, `reason`) the server writes.
 | `BlobWrite` | `Ok` |  | A part write uploaded a blob body that was absent. |
 | `BlobWrite` | `Ok` | `VersionUnrecognized` | A part write uploaded a fresh blob body because the present one has a version that cannot be reused. |
 | `BuildAbort` | `Ok` | `NamespaceRemoved` | A part write stopped because its table was removed. |
-| `BuildAbort` | `Ok` |  | A part write ended without publishing. |
+| `BuildAbort` | `Ok` |  | A part write ended without a confirmed publish. After a lost promote reply the part may have been published anyway; read the ref to tell. |
 | `BuildStart` | `Ok` |  | A part write began. |
 | `ForeignInterferenceDetect` | `Conflict` |  | The server found an object that only another writer in its slot could have made; it fences itself and remounts. |
 | `GCStateRebuild` | `Conflict` | `GcLeaseHeld` | The GC state was not rebuilt because another GC leader holds the lease. |
 | `GCStateRebuild` | `Conflict` |  | The GC state was not rebuilt because another writer changed it during the rebuild. |
 | `GCStateRebuild` | `Failed` | `GcStateInvalid` | The GC state rebuild stopped with an error; the GC state it found cannot be decoded. |
-| `GCStateRebuild` | `Failed` |  | The GC state rebuild stopped with an error or a refusal; nothing was installed. |
+| `GCStateRebuild` | `Failed` |  | The GC state rebuild stopped with an error or a refusal; no installed state was confirmed. After an `unresolved` error, read [`system.cas_gc`](/operations/system-tables/cas_gc) to see what is installed. |
 | `GCStateRebuild` | `Ok` |  | The GC state was rebuilt from the refs. |
 | `GCStateRebuild` | `Skipped` | `GcStateHealthy` | The GC state was not rebuilt because it is healthy and `FORCE` was not given. |
 | `ManifestActivate` | `Ok` |  | GC accepted, in this attempt, a record that makes a part use the manifest. |

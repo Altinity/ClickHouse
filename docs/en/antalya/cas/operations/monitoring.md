@@ -46,7 +46,7 @@ The five checks, each with its SQL query and its Prometheus name, are on [health
 
 `system.cas_disks` and `system.cas_gc` are live views of this server and answer during a store outage.
 `system.cas_pool_members` is a live view of the store: it has no persisted backing log, and a failed listing
-fails the query. The log tables are ordinary `system.*_log` tables and follow the usual flush/retention settings.
+fails the query unless a filter on `disk_name` alone leaves that pool out. The log tables are ordinary `system.*_log` tables and follow the usual flush/retention settings.
 `system.cas_log` and `system.cas_gc_log` exist only when the server config has a `<cas_log>` or `<cas_gc_log>` section; the shipped `config.xml` has both, and a snippet is on [health in five minutes](/antalya/cas/operations/health#enable-logs).
 Rows are best effort: a full queue drops them with a warning, and a row appears only after the flush interval
 (7.5 s in the stock config). A missing row does not prove that nothing happened.
@@ -354,7 +354,7 @@ the previous numbers and raises `CASFsckRunsFailed`; a scan stopped by `KILL QUE
 | Metric | Field of the result |
 |---|---|
 | `CASFsckAgeSeconds` | Seconds since the scan finished |
-| `CASFsckStatus` | `status` as its `Enum8` number: `Ok` = 1, `Failed` = 5 |
+| `CASFsckStatus` | `status` as its `Enum8` number: `Ok` = 1 or `Failed` = 5. `Skipped`, `Conflict` and `Deferred` do not occur. |
 | `CASFsckIsPartial` | `is_partial` |
 | `CASFsckBlobsMissing` | `blobs_missing` |
 | `CASFsckManifestsMissingOrMismatched` | `manifests_missing_or_mismatched` |

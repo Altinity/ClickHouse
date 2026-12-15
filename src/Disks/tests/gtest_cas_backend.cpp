@@ -1282,7 +1282,7 @@ private:
     void finalizeImpl() override
     {
         next();
-        seen.push_back(DB::Expect404ResponseScope::is404Expected());
+        seen.push_back(DB::Expect404ResponseScope::is404Expected() && DB::Expect404ResponseScope::is404SkippedInErrorCounters());
     }
 
     std::vector<bool> & seen;
@@ -1308,7 +1308,7 @@ public:
 /// `finalizeConditionalWrite` maps that to a lost precondition. The HTTP client logs an undeclared 404
 /// at Error; a stateless test whose stderr is checked then fails on the log line alone (seen when GC
 /// deleted a blob's `.meta` marker between a writer's read and its `If-Match` write). So the request is
-/// sent under `Expect404ResponseScope`. An `If-None-Match` write names no existing object: a 404 there
+/// sent under an `Expect404ResponseScope` that skips the error counters. An `If-None-Match` write names no existing object: a 404 there
 /// is not an ordinary answer and stays loud.
 TEST(CASObjectStorageBackend, IfMatchWriteDeclaresAnAbsentKeyExpected)
 {

@@ -9,7 +9,7 @@ namespace DB::Cas
 
 /// One row of `system.cas_gc_log`, as the GC scheduler emits it. Plain data with no Interpreters dependency:
 /// the metadata storage adds the time and thread fields and forwards it to the `SystemLog`. `EventType` and
-/// `Trigger` numbers are the stored `Enum8` values and never change; `Status` is stored by name.
+/// `Trigger` are stored by name; the numbers of `Status` are the stored `Enum8` values and never change.
 struct GcRoundLogRecord
 {
     enum class EventType : int8_t

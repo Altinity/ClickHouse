@@ -474,11 +474,15 @@ TEST(CASGCRebuild, DamagedGenerationZeroStatePerformsNoCatalogDrainMutation)
         .committed_through = std::nullopt,
         .checkpoint_snapshot_id = std::nullopt,
         .last_epoch_seal = std::nullopt}, 1));
-    const uint64_t catalog_cas_before = backend->putOverwriteCount(layout.refCatalogKey());
     Gc gc(store, kGc);
+    backend->resetCounts();
     const RebuildReport report = gc.rebuildBaseline(/*force*/ false);
     ASSERT_TRUE(report.performed) << report.refusal;
-    EXPECT_EQ(backend->putOverwriteCount(layout.refCatalogKey()), catalog_cas_before);
+    EXPECT_EQ(backend->putOverwriteCount(layout.refCatalogKey()), 0u);
+    /// The same bounds as a healthy rebuild: one enumeration of the namespace streams, and the catalog read for the
+    /// drain and the post-LIST cut only.
+    EXPECT_EQ(backend->listCount(layout.namespaceStreamRootPrefix()), 1u);
+    EXPECT_EQ(backend->getCount(layout.refCatalogKey()), 2u);
     const CasRefCatalog::Snapshot catalog = CasRefCatalog::read(op, layout);
     ASSERT_EQ(catalog.catalog.entries.size(), 1u);
     EXPECT_EQ(catalog.catalog.entries[0].state, NsState::Removing);

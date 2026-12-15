@@ -89,17 +89,17 @@ ${CLIENT} --query_id "${Q_CONDEMNED}" -q "INSERT INTO t2 ${INSERT_SELECT}"
 # 4. Drop again and run rounds until the bodies are deleted: the round that moves the intents to the new bodies,
 #    then the round that deletes.
 ${CLIENT} -q "DROP TABLE t2 SYNC"
-DELETED_TOTAL=0
+DELETE_ROUND=""
 for _ in $(seq 1 40)
 do
-    read -r _ _ _ ANSWERED _ <<< "$(gc_round)"
-    DELETED_TOTAL=$((DELETED_TOTAL + ${ANSWERED:-0}))
-    if [ "${DELETED_TOTAL}" -ge "${N}" ]
+    read -r _ _ _ ANSWERED FAILED <<< "$(gc_round)"
+    if [ "${ANSWERED:-0}" -gt 0 ]
     then
+        DELETE_ROUND="${ANSWERED} ${FAILED}"
         break
     fi
 done
-echo "bodies deleted by the rounds: $([ "${DELETED_TOTAL}" -ge "${N}" ] && echo ok || echo "${DELETED_TOTAL} of ${N}")"
+echo "bodies deleted by the first deleting round (answered, failures): $([ "${DELETE_ROUND}" = "${N} 0" ] && echo ok || echo "${DELETE_ROUND:-none} of ${N} 0")"
 ${CLIENT} --query_id "${Q_DELETED}" -q "INSERT INTO t3 ${INSERT_SELECT}"
 
 ${CLIENT} -q "SYSTEM FLUSH LOGS query_log, cas_log"

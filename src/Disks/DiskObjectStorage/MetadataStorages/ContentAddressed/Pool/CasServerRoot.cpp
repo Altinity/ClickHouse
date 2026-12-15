@@ -1374,7 +1374,8 @@ HeartbeatFloor computeHeartbeatFloor(CasOperation & op, const Layout & l, uint64
                                      const std::function<uint64_t()> & mono_ms_fn,
                                      uint64_t observer_lease_ms, uint64_t cadence_ms, MountObservationMap & obs,
                                      std::set<String> & lease_mismatch_warned,
-                                     const std::function<void(const HeartbeatFloor & so_far)> & throw_if_stopped)
+                                     const std::function<void(const HeartbeatFloor & so_far)> & throw_if_stopped,
+                                     const std::function<void(const String & srid)> & on_fenced)
 {
     HeartbeatFloor floor;
     /// Taken before any read: it can confirm that a token held, never date a sighting.
@@ -1455,6 +1456,9 @@ HeartbeatFloor computeHeartbeatFloor(CasOperation & op, const Layout & l, uint64
 
         if (std::holds_alternative<Committed>(fenced_out))
         {
+            /// First, so a failed allocation below cannot lose the report of a fence that landed.
+            if (on_fenced)
+                on_fenced(srid);
             ++floor.fenced_now;
             floor.fenced_srids.push_back(srid);
             obs.erase(srid);

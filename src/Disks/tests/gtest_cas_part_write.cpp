@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <functional>
 #include <future>
+#include <utility>
 #include <mutex>
 #include <span>
 #include <thread>
@@ -3632,7 +3633,9 @@ TEST(CASObjectEvents, TrustedReuseIsChargedToThePromotingQuery)
     {
         std::vector<String> paths;
         std::promise<void> precommitted;
+        bool precommitted_set = false;
         std::promise<void> go;
+        bool go_set = false;
         uint64_t reused = 0;
         uint64_t reused_bytes = 0;
         std::exception_ptr error;
@@ -3660,6 +3663,7 @@ TEST(CASObjectEvents, TrustedReuseIsChargedToThePromotingQuery)
                     build->adoptEvidence(entries.back());
                 }
                 const ManifestId id = durablyPrecommit(build, ns, ref, entries);
+                p.precommitted_set = true;
                 p.precommitted.set_value();
                 p.go.get_future().wait();
                 build->promote(ns, ref, build->buildId(), id);
@@ -3667,6 +3671,9 @@ TEST(CASObjectEvents, TrustedReuseIsChargedToThePromotingQuery)
             catch (...)
             {
                 p.error = std::current_exception();
+                /// The main thread waits for this signal; a failed worker must not leave it waiting.
+                if (!p.precommitted_set)
+                    p.precommitted.set_value();
             }
             p.reused = query.group->performance_counters[ProfileEvents::CASBlobsReused];
             p.reused_bytes = query.group->performance_counters[ProfileEvents::CASBlobsReusedBytes];
@@ -3674,8 +3681,27 @@ TEST(CASObjectEvents, TrustedReuseIsChargedToThePromotingQuery)
     };
     run(leader, "part_leader");
     run(follower, "part_follower");
-    leader.precommitted.get_future().wait();
-    follower.precommitted.get_future().wait();
+    /// A failing run must end in a failure, not wait for the job timeout: on a missed signal both workers are
+    /// released and joined before the test fails.
+    constexpr auto kSignalWait = std::chrono::seconds(30);
+    const auto release_and_join = [&]
+    {
+        for (Promoter * p : {&leader, &follower})
+            if (!std::exchange(p->go_set, true))
+                p->go.set_value();
+        leader.thread.join();
+        follower.thread.join();
+        s->setRefPreCarveHookForTest(nullptr);
+    };
+    auto leader_precommitted = leader.precommitted.get_future();
+    auto follower_precommitted = follower.precommitted.get_future();
+    if (leader_precommitted.wait_for(kSignalWait) != std::future_status::ready
+        || follower_precommitted.wait_for(kSignalWait) != std::future_status::ready
+        || leader.error || follower.error)
+    {
+        release_and_join();
+        FAIL() << "a promoter did not reach its precommit";
+    }
 
     /// The leader's flush waits before its carve until the follower's promotion is queued behind it.
     auto entered = std::make_shared<std::promise<void>>();
@@ -3691,8 +3717,14 @@ TEST(CASObjectEvents, TrustedReuseIsChargedToThePromotingQuery)
             std::this_thread::yield();
         queued_behind->store(s->refQueuePendingForTest(ns) >= 2);
     });
+    leader.go_set = true;
     leader.go.set_value();
-    entered_future.wait();
+    if (entered_future.wait_for(kSignalWait) != std::future_status::ready)
+    {
+        release_and_join();
+        FAIL() << "the leader's flush never reached its pre-carve hook";
+    }
+    follower.go_set = true;
     follower.go.set_value();
     leader.thread.join();
     follower.thread.join();

@@ -488,6 +488,19 @@ void requireGeneration4Pool(const PoolMeta & meta, Dialect backend_dialect, Pool
             dialectWord(*meta.token_dialect), dialectWord(backend_dialect));
 }
 
+namespace
+{
+
+/// A backend that already counts its requests is not wrapped again; a second layer would count each request twice.
+BackendPtr instrumented(BackendPtr backend, const String & pool_prefix)
+{
+    if (std::dynamic_pointer_cast<InstrumentedBackend>(backend))
+        return backend;
+    return std::make_shared<InstrumentedBackend>(std::move(backend), pool_prefix);
+}
+
+}
+
 PoolPtr Pool::open(BackendPtr backend, PoolConfig config)
 {
     if (config.read_only)
@@ -497,7 +510,7 @@ PoolPtr Pool::open(BackendPtr backend, PoolConfig config)
 
     /// Wrap the pool backend once, so every CA store call — probe, pool-meta, writer, GC, watermark — is
     /// counted. The decorator only delegates and counts; it changes no behavior (read-only opens stay write-free).
-    backend = std::make_shared<InstrumentedBackend>(std::move(backend), config.pool_prefix);
+    backend = instrumented(std::move(backend), config.pool_prefix);
 
     /// FAIL-CLOSED: the capability probe throws NOT_IMPLEMENTED on any failed check, and
     /// PoolMeta::createOrValidate is pool-authoritative — the config constants apply only at creation.
@@ -708,7 +721,7 @@ PoolPtr Pool::openForMigration(BackendPtr backend, PoolConfig config)
     validateCasRequestWindow(config.cas_request_budget);
     config.read_only = true;
     config.background_watermark = false;
-    backend = std::make_shared<InstrumentedBackend>(std::move(backend), config.pool_prefix);
+    backend = instrumented(std::move(backend), config.pool_prefix);
 
     const Layout layout(config.pool_prefix);
     CasRequests bootstrap_requests(
@@ -1124,7 +1137,7 @@ void Pool::mountWritable(PoolPtr & store, UInt128 our_uuid, MountClaimPolicy pol
 
 PoolPtr Pool::openForDecommission(BackendPtr backend, PoolConfig config, const String & victim_srid)
 {
-    backend = std::make_shared<InstrumentedBackend>(std::move(backend), config.pool_prefix);
+    backend = instrumented(std::move(backend), config.pool_prefix);
     validateServerRootId(victim_srid);
 
     config.server_root_id = victim_srid;

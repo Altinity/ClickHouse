@@ -304,8 +304,8 @@ public:
         store.emitEvent(std::move(event));
     }
 
-    /// `emit` for a failure path: an exception from building or delivering the row is logged and dropped,
-    /// so the failure being reported is the one that propagates.
+    /// `emit` for a path where the row must not change the outcome: an exception from building or delivering
+    /// the row is logged and dropped, so a failure being reported propagates and durable work stays successful.
     template <typename Builder>
     void emitContained(Builder && build) const noexcept
     {
