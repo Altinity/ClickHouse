@@ -362,7 +362,8 @@ These counters cover conditional writes made without transparent SDK retries.
 | `CASConditionalWriteAttempts` | `Number` | Number of CAS conditional-write HTTP attempts made without transparent SDK retries. Growth indicates CAS metadata or reference updates. |
 | `CASConditionalWriteCommitted` | `Number` | Number of CAS conditional writes completed successfully. Growth indicates successful conditional-update activity. |
 | `CASConditionalWriteDefiniteFailure` | `Number` | Number of CAS conditional writes rejected with certainty before applying. A non-zero value indicates invalid requests, oversized entities, or access denial. |
-| `CASConditionalWriteUnresolved` | `Number` | Number of CAS conditional writes with an unknown outcome after conflict, timeout, connection loss, or server error. A non-zero value indicates backend instability or state requiring resolution. |
+| `CASConditionalWriteRejected` | `Number` | Number of CAS conditional writes that lost their precondition to another writer (compare-and-swap contention). A low rate relative to `CASConditionalWriteAttempts` is normal; a high rate indicates a contended state plane. |
+| `CASConditionalWriteUnresolved` | `Number` | Number of CAS conditional writes with an unknown outcome after conflict response, timeout, connection loss, or server error. A non-zero value indicates backend instability or state requiring resolution. |
 
 #### Hot-key lane {#cas-hot-key}
 

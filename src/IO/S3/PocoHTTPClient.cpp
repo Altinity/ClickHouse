@@ -646,11 +646,11 @@ void PocoHTTPClient::makeRequestInternalImpl(
             /// so the scope is exactly CAS-owned conditional writes. `x-goog-if-generation-match` is what a
             /// native-conditional GCS request carries instead: the GCS-mode clients translate If-None-Match /
             /// If-Match before delegating here, so all three forms are visible at this point.
-            bool conditional_write = false;
-            if (expect_continue_min_bytes > 0
-                && method == Poco::Net::HTTPRequest::HTTP_PUT
+            const auto conditional_put = method == Poco::Net::HTTPRequest::HTTP_PUT
                 && (poco_request.has("if-none-match") || poco_request.has("if-match")
-                    || poco_request.has("x-goog-if-generation-match")))
+                    || poco_request.has("x-goog-if-generation-match"));
+            auto conditional_write = false;
+            if (expect_continue_min_bytes > 0 && conditional_put)
             {
                 size_t content_body_size = 0;
                 if (const auto & content_body = request.GetContentBody())
@@ -737,10 +737,12 @@ void PocoHTTPClient::makeRequestInternalImpl(
                 if (enable_s3_requests_logging)
                     LOG_TEST(log, "Response status: {}, {}", status_code, poco_response.getReason());
             }
-            else if (Poco::Net::HTTPResponse::HTTP_PRECONDITION_FAILED == status_code)
+            else if (Poco::Net::HTTPResponse::HTTP_PRECONDITION_FAILED == status_code
+                || (Poco::Net::HTTPResponse::HTTP_CONFLICT == status_code && conditional_put))
             {
-                /// PreconditionFailed (412) is an expected response for conditional writes
-                /// (e.g. If-None-Match: *), not a genuine error.
+                /// PreconditionFailed (412), and Conflict (409) on a conditional PUT (a concurrent conditional
+                /// write on the same key), are expected responses for conditional writes
+                /// (e.g. If-None-Match: *), not genuine errors.
                 LOG_INFO(log, "Response status: {}, {}", status_code, poco_response.getReason());
             }
             else if (isS3WrongSigningRegionBadRequest(status_code, poco_response))
