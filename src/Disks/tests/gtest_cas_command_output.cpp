@@ -73,7 +73,6 @@ RoundReport ledRound()
     report.body_delete_failed = 10;
     report.fence_outs = 11;
     report.blobs_pending_delete = 1;
-    report.pending_condemned = 12;
     return report;
 }
 
@@ -99,7 +98,6 @@ TEST(CASCommandOutput, GcRunColumnsAreGolden)
         "mounts_fenced UInt64",
         "anomalies UInt64",
         "blobs_pending_delete Nullable(UInt64)",
-        "blobs_in_pipeline Nullable(UInt64)",
     };
     EXPECT_EQ(columnList<RoundReport>(roundReportFields()), expected);
 }
@@ -134,7 +132,6 @@ TEST(CASCommandOutput, GcRunLeaderRowCarriesTheMeasuredGauges)
     EXPECT_EQ(row.at("blob_delete_failures").safeGet<UInt64>(), 10u);
     EXPECT_EQ(row.at("mounts_fenced").safeGet<UInt64>(), 11u);
     EXPECT_EQ(row.at("blobs_pending_delete").safeGet<UInt64>(), 1u);
-    EXPECT_EQ(row.at("blobs_in_pipeline").safeGet<UInt64>(), 12u);
 }
 
 /// A drained pool reports a 0 gauge, which is a measurement and not `NULL`.
@@ -145,8 +142,6 @@ TEST(CASCommandOutput, GcRunLeaderWithEmptyPipelineReportsZeroNotNull)
     const auto row = rowOf<RoundReport>(roundReportFields(), report);
     ASSERT_FALSE(row.at("blobs_pending_delete").isNull());
     EXPECT_EQ(row.at("blobs_pending_delete").safeGet<UInt64>(), 0u);
-    ASSERT_FALSE(row.at("blobs_in_pipeline").isNull());
-    EXPECT_EQ(row.at("blobs_in_pipeline").safeGet<UInt64>(), 0u);
 }
 
 /// A round that did not take the lease established no round number.
@@ -155,13 +150,11 @@ TEST(CASCommandOutput, GcRunNotLeaderRowHasNullRoundNumberAndGauges)
     RoundReport report;
     report.round_attempt_id = "attempt-2";
     report.blobs_pending_delete = 99;
-    report.pending_condemned = 99;
     const auto row = rowOf<RoundReport>(roundReportFields(), report);
     EXPECT_EQ(row.at("status").safeGet<String>(), "NotLeader");
     EXPECT_TRUE(row.at("gc_round_number").isNull());
     EXPECT_EQ(row.at("gc_round_attempt_id").safeGet<String>(), "attempt-2");
     EXPECT_TRUE(row.at("blobs_pending_delete").isNull());
-    EXPECT_TRUE(row.at("blobs_in_pipeline").isNull());
 }
 
 TEST(CASCommandOutput, GcRunDeferredRowKeepsTheRoundNumberAndNullGauges)
@@ -174,7 +167,6 @@ TEST(CASCommandOutput, GcRunDeferredRowKeepsTheRoundNumberAndNullGauges)
     EXPECT_EQ(row.at("status").safeGet<String>(), "TooFewChanges");
     EXPECT_EQ(row.at("gc_round_number").safeGet<UInt64>(), 5u);
     EXPECT_TRUE(row.at("blobs_pending_delete").isNull());
-    EXPECT_TRUE(row.at("blobs_in_pipeline").isNull());
 }
 
 TEST(CASCommandOutput, GcRebuildColumnsAreGolden)

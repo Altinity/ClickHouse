@@ -1,0 +1,1508 @@
+#include <gtest/gtest.h>
+
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasInMemoryBackend.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasOwner.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequestBudget.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequestMetrics.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/CasDiskMetrics.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFoldStatsFormat.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasRecordStreamFormat.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasTextFormat.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcPhaseNames.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcScheduler.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcShardPlan.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcStatistics.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
+#include "cas_test_helpers.h"
+#include "cas_time_taking_backend.h"
+
+#include <base/hex.h>
+
+#include <atomic>
+#include <functional>
+#include <map>
+#include <set>
+#include <stdexcept>
+#include <vector>
+
+using namespace DB::Cas;
+using namespace DB::Cas::tests;
+
+namespace DB::ErrorCodes
+{
+extern const int ABORTED;
+extern const int MEMORY_LIMIT_EXCEEDED;
+}
+
+namespace
+{
+
+const UInt128 kGc = hexToU128("00000000000000000000000000000001");
+
+ManifestRef ref(uint64_t seq, uint64_t inst)
+{
+    return ManifestRef{.writer_epoch = 1, .build_sequence = seq, .manifest_ordinal = static_cast<uint32_t>(inst)};
+}
+
+std::map<String, String> objectsUnder(Backend & backend, const String & prefix)
+{
+    OperationForTest op(backend);
+    std::map<String, String> objects;
+    String cursor;
+    while (true)
+    {
+        const ListPage page = (*op).list(prefix, cursor, 1000, Retry::standard());
+        for (const ListedKey & listed : page.keys)
+            if (const auto got = (*op).read(listed.key, Retry::standard()))
+                objects.emplace(listed.key, got->bytes);
+        if (page.next_cursor.empty())
+            break;
+        cursor = page.next_cursor;
+    }
+    return objects;
+}
+
+/// One checksum over the GC state, the generation objects other than `fold_stats` and the ref objects.
+String gcObjectsChecksum(Backend & backend, const Layout & layout)
+{
+    std::map<String, String> objects = objectsUnder(backend, "p/gc/gen/");
+    std::erase_if(objects, [](const auto & item) { return item.first.contains("/fold_stats"); });
+    objects.merge(objectsUnder(backend, "p/cas/ns/"));
+    {
+        OperationForTest op(backend);
+        if (const auto got = (*op).read(layout.gcStateKey(), Retry::standard()))
+            objects.emplace(layout.gcStateKey(), got->bytes);
+    }
+    String all;
+    for (const auto & [key, bytes] : objects)
+        all += key + '\0' + std::to_string(bytes.size()) + '\0' + bytes;
+    return getHexUIntLowercase(sourceEdgeRunChecksum(all)) + " " + std::to_string(objects.size());
+}
+
+}
+
+namespace
+{
+
+/// The checksums, after each round, of a scripted pool folded round by round. `blob_hash` names blob `n`.
+/// `shard_one_runs`, when given, receives the number of run objects of GC shard 1 left at the end.
+std::vector<String> scriptedPoolChecksums(const std::function<DB::UInt128(uint64_t)> & blob_hash, size_t * shard_one_runs = nullptr)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = Pool::open(backend, PoolConfig{
+        .pool_prefix = "p", .server_root_id = "test", .gc_shards = 2, .gc_fold_max_defer_rounds = 0});
+    const Layout & layout = store->layout();
+    const RootNamespace ns_a{"00/aa@cas@"};
+    const RootNamespace ns_b{"00/bb@cas@"};
+
+    for (uint64_t blob = 1; blob <= 8; ++blob)
+        writeBlobBody(*backend, layout, blob_hash(blob));
+    writeManifestRaw(*backend, layout, ns_a, ref(1, 1),
+        {blobEntryFor("a", blob_hash(1)), blobEntryFor("b", blob_hash(1)), blobEntryFor("c", blob_hash(2)),
+         blobEntryFor("d", blob_hash(3))});
+    writeManifestRaw(*backend, layout, ns_b, ref(2, 1), {blobEntryFor("a", blob_hash(3)), blobEntryFor("b", blob_hash(4))});
+    writeManifestRaw(*backend, layout, ns_a, ref(3, 1), {blobEntryFor("a", blob_hash(5)), blobEntryFor("b", blob_hash(6))});
+    writeManifestRaw(*backend, layout, ns_b, ref(4, 1), {blobEntryFor("a", blob_hash(7))});
+
+    Gc gc(store, kGc, [] { return uint64_t{1'000'000}; }, [] { return uint64_t{5'000}; });
+    std::vector<String> checksums;
+    const auto round = [&]
+    {
+        EXPECT_TRUE(runRegularRoundReclaiming(gc).acquired_lease);
+        checksums.push_back(gcObjectsChecksum(*backend, layout));
+    };
+
+    publishCommittedTransition(*backend, layout, ns_a, "t1", std::nullopt, ref(1, 1));
+    publishCommittedTransition(*backend, layout, ns_b, "t2", std::nullopt, ref(2, 1));
+    round();
+    publishCommittedTransition(*backend, layout, ns_a, "t3", std::nullopt, ref(3, 1));
+    round();
+    dropRefTransition(*backend, layout, ns_a, "t1", ref(1, 1));
+    round();
+    round();
+    publishCommittedTransition(*backend, layout, ns_b, "t4", std::nullopt, ref(4, 1));
+    dropRefTransition(*backend, layout, ns_a, "t3", ref(3, 1));
+    round();
+    round();
+    round();
+
+    EXPECT_TRUE(blobAbsent(*backend, layout, blob_hash(2)));
+    EXPECT_TRUE(blobAbsent(*backend, layout, blob_hash(6)));
+    EXPECT_FALSE(blobAbsent(*backend, layout, blob_hash(3)));
+    EXPECT_FALSE(blobAbsent(*backend, layout, blob_hash(7)));
+    if (shard_one_runs)
+    {
+        *shard_one_runs = 0;
+        for (const auto & [key, bytes] : objectsUnder(*backend, "p/gc/gen/"))
+            *shard_one_runs += key.contains("/blob_target/1/");
+    }
+    return checksums;
+}
+
+/// Blob `n` keyed by `n` alone: every blob falls into GC shard 0.
+DB::UInt128 blobInShardZero(uint64_t n)
+{
+    return DB::UInt128(n);
+}
+
+/// Blob `n` keyed by `n` in the high 64 bits: the shard is `n % gc_shards`, so both shards of the pool hold blobs.
+DB::UInt128 blobInShardByParity(uint64_t n)
+{
+    return (DB::UInt128(n) << 64) | DB::UInt128(n);
+}
+
+}
+
+/// The runs, the seals, the outcome logs, `gc/state` and the ref objects of a scripted pool, folded round by round,
+/// against checksums recorded before GC wrote a statistics object.
+TEST(CASGCPoolStatisticsGolden, RoundObjectsAreByteIdentical)
+{
+    const std::vector<String> golden = {
+        "b9c83c7d6d065b9c81e163b9cf7bd425 7",
+        "c0e0d3122f8e860c059fd2bd6b3d7ba4 10",
+        "b81849286e3f101409e3c40261543c2a 13",
+        "634436d60cb5376e9b5033c8d057e56b 14",
+        "3243c05f5a2420e0f291f05b61f6e20f 16",
+        "4dfe13f6bddba94d488c0b209848e402 17",
+        "e1dfea7b4be28e2da0ad21e89b10bf6a 16",
+    };
+    EXPECT_EQ(scriptedPoolChecksums(blobInShardZero), golden);
+}
+
+/// The same script with blobs in both GC shards, so the runs of shard 1 are pinned too.
+TEST(CASGCPoolStatisticsGolden, RoundObjectsAreByteIdenticalOnTwoShards)
+{
+    const std::vector<String> golden = {
+        "dd011795cf0ec778ad695b9b3ab15bdc 8",
+        "2f3addeb1b4f2499cd0694fd98c7dec2 12",
+        "b50d2af968efc05cd0eb4fd9eb841d7c 16",
+        "c710b827c7d9b2f2f29bb803465aef27 18",
+        "bfb587d77677d0d082efa7058359d22c 20",
+        "b7c2e4d106468e242656f73fdaa07a42 22",
+        "bd8c1a8621f7f96ae07f3615edef8044 20",
+    };
+    size_t shard_one_runs = 0;
+    EXPECT_EQ(scriptedPoolChecksums(blobInShardByParity, &shard_one_runs), golden);
+    EXPECT_GT(shard_one_runs, 0u);
+}
+
+namespace
+{
+
+const UInt128 kGcA = hexToU128("0000000000000000000000000000000a");
+const UInt128 kGcB = hexToU128("0000000000000000000000000000000b");
+const RootNamespace kNsA{"00/aa@cas@"};
+const RootNamespace kNsB{"00/bb@cas@"};
+constexpr uint64_t kShards = 2;
+
+/// Blob number `n` has a digest whose high 64 bits are `n`, so its GC shard is `n % kShards`.
+DB::UInt128 hashOf(uint64_t n)
+{
+    return (DB::UInt128(n) << 64) | DB::UInt128(n);
+}
+
+BlobRef blobOf(uint64_t n)
+{
+    return BlobRef{BlobHashAlgo::CityHash128, BlobDigest::fromU128(hashOf(n))};
+}
+
+uint64_t shardOf(uint64_t n)
+{
+    return blobShard(blobOf(n), kShards);
+}
+
+/// The first `count` blob numbers from 1 up that land in `shard`.
+std::vector<uint64_t> blobsInShard(uint64_t shard, size_t count, uint64_t from = 1)
+{
+    std::vector<uint64_t> out;
+    for (uint64_t n = from; out.size() < count; ++n)
+        if (shardOf(n) == shard)
+            out.push_back(n);
+    return out;
+}
+
+PoolPtr openStatsPool(const std::shared_ptr<InMemoryBackend> & backend, const String & server_root_id = "test",
+                      uint64_t max_defer_rounds = 0, uint64_t intent_create_budget = 0)
+{
+    return Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = server_root_id, .gc_shards = kShards,
+        .gc_round_intent_create_budget = intent_create_budget, .gc_fold_max_defer_rounds = max_defer_rounds});
+}
+
+GcState stateOf(Backend & backend, const Layout & layout)
+{
+    OperationForTest op(backend);
+    return decodeGcState((*op).read(layout.gcStateKey(), Retry::standard())->bytes);
+}
+
+AdoptedFold adoptedOf(Backend & backend, const Layout & layout)
+{
+    const GcState state = stateOf(backend, layout);
+    return AdoptedFold{.generation = state.snap_generation, .attempt = state.snap_attempt};
+}
+
+String statsKeyOf(const Layout & layout, AdoptedFold fold)
+{
+    return layout.foldStatsKey(fold.generation, fold.attempt);
+}
+
+std::optional<String> bytesAt(Backend & backend, const String & key)
+{
+    OperationForTest op(backend);
+    if (const auto got = (*op).read(key, Retry::standard()))
+        return got->bytes;
+    return std::nullopt;
+}
+
+std::optional<FoldStats> statsAt(Backend & backend, const Layout & layout, AdoptedFold fold)
+{
+    const auto bytes = bytesAt(backend, statsKeyOf(layout, fold));
+    if (!bytes)
+        return std::nullopt;
+    return decodeFoldStats(openObject(FormatId::FoldStats, *bytes));
+}
+
+FoldStats adoptedStats(Backend & backend, const Layout & layout)
+{
+    const auto stats = statsAt(backend, layout, adoptedOf(backend, layout));
+    if (!stats)
+        throw std::runtime_error("the adopted fold has no statistics object");
+    return *stats;
+}
+
+void putRaw(Backend & backend, const String & key, const String & bytes)
+{
+    OperationForTest op(backend);
+    if ((*op).head(key, Retry::standard()))
+        ASSERT_EQ((*op).removeCurrent(key, Retry::standard()), Removal::Removed);
+    ASSERT_TRUE(std::holds_alternative<Committed>((*op).create(key, bytes, Retry::standard())));
+}
+
+void removeKey(Backend & backend, const String & key)
+{
+    OperationForTest op(backend);
+    ASSERT_EQ((*op).removeCurrent(key, Retry::standard()), Removal::Removed);
+}
+
+uint64_t storedSize(Backend & backend, const String & key)
+{
+    OperationForTest op(backend);
+    return (*op).head(key, Retry::standard())->size;
+}
+
+/// Every key under the generation prefixes.
+std::vector<String> generationKeys(Backend & backend)
+{
+    std::vector<String> keys;
+    for (const auto & [key, bytes] : objectsUnder(backend, "p/gc/gen/"))
+        keys.push_back(key);
+    return keys;
+}
+
+size_t statsObjectCount(Backend & backend)
+{
+    const std::vector<String> keys = generationKeys(backend);
+    return std::count_if(keys.begin(), keys.end(), [](const String & key) { return key.ends_with("/fold_stats.zst"); });
+}
+
+/// The ref log objects the next round lists, counted by the test.
+uint64_t refLogObjects(Backend & backend, const Layout & layout)
+{
+    uint64_t logs = 0;
+    for (const auto & [key, bytes] : objectsUnder(backend, layout.namespaceStreamRootPrefix()))
+        if (const auto parsed = layout.parseRefObjectKey(key); parsed && parsed->kind == RefObjectKind::Log)
+            ++logs;
+    return logs;
+}
+
+/// A manifest of the scenario: its namespace, table, ref and blob numbers (a blob may repeat).
+struct TestManifest
+{
+    RootNamespace ns;
+    String table;
+    ManifestRef manifest_ref;
+    std::vector<uint64_t> blobs;
+};
+
+/// A pool scripted by the test, which keeps its own count of what is referenced.
+struct Scenario
+{
+    std::shared_ptr<CountingBackend> backend = std::make_shared<CountingBackend>();
+    PoolPtr store;
+    uint64_t next_sequence = 1;
+    std::map<String, TestManifest> live;
+    std::set<uint64_t> written_blobs;
+
+    explicit Scenario(uint64_t max_defer_rounds = 0, uint64_t intent_create_budget = 0,
+                      std::shared_ptr<CountingBackend> backend_ = std::make_shared<CountingBackend>())
+        : backend(std::move(backend_))
+        , store(openStatsPool(backend, "test", max_defer_rounds, intent_create_budget))
+    {
+    }
+
+    const Layout & layout() const { return store->layout(); }
+
+    void publish(const RootNamespace & ns, const String & table, std::vector<uint64_t> blobs)
+    {
+        std::vector<ManifestEntry> entries;
+        for (size_t i = 0; i < blobs.size(); ++i)
+        {
+            if (written_blobs.insert(blobs[i]).second)
+                writeBlobBody(*backend, layout(), hashOf(blobs[i]));
+            entries.push_back(blobEntryFor("f" + std::to_string(i), hashOf(blobs[i])));
+        }
+        const ManifestRef manifest_ref = ref(next_sequence++, 1);
+        writeManifestRaw(*backend, layout(), ns, manifest_ref, entries);
+        publishCommittedTransition(*backend, layout(), ns, table, std::nullopt, manifest_ref);
+        live[table] = TestManifest{.ns = ns, .table = table, .manifest_ref = manifest_ref, .blobs = std::move(blobs)};
+    }
+
+    void drop(const String & table)
+    {
+        const TestManifest dropped = live.at(table);
+        dropRefTransition(*backend, layout(), dropped.ns, table, dropped.manifest_ref);
+        live.erase(table);
+    }
+
+    /// The drop of the namespace `ns` as the pool records it, with `round` as the stamp, and without the
+    /// cleanup that follows. `Live -> Removing` in the catalog.
+    void startRemoving(const RootNamespace & ns, uint64_t round)
+    {
+        CasRequests requests = openRequestsForTest(backend);
+        CasOperation op = requests.admit();
+        const CasRefCatalog::Snapshot catalog = CasRefCatalog::read(op, layout());
+        const auto row = std::find_if(catalog.catalog.entries.begin(), catalog.catalog.entries.end(),
+            [&](const CatalogEntry & entry) { return entry.ns == ns; });
+        ASSERT_NE(row, catalog.catalog.entries.end());
+        ASSERT_EQ(CasRefCatalog::beginRemoving(op, layout(), *row, round), CasRefCatalog::BeginRemovingOutcome::Transitioned);
+    }
+
+    /// The row of `ns` is gone from the catalog, as after the cleanup. The catalog object is rewritten without it, since
+    /// the pool's own paths delete a row only on proof that the cleanup finished.
+    void eraseFromCatalog(const RootNamespace & ns)
+    {
+        CasRequests requests = openRequestsForTest(backend);
+        CasOperation op = requests.admit();
+        const CasRefCatalog::Snapshot before = CasRefCatalog::read(op, layout());
+        RefCatalog next = before.catalog;
+        std::erase_if(next.entries, [&](const CatalogEntry & entry) { return entry.ns == ns; });
+        ASSERT_TRUE(before.etag.has_value());
+        ASSERT_TRUE(std::holds_alternative<Committed>(
+            op.replace(layout().refCatalogKey(), encodeRefCatalog(next), *before.etag, Retry::standard())));
+    }
+
+    /// Referenced blobs and references (one per file of a live manifest), in `shard` or in all shards.
+    std::pair<uint64_t, uint64_t> referenced(std::optional<uint64_t> shard = std::nullopt) const
+    {
+        std::set<uint64_t> blobs;
+        uint64_t references = 0;
+        for (const auto & [table, manifest] : live)
+            for (const uint64_t blob : manifest.blobs)
+                if (!shard || shardOf(blob) == *shard)
+                {
+                    ++references;
+                    blobs.insert(blob);
+                }
+        return {blobs.size(), references};
+    }
+};
+
+/// The reducer counts of `stats` match the test's own count, per shard and in total.
+void expectReferencedAsCounted(const FoldStats & stats, const Scenario & scenario)
+{
+    ASSERT_EQ(stats.shards.size(), kShards);
+    for (uint64_t shard = 0; shard < kShards; ++shard)
+    {
+        const auto [blobs, references] = scenario.referenced(shard);
+        EXPECT_EQ(stats.shards[shard].blobs_referenced, std::optional<uint64_t>(blobs)) << "shard " << shard;
+        EXPECT_EQ(stats.shards[shard].blob_references, std::optional<uint64_t>(references)) << "shard " << shard;
+    }
+    const auto [blobs, references] = scenario.referenced();
+    EXPECT_EQ(stats.head.blobs_referenced, std::optional<uint64_t>(blobs));
+    EXPECT_EQ(stats.head.blob_references, std::optional<uint64_t>(references));
+}
+
+/// The phase rows of `WritePoolStatistics` a `Gc` emits.
+struct StatisticsPhaseRows
+{
+    std::vector<std::map<String, UInt64>> rows;
+
+    GcPhaseSink sink()
+    {
+        return [this](const GcPhaseRecord & record)
+        {
+            if (record.phase == gcPhaseName(GcPhase::WritePoolStatistics))
+                rows.push_back(record.metrics);
+        };
+    }
+    const std::map<String, UInt64> & last() const { return rows.back(); }
+};
+
+/// `fold` as a follower on `gc`'s server sees it now.
+AdoptedFoldSighting sightingOf(const Gc & gc, AdoptedFold fold)
+{
+    return AdoptedFoldSighting{.fold = fold, .statistics_revision = gc.poolStatistics().revision()};
+}
+
+RoundReport foldRound(Gc & gc)
+{
+    RoundReport report = runRegularRoundReclaiming(gc);
+    EXPECT_TRUE(report.acquired_lease);
+    EXPECT_FALSE(report.deferred);
+    return report;
+}
+
+/// The round of `gc` that steals the lease, after a round of `gc` observed the incumbent and the incumbent stayed idle.
+void stealLease(Gc & gc)
+{
+    const RoundReport report = runRegularRoundReclaiming(gc);
+    EXPECT_TRUE(report.acquired_lease);
+    EXPECT_FALSE(report.deferred);
+}
+
+}
+
+/// Spec tests 1, 20, 21: after each fold every tier A value and the reducer counts equal counts the test makes itself.
+TEST(CASGCPoolStatistics, ValuesEqualTheTestsOwnCounts)
+{
+    Scenario s;
+    const std::vector<uint64_t> zero = blobsInShard(0, 3);
+    const std::vector<uint64_t> one = blobsInShard(1, 3);
+    s.publish(kNsA, "t1", {zero[0], zero[0], zero[1], one[0]});
+    s.publish(kNsB, "t2", {one[0], one[1]});
+    Gc gc(s.store, kGc);
+    StatisticsPhaseRows phases;
+    gc.setPhaseSink(phases.sink());
+
+    const uint64_t logs_before_first = refLogObjects(*s.backend, s.layout());
+    ASSERT_TRUE(gc.poolStatistics().head() == std::nullopt);
+    foldRound(gc);
+    const AdoptedFold first = adoptedOf(*s.backend, s.layout());
+    const FoldStats stats = adoptedStats(*s.backend, s.layout());
+    EXPECT_EQ(stats.head.generation, first.generation);
+    EXPECT_EQ(stats.head.attempt, first.attempt);
+    EXPECT_EQ(stats.head.seal_checksum,
+        foldSealChecksum(*bytesAt(*s.backend, s.layout().foldSealKey(first.generation, first.attempt))));
+    EXPECT_EQ(stats.head.round, stateOf(*s.backend, s.layout()).round);
+    EXPECT_EQ(stats.head.gc_id, kGc);
+    EXPECT_EQ(stats.head.server_root_id, "test");
+    EXPECT_EQ(stats.head.namespaces_live, std::optional<uint64_t>(2));
+    EXPECT_EQ(stats.head.namespaces_creating, std::optional<uint64_t>(0));
+    EXPECT_EQ(stats.head.namespaces_removing, std::optional<uint64_t>(0));
+    EXPECT_EQ(stats.head.namespaces_stuck_removing, std::optional<uint64_t>(0));
+    EXPECT_EQ(stats.head.namespaces_held, std::optional<uint64_t>(0));
+    EXPECT_EQ(stats.head.server_roots_live, std::optional<uint64_t>(1));
+    EXPECT_EQ(stats.head.server_roots_fenced, std::optional<uint64_t>(0));
+    EXPECT_EQ(stats.head.ref_log_objects, std::optional<uint64_t>(logs_before_first));
+    EXPECT_EQ(stats.head.blobs_condemned, std::optional<uint64_t>(0));
+    EXPECT_EQ(stats.head.blobs_condemned_bytes, std::optional<uint64_t>(0));
+    EXPECT_EQ(stats.head.oldest_candidate_condemn_round, std::nullopt);
+    expectReferencedAsCounted(stats, s);
+    EXPECT_EQ(gc.poolStatistics().head(), std::optional<FoldStatsHead>(stats.head)) << "the commit publishes the head";
+    EXPECT_EQ(phases.last().at(GcKey::statistics_bytes), bytesAt(*s.backend, statsKeyOf(s.layout(), first))->size());
+    EXPECT_EQ(phases.last().at(GcKey::is_statistics_written), 1u);
+    EXPECT_EQ(phases.last().at(GcKey::is_parent_statistics_loaded), 0u);
+    EXPECT_EQ(phases.last().at(GcKey::gc_shards_without_counts), 0u);
+
+    /// The drop leaves `zero[0]` and `zero[1]` without a reference: two condemned rows, each with its body.
+    s.publish(kNsA, "t3", {zero[2], one[2]});
+    s.drop("t1");
+    const uint64_t logs_before_second = refLogObjects(*s.backend, s.layout());
+    const RoundReport condemning = foldRound(gc);
+    const FoldStats condemned = adoptedStats(*s.backend, s.layout());
+    EXPECT_EQ(condemned.head.ref_log_objects, std::optional<uint64_t>(logs_before_second));
+    EXPECT_EQ(condemned.head.blobs_condemned, std::optional<uint64_t>(2));
+    const uint64_t condemned_bytes = storedSize(*s.backend, s.layout().blobKey(blobOf(zero[0])))
+        + storedSize(*s.backend, s.layout().blobKey(blobOf(zero[1])));
+    EXPECT_EQ(condemned.head.blobs_condemned_bytes, std::optional<uint64_t>(condemned_bytes));
+    expectReferencedAsCounted(condemned, s);
+    EXPECT_EQ(phases.last().at(GcKey::is_parent_statistics_loaded), 1u);
+    uint64_t preview_bytes = 0;
+    for (const auto & row : gc.previewDeletes().deletes)
+        if (row.state == Gc::PreviewBlobState::Candidate || row.state == Gc::PreviewBlobState::Pending)
+            preview_bytes += row.size;
+    EXPECT_EQ(condemned.head.blobs_condemned_bytes, std::optional<uint64_t>(preview_bytes));
+
+    /// The next round deletes both bodies; the rows stand until their intents go, and add no bytes.
+    foldRound(gc);
+    const FoldStats standing = adoptedStats(*s.backend, s.layout());
+    EXPECT_TRUE(blobAbsent(*s.backend, s.layout(), hashOf(zero[0])));
+    EXPECT_EQ(standing.head.blobs_condemned, std::optional<uint64_t>(2));
+    EXPECT_EQ(standing.head.blobs_condemned_bytes, std::optional<uint64_t>(0));
+    size_t standing_rows = 0;
+    for (const auto & row : gc.previewDeletes().deletes)
+        standing_rows += row.state == Gc::PreviewBlobState::Standing;
+    EXPECT_EQ(standing_rows, 2u);
+    expectReferencedAsCounted(standing, s);
+    EXPECT_GT(condemning.round, 0u);
+}
+
+/// Spec test 21: a row waiting for its intent is a candidate; its round is the oldest candidate round.
+TEST(CASGCPoolStatistics, CandidateRowsGiveTheOldestRoundAndTheirBytes)
+{
+    Scenario s(/*max_defer_rounds=*/0, /*intent_create_budget=*/1);
+    const std::vector<uint64_t> zero = blobsInShard(0, 2);
+    s.publish(kNsA, "t1", {zero[0], zero[1]});
+    Gc gc(s.store, kGc);
+    foldRound(gc);
+    s.drop("t1");
+    foldRound(gc);
+    const FoldStats stats = adoptedStats(*s.backend, s.layout());
+    EXPECT_EQ(stats.head.blobs_condemned, std::optional<uint64_t>(2));
+    uint64_t preview_bytes = 0;
+    std::optional<uint64_t> oldest_candidate;
+    for (const auto & row : gc.previewDeletes().deletes)
+    {
+        if (row.state == Gc::PreviewBlobState::Candidate)
+            oldest_candidate = std::min(oldest_candidate.value_or(row.condemn_round), row.condemn_round);
+        if (row.state == Gc::PreviewBlobState::Candidate || row.state == Gc::PreviewBlobState::Pending)
+            preview_bytes += row.size;
+    }
+    ASSERT_TRUE(oldest_candidate.has_value()) << "the intent budget left no candidate row";
+    EXPECT_EQ(stats.head.oldest_candidate_condemn_round, oldest_candidate);
+    EXPECT_EQ(stats.head.oldest_candidate_condemn_round, std::optional<uint64_t>(stats.head.round));
+    EXPECT_EQ(stats.head.blobs_condemned_bytes, std::optional<uint64_t>(preview_bytes));
+    EXPECT_EQ(stats.head.blobs_condemned_bytes,
+        std::optional<uint64_t>(storedSize(*s.backend, s.layout().blobKey(blobOf(zero[0])))
+            + storedSize(*s.backend, s.layout().blobKey(blobOf(zero[1])))));
+}
+
+/// Spec test 20: a shard with no run is zero, a carried shard keeps its line from the parent, and a shard whose parent
+/// line is unknown hides the totals until a round reduces it.
+TEST(CASGCPoolStatistics, CarriedShardKeepsItsLineAndAnUnknownShardHidesTotals)
+{
+    Scenario s;
+    const std::vector<uint64_t> zero = blobsInShard(0, 4);
+    const std::vector<uint64_t> one = blobsInShard(1, 4);
+    s.publish(kNsA, "t1", {zero[0], zero[1]});
+    Gc gc(s.store, kGc);
+    StatisticsPhaseRows phases;
+    gc.setPhaseSink(phases.sink());
+    foldRound(gc);
+    const FoldStats only_zero = adoptedStats(*s.backend, s.layout());
+    EXPECT_EQ(only_zero.shards[1].blobs_referenced, std::optional<uint64_t>(0)) << "a shard with no run is zero";
+    expectReferencedAsCounted(only_zero, s);
+
+    s.publish(kNsA, "t2", {one[0], one[1], one[2]});
+    foldRound(gc);
+    s.publish(kNsB, "t3", {one[3]});
+    foldRound(gc);
+    const FoldStats carried = adoptedStats(*s.backend, s.layout());
+    EXPECT_EQ(carried.shards[0], only_zero.shards[0]) << "shard 0 was carried twice";
+    expectReferencedAsCounted(carried, s);
+
+    /// A restarted leader finds no parent object: the carried shard is unknown and hides the totals.
+    removeKey(*s.backend, statsKeyOf(s.layout(), adoptedOf(*s.backend, s.layout())));
+    Gc restarted(s.store, kGc);
+    restarted.setPhaseSink(phases.sink());
+    s.drop("t3");
+    foldRound(restarted);
+    const FoldStats unknown = adoptedStats(*s.backend, s.layout());
+    EXPECT_EQ(unknown.shards[0].blobs_referenced, std::nullopt);
+    EXPECT_EQ(unknown.shards[0].blob_references, std::nullopt);
+    EXPECT_EQ(unknown.shards[1].blobs_referenced, std::optional<uint64_t>(s.referenced(1).first));
+    EXPECT_EQ(unknown.head.blobs_referenced, std::nullopt);
+    EXPECT_EQ(unknown.head.blob_references, std::nullopt);
+    EXPECT_EQ(unknown.head.namespaces_live, std::optional<uint64_t>(2)) << "tier A is complete without a parent";
+    EXPECT_EQ(phases.last().at(GcKey::gc_shards_without_counts), 1u);
+    EXPECT_EQ(phases.last().at(GcKey::is_parent_statistics_loaded), 0u);
+
+    /// The shard returns when a round reduces it.
+    s.drop("t1");
+    foldRound(restarted);
+    expectReferencedAsCounted(adoptedStats(*s.backend, s.layout()), s);
+    EXPECT_EQ(phases.last().at(GcKey::gc_shards_without_counts), 0u);
+}
+
+/// Spec test 5: a leader that regained the lease after another leader folded does not continue from the snapshot it held,
+/// whose line of a shard the other leader changed: the shard it carries has no count.
+TEST(CASGCPoolStatistics, RegainedLeaseDoesNotReuseTheHeldSnapshot)
+{
+    Scenario s;
+    const std::vector<uint64_t> zero = blobsInShard(0, 3);
+    const std::vector<uint64_t> one = blobsInShard(1, 3);
+    Gc first(s.store, kGcA);
+    Gc second(s.store, kGcB);
+    s.publish(kNsA, "t1", {zero[0], one[0]});
+    foldRound(first);
+    const FoldStats held = adoptedStats(*s.backend, s.layout());
+
+    /// The other leader changes shard 1, so the held line of shard 1 is stale.
+    EXPECT_FALSE(runRegularRoundReclaiming(second).acquired_lease);
+    s.publish(kNsB, "t2", {one[1], one[2]});
+    stealLease(second);
+    ASSERT_EQ(stateOf(*s.backend, s.layout()).lease.owner, kGcB);
+    ASSERT_NE(adoptedStats(*s.backend, s.layout()).shards[1], held.shards[1]);
+
+    /// Back to the first leader, whose fold carries shard 1.
+    EXPECT_FALSE(runRegularRoundReclaiming(first).acquired_lease);
+    s.publish(kNsA, "t3", {zero[1]});
+    const String other_key = statsKeyOf(s.layout(), adoptedOf(*s.backend, s.layout()));
+    const uint64_t other_reads = s.backend->getCount(other_key);
+    stealLease(first);
+    ASSERT_EQ(stateOf(*s.backend, s.layout()).lease.owner, kGcA);
+    EXPECT_EQ(s.backend->getCount(other_key), other_reads);
+    const FoldStats regained = adoptedStats(*s.backend, s.layout());
+    EXPECT_EQ(regained.shards[0].blobs_referenced, std::optional<uint64_t>(s.referenced(0).first));
+    EXPECT_EQ(regained.shards[1].blobs_referenced, std::nullopt);
+    EXPECT_EQ(regained.head.blobs_referenced, std::nullopt);
+}
+
+/// Spec test 8: a failed write, then the next fold of the same leader continues from memory and writes a full object.
+/// A follower shows nothing in between.
+TEST(CASGCPoolStatistics, FailedWriteKeepsTheCandidateForTheNextFold)
+{
+    Scenario s;
+    const std::vector<uint64_t> zero = blobsInShard(0, 2);
+    const std::vector<uint64_t> one = blobsInShard(1, 2);
+    s.publish(kNsA, "t1", {zero[0], one[0]});
+    Gc gc(s.store, kGc);
+    StatisticsPhaseRows phases;
+    gc.setPhaseSink(phases.sink());
+    foldRound(gc);
+
+    const GcState state = stateOf(*s.backend, s.layout());
+    const AdoptedFold failing{.generation = state.snap_generation + 1, .attempt = state.lease.seq + 1};
+    s.backend->failNextWriteWith(statsKeyOf(s.layout(), failing), std::make_exception_ptr(std::runtime_error("injected")));
+    s.publish(kNsA, "t2", {zero[1]});
+    EXPECT_NO_THROW(foldRound(gc));
+    ASSERT_EQ(adoptedOf(*s.backend, s.layout()), failing);
+    EXPECT_FALSE(bytesAt(*s.backend, statsKeyOf(s.layout(), failing)).has_value());
+    EXPECT_EQ(phases.last().at(GcKey::is_statistics_written), 0u);
+    EXPECT_EQ(gc.poolStatistics().head(), std::nullopt) << "an unwritten head is not shown";
+
+    auto follower_pool = openStatsPool(s.backend, "follower");
+    Gc follower_gc(follower_pool, kGcB);
+    PoolStatisticsFollower follower;
+    follower.refresh(*follower_pool, follower_gc.poolStatistics(), sightingOf(follower_gc, failing));
+    EXPECT_EQ(follower_gc.poolStatistics().head(), std::nullopt);
+
+    /// The next fold carries shard 1, which only the candidate in memory knows.
+    s.publish(kNsB, "t3", {zero[0]});
+    const uint64_t reads_before = s.backend->getCount(statsKeyOf(s.layout(), failing));
+    foldRound(gc);
+    EXPECT_EQ(s.backend->getCount(statsKeyOf(s.layout(), failing)), reads_before) << "continued from memory";
+    EXPECT_EQ(phases.last().at(GcKey::is_parent_statistics_loaded), 1u);
+    expectReferencedAsCounted(adoptedStats(*s.backend, s.layout()), s);
+}
+
+/// A body of another round at the key of this fold: the round commits, the statistics are not shown, and the next fold
+/// writes a full object from memory.
+TEST(CASGCPoolStatistics, ForeignBodyAtTheKeyIsNotTakenAsWritten)
+{
+    Scenario s;
+    const std::vector<uint64_t> zero = blobsInShard(0, 2);
+    const std::vector<uint64_t> one = blobsInShard(1, 2);
+    s.publish(kNsA, "t1", {zero[0], one[0]});
+    Gc gc(s.store, kGc);
+    StatisticsPhaseRows phases;
+    gc.setPhaseSink(phases.sink());
+    foldRound(gc);
+    const GcState state = stateOf(*s.backend, s.layout());
+    const AdoptedFold next{.generation = state.snap_generation + 1, .attempt = state.lease.seq + 1};
+    putRaw(*s.backend, statsKeyOf(s.layout(), next), "a foreign body");
+
+    s.publish(kNsA, "t2", {zero[1]});
+    EXPECT_NO_THROW(foldRound(gc));
+    ASSERT_EQ(adoptedOf(*s.backend, s.layout()), next);
+    EXPECT_EQ(bytesAt(*s.backend, statsKeyOf(s.layout(), next)), std::optional<String>("a foreign body"));
+    EXPECT_EQ(phases.last().at(GcKey::is_statistics_written), 0u);
+    EXPECT_EQ(gc.poolStatistics().head(), std::nullopt);
+
+    s.publish(kNsB, "t3", {zero[0]});
+    foldRound(gc);
+    expectReferencedAsCounted(adoptedStats(*s.backend, s.layout()), s);
+}
+
+/// Spec test 13: a suppressed round counts what it folded; a deferred round writes nothing and keeps the head.
+TEST(CASGCPoolStatistics, SuppressedRoundCountsAndDeferredRoundWritesNothing)
+{
+    Scenario s(/*max_defer_rounds=*/8);
+    const std::vector<uint64_t> zero = blobsInShard(0, 2);
+    s.publish(kNsA, "t1", {zero[0]});
+    Gc gc(s.store, kGc);
+    foldRound(gc);
+    const size_t objects = statsObjectCount(*s.backend);
+    const auto head = gc.poolStatistics().head();
+    ASSERT_TRUE(head.has_value());
+
+    const RoundReport deferred = runRegularRoundReclaiming(gc);
+    ASSERT_TRUE(deferred.deferred);
+    EXPECT_EQ(statsObjectCount(*s.backend), objects);
+    EXPECT_EQ(gc.poolStatistics().head(), head);
+    ASSERT_TRUE(deferred.adopted_fold_seen.has_value());
+    EXPECT_EQ(deferred.adopted_fold_seen->fold, adoptedOf(*s.backend, s.layout()));
+
+    s.publish(kNsA, "t2", {zero[1]});
+    const RoundReport suppressed = gc.runRegularRound({}, /*allow_steal=*/true, UniversePolicy::StageA_Suppressed);
+    ASSERT_TRUE(suppressed.acquired_lease);
+    ASSERT_FALSE(suppressed.deferred);
+    EXPECT_EQ(statsObjectCount(*s.backend), objects + 1);
+    expectReferencedAsCounted(adoptedStats(*s.backend, s.layout()), s);
+}
+
+/// Spec test 15: a lost commit never publishes its candidate, and the next fold continues from the adopted snapshot; a
+/// commit whose answer was lost after it landed publishes.
+TEST(CASGCPoolStatistics, LostCommitDropsTheCandidateAndALandedCommitPublishes)
+{
+    Scenario s;
+    const std::vector<uint64_t> zero = blobsInShard(0, 3);
+    const std::vector<uint64_t> one = blobsInShard(1, 2);
+    s.publish(kNsA, "t1", {zero[0], one[0]});
+    Gc gc(s.store, kGc);
+    foldRound(gc);
+    const AdoptedFold adopted = adoptedOf(*s.backend, s.layout());
+    const auto shown = gc.poolStatistics().head();
+    const String state_key = s.layout().gcStateKey();
+
+    bool refuse = true;
+    gc.setRoundPointHookForTest([&](const Gc::RoundPointSiteForTest & site)
+    {
+        if (site.point == Gc::RoundPointForTest::AfterRequestsBeforeCommit && refuse)
+            s.backend->refuseNextWrite(state_key);
+    });
+    s.publish(kNsA, "t2", {zero[1]});
+    EXPECT_ANY_THROW(runRegularRoundReclaiming(gc));
+    refuse = false;
+    EXPECT_EQ(adoptedOf(*s.backend, s.layout()), adopted);
+    EXPECT_EQ(gc.poolStatistics().head(), shown) << "the candidate of a lost commit is not shown";
+
+    const uint64_t reads_before = s.backend->getCount(statsKeyOf(s.layout(), adopted));
+    foldRound(gc);
+    EXPECT_EQ(s.backend->getCount(statsKeyOf(s.layout(), adopted)), reads_before)
+        << "the held snapshot still describes the adopted seal";
+    expectReferencedAsCounted(adoptedStats(*s.backend, s.layout()), s);
+
+    bool lose_answer = true;
+    gc.setRoundPointHookForTest([&](const Gc::RoundPointSiteForTest & site)
+    {
+        if (site.point == Gc::RoundPointForTest::AfterRequestsBeforeCommit && lose_answer)
+            s.backend->injectAmbiguousLandedWrite(state_key);
+    });
+    s.publish(kNsB, "t3", {zero[2]});
+    foldRound(gc);
+    lose_answer = false;
+    const FoldStats landed = adoptedStats(*s.backend, s.layout());
+    EXPECT_EQ(gc.poolStatistics().head(), std::optional<FoldStatsHead>(landed.head));
+    expectReferencedAsCounted(landed, s);
+}
+
+/// A stop after the seal and before the statistics write leaves no object; a stop before the commit leaves one under an
+/// attempt nobody adopts. The next fold continues either way.
+TEST(CASGCPoolStatistics, StopAfterTheSealOrBeforeTheCommit)
+{
+    for (const auto point : {Gc::RoundPointForTest::AfterFoldSeal, Gc::RoundPointForTest::AfterRequestsBeforeCommit})
+    {
+        SCOPED_TRACE(static_cast<int>(point));
+        Scenario s;
+        const std::vector<uint64_t> zero = blobsInShard(0, 3);
+        const std::vector<uint64_t> one = blobsInShard(1, 2);
+        s.publish(kNsA, "t1", {zero[0], one[0]});
+        Gc gc(s.store, kGc);
+        foldRound(gc);
+        const AdoptedFold adopted = adoptedOf(*s.backend, s.layout());
+        const GcState state = stateOf(*s.backend, s.layout());
+        const AdoptedFold stopped{.generation = state.snap_generation + 1, .attempt = state.lease.seq + 1};
+
+        bool stop = true;
+        gc.setRoundPointHookForTest([&](const Gc::RoundPointSiteForTest & site)
+        {
+            if (site.point == point && stop)
+                throw DB::Exception(DB::ErrorCodes::ABORTED, "stopped by the test");
+        });
+        s.publish(kNsA, "t2", {zero[1]});
+        EXPECT_ANY_THROW(runRegularRoundReclaiming(gc));
+        stop = false;
+        EXPECT_EQ(adoptedOf(*s.backend, s.layout()), adopted);
+        EXPECT_EQ(bytesAt(*s.backend, statsKeyOf(s.layout(), stopped)).has_value(),
+                  point == Gc::RoundPointForTest::AfterRequestsBeforeCommit);
+
+        s.publish(kNsB, "t3", {zero[2]});
+        foldRound(gc);
+        expectReferencedAsCounted(adoptedStats(*s.backend, s.layout()), s);
+    }
+}
+
+/// Spec test 16: retention and the hand-off reclaim take the statistics objects with their generation prefixes.
+TEST(CASGCPoolStatistics, PruneAndHandOffLeaveNoObjectBehind)
+{
+    Scenario s;
+    const std::vector<uint64_t> zero = blobsInShard(0, 12);
+    const std::vector<uint64_t> one = blobsInShard(1, 2);
+    s.publish(kNsB, "carried", {one[0]});
+    Gc gc(s.store, kGc);
+    foldRound(gc);
+    const uint64_t carried_run_generation = adoptedOf(*s.backend, s.layout()).generation;
+    ASSERT_TRUE(bytesAt(*s.backend, statsKeyOf(s.layout(), adoptedOf(*s.backend, s.layout()))).has_value());
+    for (size_t i = 0; i < 8; ++i)
+    {
+        s.publish(kNsA, "z" + std::to_string(i), {zero[i]});
+        foldRound(gc);
+    }
+    /// Shard 1 moves off the generation its run was carried from since the first fold.
+    s.publish(kNsB, "moved", {one[1]});
+    foldRound(gc);
+    s.publish(kNsA, "z8", {zero[8]});
+    foldRound(gc);
+
+    std::set<String> attempts_with_stats;
+    std::set<String> attempts_with_seal;
+    for (const String & key : generationKeys(*s.backend))
+    {
+        const String attempt_prefix = key.substr(0, key.rfind('/') + 1);
+        if (key.ends_with("/fold_stats.zst"))
+            attempts_with_stats.insert(attempt_prefix);
+        if (key == attempt_prefix + "fold_seal" + String(storedSuffix(FormatId::FoldSeal)))
+            attempts_with_seal.insert(attempt_prefix);
+    }
+    for (const String & attempt : attempts_with_stats)
+        EXPECT_TRUE(attempts_with_seal.contains(attempt)) << "a statistics object outlived its seal under " << attempt;
+    EXPECT_LE(attempts_with_stats.size(), 3u);
+    for (const String & key : generationKeys(*s.backend))
+        EXPECT_FALSE(key.starts_with(s.layout().gcGenPrefix(carried_run_generation))) << key;
+    expectReferencedAsCounted(adoptedStats(*s.backend, s.layout()), s);
+}
+
+/// The rebuild round writes a statistics object that counts every shard and shows its head; the next fold continues
+/// from the held object.
+TEST(CASGCPoolStatistics, RebuildRoundWritesACompleteObject)
+{
+    Scenario s;
+    const std::vector<uint64_t> zero = blobsInShard(0, 2);
+    const std::vector<uint64_t> one = blobsInShard(1, 2);
+    s.publish(kNsA, "t1", {zero[0], one[0]});
+    Gc gc(s.store, kGc);
+    foldRound(gc);
+    const size_t objects = statsObjectCount(*s.backend);
+
+    const RebuildReport rebuilt = gc.runRebuildRound(/*force=*/true, {}, nullptr, {});
+    ASSERT_TRUE(rebuilt.performed) << rebuilt.refusal;
+    const AdoptedFold rebuilt_fold = adoptedOf(*s.backend, s.layout());
+    EXPECT_EQ(statsObjectCount(*s.backend), objects + 1);
+    const FoldStats written = adoptedStats(*s.backend, s.layout());
+    expectReferencedAsCounted(written, s);
+    EXPECT_EQ(written.head.generation, rebuilt_fold.generation);
+    EXPECT_EQ(written.head.namespaces_live, std::optional<uint64_t>(1));
+    EXPECT_EQ(written.head.blobs_condemned, std::optional<uint64_t>(0));
+    ASSERT_TRUE(gc.poolStatistics().head().has_value());
+    EXPECT_EQ(*gc.poolStatistics().head(), written.head);
+
+    /// The next fold continues from the held object, so it reads no statistics object.
+    s.publish(kNsB, "t2", {one[1]});
+    const uint64_t reads_before = s.backend->getCount(statsKeyOf(s.layout(), rebuilt_fold));
+    foldRound(gc);
+    EXPECT_EQ(s.backend->getCount(statsKeyOf(s.layout(), rebuilt_fold)), reads_before);
+    const FoldStats after = adoptedStats(*s.backend, s.layout());
+    expectReferencedAsCounted(after, s);
+    EXPECT_EQ(after.head.namespaces_live, std::optional<uint64_t>(2));
+}
+
+namespace
+{
+
+/// The age of the oldest `Removing` namespace, as `system.cas_gc` and the metrics show it.
+std::optional<uint64_t> removingGaugeOf(const FoldStatsHead & head)
+{
+    for (const DiskMetric & metric : poolStatisticsMetrics(head, head.written_at_ms))
+        if (metric.name == "CASNamespacesRemovingOldestAgeRounds")
+            return static_cast<uint64_t>(metric.value);
+    return std::nullopt;
+}
+
+std::optional<uint64_t> removingAgeOf(const FoldStatsHead & head)
+{
+    std::optional<uint64_t> age;
+    forEachPoolStatistic(head, [&](std::string_view name, const std::optional<uint64_t> & value)
+    {
+        if (name == "namespaces_removing_oldest_age_rounds")
+            age = value;
+    });
+    return age;
+}
+
+}
+
+/// A namespace dropped and not yet dismantled: its age grows by one per GC round, the oldest of two is shown, and the
+/// age is gone with the last such row.
+TEST(CASGCPoolStatistics, OldestRemovingNamespaceAgesByOnePerRoundAndEndsWithTheRow)
+{
+    Scenario s;
+    const std::vector<uint64_t> zero = blobsInShard(0, 2);
+    s.publish(kNsA, "t1", {zero[0]});
+    s.publish(kNsB, "t2", {zero[1]});
+    Gc gc(s.store, kGc);
+    foldRound(gc);
+    EXPECT_EQ(adoptedStats(*s.backend, s.layout()).head.oldest_removing_round, std::nullopt);
+    EXPECT_EQ(adoptedStats(*s.backend, s.layout()).head.namespaces_removing, std::optional<uint64_t>(0));
+
+    const uint64_t dropped_a = stateOf(*s.backend, s.layout()).round;
+    s.startRemoving(kNsA, dropped_a);
+    for (uint64_t age = 1; age <= 3; ++age)
+    {
+        foldRound(gc);
+        const FoldStatsHead head = adoptedStats(*s.backend, s.layout()).head;
+        ASSERT_EQ(head.namespaces_removing, std::optional<uint64_t>(1)) << "the row must outlive the round";
+        EXPECT_EQ(head.oldest_removing_round, std::optional<uint64_t>(dropped_a));
+        EXPECT_EQ(removingAgeOf(head), std::optional<uint64_t>(age));
+        EXPECT_EQ(removingGaugeOf(head), removingAgeOf(head)) << "the gauge and the column show one age";
+    }
+
+    s.startRemoving(kNsB, stateOf(*s.backend, s.layout()).round);
+    foldRound(gc);
+    const FoldStatsHead two = adoptedStats(*s.backend, s.layout()).head;
+    EXPECT_EQ(two.namespaces_removing, std::optional<uint64_t>(2));
+    EXPECT_EQ(two.oldest_removing_round, std::optional<uint64_t>(dropped_a)) << "the older of the two";
+    EXPECT_EQ(removingAgeOf(two), std::optional<uint64_t>(4));
+
+    s.eraseFromCatalog(kNsA);
+    foldRound(gc);
+    const FoldStatsHead only_b = adoptedStats(*s.backend, s.layout()).head;
+    EXPECT_EQ(only_b.namespaces_removing, std::optional<uint64_t>(1));
+    EXPECT_EQ(removingAgeOf(only_b), std::optional<uint64_t>(2)) << "the age of the newer row now";
+
+    s.eraseFromCatalog(kNsB);
+    foldRound(gc);
+    const FoldStatsHead none = adoptedStats(*s.backend, s.layout()).head;
+    EXPECT_EQ(none.namespaces_removing, std::optional<uint64_t>(0));
+    EXPECT_EQ(none.oldest_removing_round, std::nullopt);
+    EXPECT_EQ(removingAgeOf(none), std::nullopt);
+    EXPECT_EQ(removingGaugeOf(none), std::nullopt);
+    EXPECT_EQ(gc.poolStatistics().head(), std::optional<FoldStatsHead>(none));
+}
+
+/// The rebuild round counts the catalog with the same helper: it records the same `oldest_removing_round`.
+TEST(CASGCPoolStatistics, RebuildRoundRecordsTheSameOldestRemovingRound)
+{
+    Scenario s;
+    const std::vector<uint64_t> zero = blobsInShard(0, 2);
+    s.publish(kNsA, "t1", {zero[0]});
+    s.publish(kNsB, "t2", {zero[1]});
+    Gc gc(s.store, kGc);
+    foldRound(gc);
+    const uint64_t dropped = stateOf(*s.backend, s.layout()).round;
+    s.startRemoving(kNsA, dropped);
+    foldRound(gc);
+    const FoldStatsHead folded = adoptedStats(*s.backend, s.layout()).head;
+    ASSERT_EQ(folded.oldest_removing_round, std::optional<uint64_t>(dropped));
+
+    const RebuildReport rebuilt = gc.runRebuildRound(/*force=*/true, {}, nullptr, {});
+    ASSERT_TRUE(rebuilt.performed) << rebuilt.refusal;
+    const FoldStatsHead after = adoptedStats(*s.backend, s.layout()).head;
+    EXPECT_EQ(after.namespaces_removing, std::optional<uint64_t>(1));
+    EXPECT_EQ(after.oldest_removing_round, folded.oldest_removing_round);
+    EXPECT_EQ(removingAgeOf(after), std::optional<uint64_t>(after.round - dropped));
+}
+
+/// A drop that found no `gc/state` stamps round 0, which names no round: the age is unknown, not the round of the
+/// pool, and no other row's round stands in for it.
+TEST(CASGCPoolStatistics, RemovingNamespaceStampedWithRoundZeroHasNoAge)
+{
+    Scenario s;
+    const std::vector<uint64_t> zero = blobsInShard(0, 2);
+    s.publish(kNsA, "t1", {zero[0]});
+    s.publish(kNsB, "t2", {zero[1]});
+    Gc gc(s.store, kGc);
+    foldRound(gc);
+    foldRound(gc);
+
+    s.startRemoving(kNsA, 0);
+    foldRound(gc);
+    const FoldStatsHead head = adoptedStats(*s.backend, s.layout()).head;
+    EXPECT_EQ(head.namespaces_removing, std::optional<uint64_t>(1));
+    EXPECT_EQ(head.oldest_removing_round, std::nullopt);
+    EXPECT_EQ(removingAgeOf(head), std::nullopt);
+
+    s.startRemoving(kNsB, stateOf(*s.backend, s.layout()).round);
+    foldRound(gc);
+    const FoldStatsHead both = adoptedStats(*s.backend, s.layout()).head;
+    EXPECT_EQ(both.namespaces_removing, std::optional<uint64_t>(2));
+    EXPECT_EQ(both.oldest_removing_round, std::nullopt) << "the row without a round may be the oldest";
+}
+
+/// The row without a round sorts second in the catalog: the age is unknown whichever order the helper meets the rows in.
+TEST(CASGCPoolStatistics, RemovingNamespaceWithRoundZeroSortingSecondHasNoAge)
+{
+    Scenario s;
+    const std::vector<uint64_t> zero = blobsInShard(0, 2);
+    s.publish(kNsA, "t1", {zero[0]});
+    s.publish(kNsB, "t2", {zero[1]});
+    Gc gc(s.store, kGc);
+    foldRound(gc);
+    foldRound(gc);
+
+    s.startRemoving(kNsA, stateOf(*s.backend, s.layout()).round);
+    s.startRemoving(kNsB, 0);
+    foldRound(gc);
+    const FoldStatsHead head = adoptedStats(*s.backend, s.layout()).head;
+    EXPECT_EQ(head.namespaces_removing, std::optional<uint64_t>(2));
+    EXPECT_EQ(head.oldest_removing_round, std::nullopt);
+    EXPECT_EQ(removingAgeOf(head), std::nullopt);
+}
+
+/// Spec test 19: leaders alternate with a build that writes no object. Every round commits; tier A is complete in each
+/// round, and the reducer counts return shard by shard.
+TEST(CASGCPoolStatistics, AlternatingWithABuildThatWritesNoObject)
+{
+    Scenario s;
+    const std::vector<uint64_t> zero = blobsInShard(0, 3);
+    const std::vector<uint64_t> one = blobsInShard(1, 3);
+    Gc current(s.store, kGcA);
+    Gc older(s.store, kGcB);
+    s.publish(kNsA, "t1", {zero[0], one[0]});
+    foldRound(current);
+
+    /// The older build's fold: its object is removed, as a build without the change would not have written it.
+    EXPECT_FALSE(runRegularRoundReclaiming(older).acquired_lease);
+    s.publish(kNsA, "t2", {zero[1]});
+    stealLease(older);
+    removeKey(*s.backend, statsKeyOf(s.layout(), adoptedOf(*s.backend, s.layout())));
+
+    EXPECT_FALSE(runRegularRoundReclaiming(current).acquired_lease);
+    s.publish(kNsB, "t3", {one[1]});
+    EXPECT_NO_THROW(stealLease(current));
+    const FoldStats after_old = adoptedStats(*s.backend, s.layout());
+    EXPECT_EQ(after_old.head.namespaces_live, std::optional<uint64_t>(2));
+    EXPECT_EQ(after_old.shards[0].blobs_referenced, std::nullopt);
+    EXPECT_EQ(after_old.shards[1].blobs_referenced, std::optional<uint64_t>(s.referenced(1).first));
+
+    s.publish(kNsA, "t4", {zero[2]});
+    foldRound(current);
+    expectReferencedAsCounted(adoptedStats(*s.backend, s.layout()), s);
+}
+
+/// Spec test 23: a follower reads the adopted object and the seal once per change of the adopted pair; it shows nothing
+/// after a 404 or a checksum mismatch, keeps the older head when a read fails, and a takeover by a server holding only
+/// a head reads nothing.
+TEST(CASGCPoolStatistics, FollowerReadsOncePerAdoptedFold)
+{
+    Scenario s;
+    const std::vector<uint64_t> zero = blobsInShard(0, 6);
+    const std::vector<uint64_t> one = blobsInShard(1, 2);
+    Gc leader(s.store, kGcA);
+    auto follower_pool = openStatsPool(s.backend, "follower");
+    Gc follower_gc(follower_pool, kGcB);
+    PoolStatisticsFollower follower;
+    /// A tick of the follower while the leader is alive: its heartbeat moved since the last tick.
+    const auto tick = [&]
+    {
+        Gc::pulseHeartbeat(*s.store, kGcA);
+        const RoundReport report = runRegularRoundReclaiming(follower_gc);
+        EXPECT_FALSE(report.acquired_lease);
+        ASSERT_TRUE(report.adopted_fold_seen.has_value());
+        EXPECT_EQ(report.adopted_fold_seen->fold, adoptedOf(*s.backend, s.layout()));
+        if (report.adopted_fold_seen)
+            follower.refresh(*follower_pool, follower_gc.poolStatistics(), *report.adopted_fold_seen);
+    };
+    const auto seal_key = [&](AdoptedFold fold) { return s.layout().foldSealKey(fold.generation, fold.attempt); };
+    const auto fold_next = [&](size_t i)
+    {
+        s.publish(kNsA, "t" + std::to_string(i), {zero[i]});
+        foldRound(leader);
+        return adoptedOf(*s.backend, s.layout());
+    };
+
+    s.publish(kNsB, "base", {one[0]});
+    const AdoptedFold good = fold_next(0);
+    const uint64_t seal_reads_before = s.backend->getCount(seal_key(good));
+    tick();
+    EXPECT_EQ(s.backend->getCount(statsKeyOf(s.layout(), good)), 1u);
+    EXPECT_EQ(s.backend->getCount(seal_key(good)), seal_reads_before + 1);
+    EXPECT_EQ(follower_gc.poolStatistics().head(), std::optional<FoldStatsHead>(adoptedStats(*s.backend, s.layout()).head));
+    const uint64_t good_reads = s.backend->getCount(statsKeyOf(s.layout(), good));
+    tick();
+    EXPECT_EQ(s.backend->getCount(statsKeyOf(s.layout(), good)), good_reads) << "the same pair is not read again";
+
+    const AdoptedFold missing = fold_next(1);
+    removeKey(*s.backend, statsKeyOf(s.layout(), missing));
+    tick();
+    tick();
+    EXPECT_EQ(s.backend->getCount(statsKeyOf(s.layout(), missing)), 1u) << "a 404 is remembered for the pair";
+    EXPECT_EQ(follower_gc.poolStatistics().head(), std::nullopt);
+
+    const AdoptedFold mismatch = fold_next(2);
+    FoldStats wrong = adoptedStats(*s.backend, s.layout());
+    wrong.head.seal_checksum += 1;
+    putRaw(*s.backend, statsKeyOf(s.layout(), mismatch), sealObject(FormatId::FoldStats, encodeFoldStats(wrong)));
+    tick();
+    EXPECT_EQ(follower_gc.poolStatistics().head(), std::nullopt) << "a head bound to another seal is never shown";
+
+    const AdoptedFold shown = fold_next(3);
+    tick();
+    ASSERT_TRUE(follower_gc.poolStatistics().holds(shown));
+    const AdoptedFold unread = fold_next(4);
+    s.backend->failNextReadWith(statsKeyOf(s.layout(), unread), std::make_exception_ptr(std::runtime_error("injected")));
+    tick();
+    EXPECT_TRUE(follower_gc.poolStatistics().holds(shown)) << "a failed read keeps the older head";
+    tick();
+    EXPECT_TRUE(follower_gc.poolStatistics().holds(unread));
+
+    /// The follower holds only a head, which never continues a fold: its first fold as leader carries shard 1 unknown.
+    const uint64_t reads_before = s.backend->getCount(statsKeyOf(s.layout(), unread));
+    s.publish(kNsA, "t5", {zero[5]});
+    stealLease(follower_gc);
+    ASSERT_EQ(stateOf(*s.backend, s.layout()).lease.owner, kGcB);
+    EXPECT_EQ(s.backend->getCount(statsKeyOf(s.layout(), unread)), reads_before);
+    const FoldStats taken_over = adoptedStats(*s.backend, s.layout());
+    EXPECT_EQ(taken_over.shards[0].blobs_referenced, std::optional<uint64_t>(s.referenced(0).first));
+    EXPECT_EQ(taken_over.shards[1].blobs_referenced, std::nullopt);
+}
+
+/// A follower shows what it read for the pair `gc/state` adopts, even when that pair is of an older generation than the
+/// head it shows, as after a recovery that numbered the adopted fold from surviving artifacts.
+TEST(CASGCPoolStatistics, FollowerClearsAHeadOfANewerGenerationThanTheAdoptedFold)
+{
+    Scenario s;
+    const std::vector<uint64_t> zero = blobsInShard(0, 2);
+    Gc leader(s.store, kGcA);
+    auto follower_pool = openStatsPool(s.backend, "follower");
+    Gc follower_gc(follower_pool, kGcB);
+    PoolStatisticsFollower follower;
+    s.publish(kNsA, "t0", {zero[0]});
+    foldRound(leader);
+    const AdoptedFold older = adoptedOf(*s.backend, s.layout());
+    s.publish(kNsA, "t1", {zero[1]});
+    foldRound(leader);
+    const AdoptedFold newer = adoptedOf(*s.backend, s.layout());
+    follower.refresh(*follower_pool, follower_gc.poolStatistics(), sightingOf(follower_gc, newer));
+    ASSERT_TRUE(follower_gc.poolStatistics().holds(newer));
+
+    removeKey(*s.backend, statsKeyOf(s.layout(), older));
+    follower.refresh(*follower_pool, follower_gc.poolStatistics(), sightingOf(follower_gc, older));
+    EXPECT_EQ(follower_gc.poolStatistics().head(), std::nullopt) << "the adopted fold has no statistics";
+}
+
+/// A follower's read that a round of the same server overtakes publishes nothing: the round, which took the lease and
+/// committed a fold whose statistics write failed, cleared the head while the follower's seal read was in flight.
+TEST(CASGCPoolStatistics, FollowerReadOvertakenByALocalRoundPublishesNothing)
+{
+    auto backend = std::make_shared<TimeTakingBackend>();
+    Scenario s(/*max_defer_rounds=*/0, /*intent_create_budget=*/0, backend);
+    const std::vector<uint64_t> zero = blobsInShard(0, 2);
+    Gc leader(s.store, kGcA);
+    auto follower_pool = openStatsPool(s.backend, "follower");
+    Gc follower_gc(follower_pool, kGcB);
+    PoolStatisticsFollower follower;
+    s.publish(kNsA, "t0", {zero[0]});
+    foldRound(leader);
+    const RoundReport tick = runRegularRoundReclaiming(follower_gc);
+    ASSERT_FALSE(tick.acquired_lease);
+    ASSERT_TRUE(tick.adopted_fold_seen.has_value());
+    const AdoptedFold followed = tick.adopted_fold_seen->fold;
+
+    /// While the follower reads the seal, the leader stays idle and the follower's next round steals the lease.
+    bool overtaken = false;
+    backend->armWith(TimeTakingBackend::Verb::Read,
+        [&](const String & key) { return key == s.layout().foldSealKey(followed.generation, followed.attempt); },
+        [&]
+        {
+            const GcState state = stateOf(*s.backend, s.layout());
+            const AdoptedFold failing{.generation = state.snap_generation + 1, .attempt = state.lease.seq + 1};
+            s.backend->failNextWriteWith(statsKeyOf(s.layout(), failing), std::make_exception_ptr(std::runtime_error("injected")));
+            s.publish(kNsA, "t1", {zero[1]});
+            stealLease(follower_gc);
+            overtaken = adoptedOf(*s.backend, s.layout()) == failing;
+        });
+    follower.refresh(*follower_pool, follower_gc.poolStatistics(), *tick.adopted_fold_seen);
+    ASSERT_TRUE(overtaken) << "positive control: the round committed during the seal read";
+    EXPECT_EQ(follower_gc.poolStatistics().head(), std::nullopt) << "the overtaken read republished an older head";
+}
+
+/// A follower's read sends one attempt per request, so a slow store delays the scheduler's next lease observation by
+/// at most one attempt of each of its two reads. A failed read keeps the older head and is tried again later.
+TEST(CASGCPoolStatistics, FollowerReadOfASlowStoreSendsOneAttempt)
+{
+    for (const bool slow_seal : {false, true})
+    {
+        SCOPED_TRACE(slow_seal);
+        /// The armed backend calls the predicate until the pools are destroyed, so its state is declared first.
+        std::atomic<bool> slow{true};
+        auto backend = std::make_shared<TimeTakingBackend>();
+        Scenario s(/*max_defer_rounds=*/0, /*intent_create_budget=*/0, backend);
+        Gc leader(s.store, kGcA);
+        s.publish(kNsA, "t0", {blobsInShard(0, 1)[0]});
+        foldRound(leader);
+        const AdoptedFold adopted = adoptedOf(*s.backend, s.layout());
+        auto follower_pool = openStatsPool(s.backend, "follower");
+        auto clock = VirtualRetryClock::installOn(follower_pool);
+        backend->useClock(clock);
+        Gc follower_gc(follower_pool, kGcB);
+        PoolStatisticsFollower follower;
+
+        constexpr uint64_t kAttemptMs = 20'000;
+        const String slowed = slow_seal ? s.layout().foldSealKey(adopted.generation, adopted.attempt) : statsKeyOf(s.layout(), adopted);
+        backend->arm(TimeTakingBackend::Verb::Read, [&slow, slowed](const String & key) { return slow && key == slowed; }, kAttemptMs,
+            /*times=*/1000, TimeTakingBackend::Ending::LostBeforeLanding);
+        const size_t journal_before = backend->seenCount();
+        const uint64_t started_ms = clock->nowMs();
+        follower.refresh(*follower_pool, follower_gc.poolStatistics(), sightingOf(follower_gc, adopted));
+        EXPECT_LE(clock->nowMs() - started_ms, kAttemptMs + 1);
+        EXPECT_EQ(backend->seenSince(journal_before, TimeTakingBackend::Verb::Read, slowed), 1u);
+        EXPECT_EQ(follower_gc.poolStatistics().head(), std::nullopt);
+
+        slow = false;
+        follower.refresh(*follower_pool, follower_gc.poolStatistics(), sightingOf(follower_gc, adopted));
+        EXPECT_TRUE(follower_gc.poolStatistics().holds(adopted));
+    }
+}
+
+/// A follower whose scheduler was asked to stop sends no read: the first attempt of a read is not checked for a stop.
+TEST(CASGCPoolStatistics, StoppedFollowerSendsNoRead)
+{
+    Scenario s;
+    Gc leader(s.store, kGcA);
+    s.publish(kNsA, "t0", {blobsInShard(0, 1)[0]});
+    foldRound(leader);
+    const AdoptedFold adopted = adoptedOf(*s.backend, s.layout());
+    auto follower_pool = openStatsPool(s.backend, "follower");
+    Gc follower_gc(follower_pool, kGcB);
+    PoolStatisticsFollower follower;
+
+    const uint64_t reads_before = s.backend->getCount(statsKeyOf(s.layout(), adopted));
+    {
+        const auto owner = OwnerScope::background([] { throw DB::Exception(DB::ErrorCodes::ABORTED, "stopped by the test"); });
+        follower.refresh(*follower_pool, follower_gc.poolStatistics(), sightingOf(follower_gc, adopted));
+    }
+    EXPECT_EQ(s.backend->getCount(statsKeyOf(s.layout(), adopted)), reads_before);
+    EXPECT_EQ(follower_gc.poolStatistics().head(), std::nullopt);
+    follower.refresh(*follower_pool, follower_gc.poolStatistics(), sightingOf(follower_gc, adopted));
+    EXPECT_TRUE(follower_gc.poolStatistics().holds(adopted)) << "a stopped read is tried again";
+}
+
+/// A failed statistics step, a memory limit included, neither ends the round nor ends the process: the round commits
+/// and the statistics of that fold are unknown. The counts of the phase row are recorded while the scope unwinds, where
+/// an escaping exception would call `std::terminate`.
+TEST(CASGCPoolStatistics, FailedStatisticsStepDoesNotEndTheRound)
+{
+    using Step = Gc::StatisticsStepForTest;
+    for (const Step step : {Step::SealChecksum, Step::ShardInput, Step::PhaseMetrics})
+    {
+        SCOPED_TRACE(static_cast<int>(step));
+        Scenario s;
+        const std::vector<uint64_t> zero = blobsInShard(0, 3);
+        const std::vector<uint64_t> one = blobsInShard(1, 2);
+        s.publish(kNsA, "t1", {zero[0], one[0]});
+        Gc gc(s.store, kGc);
+        foldRound(gc);
+
+        size_t failures = 0;
+        gc.setStatisticsStepHookForTest([&](Step at)
+        {
+            if (at != step)
+                return;
+            ++failures;
+            throw DB::Exception(DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED, "injected by the test");
+        });
+        s.publish(kNsA, "t2", {zero[1]});
+        const uint64_t round_before = stateOf(*s.backend, s.layout()).round;
+        EXPECT_NO_THROW(runRegularRoundReclaiming(gc));
+        gc.setStatisticsStepHookForTest({});
+        EXPECT_GE(failures, 1u) << "positive control: the step ran";
+        EXPECT_EQ(stateOf(*s.backend, s.layout()).round, round_before + 1);
+        const AdoptedFold failed_fold = adoptedOf(*s.backend, s.layout());
+        if (step == Step::PhaseMetrics)
+        {
+            EXPECT_EQ(gc.poolStatistics().head(), std::optional<FoldStatsHead>(adoptedStats(*s.backend, s.layout()).head))
+                << "the counts of the phase row are not the statistics";
+        }
+        else
+        {
+            EXPECT_FALSE(bytesAt(*s.backend, statsKeyOf(s.layout(), failed_fold)).has_value());
+            EXPECT_EQ(gc.poolStatistics().head(), std::nullopt);
+        }
+
+        s.publish(kNsB, "t3", {zero[2], one[1]});
+        foldRound(gc);
+        expectReferencedAsCounted(adoptedStats(*s.backend, s.layout()), s);
+    }
+}
+
+/// The log line of a statistics failure can fail too; the round still commits.
+TEST(CASGCPoolStatistics, FailedReportOfAStatisticsFailureDoesNotEndTheRound)
+{
+    Scenario s;
+    s.publish(kNsA, "t1", {blobsInShard(0, 1)[0]});
+    Gc gc(s.store, kGc);
+    foldRound(gc);
+
+    const GcState state = stateOf(*s.backend, s.layout());
+    const AdoptedFold failing{.generation = state.snap_generation + 1, .attempt = state.lease.seq + 1};
+    s.backend->failNextWriteWith(statsKeyOf(s.layout(), failing), std::make_exception_ptr(std::runtime_error("injected")));
+    size_t reports = 0;
+    gc.setStatisticsStepHookForTest([&](Gc::StatisticsStepForTest at)
+    {
+        if (at != Gc::StatisticsStepForTest::FailureReport)
+            return;
+        ++reports;
+        throw DB::Exception(DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED, "injected by the test");
+    });
+    s.publish(kNsB, "t2", {blobsInShard(1, 1)[0]});
+    EXPECT_NO_THROW(runRegularRoundReclaiming(gc));
+    gc.setStatisticsStepHookForTest({});
+    EXPECT_GE(reports, 1u) << "positive control: the write failed and was reported";
+    EXPECT_EQ(adoptedOf(*s.backend, s.layout()), failing);
+    EXPECT_EQ(gc.poolStatistics().head(), std::nullopt);
+}
+
+/// GC's requests do not depend on the mount fence, so a statistics failure while it is lost does not end the round.
+TEST(CASGCPoolStatistics, StatisticsFailureWithALostMountFenceDoesNotEndTheRound)
+{
+    Scenario s;
+    s.publish(kNsA, "t1", {blobsInShard(0, 1)[0]});
+    Gc gc(s.store, kGc);
+    foldRound(gc);
+
+    s.store->tripMountLost();
+    ASSERT_FALSE(s.store->mayMutate());
+    const GcState state = stateOf(*s.backend, s.layout());
+    const AdoptedFold failing{.generation = state.snap_generation + 1, .attempt = state.lease.seq + 1};
+    s.backend->failNextWriteWith(statsKeyOf(s.layout(), failing), std::make_exception_ptr(std::runtime_error("injected")));
+    s.publish(kNsB, "t2", {blobsInShard(1, 1)[0]});
+    EXPECT_NO_THROW(runRegularRoundReclaiming(gc));
+    EXPECT_EQ(adoptedOf(*s.backend, s.layout()), failing);
+    EXPECT_FALSE(bytesAt(*s.backend, statsKeyOf(s.layout(), failing)).has_value());
+}
+
+/// A statistics failure while the owner of the round asked to stop ends the round with the owner's verdict, before the
+/// commit, as every catch that would swallow a failure does.
+TEST(CASGCPoolStatistics, StatisticsFailureAfterAStopEndsTheRound)
+{
+    Scenario s;
+    const std::vector<uint64_t> zero = blobsInShard(0, 2);
+    s.publish(kNsA, "t1", {zero[0]});
+    Gc gc(s.store, kGc);
+    foldRound(gc);
+    const AdoptedFold adopted = adoptedOf(*s.backend, s.layout());
+
+    std::atomic<bool> stopped{false};
+    gc.setStatisticsStepHookForTest([&](Gc::StatisticsStepForTest at)
+    {
+        if (at != Gc::StatisticsStepForTest::ShardInput)
+            return;
+        stopped = true;
+        throw DB::Exception(DB::ErrorCodes::MEMORY_LIMIT_EXCEEDED, "injected by the test");
+    });
+    s.publish(kNsA, "t2", {zero[1]});
+    {
+        const auto owner = OwnerScope::background([&stopped]
+        {
+            if (stopped)
+                throw DB::Exception(DB::ErrorCodes::ABORTED, "stopped by the test");
+        });
+        expectThrowsCode(DB::ErrorCodes::ABORTED, [&] { (void)runRegularRoundReclaiming(gc); });
+    }
+    gc.setStatisticsStepHookForTest({});
+    EXPECT_EQ(adoptedOf(*s.backend, s.layout()), adopted);
+}
+
+/// The first fold of a leader without a snapshot of the adopted seal, after a takeover or a restart, reads no statistics
+/// object: its statistics start over, and a shard it carries has no count until a fold reduces it.
+TEST(CASGCPoolStatistics, LeaderWithoutAHeldSnapshotReadsNoObject)
+{
+    Scenario s;
+    const std::vector<uint64_t> zero = blobsInShard(0, 3);
+    const std::vector<uint64_t> one = blobsInShard(1, 3);
+    Gc first(s.store, kGcA);
+    Gc second(s.store, kGcB);
+    s.publish(kNsA, "t1", {zero[0], one[0]});
+    foldRound(first);
+    EXPECT_FALSE(runRegularRoundReclaiming(second).acquired_lease);
+
+    /// The takeover fold reduces shard 1 only.
+    const String takeover_parent = statsKeyOf(s.layout(), adoptedOf(*s.backend, s.layout()));
+    s.publish(kNsB, "t2", {one[1]});
+    StatisticsPhaseRows phases;
+    second.setPhaseSink(phases.sink());
+    const uint64_t takeover_reads = s.backend->getCount(takeover_parent);
+    stealLease(second);
+    ASSERT_EQ(stateOf(*s.backend, s.layout()).lease.owner, kGcB);
+    EXPECT_EQ(s.backend->getCount(takeover_parent), takeover_reads) << "the takeover read the adopted object";
+    const FoldStats after_takeover = adoptedStats(*s.backend, s.layout());
+    EXPECT_EQ(after_takeover.shards[0].blobs_referenced, std::nullopt);
+    EXPECT_EQ(after_takeover.shards[1].blobs_referenced, std::optional<uint64_t>(s.referenced(1).first));
+    EXPECT_EQ(after_takeover.head.blobs_referenced, std::nullopt);
+    EXPECT_EQ(after_takeover.head.namespaces_live, std::optional<uint64_t>(2));
+    EXPECT_EQ(phases.last().at(GcKey::is_parent_statistics_loaded), 0u);
+
+    /// A restart of the leader: the same identity, nothing held. Its fold reduces shard 0 only.
+    Gc restarted(s.store, kGcB);
+    const String restart_parent = statsKeyOf(s.layout(), adoptedOf(*s.backend, s.layout()));
+    s.publish(kNsA, "t3", {zero[1]});
+    const uint64_t restart_reads = s.backend->getCount(restart_parent);
+    foldRound(restarted);
+    EXPECT_EQ(s.backend->getCount(restart_parent), restart_reads) << "the restarted leader read the adopted object";
+    const FoldStats after_restart = adoptedStats(*s.backend, s.layout());
+    EXPECT_EQ(after_restart.shards[0].blobs_referenced, std::optional<uint64_t>(s.referenced(0).first));
+    EXPECT_EQ(after_restart.shards[1].blobs_referenced, std::nullopt);
+    EXPECT_EQ(restarted.poolStatistics().head(), std::optional<FoldStatsHead>(after_restart.head));
+
+    /// Its next fold reduces shard 1 and continues shard 0 from the snapshot it holds.
+    s.publish(kNsB, "t4", {one[2]});
+    foldRound(restarted);
+    expectReferencedAsCounted(adoptedStats(*s.backend, s.layout()), s);
+}
+
+/// Statistics requests delay a round by at most one request window in total, also on the first fold of a restarted
+/// leader. Each attempt of a statistics request takes `kAttemptMs` and is lost, so the requests use their whole windows.
+TEST(CASGCPoolStatistics, SlowStatisticsRequestsDelayTheRoundByOneWindowAtMost)
+{
+    /// The armed backend calls the predicate until the pool is destroyed, so its state is declared first.
+    std::atomic<bool> slow{true};
+    auto backend = std::make_shared<TimeTakingBackend>();
+    auto store = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test", .gc_shards = kShards,
+        .gc_fold_max_defer_rounds = 0, .unsafe_remount_no_delay = true});
+    auto clock = VirtualRetryClock::installOn(store);
+    backend->useClock(clock);
+    const Layout & layout = store->layout();
+    const std::vector<uint64_t> zero = blobsInShard(0, 2);
+    writeBlobBody(*backend, layout, hashOf(zero[0]));
+    writeBlobBody(*backend, layout, hashOf(zero[1]));
+    writeManifestRaw(*backend, layout, kNsA, ref(1, 1), {blobEntryFor("a", hashOf(zero[0]))});
+    publishCommittedTransition(*backend, layout, kNsA, "t1", std::nullopt, ref(1, 1));
+    {
+        Gc gc(store, kGc);
+        foldRound(gc);
+    }
+    ASSERT_EQ(statsObjectCount(*backend), 1u);
+
+    Gc restarted(store, kGc);
+    StatisticsPhaseRows phases;
+    restarted.setPhaseSink(phases.sink());
+    writeManifestRaw(*backend, layout, kNsA, ref(2, 1), {blobEntryFor("b", hashOf(zero[1]))});
+    publishCommittedTransition(*backend, layout, kNsA, "t2", std::nullopt, ref(2, 1));
+    constexpr uint64_t kAttemptMs = 20'000;
+    const auto statistics_key = [&slow](const String & key) { return slow && key.ends_with("/fold_stats.zst"); };
+    for (const auto verb : {TimeTakingBackend::Verb::Read, TimeTakingBackend::Verb::Write})
+        backend->arm(verb, statistics_key, kAttemptMs, /*times=*/1000, TimeTakingBackend::Ending::LostBeforeLanding);
+    const uint64_t started_ms = clock->nowMs();
+    EXPECT_NO_THROW(foldRound(restarted));
+    const uint64_t elapsed_ms = clock->nowMs() - started_ms;
+    slow = false;
+    EXPECT_GE(elapsed_ms, kDefaultRequestWindowMs - kAttemptMs) << "positive control: the write used its window";
+    /// The attempt in flight at the deadline and the pauses around it overrun the window by less than two attempts; a
+    /// second window would add a whole `kDefaultRequestWindowMs`.
+    EXPECT_LT(elapsed_ms, kDefaultRequestWindowMs + 2 * kAttemptMs);
+    EXPECT_EQ(phases.last().at(GcKey::is_statistics_written), 0u);
+    EXPECT_EQ(statsObjectCount(*backend), 1u) << "the slow write landed nothing";
+}
+
+/// The scheduler shows the held head and whether it leads, and the duration of the last attempt that led a round.
+TEST(CASGCPoolStatistics, SchedulerShowsTheHeldHead)
+{
+    Scenario s;
+    s.publish(kNsA, "t1", {blobsInShard(0, 1)[0]});
+    CasGcScheduler sched(s.store, std::chrono::seconds(1), "test::gc", "ca", {});
+    EXPECT_EQ(sched.poolStatistics().head, std::nullopt);
+    EXPECT_EQ(sched.liveState().last_led_round_duration_microseconds, std::nullopt);
+    ASSERT_TRUE(sched.runOneRoundNow(GcRoundLogRecord::Trigger::Manual).acquired_lease);
+    const CasGcScheduler::PoolStatisticsView view = sched.poolStatistics();
+    EXPECT_EQ(view.head, std::optional<FoldStatsHead>(adoptedStats(*s.backend, s.layout()).head));
+    EXPECT_TRUE(view.is_leader);
+    EXPECT_TRUE(sched.liveState().last_led_round_duration_microseconds.has_value());
+}
+
+/// Requests on the statistics key count under the `GcState` object label.
+TEST(CASGCPoolStatistics, KeyCountsAsGcState)
+{
+    const Layout layout{"p"};
+    EXPECT_EQ(classifyCasObject(layout.foldStatsKey(3, 7), "p"), CasObject::GcState);
+}

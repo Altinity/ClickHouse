@@ -15,7 +15,7 @@
 #   (3) assert the count rose above baseline,
 #   (4) DROP TABLE ... SYNC so the refs are unlinked and the blobs/footers become GC fodder,
 #   (5) drain the retire pipeline deterministically via `SYSTEM CAS GC RUN` (bounded
-#       loop on `blobs_in_pipeline`, NOT a fixed sleep), then run `FSCK` directly on the running
+#       loop on `blobs_condemned` of `system.cas_gc`, NOT a fixed sleep), then run `FSCK` directly on the running
 #       disk (T13): a clean reachability audit reading back zero `unreachable`/`dangling` is a
 #       strictly stronger no-leftovers oracle than polling the pool directory ever was.
 # `_pool_meta` (durable single-owner marker) and the `store/` metadata tree are expected to remain.
@@ -85,15 +85,16 @@ fi
 $CLICKHOUSE_CLIENT --query "DROP TABLE t_cas_leftovers SYNC"
 
 # (5) Drain GC deterministically: loop `SYSTEM CAS GC RUN` rounds until the retire
-#     pipeline's `blobs_in_pipeline` gauge reads 0 (a round that did not fold reads `NULL`, so the loop goes on). Bounded (~60 rounds, half-second
-#     spacing), not a fixed sleep; column values are looked up BY HEADER NAME (not position) so the
-#     loop keeps working if the result set gains columns.
+#     pool's condemned blobs read 0 in `system.cas_gc` after a round that folded (`status = 'Ok'`).
+#     Bounded (~60 rounds, half-second spacing), not a fixed sleep.
 PENDING=1
 for _ in $(seq 1 60); do
-    PENDING=$($CLICKHOUSE_CLIENT --query "SYSTEM CAS GC RUN '${DISK_NAME}'" --format TSVWithNames \
-        | awk -F'\t' 'NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
-                      { print $col["blobs_in_pipeline"] }')
-    [ "${PENDING}" = "0" ] && break
+    STATUS=$($CLICKHOUSE_CLIENT --query "SYSTEM CAS GC RUN '${DISK_NAME}'" --format TSVWithNames \
+        | awk -F'\t' 'NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next } { print $col["status"] }')
+    if [ "${STATUS}" = "Ok" ]; then
+        PENDING=$($CLICKHOUSE_CLIENT --query "SELECT blobs_condemned FROM system.cas_gc WHERE disk_name = '${DISK_NAME}'")
+        [ "${PENDING}" = "0" ] && break
+    fi
     sleep 0.5
 done
 

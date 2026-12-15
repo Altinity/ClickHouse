@@ -53,6 +53,7 @@ follower or a deferred round execution returns before that commit.
 | 9 | `ListDeletionIntents` | fold; absent from a round whose destruction is suppressed | One `LIST` page of `blob-intents/` from the stored cursor, nominating [deletion intents](#orphan-intents) that have no row |
 | 10 | `ReduceBlobReferences` | fold | Merge prior edges, new deltas, the parent's rows and the nominated intents: create an intent for each blob that reached zero, spare referenced blobs, decide body and intent deletes, adopt orphan intents |
 | 11 | `WriteFoldSeal` | fold | Write the new fold seal once, write-once deterministic, adopting a byte-identical replay instead of rewriting it |
+| 11a | `WritePoolStatistics` | fold | Write the pool statistics object `fold_stats` next to the seal. Advisory: a failure leaves the statistics unknown and never fails the round |
 | 12 | `DeleteScheduledBlobs` | fold | Delete blobs from previously committed `pending` rows in conditional chunks using the tokens from phase 10, then remove eligible deletion intents and write the outcome logs |
 | 13 | `CommitRound` | fold | Retention-prune old generations, then publish the single `gc/state` `CAS` that adopts the whole round |
 | 14 | `ReclaimUnusedGenerations` | post-`CAS` | Reclaim a generation a ref moved off during this round, which the ordinary retention prune already skipped and will not revisit |
@@ -569,6 +570,11 @@ Validates, encodes and writes the new fold seal with one write-once `PUT`.
 - **Fails the round if:** a divergent-bytes occupant (impossible under correct operation)
   (`CORRUPTED_DATA`)
 - **Observability:** phase row `WriteFoldSeal`
+
+Phase row `WritePoolStatistics` follows: one write-once `PUT` of
+`gc/gen/<generation>/attempt/<attempt>/fold_stats.zst`. No GC decision reads the object. A failure of any statistics step, here or while the fold
+collects its inputs, is logged and leaves the statistics unknown. It ends the round only when the round was asked to stop
+or the disk's teardown began.
 
 The seal's existence marks the fold complete; `snap_generation` / `snap_attempt` are advanced *in
 memory* here and made durable only by phase 13's commit `CAS`.
@@ -1346,6 +1352,8 @@ No writes.
 | Key | Operation | Requests |
 |---|---|---:|
 | new `fold_seal` | `PUT` | 1 conditional `PUT`; on a deterministic replay the `PUT` fails its precondition and one byte-compare `GET` follows |
+| new `fold_stats` (`WritePoolStatistics`) | `PUT` | 1 conditional `PUT` |
+| parent `fold_stats` (`WritePoolStatistics`) | `GET` | 1 at a leader's first fold after start or takeover, or when its snapshot does not match the adopted seal |
 
 No `CAS`.
 

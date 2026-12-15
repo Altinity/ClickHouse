@@ -119,6 +119,7 @@ round stops after `PlanFold` and `DeleteRemovedNamespaceObjects`, and a round th
 | `ListDeletionIntents` | List one page of `blob-intents/` to find deletion intents without a row. Absent from a round whose deletion is suppressed. | one `LIST` page |
 | `ReduceBlobReferences` | Merge the reference changes per GC shard: condemn blobs, create deletion intents, spare blobs, decide deletes. | run `GET`s and `PUT`s, one `HEAD` per blob to decide, one `PUT` per intent created |
 | `WriteFoldSeal` | Write the new fold seal. | one `PUT` |
+| `WritePoolStatistics` | Write the pool statistics object next to the new fold seal. A failure leaves the statistics unknown and does not fail the round. | one `PUT` |
 | `DeleteScheduledBlobs` | Delete the bodies of blobs whose rows were `pending` in the parent state, then their deletion intents, and write the outcome log. | one `DELETE` per body, batch deletes of intents, one outcome-log `PUT` per shard |
 | `CommitRound` | Prune old generations and replace `gc/state`: the round's commit. | prune `LIST`s and deletes, one compare-and-swap |
 | `ReclaimUnusedGenerations` | Delete generations a moved run left below the retention cursor. | prefix `LIST`s and deletes |
@@ -128,7 +129,7 @@ round stops after `PlanFold` and `DeleteRemovedNamespaceObjects`, and a round th
 | `DeleteFoldedRefObjects` | Delete ref logs that a durable fold cursor and a snapshot both cover, and superseded snapshots. | validation `GET`s per namespace; per chunk, one batch `DELETE` |
 
 A rebuild round runs `AcquireLease`, `ReconcileNamespaceCatalog`, `ReplayOwners`, `CheckMountLeases`,
-`WriteFoldSeal` and `CommitRound`, in this order. It deletes nothing.
+`WriteFoldSeal`, `WritePoolStatistics` and `CommitRound`, in this order. It deletes nothing.
 
 | `phase` | What it does | Main requests |
 |---|---|---|
@@ -184,6 +185,9 @@ Request counts are in the `ProfileEvents` column of the same row.
 | `ReduceBlobReferences` | `pending_head_hinted_at_settle` | Rows whose `HEAD` was started only when the fold reached the row, because the look-ahead had not offered it. 0 at `cas_gc_io_concurrency` 1. |
 | `ReduceBlobReferences` | `reduce_wait_us` | Microseconds the GC thread spent waiting for answers from the GC I/O pool: for the create jobs and for the `pending` and spared row `HEAD`s, including requests that ran inline at `cas_gc_io_concurrency` 1, and for dropping hinted `pending` and spared row `HEAD`s that were not needed. It explains a slow round and is not a throughput figure. |
 | `WriteFoldSeal` | `seal_bytes` | Size of the new fold seal. |
+| `WritePoolStatistics` | `statistics_bytes` | Size of the statistics object. 0 when it could not be built. |
+| `WritePoolStatistics` | `is_statistics_written` | 1 when the object is at its key after this phase. |
+| `WritePoolStatistics` | `gc_shards_without_counts` | GC shards whose referenced-blob counts are unknown. |
 | `DeleteScheduledBlobs` | `blob_delete_jobs_scheduled` | Blob-delete workers enqueued on the I/O pool. One more worker runs on the round thread, so a shard that needs one worker enqueues none. |
 | `DeleteScheduledBlobs` | `blob_delete_errors` | Rows whose body delete failed in this phase: the rows a request that failed for good left unanswered, and the rows not sent because a delete marker, an internal error, a stop or a refused admission ended the shard's deletes, a worker failed, or the pool refused every worker. A request that got no reply counts all its rows, even those the store deleted. |
 | `DeleteScheduledBlobs` | `delete_chunks` | Conditional blob-delete requests GC sent in this phase, including those that failed and those whose unanswered keys went back to the queue. A retry of a one-key request belongs to the same request. |

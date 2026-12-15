@@ -86,15 +86,17 @@ FROM t_cas_mut_leftovers"
 $CLICKHOUSE_CLIENT --query "DROP TABLE t_cas_mut_leftovers SYNC"
 
 # Drain GC deterministically: loop `SYSTEM CAS GC RUN` rounds until the retire
-# pipeline's `blobs_in_pipeline` gauge reads 0 (a round that did not fold reads `NULL`, so the loop goes on). Bounded (~60 rounds, half-second
-# spacing), not a fixed sleep; column values are looked up BY HEADER NAME (not position) so the
-# loop keeps working if the result set gains columns.
+# pool's condemned blobs read 0 in `system.cas_gc` after a round that folded (`status = 'Ok'`). Bounded (~60
+# rounds, half-second spacing), not a fixed sleep.
 PENDING=1
 for _ in $(seq 1 60); do
     PENDING=$($CLICKHOUSE_CLIENT --query "SYSTEM CAS GC RUN '${DISK_NAME}'" --format TSVWithNames \
         | awk -F'\t' 'NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
-                      { print $col["blobs_in_pipeline"] }')
-    [ "${PENDING}" = "0" ] && break
+                      { print $col["status"] }')
+    if [ "${PENDING}" = "Ok" ]; then
+        PENDING=$($CLICKHOUSE_CLIENT --query "SELECT blobs_condemned FROM system.cas_gc WHERE disk_name = '${DISK_NAME}'")
+        [ "${PENDING}" = "0" ] && break
+    fi
     sleep 0.5
 done
 

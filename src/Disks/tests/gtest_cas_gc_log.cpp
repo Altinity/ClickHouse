@@ -1265,7 +1265,7 @@ TEST(CASGCLog, FoldingRoundEmitsEveryPhaseInOrder)
     const std::vector<String> expected = {
         gcPhaseName(GcPhase::AcquireLease), gcPhaseName(GcPhase::ReconcileNamespaceCatalog), gcPhaseName(GcPhase::CheckMountLeases), gcPhaseName(GcPhase::PlanFold), gcPhaseName(GcPhase::LoadParentRuns),
         gcPhaseName(GcPhase::GroupRefObjects), gcPhaseName(GcPhase::LoadFoldState), gcPhaseName(GcPhase::ReadRefChanges), gcPhaseName(GcPhase::ListDeletionIntents),
-        gcPhaseName(GcPhase::ReduceBlobReferences), gcPhaseName(GcPhase::WriteFoldSeal),
+        gcPhaseName(GcPhase::ReduceBlobReferences), gcPhaseName(GcPhase::WriteFoldSeal), gcPhaseName(GcPhase::WritePoolStatistics),
         gcPhaseName(GcPhase::DeleteScheduledBlobs), gcPhaseName(GcPhase::CommitRound), gcPhaseName(GcPhase::ReclaimUnusedGenerations),
         gcPhaseName(GcPhase::DeleteRemovedPartManifests), gcPhaseName(GcPhase::DeleteOrphanManifests), gcPhaseName(GcPhase::DeleteRemovedNamespaceObjects), gcPhaseName(GcPhase::DeleteFoldedRefObjects)};
     EXPECT_EQ(phaseNames(rows, 0), expected);
@@ -1332,8 +1332,8 @@ TEST(CASGCLog, NotALeaderRoundEmitsOnlyTheLeasePhase)
 
 /// B3: the scheduler exposes per-disk GC health for the asynchronous metrics (the process-
 /// global CurrentMetrics gauges were clobbered with >= 2 CAS disks). Drive one leader round and
-/// assert the health snapshot reflects leadership, the pending-reclaim backlog and a fresh success.
-TEST(CASGCHealth, ReflectsLeadershipAndPendingReclaim)
+/// assert the health snapshot reflects leadership and a fresh success.
+TEST(CASGCHealth, ReflectsLeadership)
 {
     auto backend = std::make_shared<InMemoryBackend>();
     auto store = Pool::open(backend,
@@ -1348,7 +1348,6 @@ TEST(CASGCHealth, ReflectsLeadershipAndPendingReclaim)
     const auto h0 = sched.gcHealth();
     EXPECT_FALSE(h0.is_leader);
     EXPECT_FALSE(h0.ever_succeeded);
-    EXPECT_EQ(h0.pending_reclaim, 0);
 
     const RoundReport rep = sched.runOneRoundNow(Rec::Trigger::Manual);
     ASSERT_TRUE(rep.acquired_lease);
@@ -1356,8 +1355,6 @@ TEST(CASGCHealth, ReflectsLeadershipAndPendingReclaim)
     const auto h1 = sched.gcHealth();
     EXPECT_TRUE(h1.is_leader);
     EXPECT_TRUE(h1.ever_succeeded);
-    EXPECT_EQ(h1.pending_reclaim,
-              static_cast<Int64>(rep.condemned) - static_cast<Int64>(rep.bodies_deleted));
     EXPECT_LT(h1.last_success_age_seconds, 60u);
 }
 
@@ -2171,7 +2168,7 @@ TEST(CASGCPhaseNames, PhasesInRunOrder)
     EXPECT_EQ(names, (std::vector<String>{
         "AcquireLease", "ReconcileNamespaceCatalog", "CheckMountLeases", "PlanFold", "LoadParentRuns", "GroupRefObjects",
         "LoadFoldState", "ReadRefChanges", "ListDeletionIntents", "ReduceBlobReferences", "WriteFoldSeal",
-        "DeleteScheduledBlobs", "CommitRound", "ReclaimUnusedGenerations", "DeleteRemovedPartManifests",
+        "WritePoolStatistics", "DeleteScheduledBlobs", "CommitRound", "ReclaimUnusedGenerations", "DeleteRemovedPartManifests",
         "DeleteOrphanManifests", "DeleteRemovedNamespaceObjects", "DeleteFoldedRefObjects", "ReplayOwners"}));
 }
 
@@ -2192,6 +2189,7 @@ const std::map<String, std::set<String>> kPublishedPhaseKeys = {
     {"ListDeletionIntents", {"intent_keys_listed", "blobs_nominated", "intent_keys_unparsed"}},
     {"ReduceBlobReferences", {"blob_deletes_decided", "intents_adopted", "blobs_spared_by_merge", "is_frontier_complete", "is_parent_unconfirmed", "candidate_head_takes", "pending_head_reads_issued", "pending_head_takes", "pending_head_hinted_at_settle", "reduce_wait_us"}},
     {"WriteFoldSeal", {"seal_bytes"}},
+    {"WritePoolStatistics", {"statistics_bytes", "is_statistics_written", "gc_shards_without_counts"}},
     {"DeleteScheduledBlobs", {"blob_delete_jobs_scheduled", "blob_delete_errors", "delete_chunks", "delete_chunk_jobs_failed", "delete_chunk_job_schedule_failures", "delete_blob_attempts_no_response", "delete_blob_keys_resent", "delete_blob_keys_per_chunk", "delete_blob_keys_ceiling", "delete_blob_throttle_answers", "delete_blob_wave_microseconds", "outcome_rows_dropped"}},
     {"CommitRound", {}},
     {"ReclaimUnusedGenerations", {"generations_reclaim_attempted", "objects_delete_attempted"}},
@@ -2215,6 +2213,7 @@ const std::map<String, std::set<String>> kRecordedPhaseKeys = {
     {"ListDeletionIntents", {"intent_keys_listed", "blobs_nominated", "intent_keys_unparsed", "is_intent_sweep_wrapped"}},
     {"ReduceBlobReferences", {"blob_deletes_decided", "intents_adopted", "blobs_spared_by_merge", "is_frontier_complete", "is_parent_unconfirmed", "candidate_head_takes", "pending_head_reads_issued", "pending_head_takes", "pending_head_hinted_at_settle", "reduce_wait_us", "gc_shards_carried", "intent_nominations_waiting", "read_ahead_blobs", "seal_blobs_condemned"}},
     {"WriteFoldSeal", {"seal_bytes", "seal_runs", "seal_namespaces"}},
+    {"WritePoolStatistics", {"statistics_bytes", "is_statistics_written", "gc_shards_without_counts", "is_parent_statistics_loaded"}},
     {"DeleteScheduledBlobs", {"blob_delete_jobs_scheduled", "blob_delete_errors", "delete_chunks", "delete_chunk_jobs_failed", "delete_chunk_job_schedule_failures", "delete_blob_attempts_no_response", "delete_blob_keys_resent", "delete_blob_keys_per_chunk", "delete_blob_keys_ceiling", "delete_blob_throttle_answers", "delete_blob_wave_microseconds", "outcome_rows_dropped"}},
     {"CommitRound", {"generations_visited", "retention_cursor_generation"}},
     {"ReclaimUnusedGenerations", {"generations_reclaim_attempted", "objects_delete_attempted", "is_deletion_suppressed"}},

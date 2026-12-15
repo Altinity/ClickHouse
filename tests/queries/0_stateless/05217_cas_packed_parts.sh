@@ -41,8 +41,11 @@ drain_gc()
 
     for _ in $(seq 1 60); do
         pending=$(${CLICKHOUSE_CLIENT} --query "SYSTEM CAS GC RUN '${disk_name}'" --format TSVWithNames \
-            | awk -F'\t' 'NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next } { print $col["blobs_in_pipeline"] }')
-        [ "${pending}" = "0" ] && break
+            | awk -F'\t' 'NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next } { print $col["status"] }')
+        if [ "${pending}" = "Ok" ]; then
+            pending=$(${CLICKHOUSE_CLIENT} --query "SELECT blobs_condemned FROM system.cas_gc WHERE disk_name = '${disk_name}'")
+            [ "${pending}" = "0" ] && break
+        fi
         sleep 0.5
     done
 

@@ -58,8 +58,12 @@ GC_WORK_FIELDS = (
     "blobs_condemned",
     "blobs_scheduled_for_deletion",
     "blob_deletes_answered",
-    "blobs_in_pipeline",
 )
+
+
+def _pool_blobs_condemned(node):
+    # Condemned blobs of the pool at the last fold this node adopted; after its own `Ok` round, that round's fold.
+    return int(node.query("SELECT blobs_condemned FROM system.cas_gc WHERE disk_name = '{}'".format(DISK)).strip())
 
 BAD_LOG_PATTERN = r"LOGICAL_ERROR|Logical error|CORRUPTED_DATA|[Bb]lob.* is missing|is missing.*[Bb]lob"
 
@@ -174,7 +178,7 @@ def drain_gc(nodes):
                 row = gc_round(node)
                 if row["status"] != "Ok":
                     continue
-                if sum(int(row[f]) for f in GC_WORK_FIELDS) == 0:
+                if sum(int(row[f]) for f in GC_WORK_FIELDS) + _pool_blobs_condemned(node) == 0:
                     quiet += 1
                 else:
                     quiet = 0

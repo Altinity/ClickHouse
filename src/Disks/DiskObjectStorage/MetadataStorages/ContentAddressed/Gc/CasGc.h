@@ -5,6 +5,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcReadAhead.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcRoundLogRecord.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcPhaseNames.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcStatistics.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFoldSealFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasGcStateFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasGcOutcomesFormat.h>
@@ -17,6 +18,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasRefProtocol.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include <Common/Logger.h>
+#include <base/defines.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -147,6 +149,46 @@ struct RebuildReport
     uint64_t adopted_seal_generation = 0;
 };
 
+/// The `(generation, attempt)` a `gc/state` adopts: its fold seal and the statistics object beside it.
+struct AdoptedFold
+{
+    uint64_t generation = 0;
+    uint64_t attempt = 0;
+
+    bool operator==(const AdoptedFold &) const = default;
+};
+
+/// The adopted fold as a round that did not fold saw it, with the revision of this server's statistics slot then.
+struct AdoptedFoldSighting
+{
+    AdoptedFold fold;
+    uint64_t statistics_revision = 0;
+};
+
+/// The pool statistics head this server shows, from a fold it led or from the adopted object it read as a
+/// follower. Thread-safe: every method copies under a short lock and does no I/O.
+class PoolStatisticsSlot
+{
+public:
+    std::optional<FoldStatsHead> head() const;
+    /// Whether the head shown describes `fold`.
+    bool holds(AdoptedFold fold) const;
+    /// Advances with every change of the slot, so a follower can tell that its read was overtaken.
+    uint64_t revision() const;
+    /// The leader's head after its commit adopted it; replaces any head.
+    void publish(FoldStatsHead head);
+    /// The leader committed a fold with no statistics.
+    void clear();
+    /// A follower's result for a fold it saw at `seen_revision`: `head`, or nothing shown when it is empty. Applied only
+    /// when the slot did not change since; returns whether it was.
+    bool settleFollowed(std::optional<FoldStatsHead> head, uint64_t seen_revision);
+
+private:
+    mutable std::mutex mutex;
+    std::optional<FoldStatsHead> current TSA_GUARDED_BY(mutex);
+    uint64_t current_revision TSA_GUARDED_BY(mutex) = 0;
+};
+
 /// Counters and diagnostics returned by one `runRegularRound`. These values describe work attempted or
 /// observed by the round; durable `gc/state` and the fold artifacts remain the protocol state.
 struct RoundReport
@@ -185,8 +227,9 @@ struct RoundReport
     uint64_t namespaces_proven = 0;
     /// `pending` and `standing` rows of the seal the fold proposed; durable only once the round commits.
     uint64_t blobs_pending_delete = 0;
-    /// Every condemned row of the seal this round committed: candidates, `pending` and `standing` rows. 0 until it commits.
-    uint64_t pending_condemned = 0;
+
+    /// The fold the `gc/state` adopted, as a round that did not fold saw it: deferred, or not leading.
+    std::optional<AdoptedFoldSighting> adopted_fold_seen;
 
     /// Set by the scheduler: the attempt's id in `system.cas_gc_log` and its duration.
     String round_attempt_id;
@@ -839,7 +882,7 @@ public:
 
     /// `rebuildBaseline` as a round of the scheduler that holds the GC lease: the lease is this instance's and is
     /// never stolen, and `on_lease_acquired` runs once it is renewed, as in `runRegularRound`. The round shares the
-    /// phases of a regular round and sends no delete. A true stop signal ends it with
+    /// phases of a regular round and the pool statistics object, and sends no delete. A true stop signal ends it with
     /// nothing committed. `progress` receives the lease verdict, the mounts fenced and, once committed, the round.
     RebuildReport runRebuildRound(bool force, std::function<void()> on_lease_acquired, RoundReport * progress,
                                   const String & round_attempt_id);
@@ -865,6 +908,9 @@ public:
     /// or a rebuild that observed it at a check, in a worker, or as the cause of a transient failure.
     bool roundStopObserved() const { return round_stop_observed.load(); }
 
+    /// The pool statistics head this server shows. The only member of `Gc` other threads may use.
+    PoolStatisticsSlot & poolStatistics() { return pool_statistics; }
+    const PoolStatisticsSlot & poolStatistics() const { return pool_statistics; }
 
     /// Keys per GC write-once delete request: `gc_bulk_delete_chunk_keys` capped by the storage's batch
     /// limit, clamped to [1, `kBulkDeleteMaxKeys`] because an empty request would never advance.
@@ -927,6 +973,8 @@ public:
         AfterNamespaceWalk,
         /// After the last intake read and the `gc/state` validation, before the intent sweep and the reduce.
         AfterIntake,
+        /// After the fold seal is written, before the statistics object.
+        AfterFoldSeal,
         /// After the round's deletes, before its `gc/state` commit.
         AfterRequestsBeforeCommit,
     };
@@ -947,6 +995,26 @@ public:
     void setRoundPointHookForTest(std::function<void(const RoundPointSiteForTest &)> hook)
     {
         round_point_hook_for_test = std::move(hook);
+    }
+
+    /// Pool statistics steps a test can make fail, to show that no statistics failure ends a round.
+    enum class StatisticsStepForTest : uint8_t
+    {
+        /// The checksum of the bytes of a fold seal.
+        SealChecksum,
+        /// One GC shard's input to the statistics of a fold.
+        ShardInput,
+        /// The counts of the `WritePoolStatistics` row.
+        PhaseMetrics,
+        /// The log line of a statistics failure.
+        FailureReport,
+    };
+
+    /// Runs `hook` on the round thread at every `StatisticsStepForTest` of every later round, inside the step, so an
+    /// exception it throws is a failure of that step. Empty in production.
+    void setStatisticsStepHookForTest(std::function<void(StatisticsStepForTest)> hook)
+    {
+        statistics_step_hook_for_test = std::move(hook);
     }
 
     /// Runs `hook` on the round thread where a round records the counts of its `ReconcileNamespaceCatalog` row, so an
@@ -1003,9 +1071,9 @@ private:
                                       const RebuildAsRound * as_round);
 
     /// Phase `CheckMountLeases`: fences the mounts whose lease this instance watched expire, with one
-    /// `MountFence` row each. Adds the fenced mounts to `report`.
+    /// `MountFence` row each. Adds the fenced mounts to `report` and the mount counts to `head`.
     /// `throw_if_stopped` runs before each page of the slot listing after the first; it throws to end the round.
-    void checkMountLeases(CasOperation & op, const GcEventRound & event_round, RoundReport & report,
+    void checkMountLeases(CasOperation & op, const GcEventRound & event_round, RoundReport & report, FoldStatsHead & head,
                           const std::function<void()> & throw_if_stopped);
 
     /// Called when the round finds an object it reads missing or corrupt: a newer leader's retention removes what a
@@ -1045,7 +1113,7 @@ private:
                                             const CanonicalIdentity & identity) const;
 
     /// Returns the number of lives it warned about.
-    void reportStuckRemovals(const RefPlan & plan, uint64_t current_round);
+    uint64_t reportStuckRemovals(const RefPlan & plan, uint64_t current_round);
 
     /// What one fold produced. The blob deltas are sealed
     /// into a write-once generation; `fold_seal` is the durable index of WHAT WAS FOLDED (a CasFoldSeal),
@@ -1066,6 +1134,10 @@ private:
         /// Ack-floor one-pass round: the retired-cursor outcome per gc-shard (settled entries, new
         /// condemnations, floor-passed pendings, and the prior pendings to delete pre-CAS).
         std::vector<RetiredMergeResult> retired_merge;
+        /// What the reduce did to each GC shard, in shard order, for the pool statistics.
+        FoldStatsShardInputs shard_statistics;
+        /// `foldSealChecksum` of the seal the fold wrote; unset when it could not be computed.
+        std::optional<UInt128> seal_checksum;
         /// The round's one global ref LIST, grouped per table. Reused post-CAS for
         /// ref-object cleanup (covered logs / superseded snapshots) so a second LIST is never issued.
         std::map<String, RefTableListing> ref_tables;
@@ -1484,11 +1556,44 @@ private:
                                     bool suppress_destructive, GcRoundWorkBudget & work_budget, GcPhaseTimer & progress);
 
     /// Read the fold seal for (generation, attempt) (nullopt when absent). Used by resume + parent-cursor reads.
-    std::optional<CasFoldSeal> readFoldSeal(uint64_t generation, uint64_t attempt);
+    /// `checksum`, when given, receives `statisticsSealChecksum` of the bytes read.
+    std::optional<CasFoldSeal> readFoldSeal(uint64_t generation, uint64_t attempt, std::optional<UInt128> * checksum = nullptr);
+
+    struct StatisticsCandidate
+    {
+        FoldStats stats;
+        /// The object is at its key: written now, or found with the same bytes.
+        bool is_written = false;
+    };
+
+    /// Phase `WritePoolStatistics`: the statistics of the fold just sealed, continued from the snapshot this leader holds
+    /// when it is bound to the adopted seal, and written once next to the seal. Reads nothing. Nothing when they are unknown: when `head`,
+    /// `seal_checksum` or an input of `shard_statistics` is missing because its collection failed. Throws only as
+    /// `tryStatisticsStep` does. `seal_checksum` is `statisticsSealChecksum` of the seal just written.
+    std::optional<StatisticsCandidate> writePoolStatistics(const FoldStatsShardInputs & shard_statistics,
+        const std::optional<UInt128> & seal_checksum, AdoptedFold parent, const std::optional<UInt128> & parent_seal_checksum,
+        AdoptedFold sealed, std::optional<FoldStatsHead> head);
+
+    /// Runs one statistics step. A failure returns false after `reportStatisticsFailure`. It propagates only while the
+    /// round's owner asked to stop or the pool's teardown began: a statistics failure alone never ends a round.
+    template <typename Step>
+    bool tryStatisticsStep(std::string_view what, Step && step);
+
+    /// `foldSealChecksum` of `stored_bytes`; unset when computing it failed. Throws only as `tryStatisticsStep` does.
+    std::optional<UInt128> statisticsSealChecksum(std::string_view stored_bytes);
+
+    /// Appends one shard's input; a failed append drops all of them. Throws only as `tryStatisticsStep` does.
+    void addShardStatistics(FoldStatsShardInputs & into, const FoldStatsShardInput & input);
+
+    /// One rate-limited log line saying that `what` failed and its `consequence`. A failure to log is dropped.
+    void reportStatisticsFailure(std::string_view what, std::string_view consequence) const noexcept;
 
     /// The counts of the `ReconcileNamespaceCatalog` row. Called from a scope guard, also while an exception unwinds, so a
     /// failure is logged and the row lacks the counts.
     void recordReconcileMetrics(GcPhaseTimer & t, uint64_t completed_erases, uint64_t cancelled_creating) const noexcept;
+
+    /// After the commit adopted the fold: the candidate becomes the held snapshot, and its head is shown when written.
+    void adoptStatistics(std::optional<StatisticsCandidate> candidate) noexcept;
 
     /// Update the remembered observation (steal protocol step 3/4).
     void rememberObservation(const GcLease & lease);
@@ -1536,6 +1641,13 @@ private:
     std::function<void()> post_hot_scan_catalog_read_hook_for_test;
     /// TEST SEAM ONLY: see setRoundPointHookForTest. Empty in production.
     std::function<void(const RoundPointSiteForTest &)> round_point_hook_for_test;
+    /// TEST SEAM ONLY: see setStatisticsStepHookForTest. Empty in production.
+    std::function<void(StatisticsStepForTest)> statistics_step_hook_for_test;
+    void runStatisticsStepHookForTest(StatisticsStepForTest step) const
+    {
+        if (statistics_step_hook_for_test)
+            statistics_step_hook_for_test(step);
+    }
     /// TEST SEAM ONLY: see setReconcileMetricsHookForTest.
     std::function<void()> reconcile_metrics_hook_for_test;
     /// TEST SEAM ONLY: see setIntakeClockForTest.
@@ -1583,6 +1695,12 @@ private:
     /// only when the remembered hb owner matches; an owner change counts as movement (alive).
     UInt128 last_seen_hb_owner{};
     uint64_t last_seen_hb_seq = 0;
+
+    /// The complete statistics of the last fold this server committed as leader. Round thread only.
+    std::optional<FoldStats> held_statistics;
+    PoolStatisticsSlot pool_statistics;
+    /// The fold `gc/state` adopted, as the last lease read that decoded it saw.
+    std::optional<AdoptedFold> lease_read_adopted_fold;
 
     /// The lease owner as `system.cas_gc` shows it. Kept apart from the steal observations above: every lease read
     /// updates it, a manual round's included, and nothing reads it to decide.
@@ -1667,6 +1785,22 @@ public:
         return scan;
     }
 
+};
+
+/// Shows the head of the adopted statistics object on a server that does not lead. Not thread-safe: one caller.
+class PoolStatisticsFollower
+{
+public:
+    /// Nothing when the fold of `adopted` was settled before or `slot` shows it. Otherwise one `GET` of the object, and
+    /// when the object names the fold, one `GET` of its seal to check the checksum: one attempt each, after a check of
+    /// the owner's stop, so a slow store or a stop delays the caller by at most one attempt. A head is shown only after
+    /// both match; an absent, undecodable or unbound object shows none and is not read again for that fold. Nothing is
+    /// applied when `slot` changed since `adopted` was seen. A failed read keeps the older head and is tried again at
+    /// the next call. Logs failures and never throws.
+    void refresh(Pool & store, PoolStatisticsSlot & slot, AdoptedFoldSighting adopted) noexcept;
+
+private:
+    std::optional<AdoptedFold> settled;
 };
 
 }

@@ -96,11 +96,19 @@ public:
         bool is_leader = false;
         /// A round completed as leader, `TooFewChanges` included; gates every use of the age.
         bool ever_succeeded = false;
-        Int64 pending_reclaim = 0;             /// cumulative condemned - executed deletes (this process)
         UInt64 last_success_age_seconds = 0;   /// seconds since the last led round; meaningful only when `ever_succeeded`
     };
     /// Local health indicators, not durable GC state.
     GcHealth gcHealth() const;
+
+    /// The pool statistics head this server shows, and whether it held the GC lease at its last round.
+    struct PoolStatisticsView
+    {
+        std::optional<Cas::FoldStatsHead> head;
+        bool is_leader = false;
+    };
+    /// For the asynchronous metrics and `system.cas_gc`. No store I/O; takes only the slot's short lock.
+    PoolStatisticsView poolStatistics() const;
 
     /// A copy of what this scheduler does now, for `system.cas_gc`. Takes only the short `mutex`: never waits for a
     /// round, a stop or store I/O.
@@ -224,6 +232,8 @@ private:
     /// (not-thread-safe) `gc` concurrently. Distinct from `mutex`: the loop releases `mutex` before
     /// the round so stop()/heartbeatLoop are not blocked, so the round cannot hold `mutex`.
     std::mutex gc_round_mutex;
+    /// Used by the loop thread only, after it released `gc_round_mutex`.
+    Cas::PoolStatisticsFollower statistics_follower;
 
     std::mutex threads_mutex;
     ThreadFromGlobalPool thread TSA_GUARDED_BY(threads_mutex);
@@ -266,9 +276,6 @@ private:
     /// See `setTickFailureHookForTest`. Empty in production.
     std::function<void()> tick_failure_hook_for_test;
 
-    /// Cumulative condemned entries minus exact-token deletes completed by this scheduler while it
-    /// led. It is an approximate health gauge, not durable GC state.
-    std::atomic<Int64> pending_reclaim{0};
     /// Steady-clock timestamp of the last round that acquired the lease; zero means never.
     std::atomic<UInt64> last_success_ms{0};
 };

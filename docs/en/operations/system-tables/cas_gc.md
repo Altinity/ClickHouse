@@ -11,7 +11,7 @@ doc_type: 'reference'
 
 The `system.cas_gc` table has one row per content-addressed (CAS) disk of the server, also when GC on that disk is
 idle, stopped, disabled or led by another server. A row is a copy of this server's GC scheduler state for the disk.
-Reading the table sends no request to the store and does not wait for a running round. See
+Reading the table sends no request to the store and does not wait for a running round. The statistics columns are the same on every server of the pool, apart from a delay of at most one GC tick. See
 [Live values](#live-values) for what the values of a running round mean.
 A cache disk over a CAS disk has no row of its own: its pool shows under the CAS disk's name.
 
@@ -35,6 +35,7 @@ Zero counts and false flags are valid measured values. NULL means no value is av
 - `last_tick_time` ([Nullable(DateTime)](/sql-reference/data-types/nullable)) — Last tick of the scheduler. A round started by `SYSTEM CAS GC RUN` is not a tick.
 - `next_tick_time` ([Nullable(DateTime)](/sql-reference/data-types/nullable)) — When the scheduler ticks next. `NULL` when it is stopped and while a round attempt runs.
 - `leader_gc_id` ([String](/sql-reference/data-types/string)) — The GC lease owner this server last read. Empty before its first round attempt.
+- `leader_server_root_id` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — Server root of the GC lease owner, when the pool statistics this server shows were written by that owner. Empty otherwise.
 - `leader_last_progress_time` ([Nullable(DateTime)](/sql-reference/data-types/nullable)) — When this server last saw the lease owner renew its lease, or advance the heartbeat under its own id. `NULL` until this server read the same owner twice, and again after the owner changed.
 - `gc_round_attempt_id` ([String](/sql-reference/data-types/string)) — Id of the round attempt in flight, as in `system.cas_gc_log`. Empty unless `state` is `Running`.
 - `gc_round_number` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — The round number the attempt works toward. `NULL` until its `AcquireLease` phase ends, and unless `Running`.
@@ -57,6 +58,9 @@ Zero counts and false flags are valid measured values. NULL means no value is av
 - `last_error` ([String](/sql-reference/data-types/string)) — `error` of the last finished attempt, as in `system.cas_gc_log`: the exception message, or the refusal of a rebuild.
 - `last_success_time` ([Nullable(DateTime)](/sql-reference/data-types/nullable)) — End of the last attempt that led a round: `Ok` or `TooFewChanges`.
 - `deferred_rounds` ([UInt64](/sql-reference/data-types/int-uint)) — Consecutive finished attempts that deferred the fold.
+- `statistics_generation` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — GC generation of the pool statistics this server shows. `NULL` while it shows none.
+- `statistics_time` ([Nullable(DateTime)](/sql-reference/data-types/nullable)) — When the GC leader wrote those statistics. `NULL` while this server shows none. While GC is stopped on every server, the statistics do not advance, and `blobs_condemned` does not show the garbage that piles up. Measure it with `SYSTEM CAS FSCK`.
+- `namespaces_live`, `namespaces_creating`, `namespaces_removing`, `namespaces_stuck_removing`, `namespaces_removing_oldest_age_rounds`, `namespaces_held`, `server_roots_live`, `server_roots_fenced`, `ref_log_objects`, `blobs_condemned`, `blobs_condemned_stored_bytes`, `blobs_condemned_oldest_age_rounds`, `blobs_referenced`, `blob_references` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Counts of the pool statistics at the last adopted GC fold. `NULL` while this server shows no statistics (also for a disk whose pool was forgotten or replaced, which keeps its row), and for a count that is unknown, never `0`. `blobs_condemned_oldest_age_rounds` is the number of GC rounds since the oldest candidate was condemned, counted at the round of the statistics; it is `NULL` when there is no candidate. `namespaces_removing_oldest_age_rounds` is the number of GC rounds since the oldest namespace in state `Removing` (a dropped table that GC has not dismantled) was dropped, counted at the round of the statistics; it is `NULL` when no namespace is `Removing`, and when the drop round of one of them is unknown. The same counts are the asynchronous metrics described in [pool statistics](/antalya/cas/operations/monitoring#pool-statistics).
 
 ## Live values {#live-values}
 
@@ -86,7 +90,7 @@ A round started by `SYSTEM CAS GC RUN` on a stopped scheduler shows `Running` wh
 ## Progress by phase {#progress-by-phase}
 
 Phases not listed here report no progress: `AcquireLease`, `ReconcileNamespaceCatalog`, `CheckMountLeases`,
-`LoadParentRuns`, `GroupRefObjects`, `LoadFoldState`, `ListDeletionIntents`, `WriteFoldSeal`.
+`LoadParentRuns`, `GroupRefObjects`, `LoadFoldState`, `ListDeletionIntents`, `WriteFoldSeal`, `WritePoolStatistics`.
 
 | `phase` | `phase_work_done` | `phase_work_total` | `phase_metrics` |
 |---|---|---|---|

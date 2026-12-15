@@ -5,6 +5,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasBlobMetaFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasGcStateFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFoldSealFormat.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFoldStatsFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasTypes.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasPartManifestFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasRefCkptFormat.h>
@@ -494,6 +495,40 @@ String renderBlobTargetRun(const ParsedBlobTargetRunKey & parsed, std::string_vi
         .str();
 }
 
+String jsonOptionalUInt(const std::optional<uint64_t> & v)
+{
+    return v ? jsonUInt(*v) : "null";
+}
+
+/// An absent count renders as `null`: the object says "unknown", never zero.
+String renderFoldStats(const FoldStats & stats)
+{
+    const FoldStatsHead & head = stats.head;
+    JsonObj out;
+    out.add("object", jsonEscape("fold_stats"))
+       .add("generation", jsonUInt(head.generation))
+       .add("attempt", jsonUInt(head.attempt))
+       .add("seal_checksum", jsonHex(head.seal_checksum))
+       .add("round", jsonUInt(head.round))
+       .add("written_at_ms", jsonUInt(head.written_at_ms))
+       .add("gc_id", jsonHex(head.gc_id))
+       .add("server_root_id", jsonEscape(head.server_root_id));
+    forEachFoldStatsCount(head, [&](std::string_view key, const std::optional<uint64_t> & value)
+    {
+        out.add(key, jsonOptionalUInt(value));
+    });
+
+    std::vector<String> shards;
+    for (const FoldStatsShard & shard : stats.shards)
+        shards.push_back(JsonObj()
+            .add("shard", jsonUInt(shard.shard))
+            .add("blobs_referenced", jsonOptionalUInt(shard.blobs_referenced))
+            .add("blob_references", jsonOptionalUInt(shard.blob_references))
+            .str());
+    out.add("shards", jsonArray(shards));
+    return out.str();
+}
+
 /// The key carries the whole identity; the body is one constant byte string, so other bytes are damage.
 String renderBlobIntent(const Layout::ParsedBlobIntentKey & parsed, const String & key, std::string_view bytes)
 {
@@ -513,7 +548,7 @@ String caInspectToJson(const Layout & layout, const String & key, std::string_vi
                        const std::optional<NamespaceLifeId> & resolved_life, const std::optional<RefTxnId> & base_snapshot_id)
 {
     /// Most-specific first: `cas/manifests/.../NNNNNN.zst` before the pool-wide `cas/ns/stream/`
-    /// prefix, the `/mount` and `/fold_seal` suffixes before the pool-wide `gc/state` exact match,
+    /// prefix, the `/mount`, `/fold_seal` and `/fold_stats.zst` suffixes before the pool-wide `gc/state` exact match,
     /// and the `.meta` sibling suffix before the bare `blobs/` prefix it also matches.
     if (key.starts_with(layout.casManifestsPrefix()) && key.ends_with(storedSuffix(FormatId::PartManifest)))
         return renderPartManifest(decodePartManifest(openObject(FormatId::PartManifest, bytes)));
@@ -560,6 +595,10 @@ String caInspectToJson(const Layout & layout, const String & key, std::string_vi
     if (key.ends_with("/fold_seal"))
         return renderFoldSeal(decodeFoldSeal(bytes));
 
+    /// The statistics object is stored compressed, unlike the seal beside it.
+    if (key.ends_with("/fold_stats" + String(storedSuffix(FormatId::FoldStats))))
+        return renderFoldStats(decodeFoldStats(openObject(FormatId::FoldStats, bytes)));
+
     /// Blob-target source-edge run segments (`Layout::blobTargetRunKey`) are the ground truth for
     /// every in-degree question, so they get a typed decode too, not just the fold seal that names
     /// them. Checked before the pool-wide `blobs/` prefix below (disjoint anyway -- these keys live
@@ -581,7 +620,7 @@ String caInspectToJson(const Layout & layout, const String & key, std::string_vi
 
     throw DB::Exception(DB::ErrorCodes::BAD_ARGUMENTS,
         "cas-inspect: unrecognized key layout '{}' (recognized: cas/ns/stream, cas/ns/state, cas/manifests, "
-        "gc/server-roots/*/mount, gc/state, gc/gen/*/fold_seal, gc/gen/*/attempt/*/blob_target/*/*, "
+        "gc/server-roots/*/mount, gc/state, gc/gen/*/fold_seal, gc/gen/*/attempt/*/fold_stats.zst, gc/gen/*/attempt/*/blob_target/*/*, "
         "blob-intents, blobs, blobs/*.meta)", key);
 }
 

@@ -406,6 +406,14 @@ public:
         return gcGenAttemptPrefix(generation, attempt) + "fold_seal";
     }
 
+    /// Advisory statistics of one fold, an attempt-scoped object of its own:
+    /// <prefix>/gc/gen/<generation>/attempt/<attempt>/fold_stats.zst. The `.zst` suffix comes from the
+    /// traits table, as for the outcome log.
+    String foldStatsKey(uint64_t generation, uint64_t attempt) const
+    {
+        return gcGenAttemptPrefix(generation, attempt) + "fold_stats" + String(storedSuffix(FormatId::FoldStats));
+    }
+
     /// One blob-target in-degree/delta run segment:
     ///   <prefix>/gc/gen/<generation>/attempt/<attempt>/blob_target/<shard>/<seq>
     String blobTargetRunKey(uint64_t generation, uint64_t attempt, uint64_t shard, uint64_t seq) const

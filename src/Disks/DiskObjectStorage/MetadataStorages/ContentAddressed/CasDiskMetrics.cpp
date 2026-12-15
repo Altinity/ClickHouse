@@ -13,6 +13,11 @@ namespace DB::Cas
 namespace
 {
 
+String poolMetricName(std::string_view key)
+{
+    return "CAS" + pascalCase(key);
+}
+
 /// One description per metric field of the `SYSTEM CAS FSCK` result, kept for the life of the process.
 const char * fsckFieldDescription(std::string_view field)
 {
@@ -55,11 +60,42 @@ constexpr std::array<std::string_view, 9> kFsckMetricFields{
     "status", "is_partial", "blobs_missing", "manifests_missing_or_mismatched", "namespaces_chain_broken", "gc_runs_corrupted",
     "blobs_unaccounted", "blobs_unreferenced", "blobs_listed_stored_bytes"};
 
+std::optional<uint64_t> ageInRounds(uint64_t head_round, const std::optional<uint64_t> & since_round)
+{
+    if (!since_round)
+        return std::nullopt;
+    return head_round > *since_round ? head_round - *since_round : 0;
+}
+
 double secondsBetween(uint64_t earlier_ms, uint64_t later_ms)
 {
     return later_ms > earlier_ms ? static_cast<double>((later_ms - earlier_ms) / 1000) : 0;
 }
 
+}
+
+const char * poolMetricDescription(std::string_view key)
+{
+    static constexpr std::array<std::pair<std::string_view, const char *>, 14> descriptions{{
+        {"namespaces_live", "Namespaces in state `Live` in the catalog at the last adopted GC fold of the pool."},
+        {"namespaces_creating", "Namespaces in state `Creating` in the catalog at the last adopted GC fold of the pool."},
+        {"namespaces_removing", "Namespaces in state `Removing` in the catalog at the last adopted GC fold of the pool."},
+        {"namespaces_stuck_removing", "Namespaces in state `Removing` for at least `gc_stuck_removal_rounds` rounds at the last adopted GC fold of the pool."},
+        {"namespaces_removing_oldest_age_rounds", "GC rounds since the oldest namespace in state `Removing` was dropped, at the last adopted GC fold of the pool. Absent when none is `Removing`, and when its drop round is unknown."},
+        {"namespaces_held", "Namespaces whose reference log the last adopted GC fold of the pool could not read to its end and held."},
+        {"server_roots_live", "Server roots of the pool that GC counted as live at the last adopted fold. A dead mount counts as live until GC has observed it long enough."},
+        {"server_roots_fenced", "Server roots of the pool that GC had fenced at the last adopted fold."},
+        {"ref_log_objects", "Reference log objects that the last adopted GC fold of the pool listed and had not yet deleted."},
+        {"blobs_condemned", "Blobs in the deletion pipeline of the pool at the last adopted GC fold: candidates, pending and standing rows."},
+        {"blobs_condemned_stored_bytes", "Stored bytes, blob header included, of the blobs in the deletion pipeline of the pool at the last adopted GC fold. Standing rows, whose body is gone, add nothing."},
+        {"blobs_condemned_oldest_age_rounds", "GC rounds since the oldest condemned blob without a confirmed deletion intent was condemned, at the last adopted GC fold of the pool. Absent when there is none."},
+        {"blobs_referenced", "Blob keys of the pool with at least one surviving reference at the last adopted GC fold. Absent while a GC shard has no count."},
+        {"blob_references", "Surviving references to blobs at the last adopted GC fold of the pool, one per file entry of a manifest. Absent while a GC shard has no count."},
+    }};
+    for (const auto & [name, description] : descriptions)
+        if (name == key)
+            return description;
+    return "";
 }
 
 String pascalCase(std::string_view snake_case)
@@ -80,6 +116,40 @@ String pascalCase(std::string_view snake_case)
         word_start = word_end + 1;
     }
     return result;
+}
+
+void forEachPoolStatistic(
+    const FoldStatsHead & head, const std::function<void(std::string_view, const std::optional<uint64_t> &)> & f)
+{
+    forEachFoldStatsCount(head, [&](std::string_view key, const std::optional<uint64_t> & count)
+    {
+        if (key == "blobs_condemned_bytes")
+            f("blobs_condemned_stored_bytes", count);
+        else if (key == "oldest_candidate_condemn_round")
+            f("blobs_condemned_oldest_age_rounds", ageInRounds(head.round, count));
+        else if (key == "oldest_removing_round")
+            f("namespaces_removing_oldest_age_rounds", ageInRounds(head.round, count));
+        else
+            f(key, count);
+    });
+}
+
+std::vector<DiskMetric> poolStatisticsMetrics(const std::optional<FoldStatsHead> & head, uint64_t now_ms)
+{
+    std::vector<DiskMetric> metrics;
+    if (!head)
+        return metrics;
+
+    forEachPoolStatistic(*head, [&](std::string_view name, const std::optional<uint64_t> & count)
+    {
+        if (count)
+            metrics.push_back({poolMetricName(name), static_cast<double>(*count), poolMetricDescription(name)});
+    });
+    metrics.push_back({"CASPoolStatisticsGeneration", static_cast<double>(head->generation),
+        "GC generation of the pool statistics this server shows."});
+    metrics.push_back({"CASPoolStatisticsAgeSeconds", secondsBetween(head->written_at_ms, now_ms),
+        "Seconds since the leader wrote the pool statistics this server shows."});
+    return metrics;
 }
 
 std::vector<DiskMetric> lastSuccessfulRoundDurationMetrics(const std::optional<uint64_t> & duration_microseconds)

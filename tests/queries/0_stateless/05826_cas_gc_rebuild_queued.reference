@@ -10,6 +10,7 @@ ReconcileNamespaceCatalog
 ReplayOwners
 CheckMountLeases
 WriteFoldSeal
+WritePoolStatistics
 CommitRound
 data
 100	4950

@@ -26,6 +26,7 @@ enum class GcPhase : uint8_t
     ListDeletionIntents,
     ReduceBlobReferences,
     WriteFoldSeal,
+    WritePoolStatistics,
     DeleteScheduledBlobs,
     CommitRound,
     ReclaimUnusedGenerations,
@@ -52,6 +53,7 @@ constexpr const char * gcPhaseName(GcPhase phase)
         case GcPhase::ListDeletionIntents: return "ListDeletionIntents";
         case GcPhase::ReduceBlobReferences: return "ReduceBlobReferences";
         case GcPhase::WriteFoldSeal: return "WriteFoldSeal";
+        case GcPhase::WritePoolStatistics: return "WritePoolStatistics";
         case GcPhase::DeleteScheduledBlobs: return "DeleteScheduledBlobs";
         case GcPhase::CommitRound: return "CommitRound";
         case GcPhase::ReclaimUnusedGenerations: return "ReclaimUnusedGenerations";
@@ -74,13 +76,13 @@ enum class GcRoundKind : uint8_t
 inline constexpr GcPhase kFoldingRoundPhases[] = {
     GcPhase::AcquireLease, GcPhase::ReconcileNamespaceCatalog, GcPhase::CheckMountLeases, GcPhase::PlanFold,
     GcPhase::LoadParentRuns, GcPhase::GroupRefObjects, GcPhase::LoadFoldState, GcPhase::ReadRefChanges,
-    GcPhase::ListDeletionIntents, GcPhase::ReduceBlobReferences, GcPhase::WriteFoldSeal, GcPhase::DeleteScheduledBlobs,
-    GcPhase::CommitRound, GcPhase::ReclaimUnusedGenerations,
+    GcPhase::ListDeletionIntents, GcPhase::ReduceBlobReferences, GcPhase::WriteFoldSeal, GcPhase::WritePoolStatistics,
+    GcPhase::DeleteScheduledBlobs, GcPhase::CommitRound, GcPhase::ReclaimUnusedGenerations,
     GcPhase::DeleteRemovedPartManifests, GcPhase::DeleteOrphanManifests, GcPhase::DeleteRemovedNamespaceObjects,
     GcPhase::DeleteFoldedRefObjects};
 inline constexpr GcPhase kRebuildRoundPhases[] = {
     GcPhase::AcquireLease, GcPhase::ReconcileNamespaceCatalog, GcPhase::ReplayOwners, GcPhase::CheckMountLeases,
-    GcPhase::WriteFoldSeal, GcPhase::CommitRound};
+    GcPhase::WriteFoldSeal, GcPhase::WritePoolStatistics, GcPhase::CommitRound};
 
 constexpr std::span<const GcPhase> gcRoundPhases(GcRoundKind kind)
 {
@@ -146,6 +148,10 @@ inline constexpr const char * pending_head_hinted_at_settle = "pending_head_hint
 inline constexpr const char * reduce_wait_us = "reduce_wait_us";
 
 inline constexpr const char * seal_bytes = "seal_bytes";
+
+inline constexpr const char * statistics_bytes = "statistics_bytes";
+inline constexpr const char * is_statistics_written = "is_statistics_written";
+inline constexpr const char * gc_shards_without_counts = "gc_shards_without_counts";
 
 inline constexpr const char * blob_delete_jobs_scheduled = "blob_delete_jobs_scheduled";
 inline constexpr const char * blob_delete_errors = "blob_delete_errors";
@@ -240,6 +246,8 @@ inline constexpr const char * seal_blobs_condemned = "seal_blobs_condemned";
 inline constexpr const char * seal_runs = "seal_runs";
 inline constexpr const char * seal_namespaces = "seal_namespaces";
 
+inline constexpr const char * is_parent_statistics_loaded = "is_parent_statistics_loaded";
+
 inline constexpr const char * generations_visited = "generations_visited";
 inline constexpr const char * retention_cursor_generation = "retention_cursor_generation";
 
@@ -299,6 +307,7 @@ inline std::span<const char * const> gcPublishedPhaseKeys(GcPhase phase)
         candidate_head_takes, pending_head_reads_issued, pending_head_takes, pending_head_hinted_at_settle,
         reduce_wait_us};
     static constexpr const char * seal[] = {seal_bytes};
+    static constexpr const char * statistics[] = {statistics_bytes, is_statistics_written, gc_shards_without_counts};
     static constexpr const char * blob_deletes[] = {
         blob_delete_jobs_scheduled, blob_delete_errors, delete_chunks, delete_chunk_jobs_failed,
         delete_chunk_job_schedule_failures, delete_blob_attempts_no_response, delete_blob_keys_resent,
@@ -331,6 +340,7 @@ inline std::span<const char * const> gcPublishedPhaseKeys(GcPhase phase)
         case GcPhase::ListDeletionIntents: return intents;
         case GcPhase::ReduceBlobReferences: return reduce;
         case GcPhase::WriteFoldSeal: return seal;
+        case GcPhase::WritePoolStatistics: return statistics;
         case GcPhase::DeleteScheduledBlobs: return blob_deletes;
         case GcPhase::CommitRound: return {};
         case GcPhase::ReclaimUnusedGenerations: return reclaim;
@@ -375,6 +385,8 @@ inline std::span<const char * const> gcPhaseKeys(GcPhase phase)
         candidate_head_takes, pending_head_reads_issued, pending_head_takes, pending_head_hinted_at_settle,
         reduce_wait_us, gc_shards_carried, intent_nominations_waiting, read_ahead_blobs, seal_blobs_condemned};
     static constexpr const char * seal[] = {seal_bytes, seal_runs, seal_namespaces};
+    static constexpr const char * statistics[] = {
+        statistics_bytes, is_statistics_written, gc_shards_without_counts, is_parent_statistics_loaded};
     static constexpr const char * blob_deletes[] = {
         blob_delete_jobs_scheduled, blob_delete_errors, delete_chunks, delete_chunk_jobs_failed,
         delete_chunk_job_schedule_failures, delete_blob_attempts_no_response, delete_blob_keys_resent,
@@ -413,6 +425,7 @@ inline std::span<const char * const> gcPhaseKeys(GcPhase phase)
         case GcPhase::ListDeletionIntents: return intents;
         case GcPhase::ReduceBlobReferences: return reduce;
         case GcPhase::WriteFoldSeal: return seal;
+        case GcPhase::WritePoolStatistics: return statistics;
         case GcPhase::DeleteScheduledBlobs: return blob_deletes;
         case GcPhase::CommitRound: return commit;
         case GcPhase::ReclaimUnusedGenerations: return reclaim;

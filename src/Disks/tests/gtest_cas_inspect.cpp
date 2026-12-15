@@ -2,6 +2,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Tools/CasInspect.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasBlobMetaFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFoldSealFormat.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFoldStatsFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasLayout.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasRefCkptFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasRefLogFormat.h>
@@ -537,4 +538,59 @@ TEST(CASInspect, ADeletionIntentKeyWithOtherBytesIsCorrupted)
     ASSERT_TRUE(identity.has_value());
     DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA,
         [&] { caInspectToJson(layout, layout.blobIntentKey(ref, *identity), "{}\n"); });
+}
+
+/// The statistics object is stored compressed, so `cas-inspect` opens it before decoding. Absent counts
+/// print as `null`, never as 0.
+TEST(CASInspect, RendersFoldStatsWithAbsentCountsAsNull)
+{
+    const Layout layout("p");
+    FoldStats stats;
+    stats.head.generation = 7;
+    stats.head.attempt = 3;
+    stats.head.seal_checksum = UInt128{0xABCDEF};
+    stats.head.round = 12;
+    stats.head.written_at_ms = 1700000000000;
+    stats.head.gc_id = UInt128{0x11};
+    stats.head.server_root_id = "srv1";
+    stats.head.namespaces_live = 5;
+    stats.head.blobs_condemned = 0;
+    stats.shards = {{0, 60, 150}, {1, std::nullopt, std::nullopt}};
+    stats.is_complete = true;
+
+    const String key = layout.foldStatsKey(7, 3);
+    const String json = caInspectToJson(layout, key, sealObject(FormatId::FoldStats, encodeFoldStats(stats)));
+
+    Poco::JSON::Parser parser;
+    const auto root = parser.parse(json).extract<Poco::JSON::Object::Ptr>();
+    EXPECT_EQ(root->getValue<std::string>("object"), "fold_stats") << json;
+    EXPECT_EQ(root->getValue<UInt64>("generation"), 7u) << json;
+    EXPECT_EQ(root->getValue<UInt64>("attempt"), 3u) << json;
+    EXPECT_EQ(root->getValue<std::string>("seal_checksum"), "00000000000000000000000000abcdef") << json;
+    EXPECT_EQ(root->getValue<std::string>("server_root_id"), "srv1") << json;
+    EXPECT_EQ(root->getValue<UInt64>("namespaces_live"), 5u) << json;
+    EXPECT_EQ(root->getValue<UInt64>("blobs_condemned"), 0u) << json;
+    EXPECT_TRUE(root->isNull("namespaces_creating")) << json;
+    EXPECT_TRUE(root->isNull("blobs_referenced")) << json;
+
+    const auto shards = root->getArray("shards");
+    ASSERT_TRUE(shards) << json;
+    ASSERT_EQ(shards->size(), 2u) << json;
+    EXPECT_EQ(shards->getObject(0)->getValue<UInt64>("blobs_referenced"), 60u) << json;
+    EXPECT_TRUE(shards->getObject(1)->isNull("blobs_referenced")) << json;
+    EXPECT_TRUE(shards->getObject(1)->isNull("blob_references")) << json;
+}
+
+TEST(CASInspect, FoldStatsObjectThatDoesNotDecodeIsCorruptedNotUnrecognized)
+{
+    const Layout layout("p");
+    try
+    {
+        caInspectToJson(layout, layout.foldStatsKey(7, 3), sealObject(FormatId::FoldStats, "{\"type\":\"cas_fold_stats\",\"v\":1}\n"));
+        FAIL() << "expected an exception";
+    }
+    catch (const DB::Exception & e)
+    {
+        EXPECT_EQ(e.code(), DB::ErrorCodes::CORRUPTED_DATA) << e.message();
+    }
 }

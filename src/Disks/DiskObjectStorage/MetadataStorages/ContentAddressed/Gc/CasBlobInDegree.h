@@ -386,6 +386,9 @@ struct RetiredMergeResult
     /// their matching activation, which is a correctness signal worth paging on. See
     /// `ProfileEvents::CASGCUnmatchedRemoveDeltas`.
     uint64_t unmatched_removes = 0;
+    /// Blob keys with at least one surviving edge in the output run, and those edges.
+    uint64_t blobs_referenced = 0;
+    uint64_t blob_references = 0;
     /// The first unmatched remove observed this merge, for the caller's WARNING (one example is enough
     /// to start an investigation; logging every occurrence would flood a hot per-edge inner loop).
     std::optional<UnmatchedRemoveExample> unmatched_remove_example;

@@ -49,8 +49,11 @@ ${CLICKHOUSE_CLIENT} -q "DROP TABLE t_pc1 SYNC"
 PENDING=1
 for _ in $(seq 1 60); do
     PENDING=$(${CLICKHOUSE_CLIENT} --query "SYSTEM CAS GC RUN '${CLICKHOUSE_DATABASE}_pc1'" --format TSVWithNames \
-        | awk -F'\t' 'NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next } { print $col["blobs_in_pipeline"] }')
-    [ "${PENDING}" = "0" ] && break
+        | awk -F'\t' 'NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next } { print $col["status"] }')
+    if [ "${PENDING}" = "Ok" ]; then
+        PENDING=$(${CLICKHOUSE_CLIENT} --query "SELECT blobs_condemned FROM system.cas_gc WHERE disk_name = '${CLICKHOUSE_DATABASE}_pc1'")
+        [ "${PENDING}" = "0" ] && break
+    fi
     sleep 0.5
 done
 echo "gc_drained $([ "${PENDING}" = "0" ] && echo 1 || echo 0)"

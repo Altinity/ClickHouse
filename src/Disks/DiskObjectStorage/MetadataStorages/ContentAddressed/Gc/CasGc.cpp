@@ -1586,7 +1586,7 @@ void Gc::redeleteBlobs(
         std::rethrow_exception(first_error);
 }
 
-void Gc::checkMountLeases(CasOperation & op, const GcEventRound & event_round, RoundReport & report,
+void Gc::checkMountLeases(CasOperation & op, const GcEventRound & event_round, RoundReport & report, FoldStatsHead & head,
                           const std::function<void()> & throw_if_stopped)
 {
     /// Etag-guarded fence-out of dead mounts (liveness only — row decisions pace on GC
@@ -1631,6 +1631,8 @@ void Gc::checkMountLeases(CasOperation & op, const GcEventRound & event_round, R
                                                        report_fences_if_stopped);
     report_fences(floor);
 
+    head.server_roots_live = floor.live;
+    head.server_roots_fenced = floor.already_fenced + floor.fenced_now;
     t.metric(GcKey::mounts_live, floor.live);
     t.metric(GcKey::mounts_released, floor.terminated);
     t.metric(GcKey::mounts_already_fenced, floor.already_fenced);
@@ -1653,7 +1655,12 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
         report.acquired_lease = acquireOrRenewLease(state, state_etag, allow_steal);
     }
     if (!report.acquired_lease)
+    {
+        if (lease_read_adopted_fold)
+            report.adopted_fold_seen = AdoptedFoldSighting{
+                .fold = *lease_read_adopted_fold, .statistics_revision = pool_statistics.revision()};
         return report;
+    }
 
     /// Fire the acquire-time hook BEFORE the long fold below, not after the round
     /// returns - a new leader's first round could otherwise run for the whole fold with no
@@ -1724,7 +1731,10 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
             throwCasRequestRetryLater("CAS GC pre-fold drain lost authority before the catalog settled");
     }
 
-    checkMountLeases(op, event_round, report, throw_if_round_stopped);
+    /// Tier A pool statistics, from what the phases below compute anyway.
+    FoldStatsHead statistics_head;
+
+    checkMountLeases(op, event_round, report, statistics_head, throw_if_round_stopped);
 
     /// Decide DEFER vs FOLD from cheap pre-fold signals.
     /// A DEFER round re-adopts the sealed generation — no fold, no delete, no gc/state write — so a
@@ -1751,7 +1761,7 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
         GcPhaseTimer t(phase_hooks, GcPhase::PlanFold);
         const bool row_decision_due = rowDecisionDue(state, new_round);
         walk_plan.emplace(buildRefWalkPlan(listRefPrefix(state, state_etag, &t, throw_if_round_stopped)));
-        reportStuckRemovals(*walk_plan, state.round);
+        statistics_head.namespaces_stuck_removing = reportStuckRemovals(*walk_plan, state.round);
         const RefScanSummary & ref_scan = walk_plan->refScan();
         const size_t changed = walk_plan->changedRows();
         defer_round = shouldDeferRound(changed, row_decision_due, rounds_since_last_fold_,
@@ -1760,6 +1770,7 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
         uint64_t ref_log_keys = 0;
         for (const auto & [scanned_life, ids] : ref_scan.logs_by_life)
             ref_log_keys += ids.size();
+        statistics_head.ref_log_objects = ref_log_keys;
         t.metric(GcKey::namespaces_changed, changed);
         t.metric(GcKey::ref_log_keys_listed, ref_log_keys);
         t.metric(GcKey::ref_keys_listed, ref_scan.keys.size());
@@ -1779,6 +1790,9 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
         {
             ++rounds_since_last_fold_;
             report.deferred = true;
+            report.adopted_fold_seen = AdoptedFoldSighting{
+                .fold = AdoptedFold{.generation = state.snap_generation, .attempt = state.snap_attempt},
+                .statistics_revision = pool_statistics.revision()};
             /// The round this attempt tried, as its `system.cas_gc_log` rows say; the round CAS never runs, so
             /// the durable round stays `state.round`.
             report.round = new_round;
@@ -1809,10 +1823,16 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
     /// small GET, given its own row rather than left untimed, because "the same key, five times a round"
     /// is only actionable if each read is attributable to a phase.
     std::vector<RunRef> parent_seal_runs;
+    const AdoptedFold parent_fold{.generation = state.snap_generation, .attempt = state.snap_attempt};
+    std::optional<UInt128> parent_seal_checksum;
     {
         GcPhaseTimer t(phase_hooks, GcPhase::LoadParentRuns);
-        if (const auto parent_seal = readFoldSeal(state.snap_generation, state.snap_attempt))
+        std::optional<UInt128> checksum;
+        if (const auto parent_seal = readFoldSeal(state.snap_generation, state.snap_attempt, &checksum))
+        {
             parent_seal_runs = parent_seal->blob_target_runs;
+            parent_seal_checksum = checksum;
+        }
         t.metric(GcKey::parent_seal_runs, parent_seal_runs.size());
     }
 
@@ -1829,6 +1849,44 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
 
     const uint64_t generation = state.snap_generation;   /// set in-memory by fold; committed below
     const uint64_t attempt = state.snap_attempt;
+
+    if (round_point_hook_for_test)
+        runRoundPointHookForTest(RoundPointForTest::AfterFoldSeal);
+    std::optional<StatisticsCandidate> statistics_candidate;
+    std::optional<FoldStatsHead> collected_head;
+    tryStatisticsStep("the collection", [&]
+    {
+        countCatalogStates(walk_plan->catalogCut().catalog.entries, statistics_head);
+        statistics_head.namespaces_held = report.namespaces_held;
+        uint64_t condemned = 0;
+        uint64_t oldest_candidate = std::numeric_limits<uint64_t>::max();
+        for (const auto & [shard, summary] : folded.fold_seal.condemned_summary)
+        {
+            condemned += summary.condemned_total;
+            oldest_candidate = std::min(oldest_candidate, summary.oldest_nonpending_condemn_round);
+        }
+        statistics_head.blobs_condemned = condemned;
+        if (oldest_candidate != std::numeric_limits<uint64_t>::max())
+            statistics_head.oldest_candidate_condemn_round = oldest_candidate;
+        /// Only a reduced shard has rows in hand; a carried one has none, since a condemned row forces the reduce.
+        const uint64_t envelope = store->poolMeta().blob_header_len;
+        uint64_t condemned_bytes = 0;
+        bool bytes_overflow = false;
+        for (const RetiredMergeResult & merged : folded.retired_merge)
+            for (const RetiredEntry & row : merged.still_retired)
+                if (!row.standing)
+                    bytes_overflow |= __builtin_add_overflow(condemned_bytes, row.size, &condemned_bytes)
+                        || __builtin_add_overflow(condemned_bytes, envelope, &condemned_bytes);
+        if (!bytes_overflow)
+            statistics_head.blobs_condemned_bytes = condemned_bytes;
+        statistics_head.round = new_round;
+        statistics_head.written_at_ms = now_ms_fn();
+        statistics_head.gc_id = gc_id;
+        statistics_head.server_root_id = store->poolConfig().server_root_id;
+        collected_head = std::move(statistics_head);
+    });
+    statistics_candidate = writePoolStatistics(folded.shard_statistics, folded.seal_checksum, parent_fold, parent_seal_checksum,
+        AdoptedFold{.generation = generation, .attempt = attempt}, std::move(collected_head));
 
     /// PRE-CAS deletes: the body deletes of `pending` rows read from the adopted state, then the intent deletes
     /// of incarnations observed gone, plus outcome bookkeeping for every settled entry. THE SINGLE
@@ -2152,6 +2210,7 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
     }
     state_etag = orThrow(std::move(commit), "CAS gc round commit");
     state = std::move(next);
+    adoptStatistics(std::move(statistics_candidate));
     creates_resume_after_ = round_work_budget.intent_creates.nextResumeAfter();
     /// A suppressed round takes no redelete slot, so its empty budget would look like the end of the queue.
     if (!suppress_destructive)
@@ -2159,9 +2218,6 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
     report.round = state.round;
     report.committed_generation = generation;
     round_commit_timer.reset();   /// emits the `CommitRound` row
-
-    for (const auto & [shard, summary] : folded.fold_seal.condemned_summary)
-        report.pending_condemned += summary.condemned_total;
 
     /// Post-CAS reference-parent HAND-OFF DELETE. `pruneSupersededGenerations` SKIPS a
     /// generation the live seal still references AND advances `snap_pruned_through` PAST it
@@ -2423,8 +2479,9 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
     return report;
 }
 
-void Gc::reportStuckRemovals(const RefPlan & plan, uint64_t current_round)
+uint64_t Gc::reportStuckRemovals(const RefPlan & plan, uint64_t current_round)
 {
+    uint64_t stuck = 0;
     for (const UInt128 & life_id : plan.lifeIds())
     {
         const auto warning = stuckRemovalWarning(
@@ -2434,7 +2491,9 @@ void Gc::reportStuckRemovals(const RefPlan & plan, uint64_t current_round)
             continue;
         ProfileEvents::increment(ProfileEvents::CASGCStuckRemovals);
         LOG_WARNING(logger, "{}", *warning);
+        ++stuck;
     }
+    return stuck;
 }
 
 bool Gc::foldManifestEdges(GcReadAhead & reads, const ManifestId & id, int sign, std::vector<BlobDelta> & deltas,
@@ -5364,6 +5423,8 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
             /// Nothing changed and no condemned entries to settle => zero run I/O. Carry the parent refs and
             /// summary into the seal so coverage and resume stay durable.
             carryParentRefs(shard);
+            addShardStatistics(result.shard_statistics, FoldStatsShardInput{.source = parent_runs_by_shard.contains(shard)
+                ? FoldStatsShardInput::Source::Carried : FoldStatsShardInput::Source::NoRun});
             ++shards_pure_carry;
             continue;
         }
@@ -5409,6 +5470,9 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         discardReservedReads();
         result.fold_seal.blob_target_runs.push_back(std::move(shard_run));
         result.fold_seal.condemned_summary[shard] = summarize(result.retired_merge[shard].still_retired);
+        addShardStatistics(result.shard_statistics, FoldStatsShardInput{.source = FoldStatsShardInput::Source::Reduced,
+            .blobs_referenced = result.retired_merge[shard].blobs_referenced,
+            .blob_references = result.retired_merge[shard].blob_references});
         publishReduce(shard + 1);
     }
     if (reduce_done_published != state.gc_shards)
@@ -5538,6 +5602,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         t.metric(GcKey::seal_runs, result.fold_seal.blob_target_runs.size());
         t.metric(GcKey::seal_namespaces, result.fold_seal.ref_lives.size());
         putDeterministicArtifact(op, layout.foldSealKey(new_generation, attempt), seal_body);
+        result.seal_checksum = statisticsSealChecksum(seal_body);
     }
 
     /// One-pass round: the fold NO LONGER CASes gc/state. (new_generation, attempt) are adopted
@@ -5947,13 +6012,88 @@ void Gc::pruneSupersededGenerations(uint64_t adopted_generation, uint64_t attemp
     (void)attempt;
 }
 
-std::optional<CasFoldSeal> Gc::readFoldSeal(uint64_t generation, uint64_t attempt)
+std::optional<CasFoldSeal> Gc::readFoldSeal(uint64_t generation, uint64_t attempt, std::optional<UInt128> * checksum)
 {
     CasOperation op = store->openRequests().admit();
     if (const auto got = op.read(store->layout().foldSealKey(generation, attempt), Retry::standard()))
-        return decodeFoldSeal(
+    {
+        std::optional<CasFoldSeal> seal = decodeFoldSeal(
             got->bytes, store->layout(), store->poolConfig().gc_shards, generation);
+        if (checksum)
+            *checksum = statisticsSealChecksum(got->bytes);
+        return seal;
+    }
     return std::nullopt;
+}
+
+std::optional<FoldStatsHead> PoolStatisticsSlot::head() const
+{
+    std::lock_guard lock(mutex);
+    return current;
+}
+
+bool PoolStatisticsSlot::holds(AdoptedFold fold) const
+{
+    std::lock_guard lock(mutex);
+    return current && current->generation == fold.generation && current->attempt == fold.attempt;
+}
+
+uint64_t PoolStatisticsSlot::revision() const
+{
+    std::lock_guard lock(mutex);
+    return current_revision;
+}
+
+void PoolStatisticsSlot::publish(FoldStatsHead head)
+{
+    std::lock_guard lock(mutex);
+    current = std::move(head);
+    ++current_revision;
+}
+
+void PoolStatisticsSlot::clear()
+{
+    std::optional<FoldStatsHead> dropped;
+    std::lock_guard lock(mutex);
+    std::swap(dropped, current);
+    ++current_revision;
+}
+
+bool PoolStatisticsSlot::settleFollowed(std::optional<FoldStatsHead> head, uint64_t seen_revision)
+{
+    std::lock_guard lock(mutex);
+    if (current_revision != seen_revision)
+        return false;
+    std::swap(head, current);
+    ++current_revision;
+    return true;
+}
+
+namespace
+{
+
+/// The statistics object of `fold`, decoded, when its body names `fold`; the seal checksum is the caller's check.
+FoldStats decodeStatisticsOf(const Object & got, AdoptedFold fold)
+{
+    FoldStats stats = decodeFoldStats(openObject(FormatId::FoldStats, got.bytes));
+    if (stats.head.generation != fold.generation || stats.head.attempt != fold.attempt)
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "the object describes generation {} attempt {}",
+            stats.head.generation, stats.head.attempt);
+    return stats;
+}
+
+void logStatisticsFailure(std::string_view what, std::string_view consequence) noexcept
+{
+    try
+    {
+        LogSeriesLimiter log(getLogger("CasGcPoolStatistics"), /*allowed_count=*/1, /*interval_s=*/60);
+        LOG_WARNING(log, "CAS GC pool statistics: {} failed, {}: {}", what, consequence, getCurrentExceptionMessage(false));
+    }
+    catch (...) // NOLINT(bugprone-empty-catch)
+    {
+    }
+}
+
 }
 
 void Gc::recordReconcileMetrics(GcPhaseTimer & t, uint64_t completed_erases, uint64_t cancelled_creating) const noexcept
@@ -5976,6 +6116,205 @@ void Gc::recordReconcileMetrics(GcPhaseTimer & t, uint64_t completed_erases, uin
         catch (...) // NOLINT(bugprone-empty-catch)
         {
         }
+    }
+}
+
+void Gc::reportStatisticsFailure(std::string_view what, std::string_view consequence) const noexcept
+{
+    try
+    {
+        runStatisticsStepHookForTest(StatisticsStepForTest::FailureReport);
+        logStatisticsFailure(what, consequence);
+    }
+    catch (...) // NOLINT(bugprone-empty-catch)
+    {
+    }
+}
+
+template <typename Step>
+bool Gc::tryStatisticsStep(std::string_view what, Step && step)
+{
+    try
+    {
+        step();
+        return true;
+    }
+    catch (...)
+    {
+        /// A stop asked for is honoured as by every catch that would swallow a failure, and after a teardown the round's
+        /// next request is refused anyway. GC requests do not depend on the mount fence, so a lost one is not a stop.
+        rethrowIfStoppedOwnersFailure();
+        if (store->teardownBegun())
+            throw;
+        reportStatisticsFailure(what, "the statistics of this fold are unknown");
+        return false;
+    }
+}
+
+std::optional<UInt128> Gc::statisticsSealChecksum(std::string_view stored_bytes)
+{
+    std::optional<UInt128> checksum;
+    tryStatisticsStep("the seal checksum", [&]
+    {
+        runStatisticsStepHookForTest(StatisticsStepForTest::SealChecksum);
+        checksum = foldSealChecksum(stored_bytes);
+    });
+    return checksum;
+}
+
+void Gc::addShardStatistics(FoldStatsShardInputs & into, const FoldStatsShardInput & input)
+{
+    if (into.lost)
+        return;
+    if (!tryStatisticsStep("the input of a shard", [&]
+        {
+            runStatisticsStepHookForTest(StatisticsStepForTest::ShardInput);
+            into.inputs.push_back(input);
+        }))
+    {
+        into.inputs.clear();
+        into.lost = true;
+    }
+}
+
+std::optional<Gc::StatisticsCandidate> Gc::writePoolStatistics(const FoldStatsShardInputs & shard_statistics,
+    const std::optional<UInt128> & seal_checksum, AdoptedFold parent, const std::optional<UInt128> & parent_seal_checksum,
+    AdoptedFold sealed, std::optional<FoldStatsHead> head)
+{
+    GcPhaseTimer t(phase_hooks, GcPhase::WritePoolStatistics);
+    std::optional<StatisticsCandidate> candidate;
+    uint64_t statistics_bytes = 0;
+    bool parent_used = false;
+    uint64_t shards_without_counts = store->poolConfig().gc_shards;
+    /// Also runs while a stop unwinds this scope, where an escaping exception would end the process.
+    const auto record_phase = [&]() noexcept
+    {
+        try
+        {
+            runStatisticsStepHookForTest(StatisticsStepForTest::PhaseMetrics);
+            t.metric(GcKey::statistics_bytes, statistics_bytes);
+            t.metric(GcKey::is_statistics_written, candidate && candidate->is_written ? 1 : 0);
+            t.metric(GcKey::is_parent_statistics_loaded, parent_used ? 1 : 0);
+            t.metric(GcKey::gc_shards_without_counts, shards_without_counts);
+        }
+        catch (...)
+        {
+            reportStatisticsFailure("the counts of the phase row", "the row lacks them");
+        }
+    };
+    SCOPE_EXIT({ record_phase(); });
+
+    if (!head || !seal_checksum || shard_statistics.lost)
+        return std::nullopt;
+
+    /// Only the snapshot this leader holds continues the fold, and only while it describes the adopted seal: another
+    /// leader may have folded since, and the pair alone repeats after a claim of a never-held lease. Without it the
+    /// statistics start over: reading the parent object would add a request window before the commit.
+    const FoldStats * parent_stats = parent_seal_checksum && held_statistics && held_statistics->is_complete
+            && isBoundTo(held_statistics->head, parent.generation, parent.attempt, *parent_seal_checksum)
+        ? &*held_statistics
+        : nullptr;
+    parent_used = parent_stats != nullptr;
+
+    head->generation = sealed.generation;
+    head->attempt = sealed.attempt;
+    head->seal_checksum = *seal_checksum;
+    FoldStats next;
+    String body;
+    if (!tryStatisticsStep("the encode", [&]
+        {
+            next = continueFrom(parent_stats, std::move(*head), shard_statistics.inputs);
+            body = sealObject(FormatId::FoldStats, encodeFoldStats(next));
+        }))
+        return std::nullopt;
+    statistics_bytes = body.size();
+    shards_without_counts = std::count_if(next.shards.begin(), next.shards.end(),
+        [](const FoldStatsShard & shard) { return !shard.blobs_referenced.has_value(); });
+    candidate.emplace(StatisticsCandidate{.stats = std::move(next)});
+
+    /// After the seal and before the deletes and the commit, so the commit adopts the object with the seal; a round
+    /// that loses its commit leaves it under an attempt nobody adopts.
+    tryStatisticsStep("the write", [&]
+    {
+        const String key = store->layout().foldStatsKey(sealed.generation, sealed.attempt);
+        CasOperation op = store->openRequests().admit();
+        WriteResult result = op.create(key, body, Retry::standard());
+        if (const auto * conflict = std::get_if<Conflict>(&result))
+        {
+            const auto * occupant = std::get_if<Object>(&conflict->seen);
+            if (!occupant || occupant->bytes != body)
+                throw Exception(ErrorCodes::CORRUPTED_DATA, "another body occupies {} ({})", key,
+                    detail::renderObservation(conflict->seen));
+        }
+        else
+            orThrow(std::move(result), "CAS GC: the pool statistics write");
+        candidate->is_written = true;
+    });
+    return candidate;
+}
+
+void Gc::adoptStatistics(std::optional<StatisticsCandidate> candidate) noexcept
+{
+    try
+    {
+        /// An unwritten candidate still continues the next fold from memory; a follower cannot read it, so it is not shown.
+        if (candidate && candidate->is_written)
+            pool_statistics.publish(candidate->stats.head);
+        else
+            pool_statistics.clear();
+        if (candidate)
+            held_statistics = std::move(candidate->stats);
+        else
+            held_statistics.reset();
+    }
+    catch (...)
+    {
+        held_statistics.reset();
+        pool_statistics.clear();
+        reportStatisticsFailure("the adoption of the statistics", "nothing is held or shown");
+    }
+}
+
+void PoolStatisticsFollower::refresh(Pool & store, PoolStatisticsSlot & slot, AdoptedFoldSighting adopted) noexcept
+{
+    const AdoptedFold fold = adopted.fold;
+    if (settled == fold || slot.holds(fold))
+        return;
+    try
+    {
+        std::optional<FoldStatsHead> shown;
+        if (fold.generation != 0)
+        {
+            CasOperation op = store.openRequests().admit();
+            /// The request engine does not check a stop before a first attempt.
+            throwIfBackgroundStopped();
+            const auto got = op.read(store.layout().foldStatsKey(fold.generation, fold.attempt), Retry::once());
+            std::optional<FoldStats> stats;
+            if (got)
+            {
+                try
+                {
+                    stats = decodeStatisticsOf(*got, fold);
+                }
+                catch (...)
+                {
+                    logStatisticsFailure("the decode of the adopted object", "it is not shown");
+                }
+            }
+            if (stats)
+            {
+                throwIfBackgroundStopped();
+                const auto seal = op.read(store.layout().foldSealKey(fold.generation, fold.attempt), Retry::once());
+                if (seal && isBoundTo(stats->head, fold.generation, fold.attempt, foldSealChecksum(seal->bytes)))
+                    shown = std::move(stats->head);
+            }
+        }
+        if (slot.settleFollowed(std::move(shown), adopted.statistics_revision))
+            settled = fold;
+    }
+    catch (...)
+    {
+        logStatisticsFailure("the read of the adopted object", "the older head stays");
     }
 }
 
@@ -6600,6 +6939,7 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
     rep.gc_shards = gc_shards;
     std::vector<std::vector<BlobDelta>> buckets(gc_shards);
     std::vector<std::vector<RunRef>> prior_runs(gc_shards);
+    std::vector<bool> shard_flushed(gc_shards, false);
     /// Each flush runs under a `seq` this round reserved by renewing the lease, as a regular fold runs under its
     /// own. `seq` never goes back, so no later round mints the `(generation, attempt)` of a run this round wrote
     /// and did not commit. Without a lease the flushes count from 1: the generation is above every listed one,
@@ -6613,6 +6953,8 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
             throwCasRequestRetryLater("CAS GC rebuild lost the GC lease to another leader; nothing was committed");
         return state.lease.seq;
     };
+    /// The counts of the last flush of each shard: it merged every earlier flush, so they are the shard's.
+    std::vector<RetiredMergeResult> shard_counts(gc_shards);
     /// The fold is EDGE-ONLY here: a rebuild condemns nothing, so no head source and no create hook is
     /// supplied. Its prior runs are its own earlier flushes, which hold no row, so no blob reaches the intent
     /// rules -- this call is `foldDeltasIntoGeneration`'s pure edge form.
@@ -6622,13 +6964,16 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
             return;
         throw_unless_may_continue();
         /// No applied-delta ledger either: the rebuild derives edges from owner state, not from ref transactions.
+        shard_counts[shard] = RetiredMergeResult{};
         RunRef run = foldDeltasIntoGeneration(op, layout, prior_runs[shard],
                                               AdoptedRunContext{.gc_shards = gc_shards, .parent_round = state.round,
                                                                 .summary = CondemnedSummary{}},
                                               generation, reserve_attempt(), shard, std::move(buckets[shard]),
-                                              ShardFoldOptions{.throw_if_stopped = throw_unless_may_continue});
+                                              ShardFoldOptions{.out_retired = &shard_counts[shard],
+                                                               .throw_if_stopped = throw_unless_may_continue});
         buckets[shard].clear();
         prior_runs[shard] = {std::move(run)};
+        shard_flushed[shard] = true;
     };
     auto route_deltas = [&](std::vector<BlobDelta> & deltas)
     {
@@ -6652,6 +6997,7 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
     seal.parent_generation = state.snap_generation;
     seal.ref_lives = rebuild_walk_plan.successorFoldStates();
     std::map<ManifestId, Etag> mf_cleanup_unused;
+    uint64_t namespaces_held = 0;
     uint64_t lives_replayed = 0;
 
     for (const NamespaceLifeId & life : rebuild_walk_universe)
@@ -6785,6 +7131,7 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
             {
                 cov.classification = CoverageClass::Clamped;
                 cov.hold = pit->second.coverage.hold;
+                ++namespaces_held;
             }
         }
 
@@ -6829,7 +7176,8 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
 
     const GcEventRound event_round{
         .round_attempt_id = as_round ? as_round->round_attempt_id : String(), .round_number = round};
-    checkMountLeases(op, event_round, round_report, throw_unless_may_continue);
+    FoldStatsHead statistics_head;
+    checkMountLeases(op, event_round, round_report, statistics_head, throw_unless_may_continue);
     throw_unless_may_continue();
 
     /// Retired-in-snapshot: the rebuilt seal's `condemned_summary` must be TOTAL over gc_shards so a
@@ -6842,6 +7190,7 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
 
     /// Seal (deterministic artifact) + the single state CAS, under the last `seq` this round reserved.
     const uint64_t seal_attempt = without_lease ? std::max<uint64_t>(attempts_without_lease, 1) : state.lease.seq;
+    std::optional<UInt128> seal_checksum;
     {
         GcPhaseTimer t(phase_hooks, GcPhase::WriteFoldSeal);
         validateFoldSealForWrite(seal, layout, gc_shards);
@@ -6850,8 +7199,37 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
         t.metric(GcKey::seal_runs, seal.blob_target_runs.size());
         t.metric(GcKey::seal_namespaces, seal.ref_lives.size());
         putDeterministicArtifact(op, layout.foldSealKey(generation, seal_attempt), seal_body);
+        seal_checksum = statisticsSealChecksum(seal_body);
     }
     throw_unless_may_continue();
+
+    /// Every shard is counted: a flushed shard by its last flush, any other has no edge.
+    FoldStatsShardInputs shard_statistics;
+    for (uint64_t shard = 0; shard < gc_shards; ++shard)
+        addShardStatistics(shard_statistics, !shard_flushed[shard]
+            ? FoldStatsShardInput{.source = FoldStatsShardInput::Source::NoRun}
+            : FoldStatsShardInput{.source = FoldStatsShardInput::Source::Reduced,
+                                  .blobs_referenced = shard_counts[shard].blobs_referenced,
+                                  .blob_references = shard_counts[shard].blob_references});
+    std::optional<FoldStatsHead> collected_head;
+    tryStatisticsStep("the collection", [&]
+    {
+        countCatalogStates(rebuild_walk_plan.catalogCut().catalog.entries, statistics_head);
+        statistics_head.namespaces_held = namespaces_held;
+        uint64_t ref_log_keys = 0;
+        for (const auto & [scanned_life, ids] : rebuild_ref_scan.logs_by_life)
+            ref_log_keys += ids.size();
+        statistics_head.ref_log_objects = ref_log_keys;
+        statistics_head.blobs_condemned = 0;
+        statistics_head.blobs_condemned_bytes = 0;
+        statistics_head.round = round;
+        statistics_head.written_at_ms = now_ms_fn();
+        statistics_head.gc_id = gc_id;
+        statistics_head.server_root_id = store->poolConfig().server_root_id;
+        collected_head = std::move(statistics_head);
+    });
+    std::optional<StatisticsCandidate> statistics_candidate = writePoolStatistics(shard_statistics, seal_checksum,
+        AdoptedFold{}, std::nullopt, AdoptedFold{.generation = generation, .attempt = seal_attempt}, std::move(collected_head));
 
     GcState next = state;
     next.round = round;
@@ -6889,6 +7267,7 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
         rememberObservation(next.lease);
         lease_acquired();
     }
+    adoptStatistics(std::move(statistics_candidate));
     /// They point into the replaced baseline: its cursors and its queues of condemned rows.
     ref_fold_memo.clear();
     creates_resume_after_.reset();
@@ -7191,6 +7570,7 @@ bool Gc::acquireOrRenewLease(GcState & state, std::optional<Etag> & state_etag, 
     /// on a read taken after its pause, so the last decision is the committed one, and a competing
     /// leader's write makes the next decision see a moved lease tuple.
     GcState decided;
+    lease_read_adopted_fold.reset();
     const std::optional<Etag> committed = orThrow(op.readModifyWrite(key,
         [&](const std::optional<Object> & current_object) -> std::optional<String>
     {
@@ -7277,6 +7657,7 @@ bool Gc::acquireOrRenewLease(GcState & state, std::optional<Etag> & state_etag, 
                 last_seen_hb_owner = hb.owner;
                 last_seen_hb_seq = hb.hb_seq;
             }
+            lease_read_adopted_fold = AdoptedFold{.generation = current.snap_generation, .attempt = current.snap_attempt};
             return std::nullopt;
         }
 
@@ -7455,7 +7836,6 @@ std::span<const ReportField<RoundReport>> roundReportFields()
         {"mounts_fenced", ReportKind::Count, reportCount<R, &R::fence_outs>},
         {"anomalies", ReportKind::Count, roundAnomalyCount},
         {"blobs_pending_delete", ReportKind::NullableCount, roundGauge<&R::blobs_pending_delete>},
-        {"blobs_in_pipeline", ReportKind::NullableCount, roundGauge<&R::pending_condemned>},
     };
     return fields;
 }

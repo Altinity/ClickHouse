@@ -957,6 +957,11 @@ RunRef foldDeltasIntoGeneration(CasOperation & op, const Layout & layout, const 
     {
         if (!have_blob)
             return;
+        if (cur_edges > 0)
+        {
+            ++rmr.blobs_referenced;
+            rmr.blob_references += cur_edges;
+        }
 
         const bool fresh_transition = !cur_condemned && cur_edges == 0 && cur_touched;
         if (fresh_transition && options.jobs.start_fresh)

@@ -302,7 +302,7 @@ While the scan runs, the disk's lifecycle lock is held on this server:
 - To bound the scan, set `max_execution_time` on the statement.
 - For `--partial` output, use the offline `cas-fsck` (see [offline tools](#offline-tools)).
 
-After a scan, the `CASFsck*` gauges exist only on the server that ran it and reset at a restart; see [the last `fsck`](/antalya/cas/operations/monitoring#disk-metrics-fsck).
+After a scan, the `CASFsck*` gauges exist only on the server that ran it and reset at a restart; see [the last `fsck`](/antalya/cas/operations/monitoring#pool-statistics-fsck).
 
 ### Reading the unreferenced counters {#fsck-unreferenced}
 
@@ -378,8 +378,8 @@ returns `status = 'NotLeader'`, zero counts and no error; the lease holder it sa
 never held, and a manual run takes it at once; a lease that was ever held is never taken by a manual run.
 
 One row per disk it ran on; the columns are in [command output](#output-gc-run). `status` is `Ok`, `NotLeader` or `TooFewChanges`; a failed round raises its exception.
-`gc_round_attempt_id` joins the row to the round's rows in `system.cas_gc_log`. `blobs_pending_delete` and `blobs_in_pipeline` describe the pipeline after the
-round and are `NULL` unless `status = 'Ok'`; wait for `blobs_in_pipeline = 0` to see a drain end. `status` is part of the node-local
+`gc_round_attempt_id` joins the row to the round's rows in `system.cas_gc_log`. `blobs_pending_delete` describes the pipeline after the
+round and is `NULL` unless `status = 'Ok'`. To see a drain end, wait for `blobs_condemned = 0` in `system.cas_gc` after an `Ok` round. `status` is part of the node-local
 result only, not of the status an `ON CLUSTER` run returns. Omitting
 the disk name runs one round on each content-addressed disk of the node in turn. A read-only or `GC`-disabled disk throws, possibly after earlier disks already ran. Name the disk, and read its log before you repeat. A manual run executes
 regardless of `SYSTEM CAS GC STOP` — `STOP` pauses only the background scheduler. The run is synchronous, and on a large backlog its ref intake
@@ -493,7 +493,7 @@ The command refuses with an exception and returns no row:
 | `Content-addressed disk is opened read-only: GC rebuild is rejected` | The disk has `<readonly>true</readonly>` |
 | `CAS GC rebuild refused: GC is stopped on this server; run SYSTEM CAS GC START first` | `SYSTEM CAS GC STOP` ran on this server |
 | `CAS GC rebuild refused: gc/state is readable; FORCE replaces a readable baseline` | `FORCE` was not given |
-| `CAS GC rebuild refused: the GC lease is held by <gc_id>; run the command on the server that holds it` | Another server leads GC |
+| `CAS GC rebuild refused: the GC lease is held by <gc_id> on server root '<root>'; run the command on the server that holds it` | Another server leads GC. The server root is named only when this server shows pool statistics that leader wrote |
 | An `UNKNOWN_FORMAT_VERSION` error | `gc/state` was written by a newer build; it is never replaced |
 
 The round fails, and its `RoundFinish` row carries the error:
@@ -610,7 +610,6 @@ One row per disk. There is no offline tool for it. A failed round raises its exc
 | `mounts_fenced` | `UInt64` | Mounts with an expired lease that the round fenced. |
 | `anomalies` | `UInt64` | Fold anomalies the round recorded. |
 | `blobs_pending_delete` | `Nullable(UInt64)` | Blobs with a confirmed deletion intent in the `gc/state` the round committed. `NULL` unless `status` is `Ok`. |
-| `blobs_in_pipeline` | `Nullable(UInt64)` | Every condemned blob in the `gc/state` the round committed, with or without a confirmed deletion intent. `0` means nothing is left to reclaim. `NULL` unless `status` is `Ok`. |
 
 ### `SYSTEM CAS GC REBUILD` {#output-gc-rebuild}
 

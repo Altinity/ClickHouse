@@ -393,13 +393,13 @@ TEST(CASGcScheduler, RebuildRequestRunsAsTheNextRound)
     }
     EXPECT_EQ(phasesOf(attempt), (std::vector<String>{
         gcPhaseName(GcPhase::AcquireLease), gcPhaseName(GcPhase::ReconcileNamespaceCatalog), gcPhaseName(GcPhase::ReplayOwners),
-        gcPhaseName(GcPhase::CheckMountLeases), gcPhaseName(GcPhase::WriteFoldSeal),
+        gcPhaseName(GcPhase::CheckMountLeases), gcPhaseName(GcPhase::WriteFoldSeal), gcPhaseName(GcPhase::WritePoolStatistics),
         gcPhaseName(GcPhase::CommitRound)}));
     std::vector<UInt8> phase_numbers;
     for (const Rec & r : attempt)
         if (r.event_type == Rec::EventType::PhaseFinish)
             phase_numbers.push_back(r.phase_number);
-    EXPECT_EQ(phase_numbers, (std::vector<UInt8>{1, 2, 3, 4, 5, 6})) << "the rebuild counts its own phases";
+    EXPECT_EQ(phase_numbers, (std::vector<UInt8>{1, 2, 3, 4, 5, 6, 7})) << "the rebuild counts its own phases";
     const Rec & fin = finishOf(attempt);
     EXPECT_EQ(fin.status, Rec::Status::Ok) << fin.error;
     EXPECT_EQ(fin.gc_generation, stateOf(*backend, layout).snap_generation);
@@ -433,7 +433,8 @@ TEST(CASGCRebuildRound, NonLeaderRefusesAndWritesNothing)
     RowSink sink_b;
     CasGcScheduler follower(store, kRequestedRoundsOnly, "test::gc_b", "ca", sink_b.logger());
     follower.start();
-    /// A leader round between the two moves the lease, so the second does not steal.
+    /// The follower reads the leader's statistics after its first round, before the second starts. A leader round
+    /// between the two moves the lease, so the second does not steal.
     requestedRound(follower, sink_b);
     ASSERT_TRUE(sink_a.waitForFinishes(RowSink::finishes(sink_a.snapshot()) + 1));
     requestedRound(follower, sink_b);
@@ -451,6 +452,7 @@ TEST(CASGCRebuildRound, NonLeaderRefusesAndWritesNothing)
     const DB::Exception refusal = refusalOf([&] { follower.queueRebuild(/*force*/ true); });
     EXPECT_EQ(refusal.code(), DB::ErrorCodes::BAD_ARGUMENTS);
     EXPECT_NE(refusal.message().find(leader_id), String::npos) << refusal.message();
+    EXPECT_NE(refusal.message().find("server root 'test'"), String::npos) << refusal.message();
     EXPECT_FALSE(journalHasWrites(*backend));
     EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASGCRoundsFailed], failed_after_stop) << "a refused request is not a round";
     EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASGCRoundsCancelled], cancelled_after_stop);
@@ -999,6 +1001,40 @@ TEST(CASGCRebuildRound, DeposedLeaderInstallsNoBaselineAndKeepsSeq)
     EXPECT_EQ(after.snap_attempt, adopted.snap_attempt);
 }
 
+/// The statistics the scheduler shows after a rebuild round are those of the rebuilt baseline, which counts a part
+/// published after the last regular round.
+TEST(CASGCRebuildRound, SchedulerShowsTheRebuiltStatistics)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
+    const Layout & layout = store->layout();
+    publishPartOfBlobs(store, kNs, "a", payloadsNamed("a", 4));
+    RowSink sink;
+    CasGcScheduler sched(store, kRequestedRoundsOnly, "test::gc", "ca", sink.logger());
+    sched.start();
+    requestedRound(sched, sink);
+    ASSERT_TRUE(sched.poolStatistics().head.has_value());
+    const uint64_t before = sched.poolStatistics().head->generation;
+    ASSERT_EQ(sched.poolStatistics().head->blob_references, 4u);
+    publishPartOfBlobs(store, kNs, "b", {"a 0", "b 0", "b 1"});
+
+    sched.queueRebuild(/*force*/ true);
+    ASSERT_TRUE(sink.waitForFinishes(1, Rec::Trigger::Rebuild));
+    sched.stop();
+    ASSERT_EQ(finishOf(sink.lastAttemptOf(Rec::Trigger::Rebuild)).status, Rec::Status::Ok);
+    const GcState rebuilt = stateOf(*backend, layout);
+    const auto shown = sched.poolStatistics().head;
+    ASSERT_TRUE(shown.has_value());
+    EXPECT_GT(shown->generation, before);
+    EXPECT_EQ(shown->generation, rebuilt.snap_generation);
+    EXPECT_EQ(shown->round, rebuilt.round);
+    EXPECT_EQ(shown->blobs_referenced, 6u);
+    EXPECT_EQ(shown->blob_references, 7u);
+    EXPECT_EQ(shown->namespaces_live, 1u);
+    EXPECT_EQ(shown->namespaces_held, 0u);
+    EXPECT_EQ(shown->blobs_condemned, 0u);
+}
+
 namespace
 {
 
@@ -1297,13 +1333,13 @@ struct StoppableRebuild
 
 }
 
-/// A rebuild stopped during its last flush or its seal write adopts nothing: no request after the
+/// A rebuild stopped during its last flush, its seal write or its statistics write adopts nothing: no request after the
 /// stop commits a baseline. A pool with no table has no life to replay and no run to write, and the stop still ends it.
 TEST(CASGCRebuildRound, StopDuringTheLastWritesAdoptsNothing)
 {
     for (const bool with_parts : {true, false})
     {
-        for (const String marker : {"/blob_target/", "/fold_seal"})
+        for (const String marker : {"/blob_target/", "/fold_seal", "/fold_stats"})
         {
             if (!with_parts && marker == "/blob_target/")
                 continue;

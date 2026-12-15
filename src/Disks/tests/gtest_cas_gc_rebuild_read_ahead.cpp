@@ -452,6 +452,7 @@ TEST(CASGCRebuildReadAhead, PinnedObjectsReportAndRequests)
         {"p/gc/gen/1/attempt/2/blob_target/0/0", "184393ccb2135c73fccaf9f59e35c2c9"},
         {"p/gc/gen/1/attempt/3/blob_target/1/0", "d092c04c52bb27be1c1a089ac5916972"},
         {"p/gc/gen/1/attempt/3/fold_seal", "16fe3b2fdf7b95f5a8cb1c9cf1b9db46"},
+        {"p/gc/gen/1/attempt/3/fold_stats.zst", "03d48288920b9184b50fe60aca0f512f"},
         {"p/gc/state", "12776d651a7bf10c1780cfe2ec007fa4"},
     };
     const String golden_report
@@ -508,6 +509,7 @@ TEST(CASGCRebuildReadAhead, PinnedObjectsReportAndRequests)
         "PUT-create p/gc/gen/1/attempt/2/blob_target/0/0",
         "PUT-create p/gc/gen/1/attempt/3/blob_target/1/0",
         "PUT-create p/gc/gen/1/attempt/3/fold_seal",
+        "PUT-create p/gc/gen/1/attempt/3/fold_stats.zst",
         "PUT-create p/gc/state",
         "PUT-replace p/gc/state",
         "PUT-replace p/gc/state",

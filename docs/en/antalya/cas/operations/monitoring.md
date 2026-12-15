@@ -188,7 +188,7 @@ full queue or a failed flush, are not counted.
 
 Every `CAS`-related profile event carries a `CAS` or `CASGC` prefix. This table is a curated
 subset for a first health pass. The full list of Antalya-only profile events and current metrics is on
-[Antalya profile events and metrics](/antalya/metrics-and-events). Asynchronous metrics (`<metric>_<disk>`) are documented on this page, in the table below and in [disk metrics](#disk-metrics).
+[Antalya profile events and metrics](/antalya/metrics-and-events). Asynchronous metrics (`<metric>_<disk>`) are documented on this page, in the table below and in [pool statistics](#pool-statistics).
 
 | Metric | Healthy range | A spike or nonzero means |
 |---|---|---|
@@ -273,7 +273,7 @@ or `NETWORK_ERROR`) and the `error` column of `system.blob_storage_log` for the 
 call failed: the `object` and `request` labels do.
 Some rows of `system.errors` are normal on a healthy pool: see [messages that look like errors but are normal](/antalya/cas/operations/troubleshooting#normal-noise).
 
-In `system.blob_storage_log`, a `Delete` row written for a `CAS` blob has `data_size = 18446744073709551615` (the largest `UInt64`). It means "size not known": `GC` deletes by key and token and does not read the size. Do not sum `data_size` of `Delete` rows to measure reclaimed bytes.
+In `system.blob_storage_log`, a `Delete` row written for a `CAS` blob has `data_size = 18446744073709551615` (the largest `UInt64`). It means "size not known": `GC` deletes by key and token and does not read the size. Do not sum `data_size` of `Delete` rows to measure reclaimed bytes. `blobs_condemned_stored_bytes` in [`system.cas_gc`](/operations/system-tables/cas_gc) shows the bytes waiting for reclaim, not the bytes already reclaimed.
 
 ### Mount renewal and remount counters {#mount-renewal-remount-counters}
 
@@ -322,13 +322,65 @@ shown". A server restart resets `system.events` to zero, so a cumulative `CAS` t
 restart has to be computed from summed per-second deltas in `system.metric_log`, not read directly
 off `system.events`.
 
-## Disk metrics {#disk-metrics}
+## Pool statistics {#pool-statistics}
 
-Asynchronous metrics `<metric>_<disk>` of a CAS disk. `<disk>` is the CAS disk: a cache disk over it gets no metrics of its own.
+Pool-wide counts as asynchronous metrics `<metric>_<disk>` and as columns of [`system.cas_gc`](/operations/system-tables/cas_gc).
+`<disk>` is the CAS disk: a cache disk over it gets no metrics of its own.
+The GC leader counts them while it folds (a fold is a GC pass that updates the reference counts) and writes them to one small object next to the fold seal, and shows them
+after it adopts that fold. Another server reads the object and the fold seal at its next GC tick
+(`cas_gc_interval_sec`) and shows the same values once both reads succeed. A failed read is tried again at a later tick.
 
-After `SYSTEM CAS FORGET`, a shutdown, or an identity loss or replacement of the pool, the disk no longer holds its pool. The `CASGCLastSuccessfulRoundDurationSeconds`, `CASNamespacesWedged` and `CASFsck*` metrics of the disk then disappear at the next asynchronous metrics update. On a remounted pool, `CASNamespacesWedged` returns at mount; `CASGCLastSuccessfulRoundDurationSeconds` returns after this server leads an attempt that ends `Ok` or `TooFewChanges`; `CASFsck*` return after the next `SYSTEM CAS FSCK`.
+A value that is not known has no metric and is `NULL` in `system.cas_gc`. It is never `0`. A server shows
+nothing in these cases:
 
-### Duration of the last round {#disk-metrics-duration}
+- no fold has run on the pool since this feature was introduced, or this server has not yet read the adopted fold: after a restart the first scheduler tick reads it;
+- a server without this feature led the last fold. The pool shows nothing until a server with it leads a fold. The older server reads and deletes the object's generation like any other and does not fail;
+- the disk no longer holds its pool: after `SYSTEM CAS FORGET`, a shutdown, or an identity loss or replacement of the pool. The pool statistics, `CASGCLastSuccessfulRoundDurationSeconds`, `CASNamespacesWedged` and `CASFsck*` metrics of the disk disappear at the next asynchronous metrics update. On a remounted pool, `CASNamespacesWedged` returns at mount; the pool statistics return once the server adopts a fold, its own or one another leader wrote; `CASGCLastSuccessfulRoundDurationSeconds` returns after this server leads an attempt that ends `Ok` or `TooFewChanges`; `CASFsck*` return after the next `SYSTEM CAS FSCK`;
+- the object could not be written, or does not match the adopted fold: the values are absent until a later fold writes them. A server whose read failed keeps its older values; `CASPoolStatisticsGeneration` and `CASPoolStatisticsAgeSeconds` show how old they are.
+
+A round that defers its fold writes nothing, so the values stay as they were.
+
+### How fresh the statistics are {#pool-statistics-freshness}
+
+- GC rounds refresh the statistics. While GC is stopped on every server, they freeze. `CASBlobsCondemned` can then
+  read `0` with garbage in the bucket: it counts the deletion pipeline of the last fold, not the bytes in the bucket.
+  `SYSTEM CAS FSCK` measures the bucket; see [reading the unreferenced counters](/antalya/cas/operations/debugging#fsck-unreferenced).
+- A server shows the numbers of a fold at its next GC tick after the leader wrote them, and a failed read waits for a later tick.
+  Servers can differ for a while. Equal `CASPoolStatisticsGeneration` means the same fold; compare it before you compare the numbers.
+- The first round after a long stop can run long, because its work grows with the ref-log backlog. A blob whose
+  in-degree reaches zero in a round gets its deletion intent in that round and loses its body in the next round at the
+  earliest, so the blobs freed by the backlog are deleted from the second round on.
+- `CASBlobsCondemnedOldestAgeRounds` has no value while there is no candidate.
+
+### Counts of the pool {#pool-statistics-counts}
+
+All of them describe the last adopted fold and are written by the GC leader.
+
+| Metric | Counts | Absent when |
+|---|---|---|
+| `CASNamespacesLive`, `CASNamespacesCreating`, `CASNamespacesRemoving` | Namespaces in the catalog by state | No statistics |
+| `CASNamespacesStuckRemoving` | Namespaces in `Removing` for at least `gc_stuck_removal_rounds` rounds | No statistics |
+| `CASNamespacesRemovingOldestAgeRounds` | GC rounds since the oldest namespace in `Removing` was dropped. See [dropped tables waiting for cleanup](/antalya/cas/operations/troubleshooting#dropped-tables-waiting) | No statistics, no namespace in `Removing`, or its drop round is unknown |
+| `CASNamespacesHeld` | Namespaces whose reference log the fold did not read to its end | No statistics |
+| `CASServerRootsLive`, `CASServerRootsFenced` | Server roots GC counts as live, and server roots it fenced. A dead mount counts as live until GC has observed it long enough, notably after a change of leader | No statistics |
+| `CASRefLogObjects` | Reference log objects the fold listed and had not yet deleted | No statistics |
+| `CASBlobsCondemned` | Blobs in the deletion pipeline: candidates, pending and standing rows. Replaces `CASGCPendingReclaim` | No statistics |
+| `CASBlobsCondemnedStoredBytes` | Stored bytes of those blobs, header included. Standing rows add nothing: their body is gone | No statistics |
+| `CASBlobsCondemnedOldestAgeRounds` | GC rounds since the oldest candidate, a blob without a confirmed deletion intent, was condemned. A value that keeps growing means the queue is stuck | No statistics, or no candidate |
+| `CASBlobsReferenced` | Blob keys with at least one surviving reference | No statistics, or a GC shard has no count yet |
+| `CASBlobReferences` | Surviving references: one per file entry of a manifest. A blob listed twice in one manifest counts twice | Same as `CASBlobsReferenced` |
+| `CASPoolStatisticsGeneration` | GC generation of the fold the statistics belong to | No statistics |
+| `CASPoolStatisticsAgeSeconds` | Seconds since the leader wrote them | No statistics |
+
+`CASBlobReferences / CASBlobsReferenced` is the deduplication by count. Bytes after deduplication are not in the
+statistics: `SYSTEM CAS FSCK` returns them as `blobs_reachable_stored_bytes` and `blob_references_payload_bytes`.
+
+The counts of referenced blobs and references are per GC shard. They appear shard by shard after the first fold that
+changes anything and are absent while any shard has no count. The leader continues the counts of its own last fold from
+memory. A new leader, or a leader after a restart, starts over: a shard has no count until a fold changes it. The round
+that `SYSTEM CAS GC REBUILD` queues writes a count for every shard.
+
+### Duration of the last round {#pool-statistics-duration}
 
 | Metric | Counts | Written by | Absent when |
 |---|---|---|---|
@@ -336,13 +388,13 @@ After `SYSTEM CAS FORGET`, a shutdown, or an identity loss or replacement of the
 
 A pool has no round duration: a follower cannot measure it. Read it on the server with `CASGCIsLeader` = 1.
 
-### Wedged namespaces {#disk-metrics-wedged}
+### Wedged namespaces {#pool-statistics-wedged}
 
 | Metric | Counts | Written by | Absent when |
 |---|---|---|---|
 | `CASNamespacesWedged` | Namespaces whose ref appends are stopped until an uncertain write resolves; `namespaces_wedged` in `system.cas_disks` | This server | The disk does not hold its pool |
 
-### The last `fsck` {#disk-metrics-fsck}
+### The last `fsck` {#pool-statistics-fsck}
 
 The server that runs `SYSTEM CAS FSCK` keeps some numbers of the last scan in memory and shows them as metrics. Each
 metric is `CASFsck` plus a field of the statement's result in PascalCase, with the word `gc` as `GC`; the fields are
@@ -363,6 +415,23 @@ the previous numbers and raises `CASFsckRunsFailed`; a scan stopped by `KILL QUE
 | `CASFsckBlobsUnaccounted` | `blobs_unaccounted` |
 | `CASFsckBlobsUnreferenced` | `blobs_unreferenced` |
 | `CASFsckBlobsListedStoredBytes` | `blobs_listed_stored_bytes` |
+
+### Reading the statistics {#pool-statistics-queries}
+
+```sql
+SELECT
+    disk_name,
+    statistics_generation,
+    statistics_time,
+    blobs_condemned,
+    blobs_condemned_stored_bytes,
+    blobs_condemned_oldest_age_rounds,
+    blob_references / nullIf(blobs_referenced, 0) AS deduplication_by_count
+FROM system.cas_gc;
+```
+
+`leader_server_root_id` names the leader's server root when the statistics were written by the leader this server
+last read.
 
 ## Reading GC health from cas_gc_log {#gc-health}
 
@@ -443,8 +512,8 @@ LIMIT 5 BY disk_name;
 
 Run it on the server that led the rounds, and compare several attempts.
 
-A `blobs_pending_delete` that grows over rounds means GC does not keep up with reclaim. No SQL column carries the
-process-local balance of condemned minus deleted blobs; the asynchronous metric `CASGCPendingReclaim_<disk>` does.
+A `blobs_pending_delete` that grows over rounds means GC does not keep up with reclaim. The backlog of the whole
+pool, in blobs and bytes and with the age of its oldest candidate, is in the [pool statistics](#pool-statistics).
 The scheduler columns of `system.cas_gc` describe this server only, so run it on each server to see the whole pool's view of itself.
 
 `last_success_time` is `NULL`, and the asynchronous metric `CASGCLastSuccessAgeSeconds_<disk>` is
@@ -528,7 +597,7 @@ none. A follower's own `CASGCLastSuccessAgeSeconds` growing is not a problem by 
 - **Restarts.** After a restart of every server the age series is absent until the first good round, so `CasGcSuccessStale` stays silent. `CasGcNoFirstSuccess` covers it after 10 minutes.
 - **Disabled GC.** If GC is disabled on every server (`cas_gc_enabled = false`), no server reports the metrics. An empty `sum`, `max` or `min` returns no series, so `CasNoGcLeader`, `CasGcStopped` and `CasGcSuccessStale` stay silent. For a pool that must run GC, `CasGcSchedulerMissing` fires when no scheduler series exists for 5 minutes, and `CasGcNoFirstSuccess` fires when a leader exists but no server reported a good round for 10 minutes. Scope both to the pool with a label, and remove them for a pool without GC.
 - **`CasGcStoppedEverywhere`.** It takes `min` over the series it sees. A lost scrape of the only server that still runs GC can fire it. A server with GC disabled reports nothing, so the rule means every reporting server. A single-server pool fires both `CasGcStopped` and `CasGcStoppedEverywhere`. With several pools in one Prometheus, `min` spans all pools: it stays silent while any pool runs GC, so scope it with a label. Like `CasGcStopped`, it has no `absent` branch.
-- **Several CAS disks.** The files hard-code one disk suffix, `_cas`. Copy once per disk, and rename the copies, only the rules whose metric name ends in the disk name: `CasWritesPaused`, `CasNoGcLeader`, `CasGcSchedulerMissing`, `CasGcNoFirstSuccess`, `CasGcStopped`, `CasGcStoppedEverywhere`, `CasGcSuccessStale`, `CasGcRoundSlow`, `CasGcRoundRunningTooLong`, `CasFsckProblem`, `CasFsckIncomplete`, and the `CASNamespacesWedged` term of `CasRefAppendStuck`. Rules on profile events (`CASMountWritePauses`, `CASGCRoundsFailed`, `CASFsckRunsFailed`, `CASMountLeasesLost`), on `cas_requests_total` (it has no disk label) or on `up` are per server and sum over all disks: keep one copy.
+- **Several CAS disks.** The files hard-code one disk suffix, `_cas`. Copy once per disk, and rename the copies, only the rules whose metric name ends in the disk name: `CasWritesPaused`, `CasNoGcLeader`, `CasGcSchedulerMissing`, `CasGcNoFirstSuccess`, `CasGcStopped`, `CasGcStoppedEverywhere`, `CasGcSuccessStale`, `CasGcRoundSlow`, `CasGcRoundRunningTooLong`, `CasPoolMemberMissing`, `CasFsckProblem`, `CasFsckIncomplete`, and the `CASNamespacesWedged` term of `CasRefAppendStuck`. Rules on profile events (`CASMountWritePauses`, `CASGCRoundsFailed`, `CASFsckRunsFailed`, `CASMountLeasesLost`), on `cas_requests_total` (it has no disk label) or on `up` are per server and sum over all disks: keep one copy.
 - **Stopped GC.** `SYSTEM CAS GC STOP` clears `CASGCIsLeader`, so a stop on every server fires `CasNoGcLeader`. A
   stopped server reports `CASGCIsStopped` 1 and a follower reports 0, so `CasGcStopped` tells a stop from a pool whose
   leader is somewhere else. `SYSTEM CAS GC RUN` on a stopped server can still take the lease: `CASGCIsLeader` is then 1

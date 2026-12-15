@@ -4,7 +4,7 @@ RULE = "CasGcSchedulerMissing"
 FAULT = "stop all servers"
 FIRE_BOUND = 420
 RESOLVE_BOUND = 180
-EXTRA = {"CasServerDown", "CasWritesPaused"}
+EXTRA = {"CasServerDown", "CasPoolMemberMissing", "CasWritesPaused"}
 
 
 def inject():

@@ -473,6 +473,20 @@ bool ContentAddressedMetadataStorage::holdsMountedPoolIdentity() const
         && lifecycle != Cas::PoolLifecycle::VanishedForgotten;
 }
 
+std::optional<Cas::CasGcScheduler::PoolStatisticsView> ContentAddressedMetadataStorage::poolStatisticsView() const
+{
+    if (!holdsMountedPoolIdentity())
+        return std::nullopt;
+    std::shared_ptr<Cas::CasGcScheduler> snapshot;
+    {
+        std::lock_guard lock(pointer_mutex);
+        snapshot = gc_scheduler;
+    }
+    if (!snapshot)
+        return std::nullopt;
+    return snapshot->poolStatistics();
+}
+
 std::vector<Cas::DiskMetric> ContentAddressedMetadataStorage::statisticsMetrics() const
 {
     if (!holdsMountedPoolIdentity())
@@ -491,6 +505,8 @@ std::vector<Cas::DiskMetric> ContentAddressedMetadataStorage::statisticsMetrics(
         metrics.insert(metrics.end(), std::make_move_iterator(more.begin()), std::make_move_iterator(more.end()));
     };
 
+    if (const auto view = poolStatisticsView())
+        append(Cas::poolStatisticsMetrics(view->head, now_ms));
     append(Cas::namespacesWedgedMetrics(diskSnapshot().namespaces_wedged));
     if (const auto live = gcLiveState())
         append(Cas::lastSuccessfulRoundDurationMetrics(live->last_led_round_duration_microseconds));
