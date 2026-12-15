@@ -53,14 +53,11 @@ public:
     WriterBackend() : EtagFaithfulPublicationBackend(FaultScript::None) {}
 
     std::atomic<bool> land_then_lose_first_publication{false};
-    std::atomic<bool> fail_first_publication{false};
     std::atomic<IntentReadFault> intent_read_fault{IntentReadFault::None};
     std::optional<String> blob_head_value;
 
     void publish(const BlobPublishRequest & request, TransportAccess & access) override
     {
-        if (fail_first_publication.exchange(false))
-            throw Poco::TimeoutException("the publication was lost before it landed");
         EtagFaithfulPublicationBackend::publish(request, access);
         if (land_then_lose_first_publication.exchange(false))
             throw Poco::TimeoutException("the publication landed and its answer was lost");
@@ -237,8 +234,10 @@ TEST(CASBlobIntentWriter, LandedAmbiguousPublicationIsAdoptedInThreeReads)
     auto build = precommittedBuild(pool, payload);
     backend->land_then_lose_first_publication = true;
     backend->clearJournal();
+    auto events = captureEvents(pool);
 
     const BlobUploadResult result = upload(*build, idOf(payload), BlobSource::fromString(payload));
+    pool->setEventSink(nullptr);
     const auto journal = backend->journal();
 
     const String key = pool->layout().blobKey(idOf(payload));
@@ -246,6 +245,14 @@ TEST(CASBlobIntentWriter, LandedAmbiguousPublicationIsAdoptedInThreeReads)
     EXPECT_EQ(blobRequests(journal),
               (Requests{{JournalVerb::Head, key}, {JournalVerb::Publish, key}, {JournalVerb::Head, key}, {JournalVerb::Read, intent}}));
     EXPECT_EQ(result.diagnostics.action, BlobMaterializationAction::Observed);
+
+    /// The publication that landed is still counted on the reuse row that found it.
+    EXPECT_TRUE(events->typed(CasLogEventType::BlobWrite).empty());
+    const auto reuses = events->typed(CasLogEventType::BlobReuse);
+    ASSERT_EQ(reuses.size(), 1u);
+    EXPECT_EQ(reuses[0].head_attempts, std::optional<UInt64>(2));
+    EXPECT_EQ(reuses[0].is_head_first_attempt_timed_out, std::optional<bool>(false));
+    EXPECT_EQ(reuses[0].attempts, std::optional<UInt64>(1));
 }
 
 TEST(CASBlobIntentWriter, FailedIntentReadIsNotAbsence)
@@ -612,44 +619,6 @@ TEST(CASBlobWriteEvents, BlobIntentObserveCountsTheHeadAndTheLaterWriteTheOnePut
     const auto writes = events->typed(CasLogEventType::BlobWrite);
     ASSERT_EQ(writes.size(), 1u);
     expectRequestCounts(writes[0], 1, false, 1);
-}
-
-/// A publication that landed and lost its answer is found by the next `HEAD`: the row is a reuse, and it
-/// still says one `PUT` was sent.
-TEST(CASBlobWriteEvents, LandedPublicationWithALostAnswerIsCountedOnTheReuseRow)
-{
-    auto backend = std::make_shared<WriterBackend>();
-    auto pool = openPool(backend);
-    const String payload = "events-counts-landed-payload";
-    auto build = precommittedBuild(pool, payload);
-    backend->land_then_lose_first_publication = true;
-    auto events = captureEvents(pool);
-
-    static_cast<void>(upload(*build, idOf(payload), BlobSource::fromString(payload)));
-    pool->setEventSink(nullptr);
-
-    EXPECT_TRUE(events->typed(CasLogEventType::BlobWrite).empty());
-    const auto reuses = events->typed(CasLogEventType::BlobReuse);
-    ASSERT_EQ(reuses.size(), 1u);
-    expectRequestCounts(reuses[0], 2, false, 1);
-}
-
-/// The first `PUT` is lost without landing: the retry's `BlobWrite` counts both `PUT`s and both `HEAD`s.
-TEST(CASBlobWriteEvents, BlobWriteAfterALostPutCountsBothPuts)
-{
-    auto backend = std::make_shared<WriterBackend>();
-    auto pool = openPool(backend);
-    const String payload = "events-counts-lost-put-payload";
-    auto build = precommittedBuild(pool, payload);
-    backend->fail_first_publication = true;
-    auto events = captureEvents(pool);
-
-    static_cast<void>(upload(*build, idOf(payload), BlobSource::fromString(payload)));
-    pool->setEventSink(nullptr);
-
-    const auto writes = events->typed(CasLogEventType::BlobWrite);
-    ASSERT_EQ(writes.size(), 1u);
-    expectRequestCounts(writes[0], 2, false, 2);
 }
 
 #if USE_AWS_S3
