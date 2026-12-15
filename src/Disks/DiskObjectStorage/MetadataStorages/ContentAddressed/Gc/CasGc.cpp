@@ -6196,16 +6196,8 @@ RebuildReport Gc::rebuildBaselineUnlogged(bool force, std::optional<String> & st
     rep.is_forced = force;
     CasOperation op = store->openRequests().admit();
     const Layout & layout = store->layout();
-    /// The rebuild reads through the same seam the fold does, so the two share one implementation of
-    /// "read this key" rather than growing a second.
-    ///
-    /// WHAT THAT MEANS HERE, exactly: `readCheckpointWitnesses` hints its own keys and does not ask who
-    /// called it, so the rebuild's checkpoint reads ARE fetched ahead, on the same pool and by the same
-    /// rule as the fold's. That is a gain and not an accident -- a rebuild reads every namespace's
-    /// checkpoint too. Nothing on THIS path hints a manifest key, so `foldManifestEdges` below takes
-    /// them one at a time, exactly as it did before: a rebuild walks a plan it already holds rather
-    /// than discovering its next key from the body it just read, so a lookahead would have nothing to
-    /// hide behind.
+    /// The fold's read seam: `readCheckpointWitnesses` hints checkpoint keys ahead; nothing here hints a
+    /// manifest key, so `foldManifestEdges` reads manifests one at a time.
     GcReadAhead reads(op, store->openRequests(), *io_pool, store->poolConfig().gc_io_concurrency);
 
     /// Read bookkeeping health before the lease (the lease acquire on an absent state CREATES a
@@ -6650,17 +6642,10 @@ RebuildReport Gc::rebuildBaselineUnlogged(bool force, std::optional<String> & st
         }, Retry::standard());
     }
 
-    /// A REBUILD CONDEMNS NOTHING.
-    ///
-    /// It used to end here with a LIST of `blobs/`, condemning every listed body its traversal had not
-    /// reached ("pipeline blindness repair": the fold discovers candidates by TRANSITIONS to zero, so a
-    /// blob whose edges were already gone by rebuild time would have no row and never be reclaimed).
-    /// The premise was that a full traversal knows every live blob. It does not. BOTH legs of the
-    /// traversal above are listing-driven -- the owner replay reads the ref prefix, the trimmed-but-live
-    /// pass reads the manifest prefix -- so a store that omits a durable key from one enumeration hides
-    /// a LIVE owner, and this pass would then condemn the very blob that owner pins: one lying
-    /// enumeration, and acked data is scheduled for deletion. Hiding is not
-    /// hypothetical here; it is the observed `0x1430c` shape that made every ref walk arithmetic.
+    /// A REBUILD CONDEMNS NOTHING. Condemning every listed body under `blobs/` that the traversal did not
+    /// reach would trust two enumerations to be complete: that LIST, and the manifest LIST of the
+    /// trimmed-but-live pass above. A store that omits one durable manifest hides a LIVE owner, and the
+    /// blob it pins would be scheduled for deletion.
     ///
     /// The residual this leaves: a blob whose manifest no
     /// longer exists anywhere is unreclaimable -- nothing can enumerate it safely -- until the
@@ -6694,7 +6679,7 @@ RebuildReport Gc::rebuildBaselineUnlogged(bool force, std::optional<String> & st
         seal.condemned_summary[shard] = CondemnedSummary{};
 
     /// Seal (deterministic artifact) + the single state CAS. attempt = the max per-shard attempt
-    /// (>= 1 so the seal key is stable даже for an empty universe).
+    /// (>= 1 so the seal key is stable even for an empty universe).
     uint64_t seal_attempt = 1;
     for (uint64_t a : attempt_of)
         seal_attempt = std::max(seal_attempt, a);
