@@ -122,10 +122,12 @@ void SchemaConverter::prepareForReading()
 
     /// DFS the schema tree.
     size_t top_level_columns = size_t(file_metadata.schema.at(0).num_children);
+    const auto top_level_names = getChildNamesForNameMapping(1, top_level_columns);
     top_level_field_ids.emplace();
     for (size_t i = 0; i < top_level_columns; ++i)
     {
         TraversalNode node;
+        node.sibling_names = &top_level_names;
         processSubtree(node);
         if (!node.element->__isset.field_id)
             top_level_field_ids.reset();
@@ -210,15 +212,42 @@ DataTypePtr SchemaConverter::resolveAnnotatedType(const String & column_name, co
     return annotated_type;
 }
 
+std::unordered_set<String> SchemaConverter::getChildNamesForNameMapping(size_t first_child_idx, size_t num_children) const
+{
+    std::unordered_set<String> names;
+    if (!column_mapper || !column_mapper->getNameMapping())
+        return names;
+
+    /// The elements are in depth-first order, so skip the subtree of each child. A malformed tree is reported by
+    /// the traversal itself.
+    size_t idx = first_child_idx;
+    for (size_t i = 0; i < num_children && idx < file_metadata.schema.size(); ++i)
+    {
+        names.insert(file_metadata.schema[idx].name);
+        size_t remaining = 1;
+        while (remaining > 0 && idx < file_metadata.schema.size())
+        {
+            const auto children = file_metadata.schema[idx].num_children;
+            if (children < 0)
+                return names;
+            remaining = remaining - 1 + size_t(children);
+            ++idx;
+        }
+    }
+    return names;
+}
+
 NamesAndTypesList SchemaConverter::inferSchema()
 {
     chassert(!sample_block);
     checkHasColumns();
     size_t top_level_columns = size_t(file_metadata.schema.at(0).num_children);
+    const auto top_level_names = getChildNamesForNameMapping(1, top_level_columns);
     NamesAndTypesList res;
     for (size_t i = 0; i < top_level_columns; ++i)
     {
         TraversalNode node;
+        node.sibling_names = &top_level_names;
         node.requested = true;
         processSubtree(node);
         if (node.output_idx.has_value())
@@ -252,7 +281,7 @@ NamesAndTypesList SchemaConverter::inferSchema()
 
 std::string_view SchemaConverter::useColumnMapperIfNeeded(
     const parq::SchemaElement & element, const String & current_path, const NameMappingNode *& mapping_node,
-    bool & out_not_in_schema) const
+    const String & parent_parquet_path, const std::unordered_set<String> * sibling_names, bool & out_not_in_schema) const
 {
     out_not_in_schema = false;
     const NameMappingNode * parent_mapping_node = mapping_node;
@@ -283,6 +312,36 @@ std::string_view SchemaConverter::useColumnMapperIfNeeded(
             return element.name;
         }
         field_id = *mapping_node->field_id;
+
+        /// A column renamed onto the name of another one keeps its old name in the mapping (iceberg-java removes
+        /// only the reassigned name from the other field), so two columns of the file can resolve to the same field.
+        /// The columns of the file have the names of the schema it was written with, which tells them apart.
+        const bool shares_field_with_sibling = sibling_names
+            && std::any_of(
+                mapping_node->names.begin(),
+                mapping_node->names.end(),
+                [&](const String & name) { return name != element.name && sibling_names->contains(name); });
+        if (shares_field_with_sibling)
+        {
+            const String path = parent_parquet_path.empty() ? element.name : parent_parquet_path + "." + element.name;
+            const auto & write_schema_encoding = column_mapper->getWriteSchemaEncoding();
+            auto write_schema_it = write_schema_encoding.find(path);
+            mapping_node = nullptr;
+            if (write_schema_it == write_schema_encoding.end())
+            {
+                out_not_in_schema = true;
+                return element.name;
+            }
+            field_id = write_schema_it->second;
+            for (const auto & field : parent_mapping_node->fields)
+            {
+                if (field.field_id == field_id)
+                {
+                    mapping_node = &field;
+                    break;
+                }
+            }
+        }
     }
     auto it = map.find(field_id);
     if (it == map.end())
@@ -360,7 +419,9 @@ void SchemaConverter::processSubtree(TraversalNode & node)
         bool not_in_schema = false;
         /// Top-level columns are looked up in the root of the name mapping.
         const NameMappingNode * mapping_node = node.name.empty() && column_mapper ? column_mapper->getNameMapping() : node.name_mapping;
-        node.appendNameComponent(node.element->name, useColumnMapperIfNeeded(*node.element, node.name, mapping_node, not_in_schema));
+        node.appendNameComponent(
+            node.element->name,
+            useColumnMapperIfNeeded(*node.element, node.name, mapping_node, node.getParquetName(), node.sibling_names, not_in_schema));
         node.name_mapping = mapping_node;
 
         /// A column that is not in the data lake schema is never requested, and its physical name
@@ -1059,6 +1120,9 @@ void SchemaConverter::processSubtreeTuple(TraversalNode & node)
     size_t skipped_unsupported_columns = 0;
     std::vector<String> element_names_in_file;
     std::optional<UnorderedSetWithMemoryTracking<Int64>> element_field_ids{std::in_place};
+    const auto child_names = node.name_mapping
+        ? getChildNamesForNameMapping(schema_idx, size_t(node.element->num_children))
+        : std::unordered_set<String>{};
     for (size_t i = 0; i < size_t(node.element->num_children); ++i)
     {
         if (!file_metadata.schema.at(schema_idx).__isset.field_id)
@@ -1070,7 +1134,9 @@ void SchemaConverter::processSubtreeTuple(TraversalNode & node)
         /// The name mapping node of the child is found again when the child is processed; only the name is needed here.
         const NameMappingNode * unused_mapping_node = node.name_mapping;
         const String & element_name = element_names_in_file.emplace_back(
-            useColumnMapperIfNeeded(file_metadata.schema.at(schema_idx), node.name, unused_mapping_node, not_in_schema));
+            useColumnMapperIfNeeded(
+                file_metadata.schema.at(schema_idx), node.name, unused_mapping_node, node.getParquetName(),
+                node.name_mapping ? &child_names : nullptr, not_in_schema));
         std::optional<size_t> idx_in_output_tuple = i - skipped_unsupported_columns;
         if (lookup_by_name)
         {
@@ -1090,6 +1156,8 @@ void SchemaConverter::processSubtreeTuple(TraversalNode & node)
 
         TraversalNode subnode = node.prepareToRecurse(SchemaContext::None, element_type_hint);
         subnode.requested = element_requested;
+        if (node.name_mapping)
+            subnode.sibling_names = &child_names;
         if (node.schema_context == SchemaContext::MapTuple && idx_in_output_tuple == 0)
         {
             subnode.schema_context = SchemaContext::MapKey;

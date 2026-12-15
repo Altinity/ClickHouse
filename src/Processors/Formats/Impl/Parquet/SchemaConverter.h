@@ -94,6 +94,9 @@ private:
         /// enclosing element that has one. It is used to find the field id of the children that have none
         /// in the file. Null if there's no name mapping or the element is not in it.
         const NameMappingNode * name_mapping = nullptr;
+        /// Names in the file of this element and its siblings, when the element is resolved through the name mapping.
+        /// Null otherwise.
+        const std::unordered_set<String> * sibling_names = nullptr;
 
         /// These are assigned by the callee.
         const parq::SchemaElement * element = nullptr;
@@ -133,6 +136,7 @@ private:
             res.type_hint = std::move(type_hint_);
             res.element = nullptr;
             res.output_idx.reset();
+            res.sibling_names = nullptr;
             return res;
         }
     };
@@ -167,7 +171,11 @@ private:
     /// like the files registered by Iceberg `add_files`, then the name mapping gives the field id by name.
     std::string_view useColumnMapperIfNeeded(
         const parq::SchemaElement & element, const String & current_path, const NameMappingNode *& mapping_node,
-        bool & out_not_in_schema) const;
+        const String & parent_parquet_path, const std::unordered_set<String> * sibling_names, bool & out_not_in_schema) const;
+
+    /// Names of the `num_children` elements of the schema that start at `first_child_idx`, if the columns of the file
+    /// can be resolved through a name mapping; empty otherwise.
+    std::unordered_set<String> getChildNamesForNameMapping(size_t first_child_idx, size_t num_children) const;
 
     /// Whether the file proves the field at `path` of the ColumnMapper absent: all fields at its level of the file schema
     /// have field ids and none of them is its id.

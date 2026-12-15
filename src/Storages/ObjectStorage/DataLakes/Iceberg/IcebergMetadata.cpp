@@ -877,6 +877,19 @@ IcebergMetadata::getState(
     return {data_snapshot, table_state_snapshot};
 }
 
+Int32 IcebergMetadata::getReadSchemaId(const IcebergDataObjectInfo & object_info) const
+{
+    /// The field ids of the name mapping are those of the current schema, and a file without field ids does not have the
+    /// schema it was registered with (e.g. by `add_files`): a dropped and re-added column has a new field id, and a name can
+    /// move to another column. So a Parquet file of a table with a name mapping is read with the schema of the query, like
+    /// iceberg-java projects every file to the read schema by field id. Other formats do not use the name mapping.
+    if (object_info.info.underlying_format_read_schema_id != object_info.info.schema_id_relevant_to_iterator
+        && object_info.getFileFormat().has_value() && Poco::toLower(*object_info.getFileFormat()) == "parquet"
+        && persistent_components.schema_processor->hasNameMapping())
+        return object_info.info.schema_id_relevant_to_iterator;
+    return object_info.info.underlying_format_read_schema_id;
+}
+
 std::shared_ptr<NamesAndTypesList> IcebergMetadata::getInitialSchemaByPath(ContextPtr, ObjectInfoPtr object_info) const
 {
     IcebergDataObjectInfo * iceberg_object_info = dynamic_cast<IcebergDataObjectInfo *>(object_info.get());
@@ -885,7 +898,7 @@ std::shared_ptr<NamesAndTypesList> IcebergMetadata::getInitialSchemaByPath(Conte
     /// if we need schema evolution or have equality deletes files, we need to read all the columns.
     return (iceberg_object_info->info.underlying_format_read_schema_id != iceberg_object_info->info.schema_id_relevant_to_iterator
             || (!iceberg_object_info->info.equality_deletes_objects.empty()))
-        ? persistent_components.schema_processor->getClickHouseTableSchemaById(iceberg_object_info->info.underlying_format_read_schema_id)
+        ? persistent_components.schema_processor->getClickHouseTableSchemaById(getReadSchemaId(*iceberg_object_info))
         : nullptr;
 }
 
@@ -894,10 +907,11 @@ std::shared_ptr<const ActionsDAG> IcebergMetadata::getSchemaTransformer(ContextP
     IcebergDataObjectInfo * iceberg_object_info = dynamic_cast<IcebergDataObjectInfo *>(object_info.get());
     if (!iceberg_object_info)
         return nullptr;
-    return (iceberg_object_info->info.underlying_format_read_schema_id != iceberg_object_info->info.schema_id_relevant_to_iterator)
+    const Int32 read_schema_id = getReadSchemaId(*iceberg_object_info);
+    return (read_schema_id != iceberg_object_info->info.schema_id_relevant_to_iterator)
         ? persistent_components.schema_processor->getSchemaTransformationDagByIds(
               context_,
-              iceberg_object_info->info.underlying_format_read_schema_id,
+              read_schema_id,
               iceberg_object_info->info.schema_id_relevant_to_iterator)
         : nullptr;
 }
@@ -2248,8 +2262,13 @@ ColumnMapperPtr IcebergMetadata::getColumnMapperForObject(ObjectInfoPtr object_i
     if (Poco::toLower(*object_info->getFileFormat()) != "parquet")
         return nullptr;
 
-    auto column_mapper
-        = persistent_components.schema_processor->getColumnMapperById(iceberg_object_info->info.underlying_format_read_schema_id);
+    const Int32 read_schema_id = getReadSchemaId(*iceberg_object_info);
+    auto column_mapper = persistent_components.schema_processor->getColumnMapperById(read_schema_id);
+    /// The columns of a file without field ids have the names of the schema it was written with.
+    if (column_mapper && read_schema_id != iceberg_object_info->info.underlying_format_read_schema_id)
+        if (auto write_schema_mapper
+            = persistent_components.schema_processor->getColumnMapperById(iceberg_object_info->info.underlying_format_read_schema_id))
+            column_mapper->setWriteSchemaEncoding(write_schema_mapper->getStorageColumnEncoding());
     /// An identity partition value of the file, even NULL, takes precedence over `initial-default`.
     if (column_mapper)
         for (const auto & [column_name, _] : iceberg_object_info->info.identity_partition_columns)

@@ -286,6 +286,9 @@ public:
     std::optional<String> sortingKey(ContextPtr) const override;
 
 private:
+    /// The schema a data file is read with: the schema it was written with, or the schema of the query (see the definition).
+    Int32 getReadSchemaId(const IcebergDataObjectInfo & object_info) const;
+
     static std::pair<Iceberg::PersistentTableComponents, Iceberg::MetadataFileWithInfo> initializePersistentTableComponents(
         ObjectStoragePtr object_storage,
         StorageObjectStorageConfigurationPtr configuration,

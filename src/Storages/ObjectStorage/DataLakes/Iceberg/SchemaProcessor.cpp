@@ -1615,6 +1615,12 @@ void IcebergSchemaProcessor::updateNameMapping(const Poco::JSON::Object::Ptr & m
     }
 }
 
+bool IcebergSchemaProcessor::hasNameMapping() const
+{
+    std::lock_guard lock(name_mapping_mutex);
+    return !name_mapping_json.empty();
+}
+
 ColumnMapperPtr IcebergSchemaProcessor::getColumnMapperById(Int32 id) const
 {
     auto schema = getIcebergTableSchemaById(id);

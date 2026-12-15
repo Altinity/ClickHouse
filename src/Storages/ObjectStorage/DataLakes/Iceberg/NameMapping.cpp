@@ -184,8 +184,12 @@ void fillNameMappingNodes(const Poco::JSON::Array::Ptr & array, NameMappingNode 
     {
         if (auto names = array->getObject(i)->getArray(name_mapping_names))
             for (unsigned n = 0; n < names->size(); ++n)
+            {
+                const auto name = names->getElement<String>(n);
+                parent.fields[i].names.push_back(name);
                 /// With a name listed twice, the first field wins.
-                parent.field_by_name.emplace(names->getElement<String>(n), i);
+                parent.field_by_name.emplace(name, i);
+            }
     }
 }
 

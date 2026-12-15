@@ -182,6 +182,10 @@ public:
     /// so that a malformed property affects only the reads that need it.
     void updateNameMapping(const Poco::JSON::Object::Ptr & metadata_object);
 
+    /// Whether the table has a name mapping. Its field ids are those of the current schema, so a Parquet file is read
+    /// with that schema: a file without field ids is resolved by the mapping, and a file with them by its field ids.
+    bool hasNameMapping() const;
+
 private:
     std::atomic<Int64> last_column_id{-1};
 

@@ -676,6 +676,35 @@ def test_name_mapping_after_drop_and_readd_column(started_cluster_iceberg_with_s
 
 
 @pytest.mark.parametrize("storage_type", ["local", "s3"])
+def test_name_mapping_after_swapping_column_names(started_cluster_iceberg_with_spark, storage_type):
+    """A column renamed onto the name of another one keeps its old name in the name mapping, as in
+    iceberg-java, so both columns of the registered file resolve to the same field. The schema the file
+    was registered with tells them apart, so each value stays in its column."""
+    cluster = started_cluster_iceberg_with_spark
+    env = AddFilesTestEnv(
+        cluster, storage_type, "test_name_mapping_swap",
+        schema="(a Nullable(Int32), b Nullable(String))",
+    )
+    env.write_parquet_arrow("data/import", "file.parquet", pa.table({
+        "a": pa.array([1, 2], type=pa.int32()),
+        "b": pa.array(["x", "y"], type=pa.string()),
+    }))
+    env.add_files(env.table_path("data/import", "file.parquet"))
+
+    env.query(f"ALTER TABLE {env.table_name} RENAME COLUMN a TO tmp")
+    env.query(f"ALTER TABLE {env.table_name} RENAME COLUMN b TO a")
+
+    _, metadata = download_for_spark(cluster, storage_type, env.table_name)
+    mapping = name_mapping_of(metadata)
+    assert sorted(sorted(names) for names in mapping.values()) == [["a", "b"], ["tmp"]]
+
+    assert env.query(f"SELECT tmp, a FROM {env.table_name} ORDER BY tmp") == "1\tx\n2\ty\n"
+
+    env.query(f"INSERT INTO {env.table_name} VALUES (3, 'z')")
+    assert env.query(f"SELECT tmp, a FROM {env.table_name} ORDER BY tmp") == "1\tx\n2\ty\n3\tz\n"
+
+
+@pytest.mark.parametrize("storage_type", ["local", "s3"])
 def test_add_files_nulls_in_required_column(started_cluster_iceberg_with_spark, storage_type):
     """A required field must have a value in every row, so a file with nulls in its column, or without
     the null counts that prove it has none, is rejected. A column that cannot hold nulls needs no counts."""
