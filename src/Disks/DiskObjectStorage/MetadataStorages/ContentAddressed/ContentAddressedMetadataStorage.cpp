@@ -695,9 +695,7 @@ Cas::RebuildReport ContentAddressedMetadataStorage::runGcRebuildNow(bool force) 
     if (!gc_enabled)
         throw Exception(ErrorCodes::BAD_ARGUMENTS,
             "Garbage collection is not enabled on this content-addressed disk");
-    /// Admin class (rev.7 spec §1): refuse on a transient / IdentityLost / Vanished pool. (`store()` below
-    /// already throws on a terminal pool, but not on the merely-transient one -- this closes that gap and
-    /// keeps the refusal uniform with the other GC entry points.) Pre-lock: only a fast-fail.
+    /// Admin class: refuse on a transient / IdentityLost / Vanished pool. Pre-lock: only a fast-fail.
     checkOpAdmitted(CasOpClass::Admin);
     /// Serialize the whole rebuild under `gc_scheduler_mutex`, exactly as a synchronous round and FORGET's
     /// teardown are (both hold this same mutex). Held for the rebuild's DURATION so a concurrent FORGET waits
@@ -711,9 +709,7 @@ Cas::RebuildReport ContentAddressedMetadataStorage::runGcRebuildNow(bool force) 
     /// but blocked here behind a FORGET refuses once the pool is `Vanished` (the later `store()` is also
     /// fail-closed, so this is a fast-fail before minting the GC identity).
     checkOpAdmitted(CasOpClass::Admin);
-    /// Test-only seam (inert in production): fires WHILE this rebuild holds `gc_scheduler_mutex` -- the
-    /// in-flight window a concurrent FORGET must serialize behind (I-2). Lets a test hold the lock here and
-    /// observe that FORGET blocks until the rebuild releases it.
+    /// Fires while this rebuild holds `gc_scheduler_mutex`, the window a concurrent FORGET must wait out.
     if (gc_verb_admit_window_hook_for_test)
         gc_verb_admit_window_hook_for_test();
     /// A one-shot Gc instance is fine here (unlike the scheduler's stable-instance requirement for
