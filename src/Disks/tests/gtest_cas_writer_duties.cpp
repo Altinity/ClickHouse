@@ -473,7 +473,7 @@ TEST(CASWriterDuties, AbandonRetryAfterStrictAbsenceReportsItAgain)
 
 /// A precommit of a manifest that is already committed at the ref appends no binding, so the same build's
 /// `abandon` has nothing to remove and must not report the missing binding as corruption.
-void expectAbandonAfterIdempotentPrecommitIsANoOp(const bool with_sink)
+static void expectAbandonAfterIdempotentPrecommitIsANoOp(const bool with_sink)
 {
     auto backend = std::make_shared<DB::Cas::InMemoryBackend>();
     auto store = openFrozenSingleAttemptPool(backend);
