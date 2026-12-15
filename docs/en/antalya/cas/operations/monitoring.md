@@ -407,8 +407,7 @@ How ownership changes move the four manifest figures:
 Limits:
 
 - Payload bytes exclude the blob header.
-- Whether a file is stored inline or as a blob is fixed when the part is written. The inline figures can differ
-  between parts written by different server versions.
+- Whether a file is stored inline or as a blob is fixed when the part is written.
 - Disks that mount one pool show the same figures. Do not add them across disks.
 
 ### Unknown sums {#pool-statistics-unknown-sums}

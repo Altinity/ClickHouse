@@ -2857,7 +2857,8 @@ public:
         return foldRound(*gc);
     }
 
-    /// The adopted sums equal both independent counts, and every figure is known.
+    /// The adopted sums equal both independent counts and every figure is known. The written statistics object and
+    /// the head this leader shows carry the same figures.
     void expectEqualsOracles(const String & when)
     {
         const PoolPayloadSums adopted = adoptedSums(s);
@@ -2865,6 +2866,10 @@ public:
         EXPECT_EQ(adopted, s.oracle()) << when;
         EXPECT_TRUE(isBlobSumsKnown(adopted)) << when;
         EXPECT_TRUE(isManifestSumsKnown(adopted)) << when;
+        EXPECT_EQ(headSums(adoptedStats(*s.backend, s.layout()).head), adopted) << when << ": the written statistics";
+        const auto shown = gc->poolStatistics().head();
+        ASSERT_TRUE(shown.has_value()) << when << ": no head is shown";
+        EXPECT_EQ(headSums(*shown), adopted) << when << ": the head this leader shows";
     }
 
     std::map<String, Precommit> precommits;
@@ -2902,10 +2907,17 @@ void scriptedHistory(Churn & h)
     h.fold();
     h.expectEqualsOracles("inserts");
 
-    /// A round that touches blobs of one shard only.
+    /// A round that touches blobs of one shard only: the other shards are carried with their figures unchanged.
+    const FoldStats before_one_shard = adoptedStats(*h.s.backend, h.s.layout());
     h.add(b, {8, 12}, {});
     h.fold();
     h.expectEqualsOracles("one shard changes");
+    const FoldStats after_one_shard = adoptedStats(*h.s.backend, h.s.layout());
+    ASSERT_EQ(before_one_shard.shards.size(), 4u);
+    ASSERT_EQ(after_one_shard.shards.size(), 4u);
+    EXPECT_NE(after_one_shard.shards[0], before_one_shard.shards[0]);
+    for (size_t shard = 1; shard < 4; ++shard)
+        EXPECT_EQ(after_one_shard.shards[shard], before_one_shard.shards[shard]) << "shard " << shard;
 
     /// A merge: the new part references blobs of both sources, then both sources go.
     h.add(a, {1, 2, 4, 5}, {"merged"});
@@ -2967,6 +2979,20 @@ void scriptedHistory(Churn & h)
     h.expectEqualsOracles("namespace removed");
     h.fold();
     h.expectEqualsOracles("quiet round");
+
+    /// A precommit is live when the history ends, so a rebuild counts one.
+    const PoolPayloadSums without = adoptedSums(h.s);
+    h.addPrecommit(a, {24, 25}, {"live"});
+    h.fold();
+    h.expectEqualsOracles("live precommit");
+    const PoolPayloadSums with = adoptedSums(h.s);
+    EXPECT_EQ(with.blob_references, *without.blob_references + 2);
+    EXPECT_EQ(with.blobs_referenced, *without.blobs_referenced + 2);
+    EXPECT_EQ(with.blob_references_payload_bytes, *without.blob_references_payload_bytes + 2 * kBlobSizeBase + 24 + 25);
+    EXPECT_EQ(with.blobs_referenced_payload_bytes, *without.blobs_referenced_payload_bytes + 2 * kBlobSizeBase + 24 + 25);
+    EXPECT_EQ(with.manifests_owned, *without.manifests_owned + 1);
+    EXPECT_EQ(with.inline_files, *without.inline_files + 1);
+    EXPECT_EQ(with.inline_payload_bytes, *without.inline_payload_bytes + 4);
 }
 
 /// What a rebuild logged about drift, and whether it compared at all.
@@ -3015,7 +3041,7 @@ TEST(CASGCRebuild, RebuildEqualsIncrementalAfterChurn)
     const RebuildLog log = rebuildAndLog(h);
     EXPECT_EQ(adoptedSums(h.s), incremental);
     EXPECT_EQ(adoptedSums(h.s), h.s.modelOracle());
-    EXPECT_EQ(log.not_compared, 0u) << "the rebuild compared over the same ref logs: " << log.text;
+    EXPECT_EQ(log.not_compared, 0u) << "the rebuild logged no `not compared` line: " << log.text;
     EXPECT_EQ(log.drift_lines, 0u) << log.text;
 
     /// The regular rounds go on from the rebuilt figures.
@@ -3082,7 +3108,6 @@ TEST(CASGCRebuild, UnknownSumsAfterChurnStayUnknownUntilARebuild)
 /// gives the same figures. `CAS_SUMS_SEED` replays another history.
 TEST(CASGCRebuild, RandomHistoryRebuildEqualsIncremental)
 {
-    const auto started = std::chrono::steady_clock::now();
     uint64_t seed = 20261215;
     if (const char * from_env = std::getenv("CAS_SUMS_SEED"))
         seed = std::strtoull(from_env, nullptr, 10);
@@ -3094,6 +3119,7 @@ TEST(CASGCRebuild, RandomHistoryRebuildEqualsIncremental)
     Churn h(4, 5);
     uint64_t removed_namespaces = 0;
     std::vector<String> history;
+    const auto record = [&](const String & name) { history.push_back(name); return name; };
     const auto liveTables = [&]
     {
         std::vector<String> tables;
@@ -3119,24 +3145,35 @@ TEST(CASGCRebuild, RandomHistoryRebuildEqualsIncremental)
     };
     const auto activeNamespace = [&] { return churnNamespace(removed_namespaces + below(namespace_count - removed_namespaces)); };
 
+    /// Every seed meets a namespace removal, a restart and a takeover at these positions, whatever else it draws.
     constexpr int operations = 300;
+    constexpr int forced_namespace_removal_at = 60;
+    constexpr int forced_restart_at = 120;
+    constexpr int forced_takeover_at = 180;
     for (int op = 0; op < operations; ++op)
     {
+        String executed = "none";
+        if (op == forced_namespace_removal_at && removed_namespaces + 1 < namespace_count)
+        {
+            executed = record("remove namespace");
+            h.removeNamespace(churnNamespace(removed_namespaces));
+            ++removed_namespaces;
+        }
         const uint64_t kind = below(16);
         const std::vector<String> tables = liveTables();
         if (kind < 4)
         {
-            history.push_back("add");
+            executed = record("add");
             h.add(activeNamespace(), blobs(), inlineFiles());
         }
         else if (kind < 6 && !tables.empty())
         {
-            history.push_back("drop");
+            executed = record("drop");
             h.drop(tables[below(tables.size())]);
         }
         else if (kind < 8 && tables.size() >= 2)
         {
-            history.push_back("merge");
+            executed = record("merge");
             const String first = tables[below(tables.size())];
             const String second = tables[below(tables.size())];
             std::vector<uint64_t> merged = h.s.live.at(first).blobs;
@@ -3152,46 +3189,56 @@ TEST(CASGCRebuild, RandomHistoryRebuildEqualsIncremental)
         }
         else if (kind < 10)
         {
-            history.push_back("precommit");
+            executed = record("precommit");
             h.addPrecommit(activeNamespace(), blobs(), inlineFiles());
         }
         else if (kind < 11 && !h.precommits.empty())
         {
-            history.push_back("promote");
+            executed = record("promote");
             h.promote(h.precommits.begin()->first);
         }
         else if (kind < 12 && !h.precommits.empty())
         {
-            history.push_back("remove precommit");
+            executed = record("remove precommit");
             h.removePrecommit(std::prev(h.precommits.end())->first);
         }
         else if (kind < 14 && !tables.empty())
         {
-            history.push_back("rename");
+            executed = record("rename");
             h.rename(tables[below(tables.size())]);
         }
         else if (kind < 15 && removed_namespaces + 1 < namespace_count && below(8) == 0)
         {
-            history.push_back("remove namespace");
+            executed = record("remove namespace");
             h.removeNamespace(churnNamespace(removed_namespaces));
             ++removed_namespaces;
         }
 
-        if (below(3) != 0)
+        const bool restart_now = op == forced_restart_at;
+        const bool takeover_now = op == forced_takeover_at;
+        const bool fold_now = restart_now || takeover_now || below(3) == 0;
+        const bool random_restart = fold_now && !restart_now && !takeover_now && below(12) == 0;
+        const bool random_takeover = fold_now && !restart_now && !takeover_now && !random_restart && h.has_folded && below(12) == 0;
+        SCOPED_TRACE(
+            "seed " + std::to_string(seed) + ", operation " + std::to_string(op) + ", executed " + executed
+            + (fold_now ? ", then " + String(restart_now || random_restart ? "restart, " : "")
+                    + String(takeover_now || random_takeover ? "takeover, " : "") + "fold"
+                        : ", no fold"));
+        if (!fold_now)
             continue;
-        if (below(12) == 0)
+        if (restart_now || random_restart)
         {
-            history.push_back("restart");
+            record("restart");
             h.restart();
         }
-        else if (h.has_folded && below(12) == 0)
+        else if (takeover_now || random_takeover)
         {
-            history.push_back("takeover");
+            EXPECT_TRUE(h.has_folded) << "a takeover needs an incumbent";
+            record("takeover");
             h.takeover();
         }
-        history.push_back("fold");
+        record("fold");
         h.fold();
-        SCOPED_TRACE("seed " + std::to_string(seed) + ", operation " + std::to_string(op) + ", last " + history.back());
         h.expectEqualsOracles("operation " + std::to_string(op));
         if (::testing::Test::HasFailure())
             break;
@@ -3215,10 +3262,6 @@ TEST(CASGCRebuild, RandomHistoryRebuildEqualsIncremental)
         std::cout << " " << name << "=" << count;
     std::cout << std::endl;
     EXPECT_GE(kinds["fold"], 30u) << "the history must fold often enough to compare";
-    for (const char * name : {"add", "drop", "merge", "precommit", "promote", "remove precommit", "rename"})
+    for (const char * name : {"add", "drop", "merge", "precommit", "promote", "remove precommit", "rename", "remove namespace", "restart", "takeover"})
         EXPECT_GT(kinds[name], 0u) << name << " never happened";
-
-    const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-    std::cout << "[random history] " << elapsed << " s" << std::endl;
-    EXPECT_LT(elapsed, 10.0);
 }

@@ -3,7 +3,7 @@
 # ^ cas is an object-storage metadata type; keep it off the minimal fasttest image.
 
 # The blob figures GC keeps in its fold seal equal what `SYSTEM CAS FSCK` counts by walking the refs, after inserts,
-# a merge, a mutation and a drop of a table, each followed by two GC rounds.
+# a merge, a mutation and a drop of a table, then two GC rounds.
 
 CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=error
 
@@ -31,7 +31,8 @@ DROP TABLE IF EXISTS t1 SYNC;
 DROP TABLE IF EXISTS t2 SYNC;
 
 CREATE TABLE t1 (a UInt64, s String) ENGINE = MergeTree ORDER BY a
-SETTINGS old_parts_lifetime = 0, disk = ${DISK_DEFINITION};
+SETTINGS old_parts_lifetime = 0, cleanup_delay_period = 1, max_cleanup_delay_period = 1, cleanup_delay_period_random_add = 0,
+    disk = ${DISK_DEFINITION};
 CREATE TABLE t2 (a UInt64, s String) ENGINE = MergeTree ORDER BY a
 SETTINGS old_parts_lifetime = 0, disk = ${DISK_DEFINITION};
 
@@ -61,6 +62,8 @@ echo "no inactive parts of t1 left: ${INACTIVE}"
 ${CLICKHOUSE_CLIENT} -q "SYSTEM CAS GC RUN '${DISK}'" > /dev/null
 ${CLICKHOUSE_CLIENT} -q "SYSTEM CAS GC RUN '${DISK}'" > /dev/null
 
+# `FSCK` walks committed owners only, while the GC figures also count precommits. They are comparable here because
+# nothing is in flight: merges are stopped, the mutation is synchronous and the drop of `t2` removed its owners.
 FSCK=$(${CLICKHOUSE_CLIENT} --format TSVWithNames -q "SYSTEM CAS FSCK '${DISK}'")
 
 # The value of one column of the `SYSTEM CAS FSCK` row; -1 when it is missing or not a number.
