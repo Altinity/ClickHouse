@@ -238,10 +238,11 @@ public:
     /// no running scheduler, the normal operator-visible retry path remains unchanged.
     void requestGcRoundSoon();
 
-    /// The `SYSTEM CAS GC REBUILD` handler: queues the rebuild on this disk's GC scheduler, which runs it as its next
-    /// round, and returns without waiting for it. Throws `BAD_ARGUMENTS` when GC is disabled by read-only mode or
-    /// configuration, when the scheduler is stopped, and with every refusal of `CasGcScheduler::queueRebuild`.
-    Cas::RebuildRequestReport queueGcRebuild(bool force);
+    /// Rebuilds the GC baseline for the `SYSTEM` disaster-recovery command. Each invocation uses a
+    /// fresh GC identity because `rebuildBaseline` performs its own lease check. A refused rebuild
+    /// (`report.performed == false`) installs no baseline; the `SYSTEM` interpreter surfaces the refusal.
+    /// Throws `BAD_ARGUMENTS` when GC is disabled by read-only mode or configuration.
+    Cas::RebuildReport runGcRebuildNow(bool force) const;
 
     /// The `SYSTEM CAS FSCK` handler: a read-only, independent reachability audit.
     ///
@@ -619,7 +620,7 @@ public:
     /// can deterministically interleave a concurrent FORGET. For the round verbs
     /// (`runOneGcRoundForTest`/`runGarbageCollectionRoundNow`) it fires PRE-lock, in the admission->lock
     /// TOCTOU window (I-1: the call is admitted while `Live`, parks here until FORGET drives the pool
-    /// `Vanished`, then hits the under-lock re-check). For `queueGcRebuild` it fires WHILE the queueing HOLDS
+    /// `Vanished`, then hits the under-lock re-check). For `runGcRebuildNow` it fires WHILE the rebuild HOLDS
     /// `gc_scheduler_mutex` (I-2: the in-flight window a concurrent FORGET must serialize behind). Empty by
     /// default; production installs none.
     void setGcVerbAdmitWindowHookForTest(std::function<void()> fn) { gc_verb_admit_window_hook_for_test = std::move(fn); }

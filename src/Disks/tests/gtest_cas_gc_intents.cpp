@@ -6039,12 +6039,12 @@ TEST(CASGcIntents, AdoptedSealGoneAtTheDrainOrTheFoldIsALostLeadershipOnlyWhenTh
         EXPECT_EQ(moved_code, DB::ErrorCodes::ABORTED) << moved_message;
         EXPECT_NE(moved_message.find("gc/state moved during the round"), String::npos) << moved_message;
         EXPECT_NE(moved_message.find(site.failure), String::npos) << moved_message;
-        EXPECT_EQ(moved_message.find("REBUILD"), String::npos) << moved_message;
+        EXPECT_EQ(moved_message.find("cas-gc-rebuild"), String::npos) << moved_message;
 
         const auto [same_code, same_message] = roundWithAdoptedSealGone(StateHead::Store, site.hide_after);
         EXPECT_EQ(same_code, DB::ErrorCodes::CORRUPTED_DATA) << same_message;
         EXPECT_NE(same_message.find(site.failure), String::npos) << same_message;
-        EXPECT_EQ(same_message.find("REBUILD"), String::npos) << same_message;
+        EXPECT_EQ(same_message.find("cas-gc-rebuild"), String::npos) << same_message;
         EXPECT_EQ(same_message.find("GC stops reclaiming on this pool; stored data is not affected") != String::npos,
                   site.states_the_consequence) << same_message;
     }

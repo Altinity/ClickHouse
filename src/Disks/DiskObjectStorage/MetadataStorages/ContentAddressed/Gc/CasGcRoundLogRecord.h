@@ -23,26 +23,22 @@ struct GcRoundLogRecord
     /// did work.
     enum class Status : int8_t
     {
-        /// It returned: a folding round folded and committed, or a rebuild rebuilt the GC state.
+        /// It returned: the round folded and committed.
         Ok,
         /// Another server holds the GC lease.
         NotLeader,
         /// The ref changes since the last fold are below the fold threshold and no row decision is due.
         TooFewChanges,
-        /// An exception ended it, or a rebuild was refused; `error` says why, `error_code` is 0 for a refusal that did not throw.
+        /// An exception ended it; `error` says why.
         Failed,
         /// A stop ended the round: `SYSTEM CAS GC STOP`, a killed manual query, or the disk's teardown.
         Cancelled,
-        /// The answer of `SYSTEM CAS GC REBUILD`: the request waits for the next round. No log row has it.
-        Queued,
     };
 
     enum class Trigger : int8_t
     {
         Scheduled = 1,
         Manual = 2,
-        /// The baseline rebuild that `SYSTEM CAS GC REBUILD` queued.
-        Rebuild = 3,
     };
 
     EventType event_type = EventType::RoundStart;

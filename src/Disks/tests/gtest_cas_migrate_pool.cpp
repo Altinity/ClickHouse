@@ -1372,8 +1372,8 @@ TEST(CASMigratePool, LostGcStateIsRefusedUntilItIsRecovered)
 }
 
 /// A `gc/state` at generation 0 beside a fold seal it does not name stops the run and its dry run at M3, before any
-/// marker read or write of M4 onward. An interrupted rebuild of the older build leaves the state holding its lease,
-/// which that build's `cas-gc-rebuild` refuses, so the advice is a backup on every store.
+/// marker read or write of M4 onward. An interrupted `cas-gc-rebuild` leaves the state holding its lease, which an
+/// older `cas-gc-rebuild` refuses, so the advice is a backup on every store.
 TEST(CASMigratePool, InterruptedRebuildIsRefusedBeforeAnyIntent)
 {
     for (const bool lease_held : {true, false})
