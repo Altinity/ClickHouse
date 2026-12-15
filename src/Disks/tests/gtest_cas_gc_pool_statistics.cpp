@@ -2839,7 +2839,11 @@ public:
         gc->setRebuildEdgeBudgetForTest(rebuild_edge_budget);
     }
 
-    RoundReport fold() { return foldRound(*gc); }
+    RoundReport fold()
+    {
+        has_folded = true;
+        return foldRound(*gc);
+    }
 
     /// The adopted sums equal both independent counts, and every figure is known.
     void expectEqualsOracles(const String & when)
@@ -2853,6 +2857,8 @@ public:
 
     std::map<String, Precommit> precommits;
     uint64_t next_table = 0;
+    /// A takeover needs an incumbent lease holder, so only after the first round.
+    bool has_folded = false;
 
 private:
     void startGc()
@@ -3165,7 +3171,7 @@ TEST(CASGCRebuild, RandomHistoryRebuildEqualsIncremental)
             history.push_back("restart");
             h.restart();
         }
-        else if (below(12) == 0)
+        else if (h.has_folded && below(12) == 0)
         {
             history.push_back("takeover");
             h.takeover();
