@@ -3,7 +3,6 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcLiveState.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcRoundLogRecord.h>
-#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasReportFields.h>
 #include <Common/ThreadPool.h>
 #include <Interpreters/Context_fwd.h>
 #include <base/types.h>
@@ -15,7 +14,6 @@
 #include <map>
 #include <mutex>
 #include <optional>
-#include <span>
 
 namespace DB::Cas
 {
@@ -25,17 +23,6 @@ namespace DB::Cas
 /// retry. False for everything else, deliberately including any code not on the list: an unrecognised
 /// failure must read as a real one.
 bool isTransientGcRoundError(int code);
-
-/// The answer of `SYSTEM CAS GC REBUILD`: the request this server's scheduler queued.
-struct RebuildRequestReport
-{
-    /// The identity of the scheduler that runs the request; the `gc_id` of its `system.cas_gc_log` rows.
-    String gc_id;
-    bool is_forced = false;
-};
-
-/// Columns of `SYSTEM CAS GC REBUILD` after `disk_name`.
-std::span<const ReportField<RebuildRequestReport>> rebuildRequestReportFields();
 
 /// Paces regular content-addressed garbage-collection rounds for one pool. The scheduler does not
 /// implement the GC protocol: `Cas::Gc` owns lease acquisition, work deduplication, and the
@@ -82,13 +69,6 @@ public:
     /// Test/diagnostics hook: run ONE round synchronously on the caller's thread. Returns the round
     /// report so the SYSTEM command / tests can inspect it. Emits a Start + Finish record.
     Cas::RoundReport runOneRoundNow(GcRoundLogRecord::Trigger trigger = GcRoundLogRecord::Trigger::Manual);
-
-    /// Queues a baseline rebuild that the loop runs as its next round, with trigger `Rebuild`, and wakes the loop.
-    /// Reads `gc/state` once and throws `BAD_ARGUMENTS` with the refusal when the scheduler is stopped, when the
-    /// state is readable and `force` is false, or when another identity holds the lease; a state of a newer format
-    /// throws `UNKNOWN_FORMAT_VERSION`. An absent or undecodable state is queued with or without `force`. The
-    /// request is held in memory only and coalesces with one already queued; `stop` drops it.
-    RebuildRequestReport queueRebuild(bool force);
 
     /// Per-disk GC health for the `CASGC*_<disk>` asynchronous metrics; per scheduler, so disks do not share a gauge.
     struct GcHealth
@@ -179,9 +159,6 @@ private:
     /// comment).
     Round regularRound(bool allow_steal);
 
-    /// The queued rebuild round: `Rebuild` kind and its body.
-    Round rebuildRound(bool force);
-
     /// Writes the phase of the attempt in flight into `live`.
     class LivePublisher final : public GcLivePublisher
     {
@@ -233,8 +210,6 @@ private:
     std::condition_variable wake;
     SchedulerState scheduler_state TSA_GUARDED_BY(mutex) = SchedulerState::Stopped;
     bool round_requested TSA_GUARDED_BY(mutex) = false;   /// coalesced external wake request
-    /// The `force` flag of the rebuild the next tick runs; empty when none is queued.
-    std::optional<bool> rebuild_request TSA_GUARDED_BY(mutex);
     /// The loop returned, by `stop` or by itself on a terminal pool; `scheduler_state` stays `Running` in the latter.
     bool loop_exited TSA_GUARDED_BY(mutex) = false;
     /// Only assignments and one copy under `mutex`: no I/O, no logging. `state`, `is_leader` and the identity

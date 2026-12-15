@@ -315,8 +315,7 @@ NamespaceProtection activeManifestKeys(
             .open_transition = std::nullopt,
             .ckpt_token = sample->etag,
             .confirm_base_after_end = true,
-            .old_frontier = old_frontier,
-            .fixed_end = std::nullopt};
+            .old_frontier = old_frontier};
         if (cursor != RefTxnId{})
         {
             const RefCursorResume resume = resolveRefCursorSuccessor(

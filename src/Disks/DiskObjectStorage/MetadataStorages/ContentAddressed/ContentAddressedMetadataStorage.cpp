@@ -30,6 +30,7 @@
 #include <Common/logger_useful.h>
 #include <Common/setThreadName.h>
 #include <Common/Stopwatch.h>
+#include <Common/thread_local_rng.h>
 #include <Poco/String.h>
 #include <Poco/Util/AbstractConfiguration.h>
 #include <base/sleep.h>
@@ -159,7 +160,7 @@ ContextPtr gcSchedulerGlobalContext(const std::optional<ContextWeakPtr> & contex
 ///              (the ONE ContentRead entry that converts the gate's refusal into its own typed
 ///              `Unknown` answer instead of propagating it -- a confirm never throws at its caller).
 /// Write:       adoptPartFromManifest.
-/// Admin:       runOneGcRoundForTest, runGarbageCollectionRoundNow, queueGcRebuild, runFsckNow (the
+/// Admin:       runOneGcRoundForTest, runGarbageCollectionRoundNow, runGcRebuildNow, runFsckNow (the
 ///              rev.8 FSCK-on-running path -- an FSCK of a not-live disk is refused by the Admin gate).
 /// Lifecycle/uncgated drivers (NOT op-gated -- they DRIVE the state): startup, shutdown, forgetDisk,
 ///   gcStop, gcStart. store()/partAccess()/poolAccess() are the internal accessors, not public op entries.
@@ -703,7 +704,7 @@ Cas::RoundReport ContentAddressedMetadataStorage::runGarbageCollectionRoundNow()
     return snapshot->runOneRoundNow(Cas::GcRoundLogRecord::Trigger::Manual);
 }
 
-Cas::RebuildRequestReport ContentAddressedMetadataStorage::queueGcRebuild(bool force)
+Cas::RebuildReport ContentAddressedMetadataStorage::runGcRebuildNow(bool force) const
 {
     checkNotReadOnly("GC rebuild");
     if (!gc_enabled)
@@ -711,21 +712,29 @@ Cas::RebuildRequestReport ContentAddressedMetadataStorage::queueGcRebuild(bool f
             "Garbage collection is not enabled on this content-addressed disk");
     /// Admin class: refuse on a transient / IdentityLost / Vanished pool. Pre-lock: only a fast-fail.
     checkOpAdmitted(CasOpClass::Admin);
-    /// Under `gc_scheduler_mutex`, as `gcStop` and FORGET's teardown: a request queued after either finished meets a
-    /// stopped or absent scheduler and refuses. The round itself runs on the scheduler's loop, which both stop.
+    /// Serialize the whole rebuild under `gc_scheduler_mutex`, exactly as a synchronous round and FORGET's
+    /// teardown are (both hold this same mutex). Held for the rebuild's DURATION so a concurrent FORGET waits
+    /// it out (fail-closed) instead of reporting the disk decommissioned while the rebuild's one-shot
+    /// `Cas::Gc` is still issuing durable `gc/`-plane writes. `Gc::rebuildBaseline` holds only the
+    /// Pool/backend (no back-reference to this storage), so it never re-takes this mutex -- no deadlock; and
+    /// `store()` takes only the brief `pointer_mutex` (lock order gc_scheduler -> pointer), so
+    /// gcHealth/store/partAccess never block behind this rebuild.
     std::lock_guard round_lock(gc_scheduler_mutex);
+    /// Re-run the admission gate under the lock (mirroring the round verbs): a rebuild admitted while `Live`
+    /// but blocked here behind a FORGET refuses once the pool is `Vanished` (the later `store()` is also
+    /// fail-closed, so this is a fast-fail before minting the GC identity).
     checkOpAdmitted(CasOpClass::Admin);
+    /// Fires while this rebuild holds `gc_scheduler_mutex`, the window a concurrent FORGET must wait out.
     if (gc_verb_admit_window_hook_for_test)
         gc_verb_admit_window_hook_for_test();
-    std::shared_ptr<Cas::CasGcScheduler> snapshot;
-    {
-        std::lock_guard ptr_lock(pointer_mutex);
-        snapshot = gc_scheduler;
-    }
-    if (!snapshot)
-        throw Exception(ErrorCodes::BAD_ARGUMENTS,
-            "CAS GC rebuild refused: GC is stopped on this server; run SYSTEM CAS GC START first");
-    return snapshot->queueRebuild(force);
+    /// A one-shot Gc instance is fine here (unlike the scheduler's stable-instance requirement for
+    /// the lease's observation-window steal protocol): rebuildBaseline does its own lease
+    /// acquire/steal check internally and this command runs exactly one round.
+    const UInt128 gc_id = (static_cast<UInt128>(thread_local_rng()) << 64) | thread_local_rng();
+    const auto cas_store_snapshot = store();
+    Cas::Gc gc(cas_store_snapshot, gc_id, {}, {},
+        getLogger(fmt::format("CasGc({})", cas_store_snapshot->poolConfig().server_root_id)));
+    return gc.rebuildBaseline(force);
 }
 
 std::optional<uint64_t> ContentAddressedMetadataStorage::freezeConnectTimeoutCapMs(
@@ -1200,7 +1209,7 @@ void ContentAddressedMetadataStorage::gcStart()
             "Garbage collection is not enabled on this content-addressed disk");
     /// Admin class (rev.7 spec §1): refuse on a transient / `IdentityLost` / `Vanished` pool (typed 668 /
     /// [D5]) and on a null pool (`throwStorageNotStarted`). Only a `Live` pool proceeds -- the same uniform
-    /// gate every GC entry point uses (`runGarbageCollectionRoundNow` / `queueGcRebuild`).
+    /// gate every GC entry point uses (`runGarbageCollectionRoundNow` / `runGcRebuildNow`).
     checkOpAdmitted(CasOpClass::Admin);
     if (shutdown_called)
         throw Exception(ErrorCodes::LOGICAL_ERROR,
@@ -1260,7 +1269,7 @@ Cas::FsckReport ContentAddressedMetadataStorage::runFsckNow(bool detail, const s
 
     /// FSCK scans the LIVE running pool directly (rev.8). Admin class -- refuse on a transient /
     /// IdentityLost / Vanished / null pool before touching it, exactly like the GC entry points
-    /// (`runGarbageCollectionRoundNow`/`queueGcRebuild`). The scan is read-only and its findings are
+    /// (`runGarbageCollectionRoundNow`/`runGcRebuildNow`). The scan is read-only and its findings are
     /// revalidated against a fresh authoritative read (`CasFsck`'s Dangling / missing-manifest rechecks),
     /// so concurrent writers never yield a phantom finding.
     checkOpAdmitted(CasOpClass::Admin);

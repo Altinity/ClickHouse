@@ -434,11 +434,11 @@ decommissioning a pool member is a migration/scale-down operation, not an incide
 
 ## Command output {#command-output}
 
-Columns of `SYSTEM CAS GC RUN`, `GC REBUILD`, `FSCK` and `DROP POOL MEMBER`, and keys of the offline tools `cas-fsck`, `cas-drop-member`, `cas-gc-dryrun` and `cas-migrate-pool`. This section is the one place that lists them. `cas-inspect` prints the field names of the wire format and is not listed.
+Columns of `SYSTEM CAS GC RUN`, `GC REBUILD`, `FSCK` and `DROP POOL MEMBER`, and keys of the offline tools `cas-fsck`, `cas-gc-rebuild`, `cas-drop-member`, `cas-gc-dryrun` and `cas-migrate-pool`. This section is the one place that lists them. `cas-inspect` prints the field names of the wire format and is not listed.
 
 Rules that hold for all of them:
 
-- A SQL row starts with `disk_name`. `status` is the verdict. For `FSCK`, `status` (`Ok` or `Failed`), `first_failure_reason` and `is_partial` follow `disk_name`. `GC RUN` uses the `status` values of `system.cas_gc_log`; `GC REBUILD` returns `Queued`; `DROP POOL MEMBER` returns `Ok` or `RetirementUnverified`. The shard lines of `cas-gc-dryrun` and the line of `cas-migrate-pool` carry `status` and a `reason_code` that is `None` when there is nothing to add.
+- A SQL row starts with `disk_name`. `status` is the verdict. For `FSCK`, `status` (`Ok` or `Failed`), `first_failure_reason` and `is_partial` follow `disk_name`. `GC RUN` uses the `status` values of `system.cas_gc_log`; `GC REBUILD` has no `status`; `DROP POOL MEMBER` returns `Ok` or `RetirementUnverified`. The shard lines of `cas-gc-dryrun` and the line of `cas-migrate-pool` carry `status` and a `reason_code` that is `None` when there is nothing to add.
 - A name is the name of the same fact in `system.cas_gc_log` and `system.cas_log` where one exists.
 - Counts are `UInt64`. A flag is a `UInt8` that starts with `is_`. A byte count ends in `_bytes` and says `stored` (bytes as stored, envelope included) or `payload`. A duration ends in `_microseconds`.
 - Zero counts and false flags are valid measured values. NULL means no value is available for this row, including unmeasured, unknown, or inapplicable values. Non-nullable coordinates may use documented zero or empty sentinels. Partial-scan counts may be lower bounds.
@@ -472,17 +472,24 @@ One row per disk. There is no offline tool for it. A failed round raises its exc
 | `blobs_pending_delete` | `Nullable(UInt64)` | Blobs with a confirmed deletion intent in the `gc/state` the round committed. `NULL` unless `status` is `Ok`. |
 | `blobs_in_pipeline` | `Nullable(UInt64)` | Every condemned blob in the `gc/state` the round committed, with or without a confirmed deletion intent. `0` means nothing is left to reclaim. `NULL` unless `status` is `Ok`. |
 
-### `SYSTEM CAS GC REBUILD` {#output-gc-rebuild}
+### `SYSTEM CAS GC REBUILD` and `cas-gc-rebuild` {#output-gc-rebuild}
 
-One row. The command queues the rebuild and returns without waiting: the GC scheduler runs it as its next round, with
-`trigger = 'Rebuild'` in `system.cas_gc` and `system.cas_gc_log`. A refusal raises an exception and returns no row.
+One row, or one line. A refusal raises an exception and returns no row. The columns describe the rebuilt baseline.
 
 | Column | Type | Meaning |
 |---|---|---|
-| `disk_name` | `String` | Disk the rebuild is queued on. |
-| `gc_id` | `String` | GC identity of this server's scheduler, which runs the round. |
-| `status` | `LowCardinality(String)` | `Queued`: the request is accepted, not done. |
-| `is_forced` | `UInt8` | `1` when the command ran with `FORCE`. |
+| `disk_name` | `String` | SQL result only. Disk the rebuild ran on. |
+| `gc_round_number` | `UInt64` | Round number minted for the rebuild, above every surviving round. |
+| `gc_generation` | `UInt64` | Generation of the rebuilt baseline. |
+| `namespaces_read` | `UInt64` | Distinct namespaces the rebuild found. |
+| `gc_shards` | `UInt64` | GC shards of the rebuilt `gc/state`. |
+| `refs_committed` | `UInt64` | Committed refs counted into the baseline. |
+| `precommits_live` | `UInt64` | Live precommits counted into the baseline. |
+| `manifests_unowned` | `UInt64` | Manifests no ref owns that the rebuild could not prove dead and kept protected. |
+| `blob_references` | `UInt64` | Blob references emitted into the baseline. |
+| `is_baseline_absent` | `UInt8` | `1` when no fold seal was found and no hold was carried forward. On a pool that completed a round this means the object listing lied. |
+| `adopted_gc_generation` | `UInt64` | Generation of the fold seal the holds were carried from. `0` when none was carried. |
+| `is_forced` | `UInt8` | `1` when the command ran with `FORCE`, or with `--force` offline. |
 
 ### `SYSTEM CAS FSCK` and `cas-fsck` {#output-fsck}
 

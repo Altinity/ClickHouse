@@ -171,7 +171,7 @@ struct PoolConfig
     /// Diagnostic-only threshold for a `Removing` catalog life whose terminal cleanup evidence has
     /// not appeared. Test/config struct seam only; no user-facing setting is registered.
     uint64_t gc_stuck_removal_rounds = 10;
-    /// Max in-memory edges per gc-shard batch during a GC rebuild. Each full batch folds into the
+    /// gc-rebuild: max in-memory edges per gc-shard batch during `rebuildBaseline`. Each full batch folds into the
     /// next attempt number with the previous attempt's runs as priors, so memory is bounded by `gc_shards` batches
     /// of `kBlobDeltaSize` bytes per edge, never by the pool's edge count.
     uint64_t rebuild_edge_budget = 8000000;
