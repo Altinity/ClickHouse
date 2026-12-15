@@ -445,17 +445,18 @@ can issue additional `GET`s: none in some cases, several when it follows links a
 48; `1` runs the reads inline) and taken by the walk at exactly the sites, and in exactly the order, of the inline reads, so every
 decision, decode, counter and event stays on the round thread. For the same completed work, the phase's metrics do
 not depend on the setting, except the ones that describe the read-ahead itself. In the intake phases these are the
-`*_reads_issued`, `*_awaited`, `*_wait_us` and `*_apply_us` keys. In `fold_reduce` they are
-`read_ahead_blobs`, `reduce_wait_us`, `pending_head_reads_issued` and `pending_head_hinted_at_settle`. The two kinds of `HEAD`
-the merge reads ahead (`pending` rows and spared rows) each keep a window of their own, so a run of one kind cannot
-hold the look-ahead of the other. The `HEAD` of a blob that reached zero in the round and has no row is not read
-ahead: it is sent in the blob's create job (phase 10). Two more things differ. A request a worker performed lands on
-that worker's `ProfileEvents`, not the phase row's. A hinted key the walk never takes is a wasted request: ref logs
+`*_reads_ahead`, `*_reads_ahead_used`, `*_reads_inline` and `*_wait_microseconds` keys. In `fold_reduce` they are
+`read_ahead_blobs`, `reduce_wait_us`, `pending_head_reads_issued`, `pending_head_hinted_at_settle` and the `spare_head_*` keys.
+The two kinds of `HEAD` the merge reads ahead (`pending` rows and spared rows) each keep a window of their own, so a run of
+one kind cannot hold the look-ahead of the other. The `HEAD` of a blob that reached zero in the round and has no row is not read
+ahead: it is sent in the blob's create job (phase 10). A hinted key the walk never takes is a wasted request: ref logs
 and manifests of later ref logs read ahead of a walk that stops at a hold, at the end of its time slice or at a stop
-request. `CASGCReadAheadHit` and `CASGCReadAheadMiss` are charged to the phase that takes the result.
-`CASGCReadAheadWasted` is counted on the phase-8 row when a walk drops its unused reads, on the phase-10 row for
-row `HEAD`s read ahead in the merge and not taken, and in the round-level `ProfileEvents` for reads still untaken
-when the reader is destroyed after phase 11.
+request. A worker's request joins the round's thread group, so it is counted in the round's rows like an inline one.
+
+Each round adds its read-ahead totals, summed over the families, to the profile events `CASGCReadAheadHits` (takes
+whose request was started ahead), `CASGCReadAheadMisses` (takes read inline) and `CASGCReadAheadWasted` (requests
+started ahead and never taken). A low `CASGCReadAheadHits` share or a high `CASGCReadAheadWasted` rate points at
+`cas_gc_io_concurrency` or at walks that stop early; the per-family phase keys name the family.
 
 ## Phase 9 — intent sweep list {#phase-9-intent-sweep-list}
 

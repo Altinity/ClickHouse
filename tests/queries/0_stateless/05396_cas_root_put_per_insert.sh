@@ -3,7 +3,8 @@
 # Publish steps of one INSERT into a warm namespace on a content-addressed disk, from `system.cas_log`: the
 # manifest, the ref-log append that precommits it, the one that publishes the part under its temporary name, and
 # the one that moves it to its final name. The request counts of the store-level sequence are pinned by
-# `CASRefWriterAppendLane.InsertIsOneManifestCreateAndThreeLogCreates`; requests added above that layer are not.
+# `CASRefWriterAppendLane.InsertIsOneManifestCreateAndThreeLogCreates`. The ref, manifest and catalog requests of
+# an insert and of a merge are pinned by `test_cas_s3::test_ref_and_manifest_requests_per_insert_and_merge`.
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh

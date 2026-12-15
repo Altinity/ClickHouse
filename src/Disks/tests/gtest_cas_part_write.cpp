@@ -62,6 +62,7 @@ extern const int NETWORK_ERROR;
 extern const int QUERY_WAS_CANCELLED;
 extern const int TIMEOUT_EXCEEDED;
 extern const int UNKNOWN_EXCEPTION;
+extern const int READONLY;
 }
 
 using namespace DB::Cas;
@@ -2600,6 +2601,11 @@ public:
     int publish_stream_attempts = 0;     /// unconditional streaming publications observed
     int publish_copy_attempts = 0;       /// unconditional native-copy publications observed
     int blob_head_attempts = 0;          /// transaction-level blob observations
+    /// Blob-body `HEAD`s answered normally before the faults start, and how many then time out; negative: all of them.
+    int head_fault_skip = 0;
+    int head_fault_count = 0;
+    std::exception_ptr head_fault;       /// thrown instead of the timeout when set
+    std::function<void()> on_head_fault; /// runs before each faulted HEAD is thrown
     std::function<void()> on_publish;    /// runs before each publication, for a test that spends time in one
     /// The envelope of every streaming publication the store was asked to make, in order. A test reads
     /// it to prove two physical publications were two DIFFERENT bodies.
@@ -2610,7 +2616,21 @@ public:
     std::optional<RawMeta> head(const String & key, TransportAccess & access) override
     {
         if (isBlobBodyKey(key))
+        {
             ++blob_head_attempts;
+            if (head_fault_skip > 0)
+                --head_fault_skip;
+            else if (head_fault_count != 0)
+            {
+                if (head_fault_count > 0)
+                    --head_fault_count;
+                if (on_head_fault)
+                    on_head_fault();
+                if (head_fault)
+                    std::rethrow_exception(head_fault);
+                throw Poco::TimeoutException("BlobPutFaultBackend: simulated HEAD timeout");
+            }
+        }
         return InMemoryBackend::head(key, access);
     }
 
@@ -3825,6 +3845,382 @@ std::shared_ptr<DB::Cas::tests::SharedEventLog> captureEvents(const PoolPtr & s)
 
 }
 
+namespace
+{
+
+/// A pool, a build with a durable precommit for `payload`, and the part the blob belongs to.
+struct BlobProbeFixture
+{
+    std::shared_ptr<BlobPutFaultBackend> backend = std::make_shared<BlobPutFaultBackend>();
+    PoolPtr pool;
+    PartWriteTxnPtr build;
+
+    explicit BlobProbeFixture(const String & payload, uint64_t clock_step_ms = 0)
+    {
+        pool = openBlobFaultPool(backend);
+        if (clock_step_ms)
+            useVirtualMountRequestClock(pool, clock_step_ms);
+        const RootNamespace ns{"srv/tbl"};
+        build = startBuildFor(pool, ns, "part_probe");
+        build->precommitAdd(ns, "part_probe", build->stageManifest({blobManifestEntry("a.bin", payload)}));
+    }
+};
+
+/// The `ProbeRows` of `events`, with the invariants every `BlobProbe` row shares checked on the way.
+std::vector<CasEvent> probeRows(const DB::Cas::tests::SharedEventLog & events, const String & payload, const PoolPtr & pool)
+{
+    const std::vector<CasEvent> rows = events.typed(CasLogEventType::BlobProbe);
+    for (const CasEvent & row : rows)
+    {
+        EXPECT_EQ(row.blob_hash, blobIdOf(BlobRef{BlobHashAlgo::CityHash128, DB::Cas::BlobDigest::fromU128(u128Of(payload))}));
+        EXPECT_EQ(row.object_key, pool->layout().blobKey(idOf(payload)));
+        EXPECT_TRUE(row.duration_microseconds.has_value());
+        EXPECT_FALSE(row.build_id.empty());
+    }
+    return rows;
+}
+
+}
+
+TEST(CASPartWriteTxn, BlobProbeRowWhenHeadRetried)
+{
+    const String payload = "probe-retried-payload";
+    BlobProbeFixture f(payload);
+    auto events = captureEvents(f.pool);
+    f.backend->head_fault_count = 1;
+
+    int streams = 0;
+    (void)f.build->putBlob(idOf(payload), countingSource(payload, streams));
+    f.pool->setEventSink(nullptr);
+
+    const auto rows = probeRows(*events, payload, f.pool);
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].status, CasEventStatus::Ok);
+    EXPECT_EQ(rows[0].reason, CasReasonCode::AttemptRetried);
+    EXPECT_EQ(rows[0].attempts, std::optional<UInt64>(2));
+    EXPECT_EQ(rows[0].error_code, 0);
+    EXPECT_TRUE(rows[0].error.empty());
+    EXPECT_EQ(f.backend->blob_head_attempts, 2);
+    const auto writes = events->typed(CasLogEventType::BlobWrite);
+    ASSERT_EQ(writes.size(), 1u);
+    EXPECT_EQ(writes[0].attempts, std::optional<UInt64>(1));
+}
+
+TEST(CASPartWriteTxn, NoBlobProbeRowOnFirstAttemptHead)
+{
+    const String payload = "probe-first-attempt-payload";
+
+    /// (b) body absent, first-attempt answer 404.
+    {
+        BlobProbeFixture f(payload);
+        auto events = captureEvents(f.pool);
+        int streams = 0;
+        (void)f.build->putBlob(idOf(payload), countingSource(payload, streams));
+        EXPECT_TRUE(events->typed(CasLogEventType::BlobProbe).empty());
+        EXPECT_EQ(rowsOf(*events, CasLogEventType::BlobWrite), 1u);
+
+        /// (a) the same body is now present: first-attempt answer 200.
+        auto reused = captureEvents(f.pool);
+        (void)f.build->putBlob(idOf(payload), countingSource(payload, streams));
+        f.pool->setEventSink(nullptr);
+        EXPECT_TRUE(reused->typed(CasLogEventType::BlobProbe).empty());
+        EXPECT_EQ(rowsOf(*reused, CasLogEventType::BlobReuse), 1u);
+    }
+
+    /// (c) seven lost publications: eight iterations, each with a first-attempt `HEAD`.
+    {
+        BlobProbeFixture f(payload);
+        auto events = captureEvents(f.pool);
+        f.backend->fault_count = 7;
+        int streams = 0;
+        (void)f.build->putBlob(idOf(payload), countingSource(payload, streams));
+        f.pool->setEventSink(nullptr);
+        EXPECT_EQ(f.backend->blob_head_attempts, 8);
+        EXPECT_TRUE(events->typed(CasLogEventType::BlobProbe).empty());
+    }
+
+    /// (d) the same, with one retried `HEAD` in the second iteration: one row, with that request's count only.
+    {
+        BlobProbeFixture f(payload);
+        auto events = captureEvents(f.pool);
+        f.backend->fault_count = 7;
+        f.backend->head_fault_skip = 1;
+        f.backend->head_fault_count = 1;
+        int streams = 0;
+        (void)f.build->putBlob(idOf(payload), countingSource(payload, streams));
+        f.pool->setEventSink(nullptr);
+        EXPECT_EQ(f.backend->blob_head_attempts, 9);
+        const auto rows = probeRows(*events, payload, f.pool);
+        ASSERT_EQ(rows.size(), 1u);
+        EXPECT_EQ(rows[0].attempts, std::optional<UInt64>(2));
+    }
+}
+
+namespace
+{
+
+struct ProbeFailure
+{
+    int code = 0;
+    String message;
+};
+
+/// Runs an upload whose every blob `HEAD` times out, with `sink` installed after the precommit.
+ProbeFailure failedProbeUpload(
+    const String & payload, std::function<void(const PoolPtr &)> install_sink, size_t * heads_sent = nullptr)
+{
+    BlobProbeFixture f(payload, /*clock_step_ms=*/10'000);
+    f.backend->head_fault_count = -1;
+    install_sink(f.pool);
+    ProbeFailure failure;
+    int streams = 0;
+    try
+    {
+        (void)f.build->putBlob(idOf(payload), countingSource(payload, streams));
+        ADD_FAILURE() << "the upload must fail";
+    }
+    catch (const DB::Exception & e)
+    {
+        failure.code = e.code();
+        failure.message = e.message();
+    }
+    f.pool->setEventSink(nullptr);
+    if (heads_sent)
+        *heads_sent = static_cast<size_t>(f.backend->blob_head_attempts);
+    return failure;
+}
+
+}
+
+TEST(CASPartWriteTxn, BlobProbeFailedRowAndTheOriginalExceptionPropagates)
+{
+    const String payload = "probe-gave-up-payload";
+    auto events = std::make_shared<DB::Cas::tests::SharedEventLog>();
+    size_t heads = 0;
+    const ProbeFailure recorded = failedProbeUpload(
+        payload, [&](const PoolPtr & pool) { pool->setEventSink([events](CasEvent e) { events->push(std::move(e)); }); }, &heads);
+
+    EXPECT_EQ(recorded.code, DB::ErrorCodes::NETWORK_ERROR);
+    ASSERT_GE(heads, 2u);
+    const auto rows = events->typed(CasLogEventType::BlobProbe);
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].status, CasEventStatus::Failed);
+    EXPECT_EQ(rows[0].reason, CasReasonCode::RequestDeadlineExceeded);
+    EXPECT_EQ(rows[0].attempts, std::optional<UInt64>(heads));
+    EXPECT_EQ(rows[0].error_code, recorded.code);
+    EXPECT_EQ(rows[0].error, recorded.message);
+    EXPECT_TRUE(rows[0].duration_microseconds.has_value());
+    EXPECT_FALSE(rows[0].blob_hash.empty());
+    EXPECT_FALSE(rows[0].object_key.empty());
+
+    const ProbeFailure without_sink = failedProbeUpload(payload, [](const PoolPtr &) {});
+    const ProbeFailure throwing_sink = failedProbeUpload(
+        payload, [](const PoolPtr & pool) { pool->setEventSink([](CasEvent) { throw std::runtime_error("the sink is broken"); }); });
+    EXPECT_EQ(without_sink.code, recorded.code);
+    EXPECT_EQ(without_sink.message, recorded.message);
+    EXPECT_EQ(throwing_sink.code, recorded.code);
+    EXPECT_EQ(throwing_sink.message, recorded.message);
+}
+
+/// Each case ends with `NETWORK_ERROR` or another code from a `HEAD` that is not a store failure, and
+/// each must leave no `BlobProbe` row. Exactly one guard of the failure row decides each case.
+TEST(CASPartWriteTxn, BlobProbeWritesNoRowForLocalStops)
+{
+    const String payload = "probe-local-stop-payload";
+    enum class Stop : uint8_t { LocalFault, OtherStoreCode, LostFence, StoppedQuery, BackgroundStop, RefusedBeforeFirstSend };
+    const auto network_error = [] { return std::make_exception_ptr(DB::Exception(DB::ErrorCodes::NETWORK_ERROR, "a network error")); };
+    for (const Stop stop :
+         {Stop::LocalFault, Stop::OtherStoreCode, Stop::LostFence, Stop::StoppedQuery, Stop::BackgroundStop, Stop::RefusedBeforeFirstSend})
+    {
+        SCOPED_TRACE(static_cast<int>(stop));
+        BlobProbeFixture f(payload, /*clock_step_ms=*/10'000);
+        auto events = captureEvents(f.pool);
+        f.backend->head_fault_count = -1;
+        int streams = 0;
+        const auto upload = [&] { (void)f.build->putBlob(idOf(payload), countingSource(payload, streams)); };
+        int code = 0;
+        switch (stop)
+        {
+            case Stop::LocalFault:
+                f.backend->head_fault = std::make_exception_ptr(std::runtime_error("a local fault"));
+                code = codeOnQueryThread([&](DB::Cas::tests::CasKillableQuery &) { upload(); });
+                EXPECT_EQ(code, -1) << "a non-store exception propagates unchanged";
+                break;
+            case Stop::OtherStoreCode:
+                /// A refusal propagates on the first attempt with its own code, so only the code check can keep the row out.
+                f.backend->head_fault = std::make_exception_ptr(DB::Exception(DB::ErrorCodes::READONLY, "a read-only store"));
+                expectThrowsCode(DB::ErrorCodes::READONLY, upload);
+                EXPECT_EQ(f.backend->blob_head_attempts, 1);
+                break;
+            case Stop::LostFence:
+                f.backend->on_head_fault = [&] { f.pool->tripMountLost(); };
+                expectThrowsCode(DB::ErrorCodes::NETWORK_ERROR, upload);
+                break;
+            case Stop::StoppedQuery:
+                f.backend->head_fault = network_error();
+                code = codeOnQueryThread([&](DB::Cas::tests::CasKillableQuery & query)
+                {
+                    f.backend->on_head_fault = [&] { query.kill(); };
+                    upload();
+                });
+                EXPECT_EQ(code, DB::ErrorCodes::NETWORK_ERROR) << "the stopped query keeps the store failure, so the catch is reached";
+                break;
+            case Stop::BackgroundStop:
+                f.backend->head_fault = network_error();
+                code = codeOnQueryThread([&](DB::Cas::tests::CasKillableQuery &)
+                {
+                    std::atomic<bool> stopped{false};
+                    const auto background = DB::Cas::OwnerScope::background([&]
+                    {
+                        if (stopped.load())
+                            throw DB::Exception(DB::ErrorCodes::NETWORK_ERROR, "background owner stopped");
+                    });
+                    f.backend->on_head_fault = [&] { stopped = true; };
+                    upload();
+                });
+                EXPECT_EQ(code, DB::ErrorCodes::NETWORK_ERROR) << "the owner's verdict is a network error, so the catch is reached";
+                break;
+            case Stop::RefusedBeforeFirstSend:
+                f.pool->mountRequests().setAttemptReservationForTest(10'000'000'000ULL);
+                expectThrowsCode(DB::ErrorCodes::NETWORK_ERROR, upload);
+                EXPECT_EQ(f.backend->blob_head_attempts, 0);
+                break;
+        }
+        f.pool->setEventSink(nullptr);
+        EXPECT_TRUE(events->typed(CasLogEventType::BlobProbe).empty());
+    }
+}
+
+TEST(CASPartWriteTxn, ManifestWriteRowCarriesAttempts)
+{
+    for (const int faults : {0, 1})
+    {
+        SCOPED_TRACE(faults);
+        auto b = std::make_shared<ManifestPutFaultBackend>();
+        auto s = openPool(b);
+        useVirtualMountRequestClock(s);
+        auto events = captureEvents(s);
+        b->fault_count = faults;
+        auto build = startBuildFor(s, RootNamespace{"srv/tbl"}, "part_attempts");
+        (void)build->stageManifest({blobManifestEntry("a.bin", "a")});
+        s->setEventSink(nullptr);
+
+        const auto rows = events->typed(CasLogEventType::ManifestWrite);
+        ASSERT_EQ(rows.size(), 1u);
+        EXPECT_EQ(rows[0].attempts, std::optional<UInt64>(1 + faults));
+    }
+}
+
+namespace
+{
+
+/// Loses the response of the next `fault_count` ref-log creates before they land, so the engine sends them again.
+class RefLogCreateTimeoutBackend final : public InMemoryBackend
+{
+public:
+    using InMemoryBackend::write;
+
+    int fault_count = 0;
+
+    std::expected<String, RawConflict> write(const String & key, const String & bytes,
+                                             const std::optional<String> & expected_value,
+                                             TransportAccess & access) override
+    {
+        if (fault_count > 0 && !expected_value && key.find("/_log/") != String::npos)
+        {
+            --fault_count;
+            throw Poco::TimeoutException("RefLogCreateTimeoutBackend: simulated ambiguous result (response lost)");
+        }
+        return InMemoryBackend::write(key, bytes, expected_value, access);
+    }
+};
+
+std::optional<UInt64> onlyAttempts(const DB::Cas::tests::SharedEventLog & events, CasLogEventType type)
+{
+    const auto rows = events.typed(type);
+    EXPECT_EQ(rows.size(), 1u) << static_cast<int>(type);
+    return rows.empty() ? std::nullopt : rows[0].attempts;
+}
+
+}
+
+TEST(CASPartWriteTxn, RefLogRowsCarryAppendAttempts)
+{
+    for (const int faults : {0, 1})
+    {
+        SCOPED_TRACE(faults);
+        const std::optional<UInt64> expected = 1 + faults;
+        auto b = std::make_shared<RefLogCreateTimeoutBackend>();
+        auto s = openPool(b);
+        useVirtualMountRequestClock(s);
+        const RootNamespace ns{"srv1/events-attempts"};
+
+        auto first = startWiredBuild(s, ns, "all_1_1_0");
+        const ManifestId m1 = first->stageManifest({inlineManifestEntry("f", "1")});
+        {
+            auto events = captureEvents(s);
+            b->fault_count = faults;
+            first->precommitAdd(ns, "all_1_1_0", m1);
+            s->setEventSink(nullptr);
+            EXPECT_EQ(onlyAttempts(*events, CasLogEventType::PrecommitAdd), expected);
+        }
+        {
+            auto events = captureEvents(s);
+            b->fault_count = faults;
+            first->promote(ns, "all_1_1_0", first->buildId(), m1);
+            s->setEventSink(nullptr);
+            EXPECT_EQ(onlyAttempts(*events, CasLogEventType::RefPublish), expected);
+            EXPECT_TRUE(events->typed(CasLogEventType::RefRepoint).empty());
+        }
+
+        auto second = startWiredBuild(s, ns, "all_1_1_0");
+        const ManifestId m2 = second->stageManifest({inlineManifestEntry("f", "2")});
+        second->precommitAdd(ns, "all_1_1_0", m2);
+        {
+            auto events = captureEvents(s);
+            b->fault_count = faults;
+            second->promote(ns, "all_1_1_0", second->buildId(), m2, PublishPolicy::replaceIfCurrent(m1.ref));
+            s->setEventSink(nullptr);
+            EXPECT_EQ(onlyAttempts(*events, CasLogEventType::RefPublish), expected);
+            EXPECT_EQ(onlyAttempts(*events, CasLogEventType::RefRepoint), expected) << "one append, one count";
+        }
+
+        auto third = startWiredBuild(s, ns, "all_2_2_0");
+        third->precommitAdd(ns, "all_2_2_0", third->stageManifest({inlineManifestEntry("f", "3")}));
+        {
+            auto events = captureEvents(s);
+            b->fault_count = faults;
+            third->abandon();
+            s->setEventSink(nullptr);
+            EXPECT_EQ(onlyAttempts(*events, CasLogEventType::PrecommitRemove), expected);
+        }
+    }
+}
+
+/// A precommit that appended nothing leaves nothing to remove: that row reports no request.
+TEST(CASPartWriteTxn, SkippedPrecommitRemoveRowHasNoAttempts)
+{
+    auto b = std::make_shared<InMemoryBackend>();
+    auto s = openPool(b);
+    const RootNamespace ns{"srv1/events-attempts-skip"};
+    auto build = startWiredBuild(s, ns, "all_1_1_0");
+    const ManifestId id = build->stageManifest({inlineManifestEntry("f", "x")});
+    build->precommitAdd(ns, "all_1_1_0", id);
+    build->promote(ns, "all_1_1_0", build->buildId(), id);
+
+    auto redrive = startWiredBuild(s, ns, "all_1_1_0");
+    redrive->precommitAdd(ns, "all_1_1_0", id);
+    auto events = captureEvents(s);
+    redrive->abandon();
+    s->setEventSink(nullptr);
+
+    const auto removals = events->typed(CasLogEventType::PrecommitRemove);
+    ASSERT_EQ(removals.size(), 1u);
+    EXPECT_EQ(removals[0].status, CasEventStatus::Skipped);
+    EXPECT_EQ(removals[0].reason, CasReasonCode::ObjectAbsent);
+    EXPECT_FALSE(removals[0].attempts.has_value());
+}
+
 TEST(CASPartWriteEvents, PublishWritesTypedBuildManifestPrecommitAndPublishRows)
 {
     auto b = std::make_shared<InMemoryBackend>();
@@ -4098,7 +4494,5 @@ TEST(CASPartWriteEvents, TrustedReuseRowIsCodedReferencedByManifest)
     EXPECT_FALSE(reuses[0].stored_bytes.has_value()) << "no request was made";
     EXPECT_TRUE(reuses[0].object_version.empty()) << "no request was made";
     EXPECT_FALSE(reuses[0].attempts.has_value()) << "no request was made";
-    EXPECT_FALSE(reuses[0].head_attempts.has_value()) << "no request was made";
-    EXPECT_FALSE(reuses[0].is_head_first_attempt_timed_out.has_value()) << "no request was made";
     EXPECT_EQ(reuses[0].build_id, u128ToHex(build->buildId()));
 }

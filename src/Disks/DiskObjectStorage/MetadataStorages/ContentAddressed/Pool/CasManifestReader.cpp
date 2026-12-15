@@ -69,6 +69,8 @@ std::shared_ptr<const PartManifest> CasManifestReader::readManifestShared(const 
     const String key = layout.manifestKey(id);
     CasOperation op = requests.admit();
     std::optional<Object> object = op.read(key, Retry::standard(), on_memory_limit);
+    /// Taken before any later request on `op` can overwrite it.
+    const uint32_t read_attempts = op.lastReadAttempts();
     const auto report_failure = [&](CasReasonCode reason_code, const Exception & error)
     {
         event_sink.emitContained([&](CasEvent & e)
@@ -77,6 +79,7 @@ std::shared_ptr<const PartManifest> CasManifestReader::readManifestShared(const 
             e.namespace_ = id.root_namespace.string();
             e.manifest_id = manifestRefDebugString(id.ref);
             e.object_key = key;
+            e.attempts = read_attempts;
             if (object)
             {
                 e.object_version = object->etag.render();

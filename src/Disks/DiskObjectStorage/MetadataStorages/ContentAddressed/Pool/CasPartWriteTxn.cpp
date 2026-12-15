@@ -16,6 +16,7 @@
 #include <Common/LoggingHelpers.h>
 #include <Common/logger_useful.h>
 #include <Common/ProfileEvents.h>
+#include <Common/Stopwatch.h>
 #include <Common/thread_local_rng.h>
 #include <Common/config_version.h>
 #include <base/defines.h>
@@ -33,6 +34,7 @@ namespace ProfileEvents
     extern const Event CASBlobsReused;
     extern const Event CASBlobsReusedBytes;
     extern const Event CASBlobsWritten;
+    extern const Event CASBlobsWrittenOverIntent;
     extern const Event CASBlobsWrittenBytes;
     extern const Event CASInlineFilesWrittenBytes;
     extern const Event CASManifestsWritten;
@@ -417,16 +419,55 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
     int failed_attempts = 0;
     /// The latest failed publication: what a query stopped before the next one ends with.
     std::exception_ptr last_failure;
-    /// `HEAD` requests sent over every iteration, and whether one had its first attempt cut by the timeout.
-    uint64_t head_attempts = 0;
-    bool head_first_attempt_timed_out = false;
-    /// The facts of the publication so far, common to the three events emitted after a `HEAD`.
-    auto reportRequests = [&](CasEvent & event, int puts_sent)
+    /// The publications sent so far, common to the three events emitted after a `HEAD`.
+    auto reportPuts = [&](CasEvent & event, int puts_sent)
     {
-        event.head_attempts = head_attempts;
-        event.is_head_first_attempt_timed_out = head_first_attempt_timed_out;
         if (puts_sent > 0)
             event.attempts = static_cast<UInt64>(puts_sent);
+    };
+    /// A `HEAD` answered on its first attempt writes nothing. A retried one leaves a row, and a store give-up
+    /// leaves a row before its exception propagates unchanged.
+    auto probeBlob = [&]() -> std::optional<Meta>
+    {
+        Stopwatch watch;
+        auto describe = [&](CasEvent & event, uint32_t sent)
+        {
+            event.attempts = sent;
+            event.blob_hash = blobIdOf(ref);
+            event.object_key = key;
+            event.duration_microseconds = watch.elapsedMicroseconds();
+            event.build_id = u128ToHex(build_id);
+        };
+        try
+        {
+            std::optional<Meta> found = op.head(key, Retry::standard());
+            const uint32_t sent = op.lastReadAttempts();
+            if (sent > 1)
+            {
+                EventEmitter{*store}.emitContained([&](CasEvent & event)
+                {
+                    classifyEvent(event, CasLogEventType::BlobProbe, CasEventStatus::Ok, CasReasonCode::AttemptRetried);
+                    describe(event, sent);
+                });
+            }
+            return found;
+        }
+        catch (const Exception & error)
+        {
+            /// A lost fence and a stopped owner also throw `NETWORK_ERROR`; they are local verdicts, not a store failure.
+            if (error.code() == ErrorCodes::NETWORK_ERROR && op.lastReadAttempts() >= 1 && op.admitted()
+                && !backgroundStopRequested() && !queryStopRequested())
+            {
+                EventEmitter{*store}.emitContained([&](CasEvent & event)
+                {
+                    classifyEvent(event, CasLogEventType::BlobProbe, CasEventStatus::Failed, CasReasonCode::RequestDeadlineExceeded);
+                    describe(event, op.lastReadAttempts());
+                    event.error_code = error.code();
+                    event.error = error.message();
+                });
+            }
+            throw;
+        }
     };
     const int exceptions_at_entry = std::uncaught_exceptions();
     SCOPE_EXIT({
@@ -443,10 +484,7 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
         /// pause ends the upload with the failed publication's own error.
         if (attempt > 0 && !sleepUnlessQueryStops(Retry::backoff(attempt), [&op](uint64_t ms) { op.sleepFor(ms); }))
             rethrowVetoedPublicationFailure(key, last_failure);
-        const std::optional<Meta> present = op.head(key, Retry::standard());
-        /// Read before any other request of `op`, which overwrites both.
-        head_attempts += op.lastReadAttempts();
-        head_first_attempt_timed_out |= op.lastReadFuse();
+        const std::optional<Meta> present = probeBlob();
         BlobPublicationReason reason = BlobPublicationReason::Absent;
 
         if (present)
@@ -475,10 +513,11 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
                 if (readBlobIntent(op, store->layout(), ref, *identity, Retry::standard()))
                 {
                     reason = BlobPublicationReason::IntentPresent;
+                    ProfileEvents::increment(ProfileEvents::CASBlobsWrittenOverIntent);
                     EventEmitter{*store}.emitContained([&](CasEvent & event)
                     {
                         classifyEvent(event, CasLogEventType::BlobIntentObserve, CasEventStatus::Ok);
-                        reportRequests(event, failed_attempts);
+                        reportPuts(event, failed_attempts);
                         event.blob_hash = blobIdOf(ref);
                         event.object_version = present->etag.render();
                         event.payload_bytes = source.size;
@@ -494,7 +533,7 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
                     EventEmitter{*store}.emitContained([&](CasEvent & event)
                     {
                         classifyEvent(event, CasLogEventType::BlobReuse, CasEventStatus::Ok);
-                        reportRequests(event, failed_attempts);
+                        reportPuts(event, failed_attempts);
                         event.blob_hash = blobIdOf(ref);
                         event.object_version = present->etag.render();
                         event.payload_bytes = source.size;
@@ -599,7 +638,7 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
         EventEmitter{*store}.emitContained([&](CasEvent & event)
         {
             classifyEvent(event, CasLogEventType::BlobWrite, CasEventStatus::Ok, publicationReasonCode(reason));
-            reportRequests(event, failed_attempts + 1);
+            reportPuts(event, failed_attempts + 1);
             event.blob_hash = blobIdOf(ref);
             event.payload_bytes = source.size;
             event.stored_bytes = pool_meta.blob_header_len + source.size;
@@ -763,6 +802,7 @@ ManifestId PartWriteTxn::stageManifest(std::vector<ManifestEntry> entries)
     /// `encodePartManifest` is canonical/deterministic), so the engine's resolve read can prove whether
     /// an ambiguous attempt landed. Still NO preliminary HEAD.
     WriteResult staged = store->stagingPutIfAbsent(key, encoded);
+    const uint32_t put_attempts = attemptsSent(staged);
     const Etag manifest_incarnation = std::visit(detail::Overload{
         [](Committed & committed) -> Etag { return std::move(committed.etag); },
         [&](Conflict & conflict) -> Etag
@@ -805,6 +845,8 @@ ManifestId PartWriteTxn::stageManifest(std::vector<ManifestEntry> entries)
     EventEmitter{*store}.emitContained([&](CasEvent & e)
     {
         classifyEvent(e, CasLogEventType::ManifestWrite, CasEventStatus::Ok);
+        if (put_attempts)
+            e.attempts = put_attempts;
         e.namespace_ = owning_ns.string();
         e.manifest_id = manifestRefDebugString(id.ref);
         e.object_version = manifest_incarnation.render();
@@ -874,6 +916,7 @@ void PartWriteTxn::precommitAdd(const RootNamespace & target_ns, const String & 
     /// Unlike `appended`, set whether or not a sink is attached: `abandon` depends on it.
     const auto already_committed = std::make_shared<bool>(false);
     RefTxnId txn_id;
+    uint32_t append_attempts = 0;
     try
     {
         txn_id = store->appendRefOps(target_ns, MutationScope::ref(final_ref_name),
@@ -935,7 +978,7 @@ void PartWriteTxn::precommitAdd(const RootNamespace & target_ns, const String & 
                     *appended = true;
                 return ops;
             },
-            RootMutationOrigin::Writer, RootMutationKind::Precommit);
+            RootMutationOrigin::Writer, RootMutationKind::Precommit, /*skip_stale_precommit_sweep=*/false, &append_attempts);
     }
     catch (const RefAdmissionRefusedException &)
     {
@@ -957,6 +1000,8 @@ void PartWriteTxn::precommitAdd(const RootNamespace & target_ns, const String & 
     EventEmitter{*store}.emitContained([&](CasEvent & e)
     {
         classifyEvent(e, CasLogEventType::PrecommitAdd, CasEventStatus::Ok);
+        if (append_attempts)
+            e.attempts = append_attempts;
         e.namespace_ = target_ns.string();
         e.ref_name = final_ref_name;
         e.manifest_id = manifestRefDebugString(id.ref);
@@ -1009,6 +1054,7 @@ bool PartWriteTxn::promote(const RootNamespace & target_ns, const String & final
     /// may not.
     commit_state = CommitState::Uncertain;
     destination_occupied = false;
+    uint32_t append_attempts = 0;
     const RefTxnId txn_id = store->appendRefOps(target_ns, MutationScope::ref(final_ref_name),
         /// Capture the closure's INPUTS by value (ref name, manifest id, promote build id, repoint flag,
         /// staged leaves) rather than `[&]`, as defense-in-depth against a closure outliving this stack.
@@ -1177,7 +1223,7 @@ bool PartWriteTxn::promote(const RootNamespace & target_ns, const String & final
             appended = true;
             return ops;
         },
-        RootMutationOrigin::Writer, RootMutationKind::Promote);
+        RootMutationOrigin::Writer, RootMutationKind::Promote, /*skip_stale_precommit_sweep=*/false, &append_attempts);
 
     commit_state = CommitState::Durable;
     /// The owed terminal operation is discharged. `Settled`, not `NotAttempted`: the manifest body now
@@ -1208,6 +1254,8 @@ bool PartWriteTxn::promote(const RootNamespace & target_ns, const String & final
         EventEmitter{*store}.emit([&](CasEvent & e)
         {
             classifyEvent(e, CasLogEventType::RefPublish, CasEventStatus::Ok);
+            if (append_attempts)
+                e.attempts = append_attempts;
             e.namespace_ = target_ns.string();
             e.ref_name = final_ref_name;
             e.manifest_id = manifestRefDebugString(id.ref);
@@ -1228,6 +1276,8 @@ bool PartWriteTxn::promote(const RootNamespace & target_ns, const String & final
             EventEmitter{*store}.emit([&](CasEvent & e)
             {
                 classifyEvent(e, CasLogEventType::RefRepoint, CasEventStatus::Ok);
+                if (append_attempts)
+                    e.attempts = append_attempts;
                 e.namespace_ = target_ns.string();
                 e.ref_name = final_ref_name;
                 e.manifest_id = manifestRefDebugString(id.ref);
@@ -1320,6 +1370,7 @@ void PartWriteTxn::abandon()
         /// is rejected before any request, so it must not make a retry tolerant.
         const auto strict_absent = std::make_shared<bool>(false);
         RefTxnId txn_id;
+        uint32_t append_attempts = 0;
         try
         {
             txn_id = store->appendRefOps(precommit_target_ns, MutationScope::ref(precommit_final_ref),
@@ -1342,7 +1393,7 @@ void PartWriteTxn::abandon()
                         *removed = true;
                     return {op};
                 },
-                RootMutationOrigin::Writer, RootMutationKind::Abandon);
+                RootMutationOrigin::Writer, RootMutationKind::Abandon, /*skip_stale_precommit_sweep=*/false, &append_attempts);
         }
         catch (const RefAdmissionRefusedException &)
         {
@@ -1366,6 +1417,8 @@ void PartWriteTxn::abandon()
                     if (*removed)
                     {
                         classifyEvent(e, CasLogEventType::PrecommitRemove, CasEventStatus::Ok);
+                        if (append_attempts)
+                            e.attempts = append_attempts;
                         e.ref_log_id = renderRefTxnId(txn_id);
                     }
                     else

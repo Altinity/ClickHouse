@@ -67,6 +67,9 @@ namespace ProfileEvents
     extern const Event CASGCStuckRemovals;
     extern const Event CASGCNamespaceCleanupLeaks;
     extern const Event CASGCUnappliedFoldedTransactions;
+    extern const Event CASGCReadAheadHits;
+    extern const Event CASGCReadAheadMisses;
+    extern const Event CASGCReadAheadWasted;
     extern const Event CASRefCleanupStoppedAuthorityUnverified;
 }
 
@@ -96,6 +99,14 @@ namespace
 /// Soft limit on the namespace janitor's phase: no page starts after it, the page in progress finishes.
 constexpr uint64_t kJanitorBudgetMs = 20'000;
 
+/// Once per family per round, so the events equal the sums of the per-family phase metrics.
+void incrementReadAheadEvents(const ReadFamilyStats & stats)
+{
+    ProfileEvents::increment(ProfileEvents::CASGCReadAheadHits, stats.takes - stats.unhinted);
+    ProfileEvents::increment(ProfileEvents::CASGCReadAheadMisses, stats.unhinted);
+    ProfileEvents::increment(ProfileEvents::CASGCReadAheadWasted, stats.issued - stats.takes);
+}
+
 /// `issued` and `takes` also count the reads nobody hinted, which were read inline rather than ahead.
 void recordReadFamily(GcPhaseTimer & timer, const ReadFamilyKeys & keys, const ReadFamilyStats & stats)
 {
@@ -103,6 +114,7 @@ void recordReadFamily(GcPhaseTimer & timer, const ReadFamilyKeys & keys, const R
     timer.metric(keys.reads_ahead_used, stats.takes - stats.unhinted);
     timer.metric(keys.reads_inline, stats.unhinted);
     timer.metric(keys.wait_microseconds, stats.wait_ns / 1000);
+    incrementReadAheadEvents(stats);
 }
 
 GcState decodeGenerationFourGcState(std::string_view bytes)
@@ -3279,6 +3291,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     /// The pending row whose redelete slot the fold has taken and whose `HEAD` it takes next.
     std::optional<String> settling_pending_head;
     uint64_t pending_heads_hinted_at_settle = 0;
+    uint64_t spare_heads_hinted_at_settle = 0;
 
     /// The `HEAD` before a pending row's body delete, taken when the merge settles the row. It is sent in the
     /// merge, so after the round's cut and before the row's run is written. A failed `HEAD` fails the round before
@@ -5267,7 +5280,10 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         {
             const String key = layout.blobKey(ref);
             if (spare_head_reserved.insert(key).second)
+            {
                 reads.hintHead(key, ReadFamily::SpareHead);
+                ++spare_heads_hinted_at_settle;
+            }
         }};
     const PendingHeadHints * pending_hints = reads.window() > 0 ? &pending_head_hints : nullptr;
     /// A reservation left after a shard's merge belongs to no settlement.
@@ -5447,6 +5463,13 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         reduce_timer->metric(GcKey::pending_head_reads_issued, pending_heads.issued);
         reduce_timer->metric(GcKey::pending_head_takes, pending_heads.takes);
         reduce_timer->metric(GcKey::pending_head_hinted_at_settle, pending_heads_hinted_at_settle);
+        const ReadFamilyStats & spare_heads = reads.familyStats(ReadFamily::SpareHead);
+        reduce_timer->metric(GcKey::spare_head_reads_ahead, spare_heads.issued - spare_heads.unhinted);
+        reduce_timer->metric(GcKey::spare_head_reads_ahead_used, spare_heads.takes - spare_heads.unhinted);
+        reduce_timer->metric(GcKey::spare_head_reads_inline, spare_heads.unhinted);
+        reduce_timer->metric(GcKey::spare_head_hinted_at_settle, spare_heads_hinted_at_settle);
+        incrementReadAheadEvents(pending_heads);
+        incrementReadAheadEvents(spare_heads);
         reduce_timer->metric(GcKey::reduce_wait_us,
             (reads.jobWaits().wait_ns + pending_heads.wait_ns + reads.familyStats(ReadFamily::SpareHead).wait_ns) / 1000);
     }

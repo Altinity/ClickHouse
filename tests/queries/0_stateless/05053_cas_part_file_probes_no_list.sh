@@ -4,8 +4,8 @@
 
 # ATTACH of a table on a cas disk reloads every part through checkSize, which asks existsDirectory for
 # every checksum entry of every part. The LIST count of the `existsDirectory` probes alone is pinned by
-# `CASDirectoryProbes.CheckSizeProbesOfFiftyPartsAddNoList`. This test checks that the parts load; it does not
-# count the requests of the ATTACH.
+# `CASDirectoryProbes.CheckSizeProbesOfFiftyPartsAddNoList`. This test checks that the parts load. The LIST
+# count of the ATTACH is pinned by `test_cas_s3::test_attach_lists_do_not_grow_with_parts`.
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh

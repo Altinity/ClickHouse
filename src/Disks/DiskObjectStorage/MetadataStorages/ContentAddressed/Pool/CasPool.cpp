@@ -2499,12 +2499,12 @@ void Pool::reconcileRefCatalogCut(const CasRefCatalog::Snapshot & catalog_cut)
 RefTxnId Pool::appendRefOps(const RootNamespace & ns, MutationScope scope,
                              std::function<std::vector<RefOp>(const RefTableState &)> build_ops,
                              RootMutationOrigin origin, RootMutationKind kind,
-                             bool skip_stale_precommit_sweep)
+                             bool skip_stale_precommit_sweep, uint32_t * write_attempts)
 {
     return mutateRefsAfterWriterCleanup(ns, [&]
     {
         return ref_ledger.appendRefOps(
-            ns, std::move(scope), std::move(build_ops), origin, kind, skip_stale_precommit_sweep);
+            ns, std::move(scope), std::move(build_ops), origin, kind, skip_stale_precommit_sweep, write_attempts);
     });
 }
 

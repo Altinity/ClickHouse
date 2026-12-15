@@ -3,6 +3,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasInMemoryBackend.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include <Common/Exception.h>
+#include <Common/ProfileEvents.h>
 
 #include <Poco/Exception.h>
 
@@ -11,6 +12,11 @@
 #if USE_AWS_S3
 #include <IO/S3Common.h>
 #endif
+
+namespace ProfileEvents
+{
+extern const Event CASMountRenewalRetries;
+}
 
 using namespace DB::Cas;
 
@@ -57,8 +63,10 @@ TEST(CASMountRenewalProgress, AttemptsAndLastErrorAreVisibleWhileTheRenewalRuns)
             *in_flight = pool->renewalProgress();
     });
 
+    const uint64_t retries_before = ProfileEvents::global_counters[ProfileEvents::CASMountRenewalRetries];
     f.store->renewWatermarkOnce();
     f.backend->onBeforeWrite(f.mount_key, {});
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASMountRenewalRetries] - retries_before, 2u) << "attempts 2 and 3";
 
     ASSERT_TRUE(in_flight->has_value());
     const RenewalProgress & seen = **in_flight;
@@ -72,6 +80,7 @@ TEST(CASMountRenewalProgress, AttemptsAndLastErrorAreVisibleWhileTheRenewalRuns)
     EXPECT_EQ(ended.last_error, seen.last_error) << "an ended renewal keeps its progress";
 
     f.store->renewWatermarkOnce();
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASMountRenewalRetries] - retries_before, 2u) << "a first attempt is no retry";
     const RenewalProgress next = f.store->renewalProgress();
     EXPECT_EQ(next.attempts_sent, 1u);
     EXPECT_FALSE(next.last_error.has_value()) << "the next renewal starts clean";

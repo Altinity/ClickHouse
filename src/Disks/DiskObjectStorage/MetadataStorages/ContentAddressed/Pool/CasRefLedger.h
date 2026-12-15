@@ -328,7 +328,7 @@ public:
     RefTxnId appendRefOps(const RootNamespace & ns, MutationScope scope,
                          std::function<std::vector<RefOp>(const RefTableState &)> build_ops,
                          RootMutationOrigin origin, RootMutationKind kind,
-                         bool skip_stale_precommit_sweep = false);
+                         bool skip_stale_precommit_sweep = false, uint32_t * write_attempts = nullptr);
 
     /// Attempts one snapshot publication from a copy of the live state. The copy is made under
     /// `state_mutex`, the conditional `PUT` is performed without that mutex, and counters are adopted
@@ -910,6 +910,7 @@ private:
         bool done = false;                       /// guarded by ref_queue_mutex
         std::exception_ptr error;                /// guarded by ref_queue_mutex
         RefTxnId committed_id{};                  /// written by the leader before done = true
+        uint32_t committed_attempts = 0;          /// write attempts of the carrying append; same guard as `committed_id`
     };
 
     /// One coherent decoded `RefTableState` and append runtime for a namespace. It is recovered lazily
@@ -1087,7 +1088,7 @@ private:
         const RootNamespace & ns, const std::shared_ptr<RefTableRuntime> & rt, MutationScope scope,
         std::function<std::vector<RefOp>(const RefTableState &)> build_ops,
         RootMutationOrigin origin, RootMutationKind kind, bool skip_stale_precommit_sweep,
-        bool terminal_removal_authorized);
+        bool terminal_removal_authorized, uint32_t * write_attempts = nullptr);
 
     /// Publishes only from the exact runtime captured by the caller. Background dispatch carries this
     /// pointer across the thread hand-off; it must never resolve the logical name again and accidentally
