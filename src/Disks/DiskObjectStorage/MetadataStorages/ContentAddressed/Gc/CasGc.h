@@ -1582,6 +1582,14 @@ private:
     /// The object cap fold seals are written against.
     uint64_t foldSealObjectCapForWrite() const;
 
+    /// Encodes `seal` under the object cap. Sums that do not fit are dropped from `seal`, and `composed` then says
+    /// `SealOverCap` for each group that was known. Logs the known-to-unknown changes. Rounds and rebuilds share it.
+    String encodeSealAndReportSums(CasFoldSeal & seal, ComposedSums & composed, uint64_t generation);
+
+    /// Logs, per figure, the adopted seal's known value when the rebuild counted a different one, and each group
+    /// that became known. Log lines only: the figures differ legitimately on a pool that changed meanwhile.
+    void reportRebuildSumsDrift(const PoolPayloadSums & adopted, const PoolPayloadSums & rebuilt, uint64_t generation) noexcept;
+
     /// Logs once per group when its figures change from known to unknown; `generation` is the seal's.
     void reportSumsTransitions(const ComposedSums & composed, uint64_t generation) noexcept;
 

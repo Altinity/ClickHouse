@@ -5635,19 +5635,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     {
         GcPhaseTimer t(phase_hooks, GcPhase::WriteFoldSeal);
         validateFoldSealForWrite(result.fold_seal, layout, store->poolConfig().gc_shards);
-        const bool blob_sums_known_before = isBlobSumsKnown(composed.sums);
-        const bool manifest_sums_known_before = isManifestSumsKnown(composed.sums);
-        const EncodedFoldSeal encoded = encodeFoldSealFittingSums(result.fold_seal, foldSealObjectCapForWrite());
-        const String & seal_body = encoded.bytes;
-        if (encoded.is_sums_dropped)
-        {
-            composed.sums = result.fold_seal.payload_sums;
-            if (blob_sums_known_before)
-                composed.blob_cause = SumsUnknownCause::SealOverCap;
-            if (manifest_sums_known_before)
-                composed.manifest_cause = SumsUnknownCause::SealOverCap;
-        }
-        reportSumsTransitions(composed, new_generation);
+        const String seal_body = encodeSealAndReportSums(result.fold_seal, composed, new_generation);
         t.metric(GcKey::seal_bytes, seal_body.size());
         t.metric(GcKey::seal_runs, result.fold_seal.blob_target_runs.size());
         t.metric(GcKey::seal_namespaces, result.fold_seal.ref_lives.size());
@@ -6232,6 +6220,58 @@ uint64_t Gc::foldSealObjectCapForWrite() const
     return fold_seal_object_cap_for_test ? fold_seal_object_cap_for_test : foldSealCaps().object_cap;
 }
 
+String Gc::encodeSealAndReportSums(CasFoldSeal & seal, ComposedSums & composed, uint64_t generation)
+{
+    const bool blob_sums_known_before = isBlobSumsKnown(composed.sums);
+    const bool manifest_sums_known_before = isManifestSumsKnown(composed.sums);
+    EncodedFoldSeal encoded = encodeFoldSealFittingSums(seal, foldSealObjectCapForWrite());
+    if (encoded.is_sums_dropped)
+    {
+        composed.sums = seal.payload_sums;
+        if (blob_sums_known_before)
+            composed.blob_cause = SumsUnknownCause::SealOverCap;
+        if (manifest_sums_known_before)
+            composed.manifest_cause = SumsUnknownCause::SealOverCap;
+    }
+    reportSumsTransitions(composed, generation);
+    return std::move(encoded.bytes);
+}
+
+void Gc::reportRebuildSumsDrift(const PoolPayloadSums & adopted, const PoolPayloadSums & rebuilt, uint64_t generation) noexcept
+{
+    try
+    {
+        const auto report = [&](std::string_view figure, const std::optional<uint64_t> & before, const std::optional<uint64_t> & after)
+        {
+            if (before && before != after)
+                LOG_INFO(logger,
+                    "CAS GC rebuild: `{}` was {} in the adopted fold seal and is {} after the rebuild. "
+                    "On a busy pool the two differ because the rebuild reads owners at a later point than the last fold",
+                    figure, *before, after ? std::to_string(*after) : std::string("unknown"));
+        };
+        report("blobs_referenced", adopted.blobs_referenced, rebuilt.blobs_referenced);
+        report("blob_references", adopted.blob_references, rebuilt.blob_references);
+        report("blobs_referenced_payload_bytes", adopted.blobs_referenced_payload_bytes, rebuilt.blobs_referenced_payload_bytes);
+        report("blob_references_payload_bytes", adopted.blob_references_payload_bytes, rebuilt.blob_references_payload_bytes);
+        report("manifests_owned", adopted.manifests_owned, rebuilt.manifests_owned);
+        report("manifests_owned_stored_bytes", adopted.manifests_owned_stored_bytes, rebuilt.manifests_owned_stored_bytes);
+        report("inline_files", adopted.inline_files, rebuilt.inline_files);
+        report("inline_payload_bytes", adopted.inline_payload_bytes, rebuilt.inline_payload_bytes);
+
+        const auto known_again = [&](std::string_view group, bool was_known, bool is_known)
+        {
+            if (!was_known && is_known)
+                LOG_INFO(logger, "CAS GC rebuild: the {} sums of the pool are known again from generation {}", group, generation);
+        };
+        known_again("blob", isBlobSumsKnown(adopted), isBlobSumsKnown(rebuilt));
+        known_again("manifest", isManifestSumsKnown(adopted), isManifestSumsKnown(rebuilt));
+    }
+    catch (...)
+    {
+        tryLogCurrentException(logger, "CAS GC rebuild: the drift of the pool sums is not logged");
+    }
+}
+
 void Gc::reportSumsTransitions(const ComposedSums & composed, uint64_t generation) noexcept
 {
     const auto report = [&](std::string_view group, bool known, bool & logged_known, const std::optional<SumsUnknownCause> & cause)
@@ -6696,6 +6736,8 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
     /// The prior seal, when `gc/state` claims one. It is the ONLY place holds live, so the rebuild
     /// either reads it and carries forward every hold its replay does not pass, or refuses (see the refusal below).
     std::optional<CasFoldSeal> prior_seal;
+    /// False when the prior seal is only the newest listed one, which may be an attempt `gc/state` never adopted.
+    bool prior_seal_is_adopted = false;
     bool healthy = false;
     /// `gc/state` decoded before the lease step. Only a lost state numbers the generation above the listed ones.
     bool state_readable = false;
@@ -6787,6 +6829,7 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
                     if (!op.head(r.key, Retry::standard()))
                         healthy = false;
                 prior_seal = std::move(seal);
+                prior_seal_is_adopted = true;
                 rep.adopted_seal_generation = st.snap_generation;
             }
         }
@@ -7027,6 +7070,9 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
     };
     /// The counts of the last flush of each shard: it merged every earlier flush, so they are the shard's.
     std::vector<RetiredMergeResult> shard_counts(gc_shards);
+    /// Absolute figures: the byte and count deltas of every flush add up to the pool's, as the rounds' do over a parent of zero.
+    std::optional<BlobSumsDelta> rebuild_blob_sums = BlobSumsDelta{};
+    std::optional<ManifestSumsDelta> rebuild_manifest_sums = ManifestSumsDelta{};
     /// The fold is EDGE-ONLY here: a rebuild condemns nothing, so no head source and no create hook is
     /// supplied. Its prior runs are its own earlier flushes, which hold no row, so no blob reaches the intent
     /// rules -- this call is `foldDeltasIntoGeneration`'s pure edge form.
@@ -7043,6 +7089,13 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
                                               generation, reserve_attempt(), shard, std::move(buckets[shard]),
                                               ShardFoldOptions{.out_retired = &shard_counts[shard],
                                                                .throw_if_stopped = throw_unless_may_continue});
+        if (rebuild_blob_sums
+            && !tryStatisticsStep("the blob sums of a shard", [&]
+            {
+                runStatisticsStepHookForTest(StatisticsStepForTest::SealSums);
+                rebuild_blob_sums->addShard(shard_counts[shard]);
+            }))
+            rebuild_blob_sums.reset();
         buckets[shard].clear();
         prior_runs[shard] = {std::move(run)};
         shard_flushed[shard] = true;
@@ -7140,6 +7193,7 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
         cov.last_folded_ref_id = st.getGreatestApplied();
 
         std::vector<BlobDelta> deltas;
+        ManifestSumsDelta namespace_sums;
 
         std::vector<String> owned_keys;
         for (const auto [ref_name, row] : st.getCommitted())
@@ -7160,13 +7214,15 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
             const ManifestId id{ns, row.manifest_ref};
             throw_unless_may_continue();
             hint_owned();
-            if (!foldManifestEdges(reads, id, +1, deltas, mf_cleanup_unused, /*txn_ordinal=*/0))
+            const auto figures = foldManifestEdges(reads, id, +1, deltas, mf_cleanup_unused, /*txn_ordinal=*/0);
+            if (!figures)
             {
                 rep.refusal = "committed ref '" + ns.string() + "/" + ref_name
                     + "' names a missing or invalid part manifest — that is DATA LOSS the rebuild "
                       "must not bless; run fsck forensics first";
                 return rep;
             }
+            namespace_sums.add(+1, *figures);
             ++rep.committed_refs;
         }
 
@@ -7178,7 +7234,8 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
             const ManifestId id{ns, manifest_ref};
             throw_unless_may_continue();
             hint_owned();
-            if (!foldManifestEdges(reads, id, +1, deltas, mf_cleanup_unused, /*txn_ordinal=*/0))
+            const auto figures = foldManifestEdges(reads, id, +1, deltas, mf_cleanup_unused, /*txn_ordinal=*/0);
+            if (!figures)
             {
                 rep.refusal = "live precommit '" + ns.string() + "/" + ref_name + "' names part manifest "
                     + layout.manifestKey(id) + ", which cannot be read, so the blobs it references cannot be "
@@ -7187,8 +7244,16 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
                       "sweep removes the precommit";
                 return rep;
             }
+            namespace_sums.add(+1, *figures);
             ++rep.live_precommits;
         }
+        if (rebuild_manifest_sums
+            && !tryStatisticsStep("the manifest sums", [&]
+            {
+                runStatisticsStepHookForTest(StatisticsStepForTest::SealSums);
+                rebuild_manifest_sums->merge(namespace_sums);
+            }))
+            rebuild_manifest_sums.reset();
         route_deltas(deltas);
 
         /// A HOLD ABOVE THE REBUILT CURSOR RIDES THROUGH VERBATIM: the replay did not reach its position, so
@@ -7265,13 +7330,23 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
     std::optional<UInt128> seal_checksum;
     {
         GcPhaseTimer t(phase_hooks, GcPhase::WriteFoldSeal);
+        /// Absolute figures are the round's composition over a parent of zero with every owner as a delta.
+        ComposedSums composed = composeSealSums(PoolPayloadSums{}, std::nullopt, std::nullopt);
+        tryStatisticsStep("the seal sums", [&]
+        {
+            runStatisticsStepHookForTest(StatisticsStepForTest::SealSums);
+            composed = composeSealSums(zeroPoolPayloadSums(), rebuild_blob_sums, rebuild_manifest_sums);
+        });
+        seal.payload_sums = composed.sums;
         validateFoldSealForWrite(seal, layout, gc_shards);
-        const String seal_body = encodeFoldSeal(seal);
+        const String seal_body = encodeSealAndReportSums(seal, composed, generation);
         t.metric(GcKey::seal_bytes, seal_body.size());
         t.metric(GcKey::seal_runs, seal.blob_target_runs.size());
         t.metric(GcKey::seal_namespaces, seal.ref_lives.size());
         putDeterministicArtifact(op, layout.foldSealKey(generation, seal_attempt), seal_body);
         seal_checksum = statisticsSealChecksum(seal_body);
+        if (prior_seal_is_adopted)
+            reportRebuildSumsDrift(prior_seal->payload_sums, seal.payload_sums, generation);
     }
     throw_unless_may_continue();
 
