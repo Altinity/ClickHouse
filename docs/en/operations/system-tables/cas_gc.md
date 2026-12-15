@@ -98,7 +98,7 @@ Phases not listed here report no progress: `AcquireLease`, `ReconcileNamespaceCa
 | `ReclaimUnusedGenerations` | generations reclaimed | `NULL` | `generations_reclaim_attempted`, `objects_delete_attempted` |
 | `DeleteRemovedPartManifests` | manifests deleted | manifests released by the round | none |
 | `DeleteOrphanManifests` | orphan manifests handled | orphan manifests nominated | `orphan_manifests_deleted` |
-| `DeleteRemovedNamespaceObjects` | pages of objects of removed namespaces walked | `NULL` | `removed_namespace_objects_listed`, `removed_namespace_objects_deleted` |
+| `DeleteRemovedNamespaceObjects` | pages of objects of removed namespaces walked | `NULL` | `removed_namespace_objects_listed`, `removed_namespace_objects_deleted`, `removed_namespace_pages` |
 | `DeleteFoldedRefObjects` | namespaces finished | namespaces planned | `ref_objects_planned`, `ref_objects_deleted` |
 
 The intake shows a namespace that needs no read together with the next namespace that reads. The reduce shows a

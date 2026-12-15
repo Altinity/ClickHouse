@@ -504,7 +504,11 @@ TEST(CASRefProtocol, ReadOnlyRecoveryWithoutAFrontierHintsAFewKeysPastTheEnd)
     /// Every log GET is on a chain key or counted above: a hint that wasted a request elsewhere fails here.
     uint64_t chain_reads = 0;
     for (const RefTxnId id : {RefTxnId{1, 1}, RefTxnId{1, 2}, RefTxnId{2, 1}, RefTxnId{2, 2}})
-        chain_reads += f.backend->getCount(f.logKey(id));
+    {
+        const uint64_t reads = f.backend->getCount(f.logKey(id));
+        EXPECT_LE(reads, 1u) << "a hint read an existing log key again: " << f.logKey(id);
+        chain_reads += reads;
+    }
     std::set<String> log_keys;
     for (const DB::Cas::tests::JournalEntry & entry : f.backend->journal())
         if (entry.verb == DB::Cas::tests::JournalVerb::Read)

@@ -1285,6 +1285,7 @@ void PartWriteTxn::abandon()
         /// the binding is known to have been appended. If this object has attempted neither a promote
         /// nor a removal, an absent binding is a genuine anomaly and the strict form is kept. After
         /// either attempt the append may have landed and consumed the binding, so absence is expected.
+        /// An idempotent precommit appended no binding, so its absence is expected too.
         const bool tolerate_absent = precommit_state == PrecommitState::Uncertain
             || commit_state == CommitState::Uncertain
             || precommit_removal_attempted

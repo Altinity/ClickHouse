@@ -532,6 +532,21 @@ TEST_F(CASDecommission, ClaimsDeadMemberAndBumpsEpoch)
     EXPECT_EQ(admin->poolConfig().server_root_id, "victim");
 }
 
+/// The calling disk passes its own counted backend; wrapping it again would count each request of the admin plane twice.
+TEST_F(CASDecommission, OpenForDecommissionDoesNotWrapACountedBackendAgain)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    BackendPtr counted;
+    {
+        auto victim = openVictim(backend);
+        counted = victim->poolBackendPtr();
+    }
+
+    auto admin = Pool::openForDecommission(counted, PoolConfig{.pool_prefix = "p", .server_root_id = "admin"}, "victim");
+    ASSERT_TRUE(admin != nullptr);
+    EXPECT_EQ(admin->poolBackendPtr().get(), counted.get());
+}
+
 TEST_F(CASDecommission, AlwaysRenewsAdminClaimEvenWhenHostDiskIsObserveOnly)
 {
     auto backend = std::make_shared<InMemoryBackend>();

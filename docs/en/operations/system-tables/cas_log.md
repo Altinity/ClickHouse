@@ -34,8 +34,8 @@ guarantee: rows kept by a log that never starts, and rows lost to a full queue o
 
 - `hostname` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — Host name of the server that made the row.
 - `event_date` ([Date](/sql-reference/data-types/date)) — Event date.
-- `event_time` ([DateTime](/sql-reference/data-types/datetime)) — Event time.
-- `event_time_microseconds` ([DateTime64(6)](/sql-reference/data-types/datetime64)) — Event time with microseconds precision.
+- `event_time` ([DateTime](/sql-reference/data-types/datetime)) — Time the row was delivered; see `thread_id`.
+- `event_time_microseconds` ([DateTime64(6)](/sql-reference/data-types/datetime64)) — Delivery time with microseconds precision.
 - `query_id` ([String](/sql-reference/data-types/string)) — Query of the thread that emitted the row, for correlation with [`system.query_log`](/operations/system-tables/query_log); empty on a background thread such as GC or the lease renewer. A row of work done on another thread, and a row another thread delivered, can carry a different or no query id; use `build_id` and `gc_round_attempt_id`.
 - `thread_id` ([UInt64](/sql-reference/data-types/int-uint)) — OS thread that delivered the row. When several threads emit at once, one of them delivers the rows of the others.
 - `thread_name` ([String](/sql-reference/data-types/string)) — Name of the thread that delivered the row; see `thread_id`.

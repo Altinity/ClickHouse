@@ -1456,6 +1456,9 @@ HeartbeatFloor computeHeartbeatFloor(CasOperation & op, const Layout & l, uint64
 
         if (std::holds_alternative<Committed>(fenced_out))
         {
+            /// First, so a failed allocation below cannot lose the report of a fence that landed.
+            if (on_fenced)
+                on_fenced(srid);
             ++floor.fenced_now;
             floor.fenced_srids.push_back(srid);
             obs.erase(srid);
@@ -1464,8 +1467,6 @@ HeartbeatFloor computeHeartbeatFloor(CasOperation & op, const Layout & l, uint64
                 "wall-clock ms {}: its write incarnation held unchanged for >= {} ms on the GC "
                 "leader's own monotonic clock (token-stability observation)",
                 srid, now_ms, threshold_ms);
-            if (on_fenced)
-                on_fenced(srid);
             return true;
         }
         /// Declined: the decision above already classified and counted this slot, and asked for no

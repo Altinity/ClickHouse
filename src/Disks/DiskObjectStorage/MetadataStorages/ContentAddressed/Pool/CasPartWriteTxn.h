@@ -396,6 +396,7 @@ private:
     PrecommitState precommit_state = PrecommitState::NotAttempted;
     CommitState commit_state = CommitState::NotAttempted;
     /// Set before `abandon` appends the precommit removal; a retry may find the binding already consumed.
+    /// Restored when the removal fails as a strict absence or the admission refuses it.
     bool precommit_removal_attempted = false;
     /// `precommitAdd` found the manifest already committed at the ref and appended no binding, so there is none to remove.
     bool precommit_binding_not_appended = false;

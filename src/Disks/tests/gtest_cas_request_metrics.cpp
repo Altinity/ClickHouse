@@ -500,6 +500,95 @@ TEST(CASRequestMetrics, ConditionalBatchDeleteIsOneRequest)
     EXPECT_EQ(before.delta(CasObject::Blob, CasRequest::Delete, CasRequestOutcome::Ok), 0);
 }
 
+namespace
+{
+
+/// A conditional batch backend whose answer is scripted: it throws what `failure` holds, or answers normally.
+class ScriptedBatchBackend final : public InMemoryBackend
+{
+public:
+    std::exception_ptr failure;
+
+    std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
+        const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
+    {
+        if (failure)
+            std::rethrow_exception(failure);
+        return InMemoryBackend::removeManyIfTokensMatch(removals, access);
+    }
+};
+
+struct ScriptedBatchFixture
+{
+    std::shared_ptr<ScriptedBatchBackend> inner = std::make_shared<ScriptedBatchBackend>();
+    std::shared_ptr<InstrumentedBackend> backend = std::make_shared<InstrumentedBackend>(inner, kLayout.poolPrefix());
+    CasRequests requests = openRequestsForTest(backend);
+    CasOperation op = requests.admit();
+    String first_key = kLayout.blobKey(kRef);
+    String second_key = kLayout.blobKey(BlobRef{BlobHashAlgo::CityHash128, BlobDigest::fromU128(UInt128(8))});
+    Etag first_token;
+    Etag second_token;
+
+    ScriptedBatchFixture()
+    {
+        inner->pinConditionalBatchDeleteSupport(true);
+        first_token = std::get<Committed>(op.create(first_key, "payload", Retry::once())).etag;
+        second_token = std::get<Committed>(op.create(second_key, "payload", Retry::once())).etag;
+    }
+};
+
+}
+
+TEST(CASRequestMetrics, ConditionalBatchDeleteCountsOneOkWhateverEachKeyAnswered)
+{
+    ScriptedBatchFixture f;
+    /// The first key changes after its token was read, so the batch answers it as a mismatch.
+    ASSERT_TRUE(std::holds_alternative<Committed>(f.op.replace(f.first_key, "changed", f.first_token, Retry::once())));
+
+    const Snapshot before;
+    f.op.removeManyByConditional({{f.first_key, f.first_token}, {f.second_key, f.second_token}}, Retry::once());
+    EXPECT_EQ(before.delta(CasObject::Blob, CasRequest::DeleteBatch, CasRequestOutcome::Ok), 1);
+    EXPECT_EQ(before.delta(CasObject::Blob, CasRequest::DeleteBatch, CasRequestOutcome::Error), 0);
+    EXPECT_EQ(before.requestDelta(CasObject::Blob, CasRequest::DeleteBatch), 1);
+}
+
+TEST(CASRequestMetrics, ConditionalBatchDeleteThatThrowsCountsOneError)
+{
+    ScriptedBatchFixture f;
+    f.inner->failure = std::make_exception_ptr(Poco::TimeoutException("injected batch delete timeout"));
+
+    const Snapshot before;
+    bool threw = false;
+    try
+    {
+        f.op.removeManyByConditional({{f.first_key, f.first_token}, {f.second_key, f.second_token}}, Retry::once());
+    }
+    catch (...)
+    {
+        threw = true;
+    }
+    EXPECT_TRUE(threw);
+    EXPECT_EQ(before.delta(CasObject::Blob, CasRequest::DeleteBatch, CasRequestOutcome::Error), 1);
+    EXPECT_EQ(before.delta(CasObject::Blob, CasRequest::DeleteBatch, CasRequestOutcome::Ok), 0);
+    EXPECT_EQ(before.requestDelta(CasObject::Blob, CasRequest::DeleteBatch), 1);
+}
+
+TEST(CASRequestMetrics, ConditionalBatchDeleteMarkerCountsOneOk)
+{
+    ScriptedBatchFixture f;
+    f.inner->failure = std::make_exception_ptr(
+        Backend::BatchDeleteMarker(DB::Exception(DB::ErrorCodes::CAS_DELETE_MARKER, "injected delete marker"), {}));
+
+    const Snapshot before;
+    DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::CAS_DELETE_MARKER, [&]
+    {
+        f.op.removeManyByConditional({{f.first_key, f.first_token}, {f.second_key, f.second_token}}, Retry::once());
+    });
+    EXPECT_EQ(before.delta(CasObject::Blob, CasRequest::DeleteBatch, CasRequestOutcome::Ok), 1);
+    EXPECT_EQ(before.delta(CasObject::Blob, CasRequest::DeleteBatch, CasRequestOutcome::Error), 0);
+    EXPECT_EQ(before.requestDelta(CasObject::Blob, CasRequest::DeleteBatch), 1);
+}
+
 TEST(CASRequestMetrics, ListPage)
 {
     Instrumented f;

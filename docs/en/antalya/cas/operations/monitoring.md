@@ -25,8 +25,8 @@ Content-addressed (`CAS`) storage exposes three system tables and a family of `C
 | [`system.cas_log`](/operations/system-tables/cas_log) | One row per writer/GC decision (blob puts, dedup adoptions, retire decisions, dangling-access findings) | Fine-grained forensics for one part, one blob hash, or one round |
 
 `system.cas_pool_members`, `system.cas_disks` and `system.cas_gc` have no persisted backing log. Only
-`system.cas_pool_members` sends requests to the store, and an unreachable pool fails the query unless a `disk_name`
-filter leaves it out. `system.cas_gc_log` and `system.cas_log` are ordinary `system.*_log` tables and follow the
+`system.cas_pool_members` sends requests to the store, and an unreachable pool fails the query unless a filter on `disk_name`
+alone leaves it out. `system.cas_gc_log` and `system.cas_log` are ordinary `system.*_log` tables and follow the
 usual flush/retention settings.
 
 Both log tables keep the rows emitted before the logs exist, and write them once the log starts. At most 256 rows

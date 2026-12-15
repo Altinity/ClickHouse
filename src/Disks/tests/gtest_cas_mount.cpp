@@ -2100,8 +2100,11 @@ TEST(CASHeartbeatFloor, FenceIsReportedWhenALaterSlotFailsTheWalk)
     mustCommit(ops.op.replace(l.mountKey("s2"), "not a mount body", got->etag, Retry::standard()), "s2 damaged");
 
     std::vector<String> reported;
-    EXPECT_ANY_THROW(computeHeartbeatFloor(ops.op, l, kNowMs, frozenClock(kStableThresholdMs),
-        kObserverLeaseMs, kCadenceMs, obs, warned, {}, [&](const String & srid) { reported.push_back(srid); }));
+    DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&]
+    {
+        computeHeartbeatFloor(ops.op, l, kNowMs, frozenClock(kStableThresholdMs),
+            kObserverLeaseMs, kCadenceMs, obs, warned, {}, [&](const String & srid) { reported.push_back(srid); });
+    });
     EXPECT_EQ(reported, std::vector<String>{"s1"});
     EXPECT_TRUE(decodeMountLease(ops.op.read(l.mountKey("s1"), Retry::standard())->bytes).gc_fenced);
 }

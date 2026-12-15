@@ -475,7 +475,7 @@ TEST(CASWriterDuties, AbandonRetryAfterStrictAbsenceReportsItAgain)
 /// `abandon` has nothing to remove and must not report the missing binding as corruption.
 static void expectAbandonAfterIdempotentPrecommitIsANoOp(const bool with_sink)
 {
-    auto backend = std::make_shared<DB::Cas::InMemoryBackend>();
+    auto backend = std::make_shared<DB::Cas::tests::CountingBackend>();
     auto store = openFrozenSingleAttemptPool(backend);
     const RootNamespace ns{"srv1/abandon_after_idempotent_precommit"};
 
@@ -488,7 +488,11 @@ static void expectAbandonAfterIdempotentPrecommitIsANoOp(const bool with_sink)
         store->setEventSink([](const CasEvent &) {});
     auto second = store->beginPartWrite(PartWriteInfo{.intended_ref = ns.string() + "/r", .intended_namespace = ns});
     second->precommitAdd(ns, "r", id);
+    const uint64_t writes_before = backend->writeTotal();
+    const uint64_t deletes_before = backend->deleteTotal();
     EXPECT_NO_THROW(second->abandon());
+    EXPECT_EQ(backend->writeTotal(), writes_before) << "abandoning an idempotent precommit writes nothing";
+    EXPECT_EQ(backend->deleteTotal(), deletes_before) << "abandoning an idempotent precommit deletes nothing";
     store->setEventSink(nullptr);
 
     EXPECT_EQ(second->precommitState(), PartWriteTxn::PrecommitState::Settled);

@@ -109,12 +109,13 @@ TEST(CASThrottlingGate, EveryUserVisibleStatementSucceedsUnderFirstPerKeyThrottl
         << "no throttled key needed more than one post-refusal request -- every refusal landed on a "
            "trivially-retried read/list/head";
 
-    /// A refused ref-log create is ambiguous, so the engine reads the key before it writes again. The ordinary
-    /// append sends one create and no read, so a read followed by a write on a log key is that settle read.
+    /// A refused ref-log create is ambiguous, so the engine reads the key before it writes again. The refused request
+    /// never reaches the inner backend, so for a log key whose refused request was a mutation, the inner requests
+    /// start with that settle read when the engine settles first.
     size_t log_keys_settled_by_read = 0;
     for (const String & key : throttled->decidedKeys())
     {
-        if (!key.contains("/_log/"))
+        if (!key.contains("/_log/") || !throttled->refusedMutation(key))
             continue;
         const String requests = DB::Cas::tests::renderOwnRequests(*inner, key);
         if (requests.starts_with('R') && requests.find('W', 1) != String::npos)

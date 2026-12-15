@@ -688,7 +688,12 @@ TEST(CASOrphanSweepRequests, GenerationThreeTailWalksHintAFewKeysPastTheEnd)
     /// request on any other key (a window beyond 128 keys, or another epoch) fails here.
     uint64_t chain_reads = 0;
     for (uint64_t seq = 1; seq <= kTail; ++seq)
-        chain_reads += backend->getCount(layout.refLogKey(life, RefTxnId{2, seq}));
+    {
+        const uint64_t reads = backend->getCount(layout.refLogKey(life, RefTxnId{2, seq}));
+        /// One read per key per walk: the recovery and the walk above the cursor.
+        EXPECT_LE(reads, 2u) << "log key " << seq << " read " << reads << " times";
+        chain_reads += reads;
+    }
     EXPECT_EQ(totalLogReads(*backend, "/_log/"), chain_reads + past_end);
 }
 
@@ -742,6 +747,11 @@ TEST(CASOrphanSweepRequests, GcRoundsOverAQuietGenerationThreeNamespaceWasteFewR
     /// request on any other key (a window beyond 128 keys, or another epoch) fails here.
     uint64_t chain_reads = 0;
     for (uint64_t seq = 1; seq <= kTail; ++seq)
-        chain_reads += backend->getCount(layout.refLogKey(life, RefTxnId{2, seq}));
+    {
+        const uint64_t reads = backend->getCount(layout.refLogKey(life, RefTxnId{2, seq}));
+        /// Per round: one read by the fold and one per sweep walk.
+        EXPECT_LE(reads, kRounds * 3) << "log key " << seq << " read " << reads << " times";
+        chain_reads += reads;
+    }
     EXPECT_EQ(totalLogReads(*backend, "/_log/"), chain_reads + past_end);
 }
