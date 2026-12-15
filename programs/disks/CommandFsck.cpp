@@ -36,7 +36,9 @@ public:
                       "(checks_failed), or a `pending` GC row whose deletion intent is absent while its body is "
                       "present (blobs_pending_without_intent). The summary line carries `status` and `first_failure_reason`. "
                       "Also exits 1 with TIMEOUT_EXCEEDED when `--partial` cut the scan short at its deadline, "
-                      "unless a finding already failed it.";
+                      "unless a finding already failed it, and exits 1 when a namespace could not be checked (namespaces_unchecked). "
+                      "Blobs with stale references (blobs_with_stale_references) are only checked with `--detail`, and are reported as a note, "
+                      "not as an exit code.";
         options_description.add_options()("detail", "list per-object rows (class, key, size, reachable_from)")(
             "timeout", po::value<UInt64>(), "abort the scan after N seconds with a clear error instead of hanging (default 600; 0 = unbounded)")(
             "namespace", po::value<String>(), "scope the scan to namespaces with this prefix (skips the pool-wide "
@@ -188,12 +190,12 @@ public:
         {
             for (const auto & o : report.objects)
             {
-                const char * c = "unreachable"; // NOLINT(clang-analyzer-deadcode.DeadStores) - defensive fallback if the enum grows
+                const char * c = "unknown"; // NOLINT(clang-analyzer-deadcode.DeadStores) - defensive fallback if the enum grows
                 switch (o.cls)
                 {
                     case Cas::FsckClass::Reachable:   c = "reachable"; break;
-                    case Cas::FsckClass::Dangling:    c = "dangling"; break;
-                    case Cas::FsckClass::Unreachable: c = "unreachable"; break;
+                    case Cas::FsckClass::Dangling:    c = "missing"; break;
+                    case Cas::FsckClass::Unreachable: c = "manifest-unreferenced"; break;
                     case Cas::FsckClass::PendingGc:   c = "pending-gc"; break;
                     case Cas::FsckClass::AwaitingGc:  c = "awaiting-gc"; break;
                     case Cas::FsckClass::Unaccounted: c = "unaccounted"; break;
@@ -201,7 +203,7 @@ public:
                     case Cas::FsckClass::CorruptedRun: c = "corrupted-run"; break;
                     case Cas::FsckClass::ChainBroken: c = "chain-broken"; break;
                     case Cas::FsckClass::Unchecked:   c = "unchecked"; break;
-                    case Cas::FsckClass::LifelessKey: c = "lifeless-key"; break;
+                    case Cas::FsckClass::LifelessKey: c = "key-unparsable"; break;
                     case Cas::FsckClass::JanitorPending: c = "janitor-pending"; break;
                     case Cas::FsckClass::IntentCurrent: c = "intent-current"; break;
                     case Cas::FsckClass::IntentReplaced: c = "intent-replaced"; break;
@@ -223,7 +225,7 @@ public:
 
         if (report.dangling() > 0)
             throw Exception(
-                ErrorCodes::BAD_ARGUMENTS, "cas-fsck: {} reachable object(s) MISSING (INV-NO-LOSS violation)", report.dangling());
+                ErrorCodes::BAD_ARGUMENTS, "cas-fsck: {} reachable object(s) MISSING", report.dangling());
         /// A hole in a ref stream is loss of a different kind: the records above it are unreachable, so
         /// the table's own history is truncated wherever recovery next reads it. Fatal in the summary AND
         /// in the exit code (spec §7) — a verdict only a `--detail` reader would notice is a verdict no
@@ -232,7 +234,7 @@ public:
             throw Exception(
                 ErrorCodes::BAD_ARGUMENTS,
                 "cas-fsck: {} namespace(s) have a HOLE in their ref-log stream — an id is absent below a "
-                "durable id of the same epoch, which contiguity (INV-1) makes impossible without a lost "
+                "durable id of the same epoch, which makes a hole impossible without a lost "
                 "record; every transaction above the hole is unreachable (positions are listed as "
                 "`chain-broken` rows under --detail)", report.chain_broken);
         /// A GC round fails on the same run, so GC cannot advance past it.
@@ -244,15 +246,15 @@ public:
                 report.corrupted_runs);
         /// A key the `Layout` parsers refuse (no current writer can produce it), or a catalog
         /// incarnation that is ambiguous or unreadable, is corruption nothing clears on its own: the
-        /// namespace enumeration now reports it instead of aborting, which is what makes an exit code
+        /// namespace enumeration reports it instead of aborting, which is what makes an exit code
         /// the only signal automation can act on. A COMPLETE, canonical namespace-life key whose life is
-        /// simply absent from the catalog is NOT counted here — see the `janitor-pending` note above.
+        /// simply absent from the catalog is not counted here — see the `janitor-pending` note above.
         if (report.lifeless_keys > 0)
             throw Exception(
                 ErrorCodes::BAD_ARGUMENTS,
                 "cas-fsck: {} key(s) under this pool name are malformed or unresolvable — no current "
                 "writer could have produced them, or their catalog incarnation is ambiguous/unreadable "
-                "(the keys are listed as `lifeless-key` rows under --detail)", report.lifeless_keys);
+                "(the keys are listed as `key-unparsable` rows under --detail)", report.lifeless_keys);
         /// A key under `blob-intents/` that is no intent key, or an intent with other bytes than the record, is
         /// not something this build writes: GC's confirmation and the reuse read both compare those bytes.
         if (report.intent_malformed > 0)
@@ -285,9 +287,9 @@ public:
                 ErrorCodes::BAD_ARGUMENTS,
                 "cas-fsck: {} namespace(s) could not be checked and the scan is NOT a clean result (the reasons are listed "
                 "as `unchecked` rows under --detail)", report.unchecked);
-        /// `unreachable` stays a soft finding: it counts every present blob no ref names, and that includes
-        /// the GC pipeline's `pending_gc`/`awaiting_gc` and an in-flight build's not-yet-adopted blobs
-        /// (`unaccounted`), so a healthy pool under load is never clean by that measure.
+        /// `blobs_unreferenced` is no finding: it counts every present blob no ref names, and that includes
+        /// the GC pipeline's classes and an in-flight build's not-yet-adopted blobs, so a healthy pool under load
+        /// is never clean by that measure.
     }
 };
 

@@ -343,14 +343,14 @@ namespace
 
 const std::vector<String> kFsckSqlColumns{
     "disk_name String",
-    "status Enum8('Ok' = 1, 'Failed' = 5)",
+    "status Enum8('Ok' = 1, 'Skipped' = 2, 'Conflict' = 3, 'Deferred' = 4, 'Failed' = 5)",
     "first_failure_reason LowCardinality(String)",
     "is_partial UInt8",
     "blobs_missing Nullable(UInt64)",
     "manifests_missing_or_mismatched Nullable(UInt64)",
     "namespaces_chain_broken Nullable(UInt64)",
     "gc_runs_corrupted Nullable(UInt64)",
-    "keys_unparsable UInt64",
+    "keys_unparsable Nullable(UInt64)",
     "intents_malformed Nullable(UInt64)",
     "checks_failed UInt64",
     "blobs_pending_without_intent Nullable(UInt64)",
@@ -394,7 +394,7 @@ const std::vector<String> kFsckSummaryKeys{
 String statusOf(const std::map<String, Field> & row)
 {
     const Int64 number = row.at("status").safeGet<Int64>();
-    for (const ReportEnumLabel & label : reportEnumLabels<FsckStatus>())
+    for (const ReportEnumLabel & label : reportEnumLabels<CasEventStatus>())
         if (label.number == number)
             return String(label.label);
     return "?";
@@ -415,7 +415,7 @@ FsckReport coveredReport()
 {
     FsckReport report;
     report.coverage = FsckCoverage{.namespaces_listed = true, .refs_walked = true, .reachable_checked = true, .blobs_listed = true,
-        .gc_snapshot_read = true, .unreferenced_classified = true, .intents_listed = true, .manifests_listed = true,
+        .gc_snapshot_read = true, .gc_snapshot_rows_read = true, .unreferenced_classified = true, .intents_listed = true, .manifests_listed = true,
         .legacy_markers_fixed = true};
     report.stale_edge_measured = true;
     report.intents_verified = true;

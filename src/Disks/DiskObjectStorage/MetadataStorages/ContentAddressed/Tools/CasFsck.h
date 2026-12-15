@@ -152,6 +152,7 @@ struct FsckCoverage
     bool reachable_checked = false;         /// the presence check of the referenced blobs started
     bool blobs_listed = false;              /// `blobs/` was listed in full: a scan of the whole pool only
     bool gc_snapshot_read = false;          /// the read of the GC snapshot runs started
+    bool gc_snapshot_rows_read = false;     /// the snapshot rows were read, or no snapshot exists: the classes below it can be told
     bool unreferenced_classified = false;   /// the classification of the unreferenced blobs started
     bool intents_listed = false;            /// the intent classification started
     bool manifests_listed = false;          /// the manifest bodies of every namespace in scope were listed
@@ -304,13 +305,6 @@ struct FsckReport
     bool clean() const;
 };
 
-/// The `status` of a report. The numbers are those of the same labels in `CasEventStatus`.
-enum class FsckStatus : int8_t
-{
-    Ok = 1,
-    Failed = 5,
-};
-
 /// The `first_failure_reason` of a report: the first hard finding in the order `cas-fsck` fails on them, then a
 /// partial scan. Several findings can apply at once; this names the first one only.
 enum class FsckReason : int8_t
@@ -409,9 +403,9 @@ inline bool FsckReport::clean() const
 }
 
 /// `Failed` exactly when `report.clean()` is false.
-inline FsckStatus fsckStatus(const FsckReport & report)
+inline CasEventStatus fsckStatus(const FsckReport & report)
 {
-    return report.clean() ? FsckStatus::Ok : FsckStatus::Failed;
+    return report.clean() ? CasEventStatus::Ok : CasEventStatus::Failed;
 }
 
 /// The first hard finding of `kFsckHardFindings` that is nonzero, else `ScanPartial` for an `incomplete` scan, else
@@ -481,10 +475,10 @@ struct LegacyMarkerRemoval
 /// only those `Layout::parseLegacyMarkerKey` accepts, each by a `HEAD` and a delete conditional on the token that `HEAD`
 /// saw, as many at a time as `io_pool` has threads; a marker replaced in between is left and counted. No server of generation 4
 /// reads a marker, so servers may run meanwhile. A refused or unanswered delete, or a `deadline` that expired before a
-/// `HEAD` or a delete, throws with the count deleted so far; a rerun continues. `on_progress` gets the running count
+/// `HEAD` or a delete, throws with the count deleted so far; a rerun continues. `on_progress` gets the running totals
 /// after each batch and before a throw.
 LegacyMarkerRemoval removeLegacyMarkers(Pool & pool, const std::vector<String> & keys, ThreadPool & io_pool,
                                         const ToolDeadline & deadline = {},
-                                        const std::function<void(uint64_t)> & on_progress = {});
+                                        const std::function<void(const LegacyMarkerRemoval &)> & on_progress = {});
 
 }
