@@ -474,6 +474,48 @@ public:
     using ReadBufferFromFileView::ReadBufferFromFileView;
 };
 
+/// A seekable buffer with the position accounting a file view relies on: `file_offset` is the absolute
+/// offset of `working_buffer.end()`.
+class SeekableTestBuffer : public ReadBufferFromFileBase
+{
+public:
+    explicit SeekableTestBuffer(String data_) : ReadBufferFromFileBase(4, nullptr, 0), data(std::move(data_)) {}
+
+    String getFileName() const override { return "seekable"; }
+    size_t getFileOffsetOfBufferEnd() const override { return file_offset; }
+    off_t getPosition() override { return file_offset - available(); }
+
+    off_t seek(off_t off, int /*whence*/) override
+    {
+        resetWorkingBuffer();
+        file_offset = off;
+        return off;
+    }
+
+private:
+    bool nextImpl() override
+    {
+        if (file_offset >= data.size())
+            return false;
+        const size_t n = std::min(data.size() - file_offset, internal_buffer.size());
+        memcpy(internal_buffer.begin(), data.data() + file_offset, n);
+        working_buffer = Buffer(internal_buffer.begin(), internal_buffer.begin() + n);
+        file_offset += n;
+        return true;
+    }
+
+    String data;
+    size_t file_offset = 0;
+};
+
+ReadPipeline::BufferCreator seekableCreator(const String & data)
+{
+    return [data](const StoredObject &, const ReadSettings &, bool, bool) -> std::unique_ptr<ReadBufferFromFileBase>
+    {
+        return std::make_unique<SeekableTestBuffer>(data);
+    };
+}
+
 }
 
 TEST(ReadPipelineFileView, FactoryBuildsTheStage)
@@ -489,7 +531,7 @@ try
     std::vector<Call> calls;
 
     ReadPipeline pipeline;
-    pipeline.setSource(memoryCreator(data), StoredObjects{testObject(data.size())}, ReadSettings{});
+    pipeline.setSource(seekableCreator(data), StoredObjects{testObject(data.size())}, ReadSettings{});
     pipeline.needFileView("window.bin", 2, 7,
         [&calls](std::unique_ptr<ReadBufferFromFileBase> impl, const String & name, size_t left, size_t right)
             -> std::unique_ptr<ReadBufferFromFileView>
@@ -516,7 +558,7 @@ try
     EXPECT_EQ(described, "Source(Custom) -> FileView");
 
     ReadPipeline plain;
-    plain.setSource(memoryCreator(data), StoredObjects{testObject(data.size())}, ReadSettings{});
+    plain.setSource(seekableCreator(data), StoredObjects{testObject(data.size())}, ReadSettings{});
     plain.needFileView("window.bin", 2, 7);
     EXPECT_EQ(plain.describe(), described);
     auto plain_buf = plain.build();
