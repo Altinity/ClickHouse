@@ -236,3 +236,5 @@ TEST(SkipIndicesArchiveRethrowPacked, RemovedArchive404IsNotCounted)
     EXPECT_FALSE(fx.disk->existsFile(data_path));
     EXPECT_EQ(fx.disk->failedReadsOutsideScope(), 0u);
 }
+
+#endif
