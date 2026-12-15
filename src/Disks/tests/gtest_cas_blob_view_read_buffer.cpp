@@ -383,7 +383,7 @@ void expectReportedOrIgnored(const char * label, const E & thrown, bool expect_r
         EXPECT_EQ(typeid(e), typeid(E));
         EXPECT_STREQ(e.what(), thrown.what());
         if constexpr (std::is_base_of_v<Exception, E>)
-            EXPECT_EQ(dynamic_cast<const Exception &>(e).code(), thrown.code());
+            EXPECT_EQ(dynamic_cast<const Exception &>(e).code(), static_cast<const Exception &>(thrown).code());
     }
     EXPECT_TRUE(caught);
     EXPECT_EQ(f.collected->size(), expect_report ? 1u : 0u);
