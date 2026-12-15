@@ -17,6 +17,7 @@
 #include <fmt/ranges.h>
 #include <algorithm>
 #include <chrono>
+#include <optional>
 #include <set>
 #include <tuple>
 
@@ -626,8 +627,23 @@ DecommissionReport decommissionPoolMember(BackendPtr backend, PoolConfig config,
         e.writer_epoch = admin_epoch;
     });
 
-    /// From here on every exit decides the tombstone's fate (`confirmClaimOrRollBack`).
-    const Tombstone tombstone = writeTombstone(control, *admin, layout, victim_srid, victim_uuid, admin_epoch, report.warnings);
+    /// From here on every exit decides the tombstone's fate (`confirmClaimOrRollBack`). A failed write has no
+    /// tombstone to decide about, but the start row still needs its end row.
+    std::optional<Tombstone> written;
+    try
+    {
+        written = writeTombstone(control, *admin, layout, victim_srid, victim_uuid, admin_epoch, report.warnings);
+    }
+    catch (...)
+    {
+        sink.emitContained([&](CasEvent & e)
+        {
+            fillRemovalEnd(e, victim_srid, admin_epoch, report, getCurrentExceptionCode(),
+                           getCurrentExceptionMessage(/*with_stacktrace=*/false));
+        });
+        throw;
+    }
+    const Tombstone & tombstone = *written;
 
     bool drain_started = false;
     try

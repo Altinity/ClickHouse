@@ -1473,6 +1473,26 @@ TEST_F(CASDecommission, StopsWhenTheOwnerUuidChanged)
     EXPECT_TRUE(exists("p/roots/victim/loose_file")) << "nothing was drained";
 }
 
+/// The tombstone write refuses: the start row still gets its end row, `Failed` with the refusal's code.
+TEST_F(CASDecommission, RefusedTombstoneWriteStillEmitsTheEndRow)
+{
+    auto backend = startVictim(std::make_shared<SwapOwnerBeforeTombstoneBackend>());
+    backend->arm();
+    auto events = std::make_shared<SharedEventLog>();
+
+    expectThrowsCode(ErrorCodes::ABORTED, [&]
+    {
+        (void)decommissionPoolMember(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "admin"}, "victim",
+            [events](CasEvent e) { events->push(std::move(e)); });
+    });
+
+    ASSERT_EQ(events->typed(CasLogEventType::PoolMemberRemoveStart).size(), 1u);
+    const std::vector<CasEvent> ends = events->typed(CasLogEventType::PoolMemberRemove);
+    ASSERT_EQ(ends.size(), 1u);
+    EXPECT_EQ(ends[0].status, CasEventStatus::Failed);
+    EXPECT_EQ(ends[0].error_code, ErrorCodes::ABORTED);
+}
+
 /// An absent counter is refused, whether or not an owner is left, and never re-created; nothing is written.
 TEST_F(CASDecommission, AbsentCounterIsRefused)
 {
