@@ -750,10 +750,14 @@ std::shared_ptr<const PackedFilesReader> DataPartStorageOnDiskPacked::getSkipInd
             }
             seedSkipIndicesPackedReader(index ? *index : PackedFilesIO::Index{});
         }
-        catch (const Exception &)
+        catch (Exception & e)
         {
             if (existsFileInTransactionOrDisk(data_path))
+            {
+                /// A 404 under the scope is not recorded; rethrown as a failure, it must be (see `Expect404ResponseScope`).
+                e.recordToSystemErrors();
                 throw;
+            }
         }
     }
     else

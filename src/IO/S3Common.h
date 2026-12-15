@@ -7,6 +7,8 @@
 #include <Core/Field.h>
 #include <Poco/Util/AbstractConfiguration.h>
 
+#include <type_traits>
+
 #include "config.h"
 
 #if USE_AWS_S3
@@ -94,6 +96,37 @@ private:
 namespace S3
 {
 
+/// Returns `make()` without recording it in `system.errors`. An `Exception` thrown by `make` itself is recorded,
+/// because it is a failure of its own, not the expected answer. `make` must not suspend: the scope is per thread.
+template <typename Make>
+std::invoke_result_t<Make> constructNotCounted(Make && make)
+{
+    try
+    {
+        Exception::SuppressErrorCodesScope scope;
+        return std::forward<Make>(make)();
+    }
+    catch (Exception & e)
+    {
+        e.recordToSystemErrors();
+        throw;
+    }
+}
+
+/// `constructNotCounted(make)` when `expected`, otherwise `make()`.
+template <typename Make>
+S3Exception constructRecordedUnless(bool expected, Make && make)
+{
+    if (expected)
+        return constructNotCounted(std::forward<Make>(make));
+    return std::forward<Make>(make)();
+}
+
+}
+
+namespace S3
+{
+
 /// One policy for "is this error a conditional-request 412 (`PreconditionFailed`)?", shared by the
 /// retry strategy and the CA conditional delete/copy paths. The HTTP status is authoritative — a
 /// non-AWS body (e.g. RustFS) leaves the SDK-parsed `ExceptionName` empty — with the canonical `<Code>`
@@ -105,6 +138,28 @@ inline bool isPreconditionFailedError(const Aws::Client::AWSError<ErrorType> & e
     return error.GetResponseCode() == Aws::Http::HttpResponseCode::PRECONDITION_FAILED
         || error.GetExceptionName() == "PreconditionFailed"
         || error.GetMessage().find("PreconditionFailed") != std::string::npos;
+}
+
+/// True when `error` is the store saying a write condition did not hold: a 412 named `PreconditionFailed`
+/// (by `<Code>` or in the message), or a 404 `NoSuchKey` to an `If-Match` write.
+/// Stricter than `isPreconditionFailedError`: a match here keeps the error out of `system.errors`, so the status
+/// must agree with the name; text alone in a 403 or 503 must not hide it.
+inline bool isWriteConditionFailedAnswer(const Aws::S3::S3Error & error, bool is_if_match_write)
+{
+    const auto status = error.GetResponseCode();
+    if (status == Aws::Http::HttpResponseCode::PRECONDITION_FAILED)
+        return error.GetExceptionName() == "PreconditionFailed" || error.GetMessage().find("PreconditionFailed") != std::string::npos;
+    if (status == Aws::Http::HttpResponseCode::NOT_FOUND)
+        return is_if_match_write && error.GetErrorType() == Aws::S3::S3Errors::NO_SUCH_KEY;
+    return false;
+}
+
+/// True when `error` is an HTTP 404 saying the object is missing: `NoSuchKey`, or a 404 without an error document.
+/// The SDK maps the error type from the `<Code>` name alone, so a 5xx or 400 with such a name is not a missing object.
+inline bool isMissingObjectAnswer(const Aws::S3::S3Error & error)
+{
+    return error.GetResponseCode() == Aws::Http::HttpResponseCode::NOT_FOUND
+        && (error.GetErrorType() == Aws::S3::S3Errors::NO_SUCH_KEY || error.GetErrorType() == Aws::S3::S3Errors::RESOURCE_NOT_FOUND);
 }
 
 /// Error-name classifiers factored out of the CAS conditional-write outcome mapping

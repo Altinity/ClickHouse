@@ -279,7 +279,7 @@ detail::ConditionalWriteOutcome detail::finalizeConditionalWrite(WriteBuffer & b
     {
         buf.finalize();
     }
-    catch (const S3Exception & e)
+    catch (S3Exception & e)
     {
         /// A stopped query's stored cause can be a `412` and says nothing about the write; any other `412` is the store's.
         if (isQueryStoredCause(std::current_exception()))
@@ -288,6 +288,8 @@ detail::ConditionalWriteOutcome detail::finalizeConditionalWrite(WriteBuffer & b
             || e.getExceptionName() == "NoSuchKey"
             || e.getS3ErrorCode() == Aws::S3::S3Errors::NO_SUCH_KEY)
             return ConditionalWriteOutcome::PreconditionLost;
+        /// The buffer may have built it uncounted, expecting it to map above.
+        e.recordToSystemErrors();
         throw;
     }
     return ConditionalWriteOutcome::Applied;
@@ -341,8 +343,9 @@ std::expected<String, Backend::RawConflict> ObjectStorageBackend::nativeConditio
 
     /// An `If-Match` write of a key that was deleted meanwhile answers 404, which
     /// `finalizeConditionalWrite` maps to a lost precondition: an ordinary answer, as for the GET in
-    /// `readUnder`. Without the scope the HTTP client logs it at Error, and a stateless test whose
-    /// stderr is checked fails on the log line alone. The request runs on this thread:
+    /// `readUnder`. Without the scope the HTTP client logs it at Error and counts it in
+    /// `S3WriteRequestsErrors`, and a stateless test whose stderr is checked fails on the log line alone.
+    /// The request runs on this thread:
     /// `conditionalWriteSettings` turns the parallel part upload off. An `If-None-Match` write names
     /// no existing object, so a 404 there stays loud.
     std::optional<Expect404ResponseScope> absent_key_is_a_lost_precondition;
@@ -847,6 +850,7 @@ WriteSettings ObjectStorageBackend::conditionalWriteSettings(size_t attempt_no) 
 {
     WriteSettings ws;
     ws.object_storage_request_mode = ObjectStorageRequestMode::NativeConditional;
+    ws.object_storage_write_condition_failure_is_expected = true;
     if (native_token_type == Dialect::Generation)
         ws.s3_force_single_part_upload = true;
     ws.s3_check_objects_after_upload_override = false;

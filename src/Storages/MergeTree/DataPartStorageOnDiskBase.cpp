@@ -1579,10 +1579,14 @@ std::shared_ptr<const PackedFilesReader> DataPartStorageOnDiskBase::getSkipIndic
             skip_indices_packed_unsupported = !index;
             skip_indices_packed_reader = std::make_shared<PackedFilesReader>(index ? std::move(*index) : PackedFilesIO::Index{});
         }
-        catch (const Exception &)
+        catch (Exception & e)
         {
             if (disk->existsFile(packed_path))
+            {
+                /// A 404 under the scope is not recorded; rethrown as a failure, it must be (see `Expect404ResponseScope`).
+                e.recordToSystemErrors();
                 throw;
+            }
             return nullptr;
         }
     }

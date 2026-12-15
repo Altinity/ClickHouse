@@ -30,6 +30,9 @@
 #include <Disks/WriteMode.h>
 #include <IO/ReadBufferFromFileBase.h>
 #include <IO/S3Common.h>
+#include <Disks/tests/cas_killable_query.h>
+#include <Common/CurrentThread.h>
+#include <Common/ErrorCodes.h>
 #include <chrono>
 #include <filesystem>
 #include <map>
@@ -47,6 +50,7 @@ namespace DB::ErrorCodes
 extern const int CAS_DELETE_MARKER;
 extern const int CORRUPTED_DATA;
 extern const int NOT_IMPLEMENTED;
+extern const int S3_ERROR;
 extern const int LOGICAL_ERROR;
 }
 
@@ -1417,6 +1421,75 @@ TEST(CASS3Signal, FinalizeClassifierMapsPreconditionLossExactly)
 
     ThrowOnFinalizeBuffer clean;
     EXPECT_EQ(finalizeConditionalWrite(clean), DB::Cas::detail::ConditionalWriteOutcome::Applied);
+}
+
+/// An answer the buffer built uncounted but the classifier does not map is a real failure: it must reach
+/// `system.errors` on the way out. A mapped one stays uncounted.
+TEST(CASS3Signal, FinalizeClassifierCountsAnUnmappedUncountedAnswer)
+{
+    using DB::Cas::detail::finalizeConditionalWrite;
+    auto s3_errors = [] { return static_cast<UInt64>(DB::ErrorCodes::values[DB::ErrorCodes::S3_ERROR].get().local.count); };
+
+    ThrowOnFinalizeBuffer unmapped(DB::S3::constructNotCounted([] { return DB::S3Exception("503", Aws::S3::S3Errors::UNKNOWN, "SlowDown"); }));
+    const auto before_unmapped = s3_errors();
+    EXPECT_THROW(finalizeConditionalWrite(unmapped), DB::S3Exception);
+    EXPECT_EQ(s3_errors() - before_unmapped, 1u);
+
+    ThrowOnFinalizeBuffer mapped(
+        DB::S3::constructNotCounted([] { return DB::S3Exception("412", Aws::S3::S3Errors::UNKNOWN, "PreconditionFailed"); }));
+    const auto before_mapped = s3_errors();
+    EXPECT_EQ(finalizeConditionalWrite(mapped), DB::Cas::detail::ConditionalWriteOutcome::PreconditionLost);
+    EXPECT_EQ(s3_errors() - before_mapped, 0u);
+}
+
+TEST(CASObjectStorageBackend, ConditionalWriteSettingsDeclareConditionFailures)
+{
+    auto backend = std::make_shared<ObjectStorageBackend>(
+        tests::makeLocalObjectStorageForTest(), ObjectStorageBackend::Mode::Native);
+    EXPECT_TRUE(backend->conditionalWriteSettingsForTest().object_storage_write_condition_failure_is_expected);
+}
+
+namespace
+{
+
+/// Finalize runs the query check, as the S3 client does after a failed answer.
+class CancellationCheckingBuffer final : public DB::WriteBuffer
+{
+public:
+    CancellationCheckingBuffer() : DB::WriteBuffer(nullptr, 0) {}
+
+private:
+    void nextImpl() override {}
+    void finalizeImpl() override { DB::CurrentThread::checkIfNotCancelled(); }
+};
+
+}
+
+/// A stopped query's stored cause says nothing about the write, even when it is a `412`: it is rethrown
+/// before the classifier looks at it and is not recorded a second time.
+TEST(CASS3Signal, StoredCause412IsRethrown)
+{
+    DB::Cas::tests::onKillableQueryThread([](DB::Cas::tests::CasKillableQuery & query)
+    {
+        query.kill(std::make_exception_ptr(
+            DB::S3Exception("the query's stored cause", Aws::S3::S3Errors::UNKNOWN, "PreconditionFailed")));
+
+        auto s3_errors = [] { return static_cast<UInt64>(DB::ErrorCodes::values[DB::ErrorCodes::S3_ERROR].get().local.count); };
+        const auto before = s3_errors();
+        CancellationCheckingBuffer buf;
+        std::exception_ptr thrown;
+        try
+        {
+            DB::Cas::detail::finalizeConditionalWrite(buf);
+        }
+        catch (...)
+        {
+            thrown = std::current_exception();
+        }
+        ASSERT_TRUE(thrown) << "the stored 412 was mapped to an outcome";
+        EXPECT_TRUE(DB::Cas::isQueryStoredCause(thrown));
+        EXPECT_EQ(s3_errors() - before, 0u);
+    });
 }
 
 namespace

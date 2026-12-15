@@ -6,6 +6,7 @@
 
 #if USE_AWS_S3
 
+#include <IO/ExpectPreconditionFailedResponseScope.h>
 #include <IO/S3Common.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/ObjectStorageIteratorAsync.h>
 
@@ -946,7 +947,12 @@ ConditionalRemoveResult S3ObjectStorage::removeObjectIfTokenMatchesImpl(
             blob_storage_log->addEvent(BlobStorageLogElement::EventType::Delete, uri.bucket, object.remote_path,
                                        object.local_path, object.bytes_size, elapsed, code, message);
     };
-    const auto [outcome, elapsed] = S3::measureDeleteRequest(1, [&] { return used_client->DeleteObject(request); }, log_object);
+    /// A 412 is the token mismatch this function returns as an outcome, so it is declared for this one call.
+    const auto [outcome, elapsed] = S3::measureDeleteRequest(1, [&]
+    {
+        ExpectPreconditionFailedResponseScope token_mismatch_is_an_outcome;
+        return used_client->DeleteObject(request);
+    }, log_object);
 
     if (outcome.IsSuccess())
     {

@@ -184,6 +184,9 @@ public:
 
     SinkToStoragePtr write(const ASTPtr & query, const StorageMetadataPtr & /*metadata_snapshot*/, ContextPtr context, bool async_insert) override;
 
+    /// Loads `checksums.txt` of a detached part. Returns false, after logging, if it cannot be read.
+    static bool tryLoadDetachedPartChecksums(IMergeTreeDataPart & part, const String & dir_name, LoggerPtr logger);
+
     bool optimize(
         const ASTPtr & query,
         const StorageMetadataPtr & metadata_snapshot,

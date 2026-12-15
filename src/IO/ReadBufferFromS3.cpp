@@ -10,6 +10,7 @@
 #include <IO/WriteHelpers.h>
 #include <IO/S3/getObjectInfo.h>
 #include <IO/S3/Requests.h>
+#include <IO/Expect404ResponseScope.h>
 
 #include <aws/core/http/HttpResponse.h>
 
@@ -72,6 +73,14 @@ namespace ErrorCodes
 
 namespace
 {
+
+/// Thrown only for a 404 of the buffer's own GET inside `Expect404ResponseScope`, so `processException` can tell it
+/// from another `S3Exception` with the same error type.
+class DeclaredMissingObject : public S3Exception
+{
+public:
+    using S3Exception::S3Exception;
+};
 
 /// Diagnostic predicate for the bounds-corruption class of bug tracked in
 /// `https://github.com/ClickHouse/ClickHouse/issues/104692`. Validates that
@@ -392,7 +401,8 @@ size_t ReadBufferFromS3::readBigAt(char * to, size_t n, size_t range_begin, cons
 
 bool ReadBufferFromS3::processException(size_t read_offset, size_t attempt) const
 {
-    ProfileEvents::increment(ProfileEvents::ReadBufferFromS3RequestsErrors, 1);
+    if (!current_exception_cast<const DeclaredMissingObject *>())
+        ProfileEvents::increment(ProfileEvents::ReadBufferFromS3RequestsErrors, 1);
 
     LOG_DEBUG(
         log,
@@ -763,6 +773,9 @@ Aws::S3::Model::GetObjectResult ReadBufferFromS3::sendRequest(size_t attempt, si
             "S3 object {}/{} was replaced during read (If-Match on etag {} failed); "
             "retry the query, or set s3_validate_etag_on_read=0 to disable this check",
             bucket, key, expected_etag);
+
+    if (Expect404ResponseScope::is404Expected() && S3::isMissingObjectAnswer(error))
+        throw S3::constructNotCounted([&] { return DeclaredMissingObject(error.GetMessage(), error.GetErrorType()); });
 
     throw S3Exception(error.GetMessage(), error.GetErrorType());
 }
