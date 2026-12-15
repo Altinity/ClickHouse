@@ -540,7 +540,7 @@ Automation must check the exit code and the summary line: accept a result only w
 
 Exit code of a non-interactive `--query`: 1 when any `cas-*` command in it threw (`cas-fsck` throws on
 `blobs_missing` and `manifests_missing_or_mismatched`, `namespaces_chain_broken`, `gc_runs_corrupted`, `keys_unparsable`, `intents_malformed`, `checks_failed` and `blobs_pending_without_intent`; `blobs_unreferenced` is a soft count that
-includes the GC pipeline and in-flight builds; a `--partial` scan cut short by its deadline also exits 1 with `TIMEOUT_EXCEEDED` unless a finding already failed it; a scan that left a namespace unchecked exits 1 when nothing earlier failed it; the status is the same as a finding's, so a script tells them apart by the error name on stderr), and so does a `cas-*` command given bad arguments,
+includes the GC pipeline and in-flight builds; a `--partial` scan cut short by its deadline also exits 1 with `TIMEOUT_EXCEEDED` unless a finding already failed it; a scan that left a namespace unchecked exits 1 with `BAD_ARGUMENTS` when nothing earlier failed it, the same error as a finding, so only the message on stderr tells them apart), and so does a `cas-*` command given bad arguments,
 whatever ran after it; the upstream commands keep `clickhouse-disks`'s "always 0" contract, as does an
 unknown command name.
 

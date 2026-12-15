@@ -2220,7 +2220,7 @@
   {
    "type": "table",
    "title": "Pool members that are not live",
-   "description": "Runs on the server the datasource points to. cas_pool_members LISTs and GETs the pool on every query: do not refresh faster than 1 min and do not wrap it in clusterAllReplicas. Empty means every slot is Live. Expired/Terminated/Fenced never-retired slots can hold GC back. Empty when healthy: every member is live. Reads the object store, so it fails during an outage.",
+   "description": "Runs on the server the datasource points to. cas_pool_members LISTs and GETs the pool on every query: do not refresh faster than 1 min and do not wrap it in clusterAllReplicas. Empty means every slot is Live. Expired/Terminated/Fenced never-retired slots can hold GC back. Empty when healthy: every member is live. Reads the object store, so it fails during an outage. One unreachable pool fails the panel for every selected disk: select one disk to read the others.",
    "targets": [
     {
      "refId": "A",
@@ -2407,7 +2407,7 @@
   {
    "type": "timeseries",
    "title": "Throttling and object-store errors per second",
-   "description": "S3 events are server-wide, not CAS-only. S3ReadRequestsErrors/S3WriteRequestsErrors exclude throttling and expected 404. CASRequestRefused covers 403-class denials.",
+   "description": "S3 events are server-wide, not CAS-only. S3ReadRequestsErrors/S3WriteRequestsErrors exclude throttling, and a 404 that a CAS request expects for an absent key; other S3 code counts a 404 as an error. CASRequestRefused covers 403-class denials.",
    "targets": [
     {
      "refId": "A",

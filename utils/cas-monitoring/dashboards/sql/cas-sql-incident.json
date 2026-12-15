@@ -465,7 +465,7 @@
   {
    "type": "timeseries",
    "title": "Throttling, errors and CAS retries per second",
-   "description": "S3 events are server-wide, not CAS-only. S3ReadRequestsErrors/S3WriteRequestsErrors exclude throttling and expected 404. CASRequestRefused covers 403-class denials.",
+   "description": "S3 events are server-wide, not CAS-only. S3ReadRequestsErrors/S3WriteRequestsErrors exclude throttling, and a 404 that a CAS request expects for an absent key; other S3 code counts a 404 as an error. CASRequestRefused covers 403-class denials.",
    "targets": [
     {
      "refId": "A",

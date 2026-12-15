@@ -472,6 +472,9 @@ dashboards need these changes.
 New columns: `query_id`, `thread_id`, `thread_name`, `phase_number`, `gc_generation`, `is_deletion_suppressed`, `namespaces_held`,
 `namespaces_in_frontier`, `namespaces_proven` and `blobs_pending_delete`.
 
+`status` is `Enum8`: compare it only with its values. `status != 'Aborted'` is an exception, and `status = 'Aborted'`
+matches no row. `event_type`, `phase` and `trigger` are `LowCardinality(String)`.
+
 Phases:
 
 | Old | New |
@@ -561,6 +564,9 @@ Asynchronous metrics:
 
 `hostname`, `event_date`, `event_time`, `event_time_microseconds`, `disk_name`, `ref_name`, `thread_id` and `query_id`
 keep their names. The other columns are new.
+
+`status` is `Enum8`: compare it only with its values. `!=` with a 26.8 `outcome` value is an exception, and `=` with
+one matches no row.
 
 ## Removing a pool member {#decommission}
 

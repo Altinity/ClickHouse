@@ -143,7 +143,7 @@ Expected output on a single server:
 
 - `Running` instead of `Idle` is also fine: a round runs now.
 - `TooFewChanges` instead of `Ok` is also fine: the round had little to do.
-- `Follower`, `0` and an empty `last_round_status` right after the start are fine: no round has run yet. The first round runs within about one minute.
+- `Follower`, `0` and `ᴺᵁᴸᴸ` in `last_round_status` right after the start are fine: no round has run yet. The first round runs within about one minute.
 - On a pool of several servers, one server is the leader. The others show `Follower` and `NotLeader`.
 
 ## Step 6. Clean up {#clean-up}

@@ -168,6 +168,8 @@ LIMIT 10;
   could not be listed. A query over all disks fails as a whole when one pool is unreachable.
 - Read `system.cas_gc` for GC leadership and for the time of the last success.
 - A monitor must accept an enum label it does not know: during an upgrade, servers of two versions answer.
+- `status` and `state` in the CAS system tables are `Enum8`: compare them only with their values. `!=` with any
+  other string, `''` included, is an exception that fails the whole query; `=` with one matches no row.
 - Load the ready alert rules from `utils/cas-monitoring/alerts/`. Prometheus does not read them until
   `rule_files` in `prometheus.yml` names one of the two files. `utils/cas-monitoring/README.md` has the steps
   and the command that confirms the rules are loaded.
