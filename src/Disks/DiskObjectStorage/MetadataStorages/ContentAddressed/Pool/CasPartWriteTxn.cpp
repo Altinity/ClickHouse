@@ -424,8 +424,8 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
         if (puts_sent > 0)
             event.attempts = static_cast<UInt64>(puts_sent);
     };
-    /// A `HEAD` answered on its first attempt writes nothing. A retried one leaves a row, and a give-up leaves a
-    /// row before its exception propagates unchanged.
+    /// A `HEAD` answered on its first attempt writes nothing. A retried one leaves a row, and a store give-up
+    /// leaves a row before its exception propagates unchanged.
     auto probeBlob = [&]() -> std::optional<Meta>
     {
         Stopwatch watch;
@@ -453,7 +453,9 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
         }
         catch (const Exception & error)
         {
-            if (error.code() == ErrorCodes::NETWORK_ERROR && op.lastReadAttempts() >= 1)
+            /// A lost fence and a stopped owner also throw `NETWORK_ERROR`; they are local verdicts, not a store failure.
+            if (error.code() == ErrorCodes::NETWORK_ERROR && op.lastReadAttempts() >= 1 && op.admitted()
+                && !backgroundStopRequested() && !queryStopRequested())
             {
                 EventEmitter{*store}.emitContained([&](CasEvent & event)
                 {

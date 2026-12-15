@@ -284,7 +284,7 @@ One sentence for each (`event_type`, `status`, `reason`) the server writes.
 | `BlobIntentDelete` | `Ok` | `BlobReferencedAgain` | GC deleted a deletion intent because the blob is referenced again. |
 | `BlobIntentDelete` | `Ok` |  | GC deleted a deletion intent whose body is gone. |
 | `BlobIntentObserve` | `Ok` |  | A part write found a body marked for deletion and will not reuse it. |
-| `BlobProbe` | `Failed` | `RequestDeadlineExceeded` | The `HEAD` of a blob failed on every attempt until its request window or lease budget ran out; the part write fails with the same error. |
+| `BlobProbe` | `Failed` | `RequestDeadlineExceeded` | The `HEAD` of a blob failed on every attempt until its request window or lease budget ran out (a lost fence or a stopped query writes no row); the part write fails with the same error. |
 | `BlobProbe` | `Ok` | `AttemptRetried` | The `HEAD` of a blob needed more than one attempt; the next row of the same blob in this query shows what it found. |
 | `BlobReuse` | `Ok` | `BlobReferencedByManifest` | A part write reused a blob that a published manifest already references, without a request. |
 | `BlobReuse` | `Ok` |  | A part write found the body present and uploaded nothing. |

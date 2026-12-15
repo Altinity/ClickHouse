@@ -2604,6 +2604,7 @@ public:
     int head_fault_skip = 0;
     int head_fault_count = 0;
     std::exception_ptr head_fault;       /// thrown instead of the timeout when set
+    std::function<void()> on_head_fault; /// runs before each faulted HEAD is thrown
     std::function<void()> on_publish;    /// runs before each publication, for a test that spends time in one
     /// The envelope of every streaming publication the store was asked to make, in order. A test reads
     /// it to prove two physical publications were two DIFFERENT bodies.
@@ -2622,6 +2623,8 @@ public:
             {
                 if (head_fault_count > 0)
                     --head_fault_count;
+                if (on_head_fault)
+                    on_head_fault();
                 if (head_fault)
                     std::rethrow_exception(head_fault);
                 throw Poco::TimeoutException("BlobPutFaultBackend: simulated HEAD timeout");
@@ -4018,26 +4021,47 @@ TEST(CASPartWriteTxn, BlobProbeFailedRowAndTheOriginalExceptionPropagates)
     EXPECT_EQ(throwing_sink.message, recorded.message);
 }
 
-TEST(CASPartWriteTxn, BlobProbeIgnoresFailuresThatAreNotAGiveUp)
+TEST(CASPartWriteTxn, BlobProbeWritesNoRowForLocalStops)
 {
-    const String payload = "probe-local-fault-payload";
-    BlobProbeFixture f(payload);
-    auto events = captureEvents(f.pool);
-    f.backend->head_fault_count = 1;
-    f.backend->head_fault = std::make_exception_ptr(std::runtime_error("a local fault"));
-
-    int streams = 0;
-    try
+    const String payload = "probe-local-stop-payload";
+    enum class Stop : uint8_t { LocalFault, LostFence, StoppedQuery, RefusedBeforeFirstSend };
+    for (const Stop stop : {Stop::LocalFault, Stop::LostFence, Stop::StoppedQuery, Stop::RefusedBeforeFirstSend})
     {
-        (void)f.build->putBlob(idOf(payload), countingSource(payload, streams));
-        ADD_FAILURE() << "the upload must fail";
+        SCOPED_TRACE(static_cast<int>(stop));
+        BlobProbeFixture f(payload, /*clock_step_ms=*/10'000);
+        auto events = captureEvents(f.pool);
+        f.backend->head_fault_count = -1;
+        int streams = 0;
+        const auto upload = [&] { (void)f.build->putBlob(idOf(payload), countingSource(payload, streams)); };
+        int code = 0;
+        switch (stop)
+        {
+            case Stop::LocalFault:
+                f.backend->head_fault = std::make_exception_ptr(std::runtime_error("a local fault"));
+                code = codeOnQueryThread([&](DB::Cas::tests::CasKillableQuery &) { upload(); });
+                EXPECT_EQ(code, -1) << "a non-store exception propagates unchanged";
+                break;
+            case Stop::LostFence:
+                f.backend->on_head_fault = [&] { f.pool->tripMountLost(); };
+                expectThrowsCode(DB::ErrorCodes::NETWORK_ERROR, upload);
+                break;
+            case Stop::StoppedQuery:
+                code = codeOnQueryThread([&](DB::Cas::tests::CasKillableQuery & query)
+                {
+                    f.backend->on_head_fault = [&] { query.kill(); };
+                    upload();
+                });
+                EXPECT_NE(code, 0);
+                break;
+            case Stop::RefusedBeforeFirstSend:
+                f.pool->mountRequests().setAttemptReservationForTest(10'000'000'000ULL);
+                expectThrowsCode(DB::ErrorCodes::NETWORK_ERROR, upload);
+                EXPECT_EQ(f.backend->blob_head_attempts, 0);
+                break;
+        }
+        f.pool->setEventSink(nullptr);
+        EXPECT_TRUE(events->typed(CasLogEventType::BlobProbe).empty());
     }
-    catch (const std::exception & e)
-    {
-        EXPECT_NE(String(e.what()).find("a local fault"), String::npos) << e.what();
-    }
-    f.pool->setEventSink(nullptr);
-    EXPECT_TRUE(events->typed(CasLogEventType::BlobProbe).empty());
 }
 
 TEST(CASPartWriteTxn, ManifestWriteRowCarriesAttempts)
