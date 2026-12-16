@@ -67,6 +67,16 @@ do
     ' "$DOCS/$page"
 done
 
+# The fences of monitoring.md are indented under list items; the extraction must still find them.
+indented_found=0
+for i in "${!PAGES[@]}"
+do
+    if [ "${PAGES[$i]}" = "antalya/cas/operations/monitoring.md" ]
+    then
+        grep -q 'cas_requests_total' "$WORK"/$(printf '%02d' "$i")_*.sql 2>/dev/null && indented_found=1
+    fi
+done
+
 analysed=0
 not_run=0
 declare -A failed
@@ -147,6 +157,7 @@ do
 done
 echo "analysed >= 30: $([ $analysed -ge 30 ] && echo 1 || echo 0)"
 echo "not run >= 10: $([ $not_run -ge 10 ] && echo 1 || echo 0)"
+echo "indented fence extracted: $indented_found"
 
 ${CLICKHOUSE_CLIENT} -q "DROP TABLE events"
 rm -rf "$WORK"

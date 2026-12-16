@@ -13,3 +13,4 @@ operations/system-tables/cas_log.md: failed 0
 operations/system-tables/cas_pool_members.md: failed 0
 analysed >= 30: 1
 not run >= 10: 1
+indented fence extracted: 1
