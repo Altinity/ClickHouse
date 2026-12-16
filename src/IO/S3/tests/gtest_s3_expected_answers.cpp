@@ -2313,7 +2313,7 @@ TEST(S3ExpectedAnswers, Declared404ReadIsSilentWithTheDiskClient)
 TEST(S3ExpectedAnswers, DeclaredServerErrorNamedNoSuchKeyReadCountsWithTheDiskClient)
 {
     ExpectedAnswersScriptServer server({server_error_named_no_such_key});
-    const auto result = readThroughBuffer(server, {.read_retries = 4, .missing_object_expected = true, .under_expect_404_scope = true, .for_disk_s3 = true});
+    const auto result = readThroughBuffer(server, {.read_retries = 4, .missing_object_expected = true, .for_disk_s3 = true});
     EXPECT_EQ(result.request_read, 1u);
     EXPECT_EQ(result.disk_read, 1u);
     EXPECT_EQ(result.buffer_read, 1u);
@@ -2331,7 +2331,7 @@ TEST(S3ExpectedAnswers, DeclaredServerErrorNamedNoSuchKeyReadCountsWithTheDiskCl
 TEST(S3ExpectedAnswers, DeclaredBadRequestNamedResourceNotFoundReadCountsWithTheDiskClient)
 {
     ExpectedAnswersScriptServer server({bad_request_named_resource_not_found});
-    const auto result = readThroughBuffer(server, {.read_retries = 1, .missing_object_expected = true, .under_expect_404_scope = true, .for_disk_s3 = true});
+    const auto result = readThroughBuffer(server, {.read_retries = 1, .missing_object_expected = true, .for_disk_s3 = true});
     EXPECT_EQ(result.request_read, 1u);
     EXPECT_EQ(result.disk_read, 1u);
     EXPECT_EQ(result.buffer_read, 1u);
@@ -2343,8 +2343,7 @@ TEST(S3ExpectedAnswers, DeclaredBadRequestNamedResourceNotFoundReadCountsWithThe
     EXPECT_EQ(server.methods(), single_get);
 }
 
-/// The disk client says "expected" exactly for an answer it does not count: a declared missing key, with or without
-/// a log scope.
+/// The disk client says "expected" for an answer it does not count, and for any error under the 404 scope.
 TEST(S3ExpectedAnswers, DiskClientCallsADeclared404Expected)
 {
     ExpectedAnswersScriptServer server({no_such_key});
@@ -2354,22 +2353,22 @@ TEST(S3ExpectedAnswers, DiskClientCallsADeclared404Expected)
     EXPECT_TRUE(result.thrown->second.contains("This error is expected for S3 disk")) << result.thrown->second;
 }
 
-/// The log scope alone declares nothing, so the 404 counts and is not called expected.
-TEST(S3ExpectedAnswers, DiskClientDoesNotCallAScopedUndeclared404Expected)
+/// The log scope alone declares nothing, so the 404 counts, but the scoped caller handles it: it is called expected.
+TEST(S3ExpectedAnswers, DiskClientCallsAScopedUndeclared404Expected)
 {
     ExpectedAnswersScriptServer server({no_such_key});
     const auto result = readThroughBuffer(server, {.read_retries = 1, .under_expect_404_scope = true, .for_disk_s3 = true});
     EXPECT_EQ(result.request_read, 1u);
     ASSERT_TRUE(result.thrown.has_value());
-    EXPECT_TRUE(result.thrown->second.contains("This error happened for S3 disk")) << result.thrown->second;
-    EXPECT_FALSE(result.thrown->second.contains("expected for S3 disk")) << result.thrown->second;
+    EXPECT_TRUE(result.thrown->second.contains("This error is expected for S3 disk")) << result.thrown->second;
+    EXPECT_FALSE(result.thrown->second.contains("happened for S3 disk")) << result.thrown->second;
 }
 
-/// A 404 without an error document counts as a request error, so the message must not call it expected.
-TEST(S3ExpectedAnswers, DiskClientDoesNotCallAScopedBodyless404Expected)
+/// A 404 without an error document counts as a request error, so outside the scope the message must not call it expected.
+TEST(S3ExpectedAnswers, DiskClientDoesNotCallADeclaredBodyless404Expected)
 {
     ExpectedAnswersScriptServer server({bare_not_found});
-    const auto result = readThroughBuffer(server, {.read_retries = 1, .missing_object_expected = true, .under_expect_404_scope = true, .for_disk_s3 = true});
+    const auto result = readThroughBuffer(server, {.read_retries = 1, .missing_object_expected = true, .for_disk_s3 = true});
     EXPECT_EQ(result.request_read, 1u);
     ASSERT_TRUE(result.thrown.has_value());
     EXPECT_TRUE(result.thrown->second.contains("This error happened for S3 disk")) << result.thrown->second;
@@ -2384,21 +2383,21 @@ TEST(S3ExpectedAnswers, DiskClientDoesNotCallAnUnscoped404Expected)
     EXPECT_FALSE(result.thrown->second.contains("expected for S3 disk")) << result.thrown->second;
 }
 
-TEST(S3ExpectedAnswers, DiskClientDoesNotCallAScopedServerErrorExpected)
+TEST(S3ExpectedAnswers, DiskClientCallsAScopedServerErrorExpected)
 {
     ExpectedAnswersScriptServer server({internal_error, internal_error, internal_error});
     const auto result = readThroughBuffer(server, {.read_retries = 1, .under_expect_404_scope = true, .for_disk_s3 = true});
     ASSERT_TRUE(result.thrown.has_value());
-    EXPECT_TRUE(result.thrown->second.contains("This error happened for S3 disk")) << result.thrown->second;
-    EXPECT_FALSE(result.thrown->second.contains("expected for S3 disk")) << result.thrown->second;
+    EXPECT_TRUE(result.thrown->second.contains("This error is expected for S3 disk")) << result.thrown->second;
+    EXPECT_FALSE(result.thrown->second.contains("happened for S3 disk")) << result.thrown->second;
 }
 
-TEST(S3ExpectedAnswers, DiskClientDoesNotCallAScopedMissingBucketExpected)
+TEST(S3ExpectedAnswers, DiskClientCallsAScopedMissingBucketExpected)
 {
     ExpectedAnswersScriptServer server({{404, no_such_bucket_body, {}}});
     const auto result = readThroughBuffer(server, {.read_retries = 1, .under_expect_404_scope = true, .for_disk_s3 = true});
     ASSERT_TRUE(result.thrown.has_value());
-    EXPECT_TRUE(result.thrown->second.contains("This error happened for S3 disk")) << result.thrown->second;
+    EXPECT_TRUE(result.thrown->second.contains("This error is expected for S3 disk")) << result.thrown->second;
 }
 
 namespace

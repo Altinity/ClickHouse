@@ -969,13 +969,14 @@ RequestResult Client::processRequestResult(
     if (outcome.GetError().GetErrorType() == Aws::S3::S3Errors::NO_SUCH_KEY && !Expect404ResponseScope::is404Expected())
         CurrentMetrics::add(CurrentMetrics::DiskS3NoSuchKeyErrors);
 
-    /// "Expected" exactly when the request error counter skipped the answer.
-    const bool is_expected_not_found = S3::isExpectedAnswer(getConfirmableAnswers(request, method), outcome.GetError());
+    /// A caller under the 404 scope handles the error itself; a declared answer is an outcome, not an error.
+    const bool is_expected = Expect404ResponseScope::is404Expected()
+        || S3::isExpectedAnswer(getConfirmableAnswers(request, method), outcome.GetError());
 
     String enriched_message = fmt::format(
         "{} {}",
         outcome.GetError().GetMessage(),
-        is_expected_not_found ? "This error is expected for S3 disk." : "This error happened for S3 disk.");
+        is_expected ? "This error is expected for S3 disk." : "This error happened for S3 disk.");
 
     auto error = outcome.GetError();
     error.SetMessage(enriched_message);

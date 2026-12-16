@@ -1007,9 +1007,6 @@ Backend::RawRemoval ObjectStorageBackend::removeUnder(
         /// `NOT_IMPLEMENTED` from a storage that does not enforce conditional removal propagates —
         /// fail-closed by construction.
         /// A key that is already gone answers 404, which maps to `RawRemoval::Gone`: an ordinary answer, not a request error.
-        /// The scope keeps it out of the error log, also when it answers a helper the client sends first, such as a
-        /// region lookup.
-        Expect404ResponseScope absent_key_is_already_removed;
         auto declared = request;
         declared.missing_object_is_expected = true;
         return toRawRemoval(object_storage->removeObjectIfTokenMatches(StoredObject(key), expected_value, declared));
@@ -1126,8 +1123,6 @@ std::vector<Backend::RawBatchRemoveResult> ObjectStorageBackend::removeManyIfTok
             results.push_back(result.transform(toRawRemoval));
         return std::move(results);
     };
-    /// Covers the one-key requests a storage sends for this batch: an absent key answers 404 there.
-    Expect404ResponseScope absent_key_is_already_removed;
     auto declared = request;
     declared.missing_object_is_expected = true;
     try

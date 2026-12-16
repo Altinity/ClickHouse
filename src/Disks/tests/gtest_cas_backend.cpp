@@ -1334,8 +1334,7 @@ public:
     std::vector<bool> missing_key_declared;
 };
 
-/// Answers every conditional removal with `NotFound` and records whether the request declared an absent key, and
-/// whether a 404 was expected for the log while it was sent.
+/// Answers every conditional removal with `NotFound` and records whether the request declared an absent key.
 class AbsentKeyRecordingRemoveStorage final : public DB::LocalObjectStorage
 {
 public:
@@ -1346,7 +1345,6 @@ public:
         const DB::StoredObject &, const std::string &, const DB::ObjectStorageControlRequest & request) override
     {
         single_removals_declare_absent_key.push_back(request.missing_object_is_expected);
-        removals_expect_404.push_back(DB::Expect404ResponseScope::is404Expected());
         return DB::ConditionalRemoveResult{.outcome = DB::ConditionalRemoveOutcome::NotFound};
     }
 
@@ -1354,14 +1352,12 @@ public:
         std::vector<DB::ConditionalRemoveObject> && objects, const DB::ObjectStorageControlRequest & request) override
     {
         batch_removals_declare_absent_key.push_back(request.missing_object_is_expected);
-        removals_expect_404.push_back(DB::Expect404ResponseScope::is404Expected());
         return std::vector<DB::ConditionalBatchRemoveResult>(
             objects.size(), DB::ConditionalRemoveResult{.outcome = DB::ConditionalRemoveOutcome::NotFound});
     }
 
     std::vector<bool> single_removals_declare_absent_key;
     std::vector<bool> batch_removals_declare_absent_key;
-    std::vector<bool> removals_expect_404;
 };
 
 }
@@ -1395,8 +1391,7 @@ TEST(CASObjectStorageBackend, IfMatchWriteDeclaresAnAbsentKeyExpected)
 }
 
 /// A conditional delete of a key that is already gone answers 404, which the backend maps to `Gone`. The
-/// request declares it, so the answer is not counted as a request error, and the call runs under the log scope,
-/// which also covers a 404 to a helper request the client sends first, such as a region lookup.
+/// request declares it, so the answer is not counted as a request error.
 TEST(CASObjectStorageBackend, ConditionalRemoveDeclaresAnAbsentKeyExpected)
 {
     const auto root_owner = tests::makeLocalObjectStorageForTest();
@@ -1408,8 +1403,6 @@ TEST(CASObjectStorageBackend, ConditionalRemoveDeclaresAnAbsentKeyExpected)
 
     ASSERT_EQ(storage->single_removals_declare_absent_key.size(), 1u);
     EXPECT_TRUE(storage->single_removals_declare_absent_key[0]);
-    EXPECT_EQ(storage->removals_expect_404, std::vector<bool>{true});
-    EXPECT_FALSE(DB::Expect404ResponseScope::is404Expected());
 }
 
 TEST(CASObjectStorageBackend, ConditionalBatchRemoveDeclaresAnAbsentKeyExpected)
@@ -1429,8 +1422,6 @@ TEST(CASObjectStorageBackend, ConditionalBatchRemoveDeclaresAnAbsentKeyExpected)
     }
     ASSERT_EQ(storage->batch_removals_declare_absent_key.size(), 1u);
     EXPECT_TRUE(storage->batch_removals_declare_absent_key[0]);
-    EXPECT_EQ(storage->removals_expect_404, std::vector<bool>{true});
-    EXPECT_FALSE(DB::Expect404ResponseScope::is404Expected());
 }
 
 namespace
