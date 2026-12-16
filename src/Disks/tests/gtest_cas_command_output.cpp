@@ -400,11 +400,7 @@ const std::vector<String> kFsckSummaryKeys{
 
 String statusOf(const std::map<String, Field> & row)
 {
-    const Int64 number = row.at("status").safeGet<Int64>();
-    for (const ReportEnumLabel & label : reportEnumLabels<CasEventStatus>())
-        if (label.number == number)
-            return String(label.label);
-    return "?";
+    return row.at("status").safeGet<String>();
 }
 
 String reasonOf(const std::map<String, Field> & row)
