@@ -81,7 +81,7 @@ ColumnsDescription ContentAddressedGarbageCollectionLogElement::getColumnsDescri
             "How the round or phase ended. `Ok`: it returned; a rebuild round is `Ok` when it rebuilt the GC state. `NotLeader`: another server holds the GC lease. "
             "`TooFewChanges`: too few ref changes to fold and no row decision due. `Failed`: an exception ended it, or a rebuild was refused. "
             "`Cancelled`: `SYSTEM CAS GC STOP`, a killed query or the disk's teardown stopped it. "
-            "`Queued` is the answer of `SYSTEM CAS GC REBUILD` and never appears here. A `RoundStart` row is `Ok`; "
+            "A `RoundStart` row is `Ok`; "
             "a phase row is `Ok` or `Failed`."},
         {"error_code", std::make_shared<DataTypeInt32>(), "Exception code of a `Failed` or `Cancelled` round; 0 on other rows, on phase rows, and on a refusal that did not throw."},
         {"error", string, "Why the round failed or was refused: the exception message, or the refusal of a rebuild. A rebuild "

@@ -96,7 +96,7 @@ ColumnsDescription StorageSystemCasGc::getColumnsDescription()
         {"last_round_status", std::make_shared<DataTypeNullable>(ContentAddressedGarbageCollectionLogElement::statusDataType()),
             "How the last finished attempt here ended, as `status` in `system.cas_gc_log`. `Ok`: it folded and committed, or a rebuild rebuilt the GC state. "
             "`NotLeader`: another server holds the GC lease. `TooFewChanges`: it led but did not fold. `Failed`: an exception "
-            "ended it, or a rebuild was refused. `Cancelled`: a stop ended it. `Queued` is the answer of `SYSTEM CAS GC REBUILD` and never appears here. "
+            "ended it, or a rebuild was refused. `Cancelled`: a stop ended it. "
             "NULL before one."},
         {"last_round_end_time", nullable_date_time, "End of the last finished attempt."},
         {"last_round_duration_microseconds", nullable_uint64, "Duration of the last finished attempt."},

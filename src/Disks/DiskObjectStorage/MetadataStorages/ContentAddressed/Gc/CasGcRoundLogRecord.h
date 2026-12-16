@@ -33,8 +33,6 @@ struct GcRoundLogRecord
         Failed,
         /// A stop ended the round: `SYSTEM CAS GC STOP`, a killed manual query, or the disk's teardown.
         Cancelled,
-        /// The answer of `SYSTEM CAS GC REBUILD`: the request waits for the next round. No log row has it.
-        Queued,
     };
 
     enum class Trigger : int8_t

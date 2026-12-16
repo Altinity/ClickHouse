@@ -68,9 +68,16 @@ bool isTransientGcRoundError(int code)
 namespace
 {
 
+/// The answer of `SYSTEM CAS GC REBUILD`: the request waits for the next round. Not a log status, so the log `Enum8`
+/// does not carry it.
+enum class RebuildRequestStatus : int8_t
+{
+    Queued,
+};
+
 ReportCell rebuildRequestStatus(const RebuildRequestReport &)
 {
-    return reportLabelCell(GcRoundLogRecord::Status::Queued);
+    return reportLabelCell(RebuildRequestStatus::Queued);
 }
 
 [[noreturn]] void refuseRebuild(std::string_view why)
