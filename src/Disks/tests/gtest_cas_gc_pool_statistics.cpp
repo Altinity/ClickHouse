@@ -4074,6 +4074,53 @@ TEST(CASGCRebuild, RemovedPartWhoseManifestCannotBeReadNowFailsTheRebuild)
     }
 }
 
+/// A part removed after the last fold names a blob of an algorithm another server admitted after this one read the pool
+/// meta. Reading its manifest makes this server read the pool meta again, and the store fails that read: the rebuild
+/// throws and adopts nothing, instead of rebuilding the table at the end of its chain.
+TEST(CASGCRebuild, PoolMetaReadFailingForARemovedPartFailsTheRebuild)
+{
+    const auto backend = std::make_shared<SweepReadHookBackend>();
+    Scenario s(/*max_defer_rounds*/ 0, /*intent_create_budget*/ 0, backend);
+    Gc gc(s.store, kGc);
+    s.publishSized(kNsA, "kept", {1, 2}, {"k"});
+    foldRound(gc);
+    s.store->renewWatermarkOnce();
+    const PoolPtr admitting = Pool::open(backend,
+        PoolConfig{.pool_prefix = "p", .server_root_id = "other", .blob_hash_algo = BlobHashAlgo::Sha256,
+                   .blob_hash_allow_new = true});
+    ASSERT_FALSE(s.store->isAlgoAdmitted(BlobHashAlgo::Sha256)) << "positive control: the cache of this server misses";
+
+    ManifestEntry entry;
+    entry.path = "data.bin";
+    entry.placement = EntryPlacement::Blob;
+    entry.ref = BlobRef{BlobHashAlgo::Sha256, codecFor(BlobHashAlgo::Sha256).fromHex(String(64, 'a'))};
+    entry.blob_size = 1;
+    const ManifestRef removed = ref(s.next_sequence++, 1);
+    writeManifestRaw(*backend, s.layout(), kNsA, removed, {entry});
+    publishCommittedTransition(*backend, s.layout(), kNsA, "removed", std::nullopt, removed);
+    dropRefTransition(*backend, s.layout(), kNsA, "removed", removed);
+    const AdoptedFold before = adoptedOf(*s.backend, s.layout());
+
+    backend->arm(s.layout().poolMetaKey(), 1, []
+    {
+        throw DB::Exception(DB::ErrorCodes::CORRUPTED_DATA, "injected invalid answer to the pool meta read");
+    });
+    ScopedLogCapture capture("CasGc", "information");
+    try
+    {
+        gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
+        ADD_FAILURE() << "the rebuild did not throw";
+    }
+    catch (const DB::Exception & e)
+    {
+        EXPECT_EQ(e.code(), DB::ErrorCodes::CORRUPTED_DATA) << e.message();
+        EXPECT_NE(e.message().find("injected invalid answer to the pool meta read"), String::npos) << e.message();
+    }
+    EXPECT_TRUE(backend->didFire());
+    EXPECT_EQ(capture.count("is rebuilt at the end of its ref chain"), 0u) << capture.captured();
+    EXPECT_EQ(adoptedOf(*s.backend, s.layout()), before) << "a failed rebuild adopted a baseline";
+}
+
 /// A precommit whose build died before it wrote its manifest, removed after the last fold: the fold skipped the
 /// precommit, and the fold after the rebuild skips its removal too. The rebuild keeps the table at its cursor without
 /// a warning, and reclaims a committed part removed in the same window.
