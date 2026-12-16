@@ -895,6 +895,7 @@ GcSnapshotView readGcSnapshot(CasOperation & op, const Layout & layout, const st
                 "was being read again, so its rows were not read");
             attempt.view.complete = false;
             attempt.view.unread_all = true;
+            attempt.view.have_state = true;   /// read before: an unread snapshot, as for an absent fold seal
             return std::move(attempt.view);
         }
         highest_generation_seen = attempt.view.snap_generation;
