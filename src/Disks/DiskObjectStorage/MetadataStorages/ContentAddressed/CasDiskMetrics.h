@@ -39,7 +39,7 @@ String pascalCase(std::string_view snake_case);
 void forEachPoolStatistic(
     const FoldStatsHead & head, const std::function<void(std::string_view, const std::optional<uint64_t> &)> & f);
 
-/// The pool-wide metrics of the statistics head this server shows: `CAS` plus the name in PascalCase of each count of
+/// The pool-wide metrics of the statistics head this server shows: `CASPool` plus the name in PascalCase of each count of
 /// `forEachPoolStatistic` that is set, `CASPoolStatisticsGeneration` and `CASPoolStatisticsAgeSeconds`. No head, no
 /// metrics.
 std::vector<DiskMetric> poolStatisticsMetrics(const std::optional<FoldStatsHead> & head, uint64_t now_ms);

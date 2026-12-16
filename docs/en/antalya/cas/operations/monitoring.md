@@ -348,7 +348,7 @@ A round that defers its fold writes nothing, so the values stay as they were.
 
 ### How fresh the statistics are {#pool-statistics-freshness}
 
-- GC rounds refresh the statistics. While GC is stopped on every server, they freeze. `CASBlobsCondemned` can then
+- GC rounds refresh the statistics. While GC is stopped on every server, they freeze. `CASPoolBlobsCondemned` can then
   read `0` with garbage in the bucket: it counts the deletion pipeline of the last fold, not the bytes in the bucket.
   `SYSTEM CAS FSCK` measures the bucket; see [reading the unreferenced counters](/antalya/cas/operations/debugging#fsck-unreferenced).
 - A server shows the numbers of a fold at its next GC tick after the leader wrote them, and a failed read waits for a later tick.
@@ -356,7 +356,7 @@ A round that defers its fold writes nothing, so the values stay as they were.
 - The first round after a long stop can run long, because its work grows with the ref-log backlog. A blob whose
   in-degree reaches zero in a round gets its deletion intent in that round and loses its body in the next round at the
   earliest, so the blobs freed by the backlog are deleted from the second round on.
-- `CASBlobsCondemnedOldestAgeRounds` has no value while there is no candidate.
+- `CASPoolBlobsCondemnedOldestAgeRounds` has no value while there is no candidate.
 
 ### Counts of the pool {#pool-statistics-counts}
 
@@ -364,34 +364,34 @@ All of them describe the last adopted fold and are written by the GC leader.
 
 | Metric | Counts | Absent when |
 |---|---|---|
-| `CASNamespacesLive`, `CASNamespacesCreating`, `CASNamespacesRemoving` | Namespaces in the catalog by state | No statistics |
-| `CASNamespacesStuckRemoving` | Namespaces in `Removing` for at least `gc_stuck_removal_rounds` rounds | No statistics |
-| `CASNamespacesRemovingOldestAgeRounds` | GC rounds since the oldest namespace in `Removing` was dropped. See [dropped tables waiting for cleanup](/antalya/cas/operations/troubleshooting#dropped-tables-waiting) | No statistics, no namespace in `Removing`, or its drop round is unknown |
-| `CASNamespacesHeld` | Namespaces whose reference log the fold did not read to its end | No statistics |
-| `CASServerRootsLive`, `CASServerRootsFenced` | Server roots GC counts as live, and server roots it fenced. A dead mount counts as live until GC has observed it long enough, notably after a change of leader | No statistics |
-| `CASRefLogObjects` | Reference log objects the fold listed and had not yet deleted | No statistics |
-| `CASBlobsCondemned` | Blobs in the deletion pipeline: candidates, pending and standing rows. Replaces `CASGCPendingReclaim` | No statistics |
-| `CASBlobsCondemnedStoredBytes` | Stored bytes of those blobs, header included. Standing rows add nothing: their body is gone | No statistics |
-| `CASBlobsCondemnedOldestAgeRounds` | GC rounds since the oldest candidate, a blob without a confirmed deletion intent, was condemned. A value that keeps growing means the queue is stuck | No statistics, or no candidate |
-| `CASBlobsReferenced` | Blobs with at least one surviving reference. A blob counts once | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
-| `CASBlobReferences` | Surviving references, one per file entry of a manifest. A blob listed twice in one manifest counts twice | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
-| `CASBlobsReferencedPayloadBytes` | Bytes: payload size of each blob with at least one surviving reference, counted once per blob. Blob header excluded | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
-| `CASBlobReferencesPayloadBytes` | Bytes: payload size summed over surviving references. A blob referenced twice counts twice | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
-| `CASManifestsOwned` | Part manifests that a committed or an unfinished part owns | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
-| `CASManifestsOwnedStoredBytes` | Bytes: size of the owned part manifests as stored | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
-| `CASInlineFiles` | Files stored inline in the owned part manifests instead of as blobs | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
-| `CASInlinePayloadBytes` | Bytes: summed size of the inline files of the owned part manifests | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
+| `CASPoolNamespacesLive`, `CASPoolNamespacesCreating`, `CASPoolNamespacesRemoving` | Namespaces in the catalog by state | No statistics |
+| `CASPoolNamespacesStuckRemoving` | Namespaces in `Removing` for at least `gc_stuck_removal_rounds` rounds | No statistics |
+| `CASPoolNamespacesRemovingOldestAgeRounds` | GC rounds since the oldest namespace in `Removing` was dropped. See [dropped tables waiting for cleanup](/antalya/cas/operations/troubleshooting#dropped-tables-waiting) | No statistics, no namespace in `Removing`, or its drop round is unknown |
+| `CASPoolNamespacesHeld` | Namespaces whose reference log the fold did not read to its end | No statistics |
+| `CASPoolServerRootsLive`, `CASPoolServerRootsFenced` | Server roots GC counts as live, and server roots it fenced. A dead mount counts as live until GC has observed it long enough, notably after a change of leader | No statistics |
+| `CASPoolRefLogObjects` | Reference log objects the fold listed and had not yet deleted | No statistics |
+| `CASPoolBlobsCondemned` | Blobs in the deletion pipeline: candidates, pending and standing rows. Replaces `CASGCPendingReclaim` | No statistics |
+| `CASPoolBlobsCondemnedStoredBytes` | Stored bytes of those blobs, header included. Standing rows add nothing: their body is gone | No statistics |
+| `CASPoolBlobsCondemnedOldestAgeRounds` | GC rounds since the oldest candidate, a blob without a confirmed deletion intent, was condemned. A value that keeps growing means the queue is stuck | No statistics, or no candidate |
+| `CASPoolBlobsReferenced` | Blobs with at least one surviving reference. A blob counts once | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
+| `CASPoolBlobReferences` | Surviving references, one per file entry of a manifest. A blob listed twice in one manifest counts twice | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
+| `CASPoolBlobsReferencedPayloadBytes` | Bytes: payload size of each blob with at least one surviving reference, counted once per blob. Blob header excluded | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
+| `CASPoolBlobReferencesPayloadBytes` | Bytes: payload size summed over surviving references. A blob referenced twice counts twice | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
+| `CASPoolManifestsOwned` | Part manifests that a committed or an unfinished part owns | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
+| `CASPoolManifestsOwnedStoredBytes` | Bytes: size of the owned part manifests as stored | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
+| `CASPoolInlineFiles` | Files stored inline in the owned part manifests instead of as blobs | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
+| `CASPoolInlinePayloadBytes` | Bytes: summed size of the inline files of the owned part manifests | No statistics, or the figure is unknown: see [unknown sums](#pool-statistics-unknown-sums) |
 | `CASPoolStatisticsGeneration` | GC generation of the fold the statistics belong to | No statistics |
 | `CASPoolStatisticsAgeSeconds` | Seconds since the leader wrote them | No statistics |
 
 ### Byte figures {#pool-statistics-bytes}
 
-The eight rows from `CASBlobsReferenced` to `CASInlinePayloadBytes` are running sums. The fold seal stores them, so they survive a restart and a change
+The eight rows from `CASPoolBlobsReferenced` to `CASPoolInlinePayloadBytes` are running sums. The fold seal stores them, so they survive a restart and a change
 of leader. A fold adds the changes it applied to the sums of the previous seal.
 
-- `CASBlobReferences / CASBlobsReferenced` is the deduplication by count.
-  `CASBlobReferencesPayloadBytes / CASBlobsReferencedPayloadBytes` is the deduplication by bytes.
-- The stored bytes of the referenced blobs are `CASBlobsReferencedPayloadBytes + CASBlobsReferenced * blob_header_len`.
+- `CASPoolBlobReferences / CASPoolBlobsReferenced` is the deduplication by count.
+  `CASPoolBlobReferencesPayloadBytes / CASPoolBlobsReferencedPayloadBytes` is the deduplication by bytes.
+- The stored bytes of the referenced blobs are `CASPoolBlobsReferencedPayloadBytes + CASPoolBlobsReferenced * blob_header_len`.
   `blob_header_len` is a pool constant, 256 bytes unless the pool was created with another value. The sum counts a
   referenced blob whose body is missing. `SYSTEM CAS FSCK` measures the bucket and returns the stored bytes of the
   reachable blobs that exist as `blobs_reachable_stored_bytes`.
@@ -474,7 +474,7 @@ The rebuild runs as the next GC round, with `trigger = 'Rebuild'`. See [`SYSTEM 
 - A `candidate`, a condemned blob without a deletion intent, is found by neither sweep after the rebuild drops its row.
   Its body stays until a later part references the blob and its references drop to zero again. Candidates exist when
   `cas_gc_round_intent_create_budget` caps the creates or an intent create did not confirm. Before a planned rebuild,
-  let regular rounds run until `CASBlobsCondemnedOldestAgeRounds` has no value.
+  let regular rounds run until `CASPoolBlobsCondemnedOldestAgeRounds` has no value.
 - The pool stays in service, but no regular round runs until the rebuild ends.
 
 When `gc/state` is readable, the rebuild compares its figures with those of the adopted fold seal. It compares them
@@ -492,7 +492,7 @@ only on an equal cut: the same ref-log lives, each ending at the same last folde
 #### Upgrade {#pool-statistics-upgrade}
 
 After an upgrade the figures are `NULL` until every server that can lead GC runs this version and one
-`SYSTEM CAS GC REBUILD FORCE` has run; drain the candidates first, as [above](#pool-statistics-rebuild). This includes `CASBlobsReferenced` and `CASBlobReferences`. One round by an older leader writes a seal without the figures and makes them `NULL` again.
+`SYSTEM CAS GC REBUILD FORCE` has run; drain the candidates first, as [above](#pool-statistics-rebuild). This includes `CASPoolBlobsReferenced` and `CASPoolBlobReferences`. One round by an older leader writes a seal without the figures and makes them `NULL` again.
 
 ### Duration of the last round {#pool-statistics-duration}
 

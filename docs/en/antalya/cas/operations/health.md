@@ -72,7 +72,7 @@ Healthy:
 - `Terminated` is a server that stopped cleanly. Check that you expect it to be stopped.
 - `Retired` is a `server_root_id` that was removed from the pool. A `is_retirement_verified` of `1` means the removal is complete. A `0` means it is not. See [bad state C](#member-gone).
 
-Prometheus: `ClickHouseAsyncMetrics_CASServerRootsLive_cas` counts the live members. Read it with these limits:
+Prometheus: `ClickHouseAsyncMetrics_CASPoolServerRootsLive_cas` counts the live members. Read it with these limits:
 
 - It is only as fresh as the newest GC statistics.
 - A dead server still counts as live until GC has observed it long enough.
@@ -147,9 +147,9 @@ Healthy:
 
 A `NULL` age means that no candidate waits, or that the statistics are not available. Other blobs can still wait for a delete.
 
-Prometheus: `ClickHouseAsyncMetrics_CASBlobsCondemned_cas`, `..._CASBlobsCondemnedStoredBytes_cas`, `..._CASBlobsCondemnedOldestAgeRounds_cas` and `..._CASPoolStatisticsAgeSeconds_cas`. A value that is unknown has no metric, so it is never reported as `0`. This is a different case from frozen statistics, below.
+Prometheus: `ClickHouseAsyncMetrics_CASPoolBlobsCondemned_cas`, `..._CASPoolBlobsCondemnedStoredBytes_cas`, `..._CASPoolBlobsCondemnedOldestAgeRounds_cas` and `..._CASPoolStatisticsAgeSeconds_cas`. A value that is unknown has no metric, so it is never reported as `0`. This is a different case from frozen statistics, below.
 
-While `GC` is stopped on every server, no round writes new statistics. `blobs_condemned` and the `CASBlobsCondemned` metrics then keep their last values (often `0`) and `CASPoolStatisticsAgeSeconds` keeps growing, while garbage piles up in the bucket. Use `SYSTEM CAS FSCK` to measure it.
+While `GC` is stopped on every server, no round writes new statistics. `blobs_condemned` and the `CASPoolBlobsCondemned` metrics then keep their last values (often `0`) and `CASPoolStatisticsAgeSeconds` keeps growing, while garbage piles up in the bucket. Use `SYSTEM CAS FSCK` to measure it.
 
 Warnings:
 

@@ -15,7 +15,7 @@ namespace
 
 String poolMetricName(std::string_view key)
 {
-    return "CAS" + pascalCase(key);
+    return "CASPool" + pascalCase(key);
 }
 
 /// One description per metric field of the `SYSTEM CAS FSCK` result, kept for the life of the process.

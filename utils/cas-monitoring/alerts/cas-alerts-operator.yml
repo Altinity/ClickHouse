@@ -123,7 +123,7 @@ groups:
           severity: ticket
         annotations:
           summary: "CAS GC is stopped on this server"
-          description: "SYSTEM CAS GC STOP was run, or the GC scheduler exited. A scheduler also stays attached while the disk is not Live: check system.cas_disks.state first. Garbage piles up while no server runs GC, and pool statistics stop advancing (the CASBlobsCondemned counters keep their last value, often 0, and CASPoolStatisticsAgeSeconds keeps growing): measure garbage with SYSTEM CAS FSCK. First check: state in system.cas_gc; who stopped it is in system.query_log; last_error is only for failed rounds. Do not start GC before you know why it stopped: a stop can hold an integrity incident, such as nonzero blobs_pending_without_intent. To resume this server on purpose: SYSTEM CAS GC START cas."
+          description: "SYSTEM CAS GC STOP was run, or the GC scheduler exited. A scheduler also stays attached while the disk is not Live: check system.cas_disks.state first. Garbage piles up while no server runs GC, and pool statistics stop advancing (the CASPoolBlobsCondemned counters keep their last value, often 0, and CASPoolStatisticsAgeSeconds keeps growing): measure garbage with SYSTEM CAS FSCK. First check: state in system.cas_gc; who stopped it is in system.query_log; last_error is only for failed rounds. Do not start GC before you know why it stopped: a stop can hold an integrity incident, such as nonzero blobs_pending_without_intent. To resume this server on purpose: SYSTEM CAS GC START cas."
           runbook_url: "docs/en/antalya/cas/operations/health.md#gc-not-running"
       - alert: CasGcStoppedEverywhere
         expr: min(chi_clickhouse_metric_CASGCIsStopped_cas) == 1
@@ -182,7 +182,7 @@ groups:
           description: "The operator's exporter failed to query system.metrics on this host: it is down, restarting or unreachable. First check: is the pod running."
           runbook_url: "docs/en/antalya/cas/operations/health.md#member-gone"
       - alert: CasPoolMemberMissing
-        expr: min(chi_clickhouse_metric_CASServerRootsLive_cas and on (hostname) (chi_clickhouse_metric_CASPoolStatisticsGeneration_cas == scalar(max(chi_clickhouse_metric_CASPoolStatisticsGeneration_cas)))) < 3
+        expr: min(chi_clickhouse_metric_CASPoolServerRootsLive_cas and on (hostname) (chi_clickhouse_metric_CASPoolStatisticsGeneration_cas == scalar(max(chi_clickhouse_metric_CASPoolStatisticsGeneration_cas)))) < 3
         for: 1m
         labels:
           severity: warning

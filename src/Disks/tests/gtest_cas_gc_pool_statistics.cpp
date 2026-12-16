@@ -1113,7 +1113,7 @@ namespace
 std::optional<uint64_t> removingGaugeOf(const FoldStatsHead & head)
 {
     for (const DiskMetric & metric : poolStatisticsMetrics(head, head.written_at_ms))
-        if (metric.name == "CASNamespacesRemovingOldestAgeRounds")
+        if (metric.name == "CASPoolNamespacesRemovingOldestAgeRounds")
             return static_cast<uint64_t>(metric.value);
     return std::nullopt;
 }
@@ -2733,14 +2733,14 @@ std::map<String, double> sumsMetricsOf(const FoldStatsHead & head)
 }
 
 const std::pair<const char *, std::optional<uint64_t> PoolPayloadSums::*> kSumMetrics[] = {
-    {"CASBlobsReferenced", &PoolPayloadSums::blobs_referenced},
-    {"CASBlobReferences", &PoolPayloadSums::blob_references},
-    {"CASBlobsReferencedPayloadBytes", &PoolPayloadSums::blobs_referenced_payload_bytes},
-    {"CASBlobReferencesPayloadBytes", &PoolPayloadSums::blob_references_payload_bytes},
-    {"CASManifestsOwned", &PoolPayloadSums::manifests_owned},
-    {"CASManifestsOwnedStoredBytes", &PoolPayloadSums::manifests_owned_stored_bytes},
-    {"CASInlineFiles", &PoolPayloadSums::inline_files},
-    {"CASInlinePayloadBytes", &PoolPayloadSums::inline_payload_bytes},
+    {"CASPoolBlobsReferenced", &PoolPayloadSums::blobs_referenced},
+    {"CASPoolBlobReferences", &PoolPayloadSums::blob_references},
+    {"CASPoolBlobsReferencedPayloadBytes", &PoolPayloadSums::blobs_referenced_payload_bytes},
+    {"CASPoolBlobReferencesPayloadBytes", &PoolPayloadSums::blob_references_payload_bytes},
+    {"CASPoolManifestsOwned", &PoolPayloadSums::manifests_owned},
+    {"CASPoolManifestsOwnedStoredBytes", &PoolPayloadSums::manifests_owned_stored_bytes},
+    {"CASPoolInlineFiles", &PoolPayloadSums::inline_files},
+    {"CASPoolInlinePayloadBytes", &PoolPayloadSums::inline_payload_bytes},
 };
 
 }
@@ -2776,8 +2776,8 @@ TEST(CASGCPoolStatistics, UnknownSealFiguresAreNotPublishedAndZerosAre)
     known.publishSized(kNsA, "t1", {1}, {});
     foldRound(known_gc);
     const auto known_metrics = sumsMetricsOf(*known_gc.poolStatistics().head());
-    EXPECT_EQ(known_metrics.at("CASInlineFiles"), 0.0) << "a known zero";
-    EXPECT_EQ(known_metrics.at("CASInlinePayloadBytes"), 0.0);
+    EXPECT_EQ(known_metrics.at("CASPoolInlineFiles"), 0.0) << "a known zero";
+    EXPECT_EQ(known_metrics.at("CASPoolInlinePayloadBytes"), 0.0);
 
     Scenario unknown;
     Gc unknown_gc(unknown.store, kGc);
@@ -2795,7 +2795,7 @@ TEST(CASGCPoolStatistics, UnknownSealFiguresAreNotPublishedAndZerosAre)
     const auto unknown_metrics = sumsMetricsOf(*head);
     for (const auto & [name, member] : kSumMetrics)
         EXPECT_FALSE(unknown_metrics.contains(name)) << name;
-    EXPECT_TRUE(unknown_metrics.contains("CASNamespacesLive")) << "the other figures stay";
+    EXPECT_TRUE(unknown_metrics.contains("CASPoolNamespacesLive")) << "the other figures stay";
 
     /// Only the manifest group fails: the blob figures stay published.
     Scenario mixed;
@@ -2809,9 +2809,9 @@ TEST(CASGCPoolStatistics, UnknownSealFiguresAreNotPublishedAndZerosAre)
     mixed.publishSized(kNsA, "t1", {1}, {"a"});
     foldRound(mixed_gc);
     const auto mixed_metrics = sumsMetricsOf(*mixed_gc.poolStatistics().head());
-    EXPECT_TRUE(mixed_metrics.contains("CASBlobReferencesPayloadBytes"));
-    EXPECT_FALSE(mixed_metrics.contains("CASManifestsOwned"));
-    EXPECT_FALSE(mixed_metrics.contains("CASInlineFiles"));
+    EXPECT_TRUE(mixed_metrics.contains("CASPoolBlobReferencesPayloadBytes"));
+    EXPECT_FALSE(mixed_metrics.contains("CASPoolManifestsOwned"));
+    EXPECT_FALSE(mixed_metrics.contains("CASPoolInlineFiles"));
 }
 
 namespace

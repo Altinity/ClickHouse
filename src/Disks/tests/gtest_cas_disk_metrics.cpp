@@ -91,26 +91,26 @@ TEST(CASDiskMetrics, PoolStatisticsOfAFullHead)
 {
     const auto metrics = byName(poolStatisticsMetrics(fullHead(), kWrittenAtMs + 90'500));
     const std::map<String, double> expected = {
-        {"CASNamespacesLive", 5},
-        {"CASNamespacesCreating", 1},
-        {"CASNamespacesRemoving", 2},
-        {"CASNamespacesStuckRemoving", 0},
-        {"CASNamespacesRemovingOldestAgeRounds", 3},
-        {"CASNamespacesHeld", 1},
-        {"CASServerRootsLive", 3},
-        {"CASServerRootsFenced", 1},
-        {"CASRefLogObjects", 40},
-        {"CASBlobsCondemned", 9},
-        {"CASBlobsCondemnedStoredBytes", 123456},
-        {"CASBlobsCondemnedOldestAgeRounds", 4},
-        {"CASBlobsReferenced", 100},
-        {"CASBlobReferences", 250},
-        {"CASBlobsReferencedPayloadBytes", 4096},
-        {"CASBlobReferencesPayloadBytes", 9000},
-        {"CASManifestsOwned", 11},
-        {"CASManifestsOwnedStoredBytes", 2200},
-        {"CASInlineFiles", 0},
-        {"CASInlinePayloadBytes", 0},
+        {"CASPoolNamespacesLive", 5},
+        {"CASPoolNamespacesCreating", 1},
+        {"CASPoolNamespacesRemoving", 2},
+        {"CASPoolNamespacesStuckRemoving", 0},
+        {"CASPoolNamespacesRemovingOldestAgeRounds", 3},
+        {"CASPoolNamespacesHeld", 1},
+        {"CASPoolServerRootsLive", 3},
+        {"CASPoolServerRootsFenced", 1},
+        {"CASPoolRefLogObjects", 40},
+        {"CASPoolBlobsCondemned", 9},
+        {"CASPoolBlobsCondemnedStoredBytes", 123456},
+        {"CASPoolBlobsCondemnedOldestAgeRounds", 4},
+        {"CASPoolBlobsReferenced", 100},
+        {"CASPoolBlobReferences", 250},
+        {"CASPoolBlobsReferencedPayloadBytes", 4096},
+        {"CASPoolBlobReferencesPayloadBytes", 9000},
+        {"CASPoolManifestsOwned", 11},
+        {"CASPoolManifestsOwnedStoredBytes", 2200},
+        {"CASPoolInlineFiles", 0},
+        {"CASPoolInlinePayloadBytes", 0},
         {"CASPoolStatisticsGeneration", 7},
         {"CASPoolStatisticsAgeSeconds", 90},
     };
@@ -132,7 +132,7 @@ TEST(CASDiskMetrics, UnknownCountsHaveNoMetric)
     head.namespaces_live = 0;
 
     const auto names = namesOf(poolStatisticsMetrics(head, kWrittenAtMs));
-    EXPECT_EQ(names, (std::set<String>{"CASNamespacesLive", "CASPoolStatisticsGeneration", "CASPoolStatisticsAgeSeconds"}));
+    EXPECT_EQ(names, (std::set<String>{"CASPoolNamespacesLive", "CASPoolStatisticsGeneration", "CASPoolStatisticsAgeSeconds"}));
 }
 
 TEST(CASDiskMetrics, NoCandidateRowMeansNoOldestAge)
@@ -140,8 +140,8 @@ TEST(CASDiskMetrics, NoCandidateRowMeansNoOldestAge)
     FoldStatsHead head = fullHead();
     head.oldest_candidate_condemn_round.reset();
     const auto names = namesOf(poolStatisticsMetrics(head, kWrittenAtMs));
-    EXPECT_FALSE(names.contains("CASBlobsCondemnedOldestAgeRounds"));
-    EXPECT_TRUE(names.contains("CASBlobsCondemned"));
+    EXPECT_FALSE(names.contains("CASPoolBlobsCondemnedOldestAgeRounds"));
+    EXPECT_TRUE(names.contains("CASPoolBlobsCondemned"));
 }
 
 TEST(CASDiskMetrics, NoRemovingNamespaceMeansNoOldestRemovingAge)
@@ -149,8 +149,8 @@ TEST(CASDiskMetrics, NoRemovingNamespaceMeansNoOldestRemovingAge)
     FoldStatsHead head = fullHead();
     head.oldest_removing_round.reset();
     const auto names = namesOf(poolStatisticsMetrics(head, kWrittenAtMs));
-    EXPECT_FALSE(names.contains("CASNamespacesRemovingOldestAgeRounds"));
-    EXPECT_TRUE(names.contains("CASNamespacesRemoving"));
+    EXPECT_FALSE(names.contains("CASPoolNamespacesRemovingOldestAgeRounds"));
+    EXPECT_TRUE(names.contains("CASPoolNamespacesRemoving"));
 }
 
 /// A stamp above the statistics round happens when the rounds restart after a rebuild without `gc/state`; such an entry
@@ -159,7 +159,7 @@ TEST(CASDiskMetrics, OldestRemovingAgeIsNeverNegative)
 {
     FoldStatsHead head = fullHead();
     head.oldest_removing_round = head.round + 1;
-    EXPECT_EQ(byName(poolStatisticsMetrics(head, kWrittenAtMs)).at("CASNamespacesRemovingOldestAgeRounds"), 0);
+    EXPECT_EQ(byName(poolStatisticsMetrics(head, kWrittenAtMs)).at("CASPoolNamespacesRemovingOldestAgeRounds"), 0);
 }
 
 TEST(CASDiskMetrics, AgeIsNeverNegative)

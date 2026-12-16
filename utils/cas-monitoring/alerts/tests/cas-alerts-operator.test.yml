@@ -194,11 +194,11 @@ tests:
   - interval: 15s
     # a stale reporter shows 2 live roots, the newest statistics show 3. Does not fire
     input_series:
-      - series: 'chi_clickhouse_metric_CASServerRootsLive_cas{hostname="h1"}'
+      - series: 'chi_clickhouse_metric_CASPoolServerRootsLive_cas{hostname="h1"}'
         values: '2x20'
       - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="h1"}'
         values: '5x20'
-      - series: 'chi_clickhouse_metric_CASServerRootsLive_cas{hostname="h2"}'
+      - series: 'chi_clickhouse_metric_CASPoolServerRootsLive_cas{hostname="h2"}'
         values: '3x20'
       - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="h2"}'
         values: '6x20'
@@ -209,11 +209,11 @@ tests:
   - interval: 15s
     # the newest statistics show 2 live roots while a stale reporter shows 3: fires
     input_series:
-      - series: 'chi_clickhouse_metric_CASServerRootsLive_cas{hostname="h1"}'
+      - series: 'chi_clickhouse_metric_CASPoolServerRootsLive_cas{hostname="h1"}'
         values: '3x20'
       - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="h1"}'
         values: '5x20'
-      - series: 'chi_clickhouse_metric_CASServerRootsLive_cas{hostname="h2"}'
+      - series: 'chi_clickhouse_metric_CASPoolServerRootsLive_cas{hostname="h2"}'
         values: '2x20'
       - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="h2"}'
         values: '6x20'
@@ -622,7 +622,7 @@ tests:
           - exp_labels: {severity: ticket, hostname: a1}
             exp_annotations:
               summary: "CAS GC is stopped on this server"
-              description: "SYSTEM CAS GC STOP was run, or the GC scheduler exited. A scheduler also stays attached while the disk is not Live: check system.cas_disks.state first. Garbage piles up while no server runs GC, and pool statistics stop advancing (the CASBlobsCondemned counters keep their last value, often 0, and CASPoolStatisticsAgeSeconds keeps growing): measure garbage with SYSTEM CAS FSCK. First check: state in system.cas_gc; who stopped it is in system.query_log; last_error is only for failed rounds. Do not start GC before you know why it stopped: a stop can hold an integrity incident, such as nonzero blobs_pending_without_intent. To resume this server on purpose: SYSTEM CAS GC START cas."
+              description: "SYSTEM CAS GC STOP was run, or the GC scheduler exited. A scheduler also stays attached while the disk is not Live: check system.cas_disks.state first. Garbage piles up while no server runs GC, and pool statistics stop advancing (the CASPoolBlobsCondemned counters keep their last value, often 0, and CASPoolStatisticsAgeSeconds keeps growing): measure garbage with SYSTEM CAS FSCK. First check: state in system.cas_gc; who stopped it is in system.query_log; last_error is only for failed rounds. Do not start GC before you know why it stopped: a stop can hold an integrity incident, such as nonzero blobs_pending_without_intent. To resume this server on purpose: SYSTEM CAS GC START cas."
               runbook_url: "docs/en/antalya/cas/operations/health.md#gc-not-running"
   - interval: 15s
     # GC stopped on one server only (1 to 5 min): CasGcStoppedEverywhere stays silent. The other two stop at 5 min; it is pending at 6 min and fires after 1 min.

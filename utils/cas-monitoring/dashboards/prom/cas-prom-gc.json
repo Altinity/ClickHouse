@@ -841,7 +841,7 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "max by (__name__) ({__name__=~\"chi_clickhouse_metric_CASBlobsCondemned_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "expr": "max by (__name__) ({__name__=~\"chi_clickhouse_metric_CASPoolBlobsCondemned_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
      "legendFormat": "{{__name__}}",
      "instant": false,
      "range": true,
@@ -912,7 +912,7 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "max by (__name__) ({__name__=~\"chi_clickhouse_metric_CASBlobsCondemnedStoredBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "expr": "max by (__name__) ({__name__=~\"chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
      "legendFormat": "{{__name__}}",
      "instant": false,
      "range": true,
@@ -983,7 +983,7 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "max by (__name__) ({__name__=~\"chi_clickhouse_metric_CASRefLogObjects_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "expr": "max by (__name__) ({__name__=~\"chi_clickhouse_metric_CASPoolRefLogObjects_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
      "legendFormat": "{{__name__}}",
      "instant": false,
      "range": true,
@@ -1054,7 +1054,7 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "max by (__name__) ({__name__=~\"chi_clickhouse_metric_CASNamespacesHeld_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "expr": "max by (__name__) ({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesHeld_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
      "legendFormat": "held {{__name__}}",
      "instant": false,
      "range": true,
@@ -1066,7 +1066,7 @@
     },
     {
      "refId": "B",
-     "expr": "max by (__name__) ({__name__=~\"chi_clickhouse_metric_CASNamespacesStuckRemoving_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "expr": "max by (__name__) ({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesStuckRemoving_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
      "legendFormat": "stuck removing {{__name__}}",
      "instant": false,
      "range": true,
@@ -1137,7 +1137,7 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "max by (__name__) ({__name__=~\"chi_clickhouse_metric_CASServerRootsLive_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "expr": "max by (__name__) ({__name__=~\"chi_clickhouse_metric_CASPoolServerRootsLive_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
      "legendFormat": "live {{__name__}}",
      "instant": false,
      "range": true,
@@ -1149,7 +1149,7 @@
     },
     {
      "refId": "B",
-     "expr": "max by (__name__) ({__name__=~\"chi_clickhouse_metric_CASServerRootsFenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "expr": "max by (__name__) ({__name__=~\"chi_clickhouse_metric_CASPoolServerRootsFenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
      "legendFormat": "fenced {{__name__}}",
      "instant": false,
      "range": true,
@@ -1307,7 +1307,7 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "max by (__name__) ({__name__=~\"chi_clickhouse_metric_CASBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "expr": "max by (__name__) ({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
      "legendFormat": "{{__name__}}",
      "instant": false,
      "range": true,
@@ -1319,7 +1319,7 @@
     },
     {
      "refId": "B",
-     "expr": "max by (__name__) ({__name__=~\"chi_clickhouse_metric_CASBlobReferences_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "expr": "max by (__name__) ({__name__=~\"chi_clickhouse_metric_CASPoolBlobReferences_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
      "legendFormat": "{{__name__}}",
      "instant": false,
      "range": true,
@@ -1390,7 +1390,7 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "max({__name__=~\"chi_clickhouse_metric_CASNamespacesLive_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "expr": "max({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesLive_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
      "legendFormat": "Live",
      "instant": false,
      "range": true,
@@ -1402,7 +1402,7 @@
     },
     {
      "refId": "B",
-     "expr": "max({__name__=~\"chi_clickhouse_metric_CASNamespacesCreating_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "expr": "max({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesCreating_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
      "legendFormat": "Creating",
      "instant": false,
      "range": true,
@@ -1414,7 +1414,7 @@
     },
     {
      "refId": "C",
-     "expr": "max({__name__=~\"chi_clickhouse_metric_CASNamespacesRemoving_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "expr": "max({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesRemoving_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
      "legendFormat": "Removing",
      "instant": false,
      "range": true,
@@ -1426,7 +1426,7 @@
     },
     {
      "refId": "D",
-     "expr": "max({__name__=~\"chi_clickhouse_metric_CASNamespacesStuckRemoving_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "expr": "max({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesStuckRemoving_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
      "legendFormat": "StuckRemoving",
      "instant": false,
      "range": true,
@@ -1438,7 +1438,7 @@
     },
     {
      "refId": "E",
-     "expr": "max({__name__=~\"chi_clickhouse_metric_CASNamespacesHeld_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "expr": "max({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesHeld_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
      "legendFormat": "Held",
      "instant": false,
      "range": true,
@@ -1509,7 +1509,7 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "sum({__name__=~\"chi_clickhouse_metric_CASBlobReferences_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) / sum({__name__=~\"chi_clickhouse_metric_CASBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "expr": "sum({__name__=~\"chi_clickhouse_metric_CASPoolBlobReferences_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) / sum({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
      "legendFormat": "__auto",
      "instant": true,
      "range": false,

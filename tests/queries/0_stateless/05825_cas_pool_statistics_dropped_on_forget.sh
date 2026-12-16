@@ -41,8 +41,7 @@ count_metrics()
     ${CLICKHOUSE_CLIENT} -q "SYSTEM RELOAD ASYNCHRONOUS METRICS"
     ${CLICKHOUSE_CLIENT} -q "
         SELECT
-            countIf(startsWith(metric, 'CASPoolStatistics') OR (startsWith(metric, 'CASNamespaces') AND NOT startsWith(metric, 'CASNamespacesWedged'))
-                OR startsWith(metric, 'CASBlobsReferenced')) > 0,
+            countIf(startsWith(metric, 'CASPool')) > 0,
             countIf(startsWith(metric, 'CASFsck')) > 0,
             countIf(metric = 'CASGCLastSuccessfulRoundDurationSeconds_${DISK}') > 0,
             countIf(metric = 'CASNamespacesWedged_${DISK}') > 0,
