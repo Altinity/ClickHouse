@@ -11,6 +11,42 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 DISK="disk(type = object_storage, object_storage_type = local, metadata_type = cas, cas_unsafe_remount_no_delay = 1, cas_server_root_id = '${CLICKHOUSE_DATABASE}_pc1', name = '${CLICKHOUSE_DATABASE}_pc1', path = '${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_pc1_pool/')"
 
+# Runs `SYSTEM CAS GC RUN` until `SYSTEM CAS FSCK` reads zero in every named column, at most 60 rounds; returns 1
+# if it never does. The loop reads FSCK, not the figures of a round: a round that did not fold reports none, and the
+# scheduled round may do the last fold. A column missing from the FSCK header fails the test instead of reading as 0.
+drain_gc_until_fsck_zero()
+{
+    local disk_name=$1
+    local columns=$2
+    local leftovers=""
+
+    for _ in $(seq 1 60); do
+        ${CLICKHOUSE_CLIENT} --query "SYSTEM CAS GC RUN '${disk_name}'" > /dev/null
+        leftovers=$(${CLICKHOUSE_CLIENT} --query "SYSTEM CAS FSCK '${disk_name}'" --format TSVWithNames \
+            | awk -F'\t' -v names="${columns}" '
+                NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
+                {
+                    n = split(names, wanted, " ")
+                    sum = 0
+                    for (i = 1; i <= n; i++)
+                    {
+                        if (!(wanted[i] in col)) { print "missing " wanted[i]; exit }
+                        if ($col[wanted[i]] == "\\N") { print "null " wanted[i]; exit }
+                        sum += $col[wanted[i]]
+                    }
+                    print sum
+                }')
+        case "${leftovers}" in
+            missing*) echo "SYSTEM CAS FSCK has no column '${leftovers#missing }'" >&2; exit 1 ;;
+            0) return 0 ;;
+        esac
+        sleep 0.5
+    done
+
+    echo "GC did not drain ${disk_name}: ${columns} read ${leftovers}" >&2
+    return 1
+}
+
 # Per manifest (the `manifest_id` shared by `ManifestWrite`, `RefPublish` and `RefMove`): exactly one of each,
 # and the publish is under a temporary name. Background merges may add parts between the steps, so the
 # part count is a lower bound.
@@ -44,19 +80,12 @@ ${CLICKHOUSE_CLIENT} -q "ALTER TABLE t_pc1 DELETE WHERE a < 0 SETTINGS mutations
 counts untouched_mutate 5
 ${CLICKHOUSE_CLIENT} -q "DROP TABLE t_pc1 SYNC"
 
-# The renamed and merged parts leave nothing behind: run `SYSTEM CAS GC RUN` (bounded) until `FSCK` reads zero
-# `unreachable` + `dangling`, then every FSCK finding column reads zero. The loop is on FSCK, not on the
-# figures of a round, because a round that did not fold reports none and the scheduled round
-# may do the last fold.
-LEFTOVERS=1
-for _ in $(seq 1 60); do
-    ${CLICKHOUSE_CLIENT} --query "SYSTEM CAS GC RUN '${CLICKHOUSE_DATABASE}_pc1'" > /dev/null
-    LEFTOVERS=$(${CLICKHOUSE_CLIENT} --query "SYSTEM CAS FSCK '${CLICKHOUSE_DATABASE}_pc1'" --format TSVWithNames \
-        | awk -F'\t' 'NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next } { print $col["unreachable"] + $col["dangling"] }')
-    [ "${LEFTOVERS}" = "0" ] && break
-    sleep 0.5
-done
-echo "gc_drained $([ "${LEFTOVERS}" = "0" ] && echo 1 || echo 0)"
+# The renamed and merged parts leave nothing behind: the FSCK counts asserted below drain to zero.
+if drain_gc_until_fsck_zero "${CLICKHOUSE_DATABASE}_pc1" "blobs_unreferenced manifests_unreferenced blobs_unaccounted"; then
+    echo "gc_drained 1"
+else
+    echo "gc_drained 0"
+fi
 
 ${CLICKHOUSE_CLIENT} --query "SYSTEM CAS FSCK '${CLICKHOUSE_DATABASE}_pc1'" --format TSVWithNames \
     | awk -F'\t' 'NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
