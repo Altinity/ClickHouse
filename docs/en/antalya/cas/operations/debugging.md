@@ -506,7 +506,7 @@ A count is `NULL` where the scan did not run the phase that measures it. A scan 
 | Column | Type | Meaning |
 |---|---|---|
 | `disk_name` | `String` | SQL result only. Disk the scan ran on. |
-| `status` | `Enum8` | `Ok` or `Failed`; `Skipped`, `Conflict` and `Deferred` do not occur. `Ok` when no hard finding is nonzero and the scan is complete, else `Failed`. Stale references are checked only by `cas-fsck --detail`, so `Ok` from `SYSTEM CAS FSCK` says nothing about them: `blobs_with_stale_references` is `NULL` there. |
+| `status` | `LowCardinality(String)` | `Ok` or `Failed`; `Skipped`, `Conflict` and `Deferred` do not occur. `Ok` when no hard finding is nonzero and the scan is complete, else `Failed`. Stale references are checked only by `cas-fsck --detail`, so `Ok` from `SYSTEM CAS FSCK` says nothing about them: `blobs_with_stale_references` is `NULL` there. |
 | `first_failure_reason` | `LowCardinality(String)` | Empty on `Ok`. Else the first hard finding in the order of the list above: `BlobMissing`, `ManifestMissingOrMismatched`, `ChainBroken`, `GCRunCorrupted`, `KeyUnparsable`, `IntentMalformed`, `CheckFailed`, `PendingWithoutIntent` or `StaleReferences`. A partial scan with no finding is `ScanPartial`. Several findings can apply at once; the counts show all of them. |
 | `is_partial` | `UInt8` | `1` when the scan did not cover the pool: it hit its deadline under `--partial`, or `namespaces_unchecked` is nonzero. |
 | `blobs_missing` | `Nullable(UInt64)` | Hard finding. Blobs a live ref names that the pool does not hold, after a recheck against the ref's current manifest. If that recheck cannot read the manifest, the blob stays counted and its namespace is also counted in `namespaces_unchecked`. |

@@ -163,7 +163,7 @@ the previous numbers and raises `CASFsckRunsFailed`; a scan stopped by `KILL QUE
 | Metric | Field of the result |
 |---|---|
 | `CASFsckAgeSeconds` | Seconds since the scan finished |
-| `CASFsckStatus` | `status` as its `Enum8` number: `Ok` = 1 or `Failed` = 5. `Skipped`, `Conflict` and `Deferred` do not occur. |
+| `CASFsckStatus` | `status` as a number: `Ok` = 1 or `Failed` = 5. `Skipped`, `Conflict` and `Deferred` do not occur. |
 | `CASFsckIsPartial` | `is_partial` |
 | `CASFsckBlobsMissing` | `blobs_missing` |
 | `CASFsckManifestsMissingOrMismatched` | `manifests_missing_or_mismatched` |

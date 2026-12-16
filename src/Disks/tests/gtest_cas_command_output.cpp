@@ -350,7 +350,7 @@ namespace
 
 const std::vector<String> kFsckSqlColumns{
     "disk_name String",
-    "status Enum8('Ok' = 1, 'Skipped' = 2, 'Conflict' = 3, 'Deferred' = 4, 'Failed' = 5)",
+    "status LowCardinality(String)",
     "first_failure_reason LowCardinality(String)",
     "is_partial UInt8",
     "blobs_missing Nullable(UInt64)",
