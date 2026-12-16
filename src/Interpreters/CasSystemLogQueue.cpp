@@ -128,7 +128,8 @@ void CasSystemLogQueue<Element>::createEarly(const Context & context)
     {
         /// Null after `resetSharedContext`; read first because `getApplicationType` dereferences the shared part.
         const auto config = context.tryGetConfig();
-        if (!config || context.getApplicationType() != Context::ApplicationType::SERVER || !config->has(section))
+        /// The system logs are created once, so a queue made after that has no log to drain it.
+        if (!config || context.hasSystemLogs() || context.getApplicationType() != Context::ApplicationType::SERVER || !config->has(section))
             return;
         getOrCreate(readQueueSettings<Element>(*config, section));
     }

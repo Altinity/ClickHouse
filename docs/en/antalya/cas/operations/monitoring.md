@@ -29,8 +29,9 @@ two are ordinary `system.*_log` tables and follow the usual flush/retention sett
 Rows emitted before a log starts wait in the log's queue and are written when the log starts.
 The queue takes its settings from the log's config section when a CAS disk first creates it, and keeps them
 until restart. The queue holds at most `max_size_rows` rows. Rows above that are dropped and their number is
-written to the server log, as for every system log. A process that never starts the logs, such as
-`clickhouse-disks`, keeps nothing.
+written to the server log when the queue is next drained, so not at all if the log never starts. A server whose
+system logs never start keeps the rows in memory until it exits and never writes them. `clickhouse-disks` and
+`clickhouse-local` keep no rows emitted before their logs start.
 
 ## Key metrics {#key-metrics}
 

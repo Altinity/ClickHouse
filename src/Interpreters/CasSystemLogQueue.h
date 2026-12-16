@@ -36,8 +36,9 @@ public:
     /// True once a queue exists. Takes no lock and does not throw, so it is safe in `noexcept` code.
     bool exists() const noexcept { return exists_flag.load(std::memory_order_acquire); }
 
-    /// Creates the queue only in a server whose config has the log's section. A failed read logs one error
-    /// and creates nothing.
+    /// Creates the queue only in a server whose config has the log's section and whose system logs are not
+    /// published yet: a log created later would not drain a queue made after that. A failed read logs one
+    /// error and creates nothing.
     void createEarly(const Context & context);
 
 private:

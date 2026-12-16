@@ -22,8 +22,10 @@ specified (it is enabled by default in the shipped `config.xml`).
 A disk mounts before the server creates its system logs. Rows emitted before the log starts, such as
 `mount_claim`, wait in the log's queue and are written when the log starts. The queue takes its settings from
 the `cas_log` section as read at the first CAS disk mount, and keeps them until restart. It holds at most
-`max_size_rows` rows. Rows above that are dropped and their number is written to the server log, as for every
-system log. A process that never starts the log, such as `clickhouse-disks`, keeps nothing.
+`max_size_rows` rows. Rows above that are dropped. The number of dropped rows is written to the server log when
+the queue is next drained, so not at all if the log never starts. A server whose system logs never start keeps
+the rows in memory until it exits and never writes them. `clickhouse-disks` and `clickhouse-local` keep no rows
+emitted before their logs start.
 
 ## Columns {#columns}
 
