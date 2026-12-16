@@ -5517,7 +5517,7 @@ TEST_P(CASFsckSlashedRefName, CommittedRefWithADeletedBlobIsReportedMissingWithI
     EXPECT_TRUE(found);
 }
 
-INSTANTIATE_TEST_SUITE_P(DetachedAndMoving, CASFsckSlashedRefName, ::testing::Values("detached/p1", "moving/p1"));
+INSTANTIATE_TEST_SUITE_P(CASFsck, CASFsckSlashedRefName, ::testing::Values("detached/p1", "moving/p1"));
 
 /// Companion: the fix must never HIDE a real loss. A blob that a CURRENT ref still names, but whose
 /// object is genuinely gone (an operator error, a storage-layer bug — NOT a legitimate GC delete),
