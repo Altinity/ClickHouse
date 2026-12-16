@@ -107,7 +107,7 @@ struct ScriptedAnswer
     /// while it reads the answer.
     bool stall_body = false;
     /// Runs on the server thread when the request that gets this answer arrives, before the answer is sent.
-    std::function<void()> on_request;
+    std::function<void()> on_request = nullptr;
 };
 
 /// Answers non-HEAD requests from a fixed script, in order. HEAD requests are not scripted: they get 404,
