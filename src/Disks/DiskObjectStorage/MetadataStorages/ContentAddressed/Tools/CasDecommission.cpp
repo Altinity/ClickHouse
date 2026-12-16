@@ -526,7 +526,7 @@ namespace
 
 ReportCell dropPoolMemberStatusCell(const DecommissionReport & report)
 {
-    return reportEnumCell(dropPoolMemberStatus(report));
+    return reportLabelCell(dropPoolMemberStatus(report));
 }
 
 }
@@ -536,7 +536,7 @@ std::span<const ReportField<DecommissionReport>> decommissionReportFields()
     using R = DecommissionReport;
     static const std::vector<ReportField<R>> fields{
         {"server_root_id", ReportKind::Text, reportText<R, &R::srid>},
-        {"status", ReportKind::Enum, dropPoolMemberStatusCell, reportEnumLabels<DropPoolMemberStatus>()},
+        {"status", ReportKind::Label, dropPoolMemberStatusCell},
         {"warnings", ReportKind::TextList, reportTextList<R, &R::warnings>},
         {"namespaces_removed", ReportKind::Count, reportCount<R, &R::namespaces_removed>},
         {"namespaces_already_removed", ReportKind::Count, reportCount<R, &R::namespaces_already_removed>},

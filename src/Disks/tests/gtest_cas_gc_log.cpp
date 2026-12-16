@@ -113,7 +113,7 @@ String statusOf(const Rec & r)
 }
 }
 
-/// The happy path: a marking round (blobs_condemned > 0). Each `runOneRoundNow` must emit exactly one
+/// The happy path: a marking round (blobs_newly_condemned > 0). Each `runOneRoundNow` must emit exactly one
 /// RoundStart, then its phase rows, then one RoundFinish, with `disk_name`/`gc_id` set.
 ///
 /// It drives the PRODUCTION scheduler, so it covers both halves of the pipeline: a MARKING round
@@ -171,7 +171,7 @@ TEST(CASGCLog, EmitsStartFinishWithCounts)
 
         const size_t finish_idx = rows.size() - 1;
         const Rec & fin = rows[finish_idx];
-        if (!saw_marked && fin.blobs_condemned > 0)
+        if (!saw_marked && fin.blobs_newly_condemned > 0)
         {
             saw_marked = true;
             marking_finish_idx = finish_idx;
@@ -185,7 +185,7 @@ TEST(CASGCLog, EmitsStartFinishWithCounts)
     }
 
     ASSERT_TRUE(saw_marked) << "expected a round that marked at least one candidate";
-    EXPECT_GT(rows[marking_finish_idx].blobs_condemned, 0u);
+    EXPECT_GT(rows[marking_finish_idx].blobs_newly_condemned, 0u);
     ASSERT_TRUE(saw_deleted) << "expected a round that physically deleted at least one object";
     EXPECT_GE(deleting_finish_idx, marking_finish_idx)
         << "an object cannot be reported deleted before the round that condemned it";
@@ -419,9 +419,9 @@ String finishLineHead(const Rec & fin)
 {
     return fmt::format(
         "GC round finished: gc_round_number={} status={} trigger=Manual duration_microseconds={} blobs_deleted={} "
-        "blobs_condemned={} error_code={}",
+        "blobs_newly_condemned={} error_code={}",
         fin.gc_round_number, magic_enum::enum_name(fin.status), fin.duration_microseconds,
-        fin.blobs_deleted, fin.blobs_condemned, fin.error_code);
+        fin.blobs_deleted, fin.blobs_newly_condemned, fin.error_code);
 }
 }
 
@@ -613,7 +613,7 @@ TEST(CASGCLog, AbortedFinishCarriesProgressiveCounters)
     EXPECT_EQ(fin.error_code, DB::ErrorCodes::ABORTED);
     EXPECT_FALSE(fin.gc_generation.has_value()) << "the commit never landed";
     EXPECT_GT(fin.gc_round_number, 0u) << "the attempt held the lease, so it knows the round it worked toward";
-    EXPECT_GT(fin.blobs_condemned + fin.blobs_scheduled_for_deletion
+    EXPECT_GT(fin.blobs_newly_condemned + fin.blobs_scheduled_for_deletion
               + fin.blob_deletes_answered + fin.blobs_deleted + fin.mounts_fenced, 0u)
         << "the pre-CAS work the round performed must survive into its failure row";
 }
@@ -757,7 +757,8 @@ TEST(CASGCLog, BlobAnswersCountWhenTheOutcomeLogWriteFails)
     EXPECT_FALSE(fin.gc_generation.has_value());
     EXPECT_GT(fin.blob_deletes_answered, 0u);
     EXPECT_GT(fin.blobs_deleted, 0u) << "the store answered `removed` before the failure";
-    EXPECT_EQ(fin.blobs_deleted + fin.blobs_already_absent + fin.blobs_replaced, fin.blob_deletes_answered);
+    EXPECT_LE(fin.blobs_already_absent, fin.blobs_deleted);
+    EXPECT_EQ(fin.blobs_deleted + fin.blobs_replaced, fin.blob_deletes_answered);
 }
 
 namespace
@@ -1601,7 +1602,7 @@ TEST(CASGCLog, ColumnsAreTheGoldenList)
         "event_type LowCardinality(String)",
         "phase_number UInt8",
         "phase LowCardinality(String)",
-        "status Enum8('Ok' = 0, 'NotLeader' = 1, 'TooFewChanges' = 2, 'Failed' = 3, 'Cancelled' = 4)",
+        "status LowCardinality(String)",
         "error_code Int32",
         "error String",
         "duration_microseconds UInt64",
@@ -1612,7 +1613,7 @@ TEST(CASGCLog, ColumnsAreTheGoldenList)
         "gc_round_number UInt64",
         "gc_generation Nullable(UInt64)",
         "trigger LowCardinality(String)",
-        "blobs_condemned UInt64",
+        "blobs_newly_condemned UInt64",
         "blobs_scheduled_for_deletion UInt64",
         "blobs_deleted UInt64",
         "blobs_already_absent UInt64",
@@ -1806,7 +1807,7 @@ TEST(CASGCLog, ScheduledRoundCountsPoolWorkInProfileEvents)
     ASSERT_NE(fin, nullptr);
     EXPECT_EQ(fin->trigger, Rec::Trigger::Scheduled);
     EXPECT_TRUE(fin->query_id.empty()) << "a scheduled round runs for no query";
-    EXPECT_EQ(fin->blobs_condemned, kSeededBlobs);
+    EXPECT_EQ(fin->blobs_newly_condemned, kSeededBlobs);
     EXPECT_EQ(blobHeadEvents(fin->profile_events), round_heads);
 
     const Rec * reduce = lastRowOf(rows, Rec::EventType::PhaseFinish, gcPhaseName(GcPhase::ReduceBlobReferences));
@@ -2187,7 +2188,7 @@ const std::map<String, std::set<String>> kPublishedPhaseKeys = {
     {"LoadFoldState", {}},
     {"ReadRefChanges", {"ref_logs_applied", "namespaces_with_folded_logs", "namespaces_newly_held", "namespace_removals_folded", "checkpoint_reads_ahead", "checkpoint_reads_ahead_used", "checkpoint_reads_inline", "checkpoint_wait_microseconds", "ref_log_reads_ahead", "ref_log_reads_ahead_used", "ref_log_reads_inline", "ref_log_wait_microseconds", "manifest_reads_ahead", "manifest_reads_ahead_used", "manifest_reads_inline", "manifest_wait_microseconds"}},
     {"ListDeletionIntents", {"intent_keys_listed", "blobs_nominated", "intent_keys_unparsed"}},
-    {"ReduceBlobReferences", {"blob_deletes_decided", "intents_adopted", "blobs_spared_by_merge", "is_frontier_complete", "is_parent_unconfirmed", "candidate_head_takes", "pending_head_reads_issued", "pending_head_takes", "pending_head_hinted_at_settle", "spare_head_reads_ahead", "spare_head_reads_ahead_used", "spare_head_reads_inline", "spare_head_hinted_at_settle", "reduce_wait_us", "retirements_matched"}},
+    {"ReduceBlobReferences", {"blob_deletes_decided", "intents_adopted", "blobs_spared_by_merge", "is_frontier_complete", "is_parent_unconfirmed", "candidate_head_takes", "pending_head_reads_issued", "pending_head_takes", "pending_head_hinted_at_settle", "spare_head_reads_ahead", "spare_head_reads_ahead_used", "spare_head_reads_inline", "spare_head_hinted_at_settle", "reduce_wait_microseconds", "retirements_matched"}},
     {"WriteFoldSeal", {"seal_bytes"}},
     {"WritePoolStatistics", {"statistics_bytes", "is_statistics_written", "gc_shards_without_counts", "is_blob_sums_known", "is_manifest_sums_known"}},
     {"DeleteScheduledBlobs", {"blob_delete_jobs_scheduled", "blob_delete_errors", "delete_chunks", "delete_chunk_jobs_failed", "delete_chunk_job_schedule_failures", "delete_blob_attempts_no_response", "delete_blob_keys_resent", "delete_blob_keys_per_chunk", "delete_blob_keys_ceiling", "delete_blob_throttle_answers", "delete_blob_wave_microseconds", "outcome_rows_dropped"}},
@@ -2211,7 +2212,7 @@ const std::map<String, std::set<String>> kRecordedPhaseKeys = {
     {"LoadFoldState", {"parent_namespaces"}},
     {"ReadRefChanges", {"ref_logs_applied", "namespaces_with_folded_logs", "namespaces_newly_held", "namespace_removals_folded", "checkpoint_reads_ahead", "checkpoint_reads_ahead_used", "checkpoint_reads_inline", "checkpoint_wait_microseconds", "ref_log_reads_ahead", "ref_log_reads_ahead_used", "ref_log_reads_inline", "ref_log_wait_microseconds", "manifest_reads_ahead", "manifest_reads_ahead_used", "manifest_reads_inline", "manifest_wait_microseconds", "ref_logs_accounted", "deltas_emitted", "held_namespaces_not_listed", "namespaces_tail_advanced", "namespaces_tail_unchanged", "namespaces_tail_below_cursor", "catalog_rows", "is_catalog_empty", "quiet_namespaces_probed", "namespaces_unprobed_over_budget", "ref_log_absent_reads", "tombstones_crossed", "checkpoint_takes_waited", "checkpoint_between_takes_microseconds", "ref_log_takes_waited", "ref_log_between_takes_microseconds", "manifest_takes_waited", "manifest_between_takes_microseconds", "cold_cursor_resolves", "cold_cursor_resolve_microseconds"}},
     {"ListDeletionIntents", {"intent_keys_listed", "blobs_nominated", "intent_keys_unparsed", "is_intent_sweep_wrapped"}},
-    {"ReduceBlobReferences", {"blob_deletes_decided", "intents_adopted", "blobs_spared_by_merge", "is_frontier_complete", "is_parent_unconfirmed", "candidate_head_takes", "pending_head_reads_issued", "pending_head_takes", "pending_head_hinted_at_settle", "spare_head_reads_ahead", "spare_head_reads_ahead_used", "spare_head_reads_inline", "spare_head_hinted_at_settle", "reduce_wait_us", "retirements_matched", "gc_shards_carried", "intent_nominations_waiting", "read_ahead_blobs", "seal_blobs_condemned"}},
+    {"ReduceBlobReferences", {"blob_deletes_decided", "intents_adopted", "blobs_spared_by_merge", "is_frontier_complete", "is_parent_unconfirmed", "candidate_head_takes", "pending_head_reads_issued", "pending_head_takes", "pending_head_hinted_at_settle", "spare_head_reads_ahead", "spare_head_reads_ahead_used", "spare_head_reads_inline", "spare_head_hinted_at_settle", "reduce_wait_microseconds", "retirements_matched", "gc_shards_carried", "intent_nominations_waiting", "read_ahead_blobs", "seal_blobs_condemned"}},
     {"WriteFoldSeal", {"seal_bytes", "seal_runs", "seal_namespaces"}},
     {"WritePoolStatistics", {"statistics_bytes", "is_statistics_written", "gc_shards_without_counts", "is_blob_sums_known", "is_manifest_sums_known", "is_parent_statistics_loaded"}},
     {"DeleteScheduledBlobs", {"blob_delete_jobs_scheduled", "blob_delete_errors", "delete_chunks", "delete_chunk_jobs_failed", "delete_chunk_job_schedule_failures", "delete_blob_attempts_no_response", "delete_blob_keys_resent", "delete_blob_keys_per_chunk", "delete_blob_keys_ceiling", "delete_blob_throttle_answers", "delete_blob_wave_microseconds", "outcome_rows_dropped"}},

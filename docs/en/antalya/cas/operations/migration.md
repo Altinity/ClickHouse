@@ -467,7 +467,8 @@ dashboards need these changes.
 | `outcome` `Stopped` | `status = 'Cancelled'` |
 | `outcome` `Error` | `status = 'Failed'` |
 | `duration_ms`, `phase_duration_microseconds` | `duration_microseconds` |
-| `candidates_marked`, `entries_condemned` | `blobs_condemned` |
+| `fold_reduce` phase metric `reduce_wait_us` | `reduce_wait_microseconds` on `ReduceBlobReferences` |
+| `candidates_marked`, `entries_condemned` | `blobs_newly_condemned` |
 | `entries_intent_confirmed` | `blobs_scheduled_for_deletion` |
 | `objects_deleted`, `objects_absent`, `objects_replaced`, `objects_spared` | `blobs_deleted`, `blobs_already_absent`, `blobs_replaced`, `blobs_spared` |
 | `entries_bodies_deleted` | `blob_deletes_answered` |
@@ -478,8 +479,8 @@ dashboards need these changes.
 New columns: `query_id`, `thread_id`, `thread_name`, `phase_number`, `gc_generation`, `is_deletion_suppressed`, `namespaces_held`,
 `namespaces_in_frontier`, `namespaces_proven` and `blobs_pending_delete`.
 
-`status` is `Enum8`: compare it only with its values. `status != 'Aborted'` is an exception, and `status = 'Aborted'`
-matches no row. `event_type`, `phase` and `trigger` are `LowCardinality(String)`.
+`outcome` was `Enum8`; `status` is `LowCardinality(String)`, like `event_type`, `phase` and `trigger`. A comparison with an
+old `outcome` value raises no error: `status = 'Aborted'` matches no row, and `status != 'Aborted'` matches every row.
 
 Phases:
 

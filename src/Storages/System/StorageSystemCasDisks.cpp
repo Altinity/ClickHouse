@@ -10,38 +10,13 @@
 #include <Interpreters/Context.h>
 #include <Interpreters/ContentAddressedEnumDataType.h>
 #include <Storages/System/SystemTableSourceRegistry.h>
-#include <Common/Exception.h>
+#include <base/EnumReflection.h>
 
 namespace DB
 {
 
-namespace ErrorCodes
-{
-    extern const int LOGICAL_ERROR;
-}
-
 namespace
 {
-
-using RenewalState = Cas::RenewalDriverState;
-
-/// The numbers are the table's contract; they do not follow the order of the internal enum.
-Int8 renewalStateValue(RenewalState state)
-{
-    switch (state)
-    {
-        case RenewalState::Dormant: return 1;
-        case RenewalState::StartupCall: return 2;
-        case RenewalState::DirectCall: return 3;
-        case RenewalState::RemountCall: return 4;
-        case RenewalState::WorkerIdle: return 5;
-        case RenewalState::WorkerCall: return 6;
-        case RenewalState::ParkRequested: return 7;
-        case RenewalState::Parked: return 8;
-        case RenewalState::Stopping: return 9;
-    }
-    throw Exception(ErrorCodes::LOGICAL_ERROR, "Unknown CAS renewal driver state {}", static_cast<int>(state));
-}
 
 Field nullableUInt64(const std::optional<uint64_t> & value)
 {
@@ -54,16 +29,6 @@ ColumnsDescription StorageSystemCasDisks::getColumnsDescription()
 {
     auto lc_string = std::make_shared<DataTypeLowCardinality>(std::make_shared<DataTypeString>());
     auto state_enum = enumDataType<CasDiskState>();
-    auto renewal_state_enum = std::make_shared<DataTypeEnum8>(DataTypeEnum8::Values{
-        {"Dormant", renewalStateValue(RenewalState::Dormant)},
-        {"StartupCall", renewalStateValue(RenewalState::StartupCall)},
-        {"DirectCall", renewalStateValue(RenewalState::DirectCall)},
-        {"RemountCall", renewalStateValue(RenewalState::RemountCall)},
-        {"WorkerIdle", renewalStateValue(RenewalState::WorkerIdle)},
-        {"WorkerCall", renewalStateValue(RenewalState::WorkerCall)},
-        {"ParkRequested", renewalStateValue(RenewalState::ParkRequested)},
-        {"Parked", renewalStateValue(RenewalState::Parked)},
-        {"Stopping", renewalStateValue(RenewalState::Stopping)}});
 
     return ColumnsDescription
     {
@@ -82,7 +47,7 @@ ColumnsDescription StorageSystemCasDisks::getColumnsDescription()
             "Writer epoch of this server's writable incarnation. NULL on a read-only disk and when no pool is mounted."},
         {"write_admission_remaining_milliseconds", std::make_shared<DataTypeNullable>(std::make_shared<DataTypeUInt64>()),
             "How long this server still admits writes without a committed renewal. 0 once writes are paused. NULL on a read-only disk, when no pool is mounted, and in a terminal state."},
-        {"lease_renewal_state", renewal_state_enum, "State of the mount lease renewal driver."},
+        {"lease_renewal_state", lc_string, "State of the mount lease renewal driver."},
         {"is_lease_renewal_in_progress", std::make_shared<DataTypeUInt8>(), "1 while a lease renewal runs."},
         {"lease_renewal_attempts", std::make_shared<DataTypeUInt64>(), "Conditional writes sent by the current renewal, or by the last one once it ended. 0 before the first renewal."},
         {"last_lease_renewal_error", std::make_shared<DataTypeString>(), "The last failed request of that renewal: '<VERB> <key>: <refused|transport> <code> <message>'. Empty when none failed."},
@@ -102,7 +67,7 @@ void StorageSystemCasDisks::appendRow(MutableColumns & res_columns, const String
     res_columns[i++]->insert(static_cast<UInt8>(snapshot.is_read_only));
     res_columns[i++]->insert(nullableUInt64(snapshot.writer_epoch));
     res_columns[i++]->insert(nullableUInt64(snapshot.write_admission_remaining_milliseconds));
-    res_columns[i++]->insert(renewalStateValue(snapshot.lease_renewal_state));
+    res_columns[i++]->insert(String(magic_enum::enum_name(snapshot.lease_renewal_state)));
     res_columns[i++]->insert(static_cast<UInt8>(snapshot.is_lease_renewal_in_progress));
     res_columns[i++]->insert(snapshot.lease_renewal_attempts);
     res_columns[i++]->insert(snapshot.last_lease_renewal_error);

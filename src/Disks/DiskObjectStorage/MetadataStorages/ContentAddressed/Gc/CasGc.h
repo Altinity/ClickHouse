@@ -204,7 +204,8 @@ struct RoundReport
     /// The generation of the `gc/state` this attempt committed; unset until it commits one.
     std::optional<uint64_t> committed_generation;
     uint64_t candidates = 0;      /// retired entries WRITTEN this round (absent candidates are skipped)
-    /// Answers to this attempt's blob deletes, counted as each answer is applied: `Removed`, `Gone`, `Mismatch`.
+    /// Answers to this attempt's blob deletes, counted as each answer arrives. `deleted`: answered removed or already
+    /// absent, as `CASBlobsDeleted` counts; `absent` is the part of `deleted` answered already absent.
     uint64_t deleted = 0;
     uint64_t absent = 0;
     uint64_t replaced = 0;        /// 412-saves — a health metric

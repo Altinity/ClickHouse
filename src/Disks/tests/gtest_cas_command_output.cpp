@@ -84,9 +84,9 @@ TEST(CASCommandOutput, GcRunColumnsAreGolden)
         "disk_name String",
         "gc_round_attempt_id String",
         "gc_round_number Nullable(UInt64)",
-        "status Enum8('Ok' = 0, 'NotLeader' = 1, 'TooFewChanges' = 2, 'Failed' = 3, 'Cancelled' = 4)",
+        "status LowCardinality(String)",
         "duration_microseconds UInt64",
-        "blobs_condemned UInt64",
+        "blobs_newly_condemned UInt64",
         "blobs_scheduled_for_deletion UInt64",
         "blobs_deleted UInt64",
         "blobs_already_absent UInt64",
@@ -102,29 +102,29 @@ TEST(CASCommandOutput, GcRunColumnsAreGolden)
     EXPECT_EQ(columnList<RoundReport>(roundReportFields()), expected);
 }
 
-/// The `status` column has the type of `system.cas_gc_log.status`, and each verdict's value names the same status there.
+/// The `status` column has the type of `system.cas_gc_log.status`, and each verdict is the value the log writes for it.
 TEST(CASCommandOutput, GcRunStatusValuesAreTheValuesOfTheGcLog)
 {
     const auto log_type = ContentAddressedGarbageCollectionLogElement::statusDataType();
+    EXPECT_EQ(log_type->getName(), "LowCardinality(String)");
     EXPECT_EQ(casReportColumns<RoundReport>(roundReportFields()).getPhysical("status").type->getName(), log_type->getName());
-    const auto & log_enum = dynamic_cast<const DataTypeEnum8 &>(*log_type);
 
+    using Status = GcRoundLogRecord::Status;
     RoundReport not_leader;
     RoundReport deferred = ledRound();
     deferred.deferred = true;
-    const std::vector<std::pair<RoundReport, String>> verdicts{{ledRound(), "Ok"}, {not_leader, "NotLeader"}, {deferred, "TooFewChanges"}};
-    for (const auto & [report, name] : verdicts)
-    {
-        const Int64 value = rowOf<RoundReport>(roundReportFields(), report).at("status").safeGet<Int64>();
-        EXPECT_EQ(String(log_enum.getNameForValue(static_cast<Int8>(value))), name);
-    }
+    const std::vector<std::pair<RoundReport, Status>> verdicts{
+        {ledRound(), Status::Ok}, {not_leader, Status::NotLeader}, {deferred, Status::TooFewChanges}};
+    for (const auto & [report, status] : verdicts)
+        EXPECT_EQ(rowOf<RoundReport>(roundReportFields(), report).at("status"),
+            Field(ContentAddressedGarbageCollectionLogElement::statusName(status)));
 }
 
 TEST(CASCommandOutput, GcRunLeaderRowCarriesTheMeasuredGauges)
 {
     const auto row = rowOf<RoundReport>(roundReportFields(), ledRound());
     EXPECT_EQ(row.at("disk_name").safeGet<String>(), "disk_a");
-    EXPECT_EQ(row.at("status"), Field(static_cast<Int64>(GcRoundLogRecord::Status::Ok)));
+    EXPECT_EQ(row.at("status"), Field("Ok"));
     EXPECT_EQ(row.at("gc_round_attempt_id").safeGet<String>(), "attempt-1");
     EXPECT_EQ(row.at("gc_round_number").safeGet<UInt64>(), 7u);
     EXPECT_EQ(row.at("duration_microseconds").safeGet<UInt64>(), 1234u);
@@ -133,7 +133,7 @@ TEST(CASCommandOutput, GcRunLeaderRowCarriesTheMeasuredGauges)
     EXPECT_EQ(row.at("blobs_replaced").safeGet<UInt64>(), 2u);
     EXPECT_EQ(row.at("blobs_spared").safeGet<UInt64>(), 4u);
     EXPECT_EQ(row.at("manifests_deleted").safeGet<UInt64>(), 5u);
-    EXPECT_EQ(row.at("blobs_condemned").safeGet<UInt64>(), 6u);
+    EXPECT_EQ(row.at("blobs_newly_condemned").safeGet<UInt64>(), 6u);
     EXPECT_EQ(row.at("blobs_scheduled_for_deletion").safeGet<UInt64>(), 8u);
     EXPECT_EQ(row.at("blob_deletes_answered").safeGet<UInt64>(), 9u);
     EXPECT_EQ(row.at("blob_delete_failures").safeGet<UInt64>(), 10u);
@@ -158,7 +158,7 @@ TEST(CASCommandOutput, GcRunNotLeaderRowHasNullRoundNumberAndGauges)
     report.round_attempt_id = "attempt-2";
     report.blobs_pending_delete = 99;
     const auto row = rowOf<RoundReport>(roundReportFields(), report);
-    EXPECT_EQ(row.at("status"), Field(static_cast<Int64>(GcRoundLogRecord::Status::NotLeader)));
+    EXPECT_EQ(row.at("status"), Field("NotLeader"));
     EXPECT_TRUE(row.at("gc_round_number").isNull());
     EXPECT_EQ(row.at("gc_round_attempt_id").safeGet<String>(), "attempt-2");
     EXPECT_TRUE(row.at("blobs_pending_delete").isNull());
@@ -171,7 +171,7 @@ TEST(CASCommandOutput, GcRunDeferredRowKeepsTheRoundNumberAndNullGauges)
     report.deferred = true;
     report.round = 5;
     const auto row = rowOf<RoundReport>(roundReportFields(), report);
-    EXPECT_EQ(row.at("status"), Field(static_cast<Int64>(GcRoundLogRecord::Status::TooFewChanges)));
+    EXPECT_EQ(row.at("status"), Field("TooFewChanges"));
     EXPECT_EQ(row.at("gc_round_number").safeGet<UInt64>(), 5u);
     EXPECT_TRUE(row.at("blobs_pending_delete").isNull());
 }
@@ -201,7 +201,7 @@ TEST(CASCommandOutput, DropPoolMemberColumnsAreGolden)
     const std::vector<String> expected{
         "disk_name String",
         "server_root_id String",
-        "status Enum8('Ok' = 0, 'RetirementUnverified' = 1)",
+        "status LowCardinality(String)",
         "warnings Array(String)",
         "namespaces_removed UInt64",
         "namespaces_already_removed UInt64",
@@ -241,7 +241,7 @@ DecommissionReport decommissionReport(bool retired)
 TEST(CASCommandOutput, DropPoolMemberVerifiedRetirementIsOk)
 {
     const auto row = rowOf<DecommissionReport>(decommissionReportFields(), decommissionReport(true));
-    EXPECT_EQ(row.at("status"), Field(Int64(DropPoolMemberStatus::Ok)));
+    EXPECT_EQ(row.at("status"), Field("Ok"));
     EXPECT_EQ(row.at("server_root_id").safeGet<String>(), "victim");
     EXPECT_EQ(row.at("namespaces_removed").safeGet<UInt64>(), 2u);
     EXPECT_EQ(row.at("namespaces_already_removed").safeGet<UInt64>(), 1u);
@@ -257,7 +257,7 @@ TEST(CASCommandOutput, DropPoolMemberVerifiedRetirementIsOk)
 TEST(CASCommandOutput, DropPoolMemberUnverifiedRetirementFailsWithItsCountsPresent)
 {
     const auto row = rowOf<DecommissionReport>(decommissionReportFields(), decommissionReport(false));
-    EXPECT_EQ(row.at("status"), Field(Int64(DropPoolMemberStatus::RetirementUnverified)));
+    EXPECT_EQ(row.at("status"), Field("RetirementUnverified"));
     EXPECT_EQ(row.at("namespaces_removed").safeGet<UInt64>(), 2u);
     EXPECT_EQ(row.at("manifests_deleted").safeGet<UInt64>(), 6u);
     const Array & warnings = row.at("warnings").safeGet<Array>();
@@ -305,7 +305,7 @@ namespace
 
 const std::vector<String> kFsckSqlColumns{
     "disk_name String",
-    "status Enum8('Ok' = 1, 'Skipped' = 2, 'Conflict' = 3, 'Deferred' = 4, 'Failed' = 5)",
+    "status LowCardinality(String)",
     "first_failure_reason LowCardinality(String)",
     "is_partial UInt8",
     "blobs_missing Nullable(UInt64)",
@@ -355,11 +355,7 @@ const std::vector<String> kFsckSummaryKeys{
 
 String statusOf(const std::map<String, Field> & row)
 {
-    const Int64 number = row.at("status").safeGet<Int64>();
-    for (const ReportEnumLabel & label : reportEnumLabels<CasEventStatus>())
-        if (label.number == number)
-            return String(label.label);
-    return "?";
+    return row.at("status").safeGet<String>();
 }
 
 String reasonOf(const std::map<String, Field> & row)

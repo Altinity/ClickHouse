@@ -452,7 +452,7 @@ Cas::RoundReport CasGcScheduler::runRoundLogged(GcRoundLogRecord::Trigger trigge
     {
         fin.gc_round_number = known_round_number();
         fin.gc_generation = rep.committed_generation;
-        fin.blobs_condemned = rep.condemned;
+        fin.blobs_newly_condemned = rep.condemned;
         fin.blobs_scheduled_for_deletion = rep.intent_confirmed;
         fin.blobs_deleted = rep.deleted;
         fin.blobs_already_absent = rep.absent;
@@ -475,8 +475,9 @@ Cas::RoundReport CasGcScheduler::runRoundLogged(GcRoundLogRecord::Trigger trigge
         if (fin.status == Rec::Status::NotLeader || fin.status == Rec::Status::TooFewChanges)
             return;
         LOG_INFO(log, "GC round finished: gc_round_number={} status={} trigger={} duration_microseconds={} "
-            "blobs_deleted={} blobs_condemned={} error_code={} keys_listed={}",
-            fin.gc_round_number, magic_enum::enum_name(fin.status), magic_enum::enum_name(fin.trigger), fin.duration_microseconds, fin.blobs_deleted, fin.blobs_condemned,
+            "blobs_deleted={} blobs_newly_condemned={} error_code={} keys_listed={}",
+            fin.gc_round_number, magic_enum::enum_name(fin.status), magic_enum::enum_name(fin.trigger), fin.duration_microseconds,
+            fin.blobs_deleted, fin.blobs_newly_condemned,
             fin.error_code, keys_listed);
     };
     {
@@ -625,7 +626,7 @@ void CasGcScheduler::publishAttemptEnd(const GcRoundLogRecord & fin) noexcept
         live.last_success_time = now;
         live.last_led_round_duration_microseconds = fin.duration_microseconds;
     }
-    live.deferred_rounds = fin.status == Status::TooFewChanges ? live.deferred_rounds + 1 : 0;
+    live.too_few_changes_rounds = fin.status == Status::TooFewChanges ? live.too_few_changes_rounds + 1 : 0;
 }
 
 void CasGcScheduler::LivePublisher::phaseStarted(Cas::GcPhase phase, Cas::GcRoundKind round_kind) noexcept

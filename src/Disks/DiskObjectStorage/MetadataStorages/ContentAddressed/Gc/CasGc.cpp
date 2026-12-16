@@ -1037,13 +1037,6 @@ void Gc::applyRedeleteOutcome(RedeleteRoundContext & ctx, const BodyDelete & bod
     ctx.outcome_tallies[ctx.shard].add(outcome_kind);
     if (ctx.round_work_budget.admitOutcomeRow(ctx.shard, outcome))
         ctx.outcomes[ctx.shard].entries.push_back(std::move(outcome));
-    ++ctx.report.bodies_deleted;
-    switch (removal)
-    {
-        case Removal::Removed: ++ctx.report.deleted; break;
-        case Removal::Gone: ++ctx.report.absent; break;
-        case Removal::Mismatch: ++ctx.report.replaced; break;
-    }
 }
 
 Gc::IoJobsResult Gc::runRedeleteIoJobs(
@@ -1330,11 +1323,23 @@ void Gc::redeleteBlobs(
                 queue_changed.notify_all();
             });
 
-            /// Counted right after the answer, before the bookkeeping that can fail the round.
-            const auto count_confirmed_delete = [&](size_t row, Removal removal)
+            /// Counted right after the answer, before the bookkeeping that can fail the round. The event and the report
+            /// are counted together, so `CASBlobsDeleted` and `blobs_deleted` of `system.cas_gc_log` count the same deletes.
+            const auto count_answered_delete = [&](size_t row, Removal removal)
             {
-                if (removal == Removal::Mismatch)
-                    return;
+                ++ctx.report.bodies_deleted;
+                switch (removal)
+                {
+                    case Removal::Removed:
+                        break;
+                    case Removal::Gone:
+                        ++ctx.report.absent;
+                        break;
+                    case Removal::Mismatch:
+                        ++ctx.report.replaced;
+                        return;
+                }
+                ++ctx.report.deleted;
                 ProfileEvents::increment(ProfileEvents::CASBlobsDeleted);
                 ProfileEvents::increment(ProfileEvents::CASBlobsDeletedBytes, entries[row].entry.size);
             };
@@ -1406,7 +1411,7 @@ void Gc::redeleteBlobs(
                     {
                         rows[chunk_rows[i]] = Row::Answered;
                         removals[chunk_rows[i]] = answer[i];
-                        count_confirmed_delete(chunk_rows[i], answer[i]);
+                        count_answered_delete(chunk_rows[i], answer[i]);
                     }
                     blob_chunk_size.onAnswered(chunk, std::chrono::microseconds(static_cast<int64_t>(elapsed_us)), attempt_timeout_ms);
                     released = true;
@@ -1419,7 +1424,7 @@ void Gc::redeleteBlobs(
                             continue;
                         rows[chunk_rows[i]] = Row::Answered;
                         removals[chunk_rows[i]] = *answered[i];
-                        count_confirmed_delete(chunk_rows[i], *answered[i]);
+                        count_answered_delete(chunk_rows[i], *answered[i]);
                     }
                     if (failure == ChunkFailure::Requeue && !unanswered.empty())
                     {
@@ -5472,7 +5477,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     {
         reduce_done_published = shards_done;
         reduce_timer->publish(shards_done, state.gc_shards,
-            {{GcKey::gc_shards_carried, shards_pure_carry}, {GcKey::blobs_condemned, report.condemned - condemned_before}});
+            {{GcKey::gc_shards_carried, shards_pure_carry}, {GcKey::blobs_newly_condemned, report.condemned - condemned_before}});
     };
     for (uint64_t shard = 0; shard < state.gc_shards; ++shard)
     {
@@ -5619,7 +5624,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         reduce_timer->metric(GcKey::spare_head_hinted_at_settle, spare_heads_hinted_at_settle);
         incrementReadAheadEvents(pending_heads);
         incrementReadAheadEvents(spare_heads);
-        reduce_timer->metric(GcKey::reduce_wait_us,
+        reduce_timer->metric(GcKey::reduce_wait_microseconds,
             (reads.jobWaits().wait_ns + pending_heads.wait_ns + reads.familyStats(ReadFamily::SpareHead).wait_ns) / 1000);
     }
     reduce_timer.reset();   /// emits the `ReduceBlobReferences` row
@@ -8260,7 +8265,7 @@ ReportCell roundGauge(const RoundReport & report)
 
 ReportCell roundStatus(const RoundReport & report)
 {
-    return reportEnumCell(roundVerdict(report));
+    return reportLabelCell(roundVerdict(report));
 }
 
 /// The round this attempt tried; a round that did not take the lease established none.
@@ -8285,9 +8290,9 @@ std::span<const ReportField<RoundReport>> roundReportFields()
     static const std::vector<ReportField<R>> fields{
         {"gc_round_attempt_id", ReportKind::Text, reportText<R, &R::round_attempt_id>},
         {"gc_round_number", ReportKind::NullableCount, roundNumber},
-        {"status", ReportKind::Enum, roundStatus, reportEnumLabels<GcRoundLogRecord::Status>()},
+        {"status", ReportKind::Label, roundStatus},
         {"duration_microseconds", ReportKind::Count, reportCount<R, &R::duration_microseconds>},
-        {"blobs_condemned", ReportKind::Count, reportCount<R, &R::condemned>},
+        {"blobs_newly_condemned", ReportKind::Count, reportCount<R, &R::condemned>},
         {"blobs_scheduled_for_deletion", ReportKind::Count, reportCount<R, &R::intent_confirmed>},
         {"blobs_deleted", ReportKind::Count, reportCount<R, &R::deleted>},
         {"blobs_already_absent", ReportKind::Count, reportCount<R, &R::absent>},

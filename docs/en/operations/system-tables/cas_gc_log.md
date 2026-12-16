@@ -43,7 +43,7 @@ them. `clickhouse-disks` and `clickhouse-local` keep no rows emitted before thei
 - `event_type` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — `RoundStart`, `PhaseFinish` (one per phase the attempt reached) or `RoundFinish`.
 - `phase_number` ([UInt8](/sql-reference/data-types/int-uint)) — Position of the phase in the phase list of the round kind, from `1`: the folding round or the rebuild, see [Phases](#phases). `0` on round rows. Phases the round did not run have no row, so numbers can skip.
 - `phase` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — The phase a `PhaseFinish` row describes; empty on round rows. See [Phases](#phases).
-- `status` ([Enum8](/sql-reference/data-types/enum)) — How the round or phase ended: `Ok`, `NotLeader`, `TooFewChanges`, `Failed` or `Cancelled`. See [Statuses](#statuses).
+- `status` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — How the round or phase ended: `Ok`, `NotLeader`, `TooFewChanges`, `Failed` or `Cancelled`. See [Statuses](#statuses).
 - `error_code` ([Int32](/sql-reference/data-types/int-uint)) — Exception code of a `Failed` or `Cancelled` round; `0` on other rows, on phase rows, and on a refusal that did not throw. Monitor this column rather than `error`.
 - `error` ([String](/sql-reference/data-types/string)) — Why the round failed or was refused: the exception message, or the refusal of a rebuild. A rebuild `NotLeader` row says that another GC leader holds the lease. Empty on phase rows.
 - `duration_microseconds` ([UInt64](/sql-reference/data-types/int-uint)) — Duration of the phase or of the round. Phase durations do not sum to the round: the round also does untimed work between phases.
@@ -54,10 +54,10 @@ them. `clickhouse-disks` and `clickhouse-local` keep no rows emitted before thei
 - `gc_round_number` ([UInt64](/sql-reference/data-types/int-uint)) — The GC round the attempt works toward; `0` until the attempt knows it. A folding round knows it once it holds the GC lease; a rebuild, during its `ReplayOwners` phase, after reading the owners. Attempts that did not commit can share a number. A `TooFewChanges` round has the number of the round it would have committed.
 - `gc_generation` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — On a `RoundFinish` row, the generation the attempt wrote with the GC state; `NULL` when no state write was confirmed. After an unresolved write (the error says `unresolved`) the state may have changed: read [`system.cas_gc`](/operations/system-tables/cas_gc) or run another round. A `Failed` or `Cancelled` row can have it: the exception came after the commit.
 - `trigger` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — `Scheduled` (background tick), `Manual` (`SYSTEM CAS GC RUN`) or `Rebuild` (`SYSTEM CAS GC REBUILD`).
-- `blobs_condemned` ([UInt64](/sql-reference/data-types/int-uint)) — Blobs the attempt marked for deletion.
+- `blobs_newly_condemned` ([UInt64](/sql-reference/data-types/int-uint)) — Blobs the attempt marked for deletion.
 - `blobs_scheduled_for_deletion` ([UInt64](/sql-reference/data-types/int-uint)) — Condemned blobs whose deletion intent the attempt confirmed. A later round deletes their bodies.
-- `blobs_deleted` ([UInt64](/sql-reference/data-types/int-uint)) — Blob deletes the store answered as removed.
-- `blobs_already_absent` ([UInt64](/sql-reference/data-types/int-uint)) — Blob deletes the store answered as already gone.
+- `blobs_deleted` ([UInt64](/sql-reference/data-types/int-uint)) — Blob deletes the store answered as removed or already absent, as `CASBlobsDeleted` counts.
+- `blobs_already_absent` ([UInt64](/sql-reference/data-types/int-uint)) — The part of `blobs_deleted` the store answered as already absent.
 - `blobs_replaced` ([UInt64](/sql-reference/data-types/int-uint)) — Blob deletes refused because the body has a newer version.
 - `blobs_spared` ([UInt64](/sql-reference/data-types/int-uint)) — Condemned blobs referenced again and left alone.
 - `blob_delete_failures` ([UInt64](/sql-reference/data-types/int-uint)) — Pending rows with a failed `HEAD` or blob delete job, plus one per refused job enqueue. A failure fails the round; its rows stay `pending` and the next round retries them.
@@ -189,7 +189,7 @@ Request counts are in the `ProfileEvents` column of the same row.
 | `ReduceBlobReferences` | `spare_head_reads_ahead_used` | Of them, answers the fold used. The rest the fold passed without needing them. |
 | `ReduceBlobReferences` | `spare_head_reads_inline` | `HEAD`s of spared rows the fold made itself because none was started. All of them at `cas_gc_io_concurrency` 1. |
 | `ReduceBlobReferences` | `spare_head_hinted_at_settle` | Spared rows whose `HEAD` was started only when the fold reached the row, because the look-ahead had not offered it. 0 at `cas_gc_io_concurrency` 1. |
-| `ReduceBlobReferences` | `reduce_wait_us` | Microseconds the GC thread spent waiting for answers from the GC I/O pool: for the create jobs and for the `pending` and spared row `HEAD`s, including requests that ran inline at `cas_gc_io_concurrency` 1, and for dropping hinted `pending` and spared row `HEAD`s that were not needed. It explains a slow round and is not a throughput figure. |
+| `ReduceBlobReferences` | `reduce_wait_microseconds` | Microseconds the GC thread spent waiting for answers from the GC I/O pool: for the create jobs and for the `pending` and spared row `HEAD`s, including requests that ran inline at `cas_gc_io_concurrency` 1, and for dropping hinted `pending` and spared row `HEAD`s that were not needed. It explains a slow round and is not a throughput figure. |
 | `ReduceBlobReferences` | `retirements_matched` | Edges the orphan-manifest sweep retired that were still present. A nonzero value makes the manifest figures of the pool statistics unknown until `SYSTEM CAS GC REBUILD FORCE`. |
 | `WriteFoldSeal` | `seal_bytes` | Size of the new fold seal. |
 | `WritePoolStatistics` | `statistics_bytes` | Size of the statistics object. 0 when it could not be built. |
@@ -238,7 +238,7 @@ Request counts are in the `ProfileEvents` column of the same row.
 
 The `*_reads_ahead`, `*_reads_inline` and `*_wait_microseconds` keys depend on `cas_gc_io_concurrency`: at `1` the
 fold reads ahead nothing. The `*_reads_ahead_used` and `*_reads_inline` keys of one family sum to the reads the fold
-used. `pending_head_reads_issued`, `pending_head_hinted_at_settle`, the `spare_head_*` keys and `reduce_wait_us` depend
+used. `pending_head_reads_issued`, `pending_head_hinted_at_settle`, the `spare_head_*` keys and `reduce_wait_microseconds` depend
 on it too; the takes do not.
 
 Per round and per family, the events `CASGCReadAheadHits`, `CASGCReadAheadMisses` and `CASGCReadAheadWasted` add
@@ -273,7 +273,7 @@ The last rounds of a disk:
 
 ```sql
 SELECT event_time, gc_round_number, status, gc_generation, error_code,
-       duration_microseconds, blobs_condemned, blobs_deleted, manifests_deleted, is_deletion_suppressed
+       duration_microseconds, blobs_newly_condemned, blobs_deleted, manifests_deleted, is_deletion_suppressed
 FROM system.cas_gc_log
 WHERE event_type = 'RoundFinish' AND disk_name = 'ca'
 ORDER BY event_time_microseconds DESC

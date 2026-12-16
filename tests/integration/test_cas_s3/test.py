@@ -253,7 +253,7 @@ def test_blob_requests_per_insert():
     node.query("DROP TABLE t_requests_1 SYNC")
     condemned = 0
     for _ in range(40):
-        condemned = gc_round(node, disk)["blobs_condemned"]
+        condemned = gc_round(node, disk)["blobs_newly_condemned"]
         if condemned > 0:
             break
     assert condemned == blobs

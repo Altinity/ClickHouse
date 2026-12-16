@@ -447,7 +447,7 @@ decision, decode, counter and event stays on the round thread. For the same comp
 not depend on the setting, except the ones that describe the read-ahead itself. In the intake phases these are the
 `*_reads_ahead`, `*_reads_ahead_used`, `*_reads_inline` and `*_wait_microseconds` keys; for each family,
 `*_reads_ahead_used` plus `*_reads_inline` does not depend on it. In `ReduceBlobReferences` they are
-`reduce_wait_us`, `pending_head_reads_issued`, `pending_head_hinted_at_settle` and the `spare_head_*` keys. The two kinds of `HEAD`
+`reduce_wait_microseconds`, `pending_head_reads_issued`, `pending_head_hinted_at_settle` and the `spare_head_*` keys. The two kinds of `HEAD`
 the merge reads ahead (`pending` rows and spared rows) each keep a window of their own, so a run of one kind cannot
 hold the look-ahead of the other. The `HEAD` of a blob that reached zero in the round and has no row is not read
 ahead: it is sent in the blob's create job (phase 10). Two more things differ. A request read ahead counts in the
@@ -526,9 +526,9 @@ Recomputes the per-shard in-degree snapshot and computes the round's single dest
 - **Ends the round with `ABORTED`** ("gc/state moved during the round") instead of `CORRUPTED_DATA` when the merge
   reports `CORRUPTED_DATA` and a `HEAD` of `gc/state` then shows another version or no object: the round cannot
   commit, and a newer leader's retention removes the parent runs a deposed leader reads
-- **Observability:** phase row `ReduceBlobReferences`; the `RoundFinish` row carries `blobs_condemned`,
+- **Observability:** phase row `ReduceBlobReferences`; the `RoundFinish` row carries `blobs_newly_condemned`,
   `blobs_scheduled_for_deletion`, `is_deletion_suppressed` and `blobs_pending_delete`. The `candidate_head_takes`,
-  `pending_head_*` and `reduce_wait_us` keys say how the `HEAD`s of the merge were served and how long the round
+  `pending_head_*` and `reduce_wait_microseconds` keys say how the `HEAD`s of the merge were served and how long the round
   thread waited for them
 
 `suppress_destructive` is true on any recorded anomaly, any hold in the seal about to be made

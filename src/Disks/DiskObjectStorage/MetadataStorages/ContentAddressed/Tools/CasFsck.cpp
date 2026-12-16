@@ -2198,7 +2198,7 @@ namespace
 
 ReportCell fsckStatusCell(const FsckReport & report)
 {
-    return reportEnumCell(fsckStatus(report));
+    return reportLabelCell(fsckStatus(report));
 }
 
 /// Empty on success.
@@ -2270,7 +2270,7 @@ const std::vector<FsckFieldEntry> & fsckFieldTable()
     using R = FsckReport;
     constexpr ReportKind Nullable = ReportKind::NullableCount;
     static const std::vector<FsckFieldEntry> table{
-        {{"status", ReportKind::Enum, fsckStatusCell, reportEnumLabels<CasEventStatus>()}, true},
+        {{"status", ReportKind::Label, fsckStatusCell}, true},
         {{"first_failure_reason", ReportKind::Label, fsckFirstFailureReasonCell}, true},
         {{"is_partial", ReportKind::Flag, [](const R & report) -> ReportCell { return uint64_t{report.incomplete()}; }}, true},
         {{"blobs_missing", Nullable, fsckFindingCount<&R::blobs_missing, reachableChecked>}, true},

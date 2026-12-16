@@ -88,8 +88,8 @@ struct GcLiveState
     /// End and duration of the last attempt that led a round: `Ok` or `TooFewChanges`.
     std::optional<SystemTime> last_success_time;
     std::optional<UInt64> last_led_round_duration_microseconds;
-    /// Consecutive finished attempts that deferred the fold.
-    UInt64 deferred_rounds = 0;
+    /// Consecutive finished attempts that ended `TooFewChanges`.
+    UInt64 too_few_changes_rounds = 0;
 
     /// What the attempt counted so far; empty when no attempt is in flight. Reads the group's counters, so call it
     /// on a copy, never under the scheduler's mutex.

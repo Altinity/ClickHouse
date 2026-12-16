@@ -196,9 +196,7 @@ TEST(CASDisksTable, ColumnsAndEnumNumbersAreFixed)
         {"is_read_only", "UInt8"},
         {"writer_epoch", "Nullable(UInt64)"},
         {"write_admission_remaining_milliseconds", "Nullable(UInt64)"},
-        {"lease_renewal_state",
-            "Enum8('Dormant' = 1, 'StartupCall' = 2, 'DirectCall' = 3, 'RemountCall' = 4, 'WorkerIdle' = 5, "
-            "'WorkerCall' = 6, 'ParkRequested' = 7, 'Parked' = 8, 'Stopping' = 9)"},
+        {"lease_renewal_state", "LowCardinality(String)"},
         {"is_lease_renewal_in_progress", "UInt8"},
         {"lease_renewal_attempts", "UInt64"},
         {"last_lease_renewal_error", "String"},
@@ -215,16 +213,6 @@ TEST(CASDisksTable, EveryStateEnumeratorIsAValueOfItsColumn)
 {
     const ColumnsDescription columns = StorageSystemCasDisks::getColumnsDescription();
     DB::Cas::tests::expectEnum8CoversEnumerators<CasDiskState>(columns.get("state").type);
-
-    /// The renewal numbers are the table's contract, so only the names are tied to the enumerators.
-    const auto & renewal = dynamic_cast<const DataTypeEnum8 &>(*columns.get("lease_renewal_state").type);
-    std::set<String> column_names;
-    for (const auto & [name, value] : renewal.getValues())
-        column_names.insert(name);
-    std::set<String> enumerator_names;
-    for (const auto & name : magic_enum::enum_names<Cas::RenewalDriverState>())
-        enumerator_names.insert(String(name));
-    EXPECT_EQ(column_names, enumerator_names);
 }
 
 TEST(CASDisksTable, RowCarriesTheNumbersAndNullsOfItsSnapshot)
@@ -254,7 +242,7 @@ TEST(CASDisksTable, RowCarriesTheNumbersAndNullsOfItsSnapshot)
     EXPECT_EQ(row.at("is_read_only"), Field(UInt64{1}));
     EXPECT_EQ(row.at("writer_epoch"), Field(UInt64{77}));
     EXPECT_EQ(row.at("write_admission_remaining_milliseconds"), Field(UInt64{0})) << "0 is a value, not NULL";
-    EXPECT_EQ(row.at("lease_renewal_state"), Field(Int8{8}));
+    EXPECT_EQ(row.at("lease_renewal_state"), Field("Parked"));
     EXPECT_EQ(row.at("is_lease_renewal_in_progress"), Field(UInt64{1}));
     EXPECT_EQ(row.at("lease_renewal_attempts"), Field(UInt64{3}));
     EXPECT_EQ(row.at("last_lease_renewal_error"), Field("PUT k: transport Timeout"));
@@ -264,7 +252,7 @@ TEST(CASDisksTable, RowCarriesTheNumbersAndNullsOfItsSnapshot)
     EXPECT_TRUE(empty_row.at("non_live_start_time").isNull());
     EXPECT_TRUE(empty_row.at("writer_epoch").isNull());
     EXPECT_TRUE(empty_row.at("write_admission_remaining_milliseconds").isNull());
-    EXPECT_EQ(empty_row.at("lease_renewal_state"), Field(Int8{1}));
+    EXPECT_EQ(empty_row.at("lease_renewal_state"), Field("Dormant"));
     EXPECT_EQ(empty_row.at("state"), Field(static_cast<Int8>(CasDiskState::Constructing)));
 }
 

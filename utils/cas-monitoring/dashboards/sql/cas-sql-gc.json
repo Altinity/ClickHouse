@@ -154,8 +154,8 @@
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT hostName() AS server, disk_name, state, is_leader, last_tick_time, next_tick_time, leader_server_root_id,\n       leader_last_progress_time, last_round_status, last_round_end_time,\n       last_round_duration_microseconds / 1e6 AS last_round_s, last_success_time,\n       deferred_rounds, last_error_code, last_error\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk)\nORDER BY disk_name, is_leader DESC, server",
-     "rawQuery": "SELECT hostName() AS server, disk_name, state, is_leader, last_tick_time, next_tick_time, leader_server_root_id,\n       leader_last_progress_time, last_round_status, last_round_end_time,\n       last_round_duration_microseconds / 1e6 AS last_round_s, last_success_time,\n       deferred_rounds, last_error_code, last_error\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk)\nORDER BY disk_name, is_leader DESC, server",
+     "query": "SELECT hostName() AS server, disk_name, state, is_leader, last_tick_time, next_tick_time, leader_server_root_id,\n       leader_last_progress_time, last_round_status, last_round_end_time,\n       last_round_duration_microseconds / 1e6 AS last_round_s, last_success_time,\n       too_few_changes_rounds, last_error_code, last_error\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk)\nORDER BY disk_name, is_leader DESC, server",
+     "rawQuery": "SELECT hostName() AS server, disk_name, state, is_leader, last_tick_time, next_tick_time, leader_server_root_id,\n       leader_last_progress_time, last_round_status, last_round_end_time,\n       last_round_duration_microseconds / 1e6 AS last_round_s, last_success_time,\n       too_few_changes_rounds, last_error_code, last_error\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk)\nORDER BY disk_name, is_leader DESC, server",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -235,7 +235,7 @@
      {
       "matcher": {
        "id": "byName",
-       "options": "deferred_rounds"
+       "options": "too_few_changes_rounds"
       },
       "properties": [
        {
@@ -1383,8 +1383,8 @@
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT $timeSeries AS t,\n       sum(blobs_condemned) AS condemned,\n       sum(blobs_scheduled_for_deletion) AS scheduled,\n       sum(blobs_deleted) AS deleted,\n       sum(blobs_already_absent) AS already_absent,\n       sum(blobs_spared) AS spared,\n       sum(blobs_replaced) AS replaced,\n       sum(manifests_deleted) AS manifests_deleted,\n       sum(mounts_fenced) AS mounts_fenced\nFROM clusterAllReplicas('$cluster', system.cas_gc_log)\nWHERE $timeFilter AND event_type = 'RoundFinish' AND disk_name IN ($disk) AND hostname IN ($host) AND gc_generation IS NOT NULL\nGROUP BY t\nORDER BY t",
-     "rawQuery": "SELECT $timeSeries AS t,\n       sum(blobs_condemned) AS condemned,\n       sum(blobs_scheduled_for_deletion) AS scheduled,\n       sum(blobs_deleted) AS deleted,\n       sum(blobs_already_absent) AS already_absent,\n       sum(blobs_spared) AS spared,\n       sum(blobs_replaced) AS replaced,\n       sum(manifests_deleted) AS manifests_deleted,\n       sum(mounts_fenced) AS mounts_fenced\nFROM clusterAllReplicas('$cluster', system.cas_gc_log)\nWHERE $timeFilter AND event_type = 'RoundFinish' AND disk_name IN ($disk) AND hostname IN ($host) AND gc_generation IS NOT NULL\nGROUP BY t\nORDER BY t",
+     "query": "SELECT $timeSeries AS t,\n       sum(blobs_newly_condemned) AS condemned,\n       sum(blobs_scheduled_for_deletion) AS scheduled,\n       sum(blobs_deleted) AS deleted,\n       sum(blobs_already_absent) AS already_absent,\n       sum(blobs_spared) AS spared,\n       sum(blobs_replaced) AS replaced,\n       sum(manifests_deleted) AS manifests_deleted,\n       sum(mounts_fenced) AS mounts_fenced\nFROM clusterAllReplicas('$cluster', system.cas_gc_log)\nWHERE $timeFilter AND event_type = 'RoundFinish' AND disk_name IN ($disk) AND hostname IN ($host) AND gc_generation IS NOT NULL\nGROUP BY t\nORDER BY t",
+     "rawQuery": "SELECT $timeSeries AS t,\n       sum(blobs_newly_condemned) AS condemned,\n       sum(blobs_scheduled_for_deletion) AS scheduled,\n       sum(blobs_deleted) AS deleted,\n       sum(blobs_already_absent) AS already_absent,\n       sum(blobs_spared) AS spared,\n       sum(blobs_replaced) AS replaced,\n       sum(manifests_deleted) AS manifests_deleted,\n       sum(mounts_fenced) AS mounts_fenced\nFROM clusterAllReplicas('$cluster', system.cas_gc_log)\nWHERE $timeFilter AND event_type = 'RoundFinish' AND disk_name IN ($disk) AND hostname IN ($host) AND gc_generation IS NOT NULL\nGROUP BY t\nORDER BY t",
      "format": "time_series",
      "intervalFactor": 1,
      "interval": "",

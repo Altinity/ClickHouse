@@ -1,12 +1,10 @@
 #include <Interpreters/ContentAddressedGarbageCollectionLog.h>
 #include <Interpreters/CasSystemLogQueue.h>
-#include <Interpreters/ContentAddressedEnumDataType.h>
 #include <base/EnumReflection.h>
 #include <base/getFQDNOrHostName.h>
 #include <DataTypes/DataTypeDate.h>
 #include <DataTypes/DataTypeDateTime.h>
 #include <DataTypes/DataTypeDateTime64.h>
-#include <DataTypes/DataTypeEnum.h>
 #include <DataTypes/DataTypeLowCardinality.h>
 #include <DataTypes/DataTypeMap.h>
 #include <DataTypes/DataTypeNullable.h>
@@ -35,12 +33,17 @@ Map mapOf(const std::map<String, UInt64> & entries)
 
 DataTypePtr ContentAddressedGarbageCollectionLogElement::statusDataType()
 {
-    return enumDataType<Rec::Status>();
+    return std::make_shared<DataTypeLowCardinality>(std::make_shared<DataTypeString>());
 }
 
 DataTypePtr ContentAddressedGarbageCollectionLogElement::triggerDataType()
 {
     return std::make_shared<DataTypeLowCardinality>(std::make_shared<DataTypeString>());
+}
+
+String ContentAddressedGarbageCollectionLogElement::statusName(Cas::GcRoundLogRecord::Status status)
+{
+    return String(magic_enum::enum_name(status));
 }
 
 String ContentAddressedGarbageCollectionLogElement::triggerName(Cas::GcRoundLogRecord::Trigger trigger)
@@ -92,10 +95,10 @@ ColumnsDescription ContentAddressedGarbageCollectionLogElement::getColumnsDescri
             "On a `RoundFinish` row, the generation the attempt wrote with the GC state; NULL when it wrote none. "
             "A `Failed` or `Cancelled` row can have it: the exception came after the commit."},
         {"trigger", triggerDataType(), "`Scheduled` (background tick), `Manual` (`SYSTEM CAS GC RUN`) or `Rebuild` (`SYSTEM CAS GC REBUILD`)."},
-        {"blobs_condemned", uint64, "Blobs the attempt marked for deletion."},
+        {"blobs_newly_condemned", uint64, "Blobs the attempt marked for deletion."},
         {"blobs_scheduled_for_deletion", uint64, "Condemned blobs whose deletion intent the attempt confirmed."},
-        {"blobs_deleted", uint64, "Blob deletes the store answered as removed."},
-        {"blobs_already_absent", uint64, "Blob deletes the store answered as already gone."},
+        {"blobs_deleted", uint64, "Blob deletes the store answered as removed or already absent, as `CASBlobsDeleted` counts."},
+        {"blobs_already_absent", uint64, "The part of `blobs_deleted` the store answered as already absent."},
         {"blobs_replaced", uint64, "Blob deletes refused because the body has a newer version."},
         {"blobs_spared", uint64, "Condemned blobs referenced again and left alone."},
         {"blob_delete_failures", uint64, "Pending rows with a failed `HEAD` or blob delete job, plus one per refused job enqueue. A failure fails the round."},
@@ -129,7 +132,7 @@ void ContentAddressedGarbageCollectionLogElement::appendToBlock(MutableColumns &
     columns[i++]->insert(String(magic_enum::enum_name(r.event_type)));
     columns[i++]->insert(r.phase_number);
     columns[i++]->insert(r.phase);
-    columns[i++]->insert(static_cast<Int8>(r.status));
+    columns[i++]->insert(statusName(r.status));
     columns[i++]->insert(r.error_code);
     columns[i++]->insert(r.error);
     columns[i++]->insert(r.duration_microseconds);
@@ -140,7 +143,7 @@ void ContentAddressedGarbageCollectionLogElement::appendToBlock(MutableColumns &
     columns[i++]->insert(r.gc_round_number);
     columns[i++]->insert(r.gc_generation ? Field(*r.gc_generation) : Field());
     columns[i++]->insert(triggerName(r.trigger));
-    columns[i++]->insert(r.blobs_condemned);
+    columns[i++]->insert(r.blobs_newly_condemned);
     columns[i++]->insert(r.blobs_scheduled_for_deletion);
     columns[i++]->insert(r.blobs_deleted);
     columns[i++]->insert(r.blobs_already_absent);

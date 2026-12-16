@@ -339,7 +339,7 @@ TEST(CASGCLiveState, ThrowingRoundLeavesNoRunningRow)
     EXPECT_TRUE(failed.gc_round_attempt_id.empty());
     EXPECT_EQ(failed.last_round_status, Rec::Status::Failed);
     const auto failed_row = tableRow("ca", failed);
-    EXPECT_EQ(failed_row.at("last_round_status"), DB::Field(static_cast<Int8>(Rec::Status::Failed)));
+    EXPECT_EQ(failed_row.at("last_round_status"), DB::Field("Failed"));
     EXPECT_EQ(failed.last_error_code, DB::ErrorCodes::BAD_ARGUMENTS);
     EXPECT_NE(failed.last_error.find("injected list failure"), String::npos) << failed.last_error;
     EXPECT_TRUE(failed.last_round_end_time.has_value());
@@ -378,15 +378,15 @@ TEST(CASGCLiveState, StoppedAndManualRun)
     EXPECT_FALSE(after.next_tick_time.has_value());
 }
 
-/// `deferred_rounds` counts the trailing run of deferred attempts and returns to 0 after a fold.
-TEST(CASGCLiveState, DeferredRoundsCountAndReset)
+/// `too_few_changes_rounds` counts the trailing run of `TooFewChanges` attempts and returns to 0 after a fold.
+TEST(CASGCLiveState, TooFewChangesRoundsCountAndReset)
 {
     auto backend = std::make_shared<InMemoryBackend>();
     auto store = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test"});
     std::vector<Rec> rows;
     CasGcScheduler sched(store, kRequestedRoundsOnly, "test::gc", "ca", [&](const Rec & r) { rows.push_back(r); });
 
-    const auto trailing_deferred = [&]
+    const auto trailing_too_few_changes = [&]
     {
         UInt64 count = 0;
         for (auto it = rows.rbegin(); it != rows.rend(); ++it)
@@ -403,19 +403,19 @@ TEST(CASGCLiveState, DeferredRoundsCountAndReset)
     for (int i = 0; i < 2; ++i)
     {
         ASSERT_TRUE(sched.runOneRoundNow(Rec::Trigger::Manual).deferred) << "round " << i;
-        EXPECT_EQ(sched.liveState().deferred_rounds, trailing_deferred());
+        EXPECT_EQ(sched.liveState().too_few_changes_rounds, trailing_too_few_changes());
     }
-    EXPECT_EQ(sched.liveState().deferred_rounds, 2u);
+    EXPECT_EQ(sched.liveState().too_few_changes_rounds, 2u);
 
     seedGarbageBlobs(store, 2);
     bool folded = false;
     for (int i = 0; i < 8 && !folded; ++i)
     {
         folded = !sched.runOneRoundNow(Rec::Trigger::Manual).deferred;
-        EXPECT_EQ(sched.liveState().deferred_rounds, trailing_deferred()) << "round " << i;
+        EXPECT_EQ(sched.liveState().too_few_changes_rounds, trailing_too_few_changes()) << "round " << i;
     }
     ASSERT_TRUE(folded) << "no round folded within eight rounds";
-    EXPECT_EQ(sched.liveState().deferred_rounds, 0u);
+    EXPECT_EQ(sched.liveState().too_few_changes_rounds, 0u);
 }
 
 /// A reader returns while `stop` is joining a round held inside a request.
@@ -821,7 +821,7 @@ namespace
 const std::map<String, std::set<String>> kLivePhaseKeys = {
     {"PlanFold", {"ref_keys_listed"}},
     {"ReadRefChanges", {"ref_logs_applied", "deltas_emitted", "ref_log_absent_reads"}},
-    {"ReduceBlobReferences", {"gc_shards_carried", "blobs_condemned"}},
+    {"ReduceBlobReferences", {"gc_shards_carried", "blobs_newly_condemned"}},
     {"DeleteScheduledBlobs", {"blob_deletes_answered", "blob_delete_jobs_scheduled"}},
     {"CommitRound", {"generations_visited"}},
     {"ReclaimUnusedGenerations", {"generations_reclaim_attempted", "objects_delete_attempted"}},
@@ -833,7 +833,7 @@ const std::map<String, std::set<String>> kLivePhaseKeys = {
 };
 
 /// Live keys that are counters of the `RoundFinish` row rather than metrics of the phase row; named as those columns.
-const std::set<String> kLiveRoundCounterKeys = {"blobs_condemned", "blob_deletes_answered", "manifests_deleted"};
+const std::set<String> kLiveRoundCounterKeys = {"blobs_newly_condemned", "blob_deletes_answered", "manifests_deleted"};
 
 /// What a round published while its phases ran, in order, with the requests the backend had received by then.
 struct ProgressRecorder : GcLivePublisher
@@ -1008,7 +1008,7 @@ TEST(CASGCLiveState, ReduceShowsShardsAndBatchesPureCarries)
     const UInt64 reduced = kShards - carried;
     EXPECT_LE(reduce.size(), reduced + 1) << "a carried shard was published on its own";
     EXPECT_LE(recorder.requestFree(gcPhaseName(GcPhase::ReduceBlobReferences)), 1u);
-    EXPECT_GT(keyOf(reduce.back(), GcKey::blobs_condemned), 0u);
+    EXPECT_GT(keyOf(reduce.back(), GcKey::blobs_newly_condemned), 0u);
 }
 
 /// The pending deletes show deletes answered of deletes decided, advancing per shard batch.
@@ -1800,7 +1800,7 @@ TEST(CASGCLiveState, ColumnOrderAndTypes)
         "phase_number", "phases_in_round", "phase", "phase_elapsed_microseconds", "phase_work_done", "phase_work_total",
         "phase_metrics", "ProfileEvents",
         "last_round_status", "last_round_end_time", "last_round_duration_microseconds", "last_error_code", "last_error",
-        "last_success_time", "deferred_rounds",
+        "last_success_time", "too_few_changes_rounds",
         "statistics_generation", "statistics_time"};
     expected.insert(expected.end(), kStatisticsCountColumns.begin(), kStatisticsCountColumns.end());
     EXPECT_EQ(names, expected);
@@ -1810,8 +1810,7 @@ TEST(CASGCLiveState, ColumnOrderAndTypes)
     EXPECT_EQ(description.get("leader_server_root_id").type->getName(), "LowCardinality(String)");
     EXPECT_EQ(description.get("phase_number").type->getName(), "UInt8");
     EXPECT_EQ(description.get("phases_in_round").type->getName(), "UInt8");
-    EXPECT_EQ(description.get("last_round_status").type->getName(),
-        "Nullable(Enum8('Ok' = 0, 'NotLeader' = 1, 'TooFewChanges' = 2, 'Failed' = 3, 'Cancelled' = 4))");
+    EXPECT_EQ(description.get("last_round_status").type->getName(), "LowCardinality(Nullable(String))");
     EXPECT_EQ(description.get("trigger").type->getName(), "LowCardinality(Nullable(String))");
     EXPECT_EQ(description.get("state").type->getName(),
         "Enum8('Running' = 1, 'Idle' = 2, 'Follower' = 3, 'Stopped' = 4, 'Disabled' = 5)");

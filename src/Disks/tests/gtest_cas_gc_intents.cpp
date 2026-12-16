@@ -9218,6 +9218,30 @@ TEST(CASObjectEvents, GCAlreadyAbsentBodyIsNotCounted)
     EXPECT_EQ(counter(ProfileEvents::CASBlobsDeletedBytes) - bytes_before, total - eventPayloadSize(1));
 }
 
+/// The body leaves the store between the round's `HEAD` and its delete: the store answers "already absent", and the
+/// event and the `deleted` count of the attempt both count that delete.
+TEST(CASObjectEvents, GCDeleteAnsweredAbsentCountsAsDeleted)
+{
+    auto pool = makePool();
+    makePendingSized(pool, kEventBlobs);
+    ASSERT_FALSE(HasFailure());
+    pool.backend->before_body_delete = [&](const String & key)
+    {
+        OperationForTest op(*pool.backend);
+        const auto meta = (*op).head(key, Retry::standard());
+        ASSERT_TRUE(meta.has_value());
+        ASSERT_EQ((*op).remove(key, meta->etag, Retry::standard()), Removal::Removed);
+    };
+    const uint64_t deleted_before = counter(ProfileEvents::CASBlobsDeleted);
+
+    const RoundReport report = pool.round();
+
+    ASSERT_FALSE(pool.backend->before_body_delete) << "positive control: a delete was sent";
+    ASSERT_EQ(report.absent, 1u);
+    EXPECT_EQ(counter(ProfileEvents::CASBlobsDeleted) - deleted_before, kEventBlobs.size());
+    EXPECT_EQ(report.deleted, kEventBlobs.size());
+}
+
 /// A writer republishes blob 1 between the round's `HEAD` and its delete: the store answers `Mismatch`.
 TEST(CASObjectEvents, GCReplacedBodyIsNotDeleted)
 {

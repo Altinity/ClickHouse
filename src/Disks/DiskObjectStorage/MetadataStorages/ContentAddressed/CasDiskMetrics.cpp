@@ -38,13 +38,12 @@ const char * fsckFieldDescription(std::string_view field)
         for (const auto & [name, text] : texts)
         {
             String description = text;
-            for (const ReportField<FsckReport> & entry : fsckSqlFields())
+            if (name == "status")
             {
-                if (entry.name != name || entry.kind != ReportKind::Enum)
-                    continue;
-                description += " Its `Enum8` number:";
-                for (size_t i = 0; i < entry.labels.size(); ++i)
-                    description += fmt::format("{} `{}` = {}", i == 0 ? "" : ",", entry.labels[i].label, entry.labels[i].number);
+                const auto labels = reportEnumLabels<CasEventStatus>();
+                description += " Its number:";
+                for (size_t i = 0; i < labels.size(); ++i)
+                    description += fmt::format("{} `{}` = {}", i == 0 ? "" : ",", labels[i].label, labels[i].number);
                 description += ".";
             }
             result.emplace(name, std::move(description));
@@ -221,11 +220,14 @@ FsckMetricsSample makeFsckMetricsSample(const FsckReport & report, uint64_t fini
     {
         if (std::find(kFsckMetricFields.begin(), kFsckMetricFields.end(), field.name) == kFsckMetricFields.end())
             continue;
+        if (field.name == "status")
+        {
+            sample.fields.emplace_back(String(field.name), static_cast<double>(fsckStatus(report)));
+            continue;
+        }
         const ReportCell cell = field.value(report);
         if (const auto * value = std::get_if<uint64_t>(&cell))
             sample.fields.emplace_back(String(field.name), static_cast<double>(*value));
-        else if (const auto * number = std::get_if<ReportEnumValue>(&cell))
-            sample.fields.emplace_back(String(field.name), static_cast<double>(number->number));
     }
     return sample;
 }

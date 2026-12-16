@@ -168,8 +168,10 @@ LIMIT 10;
   could not be listed. A query over all disks fails as a whole when one pool is unreachable.
 - Read `system.cas_gc` for GC leadership and for the time of the last success.
 - A monitor must accept an enum label it does not know: during an upgrade, servers of two versions answer.
-- `status` and `state` in the CAS system tables are `Enum8`: compare them only with their values. `!=` with any
-  other string, `''` included, is an exception that fails the whole query; `=` with one matches no row.
+- `state` in the CAS system tables and `system.cas_log.status` are `Enum8`: compare them only with their values.
+  `!=` with any other string, `''` included, is an exception that fails the whole query; `=` with one matches no row.
+- `system.cas_gc_log.status`, `system.cas_gc.last_round_status` and the `status` of every `SYSTEM CAS` result are
+  `LowCardinality(String)`: a value they never take matches no row and raises no error.
 - Load the ready alert rules from `utils/cas-monitoring/alerts/`. Prometheus does not read them until
   `rule_files` in `prometheus.yml` names one of the two files. `utils/cas-monitoring/README.md` has the steps
   and the command that confirms the rules are loaded.
@@ -518,7 +520,7 @@ the previous numbers and raises `CASFsckRunsFailed`; a scan stopped by `KILL QUE
 | Metric | Field of the result |
 |---|---|
 | `CASFsckAgeSeconds` | Seconds since the scan finished |
-| `CASFsckStatus` | `status` as its `Enum8` number: `Ok` = 1 or `Failed` = 5. `Skipped`, `Conflict` and `Deferred` do not occur. |
+| `CASFsckStatus` | `status` as a number: `Ok` = 1 or `Failed` = 5. `Skipped`, `Conflict` and `Deferred` do not occur. |
 | `CASFsckIsPartial` | `is_partial` |
 | `CASFsckBlobsMissing` | `blobs_missing` |
 | `CASFsckManifestsMissingOrMismatched` | `manifests_missing_or_mismatched` |
@@ -584,7 +586,7 @@ Each finished round also writes one `Information` line to the server log, for op
 the text log:
 
 ```text
-GC round finished: gc_round_number=42 status=Ok trigger=Scheduled duration_microseconds=815000 blobs_deleted=12 blobs_condemned=30 error_code=0 keys_listed=1043
+GC round finished: gc_round_number=42 status=Ok trigger=Scheduled duration_microseconds=815000 blobs_deleted=12 blobs_newly_condemned=30 error_code=0 keys_listed=1043
 ```
 
 The line is written for every finished round except `NotLeader` and `TooFewChanges`: `Ok`, `Failed` and `Cancelled`,
