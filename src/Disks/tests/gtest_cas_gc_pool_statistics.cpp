@@ -4233,6 +4233,52 @@ TEST(CASGCRebuild, FoldSealThatCannotBeReadNowIsNotCalledUndecodable)
         }
 }
 
+/// A table the last fold held, and a table of a fold seal found by enumeration after `gc/state` was lost, are rebuilt at
+/// the end of their chains: the parts removed after their cursors are not reclaimed, so the rebuild warns for each such
+/// table with records after its cursor, and not for a table without them.
+TEST(CASGCRebuild, TableRebuiltAtTheChainEndWithoutAWindowWarns)
+{
+    for (const bool held : {true, false})
+    {
+        SCOPED_TRACE(held ? "held table" : "seal found by enumeration");
+        Scenario s;
+        Gc gc(s.store, kGc);
+        s.publishSized(kNsA, "kept", {1, 2}, {"k"});
+        s.publishSized(kNsA, "removed", {2, 4}, {"r"});
+        s.publishSized(kNsB, "b_kept", {5}, {});
+        foldRound(gc);
+        s.store->renewWatermarkOnce();
+        std::optional<ManifestRef> late_body;
+        if (held)
+        {
+            late_body = ref(s.next_sequence++, 1);
+            const uint64_t sequence = appendRefLogSeed(*s.backend, s.layout(), kNsA, publishCommittedOps("late", *late_body));
+            publishRecoverableCkptForSemanticWrapper(*s.backend, s.layout(), kNsA, RefTxnId{1, sequence});
+            s.owned[late_body->build_sequence] = {kNsA, *late_body};
+            const RoundReport report = foldRound(gc);
+            ASSERT_EQ(report.namespaces_held, 1u) << "positive control: the table is held";
+        }
+        s.drop("removed");
+        if (held)
+            s.writeSized(kNsA, {6}, {}, *late_body);
+        else
+        {
+            OperationForTest op(*s.backend);
+            const auto state = (*op).read(s.layout().gcStateKey(), Retry::standard());
+            ASSERT_TRUE(state.has_value());
+            ASSERT_EQ((*op).remove(s.layout().gcStateKey(), state->etag, Retry::once()), Removal::Removed);
+        }
+
+        Gc rebuilder(s.store, held ? kGc : hexToU128("00000000000000000000000000000003"));
+        ScopedLogCapture capture("CasGc", "information");
+        const std::optional<RebuildReport> rep = rebuildReport(rebuilder);
+        ASSERT_TRUE(rep.has_value());
+        ASSERT_TRUE(rep->performed) << rep->refusal;
+        EXPECT_EQ(capture.count("namespace '00/aa@cas@' is rebuilt at the end of its ref chain"), 1u) << capture.captured();
+        EXPECT_EQ(capture.count("is rebuilt at the end of its ref chain"), 1u) << capture.captured();
+    }
+}
+
 /// A precommit whose build died before it wrote its manifest, removed after the last fold: the fold skipped the
 /// precommit, and the fold after the rebuild skips its removal too. The rebuild keeps the table at its cursor without
 /// a warning, and reclaims a committed part removed in the same window.
