@@ -216,19 +216,36 @@ private:
     const ToolDeadline deadline;
 };
 
+/// A ref that names a blob. Ref names may contain a slash (`detached/<part>`, `moving/<part>`), so the
+/// namespace and the ref name stay apart; only `str` joins them for display.
+struct OwnerLabel
+{
+    String ns;
+    String ref_name;
+
+    String str() const { return ns + "/" + ref_name; }
+};
+
+std::vector<String> ownerLabelStrings(const std::vector<OwnerLabel> & labels)
+{
+    std::vector<String> result;
+    result.reserve(labels.size());
+    for (const OwnerLabel & label : labels)
+        result.push_back(label.str());
+    return result;
+}
+
 /// The ref-walk (which builds `reachable_blobs`/`blob_labels`) and the HEAD-confirm below run minutes
 /// apart with no snapshot between them. A ref that gets republished (now names a
 /// different manifest) or DROPPED in that window, combined with a legitimate GC delete of the OLD
 /// blob, makes the stale walk look like a genuine dangle (a "phantom dangling") — this made the fsck
 /// oracle dishonest and falsely report a dangle during long-running validation.
 ///
-/// Before counting a HEAD-absent blob as `Dangling`, re-resolve every `"ns/ref"` label under the same
+/// Before counting a HEAD-absent blob as `Dangling`, re-resolve every owner label under the same
 /// immutable catalog row, using a fresh exact `_ckpt` from that original physical life. This admits a
-/// same-life repoint/drop while refusing a competing rebirth. `label` is split on the LAST '/' —
-/// mirroring exactly how the walk built it (`ns_str + "/" + ref_name`): `ref_name` never contains '/',
-/// but `ns_str` may, so the join separator is always the rightmost one.
+/// same-life repoint/drop while refusing a competing rebirth.
 ///
-/// Fails CLOSED on any ambiguity (a malformed label, a recovery error, a corrupt manifest): treated as
+/// Fails CLOSED on any ambiguity (a recovery error, a corrupt manifest): treated as
 /// "still referenced", i.e. the original conservative verdict.
 /// The fix can only SHRINK false positives — it must never hide a real one.
 struct FsckRecoveryAuthority
@@ -311,19 +328,16 @@ AbsentManifestRecheck recheckAbsentManifest(CasOperation & op, const String & ke
 
 bool blobStillReferenced(CasOperation & op, Pool & store, const Layout & layout,
                           const FsckRecoveryAuthorities & authorities, const String & bkey,
-                          const std::vector<String> & labels, const ToolDeadline & deadline, std::string_view phase,
+                          const std::vector<OwnerLabel> & labels, const ToolDeadline & deadline, std::string_view phase,
                           const RecordRecoveryUnchecked & record_unchecked)
 {
     if (labels.empty())
         return true;
-    for (const String & label : labels)
+    for (const OwnerLabel & label : labels)
     {
         deadline.check(phase);
-        const size_t slash = label.rfind('/');
-        if (slash == String::npos)
-            return true;   /// malformed label — cannot re-resolve, fail closed
-        const String ns_part = label.substr(0, slash);
-        const String ref_name = label.substr(slash + 1);
+        const String & ns_part = label.ns;
+        const String & ref_name = label.ref_name;
         try
         {
             /// Never read a second catalog cut here. A later rebirth may name the same logical namespace
@@ -1016,7 +1030,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
     std::set<String> owned_manifest_keys;    /// manifest object keys named by a committed owner
     /// blob key -> "ns/ref" labels of the refs that named it. Always populated (not just under
     /// `detail`) — the HEAD-absent re-resolve below needs it in every mode.
-    std::unordered_map<String, std::vector<String>> blob_labels;
+    std::unordered_map<String, std::vector<OwnerLabel>> blob_labels;
 
     NsVerdicts verdicts;
     SCOPE_EXIT({ verdicts.publish(report); });
@@ -1301,7 +1315,8 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                     const ManifestId id{ns, row.manifest_ref};
                     const String mkey = layout.manifestKey(id);
                     owned_manifest_keys.insert(mkey);
-                    const String label = ns_str + "/" + ref_name;
+                    const OwnerLabel owner{.ns = ns_str, .ref_name = String(ref_name)};
+                    const String label = owner.str();
 
                     std::optional<Object> got = op.read(mkey, deadline.bound(op, kWalkingRefs));
                     if (!got)
@@ -1369,7 +1384,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                         report.distinct_blobs += reachable_blobs.insert(bkey).second;
                         ++report.total_blob_refs;
                         report.referenced_logical_bytes += e.blob_size;
-                        blob_labels[bkey].push_back(label);
+                        blob_labels[bkey].push_back(owner);
                     }
 
                     refs_phase.advance();
@@ -1426,7 +1441,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
     struct LateDangling
     {
         FsckObject object;
-        std::vector<String> labels;
+        std::vector<OwnerLabel> labels;
     };
     std::vector<LateDangling> late_danglings;
     struct LateUnchecked
@@ -1459,11 +1474,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
         for (LateDangling & dangling : late_danglings)
         {
             const bool any_named = dangling.labels.empty() || std::any_of(dangling.labels.begin(), dangling.labels.end(),
-                [&](const String & label)
-                {
-                    const size_t slash = label.rfind('/');
-                    return slash == String::npos || still_named(label.substr(0, slash));
-                });
+                [&](const OwnerLabel & label) { return still_named(label.ns); });
             if (!any_named)
                 continue;
             ++report.blobs_missing;
@@ -1479,10 +1490,8 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
             verdicts.recordUnchecked(report, unchecked.ns, unchecked.key, String(note));
         for (const LateDangling & dangling : late_danglings)
         {
-            const String & label = dangling.labels.empty() ? String{} : dangling.labels.front();
-            const size_t slash = label.rfind('/');
-            verdicts.recordUnchecked(report, RootNamespace{slash == String::npos ? label : label.substr(0, slash)},
-                dangling.object.key, String(note));
+            const String ns = dangling.labels.empty() ? String{} : dangling.labels.front().ns;
+            verdicts.recordUnchecked(report, RootNamespace{ns}, dangling.object.key, String(note));
         }
         late_danglings.clear();
         late_unchecked.clear();
@@ -1555,7 +1564,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
             }
 
             const auto lit = blob_labels.find(bkey);
-            const std::vector<String> labels = lit != blob_labels.end() ? lit->second : std::vector<String>{};
+            const std::vector<OwnerLabel> labels = lit != blob_labels.end() ? lit->second : std::vector<OwnerLabel>{};
             if (!exists)
             {
                 /// Before declaring a loss, re-resolve the referencing refs from the original audit
@@ -1573,7 +1582,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
             o.size = size;
             o.cls = exists ? FsckClass::Reachable : FsckClass::Dangling;
             if (detail)
-                o.reachable_from = labels;
+                o.reachable_from = ownerLabelStrings(labels);
             if (!exists)
             {
                 late_danglings.push_back(LateDangling{std::move(o), labels});
@@ -2039,7 +2048,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                 scoped_phase.advance();
                 const std::optional<Meta> h = op.head(bkey, deadline.bound(op, "head-checking scoped blobs"));
                 const auto lit = blob_labels.find(bkey);
-                const std::vector<String> labels = lit != blob_labels.end() ? lit->second : std::vector<String>{};
+                const std::vector<OwnerLabel> labels = lit != blob_labels.end() ? lit->second : std::vector<OwnerLabel>{};
                 const bool exists = h.has_value();
                 if (!exists)
                 {
@@ -2055,7 +2064,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                 o.size = exists ? h->size : 0;
                 o.cls = exists ? FsckClass::Reachable : FsckClass::Dangling;
                 if (detail)
-                    o.reachable_from = labels;
+                    o.reachable_from = ownerLabelStrings(labels);
                 if (!exists)
                 {
                     late_danglings.push_back(LateDangling{std::move(o), labels});
