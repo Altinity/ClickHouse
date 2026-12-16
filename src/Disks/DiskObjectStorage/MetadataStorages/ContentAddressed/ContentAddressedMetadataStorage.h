@@ -254,6 +254,7 @@ public:
     bool supportsChmod() const override { return false; }
     bool supportsStat() const override { return false; }
     bool isReadOnly() const override { return read_only; }
+    bool isRemote() const override { return object_storage->isRemote(); }
     bool isContentAddressed() const override { return true; }
     bool allowsPackedParts() const override { return allow_packed_parts; }
 
@@ -683,8 +684,10 @@ private:
     const uint64_t manifest_decode_cache_bytes;
     /// Maximum number of threads in the GC I/O pool; 1 disables parallel GC I/O.
     const uint64_t gc_io_concurrency;
-    /// Keys per batch delete request for the write-once families.
+    /// Maximum keys per GC delete request, shared by conditional and write-once deletes.
     const uint64_t gc_bulk_delete_chunk_keys;
+    const uint64_t gc_blob_delete_initial_chunk_keys;
+    const uint64_t gc_blob_delete_max_keys_in_flight;
     /// The budget for one HTTP attempt of a writable Native mount's control-plane requests; feeds
     /// `Cas::PoolConfig::cas_request_budget.attempt_timeout_ms` and the backend's own
     /// `attemptTimeoutMs()`.

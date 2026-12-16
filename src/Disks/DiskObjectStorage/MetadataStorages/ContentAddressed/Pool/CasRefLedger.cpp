@@ -17,6 +17,7 @@
 #include <Common/ProfileEvents.h>
 #include <Common/setThreadName.h>
 #include <Common/ThreadPool.h>
+#include <Common/ThreadStatus.h>
 #include <base/defines.h>
 #include <base/sleep.h>
 #include <fmt/format.h>
@@ -1830,8 +1831,11 @@ RefRecoveryOutcome CasRefLedger::ensureRefTableRecovered(
                 bool unresolved_sent = false;
                 try
                 {
-                    /// Owed so that CAS's own checks do not cut a started walk. On S3 a stopped query's walk still
-                    /// fails at its first error answer, the `404` that ends every walk included.
+                    /// Owed so that CAS's own checks do not cut a started walk. On S3 a stopped query's walk fails at
+                    /// its first failed request, because the client replaces that failure with the query's exception
+                    /// (the `404` that ends an ordinary walk is such a failure). A walk that ends on a successful read,
+                    /// or whose failed write is settled by a successful read, is not affected. Nothing is replaced
+                    /// while the thread's cancellation is masked.
                     const auto owed = Cas::OwnerScope::owed();
                     walked = runRecoveryWalkOnce(
                         ns, rt, admitted_generation, live, retained_attempt, hole_detail, cancelled, unresolved_sent, token);
@@ -2650,6 +2654,9 @@ void CasRefLedger::runRefQueueLeader(const RootNamespace & ns, const std::shared
     const std::function<void()> owner_check = Cas::OwnerScope::effectiveCheck();
     /// One caller's owner must not decide work done for several callers.
     const auto shared = Cas::OwnerScope::shared();
+    /// The S3 client replaces a failed request's result with the thread's cancellation cause, which says nothing
+    /// about the store. Work done for several callers must be judged by the store's answer.
+    const ThreadStatus::QueryCancellationBlocker no_query_cancellation;
 
     /// Fairness baton pass: serve flushes only until the caller's OWN item is done, then hand off to a
     /// woken waiter.

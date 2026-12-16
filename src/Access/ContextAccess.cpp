@@ -18,9 +18,7 @@
 #include <Common/re2.h>
 #include <Core/Settings.h>
 #include <IO/WriteHelpers.h>
-#include <Poco/Exception.h>
 #include <Poco/Logger.h>
-#include <Poco/URI.h>
 #include <Common/logger_useful.h>
 #include <boost/algorithm/string/join.hpp>
 #include <boost/range/algorithm/set_algorithm.hpp>
@@ -43,23 +41,6 @@ namespace ErrorCodes
 
 namespace
 {
-    String normalizeAccessURI(std::string_view uri)
-    {
-        if (uri.empty())
-            return {};
-
-        try
-        {
-            Poco::URI parsed{String{uri}};
-            parsed.normalize();
-            return parsed.toString();
-        }
-        catch (const Poco::Exception &)
-        {
-            return {};
-        }
-    }
-
     AccessRights mixAccessRightsFromUserAndRoles(const User & user, const EnabledRolesInfo & roles_info)
     {
         AccessRights res = user.access;
@@ -1202,9 +1183,12 @@ bool ContextAccess::isGrantedWithFilter(const ContextPtr & context, const Access
     if (isGranted(context, flags, parameter))
         return true;
 
+    /// Callers pass the exact location to match: a URI is normalized (or deliberately left as written,
+    /// e.g. an Azure blob name, which is not a URI) at the call site, see `ITableFunction::checkSourceAccessForURI`.
+    /// Re-parsing it as a URI here would decode `%2F` and lowercase a scheme-like prefix of a blob name.
     const String normalized_filter_target = parameter == AccessTypeObjects::toStringSource(AccessTypeObjects::Source::FILE)
         ? std::filesystem::path{String{to_check_by_filter}}.lexically_normal().string()
-        : normalizeAccessURI(to_check_by_filter);
+        : String{to_check_by_filter};
     if (!normalized_filter_target.empty())
     {
         auto access_rights = getAccessRights();
