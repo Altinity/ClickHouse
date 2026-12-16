@@ -647,10 +647,11 @@ TEST(CASGCRebuildRequest, StateWithAParseErrorOfItsOwnCodeIsRebuilt)
         const String field = "\"manifest_sweep_cursor\":\"";
         const size_t at = text.find(field);
         ASSERT_NE(at, String::npos) << text;
+        /// The reader rejects a `\u` escape with fewer than four bytes left in its line.
         if (bad_escape)
-            text.insert(at + field.size(), "\\u12");
+            text.replace(at + field.size(), text.find('\n', at) - at - field.size(), "\\u12");
         else
-            text.insert(at, "\"nested\":" + String(100000, '[') + String(100000, ']') + ",");
+            text.insert(at, "\"nested\":" + String(5000, '[') + String(5000, ']') + ",");
         overwrite(*backend, layout.gcStateKey(), text);
 
         try
