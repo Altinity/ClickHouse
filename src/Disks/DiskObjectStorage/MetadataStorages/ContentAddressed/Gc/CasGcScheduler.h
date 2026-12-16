@@ -70,6 +70,11 @@ public:
     /// leads GC; the durable `gc/state` lease is untouched (`SYSTEM CAS GC STOP`).
     void stop();
 
+    /// The first half of `stop`: marks the scheduler stopped and wakes its workers without waiting for them. The
+    /// round in flight ends at its next stop check. A caller that must wait for a lock a manual round holds calls
+    /// this first, so the rebuild that manual round waits behind ends. `stop` still joins.
+    void requestStop();
+
     /// Whether `stop` was called since the last `start`. A background round asks it between ref-intake steps,
     /// so `stop` does not wait for a long intake to finish.
     bool stopRequested();

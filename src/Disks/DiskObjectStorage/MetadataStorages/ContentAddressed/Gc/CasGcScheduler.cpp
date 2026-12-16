@@ -136,6 +136,14 @@ void CasGcScheduler::start()
         std::lock_guard lock(mutex);
         if (scheduler_state == SchedulerState::Running)
             return;
+    }
+    /// A `requestStop` leaves its workers to the next `stop` or `start`; they exit, as the state is `Stopped`.
+    if (thread.joinable())
+        thread.join();
+    if (hb_thread.joinable())
+        hb_thread.join();
+    {
+        std::lock_guard lock(mutex);
         scheduler_state = SchedulerState::Running;
         loop_exited = false;
         live.gc_stopped_since.reset();
@@ -174,16 +182,12 @@ void CasGcScheduler::start()
     }
 }
 
-void CasGcScheduler::stop()
+void CasGcScheduler::requestStop()
 {
-    std::lock_guard threads_lock(threads_mutex);
     {
         std::lock_guard lock(mutex);
         if (scheduler_state == SchedulerState::Stopped)
-        {
-            i_am_leader.store(false, std::memory_order_relaxed);
             return;
-        }
         scheduler_state = SchedulerState::Stopped;
         round_requested = false;
         rebuild_request.reset();
@@ -191,6 +195,12 @@ void CasGcScheduler::stop()
         recordStopTime();
     }
     wake.notify_all();
+}
+
+void CasGcScheduler::stop()
+{
+    std::lock_guard threads_lock(threads_mutex);
+    requestStop();
     if (thread.joinable())
         thread.join();
     if (hb_thread.joinable())

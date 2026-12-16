@@ -1197,6 +1197,17 @@ void ContentAddressedMetadataStorage::gcStop()
     /// waits it out). It does NOT consult `checkOpAdmitted` -- stopping GC works on ANY disk state, including
     /// a not-live/Vanished one (stopping the reclaimer on a sick disk is a legitimate operator action).
     std::lock_guard lifecycle(lifecycle_mutex);
+    /// Signal the stop before waiting for `gc_scheduler_mutex`: a manual round holds it while it waits for the
+    /// scheduler's round, which can be a rebuild with no time bound; the stop ends that round.
+    {
+        std::shared_ptr<Cas::CasGcScheduler> running;
+        {
+            std::lock_guard lock(pointer_mutex);
+            running = gc_scheduler;
+        }
+        if (running)
+            running->requestStop();
+    }
     std::lock_guard round_lock(gc_scheduler_mutex);
 
     /// Snapshot the scheduler under `pointer_mutex` by COPY (never `std::move`): leave it in the member.
