@@ -76,7 +76,7 @@ public:
     /// the queue is destroyed: a producer must check, and hold the result for its `add`.
     std::shared_ptr<Queue> queue() const;
 
-    /// Drops a queue that no log took and refuses any later one. A log's queue stays with the log.
+    /// Drops a queue that no log took and prevents any later early installation. A log's queue stays with the log.
     void releaseUntakenQueue() noexcept;
 
     /// A static of this type calls `releaseUntakenQueue` at exit, because the holder itself is never destroyed.

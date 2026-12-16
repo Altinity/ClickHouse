@@ -28,6 +28,7 @@
 namespace ProfileEvents
 {
 extern const Event CASBlobReuseTokenRejected;
+extern const Event CASBlobsWritten;
 extern const Event CASBlobsWrittenOverIntent;
 }
 
@@ -55,12 +56,15 @@ public:
     WriterBackend() : EtagFaithfulPublicationBackend(FaultScript::None) {}
 
     std::atomic<bool> land_then_lose_first_publication{false};
+    std::atomic<bool> fail_first_publication_unlanded{false};
     std::function<void()> after_lost_publication_landed;
     std::atomic<IntentReadFault> intent_read_fault{IntentReadFault::None};
     std::optional<String> blob_head_value;
 
     void publish(const BlobPublishRequest & request, TransportAccess & access) override
     {
+        if (fail_first_publication_unlanded.exchange(false))
+            throw Poco::TimeoutException("the publication never reached the store");
         EtagFaithfulPublicationBackend::publish(request, access);
         if (land_then_lose_first_publication.exchange(false))
         {
@@ -214,6 +218,25 @@ TEST(CASBlobIntentWriter, IntentPresentPublishesFreshOnce)
         EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASBlobsWrittenOverIntent] - over_intent_before, 1u);
         EXPECT_NE(intentKeyOfBody(*backend, pool->layout(), idOf(payload)), intent) << "the fresh body repeats the condemned token";
     }
+}
+
+TEST(CASBlobIntentWriter, FailedThenSuccessfulPublicationOverAnIntentCountsOnce)
+{
+    auto backend = std::make_shared<WriterBackend>();
+    auto pool = openPool(backend);
+    const String payload = "intent-present-retried-payload";
+    plantBody(*backend, pool, payload);
+    plantIntent(*backend, intentKeyOfBody(*backend, pool->layout(), idOf(payload)));
+    auto build = precommittedBuild(pool, payload);
+    backend->fail_first_publication_unlanded = true;
+    const uint64_t over_intent_before = counter(ProfileEvents::CASBlobsWrittenOverIntent);
+    const uint64_t written_before = counter(ProfileEvents::CASBlobsWritten);
+
+    const BlobUploadResult result = upload(*build, idOf(payload), BlobSource::fromString(payload));
+
+    EXPECT_EQ(result.diagnostics.reason, BlobPublicationReason::IntentPresent);
+    EXPECT_EQ(counter(ProfileEvents::CASBlobsWritten) - written_before, 1u);
+    EXPECT_EQ(counter(ProfileEvents::CASBlobsWrittenOverIntent) - over_intent_before, 1u);
 }
 
 TEST(CASBlobIntentWriter, NoSecondHeadOnAnyPath)

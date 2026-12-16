@@ -745,6 +745,7 @@ bool WriteBufferFromS3::completeMultipartUpload()
             return true;
         }
 
+        /// The method must be the HTTP method of the request that was sent: the declaration depends on it.
         last_answer_declared = S3::isExpectedAnswer(
             S3::Client::getConfirmableAnswers(req, Aws::Http::HttpMethod::HTTP_POST), outcome.GetError());
         if (!last_answer_declared)
@@ -864,6 +865,7 @@ void WriteBufferFromS3::makeSinglepartUpload(WriteBufferFromS3::PartData && data
                 return;
             }
 
+            /// The method must be the HTTP method of the request that was sent: the declaration depends on it.
             last_answer_declared = S3::isExpectedAnswer(
                 S3::Client::getConfirmableAnswers(request, Aws::Http::HttpMethod::HTTP_PUT), outcome.GetError());
             if (!last_answer_declared)

@@ -964,7 +964,7 @@ size_t Gc::conditionalDeleteKeysCeiling() const
     return blob_chunk_size.ceiling();
 }
 
-void Gc::sendIntentDeletes(CasOperation & op, const std::vector<WriteOnceKey> & keys)
+void Gc::sendIntentDeletes(CasOperation & op, const std::vector<WriteOnceKey> & keys, size_t * delivered)
 {
     const size_t request_keys = bulkDeleteChunkKeys();
     for (size_t begin = 0; begin < keys.size(); begin += request_keys)
@@ -981,6 +981,8 @@ void Gc::sendIntentDeletes(CasOperation & op, const std::vector<WriteOnceKey> & 
                 chunk.front().str()));
             throw;
         }
+        if (delivered)
+            *delivered += chunk.size();
     }
 }
 
@@ -1987,23 +1989,37 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
         }
         if (!suppress_destructive && !intent_deletes.empty())
         {
-            sendIntentDeletes(op, intent_deletes);
-            for (size_t i = 0; i < intent_deletes.size(); ++i)
-                EventEmitter{*store}.emit([&](CasEvent & e)
-                {
-                    const WriteOnceKey & key = intent_deletes[i];
-                    classifyEvent(e, CasLogEventType::BlobIntentDelete, CasEventStatus::Ok,
-                        i >= first_spare_delete ? CasReasonCode::BlobReferencedAgain : CasReasonCode::None);
-                    event_round.stamp(e);
-                    if (const auto parsed = layout.parseBlobIntentKey(key.str()))
+            /// Rows for the chunks that were deleted are written even when a later chunk throws.
+            size_t delivered = 0;
+            const auto emit_delivered_rows = [&]
+            {
+                for (size_t i = 0; i < delivered; ++i)
+                    EventEmitter{*store}.emitContained([&](CasEvent & e)
                     {
-                        e.blob_hash = blobIdOf(parsed->ref);
-                        if (const auto tag = opaqueTagFromHex(parsed->identity.dialect, parsed->identity.tag_hex))
-                            e.object_version = String(dialectWord(parsed->identity.dialect)) + ":" + *tag;
-                    }
-                    else
-                        e.object_key = key.str();
-                });
+                        const WriteOnceKey & key = intent_deletes[i];
+                        classifyEvent(e, CasLogEventType::BlobIntentDelete, CasEventStatus::Ok,
+                            i >= first_spare_delete ? CasReasonCode::BlobReferencedAgain : CasReasonCode::None);
+                        event_round.stamp(e);
+                        if (const auto parsed = layout.parseBlobIntentKey(key.str()))
+                        {
+                            e.blob_hash = blobIdOf(parsed->ref);
+                            if (const auto tag = opaqueTagFromHex(parsed->identity.dialect, parsed->identity.tag_hex))
+                                e.object_version = String(dialectWord(parsed->identity.dialect)) + ":" + *tag;
+                        }
+                        else
+                            e.object_key = key.str();
+                    });
+            };
+            try
+            {
+                sendIntentDeletes(op, intent_deletes, &delivered);
+            }
+            catch (...)
+            {
+                emit_delivered_rows();
+                throw;
+            }
+            emit_delivered_rows();
         }
         if (unconfirmed_creates.count)
             LOG_WARNING(logger,

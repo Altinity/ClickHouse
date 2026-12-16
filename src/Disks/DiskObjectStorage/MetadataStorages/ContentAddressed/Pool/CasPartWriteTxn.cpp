@@ -513,7 +513,6 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
                 if (readBlobIntent(op, store->layout(), ref, *identity, Retry::standard()))
                 {
                     reason = BlobPublicationReason::IntentPresent;
-                    ProfileEvents::increment(ProfileEvents::CASBlobsWrittenOverIntent);
                     EventEmitter{*store}.emitContained([&](CasEvent & event)
                     {
                         classifyEvent(event, CasLogEventType::BlobIntentObserve, CasEventStatus::Ok);
@@ -632,6 +631,8 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
         /// Counted before the fence check: the body was published even if it cannot become proof.
         ProfileEvents::increment(ProfileEvents::CASBlobsWritten);
         ProfileEvents::increment(ProfileEvents::CASBlobsWrittenBytes, source.size);
+        if (reason == BlobPublicationReason::IntentPresent)
+            ProfileEvents::increment(ProfileEvents::CASBlobsWrittenOverIntent);
         /// A publication may land just as this mount loses its fence. The bytes are harmless debris,
         /// but they cannot become dependency proof for the fenced transaction.
         requireAdmitted("before the publication is recorded");
@@ -1363,7 +1364,6 @@ void PartWriteTxn::abandon()
             || precommit_removal_attempted
             || precommit_binding_not_appended;
         const bool previous_removal_attempted = precommit_removal_attempted;
-        precommit_removal_attempted = true;
         /// Whether the builder's last invocation appended the removal.
         const std::shared_ptr<bool> removed = makeAuditFlag(*store);
         /// Whether the last invocation found the binding absent where absence is an anomaly. Such a removal
@@ -1371,28 +1371,32 @@ void PartWriteTxn::abandon()
         const auto strict_absent = std::make_shared<bool>(false);
         RefTxnId txn_id;
         uint32_t append_attempts = 0;
+        /// By-value capture of the values the closure reads (ref name, manifest and the tolerance
+        /// flag) rather than `[&]`: defense-in-depth so the closure is self-contained if it ever
+        /// outlives this stack.
+        MutationScope scope = MutationScope::ref(precommit_final_ref);
+        std::function<std::vector<RefOp>(const RefTableState &)> build_ops =
+            [ref_name = precommit_final_ref, manifest = precommit_manifest, tolerate_absent, removed, strict_absent]
+            (const RefTableState & state) -> std::vector<RefOp>
+            {
+                if (removed)
+                    *removed = false;
+                const bool absent = !state.getPrecommits().contains({ref_name, manifest});
+                *strict_absent = absent && !tolerate_absent;
+                if (tolerate_absent && absent)
+                    return {};
+                RefOp op;
+                op.kind = RefOpKind::OwnerTransition;
+                op.old_binding = RefOwnerBinding{RefOwnerKind::Precommit, ref_name, manifest};
+                if (removed)
+                    *removed = true;
+                return {op};
+            };
+        /// After every allocation above: a throw from them must not mark a removal that was never submitted.
+        precommit_removal_attempted = true;
         try
         {
-            txn_id = store->appendRefOps(precommit_target_ns, MutationScope::ref(precommit_final_ref),
-                /// By-value capture of the values the closure reads (ref name, manifest and the tolerance
-                /// flag) rather than `[&]`: defense-in-depth so the closure is self-contained if it ever
-                /// outlives this stack.
-                [ref_name = precommit_final_ref, manifest = precommit_manifest, tolerate_absent, removed, strict_absent]
-                (const RefTableState & state) -> std::vector<RefOp>
-                {
-                    if (removed)
-                        *removed = false;
-                    const bool absent = !state.getPrecommits().contains({ref_name, manifest});
-                    *strict_absent = absent && !tolerate_absent;
-                    if (tolerate_absent && absent)
-                        return {};
-                    RefOp op;
-                    op.kind = RefOpKind::OwnerTransition;
-                    op.old_binding = RefOwnerBinding{RefOwnerKind::Precommit, ref_name, manifest};
-                    if (removed)
-                        *removed = true;
-                    return {op};
-                },
+            txn_id = store->appendRefOps(precommit_target_ns, std::move(scope), std::move(build_ops),
                 RootMutationOrigin::Writer, RootMutationKind::Abandon, /*skip_stale_precommit_sweep=*/false, &append_attempts);
         }
         catch (const RefAdmissionRefusedException &)
