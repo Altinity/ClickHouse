@@ -114,20 +114,6 @@ std::invoke_result_t<Make> constructNotCounted(Make && make)
     }
 }
 
-/// `constructNotCounted(make)` when `expected`, otherwise `make()`.
-template <typename Make>
-S3Exception constructRecordedUnless(bool expected, Make && make)
-{
-    if (expected)
-        return constructNotCounted(std::forward<Make>(make));
-    return std::forward<Make>(make)();
-}
-
-}
-
-namespace S3
-{
-
 /// One policy for "is this error a conditional-request 412 (`PreconditionFailed`)?", shared by the
 /// retry strategy and the CA conditional delete/copy paths. The HTTP status is authoritative — a
 /// non-AWS body (e.g. RustFS) leaves the SDK-parsed `ExceptionName` empty — with the canonical `<Code>`

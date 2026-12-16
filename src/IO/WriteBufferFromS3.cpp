@@ -91,26 +91,13 @@ struct WriteBufferFromS3::PartData
 namespace
 {
 
-/// True when `settings` declare that the caller handles a failed condition of this conditional write.
-bool isConditionFailureDeclared(const WriteSettings & settings)
+/// `S3::constructNotCounted(make)` when `expected`, otherwise `make()`.
+template <typename Make>
+S3Exception constructRecordedUnless(bool expected, Make && make)
 {
-    return settings.object_storage_write_condition_failure_is_expected
-        && (!settings.object_storage_write_if_match.empty() || !settings.object_storage_write_if_none_match.empty());
-}
-
-/// The answers a declared conditional `PutObject` or `CompleteMultipartUpload` expects: 412 to its condition, and a
-/// missing key to an `If-Match` write. The other requests of an upload expect nothing.
-S3::ExpectedAnswers expectedWriteAnswers(const WriteSettings & settings)
-{
-    if (!isConditionFailureDeclared(settings))
-        return {};
-    return {.missing_key = !settings.object_storage_write_if_match.empty(), .precondition_failed = true};
-}
-
-/// Decided as for the request counter, so the buffer skips exactly the answers that counter skips.
-bool isDeclaredWriteAnswer(const Aws::S3::S3Error & error, const Aws::AmazonWebServiceRequest & request, Aws::Http::HttpMethod method)
-{
-    return S3::isExpectedAnswer(S3::Client::getConfirmableAnswers(request, method), error);
+    if (expected)
+        return S3::constructNotCounted(std::forward<Make>(make));
+    return std::forward<Make>(make)();
 }
 
 }
@@ -713,7 +700,9 @@ bool WriteBufferFromS3::completeMultipartUpload()
     /// createMultipartUpload throws first). Marking it anyway lets Task 4's native adapter reject a
     /// conditional CompleteMultipartUpload outright if that invariant is ever violated.
     req.setNativeConditional(write_settings.object_storage_request_mode == ObjectStorageRequestMode::NativeConditional);
-    req.setExpectedAnswers(expectedWriteAnswers(write_settings));
+    req.setExpectedAnswers(
+        {.missing_key = write_settings.object_storage_write_condition_failure_is_expected,
+         .precondition_failed = write_settings.object_storage_write_condition_failure_is_expected});
 
     Aws::S3::Model::CompletedMultipartUpload multipart_upload;
     for (size_t i = 0; i < multipart_tags.size(); ++i)
@@ -755,7 +744,8 @@ bool WriteBufferFromS3::completeMultipartUpload()
             return true;
         }
 
-        last_answer_declared = isDeclaredWriteAnswer(outcome.GetError(), req, Aws::Http::HttpMethod::HTTP_POST);
+        last_answer_declared = S3::isExpectedAnswer(
+            S3::Client::getConfirmableAnswers(req, Aws::Http::HttpMethod::HTTP_POST), outcome.GetError());
         if (!last_answer_declared)
             ProfileEvents::increment(ProfileEvents::WriteBufferFromS3RequestsErrors, 1);
 
@@ -771,7 +761,7 @@ bool WriteBufferFromS3::completeMultipartUpload()
         {
             /// Pass the canonical S3 error name: a conditional-write 412 is UNMODELED for the SDK
             /// (the error type is UNKNOWN), so the name is the caller's only typed signal.
-            throw S3::constructRecordedUnless(last_answer_declared, [&]
+            throw constructRecordedUnless(last_answer_declared, [&]
             {
                 return S3Exception(
                     PreformattedMessage::create("Message: {}, Key: {}, Bucket: {}, Tags: {}",
@@ -782,7 +772,7 @@ bool WriteBufferFromS3::completeMultipartUpload()
         }
     }
 
-    throw S3::constructRecordedUnless(last_answer_declared, [&]
+    throw constructRecordedUnless(last_answer_declared, [&]
     {
         return S3Exception(
             last_error_type,
@@ -823,7 +813,9 @@ S3::PutObjectRequest WriteBufferFromS3::getPutRequest(PartData & data)
     /// The actual PUT that produces a CAS incarnation token: eligible for the typed NativeConditional
     /// HTTP mode when the caller marked this write as such (see WriteSettings::object_storage_request_mode).
     req.setNativeConditional(write_settings.object_storage_request_mode == ObjectStorageRequestMode::NativeConditional);
-    req.setExpectedAnswers(expectedWriteAnswers(write_settings));
+    req.setExpectedAnswers(
+        {.missing_key = write_settings.object_storage_write_condition_failure_is_expected,
+         .precondition_failed = write_settings.object_storage_write_condition_failure_is_expected});
 
     return req;
 }
@@ -870,7 +862,8 @@ void WriteBufferFromS3::makeSinglepartUpload(WriteBufferFromS3::PartData && data
                 return;
             }
 
-            last_answer_declared = isDeclaredWriteAnswer(outcome.GetError(), request, Aws::Http::HttpMethod::HTTP_PUT);
+            last_answer_declared = S3::isExpectedAnswer(
+                S3::Client::getConfirmableAnswers(request, Aws::Http::HttpMethod::HTTP_PUT), outcome.GetError());
             if (!last_answer_declared)
                 ProfileEvents::increment(ProfileEvents::WriteBufferFromS3RequestsErrors, 1);
 
@@ -898,7 +891,7 @@ void WriteBufferFromS3::makeSinglepartUpload(WriteBufferFromS3::PartData && data
                               outcome.GetError().GetExceptionName(), outcome.GetError().GetMessage(), bucket, key, content_length);
                 /// Pass the canonical S3 error name: a conditional-write 412 is UNMODELED for the SDK
                 /// (the error type is UNKNOWN), so the name is the caller's only typed signal.
-                throw S3::constructRecordedUnless(last_answer_declared, [&]
+                throw constructRecordedUnless(last_answer_declared, [&]
                 {
                     return S3Exception(
                         PreformattedMessage::create("Message: {}, bucket {}, key {}, object size {}",
@@ -909,7 +902,7 @@ void WriteBufferFromS3::makeSinglepartUpload(WriteBufferFromS3::PartData && data
             }
         }
 
-        throw S3::constructRecordedUnless(last_answer_declared, [&]
+        throw constructRecordedUnless(last_answer_declared, [&]
         {
             return S3Exception(
                 Aws::S3::S3Errors::NO_SUCH_KEY,

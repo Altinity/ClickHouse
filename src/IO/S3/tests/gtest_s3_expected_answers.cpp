@@ -20,10 +20,8 @@
 #include <utility>
 #include <vector>
 
-#include <Poco/AutoPtr.h>
 #include <Poco/Exception.h>
 #include <Poco/NullStream.h>
-#include <Poco/SharedPtr.h>
 #include <Poco/StreamCopier.h>
 #include <Poco/Timespan.h>
 #include <Poco/Net/HTTPRequestHandler.h>
@@ -1424,9 +1422,9 @@ TEST(S3ExpectedAnswers, DeclaredIfMatchNoSuchKeyUnderALogScopeIsSilent)
     EXPECT_EQ(server.allMethods(), single_put);
 }
 
-/// The token-conditional delete returns a 404 `NoSuchKey` as the `NotFound` outcome. Undeclared, it is a request error;
-/// it does not reach `system.errors`.
-TEST(S3ExpectedAnswers, ConditionalDeleteAnswered404NoSuchKeyCountsAsARequestError)
+/// The token-conditional delete returns a 404 `NoSuchKey` as the `NotFound` outcome, also through the overload without
+/// a control request, so no counter counts it.
+TEST(S3ExpectedAnswers, ConditionalDeleteWithoutAControlRequestAnswered404NoSuchKeyIsNotARequestError)
 {
     (void)getContext();
     for (bool for_disk_s3 : {false, true})
@@ -1448,7 +1446,7 @@ TEST(S3ExpectedAnswers, ConditionalDeleteAnswered404NoSuchKeyCountsAsARequestErr
         const auto after = snapshotS3ErrorCounters();
 
         EXPECT_EQ(result.outcome, DB::ConditionalRemoveOutcome::NotFound);
-        expectRequestErrorDeltas(before, after, for_disk_s3, /*read=*/0, /*write=*/1);
+        expectRequestErrorDeltas(before, after, for_disk_s3, /*read=*/0, /*write=*/0);
         EXPECT_EQ(after.s3_error - before.s3_error, 0u);
         EXPECT_FALSE(DB::Expect404ResponseScope::is404Expected());
         EXPECT_TRUE(server.scriptConsumedExactly());
@@ -1516,16 +1514,9 @@ std::shared_ptr<DB::S3ObjectStorage> makeExpectedAnswersObjectStorage(const Expe
         "expected-answers-disk");
 }
 
-DB::ObjectStorageControlRequest missingObjectIsExpected()
-{
-    DB::ObjectStorageControlRequest request;
-    request.missing_object_is_expected = true;
-    return request;
 }
 
-}
-
-/// The CAS backend reads a conditional delete of a key that is already gone as `Gone`, and declares it.
+/// The CAS backend reads a conditional delete of a key that is already gone as `Gone`.
 TEST(S3ExpectedAnswers, DeclaredConditionalDeleteAnswered404NoSuchKeyIsNotARequestError)
 {
     (void)getContext();
@@ -1536,7 +1527,7 @@ TEST(S3ExpectedAnswers, DeclaredConditionalDeleteAnswered404NoSuchKeyIsNotAReque
         auto object_storage = makeExpectedAnswersObjectStorage(server, for_disk_s3);
 
         const auto before = snapshotS3ErrorCounters();
-        const auto result = object_storage->removeObjectIfTokenMatches(DB::StoredObject(key), "\"etag\"", missingObjectIsExpected());
+        const auto result = object_storage->removeObjectIfTokenMatches(DB::StoredObject(key), "\"etag\"", DB::ObjectStorageControlRequest{});
         const auto after = snapshotS3ErrorCounters();
 
         EXPECT_EQ(result.outcome, DB::ConditionalRemoveOutcome::NotFound);
@@ -1561,7 +1552,7 @@ TEST(S3ExpectedAnswers, DeclaredConditionalDeleteAnswered404NoSuchBucketCounts)
         DB::Expect404ResponseScope absent_key_is_already_removed;
         try
         {
-            object_storage->removeObjectIfTokenMatches(DB::StoredObject(key), "\"etag\"", missingObjectIsExpected());
+            object_storage->removeObjectIfTokenMatches(DB::StoredObject(key), "\"etag\"", DB::ObjectStorageControlRequest{});
         }
         catch (const DB::S3Exception & e)
         {
@@ -1586,7 +1577,7 @@ TEST(S3ExpectedAnswers, DeclaredConditionalBatchOfOneKeyAnswered404NoSuchKeyIsNo
 
     std::vector<DB::ConditionalRemoveObject> objects{{DB::StoredObject(key), "\"etag\""}};
     const auto before = snapshotS3ErrorCounters();
-    const auto results = object_storage->removeObjectsIfTokensMatch(std::move(objects), missingObjectIsExpected());
+    const auto results = object_storage->removeObjectsIfTokensMatch(std::move(objects), DB::ObjectStorageControlRequest{});
     const auto after = snapshotS3ErrorCounters();
 
     ASSERT_EQ(results.size(), 1u);
@@ -1612,7 +1603,7 @@ TEST(S3ExpectedAnswers, DeclaredConditionalBatchAnswered404Counts)
         DB::Expect404ResponseScope absent_key_is_already_removed;
         try
         {
-            object_storage->removeObjectsIfTokensMatch(std::move(objects), missingObjectIsExpected());
+            object_storage->removeObjectsIfTokensMatch(std::move(objects), DB::ObjectStorageControlRequest{});
         }
         catch (const DB::Exception &)
         {

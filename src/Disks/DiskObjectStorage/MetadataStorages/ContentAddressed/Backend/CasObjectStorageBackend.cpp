@@ -1006,10 +1006,7 @@ Backend::RawRemoval ObjectStorageBackend::removeUnder(
     {
         /// `NOT_IMPLEMENTED` from a storage that does not enforce conditional removal propagates —
         /// fail-closed by construction.
-        /// A key that is already gone answers 404, which maps to `RawRemoval::Gone`: an ordinary answer, not a request error.
-        auto declared = request;
-        declared.missing_object_is_expected = true;
-        return toRawRemoval(object_storage->removeObjectIfTokenMatches(StoredObject(key), expected_value, declared));
+        return toRawRemoval(object_storage->removeObjectIfTokenMatches(StoredObject(key), expected_value, request));
     }
 
     std::lock_guard lock(emu_mutex);
@@ -1086,12 +1083,6 @@ void ObjectStorageBackend::removeManyWriteOnce(const std::vector<WriteOnceKey> &
 std::vector<Backend::RawBatchRemoveResult> ObjectStorageBackend::removeManyIfTokensMatch(
     const std::vector<RawConditionalRemove> & removals, TransportAccess & access)
 {
-    return removeManyIfTokensMatchUnder(removals, controlRequest(access.attemptNo()));
-}
-
-std::vector<Backend::RawBatchRemoveResult> ObjectStorageBackend::removeManyIfTokensMatchUnder(
-    const std::vector<RawConditionalRemove> & removals, const ObjectStorageControlRequest & request)
-{
     if (removals.empty())
         return {};
     if (mode != Mode::Native)
@@ -1099,7 +1090,7 @@ std::vector<Backend::RawBatchRemoveResult> ObjectStorageBackend::removeManyIfTok
         std::vector<RawBatchRemoveResult> results;
         results.reserve(removals.size());
         for (const RawConditionalRemove & removal : removals)
-            results.push_back(removeUnder(removal.key, removal.expected_token, request));
+            results.push_back(removeUnder(removal.key, removal.expected_token, controlRequest(access.attemptNo())));
         return results;
     }
 
@@ -1123,11 +1114,9 @@ std::vector<Backend::RawBatchRemoveResult> ObjectStorageBackend::removeManyIfTok
             results.push_back(result.transform(toRawRemoval));
         return std::move(results);
     };
-    auto declared = request;
-    declared.missing_object_is_expected = true;
     try
     {
-        return to_raw(object_storage->removeObjectsIfTokensMatch(std::move(objects), declared));
+        return to_raw(object_storage->removeObjectsIfTokensMatch(std::move(objects), controlRequest(access.attemptNo())));
     }
     catch (const ConditionalBatchDeleteMarker & marker)
     {

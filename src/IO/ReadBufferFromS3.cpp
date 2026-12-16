@@ -74,7 +74,7 @@ namespace
 {
 
 /// Thrown only for an answer the buffer's own GET declared, so `processException` can tell it from another `S3Exception`
-/// with the same error type.
+/// with the same error type. `S3Exception::clone` slices it to the base type, which counts.
 class DeclaredMissingObject : public S3Exception
 {
 public:
@@ -775,7 +775,7 @@ Aws::S3::Model::GetObjectResult ReadBufferFromS3::sendRequest(size_t attempt, si
             "retry the query, or set s3_validate_etag_on_read=0 to disable this check",
             bucket, key, expected_etag);
 
-    if (S3::isExpectedAnswer(req.getExpectedAnswers(), error))
+    if (S3::isExpectedAnswer(S3::Client::getConfirmableAnswers(req, Aws::Http::HttpMethod::HTTP_GET), error))
         throw S3::constructNotCounted([&] { return DeclaredMissingObject(error.GetMessage(), error.GetErrorType()); });
 
     throw S3Exception(error.GetMessage(), error.GetErrorType());

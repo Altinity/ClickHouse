@@ -1098,10 +1098,13 @@ ExpectedAnswers Client::getConfirmableAnswers(const Aws::AmazonWebServiceRequest
 
     const bool is_write = method == Aws::Http::HttpMethod::HTTP_PUT || method == Aws::Http::HttpMethod::HTTP_POST
         || method == Aws::Http::HttpMethod::HTTP_DELETE;
+    if (!is_write)
+        return {.missing_key = declared.missing_key && method == Aws::Http::HttpMethod::HTTP_GET};
+
     const auto own_headers = request.GetHeaders();
     const auto sends_own = [&](const std::string & name)
     {
-        return is_write && (hasHeader(own_headers, name) || hasHeader(request.GetAdditionalCustomHeaders(), name));
+        return hasHeader(own_headers, name) || hasHeader(request.GetAdditionalCustomHeaders(), name);
     };
     const bool sends_own_if_match = sends_own("if-match");
     const bool sends_own_condition = sends_own_if_match || sends_own("if-none-match") || sends_own("x-goog-if-generation-match");
@@ -1153,26 +1156,15 @@ Aws::Client::AWSError<Aws::Client::CoreErrors> Client::BuildAWSError(const std::
         deferred_error.settle(http_request && S3::isExpectedAnswer(http_request->getExpectedAnswers(), error));
         return error;
     }
-    catch (const Poco::Net::NetException &)
-    {
-        /// `doRequestWithRetryNetworkErrors` counts this attempt when it catches the exception.
-        if (http_request && http_request->areNetworkErrorsCountedByCaller())
-            deferred_error.handOver();
-        else
-            deferred_error.settle(/*expected=*/false);
-        throw;
-    }
-    catch (const Poco::TimeoutException &)
-    {
-        if (http_request && http_request->areNetworkErrorsCountedByCaller())
-            deferred_error.handOver();
-        else
-            deferred_error.settle(/*expected=*/false);
-        throw;
-    }
     catch (...)
     {
-        deferred_error.settle(/*expected=*/false);
+        /// `doRequestWithRetryNetworkErrors` counts this attempt when it catches a network exception.
+        const bool is_network_error = current_exception_cast<const Poco::Net::NetException *>()
+            || current_exception_cast<const Poco::TimeoutException *>();
+        if (is_network_error && http_request && http_request->areNetworkErrorsCountedByCaller())
+            deferred_error.handOver();
+        else
+            deferred_error.settle(/*expected=*/false);
         throw;
     }
 }

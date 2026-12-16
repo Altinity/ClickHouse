@@ -1334,32 +1334,6 @@ public:
     std::vector<bool> missing_key_declared;
 };
 
-/// Answers every conditional removal with `NotFound` and records whether the request declared an absent key.
-class AbsentKeyRecordingRemoveStorage final : public DB::LocalObjectStorage
-{
-public:
-    using DB::LocalObjectStorage::LocalObjectStorage;
-    using DB::LocalObjectStorage::removeObjectIfTokenMatches;
-
-    DB::ConditionalRemoveResult removeObjectIfTokenMatches(
-        const DB::StoredObject &, const std::string &, const DB::ObjectStorageControlRequest & request) override
-    {
-        single_removals_declare_absent_key.push_back(request.missing_object_is_expected);
-        return DB::ConditionalRemoveResult{.outcome = DB::ConditionalRemoveOutcome::NotFound};
-    }
-
-    std::vector<DB::ConditionalBatchRemoveResult> removeObjectsIfTokensMatch(
-        std::vector<DB::ConditionalRemoveObject> && objects, const DB::ObjectStorageControlRequest & request) override
-    {
-        batch_removals_declare_absent_key.push_back(request.missing_object_is_expected);
-        return std::vector<DB::ConditionalBatchRemoveResult>(
-            objects.size(), DB::ConditionalRemoveResult{.outcome = DB::ConditionalRemoveOutcome::NotFound});
-    }
-
-    std::vector<bool> single_removals_declare_absent_key;
-    std::vector<bool> batch_removals_declare_absent_key;
-};
-
 }
 
 /// An `If-Match` write of a key that a concurrent delete removed answers 404, and
@@ -1388,40 +1362,6 @@ TEST(CASObjectStorageBackend, IfMatchWriteDeclaresAnAbsentKeyExpected)
     EXPECT_FALSE(storage->expected_404_at_finalize[1]);
     EXPECT_EQ(storage->missing_key_declared, (std::vector<bool>{true, false}));
     EXPECT_FALSE(DB::Expect404ResponseScope::is404Expected());
-}
-
-/// A conditional delete of a key that is already gone answers 404, which the backend maps to `Gone`. The
-/// request declares it, so the answer is not counted as a request error.
-TEST(CASObjectStorageBackend, ConditionalRemoveDeclaresAnAbsentKeyExpected)
-{
-    const auto root_owner = tests::makeLocalObjectStorageForTest();
-    DB::LocalObjectStorageSettings settings("test", root_owner->getCommonKeyPrefix(), /*read_only_=*/false);
-    auto storage = std::make_shared<AbsentKeyRecordingRemoveStorage>(std::move(settings));
-    auto backend = std::make_shared<ObjectStorageBackend>(storage, ObjectStorageBackend::Mode::Native);
-
-    EXPECT_EQ(backend->removeForTest("k/marker", "\"etag\""), Backend::RawRemoval::Gone);
-
-    ASSERT_EQ(storage->single_removals_declare_absent_key.size(), 1u);
-    EXPECT_TRUE(storage->single_removals_declare_absent_key[0]);
-}
-
-TEST(CASObjectStorageBackend, ConditionalBatchRemoveDeclaresAnAbsentKeyExpected)
-{
-    const auto root_owner = tests::makeLocalObjectStorageForTest();
-    DB::LocalObjectStorageSettings settings("test", root_owner->getCommonKeyPrefix(), /*read_only_=*/false);
-    auto storage = std::make_shared<AbsentKeyRecordingRemoveStorage>(std::move(settings));
-    auto backend = std::make_shared<ObjectStorageBackend>(storage, ObjectStorageBackend::Mode::Native);
-
-    const auto results = backend->removeManyIfTokensMatchForTest({{"k/first", "\"etag-1\""}, {"k/second", "\"etag-2\""}});
-
-    ASSERT_EQ(results.size(), 2u);
-    for (const auto & result : results)
-    {
-        ASSERT_TRUE(result.has_value());
-        EXPECT_EQ(*result, Backend::RawRemoval::Gone);
-    }
-    ASSERT_EQ(storage->batch_removals_declare_absent_key.size(), 1u);
-    EXPECT_TRUE(storage->batch_removals_declare_absent_key[0]);
 }
 
 namespace
@@ -1564,13 +1504,6 @@ TEST(CASS3Signal, FinalizeClassifierCountsAnUnmappedUncountedAnswer)
         DB::S3::constructNotCounted([] { return DB::S3Exception("412", Aws::S3::S3Errors::UNKNOWN, "PreconditionFailed"); }));
     EXPECT_EQ(finalizeConditionalWrite(mapped), DB::Cas::detail::ConditionalWriteOutcome::PreconditionLost);
     EXPECT_EQ(s3_errors() - before_mapped, 0u);
-}
-
-TEST(CASObjectStorageBackend, ConditionalWriteSettingsDeclareConditionFailures)
-{
-    auto backend = std::make_shared<ObjectStorageBackend>(
-        tests::makeLocalObjectStorageForTest(), ObjectStorageBackend::Mode::Native);
-    EXPECT_TRUE(backend->conditionalWriteSettingsForTest().object_storage_write_condition_failure_is_expected);
 }
 
 namespace

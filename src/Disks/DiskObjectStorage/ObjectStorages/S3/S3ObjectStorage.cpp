@@ -641,17 +641,13 @@ void S3ObjectStorage::removeObjectsIfExist(const StoredObjects & objects)
 
 ConditionalRemoveResult S3ObjectStorage::removeObjectIfTokenMatches(const StoredObject & object, const std::string & etag)
 {
-    return removeObjectIfTokenMatchesImpl(object, etag, client.get(), /*attempt_seed=*/0, /*missing_object_is_expected=*/false);
+    return removeObjectIfTokenMatchesImpl(object, etag, client.get(), /*attempt_seed=*/0);
 }
 
 ConditionalRemoveResult S3ObjectStorage::removeObjectIfTokenMatches(
     const StoredObject & object, const std::string & etag, const ObjectStorageControlRequest & request)
 {
-    const auto remove = [&]
-    {
-        return removeObjectIfTokenMatchesImpl(
-            object, etag, clientForRetryProfile(request), request.attempt_number, request.missing_object_is_expected);
-    };
+    const auto remove = [&] { return removeObjectIfTokenMatchesImpl(object, etag, clientForRetryProfile(request), request.attempt_number); };
     return request.profile == ObjectStorageRetryProfile::SingleAttempt ? remove() : refreshAndRetryOnExpiredCredentials(remove);
 }
 
@@ -930,7 +926,7 @@ std::vector<ConditionalBatchRemoveResult> S3ObjectStorage::removeObjectsIfTokens
 
 ConditionalRemoveResult S3ObjectStorage::removeObjectIfTokenMatchesImpl(
     const StoredObject & object, const std::string & etag, const std::shared_ptr<const S3::Client> & used_client,
-    size_t attempt_seed, bool missing_object_is_expected)
+    size_t attempt_seed)
 {
     S3::DeleteObjectRequest request;
     request.SetBucket(uri.bucket);
@@ -939,8 +935,8 @@ ConditionalRemoveResult S3ObjectStorage::removeObjectIfTokenMatchesImpl(
     /// This is a content-addressed exact-token DELETE: mark it eligible for the typed NativeConditional
     /// mode, so a GCS-native client can send the generation token this etag actually encodes.
     request.setNativeConditional();
-    /// A 412 is the token mismatch this function returns as an outcome.
-    request.setExpectedAnswers({.missing_key = missing_object_is_expected, .precondition_failed = true});
+    /// Both are outcomes this function returns: a 412 as `TokenMismatch`, a missing key as `NotFound`.
+    request.setExpectedAnswers({.missing_key = true, .precondition_failed = true});
     if (attempt_seed != 0)
         S3::setClickHouseAttemptNumber(request, attempt_seed);
 

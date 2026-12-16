@@ -192,7 +192,6 @@ private:
         }
         CallDeclaration(CallDeclaration &&) noexcept = default;
         CallDeclaration & operator=(CallDeclaration &&) noexcept = default;
-        ~CallDeclaration() = default;
     };
     mutable CallDeclaration call_declaration;
 

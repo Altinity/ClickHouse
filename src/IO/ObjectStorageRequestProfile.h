@@ -30,8 +30,6 @@ struct ObjectStorageControlRequest
     /// A listing that stops after the page it was asked for sets this to false: the next page is then
     /// requested only when the consumer steps past the current one. Storages without lazy paging ignore it.
     bool prefetch_next_page = true;
-    /// A conditional removal of a key that is already gone is an answer to the caller, not a request error.
-    bool missing_object_is_expected = false;
 };
 
 }
