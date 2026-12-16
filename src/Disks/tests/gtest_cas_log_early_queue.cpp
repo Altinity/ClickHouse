@@ -43,6 +43,20 @@ DB::ContextMutablePtr makeContext(AppType type, const std::string & inner)
     return context;
 }
 
+/// Settings that construct a log object without starting it, so its table is never created.
+DB::SystemLogSettings makeLogSettings(const std::string & table)
+{
+    DB::SystemLogSettings settings;
+    settings.queue_settings.database = "system";
+    settings.queue_settings.table = table;
+    settings.queue_settings.max_size_rows = 1024;
+    settings.queue_settings.reserved_size_rows = 16;
+    settings.queue_settings.buffer_size_rows_flush_threshold = 512;
+    settings.queue_settings.flush_interval_milliseconds = 1000;
+    settings.engine = "ENGINE = MergeTree ORDER BY tuple()";
+    return settings;
+}
+
 std::shared_ptr<DB::ContentAddressedMetadataStorage> openStorage(const DB::ContextPtr & context)
 {
     const auto scratch = std::filesystem::temp_directory_path() / ("cas_log_early_queue_scratch_" + std::to_string(::getpid()));
@@ -154,6 +168,12 @@ TEST(CASLogEarlyQueueExitTest, MountRowWaitsInTheQueueTheLogTakes)
         log_settings.max_size_rows = 1;
         checks.expect(DB::ContentAddressedLog::getLogQueue(log_settings) == queue, "the log takes the early queue");
 
+        /// The constructed log, not the accessor, must see the queued rows.
+        const auto queued_index = queue->getLastLogIndex();
+        checks.expect(queued_index > 0, "the mount queued a row");
+        DB::ContentAddressedLog log(context, makeLogSettings("cas_log"));
+        checks.expect(log.getLastLogIndex() == queued_index, "the `cas_log` object takes the early queue");
+
         queue->notifyFlush(queue->getLastLogIndex(), /*should_prepare_tables_anyway=*/false);
         size_t claims = 0;
         for (const auto & row : queue->pop().logs)
@@ -194,6 +214,13 @@ TEST(CASLogEarlyQueueExitTest, GcRoundRowsReachTheQueue)
         checks.expect(queue != nullptr, "the GC round creates the `cas_gc_log` queue");
         if (!queue)
             return;
+
+        /// The constructed log, not the accessor, must see the queued rows.
+        const auto queued_index = queue->getLastLogIndex();
+        checks.expect(queued_index > 0, "the round queued rows");
+        DB::ContentAddressedGarbageCollectionLog log(context, makeLogSettings("cas_gc_log"));
+        checks.expect(log.getLastLogIndex() == queued_index, "the `cas_gc_log` object takes the early queue");
+
         queue->notifyFlush(queue->getLastLogIndex(), /*should_prepare_tables_anyway=*/false);
         size_t starts = 0;
         size_t finishes = 0;
