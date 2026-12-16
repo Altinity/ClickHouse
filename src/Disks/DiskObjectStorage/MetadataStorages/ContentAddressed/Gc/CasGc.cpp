@@ -6890,7 +6890,10 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
         /// by the fact that both attempts walked the same cursor state.
         if (!decoded || decoded->snap_generation == 0)
         {
-            const auto newest = newestFoldSealRef(/*unsealed_generations_are_debris=*/without_lease, throw_unless_may_continue);
+            /// A readable generation-0 state adopted no fold, so an unsealed generation is debris of an interrupted
+            /// first round or rebuild; a regular round folds over it the same way.
+            const auto newest = newestFoldSealRef(/*unsealed_generations_are_debris=*/without_lease || decoded.has_value(),
+                                                  throw_unless_may_continue);
             /// Absent here is the VIRGIN verdict, and it is the one path left on which a durable hold
             /// can still be dropped without anything failing, so the `ReplayOwners` phase reports it as
             /// `is_baseline_absent`: the clean slate was inferred rather than proved.

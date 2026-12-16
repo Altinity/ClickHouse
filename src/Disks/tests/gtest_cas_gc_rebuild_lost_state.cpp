@@ -593,6 +593,45 @@ TEST(CASGCRebuildLostState, RunStoppedBeforeItsSealIsRebuiltAgain)
     }
 }
 
+/// A first rebuild on a pool with no GC history creates a generation-0 `gc/state` and stops after its first flush,
+/// before its seal. A `FORCE` rebuild reads the unsealed generation as debris, as a regular round folds over it, and
+/// installs a baseline.
+TEST(CASGCRebuildLostState, InterruptedFirstRebuildIsRebuiltWithForce)
+{
+    auto backend = std::make_shared<WriteHookBackend>();
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
+    const Layout & layout = store->layout();
+    publishPart(store, "a", payloadsNamed("a", 8));
+
+    auto seen = std::make_shared<std::atomic<size_t>>(0);
+    cutAtGenerationWrite(*backend, layout, 2, seen);
+    Gc stopped(store, kRebuilder);
+    stopped.setRebuildEdgeBudgetForTest(1);
+    const Thrown cut = thrownBy([&] { (void)stopped.rebuildBaseline(/*force*/ false); });
+    backend->before_write = {};
+    ASSERT_GE(seen->load(), 2u) << "the round did not reach its second write under gc/gen/: " << cut.message;
+    ASSERT_EQ(stateOf(*backend, layout).snap_generation, 0u);
+    const uint64_t debris_generation = highestListedGeneration(*backend, layout);
+    ASSERT_GE(debris_generation, 1u);
+    ASSERT_FALSE(anySealIn(*backend, layout, debris_generation));
+
+    Gc again(store, kRebuilder);
+    std::optional<RebuildReport> rep;
+    const Thrown thrown = thrownBy([&] { rep = again.rebuildBaseline(/*force*/ true); });
+    ASSERT_EQ(thrown.code, 0) << thrown.message;
+    ASSERT_TRUE(rep->performed) << rep->refusal;
+    EXPECT_GT(rep->generation, debris_generation);
+    EXPECT_EQ(stateOf(*backend, layout).snap_generation, rep->generation);
+
+    publishPart(store, "b", {"the blob of part b"});
+    store->renewWatermarkOnce();
+    ASSERT_TRUE(again.runRegularRound().acquired_lease);
+    EXPECT_EQ(stateOf(*backend, layout).snap_generation, rep->generation + 1);
+    for (const String & payload : payloadsNamed("a", 8))
+        EXPECT_TRUE(bodyReads(*backend, layout, payload)) << payload;
+    EXPECT_TRUE(bodyReads(*backend, layout, "the blob of part b"));
+}
+
 /// The holds of the newest of two seals, each with its own hold above the cursor, ride through a rebuild over garbage,
 /// and the next regular round keeps the life held, below the planted position. Also under a pool prefix that itself
 /// contains `/attempt/`.
