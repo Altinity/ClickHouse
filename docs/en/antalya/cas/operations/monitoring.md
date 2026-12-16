@@ -180,9 +180,10 @@ FROM system.cas_disks
 WHERE state != 'Live' OR is_read_only OR write_admission_remaining_milliseconds = 0;
 ```
 
-Rows emitted before a log starts wait in the log's queue and are written when the log starts.
-The queue takes its settings from the log's config section when a CAS disk first creates it, and keeps them
-until restart. The queue holds at most `max_size_rows` rows. Rows above that are dropped and their number is
+Rows emitted before a log starts wait in the log's queue. When the log starts, they enter its normal flush
+cycle and are written at the next flush: after `flush_interval_milliseconds`, at the size threshold, or on
+`SYSTEM FLUSH LOGS`. The queue takes its settings from the log's config section when it is first created, and keeps
+them until restart. A CAS disk creates it, or the log itself if no disk did. The queue holds at most `max_size_rows` rows. Rows above that are dropped and their number is
 written to the server log when the queue is next drained, so not at all if the log never starts. A server whose
 system logs never start keeps the rows in memory until it exits and never writes them. `clickhouse-disks` and
 `clickhouse-local` keep no rows emitted before their logs start.

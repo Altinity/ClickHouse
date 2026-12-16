@@ -186,10 +186,12 @@ struct Fixture
         reporter = std::make_shared<BlobReadReporter>(sink.installed() ? std::move(sink) : collectingSink(collected), layout, "disk1");
     }
 
+    BlobReadSite site() const { return BlobReadSite::of(*view, *entry); }
+
     std::unique_ptr<CasBlobViewReadBuffer> makeBuffer(std::unique_ptr<ReadBufferFromFileBase> impl) const
     {
         return std::make_unique<CasBlobViewReadBuffer>(
-            std::move(impl), "data.bin", HEADER_LEN, HEADER_LEN + PAYLOAD.size(), view, entry, reporter);
+            std::move(impl), "data.bin", HEADER_LEN, HEADER_LEN + PAYLOAD.size(), site(), reporter);
     }
 
     std::unique_ptr<CasBlobViewReadBuffer> makeBuffer() const
@@ -308,7 +310,7 @@ void checkFailedPrefetchIsReported(Surface surface)
         std::make_unique<StubBuffer>(PAYLOAD, control), remote_fs_reader,
         /*buffer_size=*/64, /*min_bytes_for_seek=*/0, Priority{0}, /*page_cache_block_size=*/0, /*enable_prefetches_log=*/false);
     /// Window `[0, PAYLOAD.size())`: the async stage sits right below the view.
-    CasBlobViewReadBuffer buf(std::move(async_buffer), "data.bin", 0, PAYLOAD.size(), f.view, f.entry, f.reporter);
+    CasBlobViewReadBuffer buf(std::move(async_buffer), "data.bin", 0, PAYLOAD.size(), f.site(), f.reporter);
 
     control->on_next = [] { throwNoSuchKey(); };
     buf.prefetch(Priority{0});
@@ -504,23 +506,20 @@ TEST(CASBlobViewReadBuffer, HealthyReadMatchesThePlainView)
     EXPECT_EQ(f.collected->size(), 0u);
 }
 
-/// The buffer keeps the view (hence the manifest the entry points into) and the reporter alive on its own,
-/// and releases them when it is destroyed. Weak pointers make a raw-pointer buffer fail without a sanitizer.
+/// The buffer keeps what it reports and the reporter alive on its own, and releases the reporter when it is
+/// destroyed. A weak pointer makes a raw-pointer buffer fail without a sanitizer.
 TEST(CASBlobViewReadBuffer, BufferOutlivesItsOwners)
 {
     auto collected = std::make_shared<CollectedRows>();
     auto control = std::make_shared<StubControl>();
     std::unique_ptr<CasBlobViewReadBuffer> buf;
-    std::weak_ptr<const PartFolderView> weak_view;
     std::weak_ptr<BlobReadReporter> weak_reporter;
     {
         Fixture f;
         f.reporter = std::make_shared<BlobReadReporter>(collectingSink(collected), f.layout, "disk1");
-        weak_view = f.view;
         weak_reporter = f.reporter;
         buf = f.makeBuffer(std::make_unique<StubBuffer>(BLOB_BODY, control));
     }
-    EXPECT_FALSE(weak_view.expired());
     EXPECT_FALSE(weak_reporter.expired());
 
     control->on_next = [] { throwNoSuchKey(); };
@@ -531,8 +530,39 @@ TEST(CASBlobViewReadBuffer, BufferOutlivesItsOwners)
     EXPECT_EQ(collected->rows[0].blob_hash, blobIdOf(testBlobRef()));
 
     buf.reset();
-    EXPECT_TRUE(weak_view.expired());
     EXPECT_TRUE(weak_reporter.expired());
+}
+
+/// A buffer opened through the plan's factory keeps no decoded manifest alive, so a wide part opened many times with
+/// the manifest caches off does not hold one decode per open stream. The reported row is unchanged.
+TEST(CASBlobViewReadBuffer, OpenBufferDoesNotKeepTheDecodedManifestAlive)
+{
+    auto control = std::make_shared<StubControl>();
+    std::weak_ptr<const PartManifest> weak_manifest;
+    std::weak_ptr<const PartFolderView> weak_view;
+    IContentAddressedExchange::BlobViewFactory factory;
+    std::unique_ptr<ReadBufferFromFileView> buf;
+    std::optional<Fixture> f;
+    f.emplace();
+    weak_manifest = f->view->manifest();
+    weak_view = f->view;
+    factory = makeBlobViewFactory(f->view, f->entry, f->reporter);
+    ASSERT_TRUE(factory);
+    buf = factory(std::make_unique<StubBuffer>(BLOB_BODY, control), "data.bin", HEADER_LEN, HEADER_LEN + PAYLOAD.size());
+
+    const auto collected = f->collected;
+    const Fixture * const fixture = &*f;
+    f->view.reset();
+    f->entry = nullptr;
+    EXPECT_TRUE(weak_view.expired()) << "the opener held the last reference to the view";
+    EXPECT_TRUE(weak_manifest.expired()) << "the buffer or its factory still holds the decoded manifest";
+
+    const S3Exception thrown("no key", Aws::S3::S3Errors::NO_SUCH_KEY);
+    control->on_next = [&] { throw thrown; };
+    String s;
+    EXPECT_THROW(readStringUntilEOF(s, *buf), S3Exception);
+    ASSERT_EQ(collected->size(), 1u);
+    expectRowOfTheMissingBlob(*fixture, collected->rows[0], thrown);
 }
 
 namespace

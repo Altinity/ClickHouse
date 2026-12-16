@@ -980,7 +980,11 @@ void Gc::sendIntentDeletes(CasOperation & op, const std::vector<WriteOnceKey> & 
         const std::vector<WriteOnceKey> chunk(keys.begin() + begin, keys.begin() + std::min(keys.size(), begin + request_keys));
         try
         {
-            removeChunkWriteOnceOrOneByOne(op, chunk, Retry::standard());
+            removeChunkReportingKeys(op, chunk, Retry::standard(), [&](size_t deleted_keys)
+            {
+                if (delivered)
+                    *delivered += deleted_keys;
+            });
         }
         catch (Exception & e)
         {
@@ -989,8 +993,6 @@ void Gc::sendIntentDeletes(CasOperation & op, const std::vector<WriteOnceKey> & 
                 chunk.front().str()));
             throw;
         }
-        if (delivered)
-            *delivered += chunk.size();
     }
 }
 

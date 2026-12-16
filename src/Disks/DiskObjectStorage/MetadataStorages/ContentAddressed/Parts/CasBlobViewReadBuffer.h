@@ -15,6 +15,20 @@
 namespace DB::Cas
 {
 
+/// What a blob read reports about the file it reads. Copied out of the part folder view so an open buffer does not
+/// keep the decoded manifest alive.
+struct BlobReadSite
+{
+    String namespace_;
+    String ref_name;
+    ManifestRef manifest;
+    String file_path;
+    BlobRef blob;
+    UInt64 blob_size = 0;
+
+    static BlobReadSite of(const PartFolderView & view, const ManifestEntry & entry);
+};
+
 /// Turns the object store's "no such key" answer to a read of a blob body into a `BlobRead` row of
 /// `system.cas_log` and two counters. Shared by every read buffer of a mounted pool, so the row budget is the
 /// pool's; a remount builds a new reporter and a new budget. Its only lock guards the row budget.
@@ -26,7 +40,7 @@ public:
     /// Counts `e` and, within the row budget, logs it and writes the row, when it is a store "no such key"
     /// answer; any other exception is ignored. Call inside the catch handler of `e`: the classifier reads
     /// the exception being handled. Never throws.
-    void report(const std::exception & e, const PartFolderView & view, const ManifestEntry & entry) noexcept;
+    void report(const std::exception & e, const BlobReadSite & site) noexcept;
 
     /// True when one more row fits the budget of the window that contains `now_ms` (steady clock, milliseconds).
     /// The windows are fixed: a span that straddles two of them can pass up to twice the budget.
@@ -50,14 +64,12 @@ private:
 class CasBlobViewReadBuffer final : public ReadBufferFromFileView
 {
 public:
-    /// `entry` points into the manifest owned by `view`.
     CasBlobViewReadBuffer(
         std::unique_ptr<ReadBufferFromFileBase> impl,
         const String & file_name,
         size_t left_bound,
         size_t right_bound,
-        std::shared_ptr<const PartFolderView> view_,
-        const ManifestEntry * entry_,
+        BlobReadSite site_,
         std::shared_ptr<BlobReadReporter> reporter_);
 
     bool nextImpl() override;
@@ -75,19 +87,18 @@ private:
         }
         catch (const std::exception & e)
         {
-            reporter->report(e, *view, *entry);
+            reporter->report(e, site);
             throw;
         }
     }
 
-    const std::shared_ptr<const PartFolderView> view;
-    const ManifestEntry * const entry;
+    const BlobReadSite site;
     const std::shared_ptr<BlobReadReporter> reporter;
 };
 
-/// The factory `getBlobViewPlan` puts in the plan. Copies `view` and `reporter` into the functor; returns an
-/// empty factory when `reporter` is null.
+/// The factory `getBlobViewPlan` puts in the plan. Copies what the reads report out of `view` and `entry`, and keeps
+/// neither; returns an empty factory when `reporter` is null.
 IContentAddressedExchange::BlobViewFactory makeBlobViewFactory(
-    std::shared_ptr<const PartFolderView> view, const ManifestEntry * entry, std::shared_ptr<BlobReadReporter> reporter);
+    const std::shared_ptr<const PartFolderView> & view, const ManifestEntry * entry, std::shared_ptr<BlobReadReporter> reporter);
 
 }
