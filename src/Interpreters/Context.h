@@ -135,8 +135,6 @@ class QueryMetricLog;
 class QueryThreadLog;
 class QueryViewsLog;
 class PartLog;
-class ContentAddressedGarbageCollectionLog;
-class ContentAddressedLog;
 class BackgroundSchedulePoolLog;
 class TextLog;
 class TraceLog;
