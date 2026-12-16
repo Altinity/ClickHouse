@@ -995,7 +995,7 @@ bool PartWriteTxn::promote(const RootNamespace & target_ns, const String & final
             if (policy.protecting_precommit && !state.getPrecommits().contains({final_ref_name, *policy.protecting_precommit}))
                 throwCasWriteRetryLater(fmt::format(
                     "promote: the precommit {} that protects the blobs uploaded for ref '{}' was removed before the "
-                    "repoint (remount recovery, abandon or GC reclaim) — failing closed; the rewrite must restart",
+                    "repoint (e.g. by the stale-precommit sweep after a self-remount) — failing closed; the rewrite must restart",
                     manifestRefDebugString(*policy.protecting_precommit), final_ref_name));
 
             /// NO writer-side view refresh here:

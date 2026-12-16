@@ -755,9 +755,9 @@ void ContentAddressedTransaction::publishStaging(const Cas::RootNamespace & ns, 
                 "ContentAddressedTransaction: test-injected promote failure for {}/{}", ns.string(), ref);
 
         /// Capture the exact `CommitOutcome` IMMEDIATELY -- into the caller-provided slot, before
-        /// the scratch-build `abandon()` below (which can itself throw), and before the test-only
-        /// after-promote hook (which can run arbitrary test code) -- so a later throw in either
-        /// cannot lose it (publish before any throwable post-commit work).
+        /// the scratch-build cleanup and the test-only after-promote hook below (which can run
+        /// arbitrary test code) -- so a later throw cannot lose it (publish before any throwable
+        /// post-commit work).
         const Cas::CommitOutcome oc = metadata_storage.partAccess()->repointRef({ns, ref}, std::move(merged_manifest_entries), Cas::ProvenanceOp::Other, *st.base_manifest_ref, scratch_precommit);
         out_slot = oc;   /// always created=false here: this block only runs once `existing_ref_view` already resolved
         /// Test-only: models a concurrent writer racing in right after this transaction's own
