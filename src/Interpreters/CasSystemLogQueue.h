@@ -4,6 +4,7 @@
 #include <Interpreters/Context_fwd.h>
 #include <base/defines.h>
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 
@@ -32,12 +33,16 @@ public:
     /// The queue, or null if none was created. Never creates.
     std::shared_ptr<Queue> tryGet() const;
 
+    /// True once a queue exists. Takes no lock and does not throw, so it is safe in `noexcept` code.
+    bool exists() const noexcept { return exists_flag.load(std::memory_order_acquire); }
+
     /// Creates the queue only in a server whose config has the log's section. A failed read logs one error
     /// and creates nothing.
     void createEarly(const Context & context);
 
 private:
     const char * const section;
+    std::atomic<bool> exists_flag{false};
     mutable std::mutex mutex;
     std::shared_ptr<Queue> queue TSA_GUARDED_BY(mutex);
     SystemLogQueueSettings queue_settings TSA_GUARDED_BY(mutex);

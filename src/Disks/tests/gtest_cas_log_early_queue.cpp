@@ -25,6 +25,7 @@
 namespace DB::ContentAddressedSetting
 {
 extern const ContentAddressedSettingsBool gc_enabled;
+extern const ContentAddressedSettingsUInt64 gc_interval_sec;
 }
 
 namespace
@@ -47,6 +48,8 @@ std::shared_ptr<DB::ContentAddressedMetadataStorage> openStorage(const DB::Conte
     const auto scratch = std::filesystem::temp_directory_path() / ("cas_log_early_queue_scratch_" + std::to_string(::getpid()));
     auto settings = DB::Cas::tests::makeSettingsForTest("test", scratch);
     settings[DB::ContentAddressedSetting::gc_enabled] = false;
+    /// No scheduled round; a round runs only when the test asks for one.
+    settings[DB::ContentAddressedSetting::gc_interval_sec] = 3600;
     settings.validate();
     auto storage = std::make_shared<DB::ContentAddressedMetadataStorage>(
         DB::Cas::tests::makeLocalObjectStorageForTest(), "pool", "srv1", "", context, settings);
@@ -157,5 +160,48 @@ TEST(CASLogEarlyQueueExitTest, MountRowWaitsInTheQueueTheLogTakes)
             if (row.event_type == "mount_claim" && row.outcome == "mint")
                 ++claims;
         checks.expect(claims == 1, "the `mount_claim` row of the mount is in the queue, got " + std::to_string(claims));
+    }), ::testing::ExitedWithCode(0), "");
+}
+
+TEST(CASLogEarlyQueueExitTest, SectionAddedAfterTheLogsArePublishedQueuesNothing)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(runChild([](ChildChecks & checks)
+    {
+        const auto context = makeContext(AppType::SERVER, "");
+        context->initializeSystemLogs();
+        checks.expect(context->hasSystemLogs(), "the system logs are published");
+
+        /// A config reload adds the sections and a CAS disk mounts after the logs exist.
+        const auto reloaded = makeContext(AppType::SERVER, "<cas_log/><cas_gc_log/>");
+        DB::ContentAddressedLog::createLogQueueEarly(*reloaded);
+        DB::ContentAddressedGarbageCollectionLog::createLogQueueEarly(*reloaded);
+        checks.expect(!DB::ContentAddressedLog::hasLogQueue(), "no `cas_log` queue without a log to drain it");
+        checks.expect(!DB::ContentAddressedGarbageCollectionLog::hasLogQueue(), "no `cas_gc_log` queue without a log to drain it");
+    }), ::testing::ExitedWithCode(0), "");
+}
+
+TEST(CASLogEarlyQueueExitTest, GcRoundRowsReachTheQueue)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(runChild([](ChildChecks & checks)
+    {
+        const auto context = makeContext(AppType::SERVER, "<cas_log/><cas_gc_log/>");
+        const auto storage = openStorage(context);
+        storage->runOneGcRoundForTest();
+
+        const auto queue = DB::ContentAddressedGarbageCollectionLog::tryGetLogQueue();
+        checks.expect(queue != nullptr, "the GC round creates the `cas_gc_log` queue");
+        if (!queue)
+            return;
+        queue->notifyFlush(queue->getLastLogIndex(), /*should_prepare_tables_anyway=*/false);
+        size_t starts = 0;
+        size_t finishes = 0;
+        for (const auto & row : queue->pop().logs)
+        {
+            starts += row.event_type == DB::ContentAddressedGarbageCollectionLogElement::START;
+            finishes += row.event_type == DB::ContentAddressedGarbageCollectionLogElement::FINISH;
+        }
+        checks.expect(starts == 1 && finishes == 1, "a start and a finish row are queued, got " + std::to_string(starts) + "/" + std::to_string(finishes));
     }), ::testing::ExitedWithCode(0), "");
 }

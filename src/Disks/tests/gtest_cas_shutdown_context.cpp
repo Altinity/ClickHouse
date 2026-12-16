@@ -1,5 +1,4 @@
 #include <gtest/gtest.h>
-#include <Common/ProfileEvents.h>
 #include <Common/tests/gtest_global_context.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/ContentAddressedMetadataStorage.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>

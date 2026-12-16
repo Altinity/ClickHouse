@@ -101,6 +101,7 @@ std::shared_ptr<typename CasSystemLogQueue<Element>::Queue> CasSystemLogQueue<El
             auto created = std::make_shared<Queue>(settings);
             queue_settings = settings;
             queue = std::move(created);
+            exists_flag.store(true, std::memory_order_release);
         }
         result = queue;
     }

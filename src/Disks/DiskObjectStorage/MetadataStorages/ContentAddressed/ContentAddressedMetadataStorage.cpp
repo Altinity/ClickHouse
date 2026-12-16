@@ -591,7 +591,7 @@ Cas::CasEventSink ContentAddressedMetadataStorage::makeCasEventSink() const
     ContentAddressedLog::createLogQueueEarly(*context_now);
     auto log_enabled = []
     {
-        return ContentAddressedLog::tryGetLogQueue() != nullptr;
+        return ContentAddressedLog::hasLogQueue();
     };
     auto deliver = [disk](Cas::CasEvent ev)
     {

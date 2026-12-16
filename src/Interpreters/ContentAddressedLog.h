@@ -51,6 +51,8 @@ public:
     static std::shared_ptr<Queue> getLogQueue(const SystemLogQueueSettings & settings);
     /// The queue, or null if none was created. Producers add rows only through it.
     static std::shared_ptr<Queue> tryGetLogQueue();
+    /// True once the queue exists. Takes no lock and does not throw.
+    static bool hasLogQueue() noexcept;
     /// Called at CAS disk mount, before the system logs exist: creates the queue in a server whose config has
     /// the `cas_log` section, so rows emitted before the log starts are kept.
     static void createLogQueueEarly(const Context & context_);

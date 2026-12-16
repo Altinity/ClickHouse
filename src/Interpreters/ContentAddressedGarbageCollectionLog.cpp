@@ -154,6 +154,11 @@ std::shared_ptr<ContentAddressedGarbageCollectionLog::Queue> ContentAddressedGar
     return logQueue().tryGet();
 }
 
+bool ContentAddressedGarbageCollectionLog::hasLogQueue() noexcept
+{
+    return logQueue().exists();
+}
+
 void ContentAddressedGarbageCollectionLog::createLogQueueEarly(const Context & context_)
 {
     logQueue().createEarly(context_);

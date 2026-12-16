@@ -97,6 +97,11 @@ std::shared_ptr<ContentAddressedLog::Queue> ContentAddressedLog::tryGetLogQueue(
     return logQueue().tryGet();
 }
 
+bool ContentAddressedLog::hasLogQueue() noexcept
+{
+    return logQueue().exists();
+}
+
 void ContentAddressedLog::createLogQueueEarly(const Context & context_)
 {
     logQueue().createEarly(context_);
