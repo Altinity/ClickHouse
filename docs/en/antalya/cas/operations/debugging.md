@@ -476,9 +476,10 @@ What the rebuild does:
   reference for every committed part and every unfinished part at that end, from the manifests they name. The next
   regular round folds the records written after that end.
 - It does not count a manifest that no ref log names. The
-  [orphan-manifest sweep](/antalya/cas/architecture/manifests-and-refs#orphan-sweep) deletes such a manifest once its
-  build is retired, and a blob only that manifest names is then reclaimed. Until then `cas-fsck` counts the manifest
-  in `manifests_unreferenced` and that blob in `blobs_unaccounted`.
+  [orphan-manifest sweep](/antalya/cas/architecture/manifests-and-refs#orphan-sweep) deletes such a manifest only
+  after the table's writer epoch has moved past the manifest's build, and a blob only that manifest names is then
+  reclaimed. Until then `cas-fsck` counts the manifest in `manifests_unreferenced` and that blob in
+  `blobs_unaccounted`.
 - It carries the holds of the newest fold seal that lie past the end of the chain it replayed. A hold at or below
   that end is resolved: the rebuild counted the parts of the table after that position.
 - It drops every condemned row, so no blob is pending deletion afterwards. Deletion intents stay. The intent sweep
@@ -489,6 +490,12 @@ What it does not do:
 
 - It does not reclaim a blob body that no reference names after it. `cas-fsck` counts such a body in
   `blobs_unaccounted`.
+- It does not reclaim a part removed after the last regular round. The rebuild counts the owners at the end of the
+  chain and moves the cursor there, so no later round sees the removal. The part's manifest and the blobs only it
+  names stay; `cas-fsck` counts them in `manifests_unreferenced` and `blobs_unaccounted`. The orphan-manifest sweep
+  keeps such a manifest while its build is in the table's current writer epoch, and for a dropped table it keeps it
+  for good. Without a readable `gc/state` the last regular round is unknown, so every removal the lost state had not
+  folded stays. Run a regular round right before a planned rebuild to keep this small.
 - It does not free the body of a `blobs_with_stale_references` blob. It drops the stale edge from the accounting; the bytes stay.
 
 While `gc/state` does not decode, every regular round fails with `CORRUPTED_DATA`. A `DROP TABLE` that moves a table from `Live` to `Removing` fails too, but one that resumes a `Removing` table reads no `gc/state`, and an `Atomic` database can drop the table name and queue the cleanup anyway. Do not use `DROP TABLE` to test for corruption.

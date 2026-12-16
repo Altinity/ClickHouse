@@ -3440,3 +3440,23 @@ TEST(CASGCRebuild, RestartOrTakeoverAfterEachOutputKeepsTheSumsExact)
         }
     }
 }
+
+/// Parts added and removed after the last fold, then a rebuild and more folds: every figure equals both oracles.
+TEST(CASGCRebuild, RebuildOverChangesSinceTheLastFoldThenFoldsEqualsTheOracle)
+{
+    Scenario s;
+    Gc gc(s.store, kGc);
+    churnOwners(s);
+    foldRound(gc);
+    s.drop("t1");
+    s.publishSized(kNsB, "t9", {10, 11, 4}, {"zz"});
+    rebuildRound(gc);
+    EXPECT_EQ(adoptedSums(s), s.oracle());
+    for (int round = 0; round < 3; ++round)
+    {
+        foldRound(gc);
+        s.store->renewWatermarkOnce();
+        EXPECT_EQ(adoptedSums(s), s.oracle()) << "fold " << round;
+        EXPECT_EQ(adoptedSums(s), s.modelOracle()) << "fold " << round;
+    }
+}

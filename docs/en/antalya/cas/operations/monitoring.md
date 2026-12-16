@@ -458,7 +458,9 @@ The rebuild runs as the next GC round, with `trigger = 'Rebuild'`. See [`SYSTEM 
 - It recounts the eight figures from every committed and unfinished part and writes them into its seal. They do not
   depend on the earlier figures. The next regular round continues from them.
 - It condemns and deletes nothing. It drops every condemned row, and the orphan-manifest sweep and the intent sweep
-  start from the beginning. Reclaim of garbage waits until later rounds and those sweeps find it again.
+  start from the beginning. Reclaim of garbage waits until later rounds and those sweeps find it again. A part
+  removed after the last regular round is never found again; see
+  [`SYSTEM CAS GC REBUILD`](/antalya/cas/operations/debugging#sql-gc-rebuild).
 - A `candidate`, a condemned blob without a deletion intent, is found by neither sweep after the rebuild drops its row.
   Its body stays until a later part references the blob and its references drop to zero again. Candidates exist when
   `cas_gc_round_intent_create_budget` caps the creates or an intent create did not confirm. Before a planned rebuild,
