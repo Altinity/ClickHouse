@@ -1,8 +1,8 @@
 absent: lose gc/state
 absent: run on the disk that read the state
-CORRUPTED_DATA 
+CORRUPTED_DATA
 absent: run on the disk that never read it
-CORRUPTED_DATA run SYSTEM CAS GC REBUILD 
+CORRUPTED_DATA,run SYSTEM CAS GC REBUILD
 absent: rebuild without FORCE
 Queued 0
 absent: rebuild round
@@ -15,9 +15,9 @@ absent: fsck status
 Ok
 garbage: lose gc/state
 garbage: run on the disk that read the state
-CORRUPTED_DATA 
+CORRUPTED_DATA
 garbage: run on the disk that never read it
-CORRUPTED_DATA 
+CORRUPTED_DATA
 garbage: rebuild without FORCE
 Queued 0
 garbage: rebuild round

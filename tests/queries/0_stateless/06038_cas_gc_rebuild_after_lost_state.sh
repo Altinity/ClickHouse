@@ -30,8 +30,7 @@ disk_definition()
 # The error code and the advice named by the error of a failed statement.
 error_names()
 {
-    grep -o -E "CORRUPTED_DATA|run SYSTEM CAS GC REBUILD" | sort -u | tr '\n' ' '
-    echo
+    grep -o -E "CORRUPTED_DATA|run SYSTEM CAS GC REBUILD" | sort -u | paste -sd,
 }
 
 run_variant()
