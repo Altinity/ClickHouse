@@ -1,6 +1,5 @@
 #pragma once
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcRoundLogRecord.h>
-#include <Interpreters/CasSystemLogQueue.h>
 #include <Interpreters/SystemLog.h>
 #include <Core/NamesAndTypes.h>
 #include <Core/NamesAndAliases.h>
@@ -36,21 +35,20 @@ struct ContentAddressedGarbageCollectionLogElement
 class ContentAddressedGarbageCollectionLog : public SystemLog<ContentAddressedGarbageCollectionLogElement>
 {
 public:
+    using Queue = SystemLogQueue<ContentAddressedGarbageCollectionLogElement>;
+
     ContentAddressedGarbageCollectionLog(ContextPtr context_, const SystemLogSettings & settings_);
-    /// Marks the queue `Closed` if the log started: `SystemLogs` can unwind after its startup loop without `shutdown`.
-    ~ContentAddressedGarbageCollectionLog() override;
 
-    /// The queue admits rows without the early limit once the flush thread exists.
-    void startup() override;
-    void shutdown() override;
-    /// Early rows can wake the flush thread while `SystemLogs` prepares the same table, so the two are serialized.
-    void prepareTable() override;
-
-    /// Defined out of line: a static local in a header gives every shared object its own copy.
-    static CasSystemLogQueue<ContentAddressedGarbageCollectionLogElement> & logQueue();
-
-private:
-    std::mutex prepare_mutex;
+    /// The process-wide queue, created with `settings` if none exists. Defined out of line: a static local in a
+    /// header gives every shared object its own copy.
+    static std::shared_ptr<Queue> getLogQueue(const SystemLogQueueSettings & settings);
+    /// The queue, or null if none was created. Producers add rows only through it.
+    static std::shared_ptr<Queue> tryGetLogQueue();
+    /// True once the queue exists. Takes no lock and does not throw.
+    static bool hasLogQueue() noexcept;
+    /// Called when a CAS disk builds its GC round logger, which can be before the system logs exist: creates the
+    /// queue in a server whose config has the `cas_gc_log` section, so rows emitted before the log starts are kept.
+    static void createLogQueueEarly(const Context & context_);
 };
 
 }

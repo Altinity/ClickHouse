@@ -1,4 +1,5 @@
 #include <Interpreters/ContentAddressedGarbageCollectionLog.h>
+#include <Interpreters/CasSystemLogQueue.h>
 #include <Interpreters/ContentAddressedEnumDataType.h>
 #include <base/EnumReflection.h>
 #include <base/getFQDNOrHostName.h>
@@ -12,14 +13,6 @@
 #include <DataTypes/DataTypeString.h>
 #include <DataTypes/DataTypesNumber.h>
 #include <Common/DateLUTImpl.h>
-
-#include <cstddef>
-#include <new>
-
-namespace ProfileEvents
-{
-    extern const Event CASGCLogEarlyLimitReached;
-}
 
 namespace DB
 {
@@ -167,45 +160,40 @@ void ContentAddressedGarbageCollectionLogElement::appendToBlock(MutableColumns &
     columns[i++]->insert(mapOf(r.profile_events));
 }
 
+namespace
+{
+
+CasSystemLogQueue<ContentAddressedGarbageCollectionLogElement> & logQueue()
+{
+    static CasSystemLogQueue<ContentAddressedGarbageCollectionLogElement> instance("cas_gc_log");
+    return instance;
+}
+
+}
+
 ContentAddressedGarbageCollectionLog::ContentAddressedGarbageCollectionLog(ContextPtr context_, const SystemLogSettings & settings_)
-    : SystemLog<ContentAddressedGarbageCollectionLogElement>(context_, settings_, logQueue().queueForLog(settings_.queue_settings))
+    : SystemLog<ContentAddressedGarbageCollectionLogElement>(context_, settings_, getLogQueue(settings_.queue_settings))
 {
 }
 
-ContentAddressedGarbageCollectionLog::~ContentAddressedGarbageCollectionLog()
+std::shared_ptr<ContentAddressedGarbageCollectionLog::Queue> ContentAddressedGarbageCollectionLog::getLogQueue(const SystemLogQueueSettings & settings)
 {
-    if (logQueue().state() == CasSystemLogQueue<ContentAddressedGarbageCollectionLogElement>::State::Consuming)
-        logQueue().markClosed();
-    /// The flush thread can hold `prepare_mutex`; join it before that member is destroyed.
-    stopFlushThread();
+    return logQueue().getOrCreate(settings);
 }
 
-void ContentAddressedGarbageCollectionLog::startup()
+std::shared_ptr<ContentAddressedGarbageCollectionLog::Queue> ContentAddressedGarbageCollectionLog::tryGetLogQueue()
 {
-    SystemLog<ContentAddressedGarbageCollectionLogElement>::startup();
-    logQueue().markConsuming();
+    return logQueue().tryGet();
 }
 
-void ContentAddressedGarbageCollectionLog::shutdown()
+bool ContentAddressedGarbageCollectionLog::hasLogQueue() noexcept
 {
-    logQueue().markClosed();
-    SystemLog<ContentAddressedGarbageCollectionLogElement>::shutdown();
+    return logQueue().exists();
 }
 
-void ContentAddressedGarbageCollectionLog::prepareTable()
+void ContentAddressedGarbageCollectionLog::createLogQueueEarly(const Context & context_)
 {
-    std::lock_guard lock(prepare_mutex);
-    SystemLog<ContentAddressedGarbageCollectionLogElement>::prepareTable();
-}
-
-CasSystemLogQueue<ContentAddressedGarbageCollectionLogElement> & ContentAddressedGarbageCollectionLog::logQueue()
-{
-    /// Never destroyed: a pool thread can still deliver a row while statics are destroyed at exit.
-    alignas(CasSystemLogQueue<ContentAddressedGarbageCollectionLogElement>) static std::byte storage[sizeof(CasSystemLogQueue<ContentAddressedGarbageCollectionLogElement>)];
-    static auto * const instance = new (storage) CasSystemLogQueue<ContentAddressedGarbageCollectionLogElement>("cas_gc_log", ProfileEvents::CASGCLogEarlyLimitReached);
-    /// A queue no log took must not outlive statics: its logger would keep the server log channel open forever.
-    static const CasSystemLogQueue<ContentAddressedGarbageCollectionLogElement>::ReleaseAtExit release_at_exit(*instance);
-    return *instance;
+    logQueue().createEarly(context_);
 }
 
 }

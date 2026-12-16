@@ -599,20 +599,15 @@ Cas::GcRoundLogger ContentAddressedMetadataStorage::makeGcRoundLogger() const
     if (!context)
         return hook ? Cas::GcRoundLogger(hook) : Cas::GcRoundLogger{};
     if (const auto context_now = context->lock())
-        ContentAddressedGarbageCollectionLog::logQueue().initEarlyOnce(*context_now);
+        ContentAddressedGarbageCollectionLog::createLogQueueEarly(*context_now);
     /// The configured disk name (threaded from the metadata-storage factory); falls back to
     /// storage_path_prefix for callers that don't supply one (e.g. unit tests).
     const String disk = disk_name;
-    /// The record exists anyway, so there is no gate; `admit` alone decides whether it becomes a row.
     return [disk, hook](const Cas::GcRoundLogRecord & r)
     {
         if (hook)
             hook(r);
-        auto & log_queue = ContentAddressedGarbageCollectionLog::logQueue();
-        if (!log_queue.admit())
-            return;
-        /// Held until `add` returns, so a log destroyed meanwhile cannot free the queue under it.
-        const auto queue = log_queue.queue();
+        const auto queue = ContentAddressedGarbageCollectionLog::tryGetLogQueue();
         if (!queue)
             return;
         ContentAddressedGarbageCollectionLogElement e;
@@ -645,20 +640,14 @@ Cas::CasEventSink ContentAddressedMetadataStorage::makeCasEventSink() const
     /// storage_path_prefix for callers that don't supply one (e.g. unit tests).
     const String disk = disk_name;
     const String srid = server_root_id;
-    /// A disk mounts before the system logs exist, so rows go to the process-wide queue that `cas_log` drains
-    /// once it starts.
-    ContentAddressedLog::logQueue().initEarlyOnce(*context_now);
+    ContentAddressedLog::createLogQueueEarly(*context_now);
     auto log_enabled = []
     {
-        return ContentAddressedLog::logQueue().gate();
+        return ContentAddressedLog::hasLogQueue();
     };
     auto deliver = [disk, srid, max_file_list_entries](Cas::CasEvent ev)
     {
-        auto & log_queue = ContentAddressedLog::logQueue();
-        if (!log_queue.admit())
-            return;
-        /// Held until `add` returns, so a log destroyed meanwhile cannot free the queue under it.
-        const auto queue = log_queue.queue();
+        const auto queue = ContentAddressedLog::tryGetLogQueue();
         if (!queue)
             return;
         auto e = ContentAddressedLogElement::fromEvent(std::move(ev), srid, max_file_list_entries);

@@ -23,10 +23,12 @@ has an older structure renames that table to `cas_gc_log_N` and creates a new on
 
 Zero counts and false flags are valid measured values. NULL means no value is available for this row, including unmeasured, unknown, or inapplicable values. Non-nullable coordinates may use documented zero or empty sentinels. Partial-scan counts may be lower bounds.
 
-Rows of a round that runs before the server creates its system logs are kept and written once the log starts. At
-most 256 such rows are kept, for all disks together; later rows are not kept. If the log never starts, the kept rows
-are never written. The queue that holds these rows takes its settings from the `cas_gc_log` section as read when the first GC scheduler of a CAS disk is created, and keeps them until restart. The event `CASGCLogEarlyLimitReached` becomes 1 the first time the limit refuses a row, so the value 1 means at least one row is missing. The value 0 is not a delivery guarantee: rows kept by a log that never starts,
-and rows lost to a full queue or a failed flush, are not counted.
+Rows of a round that runs before the log starts wait in the log's queue and are written when the log
+starts. The queue takes its settings from the `cas_gc_log` section as read when the first GC scheduler of a CAS
+disk is created, and keeps them until restart. It holds at most `max_size_rows` rows. Rows above that are dropped.
+The number of dropped rows is written to the server log when the queue is next drained, so not at all if the log
+never starts. A server whose system logs never start keeps the rows in memory until it exits and never writes
+them. `clickhouse-disks` and `clickhouse-local` keep no rows emitted before their logs start.
 
 ## Columns {#columns}
 
