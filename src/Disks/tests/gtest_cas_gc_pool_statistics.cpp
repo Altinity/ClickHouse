@@ -4121,6 +4121,67 @@ TEST(CASGCRebuild, PoolMetaReadFailingForARemovedPartFailsTheRebuild)
     EXPECT_EQ(adoptedOf(*s.backend, s.layout()), before) << "a failed rebuild adopted a baseline";
 }
 
+/// The first record after the adopted cursor is in a newer format when the rebuild walks the records after that cursor,
+/// after its replay read the record in the current one. This server reads it after its upgrade, so the rebuild throws
+/// and adopts nothing, instead of rebuilding the table at the end of its chain.
+TEST(CASGCRebuild, RecordAfterTheCursorInANewerFormatFailsTheRebuild)
+{
+    struct Seeded
+    {
+        std::shared_ptr<SweepReadHookBackend> backend = std::make_shared<SweepReadHookBackend>();
+        std::unique_ptr<Scenario> s;
+        std::unique_ptr<Gc> gc;
+        String key;
+    };
+    const auto seed = []
+    {
+        Seeded seeded;
+        seeded.s = std::make_unique<Scenario>(/*max_defer_rounds*/ 0, /*intent_create_budget*/ 0, seeded.backend);
+        Scenario & s = *seeded.s;
+        seeded.gc = std::make_unique<Gc>(s.store, kGc);
+        s.publishSized(kNsA, "kept", {1, 2}, {"k"});
+        s.publishSized(kNsA, "removed", {2, 4}, {"r"});
+        foldRound(*seeded.gc);
+        s.store->renewWatermarkOnce();
+        const RefTxnId cursor = adoptedCursorOf(s, kNsA);
+        s.drop("removed");
+        seeded.key = s.layout().refLogKey(catalogLifeIdForTest(*s.backend, s.layout(), kNsA),
+                                          RefTxnId{cursor.writer_epoch, cursor.ref_sequence + 1});
+        return seeded;
+    };
+    /// The walk after the cursor reads that record last: count the reads on a twin pool.
+    uint64_t reads = 0;
+    {
+        Seeded twin = seed();
+        const uint64_t before = twin.backend->getCount(twin.key);
+        ASSERT_TRUE(twin.gc->runRebuildRound(/*force*/ true, {}, nullptr, {}).performed);
+        reads = twin.backend->getCount(twin.key) - before;
+    }
+    ASSERT_GT(reads, 1u) << "positive control: the replay and the walk both read the record";
+
+    Seeded seeded = seed();
+    Scenario & s = *seeded.s;
+    seeded.backend->arm(seeded.key, reads, [&]
+    {
+        putRaw(*s.backend, seeded.key,
+               withHeaderVersion(openObject(FormatId::RefLog, *bytesAt(*s.backend, seeded.key)), G_BUILD + 1));
+    });
+    const AdoptedFold before = adoptedOf(*s.backend, s.layout());
+    ScopedLogCapture capture("CasGc", "information");
+    try
+    {
+        seeded.gc->runRebuildRound(/*force*/ true, {}, nullptr, {});
+        ADD_FAILURE() << "the rebuild did not throw";
+    }
+    catch (const DB::Exception & e)
+    {
+        EXPECT_EQ(e.code(), DB::ErrorCodes::UNKNOWN_FORMAT_VERSION) << e.message();
+    }
+    EXPECT_TRUE(seeded.backend->didFire());
+    EXPECT_EQ(capture.count("is rebuilt at the end of its ref chain"), 0u) << capture.captured();
+    EXPECT_EQ(adoptedOf(*s.backend, s.layout()), before) << "a failed rebuild adopted a baseline";
+}
+
 /// A precommit whose build died before it wrote its manifest, removed after the last fold: the fold skipped the
 /// precommit, and the fold after the rebuild skips its removal too. The rebuild keeps the table at its cursor without
 /// a warning, and reclaims a committed part removed in the same window.
