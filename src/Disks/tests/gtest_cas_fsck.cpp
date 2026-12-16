@@ -7378,7 +7378,7 @@ TEST(CASFsckPartial, ALateRecheckManifestReadThatRunsOutOfTimeEndsTheScanAsParti
     const FsckReport report = runFsck(*store, /*detail=*/false, {}, deadline, /*partial_on_deadline=*/true);
 
     ASSERT_TRUE(report.partial) << formatFsckSummary(report);
-    EXPECT_NE(report.partial_reason.find("exceeded the deadline during 'walking refs'"), String::npos) << report.partial_reason;
+    EXPECT_NE(report.partial_reason.find("exceeded the deadline during 'head-checking reachable blobs'"), String::npos) << report.partial_reason;
     EXPECT_EQ(report.unchecked, 0u) << formatFsckSummary(report);
     EXPECT_EQ(report.blobs_missing, 0u) << "the loss was never confirmed: " << formatFsckSummary(report);
 
@@ -7418,8 +7418,9 @@ TEST(CASFsckPartial, ADeadlinePassingInTheOrphanManifestReadsEndsTheDetailScanAs
 TEST(CASFsck, StateVanishedOrRegressedAfterAMissingSealLeavesTheSnapshotUnread)
 {
     for (const bool vanish : {true, false})
+    for (const bool detail : {false, true})
     {
-        SCOPED_TRACE(vanish ? "gc/state vanishes" : "gc/state returns to generation zero");
+        SCOPED_TRACE(fmt::format("{}, detail={}", vanish ? "gc/state vanishes" : "gc/state returns to generation zero", detail));
         FsckGcFixture f;
         f.drop();
         f.round();
@@ -7442,11 +7443,17 @@ TEST(CASFsck, StateVanishedOrRegressedAfterAMissingSealLeavesTheSnapshotUnread)
                 (*op).replace(layout.gcStateKey(), encodeGcState(zero), current->etag, Retry::standard())));
         });
 
-        const FsckReport rep = runFsck(*f.store, /*detail=*/false);
+        const FsckReport rep = runFsck(*f.store, detail);
 
         EXPECT_EQ(rep.intent_unread, 1u) << formatFsckSummary(rep);
         EXPECT_FALSE(rep.clean()) << formatFsckSummary(rep);
         expectGcClassCellsUnmeasured(rep);
+        /// An unread snapshot labels no body as awaiting GC and measures no stale edge.
+        EXPECT_EQ(rep.awaiting_gc, 0u) << formatFsckSummary(rep);
+        EXPECT_EQ(rep.unaccounted, 0u) << formatFsckSummary(rep);
+        EXPECT_FALSE(rep.stale_edge_measured) << formatFsckSummary(rep);
+        for (const FsckObject & object : rep.objects)
+            EXPECT_NE(object.cls, FsckClass::AwaitingGc) << object.key;
     }
 }
 
