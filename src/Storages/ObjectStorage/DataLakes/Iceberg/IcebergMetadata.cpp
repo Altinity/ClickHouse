@@ -1839,7 +1839,7 @@ std::optional<size_t> IcebergMetadata::totalRows(ContextPtr local_context, const
 }
 
 std::optional<std::vector<IdentityPartitionFile>> IcebergMetadata::getDataFileIdentityPartitions(
-    StorageMetadataPtr storage_metadata, ContextPtr local_context) const
+    StorageMetadataPtr storage_metadata, const Names & required_columns, ContextPtr local_context) const
 {
     /// Same snapshot the scan uses. `getRelevantState` would read the latest metadata file instead.
     auto table_state = extractIcebergSnapshotIdFromMetadataObject(storage_metadata);
@@ -1859,6 +1859,61 @@ std::optional<std::vector<IdentityPartitionFile>> IcebergMetadata::getDataFileId
 
     if (!persistent_components.schema_processor)
         return std::nullopt;
+
+    /// Reject early before walking manifests if no partition spec in the snapshot has
+    /// all `required_columns` as `identity` partition fields. This avoids manifest reads
+    /// and per-file `isPathReadable` checks on unpartitioned tables or non-partition queries.
+    if (!required_columns.empty() && !actual_data_snapshot->manifest_list_entries.empty())
+    {
+        std::vector<Int32> required_field_ids;
+        required_field_ids.reserve(required_columns.size());
+        for (const auto & col_name : required_columns)
+        {
+            auto field_id = persistent_components.schema_processor->tryGetColumnIDByName(table_state->schema_id, col_name);
+            if (!field_id.has_value())
+                return std::nullopt;
+            required_field_ids.push_back(*field_id);
+        }
+
+        if (actual_data_snapshot->partition_specs)
+        {
+            bool any_spec_matches = false;
+            for (size_t i = 0; i < actual_data_snapshot->partition_specs->size(); ++i)
+            {
+                auto spec = actual_data_snapshot->partition_specs->getObject(static_cast<UInt32>(i));
+                if (!spec || !spec->has(Iceberg::f_fields))
+                    continue;
+                auto fields = spec->getArray(Iceberg::f_fields);
+                if (!fields)
+                    continue;
+                std::unordered_set<Int32> identity_source_ids;
+                for (size_t j = 0; j < fields->size(); ++j)
+                {
+                    auto field = fields->getObject(static_cast<UInt32>(j));
+                    if (!field || !field->has(Iceberg::f_transform) || !field->has(Iceberg::f_source_id))
+                        continue;
+                    if (Poco::toLower(field->getValue<String>(Iceberg::f_transform)) == "identity")
+                        identity_source_ids.insert(field->getValue<Int32>(Iceberg::f_source_id));
+                }
+                bool all_present = true;
+                for (Int32 field_id : required_field_ids)
+                {
+                    if (!identity_source_ids.contains(field_id))
+                    {
+                        all_present = false;
+                        break;
+                    }
+                }
+                if (all_present)
+                {
+                    any_spec_matches = true;
+                    break;
+                }
+            }
+            if (!any_spec_matches)
+                return std::nullopt;
+        }
+    }
 
     std::vector<IdentityPartitionFile> result;
     for (const auto & manifest_list_entry : actual_data_snapshot->manifest_list_entries)

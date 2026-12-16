@@ -350,13 +350,13 @@ std::optional<UInt64> StorageObjectStorageCluster::totalBytes(ContextPtr query_c
 }
 
 std::optional<std::vector<IdentityPartitionFile>> StorageObjectStorageCluster::getIdentityPartitionFiles(
-    const StorageMetadataPtr & storage_metadata, ContextPtr query_context) const
+    const StorageMetadataPtr & storage_metadata, const Names & required_columns, ContextPtr query_context) const
 {
     /// The initiator's `pure_storage` reads the snapshot once. Shards are not asked.
     /// `pure_storage` itself returns nullopt when `distributed_processing` is set.
     /// `storage_metadata` is the cluster snapshot pinned at analysis. `pure_storage` shares this configuration.
     if (pure_storage)
-        return pure_storage->getIdentityPartitionFiles(storage_metadata, query_context);
+        return pure_storage->getIdentityPartitionFiles(storage_metadata, required_columns, query_context);
     return std::nullopt;
 }
 

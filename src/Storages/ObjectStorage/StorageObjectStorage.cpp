@@ -601,7 +601,7 @@ std::optional<UInt64> StorageObjectStorage::totalBytes(ContextPtr query_context)
 }
 
 std::optional<std::vector<IdentityPartitionFile>> StorageObjectStorage::getIdentityPartitionFiles(
-    const StorageMetadataPtr & storage_metadata, ContextPtr query_context) const
+    const StorageMetadataPtr & storage_metadata, const Names & required_columns, ContextPtr query_context) const
 {
 #if USE_AVRO
     /// A replica with `distributed_processing` sees only its own tasks. Answering from the whole
@@ -619,9 +619,10 @@ std::optional<std::vector<IdentityPartitionFile>> StorageObjectStorage::getIdent
     auto iceberg = std::dynamic_pointer_cast<IcebergMetadata>(configuration->getExternalMetadata());
     if (!iceberg)
         return std::nullopt;
-    return iceberg->getDataFileIdentityPartitions(storage_metadata, query_context);
+    return iceberg->getDataFileIdentityPartitions(storage_metadata, required_columns, query_context);
 #else
     (void)storage_metadata;
+    (void)required_columns;
     (void)query_context;
     return std::nullopt;
 #endif

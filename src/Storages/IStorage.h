@@ -914,8 +914,11 @@ It is currently only implemented in StorageObjectStorage.
 
     /// Live data files with identity partition values and `record_count`.
     /// `storage_metadata` is the snapshot pinned at analysis. The files must come from that
-    /// state, not from a newer commit. nullopt means the storage cannot answer exactly, so the caller must scan.
-    virtual std::optional<std::vector<IdentityPartitionFile>> getIdentityPartitionFiles(const StorageMetadataPtr & /*storage_metadata*/, ContextPtr) const { return {}; }
+    /// state, not from a newer commit. `required_columns` are the schema column names that must
+    /// be present as identity partition columns (used to reject early before walking manifests).
+    /// nullopt means the storage cannot answer exactly, so the caller must scan.
+    virtual std::optional<std::vector<IdentityPartitionFile>> getIdentityPartitionFiles(
+        const StorageMetadataPtr & /*storage_metadata*/, const Names & /*required_columns*/, ContextPtr) const { return {}; }
 
     /// Aggregated `(num_rows, num_defaults)` for `column_name` across all visible parts,
     /// taken from per-part `SerializationInfo`. Returns nullopt when the storage cannot

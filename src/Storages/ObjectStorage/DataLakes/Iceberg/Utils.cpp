@@ -2635,6 +2635,22 @@ PartitionColumnValues getIdentityPartitionColumnValues(
         /// similarly `Time64`) identity partition values arrive as a raw Int64 of ticks at the
         /// column's scale. `convertFieldToType` would treat that integer as whole seconds and
         /// overflow while rescaling, so wrap the ticks directly instead (mirrors the pruning path).
+        auto convert_or_skip = [&](const Field & src, const IDataType & dst_type, Field & out) -> bool
+        {
+            if (target_schema_id.has_value())
+            {
+                if (src.isNull())
+                {
+                    out = Field();
+                    return true;
+                }
+                out = convertFieldToType(src, dst_type);
+                return !out.isNull();
+            }
+            out = convertFieldToTypeOrThrow(src, dst_type);
+            return true;
+        };
+
         Field value;
         if (!raw_value.isNull() && raw_value.getType() == Field::Types::Int64)
         {
@@ -2644,17 +2660,22 @@ PartitionColumnValues getIdentityPartitionColumnValues(
                 value = DecimalField<DateTime64>(DateTime64(raw_value.safeGet<Int64>()), getDecimalScale(*target_type));
             else if (which.isTime64())
                 value = DecimalField<Time64>(Time64(raw_value.safeGet<Int64>()), getDecimalScale(*target_type));
-            else
-                value = convertFieldToTypeOrThrow(raw_value, *name_and_type->type);
+            else if (!convert_or_skip(raw_value, *name_and_type->type, value))
+                continue;
         }
-        else
+        else if (!convert_or_skip(raw_value, *name_and_type->type, value))
         {
-            value = convertFieldToTypeOrThrow(raw_value, *name_and_type->type);
+            continue;
         }
         if (target_name_and_type.has_value())
         {
             if (!value.isNull() && !name_and_type->type->equals(*target_name_and_type->type))
-                value = convertFieldToTypeOrThrow(value, *target_name_and_type->type);
+            {
+                Field target_value;
+                if (!convert_or_skip(value, *target_name_and_type->type, target_value))
+                    continue;
+                value = std::move(target_value);
+            }
             result.emplace_back(target_name_and_type->name, std::move(value));
         }
         else

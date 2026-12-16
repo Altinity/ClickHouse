@@ -972,8 +972,13 @@ bool applyIcebergIdentityPartitionAggregationIfPossible(
 
     /// Column types come from the storage snapshot pinned at analysis. Read that
     /// `datalake_table_state`, not a commit that landed after the pin.
+    Names required_columns;
+    required_columns.reserve(referenced_columns.size());
+    for (const auto & column : referenced_columns)
+        required_columns.push_back(column.schema_name);
+
     const auto & storage_snapshot = table_node ? table_node->getStorageSnapshot() : table_function_node->getStorageSnapshot();
-    auto files = storage->getIdentityPartitionFiles(storage_snapshot->metadata, query_context);
+    auto files = storage->getIdentityPartitionFiles(storage_snapshot->metadata, required_columns, query_context);
     if (!files)
         return false;
 
@@ -1199,9 +1204,8 @@ bool applyIcebergIdentityPartitionAggregationIfPossible(
                 for (const auto & value : group.extremal_values[agg_index])
                     argument->insert(value);
                 const IColumn * arguments[] = {argument.get()};
-                Arena add_arena;
                 for (size_t row = 0; row < argument->size(); ++row)
-                    aggregate.function->add(place, arguments, row, &add_arena);
+                    aggregate.function->add(place, arguments, row, &arena);
             }
             state_column->insertFrom(place);
         }
