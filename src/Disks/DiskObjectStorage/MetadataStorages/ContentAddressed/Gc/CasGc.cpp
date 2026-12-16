@@ -7422,6 +7422,11 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
             if (!why.empty())
                 rebuild_at_chain_end(why);
         }
+        else if (prior_seal && prior_seal->ref_lives.contains(life.incarnation)
+                 && row.coverage.last_folded_ref_id < st.getGreatestApplied())
+            rebuild_at_chain_end(prior_seal_is_adopted
+                ? "the last fold held the table"
+                : "gc/state adopts no fold seal, so the cursor is that of the newest fold seal found by listing");
 
         RefCoverage cov;
         cov.classification = CoverageClass::Folded;   /// unless the prior seal's hold is carried below

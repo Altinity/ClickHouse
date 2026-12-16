@@ -487,8 +487,9 @@ What the rebuild does:
     the next round could not release the part. A missing manifest of an unfinished part that never landed is skipped,
     as a regular round skips it.
 
-  The last two cases log a WARNING ``CAS GC rebuild: namespace '<ns>' is rebuilt at the end of its ref chain``, with
-  the reason at its end.
+  Each case logs a WARNING ``CAS GC rebuild: namespace '<ns>' is rebuilt at the end of its ref chain``, with the
+  reason at its end. In the first two cases it is logged only for a table that the fold seal names and that has
+  records after the seal's position.
 - It reads the manifest of every committed part at the end of the chain, also one added after the table's position.
   A missing one refuses the rebuild; see the errors below.
 - It counts a reference for every committed and unfinished part it counts, from the manifests they name.
