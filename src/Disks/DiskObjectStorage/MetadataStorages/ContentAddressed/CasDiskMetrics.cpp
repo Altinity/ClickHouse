@@ -128,9 +128,7 @@ void forEachPoolStatistic(
 {
     forEachFoldStatsCount(head, [&](std::string_view key, const std::optional<uint64_t> & count)
     {
-        if (key == "blobs_condemned_bytes")
-            f("blobs_condemned_stored_bytes", count);
-        else if (key == "oldest_candidate_condemn_round")
+        if (key == "oldest_candidate_condemn_round")
             f("blobs_condemned_oldest_age_rounds", ageInRounds(head.round, count));
         else if (key == "oldest_removing_round")
             f("namespaces_removing_oldest_age_rounds", ageInRounds(head.round, count));

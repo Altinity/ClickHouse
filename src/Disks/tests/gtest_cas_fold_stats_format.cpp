@@ -45,7 +45,7 @@ FoldStatsHead fullHead()
     head.server_roots_fenced = 1;
     head.ref_log_objects = 40;
     head.blobs_condemned = 9;
-    head.blobs_condemned_bytes = 123456;
+    head.blobs_condemned_stored_bytes = 123456;
     head.oldest_candidate_condemn_round = 8;
     head.blobs_referenced = 100;
     head.blob_references = 250;
@@ -73,7 +73,7 @@ constexpr std::string_view kGoldenBody =
     "\"server_root_id\":\"srv1\",\"namespaces_live\":\"5\",\"namespaces_creating\":\"1\","
     "\"namespaces_removing\":\"2\",\"namespaces_stuck_removing\":\"0\",\"oldest_removing_round\":\"9\",\"namespaces_held\":\"1\","
     "\"server_roots_live\":\"3\",\"server_roots_fenced\":\"1\",\"ref_log_objects\":\"40\","
-    "\"blobs_condemned\":\"9\",\"blobs_condemned_bytes\":\"123456\",\"oldest_candidate_condemn_round\":\"8\","
+    "\"blobs_condemned\":\"9\",\"blobs_condemned_stored_bytes\":\"123456\",\"oldest_candidate_condemn_round\":\"8\","
     "\"blobs_referenced\":\"100\",\"blob_references\":\"250\","
     "\"blobs_referenced_payload_bytes\":\"4096\",\"blob_references_payload_bytes\":\"9000\","
     "\"manifests_owned\":\"11\",\"manifests_owned_stored_bytes\":\"2200\","
@@ -204,7 +204,7 @@ TEST(CASFoldStatsFormat, RoundTripsExtremeValuesAndAnEscapedServerRootId)
     in.head.generation = kMax;
     in.head.attempt = kMax;
     in.head.seal_checksum = UInt128{kMax} << 64 | UInt128{kMax};
-    in.head.blobs_condemned_bytes = kMax;
+    in.head.blobs_condemned_stored_bytes = kMax;
     in.head.server_root_id = "a\"b\\c\x01 \xE2\x82\xAC";
     in.shards = {{0, 0, 0}, {kMax, kMax, kMax}};
     EXPECT_EQ(decodeFoldStats(encodeFoldStats(in)), in);
@@ -454,7 +454,7 @@ TEST(CASFoldStatsFormat, WidestLinesFitTheLineCapAndAreMeasured)
     for (auto * count : {&widest.head.namespaces_live, &widest.head.namespaces_creating, &widest.head.namespaces_removing,
                          &widest.head.namespaces_stuck_removing, &widest.head.oldest_removing_round, &widest.head.namespaces_held, &widest.head.server_roots_live,
                          &widest.head.server_roots_fenced, &widest.head.ref_log_objects, &widest.head.blobs_condemned,
-                         &widest.head.blobs_condemned_bytes, &widest.head.oldest_candidate_condemn_round,
+                         &widest.head.blobs_condemned_stored_bytes, &widest.head.oldest_candidate_condemn_round,
                          &widest.head.blobs_referenced, &widest.head.blob_references, &widest.head.blobs_referenced_payload_bytes,
                          &widest.head.blob_references_payload_bytes, &widest.head.manifests_owned,
                          &widest.head.manifests_owned_stored_bytes, &widest.head.inline_files, &widest.head.inline_payload_bytes})

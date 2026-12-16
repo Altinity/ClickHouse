@@ -45,7 +45,7 @@ FoldStatsHead fullHead()
     head.server_roots_fenced = 1;
     head.ref_log_objects = 40;
     head.blobs_condemned = 9;
-    head.blobs_condemned_bytes = 123456;
+    head.blobs_condemned_stored_bytes = 123456;
     head.oldest_candidate_condemn_round = 8;
     head.blobs_referenced = 100;
     head.blob_references = 250;

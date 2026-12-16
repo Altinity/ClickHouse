@@ -33,9 +33,9 @@ const char * poolMetricDescription(std::string_view key);
 String pascalCase(std::string_view snake_case);
 
 /// Calls `f(name, value)` for every count of the head, set or not, in wire order, under its name in `system.cas_gc`
-/// and the pool metrics. Three names differ from the wire key: `blobs_condemned_bytes` is `blobs_condemned_stored_bytes`;
-/// `oldest_candidate_condemn_round` is `blobs_condemned_oldest_age_rounds` and `oldest_removing_round` is
-/// `namespaces_removing_oldest_age_rounds`, each an age in rounds at `head.round`.
+/// and the pool metrics. Two names differ from the wire key: `oldest_candidate_condemn_round` is
+/// `blobs_condemned_oldest_age_rounds` and `oldest_removing_round` is `namespaces_removing_oldest_age_rounds`, each an
+/// age in rounds at `head.round`.
 void forEachPoolStatistic(
     const FoldStatsHead & head, const std::function<void(std::string_view, const std::optional<uint64_t> &)> & f);
 

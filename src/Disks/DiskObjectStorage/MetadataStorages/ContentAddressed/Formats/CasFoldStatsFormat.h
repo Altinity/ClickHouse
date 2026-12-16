@@ -44,7 +44,7 @@ struct FoldStatsHead
     std::optional<uint64_t> server_roots_fenced;
     std::optional<uint64_t> ref_log_objects;
     std::optional<uint64_t> blobs_condemned;
-    std::optional<uint64_t> blobs_condemned_bytes;
+    std::optional<uint64_t> blobs_condemned_stored_bytes;
     /// Unset also when no condemned row is waiting for its delete.
     std::optional<uint64_t> oldest_candidate_condemn_round;
     /// The pool sums of the fold seal this object describes; each is unset while the seal does not know it.

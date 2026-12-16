@@ -58,7 +58,7 @@ constexpr HeadCount kHeadCounts[] =
     {WireKey{"server_roots_fenced"}, &FoldStatsHead::server_roots_fenced},
     {WireKey{"ref_log_objects"}, &FoldStatsHead::ref_log_objects},
     {WireKey{"blobs_condemned"}, &FoldStatsHead::blobs_condemned},
-    {WireKey{"blobs_condemned_bytes"}, &FoldStatsHead::blobs_condemned_bytes},
+    {WireKey{"blobs_condemned_stored_bytes"}, &FoldStatsHead::blobs_condemned_stored_bytes},
     {WireKey{"oldest_candidate_condemn_round"}, &FoldStatsHead::oldest_candidate_condemn_round},
     {WireKey{"blobs_referenced"}, &FoldStatsHead::blobs_referenced},
     {WireKey{"blob_references"}, &FoldStatsHead::blob_references},

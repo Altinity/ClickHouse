@@ -1887,7 +1887,7 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
                     bytes_overflow |= __builtin_add_overflow(condemned_bytes, row.size, &condemned_bytes)
                         || __builtin_add_overflow(condemned_bytes, envelope, &condemned_bytes);
         if (!bytes_overflow)
-            statistics_head.blobs_condemned_bytes = condemned_bytes;
+            statistics_head.blobs_condemned_stored_bytes = condemned_bytes;
         statistics_head.round = new_round;
         statistics_head.written_at_ms = now_ms_fn();
         statistics_head.gc_id = gc_id;
@@ -7678,7 +7678,7 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
             ref_log_keys += ids.size();
         statistics_head.ref_log_objects = ref_log_keys;
         statistics_head.blobs_condemned = 0;
-        statistics_head.blobs_condemned_bytes = 0;
+        statistics_head.blobs_condemned_stored_bytes = 0;
         statistics_head.round = round;
         statistics_head.written_at_ms = now_ms_fn();
         statistics_head.gc_id = gc_id;

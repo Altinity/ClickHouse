@@ -696,7 +696,7 @@ TEST(CASGCPoolStatistics, ValuesEqualTheTestsOwnCounts)
     EXPECT_EQ(stats.head.server_roots_fenced, std::optional<uint64_t>(0));
     EXPECT_EQ(stats.head.ref_log_objects, std::optional<uint64_t>(logs_before_first));
     EXPECT_EQ(stats.head.blobs_condemned, std::optional<uint64_t>(0));
-    EXPECT_EQ(stats.head.blobs_condemned_bytes, std::optional<uint64_t>(0));
+    EXPECT_EQ(stats.head.blobs_condemned_stored_bytes, std::optional<uint64_t>(0));
     EXPECT_EQ(stats.head.oldest_candidate_condemn_round, std::nullopt);
     expectReferencedAsCounted(stats, s);
     EXPECT_EQ(gc.poolStatistics().head(), std::optional<FoldStatsHead>(stats.head)) << "the commit publishes the head";
@@ -715,21 +715,21 @@ TEST(CASGCPoolStatistics, ValuesEqualTheTestsOwnCounts)
     EXPECT_EQ(condemned.head.blobs_condemned, std::optional<uint64_t>(2));
     const uint64_t condemned_bytes = storedSize(*s.backend, s.layout().blobKey(blobOf(zero[0])))
         + storedSize(*s.backend, s.layout().blobKey(blobOf(zero[1])));
-    EXPECT_EQ(condemned.head.blobs_condemned_bytes, std::optional<uint64_t>(condemned_bytes));
+    EXPECT_EQ(condemned.head.blobs_condemned_stored_bytes, std::optional<uint64_t>(condemned_bytes));
     expectReferencedAsCounted(condemned, s);
     EXPECT_EQ(phases.last().at(GcKey::is_parent_statistics_loaded), 1u);
     uint64_t preview_bytes = 0;
     for (const auto & row : gc.previewDeletes().deletes)
         if (row.state == Gc::PreviewBlobState::Candidate || row.state == Gc::PreviewBlobState::Pending)
             preview_bytes += row.size;
-    EXPECT_EQ(condemned.head.blobs_condemned_bytes, std::optional<uint64_t>(preview_bytes));
+    EXPECT_EQ(condemned.head.blobs_condemned_stored_bytes, std::optional<uint64_t>(preview_bytes));
 
     /// The next round deletes both bodies; the rows stand until their intents go, and add no bytes.
     foldRound(gc);
     const FoldStats standing = adoptedStats(*s.backend, s.layout());
     EXPECT_TRUE(blobAbsent(*s.backend, s.layout(), hashOf(zero[0])));
     EXPECT_EQ(standing.head.blobs_condemned, std::optional<uint64_t>(2));
-    EXPECT_EQ(standing.head.blobs_condemned_bytes, std::optional<uint64_t>(0));
+    EXPECT_EQ(standing.head.blobs_condemned_stored_bytes, std::optional<uint64_t>(0));
     size_t standing_rows = 0;
     for (const auto & row : gc.previewDeletes().deletes)
         standing_rows += row.state == Gc::PreviewBlobState::Standing;
@@ -762,8 +762,8 @@ TEST(CASGCPoolStatistics, CandidateRowsGiveTheOldestRoundAndTheirBytes)
     ASSERT_TRUE(oldest_candidate.has_value()) << "the intent budget left no candidate row";
     EXPECT_EQ(stats.head.oldest_candidate_condemn_round, oldest_candidate);
     EXPECT_EQ(stats.head.oldest_candidate_condemn_round, std::optional<uint64_t>(stats.head.round));
-    EXPECT_EQ(stats.head.blobs_condemned_bytes, std::optional<uint64_t>(preview_bytes));
-    EXPECT_EQ(stats.head.blobs_condemned_bytes,
+    EXPECT_EQ(stats.head.blobs_condemned_stored_bytes, std::optional<uint64_t>(preview_bytes));
+    EXPECT_EQ(stats.head.blobs_condemned_stored_bytes,
         std::optional<uint64_t>(storedSize(*s.backend, s.layout().blobKey(blobOf(zero[0])))
             + storedSize(*s.backend, s.layout().blobKey(blobOf(zero[1])))));
 }

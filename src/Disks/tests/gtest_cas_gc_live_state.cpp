@@ -1700,7 +1700,7 @@ DB::Cas::FoldStatsHead statisticsHead()
     head.server_root_id = "root-of-the-leader";
     head.namespaces_live = 5;
     head.blobs_condemned = 0;
-    head.blobs_condemned_bytes = 4096;
+    head.blobs_condemned_stored_bytes = 4096;
     return head;
 }
 
