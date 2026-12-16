@@ -532,7 +532,7 @@ The command refuses with an exception and returns no row:
 | `Content-addressed disk is opened read-only: GC rebuild is rejected` | The disk has `<readonly>true</readonly>` |
 | `CAS GC rebuild refused: GC is stopped on this server; run SYSTEM CAS GC START first` | `SYSTEM CAS GC STOP` ran on this server |
 | `CAS GC rebuild refused: gc/state is readable; FORCE replaces a readable baseline` | `FORCE` was not given |
-| `CAS GC rebuild refused: the GC lease is held by <gc_id> on server root '<root>'; run the command on the server that holds it` | Another server leads GC. The server root is named only when this server shows pool statistics that leader wrote |
+| `CAS GC rebuild refused: the GC lease is held by <gc_id> on server root '<root>'; either another server holds it (run the command there) or this server restarted and takes the lease again within about two cas_gc_interval_sec (retry then)` | Another server leads GC, or this server restarted and its scheduler has not taken the lease again yet; retry after about two `cas_gc_interval_sec`. The server root is named only when this server shows pool statistics that leader wrote |
 | An `UNKNOWN_FORMAT_VERSION` error | `gc/state` was written by a newer build (also: it holds a mandatory field this build does not know) or is below generation 4; it is never replaced |
 
 The round fails, and its `RoundFinish` row carries the error:

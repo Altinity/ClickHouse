@@ -282,7 +282,8 @@ RebuildRequestReport CasGcScheduler::queueRebuild(bool force)
             String server_root;
             if (const auto head = gc.poolStatistics().head(); head && head->gc_id == state.lease.owner)
                 server_root = fmt::format(" on server root '{}'", head->server_root_id);
-            refuseRebuild(fmt::format("the GC lease is held by {}{}; run the command on the server that holds it",
+            refuseRebuild(fmt::format("the GC lease is held by {}{}; either another server holds it (run the command there) "
+                "or this server restarted and takes the lease again within about two cas_gc_interval_sec (retry then)",
                 Cas::u128ToHex(state.lease.owner), server_root));
         }
     }
