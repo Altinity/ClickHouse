@@ -76,7 +76,8 @@ ColumnsDescription StorageSystemCasGc::getColumnsDescription()
         {"leader_last_progress_time", nullable_date_time, "When this server last saw the lease owner renew its lease or advance the heartbeat under its own id. "
             "NULL until it read the same owner twice, and after the owner changed."},
         {"gc_round_attempt_id", std::make_shared<DataTypeString>(), "Id of the round attempt in flight, as in `system.cas_gc_log`. Empty unless `Running`."},
-        {"gc_round_number", nullable_uint64, "The round number the attempt works toward. NULL until it holds the GC lease, and unless `Running`."},
+        {"gc_round_number", nullable_uint64, "The round number the attempt works toward. NULL until the attempt knows it: a folding round once it holds the GC lease, "
+            "a rebuild after reading the owners. NULL unless `Running`."},
         /// `Nullable` cannot wrap `LowCardinality`, so the nullability goes inside.
         {"trigger", std::make_shared<DataTypeLowCardinality>(std::make_shared<DataTypeNullable>(std::make_shared<DataTypeString>())),
             "`Scheduled`, `Manual` or `Rebuild` for the attempt in flight. NULL unless `Running`."},

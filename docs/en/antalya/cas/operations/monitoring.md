@@ -404,7 +404,7 @@ How ownership changes move the four manifest figures:
 | A part is removed, committed or unfinished, and its manifest is readable | The manifest is subtracted |
 | An unfinished part is removed and its manifest is missing | Nothing. An add that was counted stays counted |
 | A table is dropped and its namespace removed | The manifest of every owner of the table is subtracted |
-| An unfinished part is skipped as dead, its manifest lands later, and its removal then folds | The removal subtracts a manifest that was never added. The manifest figures read low by one until a rebuild |
+| An unfinished part is skipped as dead, its manifest lands later, and its removal then folds | The removal subtracts what was never added: the manifest, its stored length, its inline files and their bytes, and the references to its blobs. These figures read low by that part's share until a rebuild |
 
 Limits:
 
@@ -459,6 +459,10 @@ The rebuild runs as the next GC round, with `trigger = 'Rebuild'`. See [`SYSTEM 
   depend on the earlier figures. The next regular round continues from them.
 - It condemns and deletes nothing. It drops every condemned row, and the orphan-manifest sweep and the intent sweep
   start from the beginning. Reclaim of garbage waits until later rounds and those sweeps find it again.
+- A `candidate`, a condemned blob without a deletion intent, is found by neither sweep after the rebuild drops its row.
+  Its body stays until a later part references the blob and its references drop to zero again. Candidates exist when
+  `cas_gc_round_intent_create_budget` caps the creates or an intent create did not confirm. Before a planned rebuild,
+  let regular rounds run until `CASBlobsCondemnedOldestAgeRounds` has no value.
 - The pool stays in service, but no regular round runs until the rebuild ends.
 
 When `gc/state` is readable, the rebuild compares its figures with those of the adopted fold seal. It compares them
@@ -466,7 +470,7 @@ only on an equal cut: the same ref-log lives, each ending at the same last folde
 
 - Equal cut, and a figure that is known in both seals differs: one WARNING per figure, for example
   ``CAS GC rebuild: `manifests_owned` was 12 in the adopted fold seal and is 11 after the rebuild over the same ref logs``.
-  The running sum had drifted, and the rebuild corrected it. A drift of one manifest in the manifest figures can be the
+  The running sum had drifted, and the rebuild corrected it. A drift by the share of one part can be the
   last row of the table above. Report any other drift with both values and the log lines.
 - Different cut, and the adopted seal has a known figure: one information line, ``CAS GC rebuild: the figures of the adopted fold seal were not compared with the rebuilt ones: the pool changed since that seal``.
   The figures are not compared because writes since that seal explain a difference.
@@ -475,7 +479,7 @@ only on an equal cut: the same ref-log lives, each ending at the same last folde
 #### Upgrade {#pool-statistics-upgrade}
 
 After an upgrade the figures are `NULL` until every server that can lead GC runs this version and one
-`SYSTEM CAS GC REBUILD FORCE` has run. This includes `CASBlobsReferenced` and `CASBlobReferences`. One round by an older leader writes a seal without the figures and makes them `NULL` again.
+`SYSTEM CAS GC REBUILD FORCE` has run; drain the candidates first, as [above](#pool-statistics-rebuild). This includes `CASBlobsReferenced` and `CASBlobReferences`. One round by an older leader writes a seal without the figures and makes them `NULL` again.
 
 ### Duration of the last round {#pool-statistics-duration}
 

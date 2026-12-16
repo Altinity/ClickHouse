@@ -360,7 +360,7 @@ bool journalHasDeletes(const CountingBackend & backend)
 
 }
 
-/// Spec test 1: the queued request runs as the loop's next round, under the scheduler's identity and lease, with the
+/// The queued request runs as the loop's next round, under the scheduler's identity and lease, with the
 /// phases of a regular round that a rebuild shares and no delete.
 TEST(CASGcScheduler, RebuildRequestRunsAsTheNextRound)
 {
@@ -414,7 +414,7 @@ TEST(CASGcScheduler, RebuildRequestRunsAsTheNextRound)
     EXPECT_FALSE(journalHasDeletes(*backend)) << "the rebuild round sends no delete";
 }
 
-/// Spec test 2: a server whose scheduler does not hold the lease refuses, names the holder and the holder's server
+/// A server whose scheduler does not hold the lease refuses, names the holder and the holder's server
 /// root, and writes nothing.
 TEST(CASGCRebuildRound, NonLeaderRefusesAndWritesNothing)
 {
@@ -461,7 +461,7 @@ TEST(CASGCRebuildRound, NonLeaderRefusesAndWritesNothing)
     EXPECT_EQ(RowSink::finishes(sink_b.snapshot(), Rec::Trigger::Rebuild), 0u);
 }
 
-/// Spec test 4: during a long rebuild round, the heartbeat keeps a follower's loop from stealing the lease.
+/// During a long rebuild round, the heartbeat keeps a follower's loop from stealing the lease.
 TEST(CASGCRebuildRound, FollowerDoesNotStealDuringALongRound)
 {
     auto backend = std::make_shared<CountingBackend>();
@@ -939,7 +939,7 @@ TEST(CASGCRebuildRound, LiveStateShowsThePhaseWhileHeld)
     EXPECT_EQ(finishOf(sink.lastAttemptOf(Rec::Trigger::Rebuild)).status, Rec::Status::Ok);
 }
 
-/// Spec test 3: every flush of a rebuild runs under an attempt the round reserved by a lease renewal. After a rebuild
+/// Every flush of a rebuild runs under an attempt the round reserved by a lease renewal. After a rebuild
 /// whose commit is lost, an ordinary round at the same generation never meets one of its runs: neither a round by
 /// another `Gc` that took the lease, nor the next round of the same scheduler.
 TEST(CASGCRebuildRound, AttemptsComeFromTheLeaseSequence)
@@ -1013,7 +1013,7 @@ TEST(CASGCRebuildRound, AttemptsComeFromTheLeaseSequence)
     }
 }
 
-/// Spec test 5: a rebuild whose lease another identity takes during the replay stops at its next lease renewal. It
+/// A rebuild whose lease another identity takes during the replay stops at its next lease renewal. It
 /// writes nothing more under `gc/gen/`, installs no baseline, and leaves the thief's lease and `seq` as they are.
 TEST(CASGCRebuildRound, DeposedLeaderInstallsNoBaselineAndKeepsSeq)
 {

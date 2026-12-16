@@ -659,7 +659,7 @@ void stealLease(Gc & gc)
 
 }
 
-/// Spec tests 1, 20, 21: after each fold every tier A value and the reducer counts equal counts the test makes itself.
+/// After each fold every tier A value and the reducer counts equal counts the test makes itself.
 TEST(CASGCPoolStatistics, ValuesEqualTheTestsOwnCounts)
 {
     Scenario s;
@@ -734,7 +734,7 @@ TEST(CASGCPoolStatistics, ValuesEqualTheTestsOwnCounts)
     EXPECT_GT(condemning.round, 0u);
 }
 
-/// Spec test 21: a row waiting for its intent is a candidate; its round is the oldest candidate round.
+/// A row waiting for its intent is a candidate; its round is the oldest candidate round.
 TEST(CASGCPoolStatistics, CandidateRowsGiveTheOldestRoundAndTheirBytes)
 {
     Scenario s(/*max_defer_rounds=*/0, /*intent_create_budget=*/1);
@@ -811,7 +811,7 @@ TEST(CASGCPoolStatistics, CarriedShardKeepsItsLineAndTheSealKeepsTheTotals)
     EXPECT_EQ(phases.last().at(GcKey::gc_shards_without_counts), 0u);
 }
 
-/// Spec test 5: a leader that regained the lease after another leader folded does not continue from the snapshot it held,
+/// A leader that regained the lease after another leader folded does not continue from the snapshot it held,
 /// whose line of a shard the other leader changed: the shard it carries has no count.
 TEST(CASGCPoolStatistics, RegainedLeaseDoesNotReuseTheHeldSnapshot)
 {
@@ -846,7 +846,7 @@ TEST(CASGCPoolStatistics, RegainedLeaseDoesNotReuseTheHeldSnapshot)
     EXPECT_EQ(regained.head.blob_references, std::optional<uint64_t>(s.referenced().second));
 }
 
-/// Spec test 8: a failed write, then the next fold of the same leader continues from memory and writes a full object.
+/// A failed write, then the next fold of the same leader continues from memory and writes a full object.
 /// A follower shows nothing in between.
 TEST(CASGCPoolStatistics, FailedWriteKeepsTheCandidateForTheNextFold)
 {
@@ -912,7 +912,7 @@ TEST(CASGCPoolStatistics, ForeignBodyAtTheKeyIsNotTakenAsWritten)
     expectReferencedAsCounted(adoptedStats(*s.backend, s.layout()), s);
 }
 
-/// Spec test 13: a suppressed round counts what it folded; a deferred round writes nothing and keeps the head.
+/// A suppressed round counts what it folded; a deferred round writes nothing and keeps the head.
 TEST(CASGCPoolStatistics, SuppressedRoundCountsAndDeferredRoundWritesNothing)
 {
     Scenario s(/*max_defer_rounds=*/8);
@@ -944,7 +944,7 @@ namespace
 PoolPayloadSums adoptedSums(Scenario & s);
 }
 
-/// Spec test 15: a lost commit never publishes its candidate, and the next fold continues from the adopted snapshot; a
+/// A lost commit never publishes its candidate, and the next fold continues from the adopted snapshot; a
 /// commit whose answer was lost after it landed publishes.
 TEST(CASGCPoolStatistics, LostCommitDropsTheCandidateAndALandedCommitPublishes)
 {
@@ -1028,7 +1028,7 @@ TEST(CASGCPoolStatistics, StopAfterTheSealOrBeforeTheCommit)
     }
 }
 
-/// Spec test 16: retention and the hand-off reclaim take the statistics objects with their generation prefixes.
+/// Retention and the hand-off reclaim take the statistics objects with their generation prefixes.
 TEST(CASGCPoolStatistics, PruneAndHandOffLeaveNoObjectBehind)
 {
     Scenario s;
@@ -1288,7 +1288,7 @@ TEST(CASGCPoolStatistics, RemovingNamespaceWithRoundZeroSortingSecondHasNoAge)
     EXPECT_EQ(removingAgeOf(head), std::nullopt);
 }
 
-/// Spec test 19: leaders alternate with a build that writes no object. Every round commits; tier A is complete in each
+/// Leaders alternate with a build that writes no object. Every round commits; tier A is complete in each
 /// round, and the reducer counts return shard by shard.
 TEST(CASGCPoolStatistics, AlternatingWithABuildThatWritesNoObject)
 {
@@ -1319,7 +1319,7 @@ TEST(CASGCPoolStatistics, AlternatingWithABuildThatWritesNoObject)
     expectReferencedAsCounted(adoptedStats(*s.backend, s.layout()), s);
 }
 
-/// Spec test 23: a follower reads the adopted object and the seal once per change of the adopted pair; it shows nothing
+/// A follower reads the adopted object and the seal once per change of the adopted pair; it shows nothing
 /// after a 404 or a checksum mismatch, keeps the older head when a read fails, and a takeover by a server holding only
 /// a head reads nothing.
 TEST(CASGCPoolStatistics, FollowerReadsOncePerAdoptedFold)

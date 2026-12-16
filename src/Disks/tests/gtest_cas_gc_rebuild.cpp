@@ -1362,8 +1362,8 @@ TEST(CASGCRebuild, KilledRebuildIsNotUndecodableSeal)
     }
 }
 
-/// The refusal is a wait, not a verdict: once the manifest is readable, a rebuild with a fresh GC identity
-/// counts the precommit.
+/// The refusal is a wait, not a verdict: once the manifest is readable, a second rebuild by the same `Gc` counts the
+/// precommit.
 TEST(CASGCRebuild, RebuildRefusedForAnUnreadableManifestSucceedsOnceItIsReadable)
 {
     auto backend = std::make_shared<InMemoryBackend>();

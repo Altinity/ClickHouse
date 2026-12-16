@@ -328,7 +328,7 @@ void cutAtGenerationWrite(WriteHookBackend & backend, const Layout & layout, siz
 
 }
 
-/// Spec test 12: a rebuild over a `gc/state` that does not decode replaces it with one conditional write on the token of
+/// A rebuild over a `gc/state` that does not decode replaces it with one conditional write on the token of
 /// the one read of it, and the installed state is an ordinary one: a regular round of another `Gc` takes the lease over
 /// and commits.
 TEST(CASGCRebuildLostState, GarbageStateIsReplacedOnItsToken)
@@ -401,7 +401,7 @@ TEST(CASGCRebuildLostState, GarbageReplacedDuringTheRunInstallsNothing)
     EXPECT_EQ(bytesAt(*backend, layout.gcStateKey()), other_garbage);
 }
 
-/// Spec test 13: two rebuilds over the same garbage install at most one baseline. Both list `gc/gen/` before either
+/// Two rebuilds over the same garbage install at most one baseline. Both list `gc/gen/` before either
 /// writes, so they write the same keys. With nothing written between them the second writer of each key finds its own
 /// bytes and loses at the commit; with a part published between them it meets divergent bytes and fails.
 TEST(CASGCRebuildLostState, TwoRunsOverGarbageInstallOneBaseline)
@@ -484,7 +484,7 @@ TEST(CASGCRebuildLostState, TwoRunsOverGarbageInstallOneBaseline)
     }
 }
 
-/// Spec test 13: a rebuild over garbage that stops after its first flush leaves the garbage in place, and regular
+/// A rebuild over garbage that stops after its first flush leaves the garbage in place, and regular
 /// rounds keep failing closed on it.
 TEST(CASGCRebuildLostState, StoppedRunOverGarbageLeavesTheGarbage)
 {
@@ -997,7 +997,7 @@ TEST(CASGCRebuildLostState, NewerStateFormatIsNeverReplaced)
     EXPECT_EQ(keysUnder(*backend, generationsTop(layout)), generations);
 }
 
-/// Spec test 14: a regular round does not create `gc/state` over GC history. It writes nothing, and one `LIST` request of
+/// A regular round does not create `gc/state` over GC history. It writes nothing, and one `LIST` request of
 /// `gc/gen/` for one key is its only extra request.
 TEST(CASGCBootstrap, AbsentStateOnAPoolWithGenerationsRefuses)
 {

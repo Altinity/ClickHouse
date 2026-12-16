@@ -93,7 +93,8 @@ ColumnsDescription ContentAddressedGarbageCollectionLogElement::getColumnsDescri
         {"gc_round_attempt_id", string,
             "Id of the round attempt; every row of one attempt carries it, and so do its rows in `system.cas_log`."},
         {"gc_round_number", uint64,
-            "The GC round the attempt works toward; 0 until it holds the GC lease. Attempts that did not commit can share it."},
+            "The GC round the attempt works toward; 0 until the attempt knows it: a folding round once it holds the GC lease, a "
+            "rebuild after reading the owners. Attempts that did not commit can share it."},
         {"gc_generation", std::make_shared<DataTypeNullable>(uint64),
             "On a `RoundFinish` row, the generation the attempt wrote with the GC state; NULL when it wrote none. "
             "A `Failed` or `Cancelled` row can have it: the exception came after the commit."},
