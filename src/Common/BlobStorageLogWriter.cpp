@@ -13,7 +13,7 @@ namespace DB
 
 void BlobStorageLogWriter::addEvent(
     BlobStorageLogElement::EventType event_type,
-    const String & bucket,
+    const std::string_view bucket,
     const String & remote_path,
     const String & local_path_,
     size_t data_size,

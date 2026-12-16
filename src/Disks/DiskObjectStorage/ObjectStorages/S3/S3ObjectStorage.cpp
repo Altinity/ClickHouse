@@ -30,6 +30,7 @@
 #include <IO/copyData.h>
 
 #include <Disks/DiskObjectStorage/ObjectStorages/S3/diskSettings.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/S3/measureDeleteRequest.h>
 
 #include <Common/FailPoint.h>
 #include <Common/ProfileEvents.h>
@@ -37,17 +38,25 @@
 #include <Common/logger_useful.h>
 #include <Common/MultiVersion.h>
 #include <Common/Macros.h>
+
 #include <Common/ElapsedTimeProfileEventIncrement.h>
+
+#include <algorithm>
 
 #include <aws/core/client/CoreErrors.h>
 #include <aws/s3/model/Tag.h>
 #include <aws/s3/model/Tagging.h>
+
+#include <base/defines.h>
+#include <string_view>
+#include <unordered_map>
 
 namespace ProfileEvents
 {
     extern const Event S3ListObjects;
     extern const Event S3ListObjectsMicroseconds;
     extern const Event DiskS3DeleteObjects;
+    extern const Event DiskS3ConditionalDeleteObjects;
     extern const Event DiskS3ListObjects;
 }
 
@@ -96,8 +105,10 @@ namespace ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
     extern const int CANNOT_READ_ALL_DATA;
+    extern const int CAS_DELETE_MARKER;
     extern const int LOGICAL_ERROR;
     extern const int NOT_IMPLEMENTED;
+    extern const int S3_ERROR;
 }
 
 namespace
@@ -636,9 +647,281 @@ ConditionalRemoveResult S3ObjectStorage::removeObjectIfTokenMatches(const Stored
 ConditionalRemoveResult S3ObjectStorage::removeObjectIfTokenMatches(
     const StoredObject & object, const std::string & etag, const ObjectStorageControlRequest & request)
 {
-    return refreshAndRetryOnExpiredCredentials(
-        [&] { return removeObjectIfTokenMatchesImpl(
-            object, etag, clientForRetryProfile(request), request.attempt_number); });
+    const auto remove = [&] { return removeObjectIfTokenMatchesImpl(object, etag, clientForRetryProfile(request), request.attempt_number); };
+    return request.profile == ObjectStorageRetryProfile::SingleAttempt ? remove() : refreshAndRetryOnExpiredCredentials(remove);
+}
+
+namespace
+{
+
+struct ConditionalDeleteBatch
+{
+    std::vector<ConditionalRemoveObject> objects;
+    const std::string_view bucket;
+    BlobStorageLogWriterPtr log;
+
+    void logObject(const StoredObject & object, UInt64 elapsed_per_key, Int32 code, const String & message) const
+    {
+        if (log)
+            log->addEvent(BlobStorageLogElement::EventType::Delete, bucket, object.remote_path, object.local_path,
+                             object.bytes_size, elapsed_per_key, code, message);
+    }
+
+    void logFailure(UInt64 elapsed_per_key, Int32 code, const String & message) const
+    {
+        if (log)
+            for (const auto & object : objects)
+                logObject(object.object, elapsed_per_key, code, message);
+    }
+};
+
+struct ConditionalDeleteResponseEntry
+{
+    const S3::Model::DeletedObject * deleted = nullptr;
+    const S3::Model::Error * error = nullptr;
+    /// Set by any `Deleted` entry of the key, a repeated one included.
+    bool delete_marker = false;
+};
+
+using ConditionalDeleteResponseEntriesByKey = std::unordered_map<std::string_view, ConditionalDeleteResponseEntry>;
+
+S3::DeleteObjectsRequest makeConditionalDeleteRequest(
+    const ConditionalDeleteBatch & batch, const size_t attempt_number, ConditionalDeleteResponseEntriesByKey & response_entries_by_key)
+{
+    std::vector<S3::Model::ObjectIdentifier> identifiers;
+    identifiers.reserve(batch.objects.size());
+    response_entries_by_key.reserve(batch.objects.size());
+
+    for (const auto & object : batch.objects)
+    {
+        const auto & key = object.object.remote_path;
+        if (!response_entries_by_key.try_emplace(key).second)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Duplicate key {} in conditional DeleteObjects request", key);
+        auto & identifier = identifiers.emplace_back();
+        identifier.SetKey(key);
+        identifier.SetETag(object.expected_token);
+    }
+
+    S3::Model::Delete payload;
+    payload.SetObjects(std::move(identifiers));
+    payload.SetQuiet(false);
+
+    S3::DeleteObjectsRequest request;
+    request.SetBucket(batch.bucket);
+    request.SetDelete(std::move(payload));
+    /// One call to the SDK can sign and send the request more than once.
+    request.SetRequestSignedHandler([](const Aws::Http::HttpRequest &)
+    {
+        ProfileEvents::increment(ProfileEvents::DiskS3ConditionalDeleteObjects);
+    });
+
+    if (attempt_number != 0)
+        S3::setClickHouseAttemptNumber(request, attempt_number);
+    return request;
+}
+
+std::pair<S3::Model::DeleteObjectsResult, UInt64> sendConditionalDeleteRequest(
+    const S3::Client & client, S3::DeleteObjectsRequest & request, const ConditionalDeleteBatch & batch, const String & storage_name)
+{
+    ProfileEvents::increment(ProfileEvents::DiskS3DeleteObjects);
+
+    auto [outcome, elapsed_per_key] = S3::measureDeleteRequest(
+        batch.objects.size(), [&] { return client.DeleteObjects(request); },
+        [&](UInt64 elapsed, Int32 code, const String & message) { batch.logFailure(elapsed, code, message); });
+    if (outcome.IsSuccess())
+        return {outcome.GetResultWithOwnership(), elapsed_per_key};
+
+    const auto & error = outcome.GetError();
+
+    if (error.GetExceptionName() == "NotImplemented")
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "{} does not support conditional DeleteObjects", storage_name);
+    throw S3Exception(
+        PreformattedMessage::create("{} while conditionally removing objects from S3", error.GetMessage()),
+        error.GetErrorType(), error.GetExceptionName());
+}
+
+/// The answers that settle a conditional delete of one key, shared by `DeleteObject` and the keys of `DeleteObjects`.
+/// Only an authoritative answer about this key can settle the GC entry. A missing bucket can be transient.
+std::optional<ConditionalRemoveOutcome> conditionalRemoveOutcomeOf(Aws::S3::S3Errors type, std::string_view name)
+{
+    if (name == "PreconditionFailed")
+        return ConditionalRemoveOutcome::TokenMismatch;
+    if (type == Aws::S3::S3Errors::NO_SUCH_KEY || name == "NoSuchKey")
+        return ConditionalRemoveOutcome::NotFound;
+    return std::nullopt;
+}
+
+ConditionalBatchRemoveResult conditionalDeleteResultFromError(const S3::Model::Error & error, Aws::S3::S3Errors code)
+{
+    if (const auto outcome = conditionalRemoveOutcomeOf(code, error.GetCode()))
+        return ConditionalRemoveResult{*outcome, false};
+
+    return std::unexpected(std::make_exception_ptr(S3Exception(
+        PreformattedMessage::create("{} while conditionally removing object {} from S3", error.GetMessage(), error.GetKey()),
+        code, error.GetCode())));
+}
+
+std::vector<ConditionalBatchRemoveResult> parseConditionalDeleteResponse(
+    const S3::Model::DeleteObjectsResult & reply, ConditionalDeleteResponseEntriesByKey response_entries_by_key,
+    const ConditionalDeleteBatch & batch, const UInt64 elapsed_per_key)
+{
+    size_t repeated_entries = 0;
+    size_t entries_for_keys_not_requested = 0;
+    const auto entry_for = [&](const String & key) -> ConditionalDeleteResponseEntry *
+    {
+        const auto it = response_entries_by_key.find(key);
+        if (it == response_entries_by_key.end())
+        {
+            ++entries_for_keys_not_requested;
+            return nullptr;
+        }
+        return &it->second;
+    };
+    /// Returns the entry only for the first answer of its key; later ones are counted as repeated.
+    const auto first_answer_of = [&](ConditionalDeleteResponseEntry * entry) -> ConditionalDeleteResponseEntry *
+    {
+        if (!entry)
+            return nullptr;
+        if (entry->deleted || entry->error)
+        {
+            ++repeated_entries;
+            return nullptr;
+        }
+        return entry;
+    };
+
+    const S3::Model::DeletedObject * marker_on_key_not_requested = nullptr;
+    const S3::Model::DeletedObject * marker_on_requested_key = nullptr;
+    for (const auto & deleted : reply.GetDeleted())
+    {
+        auto * entry = entry_for(deleted.GetKey());
+        if (entry)
+        {
+            entry->delete_marker |= deleted.GetDeleteMarker();
+            if (deleted.GetDeleteMarker() && !marker_on_requested_key)
+                marker_on_requested_key = &deleted;
+        }
+        else if (deleted.GetDeleteMarker() && !marker_on_key_not_requested)
+        {
+            marker_on_key_not_requested = &deleted;
+        }
+        if (auto * first = first_answer_of(entry))
+            first->deleted = &deleted;
+    }
+    for (const auto & error : reply.GetErrors())
+        if (auto * first = first_answer_of(entry_for(error.GetKey())))
+            first->error = &error;
+
+    const size_t keys_without_answer = std::ranges::count_if(
+        response_entries_by_key, [](const auto & item) { return !item.second.deleted && !item.second.error; });
+    const bool malformed_reply = repeated_entries || entries_for_keys_not_requested || keys_without_answer;
+    const auto build_answers = [&]
+    {
+        std::exception_ptr malformed_error;
+        /// A malformed reply that reports a delete marker is not thrown: the marker must reach the caller,
+        /// and a resend would be answered as absent for the marked key.
+        if (malformed_reply)
+        {
+            /// A cut or garbled reply is a failed request, not corrupt stored data.
+            Exception malformed(ErrorCodes::S3_ERROR,
+                "S3 conditional DeleteObjects response does not name every requested key exactly once: {} keys requested, "
+                "{} Deleted entries, {} Errors entries, {} keys without an answer, {} repeated entries, "
+                "{} entries for keys not requested",
+                response_entries_by_key.size(), reply.GetDeleted().size(), reply.GetErrors().size(), keys_without_answer,
+                repeated_entries, entries_for_keys_not_requested);
+            if (!marker_on_requested_key && !marker_on_key_not_requested)
+            {
+                batch.logFailure(elapsed_per_key, static_cast<Int32>(Aws::S3::S3Errors::UNKNOWN), malformed.message());
+                throw malformed;
+            }
+            malformed_error = std::make_exception_ptr(malformed);
+        }
+
+        /// Emit per-key events only after the entire reply has passed validation.
+        std::vector<ConditionalBatchRemoveResult> results;
+        results.reserve(response_entries_by_key.size());
+
+        for (const auto & object : batch.objects)
+        {
+            const auto & entry = response_entries_by_key.at(object.object.remote_path);
+            if (entry.deleted)
+            {
+                batch.logObject(object.object, elapsed_per_key, 0, "");
+                results.emplace_back(ConditionalRemoveResult{ConditionalRemoveOutcome::Removed, entry.delete_marker});
+            }
+            else if (!entry.error)
+            {
+                batch.logObject(object.object, elapsed_per_key, static_cast<Int32>(Aws::S3::S3Errors::UNKNOWN), "no answer for this key");
+                results.emplace_back(std::unexpected(malformed_error));
+            }
+            else
+            {
+                chassert(entry.error);
+                const auto code = classifyDeleteObjectsErrorCode(entry.error->GetCode());
+                batch.logObject(object.object, elapsed_per_key, static_cast<Int32>(code), entry.error->GetMessage());
+                results.emplace_back(conditionalDeleteResultFromError(*entry.error, code));
+            }
+        }
+        return results;
+    };
+    const S3::Model::DeletedObject * const first_marker
+        = marker_on_key_not_requested ? marker_on_key_not_requested : marker_on_requested_key;
+    if (!first_marker)
+        return build_answers();
+
+    /// A marker proves a versioned bucket whatever key it names, so it must stop the caller rather than be resent.
+    const Exception marker(ErrorCodes::CAS_DELETE_MARKER,
+        "Conditional DeleteObjects reply reports a delete marker for '{}'{}. "
+        "The store creates delete markers when bucket versioning is enabled or suspended.",
+        first_marker->GetKey(), marker_on_key_not_requested ? ", a key the request did not name" : "");
+    std::vector<ConditionalBatchRemoveResult> answers;
+    try
+    {
+        answers = build_answers();
+    }
+    catch (...)
+    {
+        /// The marker outranks a failure to build the answers, so it goes without them.
+        throw ConditionalBatchDeleteMarker(marker, {});
+    }
+    /// A marker on a requested key travels in its answer.
+    if (!marker_on_key_not_requested)
+        return answers;
+    throw ConditionalBatchDeleteMarker(marker, std::move(answers));
+}
+
+}
+
+std::vector<ConditionalBatchRemoveResult> S3ObjectStorage::removeObjectsIfTokensMatch(
+    std::vector<ConditionalRemoveObject> && objects, const ObjectStorageControlRequest & request)
+{
+    if (objects.empty())
+        return {};
+    if (objects.size() == 1)
+    {
+        /// Allocated before the request, so a delete marker in the answer cannot be lost to an allocation failure.
+        std::vector<ConditionalBatchRemoveResult> results;
+        results.reserve(1);
+        results.emplace_back(removeObjectIfTokenMatches(objects.front().object, objects.front().expected_token, request));
+        return results;
+    }
+
+    const ConditionalDeleteBatch batch{std::move(objects), uri.bucket, BlobStorageLogWriter::create(disk_name)};
+    ConditionalDeleteResponseEntriesByKey response_entries_by_key;
+    auto s3_request = makeConditionalDeleteRequest(batch, request.attempt_number, response_entries_by_key);
+
+    /// A resent multi-key conditional delete may already have run on the store, so a slow but healthy first attempt
+    /// must not hit the short first-attempt connect and send timeouts of the adaptive profile.
+    const auto send = [&]
+    {
+        const auto used_client = request.profile == ObjectStorageRetryProfile::SingleAttempt
+            ? getSingleAttemptClient(request.attempt_timeout_ms, request.connect_timeout_cap_ms, /*disable_adaptive_timeouts=*/true)
+            : client.get();
+        return sendConditionalDeleteRequest(*used_client, s3_request, batch, getName());
+    };
+    const auto [reply, elapsed_per_key] = request.profile == ObjectStorageRetryProfile::SingleAttempt ? send() : refreshAndRetryOnExpiredCredentials(send);
+
+    return parseConditionalDeleteResponse(reply, std::move(response_entries_by_key), batch, elapsed_per_key);
 }
 
 ConditionalRemoveResult S3ObjectStorage::removeObjectIfTokenMatchesImpl(
@@ -657,21 +940,29 @@ ConditionalRemoveResult S3ObjectStorage::removeObjectIfTokenMatchesImpl(
 
     ProfileEvents::increment(ProfileEvents::DiskS3DeleteObjects);
 
-    auto outcome = used_client->DeleteObject(request);
-
-    /// Mirror removeObjectImpl (deleteFileFromS3): every conditional delete lands in
-    /// system.blob_storage_log too — GC reclaim was invisible there otherwise. TokenMismatch
-    /// and NotFound are routine protocol outcomes, recorded with the S3 error for filtering.
-    if (auto blob_storage_log = BlobStorageLogWriter::create(disk_name))
-        blob_storage_log->addEvent(BlobStorageLogElement::EventType::Delete,
-                                   uri.bucket, object.remote_path,
-                                   object.local_path, object.bytes_size,
-                                   /* elapsed_microseconds */ 0,
-                                   outcome.IsSuccess() ? 0 : static_cast<Int32>(outcome.GetError().GetErrorType()),
-                                   outcome.IsSuccess() ? "" : outcome.GetError().GetMessage());
+    const auto log_object = [&](UInt64 elapsed, Int32 code, const String & message)
+    {
+        if (auto blob_storage_log = BlobStorageLogWriter::create(disk_name))
+            blob_storage_log->addEvent(BlobStorageLogElement::EventType::Delete, uri.bucket, object.remote_path,
+                                       object.local_path, object.bytes_size, elapsed, code, message);
+    };
+    const auto [outcome, elapsed] = S3::measureDeleteRequest(1, [&] { return used_client->DeleteObject(request); }, log_object);
 
     if (outcome.IsSuccess())
-        return {ConditionalRemoveOutcome::Removed, outcome.GetResult().GetDeleteMarker()};
+    {
+        const ConditionalRemoveResult result{ConditionalRemoveOutcome::Removed, outcome.GetResult().GetDeleteMarker()};
+        try
+        {
+            log_object(elapsed, 0, "");
+        }
+        catch (...)
+        {
+            /// A delete marker outranks a failure to log the delete.
+            if (!result.created_delete_marker)
+                throw;
+        }
+        return result;
+    }
 
     const auto & err = outcome.GetError();
 
@@ -680,14 +971,12 @@ ConditionalRemoveResult S3ObjectStorage::removeObjectIfTokenMatchesImpl(
     /// alike (re-validate); a genuine absence is disambiguated downstream by a HEAD re-check.
     if (S3::isPreconditionFailedError(err))
         return {ConditionalRemoveOutcome::TokenMismatch, false};
+    if (const auto settled = conditionalRemoveOutcomeOf(err.GetErrorType(), err.GetExceptionName()))
+        return {*settled, false};
 
-    /// The object no longer exists (404). Protocol callers treat 'mismatch' and 'gone' alike (re-validate).
-    if (S3::isNotFoundError(err.GetErrorType()))
-        return {ConditionalRemoveOutcome::NotFound, false};
-
-    throw S3Exception(err.GetErrorType(),
-        "{} (Code: {}, S3 exception: '{}') while conditionally removing object with path {} from S3",
-        err.GetMessage(), static_cast<size_t>(err.GetErrorType()), err.GetExceptionName(), object.remote_path);
+    throw S3Exception(
+        PreformattedMessage::create("{} while conditionally removing object {} from S3", err.GetMessage(), object.remote_path),
+        err.GetErrorType(), err.GetExceptionName());
 }
 
 void S3ObjectStorage::removeObjectsIfExistUnderProfile(const StoredObjects & objects, const ObjectStorageControlRequest & request)
@@ -749,21 +1038,15 @@ void S3ObjectStorage::removeObjectsIfExistImpl(
         S3::setClickHouseAttemptNumber(request, attempt_seed);
 
     ProfileEvents::increment(ProfileEvents::DiskS3DeleteObjects);
-    auto outcome = used_client->DeleteObjects(request);
-
-    /// Every key lands in system.blob_storage_log, as the single-key paths do; the batch's outcome is
-    /// stamped on each of them. This still happens when the batch turns out to be unsupported and the
-    /// call falls back below: the failed batch attempt is itself an event, same as in `deleteFilesFromS3`.
-    if (auto blob_storage_log = BlobStorageLogWriter::create(disk_name))
+    const auto log_objects = [&](UInt64 elapsed, Int32 code, const String & message)
     {
-        for (const auto & object : objects)
-            blob_storage_log->addEvent(BlobStorageLogElement::EventType::Delete,
-                                       uri.bucket, object.remote_path,
-                                       object.local_path, object.bytes_size,
-                                       /* elapsed_microseconds */ 0,
-                                       outcome.IsSuccess() ? 0 : static_cast<Int32>(outcome.GetError().GetErrorType()),
-                                       outcome.IsSuccess() ? "" : outcome.GetError().GetMessage());
-    }
+        if (auto blob_storage_log = BlobStorageLogWriter::create(disk_name))
+            for (const auto & object : objects)
+                blob_storage_log->addEvent(BlobStorageLogElement::EventType::Delete, uri.bucket, object.remote_path,
+                                           object.local_path, object.bytes_size, elapsed, code, message);
+    };
+    const auto [outcome, elapsed_per_key] = S3::measureDeleteRequest(
+        objects.size(), [&] { return used_client->DeleteObjects(request); }, log_objects);
 
     if (!outcome.IsSuccess())
     {
@@ -785,6 +1068,7 @@ void S3ObjectStorage::removeObjectsIfExistImpl(
             err.GetErrorType(), err.GetExceptionName());
     }
 
+    log_objects(elapsed_per_key, 0, "");
     String failed_keys;
     std::optional<Aws::S3::S3Errors> first_error_type;
     String first_error_name;
@@ -811,6 +1095,11 @@ size_t S3ObjectStorage::batchDeleteKeyLimit() const
 {
     if (const auto supported = s3_capabilities.isBatchDeleteSupported(); supported.has_value() && !*supported)
         return 1;
+    return configuredBatchDeleteKeyLimit();
+}
+
+size_t S3ObjectStorage::configuredBatchDeleteKeyLimit() const
+{
     return std::max<size_t>(1, s3_settings.get()->request_settings[S3RequestSetting::objects_chunk_size_to_delete]);
 }
 
@@ -1341,10 +1630,11 @@ std::shared_ptr<const S3::Client> S3ObjectStorage::getSingleAttemptClient(
     return clone;
 }
 
-bool S3ObjectStorage::hasSingleAttemptClientForTest(uint64_t request_timeout_ms, uint64_t connect_timeout_cap_ms) const
+bool S3ObjectStorage::hasSingleAttemptClientForTest(
+    uint64_t request_timeout_ms, uint64_t connect_timeout_cap_ms, bool disable_adaptive_timeouts) const
 {
     std::lock_guard lock(single_attempt_client_mutex);
-    return single_attempt_clients.contains(std::make_tuple(request_timeout_ms, connect_timeout_cap_ms, false));
+    return single_attempt_clients.contains(std::make_tuple(request_timeout_ms, connect_timeout_cap_ms, disable_adaptive_timeouts));
 }
 
 std::shared_ptr<const S3::Client> S3ObjectStorage::clientForRetryProfile(const ObjectStorageControlRequest & request) const

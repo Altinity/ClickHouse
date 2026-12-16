@@ -2951,7 +2951,7 @@ void StorageMergeTree::dropPart(const String & part_name, bool detach, ContextPt
 
         /// Only the base part is detached; the pending patch is left behind, so re-attaching would
         /// silently revert the update. Reject instead (same guard as the Replicated engine).
-        if (detach && supportsLightweightUpdate())
+        if (detach && supportsPatchParts())
         {
             if (auto part = getPartIfExists(part_name, {MergeTreeDataPartState::Active}))
             {
@@ -3025,7 +3025,7 @@ void StorageMergeTree::dropPartition(const ASTPtr & partition, bool detach, Cont
 
         /// Only base parts are detached; pending patches are left behind, so re-attaching would
         /// silently revert the update. Reject instead (same guard as the Replicated engine).
-        if (detach && supportsLightweightUpdate())
+        if (detach && supportsPatchParts())
         {
             auto data_parts_lock = lockParts();
             DataPartsVector parts_to_detach;
@@ -4069,6 +4069,11 @@ void StorageMergeTree::exportPartitionToTable(const PartitionCommand & command, 
 
     if (!dest_storage->supportsImport(query_context))
         throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Destination storage {} does not support MergeTree parts or uses unsupported partitioning", dest_storage->getName());
+
+    /// The destination is a catalog that forwards user tokens: the tasks will use its service identity, so the user must be allowed to.
+    ExportPartitionUtils::checkServiceIdentityAccess(dest_storage, query_context);
+
+    ExportPartitionUtils::verifyDestinationReachableInBackground(dest_storage_id, query_context);
 
     /// The destination Iceberg metadata is read first: the export is validated and run against the destination types
     /// that this metadata defines, not against the in-memory columns of the destination table, which are only the
