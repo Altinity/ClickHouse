@@ -6,7 +6,6 @@
 
 #if USE_AWS_S3
 
-#include <IO/ExpectPreconditionFailedResponseScope.h>
 #include <IO/S3Common.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/ObjectStorageIteratorAsync.h>
 
@@ -936,6 +935,8 @@ ConditionalRemoveResult S3ObjectStorage::removeObjectIfTokenMatchesImpl(
     /// This is a content-addressed exact-token DELETE: mark it eligible for the typed NativeConditional
     /// mode, so a GCS-native client can send the generation token this etag actually encodes.
     request.setNativeConditional();
+    /// Both are outcomes this function returns: a 412 as `TokenMismatch`, a missing key as `NotFound`.
+    request.setExpectedAnswers({.missing_key = true, .precondition_failed = true});
     if (attempt_seed != 0)
         S3::setClickHouseAttemptNumber(request, attempt_seed);
 
@@ -947,13 +948,7 @@ ConditionalRemoveResult S3ObjectStorage::removeObjectIfTokenMatchesImpl(
             blob_storage_log->addEvent(BlobStorageLogElement::EventType::Delete, uri.bucket, object.remote_path,
                                        object.local_path, object.bytes_size, elapsed, code, message);
     };
-    /// A 412 is the token mismatch this function returns as an outcome, so it is declared for this one call.
-    /// A 404 needs no scope here: `S3::Client::DeleteObject` opens `Expect404ResponseScope` itself.
-    const auto [outcome, elapsed] = S3::measureDeleteRequest(1, [&]
-    {
-        ExpectPreconditionFailedResponseScope token_mismatch_is_an_outcome;
-        return used_client->DeleteObject(request);
-    }, log_object);
+    const auto [outcome, elapsed] = S3::measureDeleteRequest(1, [&] { return used_client->DeleteObject(request); }, log_object);
 
     if (outcome.IsSuccess())
     {
