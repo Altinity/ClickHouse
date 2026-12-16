@@ -627,6 +627,51 @@ TEST(CASGCRebuildRequest, UndecodableStateIsQueuedWithoutForce)
     EXPECT_TRUE(bodyReads(*backend, layout, "the blob of part a"));
 }
 
+/// A `gc/state` the JSON reader rejects with its own parse code, not `CORRUPTED_DATA`, is as undecodable: a truncated
+/// escape in a string, and an unknown field nested past the depth limit. `FORCE` queues it and the round replaces it.
+TEST(CASGCRebuildRequest, StateWithAParseErrorOfItsOwnCodeIsRebuilt)
+{
+    for (const bool bad_escape : {true, false})
+    {
+        SCOPED_TRACE(bad_escape ? "truncated escape" : "nested too deep");
+        auto backend = std::make_shared<CountingBackend>();
+        auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
+        const Layout & layout = store->layout();
+        publishPart(store, kNs, "a", "the blob of part a");
+        RowSink sink;
+        CasGcScheduler sched(store, kRequestedRoundsOnly, "test::gc", "ca", sink.logger());
+        sched.start();
+        requestedRound(sched, sink);
+        const GcState adopted = stateOf(*backend, layout);
+        String text = encodeGcState(adopted);
+        const String field = "\"manifest_sweep_cursor\":\"";
+        const size_t at = text.find(field);
+        ASSERT_NE(at, String::npos) << text;
+        if (bad_escape)
+            text.insert(at + field.size(), "\\u12");
+        else
+            text.insert(at, "\"nested\":" + String(100000, '[') + String(100000, ']') + ",");
+        overwrite(*backend, layout.gcStateKey(), text);
+
+        try
+        {
+            sched.queueRebuild(/*force*/ true);
+        }
+        catch (const DB::Exception & e)
+        {
+            ADD_FAILURE() << "the request was refused: " << e.message();
+            sched.stop();
+            continue;
+        }
+        ASSERT_TRUE(sink.waitForFinishes(1, Rec::Trigger::Rebuild));
+        const Rec fin = finishOf(sink.lastAttemptOf(Rec::Trigger::Rebuild));
+        EXPECT_EQ(fin.status, Rec::Status::Ok) << fin.error;
+        const GcState rebuilt = stateOf(*backend, layout);
+        EXPECT_GT(rebuilt.snap_generation, adopted.snap_generation);
+        sched.stop();
+    }
+}
+
 /// With `gc/state` absent on a pool with GC history, or undecodable, no server leads: the command queues on the server
 /// it runs on, also on one that never led, and that server's round installs the baseline under its own identity.
 TEST(CASGCRebuildRequest, LostStateIsQueuedOnAServerThatNeverLed)
