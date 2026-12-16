@@ -473,13 +473,24 @@ When `FORCE` is needed:
 What the rebuild does:
 
 - It reads each table's ref log up to the end it found when it started reading that table, then commits.
-- With a readable `gc/state`, it counts each table at the position the last regular round folded it to: the parts at
-  the end, minus the changes written after that position. The table keeps that position, so the next regular round
-  folds the records after it as it would without the rebuild: it releases the parts removed there and counts the parts
-  added there. A table created after that round has no position, and the next round folds it from its first record.
-- It counts a table at the end of its chain instead, and moves its position there, in three cases: `gc/state` is
-  absent or does not decode, the last regular round held the table, or the records after the table's position cannot
-  be read. The last case logs a WARNING ``CAS GC rebuild: namespace '<ns>' is rebuilt at the end of its ref chain``.
+- When `gc/state` is readable and names a fold seal, written by a regular round or by an earlier rebuild, it counts
+  each table at the position that seal folded it to: the parts at the end, minus the changes written after that
+  position. The table keeps that position, so the next regular round folds the records after it as it would without
+  the rebuild: it releases the parts removed there and counts the parts added there. A table created after that seal
+  has no position: the rebuild counts none of its parts, and the next round folds it from its first record, removals
+  included.
+- It counts a table at the end of its chain instead, and moves its position there, in these cases:
+  - `gc/state` is absent, does not decode, or names no fold seal yet;
+  - the last regular round held the table;
+  - the records after the table's position cannot be read;
+  - the manifest of a part removed after that position does not decode, or is absent and the part was committed, so
+    the next round could not release the part. A missing manifest of an unfinished part that never landed is skipped,
+    as a regular round skips it.
+
+  The last two cases log a WARNING ``CAS GC rebuild: namespace '<ns>' is rebuilt at the end of its ref chain``, with
+  the reason at its end.
+- It reads the manifest of every committed part at the end of the chain, also one added after the table's position.
+  A missing one refuses the rebuild; see the errors below.
 - It counts a reference for every committed and unfinished part it counts, from the manifests they name.
 - It does not count a manifest that no ref log names. The
   [orphan-manifest sweep](/antalya/cas/architecture/manifests-and-refs#orphan-sweep) deletes such a manifest only
@@ -496,11 +507,16 @@ What it does not do:
 
 - It does not reclaim a blob body that no reference names after it. `cas-fsck` counts such a body in
   `blobs_unaccounted`.
-- In the three cases above, it does not reclaim a part removed after the table's last regular round: no later round
-  sees the removal. Without a readable `gc/state` this is every removal the lost state had not folded. The part's
-  manifest and the blobs only it names stay; `cas-fsck` counts them in `manifests_unreferenced` and
-  `blobs_unaccounted`. The orphan-manifest sweep keeps such a manifest while its build is in the table's current
-  writer epoch, and for a dropped table it keeps it for good.
+- For a table it counts at the end of its chain, it does not reclaim a part removed after the table's last regular
+  round: no later round sees the removal. Without a fold seal in `gc/state` this is every removal the lost state had
+  not folded. The part's manifest and the blobs only it names stay; `cas-fsck` counts them in
+  `manifests_unreferenced` and `blobs_unaccounted`. The orphan-manifest sweep deletes such a manifest only once its
+  build is below the watermark of its writer's mount lease, and keeps it while that lease is missing, for example
+  after the writer's server root is unmounted.
+- When the first regular round after the rebuild ends its ref intake at the time slice, it deletes no manifest body,
+  and a manifest whose removal it folded stays. Its `RoundFinish` row has `is_deletion_suppressed = 1`, `cas-fsck`
+  counts the manifest in `manifests_unreferenced`, and the orphan-manifest sweep deletes it under the rule above. The
+  blobs of that part are still reclaimed by later rounds.
 - It does not free the body of a `blobs_with_stale_references` blob. It drops the stale edge from the accounting; the bytes stay.
 
 While `gc/state` does not decode, every regular round fails with `CORRUPTED_DATA`. A `DROP TABLE` that moves a table from `Live` to `Removing` fails too, but one that resumes a `Removing` table reads no `gc/state`, and an `Atomic` database can drop the table name and queue the cleanup anyway. Do not use `DROP TABLE` to test for corruption.
@@ -521,7 +537,7 @@ The round fails, and its `RoundFinish` row carries the error:
 
 | Error starts with | Cause | What to do |
 |---|---|---|
-| `committed ref '<ns>/<ref>' names a missing or invalid part manifest` | A committed part has no readable manifest: data loss | Run `SYSTEM CAS FSCK` and collect what [filing a bug](#filing-a-bug) lists |
+| `committed ref '<ns>/<ref>' names a missing or invalid part manifest` | A committed part has no readable manifest: data loss. This includes a part committed after the table's last regular round | Run `SYSTEM CAS FSCK` and collect what [filing a bug](#filing-a-bug) lists |
 | `live precommit '<ns>/<ref>' names part manifest <key>, which cannot be read` | A writer is still uploading the manifest, or stopped before it did | Run the command again after the writer finishes, or after its server mounts the table again |
 | `CAS GC rebuild: the prior fold seal` ... `this pool must be recreated` | The fold seal that `gc/state` adopts is missing or does not decode | Read the error: `MISSING` means the object is absent; `UNDECODABLE (<error>)` means reading or decoding it failed. When `<error>` is a store error (access denied, timeout, `SlowDown`), fix store access and run the command again. Otherwise keep GC stopped, change nothing on the pool and [file a bug](#filing-a-bug). `FORCE` does not help |
 | `CAS GC rebuild: gc/state names no adopted baseline and the newest fold seal` ... `this pool must be recreated` | The newest fold seal does not decode or vanished | Read the error: `MISSING` means the object is absent; `UNDECODABLE (<error>)` means reading or decoding it failed. When `<error>` is a store error (access denied, timeout, `SlowDown`), fix store access and run the command again. Otherwise keep GC stopped, change nothing on the pool and [file a bug](#filing-a-bug). `FORCE` does not help |

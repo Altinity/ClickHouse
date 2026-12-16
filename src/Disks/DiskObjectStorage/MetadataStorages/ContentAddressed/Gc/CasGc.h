@@ -877,10 +877,11 @@ public:
     /// The baseline rebuild. Recomputes the in-degree snapshot from raw owner state (committed refs and live
     /// precommits), mints round/generation above every surviving ack/number, publishes EMPTY retired lists, and
     /// CASes gc/state. Live-conservative; fail-closed refusals. A readable `gc/state` is replaced only with `force`.
-    /// A life whose row in the adopted seal has no hold is counted at that row's cursor and keeps the row, so the
-    /// next fold applies the records after it. Any other life, one whose records after the cursor cannot be read,
-    /// and every life without an adopted seal are counted at the end of the chain; what was removed before that end
-    /// and after the life's last fold is never reclaimed.
+    /// With an adopted seal, a life without a hold is counted at its cursor and keeps it, so the next fold applies the
+    /// records after it; a life new since that seal has a zero cursor and no owners there. A held life, one whose
+    /// records after the cursor cannot be read or name a removed manifest the next fold would hold or throw on, and
+    /// every life without an adopted seal are counted at the end of the chain; what was removed before that end and
+    /// after the life's last fold is never reclaimed. A committed owner at the end with a missing manifest refuses.
     /// Throws a retry-later error when a round committed after the rebuild read the adopted seal.
     ///
     /// It runs as a round of the scheduler that holds the GC lease: the lease is this instance's and is
