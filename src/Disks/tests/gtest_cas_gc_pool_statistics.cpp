@@ -4145,8 +4145,8 @@ TEST(CASGCRebuild, RecordAfterTheCursorInANewerFormatFailsTheRebuild)
         s.store->renewWatermarkOnce();
         const RefTxnId cursor = adoptedCursorOf(s, kNsA);
         s.drop("removed");
-        seeded.key = s.layout().refLogKey(catalogLifeIdForTest(*s.backend, s.layout(), kNsA),
-                                          RefTxnId{cursor.writer_epoch, cursor.ref_sequence + 1});
+        const NamespaceLifeId life = NamespaceLifeId::fromCatalogEntry(kNsA, catalogLifeIdForTest(*s.backend, s.layout(), kNsA));
+        seeded.key = s.layout().refLogKey(life, RefTxnId{cursor.writer_epoch, cursor.ref_sequence + 1});
         return seeded;
     };
     /// The walk after the cursor reads that record last: count the reads on a twin pool.
