@@ -55,7 +55,18 @@ bool BlobReadReporter::admit(Int64 now_ms) noexcept
     return rows_in_window++ < ROWS_PER_WINDOW;
 }
 
-void BlobReadReporter::report(const std::exception & e, const PartFolderView & view, const ManifestEntry & entry) noexcept
+BlobReadSite BlobReadSite::of(const PartFolderView & view, const ManifestEntry & entry)
+{
+    return BlobReadSite{
+        .namespace_ = view.refKey().ns.string(),
+        .ref_name = view.refKey().ref,
+        .manifest = view.manifestId().ref,
+        .file_path = entry.path,
+        .blob = entry.ref,
+        .blob_size = entry.blob_size};
+}
+
+void BlobReadReporter::report(const std::exception & e, const BlobReadSite & site) noexcept
 {
     /// The reader's own exception is in flight: nothing here may replace it, not even a memory limit.
     LockMemoryExceptionInThread lock_memory_tracker(VariableContext::Global);
@@ -73,23 +84,23 @@ void BlobReadReporter::report(const std::exception & e, const PartFolderView & v
         /// An S3 "no such key" answer is always a `DB::Exception`.
         const auto & exception = dynamic_cast<const Exception &>(e);
         const String message = exception.message();
-        const String blob_hash = blobIdOf(entry.ref);
-        const String object_key = layout.blobKey(entry.ref);
+        const String blob_hash = blobIdOf(site.blob);
+        const String object_key = layout.blobKey(site.blob);
         LOG_ERROR(log,
             "Disk {}: blob body is absent from the object store, namespace {}, part {}, file {}, blob {}, key {}: {}",
-            disk_name, view.refKey().ns.string(), view.refKey().ref, entry.path, blob_hash, object_key, message);
+            disk_name, site.namespace_, site.ref_name, site.file_path, blob_hash, object_key, message);
 
         sink.emitContained([&](CasEvent & event)
         {
             classifyEvent(event, CasLogEventType::BlobRead, CasEventStatus::Failed, CasReasonCode::ObjectAbsent);
-            event.namespace_ = view.refKey().ns.string();
-            event.ref_name = view.refKey().ref;
-            event.manifest_id = manifestRefDebugString(view.manifestId().ref);
+            event.namespace_ = site.namespace_;
+            event.ref_name = site.ref_name;
+            event.manifest_id = manifestRefDebugString(site.manifest);
             event.blob_hash = blob_hash;
             event.object_key = object_key;
-            event.payload_bytes = entry.blob_size;
+            event.payload_bytes = site.blob_size;
             event.files_count = 1;
-            event.files.push_back(CasLogFile{entry.path, CasLogFileStorage::Blob, entry.blob_size, blob_hash});
+            event.files.push_back(CasLogFile{site.file_path, CasLogFileStorage::Blob, site.blob_size, blob_hash});
             event.error_code = exception.code();
             event.error = message;
         });
@@ -105,12 +116,10 @@ CasBlobViewReadBuffer::CasBlobViewReadBuffer(
     const String & file_name,
     size_t left_bound,
     size_t right_bound,
-    std::shared_ptr<const PartFolderView> view_,
-    const ManifestEntry * entry_,
+    BlobReadSite site_,
     std::shared_ptr<BlobReadReporter> reporter_)
     : ReadBufferFromFileView(std::move(impl), file_name, left_bound, right_bound)
-    , view(std::move(view_))
-    , entry(entry_)
+    , site(std::move(site_))
     , reporter(std::move(reporter_))
 {
 }
@@ -136,17 +145,15 @@ void CasBlobViewReadBuffer::setReadUntilEnd()
 }
 
 IContentAddressedExchange::BlobViewFactory makeBlobViewFactory(
-    std::shared_ptr<const PartFolderView> view_, const ManifestEntry * entry_, std::shared_ptr<BlobReadReporter> reporter_)
+    const std::shared_ptr<const PartFolderView> & view, const ManifestEntry * entry, std::shared_ptr<BlobReadReporter> reporter_)
 {
     if (!reporter_)
         return {};
-    /// An open buffer keeps the whole decoded manifest alive. In the default configuration the manifest decode cache
-    /// shares it, so nothing extra is held; with the cache disabled each open buffer holds its own decode.
-    return [view = std::move(view_), entry = entry_, reporter = std::move(reporter_)](
+    return [site = BlobReadSite::of(*view, *entry), reporter = std::move(reporter_)](
                std::unique_ptr<ReadBufferFromFileBase> impl, const String & file_name, size_t left_bound, size_t right_bound)
                -> std::unique_ptr<ReadBufferFromFileView>
     {
-        return std::make_unique<CasBlobViewReadBuffer>(std::move(impl), file_name, left_bound, right_bound, view, entry, reporter);
+        return std::make_unique<CasBlobViewReadBuffer>(std::move(impl), file_name, left_bound, right_bound, site, reporter);
     };
 }
 
