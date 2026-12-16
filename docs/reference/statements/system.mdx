@@ -617,7 +617,7 @@ Without `FORCE` the command accepts only an absent or undecodable `gc/state`. It
 stopped on this server, when another server holds the lease (the message names it), and when `gc/state` was written by
 a newer build or is below generation 4. With `ON CLUSTER` the command returns the distributed DDL status, so run it once,
 on one server. See [`SYSTEM CAS GC REBUILD`](/antalya/cas/operations/debugging#sql-gc-rebuild) for what the rebuild
-does, its time limit and its errors.
+does and its errors.
 
 ### `SYSTEM CAS GC STOP` / `SYSTEM CAS GC START` {#system-cas-gc-stop-start}
 

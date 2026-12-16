@@ -437,7 +437,8 @@ SYSTEM CAS GC REBUILD FORCE cas;
 ```
 
 - **Where.** On the server that holds the GC lease (`is_leader = 1` in `system.cas_gc`). When `gc/state` is absent or
-  does not decode, no server holds the lease: run it on any server. With `ON CLUSTER` the command returns the distributed DDL status, so run it once, on one server.
+  does not decode, no server holds the lease: run it on any one server. Two servers that rebuild a lost state at once
+  write the same generation and attempt, and the slower one can fail with `CORRUPTED_DATA`. With `ON CLUSTER` the command returns the distributed DDL status, so run it once, on one server.
 - **Answer.** One row with `status = 'Queued'`; the columns are in [command output](#output-gc-rebuild). The command
   does not wait. The scheduler runs the rebuild as its next round, with `trigger = 'Rebuild'`.
 - **The pool stays in service.** Reads, inserts and merges go on. No regular round runs on the pool until the
