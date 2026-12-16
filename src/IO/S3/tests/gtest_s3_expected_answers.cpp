@@ -1230,6 +1230,7 @@ struct BufferWrite
     bool multipart = false;
     bool under_expect_404_scope = false;
     bool on_pool_thread = false;
+    UInt64 request_timeout_ms = 0;
 };
 
 struct BufferWriteResult
@@ -1251,7 +1252,8 @@ struct BufferWriteResult
 /// Writes a small body through `WriteBufferFromS3` against `server`; `finalize` sends the upload.
 BufferWriteResult writeThroughBuffer(const ExpectedAnswersScriptServer & server, const BufferWrite & write)
 {
-    auto client = makeExpectedAnswersClient(server.getUrl(), write.for_disk_s3, write.sdk_retries);
+    std::shared_ptr<DB::S3::Client> client
+        = makeExpectedAnswersUniqueClient(server.getUrl(), write.for_disk_s3, write.sdk_retries, write.request_timeout_ms);
 
     DB::S3::S3RequestSettings request_settings;
     request_settings[DB::S3RequestSetting::max_unexpected_write_error_retries] = write.write_retries;
@@ -1501,12 +1503,13 @@ TEST(S3ExpectedAnswers, ConditionalDeleteAnswered404NoSuchBucketThrowsAndCountsI
 namespace
 {
 
-std::shared_ptr<DB::S3ObjectStorage> makeExpectedAnswersObjectStorage(const ExpectedAnswersScriptServer & server, bool for_disk_s3)
+std::shared_ptr<DB::S3ObjectStorage> makeExpectedAnswersObjectStorage(
+    const ExpectedAnswersScriptServer & server, bool for_disk_s3, unsigned sdk_retries = 0)
 {
     DB::S3::URI uri;
     uri.bucket = bucket;
     return std::make_shared<DB::S3ObjectStorage>(
-        makeExpectedAnswersUniqueClient(server.getUrl(), for_disk_s3, /*sdk_retries=*/0),
+        makeExpectedAnswersUniqueClient(server.getUrl(), for_disk_s3, sdk_retries),
         std::make_unique<DB::S3Settings>(),
         uri,
         DB::S3Capabilities{},
@@ -2498,6 +2501,279 @@ TEST(S3ExpectedAnswers, MissingBucketDeleteIsARequestError)
         ASSERT_FALSE(outcome.IsSuccess());
         EXPECT_EQ(outcome.GetError().GetErrorType(), Aws::S3::S3Errors::NO_SUCH_BUCKET);
     });
+}
+
+namespace
+{
+
+struct ObjectStorageReadResult
+{
+    UInt64 request_read = 0;
+    UInt64 disk_read = 0;
+    UInt64 buffer_read = 0;
+    UInt64 s3_error = 0;
+    std::optional<Aws::S3::S3Errors> thrown_type;
+};
+
+/// Reads a missing object through `S3ObjectStorage::readObject`, or through `readSmallObjectAndGetObjectMetadata`
+/// when `small_object`.
+ObjectStorageReadResult readMissingObjectThroughStorage(bool missing_object_expected, bool small_object)
+{
+    (void)getContext();
+    ExpectedAnswersScriptServer server({no_such_key});
+    auto object_storage = makeExpectedAnswersObjectStorage(server, /*for_disk_s3=*/true);
+    DB::ReadSettings read_settings;
+    read_settings.object_storage_missing_object_is_expected = missing_object_expected;
+
+    ObjectStorageReadResult result;
+    const auto before = snapshotS3ErrorCounters();
+    try
+    {
+        if (small_object)
+            (void)object_storage->readSmallObjectAndGetObjectMetadata(
+                DB::StoredObject(key), read_settings, /*max_size_bytes=*/1024, /*read_hint=*/std::nullopt);
+        else
+            object_storage->readObject(DB::StoredObject(key), read_settings, /*read_hint=*/std::nullopt)->eof();
+    }
+    catch (const DB::S3Exception & e)
+    {
+        result.thrown_type = e.getS3ErrorCode();
+    }
+    const auto after = snapshotS3ErrorCounters();
+    result.request_read = after.request_read - before.request_read;
+    result.disk_read = after.disk_read - before.disk_read;
+    result.buffer_read = after.buffer_read - before.buffer_read;
+    result.s3_error = after.s3_error - before.s3_error;
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), single_get);
+    return result;
+}
+
+/// Writes through `S3ObjectStorage::writeObject` with `If-None-Match`; the store answers 412.
+BufferWriteResult writeConditionallyThroughStorage(bool failure_is_expected)
+{
+    (void)getContext();
+    ExpectedAnswersScriptServer server({precondition_failed});
+    auto object_storage = makeExpectedAnswersObjectStorage(server, /*for_disk_s3=*/true);
+    auto write_settings = writeSettings(Condition::IfNoneMatch, failure_is_expected);
+    write_settings.s3_allow_parallel_part_upload = false;
+
+    BufferWriteResult result;
+    const auto before = snapshotS3ErrorCounters();
+    {
+        auto buffer = object_storage->writeObject(
+            DB::StoredObject(key), DB::WriteMode::Rewrite, /*attributes=*/std::nullopt, DB::DBMS_DEFAULT_BUFFER_SIZE, write_settings);
+        const std::string payload = "payload";
+        buffer->write(payload.data(), payload.size());
+        try
+        {
+            buffer->finalize();
+        }
+        catch (const DB::S3Exception & e)
+        {
+            const DB::Exception & exception = e;
+            result.thrown.emplace(exception.code(), exception.message());
+            result.thrown_type = e.getS3ErrorCode();
+            result.thrown_name = e.getExceptionName();
+        }
+    }
+    const auto after = snapshotS3ErrorCounters();
+    result.request_write = after.request_write - before.request_write;
+    result.disk_write = after.disk_write - before.disk_write;
+    result.buffer_write = after.buffer_write - before.buffer_write;
+    result.s3_error = after.s3_error - before.s3_error;
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), single_put);
+    return result;
+}
+
+}
+
+TEST(S3ExpectedAnswers, DeclaredReadThroughTheObjectStorageIsSilent)
+{
+    const auto result = readMissingObjectThroughStorage(/*missing_object_expected=*/true, /*small_object=*/false);
+    ASSERT_TRUE(result.thrown_type.has_value()) << "the read did not throw an S3Exception";
+    EXPECT_EQ(*result.thrown_type, Aws::S3::S3Errors::NO_SUCH_KEY);
+    EXPECT_EQ(result.request_read, 0u);
+    EXPECT_EQ(result.disk_read, 0u);
+    EXPECT_EQ(result.buffer_read, 0u);
+    EXPECT_EQ(result.s3_error, 0u);
+}
+
+TEST(S3ExpectedAnswers, UndeclaredReadThroughTheObjectStorageCounts)
+{
+    const auto result = readMissingObjectThroughStorage(/*missing_object_expected=*/false, /*small_object=*/false);
+    ASSERT_TRUE(result.thrown_type.has_value()) << "the read did not throw an S3Exception";
+    EXPECT_EQ(*result.thrown_type, Aws::S3::S3Errors::NO_SUCH_KEY);
+    EXPECT_EQ(result.request_read, 1u);
+    EXPECT_EQ(result.disk_read, 1u);
+    EXPECT_EQ(result.buffer_read, 1u);
+    EXPECT_EQ(result.s3_error, 1u);
+}
+
+TEST(S3ExpectedAnswers, DeclaredSmallObjectReadThroughTheObjectStorageIsSilent)
+{
+    const auto result = readMissingObjectThroughStorage(/*missing_object_expected=*/true, /*small_object=*/true);
+    ASSERT_TRUE(result.thrown_type.has_value()) << "the read did not throw an S3Exception";
+    EXPECT_EQ(*result.thrown_type, Aws::S3::S3Errors::NO_SUCH_KEY);
+    EXPECT_EQ(result.request_read, 0u);
+    EXPECT_EQ(result.disk_read, 0u);
+    EXPECT_EQ(result.buffer_read, 0u);
+    EXPECT_EQ(result.s3_error, 0u);
+}
+
+TEST(S3ExpectedAnswers, UndeclaredSmallObjectReadThroughTheObjectStorageCounts)
+{
+    const auto result = readMissingObjectThroughStorage(/*missing_object_expected=*/false, /*small_object=*/true);
+    ASSERT_TRUE(result.thrown_type.has_value()) << "the read did not throw an S3Exception";
+    EXPECT_EQ(*result.thrown_type, Aws::S3::S3Errors::NO_SUCH_KEY);
+    EXPECT_EQ(result.request_read, 1u);
+    EXPECT_EQ(result.disk_read, 1u);
+    EXPECT_EQ(result.buffer_read, 1u);
+    EXPECT_EQ(result.s3_error, 1u);
+}
+
+TEST(S3ExpectedAnswers, DeclaredConditionalWriteThroughTheObjectStorageIsSilent)
+{
+    const auto result = writeConditionallyThroughStorage(/*failure_is_expected=*/true);
+    expectPreconditionFailedThrown(result);
+    EXPECT_EQ(result.request_write, 0u);
+    EXPECT_EQ(result.disk_write, 0u);
+    EXPECT_EQ(result.buffer_write, 0u);
+    EXPECT_EQ(result.s3_error, 0u);
+}
+
+TEST(S3ExpectedAnswers, UndeclaredConditionalWriteThroughTheObjectStorageCounts)
+{
+    const auto result = writeConditionallyThroughStorage(/*failure_is_expected=*/false);
+    expectPreconditionFailedThrown(result);
+    EXPECT_EQ(result.request_write, 1u);
+    EXPECT_EQ(result.disk_write, 1u);
+    EXPECT_EQ(result.buffer_write, 1u);
+    EXPECT_EQ(result.s3_error, 1u);
+}
+
+/// A declared answer whose error document times out is unconfirmed: the request and buffer layers count it. The
+/// transport exception escapes the buffer as it is and is not a `DB::Exception`, so nothing reaches `system.errors` here.
+TEST(S3ExpectedAnswers, ErrorDocumentTimeoutOnADeclaredBufferReadCounts)
+{
+    ScriptedAnswer stalled{404, no_such_key_document, {}};
+    stalled.stall_body = true;
+    ExpectedAnswersScriptServer server({stalled});
+    std::shared_ptr<DB::S3::Client> client = makeExpectedAnswersUniqueClient(
+        server.getUrl(), /*for_disk_s3=*/false, /*sdk_retries=*/0, /*request_timeout_ms=*/1000);
+    DB::ReadSettings read_settings;
+    read_settings.object_storage_missing_object_is_expected = true;
+    auto buffer = makeReader(client, read_settings);
+
+    const auto before = snapshotS3ErrorCounters();
+    EXPECT_THROW(buffer->eof(), Poco::TimeoutException);
+    const auto after = snapshotS3ErrorCounters();
+    server.releaseStalls();
+
+    expectRequestErrorDeltas(before, after, /*for_disk_s3=*/false, /*read=*/1, /*write=*/0);
+    EXPECT_EQ(after.buffer_read - before.buffer_read, 1u);
+    EXPECT_EQ(after.s3_error - before.s3_error, 0u);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+}
+
+TEST(S3ExpectedAnswers, ErrorDocumentTimeoutOnADeclaredBufferWriteCounts)
+{
+    ScriptedAnswer stalled = precondition_failed;
+    stalled.stall_body = true;
+    ExpectedAnswersScriptServer server({stalled});
+    const auto result = writeThroughBuffer(
+        server, {.write_settings = writeSettings(Condition::IfNoneMatch, /*failure_is_expected=*/true), .request_timeout_ms = 1000});
+    server.releaseStalls();
+    EXPECT_EQ(result.request_write, 1u);
+    EXPECT_EQ(result.buffer_write, 1u);
+    EXPECT_EQ(result.s3_error, 1u);
+    expectS3ErrorThrown(result);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), single_put);
+}
+
+/// The SDK retries a 500; the declared answer that follows does not count.
+TEST(S3ExpectedAnswers, DeclaredReadRetriedAfterAServerErrorCountsOnce)
+{
+    ExpectedAnswersScriptServer server({internal_error, no_such_key});
+    const auto result = readThroughBuffer(server, {.read_retries = 1, .sdk_retries = 1, .missing_object_expected = true});
+    EXPECT_EQ(result.request_read, 1u);
+    EXPECT_EQ(result.buffer_read, 0u);
+    EXPECT_EQ(result.s3_error, 0u);
+    expectS3ErrorThrown(result, Aws::S3::S3Errors::NO_SUCH_KEY);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), (std::vector<std::string>{"GET", "GET"}));
+}
+
+TEST(S3ExpectedAnswers, ConditionalDeleteRetriedAfterAServerErrorCountsOnce)
+{
+    (void)getContext();
+    ExpectedAnswersScriptServer server({internal_error, no_such_key});
+    auto object_storage = makeExpectedAnswersObjectStorage(server, /*for_disk_s3=*/true, /*sdk_retries=*/1);
+
+    const auto before = snapshotS3ErrorCounters();
+    const auto result = object_storage->removeObjectIfTokenMatches(DB::StoredObject(key), "\"etag\"", DB::ObjectStorageControlRequest{});
+    const auto after = snapshotS3ErrorCounters();
+
+    EXPECT_EQ(result.outcome, DB::ConditionalRemoveOutcome::NotFound);
+    expectRequestErrorDeltas(before, after, /*for_disk_s3=*/true, /*read=*/0, /*write=*/1);
+    EXPECT_EQ(after.s3_error - before.s3_error, 0u);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), (std::vector<std::string>{"DELETE", "DELETE"}));
+}
+
+/// A declared `If-Match` write confirms a missing key only by a 404 named `NoSuchKey`.
+TEST(S3ExpectedAnswers, DeclaredIfMatchWriteAnsweredNoSuchBucketCounts)
+{
+    ExpectedAnswersScriptServer server({{404, no_such_bucket_body, {}}});
+    const auto result = writeThroughBuffer(
+        server, {.write_settings = writeSettings(Condition::IfMatch, /*failure_is_expected=*/true), .write_retries = 1});
+    EXPECT_EQ(result.request_write, 1u);
+    EXPECT_EQ(result.buffer_write, 1u);
+    EXPECT_EQ(result.s3_error, 1u);
+    expectS3ErrorThrown(result);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), single_put);
+}
+
+TEST(S3ExpectedAnswers, DeclaredIfMatchWriteAnsweredBodyless404Counts)
+{
+    ExpectedAnswersScriptServer server({bare_not_found});
+    const auto result = writeThroughBuffer(
+        server, {.write_settings = writeSettings(Condition::IfMatch, /*failure_is_expected=*/true), .write_retries = 1});
+    EXPECT_EQ(result.request_write, 1u);
+    EXPECT_EQ(result.buffer_write, 1u);
+    EXPECT_EQ(result.s3_error, 1u);
+    expectS3ErrorThrown(result);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), single_put);
+}
+
+TEST(S3ExpectedAnswers, ConditionalDeleteAnsweredBodyless404Counts)
+{
+    (void)getContext();
+    ExpectedAnswersScriptServer server({bare_not_found});
+    auto object_storage = makeExpectedAnswersObjectStorage(server, /*for_disk_s3=*/true);
+
+    const auto before = snapshotS3ErrorCounters();
+    std::optional<Aws::S3::S3Errors> thrown_type;
+    try
+    {
+        object_storage->removeObjectIfTokenMatches(DB::StoredObject(key), "\"etag\"", DB::ObjectStorageControlRequest{});
+    }
+    catch (const DB::S3Exception & e)
+    {
+        thrown_type = e.getS3ErrorCode();
+    }
+    const auto after = snapshotS3ErrorCounters();
+
+    ASSERT_TRUE(thrown_type.has_value()) << "the delete did not throw an S3Exception";
+    EXPECT_EQ(*thrown_type, Aws::S3::S3Errors::RESOURCE_NOT_FOUND);
+    expectRequestErrorDeltas(before, after, /*for_disk_s3=*/true, /*read=*/0, /*write=*/1);
+    EXPECT_EQ(after.s3_error - before.s3_error, 1u);
+    EXPECT_TRUE(server.scriptConsumedExactly());
+    EXPECT_EQ(server.methods(), std::vector<std::string>{"DELETE"});
 }
 
 namespace
