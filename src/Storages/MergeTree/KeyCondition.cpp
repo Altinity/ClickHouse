@@ -4,6 +4,7 @@
 #include <DataTypes/DataTypesNumber.h>
 #include <DataTypes/DataTypeLowCardinality.h>
 #include <DataTypes/DataTypeNullable.h>
+#include <DataTypes/DataTypeString.h>
 #include <DataTypes/DataTypeNothing.h>
 #include <DataTypes/FieldToDataType.h>
 #include <DataTypes/getLeastSupertype.h>
@@ -2083,6 +2084,122 @@ bool KeyCondition::extractAtomFromTree(const RPNBuilderTreeNode & node, const Bu
         auto func = node.toFunctionNode();
         size_t num_args = func.getArgumentsSize();
 
+<<<<<<< HEAD
+=======
+        /// For example, `ORDER BY flag` and `WHERE flag`, where this leaf is the bare column `flag`.
+        if (group.atoms.empty())
+            extractBareColumnAtoms(node, info, group);
+    }
+}
+
+void KeyCondition::extractAtomsFromFunction(const RPNBuilderTreeNode & node, const BuildInfo & info, AtomGroup & group)
+{
+    /** This function routes one predicate-leaf function to the matching extraction path. The supported
+      * functions are the comparisons (< > = != <= >=, the `like` family, `match`, `startsWith`), the IN
+      * family and `has`, the unary checks (`isNull`, `isNotNull`, `empty`, `notEmpty`), and
+      * `pointInPolygon`. For binary functions one argument must be a constant, and the other must reach
+      * key columns in one of the following ways.
+      *
+      * 1. The wrapping functions are in the predicate: the predicate expression is a key column wrapped
+      *    in a chain of possibly-monotonic functions. For example, if the table has `ORDER BY time`,
+      *    conditions like `toDate(time) = '2023-10-14'` or `toMonth(time) = 12` are analyzed. The
+      *    discovered chain (`toDate`, `toMonth`) is stored in the atom and is applied to the granule
+      *    key ranges at evaluation time.
+      *
+      * 2. The wrapping functions are in the table's key, the other way around: a key column is computed
+      *    from the predicate column. For example, if the table has `ORDER BY toDate(time)`, the
+      *    condition `time >= '2023-10-14 00:00:00'` is analyzed by applying `toDate` to the constant
+      *    once, here at build time, which produces the relaxed atom
+      *    `toDate(time) >= toDate('2023-10-14 00:00:00')`. Nothing is stored in the atom in this case
+      *    (see the candidate sources in `extractComparisonAtomsForKeyArgument`).
+      *
+      * 3. The predicate expression is an argument of a space-filling curve in the key. For example, if
+      *    the table has `ORDER BY mortonEncode(x, y)`, conditions like `x > c` and `y <= c` are
+      *    analyzed.
+      */
+    auto func = node.toFunctionNode();
+    const size_t num_args = func.getArgumentsSize();
+
+    const std::string func_name = func.getFunctionName();
+
+    const auto atom_it = atom_map.find(func_name);
+    if (atom_it == atom_map.end())
+        return;
+
+    /// Complement predicates cannot prune through relaxed transformations. They can still produce
+    /// relaxed deterministic atoms, which evaluation treats as unknown instead of using for pruning.
+    const bool allow_relaxed_pruning = !no_relaxed_atom_functions.contains(func_name);
+
+    /// This fills the function kind and the range/set of every prepared element in `group` via the
+    /// `atom_map` builder. The set, unary and polygon builders reached from here always succeed and
+    /// ignore the value argument; comparison atoms pass the real constant in
+    /// `extractBinaryComparisonAtoms` instead.
+    auto finalize_atoms = [&]
+    {
+        Field unused_value;
+        for (auto & element : group.atoms)
+        {
+            /// Constant-folded elements (e.g. `has([], x)` folds to ALWAYS_FALSE) are already complete;
+            /// the builder would overwrite their function kind.
+            if (element.function == RPNElement::ALWAYS_TRUE || element.function == RPNElement::ALWAYS_FALSE)
+                continue;
+
+            [[maybe_unused]] const bool built = atom_it->second(element, unused_value);
+            chassert(built);
+        }
+    };
+
+
+    /// Only one atom is ever created for `pointInPolygon`.
+    /// pointInPolygon((x, y), [(0, 0), (8, 4), (5, 8), (0, 2)])
+    if (func_name == "pointInPolygon")
+    {
+        extractPointInPolygonAtom(func, info, group);
+        finalize_atoms();
+        return;
+    }
+
+    /// IN / NOT IN
+    if (functionIsInOrGlobalInOperator(func_name))
+    {
+        prepareSetAtomsForIn(func, info, group, allow_relaxed_pruning);
+        finalize_atoms();
+        return;
+    }
+
+    /// has(const_array, key) / notHas(const_array, key)
+    if (func_name == "has" || func_name == "notHas")
+    {
+        prepareSetAtomsForHas(func, info, group, allow_relaxed_pruning);
+        finalize_atoms();
+        return;
+    }
+
+    /// `empty(s)` and `notEmpty(s)` of a string are the same as `s = ''` and `s != ''`
+    /// (`ConvertEmptyStringComparisonToFunctionPass` rewrites the latter to the former).
+    /// Analyze them as these comparisons, so that keys computed from the string, like `cityHash64(s)`, are used as well.
+    if (num_args == 1 && (func_name == "empty" || func_name == "notEmpty"))
+    {
+        const auto * arg_dag_node = func.getArgumentAt(0).getDAGNode();
+        if (arg_dag_node && isString(removeNullable(removeLowCardinality(arg_dag_node->result_type))))
+        {
+            const auto string_type = std::make_shared<DataTypeString>();
+            const ColumnWithTypeAndName empty_string{string_type->createColumnConst(1, Field(String())), string_type, {}};
+            extractComparisonAtomsForKeyArgument(
+                func.getArgumentAt(0),
+                info,
+                func_name == "empty" ? "equals" : "notEquals",
+                empty_string,
+                allow_relaxed_pruning,
+                group);
+            return;
+        }
+    }
+
+    /// Unary functions over a key expression, like isNull(key), empty(key), etc.
+    if (num_args == 1)
+    {
+>>>>>>> 58d8cc882f9 (Address review: analyze `empty` and `notEmpty` of a string as comparisons with an empty string in `KeyCondition`)
         /// Type of expression containing key column
         DataTypePtr key_expr_type;
 
@@ -2098,7 +2215,106 @@ bool KeyCondition::extractAtomFromTree(const RPNBuilderTreeNode & node, const Bu
         if (atom_map.find(func_name) == std::end(atom_map))
             return false;
 
+<<<<<<< HEAD
         auto analyze_point_in_polygon = [&, this]() -> bool
+=======
+        /// empty/notEmpty produce a meaningful range only for String key columns.
+        /// Usually, they are analyzed as the comparisons with an empty string above.
+        if ((func_name == "empty" || func_name == "notEmpty") && !isString(removeNullable(key_expr_type)))
+            return;
+
+        /// The `isNull`/`isNotNull` atoms ignore the monotonic-functions chain (nulls are kept), so
+        /// they are sound only for a bare key. A wrapped key (`isNull(ifNull(k, 0))`,
+        /// `isNull(toDateTime(date32_k))`, ...) would otherwise be analyzed like `isNull(k)` and
+        /// wrongly prune a granule the predicate does not cover; decline and fall back to a scan.
+        if ((func_name == "isNull" || func_name == "isNotNull") && !monotonicChainSupportsNullAtom(chain))
+            return;
+
+        RPNElement element;
+        element.key_columns.push_back(key_column_num);
+        element.monotonic_functions_chain = std::move(chain);
+        element.argument_num_of_space_filling_curve = argument_num_of_space_filling_curve;
+
+        group.atoms.emplace_back(std::move(element));
+        finalize_atoms();
+        return;
+    }
+    /// Binary comparisons of a key expression with a constant.
+    else if (num_args == 2)
+    {
+        extractBinaryComparisonAtoms(func, info, func_name, allow_relaxed_pruning, group);
+    }
+    /// `LIKE pattern ESCAPE 'c'` and `NOT LIKE pattern ESCAPE 'c'` arrive here as a
+    /// 3-argument function call `like(col, pattern, escape_char)`. Fold the escape
+    /// character into the pattern and dispatch through the ordinary 2-argument handler.
+    /// `ilike`/`notILike` are not in `atom_map` and were already rejected above.
+    else if (num_args == 3 && (func_name == "like" || func_name == "notLike"))
+    {
+        Field pattern_field;
+        DataTypePtr pattern_type;
+        Field escape_field;
+        DataTypePtr escape_type;
+        if (!func.getArgumentAt(1).tryGetConstant(pattern_field, pattern_type)
+            || !func.getArgumentAt(2).tryGetConstant(escape_field, escape_type)
+            || pattern_field.getType() != Field::Types::String
+            || escape_field.getType() != Field::Types::String)
+            return;
+
+        const String & escape_str = escape_field.safeGet<String>();
+        /// Mirror the execution-layer validation in `FunctionsStringSearch::executeImpl`
+        /// so a query with an invalid ESCAPE byte fails at planning time even if a
+        /// downstream optimization would otherwise drop the original predicate.
+        if (escape_str.size() != 1 || static_cast<unsigned char>(escape_str[0]) > 0x7F)
+            throw Exception(
+                ErrorCodes::BAD_ARGUMENTS,
+                "The ESCAPE argument of function {} must be a single ASCII character, got '{}'",
+                func_name, escape_str);
+
+        const ColumnWithTypeAndName rewritten_constant{
+            pattern_type->createColumnConst(
+                1, Field(likePatternWithCustomEscapeToLikePattern(pattern_field.safeGet<String>(), escape_str[0]))),
+            pattern_type,
+            {}};
+
+        extractBinaryComparisonAtoms(
+            func, info, func_name, allow_relaxed_pruning, group, &rewritten_constant);
+    }
+}
+
+void KeyCondition::extractPointInPolygonAtom(const RPNBuilderFunctionTreeNode & func, const BuildInfo & info, AtomGroup & group)
+{
+    /// pointInPolygon((x, y), [(0, 0), (8, 4), (5, 8), (0, 2)])
+    /// For polygons with holes, we will ignore the holes for the index analysis.
+    /// (The additional polygon arguments are ignored as well.)
+
+    const size_t num_args = func.getArgumentsSize();
+    if (num_args < 2)
+        return;
+
+    Field point_field;
+    DataTypePtr point_type;
+    if (func.getArgumentAt(0).tryGetConstant(point_field, point_type))
+        return;
+
+    Field polygon_field;
+    DataTypePtr polygon_type;
+    if (!func.getArgumentAt(1).tryGetConstant(polygon_field, polygon_type))
+        return;
+
+    RPNElement element;
+
+    /// Analyze the point argument. It is either a `tuple` function of two key columns,
+    /// as in pointInPolygon((x, y), ...), or a single key column of type `Point`
+    /// (or another Tuple of two numeric elements), as in pointInPolygon(coord, ...).
+
+    auto point_argument = func.getArgumentAt(0);
+    if (point_argument.isFunction()
+        && point_argument.toFunctionNode().getFunctionName() == "tuple"
+        && point_argument.toFunctionNode().getArgumentsSize() == 2)
+    {
+        auto first_argument = point_argument.toFunctionNode();
+        for (size_t i = 0; i < 2; ++i)
+>>>>>>> 58d8cc882f9 (Address review: analyze `empty` and `notEmpty` of a string as comparisons with an empty string in `KeyCondition`)
         {
             /// pointInPolygon((x, y), [(0, 0), (8, 4), (5, 8), (0, 2)])
             if (func.getArgumentAt(0).tryGetConstant(const_value, const_type))
