@@ -1,4 +1,5 @@
 #include <Interpreters/ContentAddressedLog.h>
+#include <Interpreters/CasSystemLogQueue.h>
 #include <Interpreters/ContentAddressedEnumDataType.h>
 #include <base/EnumReflection.h>
 #include <base/getFQDNOrHostName.h>
@@ -14,14 +15,6 @@
 #include <DataTypes/DataTypeString.h>
 #include <DataTypes/DataTypesNumber.h>
 #include <Common/DateLUTImpl.h>
-
-#include <cstddef>
-#include <new>
-
-namespace ProfileEvents
-{
-    extern const Event CASLogEarlyLimitReached;
-}
 
 namespace DB
 {
@@ -186,45 +179,40 @@ void ContentAddressedLogElement::appendToBlock(MutableColumns & columns) const
     columns[i++]->insert(blob_hashes);
 }
 
+namespace
+{
+
+CasSystemLogQueue<ContentAddressedLogElement> & logQueue()
+{
+    static CasSystemLogQueue<ContentAddressedLogElement> instance("cas_log");
+    return instance;
+}
+
+}
+
 ContentAddressedLog::ContentAddressedLog(ContextPtr context_, const SystemLogSettings & settings_)
-    : SystemLog<ContentAddressedLogElement>(context_, settings_, logQueue().queueForLog(settings_.queue_settings))
+    : SystemLog<ContentAddressedLogElement>(context_, settings_, getLogQueue(settings_.queue_settings))
 {
 }
 
-ContentAddressedLog::~ContentAddressedLog()
+std::shared_ptr<ContentAddressedLog::Queue> ContentAddressedLog::getLogQueue(const SystemLogQueueSettings & settings)
 {
-    if (logQueue().state() == CasSystemLogQueue<ContentAddressedLogElement>::State::Consuming)
-        logQueue().markClosed();
-    /// The flush thread can hold `prepare_mutex`; join it before that member is destroyed.
-    stopFlushThread();
+    return logQueue().getOrCreate(settings);
 }
 
-void ContentAddressedLog::startup()
+std::shared_ptr<ContentAddressedLog::Queue> ContentAddressedLog::tryGetLogQueue()
 {
-    SystemLog<ContentAddressedLogElement>::startup();
-    logQueue().markConsuming();
+    return logQueue().tryGet();
 }
 
-void ContentAddressedLog::shutdown()
+bool ContentAddressedLog::hasLogQueue() noexcept
 {
-    logQueue().markClosed();
-    SystemLog<ContentAddressedLogElement>::shutdown();
+    return logQueue().exists();
 }
 
-void ContentAddressedLog::prepareTable()
+void ContentAddressedLog::createLogQueueEarly(const Context & context_)
 {
-    std::lock_guard lock(prepare_mutex);
-    SystemLog<ContentAddressedLogElement>::prepareTable();
-}
-
-CasSystemLogQueue<ContentAddressedLogElement> & ContentAddressedLog::logQueue()
-{
-    /// Never destroyed: a pool thread can still deliver a row while statics are destroyed at exit.
-    alignas(CasSystemLogQueue<ContentAddressedLogElement>) static std::byte storage[sizeof(CasSystemLogQueue<ContentAddressedLogElement>)];
-    static auto * const instance = new (storage) CasSystemLogQueue<ContentAddressedLogElement>("cas_log", ProfileEvents::CASLogEarlyLimitReached);
-    /// A queue no log took must not outlive statics: its logger would keep the server log channel open forever.
-    static const CasSystemLogQueue<ContentAddressedLogElement>::ReleaseAtExit release_at_exit(*instance);
-    return *instance;
+    logQueue().createEarly(context_);
 }
 
 }
