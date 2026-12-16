@@ -483,7 +483,7 @@ What the rebuild does:
 - It counts a table at the end of its chain instead, and moves its position there, in these cases:
   - `gc/state` is absent, does not decode, or names no fold seal yet;
   - the last regular round held the table;
-  - the records after the table's position cannot be read;
+  - a record after the table's position does not decode, or the records after it do not lead to the end the replay found;
   - the manifest of a part removed after that position does not decode, or is absent and the part was committed, so
     the next round could not release the part. A missing manifest of an unfinished part that never landed is skipped,
     as a regular round skips it.
@@ -491,6 +491,9 @@ What the rebuild does:
   Each case logs a WARNING ``CAS GC rebuild: namespace '<ns>' is rebuilt at the end of its ref chain``, with the
   reason at its end. In the first two cases it is logged only for a table that the fold seal names and that has
   records after the seal's position.
+- A failed store read does not move a table to the end of its chain: the rebuild fails with the store's error, and the
+  operator runs the command again. The same holds for a record, manifest or fold seal in a newer format, until the
+  server is upgraded.
 - It reads the manifest of every committed part at the end of the chain, also one added after the table's position.
   A missing one refuses the rebuild; see the errors below.
 - It counts a reference for every committed and unfinished part it counts, from the manifests they name.
@@ -521,7 +524,7 @@ What it does not do:
   blobs of that part are still reclaimed by later rounds.
 - It does not free the body of a `blobs_with_stale_references` blob. It drops the stale edge from the accounting; the bytes stay.
 
-While `gc/state` does not decode, every regular round fails with `CORRUPTED_DATA`. A `DROP TABLE` that moves a table from `Live` to `Removing` fails too, but one that resumes a `Removing` table reads no `gc/state`, and an `Atomic` database can drop the table name and queue the cleanup anyway. Do not use `DROP TABLE` to test for corruption.
+While `gc/state` does not parse, every regular round fails with `CORRUPTED_DATA`, `CANNOT_PARSE_ESCAPE_SEQUENCE` or `TOO_DEEP_RECURSION`. The rebuild treats all three as damaged state and replaces it; a `gc/state` of a newer format is refused (`UNKNOWN_FORMAT_VERSION`). A `DROP TABLE` that moves a table from `Live` to `Removing` fails too, but one that resumes a `Removing` table reads no `gc/state`, and an `Atomic` database can drop the table name and queue the cleanup anyway. Do not use `DROP TABLE` to test for corruption.
 Rounds work again once the rebuild commits. A rebuild that stops before its commit leaves the adopted baseline as it was.
 
 The command refuses with an exception and returns no row:
@@ -541,8 +544,8 @@ The round fails, and its `RoundFinish` row carries the error:
 |---|---|---|
 | `committed ref '<ns>/<ref>' names a missing or invalid part manifest` | A committed part has no readable manifest: data loss. This includes a part committed after the table's last regular round | Run `SYSTEM CAS FSCK` and collect what [filing a bug](#filing-a-bug) lists |
 | `live precommit '<ns>/<ref>' names part manifest <key>, which cannot be read` | A writer is still uploading the manifest, or stopped before it did | Run the command again after the writer finishes, or after its server mounts the table again |
-| `CAS GC rebuild: the prior fold seal` ... `this pool must be recreated` | The fold seal that `gc/state` adopts is missing or does not decode | Read the error: `MISSING` means the object is absent; `UNDECODABLE (<error>)` means reading or decoding it failed. When `<error>` is a store error (access denied, timeout, `SlowDown`), fix store access and run the command again. Otherwise keep GC stopped, change nothing on the pool and [file a bug](#filing-a-bug). `FORCE` does not help |
-| `CAS GC rebuild: gc/state names no adopted baseline and the newest fold seal` ... `this pool must be recreated` | The newest fold seal does not decode or vanished | Read the error: `MISSING` means the object is absent; `UNDECODABLE (<error>)` means reading or decoding it failed. When `<error>` is a store error (access denied, timeout, `SlowDown`), fix store access and run the command again. Otherwise keep GC stopped, change nothing on the pool and [file a bug](#filing-a-bug). `FORCE` does not help |
+| `CAS GC rebuild: the prior fold seal` ... `this pool must be recreated` | The fold seal that `gc/state` adopts is missing or its bytes do not decode | Read the error: `MISSING` means the object is absent; `UNDECODABLE (<error>)` means the bytes were read and do not decode. Keep GC stopped, change nothing on the pool and [file a bug](#filing-a-bug). `FORCE` does not help. A failed read of the seal (access denied, timeout, `SlowDown`) or a seal in a newer format does not give this error: the rebuild fails with the store's error or `UNKNOWN_FORMAT_VERSION`; fix store access or upgrade the server and run the command again |
+| `CAS GC rebuild: gc/state names no adopted baseline and the newest fold seal` ... `this pool must be recreated` | The bytes of the newest fold seal do not decode, or it vanished | Read the error: `MISSING` means the object is absent; `UNDECODABLE (<error>)` means the bytes were read and do not decode. Keep GC stopped, change nothing on the pool and [file a bug](#filing-a-bug). `FORCE` does not help. A failed read of the seal (access denied, timeout, `SlowDown`) or a seal in a newer format does not give this error: the rebuild fails with the store's error or `UNKNOWN_FORMAT_VERSION`; fix store access or upgrade the server and run the command again |
 | `gc/state changed under the rebuild (a competing writer) — re-run` | Another writer replaced `gc/state` before the commit | Run the command again |
 | `CAS request did not complete (CAS GC rebuild: a GC round committed after the rebuild read the adopted fold seal` | A regular round committed between the rebuild's read of the fold seal and its lease | Run the command again |
 
