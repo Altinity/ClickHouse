@@ -2518,8 +2518,15 @@ std::optional<ManifestFigures> Gc::foldManifestEdges(GcReadAhead & reads, const 
     const auto got = reads.takeRead(key, ReadFamily::Manifest);
     if (!got)
         return std::nullopt;   /// absent body: caller decides (missing-body precommit OK; committed => fail closed)
+    return foldManifestBody(id, *got, sign, deltas, mf_cleanup, txn_ordinal, staged_events);
+}
 
-    const PartManifest body = decodePartManifest(openObject(FormatId::PartManifest, got->bytes));
+ManifestFigures Gc::foldManifestBody(const ManifestId & id, const Object & got, int sign, std::vector<BlobDelta> & deltas,
+                                     std::map<ManifestId, Etag> & mf_cleanup, uint32_t txn_ordinal,
+                                     std::vector<CasEvent> * staged_events)
+{
+    const String key = store->layout().manifestKey(id);
+    const PartManifest body = decodePartManifest(openObject(FormatId::PartManifest, got.bytes));
     if (!refMatchesBody(id.ref, body))
         throw Exception(ErrorCodes::CORRUPTED_DATA,
             "CAS gc fold: manifest body ref mismatch at {} (refMatchesBody fail-closed)", key);
@@ -2574,8 +2581,8 @@ std::optional<ManifestFigures> Gc::foldManifestEdges(GcReadAhead & reads, const 
             classifyEvent(ev, sign > 0 ? CasLogEventType::ManifestActivate : CasLogEventType::ManifestRelease, CasEventStatus::Ok);
             ev.namespace_ = id.root_namespace.string();
             ev.manifest_id = manifestRefDebugString(id.ref);
-            ev.object_version = got->etag.render();
-            ev.stored_bytes = got->bytes.size();
+            ev.object_version = got.etag.render();
+            ev.stored_bytes = got.bytes.size();
             fillManifestContents(ev, body.entries, store->maxEventFileListEntries());
         }
         catch (...)
@@ -2587,8 +2594,8 @@ std::optional<ManifestFigures> Gc::foldManifestEdges(GcReadAhead & reads, const 
     }
 
     if (sign < 0)
-        mf_cleanup.emplace(id, got->etag);   /// owner removed: defer the exact body delete to recheck
-    return manifestFiguresOf(body, got->bytes.size());
+        mf_cleanup.emplace(id, got.etag);   /// owner removed: defer the exact body delete to recheck
+    return manifestFiguresOf(body, got.bytes.size());
 }
 
 Gc::CheckpointWitnesses Gc::readCheckpointWitnesses(GcReadAhead & reads,
@@ -6841,11 +6848,8 @@ std::vector<OwnerRead> planOwnerReads(const RefTableState & st, const RootNamesp
     {
         if (!change.removed || planned.contains(id))
             continue;
-        const int64_t at_cursor = owners_at_cursor.at(id);
-        const OwnerRead removed{.id = id, .ref_name = {}, .role = OwnerRead::Role::RemovedAfterCursor, .counted = at_cursor > 0,
-                                .kind_at_cut = kind_at_cut(id, RefOwnerKind::Committed)};
-        for (int64_t i = 0; i < std::max<int64_t>(at_cursor, 1); ++i)
-            plan.push_back(removed);
+        plan.push_back(OwnerRead{.id = id, .ref_name = {}, .role = OwnerRead::Role::RemovedAfterCursor,
+                                 .counted = owners_at_cursor.at(id) > 0, .kind_at_cut = kind_at_cut(id, RefOwnerKind::Committed)});
     }
     return plan;
 }
@@ -7385,7 +7389,9 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
                 {
                     int64_t & count = owners_at_cursor[id];
                     count -= owner.change;
-                    if (count < 0 && why.empty())
+                    /// The ref table admits one owner per manifest, so this is defensive: a removed manifest is read once,
+                    /// and a second owner at the cursor would go uncounted.
+                    if ((count < 0 || count > 1) && why.empty())
                         why = fmt::format("manifest {} has {} owners at the cursor", layout.manifestKey(id), count);
                 }
             }
@@ -7421,19 +7427,26 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
                 hint_owned();
                 std::vector<BlobDelta> checked_only;
                 std::optional<ManifestFigures> figures;
-                try
+                /// Read outside the `try`: an error of the read says nothing about the bytes.
+                const auto got = reads.takeRead(layout.manifestKey(owner.id), ReadFamily::Manifest);
+                if (got)
                 {
-                    figures = foldManifestEdges(reads, owner.id, +1, owner.counted ? deltas : checked_only, mf_cleanup_unused,
-                                                /*txn_ordinal=*/0);
-                }
-                catch (const Exception & e)
-                {
-                    /// The rebuild is the recovery command: a body that can never decode must not make it fail forever.
-                    if (owner.role != OwnerRead::Role::RemovedAfterCursor || !isMalformedStoredRecordError(e))
-                        throw;
-                    unusable = fmt::format("the manifest {} of a part removed after the cursor does not decode: {}",
-                                           layout.manifestKey(owner.id), e.message());
-                    break;
+                    try
+                    {
+                        figures = foldManifestBody(owner.id, *got, +1, owner.counted ? deltas : checked_only, mf_cleanup_unused,
+                                                   /*txn_ordinal=*/0);
+                    }
+                    catch (const Exception & e)
+                    {
+                        /// The rebuild is the recovery command: a body that can never decode must not make it fail forever.
+                        /// A body in a newer format decodes after this server's upgrade, so it fails the rebuild instead.
+                        if (owner.role != OwnerRead::Role::RemovedAfterCursor || !isMalformedStoredRecordError(e)
+                            || e.code() == ErrorCodes::UNKNOWN_FORMAT_VERSION)
+                            throw;
+                        unusable = fmt::format("the manifest {} of a part removed after the cursor does not decode: {}",
+                                               layout.manifestKey(owner.id), e.message());
+                        break;
+                    }
                 }
                 if (!figures)
                 {

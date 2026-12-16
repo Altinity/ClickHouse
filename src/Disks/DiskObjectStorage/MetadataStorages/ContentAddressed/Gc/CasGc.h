@@ -1472,6 +1472,10 @@ private:
     std::optional<ManifestFigures> foldManifestEdges(GcReadAhead & reads, const ManifestId & id, int sign, std::vector<BlobDelta> & deltas,
                            std::map<ManifestId, Etag> & mf_cleanup, uint32_t txn_ordinal,
                            std::vector<CasEvent> * staged_events = nullptr);
+    /// `foldManifestEdges` over a body already read.
+    ManifestFigures foldManifestBody(const ManifestId & id, const Object & got, int sign, std::vector<BlobDelta> & deltas,
+                                     std::map<ManifestId, Etag> & mf_cleanup, uint32_t txn_ordinal,
+                                     std::vector<CasEvent> * staged_events = nullptr);
 
 
 

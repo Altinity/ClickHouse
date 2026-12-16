@@ -6,6 +6,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequestMetrics.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/CasDiskMetrics.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFoldStatsFormat.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasRecordStreamFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasTextFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
@@ -14,6 +15,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcShardPlan.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcStatistics.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
+#include "cas_sweep_test_support.h"
 #include "cas_test_helpers.h"
 #include "cas_time_taking_backend.h"
 
@@ -56,7 +58,9 @@ static void PrintTo(const PoolPayloadSums & sums, std::ostream * out)
 namespace DB::ErrorCodes
 {
 extern const int ABORTED;
+extern const int CORRUPTED_DATA;
 extern const int MEMORY_LIMIT_EXCEEDED;
+extern const int UNKNOWN_FORMAT_VERSION;
 }
 
 namespace
@@ -3983,6 +3987,9 @@ TEST(CASGCRebuild, RemovedPartWithAnUnusableManifestRebuildsItsTableAtTheChainEn
             ASSERT_TRUE(rep->performed) << rep->refusal;
             EXPECT_EQ(capture.count("namespace '00/aa@cas@' is rebuilt at the end of its ref chain"), 1u) << capture.captured();
             EXPECT_EQ(capture.count("is rebuilt at the end of its ref chain"), 1u) << capture.captured();
+            /// `kept` and `added` at the chain end of the first table, `b_kept` and `b_removed` at the cursor of the other.
+            EXPECT_EQ(rep->committed_refs, 4u);
+            EXPECT_EQ(rep->live_precommits, 0u);
             EXPECT_LT(a_cursor, adoptedCursorOf(s, kNsA)) << "the table with the unusable manifest kept its cursor";
             EXPECT_EQ(adoptedCursorOf(s, kNsB), b_cursor) << "the other table left its cursor";
 
@@ -4004,6 +4011,67 @@ TEST(CASGCRebuild, RemovedPartWithAnUnusableManifestRebuildsItsTableAtTheChainEn
                 EXPECT_EQ(adoptedSums(s), s.modelOracle());
             }
         }
+}
+
+namespace
+{
+
+/// `text`, a decoded object, with the compatibility version of its header line set to `version`.
+String withHeaderVersion(String text, uint32_t version)
+{
+    const size_t line_end = text.find('\n');
+    const size_t at = text.rfind("\"v\":", line_end);
+    if (line_end == String::npos || at == String::npos)
+        throw std::runtime_error("the object has no header version");
+    const size_t digits = at + 4;
+    text.replace(digits, text.find('}', digits) - digits, std::to_string(version));
+    return text;
+}
+
+}
+
+/// A part removed after the last fold whose manifest is not damaged but cannot be read now: a body in a newer format,
+/// which this server reads after its upgrade, or a store answer the request layer rejects. The rebuild throws and adopts
+/// nothing, so a rerun can succeed, instead of rebuilding the table at the end of its chain.
+TEST(CASGCRebuild, RemovedPartWhoseManifestCannotBeReadNowFailsTheRebuild)
+{
+    for (const bool newer_format : {true, false})
+    {
+        SCOPED_TRACE(newer_format ? "manifest in a newer format" : "store error on the manifest read");
+        const auto backend = std::make_shared<SweepReadHookBackend>();
+        Scenario s(/*max_defer_rounds*/ 0, /*intent_create_budget*/ 0, backend);
+        Gc gc(s.store, kGc);
+        s.publishSized(kNsA, "kept", {1, 2}, {"k"});
+        s.publishSized(kNsA, "spoiled", {2, 4}, {"s"});
+        foldRound(gc);
+        s.store->renewWatermarkOnce();
+        const String key = s.layout().manifestKey(ManifestId{kNsA, s.live.at("spoiled").manifest_ref});
+        s.drop("spoiled");
+        if (newer_format)
+            putRaw(*s.backend, key, withHeaderVersion(openObject(FormatId::PartManifest, *bytesAt(*s.backend, key)), G_BUILD + 1));
+        else
+            backend->arm(key, 1, []
+            {
+                throw DB::Exception(DB::ErrorCodes::CORRUPTED_DATA, "injected invalid answer to the manifest read");
+            });
+        const AdoptedFold before = adoptedOf(*s.backend, s.layout());
+
+        ScopedLogCapture capture("CasGc", "information");
+        try
+        {
+            gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
+            ADD_FAILURE() << "the rebuild did not throw";
+        }
+        catch (const DB::Exception & e)
+        {
+            EXPECT_EQ(e.code(), newer_format ? DB::ErrorCodes::UNKNOWN_FORMAT_VERSION : DB::ErrorCodes::CORRUPTED_DATA)
+                << e.message();
+        }
+        if (!newer_format)
+            EXPECT_TRUE(backend->didFire());
+        EXPECT_EQ(capture.count("is rebuilt at the end of its ref chain"), 0u) << capture.captured();
+        EXPECT_EQ(adoptedOf(*s.backend, s.layout()), before) << "a failed rebuild adopted a baseline";
+    }
 }
 
 /// A precommit whose build died before it wrote its manifest, removed after the last fold: the fold skipped the
