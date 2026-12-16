@@ -26,10 +26,11 @@ Content-addressed (`CAS`) storage exposes three system tables and a family of `C
 so a transient backend error on one disk is skipped rather than blinding the whole query. The other
 two are ordinary `system.*_log` tables and follow the usual flush/retention settings.
 
-Both log tables keep the rows emitted before the logs exist, and write them once the log starts. At most 256 rows
-are kept per log, for all disks together. If a log never starts, its kept rows are never written. After a restart,
-check the events `CASLogEarlyLimitReached` and `CASGCLogEarlyLimitReached`. For `CASLogEarlyLimitReached`, the value 1 means the limit refused a producer's check or a row, so rows are probably missing. For `CASGCLogEarlyLimitReached`, the value 1 means the limit refused a row, so at least one row is missing. The value 0 is not a delivery guarantee: rows kept by a log that never starts, and rows lost to a
-full queue or a failed flush, are not counted.
+Rows emitted before a log starts wait in the log's queue and are written when the log starts.
+The queue takes its settings from the log's config section when a CAS disk first creates it, and keeps them
+until restart. The queue holds at most `max_size_rows` rows. Rows above that are dropped and their number is
+written to the server log, as for every system log. A process that never starts the logs, such as
+`clickhouse-disks`, keeps nothing.
 
 ## Key metrics {#key-metrics}
 

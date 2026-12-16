@@ -19,10 +19,11 @@ which only records one `Start`/`Finish` row per GC round.
 The table is created only if the `cas_log` server setting is
 specified (it is enabled by default in the shipped `config.xml`).
 
-A disk mounts before the server creates its system logs. The rows emitted before that, such as `mount_claim`,
-are kept and written once the log starts. At most 256 such rows are kept, for all disks together; later rows are
-not kept. If the log never starts, the kept rows are never written. The queue that holds these rows takes its settings from the `cas_log` section as read at the first CAS disk mount, and keeps them until restart. The event `CASLogEarlyLimitReached` becomes 1 the first time the limit refuses a producer's check or a row. A refused check normally precedes a row that is then not emitted, so the value 1 means rows are probably missing. The value 0 is not a delivery
-guarantee: rows kept by a log that never starts, and rows lost to a full queue or a failed flush, are not counted.
+A disk mounts before the server creates its system logs. Rows emitted before the log starts, such as
+`mount_claim`, wait in the log's queue and are written when the log starts. The queue takes its settings from
+the `cas_log` section as read at the first CAS disk mount, and keeps them until restart. It holds at most
+`max_size_rows` rows. Rows above that are dropped and their number is written to the server log, as for every
+system log. A process that never starts the log, such as `clickhouse-disks`, keeps nothing.
 
 ## Columns {#columns}
 
