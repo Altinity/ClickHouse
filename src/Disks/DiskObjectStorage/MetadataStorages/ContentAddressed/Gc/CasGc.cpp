@@ -7309,7 +7309,7 @@ ReportCell roundGauge(const RoundReport & report)
 
 ReportCell roundStatus(const RoundReport & report)
 {
-    return reportEnumCell(roundVerdict(report));
+    return reportLabelCell(roundVerdict(report));
 }
 
 /// The round this attempt tried; a round that did not take the lease established none.
@@ -7334,7 +7334,7 @@ std::span<const ReportField<RoundReport>> roundReportFields()
     static const std::vector<ReportField<R>> fields{
         {"gc_round_attempt_id", ReportKind::Text, reportText<R, &R::round_attempt_id>},
         {"gc_round_number", ReportKind::NullableCount, roundNumber},
-        {"status", ReportKind::Enum, roundStatus, reportEnumLabels<GcRoundLogRecord::Status>()},
+        {"status", ReportKind::Label, roundStatus},
         {"duration_microseconds", ReportKind::Count, reportCount<R, &R::duration_microseconds>},
         {"blobs_newly_condemned", ReportKind::Count, reportCount<R, &R::condemned>},
         {"blobs_scheduled_for_deletion", ReportKind::Count, reportCount<R, &R::intent_confirmed>},

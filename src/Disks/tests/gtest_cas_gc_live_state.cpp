@@ -338,7 +338,7 @@ TEST(CASGCLiveState, ThrowingRoundLeavesNoRunningRow)
     EXPECT_TRUE(failed.gc_round_attempt_id.empty());
     EXPECT_EQ(failed.last_round_status, Rec::Status::Failed);
     const auto failed_row = tableRow("ca", failed);
-    EXPECT_EQ(failed_row.at("last_round_status"), DB::Field(static_cast<Int8>(Rec::Status::Failed)));
+    EXPECT_EQ(failed_row.at("last_round_status"), DB::Field("Failed"));
     EXPECT_EQ(failed.last_error_code, DB::ErrorCodes::BAD_ARGUMENTS);
     EXPECT_NE(failed.last_error.find("injected list failure"), String::npos) << failed.last_error;
     EXPECT_TRUE(failed.last_round_end_time.has_value());
@@ -1689,8 +1689,7 @@ TEST(CASGCLiveState, ColumnOrderAndTypes)
     EXPECT_EQ(description.get("server_root_id").type->getName(), "LowCardinality(String)");
     EXPECT_EQ(description.get("phase_number").type->getName(), "UInt8");
     EXPECT_EQ(description.get("phases_in_round").type->getName(), "UInt8");
-    EXPECT_EQ(description.get("last_round_status").type->getName(),
-        "Nullable(Enum8('Ok' = 0, 'NotLeader' = 1, 'TooFewChanges' = 2, 'Failed' = 3, 'Cancelled' = 4))");
+    EXPECT_EQ(description.get("last_round_status").type->getName(), "LowCardinality(Nullable(String))");
     EXPECT_EQ(description.get("trigger").type->getName(), "LowCardinality(Nullable(String))");
     EXPECT_EQ(description.get("state").type->getName(),
         "Enum8('Running' = 1, 'Idle' = 2, 'Follower' = 3, 'Stopped' = 4, 'Disabled' = 5)");

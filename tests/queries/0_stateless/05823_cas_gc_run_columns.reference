@@ -20,7 +20,7 @@ name 18 blobs_in_pipeline
 type 1 String
 type 2 String
 type 3 Nullable(UInt64)
-type 4 Enum8(\'Ok\' = 0, \'NotLeader\' = 1, \'TooFewChanges\' = 2, \'Failed\' = 3, \'Cancelled\' = 4)
+type 4 LowCardinality(String)
 type 5 UInt64
 type 6 UInt64
 type 7 UInt64

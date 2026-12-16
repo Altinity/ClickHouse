@@ -1,12 +1,10 @@
 #include <Interpreters/ContentAddressedGarbageCollectionLog.h>
 #include <Interpreters/CasSystemLogQueue.h>
-#include <Interpreters/ContentAddressedEnumDataType.h>
 #include <base/EnumReflection.h>
 #include <base/getFQDNOrHostName.h>
 #include <DataTypes/DataTypeDate.h>
 #include <DataTypes/DataTypeDateTime.h>
 #include <DataTypes/DataTypeDateTime64.h>
-#include <DataTypes/DataTypeEnum.h>
 #include <DataTypes/DataTypeLowCardinality.h>
 #include <DataTypes/DataTypeMap.h>
 #include <DataTypes/DataTypeNullable.h>
@@ -35,12 +33,17 @@ Map mapOf(const std::map<String, UInt64> & entries)
 
 DataTypePtr ContentAddressedGarbageCollectionLogElement::statusDataType()
 {
-    return enumDataType<Rec::Status>();
+    return std::make_shared<DataTypeLowCardinality>(std::make_shared<DataTypeString>());
 }
 
 DataTypePtr ContentAddressedGarbageCollectionLogElement::triggerDataType()
 {
     return std::make_shared<DataTypeLowCardinality>(std::make_shared<DataTypeString>());
+}
+
+String ContentAddressedGarbageCollectionLogElement::statusName(Cas::GcRoundLogRecord::Status status)
+{
+    return String(magic_enum::enum_name(status));
 }
 
 String ContentAddressedGarbageCollectionLogElement::triggerName(Cas::GcRoundLogRecord::Trigger trigger)
@@ -127,7 +130,7 @@ void ContentAddressedGarbageCollectionLogElement::appendToBlock(MutableColumns &
     columns[i++]->insert(String(magic_enum::enum_name(r.event_type)));
     columns[i++]->insert(r.phase_number);
     columns[i++]->insert(r.phase);
-    columns[i++]->insert(static_cast<Int8>(r.status));
+    columns[i++]->insert(statusName(r.status));
     columns[i++]->insert(r.error_code);
     columns[i++]->insert(r.error);
     columns[i++]->insert(r.duration_microseconds);

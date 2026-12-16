@@ -42,7 +42,7 @@ them. `clickhouse-disks` and `clickhouse-local` keep no rows emitted before thei
 - `event_type` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — `RoundStart`, `PhaseFinish` (one per phase the attempt reached) or `RoundFinish`.
 - `phase_number` ([UInt8](/sql-reference/data-types/int-uint)) — Position of the phase in the phase list of a round, from `1`; see [Phases](#phases). `0` on round rows. Phases the round did not run have no row, so numbers can skip.
 - `phase` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — The phase a `PhaseFinish` row describes; empty on round rows. See [Phases](#phases).
-- `status` ([Enum8](/sql-reference/data-types/enum)) — How the round or phase ended: `Ok`, `NotLeader`, `TooFewChanges`, `Failed` or `Cancelled`. See [Statuses](#statuses).
+- `status` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — How the round or phase ended: `Ok`, `NotLeader`, `TooFewChanges`, `Failed` or `Cancelled`. See [Statuses](#statuses).
 - `error_code` ([Int32](/sql-reference/data-types/int-uint)) — Exception code of a `Failed` or `Cancelled` round; `0` on other rows and on phase rows. Monitor this column rather than `error`.
 - `error` ([String](/sql-reference/data-types/string)) — Why the round failed: the exception message. Empty on phase rows.
 - `duration_microseconds` ([UInt64](/sql-reference/data-types/int-uint)) — Duration of the phase or of the round. Phase durations do not sum to the round: the round also does untimed work between phases.

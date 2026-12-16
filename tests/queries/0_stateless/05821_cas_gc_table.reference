@@ -27,7 +27,7 @@ phase_work_done	Nullable(UInt64)
 phase_work_total	Nullable(UInt64)
 phase_metrics	Map(LowCardinality(String), UInt64)
 ProfileEvents	Map(LowCardinality(String), UInt64)
-last_round_status	Nullable(Enum8(\'Ok\' = 0, \'NotLeader\' = 1, \'TooFewChanges\' = 2, \'Failed\' = 3, \'Cancelled\' = 4))
+last_round_status	LowCardinality(Nullable(String))
 last_round_end_time	Nullable(DateTime)
 last_round_duration_microseconds	Nullable(UInt64)
 last_error_code	Int32

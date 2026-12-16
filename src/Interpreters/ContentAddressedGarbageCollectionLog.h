@@ -20,10 +20,11 @@ struct ContentAddressedGarbageCollectionLogElement
     String thread_name;
     Cas::GcRoundLogRecord record;
 
-    /// The types of `status` (`Enum8`) and `trigger` (`LowCardinality(String)`), shared with `system.cas_gc`.
+    /// The types of `status` and `trigger`, both `LowCardinality(String)`, shared with `system.cas_gc`.
     static DataTypePtr statusDataType();
     static DataTypePtr triggerDataType();
-    /// The stored value of `trigger`.
+    /// The stored values of `status` and `trigger`.
+    static String statusName(Cas::GcRoundLogRecord::Status status);
     static String triggerName(Cas::GcRoundLogRecord::Trigger trigger);
 
     static std::string name() { return "ContentAddressedGarbageCollectionLog"; }
