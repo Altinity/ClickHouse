@@ -939,6 +939,11 @@ TEST(CASGCPoolStatistics, SuppressedRoundCountsAndDeferredRoundWritesNothing)
     expectReferencedAsCounted(adoptedStats(*s.backend, s.layout()), s);
 }
 
+namespace
+{
+PoolPayloadSums adoptedSums(Scenario & s);
+}
+
 /// Spec test 15: a lost commit never publishes its candidate, and the next fold continues from the adopted snapshot; a
 /// commit whose answer was lost after it landed publishes.
 TEST(CASGCPoolStatistics, LostCommitDropsTheCandidateAndALandedCommitPublishes)
@@ -960,7 +965,7 @@ TEST(CASGCPoolStatistics, LostCommitDropsTheCandidateAndALandedCommitPublishes)
             s.backend->refuseNextWrite(state_key);
     });
     s.publish(kNsA, "t2", {zero[1]});
-    EXPECT_ANY_THROW(runRegularRoundReclaiming(gc));
+    expectThrowsCode(DB::ErrorCodes::ABORTED, [&] { (void)runRegularRoundReclaiming(gc); });
     refuse = false;
     EXPECT_EQ(adoptedOf(*s.backend, s.layout()), adopted);
     EXPECT_EQ(gc.poolStatistics().head(), shown) << "the candidate of a lost commit is not shown";
@@ -970,6 +975,7 @@ TEST(CASGCPoolStatistics, LostCommitDropsTheCandidateAndALandedCommitPublishes)
     EXPECT_EQ(s.backend->getCount(statsKeyOf(s.layout(), adopted)), reads_before)
         << "the held snapshot still describes the adopted seal";
     expectReferencedAsCounted(adoptedStats(*s.backend, s.layout()), s);
+    EXPECT_EQ(adoptedSums(s), s.oracle()) << "the round after the lost commit continues from the adopted sums";
 
     bool lose_answer = true;
     gc.setRoundPointHookForTest([&](const Gc::RoundPointSiteForTest & site)
@@ -1009,7 +1015,7 @@ TEST(CASGCPoolStatistics, StopAfterTheSealOrBeforeTheCommit)
                 throw DB::Exception(DB::ErrorCodes::ABORTED, "stopped by the test");
         });
         s.publish(kNsA, "t2", {zero[1]});
-        EXPECT_ANY_THROW(runRegularRoundReclaiming(gc));
+        expectThrowsCodeWithMessage(DB::ErrorCodes::ABORTED, "stopped by the test", [&] { (void)runRegularRoundReclaiming(gc); });
         stop = false;
         EXPECT_EQ(adoptedOf(*s.backend, s.layout()), adopted);
         EXPECT_EQ(bytesAt(*s.backend, statsKeyOf(s.layout(), stopped)).has_value(),
@@ -1018,6 +1024,7 @@ TEST(CASGCPoolStatistics, StopAfterTheSealOrBeforeTheCommit)
         s.publish(kNsB, "t3", {zero[2]});
         foldRound(gc);
         expectReferencedAsCounted(adoptedStats(*s.backend, s.layout()), s);
+        EXPECT_EQ(adoptedSums(s), s.oracle()) << "the next fold continues from the adopted sums, not the stopped attempt's";
     }
 }
 
@@ -3371,5 +3378,65 @@ TEST(CASGCPoolStatistics, RebuildLeavesNoPrunedPastGenerationBehind)
         }
         EXPECT_EQ(prunableGenerationKeys(s), std::vector<String>{});
         expectReferencedAsCounted(adoptedStats(*s.backend, s.layout()), s);
+    }
+}
+
+/// A round that fails after its seal, its statistics object and its deletes, then a rebuild: the rebuilt sums equal the
+/// oracle, and no drift is logged against the attempt nobody adopted.
+TEST(CASGCRebuild, RebuildAfterAFailedRoundWithPartialOutputEqualsTheOracle)
+{
+    Scenario s;
+    Gc gc(s.store, kGc);
+    churnOwners(s);
+    foldRound(gc);
+    bool stop = true;
+    gc.setRoundPointHookForTest([&](const Gc::RoundPointSiteForTest & site)
+    {
+        if (site.point == Gc::RoundPointForTest::AfterRequestsBeforeCommit && stop)
+            throw DB::Exception(DB::ErrorCodes::ABORTED, "stopped by the test");
+    });
+    s.drop("t2");
+    s.publishSized(kNsB, "t9", {10, 11}, {"zz"});
+    expectThrowsCodeWithMessage(DB::ErrorCodes::ABORTED, "stopped by the test", [&] { (void)runRegularRoundReclaiming(gc); });
+    stop = false;
+
+    ScopedLogCapture capture("CasGc", "warning");
+    rebuildRound(gc);
+    EXPECT_EQ(adoptedSums(s), s.oracle());
+    EXPECT_EQ(adoptedSums(s), s.modelOracle());
+    EXPECT_EQ(capture.count("CAS GC rebuild: `"), 0u) << capture.captured();
+}
+
+/// A round cut before any output, after its seal, or after its statistics object and deletes, before its `gc/state`
+/// write; then a restart or a takeover, and the next fold. Every figure equals both independent counts.
+TEST(CASGCRebuild, RestartOrTakeoverAfterEachOutputKeepsTheSumsExact)
+{
+    for (const auto point : {Gc::RoundPointForTest::AfterIntake, Gc::RoundPointForTest::AfterFoldSeal,
+                             Gc::RoundPointForTest::AfterRequestsBeforeCommit})
+    {
+        for (const bool takeover : {false, true})
+        {
+            SCOPED_TRACE(fmt::format("point {}, {}", static_cast<int>(point), takeover ? "takeover" : "restart"));
+            Churn h(4, 5);
+            const String t1 = h.add(churnNamespace(0), {1, 2, 4}, {"a"});
+            h.add(churnNamespace(1), {2, 3}, {"bc", ""});
+            h.fold();
+            h.drop(t1);
+            h.add(churnNamespace(1), {4, 10, 11}, {"zz"});
+            h.gc->setRoundPointHookForTest([point](const Gc::RoundPointSiteForTest & site)
+            {
+                if (site.point == point)
+                    throw DB::Exception(DB::ErrorCodes::ABORTED, "stopped by the test");
+            });
+            expectThrowsCodeWithMessage(DB::ErrorCodes::ABORTED, "stopped by the test",
+                [&] { (void)runRegularRoundReclaiming(*h.gc); });
+            h.gc->setRoundPointHookForTest({});
+            if (takeover)
+                h.takeover();
+            else
+                h.restart();
+            h.fold();
+            h.expectEqualsOracles("after the cut round");
+        }
     }
 }

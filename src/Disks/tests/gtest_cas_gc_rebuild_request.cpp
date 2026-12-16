@@ -957,7 +957,16 @@ TEST(CASGCRebuildRound, AttemptsComeFromTheLeaseSequence)
 
         first.setRebuildEdgeBudgetForTest(1);
         backend->failed_generation = adopted.snap_generation + 1;
-        EXPECT_ANY_THROW((void)first.runRebuildRound(/*force*/ true, {}, nullptr, {}));
+        String lost;
+        try
+        {
+            (void)first.runRebuildRound(/*force*/ true, {}, nullptr, {});
+        }
+        catch (const std::exception & e)
+        {
+            lost = e.what();
+        }
+        EXPECT_NE(lost.find("the commit is lost"), String::npos) << lost;
         backend->failed_generation = 0;
         ASSERT_EQ(stateOf(*backend, layout).snap_generation, adopted.snap_generation) << "the commit was not lost";
 
@@ -1029,7 +1038,8 @@ TEST(CASGCRebuildRound, DeposedLeaderInstallsNoBaselineAndKeepsSeq)
         journal_at_steal = backend->journal().size();
     });
     leader.setRebuildEdgeBudgetForTest(1);
-    EXPECT_ANY_THROW((void)leader.runRebuildRound(/*force*/ true, {}, nullptr, {}));
+    expectThrowsCodeWithMessage(DB::ErrorCodes::NETWORK_ERROR, "lost the GC lease",
+        [&] { (void)leader.runRebuildRound(/*force*/ true, {}, nullptr, {}); });
     ASSERT_TRUE(stolen.has_value()) << "the replay read no checkpoint";
 
     const std::vector<JournalEntry> journal = backend->journal();
