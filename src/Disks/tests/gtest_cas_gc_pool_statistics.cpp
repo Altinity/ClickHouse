@@ -3960,6 +3960,7 @@ TEST(CASGCRebuild, RemovedPartWithAnUnusableManifestRebuildsItsTableAtTheChainEn
             Scenario s;
             Gc gc(s.store, kGc);
             s.publishSized(kNsA, "kept", {1, 2}, {"k"});
+            s.addPrecommit(kNsA, "unfinished", {6}, {});
             s.publishSized(kNsB, "b_kept", {2}, {});
             s.publishSized(kNsB, "b_removed", {3}, {"r"});
             if (folded_before_removal)
@@ -3988,8 +3989,9 @@ TEST(CASGCRebuild, RemovedPartWithAnUnusableManifestRebuildsItsTableAtTheChainEn
             EXPECT_EQ(capture.count("namespace '00/aa@cas@' is rebuilt at the end of its ref chain"), 1u) << capture.captured();
             EXPECT_EQ(capture.count("is rebuilt at the end of its ref chain"), 1u) << capture.captured();
             /// `kept` and `added` at the chain end of the first table, `b_kept` and `b_removed` at the cursor of the other.
+            /// `unfinished` is counted once although the first table is read twice.
             EXPECT_EQ(rep->committed_refs, 4u);
-            EXPECT_EQ(rep->live_precommits, 0u);
+            EXPECT_EQ(rep->live_precommits, 1u);
             EXPECT_LT(a_cursor, adoptedCursorOf(s, kNsA)) << "the table with the unusable manifest kept its cursor";
             EXPECT_EQ(adoptedCursorOf(s, kNsB), b_cursor) << "the other table left its cursor";
 
