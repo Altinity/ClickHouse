@@ -6974,6 +6974,27 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
     std::optional<Etag> lost_state_token;
     if (stop_signal)
         scheduler_owner.emplace(OwnerScope::background(throw_if_round_stopped));
+    /// `readFoldSeal` with the read outside the `catch`: only bytes that were read and do not decode make the seal
+    /// undecodable. A failed read and a seal in a newer format propagate unchanged, as a rerun can succeed.
+    const auto read_prior_seal = [&](uint64_t seal_generation, uint64_t seal_attempt,
+                                     const std::function<String(const String &)> & undecodable) -> std::optional<CasFoldSeal>
+    {
+        CasOperation seal_op = store->openRequests().admit();
+        const auto got = seal_op.read(layout.foldSealKey(seal_generation, seal_attempt), Retry::standard());
+        if (!got)
+            return std::nullopt;
+        try
+        {
+            return decodeFoldSeal(got->bytes, layout, store->poolConfig().gc_shards, seal_generation);
+        }
+        catch (const Exception & e)
+        {
+            rethrowIfStoppedOwnersFailure();
+            if (!isMalformedStoredRecordError(e) || e.code() == ErrorCodes::UNKNOWN_FORMAT_VERSION)
+                throw;
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "{}", undecodable(e.message()));
+        }
+    };
     {
         const auto got = op.read(layout.gcStateKey(), Retry::standard());
         /// The state's own decode stays inside its own try: an undecodable `gc/state` IS scenario (а),
@@ -7022,21 +7043,16 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
                 /// force means "rebuild deliberately", never "drop the holds". It THROWS rather than
                 /// returning `rep.refusal` because, unlike every other refusal here, no flag and no
                 /// retry makes it succeed.
-                std::optional<CasFoldSeal> seal;
-                try
-                {
-                    seal = readFoldSeal(st.snap_generation, st.snap_attempt);
-                }
-                catch (const Exception & e)
-                {
-                    rethrowIfStoppedOwnersFailure();
-                    throw Exception(ErrorCodes::CORRUPTED_DATA,
-                        "CAS GC rebuild: the prior fold seal (generation {}, attempt {}) is UNDECODABLE "
-                        "({}), so the holds it carries cannot be read. A rebuild that dropped them would "
-                        "bless a baseline whose frontier is unproven. GC refuses to rebuild; this pool "
-                        "must be recreated.",
-                        st.snap_generation, st.snap_attempt, e.message());
-                }
+                std::optional<CasFoldSeal> seal = read_prior_seal(st.snap_generation, st.snap_attempt,
+                    [&](const String & error)
+                    {
+                        return fmt::format(
+                            "CAS GC rebuild: the prior fold seal (generation {}, attempt {}) is UNDECODABLE "
+                            "({}), so the holds it carries cannot be read. A rebuild that dropped them would "
+                            "bless a baseline whose frontier is unproven. GC refuses to rebuild; this pool "
+                            "must be recreated.",
+                            st.snap_generation, st.snap_attempt, error);
+                    });
                 if (!seal)
                     throw Exception(ErrorCodes::CORRUPTED_DATA,
                         "CAS GC rebuild: the prior fold seal (generation {}, attempt {}) is MISSING under "
@@ -7082,21 +7098,16 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
             rep.virgin_by_enumeration = !newest.has_value();
             if (newest)
             {
-                std::optional<CasFoldSeal> seal;
-                try
-                {
-                    seal = readFoldSeal(newest->first, newest->second);
-                }
-                catch (const Exception & e)
-                {
-                    rethrowIfStoppedOwnersFailure();
-                    throw Exception(ErrorCodes::CORRUPTED_DATA,
-                        "CAS GC rebuild: gc/state names no adopted baseline and the newest fold seal "
-                        "(generation {}, attempt {}) is UNDECODABLE ({}), so the holds this pool carries "
-                        "cannot be read. A rebuild that dropped them would bless a baseline whose "
-                        "frontier is unproven. GC refuses to rebuild; this pool must be recreated.",
-                        newest->first, newest->second, e.message());
-                }
+                std::optional<CasFoldSeal> seal = read_prior_seal(newest->first, newest->second,
+                    [&](const String & error)
+                    {
+                        return fmt::format(
+                            "CAS GC rebuild: gc/state names no adopted baseline and the newest fold seal "
+                            "(generation {}, attempt {}) is UNDECODABLE ({}), so the holds this pool carries "
+                            "cannot be read. A rebuild that dropped them would bless a baseline whose "
+                            "frontier is unproven. GC refuses to rebuild; this pool must be recreated.",
+                            newest->first, newest->second, error);
+                    });
                 if (!seal)
                     throw Exception(ErrorCodes::CORRUPTED_DATA,
                         "CAS GC rebuild: gc/state names no adopted baseline and the newest fold seal "
