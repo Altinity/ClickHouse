@@ -632,6 +632,45 @@ TEST(CASGCRebuildLostState, InterruptedFirstRebuildIsRebuiltWithForce)
     EXPECT_TRUE(bodyReads(*backend, layout, "the blob of part b"));
 }
 
+/// A `Gc` whose first round created `gc/state` and failed before its first write under `gc/gen/` remembers that lease.
+/// When the state is then lost, its regular rounds refuse the vanished state, and its rebuild, with or without `FORCE`,
+/// runs without a lease and creates the state at its commit.
+TEST(CASGCRebuildLostState, StateLostBeforeAnyGenerationIsRebuiltByTheServerThatObservedIt)
+{
+    for (const bool force : {false, true})
+    {
+        SCOPED_TRACE(force ? "FORCE" : "no FORCE");
+        auto backend = std::make_shared<WriteHookBackend>();
+        auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
+        const Layout & layout = store->layout();
+        publishPart(store, "a", payloadsNamed("a", 4));
+
+        Gc first(store, kFirst);
+        auto seen = std::make_shared<std::atomic<size_t>>(0);
+        cutAtGenerationWrite(*backend, layout, 1, seen);
+        EXPECT_NE(thrownBy([&] { first.runRegularRound(); }).code, 0);
+        backend->before_write = {};
+        ASSERT_TRUE(bytesAt(*backend, layout.gcStateKey()).has_value()) << "the first round created the lease";
+        ASSERT_TRUE(keysUnder(*backend, generationsTop(layout)).empty());
+        removeKey(*backend, layout.gcStateKey());
+        EXPECT_EQ(thrownBy([&] { first.runRegularRound(); }).code, DB::ErrorCodes::CORRUPTED_DATA);
+
+        std::optional<RebuildReport> rep;
+        const Thrown thrown = thrownBy([&] { rep = first.rebuildBaseline(force); });
+        ASSERT_EQ(thrown.code, 0) << thrown.message;
+        ASSERT_TRUE(rep->performed) << rep->refusal;
+        const GcState rebuilt = stateOf(*backend, layout);
+        EXPECT_EQ(rebuilt.snap_generation, rep->generation);
+        EXPECT_EQ(rebuilt.lease.owner, kFirst);
+
+        store->renewWatermarkOnce();
+        ASSERT_TRUE(first.runRegularRound().acquired_lease);
+        EXPECT_EQ(stateOf(*backend, layout).snap_generation, rep->generation + 1);
+        for (const String & payload : payloadsNamed("a", 4))
+            EXPECT_TRUE(bodyReads(*backend, layout, payload)) << payload;
+    }
+}
+
 /// The holds of the newest of two seals, each with its own hold above the cursor, ride through a rebuild over garbage,
 /// and the next regular round keeps the life held, below the planted position. Also under a pool prefix that itself
 /// contains `/attempt/`.

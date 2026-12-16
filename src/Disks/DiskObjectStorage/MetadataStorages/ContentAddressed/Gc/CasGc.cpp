@@ -6809,7 +6809,9 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
         }
         else
         {
-            without_lease = gcGenerationsListed(op, layout);
+            /// A lease this `Gc` observed is gone with the state, so the lease step would refuse it as vanished on every
+            /// attempt. The round then runs without a lease, as over GC history, and creates the state at its commit.
+            without_lease = has_observation || gcGenerationsListed(op, layout);
         }
         if (decoded && decoded->header_generation < G_BLOB_INTENTS)
             throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION, "gc/state is at generation {} in a generation 4 pool",
