@@ -108,11 +108,11 @@ def get_run_commands_distributions(
     image_ubuntu: DockerImage,
 ) -> List[str]:
     return [
-        f"docker run --network=host --volume={build_path}/usr/bin/clickhouse:/clickhouse "
+        f"docker run --network=host --add-host=localhost:127.0.0.1 --volume={build_path}/usr/bin/clickhouse:/clickhouse "
         f"--volume={build_path}/etc/clickhouse-server:/config "
         f"--volume={server_log_directory}:/var/log/clickhouse-server {image_ubuntu} > "
         f"{result_directory}/ubuntu:12.04",
-        f"docker run --network=host --volume={build_path}/usr/bin/clickhouse:/clickhouse "
+        f"docker run --network=host --add-host=localhost:127.0.0.1 --volume={build_path}/usr/bin/clickhouse:/clickhouse "
         f"--volume={build_path}/etc/clickhouse-server:/config "
         f"--volume={server_log_directory}:/var/log/clickhouse-server {image_centos} > "
         f"{result_directory}/centos:5",
