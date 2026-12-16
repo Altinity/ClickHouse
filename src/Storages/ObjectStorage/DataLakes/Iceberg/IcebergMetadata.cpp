@@ -626,6 +626,9 @@ IcebergDataSnapshotPtr IcebergMetadata::createIcebergDataSnapshotFromSnapshotJSO
         /* sorting_key */ std::nullopt,
         metadata_object->has(f_partition_specs) ? metadata_object->get(f_partition_specs).extract<Poco::JSON::Array::Ptr>() : nullptr);
     data_snapshot->name_mapping = getMetadataNameMapping(metadata_object);
+    if (data_snapshot->name_mapping)
+        data_snapshot->name_mapping_schema_id
+            = parseTableSchema(metadata_object, *persistent_components.schema_processor, local_context, log, SchemaParsing::Skip);
     return data_snapshot;
 }
 
@@ -879,8 +882,8 @@ IcebergMetadata::getState(
 
 Iceberg::MetadataNameMappingPtr IcebergMetadata::getNameMappingOfObject(const IcebergDataObjectInfo & object_info)
 {
-    /// Set by `IcebergIterator`, or by the reader on a replica of a cluster function. The mapping of the table, which
-    /// the latest metadata has, could be another one than that of the metadata version the query reads.
+    /// Set by `IcebergIterator`, or from the read task on a replica of a cluster function. The mapping of the table,
+    /// which the latest metadata has, could be another one than that of the metadata version the query reads.
     if (!object_info.name_mapping.has_value())
         throw Exception(
             ErrorCodes::LOGICAL_ERROR, "The name mapping of the Iceberg data file {} is unknown", object_info.getPath());
@@ -2309,7 +2312,12 @@ ColumnMapperPtr IcebergMetadata::getColumnMapperForCurrentSchema(StorageMetadata
         log,
         persistent_components.metadata_compression_method,
         persistent_components.table_uuid);
-    const auto name_mapping = getMetadataNameMapping(metadata_object);
+    auto name_mapping = getMetadataNameMapping(metadata_object);
+    /// As in `IcebergIterator`: the mapping has the field ids of the current schema of the metadata.
+    if (name_mapping
+        && parseTableSchema(metadata_object, *persistent_components.schema_processor, context, log, SchemaParsing::Skip)
+            != iceberg_table_state->schema_id)
+        name_mapping = nullptr;
     return persistent_components.schema_processor->getColumnMapperById(
         iceberg_table_state->schema_id, name_mapping ? name_mapping->get() : nullptr);
 }

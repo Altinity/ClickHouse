@@ -1141,19 +1141,6 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
 
         if (object_info->getPath().empty())
             return {};
-#if USE_AVRO
-        /// A replica of a cluster function does not get the name mapping of a data file: it is the one of the metadata
-        /// version the column mapper of the query was made from.
-        if (auto * iceberg_object = dynamic_cast<IcebergDataObjectInfo *>(object_info.get());
-            iceberg_object && !iceberg_object->name_mapping.has_value())
-        {
-            NameMappingPtr name_mapping;
-            if (format_filter_info && format_filter_info->column_mapper)
-                name_mapping = format_filter_info->column_mapper->getNameMappingPtr();
-            iceberg_object->name_mapping
-                = name_mapping ? std::make_shared<const Iceberg::MetadataNameMapping>(name_mapping) : nullptr;
-        }
-#endif
         if (!object_info->getObjectMetadata())
         {
             bool with_tags = read_from_format_info.requested_virtual_columns.contains("_tags");
@@ -1499,9 +1486,15 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
             schema_changed = true;
         }
         std::vector<std::pair<String, Field>> identity_partition_columns;
+        /// The name mapping of the file is that of the metadata version it was listed from. On a replica of a cluster
+        /// function, the column mapper of the query can have the mapping of another version.
+        bool file_has_name_mapping = false;
 #if USE_AVRO
         if (const auto * iceberg_info = dynamic_cast<const IcebergDataObjectInfo *>(object_info.get()))
+        {
             identity_partition_columns = iceberg_info->info.identity_partition_columns;
+            file_has_name_mapping = iceberg_info->name_mapping.has_value() && *iceberg_info->name_mapping;
+        }
 #endif
 
         for (const auto & column_name : row_lineage_columns)
@@ -1612,10 +1605,11 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
             /// mapper of the schema of the file has the defaults of the fields absent from that schema only.
             ColumnMapperPtr column_mapper = format_filter_info->column_mapper;
             if (column_mapper
-                && std::any_of(
-                    identity_partition_columns.begin(),
-                    identity_partition_columns.end(),
-                    [&](const auto & column) { return column_mapper->getIcebergInitialDefault(column.first) != nullptr; }))
+                && (file_has_name_mapping || column_mapper->getNameMapping()
+                    || std::any_of(
+                        identity_partition_columns.begin(),
+                        identity_partition_columns.end(),
+                        [&](const auto & column) { return column_mapper->getIcebergInitialDefault(column.first) != nullptr; })))
             {
                 if (auto per_file_mapper = configuration->getColumnMapperForObject(object_info))
                     column_mapper = per_file_mapper;

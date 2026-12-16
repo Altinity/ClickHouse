@@ -22,6 +22,7 @@ using namespace DB;
 namespace DB::ErrorCodes
 {
 extern const int UNKNOWN_PROTOCOL;
+extern const int PROTOCOL_VERSION_MISMATCH;
 }
 
 /// Cluster-protocol fail-closed behavior for Iceberg deletion vectors / equality / position
@@ -551,4 +552,45 @@ TEST(ClusterFunctionReadTaskResponse, AntalyaProtocolWithoutRetryConsumesPresenc
     EXPECT_FALSE(deserialized.retry_after_us.has_value());
     EXPECT_EQ(deserialized.path, "data/file.parquet");
     EXPECT_TRUE(in.eof());
+}
+
+TEST(ClusterFunctionReadTaskResponse, RoundTripsIcebergNameMappingOnAntalyaProtocol)
+{
+    for (const String & mapping : {String{}, String{R"([{"field-id":1,"names":["a"]}])"}})
+    {
+        ClusterFunctionReadTaskResponse response;
+        response.path = "data/file.parquet";
+        response.iceberg_name_mapping = mapping;
+
+        String serialized;
+        WriteBufferFromString out(serialized);
+        response.serialize(out, DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION, DBMS_ANTALYA_PROTOCOL_VERSION_WITH_ICEBERG_NAME_MAPPING);
+        out.finalize();
+
+        ReadBufferFromString in(serialized);
+        ClusterFunctionReadTaskResponse deserialized;
+        deserialized.deserialize(in, DBMS_ANTALYA_PROTOCOL_VERSION_WITH_ICEBERG_NAME_MAPPING);
+        ASSERT_TRUE(deserialized.iceberg_name_mapping.has_value());
+        EXPECT_EQ(*deserialized.iceberg_name_mapping, mapping);
+        EXPECT_TRUE(in.eof());
+    }
+}
+
+TEST(ClusterFunctionReadTaskResponse, RejectsIcebergNameMappingBeforeAntalyaProtocolWithIt)
+{
+    ClusterFunctionReadTaskResponse response;
+    response.path = "data/file.parquet";
+    response.iceberg_name_mapping = R"([{"field-id":1,"names":["a"]}])";
+
+    String serialized;
+    WriteBufferFromString out(serialized);
+    try
+    {
+        response.serialize(out, DBMS_CLUSTER_PROCESSING_PROTOCOL_VERSION, DBMS_ANTALYA_PROTOCOL_VERSION_WITH_READ_TASK_EXTENSIONS);
+        FAIL() << "Expected PROTOCOL_VERSION_MISMATCH";
+    }
+    catch (const Exception & e)
+    {
+        EXPECT_EQ(e.code(), ErrorCodes::PROTOCOL_VERSION_MISMATCH);
+    }
 }

@@ -36,17 +36,19 @@ std::optional<String> updateNameMappingProperty(const Poco::JSON::Object::Ptr & 
 NameMappingPtr parseNameMapping(const String & name_mapping_json);
 
 /// The name mapping of one version of the table metadata. A query takes it from the metadata it reads, not from
-/// the table, so that concurrent queries of other versions do not change it. The value is parsed when first needed,
-/// so that a malformed property fails only the reads that use it.
+/// the table, so that concurrent queries of other versions do not change it. The value is parsed once, when a column
+/// mapper of a Parquet read is made: a malformed value fails the Parquet reads of the table (like in iceberg-java,
+/// which applies the mapping to every file it reads), but not the listing of its files or reads of other formats.
 class MetadataNameMapping
 {
 public:
     explicit MetadataNameMapping(String json_) : json(std::move(json_)) {}
-    /// An already parsed mapping, e.g. the one of the column mapper of a query.
-    explicit MetadataNameMapping(NameMappingPtr parsed_) : parsed(std::move(parsed_)) {}
 
     /// Throws on a malformed value.
     NameMappingPtr get() const;
+
+    /// The value of the property, sent to the replicas of a cluster function.
+    const String & getJSON() const { return json; }
 
 private:
     const String json;

@@ -281,7 +281,7 @@ NamesAndTypesList SchemaConverter::inferSchema()
 
 std::string_view SchemaConverter::useColumnMapperIfNeeded(
     const parq::SchemaElement & element, const String & current_path, const NameMappingNode *& mapping_node,
-    const String & parent_parquet_path, const std::unordered_set<String> * sibling_names, bool & out_not_in_schema) const
+    const std::unordered_set<String> * sibling_names, bool & out_not_in_schema) const
 {
     out_not_in_schema = false;
     const NameMappingNode * parent_mapping_node = mapping_node;
@@ -323,10 +323,25 @@ std::string_view SchemaConverter::useColumnMapperIfNeeded(
                 [&](const String & name) { return name != element.name && sibling_names->contains(name); });
         if (shares_field_with_sibling)
         {
-            const String path = parent_parquet_path.empty() ? element.name : parent_parquet_path + "." + element.name;
+            /// The path of the column in the write schema. It is built from the field id of the parent, not from the
+            /// names in the file: an Iceberg path has the `element`, `key` and `value` components of lists and maps.
             const auto & write_schema_encoding = column_mapper->getWriteSchemaEncoding();
-            auto write_schema_it = write_schema_encoding.find(path);
             mapping_node = nullptr;
+            String path = element.name;
+            if (parent_mapping_node->field_id)
+            {
+                auto parent_it = std::find_if(
+                    write_schema_encoding.begin(),
+                    write_schema_encoding.end(),
+                    [&](const auto & name_and_id) { return name_and_id.second == *parent_mapping_node->field_id; });
+                if (parent_it == write_schema_encoding.end())
+                {
+                    out_not_in_schema = true;
+                    return element.name;
+                }
+                path = parent_it->first + "." + element.name;
+            }
+            auto write_schema_it = write_schema_encoding.find(path);
             if (write_schema_it == write_schema_encoding.end())
             {
                 out_not_in_schema = true;
@@ -421,7 +436,7 @@ void SchemaConverter::processSubtree(TraversalNode & node)
         const NameMappingNode * mapping_node = node.name.empty() && column_mapper ? column_mapper->getNameMapping() : node.name_mapping;
         node.appendNameComponent(
             node.element->name,
-            useColumnMapperIfNeeded(*node.element, node.name, mapping_node, node.getParquetName(), node.sibling_names, not_in_schema));
+            useColumnMapperIfNeeded(*node.element, node.name, mapping_node, node.sibling_names, not_in_schema));
         node.name_mapping = mapping_node;
 
         /// A column that is not in the data lake schema is never requested, and its physical name
@@ -821,11 +836,18 @@ bool SchemaConverter::processSubtreeArrayInner(TraversalNode & node)
 
     if (column_mapper && schema_idx < file_metadata.schema.size())
     {
+        /// The name of the element in the ColumnMapper (with the `element` component of an Iceberg path), so that the
+        /// fields of a struct element are found under it. A file without field ids has the field id in the name mapping.
         const auto & elem_schema = file_metadata.schema.at(schema_idx);
+        std::optional<Int64> elem_field_id;
         if (elem_schema.__isset.field_id)
+            elem_field_id = elem_schema.field_id;
+        else if (subnode.name_mapping && subnode.name_mapping->field_id)
+            elem_field_id = subnode.name_mapping->field_id;
+        if (elem_field_id)
         {
             const auto & field_id_map = column_mapper->getFieldIdToClickHouseName();
-            if (auto it = field_id_map.find(elem_schema.field_id); it != field_id_map.end())
+            if (auto it = field_id_map.find(*elem_field_id); it != field_id_map.end())
                 subnode.name = std::string(it->second);
         }
     }
@@ -1135,7 +1157,7 @@ void SchemaConverter::processSubtreeTuple(TraversalNode & node)
         const NameMappingNode * unused_mapping_node = node.name_mapping;
         const String & element_name = element_names_in_file.emplace_back(
             useColumnMapperIfNeeded(
-                file_metadata.schema.at(schema_idx), node.name, unused_mapping_node, node.getParquetName(),
+                file_metadata.schema.at(schema_idx), node.name, unused_mapping_node,
                 node.name_mapping ? &child_names : nullptr, not_in_schema));
         std::optional<size_t> idx_in_output_tuple = i - skipped_unsupported_columns;
         if (lookup_by_name)

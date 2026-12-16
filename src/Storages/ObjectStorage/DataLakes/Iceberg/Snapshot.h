@@ -33,6 +33,9 @@ struct IcebergDataSnapshot
     Poco::JSON::Array::Ptr partition_specs;
     /// The name mapping of the metadata the snapshot was taken from. May be null.
     MetadataNameMappingPtr name_mapping;
+    /// The current schema of that metadata. The field ids of the name mapping are those of this schema (a schema change
+    /// keeps the mapping current), so the mapping does not apply to a read of another schema, e.g. time travel.
+    Int32 name_mapping_schema_id = 0;
 
     std::optional<size_t> getTotalRows() const
     {

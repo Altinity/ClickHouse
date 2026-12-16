@@ -277,8 +277,6 @@ NameMappingPtr parseNameMapping(const String & name_mapping_json)
 
 NameMappingPtr MetadataNameMapping::get() const
 {
-    if (json.empty())
-        return parsed;
     /// If parsing throws, the flag stays unset, and the next caller gets the same exception.
     std::call_once(parse_once, [this] { parsed = parseNameMapping(json); });
     return parsed;

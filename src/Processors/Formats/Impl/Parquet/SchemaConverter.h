@@ -171,7 +171,7 @@ private:
     /// like the files registered by Iceberg `add_files`, then the name mapping gives the field id by name.
     std::string_view useColumnMapperIfNeeded(
         const parq::SchemaElement & element, const String & current_path, const NameMappingNode *& mapping_node,
-        const String & parent_parquet_path, const std::unordered_set<String> * sibling_names, bool & out_not_in_schema) const;
+        const std::unordered_set<String> * sibling_names, bool & out_not_in_schema) const;
 
     /// Names of the `num_children` elements of the schema that start at `first_child_idx`, if the columns of the file
     /// can be resolved through a name mapping; empty otherwise.

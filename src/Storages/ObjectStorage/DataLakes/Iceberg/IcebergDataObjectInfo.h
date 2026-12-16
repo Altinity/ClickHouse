@@ -131,10 +131,10 @@ struct IcebergDataObjectInfo : public ObjectInfo, std::enable_shared_from_this<I
 
     Iceberg::IcebergObjectSerializableInfo info;
 
-    /// The name mapping of the metadata version the query reads, null if that metadata has none. It decides the
-    /// schema a Parquet file is read with (`IcebergMetadata::getReadSchemaId`), and the iterator decides from it too
-    /// whether the file statistics can be used. It is not sent to the replicas of a cluster function: there it is
-    /// unset until the reader takes it from the column mapper of the query.
+    /// The name mapping of the metadata version the file was listed from, null if that metadata has none. It decides
+    /// the schema a Parquet file is read with (`IcebergMetadata::getReadSchemaId`), and the iterator decides from it
+    /// too whether the file statistics can be used. Set by `IcebergIterator`, or from the read task on a replica of a
+    /// cluster function (`ClusterFunctionReadTaskResponse`). Unset in object infos that are not read.
     std::optional<Iceberg::MetadataNameMappingPtr> name_mapping;
 
 private:
