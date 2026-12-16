@@ -3421,13 +3421,18 @@ TEST(CASGCPoolStatistics, RebuildLeavesNoPrunedPastGenerationBehind)
 
 /// A round that fails after its seal, its statistics object and its deletes, then a rebuild: the rebuilt sums equal the
 /// adopted seal's, as the failed round's changes lie above its cursors, and no drift is logged against the attempt
-/// nobody adopted. The next fold equals the oracle.
+/// nobody adopted. The next fold equals the oracle. The failed round deletes a blob condemned by the fold before it.
 TEST(CASGCRebuild, RebuildAfterAFailedRoundWithPartialOutputEqualsTheAdoptedSeal)
 {
     Scenario s;
     Gc gc(s.store, kGc);
     churnOwners(s);
+    s.publishSized(kNsB, "doomed", {30}, {});
     foldRound(gc);
+    s.drop("doomed");
+    foldRound(gc);
+    const String doomed_blob = s.layout().blobKey(blobOf(30));
+    ASSERT_TRUE(bytesAt(*s.backend, doomed_blob).has_value());
     const PoolPayloadSums folded = adoptedSums(s);
     bool stop = true;
     gc.setRoundPointHookForTest([&](const Gc::RoundPointSiteForTest & site)
@@ -3439,6 +3444,7 @@ TEST(CASGCRebuild, RebuildAfterAFailedRoundWithPartialOutputEqualsTheAdoptedSeal
     s.publishSized(kNsB, "t9", {10, 11}, {"zz"});
     expectThrowsCodeWithMessage(DB::ErrorCodes::ABORTED, "stopped by the test", [&] { (void)runRegularRoundReclaiming(gc); });
     stop = false;
+    EXPECT_FALSE(bytesAt(*s.backend, doomed_blob).has_value()) << "the failed round did not reach its deletes";
 
     ScopedLogCapture capture("CasGc", "warning");
     rebuildRound(gc);
@@ -3460,9 +3466,14 @@ TEST(CASGCRebuild, RestartOrTakeoverAfterEachOutputKeepsTheSumsExact)
         {
             SCOPED_TRACE(fmt::format("point {}, {}", static_cast<int>(point), takeover ? "takeover" : "restart"));
             Churn h(4, 5);
+            const String doomed = h.add(churnNamespace(0), {40}, {});
             const String t1 = h.add(churnNamespace(0), {1, 2, 4}, {"a"});
             h.add(churnNamespace(1), {2, 3}, {"bc", ""});
             h.fold();
+            h.drop(doomed);
+            h.fold();
+            const String doomed_blob = h.s.layout().blobKey(blobOf(40));
+            ASSERT_TRUE(bytesAt(*h.s.backend, doomed_blob).has_value());
             h.drop(t1);
             h.add(churnNamespace(1), {4, 10, 11}, {"zz"});
             h.gc->setRoundPointHookForTest([point](const Gc::RoundPointSiteForTest & site)
@@ -3473,8 +3484,15 @@ TEST(CASGCRebuild, RestartOrTakeoverAfterEachOutputKeepsTheSumsExact)
             expectThrowsCodeWithMessage(DB::ErrorCodes::ABORTED, "stopped by the test",
                 [&] { (void)runRegularRoundReclaiming(*h.gc); });
             h.gc->setRoundPointHookForTest({});
+            const bool deletes_ran = point == Gc::RoundPointForTest::AfterRequestsBeforeCommit;
+            EXPECT_EQ(bytesAt(*h.s.backend, doomed_blob).has_value(), !deletes_ran)
+                << "the cut round deletes the blob condemned before it only when it is cut after its deletes";
             if (takeover)
+            {
+                /// The takeover folds in the round that steals the lease.
                 h.takeover();
+                h.expectEqualsOracles("after the takeover");
+            }
             else
                 h.restart();
             h.fold();
