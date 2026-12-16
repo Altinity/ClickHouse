@@ -355,6 +355,7 @@ bool blobStillReferenced(CasOperation & op, Pool & store, const Layout & layout,
         catch (const Exception & e)
         {
             rethrowIfNotAboutTheNamespace(e);
+            deadline.rethrowIfOutOfTime(op, e, phase);
             record_unchecked(RootNamespace{ns_part}, bkey, "late blob recheck: the manifest of the ref is unreadable: " + e.message());
             return true;   /// cannot confirm the ref moved away — keep the conservative verdict
         }
