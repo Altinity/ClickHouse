@@ -272,11 +272,12 @@ TEST(CASGCRebuild, LifeWithoutAParentRowIsLeftToTheNextFold)
 
 /// A round that commits between the rebuild's read of the adopted seal and its lease makes that seal's cursors stale:
 /// the round already deleted manifests of records below its own cursor. The rebuild answers retry-later and commits
-/// nothing, and the next rebuild succeeds.
+/// nothing, and the next rebuild succeeds. The blob the competing round condemned keeps its deletion intent through
+/// the rebuild, so the rounds after it reclaim the blob, with the default number of deferred rounds.
 TEST(CASGCRebuild, StaleSealIsNotUsedAsTheParentCut)
 {
     auto backend = std::make_shared<SweepReadHookBackend>();
-    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
+    auto store = openPoolForTest(backend);
     const Layout & layout = store->layout();
     const RootNamespace ns{"00/aa@cas@"};
     const ManifestRef kept = ref(1, 0xA1);
@@ -305,12 +306,18 @@ TEST(CASGCRebuild, StaleSealIsNotUsedAsTheParentCut)
     EXPECT_EQ(after.snap_generation, read_state.snap_generation + 1) << "only the competing round committed";
     EXPECT_FALSE(headObj(*backend, layout.manifestKey(ManifestId{ns, removed})).has_value())
         << "positive control: the competing round folded the removal and deleted its manifest";
+    const BlobRef condemned{BlobHashAlgo::CityHash128, BlobDigest::fromU128(DB::UInt128(2))};
+    const std::optional<String> intent = intentKeyOfCurrentBody(*backend, layout, condemned);
+    ASSERT_TRUE(intent.has_value());
+    ASSERT_TRUE(objectPresent(*backend, *intent)) << "the competing round condemned blob 2 without a deletion intent";
 
     const RebuildReport rep = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
     ASSERT_TRUE(rep.performed) << rep.refusal;
+    EXPECT_TRUE(objectPresent(*backend, *intent)) << "the rebuild removed the deletion intent";
     const RoundReport next = runRegularRoundReclaiming(gc);
     EXPECT_EQ(next.namespaces_held, 0u) << "the fold after the rebuild holds the namespace";
-    EXPECT_TRUE(runRoundsUntilAbsent(store, gc, *backend, layout, DB::UInt128(2)));
+    /// Idle rounds defer, so reclaiming the intent's blob takes many invocations; the bound only ends a test that fails.
+    EXPECT_TRUE(runRoundsUntilAbsent(store, gc, *backend, layout, DB::UInt128(2), /*max_rounds*/ 100));
     EXPECT_FALSE(blobAbsent(*backend, layout, DB::UInt128(1)));
 }
 
