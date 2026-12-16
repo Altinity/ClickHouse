@@ -4182,6 +4182,57 @@ TEST(CASGCRebuild, RecordAfterTheCursorInANewerFormatFailsTheRebuild)
     EXPECT_EQ(adoptedOf(*s.backend, s.layout()), before) << "a failed rebuild adopted a baseline";
 }
 
+/// The fold seal the rebuild carries holds from cannot be read now: the store fails its read, or it is in a newer format.
+/// The rebuild throws that error unchanged, not one that calls the seal undecodable and the pool lost, both for the seal
+/// `gc/state` adopted and for the newest one found when `gc/state` is lost.
+TEST(CASGCRebuild, FoldSealThatCannotBeReadNowIsNotCalledUndecodable)
+{
+    for (const bool state_lost : {false, true})
+        for (const bool newer_format : {true, false})
+        {
+            SCOPED_TRACE(fmt::format("{} seal, {}", state_lost ? "enumerated" : "adopted",
+                                     newer_format ? "newer format" : "store error on its read"));
+            const auto backend = std::make_shared<SweepReadHookBackend>();
+            Scenario s(/*max_defer_rounds*/ 0, /*intent_create_budget*/ 0, backend);
+            Gc gc(s.store, kGc);
+            churnOwners(s);
+            foldRound(gc);
+            const AdoptedFold adopted = adoptedOf(*s.backend, s.layout());
+            const String key = s.layout().foldSealKey(adopted.generation, adopted.attempt);
+            if (newer_format)
+                putRaw(*s.backend, key, withHeaderVersion(*bytesAt(*s.backend, key), G_BUILD + 1));
+            else
+                backend->arm(key, 1, []
+                {
+                    throw DB::Exception(DB::ErrorCodes::CORRUPTED_DATA, "injected invalid answer to the seal read");
+                });
+            if (state_lost)
+            {
+                OperationForTest op(*s.backend);
+                const auto state = (*op).read(s.layout().gcStateKey(), Retry::standard());
+                ASSERT_TRUE(state.has_value());
+                ASSERT_EQ((*op).remove(s.layout().gcStateKey(), state->etag, Retry::once()), Removal::Removed);
+            }
+
+            Gc rebuilder(s.store, state_lost ? hexToU128("00000000000000000000000000000003") : kGc);
+            try
+            {
+                rebuilder.runRebuildRound(/*force*/ true, {}, nullptr, {});
+                ADD_FAILURE() << "the rebuild did not throw";
+            }
+            catch (const DB::Exception & e)
+            {
+                EXPECT_EQ(e.code(), newer_format ? DB::ErrorCodes::UNKNOWN_FORMAT_VERSION : DB::ErrorCodes::CORRUPTED_DATA)
+                    << e.message();
+                EXPECT_EQ(e.message().find("must be recreated"), String::npos) << e.message();
+                if (!newer_format)
+                    EXPECT_NE(e.message().find("injected invalid answer to the seal read"), String::npos) << e.message();
+            }
+            if (!newer_format)
+                EXPECT_TRUE(backend->didFire());
+        }
+}
+
 /// A precommit whose build died before it wrote its manifest, removed after the last fold: the fold skipped the
 /// precommit, and the fold after the rebuild skips its removal too. The rebuild keeps the table at its cursor without
 /// a warning, and reclaims a committed part removed in the same window.
