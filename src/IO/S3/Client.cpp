@@ -537,7 +537,7 @@ Model::HeadObjectOutcome Client::headObjectInternal(HeadObjectRequest & request)
     /// The next call is NOT a recurcive call
     /// This is a virtuall call Aws::S3::S3Client::HeadObject(const Model::HeadObjectRequest&)
     return processRequestResult(
-        HeadObject(static_cast<const Model::HeadObjectRequest&>(request)));
+        request, Aws::Http::HttpMethod::HTTP_HEAD, HeadObject(static_cast<const Model::HeadObjectRequest&>(request)));
 }
 
 /// For each request, we wrap the request functions from Aws::S3::Client with doRequest
@@ -546,12 +546,14 @@ Model::HeadObjectOutcome Client::headObjectInternal(HeadObjectRequest & request)
 Model::GetObjectTaggingOutcome Client::GetObjectTagging(GetObjectTaggingRequest & request) const
 {
     return processRequestResult(
+        request, Aws::Http::HttpMethod::HTTP_GET,
         doRequest(request, [this](const Model::GetObjectTaggingRequest & req) { return GetObjectTagging(req); }));
 }
 
 Model::GetBucketVersioningOutcome Client::GetBucketVersioning(GetBucketVersioningRequest & request) const
 {
     return processRequestResult(
+        request, Aws::Http::HttpMethod::HTTP_GET,
         doRequest(request, [this](const Model::GetBucketVersioningRequest & req) { return GetBucketVersioning(req); }));
 }
 
@@ -570,7 +572,7 @@ Model::ListObjectsOutcome Client::ListObjects(ListObjectsRequest & request) cons
 Model::GetObjectOutcome Client::GetObject(GetObjectRequest & request) const
 {
     return processRequestResult(
-        doRequest(request, [this](Model::GetObjectRequest & req) { return GetObject(req); }));
+        request, Aws::Http::HttpMethod::HTTP_GET, doRequest(request, [this](Model::GetObjectRequest & req) { return GetObject(req); }));
 }
 
 Model::AbortMultipartUploadOutcome Client::AbortMultipartUpload(AbortMultipartUploadRequest & request) const
@@ -861,6 +863,9 @@ Client::doRequestWithRetryNetworkErrors(RequestType & request, RequestFn request
     /// Requests that expose the response stream as an answer are not retried with that code. E.g. GetObject.
 
     addAdditionalAMZHeadersToCanonicalHeadersList(request, client_configuration.extra_headers);
+    const bool network_errors_were_counted_by_caller = request.areNetworkErrorsCountedByCaller();
+    request.setNetworkErrorsCountedByCaller(true);
+    SCOPE_EXIT(request.setNetworkErrorsCountedByCaller(network_errors_were_counted_by_caller));
     auto with_retries = [this, request_fn_ = std::move(request_fn)] (RequestType & request_)
     {
         chassert(client_configuration.retryStrategy);
@@ -869,6 +874,9 @@ Client::doRequestWithRetryNetworkErrors(RequestType & request, RequestFn request
         Int64 attempt_no = 1;
         std::invoke_result_t<RequestFn, RequestType &> outcome;
 
+        /// Keep the caught types equal to those `Client::BuildAWSError` hands over, or an attempt counts twice or never.
+        /// A request the signer sends for this one (S3 Express `CreateSession`, STS `AssumeRole`) whose error document
+        /// fails to parse counts here and in its own transport.
         auto net_exception_handler = [&]() -> bool /// return true if we should retry
         {
             incrementProfileEvents<IsReadMethod>(ProfileEvents::S3ReadRequestsErrors, ProfileEvents::S3WriteRequestsErrors);
@@ -955,7 +963,8 @@ Client::doRequestWithRetryNetworkErrors(RequestType & request, RequestFn request
 }
 
 template <typename RequestResult>
-RequestResult Client::processRequestResult(RequestResult && outcome) const
+RequestResult Client::processRequestResult(
+    const Aws::AmazonWebServiceRequest & request, Aws::Http::HttpMethod method, RequestResult && outcome) const
 {
     if (outcome.IsSuccess() || !isClientForDisk())
         return std::forward<RequestResult>(outcome);
@@ -963,13 +972,14 @@ RequestResult Client::processRequestResult(RequestResult && outcome) const
     if (outcome.GetError().GetErrorType() == Aws::S3::S3Errors::NO_SUCH_KEY && !Expect404ResponseScope::is404Expected())
         CurrentMetrics::add(CurrentMetrics::DiskS3NoSuchKeyErrors);
 
-    /// Only a missing object is expected inside the scope; a missing bucket, a timeout or a 5xx is a real failure.
-    const bool is_expected_not_found = Expect404ResponseScope::is404Expected() && S3::isMissingObjectAnswer(outcome.GetError());
+    /// A caller under the 404 scope handles the error itself; a declared answer is an outcome, not an error.
+    const bool is_expected = Expect404ResponseScope::is404Expected()
+        || S3::isExpectedAnswer(getConfirmableAnswers(request, method), outcome.GetError());
 
     String enriched_message = fmt::format(
         "{} {}",
         outcome.GetError().GetMessage(),
-        is_expected_not_found ? "This error is expected for S3 disk." : "This error happened for S3 disk.");
+        is_expected ? "This error is expected for S3 disk." : "This error happened for S3 disk.");
 
     auto error = outcome.GetError();
     error.SetMessage(enriched_message);
@@ -1068,6 +1078,45 @@ bool Client::supportsGcsNativeConditionalRequests() const
     return httpClientImpliesGcsGenerationDialect(client_configuration.http_client);
 }
 
+namespace
+{
+
+bool hasHeader(const Aws::Http::HeaderValueCollection & headers, const std::string & name)
+{
+    return std::ranges::any_of(headers, [&](const auto & header) { return Poco::icompare(header.first, name) == 0; });
+}
+
+}
+
+/// A 412 only to a write that sends its own condition, a missing key only to a GET or to a write or delete that sends
+/// its own `If-Match`.
+ExpectedAnswers Client::getConfirmableAnswers(const Aws::AmazonWebServiceRequest & request, Aws::Http::HttpMethod method)
+{
+    const auto * wrapper = dynamic_cast<const RequestWithNativeConditionalMode *>(&request);
+    if (!wrapper)
+        return {};
+    const ExpectedAnswers declared = wrapper->getExpectedAnswers();
+    if (!declared.missing_key && !declared.precondition_failed)
+        return {};
+
+    const bool is_write = method == Aws::Http::HttpMethod::HTTP_PUT || method == Aws::Http::HttpMethod::HTTP_POST
+        || method == Aws::Http::HttpMethod::HTTP_DELETE;
+    if (!is_write)
+        return {.missing_key = declared.missing_key && method == Aws::Http::HttpMethod::HTTP_GET};
+
+    const auto own_headers = request.GetHeaders();
+    const auto sends_own = [&](const std::string & name)
+    {
+        return hasHeader(own_headers, name) || hasHeader(request.GetAdditionalCustomHeaders(), name);
+    };
+    const bool sends_own_if_match = sends_own("if-match");
+    const bool sends_own_condition = sends_own_if_match || sends_own("if-none-match") || sends_own("x-goog-if-generation-match");
+    return {
+        .missing_key = declared.missing_key && (method == Aws::Http::HttpMethod::HTTP_GET || sends_own_if_match),
+        .precondition_failed = declared.precondition_failed && sends_own_condition,
+    };
+}
+
 void Client::BuildHttpRequest(const Aws::AmazonWebServiceRequest& request,
                       const std::shared_ptr<Aws::Http::HttpRequest>& httpRequest) const
 {
@@ -1088,6 +1137,38 @@ void Client::BuildHttpRequest(const Aws::AmazonWebServiceRequest& request,
         const auto * wrapper = dynamic_cast<const RequestWithNativeConditionalMode *>(&request);
         extended_http_request->setNativeConditional(
             wrapper && wrapper->isNativeConditional() && supportsGcsNativeConditionalRequests());
+
+        extended_http_request->setErrorCountedAfterParsing();
+        /// Also for a model without a declaration, so nothing is left from an earlier model built on this object.
+        extended_http_request->setExpectedAnswers(getConfirmableAnswers(request, httpRequest->GetMethod()));
+        extended_http_request->setNetworkErrorsCountedByCaller(wrapper && wrapper->areNetworkErrorsCountedByCaller());
+    }
+}
+
+Aws::Client::AWSError<Aws::Client::CoreErrors> Client::BuildAWSError(const std::shared_ptr<Aws::Http::HttpResponse> & response) const
+{
+    auto * poco_response = dynamic_cast<PocoHTTPResponse *>(response.get());
+    if (!poco_response || !poco_response->getDeferredRequestError().isArmed())
+        return Aws::S3::S3Client::BuildAWSError(response);
+
+    auto & deferred_error = poco_response->getDeferredRequestError();
+    const auto * http_request = dynamic_cast<const ExtendedHttpRequest *>(&response->GetOriginatingRequest());
+    try
+    {
+        auto error = Aws::S3::S3Client::BuildAWSError(response);
+        deferred_error.settle(http_request && S3::isExpectedAnswer(http_request->getExpectedAnswers(), error));
+        return error;
+    }
+    catch (...)
+    {
+        /// `doRequestWithRetryNetworkErrors` counts this attempt when it catches a network exception.
+        const bool is_network_error = current_exception_cast<const Poco::Net::NetException *>()
+            || current_exception_cast<const Poco::TimeoutException *>();
+        if (is_network_error && http_request && http_request->areNetworkErrorsCountedByCaller())
+            deferred_error.handOver();
+        else
+            deferred_error.settle(/*expected=*/false);
+        throw;
     }
 }
 

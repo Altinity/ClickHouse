@@ -20,7 +20,6 @@
 #include <Common/Throttler.h>
 #include <Common/re2.h>
 #include <IO/Expect404ResponseScope.h>
-#include <IO/ExpectPreconditionFailedResponseScope.h>
 #include <IO/GCPOAuth.h>
 #include <IO/HTTPCommon.h>
 #include <IO/WriteBufferFromString.h>
@@ -309,25 +308,10 @@ namespace
         return false;
     }
 
-    /// Answers the caller declared it handles, so they are not request errors:
-    /// - 404 inside an `Expect404ResponseScope` opened with `Skip`;
-    /// - 412 to a conditional write inside `ExpectPreconditionFailedResponseScope`. The method and header test keeps
-    ///   any other request sent inside the scope counted, such as a HEAD the client issues on its own.
-    bool isExpectedErrorAnswer(int status_code, const Poco::Net::HTTPRequest & poco_request)
+    bool isErrorCountedAfterParsing(const Aws::Http::HttpRequest & request)
     {
-        if (status_code == Poco::Net::HTTPResponse::HTTP_NOT_FOUND)
-            return Expect404ResponseScope::is404SkippedInErrorCounters();
-
-        if (status_code != Poco::Net::HTTPResponse::HTTP_PRECONDITION_FAILED
-            || !ExpectPreconditionFailedResponseScope::isPreconditionFailedExpected())
-            return false;
-
-        /// PATCH is left out on purpose: no S3 operation uses it, so no conditional PATCH is sent.
-        const auto & method = poco_request.getMethod();
-        const bool is_write = method == Poco::Net::HTTPRequest::HTTP_PUT || method == Poco::Net::HTTPRequest::HTTP_POST
-            || method == Poco::Net::HTTPRequest::HTTP_DELETE;
-        return is_write
-            && (poco_request.has("if-match") || poco_request.has("if-none-match") || poco_request.has("x-goog-if-generation-match"));
+        const auto * extended_request = dynamic_cast<const ExtendedHttpRequest *>(&request);
+        return extended_request && extended_request->isErrorCountedAfterParsing();
     }
 }
 
@@ -352,6 +336,15 @@ PocoHTTPClient::S3MetricKind PocoHTTPClient::getMetricKind(const Aws::Http::Http
 
 void PocoHTTPClient::addMetric(const Aws::Http::HttpRequest & request, S3MetricType type, ProfileEvents::Count amount) const
 {
+    const auto [event, disk_event] = getMetricEvents(request, type);
+    ProfileEvents::increment(event, amount);
+    if (disk_event)
+        ProfileEvents::increment(*disk_event, amount);
+}
+
+std::pair<ProfileEvents::Event, std::optional<ProfileEvents::Event>> PocoHTTPClient::getMetricEvents(
+    const Aws::Http::HttpRequest & request, S3MetricType type) const
+{
     static const ProfileEvents::Event events_map[static_cast<size_t>(S3MetricType::EnumSize)][static_cast<size_t>(S3MetricKind::EnumSize)] =
     {
         {ProfileEvents::S3ReadMicroseconds, ProfileEvents::S3WriteMicroseconds},
@@ -372,9 +365,10 @@ void PocoHTTPClient::addMetric(const Aws::Http::HttpRequest & request, S3MetricT
 
     S3MetricKind kind = getMetricKind(request);
 
-    ProfileEvents::increment(events_map[static_cast<unsigned int>(type)][static_cast<unsigned int>(kind)], amount);
-    if (for_disk_s3)
-        ProfileEvents::increment(disk_s3_events_map[static_cast<unsigned int>(type)][static_cast<unsigned int>(kind)], amount);
+    const auto event = events_map[static_cast<unsigned int>(type)][static_cast<unsigned int>(kind)];
+    if (!for_disk_s3)
+        return {event, std::nullopt};
+    return {event, disk_s3_events_map[static_cast<unsigned int>(type)][static_cast<unsigned int>(kind)]};
 }
 
 void PocoHTTPClient::observeLatency(const Aws::Http::HttpRequest & request, S3LatencyType type, HistogramMetrics::Value latency) const
@@ -819,6 +813,7 @@ void PocoHTTPClient::makeRequestInternalImpl(
                 apply_gcs_native_response_adaptation();
             }
 
+            bool is_error_answer = false;
             /// Request is successful but for some special requests we can have actual error message in body
             if (status_code >= SUCCESS_RESPONSE_MIN && status_code <= SUCCESS_RESPONSE_MAX && checkRequestCanReturn2xxAndErrorInBody(request))
             {
@@ -834,7 +829,7 @@ void PocoHTTPClient::makeRequestInternalImpl(
                     LOG_WARNING(log, "Response for the request contains an <Error> tag in the body, will treat it as an internal server error (code 500)");
                     response->SetResponseCode(Aws::Http::HttpResponseCode::INTERNAL_SERVER_ERROR);
 
-                    addMetric(request, S3MetricType::Errors);
+                    is_error_answer = true;
                     if (error_report)
                         error_report(proxy_configuration);
                 }
@@ -851,14 +846,26 @@ void PocoHTTPClient::makeRequestInternalImpl(
                 }
                 else if (status_code >= 300)
                 {
-                    if (!isExpectedErrorAnswer(status_code, poco_request))
-                        addMetric(request, S3MetricType::Errors);
+                    is_error_answer = true;
                     if (status_code >= 500 && error_report)
                         error_report(proxy_configuration);
                 }
 
                 /// expose stream, after that client reads data from that stream without built-in retries
                 response->SetResponseBody(response_body_stream, session);
+            }
+
+            /// Counted after the last statement that can throw: an exception above is counted by the handlers below.
+            if (is_error_answer)
+            {
+                /// Whether the answer is one the request declared is known only after its error document is parsed.
+                if (isErrorCountedAfterParsing(request))
+                {
+                    const auto [event, disk_event] = getMetricEvents(request, S3MetricType::Errors);
+                    response->getDeferredRequestError().arm(event, disk_event);
+                }
+                else
+                    addMetric(request, S3MetricType::Errors);
             }
 
             return;

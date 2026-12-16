@@ -208,13 +208,14 @@ detail::ConditionalWriteOutcome detail::finalizeConditionalWrite(WriteBuffer & b
     catch (S3Exception & e)
     {
         /// A stopped query's stored cause can be a `412` and says nothing about the write; any other `412` is the store's.
+        /// Not recorded here: the stored cause was recorded where the query failed.
         if (isQueryStoredCause(std::current_exception()))
             throw;
         if (e.isPreconditionFailed()
             || e.getExceptionName() == "NoSuchKey"
             || e.getS3ErrorCode() == Aws::S3::S3Errors::NO_SUCH_KEY)
             return ConditionalWriteOutcome::PreconditionLost;
-        /// The buffer may have built it uncounted, expecting it to map above.
+        /// The buffer built a declared answer unrecorded; an answer not mapped above is an error, so record it.
         e.recordToSystemErrors();
         throw;
     }
@@ -248,15 +249,13 @@ std::expected<String, Backend::RawConflict> ObjectStorageBackend::nativeConditio
 
     /// An `If-Match` write of a key that was deleted meanwhile answers 404, which
     /// `finalizeConditionalWrite` maps to a lost precondition: an ordinary answer, as for the GET in
-    /// `readUnder`. Without the scope the HTTP client logs it at Error and counts it in
-    /// `S3WriteRequestsErrors`, and a stateless test whose stderr is checked fails on the log line alone.
-    /// `Skip` keeps the lost precondition out of the error counters, as for the conditional 412.
-    /// The request runs on this thread:
+    /// `readUnder`. Without the scope the HTTP client logs it at Error, and a stateless test whose
+    /// stderr is checked fails on the log line alone. The request runs on this thread:
     /// `conditionalWriteSettings` turns the parallel part upload off. An `If-None-Match` write names
     /// no existing object, so a 404 there stays loud.
     std::optional<Expect404ResponseScope> absent_key_is_a_lost_precondition;
     if (!ws.object_storage_write_if_match.empty())
-        absent_key_is_a_lost_precondition.emplace(Expect404ResponseScope::ErrorCounters::Skip);
+        absent_key_is_a_lost_precondition.emplace();
 
     if (finalizeConditionalWrite(*buf) == detail::ConditionalWriteOutcome::PreconditionLost)
         return std::unexpected(RawConflict{});
@@ -584,9 +583,11 @@ std::optional<Backend::Raw> ObjectStorageBackend::readUnder(const String & key, 
             /// An absent key is an ordinary answer here, exactly as for the HEAD helpers this GET
             /// replaced: without the scope the HTTP client logs the 404 at Error, and a stateless
             /// test whose stderr is checked fails on the log line alone.
-            Expect404ResponseScope scope(Expect404ResponseScope::ErrorCounters::Skip);
+            Expect404ResponseScope scope;
+            auto read_settings = readSettingsFor(request);
+            read_settings.object_storage_missing_object_is_expected = true;
             auto got = object_storage->readSmallObjectAndGetObjectMetadata(
-                StoredObject(key), readSettingsFor(request), casMaxStoredObjectBytes());
+                StoredObject(key), read_settings, casMaxStoredObjectBytes());
             return Raw{std::move(got.data), normalizeTokenValue(got.metadata.etag)};
         }
         catch (const std::exception & e)
@@ -638,16 +639,18 @@ std::unique_ptr<ReadBuffer> ObjectStorageBackend::stream(const String & key, Tra
     try
     {
         /// Same reason as `readUnder`: a not-found is an ordinary answer, not an error to log.
-        Expect404ResponseScope scope(Expect404ResponseScope::ErrorCounters::Skip);
+        Expect404ResponseScope scope;
+        auto read_settings = getReadSettings();
+        read_settings.object_storage_missing_object_is_expected = true;
         std::unique_ptr<ReadBufferFromFileBase> buf;
         if (mode == Mode::Native)
-            buf = object_storage->readObject(StoredObject(key), getReadSettings(), /*read_hint=*/std::nullopt);
+            buf = object_storage->readObject(StoredObject(key), read_settings, /*read_hint=*/std::nullopt);
         else
         {
             /// Same lock the other emulated paths take, held across the open alone: there is no token
             /// to observe here, so nothing else needs to be serialized with it.
             std::lock_guard lock(emu_mutex);
-            buf = object_storage->readObject(StoredObject(emuPath(key)), getReadSettings(), /*read_hint=*/std::nullopt);
+            buf = object_storage->readObject(StoredObject(emuPath(key)), read_settings, /*read_hint=*/std::nullopt);
         }
         buf->nextIfAtEnd();
         return buf;
@@ -918,8 +921,6 @@ Backend::RawRemoval ObjectStorageBackend::removeUnder(
     {
         /// `NOT_IMPLEMENTED` from a storage that does not enforce conditional removal propagates —
         /// fail-closed by construction.
-        /// A key that is already gone answers 404, which maps to `RawRemoval::Gone`: an ordinary answer, not a request error.
-        Expect404ResponseScope absent_key_is_already_removed(Expect404ResponseScope::ErrorCounters::Skip);
         return toRawRemoval(object_storage->removeObjectIfTokenMatches(StoredObject(key), expected_value, request));
     }
 
@@ -997,12 +998,6 @@ void ObjectStorageBackend::removeManyWriteOnce(const std::vector<WriteOnceKey> &
 std::vector<Backend::RawBatchRemoveResult> ObjectStorageBackend::removeManyIfTokensMatch(
     const std::vector<RawConditionalRemove> & removals, TransportAccess & access)
 {
-    return removeManyIfTokensMatchUnder(removals, controlRequest(access.attemptNo()));
-}
-
-std::vector<Backend::RawBatchRemoveResult> ObjectStorageBackend::removeManyIfTokensMatchUnder(
-    const std::vector<RawConditionalRemove> & removals, const ObjectStorageControlRequest & request)
-{
     if (removals.empty())
         return {};
     if (mode != Mode::Native)
@@ -1010,7 +1005,7 @@ std::vector<Backend::RawBatchRemoveResult> ObjectStorageBackend::removeManyIfTok
         std::vector<RawBatchRemoveResult> results;
         results.reserve(removals.size());
         for (const RawConditionalRemove & removal : removals)
-            results.push_back(removeUnder(removal.key, removal.expected_token, request));
+            results.push_back(removeUnder(removal.key, removal.expected_token, controlRequest(access.attemptNo())));
         return results;
     }
 
@@ -1034,11 +1029,9 @@ std::vector<Backend::RawBatchRemoveResult> ObjectStorageBackend::removeManyIfTok
             results.push_back(result.transform(toRawRemoval));
         return std::move(results);
     };
-    /// Covers the one-key requests a storage sends for this batch: an absent key answers 404 there.
-    Expect404ResponseScope absent_key_is_already_removed(Expect404ResponseScope::ErrorCounters::Skip);
     try
     {
-        return to_raw(object_storage->removeObjectsIfTokensMatch(std::move(objects), request));
+        return to_raw(object_storage->removeObjectsIfTokensMatch(std::move(objects), controlRequest(access.attemptNo())));
     }
     catch (const ConditionalBatchDeleteMarker & marker)
     {
