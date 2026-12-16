@@ -15,7 +15,7 @@
 #   (3) assert the count rose above baseline,
 #   (4) DROP TABLE ... SYNC so the refs are unlinked and the blobs/footers become GC fodder,
 #   (5) drain the retire pipeline deterministically via `SYSTEM CAS GC RUN` (bounded
-#       loop on `blobs_condemned` of `system.cas_gc`, NOT a fixed sleep), then run `FSCK` directly on the running
+#       loop on the `FSCK` findings, NOT a fixed sleep), then run `FSCK` directly on the running
 #       disk (T13): a clean reachability audit reading back zero `unreachable`/`dangling` is a
 #       strictly stronger no-leftovers oracle than polling the pool directory ever was.
 # `_pool_meta` (durable single-owner marker) and the `store/` metadata tree are expected to remain.
@@ -84,22 +84,22 @@ fi
 # (4) Drop: refs unlinked synchronously, blobs/footers become unreferenced GC fodder.
 $CLICKHOUSE_CLIENT --query "DROP TABLE t_cas_leftovers SYNC"
 
-# (5) Drain GC deterministically: loop `SYSTEM CAS GC RUN` rounds until the retire
-#     pool's condemned blobs read 0 in `system.cas_gc` after a round that folded (`status = 'Ok'`).
-#     Bounded (~60 rounds, half-second spacing), not a fixed sleep.
-PENDING=1
+# (5) Drain GC deterministically: loop `SYSTEM CAS GC RUN` rounds until `SYSTEM CAS FSCK` reads
+#     zero `unreachable` + `dangling`. FSCK, not the figures of a round, because a round that
+#     did not fold reports none, and the scheduled round may do the last fold. Bounded (~60 rounds,
+#     half-second spacing), not a fixed sleep; columns are looked up BY HEADER NAME (not position).
+FSCK_LEFTOVERS=1
 for _ in $(seq 1 60); do
-    STATUS=$($CLICKHOUSE_CLIENT --query "SYSTEM CAS GC RUN '${DISK_NAME}'" --format TSVWithNames \
-        | awk -F'\t' 'NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next } { print $col["status"] }')
-    if [ "${STATUS}" = "Ok" ]; then
-        PENDING=$($CLICKHOUSE_CLIENT --query "SELECT blobs_condemned FROM system.cas_gc WHERE disk_name = '${DISK_NAME}'")
-        [ "${PENDING}" = "0" ] && break
-    fi
+    $CLICKHOUSE_CLIENT --query "SYSTEM CAS GC RUN '${DISK_NAME}'" > /dev/null
+    FSCK_LEFTOVERS=$($CLICKHOUSE_CLIENT --query "SYSTEM CAS FSCK '${DISK_NAME}'" --format TSVWithNames \
+        | awk -F'\t' 'NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
+                      { print $col["unreachable"] + $col["dangling"] }')
+    [ "${FSCK_LEFTOVERS}" = "0" ] && break
     sleep 0.5
 done
 
-if [ "${PENDING}" != "0" ]; then
-    echo "FAIL: GC did not drain the retire pipeline within the bounded loop (pending=${PENDING})" >&2
+if [ "${FSCK_LEFTOVERS}" != "0" ]; then
+    echo "FAIL: GC left unreachable/dangling objects within the bounded loop (unreachable+dangling=${FSCK_LEFTOVERS})" >&2
     exit 1
 fi
 

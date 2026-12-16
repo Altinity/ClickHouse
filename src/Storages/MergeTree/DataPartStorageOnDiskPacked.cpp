@@ -737,7 +737,7 @@ std::shared_ptr<const PackedFilesReader> DataPartStorageOnDiskPacked::getSkipInd
         /// Resolve the path once and reuse it for both the read and the existence recheck: a
         /// concurrent rename can change getRelativeDataPath() in between, and rechecking a different
         /// path could find the relocated archive and spuriously rethrow the old-path 404.
-        Expect404ResponseScope scope(Expect404ResponseScope::ErrorCounters::Skip);
+        Expect404ResponseScope scope;
         const String data_path = getRelativeDataPath();
         try
         {
@@ -750,14 +750,10 @@ std::shared_ptr<const PackedFilesReader> DataPartStorageOnDiskPacked::getSkipInd
             }
             seedSkipIndicesPackedReader(index ? *index : PackedFilesIO::Index{});
         }
-        catch (Exception & e)
+        catch (const Exception &)
         {
             if (existsFileInTransactionOrDisk(data_path))
-            {
-                /// A 404 under a `Skip` scope is not recorded; rethrown as a failure, it must be.
-                e.recordToSystemErrors();
                 throw;
-            }
         }
     }
     else

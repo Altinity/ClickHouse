@@ -10,7 +10,6 @@
 #include <IO/WriteHelpers.h>
 #include <IO/S3/getObjectInfo.h>
 #include <IO/S3/Requests.h>
-#include <IO/Expect404ResponseScope.h>
 
 #include <aws/core/http/HttpResponse.h>
 
@@ -74,8 +73,8 @@ namespace ErrorCodes
 namespace
 {
 
-/// Thrown only for a 404 of the buffer's own GET inside an `Expect404ResponseScope` opened with `Skip`, so `processException` can tell it
-/// from another `S3Exception` with the same error type.
+/// Thrown only for an answer the buffer's own GET declared, so `processException` can tell it from another `S3Exception`
+/// with the same error type. `S3Exception::clone` slices it to the base type, which counts.
 class DeclaredMissingObject : public S3Exception
 {
 public:
@@ -672,6 +671,8 @@ Aws::S3::Model::GetObjectResult ReadBufferFromS3::sendRequest(size_t attempt, si
     if (read_settings.object_storage_request_mode == ObjectStorageRequestMode::NativeConditional)
         req.setNativeConditional();
 
+    req.setExpectedAnswers({.missing_key = read_settings.object_storage_missing_object_is_expected});
+
     if (range_end_incl)
     {
         req.SetRange(fmt::format("bytes={}-{}", range_begin, *range_end_incl));
@@ -774,7 +775,7 @@ Aws::S3::Model::GetObjectResult ReadBufferFromS3::sendRequest(size_t attempt, si
             "retry the query, or set s3_validate_etag_on_read=0 to disable this check",
             bucket, key, expected_etag);
 
-    if (Expect404ResponseScope::is404SkippedInErrorCounters() && S3::isMissingObjectAnswer(error))
+    if (S3::isExpectedAnswer(S3::Client::getConfirmableAnswers(req, Aws::Http::HttpMethod::HTTP_GET), error))
         throw S3::constructNotCounted([&] { return DeclaredMissingObject(error.GetMessage(), error.GetErrorType()); });
 
     throw S3Exception(error.GetMessage(), error.GetErrorType());
