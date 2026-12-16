@@ -830,7 +830,7 @@ private:
     /// content-addressed decision. Converts the decoupled Core POD `Cas::CasEvent` into a
     /// ContentAddressedLogElement and adds it to the process-wide `cas_log` queue (best-effort), which also
     /// holds rows emitted before the system logs exist. Returns an empty sink when context is null or
-    /// expired. The sink is falsy while `ContentAddressedLog::logQueue().gate` refuses, so emitters build
+    /// expired. The sink is falsy while `ContentAddressedLog::tryGetLogQueue` returns null, so emitters build
     /// no event.
     Cas::CasEventSink makeCasEventSink() const;
 

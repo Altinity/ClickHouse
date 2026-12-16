@@ -25,21 +25,8 @@ namespace DB::ContentAddressedSetting
 extern const ContentAddressedSettingsBool gc_enabled;
 }
 
-namespace ProfileEvents
-{
-extern const Event CASLogEarlyLimitReached;
-extern const Event CASGCLogEarlyLimitReached;
-}
-
 namespace
 {
-
-/// The sum of the counters an event can raise when it is not delivered.
-ProfileEvents::Count droppedRowCounters()
-{
-    return ProfileEvents::global_counters[ProfileEvents::CASLogEarlyLimitReached]
-        + ProfileEvents::global_counters[ProfileEvents::CASGCLogEarlyLimitReached];
-}
 
 /// Reuse the single `ContextSharedPart` owned by the global gtest environment, exactly as the
 /// interpreter tests do. Each returned `Context` is independently owned, so a test can release or
@@ -159,7 +146,7 @@ TEST(CASShutdownExitTest, EmitAfterResetSharedContextExitsCleanly)
             context->setConfig(Poco::AutoPtr<Poco::Util::XMLConfiguration>(new Poco::Util::XMLConfiguration(config_text)));
             auto storage = openTestStorage(context);
             ASSERT_TRUE(storage->poolForTest()->hasEventSink());
-            const auto queue = DB::ContentAddressedLog::logQueue().queue();
+            const auto queue = DB::ContentAddressedLog::tryGetLogQueue();
             if (!queue)
                 std::_Exit(2);
             const auto before_reset = queue->getLastLogIndex();
@@ -174,33 +161,31 @@ TEST(CASShutdownExitTest, EmitAfterResetSharedContextExitsCleanly)
         ::testing::ExitedWithCode(0), "");
 }
 
-/// `nullptr` at construction means the integration is off. Nothing is emitted and NOTHING is counted --
-/// several existing suites construct the storage this way.
-TEST(CASShutdownContext, DisabledIntegrationCountsNothing)
+/// `nullptr` at construction means the integration is off: nothing is emitted and no queue is created.
+/// Several existing suites construct the storage this way.
+TEST(CASShutdownContext, DisabledIntegrationCreatesNoQueue)
 {
     auto storage = openTestStorage();
     ASSERT_FALSE(storage->poolForTest()->hasEventSink());
-    const auto before = droppedRowCounters();
 
     emitTestEvent(*storage);
     emitTestEventPastTheGate(*storage);
 
-    EXPECT_EQ(droppedRowCounters() - before, 0u);
+    EXPECT_EQ(DB::ContentAddressedLog::tryGetLogQueue(), nullptr);
 }
 
-/// A live context whose system log is not configured is ordinary steady state: no event is built,
-/// nothing is emitted, nothing is counted.
-TEST(CASShutdownContext, MissingSystemLogBuildsNoEventAndCountsNothing)
+/// A live context whose config has no `cas_log` section is ordinary steady state: no queue, and no event
+/// is built.
+TEST(CASShutdownContext, MissingSystemLogBuildsNoEventAndCreatesNoQueue)
 {
     auto context = makeTestContext();
     auto storage = openTestStorage(context);
     ASSERT_FALSE(storage->poolForTest()->hasEventSink());
-    const auto before = droppedRowCounters();
 
     EventEmitter{*storage->poolForTest()}.emit([](CasEvent &) { FAIL() << "an event was built without a `cas_log`"; });
     emitTestEventPastTheGate(*storage);
 
-    EXPECT_EQ(droppedRowCounters() - before, 0u);
+    EXPECT_EQ(DB::ContentAddressedLog::tryGetLogQueue(), nullptr);
 }
 
 /// The storage must no longer keep the context alive. This is the property `Server.cpp` relies on when
