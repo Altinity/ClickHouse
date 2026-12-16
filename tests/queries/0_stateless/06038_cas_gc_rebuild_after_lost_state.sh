@@ -6,8 +6,8 @@
 # work again and `SYSTEM CAS FSCK` is clean. Both variants: the file is removed, and the file holds garbage.
 #
 # Disk `a` writes the data and loses its state. Disk `b` is a second disk object over the same pool directory: it has
-# never read `gc/state`, like a server after a restart, so the absent state names the rebuild in its error. A disk
-# that already read the state reports it as vanished or truncated, with code `CORRUPTED_DATA` and no advice.
+# never read `gc/state`, like a server after a restart. An absent state names the rebuild in the error of both disks;
+# a state that does not decode is reported as `CORRUPTED_DATA` by the decoder, without the advice.
 
 CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=error
 

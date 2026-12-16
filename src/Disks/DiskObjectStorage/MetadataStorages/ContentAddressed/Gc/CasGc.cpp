@@ -8040,7 +8040,7 @@ bool Gc::acquireOrRenewLease(GcState & state, std::optional<Etag> & state_etag, 
         {
             if (has_observation)
                 throw Exception(ErrorCodes::CORRUPTED_DATA,
-                    "CAS gc/state vanished after being observed (owner {}, seq {})",
+                    "CAS gc/state vanished after being observed (owner {}, seq {}); run SYSTEM CAS GC REBUILD",
                     u128ToHex(last_seen_owner), last_seen_seq);
             /// A first round creates `gc/state` here, before its first write under `gc/gen/`, so keys there belong
             /// to a lost state whose holds a fresh one would drop. A LIST that misses them only creates the fresh

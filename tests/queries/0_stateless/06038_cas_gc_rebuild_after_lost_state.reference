@@ -1,6 +1,6 @@
 absent: lose gc/state
 absent: run on the disk that read the state
-CORRUPTED_DATA
+CORRUPTED_DATA,run SYSTEM CAS GC REBUILD
 absent: run on the disk that never read it
 CORRUPTED_DATA,run SYSTEM CAS GC REBUILD
 absent: rebuild without FORCE
