@@ -623,5 +623,6 @@ TEST(CASForget, GcRebuildRoundInFlightEndsBeforeForgetReturns)
     forgetter.join();
 
     EXPECT_EQ(pool->lifecycle(), PoolLifecycle::VanishedForgotten);
-    EXPECT_THROW(storage->queueGcRebuild(/*force=*/true), DB::Exception);
+    Cas::tests::expectThrowsCodeWithMessage(ErrorCodes::INVALID_STATE, "erasure was NOT verified",
+        [&] { storage->queueGcRebuild(/*force=*/true); });
 }

@@ -594,6 +594,34 @@ TEST(CASGCRebuildRequest, NewerStateFormatRefuses)
     EXPECT_EQ(*bytesAt(*backend, layout.gcStateKey()), stored);
 }
 
+/// A `gc/state` below generation 4 is refused before anything is queued, with and without `FORCE`.
+TEST(CASGCRebuildRequest, StateBelowGenerationFourRefuses)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
+    const Layout & layout = store->layout();
+    publishPart(store, kNs, "a", "the blob of part a");
+    RowSink sink;
+    CasGcScheduler sched(store, kRequestedRoundsOnly, "test::gc", "ca", sink.logger());
+    sched.start();
+    requestedRound(sched, sink);
+    GcState older = stateOf(*backend, layout);
+    older.header_generation = G_REF_CHAIN;
+    overwrite(*backend, layout.gcStateKey(), encodeGcState(older));
+    const String stored = *bytesAt(*backend, layout.gcStateKey());
+
+    for (const bool force : {false, true})
+    {
+        const DB::Exception refusal = refusalOf([&] { sched.queueRebuild(force); });
+        EXPECT_EQ(refusal.code(), DB::ErrorCodes::UNKNOWN_FORMAT_VERSION) << refusal.message();
+        EXPECT_NE(refusal.message().find("gc/state is at generation 3 in a generation 4 pool"), String::npos)
+            << refusal.message();
+    }
+    sched.stop();
+    EXPECT_EQ(RowSink::finishes(sink.snapshot(), Rec::Trigger::Rebuild), 0u);
+    EXPECT_EQ(*bytesAt(*backend, layout.gcStateKey()), stored);
+}
+
 /// An undecodable `gc/state` is queued without `FORCE`: the round replaces it under the scheduler's identity, and the
 /// next round of the same scheduler is a regular one that commits.
 TEST(CASGCRebuildRequest, UndecodableStateIsQueuedWithoutForce)
