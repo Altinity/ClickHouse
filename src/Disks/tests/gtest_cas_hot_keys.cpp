@@ -311,11 +311,14 @@ TEST(CASHotKeys, ABaseReadThatFailsGivesUpAsReadModifyWriteDoes)
     auto op = requests.admit();
     (void)orThrow(op.create("k", "1", Retry::standard()), "seed");
 
-    /// Enough armed failures to outlast a standard window: the read loop gives up at its deadline.
-    for (int i = 0; i < 64; ++i)
+    /// Enough armed failures to outlast a standard window whatever the jitter draws: the read loop gives up at
+    /// its deadline. A backoff is uniform in [0, 5000] ms, so 64 of them sum to less than the 120 s window about
+    /// once in 500 runs; 1000 of them never do.
+    static constexpr int armed_failures = 1000;
+    for (int i = 0; i < armed_failures; ++i)
         backend->failNextReadWith("k", std::make_exception_ptr(Poco::TimeoutException("read")));
     WriteResult lane = hot_keys.submit("k", op, Retry::standard(), appendTicket(2));
-    for (int i = 0; i < 64; ++i)
+    for (int i = 0; i < armed_failures; ++i)
         backend->failNextReadWith("k", std::make_exception_ptr(Poco::TimeoutException("read")));
     WriteResult verb = op.readModifyWrite("k", appendTicket(2), Retry::standard());
 
