@@ -14,7 +14,7 @@
 #include <memory>
 #include <string>
 
-/// The NON-GATED lifecycle snapshot backing `system.cas_disks`. A Factory-class read (spec §1): I/O-free, no
+/// The NON-GATED lifecycle snapshot backing `system.cas_disks`. I/O-free, no
 /// `store()`/`poolAccess`, truthful in EVERY state — so a not-live / stopped / vanished / never-started disk
 /// stays VISIBLE to the operator instead of silently missing from the table. These tests exercise the
 /// accessors directly: `ContentAddressedMetadataStorage::diskSnapshot` at the storage level, and

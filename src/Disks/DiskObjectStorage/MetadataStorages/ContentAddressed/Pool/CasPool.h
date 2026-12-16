@@ -574,8 +574,8 @@ public:
     /// truth-absent on removes/enumeration — is `checkOpAdmitted`; this covers only the terminal states.
     void throwIfLifecycleTerminal() const;
 
-    /// A non-gated, I/O-free lifecycle snapshot for `system.cas_disks` (spec §7,
-    /// Factory class). Reads only the runtime's atomics — NO backend op — so it is truthful in EVERY
+    /// A non-gated, I/O-free lifecycle snapshot for `system.cas_disks`.
+    /// Reads only the runtime's atomics — NO backend op — so it is truthful in EVERY
     /// state, including the terminal ones the store()-class surface refuses. `detail` says why the pool is
     /// not `Live` and what clears it, empty while `Live` with writes admitted; for a terminal state it is
     /// the reason text `throwIfLifecycleTerminal` throws; `since` is the wall-clock second the current non-`Live`
@@ -940,7 +940,7 @@ public:
 
     /// ---- event audit (system.cas_log) ----
     /// The wiring injects a sink (CasEvent -> SystemLog row) when the log is configured; null sink
-    /// (unit tests, log disabled) makes emitEvent a no-op single branch. PartWriteTxn/Gc reach this via
+    /// (unit tests) or one whose log is disabled makes emitEvent a no-op single branch. PartWriteTxn/Gc reach this via
     /// their owning Pool. `reason`/`detail` on the event carry the decision's full rationale.
     /// Intended only for pre-open wiring or tests with no active mount thread; later installation races emitters.
     /// Every component that emits (this `Pool`, the ref ledger, the manifest reader, the mount

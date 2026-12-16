@@ -182,8 +182,7 @@ WHERE state != 'Live' OR is_read_only OR write_admission_remaining_milliseconds 
 
 Both log tables keep the rows emitted before the logs exist, and write them once the log starts. At most 256 rows
 are kept per log, for all disks together. If a log never starts, its kept rows are never written. After a restart,
-check the events `CASLogEarlyLimitReached` and `CASGCLogEarlyLimitReached`. The value 1 means the limit refused at
-least one row. The value 0 is not a delivery guarantee: rows kept by a log that never starts, and rows lost to a
+check the events `CASLogEarlyLimitReached` and `CASGCLogEarlyLimitReached`. For `CASLogEarlyLimitReached`, the value 1 means the limit refused a producer's check or a row, so rows are probably missing. For `CASGCLogEarlyLimitReached`, the value 1 means the limit refused a row, so at least one row is missing. The value 0 is not a delivery guarantee: rows kept by a log that never starts, and rows lost to a
 full queue or a failed flush, are not counted.
 
 ## Key metrics {#key-metrics}

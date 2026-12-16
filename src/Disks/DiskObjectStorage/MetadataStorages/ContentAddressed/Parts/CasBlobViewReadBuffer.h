@@ -8,16 +8,16 @@
 #include <IO/ReadBufferFromFileView.h>
 #include <Common/Logger.h>
 
-#include <atomic>
 #include <limits>
 #include <memory>
+#include <mutex>
 
 namespace DB::Cas
 {
 
 /// Turns the object store's "no such key" answer to a read of a blob body into a `BlobRead` row of
 /// `system.cas_log` and two counters. Shared by every read buffer of a mounted pool, so the row budget is the
-/// pool's; a remount builds a new reporter and a new budget. Takes no lock of its own.
+/// pool's; a remount builds a new reporter and a new budget. Its only lock guards the row budget.
 class BlobReadReporter
 {
 public:
@@ -38,9 +38,11 @@ private:
     const String disk_name;
     const LoggerPtr log;
 
+    /// Taken only after a failed read. Holds the window rollover and the admission as one step.
+    std::mutex window_mutex;
     /// Start of the current budget window; the first call opens one whatever the clock reads.
-    std::atomic<Int64> window_start_ms{std::numeric_limits<Int64>::min() / 2};
-    std::atomic<UInt64> rows_in_window{0};
+    Int64 window_start_ms = std::numeric_limits<Int64>::min() / 2;
+    UInt64 rows_in_window = 0;
 };
 
 /// The file-view buffer of a blob body read: a plain `ReadBufferFromFileView` that hands the exception of

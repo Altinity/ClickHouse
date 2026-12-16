@@ -28,8 +28,8 @@ public:
     bool isNativeConditional() const { return native_conditional; }
 
     /// Set by `Client::BuildHttpRequest`: an error answer to this attempt is counted by `Client::BuildAWSError`
-    /// after parsing, not by `PocoHTTPClient` from the status. A request the SDK builds without a model request,
-    /// and every credentials helper request, keeps it unset and is counted from the status.
+    /// after parsing, not by `PocoHTTPClient` from the status. A request that does not pass through
+    /// `Client::BuildHttpRequest` keeps it unset and is counted from the status.
     void setErrorCountedAfterParsing() { error_counted_after_parsing = true; }
     bool isErrorCountedAfterParsing() const { return error_counted_after_parsing; }
 

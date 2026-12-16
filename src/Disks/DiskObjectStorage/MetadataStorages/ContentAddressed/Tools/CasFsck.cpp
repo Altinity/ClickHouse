@@ -277,6 +277,7 @@ std::optional<RefTableState> recoverLateRefTable(
     catch (const Exception & e)
     {
         rethrowIfNotAboutTheNamespace(e);
+        deadline.rethrowIfOutOfTime(op, e, kWalkingRefs);
         record_unchecked(authority.life.ns, layout.refCkptKey(authority.life),
             "late ref recheck: the original life checkpoint or replay is unreadable: " + e.message());
         return std::nullopt;
@@ -288,6 +289,24 @@ std::optional<RefTableState> recoverLateRefTable(
             "late ref recheck: the original life checkpoint or replay could not be read");
         return std::nullopt;
     }
+}
+
+/// What a manifest body whose `GET` found nothing turns out to be: absent at `HEAD`, or present at `HEAD` with the
+/// outcome of one more `GET`.
+struct AbsentManifestRecheck
+{
+    bool present_at_head = false;
+    std::optional<Object> body;
+};
+
+AbsentManifestRecheck recheckAbsentManifest(CasOperation & op, const String & key, const ToolDeadline & deadline, std::string_view phase)
+{
+    AbsentManifestRecheck recheck;
+    if (!op.head(key, deadline.bound(op, phase)))
+        return recheck;
+    recheck.present_at_head = true;
+    recheck.body = op.read(key, deadline.bound(op, phase));
+    return recheck;
 }
 
 bool blobStillReferenced(CasOperation & op, Pool & store, const Layout & layout,
@@ -336,6 +355,7 @@ bool blobStillReferenced(CasOperation & op, Pool & store, const Layout & layout,
         catch (const Exception & e)
         {
             rethrowIfNotAboutTheNamespace(e);
+            deadline.rethrowIfOutOfTime(op, e, phase);
             record_unchecked(RootNamespace{ns_part}, bkey, "late blob recheck: the manifest of the ref is unreadable: " + e.message());
             return true;   /// cannot confirm the ref moved away — keep the conservative verdict
         }
@@ -864,9 +884,21 @@ GcSnapshotView readGcSnapshot(CasOperation & op, const Layout & layout, const st
                               bool detail, FsckPhase & progress, const ToolDeadline & deadline, FsckReport & report)
 {
     std::optional<std::pair<uint64_t, uint64_t>> seal_absent_before;
+    uint64_t highest_generation_seen = 0;
     for (size_t attempt_no = 1;; ++attempt_no)
     {
         GcSnapshotAttempt attempt = readGcSnapshotOnce(op, layout, wanted, detail, progress, deadline);
+        /// A round never lowers the generation, and `gc/state` once read does not go away: either is no empty snapshot.
+        if ((attempt_no > 1 && !attempt.view.have_state) || attempt.view.snap_generation < highest_generation_seen)
+        {
+            countIntentUnread(report, "gc/state vanished or went back to an earlier snapshot generation while the GC snapshot "
+                "was being read again, so its rows were not read");
+            attempt.view.complete = false;
+            attempt.view.unread_all = true;
+            attempt.view.have_state = true;   /// read before: an unread snapshot, as for an absent fold seal
+            return std::move(attempt.view);
+        }
+        highest_generation_seen = attempt.view.snap_generation;
         if (attempt.refused_state)
         {
             countIntentUnread(report, fmt::format("{}: every GC round refuses it, so the GC snapshot and its pending rows "
@@ -914,8 +946,8 @@ GcSnapshotView readGcSnapshot(CasOperation & op, const Layout & layout, const st
 String retiredNote(const CondemnedRow & row)
 {
     if (row.standing)
-        return "standing: GC recorded this incarnation as deleted, yet it is present; the intent is present, so a writer "
-               "publishes fresh and GC deletes nothing; investigate if it persists";
+        return "standing: GC recorded this incarnation as deleted, yet it is present; GC deletes "
+               "nothing; investigate if it persists";
     return "candidate since round " + std::to_string(row.condemn_round)
         + ": the deletion intent is not confirmed yet; GC creates it in a later round (expected)";
 }
@@ -1274,7 +1306,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                     std::optional<Object> got = op.read(mkey, deadline.bound(op, kWalkingRefs));
                     if (!got)
                     {
-                        /// A committed ref naming a missing manifest body would be an INV-NO-DANGLE violation —
+                        /// A committed ref naming a missing manifest body would be a dangling ref —
                         /// but the per-ref GET runs later than the namespace's ref recovery, so a stale captured
                         /// row plus a legitimate GC delete of a since-superseded manifest can masquerade as one,
                         /// and a bare GET can lag a present object. Revalidate exactly like the blob `Dangling`
@@ -1282,7 +1314,8 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                         /// plus a fresh checkpoint from its physical life. Count the dangle ONLY when the exact
                         /// object is HEAD-absent AND that life still names THIS exact manifest — otherwise it is
                         /// LIST/GET lag or a phantom stale-row, never a loss.
-                        if (!op.head(mkey, deadline.bound(op, kWalkingRefs)))
+                        AbsentManifestRecheck recheck = recheckAbsentManifest(op, mkey, deadline, kWalkingRefs);
+                        if (!recheck.present_at_head)
                         {
                             if (manifestStillReferenced(op, layout, ns, recovery_authorities, ref_name, mkey,
                                     deadline, record_recovery_unchecked))
@@ -1303,7 +1336,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                         }
                         /// The object is present, so the first GET lagged: read it once more. Still absent, the
                         /// blobs this manifest names cannot be checked, so the namespace is unchecked.
-                        got = op.read(mkey, deadline.bound(op, kWalkingRefs));
+                        got = std::move(recheck.body);
                         if (!got)
                         {
                             findings.verdicts.recordUnchecked(findings.scratch, ns, mkey,
@@ -1494,8 +1527,9 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
             recordLifelessKeys(NamespaceListing{{}, {{key, "a `.meta` key under `blobs/` that is no legacy marker key of this pool"}}});
     }
     std::sort(legacy_markers.begin(), legacy_markers.end());
-    for (const auto & [_, sz] : present_blobs)
-        report.blobs_listed_stored_bytes += sz;
+    for (const auto & [key, sz] : present_blobs)
+        if (layout.parseBlobKey(key))
+            report.blobs_listed_stored_bytes += sz;
     report.legacy_marker = legacy_markers.size();
     report.coverage.blobs_listed = true;
 
@@ -1623,9 +1657,23 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                 if (!id)
                     continue;   /// foreign/malformed key under `manifests/` — contributes no source edge
                 reading.advance();
-                const auto got = op.read(mkey, deadline.bound(op, "reading manifests for the stale-edge check"));
+                std::optional<Object> got = op.read(mkey, deadline.bound(op, "reading manifests for the stale-edge check"));
                 if (!got)
-                    continue;   /// gone between the LIST and the read — genuinely not a live source
+                {
+                    AbsentManifestRecheck recheck
+                        = recheckAbsentManifest(op, mkey, deadline, "reading manifests for the stale-edge check");
+                    if (!recheck.present_at_head)
+                        continue;   /// gone between the LIST and the read — genuinely not a live source
+                    got = std::move(recheck.body);
+                    if (!got)
+                    {
+                        countIntentUnread(report, "the stale-edge check was abandoned: the manifest body " + mkey
+                            + " is present at `HEAD` but absent at `GET`");
+                        stale_edge_check_available = false;
+                        stale_edge_live_set_whole = false;
+                        break;
+                    }
+                }
                 try
                 {
                     const PartManifest body = decodePartManifest(openObject(FormatId::PartManifest, got->bytes));
@@ -2042,6 +2090,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
             ++report.manifests_unreferenced;
             if (detail)
             {
+                deadline.check("listing manifests");
                 BuildPrefix prefix;
                 const bool parsed = parseBuildPrefix(layout, mkey, prefix);
                 FsckObject o;
@@ -2058,6 +2107,8 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
         }
     }
     debris_phase.end();
+    /// The reads above are not bounded by the deadline, so a scan over its limit must not return as finished.
+    deadline.check("listing manifests");
     report.coverage.manifests_listed = true;
 }
 

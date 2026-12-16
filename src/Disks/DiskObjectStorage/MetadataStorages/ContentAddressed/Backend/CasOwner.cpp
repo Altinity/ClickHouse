@@ -83,7 +83,9 @@ std::function<void()> makeQueryInterruptCheck(std::shared_ptr<QueryStatus> query
     {
         /// Also throws the kill's verdict. `false` is the break overflow mode, which a scan has no partial result for.
         if (!status->checkTimeLimit())
-            throw Exception(ErrorCodes::TIMEOUT_EXCEEDED, "Timeout exceeded");
+            throw Exception(ErrorCodes::TIMEOUT_EXCEEDED,
+                "Timeout exceeded: `max_execution_time` passed during a CAS scan, which has no partial result under "
+                "`timeout_overflow_mode = 'break'`");
     };
 }
 

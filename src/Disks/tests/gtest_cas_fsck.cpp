@@ -172,11 +172,23 @@ public:
         pending_prefix_mutation = std::move(mutation);
     }
 
+    /// The first read of `key` finds nothing though the object is present, as a lagging `GET` does.
+    void lagFirstGet(String key)
+    {
+        std::lock_guard<std::mutex> lock(arm_mutex);
+        lagging_key = std::move(key);
+    }
+
     std::optional<Raw> read(const String & key, TransportAccess & access) override
     {
         std::function<void()> to_run;
         {
             std::lock_guard<std::mutex> lock(arm_mutex);
+            if (!lagging_key.empty() && key == lagging_key)
+            {
+                lagging_key.clear();
+                return std::nullopt;
+            }
             if (pending_mutation && key == armed_key)
             {
                 to_run = std::move(pending_mutation);
@@ -196,6 +208,7 @@ public:
 private:
     std::mutex arm_mutex;
     String armed_key;
+    String lagging_key;
     std::function<void()> pending_mutation;
     String armed_prefix;
     std::function<void()> pending_prefix_mutation;
@@ -3153,7 +3166,7 @@ TEST(CASFsck, StandingRowKeepsItsBitInTheReport)
     EXPECT_EQ(rep.pending_without_intent, 0u);
     EXPECT_TRUE(anyNoteContains(rep, FsckClass::StandingPresent, "standing"));
     EXPECT_NE(formatFsckSummary(rep).find("blobs_standing_present=1"), String::npos) << formatFsckSummary(rep);
-    EXPECT_TRUE(rep.clean()) << "advisory: the intent is present, so a writer publishes fresh";
+    EXPECT_TRUE(rep.clean()) << "advisory: GC records the row and deletes nothing";
     EXPECT_EQ(countKeyRequests(f.backend->journal(), JournalVerb::Read, f.intentKey(1)), 0u) << "a standing row's intent is not read";
 }
 
@@ -6734,6 +6747,16 @@ TEST(CASFsckInterrupt, AQueryPastItsTimeLimitStopsTheScan)
     });
 }
 
+/// A scan has no partial result, so a time limit in `break` mode stops it with a message that says what timed out.
+TEST(CASFsckInterrupt, ABreakModeTimeLimitNamesTheScanInItsMessage)
+{
+    onThread(true, [&]
+    {
+        CasKillableQuery query(getContext().context, /*max_execution_time_seconds=*/0.000001, /*timeout_break=*/true);
+        expectThrowsCodeWithMessage(DB::ErrorCodes::TIMEOUT_EXCEEDED, "during a CAS scan", makeQueryInterruptCheck(query.status));
+    });
+}
+
 TEST(CASFsckInterrupt, NoQueryMeansNoInterruption)
 {
     EXPECT_NO_THROW(makeQueryInterruptCheck(nullptr)());
@@ -7291,4 +7314,180 @@ TEST(CASFsck, AnUnreadableManifestInTheLateBlobRecheckLeavesTheNamespaceUnchecke
     EXPECT_EQ(rep.unchecked, 1u) << formatFsckSummary(rep);
     EXPECT_TRUE(rep.incomplete());
     EXPECT_FALSE(rep.clean());
+}
+
+/// A late recheck whose `_ckpt` read gives up with less time left than one attempt is the scan's timeout, not an
+/// unchecked namespace under a missing-blob verdict the recheck never confirmed.
+TEST(CASFsckPartial, ALateRecheckThatRunsOutOfTimeEndsTheScanAsPartialInsteadOfKeepingTheMissingVerdict)
+{
+    auto backend = std::make_shared<EnvelopeFsckFaultBackend>();
+    PoolPtr store = openPoolForTest(backend);
+    const Layout & layout = store->layout();
+    const RootNamespace ns{"00/late_out_of_time@cas@"};
+    const ManifestRef r = ref(9, 0xBA);
+    writeManifestRaw(*backend, layout, ns, r, {blobEntryFor("a", numberedBlobHash(1))});
+    writeFsckCheckpoint(*backend, layout, ns,
+        RefTxnId{1, publishCommittedTransition(*backend, layout, ns, "tbl", std::nullopt, r)});
+    CasRequests requests = DB::Cas::tests::openRequestsForTest(backend);
+    CasOperation op = requests.admit();
+    const NamespaceLifeId life = *CasRefCatalog::lifeIfCataloged(op, layout, ns);
+    const String ckpt = layout.refCkptKey(life);
+    const FsckReport control = runFsck(*store, /*detail=*/false);
+    ASSERT_EQ(control.blobs_missing, 1u) << "positive control: the late recheck confirms the loss";
+
+    const auto clock = VirtualRetryClock::installOn(store);
+    const ToolDeadline deadline = fsckDeadlineIn(*store, std::chrono::seconds(2));
+    /// The missing blob's `HEAD` precedes the late recheck: from there on its `_ckpt` read times out.
+    backend->beforeHead(layout.blobKey(blobRefOf(1)), [&]
+    {
+        advanceUntilLeft(*clock, deadline, kFsckEnvelopeMs / 2);
+        backend->timed_out_reads.insert(ckpt);
+    });
+
+    const FsckReport report = runFsck(*store, /*detail=*/false, {}, deadline, /*partial_on_deadline=*/true);
+
+    ASSERT_TRUE(report.partial) << formatFsckSummary(report);
+    EXPECT_NE(report.partial_reason.find("exceeded the deadline during 'walking refs'"), String::npos) << report.partial_reason;
+    EXPECT_EQ(report.unchecked, 0u) << formatFsckSummary(report);
+    EXPECT_EQ(report.blobs_missing, 0u) << "the loss was never confirmed: " << formatFsckSummary(report);
+}
+
+/// The late recheck's read of the manifest that names the missing blob gives up with less time left than one attempt:
+/// that is the scan's timeout too, not an unchecked namespace under a missing-blob verdict the recheck never confirmed.
+TEST(CASFsckPartial, ALateRecheckManifestReadThatRunsOutOfTimeEndsTheScanAsPartial)
+{
+    auto backend = std::make_shared<EnvelopeFsckFaultBackend>();
+    PoolPtr store = openPoolForTest(backend);
+    const Layout & layout = store->layout();
+    const RootNamespace ns{"00/late_manifest_out_of_time@cas@"};
+    const ManifestRef r = ref(9, 0xBB);
+    writeManifestRaw(*backend, layout, ns, r, {blobEntryFor("a", numberedBlobHash(1))});
+    writeFsckCheckpoint(*backend, layout, ns,
+        RefTxnId{1, publishCommittedTransition(*backend, layout, ns, "tbl", std::nullopt, r)});
+    const String manifest_key = layout.manifestKey(ManifestId{ns, r});
+    /// The manifest is read first by the recheck itself: a scan before it would leave the decoded body in the pool's cache.
+
+    const auto clock = VirtualRetryClock::installOn(store);
+    const ToolDeadline deadline = fsckDeadlineIn(*store, std::chrono::seconds(30));
+    backend->beforeHead(layout.blobKey(blobRefOf(1)), [&]
+    {
+        advanceUntilLeft(*clock, deadline, kFsckEnvelopeMs + 1000);
+        backend->timed_out_reads.insert(manifest_key);
+    });
+
+    const FsckReport report = runFsck(*store, /*detail=*/false, {}, deadline, /*partial_on_deadline=*/true);
+
+    ASSERT_TRUE(report.partial) << formatFsckSummary(report);
+    EXPECT_NE(report.partial_reason.find("exceeded the deadline during 'head-checking reachable blobs'"), String::npos) << report.partial_reason;
+    EXPECT_EQ(report.unchecked, 0u) << formatFsckSummary(report);
+    EXPECT_EQ(report.blobs_missing, 0u) << "the loss was never confirmed: " << formatFsckSummary(report);
+
+    /// The faults off, the same pool confirms the loss: the scan above did not end early for lack of a loss to find.
+    backend->timed_out_reads.clear();
+    const FsckReport control = runFsck(*store, /*detail=*/false);
+    EXPECT_EQ(control.blobs_missing, 1u) << formatFsckSummary(control);
+}
+
+/// The scan's last phase reads the owner of each orphan manifest: a deadline that passes there ends the scan as
+/// partial instead of returning a finished one.
+TEST(CASFsckPartial, ADeadlinePassingInTheOrphanManifestReadsEndsTheDetailScanAsPartial)
+{
+    auto backend = std::make_shared<FsckFaultBackend>();
+    PoolPtr store = openPoolForTest(backend);
+    const Layout & layout = store->layout();
+    const RootNamespace ns{"00/orphan_deadline@cas@"};
+    writeFsckCheckpoint(*backend, layout, ns, RefTxnId{1, appendRefLogSeed(*backend, layout, ns, {})});
+    writeManifestRaw(*backend, layout, ns, ref(1, 0xC1), {blobEntryFor("a", numberedBlobHash(1))});
+    const FsckReport control = runFsck(*store, /*detail=*/true);
+    ASSERT_EQ(control.manifests_unreferenced, 1u) << "positive control: the manifest is an orphan";
+    ASSERT_FALSE(control.partial);
+
+    const auto clock = VirtualRetryClock::installOn(store);
+    const ToolDeadline deadline = fsckDeadlineIn(*store, std::chrono::seconds(2));
+    backend->beforeRead(layout.mountKey("00"), /*skip=*/0, [&] { advancePast(*clock, deadline); });
+
+    const FsckReport report = runFsck(*store, /*detail=*/true, {}, deadline, /*partial_on_deadline=*/true);
+
+    ASSERT_TRUE(report.partial) << formatFsckSummary(report);
+    EXPECT_NE(report.partial_reason.find("exceeded the deadline"), String::npos) << report.partial_reason;
+    EXPECT_TRUE(report.incomplete()) << formatFsckSummary(report);
+}
+
+/// The retry after a missing adopted seal reads `gc/state` again. A `gc/state` that is gone or back at generation zero
+/// then is no empty snapshot, as a GC round also refuses it: the snapshot is unread.
+TEST(CASFsck, StateVanishedOrRegressedAfterAMissingSealLeavesTheSnapshotUnread)
+{
+    for (const bool vanish : {true, false})
+    for (const bool detail : {false, true})
+    {
+        SCOPED_TRACE(fmt::format("{}, detail={}", vanish ? "gc/state vanishes" : "gc/state returns to generation zero", detail));
+        FsckGcFixture f;
+        f.drop();
+        f.round();
+        f.removeIntent(1);
+        const String seal_key = adoptedSealKeyOf(f);
+        removeFsckFixtureKey(*f.backend, seal_key);
+        const Layout & layout = f.store->layout();
+        f.backend->beforeRead(seal_key, 0, [&]
+        {
+            if (vanish)
+            {
+                removeFsckFixtureKey(*f.backend, layout.gcStateKey());
+                return;
+            }
+            OperationForTest op(*f.backend);
+            const auto current = (*op).read(layout.gcStateKey(), Retry::standard());
+            GcState zero = decodeGcState(current->bytes);
+            zero.snap_generation = 0;
+            ASSERT_TRUE(std::holds_alternative<Committed>(
+                (*op).replace(layout.gcStateKey(), encodeGcState(zero), current->etag, Retry::standard())));
+        });
+
+        const FsckReport rep = runFsck(*f.store, detail);
+
+        EXPECT_EQ(rep.intent_unread, 1u) << formatFsckSummary(rep);
+        EXPECT_FALSE(rep.clean()) << formatFsckSummary(rep);
+        expectGcClassCellsUnmeasured(rep);
+        /// An unread snapshot labels no body as awaiting GC and measures no stale edge.
+        EXPECT_EQ(rep.awaiting_gc, 0u) << formatFsckSummary(rep);
+        EXPECT_EQ(rep.unaccounted, 0u) << formatFsckSummary(rep);
+        EXPECT_FALSE(rep.stale_edge_measured) << formatFsckSummary(rep);
+        for (const FsckObject & object : rep.objects)
+            EXPECT_NE(object.cls, FsckClass::AwaitingGc) << object.key;
+    }
+}
+
+/// A manifest body whose `GET` lags a present object is no missing source: the stale-edge check reads it once more, and a
+/// body it still cannot read abandons the check instead of accusing the edge.
+TEST(CASFsck, ALaggingManifestGetInTheStaleEdgeCheckIsNotAStaleEdge)
+{
+    StaleEdgeFixture f;
+    f.publish("live", {2});
+    f.publish("pending_drop", {1});
+    f.gc.runRegularRound();
+    f.drop("pending_drop");
+    const FsckReport control = runFsck(*f.store, /*detail=*/true);
+    ASSERT_EQ(control.stale_edge, 0u) << "positive control: the source manifest is present";
+
+    f.backend->lagFirstGet(f.manifestKeyOf("pending_drop"));
+
+    const FsckReport report = runFsck(*f.store, /*detail=*/true);
+
+    EXPECT_EQ(report.stale_edge, 0u) << formatFsckSummary(report);
+    EXPECT_EQ(countVerdictsAtKey(report, f.bodyKey(1), FsckClass::StaleEdge), 0u);
+}
+
+/// A foreign key under `blobs/` is rejected without adding its size to the listed bytes.
+TEST(CASFsck, UnparsableBlobKeyAddsNoListedBytes)
+{
+    FsckGcFixture f(0, {0});
+    f.drop();
+    const FsckReport before = runFsck(*f.store, /*detail=*/false);
+    ASSERT_GT(before.blobs_listed_stored_bytes, 0u) << "positive control: the zero body is listed";
+
+    plantForeignBody(*f.backend, foreignBlobKey(f.store->layout()));
+    const FsckReport after = runFsck(*f.store, /*detail=*/false);
+
+    EXPECT_EQ(after.lifeless_keys, before.lifeless_keys + 1);
+    EXPECT_EQ(after.blobs_listed_stored_bytes, before.blobs_listed_stored_bytes);
 }
