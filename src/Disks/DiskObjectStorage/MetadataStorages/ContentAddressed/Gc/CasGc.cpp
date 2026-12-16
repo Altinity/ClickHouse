@@ -6782,7 +6782,8 @@ std::optional<std::map<ManifestId, OwnerChange>> ownerChangesAbove(
     }
     catch (const Exception & e)
     {
-        if (!isMalformedStoredRecordError(e))
+        /// A record in a newer format decodes after this server's upgrade, so it fails the rebuild instead.
+        if (!isMalformedStoredRecordError(e) || e.code() == ErrorCodes::UNKNOWN_FORMAT_VERSION)
             throw;
         why = e.message();
         return std::nullopt;
