@@ -1407,7 +1407,9 @@ Field getFieldFromColumnForASTLiteralImpl(const ColumnPtr & column, size_t row, 
         case TypeIndex::Date: [[fallthrough]];
         case TypeIndex::Date32: [[fallthrough]];
         case TypeIndex::DateTime: [[fallthrough]];
-        case TypeIndex::DateTime64:
+        case TypeIndex::DateTime64: [[fallthrough]];
+        /// A `Time64` field is a scaled decimal: its plain text (e.g. '45296.789') is not parsed back as `Time64`.
+        case TypeIndex::Time64:
         {
             WriteBufferFromOwnString buf;
             data_type->getDefaultSerialization()->serializeText(*column, row, buf, {});
