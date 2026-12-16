@@ -2059,8 +2059,8 @@
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT disk_name,\n       countIf(is_leader = 1) AS leaders,\n       count() AS servers,\n       countIf(state = 'Running') AS running_now,\n       argMaxIf(hostName(), last_success_time, is_leader = 1) AS leader_host,\n       min(if(last_success_time IS NULL, 4294967295, dateDiff('second', last_success_time, now()))) AS last_success_age_s,\n       maxIf(deferred_rounds, is_leader = 1) AS deferred_rounds,\n       anyIf(last_round_status, is_leader = 1) AS leader_last_status\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND state != 'Disabled'\nGROUP BY disk_name\nORDER BY disk_name",
-     "rawQuery": "SELECT disk_name,\n       countIf(is_leader = 1) AS leaders,\n       count() AS servers,\n       countIf(state = 'Running') AS running_now,\n       argMaxIf(hostName(), last_success_time, is_leader = 1) AS leader_host,\n       min(if(last_success_time IS NULL, 4294967295, dateDiff('second', last_success_time, now()))) AS last_success_age_s,\n       maxIf(deferred_rounds, is_leader = 1) AS deferred_rounds,\n       anyIf(last_round_status, is_leader = 1) AS leader_last_status\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND state != 'Disabled'\nGROUP BY disk_name\nORDER BY disk_name",
+     "query": "SELECT disk_name,\n       countIf(is_leader = 1) AS leaders,\n       count() AS servers,\n       countIf(state = 'Running') AS running_now,\n       argMaxIf(hostName(), last_success_time, is_leader = 1) AS leader_host,\n       min(if(last_success_time IS NULL, 4294967295, dateDiff('second', last_success_time, now()))) AS last_success_age_s,\n       maxIf(too_few_changes_rounds, is_leader = 1) AS too_few_changes_rounds,\n       anyIf(last_round_status, is_leader = 1) AS leader_last_status\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND state != 'Disabled'\nGROUP BY disk_name\nORDER BY disk_name",
+     "rawQuery": "SELECT disk_name,\n       countIf(is_leader = 1) AS leaders,\n       count() AS servers,\n       countIf(state = 'Running') AS running_now,\n       argMaxIf(hostName(), last_success_time, is_leader = 1) AS leader_host,\n       min(if(last_success_time IS NULL, 4294967295, dateDiff('second', last_success_time, now()))) AS last_success_age_s,\n       maxIf(too_few_changes_rounds, is_leader = 1) AS too_few_changes_rounds,\n       anyIf(last_round_status, is_leader = 1) AS leader_last_status\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND state != 'Disabled'\nGROUP BY disk_name\nORDER BY disk_name",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -2168,7 +2168,7 @@
      {
       "matcher": {
        "id": "byName",
-       "options": "deferred_rounds"
+       "options": "too_few_changes_rounds"
       },
       "properties": [
        {

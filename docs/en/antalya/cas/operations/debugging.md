@@ -81,7 +81,7 @@ SELECT server_root_id, is_leader, state, last_success_time,
        dateDiff('second', last_success_time, now()) AS last_success_age_seconds
 FROM system.cas_gc WHERE disk_name = 'cas';
 
-SELECT event_time, status, blobs_condemned, blobs_scheduled_for_deletion,
+SELECT event_time, status, blobs_newly_condemned, blobs_scheduled_for_deletion,
        blob_deletes_answered, blob_delete_failures, is_deletion_suppressed, anomalies
 FROM system.cas_gc_log
 WHERE event_type = 'RoundFinish' AND disk_name = 'cas'
@@ -90,7 +90,7 @@ ORDER BY event_time DESC LIMIT 10;
 
 A `NULL` `last_success_time` means this server's GC has not completed a round as leader since it
 started. A `0` `is_leader` means this node does not reclaim for this disk now, unless a manual run takes a free lease — check the peer that holds
-leadership instead. A steady `blobs_condemned` with `blobs_scheduled_for_deletion` stuck at `0` means objects
+leadership instead. A steady `blobs_newly_condemned` with `blobs_scheduled_for_deletion` stuck at `0` means objects
 are being found but their deletion intents are never confirmed: check `CASGCIntentCreatesUnconfirmed` and
 the bucket's rights on `blob-intents/` (see [condemnation and deletion](/antalya/cas/architecture/garbage-collection#condemn-delete)).
 A store that refuses an intent create or an intent delete outright fails the round instead: the `RoundFinish` row carries
