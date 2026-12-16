@@ -923,6 +923,8 @@ void CasGcScheduler::loop()
             /// with or without this flag. A non-transient failure still clears it: a logic-broken leader
             /// must stay depositable, and with the flag held its heartbeat would keep beating and no
             /// follower could ever steal a lease whose holder cannot complete a round.
+            /// A leader deposed during a pause fails with a transient `NETWORK_ERROR` too, so it shows `is_leader = 1`
+            /// and pulses until a later round finds the other lease. Its commit is still fenced by the `gc/state` token.
             if (!isTransientGcRoundError(getCurrentExceptionCode()))
                 i_am_leader.store(false, std::memory_order_relaxed);
             tryLogCurrentException(log, "CA GC round failed (will retry next tick)");

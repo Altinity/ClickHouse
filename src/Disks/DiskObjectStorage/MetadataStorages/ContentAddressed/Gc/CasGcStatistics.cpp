@@ -209,6 +209,7 @@ ManifestFigures manifestFiguresOf(const PartManifest & body, uint64_t stored_byt
         if (entry.placement != EntryPlacement::Inline)
             continue;
         ++figures.inline_files;
+        /// Cannot wrap: every inline payload is held in `body`.
         figures.inline_bytes += entry.size();
     }
     return figures;

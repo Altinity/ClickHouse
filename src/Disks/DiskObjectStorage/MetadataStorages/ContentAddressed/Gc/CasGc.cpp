@@ -7026,6 +7026,9 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
     /// own. `seq` never goes back, so no later round mints the `(generation, attempt)` of a run this round wrote
     /// and did not commit. Without a lease the flushes count from 1: the generation is above every listed one,
     /// and no regular round writes under `gc/gen/` while `gc/state` is lost, as its lease step throws first.
+    /// Two servers that rebuild a lost state at once mint the same `(generation, attempt)`. The slower one fails with
+    /// `CORRUPTED_DATA` on divergent bytes; with byte-equal seals, the statistics object a follower reads can be the
+    /// loser's, as it is created once per attempt. Accepted for this operator-run recovery: run it on one server.
     uint64_t attempts_without_lease = 0;
     const auto reserve_attempt = [&]() -> uint64_t
     {
@@ -7132,6 +7135,8 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
             const std::optional<RefStopPlan> end_plan = planRefStops(reads, layout, life, *grounding.walk_from,
                 RefLifeHint{.logs = listed_logs}, planned_bodies, planning_absent_reads, [&] { return !may_continue(); },
                 /*max_crossings=*/std::numeric_limits<uint64_t>::max());
+            /// Epoch crossings are not capped: a writer that opens epochs faster than this reads them keeps the
+            /// planning of this life going, and regular rounds wait. Only a stop or a shutdown ends it.
             if (!end_plan)
                 throw_why_stopped();
             RetainedRefBodiesReader planned_reader(op, planned_bodies);
@@ -7708,7 +7713,8 @@ bool Gc::acquireOrRenewLease(GcState & state, std::optional<Etag> & state_etag, 
                     "CAS gc/state vanished after being observed (owner {}, seq {})",
                     u128ToHex(last_seen_owner), last_seen_seq);
             /// A first round creates `gc/state` here, before its first write under `gc/gen/`, so keys there belong
-            /// to a lost state whose holds a fresh one would drop.
+            /// to a lost state whose holds a fresh one would drop. A LIST that misses them only creates the fresh
+            /// state; one that shows a key never refuses a pool without history, as a LIST never invents keys.
             if (gcGenerationsListed(op, store->layout()))
                 throw Exception(ErrorCodes::CORRUPTED_DATA,
                     "gc/state is absent on a pool with GC history; run SYSTEM CAS GC REBUILD");
