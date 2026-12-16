@@ -46,10 +46,13 @@ BlobReadReporter::BlobReadReporter(CasEventSink sink_, Layout layout_, String di
 /// `2 * ROWS_PER_WINDOW`: a full old window, then a full new one.
 bool BlobReadReporter::admit(Int64 now_ms) noexcept
 {
-    Int64 start = window_start_ms.load(std::memory_order_relaxed);
-    if (now_ms - start >= WINDOW_MS && window_start_ms.compare_exchange_strong(start, now_ms))
-        rows_in_window.store(0, std::memory_order_relaxed);
-    return rows_in_window.fetch_add(1, std::memory_order_relaxed) < ROWS_PER_WINDOW;
+    std::lock_guard lock(window_mutex);
+    if (now_ms - window_start_ms >= WINDOW_MS)
+    {
+        window_start_ms = now_ms;
+        rows_in_window = 0;
+    }
+    return rows_in_window++ < ROWS_PER_WINDOW;
 }
 
 void BlobReadReporter::report(const std::exception & e, const PartFolderView & view, const ManifestEntry & entry) noexcept

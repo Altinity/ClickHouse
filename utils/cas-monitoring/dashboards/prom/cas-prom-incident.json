@@ -1311,11 +1311,11 @@
   {
    "type": "timeseries",
    "title": "CAS requests per second, by object kind",
-   "description": "Calls of the CAS backend to its object store, by object kind (blob, manifest, ref, intent, server_root, gc_state, other). Counts calls, not HTTP requests: retries inside the client are not seen. Line 'errors and conflicts' adds the calls that ended in error or conflict, all kinds. Reads the server's own endpoint (ClickHouseDimensionalMetrics_cas_requests_total): empty with the operator exporter and with scrape-config-example.yml, which drop it.",
+   "description": "Calls of the CAS backend to its object store, by object kind (blob, manifest, ref, intent, server_root, gc_state, other). Counts calls, not HTTP requests: retries inside the client are not seen. Line 'errors and conflicts' adds the calls that ended in error or conflict, all kinds. Reads the server's own endpoint (ClickHouseDimensionalMetrics_cas_requests_total): empty with the operator exporter and with scrape-config-example.yml, which drop it. Rates can miss the first burst of each label combination: check the cumulative counts in `system.dimensional_metrics`.",
    "targets": [
     {
      "refId": "A",
-     "expr": "sum by (object) (rate(ClickHouseDimensionalMetrics_cas_requests_total[$__rate_interval]))",
+     "expr": "sum by (object) (rate(ClickHouseDimensionalMetrics_cas_requests_total{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
      "legendFormat": "{{object}}",
      "instant": false,
      "range": true,
@@ -1327,7 +1327,7 @@
     },
     {
      "refId": "B",
-     "expr": "sum(rate(ClickHouseDimensionalMetrics_cas_requests_total{outcome=~\"error|conflict\"}[$__rate_interval]))",
+     "expr": "sum(rate(ClickHouseDimensionalMetrics_cas_requests_total{outcome=~\"error|conflict\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
      "legendFormat": "errors and conflicts",
      "instant": false,
      "range": true,

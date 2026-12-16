@@ -2473,7 +2473,7 @@
   {
    "type": "timeseries",
    "title": "GC read-ahead: used, inline, wasted per second",
-   "description": "Used: reads whose request was started ahead of the fold and that it took (CASGCReadAheadHits). Inline: reads the fold made itself because none was started ahead (CASGCReadAheadMisses). Wasted: requests started ahead and never taken (CASGCReadAheadWasted). All read families are summed. At cas_gc_io_concurrency 1 every read is inline. A high wasted rate means walks stop early or the look-ahead runs too far.",
+   "description": "Used: reads whose request was started ahead of the fold and that it took (CASGCReadAheadHits). Inline: reads the fold made itself because none was started ahead (CASGCReadAheadMisses). Wasted: requests started ahead and never taken (CASGCReadAheadWasted). All read families are summed. At cas_gc_io_concurrency 1 every read is inline. A high wasted rate means walks stop early or the look-ahead runs too far. Across all disks on the selected hosts. The disk filter does not apply.",
    "targets": [
     {
      "refId": "A",
@@ -2568,7 +2568,7 @@
   {
    "type": "timeseries",
    "title": "GC read-ahead: used share",
-   "description": "Used over used plus inline, from 0 to 1. Low means most reads wait on the store one by one: check cas_gc_io_concurrency. Empty when GC did no reads in the interval.",
+   "description": "Used over used plus inline, from 0 to 1. Low means most reads wait on the store one by one: check cas_gc_io_concurrency. Empty when GC did no reads in the interval. Across all disks on the selected hosts. The disk filter does not apply.",
    "targets": [
     {
      "refId": "A",

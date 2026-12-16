@@ -649,11 +649,13 @@ least that long after the first run that saw the lease; two back-to-back runs do
 A `Terminated` or `Fenced` slot says only that the slot is terminal. It means a possible **new** removal, and each new removal needs a fresh check of the identity, the shutdown and the intent. It is never a reason to repeat an earlier removal: for that, use the [rerun rule](#rejoin-rerun-rule).
 
 **Verification.** After `status = 'Ok'`, `system.cas_pool_members` shows the member's
-row as `Retired` with `is_retirement_verified = 1` (an unfinished run leaves `is_retirement_verified = 0`); a `SYSTEM CAS GC RUN` no longer waits on its heartbeat. Run it on the GC leader (`is_leader = 1` in `system.cas_gc`); on another node it does nothing. See
+row as `Retired` with `is_retirement_verified = 1` (an unfinished run leaves `is_retirement_verified = 0`); a `SYSTEM CAS GC RUN` no longer waits on its heartbeat. Before running it, check that no one stopped GC on purpose: a manual run bypasses a stop (see [GC does not run](/antalya/cas/operations/health#gc-not-running)). Run it on the GC leader (`is_leader = 1` in `system.cas_gc`); on another node it does nothing. See
 [mount, unmount, crash](/antalya/cas/architecture/mounts-and-leases#mount-lifecycle) for how the
 claim, drain, and retirement steps fit into the mount-slot lifecycle.
 
 ### Bringing a member back {#rejoin}
+
+Before you run `SYSTEM CAS GC RUN` or restart the server, check that no one stopped GC on purpose: both bypass a stop (see [GC does not run](/antalya/cas/operations/health#gc-not-running)).
 
 Restart the server. A server whose `server_root_id` was decommissioned rejoins the pool on its next start,
 with the same or a new `server_uuid`. It comes back empty: its local table definitions attach with no data.
@@ -662,14 +664,14 @@ The start rejoins only after the decommission finished:
 
 - the last run reported `status = 'Ok'`, and `system.cas_pool_members` shows the member as `Retired` with
   `is_retirement_verified = 1`;
-- GC removed the catalog rows and manifests of the old life: run `SYSTEM CAS GC RUN '<disk>'` on the GC leader
+- GC removed the catalog rows and manifests of the old life. First check that no one stopped GC on purpose (`SYSTEM CAS GC RUN` and a restart both bypass a stop; see [GC does not run](/antalya/cas/operations/health#gc-not-running)). Then wait for background rounds, or run `SYSTEM CAS GC RUN '<disk>'` on the GC leader
   (`is_leader = 1` in `system.cas_gc`) after the verified run; it can take several rounds.
 
 | Start fails with | Action |
 |---|---|
 | `cannot rejoin` | `epoch` or `mount` is missing: the id was retired by 26.6.4 or the object was deleted by hand. Configure a new `cas_server_root_id` |
 | `decommission is not finished` | finish the decommission under the [rerun rule](#rejoin-rerun-rule) until it returns `status = 'Ok'`, then restart |
-| `previous life remains` | the message names the part left, and for catalog rows the first namespaces and their state. Catalog rows or manifests: run `SYSTEM CAS GC RUN '<disk>'` on the GC leader, `is_leader = 1` (it can take several rounds) and restart. A row that stays `removing` for many rounds is held by GC: the leader counts it in `CASGCStuckRemovals` and its stuck-removal warning names the reason. An object under `roots/<server_root_id>/`: do not delete it by hand: it can belong to a member whose id starts with `<server_root_id>/`. Escalate |
+| `previous life remains` | the message names the part left, and for catalog rows the first namespaces and their state. Catalog rows or manifests: first check that no one stopped GC on purpose, then wait for background rounds or run `SYSTEM CAS GC RUN '<disk>'` on the GC leader, `is_leader = 1` (it can take several rounds), and restart after the cleanup. A row that stays `removing` for many rounds is held by GC: the leader counts it in `CASGCStuckRemovals` and its stuck-removal warning names the reason. An object under `roots/<server_root_id>/`: do not delete it by hand: it can belong to a member whose id starts with `<server_root_id>/`. Escalate |
 | `still running` | a decommission run, a killed run or an interrupted restart holds the slot: wait for the run to finish, or for the lease to lapse and GC to fence it (at a round start, after it has watched the lease unchanged for the threshold), then restart |
 | `kept changing` | other starts or a decommission run kept rewriting the owner or the slot during this start: restart |
 | `no server uuid` | the process (for example `clickhouse disks` before a uuid file exists) has no server uuid and never rejoins: start the server that should own the id |

@@ -296,7 +296,7 @@ If a server ran under that id after the tombstone time, stop and investigate. A 
 - These events count every S3 request of the server, not only CAS. If they rise while `CASRequestReissue` does not, look for other S3 users, for example in `system.query_log`.
 - Timeouts, 500 answers and `RequestTimeout` are not counted as throttling. They show in `CASRequestReissue` and in `S3ReadRequestsErrors` and `S3WriteRequestsErrors`.
 - Dashboard: the panel "Throttling (429 and 503) per second" in `cas-prom-overview` (operator metric names), or "Throttling and object-store errors per second" in `cas-sql-overview`.
-- `system.cas_gc_log`: `delete_blob_throttle_answers` above `0` in `DeleteScheduledBlobs` phase rows, for GC deletes.
+- `system.cas_gc_log`: `phase_metrics['delete_blob_throttle_answers']` above `0` in `DeleteScheduledBlobs` phase rows, for GC deletes.
 - `last_lease_renewal_error` in `system.cas_disks` names the failing request, when lease renewals fail.
 - Writes slow down. See [troubleshooting](/antalya/cas/operations/troubleshooting) for the full symptom.
 

@@ -154,7 +154,7 @@ public:
         if (report.standing_present > 0)
             std::cout << "note: " << report.standing_present
                       << " `standing` GC row(s) have their body present again with the same token — GC records it and "
-                         "deletes nothing, and the intent is present so a writer publishes fresh; investigate if it persists\n";
+                         "deletes nothing; investigate if it persists\n";
         if (report.legacy_marker > 0)
             std::cout << "note: " << report.legacy_marker
                       << " legacy `.meta` marker(s) are debris of the marker protocol — nothing reads them; "

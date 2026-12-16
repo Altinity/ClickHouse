@@ -817,12 +817,12 @@ TEST(CASDiskStatisticsMetrics, AStoppedQueryStopsRightAfterTheLifecycleLock)
 /// again and the run is not counted as failed.
 TEST(CASDiskStatisticsMetrics, AStopThrownByTheFinalCheckIsNotAskedAgainOrCounted)
 {
-    const auto storage = openStorage();
-    const auto failed = [] { return ProfileEvents::global_counters[ProfileEvents::CASFsckRunsFailed]; };
     uint64_t calls = 0;
-    storage->runFsckNow(/*detail=*/false, [&] { ++calls; });
+    openStorage()->runFsckNow(/*detail=*/false, [&] { ++calls; });
     ASSERT_GT(calls, 2u);
     const uint64_t checks_in_a_scan = calls;
+    const auto storage = openStorage();
+    const auto failed = [] { return ProfileEvents::global_counters[ProfileEvents::CASFsckRunsFailed]; };
     const uint64_t before = failed();
 
     calls = 0;
@@ -841,6 +841,7 @@ TEST(CASDiskStatisticsMetrics, AStopThrownByTheFinalCheckIsNotAskedAgainOrCounte
     }
     EXPECT_EQ(calls, checks_in_a_scan);
     EXPECT_EQ(failed() - before, 0u);
+    EXPECT_FALSE(hasStatisticsMetric(*storage, "CASFsckStatus")) << "an interrupted scan publishes nothing";
 }
 
 namespace

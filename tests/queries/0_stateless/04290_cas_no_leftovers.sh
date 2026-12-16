@@ -48,10 +48,11 @@ drain_gc_until_fsck_zero()
                 NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
                 {
                     n = split(names, wanted, " ")
+                    for (i = 1; i <= n; i++)
+                        if (!(wanted[i] in col)) { print "missing " wanted[i]; exit }
                     sum = 0
                     for (i = 1; i <= n; i++)
                     {
-                        if (!(wanted[i] in col)) { print "missing " wanted[i]; exit }
                         if ($col[wanted[i]] == "\\N") { print "null " wanted[i]; exit }
                         sum += $col[wanted[i]]
                     }

@@ -386,7 +386,7 @@ SYSTEM CAS GC RUN cas;
 Run it on the GC leader (`is_leader = 1` in `system.cas_gc`). One node leads each pool; a non-leader
 returns `status = 'NotLeader'`, zero counts and no error; the lease holder it saw may be a stale incumbent whose lease has not yet expired. On a pool that `cas-migrate-pool` migrated before any GC ran, `gc/state` holds a lease that was
 never held, and a manual run takes it at once. A manual run never takes a lease another server holds. It renews its own
-lease, takes a free or never-held one and creates an absent `gc/state`, also on a stopped scheduler. Avoid manual runs while GC is held for an investigation, and after `gc/state` was lost.
+lease and takes a free or never-held one, also on a stopped scheduler. It creates an absent `gc/state` only if this scheduler has no earlier observation of it; otherwise it fails with `CORRUPTED_DATA`. A manual run that returns `NotLeader` records no such observation, so it does not protect against a later loss of `gc/state`. Avoid manual runs while GC is held for an investigation, and after `gc/state` was lost.
 
 One row per disk it ran on; the columns are in [command output](#output-gc-run). `status` is `Ok`, `NotLeader` or `TooFewChanges`; a failed round raises its exception.
 `gc_round_attempt_id` joins the row to the round's rows in `system.cas_gc_log`. `blobs_pending_delete` describes the pipeline after the
@@ -693,7 +693,7 @@ A count is `NULL` where the scan did not run the phase that measures it. A scan 
 | `blobs_with_stale_references` | `Nullable(UInt64)` | Hard finding. Blobs whose every remaining source edge names a manifest that no longer exists, so no round can reclaim them. `NULL` where the cross-check did not finish: it needs `--detail` over the whole pool, a GC snapshot read in full, every manifest body decoded, and a conclusive second snapshot read. |
 | `blobs_with_stale_references_superseded` | `Nullable(UInt64)` | Tool line only. Candidates for `blobs_with_stale_references` that a later read of the GC snapshot no longer shows. Not a finding. `NULL` where the cross-check did not finish. |
 | `namespaces_unchecked` | `Nullable(UInt64)` | Namespaces the walk could prove neither way. Not a finding, but the scan is partial: `status` is `Failed` and `first_failure_reason` is `ScanPartial` unless a hard finding comes first. Rerun and treat a repeat as a finding. |
-| `ref_records_walked` | `Nullable(UInt64)` | Ref-log records above the checkpoints that the walk read and proved. A namespace a checkpoint covers adds none. |
+| `ref_records_walked` | `Nullable(UInt64)` | Ref-log records above the checkpoints that the walk read, including records of a walk that then failed. The count does not show that the records validated. A namespace a checkpoint covers adds none. |
 | `intents_listed` | `Nullable(UInt64)` | Keys under `blob-intents/` that parse. |
 | `intents_stored_bytes` | `Nullable(UInt64)` | Stored bytes of every listed deletion intent. |
 | `intents_current` | `Nullable(UInt64)` | Tool line only. With `--verify-intents`: intents whose blob body is the incarnation they name. |

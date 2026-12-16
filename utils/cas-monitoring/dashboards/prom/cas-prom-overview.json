@@ -455,8 +455,8 @@
   },
   {
    "type": "stat",
-   "title": "GC stopped",
-   "description": "Servers where GC is stopped by `SYSTEM CAS GC STOP`, or whose GC scheduler exited (`CASGCIsStopped` is 1). Red above 0.",
+   "title": "GC stopped (disks)",
+   "description": "Disks whose GC is stopped by `SYSTEM CAS GC STOP`, or whose GC scheduler exited (`CASGCIsStopped` is 1). The tile sums the per-disk gauge, so a server with two stopped disks counts twice. Find out why it stopped before you start it again with `SYSTEM CAS GC START <disk>`: a stop can hold an integrity incident. See bad state B in docs/en/antalya/cas/operations/health.md#gc-not-running. Red above 0.",
    "targets": [
     {
      "refId": "A",

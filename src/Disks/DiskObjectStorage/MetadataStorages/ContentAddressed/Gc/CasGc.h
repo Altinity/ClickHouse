@@ -945,7 +945,8 @@ public:
 
     /// Deletes intent keys in requests of `bulkDeleteChunkKeys` keys, one by one on a store without batch
     /// delete. An absent key is success; a refused or unanswered request throws naming a key of its chunk.
-    void sendIntentDeletes(CasOperation & op, const std::vector<WriteOnceKey> & keys);
+    /// `delivered`, when set, holds the leading keys of whole chunks already deleted, also when this throws.
+    void sendIntentDeletes(CasOperation & op, const std::vector<WriteOnceKey> & keys, size_t * delivered = nullptr);
 
     void setRebuildEdgeBudgetForTest(uint64_t n) { rebuild_edge_budget_override = n; }
 

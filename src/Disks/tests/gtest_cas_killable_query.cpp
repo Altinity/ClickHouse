@@ -6,11 +6,13 @@
 namespace DB::Cas::tests
 {
 
-CasKillableQuery::CasKillableQuery(ContextPtr global, double max_execution_time_seconds)
+CasKillableQuery::CasKillableQuery(ContextPtr global, double max_execution_time_seconds, bool timeout_break)
     : context(Context::createCopy(global))
 {
     if (max_execution_time_seconds > 0)
         context->setSetting("max_execution_time", Field(max_execution_time_seconds));
+    if (timeout_break)
+        context->setSetting("timeout_overflow_mode", Field(String("break")));
     context->setCurrentQueryId("");
     group = std::make_shared<ThreadGroup>(context, 0);
     attachCurrentThread();

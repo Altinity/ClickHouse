@@ -205,7 +205,7 @@ proven its ref history is fully drained.
 | Ref stream/state objects (`_log`, `_snap`, `_ckpt`, `_files`) under the dead `life_id` | The perpetual namespace janitor ([phase 17](/antalya/cas/architecture/garbage-collection#the-round)) | Best-effort, in bounded `LIST` pages under a per-round time budget, whenever it next lists a key whose `life_id` a fresh catalog cut no longer names. It skips every life the catalog still names |
 
 The janitor is leak-only: an ordinary failure leaves debris for its next page and does not fail the round, and
-it never blocks progress on an unreadable key. A stop request or the cancellation of a manual round's query propagates and ends the round `Cancelled`.
+it never blocks progress on an unreadable key. `SYSTEM CAS GC STOP` does not cancel it: the janitor stops when the round loses the lease, and a stop waits for a running round. Cancelling a manual round's query can end the round as `Cancelled` after its commit.
 
 ### Recreate while removing {#recreate-while-removing}
 

@@ -78,7 +78,7 @@ ORDER BY server_root_id;
 **Is a dead server's slot holding GC back?** A slot of a dead server that GC has not yet fenced is the candidate: an `Expired`
 slot, or a `Corrupt` one. GC skips clean and already fenced slots, so a `Terminated` or `Fenced` slot does not hold it back. GC fences a
 dead server only after it has observed the same lease token unchanged for the longer of its own and the declared lease, plus 5 % of that, plus `cas_mount_renew_period_ms`: 52 s at the earliest with the defaults. How long it takes in practice depends on the observation cadence of a stable leader. The query shows candidates only. The `CheckMountLeases` phase rows of `system.cas_gc_log` give totals only: slots that are live,
-released, already fenced, and the ones the round fenced; `mounts_fenced` of the `RoundFinish` row counts the new fences. The per-slot fact is the `MountFence` row of
+released and already fenced. Read `mounts_fenced` from the `RoundFinish` row for the new fences. The per-slot fact is the `MountFence` row of
 `system.cas_log`, written by the GC leader with the fenced slot's `server_root_id`.
 
 ```sql
@@ -182,8 +182,7 @@ WHERE state != 'Live' OR is_read_only OR write_admission_remaining_milliseconds 
 
 Both log tables keep the rows emitted before the logs exist, and write them once the log starts. At most 256 rows
 are kept per log, for all disks together. If a log never starts, its kept rows are never written. After a restart,
-check the events `CASLogEarlyLimitReached` and `CASGCLogEarlyLimitReached`. The value 1 means the limit refused at
-least one row. The value 0 is not a delivery guarantee: rows kept by a log that never starts, and rows lost to a
+check the events `CASLogEarlyLimitReached` and `CASGCLogEarlyLimitReached`. For `CASLogEarlyLimitReached`, the value 1 means the limit refused a producer's check or a row, so rows are probably missing. For `CASGCLogEarlyLimitReached`, the value 1 means the limit refused a row, so at least one row is missing. The value 0 is not a delivery guarantee: rows kept by a log that never starts, and rows lost to a
 full queue or a failed flush, are not counted.
 
 ## Key metrics {#key-metrics}

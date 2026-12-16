@@ -105,6 +105,9 @@ public:
     std::atomic<bool> refuse_intent_creates{false};
     /// Intent deletes refused.
     std::atomic<bool> refuse_intent_deletes{false};
+    /// Intent delete requests still delivered before every later one is refused; negative means no limit.
+    std::atomic<int> intent_delete_requests_allowed{-1};
+    std::atomic<int> intent_delete_requests_seen{0};
     /// Body deletes thrown as unanswered, never applied.
     std::atomic<bool> lose_body_deletes{false};
     /// Blob `HEAD`s answered with the stored token wrapped in one pair of quotes.
@@ -199,7 +202,7 @@ public:
 
     void removeManyWriteOnce(const std::vector<WriteOnceKey> & keys, TransportAccess & access) override
     {
-        if (refuse_intent_deletes)
+        if (refuse_intent_deletes || (intent_delete_requests_allowed >= 0 && intent_delete_requests_seen++ >= intent_delete_requests_allowed))
         {
             CountingBackend::removeManyWriteOnce({}, access);
             throw std::runtime_error("the store refused the intent delete");
@@ -3623,6 +3626,27 @@ TEST(CASGcIntents, StandingAndIntentDeleteReachTheEventLog)
     EXPECT_EQ(intent_deletes.front().reason, CasReasonCode::None);
     EXPECT_EQ(intent_deletes.front().object_version, versionOf(pending.token));
     EXPECT_TRUE(intent_deletes.front().object_key.empty()) << "a parsed key is named by its blob and version";
+}
+
+/// A later chunk of the intent deletes fails: the chunks already deleted keep their rows.
+TEST(CASGcIntents, IntentDeleteRowsOfDeliveredChunksSurviveALaterChunkFailure)
+{
+    auto pool = makePool({.delete_chunk_keys = 1});
+    const auto events = recordEvents(pool);
+    ASSERT_NO_FATAL_FAILURE(pool.makeStanding({1, 2, 3}));
+    events->clear();
+    pool.backend->intent_delete_requests_allowed = 1;
+
+    EXPECT_ANY_THROW(pool.round());
+
+    size_t rows = 0;
+    for (const CasEvent & e : events->snapshot())
+        rows += e.event_type == CasLogEventType::BlobIntentDelete;
+    size_t intents_left = 0;
+    for (uint64_t b : {1, 2, 3})
+        intents_left += pool.exists(pool.intentKey(b, pool.row(b)->token));
+    EXPECT_EQ(intents_left, 2u) << "one request was delivered";
+    EXPECT_EQ(rows, 1u) << "one row per deleted intent";
 }
 
 /// The store answered "gone" to a delete that was sent: the body is absent, but the delete is this round's.

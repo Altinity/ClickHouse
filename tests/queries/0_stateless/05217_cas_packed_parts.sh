@@ -49,10 +49,11 @@ drain_gc_until_fsck_zero()
                 NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
                 {
                     n = split(names, wanted, " ")
+                    for (i = 1; i <= n; i++)
+                        if (!(wanted[i] in col)) { print "missing " wanted[i]; exit }
                     sum = 0
                     for (i = 1; i <= n; i++)
                     {
-                        if (!(wanted[i] in col)) { print "missing " wanted[i]; exit }
                         if ($col[wanted[i]] == "\\N") { print "null " wanted[i]; exit }
                         sum += $col[wanted[i]]
                     }
@@ -86,7 +87,7 @@ check_fsck()
     ${CLICKHOUSE_CLIENT} --query "SYSTEM CAS FSCK '${disk_name}'" --format TSVWithNames \
         | awk -F'\t' -v name="${output_name}" 'function total(a, b) { return ($col[a] == "\\N" || $col[b] == "\\N") ? "NULL" : $col[a] + $col[b] }
                                                NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
-            { print name "_fsck_unreachable", total("blobs_unreferenced", "manifests_unreferenced"); print name "_fsck_dangling", total("blobs_missing", "manifests_missing_or_mismatched") }'
+            { print name "_fsck_status", $col["status"]; print name "_fsck_unreachable", total("blobs_unreferenced", "manifests_unreferenced"); print name "_fsck_dangling", total("blobs_missing", "manifests_missing_or_mismatched") }'
 }
 
 check_table()
