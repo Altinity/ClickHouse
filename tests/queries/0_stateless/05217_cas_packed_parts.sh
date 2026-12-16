@@ -33,21 +33,24 @@ UNFREEZE_STRUCTURE='command_type String, partition_id String, part_name String, 
 rm -rf "${PACKED_POOL:?}" "${DISABLED_POOL:?}"
 mkdir -p "${PACKED_POOL}" "${DISABLED_POOL}"
 
+# Loops on FSCK, not on the `blobs_in_pipeline` gauge: a round that did not fold reports no gauge,
+# and the scheduled round may do the last fold.
 drain_gc()
 {
     local disk_name=$1
     local output_name=$2
-    local pending=1
+    local leftovers=1
 
     for _ in $(seq 1 60); do
-        pending=$(${CLICKHOUSE_CLIENT} --query "SYSTEM CAS GC RUN '${disk_name}'" --format TSVWithNames \
-            | awk -F'\t' 'NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next } { print $col["blobs_in_pipeline"] }')
-        [ "${pending}" = "0" ] && break
+        ${CLICKHOUSE_CLIENT} --query "SYSTEM CAS GC RUN '${disk_name}'" > /dev/null
+        leftovers=$(${CLICKHOUSE_CLIENT} --query "SYSTEM CAS FSCK '${disk_name}'" --format TSVWithNames \
+            | awk -F'\t' 'NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next } { print $col["unreachable"] + $col["dangling"] }')
+        [ "${leftovers}" = "0" ] && break
         sleep 0.5
     done
 
-    if [ "${pending}" != "0" ]; then
-        echo "GC did not drain for ${disk_name}: pending=${pending}" >&2
+    if [ "${leftovers}" != "0" ]; then
+        echo "GC left unreachable/dangling objects for ${disk_name}: unreachable+dangling=${leftovers}" >&2
         exit 1
     fi
 

@@ -44,16 +44,19 @@ ${CLICKHOUSE_CLIENT} -q "ALTER TABLE t_pc1 DELETE WHERE a < 0 SETTINGS mutations
 counts untouched_mutate 5
 ${CLICKHOUSE_CLIENT} -q "DROP TABLE t_pc1 SYNC"
 
-# The renamed and merged parts leave nothing behind: drain the retire pipeline (bounded, by header name),
-# then every FSCK finding column reads zero.
-PENDING=1
+# The renamed and merged parts leave nothing behind: run `SYSTEM CAS GC RUN` (bounded) until `FSCK` reads zero
+# `unreachable` + `dangling`, then every FSCK finding column reads zero. The loop is on FSCK, not on the
+# `blobs_in_pipeline` gauge, because a round that did not fold reports no gauge and the scheduled round
+# may do the last fold.
+LEFTOVERS=1
 for _ in $(seq 1 60); do
-    PENDING=$(${CLICKHOUSE_CLIENT} --query "SYSTEM CAS GC RUN '${CLICKHOUSE_DATABASE}_pc1'" --format TSVWithNames \
-        | awk -F'\t' 'NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next } { print $col["blobs_in_pipeline"] }')
-    [ "${PENDING}" = "0" ] && break
+    ${CLICKHOUSE_CLIENT} --query "SYSTEM CAS GC RUN '${CLICKHOUSE_DATABASE}_pc1'" > /dev/null
+    LEFTOVERS=$(${CLICKHOUSE_CLIENT} --query "SYSTEM CAS FSCK '${CLICKHOUSE_DATABASE}_pc1'" --format TSVWithNames \
+        | awk -F'\t' 'NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next } { print $col["unreachable"] + $col["dangling"] }')
+    [ "${LEFTOVERS}" = "0" ] && break
     sleep 0.5
 done
-echo "gc_drained $([ "${PENDING}" = "0" ] && echo 1 || echo 0)"
+echo "gc_drained $([ "${LEFTOVERS}" = "0" ] && echo 1 || echo 0)"
 
 ${CLICKHOUSE_CLIENT} --query "SYSTEM CAS FSCK '${CLICKHOUSE_DATABASE}_pc1'" --format TSVWithNames \
     | awk -F'\t' 'NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
