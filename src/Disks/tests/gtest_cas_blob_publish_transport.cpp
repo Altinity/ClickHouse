@@ -17,6 +17,7 @@
 #include <IO/ReadBufferFromString.h>
 #include <IO/S3/tests/CountingS3Server.h>
 #include <Common/CurrentThread.h>
+#include <Common/logger_useful.h>
 #include <Common/MemoryTracker.h>
 #include <Common/ProfileEvents.h>
 #include <Common/ThreadStatus.h>
@@ -281,7 +282,7 @@ TEST(CASBlobPublishTransport, OnlyARepeatedFailedPublicationIsLoggedAsWarning)
 
     const String logger_name = "CasBlobPublishAttemptLevels";
     DB::Cas::tests::ScopedLogCapture capture(logger_name, "information");
-    const auto log = DB::getLogger(logger_name);
+    const auto log = getLogger(logger_name);
     const uint64_t failed_before = failedPublicationAttempts();
     DB::Cas::recordFailedPublicationAttempt(log, "k", DB::Cas::BlobPublicationTransport::Streaming, 0, 3, "first");
     DB::Cas::recordFailedPublicationAttempt(log, "k", DB::Cas::BlobPublicationTransport::Streaming, 1, 3, "second");
