@@ -455,12 +455,14 @@ A figure stays unknown across later folds until a rebuild: a later fold adds to 
 
 The rebuild runs as the next GC round, with `trigger = 'Rebuild'`. See [`SYSTEM CAS GC REBUILD`](/antalya/cas/operations/debugging#sql-gc-rebuild).
 
-- It recounts the eight figures from every committed and unfinished part and writes them into its seal. They do not
-  depend on the earlier figures. The next regular round continues from them.
+- It recounts the eight figures from the committed and unfinished parts it counts and writes them into its seal. They
+  do not depend on the earlier figures. With a readable `gc/state` it counts each table at the position of the last
+  regular round, so the figures are those of that round. The next regular round continues from them.
 - It condemns and deletes nothing. It drops every condemned row, and the orphan-manifest sweep and the intent sweep
   start from the beginning. Reclaim of garbage waits until later rounds and those sweeps find it again. A part
-  removed after the last regular round is never found again; see
-  [`SYSTEM CAS GC REBUILD`](/antalya/cas/operations/debugging#sql-gc-rebuild).
+  removed after the last regular round is reclaimed by the next rounds, except for a table the rebuild counts at the
+  end of its chain: without a readable `gc/state`, for a held table, or when the table's records after that round
+  cannot be read. See [`SYSTEM CAS GC REBUILD`](/antalya/cas/operations/debugging#sql-gc-rebuild).
 - A `candidate`, a condemned blob without a deletion intent, is found by neither sweep after the rebuild drops its row.
   Its body stays until a later part references the blob and its references drop to zero again. Candidates exist when
   `cas_gc_round_intent_create_budget` caps the creates or an intent create did not confirm. Before a planned rebuild,
@@ -475,7 +477,8 @@ only on an equal cut: the same ref-log lives, each ending at the same last folde
   The running sum had drifted, and the rebuild corrected it. A drift by the share of one part can be the
   last row of the table above. Report any other drift with both values and the log lines.
 - Different cut, and the adopted seal has a known figure: one information line, ``CAS GC rebuild: the figures of the adopted fold seal were not compared with the rebuilt ones: the pool changed since that seal``.
-  The figures are not compared because writes since that seal explain a difference.
+  The cut differs when a table was created or drained since that seal, or when the rebuild counted a table at the end
+  of its chain and that end is past the table's position in the seal.
 - A figure that is unknown in the adopted seal is not compared. Without a readable `gc/state` nothing is compared.
 
 #### Upgrade {#pool-statistics-upgrade}
