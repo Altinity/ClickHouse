@@ -55,8 +55,8 @@ them. `clickhouse-disks` and `clickhouse-local` keep no rows emitted before thei
 - `trigger` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — `Scheduled` (background tick) or `Manual` (`SYSTEM CAS GC RUN`).
 - `blobs_condemned` ([UInt64](/sql-reference/data-types/int-uint)) — Blobs the attempt marked for deletion.
 - `blobs_scheduled_for_deletion` ([UInt64](/sql-reference/data-types/int-uint)) — Condemned blobs whose deletion intent the attempt confirmed. A later round deletes their bodies.
-- `blobs_deleted` ([UInt64](/sql-reference/data-types/int-uint)) — Blob deletes the store answered as removed.
-- `blobs_already_absent` ([UInt64](/sql-reference/data-types/int-uint)) — Blob deletes the store answered as already gone.
+- `blobs_deleted` ([UInt64](/sql-reference/data-types/int-uint)) — Blob deletes the store answered as removed or already absent, as `CASBlobsDeleted` counts.
+- `blobs_already_absent` ([UInt64](/sql-reference/data-types/int-uint)) — The part of `blobs_deleted` the store answered as already absent.
 - `blobs_replaced` ([UInt64](/sql-reference/data-types/int-uint)) — Blob deletes refused because the body has a newer version.
 - `blobs_spared` ([UInt64](/sql-reference/data-types/int-uint)) — Condemned blobs referenced again and left alone.
 - `blob_delete_failures` ([UInt64](/sql-reference/data-types/int-uint)) — Pending rows with a failed `HEAD` or blob delete job, plus one per refused job enqueue. A failure fails the round; its rows stay `pending` and the next round retries them.

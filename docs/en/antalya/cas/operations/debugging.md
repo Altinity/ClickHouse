@@ -460,8 +460,8 @@ One row per disk. There is no offline tool for it. A failed round raises its exc
 | `duration_microseconds` | `UInt64` | Duration of the round. |
 | `blobs_condemned` | `UInt64` | Blobs condemned by this round. |
 | `blobs_scheduled_for_deletion` | `UInt64` | Condemned blobs whose deletion intent this round confirmed. |
-| `blobs_deleted` | `UInt64` | Blob deletes answered as removed. |
-| `blobs_already_absent` | `UInt64` | Blob deletes answered as already gone. |
+| `blobs_deleted` | `UInt64` | Blob deletes answered as removed or already absent. |
+| `blobs_already_absent` | `UInt64` | The part of `blobs_deleted` answered as already absent. |
 | `blobs_replaced` | `UInt64` | Blob deletes refused because the body is newer than the one the row condemned. |
 | `blobs_spared` | `UInt64` | Condemned blobs dropped from the pipeline because a ref names them again. |
 | `blob_delete_failures` | `UInt64` | Failed `HEAD` requests, failed deletes and delete jobs the pool refused. |

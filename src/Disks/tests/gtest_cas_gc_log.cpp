@@ -757,7 +757,8 @@ TEST(CASGCLog, BlobAnswersCountWhenTheOutcomeLogWriteFails)
     EXPECT_FALSE(fin.gc_generation.has_value());
     EXPECT_GT(fin.blob_deletes_answered, 0u);
     EXPECT_GT(fin.blobs_deleted, 0u) << "the store answered `removed` before the failure";
-    EXPECT_EQ(fin.blobs_deleted + fin.blobs_already_absent + fin.blobs_replaced, fin.blob_deletes_answered);
+    EXPECT_LE(fin.blobs_already_absent, fin.blobs_deleted);
+    EXPECT_EQ(fin.blobs_deleted + fin.blobs_replaced, fin.blob_deletes_answered);
 }
 
 namespace
