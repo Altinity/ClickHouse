@@ -1476,6 +1476,12 @@ private:
     ManifestFigures foldManifestBody(const ManifestId & id, const Object & got, int sign, std::vector<BlobDelta> & deltas,
                                      std::map<ManifestId, Etag> & mf_cleanup, uint32_t txn_ordinal,
                                      std::vector<CasEvent> * staged_events = nullptr);
+    /// The decode step of `foldManifestBody`: sends no store request, and throws only for the bytes of `got`.
+    PartManifest decodeFoldedManifest(const ManifestId & id, const Object & got) const;
+    /// The rest of `foldManifestBody`. Its algorithm admission check may read the pool meta.
+    ManifestFigures foldDecodedManifest(const ManifestId & id, const Object & got, const PartManifest & body, int sign,
+                                        std::vector<BlobDelta> & deltas, std::map<ManifestId, Etag> & mf_cleanup,
+                                        uint32_t txn_ordinal, std::vector<CasEvent> * staged_events = nullptr);
 
 
 

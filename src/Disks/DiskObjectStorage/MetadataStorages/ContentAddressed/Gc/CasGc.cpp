@@ -2525,14 +2525,26 @@ ManifestFigures Gc::foldManifestBody(const ManifestId & id, const Object & got, 
                                      std::map<ManifestId, Etag> & mf_cleanup, uint32_t txn_ordinal,
                                      std::vector<CasEvent> * staged_events)
 {
+    return foldDecodedManifest(id, got, decodeFoldedManifest(id, got), sign, deltas, mf_cleanup, txn_ordinal, staged_events);
+}
+
+PartManifest Gc::decodeFoldedManifest(const ManifestId & id, const Object & got) const
+{
     const String key = store->layout().manifestKey(id);
-    const PartManifest body = decodePartManifest(openObject(FormatId::PartManifest, got.bytes));
+    PartManifest body = decodePartManifest(openObject(FormatId::PartManifest, got.bytes));
     if (!refMatchesBody(id.ref, body))
         throw Exception(ErrorCodes::CORRUPTED_DATA,
             "CAS gc fold: manifest body ref mismatch at {} (refMatchesBody fail-closed)", key);
     if (!manifestNamespaceMatches(id.root_namespace, body))
         throw Exception(ErrorCodes::CORRUPTED_DATA,
             "CAS gc fold: manifest body namespace mismatch at {} (manifestNamespaceMatches fail-closed)", key);
+    return body;
+}
+
+ManifestFigures Gc::foldDecodedManifest(const ManifestId & id, const Object & got, const PartManifest & body, int sign,
+                                        std::vector<BlobDelta> & deltas, std::map<ManifestId, Etag> & mf_cleanup,
+                                        uint32_t txn_ordinal, std::vector<CasEvent> * staged_events)
+{
     /// The manifest-wide `blob_hash_len` foreign-width gate is GONE (the field
     /// itself was deleted — entries now carry their own per-entry algo/width). `decodePartManifest`
     /// already fail-closes on an algo byte this BUILD does not know (`blobHashAlgoFromWord` throws
@@ -7431,10 +7443,10 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
                 const auto got = reads.takeRead(layout.manifestKey(owner.id), ReadFamily::Manifest);
                 if (got)
                 {
+                    std::optional<PartManifest> body;
                     try
                     {
-                        figures = foldManifestBody(owner.id, *got, +1, owner.counted ? deltas : checked_only, mf_cleanup_unused,
-                                                   /*txn_ordinal=*/0);
+                        body = decodeFoldedManifest(owner.id, *got);
                     }
                     catch (const Exception & e)
                     {
@@ -7447,6 +7459,10 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
                                                layout.manifestKey(owner.id), e.message());
                         break;
                     }
+                    /// Outside the `try`: the algorithm admission check may read the pool meta, and its error says
+                    /// nothing about the bytes.
+                    figures = foldDecodedManifest(owner.id, *got, *body, +1, owner.counted ? deltas : checked_only,
+                                                  mf_cleanup_unused, /*txn_ordinal=*/0);
                 }
                 if (!figures)
                 {
