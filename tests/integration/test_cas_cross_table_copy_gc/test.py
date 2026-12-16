@@ -54,7 +54,7 @@ SCHEMA = (
 GC_WORK_FIELDS = (
     "blobs_deleted",
     "manifests_deleted",
-    "blobs_condemned",
+    "blobs_newly_condemned",
     "blobs_scheduled_for_deletion",
     "blob_deletes_answered",
     "blobs_in_pipeline",

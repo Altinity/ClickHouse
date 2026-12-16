@@ -4,7 +4,7 @@ name 2 gc_round_attempt_id
 name 3 gc_round_number
 name 4 status
 name 5 duration_microseconds
-name 6 blobs_condemned
+name 6 blobs_newly_condemned
 name 7 blobs_scheduled_for_deletion
 name 8 blobs_deleted
 name 9 blobs_already_absent

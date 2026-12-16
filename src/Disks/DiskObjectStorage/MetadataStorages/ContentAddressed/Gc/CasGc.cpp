@@ -5361,7 +5361,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
     {
         reduce_done_published = shards_done;
         reduce_timer->publish(shards_done, state.gc_shards,
-            {{GcKey::gc_shards_carried, shards_pure_carry}, {GcKey::blobs_condemned, report.condemned - condemned_before}});
+            {{GcKey::gc_shards_carried, shards_pure_carry}, {GcKey::blobs_newly_condemned, report.condemned - condemned_before}});
     };
     for (uint64_t shard = 0; shard < state.gc_shards; ++shard)
     {
@@ -7336,7 +7336,7 @@ std::span<const ReportField<RoundReport>> roundReportFields()
         {"gc_round_number", ReportKind::NullableCount, roundNumber},
         {"status", ReportKind::Enum, roundStatus, reportEnumLabels<GcRoundLogRecord::Status>()},
         {"duration_microseconds", ReportKind::Count, reportCount<R, &R::duration_microseconds>},
-        {"blobs_condemned", ReportKind::Count, reportCount<R, &R::condemned>},
+        {"blobs_newly_condemned", ReportKind::Count, reportCount<R, &R::condemned>},
         {"blobs_scheduled_for_deletion", ReportKind::Count, reportCount<R, &R::intent_confirmed>},
         {"blobs_deleted", ReportKind::Count, reportCount<R, &R::deleted>},
         {"blobs_already_absent", ReportKind::Count, reportCount<R, &R::absent>},

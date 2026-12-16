@@ -53,7 +53,7 @@ them. `clickhouse-disks` and `clickhouse-local` keep no rows emitted before thei
 - `gc_round_number` ([UInt64](/sql-reference/data-types/int-uint)) — The GC round the attempt works toward; `0` until the attempt holds the GC lease. Attempts that did not commit can share a number. A `TooFewChanges` round has the number of the round it would have committed.
 - `gc_generation` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — On a `RoundFinish` row, the generation the attempt wrote with the GC state; `NULL` when no state write was confirmed. After an unresolved write (the error says `unresolved`) the state may have changed: read [`system.cas_gc`](/operations/system-tables/cas_gc) or run another round. A `Failed` or `Cancelled` row can have it: the exception came after the commit.
 - `trigger` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — `Scheduled` (background tick) or `Manual` (`SYSTEM CAS GC RUN`).
-- `blobs_condemned` ([UInt64](/sql-reference/data-types/int-uint)) — Blobs the attempt marked for deletion.
+- `blobs_newly_condemned` ([UInt64](/sql-reference/data-types/int-uint)) — Blobs the attempt marked for deletion.
 - `blobs_scheduled_for_deletion` ([UInt64](/sql-reference/data-types/int-uint)) — Condemned blobs whose deletion intent the attempt confirmed. A later round deletes their bodies.
 - `blobs_deleted` ([UInt64](/sql-reference/data-types/int-uint)) — Blob deletes the store answered as removed or already absent, as `CASBlobsDeleted` counts.
 - `blobs_already_absent` ([UInt64](/sql-reference/data-types/int-uint)) — The part of `blobs_deleted` the store answered as already absent.
@@ -245,7 +245,7 @@ The last rounds of a disk:
 
 ```sql
 SELECT event_time, gc_round_number, status, gc_generation, error_code,
-       duration_microseconds, blobs_condemned, blobs_deleted, manifests_deleted, is_deletion_suppressed
+       duration_microseconds, blobs_newly_condemned, blobs_deleted, manifests_deleted, is_deletion_suppressed
 FROM system.cas_gc_log
 WHERE event_type = 'RoundFinish' AND disk_name = 'ca'
 ORDER BY event_time_microseconds DESC

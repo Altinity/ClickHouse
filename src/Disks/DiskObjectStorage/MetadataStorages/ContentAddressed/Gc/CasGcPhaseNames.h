@@ -237,7 +237,7 @@ inline constexpr const char * removed_namespace_pages = "removed_namespace_pages
 
 /// Reported in the live progress of a phase for tests, never recorded or published: the `RoundFinish` row of
 /// `system.cas_gc_log` has them as columns.
-inline constexpr const char * blobs_condemned = "blobs_condemned";
+inline constexpr const char * blobs_newly_condemned = "blobs_newly_condemned";
 inline constexpr const char * blob_deletes_answered = "blob_deletes_answered";
 inline constexpr const char * manifests_deleted = "manifests_deleted";
 }

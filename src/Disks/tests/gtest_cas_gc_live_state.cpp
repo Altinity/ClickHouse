@@ -819,7 +819,7 @@ namespace
 const std::map<String, std::set<String>> kLivePhaseKeys = {
     {"PlanFold", {"ref_keys_listed"}},
     {"ReadRefChanges", {"ref_logs_applied", "deltas_emitted", "ref_log_absent_reads"}},
-    {"ReduceBlobReferences", {"gc_shards_carried", "blobs_condemned"}},
+    {"ReduceBlobReferences", {"gc_shards_carried", "blobs_newly_condemned"}},
     {"DeleteScheduledBlobs", {"blob_deletes_answered", "blob_delete_jobs_scheduled"}},
     {"CommitRound", {"generations_visited"}},
     {"ReclaimUnusedGenerations", {"generations_reclaim_attempted", "objects_delete_attempted"}},
@@ -831,7 +831,7 @@ const std::map<String, std::set<String>> kLivePhaseKeys = {
 };
 
 /// Live keys that are counters of the `RoundFinish` row rather than metrics of the phase row; named as those columns.
-const std::set<String> kLiveRoundCounterKeys = {"blobs_condemned", "blob_deletes_answered", "manifests_deleted"};
+const std::set<String> kLiveRoundCounterKeys = {"blobs_newly_condemned", "blob_deletes_answered", "manifests_deleted"};
 
 /// What a round published while its phases ran, in order, with the requests the backend had received by then.
 struct ProgressRecorder : GcLivePublisher
@@ -1006,7 +1006,7 @@ TEST(CASGCLiveState, ReduceShowsShardsAndBatchesPureCarries)
     const UInt64 reduced = kShards - carried;
     EXPECT_LE(reduce.size(), reduced + 1) << "a carried shard was published on its own";
     EXPECT_LE(recorder.requestFree(gcPhaseName(GcPhase::ReduceBlobReferences)), 1u);
-    EXPECT_GT(keyOf(reduce.back(), GcKey::blobs_condemned), 0u);
+    EXPECT_GT(keyOf(reduce.back(), GcKey::blobs_newly_condemned), 0u);
 }
 
 /// The pending deletes show deletes answered of deletes decided, advancing per shard batch.

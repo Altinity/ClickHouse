@@ -85,7 +85,7 @@ TEST(CASCommandOutput, GcRunColumnsAreGolden)
         "gc_round_number Nullable(UInt64)",
         "status Enum8('Ok' = 0, 'NotLeader' = 1, 'TooFewChanges' = 2, 'Failed' = 3, 'Cancelled' = 4)",
         "duration_microseconds UInt64",
-        "blobs_condemned UInt64",
+        "blobs_newly_condemned UInt64",
         "blobs_scheduled_for_deletion UInt64",
         "blobs_deleted UInt64",
         "blobs_already_absent UInt64",
@@ -133,7 +133,7 @@ TEST(CASCommandOutput, GcRunLeaderRowCarriesTheMeasuredGauges)
     EXPECT_EQ(row.at("blobs_replaced").safeGet<UInt64>(), 2u);
     EXPECT_EQ(row.at("blobs_spared").safeGet<UInt64>(), 4u);
     EXPECT_EQ(row.at("manifests_deleted").safeGet<UInt64>(), 5u);
-    EXPECT_EQ(row.at("blobs_condemned").safeGet<UInt64>(), 6u);
+    EXPECT_EQ(row.at("blobs_newly_condemned").safeGet<UInt64>(), 6u);
     EXPECT_EQ(row.at("blobs_scheduled_for_deletion").safeGet<UInt64>(), 8u);
     EXPECT_EQ(row.at("blob_deletes_answered").safeGet<UInt64>(), 9u);
     EXPECT_EQ(row.at("blob_delete_failures").safeGet<UInt64>(), 10u);

@@ -113,7 +113,7 @@ String statusOf(const Rec & r)
 }
 }
 
-/// The happy path: a marking round (blobs_condemned > 0). Each `runOneRoundNow` must emit exactly one
+/// The happy path: a marking round (blobs_newly_condemned > 0). Each `runOneRoundNow` must emit exactly one
 /// RoundStart, then its phase rows, then one RoundFinish, with `disk_name`/`gc_id` set.
 ///
 /// It drives the PRODUCTION scheduler, so it covers both halves of the pipeline: a MARKING round
@@ -171,7 +171,7 @@ TEST(CASGCLog, EmitsStartFinishWithCounts)
 
         const size_t finish_idx = rows.size() - 1;
         const Rec & fin = rows[finish_idx];
-        if (!saw_marked && fin.blobs_condemned > 0)
+        if (!saw_marked && fin.blobs_newly_condemned > 0)
         {
             saw_marked = true;
             marking_finish_idx = finish_idx;
@@ -185,7 +185,7 @@ TEST(CASGCLog, EmitsStartFinishWithCounts)
     }
 
     ASSERT_TRUE(saw_marked) << "expected a round that marked at least one candidate";
-    EXPECT_GT(rows[marking_finish_idx].blobs_condemned, 0u);
+    EXPECT_GT(rows[marking_finish_idx].blobs_newly_condemned, 0u);
     ASSERT_TRUE(saw_deleted) << "expected a round that physically deleted at least one object";
     EXPECT_GE(deleting_finish_idx, marking_finish_idx)
         << "an object cannot be reported deleted before the round that condemned it";
@@ -419,9 +419,9 @@ String finishLineHead(const Rec & fin)
 {
     return fmt::format(
         "GC round finished: gc_round_number={} status={} trigger=Manual duration_microseconds={} blobs_deleted={} "
-        "blobs_condemned={} error_code={}",
+        "blobs_newly_condemned={} error_code={}",
         fin.gc_round_number, magic_enum::enum_name(fin.status), fin.duration_microseconds,
-        fin.blobs_deleted, fin.blobs_condemned, fin.error_code);
+        fin.blobs_deleted, fin.blobs_newly_condemned, fin.error_code);
 }
 }
 
@@ -613,7 +613,7 @@ TEST(CASGCLog, AbortedFinishCarriesProgressiveCounters)
     EXPECT_EQ(fin.error_code, DB::ErrorCodes::ABORTED);
     EXPECT_FALSE(fin.gc_generation.has_value()) << "the commit never landed";
     EXPECT_GT(fin.gc_round_number, 0u) << "the attempt held the lease, so it knows the round it worked toward";
-    EXPECT_GT(fin.blobs_condemned + fin.blobs_scheduled_for_deletion
+    EXPECT_GT(fin.blobs_newly_condemned + fin.blobs_scheduled_for_deletion
               + fin.blob_deletes_answered + fin.blobs_deleted + fin.mounts_fenced, 0u)
         << "the pre-CAS work the round performed must survive into its failure row";
 }
@@ -1588,7 +1588,7 @@ TEST(CASGCLog, ColumnsAreTheGoldenList)
         "gc_round_number UInt64",
         "gc_generation Nullable(UInt64)",
         "trigger LowCardinality(String)",
-        "blobs_condemned UInt64",
+        "blobs_newly_condemned UInt64",
         "blobs_scheduled_for_deletion UInt64",
         "blobs_deleted UInt64",
         "blobs_already_absent UInt64",
@@ -1782,7 +1782,7 @@ TEST(CASGCLog, ScheduledRoundCountsPoolWorkInProfileEvents)
     ASSERT_NE(fin, nullptr);
     EXPECT_EQ(fin->trigger, Rec::Trigger::Scheduled);
     EXPECT_TRUE(fin->query_id.empty()) << "a scheduled round runs for no query";
-    EXPECT_EQ(fin->blobs_condemned, kSeededBlobs);
+    EXPECT_EQ(fin->blobs_newly_condemned, kSeededBlobs);
     EXPECT_EQ(blobHeadEvents(fin->profile_events), round_heads);
 
     const Rec * reduce = lastRowOf(rows, Rec::EventType::PhaseFinish, gcPhaseName(GcPhase::ReduceBlobReferences));

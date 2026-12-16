@@ -90,7 +90,7 @@ ColumnsDescription ContentAddressedGarbageCollectionLogElement::getColumnsDescri
             "On a `RoundFinish` row, the generation the attempt wrote with the GC state; NULL when it wrote none. "
             "A `Failed` or `Cancelled` row can have it: the exception came after the commit."},
         {"trigger", triggerDataType(), "`Scheduled` (background tick), `Manual` (`SYSTEM CAS GC RUN`)."},
-        {"blobs_condemned", uint64, "Blobs the attempt marked for deletion."},
+        {"blobs_newly_condemned", uint64, "Blobs the attempt marked for deletion."},
         {"blobs_scheduled_for_deletion", uint64, "Condemned blobs whose deletion intent the attempt confirmed."},
         {"blobs_deleted", uint64, "Blob deletes the store answered as removed or already absent, as `CASBlobsDeleted` counts."},
         {"blobs_already_absent", uint64, "The part of `blobs_deleted` the store answered as already absent."},
@@ -138,7 +138,7 @@ void ContentAddressedGarbageCollectionLogElement::appendToBlock(MutableColumns &
     columns[i++]->insert(r.gc_round_number);
     columns[i++]->insert(r.gc_generation ? Field(*r.gc_generation) : Field());
     columns[i++]->insert(triggerName(r.trigger));
-    columns[i++]->insert(r.blobs_condemned);
+    columns[i++]->insert(r.blobs_newly_condemned);
     columns[i++]->insert(r.blobs_scheduled_for_deletion);
     columns[i++]->insert(r.blobs_deleted);
     columns[i++]->insert(r.blobs_already_absent);

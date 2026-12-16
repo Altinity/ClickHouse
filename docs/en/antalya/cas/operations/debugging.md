@@ -458,7 +458,7 @@ One row per disk. There is no offline tool for it. A failed round raises its exc
 | `gc_round_number` | `Nullable(UInt64)` | Round the attempt tried, as in `system.cas_gc_log`; a `TooFewChanges` round does not commit it. `NULL` when `NotLeader`. |
 | `status` | `Enum8` | A `status` value of `system.cas_gc_log`. `Ok`: the round folded. `NotLeader`: another server leads. `TooFewChanges`: the round did not fold. `Failed` and `Cancelled` do not occur: a failed or stopped round raises instead. |
 | `duration_microseconds` | `UInt64` | Duration of the round. |
-| `blobs_condemned` | `UInt64` | Blobs condemned by this round. |
+| `blobs_newly_condemned` | `UInt64` | Blobs condemned by this round. |
 | `blobs_scheduled_for_deletion` | `UInt64` | Condemned blobs whose deletion intent this round confirmed. |
 | `blobs_deleted` | `UInt64` | Blob deletes answered as removed or already absent. |
 | `blobs_already_absent` | `UInt64` | The part of `blobs_deleted` answered as already absent. |
