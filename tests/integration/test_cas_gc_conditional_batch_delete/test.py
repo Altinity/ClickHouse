@@ -103,6 +103,7 @@ def reclaim_blob_bodies(pool_prefix, blob_chunk_keys, intent_chunk_keys):
     assert len(created_blobs) > BLOB_REQUEST_START_KEYS
     first_round = latest_gc_round(node, disk_name)
     intent_requests_before = cas_request_total(node, "intent", "delete_batch")
+    blob_requests_before = cas_request_total(node, "blob", "delete_batch")
     before_drop_us = int(node.query("SELECT toUnixTimestamp64Micro(now64(6))"))
     node.query(f"DROP TABLE {table} SYNC")
 
@@ -155,14 +156,16 @@ def reclaim_blob_bodies(pool_prefix, blob_chunk_keys, intent_chunk_keys):
             saw_intent_request_over_blob_start = True
     assert total_deleted == len(created_blobs)
     assert total_intent_requests > 0
-    # Two equations that do not share a derived term: the engine's own count of intent requests, and the store's
-    # request count minus the blob chunks. Per-round errors that cancel each other cannot satisfy both.
+    # Three counts taken apart: the engine's requests per object kind, and the store's requests of the delete phase.
+    # No term of one comes from another, so errors that cancel between rounds or between kinds fail one of them.
     intent_request_delta = cas_request_total(node, "intent", "delete_batch") - intent_requests_before
+    blob_request_delta = cas_request_total(node, "blob", "delete_batch") - blob_requests_before
     assert intent_request_delta == total_expected_intent_requests, (intent_request_delta, total_expected_intent_requests)
-    assert total_s3_requests - intent_request_delta == total_body_requests, (
+    assert blob_request_delta == total_body_requests, (blob_request_delta, total_body_requests)
+    assert total_s3_requests == blob_request_delta + intent_request_delta, (
         total_s3_requests,
+        blob_request_delta,
         intent_request_delta,
-        total_body_requests,
     )
     if blob_chunk_keys > 1:
         assert total_body_requests < total_deleted, "expected a multi-key blob delete request"
