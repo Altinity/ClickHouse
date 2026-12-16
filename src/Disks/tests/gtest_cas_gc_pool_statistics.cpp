@@ -3716,3 +3716,188 @@ TEST(CASGCRebuild, RandomHistoryWithRebuildsLeavesNoGarbage)
                               "drop table", "rebuild", "restart", "fold"})
         EXPECT_GT(kinds[name], 0u) << name << " never happened";
 }
+
+namespace
+{
+
+RefTxnId adoptedCursorOf(Scenario & s, const RootNamespace & ns)
+{
+    return adoptedSeal(s).ref_lives.at(catalogLifeIdForTest(*s.backend, s.layout(), ns)).coverage.last_folded_ref_id;
+}
+
+/// A forced rebuild's report, or a test failure naming what it threw.
+std::optional<RebuildReport> rebuildReport(Gc & gc)
+{
+    try
+    {
+        return gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
+    }
+    catch (const DB::Exception & e)
+    {
+        ADD_FAILURE() << "the rebuild threw: " << e.message();
+        return std::nullopt;
+    }
+}
+
+}
+
+/// A committed part added after the last fold whose manifest is lost: the rebuild refuses and names the part, as it does
+/// for any committed part whose manifest it cannot read, and adopts nothing. With the manifest in place it succeeds.
+TEST(CASGCRebuild, CommittedPartAddedAfterTheLastFoldWithoutItsManifestRefuses)
+{
+    for (const bool lose_manifest : {true, false})
+    {
+        SCOPED_TRACE(lose_manifest ? "manifest lost" : "manifest present");
+        Scenario s;
+        Gc gc(s.store, kGc);
+        s.publishSized(kNsA, "a", {1, 2}, {});
+        foldRound(gc);
+        s.store->renewWatermarkOnce();
+        const ManifestRef added = s.addPrecommit(kNsA, "b", {2}, {});
+        s.promote(kNsA, "b", added);
+        s.drop("a");
+        if (lose_manifest)
+            deleteManifestBody(*s.backend, s.layout(), ManifestId{kNsA, added});
+        const AdoptedFold before = adoptedOf(*s.backend, s.layout());
+
+        const std::optional<RebuildReport> rep = rebuildReport(gc);
+        ASSERT_TRUE(rep.has_value());
+        if (lose_manifest)
+        {
+            EXPECT_FALSE(rep->performed);
+            EXPECT_NE(rep->refusal.find("committed ref '00/aa@cas@/b' names a missing or invalid part manifest"), String::npos)
+                << rep->refusal;
+            EXPECT_EQ(adoptedOf(*s.backend, s.layout()), before) << "a refused rebuild adopted a baseline";
+            continue;
+        }
+        ASSERT_TRUE(rep->performed) << rep->refusal;
+        foldRound(gc);
+        EXPECT_EQ(adoptedSums(s), s.oracle());
+        EXPECT_EQ(adoptedSums(s), s.modelOracle());
+    }
+}
+
+/// A part removed after the last fold whose manifest can no longer be used: absent, or bytes that do not decode. The
+/// fold after a rebuild at the adopted cursor would read that body for the removal and hold or throw, so the rebuild
+/// counts that table at the end of its chain and warns; another table keeps its cursor. The part was either folded
+/// before its removal, or added and removed after the last fold. Every fold after the rebuild completes without a
+/// hold and equals both oracles.
+TEST(CASGCRebuild, RemovedPartWithAnUnusableManifestRebuildsItsTableAtTheChainEnd)
+{
+    for (const bool absent : {true, false})
+        for (const bool folded_before_removal : {true, false})
+        {
+            SCOPED_TRACE(fmt::format("{} manifest, part {}", absent ? "absent" : "undecodable",
+                                     folded_before_removal ? "folded before its removal" : "added and removed after the fold"));
+            Scenario s;
+            Gc gc(s.store, kGc);
+            s.publishSized(kNsA, "kept", {1, 2}, {"k"});
+            s.publishSized(kNsB, "b_kept", {2}, {});
+            s.publishSized(kNsB, "b_removed", {3}, {"r"});
+            if (folded_before_removal)
+                s.publishSized(kNsA, "spoiled", {2, 4}, {"s"});
+            foldRound(gc);
+            s.store->renewWatermarkOnce();
+            const RefTxnId a_cursor = adoptedCursorOf(s, kNsA);
+            const RefTxnId b_cursor = adoptedCursorOf(s, kNsB);
+
+            if (!folded_before_removal)
+                s.publishSized(kNsA, "spoiled", {2, 4}, {"s"});
+            const ManifestId spoiled{kNsA, s.live.at("spoiled").manifest_ref};
+            s.drop("spoiled");
+            s.publishSized(kNsA, "added", {5}, {});
+            s.drop("b_removed");
+            if (absent)
+                deleteManifestBody(*s.backend, s.layout(), spoiled);
+            else
+                putRaw(*s.backend, s.layout().manifestKey(spoiled), "not a manifest");
+
+            ScopedLogCapture capture("CasGc", "information");
+            const std::optional<RebuildReport> rep = rebuildReport(gc);
+            if (!rep)
+                continue;
+            ASSERT_TRUE(rep->performed) << rep->refusal;
+            EXPECT_EQ(capture.count("namespace '00/aa@cas@' is rebuilt at the end of its ref chain"), 1u) << capture.captured();
+            EXPECT_EQ(capture.count("is rebuilt at the end of its ref chain"), 1u) << capture.captured();
+            EXPECT_LT(a_cursor, adoptedCursorOf(s, kNsA)) << "the table with the unusable manifest kept its cursor";
+            EXPECT_EQ(adoptedCursorOf(s, kNsB), b_cursor) << "the other table left its cursor";
+
+            for (int round = 0; round < 3; ++round)
+            {
+                SCOPED_TRACE("fold " + std::to_string(round));
+                try
+                {
+                    const RoundReport report = foldRound(gc);
+                    s.store->renewWatermarkOnce();
+                    EXPECT_EQ(report.namespaces_held, 0u);
+                }
+                catch (const DB::Exception & e)
+                {
+                    ADD_FAILURE() << "the fold threw: " << e.message();
+                    break;
+                }
+                EXPECT_EQ(adoptedSums(s), s.oracle());
+                EXPECT_EQ(adoptedSums(s), s.modelOracle());
+            }
+        }
+}
+
+/// A precommit whose build died before it wrote its manifest, removed after the last fold: the fold skipped the
+/// precommit, and the fold after the rebuild skips its removal too. The rebuild keeps the table at its cursor without
+/// a warning, and reclaims a committed part removed in the same window.
+TEST(CASGCRebuild, RemovedPrecommitThatNeverActivatedKeepsItsTableAtTheCursor)
+{
+    Scenario s;
+    raiseFloorOfSrv(s);
+    Gc gc(s.store, kGc);
+    s.publishSized(kDeadNs, "kept", {1}, {"xy"});
+    s.publishSized(kDeadNs, "gone", {2}, {});
+    const ManifestRef never_written = ref(s.next_sequence++, 1);
+    addPrecommitTransition(*s.backend, s.layout(), kDeadNs, UInt128(0), "t1", std::nullopt, never_written);
+    foldRound(gc);
+    s.store->renewWatermarkOnce();
+    const RefTxnId cursor = adoptedCursorOf(s, kDeadNs);
+    s.removePrecommit(kDeadNs, "t1", never_written);
+    s.drop("gone");
+
+    ScopedLogCapture capture("CasGc", "information");
+    const std::optional<RebuildReport> rep = rebuildReport(gc);
+    ASSERT_TRUE(rep.has_value());
+    ASSERT_TRUE(rep->performed) << rep->refusal;
+    EXPECT_EQ(capture.count("is rebuilt at the end of its ref chain"), 0u) << capture.captured();
+    EXPECT_EQ(adoptedCursorOf(s, kDeadNs), cursor);
+    const RoundReport report = foldRound(gc);
+    EXPECT_EQ(report.namespaces_held, 0u);
+    EXPECT_EQ(adoptedSums(s), s.oracle());
+    EXPECT_EQ(adoptedSums(s), s.modelOracle());
+}
+
+/// A precommit folded before the last fold and promoted after it is an unfinished part at the adopted cursor, so the
+/// rebuild reports it among the live precommits, whether the promoted part survives or is removed after the promote.
+TEST(CASGCRebuild, PartPromotedAfterTheLastFoldIsReportedAsUnfinished)
+{
+    for (const bool removed : {false, true})
+    {
+        SCOPED_TRACE(removed ? "removed after the promote" : "kept");
+        Scenario s;
+        Gc gc(s.store, kGc);
+        s.publishSized(kNsA, "kept", {1}, {});
+        const ManifestRef promoted = s.addPrecommit(kNsA, "p", {2}, {});
+        foldRound(gc);
+        s.store->renewWatermarkOnce();
+        s.promote(kNsA, "p", promoted);
+        if (removed)
+        {
+            dropRefTransition(*s.backend, s.layout(), kNsA, "p", promoted);
+            s.owned.erase(promoted.build_sequence);
+        }
+
+        const std::optional<RebuildReport> rep = rebuildReport(gc);
+        ASSERT_TRUE(rep.has_value());
+        ASSERT_TRUE(rep->performed) << rep->refusal;
+        EXPECT_EQ(rep->committed_refs, 1u);
+        EXPECT_EQ(rep->live_precommits, 1u);
+        foldRound(gc);
+        EXPECT_EQ(adoptedSums(s), s.oracle());
+    }
+}

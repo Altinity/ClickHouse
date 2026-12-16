@@ -6673,13 +6673,16 @@ RoundInput Gc::listRefPrefix(const GcState & state, const std::optional<Etag> & 
 namespace
 {
 
-/// The net owner change of one manifest over the records after a fold cursor.
+/// The owner changes of one manifest over the records after a fold cursor.
 struct OwnerChange
 {
     int64_t change = 0;
-    /// The binding kind of the last removal: the kind the manifest's owner had at the cursor, unless a promote in
-    /// the window changed it, which emits no edge.
-    RefOwnerKind removed_as = RefOwnerKind::Committed;
+    bool removed = false;
+    /// The fold holds on the removal of a committed owner whose body is absent; it skips that of a precommit.
+    bool removed_committed = false;
+    /// The kind of the owner at the cursor, from the first record after it naming the manifest; unset when that
+    /// record adds the manifest.
+    std::optional<RefOwnerKind> kind_at_cursor;
 };
 
 /// The owner changes of the records of `life` after `cursor`, read the way the fold reads them, through the end
@@ -6727,12 +6730,26 @@ std::optional<std::map<ManifestId, OwnerChange>> ownerChangesAbove(
         const RefChainWalk walk = walkRefChain(op, layout, life, origin, [&](RefLogTxn && txn, uint64_t)
         {
             throw_if_stopped();
+            const RootNamespace ns{txn.ns};
+            /// A promote or a move emits no edge, so the kind at the cursor comes from the operations.
+            for (const RefOp & ref_op : txn.ops)
+            {
+                const std::optional<RefOwnerBinding> & binding = ref_op.old_binding ? ref_op.old_binding : ref_op.new_binding;
+                if (ref_op.kind != RefOpKind::OwnerTransition || !binding)
+                    continue;
+                const auto [it, first] = changes.try_emplace(ManifestId{ns, binding->manifest_ref});
+                if (first && ref_op.old_binding)
+                    it->second.kind_at_cursor = ref_op.old_binding->kind;
+            }
             for (const RefManifestEdge & edge : manifestEdgesOfTxn(txn))
             {
                 OwnerChange & owner = changes[edge.manifest_id];
                 owner.change += edge.change;
                 if (edge.change < 0)
-                    owner.removed_as = edge.owner_kind;
+                {
+                    owner.removed = true;
+                    owner.removed_committed |= edge.owner_kind == RefOwnerKind::Committed;
+                }
             }
             return true;
         });
@@ -6752,6 +6769,85 @@ std::optional<std::map<ManifestId, OwnerChange>> ownerChangesAbove(
         return std::nullopt;
     }
     return changes;
+}
+
+/// One manifest body the rebuild reads for a life.
+struct OwnerRead
+{
+    enum class Role : uint8_t
+    {
+        /// An owner at the chain end: a body that cannot be read refuses the rebuild.
+        Committed,
+        Precommit,
+        /// An owner a record after the cursor removed: the next fold reads this body for the removal.
+        RemovedAfterCursor,
+    };
+    ManifestId id;
+    String ref_name;
+    Role role;
+    /// Counted as an owner at the life's cut; otherwise the body is only checked.
+    bool counted = true;
+    RefOwnerKind kind_at_cut = RefOwnerKind::Committed;
+};
+
+/// The bodies a life's rebuild reads, in the order it reads them, so the read-ahead hints them in that order. Without
+/// `window` it counts the owners at the chain end. With it, it counts the owners at the cursor and checks the bodies
+/// the next fold reads for a committed owner or a removal; a precommit added after the cursor is the next fold's to
+/// hold on.
+std::vector<OwnerRead> planOwnerReads(const RefTableState & st, const RootNamespace & ns,
+                                      const std::map<ManifestId, OwnerChange> * window,
+                                      std::map<ManifestId, int64_t> owners_at_cursor)
+{
+    std::vector<OwnerRead> plan;
+    std::set<ManifestId> planned;
+    /// Takes one owner of `id` at the cursor; false when none is left there.
+    const auto take_at_cursor = [&](const ManifestId & id)
+    {
+        if (!window)
+            return true;
+        const auto it = owners_at_cursor.find(id);
+        if (it == owners_at_cursor.end() || it->second <= 0)
+            return false;
+        --it->second;
+        return true;
+    };
+    const auto kind_at_cut = [&](const ManifestId & id, RefOwnerKind kind_at_end)
+    {
+        if (window)
+            if (const auto it = window->find(id); it != window->end() && it->second.kind_at_cursor)
+                return *it->second.kind_at_cursor;
+        return kind_at_end;
+    };
+    for (const auto [ref_name, owner] : st.getCommitted())
+    {
+        const ManifestId id{ns, owner.manifest_ref};
+        const bool counted = take_at_cursor(id);
+        plan.push_back(OwnerRead{.id = id, .ref_name = String(ref_name), .role = OwnerRead::Role::Committed,
+                                 .counted = counted, .kind_at_cut = kind_at_cut(id, RefOwnerKind::Committed)});
+        planned.insert(id);
+    }
+    for (const auto & [ref_name, manifest_ref] : st.getPrecommits())
+    {
+        const ManifestId id{ns, manifest_ref};
+        if (!take_at_cursor(id))
+            continue;
+        plan.push_back(OwnerRead{.id = id, .ref_name = ref_name, .role = OwnerRead::Role::Precommit,
+                                 .counted = true, .kind_at_cut = RefOwnerKind::Precommit});
+        planned.insert(id);
+    }
+    if (!window)
+        return plan;
+    for (const auto & [id, change] : *window)
+    {
+        if (!change.removed || planned.contains(id))
+            continue;
+        const int64_t at_cursor = owners_at_cursor.at(id);
+        const OwnerRead removed{.id = id, .ref_name = {}, .role = OwnerRead::Role::RemovedAfterCursor, .counted = at_cursor > 0,
+                                .kind_at_cut = kind_at_cut(id, RefOwnerKind::Committed)};
+        for (int64_t i = 0; i < std::max<int64_t>(at_cursor, 1); ++i)
+            plan.push_back(removed);
+    }
+    return plan;
 }
 
 }
@@ -7265,6 +7361,14 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
         /// may have cursors below the adopted ones, and a held life must be resolved here, so both keep the chain end.
         std::optional<std::map<ManifestId, OwnerChange>> window;
         std::map<ManifestId, int64_t> owners_at_cursor;
+        const auto rebuild_at_chain_end = [&](const String & why)
+        {
+            LOG_WARNING(logger, "CAS GC rebuild: namespace '{}' is rebuilt at the end of its ref chain, so the parts "
+                "removed after its fold cursor {}-{} are not reclaimed: {}", ns.string(),
+                row.coverage.last_folded_ref_id.writer_epoch, row.coverage.last_folded_ref_id.ref_sequence, why);
+            window.reset();
+            owners_at_cursor.clear();
+        };
         if (prior_seal_is_adopted && !row.coverage.hold)
         {
             String why = checkpoint ? "" : "the life has no checkpoint";
@@ -7286,25 +7390,8 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
                 }
             }
             if (!why.empty())
-            {
-                LOG_WARNING(logger, "CAS GC rebuild: namespace '{}' is rebuilt at the end of its ref chain, so the parts "
-                    "removed after its fold cursor {}-{} are not reclaimed: {}", ns.string(),
-                    row.coverage.last_folded_ref_id.writer_epoch, row.coverage.last_folded_ref_id.ref_sequence, why);
-                window.reset();
-                owners_at_cursor.clear();
-            }
+                rebuild_at_chain_end(why);
         }
-        /// Takes one owner of `id` at the adopted cursor; false when it has none left there.
-        const auto owned_at_cursor = [&](const ManifestId & id)
-        {
-            if (!window)
-                return true;
-            const auto it = owners_at_cursor.find(id);
-            if (it == owners_at_cursor.end() || it->second <= 0)
-                return false;
-            --it->second;
-            return true;
-        };
 
         RefCoverage cov;
         cov.classification = CoverageClass::Folded;   /// unless the prior seal's hold is carried below
@@ -7312,89 +7399,88 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
 
         std::vector<BlobDelta> deltas;
         ManifestSumsDelta namespace_sums;
-
-        std::vector<String> owned_keys;
-        if (window)
+        const uint64_t committed_refs_before = rep.committed_refs;
+        const uint64_t live_precommits_before = rep.live_precommits;
+        /// At most twice: a body the next fold would hold or throw on sends the life from its cursor to the chain end.
+        while (true)
         {
-            for (const auto & [id, count] : owners_at_cursor)
-                if (count > 0)
-                    owned_keys.push_back(layout.manifestKey(id));
-        }
-        else
-        {
-            for (const auto [ref_name, owner] : st.getCommitted())
-                owned_keys.push_back(layout.manifestKey(ManifestId{ns, owner.manifest_ref}));
-            for (const auto & [ref_name, manifest_ref] : st.getPrecommits())
-                owned_keys.push_back(layout.manifestKey(ManifestId{ns, manifest_ref}));
-        }
-        size_t next_owned_hint = 0;
-        const auto hint_owned = [&]
-        {
-            while (next_owned_hint < owned_keys.size() && reads.pending() < reads.window())
-                reads.hintRead(owned_keys[next_owned_hint++], ReadFamily::Manifest);
-        };
-
-        /// Committed owners: a missing/invalid body under a committed ref is DATA LOSS the rebuild must
-        /// not bless -- refuse.
-        for (const auto [ref_name, owner] : st.getCommitted())
-        {
-            const ManifestId id{ns, owner.manifest_ref};
-            if (!owned_at_cursor(id))
-                continue;
-            throw_unless_may_continue();
-            hint_owned();
-            const auto figures = foldManifestEdges(reads, id, +1, deltas, mf_cleanup_unused, /*txn_ordinal=*/0);
-            if (!figures)
+            const std::vector<OwnerRead> owner_reads
+                = planOwnerReads(st, ns, window ? &*window : nullptr, owners_at_cursor);
+            size_t next_owned_hint = 0;
+            const auto hint_owned = [&]
             {
-                rep.refusal = "committed ref '" + ns.string() + "/" + ref_name
-                    + "' names a missing or invalid part manifest — that is DATA LOSS the rebuild "
-                      "must not bless; run fsck forensics first";
-                return rep;
-            }
-            namespace_sums.add(+1, *figures);
-            ++rep.committed_refs;
-        }
-
-        /// Live precommits: an owner like a committed ref, so its manifest must be readable. A rebuild
-        /// cannot hold the namespace until the body lands: the precommit's log is below the rebuilt cursor,
-        /// no round re-reads it, and its promote emits no edge.
-        for (const auto & [ref_name, manifest_ref] : st.getPrecommits())
-        {
-            const ManifestId id{ns, manifest_ref};
-            if (!owned_at_cursor(id))
-                continue;
-            throw_unless_may_continue();
-            hint_owned();
-            const auto figures = foldManifestEdges(reads, id, +1, deltas, mf_cleanup_unused, /*txn_ordinal=*/0);
-            if (!figures)
+                while (next_owned_hint < owner_reads.size() && reads.pending() < reads.window())
+                    reads.hintRead(layout.manifestKey(owner_reads[next_owned_hint++].id), ReadFamily::Manifest);
+            };
+            String unusable;
+            size_t taken = 0;
+            while (taken < owner_reads.size() && unusable.empty())
             {
-                rep.refusal = "live precommit '" + ns.string() + "/" + ref_name + "' names part manifest "
-                    + layout.manifestKey(id) + ", which cannot be read, so the blobs it references cannot be "
-                      "counted. Its writer is still uploading the manifest or stopped before it did; retry after "
-                      "the writer finishes, or after its server mounts the table again and its stale-precommit "
-                      "sweep removes the precommit";
-                return rep;
-            }
-            namespace_sums.add(+1, *figures);
-            ++rep.live_precommits;
-        }
-
-        /// Owners at the cursor that the records after it removed. The next fold reads each body again for its `-1`,
-        /// and decides about an absent one as it would without the rebuild.
-        for (auto & [id, count] : owners_at_cursor)
-            for (; count > 0; --count)
-            {
+                const OwnerRead & owner = owner_reads[taken++];
                 throw_unless_may_continue();
                 hint_owned();
-                const auto figures = foldManifestEdges(reads, id, +1, deltas, mf_cleanup_unused, /*txn_ordinal=*/0);
-                if (!figures)
+                std::vector<BlobDelta> checked_only;
+                std::optional<ManifestFigures> figures;
+                try
+                {
+                    figures = foldManifestEdges(reads, owner.id, +1, owner.counted ? deltas : checked_only, mf_cleanup_unused,
+                                                /*txn_ordinal=*/0);
+                }
+                catch (const Exception & e)
+                {
+                    /// The rebuild is the recovery command: a body that can never decode must not make it fail forever.
+                    if (owner.role != OwnerRead::Role::RemovedAfterCursor || !isMalformedStoredRecordError(e))
+                        throw;
+                    unusable = fmt::format("the manifest {} of a part removed after the cursor does not decode: {}",
+                                           layout.manifestKey(owner.id), e.message());
                     break;
+                }
+                if (!figures)
+                {
+                    /// A missing body under a committed ref is DATA LOSS the rebuild must not bless.
+                    if (owner.role == OwnerRead::Role::Committed)
+                    {
+                        rep.refusal = "committed ref '" + ns.string() + "/" + owner.ref_name
+                            + "' names a missing or invalid part manifest — that is DATA LOSS the rebuild "
+                              "must not bless; run fsck forensics first";
+                        return rep;
+                    }
+                    /// A rebuild cannot hold the namespace until the body lands: the precommit's log is below the
+                    /// rebuilt cursor, no round re-reads it, and its promote emits no edge.
+                    if (owner.role == OwnerRead::Role::Precommit)
+                    {
+                        rep.refusal = "live precommit '" + ns.string() + "/" + owner.ref_name + "' names part manifest "
+                            + layout.manifestKey(owner.id) + ", which cannot be read, so the blobs it references cannot be "
+                              "counted. Its writer is still uploading the manifest or stopped before it did; retry after "
+                              "the writer finishes, or after its server mounts the table again and its stale-precommit "
+                              "sweep removes the precommit";
+                        return rep;
+                    }
+                    /// The next fold holds on the removal of a committed owner whose body is absent. A removed
+                    /// precommit whose body never landed is skipped by the fold, so it is not counted here either.
+                    if (window->at(owner.id).removed_committed)
+                        unusable = fmt::format("the manifest {} of a part removed after the cursor is absent",
+                                               layout.manifestKey(owner.id));
+                    continue;
+                }
+                if (!owner.counted)
+                    continue;
                 namespace_sums.add(+1, *figures);
-                if (window->at(id).removed_as == RefOwnerKind::Precommit)
+                if (owner.kind_at_cut == RefOwnerKind::Precommit)
                     ++rep.live_precommits;
                 else
                     ++rep.committed_refs;
             }
+            if (unusable.empty())
+                break;
+            for (size_t hinted = taken; hinted < next_owned_hint; ++hinted)
+                reads.discardRead(layout.manifestKey(owner_reads[hinted].id));
+            rebuild_at_chain_end(unusable);
+            deltas.clear();
+            namespace_sums = ManifestSumsDelta{};
+            rep.committed_refs = committed_refs_before;
+            rep.live_precommits = live_precommits_before;
+        }
         if (rebuild_manifest_sums
             && !tryStatisticsStep("the manifest sums", [&]
             {

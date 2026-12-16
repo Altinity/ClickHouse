@@ -662,3 +662,43 @@ TEST(CASGCRebuildReadAhead, AThrowWaitsForTheReadsSentAhead)
     EXPECT_EQ(outcome, "code=246 message='Code: 246. DB::Exception: CAS cas_part_manifest: truncated object (line without terminator). (CORRUPTED_DATA)'");
     EXPECT_EQ(in_flight_at_return, 0u);
 }
+
+/// A forced rebuild over an adopted seal reads each owned manifest once, also when the names of the parts sort in the
+/// reverse order of their manifests: the read-ahead sends the reads in the order the rebuild takes them.
+TEST(CASGCRebuildReadAhead, AdoptedRebuildReadsEachManifestOnce)
+{
+    const RootNamespace one{"00/one@cas@"};
+    const RootNamespace two{"00/two@cas@"};
+    auto backend = std::make_shared<CountingBackend>();
+    const PoolPtr store = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test", .gc_shards = 2,
+                                                         .gc_io_concurrency = 2});
+    const Layout & layout = store->layout();
+    std::set<String> owned;
+    for (const RootNamespace & ns : {one, two})
+        for (uint64_t i = 0; i < 16; ++i)
+        {
+            const uint64_t build = 116 - i;
+            writeBlobBody(*backend, layout, numberedBlobHash(i + 1));
+            writeManifest(*backend, layout, ns, build, {i + 1});
+            publishCommittedTransition(*backend, layout, ns, fmt::format("p{:02}", i), std::nullopt, manifestRefOf(build));
+            owned.insert(manifestKeyOf(layout, ns, build));
+        }
+    Gc gc(store, kRebuildGc, [] { return kNowMs; }, [] { return kMonoMs; });
+    runRegularRoundReclaiming(gc);
+    /// Removed after the fold, so the rebuild counts it at the adopted cursor.
+    dropRefTransition(*backend, layout, two, "p03", manifestRefOf(113));
+
+    backend->clearJournal();
+    const RebuildReport rep = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
+    ASSERT_TRUE(rep.performed) << rep.refusal;
+    ASSERT_EQ(rep.committed_refs, 32u);
+    std::map<String, size_t> reads;
+    for (const JournalEntry & entry : backend->journal())
+        if (entry.verb == JournalVerb::Read)
+            for (const String & key : entry.keys)
+                if (key.starts_with("p/cas/manifests/"))
+                    ++reads[key];
+    for (const String & key : owned)
+        EXPECT_EQ(reads[key], 1u) << key;
+    EXPECT_EQ(reads.size(), owned.size());
+}
