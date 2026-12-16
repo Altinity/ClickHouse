@@ -361,7 +361,6 @@ def build_and_push_image(
     if push:
         init_args.append("--push")
         init_args.append("--output=type=image")
-        init_args.append(f"--tag={image.repo}")
     else:
         init_args.append("--output=type=docker")
 
@@ -387,8 +386,7 @@ def build_and_push_image(
         cmd_args.extend(
             buildx_args(repo_urls, arch, direct_urls=urls, version=version.describe)
         )
-        if not push:
-            cmd_args.append(f"--tag={image.repo}:{arch_tag}")
+        cmd_args.append(f"--tag={image.repo}:{arch_tag}")
         cmd_args.extend(
             [
                 f"--metadata-file={metadata_path}",

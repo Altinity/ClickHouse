@@ -167,7 +167,7 @@ jobs:
     secrets: inherit
     with:
       test_name: Docker server image
-      runner_type: altinity-func-tester
+      runner_type: altinity-func-tester, 16c
       data: ${{ needs.RunConfig.outputs.data }}
   DockerKeeperImage:
     needs: [RunConfig, BuilderDebRelease, BuilderDebAarch64]
@@ -176,7 +176,7 @@ jobs:
     secrets: inherit
     with:
       test_name: Docker keeper image
-      runner_type: altinity-func-tester
+      runner_type: altinity-func-tester, 16c
       data: ${{ needs.RunConfig.outputs.data }}
   GrypeScan:
     needs: [RunConfig, DockerServerImage, DockerKeeperImage]

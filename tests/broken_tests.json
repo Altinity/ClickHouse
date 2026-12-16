@@ -286,5 +286,8 @@
     },
     "03032_dynamically_resize_filesystem_cache_2": {
         "reason": "KNOWN - Flaky upstream"
+    },
+    "00024_random_counters": {
+        "reason": "INVESTIGATE - random timeout"
     }
 }

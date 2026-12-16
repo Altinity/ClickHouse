@@ -93,7 +93,7 @@ def _build_dockers(workflow, job_name):
     arm_only = False
     amd_only = False
     if not Settings.ENABLE_MULTIPLATFORM_DOCKER_IN_ONE_JOB:
-        cpu_arch = platform.processor()
+        cpu_arch = platform.machine()
         if cpu_arch in ("arm", "aarch64"):
             arm_only = True
         elif cpu_arch == "x86_64":
