@@ -291,6 +291,24 @@ std::optional<RefTableState> recoverLateRefTable(
     }
 }
 
+/// What a manifest body whose `GET` found nothing turns out to be: absent at `HEAD`, or present at `HEAD` with the
+/// outcome of one more `GET`.
+struct AbsentManifestRecheck
+{
+    bool present_at_head = false;
+    std::optional<Object> body;
+};
+
+AbsentManifestRecheck recheckAbsentManifest(CasOperation & op, const String & key, const ToolDeadline & deadline, std::string_view phase)
+{
+    AbsentManifestRecheck recheck;
+    if (!op.head(key, deadline.bound(op, phase)))
+        return recheck;
+    recheck.present_at_head = true;
+    recheck.body = op.read(key, deadline.bound(op, phase));
+    return recheck;
+}
+
 bool blobStillReferenced(CasOperation & op, Pool & store, const Layout & layout,
                           const FsckRecoveryAuthorities & authorities, const String & bkey,
                           const std::vector<String> & labels, const ToolDeadline & deadline, std::string_view phase,
@@ -1294,7 +1312,8 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                         /// plus a fresh checkpoint from its physical life. Count the dangle ONLY when the exact
                         /// object is HEAD-absent AND that life still names THIS exact manifest — otherwise it is
                         /// LIST/GET lag or a phantom stale-row, never a loss.
-                        if (!op.head(mkey, deadline.bound(op, kWalkingRefs)))
+                        const AbsentManifestRecheck recheck = recheckAbsentManifest(op, mkey, deadline, kWalkingRefs);
+                        if (!recheck.present_at_head)
                         {
                             if (manifestStillReferenced(op, layout, ns, recovery_authorities, ref_name, mkey,
                                     deadline, record_recovery_unchecked))
@@ -1315,7 +1334,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                         }
                         /// The object is present, so the first GET lagged: read it once more. Still absent, the
                         /// blobs this manifest names cannot be checked, so the namespace is unchecked.
-                        got = op.read(mkey, deadline.bound(op, kWalkingRefs));
+                        got = recheck.body;
                         if (!got)
                         {
                             findings.verdicts.recordUnchecked(findings.scratch, ns, mkey,
@@ -1635,9 +1654,23 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                 if (!id)
                     continue;   /// foreign/malformed key under `manifests/` — contributes no source edge
                 reading.advance();
-                const auto got = op.read(mkey, deadline.bound(op, "reading manifests for the stale-edge check"));
+                std::optional<Object> got = op.read(mkey, deadline.bound(op, "reading manifests for the stale-edge check"));
                 if (!got)
-                    continue;   /// gone between the LIST and the read — genuinely not a live source
+                {
+                    const AbsentManifestRecheck recheck
+                        = recheckAbsentManifest(op, mkey, deadline, "reading manifests for the stale-edge check");
+                    if (!recheck.present_at_head)
+                        continue;   /// gone between the LIST and the read — genuinely not a live source
+                    got = recheck.body;
+                    if (!got)
+                    {
+                        countIntentUnread(report, "the stale-edge check was abandoned: the manifest body " + mkey
+                            + " is present at `HEAD` but absent at `GET`");
+                        stale_edge_check_available = false;
+                        stale_edge_live_set_whole = false;
+                        break;
+                    }
+                }
                 try
                 {
                     const PartManifest body = decodePartManifest(openObject(FormatId::PartManifest, got->bytes));
