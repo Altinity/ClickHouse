@@ -180,10 +180,12 @@ FROM system.cas_disks
 WHERE state != 'Live' OR is_read_only OR write_admission_remaining_milliseconds = 0;
 ```
 
-Both log tables keep the rows emitted before the logs exist, and write them once the log starts. At most 256 rows
-are kept per log, for all disks together. If a log never starts, its kept rows are never written. After a restart,
-check the events `CASLogEarlyLimitReached` and `CASGCLogEarlyLimitReached`. For `CASLogEarlyLimitReached`, the value 1 means the limit refused a producer's check or a row, so rows are probably missing. For `CASGCLogEarlyLimitReached`, the value 1 means the limit refused a row, so at least one row is missing. The value 0 is not a delivery guarantee: rows kept by a log that never starts, and rows lost to a
-full queue or a failed flush, are not counted.
+Rows emitted before a log starts wait in the log's queue and are written when the log starts.
+The queue takes its settings from the log's config section when a CAS disk first creates it, and keeps them
+until restart. The queue holds at most `max_size_rows` rows. Rows above that are dropped and their number is
+written to the server log when the queue is next drained, so not at all if the log never starts. A server whose
+system logs never start keeps the rows in memory until it exits and never writes them. `clickhouse-disks` and
+`clickhouse-local` keep no rows emitted before their logs start.
 
 ## Key metrics {#key-metrics}
 
