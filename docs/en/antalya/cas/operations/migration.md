@@ -648,11 +648,13 @@ least that long after the first run that saw the lease; two back-to-back runs do
 A `Terminated` or `Fenced` slot says only that the slot is terminal. It means a possible **new** removal, and each new removal needs a fresh check of the identity, the shutdown and the intent. It is never a reason to repeat an earlier removal: for that, use the [rerun rule](#rejoin-rerun-rule).
 
 **Verification.** After `status = 'Ok'`, `system.cas_pool_members` shows the member's
-row as `Retired` with `is_retirement_verified = 1` (an unfinished run leaves `is_retirement_verified = 0`); a `SYSTEM CAS GC RUN` no longer waits on its heartbeat. Run it on the GC leader (`is_leader = 1` in `system.cas_gc`); on another node it does nothing. See
+row as `Retired` with `is_retirement_verified = 1` (an unfinished run leaves `is_retirement_verified = 0`); a `SYSTEM CAS GC RUN` no longer waits on its heartbeat. Before running it, check that no one stopped GC on purpose: a manual run bypasses a stop (see [GC does not run](/antalya/cas/operations/health#gc-not-running)). Run it on the GC leader (`is_leader = 1` in `system.cas_gc`); on another node it does nothing. See
 [mount, unmount, crash](/antalya/cas/architecture/mounts-and-leases#mount-lifecycle) for how the
 claim, drain, and retirement steps fit into the mount-slot lifecycle.
 
 ### Bringing a member back {#rejoin}
+
+Before you run `SYSTEM CAS GC RUN` or restart the server, check that no one stopped GC on purpose: both bypass a stop (see [GC does not run](/antalya/cas/operations/health#gc-not-running)).
 
 Restart the server. A server whose `server_root_id` was decommissioned rejoins the pool on its next start,
 with the same or a new `server_uuid`. It comes back empty: its local table definitions attach with no data.
