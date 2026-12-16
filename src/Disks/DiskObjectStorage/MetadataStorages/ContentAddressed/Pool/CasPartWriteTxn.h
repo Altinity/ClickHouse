@@ -3,6 +3,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasTypes.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasPartManifestFormat.h>
 #include <Common/IThrottler.h>
+#include <Common/Logger.h>
 #include <Core/LogsLevel.h>
 #include <atomic>
 #include <functional>
@@ -105,6 +106,12 @@ enum class BlobPublicationTransport : uint8_t
     Streaming,
     ServerSideCopy,
 };
+
+/// Counts a failed blob publication attempt and logs it to `log` at `publicationFailureLogLevel`. The log is
+/// rate-limited per logger name.
+void recordFailedPublicationAttempt(
+    const LoggerPtr & log, const String & key, BlobPublicationTransport transport, int attempt, int max_attempts,
+    const String & error);
 
 /// Independent decision and transport dimensions for one completed materialization.
 struct BlobUploadDiagnostics

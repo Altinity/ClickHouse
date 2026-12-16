@@ -64,6 +64,20 @@ LogsLevel publicationFailureLogLevel(int attempt)
     return attempt == 0 ? LogsLevel::information : LogsLevel::warning;
 }
 
+/// Rate-limited, because under an outage every blob of every write fails here; the counter has them all.
+/// The first failure is routine and the next attempt usually succeeds, so only a repeat is a warning.
+void recordFailedPublicationAttempt(
+    const LoggerPtr & log_, const String & key, BlobPublicationTransport transport, int attempt, int max_attempts, const String & error)
+{
+    ProfileEvents::increment(ProfileEvents::CASBlobPublishAttemptFailed);
+    LogSeriesLimiter log(log_, /*allowed_count=*/5, /*interval_s=*/30);
+    const char * transport_name = transport == BlobPublicationTransport::Streaming ? "streaming" : "server-side copy";
+    if (publicationFailureLogLevel(attempt) == LogsLevel::information)
+        LOG_INFO(log, "Publication of CAS blob {} ({}) failed, attempt {} of {}: {}", key, transport_name, attempt + 1, max_attempts, error);
+    else
+        LOG_WARNING(log, "Publication of CAS blob {} ({}) failed, attempt {} of {}: {}", key, transport_name, attempt + 1, max_attempts, error);
+}
+
 namespace
 {
 
@@ -121,20 +135,6 @@ std::shared_ptr<bool> makeAuditFlag(const Pool & store) noexcept
     {
     }
     return nullptr;
-}
-
-/// Rate-limited, because under an outage every blob of every write fails here; the counter has them all.
-/// The first failure is routine and the next attempt usually succeeds, so only a repeat is a warning.
-void recordFailedPublicationAttempt(
-    const String & key, BlobPublicationTransport transport, int attempt, int max_attempts, const String & error)
-{
-    ProfileEvents::increment(ProfileEvents::CASBlobPublishAttemptFailed);
-    LogSeriesLimiter log(getLogger("CasBlobPublishAttempt"), /*allowed_count=*/5, /*interval_s=*/30);
-    const char * transport_name = transport == BlobPublicationTransport::Streaming ? "streaming" : "server-side copy";
-    if (publicationFailureLogLevel(attempt) == LogsLevel::information)
-        LOG_INFO(log, "Publication of CAS blob {} ({}) failed, attempt {} of {}: {}", key, transport_name, attempt + 1, max_attempts, error);
-    else
-        LOG_WARNING(log, "Publication of CAS blob {} ({}) failed, attempt {} of {}: {}", key, transport_name, attempt + 1, max_attempts, error);
 }
 
 /// The failure that a stopped query's veto of the next publication ends with. A credential refusal becomes retry-later
@@ -617,7 +617,7 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
             last_failure = std::current_exception();
             /// `Poco::Exception::what` is only the class name; the message carries the cause.
             const String message = getCurrentExceptionMessage(/*with_stacktrace=*/false);
-            recordFailedPublicationAttempt(key, transport, attempt, max_publication_attempts, message);
+            recordFailedPublicationAttempt(getLogger("CasBlobPublishAttempt"), key, transport, attempt, max_publication_attempts, message);
             if (attempt + 1 == max_publication_attempts)
                 throwCasWriteRetryLater(fmt::format(
                     "PartWriteTxn::ensureBlobPresent: publication of {} remained ambiguous after {} "
