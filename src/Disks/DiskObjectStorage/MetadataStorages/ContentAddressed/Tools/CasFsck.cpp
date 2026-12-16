@@ -1314,7 +1314,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                         /// plus a fresh checkpoint from its physical life. Count the dangle ONLY when the exact
                         /// object is HEAD-absent AND that life still names THIS exact manifest — otherwise it is
                         /// LIST/GET lag or a phantom stale-row, never a loss.
-                        const AbsentManifestRecheck recheck = recheckAbsentManifest(op, mkey, deadline, kWalkingRefs);
+                        AbsentManifestRecheck recheck = recheckAbsentManifest(op, mkey, deadline, kWalkingRefs);
                         if (!recheck.present_at_head)
                         {
                             if (manifestStillReferenced(op, layout, ns, recovery_authorities, ref_name, mkey,
@@ -1336,7 +1336,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                         }
                         /// The object is present, so the first GET lagged: read it once more. Still absent, the
                         /// blobs this manifest names cannot be checked, so the namespace is unchecked.
-                        got = recheck.body;
+                        got = std::move(recheck.body);
                         if (!got)
                         {
                             findings.verdicts.recordUnchecked(findings.scratch, ns, mkey,
@@ -1660,11 +1660,11 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                 std::optional<Object> got = op.read(mkey, deadline.bound(op, "reading manifests for the stale-edge check"));
                 if (!got)
                 {
-                    const AbsentManifestRecheck recheck
+                    AbsentManifestRecheck recheck
                         = recheckAbsentManifest(op, mkey, deadline, "reading manifests for the stale-edge check");
                     if (!recheck.present_at_head)
                         continue;   /// gone between the LIST and the read — genuinely not a live source
-                    got = recheck.body;
+                    got = std::move(recheck.body);
                     if (!got)
                     {
                         countIntentUnread(report, "the stale-edge check was abandoned: the manifest body " + mkey
