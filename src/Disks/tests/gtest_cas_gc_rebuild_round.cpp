@@ -1221,3 +1221,252 @@ TEST(CASGCRebuildRound, UnreadableRecordAboveTheCursorRebuildsThatLifeAtTheChain
     EXPECT_TRUE(partReadsBack(store, *backend, bad_ns, "kept", {bad_kept}));
     EXPECT_TRUE(partReadsBack(store, *backend, bad_ns, "later", {later}));
 }
+
+namespace
+{
+
+void spoilRecord(Backend & backend, const Layout & layout, const NamespaceLifeId & life, const RefTxnId & id)
+{
+    OperationForTest op(backend);
+    const auto record = (*op).read(layout.refLogKey(life, id), Retry::standard());
+    ASSERT_TRUE(record.has_value()) << "no record at " << layout.refLogKey(life, id);
+    ASSERT_TRUE(std::holds_alternative<Committed>(
+        (*op).replace(layout.refLogKey(life, id), "not a ref log record", record->etag, Retry::once())));
+}
+
+bool objectAt(Backend & backend, const String & key)
+{
+    return readObj(backend, key).has_value();
+}
+
+}
+
+/// One blob is named by two tables, and both change it after the last fold. The record after one table's cursor does
+/// not decode, so that table is counted at the end of its chain while the other keeps its adopted cursor. The blob's
+/// edges follow each table's own cut, it survives every round while a part names it, and it is reclaimed once none does.
+TEST(CASGCRebuildRound, BlobSharedByTablesAtDifferentCutsIsKeptWhileAPartNamesIt)
+{
+    for (const bool chain_end_table_adds : {true, false})
+    {
+        SCOPED_TRACE(chain_end_table_adds ? "the chain-end table adds the blob, the other removes it"
+                                          : "the chain-end table removes the blob, the other adds it");
+        auto backend = std::make_shared<SweepReadHookBackend>();
+        auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
+        const Layout & layout = store->layout();
+        const RootNamespace end_ns{"test/chain_end@cas@"};
+        const RootNamespace cursor_ns{"test/at_cursor@cas@"};
+        const String shared = "the blob both tables name";
+        const String end_kept = "the blob of the kept part of the chain-end table";
+        const String end_filler = "the blob of the first part after the cursor of the chain-end table";
+        const String cursor_kept = "the blob of the kept part of the table at its cursor";
+        const RootNamespace & adder = chain_end_table_adds ? end_ns : cursor_ns;
+        const RootNamespace & remover = chain_end_table_adds ? cursor_ns : end_ns;
+        publishPart(store, end_ns, "kept", {end_kept});
+        publishPart(store, cursor_ns, "kept", {cursor_kept});
+        publishPart(store, remover, "shared", {shared});
+        Gc gc(store, kGc);
+        reclaimingRounds(store, gc, 1);
+        const NamespaceLifeId end_life = lifeOf(*backend, layout, end_ns);
+        const NamespaceLifeId cursor_life = lifeOf(*backend, layout, cursor_ns);
+        const RefTxnId end_cursor = adoptedCursorOf(*backend, layout, end_life);
+        const RefTxnId cursor_cursor = adoptedCursorOf(*backend, layout, cursor_life);
+
+        publishPart(store, end_ns, "filler", {end_filler});
+        publishPart(store, adder, "shared", {shared});
+        store->dropRef(remover, "shared");
+        ASSERT_TRUE(store->tryPublishSnapshotAndAdvanceCheckpointOnce(end_ns));
+        const RefTxnId unreadable{end_cursor.writer_epoch, end_cursor.ref_sequence + 1};
+        spoilRecord(*backend, layout, end_life, unreadable);
+        const RefCkpt ckpt = decodeRefCkpt(readObj(*backend, layout.refCkptKey(end_life))->bytes);
+        ASSERT_TRUE(ckpt.checkpoint_snapshot_id.has_value());
+        ASSERT_LT(unreadable, *ckpt.checkpoint_snapshot_id) << "positive control: the replay starts above the unreadable record";
+
+        ScopedLogCapture capture("CasGc", "information");
+        const RebuildReport rep = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
+        ASSERT_TRUE(rep.performed) << rep.refusal;
+        EXPECT_EQ(capture.count("namespace 'test/chain_end@cas@' is rebuilt at the end of its ref chain"), 1u) << capture.captured();
+        EXPECT_EQ(capture.count("is rebuilt at the end of its ref chain"), 1u) << capture.captured();
+        EXPECT_LT(end_cursor, adoptedCursorOf(*backend, layout, end_life));
+        EXPECT_EQ(adoptedCursorOf(*backend, layout, cursor_life), cursor_cursor);
+        /// The adding table's cut names the blob only when it is the chain end; the removing table's only at its cursor.
+        std::map<String, int64_t> rebuilt = {{end_kept, 1}, {end_filler, 1}, {cursor_kept, 1}};
+        if (chain_end_table_adds)
+            rebuilt[shared] = 2;
+        EXPECT_EQ(adoptedEdges(*backend, layout), edgesOf(layout, rebuilt));
+
+        reclaimingRounds(store, gc, 1);
+        EXPECT_EQ(adoptedEdges(*backend, layout), edgesOf(layout, {{end_kept, 1}, {end_filler, 1}, {cursor_kept, 1}, {shared, 1}}));
+        reclaimingRounds(store, gc, 8);
+        EXPECT_TRUE(partReadsBack(store, *backend, adder, "shared", {shared})) << "a blob a live part names was deleted";
+
+        store->dropRef(adder, "shared");
+        EXPECT_TRUE(runRoundsUntilAbsent(store, gc, *backend, layout, u128Of(shared)));
+        EXPECT_TRUE(partReadsBack(store, *backend, end_ns, "kept", {end_kept}));
+        EXPECT_TRUE(partReadsBack(store, *backend, end_ns, "filler", {end_filler}));
+        EXPECT_TRUE(partReadsBack(store, *backend, cursor_ns, "kept", {cursor_kept}));
+    }
+}
+
+/// The writer remounts after the last fold, so the records after the adopted cursor start a new epoch. The rebuild
+/// keeps the table at its cursor, and the part written and removed in the new epoch is reclaimed.
+TEST(CASGCRebuildRound, EpochChangeAfterTheCursorKeepsTheTableAtItsCursor)
+{
+    auto backend = std::make_shared<SweepReadHookBackend>();
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
+    const Layout & layout = store->layout();
+    const RootNamespace ns{"test/remounted@cas@"};
+    const String kept = "the blob of the part kept across the remount";
+    const String gone = "the blob of the part written and removed after the remount";
+    publishPart(store, ns, "kept", {kept});
+    Gc gc(store, kGc);
+    reclaimingRounds(store, gc, 1);
+    const NamespaceLifeId life = lifeOf(*backend, layout, ns);
+    const RefTxnId cursor = adoptedCursorOf(*backend, layout, life);
+
+    fenceOutMount(*backend, layout, "test");
+    ASSERT_TRUE(store->tryRemountOnce());
+    const ManifestId removed = publishPart(store, ns, "removed", {kept, gone});
+    store->dropRef(ns, "removed");
+    bool later_epoch = false;
+    {
+        OperationForTest op(*backend);
+        (*op).forEachListedKey(layout.namespaceStreamRootPrefix(), [&](const ListedKey & k)
+        {
+            if (const auto parsed = layout.parseRefObjectKey(k.key); parsed && parsed->kind == RefObjectKind::Log
+                && parsed->life_id == life.incarnation && parsed->txn_id.writer_epoch > cursor.writer_epoch)
+                later_epoch = true;
+            return true;
+        }, Retry::standard());
+    }
+    ASSERT_TRUE(later_epoch) << "positive control: the records after the cursor are in a later epoch";
+
+    ScopedLogCapture capture("CasGc", "information");
+    const RebuildReport rep = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
+    ASSERT_TRUE(rep.performed) << rep.refusal;
+    EXPECT_EQ(capture.count("is rebuilt at the end of its ref chain"), 0u) << capture.captured();
+    EXPECT_EQ(adoptedCursorOf(*backend, layout, life), cursor);
+    EXPECT_EQ(adoptedEdges(*backend, layout), edgesOf(layout, {{kept, 1}}));
+
+    EXPECT_TRUE(runRoundsUntilAbsent(store, gc, *backend, layout, u128Of(gone)));
+    EXPECT_FALSE(objectAt(*backend, layout.manifestKey(removed))) << "the removed part's manifest is never deleted";
+    EXPECT_TRUE(partReadsBack(store, *backend, ns, "kept", {kept}));
+}
+
+/// The record at the adopted cursor is absent and a snapshot lies above that cursor. The rebuild finds the cursor's
+/// successor through the snapshot, as the fold does, so it keeps the table at its cursor, and the part removed after
+/// the cursor is reclaimed.
+TEST(CASGCRebuildRound, AbsentRecordAtTheCursorBelowASnapshotKeepsTheTableAtItsCursor)
+{
+    auto backend = std::make_shared<SweepReadHookBackend>();
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
+    const Layout & layout = store->layout();
+    const RootNamespace ns{"test/cleaned@cas@"};
+    const String kept = "the blob of the kept part of the cleaned table";
+    const String gone = "the blob only the removed part of the cleaned table names";
+    publishPart(store, ns, "kept", {kept});
+    const ManifestId removed = publishPart(store, ns, "removed", {kept, gone});
+    Gc gc(store, kGc);
+    reclaimingRounds(store, gc, 1);
+    const NamespaceLifeId life = lifeOf(*backend, layout, ns);
+    const RefTxnId cursor = adoptedCursorOf(*backend, layout, life);
+
+    store->dropRef(ns, "removed");
+    ASSERT_TRUE(store->tryPublishSnapshotAndAdvanceCheckpointOnce(ns));
+    const RefCkpt ckpt = decodeRefCkpt(readObj(*backend, layout.refCkptKey(life))->bytes);
+    ASSERT_TRUE(ckpt.checkpoint_snapshot_id.has_value());
+    ASSERT_LT(cursor, *ckpt.checkpoint_snapshot_id) << "positive control: the snapshot is above the adopted cursor";
+    {
+        OperationForTest op(*backend);
+        ASSERT_EQ((*op).removeCurrent(layout.refLogKey(life, cursor), Retry::standard()), Removal::Removed);
+    }
+
+    ScopedLogCapture capture("CasGc", "information");
+    const RebuildReport rep = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
+    ASSERT_TRUE(rep.performed) << rep.refusal;
+    EXPECT_EQ(capture.count("is rebuilt at the end of its ref chain"), 0u) << capture.captured();
+    EXPECT_EQ(adoptedCursorOf(*backend, layout, life), cursor);
+    EXPECT_EQ(adoptedEdges(*backend, layout), edgesOf(layout, {{kept, 2}, {gone, 1}}));
+
+    EXPECT_TRUE(runRoundsUntilAbsent(store, gc, *backend, layout, u128Of(gone)));
+    EXPECT_FALSE(objectAt(*backend, layout.manifestKey(removed))) << "the removed part's manifest is never deleted";
+    EXPECT_TRUE(partReadsBack(store, *backend, ns, "kept", {kept}));
+    EXPECT_EQ(adoptedEdges(*backend, layout), edgesOf(layout, {{kept, 1}}));
+}
+
+/// A writer publishes a snapshot after the rebuild replayed its table and before the rebuild walks the records after
+/// the adopted cursor. Its logs stay, so the walk reaches the replay's end: the table keeps its cursor, and the part
+/// removed after it is reclaimed.
+TEST(CASGCRebuildRound, CheckpointAdvancedBetweenTheReplayAndTheWindowWalkKeepsTheTableAtItsCursor)
+{
+    const RootNamespace ns{"test/advanced@cas@"};
+    const String kept = "the blob of the kept part of the advanced table";
+    const String gone = "the blob only the removed part of the advanced table names";
+    struct Seeded
+    {
+        std::shared_ptr<SweepReadHookBackend> backend = std::make_shared<SweepReadHookBackend>();
+        PoolPtr store;
+        std::unique_ptr<Gc> gc;
+        std::optional<NamespaceLifeId> life;
+        RefTxnId cursor;
+        std::optional<ManifestId> removed;
+    };
+    const auto seed = [&]
+    {
+        Seeded s;
+        s.store = openSequentialPool(s.backend);
+        publishPart(s.store, ns, "kept", {kept});
+        s.removed = publishPart(s.store, ns, "removed", {kept, gone});
+        s.gc = std::make_unique<Gc>(s.store, kGc);
+        reclaimingRounds(s.store, *s.gc, 1);
+        s.life = lifeOf(*s.backend, s.store->layout(), ns);
+        s.cursor = adoptedCursorOf(*s.backend, s.store->layout(), *s.life);
+        s.store->dropRef(ns, "removed");
+        return s;
+    };
+    /// The walk's first read is the record at the cursor, and it is the last read of that key: count them on a twin pool.
+    const auto reads_of = [](const std::vector<JournalEntry> & journal, const String & key)
+    {
+        size_t n = 0;
+        for (const JournalEntry & entry : journal)
+            if (entry.verb == JournalVerb::Read)
+                n += std::count(entry.keys.begin(), entry.keys.end(), key);
+        return n;
+    };
+    size_t cursor_reads = 0;
+    size_t checkpoint_reads = 0;
+    {
+        Seeded twin = seed();
+        const Layout & layout = twin.store->layout();
+        twin.backend->clearJournal();
+        ASSERT_TRUE(twin.gc->runRebuildRound(/*force*/ true, {}, nullptr, {}).performed);
+        cursor_reads = reads_of(twin.backend->journal(), layout.refLogKey(*twin.life, twin.cursor));
+        checkpoint_reads = reads_of(twin.backend->journal(), layout.refCkptKey(*twin.life));
+    }
+    ASSERT_GT(cursor_reads, 0u);
+
+    Seeded s = seed();
+    const Layout & layout = s.store->layout();
+    const RefCkpt before = decodeRefCkpt(readObj(*s.backend, layout.refCkptKey(*s.life))->bytes);
+    size_t checkpoint_reads_before_the_advance = 0;
+    s.backend->arm(layout.refLogKey(*s.life, s.cursor), cursor_reads, [&]
+    {
+        checkpoint_reads_before_the_advance = reads_of(s.backend->journal(), layout.refCkptKey(*s.life));
+        EXPECT_TRUE(s.store->tryPublishSnapshotAndAdvanceCheckpointOnce(ns));
+    });
+    s.backend->clearJournal();
+    ScopedLogCapture capture("CasGc", "information");
+    const RebuildReport rep = s.gc->runRebuildRound(/*force*/ true, {}, nullptr, {});
+    ASSERT_TRUE(s.backend->didFire());
+    ASSERT_TRUE(rep.performed) << rep.refusal;
+    const RefCkpt after = decodeRefCkpt(readObj(*s.backend, layout.refCkptKey(*s.life))->bytes);
+    ASSERT_NE(after.checkpoint_snapshot_id, before.checkpoint_snapshot_id) << "positive control: the checkpoint did not advance";
+    EXPECT_EQ(checkpoint_reads_before_the_advance, checkpoint_reads)
+        << "the advance landed before the rebuild's last read of the checkpoint, so before the replay ended";
+    EXPECT_EQ(capture.count("is rebuilt at the end of its ref chain"), 0u) << capture.captured();
+    EXPECT_EQ(adoptedCursorOf(*s.backend, layout, *s.life), s.cursor);
+    EXPECT_EQ(adoptedEdges(*s.backend, layout), edgesOf(layout, {{kept, 2}, {gone, 1}}));
+
+    EXPECT_TRUE(runRoundsUntilAbsent(s.store, *s.gc, *s.backend, layout, u128Of(gone)));
+    EXPECT_FALSE(objectAt(*s.backend, layout.manifestKey(*s.removed))) << "the removed part's manifest is never deleted";
+    EXPECT_TRUE(partReadsBack(s.store, *s.backend, ns, "kept", {kept}));
+}
