@@ -7365,14 +7365,13 @@ TEST(CASFsckPartial, ALateRecheckManifestReadThatRunsOutOfTimeEndsTheScanAsParti
     writeFsckCheckpoint(*backend, layout, ns,
         RefTxnId{1, publishCommittedTransition(*backend, layout, ns, "tbl", std::nullopt, r)});
     const String manifest_key = layout.manifestKey(ManifestId{ns, r});
-    const FsckReport control = runFsck(*store, /*detail=*/false);
-    ASSERT_EQ(control.blobs_missing, 1u) << "positive control: the late recheck confirms the loss";
+    /// The manifest is read first by the recheck itself: a scan before it would leave the decoded body in the pool's cache.
 
     const auto clock = VirtualRetryClock::installOn(store);
-    const ToolDeadline deadline = fsckDeadlineIn(*store, std::chrono::seconds(2));
+    const ToolDeadline deadline = fsckDeadlineIn(*store, std::chrono::seconds(30));
     backend->beforeHead(layout.blobKey(blobRefOf(1)), [&]
     {
-        advanceUntilLeft(*clock, deadline, kFsckEnvelopeMs / 2);
+        advanceUntilLeft(*clock, deadline, kFsckEnvelopeMs + 1000);
         backend->timed_out_reads.insert(manifest_key);
     });
 
@@ -7382,6 +7381,11 @@ TEST(CASFsckPartial, ALateRecheckManifestReadThatRunsOutOfTimeEndsTheScanAsParti
     EXPECT_NE(report.partial_reason.find("exceeded the deadline during 'walking refs'"), String::npos) << report.partial_reason;
     EXPECT_EQ(report.unchecked, 0u) << formatFsckSummary(report);
     EXPECT_EQ(report.blobs_missing, 0u) << "the loss was never confirmed: " << formatFsckSummary(report);
+
+    /// The faults off, the same pool confirms the loss: the scan above did not end early for lack of a loss to find.
+    backend->timed_out_reads.clear();
+    const FsckReport control = runFsck(*store, /*detail=*/false);
+    EXPECT_EQ(control.blobs_missing, 1u) << formatFsckSummary(control);
 }
 
 /// The scan's last phase reads the owner of each orphan manifest: a deadline that passes there ends the scan as
