@@ -3166,7 +3166,7 @@ TEST(CASFsck, StandingRowKeepsItsBitInTheReport)
     EXPECT_EQ(rep.pending_without_intent, 0u);
     EXPECT_TRUE(anyNoteContains(rep, FsckClass::StandingPresent, "standing"));
     EXPECT_NE(formatFsckSummary(rep).find("blobs_standing_present=1"), String::npos) << formatFsckSummary(rep);
-    EXPECT_TRUE(rep.clean()) << "advisory: the intent is present, so a writer publishes fresh";
+    EXPECT_TRUE(rep.clean()) << "advisory: GC records the row and deletes nothing";
     EXPECT_EQ(countKeyRequests(f.backend->journal(), JournalVerb::Read, f.intentKey(1)), 0u) << "a standing row's intent is not read";
 }
 

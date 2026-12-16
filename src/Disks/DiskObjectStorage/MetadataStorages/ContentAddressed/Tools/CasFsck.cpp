@@ -944,8 +944,8 @@ GcSnapshotView readGcSnapshot(CasOperation & op, const Layout & layout, const st
 String retiredNote(const CondemnedRow & row)
 {
     if (row.standing)
-        return "standing: GC recorded this incarnation as deleted, yet it is present; the intent is present, so a writer "
-               "publishes fresh and GC deletes nothing; investigate if it persists";
+        return "standing: GC recorded this incarnation as deleted, yet it is present; GC deletes "
+               "nothing; investigate if it persists";
     return "candidate since round " + std::to_string(row.condemn_round)
         + ": the deletion intent is not confirmed yet; GC creates it in a later round (expected)";
 }
@@ -1304,7 +1304,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
                     std::optional<Object> got = op.read(mkey, deadline.bound(op, kWalkingRefs));
                     if (!got)
                     {
-                        /// A committed ref naming a missing manifest body would be an INV-NO-DANGLE violation —
+                        /// A committed ref naming a missing manifest body would be a dangling ref —
                         /// but the per-ref GET runs later than the namespace's ref recovery, so a stale captured
                         /// row plus a legitimate GC delete of a since-superseded manifest can masquerade as one,
                         /// and a bare GET can lag a present object. Revalidate exactly like the blob `Dangling`

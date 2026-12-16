@@ -1314,7 +1314,7 @@ Cas::FsckReport ContentAddressedMetadataStorage::runFsckNow(bool detail, const s
                 throw;
             }
         });
-    /// A scan can run for a long time; a log line every 30 s shows that it is alive and where it is.
+    /// A scan can run for a long time; a progress line at most every 30 s shows that it is alive and where it is.
     Stopwatch scan_watch;
     const LoggerPtr scan_log = getLogger("ContentAddressedMetadataStorage");
     Cas::FsckMetricsSample sample;

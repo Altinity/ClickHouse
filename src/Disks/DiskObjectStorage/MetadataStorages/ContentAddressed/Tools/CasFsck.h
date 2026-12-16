@@ -51,7 +51,7 @@ FsckProgress makeRateLimitedFsckProgress(
 enum class FsckClass : uint8_t
 {
     Reachable,     /// reachable from a live ref AND present in the object store
-    Dangling,      /// reachable from a live ref but the object is MISSING — INV-NO-LOSS violation
+    Dangling,      /// reachable from a live ref but the object is MISSING
     Unreachable,   /// pre-precommit manifest debris (labeled reclaimable / in-flight)
     /// The GC pipeline deletes present-but-unreferenced blobs in explicit stages, so these classes
     /// distinguish expected in-flight work from an object outside the GC view. They are labels only,
@@ -60,7 +60,7 @@ enum class FsckClass : uint8_t
                    /// `pending` row is counted here only after its deletion intent was read and found.
     AwaitingGc,    /// edges still in the GC snapshot (drop/reclaim not folded yet) or GC never ran — EXPECTED
     Unaccounted,   /// absent from the whole GC view — transient for a fast create+drop between rounds;
-                   /// PERSISTENT occurrences should be impossible (INV-2 reachability-before-content).
+                   /// PERSISTENT occurrences should be impossible.
     StaleEdge,     /// every source edge the GC snapshot still holds on this blob names a manifest that no
                    /// longer exists anywhere in the pool, so the matching `-1` can never fold: the blob's
                    /// in-degree can never reach zero and the incremental GC can never reclaim it. Only a
@@ -354,12 +354,8 @@ inline constexpr std::array kFsckHardFindings{
     FsckHardFinding{"blobs_with_stale_references", &FsckReport::stale_edge, FsckReason::StaleReferences},
 };
 
-/// TRIPWIRE. A hard finding has to reach three CODE surfaces, and each has been forgotten at least once:
-/// the text summary line (`formatFsckSummary`), `CommandFsck::executeImpl`'s nonzero-exit set, and the
-/// SQL result row (`fsckReportFields`). It has happened
-/// repeatedly, on more than one occasion and to more than one term, each time with the rule written down
-/// in prose and each time the prose not holding. (No count is given: the records that document those
-/// episodes do not support one number, and a tally nobody can reconstruct is the same defect as the rest.)
+/// TRIPWIRE. A hard finding has to reach three CODE surfaces: the text summary line (`formatFsckSummary`),
+/// `CommandFsck::executeImpl`'s nonzero-exit set, and the SQL result row (`fsckReportFields`).
 ///
 /// ONE ROW OF THIS LIST IS DELIBERATELY NOT IN THE EXIT SET, so the "three surfaces" rule has a named
 /// exception rather than a silent violation: `stale_edge` is nonzero only under `--detail`, and
