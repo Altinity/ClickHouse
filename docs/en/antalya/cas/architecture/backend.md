@@ -74,6 +74,9 @@ contract than `x-amz-server-side-encryption*`; and any custom `x-amz-*` header s
 `<header>`. Both fail with a clear error rather than being sent under a guessed `x-goog-` name GCS
 would not honour. Configure such a disk against an AWS-compatible endpoint instead.
 
+A conditional header such as `If-Match` or `If-None-Match` set on the disk with `<header>` is
+unsupported: CAS behaviour is then undefined, and wrong error accounting is the smallest surprise.
+
 `gcs_max_conditional_put_bytes` bounds every conditional non-blob `PUT` on a generation dialect,
 including create-if-absent metadata/control artifacts and conditional replacements. It does not
 apply to blob publication because the writer neither consumes nor records the write-response
