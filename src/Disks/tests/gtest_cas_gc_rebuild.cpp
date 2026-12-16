@@ -1350,6 +1350,7 @@ ManifestRef seedBodilessPrecommitOverReusedBody(Backend & backend, const Layout 
 
 /// A rebuild derives edges from owner state, so a live precommit whose manifest it cannot read leaves
 /// blobs uncounted; installing that baseline lets a later zero transition delete a body X still uses.
+/// The last fold held the namespace on that precommit, so the rebuild counts the owners at the chain end.
 TEST(CASGCRebuild, RefusesABaselineThatCannotCountALivePrecommit)
 {
     auto backend = std::make_shared<CountingBackend>();
@@ -1359,6 +1360,7 @@ TEST(CASGCRebuild, RefusesABaselineThatCannotCountALivePrecommit)
     writeBlobBody(*backend, layout, DB::UInt128(1));
     writeManifestRaw(*backend, layout, kWriterNs, anchor, {blobEntryFor("a", DB::UInt128(1))});
     publishCommittedTransition(*backend, layout, kWriterNs, "tbl", std::nullopt, anchor);
+    const ManifestRef pre = seedBodilessPrecommitOverReusedBody(*backend, layout);
     {
         Gc gc(store, kGc);
         gc.runRegularRound();
@@ -1373,9 +1375,11 @@ TEST(CASGCRebuild, RefusesABaselineThatCannotCountALivePrecommit)
         OperationForTest op(*backend);
         ASSERT_TRUE(std::holds_alternative<Committed>(
             (*op).replace(layout.gcStateKey(), encodeGcState(freed), current->etag, Retry::once())));
+        const CasFoldSeal folded = decodeFoldSeal(readObj(*backend, layout.foldSealKey(freed.snap_generation, freed.snap_attempt))->bytes);
+        ASSERT_TRUE(folded.ref_lives.at(catalogLifeIdForTest(*backend, layout, kWriterNs)).coverage.hold.has_value())
+            << "positive control: the fold held the namespace on the precommit";
     }
 
-    const ManifestRef pre = seedBodilessPrecommitOverReusedBody(*backend, layout);
     const auto before = readObj(*backend, layout.gcStateKey());
     ASSERT_TRUE(before.has_value());
 

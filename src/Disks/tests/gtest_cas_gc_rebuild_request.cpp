@@ -1054,8 +1054,8 @@ TEST(CASGCRebuildRound, DeposedLeaderInstallsNoBaselineAndKeepsSeq)
     EXPECT_EQ(after.snap_attempt, adopted.snap_attempt);
 }
 
-/// The statistics the scheduler shows after a rebuild round are those of the rebuilt baseline, which counts a part
-/// published after the last regular round.
+/// The statistics the scheduler shows after a rebuild round are those of the rebuilt baseline. It counts the parts at
+/// the last regular round's cursor, so a part published after that round is not in them.
 TEST(CASGCRebuildRound, SchedulerShowsTheRebuiltStatistics)
 {
     auto backend = std::make_shared<CountingBackend>();
@@ -1081,8 +1081,8 @@ TEST(CASGCRebuildRound, SchedulerShowsTheRebuiltStatistics)
     EXPECT_GT(shown->generation, before);
     EXPECT_EQ(shown->generation, rebuilt.snap_generation);
     EXPECT_EQ(shown->round, rebuilt.round);
-    EXPECT_EQ(shown->blobs_referenced, 6u);
-    EXPECT_EQ(shown->blob_references, 7u);
+    EXPECT_EQ(shown->blobs_referenced, 4u);
+    EXPECT_EQ(shown->blob_references, 4u);
     EXPECT_EQ(shown->namespaces_live, 1u);
     EXPECT_EQ(shown->namespaces_held, 0u);
     EXPECT_EQ(shown->blobs_condemned, 0u);
@@ -1257,8 +1257,9 @@ TEST(CASGCRebuildRound, StopWithdrawnBeforeTheRoundReReadsItIsStillObserved)
 }
 
 /// A writer appends a part to the table at every read of its ref logs and never stops on its own. The replay of the
-/// table ends at the key it read absent before it read the rest of the chain: the round adopts, and its cursor is the
-/// record before that key. The next regular round folds the parts after it, and reclaims a part removed after it.
+/// table ends at the key it read absent before it read the rest of the chain, and the round adopts. Over a lost state
+/// the cursor is the record before that key. Over the adopted seal the walk from the adopted cursor ends at the same
+/// key and the cursor stays. The next regular round folds the parts after the cursor, and reclaims a part removed after it.
 TEST(CASGCRebuildRound, ReplayEndsAtTheEndItFoundWhileAWriterKeepsAppending)
 {
     for (const bool lose_state : {false, true})
@@ -1269,6 +1270,9 @@ TEST(CASGCRebuildRound, ReplayEndsAtTheEndItFoundWhileAWriterKeepsAppending)
         const Layout & layout = s.store->layout();
         Gc gc(s.store, hexToU128("000000000000000000000000000000f1"));
         ASSERT_TRUE(gc.runRegularRound().acquired_lease);
+        const GcState folded = stateOf(*s.backend, layout);
+        const RefTxnId adopted_cursor = decodeFoldSeal(*bytesAt(*s.backend, layout.foldSealKey(folded.snap_generation, folded.snap_attempt)))
+                                            .ref_lives.at(s.life->incarnation).coverage.last_folded_ref_id;
         if (lose_state)
         {
             OperationForTest op(*s.backend);
@@ -1279,13 +1283,21 @@ TEST(CASGCRebuildRound, ReplayEndsAtTheEndItFoundWhileAWriterKeepsAppending)
         const RebuildReport rep = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
         s.writing = false;
         ASSERT_TRUE(rep.performed) << rep.refusal;
-        EXPECT_EQ(s.log_reads, s.logKeys({1, 2, 3, 4, 6, 10, 18, 14, 16, 17, 5, 7, 8, 9, 11, 12, 13, 15}));
+        std::vector<uint64_t> read_sequences{1, 2, 3, 4, 6, 10, 18, 14, 16, 17, 5, 7, 8, 9, 11, 12, 13, 15};
+        /// Over the adopted seal the record at the cursor is read again for its successor, then every record after it
+        /// up to the key the replay ended at.
+        if (!lose_state)
+            for (uint64_t sequence = adopted_cursor.ref_sequence; sequence < 18; ++sequence)
+                read_sequences.push_back(sequence);
+        EXPECT_EQ(s.log_reads, s.logKeys(read_sequences));
         EXPECT_EQ(s.appends.load(), s.log_reads.size());
         const GcState rebuilt = stateOf(*s.backend, layout);
         const CasFoldSeal seal = decodeFoldSeal(*bytesAt(*s.backend, layout.foldSealKey(rebuilt.snap_generation, rebuilt.snap_attempt)));
-        EXPECT_EQ(seal.ref_lives.at(s.life->incarnation).coverage.last_folded_ref_id, (RefTxnId{1, 17}));
-        EXPECT_EQ(rep.committed_refs, 8u);
-        EXPECT_EQ(rep.live_precommits, 1u);
+        const RefTxnId expected_cursor = lose_state ? RefTxnId{1, 17} : adopted_cursor;
+        EXPECT_EQ(seal.ref_lives.at(s.life->incarnation).coverage.last_folded_ref_id, expected_cursor);
+        /// Over the adopted seal only part `a` is an owner at the cursor.
+        EXPECT_EQ(rep.committed_refs, lose_state ? 8u : 1u);
+        EXPECT_EQ(rep.live_precommits, lose_state ? 1u : 0u);
 
         s.store->renewWatermarkOnce();
         ASSERT_TRUE(gc.runRegularRound().acquired_lease);

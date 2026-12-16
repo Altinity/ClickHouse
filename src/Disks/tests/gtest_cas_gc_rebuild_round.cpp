@@ -174,49 +174,57 @@ TEST(CASGCRebuildRound, RecordAppendedAfterItsLifeWasReplayedFoldsNextRound)
     EXPECT_TRUE(runRoundsUntilAbsent(store, gc, *backend, layout, u128Of(only_b)));
 }
 
-/// A part whose precommit lies below the end the replay of its life found and whose promote lands after it: the baseline
-/// counts the precommit's blob once, and the next regular round folds the promote without counting it again.
+/// A part whose precommit lies below the end the replay of its life found and whose promote lands after it. When a
+/// round folded the precommit, the baseline counts its blob; when the precommit is above the adopted cursor, the
+/// baseline does not, and the next regular round folds it. Either way the blob is counted once after that round.
 TEST(CASGCRebuildRound, PromoteAfterTheEndOfTheReplayIsFoldedOnceNextRound)
 {
-    auto backend = std::make_shared<SweepReadHookBackend>();
-    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
-    const Layout & layout = store->layout();
-    const RootNamespace ns{"test/cut_build@cas@"};
-    const String kept = "the blob of the committed part";
-    const String built = "the blob of the part being built";
-    publishPart(store, ns, "a", {kept});
-    Gc gc(store, kGc);
-    reclaimingRounds(store, gc, 2);
+    for (const bool precommit_folded : {true, false})
+    {
+        SCOPED_TRACE(precommit_folded ? "a round folded the precommit" : "the precommit is above the adopted cursor");
+        auto backend = std::make_shared<SweepReadHookBackend>();
+        auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
+        const Layout & layout = store->layout();
+        const RootNamespace ns{"test/cut_build@cas@"};
+        const String kept = "the blob of the committed part";
+        const String built = "the blob of the part being built";
+        publishPart(store, ns, "a", {kept});
+        Gc gc(store, kGc);
+        reclaimingRounds(store, gc, 2);
 
-    ManifestEntry entry;
-    entry.path = "f0.bin";
-    entry.placement = EntryPlacement::Blob;
-    entry.ref = idOf(built);
-    entry.blob_size = built.size();
-    PartWriteInfo info;
-    info.intended_ref = ns.string() + "/b";
-    auto build = store->beginPartWrite(info);
-    const ManifestId manifest = build->stageManifest({entry});
-    build->precommitAdd(ns, "b", manifest);
-    build->putBlob(idOf(built), BlobSource::fromString(built));
+        ManifestEntry entry;
+        entry.path = "f0.bin";
+        entry.placement = EntryPlacement::Blob;
+        entry.ref = idOf(built);
+        entry.blob_size = built.size();
+        PartWriteInfo info;
+        info.intended_ref = ns.string() + "/b";
+        auto build = store->beginPartWrite(info);
+        const ManifestId manifest = build->stageManifest({entry});
+        build->precommitAdd(ns, "b", manifest);
+        build->putBlob(idOf(built), BlobSource::fromString(built));
+        if (precommit_folded)
+            reclaimingRounds(store, gc, 1);
 
-    /// The replay reads the second record itself; planning reads the first record, the listed tail and the key after it.
-    const NamespaceLifeId life = lifeOf(*backend, layout, ns);
-    backend->arm(layout.refLogKey(life, RefTxnId{1, 2}), 1, [&] { build->promote(ns, "b", build->buildId(), manifest); });
-    const RebuildReport rep = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
-    ASSERT_TRUE(backend->didFire());
-    ASSERT_TRUE(rep.performed) << rep.refusal;
-    EXPECT_EQ(rep.committed_refs, 1u);
-    EXPECT_EQ(rep.live_precommits, 1u);
-    const std::map<String, int64_t> counted{{blobKeyOf(layout, kept), 1}, {blobKeyOf(layout, built), 1}};
-    EXPECT_EQ(adoptedEdges(*backend, layout), counted);
+        /// The replay reads the second record itself; planning reads the first record, the listed tail and the key after it.
+        const NamespaceLifeId life = lifeOf(*backend, layout, ns);
+        backend->arm(layout.refLogKey(life, RefTxnId{1, 2}), 1, [&] { build->promote(ns, "b", build->buildId(), manifest); });
+        const RebuildReport rep = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
+        ASSERT_TRUE(backend->didFire());
+        ASSERT_TRUE(rep.performed) << rep.refusal;
+        EXPECT_EQ(rep.committed_refs, 1u);
+        EXPECT_EQ(rep.live_precommits, precommit_folded ? 1u : 0u);
+        const std::map<String, int64_t> counted{{blobKeyOf(layout, kept), 1}, {blobKeyOf(layout, built), 1}};
+        const std::map<String, int64_t> kept_only{{blobKeyOf(layout, kept), 1}};
+        EXPECT_EQ(adoptedEdges(*backend, layout), precommit_folded ? counted : kept_only);
 
-    reclaimingRounds(store, gc, 1);
-    EXPECT_EQ(adoptedEdges(*backend, layout), counted);
+        reclaimingRounds(store, gc, 1);
+        EXPECT_EQ(adoptedEdges(*backend, layout), counted);
 
-    store->dropRef(ns, "b");
-    EXPECT_TRUE(runRoundsUntilAbsent(store, gc, *backend, layout, u128Of(built)));
-    EXPECT_TRUE(bodyReads(*backend, layout, kept));
+        store->dropRef(ns, "b");
+        EXPECT_TRUE(runRoundsUntilAbsent(store, gc, *backend, layout, u128Of(built)));
+        EXPECT_TRUE(bodyReads(*backend, layout, kept));
+    }
 }
 
 /// A life born after the rebuild's catalog cut is not in its baseline; the next regular round folds it from its first
@@ -342,9 +350,7 @@ TEST(CASGCRebuildRound, PartRemovedAndItsManifestDeletedBeforeTheRebuild)
 /// The `Gc` that ran regular rounds, and so remembers where each life's walk ended, folds right after its own rebuild
 /// as a `Gc` with no memory does: the same edges, the same cursor and the same ref-log reads. A writer appends both
 /// before the rebuild, which moves the life past the remembered position, and during it. The rebuild forgets every
-/// remembered position. A remembered position is used only while the sealed cursor equals the one it was remembered
-/// for, and a rebuild that seals that cursor saw no record after it, so the walk would find the same successor; the
-/// accessor, not the fold, is what can see the forgetting.
+/// remembered position; the accessor, not the fold, is what can see the forgetting.
 TEST(CASGCRebuildRound, SameGcFoldsAfterItsOwnRebuild)
 {
     const RootNamespace ns{"test/memo@cas@"};
@@ -379,7 +385,7 @@ TEST(CASGCRebuildRound, SameGcFoldsAfterItsOwnRebuild)
         const RebuildReport rep = rebuilder.runRebuildRound(/*force*/ true, {}, nullptr, {});
         EXPECT_TRUE(backend->didFire());
         EXPECT_TRUE(rep.performed) << rep.refusal;
-        EXPECT_EQ(rep.committed_refs, 2u);
+        EXPECT_EQ(rep.committed_refs, 1u) << "only the part folded before the rebuild is an owner at the adopted cursor";
         EXPECT_EQ(rebuilder.refFoldMemoSizeForTest(), 0u) << "the rebuild kept a remembered position";
 
         backend->clearJournal();
@@ -987,48 +993,62 @@ TEST(CASGCRebuildRound, ManifestWrittenBeforeTheRebuildOverABlobThatLostItsLastP
     EXPECT_EQ(adoptedEdges(*backend, layout)[blobKeyOf(layout, shared)], 1);
 }
 
-/// A part moved between two tables after the rebuild replayed the destination and before it replayed the source: the
-/// source's replay sees the removal, and the destination's new part is counted by the next regular round.
+/// A part moved between two tables after the rebuild replayed the destination and before it replayed the source. Over
+/// a lost state both lives are counted at their chain ends: the source's replay sees the removal, and the destination's
+/// new part is counted by the next regular round. Over the adopted seal the part is counted in its source at the
+/// adopted cursor, and the next round folds the move. Either way it is counted once after that round.
 TEST(CASGCRebuildRound, PartMovedBetweenTheReplaysOfItsTwoTablesIsCountedByTheNextRound)
 {
-    auto backend = std::make_shared<SweepReadHookBackend>();
-    auto store = openSequentialPool(backend);
-    const Layout & layout = store->layout();
-    const RootNamespace one{"test/move_one@cas@"};
-    const RootNamespace two{"test/move_two@cas@"};
-    const String moved = "the blob of the moved part";
-    publishPart(store, one, "anchor", {"the blob of table one's own part"});
-    publishPart(store, two, "anchor", {"the blob of table two's own part"});
-    /// The rebuild replays lives in the order of their ids: the destination is the one replayed first.
-    const bool one_first = lifeOf(*backend, layout, one).incarnation < lifeOf(*backend, layout, two).incarnation;
-    const RootNamespace & destination = one_first ? one : two;
-    const RootNamespace & source = one_first ? two : one;
-    publishPart(store, source, "p", {moved});
-    Gc gc(store, kGc);
-    reclaimingRounds(store, gc, 2);
-
-    /// The order of a move: the destination publishes its part, then the source drops its own.
-    const NamespaceLifeId source_life = lifeOf(*backend, layout, source);
-    const std::optional<uint64_t> source_epoch = decodeRefCkpt(readObj(*backend, layout.refCkptKey(source_life))->bytes).life_epoch;
-    ASSERT_TRUE(source_epoch.has_value());
-    backend->arm(layout.refLogKey(source_life, RefTxnId{*source_epoch, 1}), 1, [&]
+    for (const bool lose_state : {true, false})
     {
-        publishPart(store, destination, "p", {moved});
-        store->dropRef(source, "p");
-    });
-    const RebuildReport rep = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
-    ASSERT_TRUE(backend->didFire());
-    ASSERT_TRUE(rep.performed) << rep.refusal;
-    ASSERT_EQ(rep.committed_refs, 2u) << "the move must fall between the replay of the destination and of the source";
+        SCOPED_TRACE(lose_state ? "gc/state lost" : "gc/state adopted");
+        auto backend = std::make_shared<SweepReadHookBackend>();
+        auto store = openSequentialPool(backend);
+        const Layout & layout = store->layout();
+        const RootNamespace one{"test/move_one@cas@"};
+        const RootNamespace two{"test/move_two@cas@"};
+        const String moved = "the blob of the moved part";
+        publishPart(store, one, "anchor", {"the blob of table one's own part"});
+        publishPart(store, two, "anchor", {"the blob of table two's own part"});
+        /// The rebuild replays lives in the order of their ids: the destination is the one replayed first.
+        const bool one_first = lifeOf(*backend, layout, one).incarnation < lifeOf(*backend, layout, two).incarnation;
+        const RootNamespace & destination = one_first ? one : two;
+        const RootNamespace & source = one_first ? two : one;
+        publishPart(store, source, "p", {moved});
+        Gc gc(store, kGc);
+        reclaimingRounds(store, gc, 2);
+        if (lose_state)
+        {
+            OperationForTest op(*backend);
+            ASSERT_EQ((*op).removeCurrent(layout.gcStateKey(), Retry::standard()), Removal::Removed);
+        }
 
-    reclaimingRounds(store, gc, 1);
-    EXPECT_EQ(adoptedEdges(*backend, layout), edgesOf(layout, {{"the blob of table one's own part", 1},
-                                                               {"the blob of table two's own part", 1}, {moved, 1}}));
-    reclaimingRounds(store, gc, 3);
-    EXPECT_TRUE(partReadsBack(store, *backend, destination, "p", {moved}));
+        /// The order of a move: the destination publishes its part, then the source drops its own.
+        const NamespaceLifeId source_life = lifeOf(*backend, layout, source);
+        const std::optional<uint64_t> source_epoch = decodeRefCkpt(readObj(*backend, layout.refCkptKey(source_life))->bytes).life_epoch;
+        ASSERT_TRUE(source_epoch.has_value());
+        backend->arm(layout.refLogKey(source_life, RefTxnId{*source_epoch, 1}), 1, [&]
+        {
+            publishPart(store, destination, "p", {moved});
+            store->dropRef(source, "p");
+        });
+        const RebuildReport rep = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
+        ASSERT_TRUE(backend->didFire());
+        ASSERT_TRUE(rep.performed) << rep.refusal;
+        if (lose_state)
+            ASSERT_EQ(rep.committed_refs, 2u) << "the move must fall between the replay of the destination and of the source";
+        else
+            EXPECT_EQ(rep.committed_refs, 3u) << "the moved part is not counted once, in its source at the adopted cursor";
 
-    store->dropRef(destination, "p");
-    EXPECT_TRUE(runRoundsUntilAbsent(store, gc, *backend, layout, u128Of(moved)));
+        reclaimingRounds(store, gc, 1);
+        EXPECT_EQ(adoptedEdges(*backend, layout), edgesOf(layout, {{"the blob of table one's own part", 1},
+                                                                   {"the blob of table two's own part", 1}, {moved, 1}}));
+        reclaimingRounds(store, gc, 3);
+        EXPECT_TRUE(partReadsBack(store, *backend, destination, "p", {moved}));
+
+        store->dropRef(destination, "p");
+        EXPECT_TRUE(runRoundsUntilAbsent(store, gc, *backend, layout, u128Of(moved)));
+    }
 }
 
 namespace

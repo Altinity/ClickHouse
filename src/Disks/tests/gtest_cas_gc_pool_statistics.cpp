@@ -2551,17 +2551,20 @@ TEST(CASGCRebuild, RebuildOfAnUnchangedPoolLogsNoDrift)
     EXPECT_EQ(capture.count("not compared"), 0u) << capture.captured();
 }
 
-TEST(CASGCRebuild, RebuildAfterWritesSinceTheLastRoundComparesNothing)
+/// A part published after the last round is above the adopted cursor, so the rebuilt figures are the adopted seal's,
+/// and the rebuild compares them and logs no drift.
+TEST(CASGCRebuild, RebuildAfterWritesSinceTheLastRoundComparesAtTheAdoptedCursors)
 {
     Scenario s;
     Gc gc(s.store, kGc);
     churnOwners(s);
     foldRound(gc);
+    const PoolPayloadSums folded = adoptedSums(s);
     s.publishSized(kNsB, "t9", {10, 11}, {"zz"});
     ScopedLogCapture capture("CasGc", "information");
     rebuildRound(gc);
-    EXPECT_EQ(adoptedSums(s), s.oracle());
-    EXPECT_EQ(capture.count("not compared"), 1u) << capture.captured();
+    EXPECT_EQ(adoptedSums(s), folded);
+    EXPECT_EQ(capture.count("not compared"), 0u) << capture.captured();
     EXPECT_EQ(capture.count("CAS GC rebuild: `"), 0u) << capture.captured();
 }
 
@@ -3382,13 +3385,15 @@ TEST(CASGCPoolStatistics, RebuildLeavesNoPrunedPastGenerationBehind)
 }
 
 /// A round that fails after its seal, its statistics object and its deletes, then a rebuild: the rebuilt sums equal the
-/// oracle, and no drift is logged against the attempt nobody adopted.
-TEST(CASGCRebuild, RebuildAfterAFailedRoundWithPartialOutputEqualsTheOracle)
+/// adopted seal's, as the failed round's changes lie above its cursors, and no drift is logged against the attempt
+/// nobody adopted. The next fold equals the oracle.
+TEST(CASGCRebuild, RebuildAfterAFailedRoundWithPartialOutputEqualsTheAdoptedSeal)
 {
     Scenario s;
     Gc gc(s.store, kGc);
     churnOwners(s);
     foldRound(gc);
+    const PoolPayloadSums folded = adoptedSums(s);
     bool stop = true;
     gc.setRoundPointHookForTest([&](const Gc::RoundPointSiteForTest & site)
     {
@@ -3402,9 +3407,11 @@ TEST(CASGCRebuild, RebuildAfterAFailedRoundWithPartialOutputEqualsTheOracle)
 
     ScopedLogCapture capture("CasGc", "warning");
     rebuildRound(gc);
+    EXPECT_EQ(adoptedSums(s), folded);
+    EXPECT_EQ(capture.count("CAS GC rebuild: `"), 0u) << capture.captured();
+    foldRound(gc);
     EXPECT_EQ(adoptedSums(s), s.oracle());
     EXPECT_EQ(adoptedSums(s), s.modelOracle());
-    EXPECT_EQ(capture.count("CAS GC rebuild: `"), 0u) << capture.captured();
 }
 
 /// A round cut before any output, after its seal, or after its statistics object and deletes, before its `gc/state`
@@ -3441,17 +3448,19 @@ TEST(CASGCRebuild, RestartOrTakeoverAfterEachOutputKeepsTheSumsExact)
     }
 }
 
-/// Parts added and removed after the last fold, then a rebuild and more folds: every figure equals both oracles.
+/// Parts added and removed after the last fold, then a rebuild and more folds: the rebuild keeps the figures of the last
+/// fold, and every fold after it equals both oracles.
 TEST(CASGCRebuild, RebuildOverChangesSinceTheLastFoldThenFoldsEqualsTheOracle)
 {
     Scenario s;
     Gc gc(s.store, kGc);
     churnOwners(s);
     foldRound(gc);
+    const PoolPayloadSums folded = adoptedSums(s);
     s.drop("t1");
     s.publishSized(kNsB, "t9", {10, 11, 4}, {"zz"});
     rebuildRound(gc);
-    EXPECT_EQ(adoptedSums(s), s.oracle());
+    EXPECT_EQ(adoptedSums(s), folded);
     for (int round = 0; round < 3; ++round)
     {
         foldRound(gc);
