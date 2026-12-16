@@ -865,9 +865,20 @@ GcSnapshotView readGcSnapshot(CasOperation & op, const Layout & layout, const st
                               bool detail, FsckPhase & progress, const ToolDeadline & deadline, FsckReport & report)
 {
     std::optional<std::pair<uint64_t, uint64_t>> seal_absent_before;
+    uint64_t highest_generation_seen = 0;
     for (size_t attempt_no = 1;; ++attempt_no)
     {
         GcSnapshotAttempt attempt = readGcSnapshotOnce(op, layout, wanted, detail, progress, deadline);
+        /// A round never lowers the generation, and `gc/state` once read does not go away: either is no empty snapshot.
+        if ((attempt_no > 1 && !attempt.view.have_state) || attempt.view.snap_generation < highest_generation_seen)
+        {
+            countIntentUnread(report, "gc/state vanished or went back to an earlier snapshot generation while the GC snapshot "
+                "was being read again, so its rows were not read");
+            attempt.view.complete = false;
+            attempt.view.unread_all = true;
+            return std::move(attempt.view);
+        }
+        highest_generation_seen = attempt.view.snap_generation;
         if (attempt.refused_state)
         {
             countIntentUnread(report, fmt::format("{}: every GC round refuses it, so the GC snapshot and its pending rows "
