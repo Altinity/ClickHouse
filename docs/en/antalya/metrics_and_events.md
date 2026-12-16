@@ -491,7 +491,7 @@ ORDER BY object, request, outcome
 ```
 
 - One call is one storage operation, not one HTTP request. Retries inside the storage client are not seen.
-- Not counted: reads of part data, staging uploads, reads and cleanup, and mount probes.
+- Not counted: reads of part data, staging uploads, reads and cleanup, capability checks and sentinel reads. The requests of a mount's capability probe are counted, under objects `other` and `intent`.
 - Throttling is counted in `S3ReadRequestsThrottling` and `S3WriteRequestsThrottling`.
 - A row appears at its first count. Combinations a call cannot end in never appear, for example `head` with `exists`.
 - The family appears when the first CAS disk is opened.
