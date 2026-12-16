@@ -553,7 +553,7 @@ disk-level and server-level settings surface.
   that run in parallel. It covers:
   - the fold's read-ahead of checkpoints, ref logs, manifest bodies, and the `HEAD`s of untouched `pending` rows at zero and of spared rows;
   - the planning reads of the orphan-manifest sweep and the read-ahead of `SYSTEM CAS GC REBUILD`;
-  - the `DeleteScheduledBlobs` phase, which runs one `HEAD` and one conditional `DELETE` (`If-Match`) per blob;
+  - the `DeleteScheduledBlobs` phase, which sends conditional batch deletes (`If-Match` with the token the fold observed); the `HEAD` of a blob happens earlier, in the fold;
   - the `HEAD` and the conditional `PUT` that creates the deletion intent of each blob that reached zero and has no row, which run as one job inside the fold;
   - the conditional `PUT` that creates the deletion intent of a row whose decision is a create, also a job inside the fold;
   - the namespace janitor's batch deletes of dead ref logs and snapshots.
