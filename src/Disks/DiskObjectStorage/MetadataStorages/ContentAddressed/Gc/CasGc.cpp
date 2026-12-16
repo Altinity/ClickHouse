@@ -6670,6 +6670,92 @@ RoundInput Gc::listRefPrefix(const GcState & state, const std::optional<Etag> & 
     return RoundInput{std::move(scan), catalog_cut};
 }
 
+namespace
+{
+
+/// The net owner change of one manifest over the records after a fold cursor.
+struct OwnerChange
+{
+    int64_t change = 0;
+    /// The binding kind of the last removal: the kind the manifest's owner had at the cursor, unless a promote in
+    /// the window changed it, which emits no edge.
+    RefOwnerKind removed_as = RefOwnerKind::Committed;
+};
+
+/// The owner changes of the records of `life` after `cursor`, read the way the fold reads them, through the end
+/// `replayed` reached. `nullopt`, with `why` set, when that window cannot be read to the same end.
+std::optional<std::map<ManifestId, OwnerChange>> ownerChangesAbove(
+    CasOperation & op, const Layout & layout, const NamespaceLifeId & life, const RefTxnId & cursor,
+    const RefCkpt & checkpoint, const RecoveryGrounding & grounding, const std::optional<RefTxnId> & replay_stop,
+    const RecoveredRefTable & replayed, const std::function<void()> & throw_if_stopped, String & why)
+{
+    std::map<ManifestId, OwnerChange> changes;
+    if (!checkpoint.life_epoch)
+    {
+        why = "the checkpoint names no life epoch";
+        return std::nullopt;
+    }
+    /// No checkpoint token: the logs above the adopted cursor are never cleaned, so the walk needs no base check.
+    RefChainOrigin origin{
+        .first_key = RefTxnId{*checkpoint.life_epoch, 1},
+        .open_transition = std::nullopt,
+        .ckpt_token = std::nullopt,
+        .confirm_base_after_end = false,
+        .old_frontier = grounding.committed_through,
+        .fixed_end = replay_stop};
+    try
+    {
+        if (cursor != RefTxnId{})
+        {
+            const RefCursorResume resume
+                = resolveRefCursorSuccessor(op, layout, life, cursor, checkpoint.checkpoint_snapshot_id);
+            if (resume.kind == RefCursorResumeKind::Hold)
+            {
+                why = "no successor of the cursor is provable: " + resume.detail;
+                return std::nullopt;
+            }
+            if (resume.kind == RefCursorResumeKind::Terminal)
+            {
+                if (replayed.end == RefChainEnd::Terminal && replayed.next_key == cursor)
+                    return changes;
+                why = "the record at the cursor is terminal, and the replay ended elsewhere";
+                return std::nullopt;
+            }
+            origin.first_key = resume.next_key;
+            origin.open_transition = resume.open_transition;
+        }
+        const RefChainWalk walk = walkRefChain(op, layout, life, origin, [&](RefLogTxn && txn, uint64_t)
+        {
+            throw_if_stopped();
+            for (const RefManifestEdge & edge : manifestEdgesOfTxn(txn))
+            {
+                OwnerChange & owner = changes[edge.manifest_id];
+                owner.change += edge.change;
+                if (edge.change < 0)
+                    owner.removed_as = edge.owner_kind;
+            }
+            return true;
+        });
+        if (walk.end != replayed.end || walk.next_key != replayed.next_key)
+        {
+            why = fmt::format("the walk from the cursor ended at {}-{}, the replay at {}-{}",
+                walk.next_key.writer_epoch, walk.next_key.ref_sequence,
+                replayed.next_key.writer_epoch, replayed.next_key.ref_sequence);
+            return std::nullopt;
+        }
+    }
+    catch (const Exception & e)
+    {
+        if (!isMalformedStoredRecordError(e))
+            throw;
+        why = e.message();
+        return std::nullopt;
+    }
+    return changes;
+}
+
+}
+
 RebuildReport Gc::runRebuildRound(bool force, std::function<void()> on_lease_acquired, RoundReport * progress,
                                   const String & round_attempt_id)
 {
@@ -6765,6 +6851,7 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
     std::optional<CasFoldSeal> prior_seal;
     /// False when the prior seal is only the newest listed one, which may be an attempt `gc/state` never adopted.
     bool prior_seal_is_adopted = false;
+    uint64_t adopted_seal_attempt = 0;
     /// `gc/state` decoded before the lease step. Only a lost state numbers the generation above the listed ones.
     bool state_readable = false;
     /// No lease exists: `gc/state` does not decode, or is absent on a pool with GC history. The round then writes
@@ -6847,6 +6934,7 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
                 prior_seal = std::move(seal);
                 prior_seal_is_adopted = true;
                 rep.adopted_seal_generation = st.snap_generation;
+                adopted_seal_attempt = st.snap_attempt;
             }
         }
 
@@ -6940,6 +7028,12 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
             rep.refusal = "another GC leader holds the lease";
             return rep;
         }
+        /// The seal was read before the lease. A round that committed in between deleted the manifests its fold
+        /// released, so a life rebuilt at a cursor of the older seal would hold on them at the next fold.
+        if (prior_seal_is_adopted
+            && (state.snap_generation != rep.adopted_seal_generation || state.snap_attempt != adopted_seal_attempt))
+            throwCasRequestRetryLater("CAS GC rebuild: a GC round committed after the rebuild read the adopted fold seal; "
+                                      "nothing was committed");
     }
     RoundReport & round_report = *as_round.progress;
     const auto lease_acquired = [&]
@@ -7124,6 +7218,8 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
         /// A snapshot published during the replay moves `_ckpt`: only this life is read again. The catalog row stays the
         /// one of the frozen cut, which chose this life.
         std::optional<RecoveredRefTable> recovered;
+        std::optional<RecoveryGrounding> replay_grounding;
+        std::optional<RefTxnId> replay_stop;
         for (size_t restarts = 0;; ++restarts)
         {
             /// The replay ends at the key `planRefStops` reads absent, as a regular round's walk does, so a writer that
@@ -7147,6 +7243,8 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
             if (recovery.end == BoundedRefRecovery::End::Recovered)
             {
                 recovered = std::move(recovery.table);
+                replay_grounding = grounding;
+                replay_stop = end_plan->stop;
                 break;
             }
             if (restarts == kRefReadOnlyRecoveryMaxRestarts)
@@ -7159,6 +7257,54 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
                     + "' vanished while its ref chain was read; nothing was committed");
         }
         const RefTableState & st = recovered->state;
+        RefLifeFoldState & row = seal.ref_lives.at(life.incarnation);
+
+        /// An unheld life of the adopted seal is rebuilt at its adopted cursor: the owners there are the owners at the
+        /// chain end minus the changes after the cursor. Its row stays, so the next fold applies those changes, and
+        /// its removals reach the blobs and manifests as they would without the rebuild. A seal found by enumeration
+        /// may have cursors below the adopted ones, and a held life must be resolved here, so both keep the chain end.
+        std::optional<std::map<ManifestId, OwnerChange>> window;
+        std::map<ManifestId, int64_t> owners_at_cursor;
+        if (prior_seal_is_adopted && !row.coverage.hold)
+        {
+            String why = checkpoint ? "" : "the life has no checkpoint";
+            if (checkpoint)
+                window = ownerChangesAbove(op, layout, life, row.coverage.last_folded_ref_id, checkpoint->ckpt,
+                                           *replay_grounding, replay_stop, *recovered, throw_unless_may_continue, why);
+            if (window)
+            {
+                for (const auto [ref_name, owner] : st.getCommitted())
+                    ++owners_at_cursor[ManifestId{ns, owner.manifest_ref}];
+                for (const auto & [ref_name, manifest_ref] : st.getPrecommits())
+                    ++owners_at_cursor[ManifestId{ns, manifest_ref}];
+                for (const auto & [id, owner] : *window)
+                {
+                    int64_t & count = owners_at_cursor[id];
+                    count -= owner.change;
+                    if (count < 0 && why.empty())
+                        why = fmt::format("manifest {} has {} owners at the cursor", layout.manifestKey(id), count);
+                }
+            }
+            if (!why.empty())
+            {
+                LOG_WARNING(logger, "CAS GC rebuild: namespace '{}' is rebuilt at the end of its ref chain, so the parts "
+                    "removed after its fold cursor {}-{} are not reclaimed: {}", ns.string(),
+                    row.coverage.last_folded_ref_id.writer_epoch, row.coverage.last_folded_ref_id.ref_sequence, why);
+                window.reset();
+                owners_at_cursor.clear();
+            }
+        }
+        /// Takes one owner of `id` at the adopted cursor; false when it has none left there.
+        const auto owned_at_cursor = [&](const ManifestId & id)
+        {
+            if (!window)
+                return true;
+            const auto it = owners_at_cursor.find(id);
+            if (it == owners_at_cursor.end() || it->second <= 0)
+                return false;
+            --it->second;
+            return true;
+        };
 
         RefCoverage cov;
         cov.classification = CoverageClass::Folded;   /// unless the prior seal's hold is carried below
@@ -7168,10 +7314,19 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
         ManifestSumsDelta namespace_sums;
 
         std::vector<String> owned_keys;
-        for (const auto [ref_name, row] : st.getCommitted())
-            owned_keys.push_back(layout.manifestKey(ManifestId{ns, row.manifest_ref}));
-        for (const auto & [ref_name, manifest_ref] : st.getPrecommits())
-            owned_keys.push_back(layout.manifestKey(ManifestId{ns, manifest_ref}));
+        if (window)
+        {
+            for (const auto & [id, count] : owners_at_cursor)
+                if (count > 0)
+                    owned_keys.push_back(layout.manifestKey(id));
+        }
+        else
+        {
+            for (const auto [ref_name, owner] : st.getCommitted())
+                owned_keys.push_back(layout.manifestKey(ManifestId{ns, owner.manifest_ref}));
+            for (const auto & [ref_name, manifest_ref] : st.getPrecommits())
+                owned_keys.push_back(layout.manifestKey(ManifestId{ns, manifest_ref}));
+        }
         size_t next_owned_hint = 0;
         const auto hint_owned = [&]
         {
@@ -7181,9 +7336,11 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
 
         /// Committed owners: a missing/invalid body under a committed ref is DATA LOSS the rebuild must
         /// not bless -- refuse.
-        for (const auto [ref_name, row] : st.getCommitted())
+        for (const auto [ref_name, owner] : st.getCommitted())
         {
-            const ManifestId id{ns, row.manifest_ref};
+            const ManifestId id{ns, owner.manifest_ref};
+            if (!owned_at_cursor(id))
+                continue;
             throw_unless_may_continue();
             hint_owned();
             const auto figures = foldManifestEdges(reads, id, +1, deltas, mf_cleanup_unused, /*txn_ordinal=*/0);
@@ -7204,6 +7361,8 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
         for (const auto & [ref_name, manifest_ref] : st.getPrecommits())
         {
             const ManifestId id{ns, manifest_ref};
+            if (!owned_at_cursor(id))
+                continue;
             throw_unless_may_continue();
             hint_owned();
             const auto figures = foldManifestEdges(reads, id, +1, deltas, mf_cleanup_unused, /*txn_ordinal=*/0);
@@ -7219,6 +7378,23 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
             namespace_sums.add(+1, *figures);
             ++rep.live_precommits;
         }
+
+        /// Owners at the cursor that the records after it removed. The next fold reads each body again for its `-1`,
+        /// and decides about an absent one as it would without the rebuild.
+        for (auto & [id, count] : owners_at_cursor)
+            for (; count > 0; --count)
+            {
+                throw_unless_may_continue();
+                hint_owned();
+                const auto figures = foldManifestEdges(reads, id, +1, deltas, mf_cleanup_unused, /*txn_ordinal=*/0);
+                if (!figures)
+                    break;
+                namespace_sums.add(+1, *figures);
+                if (window->at(id).removed_as == RefOwnerKind::Precommit)
+                    ++rep.live_precommits;
+                else
+                    ++rep.committed_refs;
+            }
         if (rebuild_manifest_sums
             && !tryStatisticsStep("the manifest sums", [&]
             {
@@ -7227,6 +7403,8 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
             }))
             rebuild_manifest_sums.reset();
         route_deltas(deltas);
+        if (window)
+            continue;
 
         /// A HOLD ABOVE THE REBUILT CURSOR RIDES THROUGH VERBATIM: the replay did not reach its position, so
         /// the rebuilt baseline has no frontier proof there. `retry_count` and `next_retry_round` ride unchanged
@@ -7244,7 +7422,6 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
             }
         }
 
-        RefLifeFoldState & row = seal.ref_lives.at(life.incarnation);
         row.coverage = cov;
         /// The cursor is past the removal record, so no later fold reads it: record the evidence a fold of that
         /// record records, or the catalog row is never drained.

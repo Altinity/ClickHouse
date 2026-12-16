@@ -193,6 +193,127 @@ TEST(CASGCRebuild, RecoversLostStateAndConverges)
         << "the rebuilt baseline must still reclaim what it can actually see";
 }
 
+/// A part removed after the last fold, before a `FORCE` rebuild: the rebuild counts only the owners at the chain end,
+/// so the removal's `-1` must still reach the rounds after it. Its blob and its manifest are reclaimed, as without the
+/// rebuild. A blob a live part shares stays.
+TEST(CASGCRebuild, RemovalAboveTheParentCursorIsReclaimedAfterTheRebuild)
+{
+    for (const bool rebuild : {false, true})
+    {
+        SCOPED_TRACE(rebuild ? "rebuild" : "control without a rebuild");
+        auto backend = std::make_shared<InMemoryBackend>();
+        auto store = openPoolForTest(backend);
+        const Layout & layout = store->layout();
+        const RootNamespace ns{"00/aa@cas@"};
+        const ManifestRef kept = ref(1, 0xA1);
+        const ManifestRef removed = ref(2, 0xA2);
+        writeBlobBody(*backend, layout, DB::UInt128(1));
+        writeBlobBody(*backend, layout, DB::UInt128(2));
+        writeManifestRaw(*backend, layout, ns, kept, {blobEntryFor("a", DB::UInt128(1))});
+        writeManifestRaw(*backend, layout, ns, removed, {blobEntryFor("a", DB::UInt128(1)), blobEntryFor("b", DB::UInt128(2))});
+        publishCommittedTransition(*backend, layout, ns, "kept", std::nullopt, kept);
+        publishCommittedTransition(*backend, layout, ns, "removed", std::nullopt, removed);
+        Gc gc(store, kGc);
+        runRegularRoundReclaiming(gc);
+        store->renewWatermarkOnce();
+
+        dropRefTransition(*backend, layout, ns, "removed", removed);
+        if (rebuild)
+        {
+            const RebuildReport rep = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
+            ASSERT_TRUE(rep.performed) << rep.refusal;
+        }
+
+        EXPECT_TRUE(runRoundsUntilAbsent(store, gc, *backend, layout, DB::UInt128(2)))
+            << "the blob only the removed part named is never reclaimed";
+        EXPECT_FALSE(headObj(*backend, layout.manifestKey(ManifestId{ns, removed})).has_value())
+            << "the removed part's manifest is never deleted";
+        EXPECT_FALSE(blobAbsent(*backend, layout, DB::UInt128(1)));
+        EXPECT_TRUE(headObj(*backend, layout.manifestKey(ManifestId{ns, kept})).has_value());
+    }
+}
+
+/// A namespace born after the last fold has no row in the adopted seal. The rebuild gives it no cursor, so the next
+/// fold reads its whole chain, the removal included.
+TEST(CASGCRebuild, LifeWithoutAParentRowIsLeftToTheNextFold)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = openPoolForTest(backend);
+    const Layout & layout = store->layout();
+    const RootNamespace folded_ns{"00/aa@cas@"};
+    const RootNamespace born_ns{"00/bb@cas@"};
+    const ManifestRef kept = ref(1, 0xA1);
+    const ManifestRef removed = ref(2, 0xB2);
+    writeBlobBody(*backend, layout, DB::UInt128(1));
+    writeBlobBody(*backend, layout, DB::UInt128(2));
+    writeManifestRaw(*backend, layout, folded_ns, kept, {blobEntryFor("a", DB::UInt128(1))});
+    publishCommittedTransition(*backend, layout, folded_ns, "kept", std::nullopt, kept);
+    Gc gc(store, kGc);
+    runRegularRoundReclaiming(gc);
+    store->renewWatermarkOnce();
+
+    writeManifestRaw(*backend, layout, born_ns, removed, {blobEntryFor("a", DB::UInt128(1)), blobEntryFor("b", DB::UInt128(2))});
+    publishCommittedTransition(*backend, layout, born_ns, "removed", std::nullopt, removed);
+    dropRefTransition(*backend, layout, born_ns, "removed", removed);
+    const RebuildReport rep = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
+    ASSERT_TRUE(rep.performed) << rep.refusal;
+
+    const GcState st = decodeGcState(readObj(*backend, layout.gcStateKey())->bytes);
+    const CasFoldSeal seal = decodeFoldSeal(readObj(*backend, layout.foldSealKey(st.snap_generation, st.snap_attempt))->bytes);
+    const auto row = seal.ref_lives.find(catalogLifeIdForTest(*backend, layout, born_ns));
+    ASSERT_NE(row, seal.ref_lives.end());
+    EXPECT_EQ(row->second.coverage.last_folded_ref_id, RefTxnId{}) << "the rebuilt row has a cursor";
+
+    EXPECT_TRUE(runRoundsUntilAbsent(store, gc, *backend, layout, DB::UInt128(2)))
+        << "the blob only the removed part named is never reclaimed";
+    EXPECT_FALSE(headObj(*backend, layout.manifestKey(ManifestId{born_ns, removed})).has_value());
+    EXPECT_FALSE(blobAbsent(*backend, layout, DB::UInt128(1)));
+}
+
+/// A round that commits between the rebuild's read of the adopted seal and its lease makes that seal's cursors stale:
+/// the round already deleted manifests of records below its own cursor. The rebuild answers retry-later and commits
+/// nothing, and the next rebuild succeeds.
+TEST(CASGCRebuild, StaleSealIsNotUsedAsTheParentCut)
+{
+    auto backend = std::make_shared<SweepReadHookBackend>();
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
+    const Layout & layout = store->layout();
+    const RootNamespace ns{"00/aa@cas@"};
+    const ManifestRef kept = ref(1, 0xA1);
+    const ManifestRef removed = ref(2, 0xA2);
+    writeBlobBody(*backend, layout, DB::UInt128(1));
+    writeBlobBody(*backend, layout, DB::UInt128(2));
+    writeManifestRaw(*backend, layout, ns, kept, {blobEntryFor("a", DB::UInt128(1))});
+    writeManifestRaw(*backend, layout, ns, removed, {blobEntryFor("a", DB::UInt128(1)), blobEntryFor("b", DB::UInt128(2))});
+    publishCommittedTransition(*backend, layout, ns, "kept", std::nullopt, kept);
+    publishCommittedTransition(*backend, layout, ns, "removed", std::nullopt, removed);
+    Gc gc(store, kGc);
+    runRegularRoundReclaiming(gc);
+    store->renewWatermarkOnce();
+    dropRefTransition(*backend, layout, ns, "removed", removed);
+
+    const GcState read_state = decodeGcState(readObj(*backend, layout.gcStateKey())->bytes);
+    backend->arm(layout.foldSealKey(read_state.snap_generation, read_state.snap_attempt), 1, [&]
+    {
+        Gc other(store, kGc);
+        runRegularRoundReclaiming(other);
+    });
+    expectThrowsCodeWithMessage(DB::ErrorCodes::NETWORK_ERROR, "retrying later",
+        [&] { (void)gc.runRebuildRound(/*force*/ true, {}, nullptr, {}); });
+    ASSERT_TRUE(backend->didFire());
+    const GcState after = decodeGcState(readObj(*backend, layout.gcStateKey())->bytes);
+    EXPECT_EQ(after.snap_generation, read_state.snap_generation + 1) << "only the competing round committed";
+    EXPECT_FALSE(headObj(*backend, layout.manifestKey(ManifestId{ns, removed})).has_value())
+        << "positive control: the competing round folded the removal and deleted its manifest";
+
+    const RebuildReport rep = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
+    ASSERT_TRUE(rep.performed) << rep.refusal;
+    const RoundReport next = runRegularRoundReclaiming(gc);
+    EXPECT_EQ(next.namespaces_held, 0u) << "the fold after the rebuild holds the namespace";
+    EXPECT_TRUE(runRoundsUntilAbsent(store, gc, *backend, layout, DB::UInt128(2)));
+    EXPECT_FALSE(blobAbsent(*backend, layout, DB::UInt128(1)));
+}
+
 /// (б): a run object named by a readable state is lost -> the regular round fails closed -> the
 /// `FORCE` rebuild recovers, and rounds converge afterwards.
 TEST(CASGCRebuild, RecoversLostGenerationArtifact)
@@ -1276,6 +1397,30 @@ TEST(CASGCRebuild, RefusesABaselineThatCannotCountALivePrecommit)
         << "a refused rebuild wrote after the refusal";
 }
 
+/// The same precommit appended after the last fold: the rebuild counts the owners at the adopted cursor, so it does not
+/// read the precommit. The next fold holds the namespace on it, as without the rebuild, and the reused body survives.
+TEST(CASGCRebuild, BodilessPrecommitAboveTheParentCursorIsLeftToTheNextFold)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
+    const Layout & layout = store->layout();
+    const ManifestRef anchor = ref(1, 0xA1);
+    writeBlobBody(*backend, layout, DB::UInt128(1));
+    writeManifestRaw(*backend, layout, kWriterNs, anchor, {blobEntryFor("a", DB::UInt128(1))});
+    publishCommittedTransition(*backend, layout, kWriterNs, "tbl", std::nullopt, anchor);
+    Gc gc(store, kGc);
+    runRegularRoundReclaiming(gc);
+    store->renewWatermarkOnce();
+    seedBodilessPrecommitOverReusedBody(*backend, layout);
+
+    const RebuildReport rep = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
+    ASSERT_TRUE(rep.performed) << rep.refusal;
+    EXPECT_EQ(rep.live_precommits, 0u);
+    const RoundReport next = runRegularRoundReclaiming(gc);
+    EXPECT_EQ(next.namespaces_held, 1u) << "the fold after the rebuild did not hold on the precommit";
+    EXPECT_FALSE(runRoundsUntilAbsent(store, gc, *backend, layout, kReusedBody)) << "the body the precommit names was deleted";
+}
+
 /// The loss sequence behind the refusal: the precommit's manifest lands, X promotes, and another part
 /// adds and drops the reused body. The body must survive every round that follows.
 TEST(CASGCRebuild, LivePrecommitWithoutAManifestKeepsItsBodyThroughARebuild)
@@ -1460,10 +1605,8 @@ std::optional<CatalogEntry> catalogRowOf(Backend & backend, const Layout & layou
 
 }
 
-/// A rebuild that replays a dropped table's removal record leaves the removal to finish as it does without a
-/// rebuild: the catalog row is drained and the table's ref objects are reclaimed. Not compared: the dropped part's
-/// manifest and blob. They stay behind only because this namespace's root has no mount slot, so the orphan-manifest
-/// sweep has no floor for it (see `RebuildLeavesNoResidueOfADroppedTableUnderTheMountedRoot`).
+/// A rebuild after a table is dropped leaves the removal to finish as it does without a rebuild: the catalog row is
+/// drained, and the table's ref objects, its part's manifest and its blob are reclaimed.
 TEST(CASGCRebuild, RebuildFinishesTheRemovalOfADroppedTable)
 {
     enum class Script
@@ -1478,6 +1621,7 @@ TEST(CASGCRebuild, RebuildFinishesTheRemovalOfADroppedTable)
         std::set<String> keys;
         std::optional<CatalogEntry> row;
         bool blob_present = false;
+        bool manifest_listed = false;
         bool stream_listed = false;
     };
     const String payload = "the only blob of the dropped table";
@@ -1503,12 +1647,14 @@ TEST(CASGCRebuild, RebuildFinishesTheRemovalOfADroppedTable)
             .keys = keysOutsideGcPlaneManifestsAndBlobs(*backend, layout, kDroppedNs),
             .row = catalogRowOf(*backend, layout, kDroppedNs),
             .blob_present = !blobAbsent(*backend, layout, u128Of(payload)),
+            .manifest_listed = anyKeyUnder(*backend, layout.manifestNamespacePrefix(kDroppedNs)),
             .stream_listed = anyKeyUnder(*backend, layout.namespaceStreamRootPrefix())};
     };
 
     const Outcome oracle = run(Script::NoRebuild);
     ASSERT_FALSE(oracle.row.has_value()) << "positive control: without a rebuild the removal drains its catalog row";
     ASSERT_FALSE(oracle.blob_present) << "positive control: without a rebuild the dropped table's blob is reclaimed";
+    ASSERT_FALSE(oracle.manifest_listed) << "positive control: without a rebuild the dropped table's manifest is reclaimed";
     ASSERT_FALSE(oracle.stream_listed) << "positive control: without a rebuild the dropped table's ref log is reclaimed";
 
     for (const Script script : {Script::RebuildAfterDrop, Script::RebuildTwiceAfterDrop, Script::RebuildAfterTheRemovalFolded})
@@ -1518,6 +1664,8 @@ TEST(CASGCRebuild, RebuildFinishesTheRemovalOfADroppedTable)
         EXPECT_FALSE(rebuilt.row.has_value()) << "the catalog row stayed in state "
             << (rebuilt.row ? static_cast<int>(rebuilt.row->state) : -1);
         EXPECT_FALSE(rebuilt.stream_listed);
+        EXPECT_FALSE(rebuilt.blob_present);
+        EXPECT_FALSE(rebuilt.manifest_listed);
         std::vector<String> only_rebuilt;
         std::vector<String> only_oracle;
         std::set_difference(rebuilt.keys.begin(), rebuilt.keys.end(), oracle.keys.begin(), oracle.keys.end(),
@@ -1527,6 +1675,58 @@ TEST(CASGCRebuild, RebuildFinishesTheRemovalOfADroppedTable)
         EXPECT_TRUE(only_rebuilt.empty()) << fmt::format("left only after the rebuild: {}", fmt::join(only_rebuilt, ", "));
         EXPECT_TRUE(only_oracle.empty()) << fmt::format("left only without the rebuild: {}", fmt::join(only_oracle, ", "));
     }
+}
+
+namespace
+{
+
+/// A table dropped after the last fold, then a `FORCE` rebuild: the life keeps its adopted row, without cleanup
+/// evidence. The next fold folds the removal record and records the evidence, and the rounds reclaim the part's
+/// manifest and blob and drain the catalog row, as without a rebuild.
+void expectDropAboveTheParentCursorReclaimedAfterARebuild(const RootNamespace & ns)
+{
+    const String payload = "the only blob of the dropped table";
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
+    const Layout & layout = store->layout();
+    publishBlobPart(store, ns, "p", payload);
+    Gc gc(store, kGc);
+    runReclaimingRounds(store, gc, 1);
+    const UInt128 life_id = catalogLifeIdForTest(*backend, layout, ns);
+    const std::optional<RefLifeFoldState> folded = adoptedSealRow(*backend, layout, life_id);
+    ASSERT_TRUE(folded.has_value());
+    store->dropNamespace(ns);
+
+    const RebuildReport rep = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
+    ASSERT_TRUE(rep.performed) << rep.refusal;
+    const std::optional<RefLifeFoldState> rebuilt = adoptedSealRow(*backend, layout, life_id);
+    ASSERT_TRUE(rebuilt.has_value());
+    EXPECT_EQ(rebuilt->coverage, folded->coverage) << "the rebuild moved the cursor of the dropped life";
+    EXPECT_FALSE(rebuilt->cleanup_evidence.has_value());
+
+    runReclaimingRounds(store, gc, 1);
+    const std::optional<RefLifeFoldState> after_fold = adoptedSealRow(*backend, layout, life_id);
+    ASSERT_TRUE(after_fold.has_value());
+    EXPECT_TRUE(after_fold->cleanup_evidence.has_value()) << "the fold after the rebuild recorded no cleanup evidence";
+
+    runReclaimingRounds(store, gc, 12);
+    EXPECT_FALSE(catalogRowOf(*backend, layout, ns).has_value());
+    EXPECT_TRUE(blobAbsent(*backend, layout, u128Of(payload)));
+    EXPECT_FALSE(anyKeyUnder(*backend, layout.manifestNamespacePrefix(ns)));
+    EXPECT_FALSE(anyKeyUnder(*backend, layout.namespaceStreamRootPrefix()));
+}
+
+}
+
+TEST(CASGCRebuild, DroppedTableAboveTheParentCursorIsReclaimedAfterTheRebuild)
+{
+    expectDropAboveTheParentCursorReclaimedAfterARebuild(kDroppedNs);
+}
+
+/// `UNFREEZE` drops a shadow namespace: the same removal as a dropped table.
+TEST(CASGCRebuild, UnfrozenShadowAboveTheParentCursorIsReclaimedAfterTheRebuild)
+{
+    expectDropAboveTheParentCursorReclaimedAfterARebuild(RootNamespace{"00/shadow/bk1/dropped@cas@"});
 }
 
 /// Under the pool's own mounted server root the orphan-manifest sweep has a floor to judge by, so a rebuild after

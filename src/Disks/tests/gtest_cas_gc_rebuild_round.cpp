@@ -1097,3 +1097,107 @@ TEST(CASGCRebuildRound, BuildOfAWriterThatLostItsMountIsReclaimedAfterTheRebuild
     EXPECT_TRUE(partReadsBack(store, *backend, ns, "y", {after}));
     EXPECT_EQ(adoptedEdges(*backend, layout), edgesOf(layout, {{shared, 1}, {after, 1}}));
 }
+
+namespace
+{
+
+RefTxnId adoptedCursorOf(Backend & backend, const Layout & layout, const NamespaceLifeId & life)
+{
+    return adoptedSeal(backend, layout).ref_lives.at(life.incarnation).coverage.last_folded_ref_id;
+}
+
+}
+
+/// A part removed after the last fold, with a snapshot published above the removal: the state at the adopted cursor
+/// has no base, so the rebuild derives it backwards from the chain end. The life keeps its cursor and the next folds
+/// reclaim the removed part, as without a rebuild.
+TEST(CASGCRebuildRound, RemovalAboveTheParentCursorIsReclaimedWhenTheSnapshotIsAboveIt)
+{
+    auto backend = std::make_shared<SweepReadHookBackend>();
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
+    const Layout & layout = store->layout();
+    const RootNamespace ns{"test/snapshot_above@cas@"};
+    const String shared = "a blob both parts name";
+    const String gone = "a blob only the removed part names";
+    publishPart(store, ns, "kept", {shared});
+    const ManifestId removed = publishPart(store, ns, "removed", {shared, gone});
+    Gc gc(store, kGc);
+    reclaimingRounds(store, gc, 1);
+    const NamespaceLifeId life = lifeOf(*backend, layout, ns);
+    const RefTxnId cursor = adoptedCursorOf(*backend, layout, life);
+
+    store->dropRef(ns, "removed");
+    ASSERT_TRUE(store->tryPublishSnapshotAndAdvanceCheckpointOnce(ns));
+    const RefCkpt ckpt = decodeRefCkpt(readObj(*backend, layout.refCkptKey(life))->bytes);
+    ASSERT_TRUE(ckpt.checkpoint_snapshot_id.has_value());
+    ASSERT_LT(cursor, *ckpt.checkpoint_snapshot_id) << "positive control: the snapshot is above the adopted cursor";
+
+    const RebuildReport rep = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
+    ASSERT_TRUE(rep.performed) << rep.refusal;
+    EXPECT_EQ(adoptedCursorOf(*backend, layout, life), cursor);
+    EXPECT_EQ(adoptedEdges(*backend, layout), edgesOf(layout, {{shared, 2}, {gone, 1}}))
+        << "the rebuilt baseline does not describe the owners at the adopted cursor";
+
+    EXPECT_TRUE(runRoundsUntilAbsent(store, gc, *backend, layout, u128Of(gone)));
+    EXPECT_FALSE(readObj(*backend, layout.manifestKey(removed)).has_value()) << "the removed part's manifest is never deleted";
+    EXPECT_TRUE(partReadsBack(store, *backend, ns, "kept", {shared}));
+    EXPECT_EQ(adoptedEdges(*backend, layout), edgesOf(layout, {{shared, 1}}));
+}
+
+/// The record right after one life's adopted cursor does not decode. A snapshot above it lets the replay of that life
+/// succeed, but the records after the cursor cannot be read, so that life is rebuilt at the end of its chain. Another
+/// life of the same rebuild keeps its adopted cursor, and its removed part is still reclaimed.
+TEST(CASGCRebuildRound, UnreadableRecordAboveTheCursorRebuildsThatLifeAtTheChainEnd)
+{
+    auto backend = std::make_shared<SweepReadHookBackend>();
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
+    const Layout & layout = store->layout();
+    const RootNamespace bad_ns{"test/unreadable@cas@"};
+    const RootNamespace good_ns{"test/readable@cas@"};
+    const String bad_kept = "the blob of the kept part of the unreadable table";
+    const String later = "the blob of a part the unreadable table commits after the removal";
+    const String good_shared = "a blob both parts of the readable table name";
+    const String good_gone = "a blob only the removed part of the readable table names";
+    publishPart(store, bad_ns, "kept", {bad_kept});
+    publishPart(store, bad_ns, "removed", {"the blob of the removed part of the unreadable table"});
+    publishPart(store, good_ns, "kept", {good_shared});
+    const ManifestId good_removed = publishPart(store, good_ns, "removed", {good_shared, good_gone});
+    Gc gc(store, kGc);
+    reclaimingRounds(store, gc, 1);
+    const NamespaceLifeId bad_life = lifeOf(*backend, layout, bad_ns);
+    const NamespaceLifeId good_life = lifeOf(*backend, layout, good_ns);
+    const RefTxnId bad_cursor = adoptedCursorOf(*backend, layout, bad_life);
+    const RefTxnId good_cursor = adoptedCursorOf(*backend, layout, good_life);
+
+    store->dropRef(bad_ns, "removed");
+    publishPart(store, bad_ns, "later", {later});
+    ASSERT_TRUE(store->tryPublishSnapshotAndAdvanceCheckpointOnce(bad_ns));
+    store->dropRef(good_ns, "removed");
+    const RefTxnId unreadable{bad_cursor.writer_epoch, bad_cursor.ref_sequence + 1};
+    {
+        OperationForTest op(*backend);
+        const auto record = (*op).read(layout.refLogKey(bad_life, unreadable), Retry::standard());
+        ASSERT_TRUE(record.has_value()) << "positive control: the removal is the record after the cursor";
+        ASSERT_TRUE(std::holds_alternative<Committed>(
+            (*op).replace(layout.refLogKey(bad_life, unreadable), "not a ref log record", record->etag, Retry::once())));
+    }
+    const RefCkpt ckpt = decodeRefCkpt(readObj(*backend, layout.refCkptKey(bad_life))->bytes);
+    ASSERT_TRUE(ckpt.checkpoint_snapshot_id.has_value());
+    ASSERT_LT(unreadable, *ckpt.checkpoint_snapshot_id) << "positive control: the replay starts above the unreadable record";
+
+    ScopedLogCapture capture("CasGc", "information");
+    const RebuildReport rep = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
+    ASSERT_TRUE(rep.performed) << rep.refusal;
+    EXPECT_EQ(capture.count("namespace 'test/unreadable@cas@' is rebuilt at the end of its ref chain"), 1u) << capture.captured();
+    EXPECT_EQ(capture.count("not compared"), 1u) << "the two lives are counted at different cuts: " << capture.captured();
+    EXPECT_LT(bad_cursor, adoptedCursorOf(*backend, layout, bad_life)) << "the unreadable life was not rebuilt at its chain end";
+    EXPECT_EQ(adoptedCursorOf(*backend, layout, good_life), good_cursor) << "the readable life left its adopted cursor";
+
+    const RoundReport next = runRegularRoundReclaiming(gc);
+    EXPECT_EQ(next.namespaces_held, 0u);
+    EXPECT_TRUE(runRoundsUntilAbsent(store, gc, *backend, layout, u128Of(good_gone)));
+    EXPECT_FALSE(readObj(*backend, layout.manifestKey(good_removed)).has_value());
+    EXPECT_TRUE(partReadsBack(store, *backend, good_ns, "kept", {good_shared}));
+    EXPECT_TRUE(partReadsBack(store, *backend, bad_ns, "kept", {bad_kept}));
+    EXPECT_TRUE(partReadsBack(store, *backend, bad_ns, "later", {later}));
+}

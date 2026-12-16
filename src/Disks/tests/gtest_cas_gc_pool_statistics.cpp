@@ -3460,3 +3460,250 @@ TEST(CASGCRebuild, RebuildOverChangesSinceTheLastFoldThenFoldsEqualsTheOracle)
         EXPECT_EQ(adoptedSums(s), s.modelOracle()) << "fold " << round;
     }
 }
+
+/// Changes since the last fold, then a `FORCE` rebuild. The rebuilt seal describes the owners at the adopted cursors:
+/// its eight figures and every cursor equal the adopted seal's, so nothing is logged as drift. One fold later the
+/// figures equal both oracles at the chain end.
+TEST(CASGCRebuild, RebuildOverChangesSinceTheLastFoldEqualsTheAdoptedSeal)
+{
+    Scenario s;
+    Gc gc(s.store, kGc);
+    churnOwners(s);
+    const ManifestRef promoted = s.addPrecommit(kNsA, "p1", {12, 13}, {"pp"});
+    foldRound(gc);
+    s.store->renewWatermarkOnce();
+    const CasFoldSeal adopted = adoptedSeal(s);
+    ASSERT_EQ(adopted.payload_sums, s.oracle());
+    ASSERT_TRUE(isBlobSumsKnown(adopted.payload_sums));
+    ASSERT_TRUE(isManifestSumsKnown(adopted.payload_sums));
+
+    s.publishSized(kNsB, "t9", {10, 11, 4}, {"zz"});
+    s.drop("t1");
+    const ManifestRef removed_precommit = s.addPrecommit(kNsB, "p2", {14}, {"q"});
+    s.promote(kNsA, "p1", promoted);
+    s.removePrecommit(kNsB, "p2", removed_precommit);
+    ASSERT_NE(s.oracle(), adopted.payload_sums) << "positive control: the changes move the figures";
+
+    ScopedLogCapture capture("CasGc", "information");
+    rebuildRound(gc);
+    const CasFoldSeal rebuilt = adoptedSeal(s);
+    EXPECT_EQ(rebuilt.payload_sums, adopted.payload_sums);
+    ASSERT_EQ(rebuilt.ref_lives.size(), adopted.ref_lives.size());
+    for (const auto & [life_id, row] : adopted.ref_lives)
+        EXPECT_EQ(rebuilt.ref_lives.at(life_id), row) << "the rebuild changed the row of life " << u128ToHex(life_id);
+    EXPECT_EQ(capture.count("CAS GC rebuild: `"), 0u) << capture.captured();
+    EXPECT_EQ(capture.count("not compared"), 0u) << capture.captured();
+
+    foldRound(gc);
+    s.store->renewWatermarkOnce();
+    EXPECT_EQ(adoptedSums(s), s.oracle());
+    EXPECT_EQ(adoptedSums(s), s.modelOracle());
+}
+
+namespace
+{
+
+/// The keys listed under `prefix`.
+std::set<String> keysUnder(Backend & backend, const String & prefix)
+{
+    std::set<String> keys;
+    OperationForTest op(backend);
+    (*op).forEachListedKey(prefix, [&](const ListedKey & k)
+    {
+        keys.insert(k.key);
+        return true;
+    }, Retry::standard());
+    return keys;
+}
+
+/// The manifests the history owns and the blobs they name, by the test's own record.
+std::pair<std::set<String>, std::set<String>> ownedKeys(const Scenario & s)
+{
+    std::set<String> manifests;
+    std::set<String> blobs;
+    for (const auto & [sequence, owner] : s.owned)
+    {
+        manifests.insert(s.layout().manifestKey(ManifestId{owner.first, owner.second}));
+        for (const uint64_t blob : s.written.at(sequence).blobs)
+            blobs.insert(s.layout().blobKey(blobOf(blob)));
+    }
+    return {std::move(manifests), std::move(blobs)};
+}
+
+}
+
+/// Seeded random histories with `FORCE` rebuilds at random points after the first fold. Every fold equals both
+/// oracles. After quiescence no garbage is left, nothing owned is deleted, and a further rebuild changes nothing.
+/// `CAS_REBUILD_SEED` replays one history; `CAS_REBUILD_SEEDS` sets how many run.
+TEST(CASGCRebuild, RandomHistoryWithRebuildsLeavesNoGarbage)
+{
+    uint64_t first_seed = 20261216;
+    uint64_t seeds = 1000;
+    if (const char * from_env = std::getenv("CAS_REBUILD_SEED"))
+    {
+        first_seed = std::strtoull(from_env, nullptr, 10);
+        seeds = 1;
+    }
+    else if (const char * count = std::getenv("CAS_REBUILD_SEEDS"))
+        seeds = std::strtoull(count, nullptr, 10);
+
+    const String manifests_root = "p/cas/manifests/";
+    std::map<String, size_t> kinds;
+    for (uint64_t seed = first_seed; seed < first_seed + seeds; ++seed)
+    {
+        SCOPED_TRACE("seed " + std::to_string(seed));
+        std::mt19937_64 rng(seed);
+        const auto below = [&](uint64_t n) { return static_cast<uint64_t>(rng() % n); };
+        std::vector<RootNamespace> tables_ns{churnNamespace(0), churnNamespace(1), churnNamespace(2)};
+        uint64_t next_table_ns = tables_ns.size();
+        const auto tableNamespace = [&] { return tables_ns[below(tables_ns.size())]; };
+        Churn h(2, 3);
+        uint64_t next_blob = 1;
+        uint64_t next_shadow = 0;
+        std::vector<RootNamespace> shadows;
+        const auto freshBlobs = [&]
+        {
+            std::vector<uint64_t> out;
+            const uint64_t count = 1 + below(3);
+            for (uint64_t i = 0; i < count; ++i)
+                out.push_back(next_blob++);
+            return out;
+        };
+        const auto inlineFiles = [&] { return below(2) ? std::vector<String>{String(below(4), 'x')} : std::vector<String>{}; };
+        const auto liveTables = [&]
+        {
+            std::vector<String> tables;
+            for (const auto & [table, manifest] : h.s.live)
+                if (std::find(shadows.begin(), shadows.end(), manifest.ns) == shadows.end())
+                    tables.push_back(table);
+            return tables;
+        };
+        const auto quiesce = [&]
+        {
+            for (int round = 0; round < 6; ++round)
+            {
+                h.fold();
+                h.s.store->renewWatermarkOnce();
+            }
+        };
+
+        constexpr int operations = 60;
+        for (int op = 0; op < operations && !::testing::Test::HasFailure(); ++op)
+        {
+            const uint64_t kind = below(20);
+            const std::vector<String> tables = liveTables();
+            String executed = "none";
+            if (kind < 5)
+            {
+                executed = "add";
+                h.add(tableNamespace(), freshBlobs(), inlineFiles());
+            }
+            else if (kind < 8 && !tables.empty())
+            {
+                executed = "drop";
+                h.drop(tables[below(tables.size())]);
+            }
+            else if (kind < 9 && tables.size() >= 2)
+            {
+                executed = "merge";
+                const String first = tables[below(tables.size())];
+                const String second = tables[below(tables.size())];
+                std::vector<uint64_t> merged = h.s.live.at(first).blobs;
+                const std::vector<uint64_t> more = h.s.live.at(second).blobs;
+                merged.insert(merged.end(), more.begin(), more.end());
+                h.add(h.s.live.at(first).ns, merged, inlineFiles());
+                h.drop(first);
+                if (second != first)
+                    h.drop(second);
+            }
+            else if (kind < 11)
+            {
+                executed = "precommit";
+                h.addPrecommit(tableNamespace(), freshBlobs(), inlineFiles());
+            }
+            else if (kind < 12 && !h.precommits.empty())
+            {
+                executed = "promote";
+                h.promote(h.precommits.begin()->first);
+            }
+            else if (kind < 13 && !h.precommits.empty())
+            {
+                executed = "remove precommit";
+                h.removePrecommit(std::prev(h.precommits.end())->first);
+            }
+            else if (kind < 14 && !tables.empty())
+            {
+                executed = "rename";
+                h.rename(tables[below(tables.size())]);
+            }
+            else if (kind < 15 && !tables.empty())
+            {
+                executed = "freeze";
+                const RootNamespace shadow{fmt::format("00/shadow/bk{}/{:02x}@cas@", next_shadow++, 0xa0)};
+                shadows.push_back(shadow);
+                h.add(shadow, h.s.live.at(tables[below(tables.size())]).blobs, {});
+            }
+            else if (kind < 16 && !shadows.empty())
+            {
+                executed = "unfreeze";
+                const size_t at = below(shadows.size());
+                h.removeNamespace(shadows[at]);
+                shadows.erase(shadows.begin() + at);
+            }
+            else if (kind < 17)
+            {
+                executed = "drop table";
+                const size_t at = below(tables_ns.size());
+                h.removeNamespace(tables_ns[at]);
+                tables_ns[at] = churnNamespace(next_table_ns++);
+            }
+            else if (kind < 18 && h.has_folded)
+            {
+                /// Before the first fold no seal is adopted, and the rebuild counts every table at the end of its chain.
+                executed = "rebuild";
+                rebuildRound(*h.gc);
+            }
+            else if (kind < 19)
+            {
+                executed = "restart";
+                h.restart();
+            }
+            ++kinds[executed];
+            SCOPED_TRACE("operation " + std::to_string(op) + ", " + executed);
+            if (executed != "rebuild" && below(3) == 0)
+            {
+                ++kinds["fold"];
+                h.fold();
+                h.s.store->renewWatermarkOnce();
+                h.expectEqualsOracles("operation " + std::to_string(op));
+            }
+        }
+        if (::testing::Test::HasFailure())
+            break;
+
+        quiesce();
+        h.expectEqualsOracles("quiescence");
+        const auto [manifests, blobs] = ownedKeys(h.s);
+        EXPECT_EQ(keysUnder(*h.s.backend, manifests_root), manifests) << "garbage or a deleted owner among the manifests";
+        EXPECT_EQ(keysUnder(*h.s.backend, h.s.layout().blobsPrefix()), blobs) << "garbage or a deleted owner among the blobs";
+
+        const CasFoldSeal before = adoptedSeal(h.s);
+        rebuildRound(*h.gc);
+        const CasFoldSeal after = adoptedSeal(h.s);
+        EXPECT_EQ(after.payload_sums, before.payload_sums) << "a rebuild at quiescence changed the figures";
+        EXPECT_EQ(after.ref_lives, before.ref_lives) << "a rebuild at quiescence changed a row";
+        quiesce();
+        h.expectEqualsOracles("quiescence after the last rebuild");
+        EXPECT_EQ(keysUnder(*h.s.backend, manifests_root), manifests);
+        EXPECT_EQ(keysUnder(*h.s.backend, h.s.layout().blobsPrefix()), blobs);
+        if (::testing::Test::HasFailure())
+            break;
+    }
+    std::cout << "[random rebuild histories] seeds=" << seeds;
+    for (const auto & [name, count] : kinds)
+        std::cout << " " << name << "=" << count;
+    std::cout << std::endl;
+    for (const char * name : {"add", "drop", "merge", "precommit", "promote", "remove precommit", "rename", "freeze", "unfreeze",
+                              "drop table", "rebuild", "restart", "fold"})
+        EXPECT_GT(kinds[name], 0u) << name << " never happened";
+}
