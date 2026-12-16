@@ -406,6 +406,15 @@ public:
         return gcGenAttemptPrefix(generation, attempt) + "fold_seal";
     }
 
+    /// The generation a key under `<prefix>/gc/gen/` names: its first segment after that exact prefix, a canonical
+    /// decimal followed by `/`. `std::nullopt` for any other shape. Never throws.
+    std::optional<uint64_t> generationOfGcGenKey(std::string_view key) const;
+
+    /// The attempt of `key` when it is exactly `foldSealKey(generation, attempt)` for a canonical `attempt`, else
+    /// `std::nullopt`. Parses after the exact generation prefix, so a pool prefix that itself contains `/attempt/`
+    /// does not hide the seal. Never throws.
+    std::optional<uint64_t> foldSealAttemptOf(std::string_view key, uint64_t generation) const;
+
     /// Advisory statistics of one fold, an attempt-scoped object of its own:
     /// <prefix>/gc/gen/<generation>/attempt/<attempt>/fold_stats.zst. The `.zst` suffix comes from the
     /// traits table, as for the outcome log.

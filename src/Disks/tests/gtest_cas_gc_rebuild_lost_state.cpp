@@ -145,6 +145,14 @@ struct Gate
     }
 };
 
+/// The test pool's own prefix, and one that itself contains the `/attempt/` segment of the GC keys.
+const std::vector<String> kPoolPrefixes{"p", "team/attempt/blue"};
+
+PoolPtr openPoolAt(const std::shared_ptr<WriteHookBackend> & backend, const String & pool_prefix)
+{
+    return Pool::open(backend, PoolConfig{.pool_prefix = pool_prefix, .server_root_id = "test", .gc_fold_max_defer_rounds = 0});
+}
+
 ManifestId publishPart(const PoolPtr & store, const String & ref_name, const std::vector<String> & payloads)
 {
     std::vector<ManifestEntry> entries;
@@ -586,8 +594,93 @@ TEST(CASGCRebuildLostState, RunStoppedBeforeItsSealIsRebuiltAgain)
 }
 
 /// The holds of the newest of two seals, each with its own hold above the cursor, ride through a rebuild over garbage,
-/// and the next regular round keeps the life held, below the planted position.
+/// and the next regular round keeps the life held, below the planted position. Also under a pool prefix that itself
+/// contains `/attempt/`.
 TEST(CASGCRebuildLostState, HoldOfTheNewestSealSurvivesARebuildOverGarbage)
+{
+    for (const String & pool_prefix : kPoolPrefixes)
+    {
+        SCOPED_TRACE("pool prefix " + pool_prefix);
+        auto backend = std::make_shared<WriteHookBackend>();
+        auto store = openPoolAt(backend, pool_prefix);
+        const Layout & layout = store->layout();
+        publishPart(store, "a", {"the blob of part a"});
+        Gc first(store, kFirst);
+        ASSERT_TRUE(first.runRegularRound().acquired_lease);
+        const GcState older = stateOf(*backend, layout);
+        publishPart(store, "b", {"the blob of part b"});
+        ASSERT_TRUE(first.runRegularRound().acquired_lease);
+        const GcState newer = stateOf(*backend, layout);
+        ASSERT_GT(newer.snap_generation, older.snap_generation);
+        const UInt128 life = catalogLifeIdForTest(*backend, layout, kNs);
+
+        const auto plant = [&](const GcState & at, HoldReason reason, uint64_t distance, uint32_t retries)
+        {
+            const std::optional<String> bytes = bytesAt(*backend, layout.foldSealKey(at.snap_generation, at.snap_attempt));
+            EXPECT_TRUE(bytes.has_value()) << "the seal of generation " << at.snap_generation << " is gone";
+            const RefTxnId cursor = decodeFoldSeal(bytes.value_or(String{})).ref_lives.at(life).coverage.last_folded_ref_id;
+            const RefHold hold{.reason = reason, .offending_position = RefTxnId{cursor.writer_epoch, cursor.ref_sequence + distance},
+                               .retry_count = retries, .next_retry_round = 1000000};
+            seedFoldCursorForTest(*backend, layout, kNs, cursor, hold, at.snap_generation, at.snap_attempt);
+            return hold;
+        };
+        const RefHold of_older = plant(older, HoldReason::GapBelowWitness, 1000, 3);
+        const RefHold of_newer = plant(newer, HoldReason::BodyUndecodable, 2000, 5);
+        ASSERT_NE(of_older, of_newer);
+        overwrite(*backend, layout.gcStateKey(), kGarbage);
+
+        Gc rebuilder(store, kRebuilder);
+        const RebuildReport rep = rebuilder.rebuildBaseline(/*force*/ false);
+        ASSERT_TRUE(rep.performed) << rep.refusal;
+        EXPECT_EQ(rep.adopted_seal_generation, newer.snap_generation);
+        const auto row_of_adopted = [&]
+        {
+            const GcState st = stateOf(*backend, layout);
+            return decodeFoldSeal(*bytesAt(*backend, layout.foldSealKey(st.snap_generation, st.snap_attempt))).ref_lives.at(life).coverage;
+        };
+        const RefCoverage carried = row_of_adopted();
+        EXPECT_EQ(carried.classification, CoverageClass::Clamped);
+        ASSERT_TRUE(carried.hold.has_value());
+        EXPECT_EQ(*carried.hold, of_newer);
+
+        store->renewWatermarkOnce();
+        ASSERT_TRUE(rebuilder.runRegularRound().acquired_lease);
+        const RefCoverage next = row_of_adopted();
+        EXPECT_EQ(next.classification, CoverageClass::Clamped);
+        EXPECT_TRUE(next.hold.has_value());
+        EXPECT_LT(next.last_folded_ref_id, of_newer.offending_position);
+        EXPECT_TRUE(bodyReads(*backend, layout, "the blob of part a"));
+        EXPECT_TRUE(bodyReads(*backend, layout, "the blob of part b"));
+    }
+}
+
+/// An undecodable newest seal refuses a rebuild over garbage, whatever the pool prefix: its holds cannot be read.
+TEST(CASGCRebuildLostState, UndecodableNewestSealRefusesTheRebuild)
+{
+    for (const String & pool_prefix : kPoolPrefixes)
+    {
+        SCOPED_TRACE("pool prefix " + pool_prefix);
+        auto backend = std::make_shared<WriteHookBackend>();
+        auto store = openPoolAt(backend, pool_prefix);
+        const Layout & layout = store->layout();
+        publishPart(store, "a", {"the blob of part a"});
+        Gc first(store, kFirst);
+        ASSERT_TRUE(first.runRegularRound().acquired_lease);
+        const GcState sealed = stateOf(*backend, layout);
+        overwrite(*backend, layout.foldSealKey(sealed.snap_generation, sealed.snap_attempt), "not a fold seal");
+        overwrite(*backend, layout.gcStateKey(), kGarbage);
+
+        Gc rebuilder(store, kRebuilder);
+        const Thrown refused = thrownBy([&] { (void)rebuilder.rebuildBaseline(/*force*/ false); });
+        EXPECT_EQ(refused.code, DB::ErrorCodes::CORRUPTED_DATA) << refused.message;
+        EXPECT_NE(refused.message.find("UNDECODABLE"), String::npos) << refused.message;
+        EXPECT_EQ(bytesAt(*backend, layout.gcStateKey()), kGarbage);
+    }
+}
+
+/// A key named like a seal of a listed generation but not of the shape GC writes refuses a rebuild over garbage
+/// instead of being skipped as debris.
+TEST(CASGCRebuildLostState, SealNamedKeyOfAnotherShapeRefusesTheRebuild)
 {
     auto backend = std::make_shared<WriteHookBackend>();
     auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
@@ -595,50 +688,19 @@ TEST(CASGCRebuildLostState, HoldOfTheNewestSealSurvivesARebuildOverGarbage)
     publishPart(store, "a", {"the blob of part a"});
     Gc first(store, kFirst);
     ASSERT_TRUE(first.runRegularRound().acquired_lease);
-    const GcState older = stateOf(*backend, layout);
-    publishPart(store, "b", {"the blob of part b"});
-    ASSERT_TRUE(first.runRegularRound().acquired_lease);
-    const GcState newer = stateOf(*backend, layout);
-    ASSERT_GT(newer.snap_generation, older.snap_generation);
-    const UInt128 life = catalogLifeIdForTest(*backend, layout, kNs);
-
-    const auto plant = [&](const GcState & at, HoldReason reason, uint64_t distance, uint32_t retries)
+    const GcState sealed = stateOf(*backend, layout);
+    const String odd_key = layout.gcGenPrefix(sealed.snap_generation) + "attempt/0" + std::to_string(sealed.snap_attempt + 1) + "/fold_seal";
     {
-        const std::optional<String> bytes = bytesAt(*backend, layout.foldSealKey(at.snap_generation, at.snap_attempt));
-        EXPECT_TRUE(bytes.has_value()) << "the seal of generation " << at.snap_generation << " is gone";
-        const RefTxnId cursor = decodeFoldSeal(bytes.value_or(String{})).ref_lives.at(life).coverage.last_folded_ref_id;
-        const RefHold hold{.reason = reason, .offending_position = RefTxnId{cursor.writer_epoch, cursor.ref_sequence + distance},
-                           .retry_count = retries, .next_retry_round = 1000000};
-        seedFoldCursorForTest(*backend, layout, kNs, cursor, hold, at.snap_generation, at.snap_attempt);
-        return hold;
-    };
-    const RefHold of_older = plant(older, HoldReason::GapBelowWitness, 1000, 3);
-    const RefHold of_newer = plant(newer, HoldReason::BodyUndecodable, 2000, 5);
-    ASSERT_NE(of_older, of_newer);
+        OperationForTest op(*backend);
+        ASSERT_TRUE(std::holds_alternative<Committed>((*op).create(odd_key, "a seal of another shape", Retry::standard())));
+    }
     overwrite(*backend, layout.gcStateKey(), kGarbage);
 
     Gc rebuilder(store, kRebuilder);
-    const RebuildReport rep = rebuilder.rebuildBaseline(/*force*/ false);
-    ASSERT_TRUE(rep.performed) << rep.refusal;
-    EXPECT_EQ(rep.adopted_seal_generation, newer.snap_generation);
-    const auto row_of_adopted = [&]
-    {
-        const GcState st = stateOf(*backend, layout);
-        return decodeFoldSeal(*bytesAt(*backend, layout.foldSealKey(st.snap_generation, st.snap_attempt))).ref_lives.at(life).coverage;
-    };
-    const RefCoverage carried = row_of_adopted();
-    EXPECT_EQ(carried.classification, CoverageClass::Clamped);
-    ASSERT_TRUE(carried.hold.has_value());
-    EXPECT_EQ(*carried.hold, of_newer);
-
-    store->renewWatermarkOnce();
-    ASSERT_TRUE(rebuilder.runRegularRound().acquired_lease);
-    const RefCoverage next = row_of_adopted();
-    EXPECT_EQ(next.classification, CoverageClass::Clamped);
-    EXPECT_TRUE(next.hold.has_value());
-    EXPECT_LT(next.last_folded_ref_id, of_newer.offending_position);
-    EXPECT_TRUE(bodyReads(*backend, layout, "the blob of part a"));
-    EXPECT_TRUE(bodyReads(*backend, layout, "the blob of part b"));
+    const Thrown refused = thrownBy([&] { (void)rebuilder.rebuildBaseline(/*force*/ false); });
+    EXPECT_EQ(refused.code, DB::ErrorCodes::CORRUPTED_DATA) << refused.message;
+    EXPECT_NE(refused.message.find(odd_key), String::npos) << refused.message;
+    EXPECT_EQ(bytesAt(*backend, layout.gcStateKey()), kGarbage);
 }
 
 /// A hold at or below the position of the writer's snapshot is resolved by the rebuild: the snapshot is the owner state

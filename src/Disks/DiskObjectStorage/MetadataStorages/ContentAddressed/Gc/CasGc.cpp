@@ -2724,20 +2724,8 @@ std::optional<std::pair<uint64_t, uint64_t>> Gc::newestFoldSealRef(bool unsealed
     op.forEachListedKey(top, [&](const ListedKey & k)
     {
         listed_anything = true;
-        const size_t from = top.size();
-        const size_t gen_end = k.key.find('/', from);
-        if (gen_end == String::npos)
-            return true;
-        uint64_t generation = 0;
-        try
-        {
-            generation = std::stoull(k.key.substr(from, gen_end - from));
-        }
-        catch (...) // NOLINT(bugprone-empty-catch)
-        {
-            return true;   /// foreign key shape under `gc/gen` is debris, not a generation number
-        }
-        listed_generations.insert(generation);
+        if (const std::optional<uint64_t> generation = layout.generationOfGcGenKey(k.key))
+            listed_generations.insert(*generation);
         return true;
     }, Retry::standard(), CasOperation::kCasListPageKeys, {}, throw_if_stopped);
     const uint64_t listed_max_generation = listed_generations.empty() ? 0 : *listed_generations.rbegin();
@@ -2848,31 +2836,21 @@ Gc::GenerationSealProbe Gc::probeGenerationForSeal(uint64_t generation, const st
     op.forEachListedKey(layout.gcGenPrefix(generation), [&](const ListedKey & k)
     {
         probe.generation_exists = true;   /// ANY object proves this generation was minted
-        /// Parse a candidate attempt out of the path and then PROVE it by rebuilding the key: only a
-        /// string `foldSealKey` itself would have produced is a fold seal. Everything else under a
-        /// generation -- run objects, outcome sets, debris of a lost era -- must not get to decide
-        /// which baseline this pool's holds are read from.
-        static constexpr std::string_view kAttempt = "/attempt/";
-        const size_t a_begin = k.key.find(kAttempt);
-        if (a_begin == String::npos)
-            return true;
-        const size_t a_from = a_begin + kAttempt.size();
-        const size_t a_end = k.key.find('/', a_from);
-        if (a_end == String::npos)
-            return true;
-        uint64_t attempt = 0;
-        try
+        /// Only a key `foldSealKey` itself would produce is a seal. A seal-named key of another shape is refused rather
+        /// than read as debris: skipping it could drop the holds it carries.
+        const std::optional<uint64_t> attempt = layout.foldSealAttemptOf(k.key, generation);
+        if (!attempt)
         {
-            attempt = std::stoull(k.key.substr(a_from, a_end - a_from));
-        }
-        catch (...) // NOLINT(bugprone-empty-catch)
-        {
-            return true;   /// foreign key shape is debris, not an attempt
-        }
-        if (layout.foldSealKey(generation, attempt) != k.key)
+            if (k.key.ends_with("/fold_seal"))
+                throw Exception(ErrorCodes::CORRUPTED_DATA,
+                    "CAS GC rebuild: '{}' is named as a fold seal of generation {} but is not a key GC writes, so the "
+                    "holds of this pool cannot be read unambiguously. GC refuses to rebuild; remove the object if it is "
+                    "not a GC seal and retry.",
+                    k.key, generation);
             return true;
-        if (!probe.seal_attempt || *probe.seal_attempt < attempt)
-            probe.seal_attempt = attempt;
+        }
+        if (!probe.seal_attempt || *probe.seal_attempt < *attempt)
+            probe.seal_attempt = *attempt;
         return true;
     }, Retry::standard(), CasOperation::kCasListPageKeys, {}, throw_if_stopped);
     return probe;
@@ -7083,18 +7061,8 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
         const String top = gen_prefix.substr(0, gen_prefix.size() - 2);   /// ".../gc/gen/"
         op.forEachListedKey(top, [&](const ListedKey & k)
         {
-            const size_t from = top.size();
-            const size_t slash = k.key.find('/', from);
-            if (slash == String::npos)
-                return true;
-            try
-            {
-                max_gen = std::max(max_gen, static_cast<uint64_t>(std::stoull(k.key.substr(from, slash - from))));
-            }
-            catch (...) // NOLINT(bugprone-empty-catch)
-            {
-                /// Foreign key shape under `gc/gen` is debris, not a numbering input.
-            }
+            if (const std::optional<uint64_t> listed = layout.generationOfGcGenKey(k.key))
+                max_gen = std::max(max_gen, *listed);
             return true;
         }, Retry::standard(), CasOperation::kCasListPageKeys, {}, throw_unless_may_continue);
     }
