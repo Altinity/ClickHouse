@@ -66,7 +66,7 @@ struct GcRoundLogRecord
 
     /// Counters of the attempt, on `RoundFinish` rows. On a failed attempt they hold the work done before the
     /// failure.
-    UInt64 blobs_condemned = 0;
+    UInt64 blobs_newly_condemned = 0;
     UInt64 blobs_scheduled_for_deletion = 0;
     UInt64 blobs_deleted = 0;
     UInt64 blobs_already_absent = 0;
