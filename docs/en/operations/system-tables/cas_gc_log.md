@@ -24,8 +24,7 @@ Zero counts and false flags are valid measured values. NULL means no value is av
 
 Rows of a round that runs before the server creates its system logs are kept and written once the log starts. At
 most 256 such rows are kept, for all disks together; later rows are not kept. If the log never starts, the kept rows
-are never written. The event `CASGCLogEarlyLimitReached` becomes 1 when the limit refuses a row, so the value 1
-means at least one row is missing. The value 0 is not a delivery guarantee: rows kept by a log that never starts,
+are never written. The queue that holds these rows takes its settings from the `cas_gc_log` section as read when the first GC scheduler of a CAS disk is created, and keeps them until restart. The event `CASGCLogEarlyLimitReached` becomes 1 the first time the limit refuses a row, so the value 1 means at least one row is missing. The value 0 is not a delivery guarantee: rows kept by a log that never starts,
 and rows lost to a full queue or a failed flush, are not counted.
 
 ## Columns {#columns}

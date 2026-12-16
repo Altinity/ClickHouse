@@ -45,8 +45,16 @@ void EventDispatcher::emit(CasEvent event)
         {
             /// Contain the sink failure: dropping one audit event must not abandon the queued
             /// remainder nor leave `draining` stuck true (which would silently mute all future events).
-            DB::tryLogCurrentException("CasEventDispatcher",
-                "Content-addressed audit event sink threw; the event was dropped");
+            /// Building the logger name and message allocates and can itself throw; the loop must still
+            /// reach `draining = false`.
+            try
+            {
+                DB::tryLogCurrentException("CasEventDispatcher",
+                    "Content-addressed audit event sink threw; the event was dropped");
+            }
+            catch (...) // NOLINT(bugprone-empty-catch)
+            {
+            }
         }
         lock.lock();
     }
