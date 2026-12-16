@@ -5493,7 +5493,7 @@ Gc::FoldResult Gc::fold(GcState & state, std::optional<Etag> & state_etag,
         reduce_timer->metric(GcKey::spare_head_hinted_at_settle, spare_heads_hinted_at_settle);
         incrementReadAheadEvents(pending_heads);
         incrementReadAheadEvents(spare_heads);
-        reduce_timer->metric(GcKey::reduce_wait_us,
+        reduce_timer->metric(GcKey::reduce_wait_microseconds,
             (reads.jobWaits().wait_ns + pending_heads.wait_ns + reads.familyStats(ReadFamily::SpareHead).wait_ns) / 1000);
     }
     reduce_timer.reset();   /// emits the `ReduceBlobReferences` row

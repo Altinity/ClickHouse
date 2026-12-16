@@ -175,7 +175,7 @@ Request counts are in the `ProfileEvents` column of the same row.
 | `ReduceBlobReferences` | `spare_head_reads_ahead_used` | Of them, answers the fold used. The rest the fold passed without needing them. |
 | `ReduceBlobReferences` | `spare_head_reads_inline` | `HEAD`s of spared rows the fold made itself because none was started. All of them at `cas_gc_io_concurrency` 1. |
 | `ReduceBlobReferences` | `spare_head_hinted_at_settle` | Spared rows whose `HEAD` was started only when the fold reached the row, because the look-ahead had not offered it. 0 at `cas_gc_io_concurrency` 1. |
-| `ReduceBlobReferences` | `reduce_wait_us` | Microseconds the GC thread spent waiting for answers from the GC I/O pool: for the create jobs and for the `pending` and spared row `HEAD`s, including requests that ran inline at `cas_gc_io_concurrency` 1, and for dropping hinted `pending` and spared row `HEAD`s that were not needed. It explains a slow round and is not a throughput figure. |
+| `ReduceBlobReferences` | `reduce_wait_microseconds` | Microseconds the GC thread spent waiting for answers from the GC I/O pool: for the create jobs and for the `pending` and spared row `HEAD`s, including requests that ran inline at `cas_gc_io_concurrency` 1, and for dropping hinted `pending` and spared row `HEAD`s that were not needed. It explains a slow round and is not a throughput figure. |
 | `WriteFoldSeal` | `seal_bytes` | Size of the new fold seal. |
 | `DeleteScheduledBlobs` | `blob_delete_jobs_scheduled` | Blob-delete workers enqueued on the I/O pool. One more worker runs on the round thread, so a shard that needs one worker enqueues none. |
 | `DeleteScheduledBlobs` | `blob_delete_errors` | Rows whose body delete failed in this phase: the rows a request that failed for good left unanswered, and the rows not sent because a delete marker, an internal error, a stop or a refused admission ended the shard's deletes, a worker failed, or the pool refused every worker. A request that got no reply counts all its rows, even those the store deleted. |
@@ -210,7 +210,7 @@ Request counts are in the `ProfileEvents` column of the same row.
 
 The `*_reads_ahead`, `*_reads_inline` and `*_wait_microseconds` keys depend on `cas_gc_io_concurrency`: at `1` the
 fold reads ahead nothing. The `*_reads_ahead_used` and `*_reads_inline` keys of one family sum to the reads the fold
-used. `pending_head_reads_issued`, `pending_head_hinted_at_settle`, the `spare_head_*` keys and `reduce_wait_us` depend
+used. `pending_head_reads_issued`, `pending_head_hinted_at_settle`, the `spare_head_*` keys and `reduce_wait_microseconds` depend
 on it too; the takes do not.
 
 Per round and per family, the events `CASGCReadAheadHits`, `CASGCReadAheadMisses` and `CASGCReadAheadWasted` add

@@ -129,7 +129,7 @@ inline constexpr const char * spare_head_reads_ahead = "spare_head_reads_ahead";
 inline constexpr const char * spare_head_reads_ahead_used = "spare_head_reads_ahead_used";
 inline constexpr const char * spare_head_reads_inline = "spare_head_reads_inline";
 inline constexpr const char * spare_head_hinted_at_settle = "spare_head_hinted_at_settle";
-inline constexpr const char * reduce_wait_us = "reduce_wait_us";
+inline constexpr const char * reduce_wait_microseconds = "reduce_wait_microseconds";
 
 inline constexpr const char * seal_bytes = "seal_bytes";
 
@@ -275,7 +275,7 @@ inline std::span<const char * const> gcPublishedPhaseKeys(GcPhase phase)
         blob_deletes_decided, intents_adopted, blobs_spared_by_merge, is_frontier_complete, is_parent_unconfirmed,
         candidate_head_takes, pending_head_reads_issued, pending_head_takes, pending_head_hinted_at_settle,
         spare_head_reads_ahead, spare_head_reads_ahead_used, spare_head_reads_inline, spare_head_hinted_at_settle,
-        reduce_wait_us};
+        reduce_wait_microseconds};
     static constexpr const char * seal[] = {seal_bytes};
     static constexpr const char * blob_deletes[] = {
         blob_delete_jobs_scheduled, blob_delete_errors, delete_chunks, delete_chunk_jobs_failed,
@@ -348,7 +348,7 @@ inline std::span<const char * const> gcPhaseKeys(GcPhase phase)
         blob_deletes_decided, intents_adopted, blobs_spared_by_merge, is_frontier_complete, is_parent_unconfirmed,
         candidate_head_takes, pending_head_reads_issued, pending_head_takes, pending_head_hinted_at_settle,
         spare_head_reads_ahead, spare_head_reads_ahead_used, spare_head_reads_inline, spare_head_hinted_at_settle,
-        reduce_wait_us, gc_shards_carried, intent_nominations_waiting, read_ahead_blobs, seal_blobs_condemned};
+        reduce_wait_microseconds, gc_shards_carried, intent_nominations_waiting, read_ahead_blobs, seal_blobs_condemned};
     static constexpr const char * seal[] = {seal_bytes, seal_runs, seal_namespaces};
     static constexpr const char * blob_deletes[] = {
         blob_delete_jobs_scheduled, blob_delete_errors, delete_chunks, delete_chunk_jobs_failed,
