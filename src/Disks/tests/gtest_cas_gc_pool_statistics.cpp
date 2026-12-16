@@ -3309,3 +3309,67 @@ TEST(CASGCRebuild, RandomHistoryRebuildEqualsIncremental)
     for (const char * name : {"add", "drop", "merge", "precommit", "promote", "remove precommit", "rename", "remove namespace", "restart", "takeover"})
         EXPECT_GT(kinds[name], 0u) << name << " never happened";
 }
+
+namespace
+{
+
+/// The keys of generations the prune should have taken: at or below the retention floor of the adopted fold and not
+/// named by a run of its seal.
+std::vector<String> prunableGenerationKeys(Scenario & s)
+{
+    const GcState state = stateOf(*s.backend, s.layout());
+    const uint64_t keep = std::max<uint64_t>(s.store->poolConfig().gc_snapshot_generations_to_keep, 2);
+    if (state.snap_generation <= keep)
+        return {};
+    std::set<uint64_t> referenced;
+    for (const RunRef & run : adoptedSeal(s).blob_target_runs)
+        referenced.insert(run.key_generation);
+    const String top = "p/gc/gen/";
+    std::vector<String> keys;
+    for (const String & key : generationKeys(*s.backend))
+    {
+        const uint64_t generation = std::stoull(key.substr(top.size(), key.find('/', top.size()) - top.size()));
+        if (generation <= state.snap_generation - keep && !referenced.contains(generation))
+            keys.push_back(key);
+    }
+    return keys;
+}
+
+}
+
+/// A rebuild moves every run to its own generation. A generation the prune passed while a run of the replaced baseline
+/// still lived in it is pruned once it ages out, after each of several rebuilds.
+TEST(CASGCPoolStatistics, RebuildLeavesNoPrunedPastGenerationBehind)
+{
+    Scenario s;
+    const std::vector<uint64_t> zero = blobsInShard(0, 40);
+    const std::vector<uint64_t> one = blobsInShard(1, 4);
+    Gc gc(s.store, kGc);
+    size_t next_zero = 0;
+    for (uint64_t cycle = 0; cycle < 3; ++cycle)
+    {
+        SCOPED_TRACE(fmt::format("cycle {}", cycle));
+        /// Shard 1 changes once, then its run is carried while shard 0 folds until the prune passes its generation.
+        s.publish(kNsB, "carried" + std::to_string(cycle), {one[cycle]});
+        foldRound(gc);
+        const uint64_t carried = adoptedOf(*s.backend, s.layout()).generation;
+        for (size_t i = 0; i < 6; ++i)
+        {
+            s.publish(kNsA, "z" + std::to_string(next_zero), {zero[next_zero]});
+            ++next_zero;
+            foldRound(gc);
+        }
+        ASSERT_GE(stateOf(*s.backend, s.layout()).snap_pruned_through, carried) << "the prune passed the carried run";
+
+        const RebuildReport rebuilt = gc.runRebuildRound(/*force=*/true, {}, nullptr, {});
+        ASSERT_TRUE(rebuilt.performed) << rebuilt.refusal;
+        for (size_t i = 0; i < 4; ++i)
+        {
+            s.publish(kNsA, "z" + std::to_string(next_zero), {zero[next_zero]});
+            ++next_zero;
+            foldRound(gc);
+        }
+        EXPECT_EQ(prunableGenerationKeys(s), std::vector<String>{});
+        expectReferencedAsCounted(adoptedStats(*s.backend, s.layout()), s);
+    }
+}

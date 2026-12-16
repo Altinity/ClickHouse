@@ -5963,7 +5963,7 @@ void Gc::pruneSupersededGenerations(uint64_t adopted_generation, uint64_t attemp
                                     bool suppress_destructive, GcRoundWorkBudget & work_budget,
                                     GcPhaseTimer & progress)
 {
-    /// GATED, and `snap_pruned_through` stays where it is. The cursor is a monotone high-water mark the
+    /// GATED, and `snap_pruned_through` stays where it is. The cursor is a high-water mark the
     /// wholesale prune never revisits, so advancing it over a generation this round declined to delete
     /// would strand that generation's whole prefix with no reclaimer left (the hand-off only covers
     /// generations a LIVE ref moved off, not ones skipped for suppression).
@@ -5993,7 +5993,7 @@ void Gc::pruneSupersededGenerations(uint64_t adopted_generation, uint64_t attemp
     /// FULLY processes this round — ref-retained (skipped) generations count as fully processed (there
     /// is nothing left for THIS loop to do to them), but a generation whose delete the work budget cut
     /// short does NOT: the loop stops there, so the cursor never strands a partially-drained prefix
-    /// behind it. It is a monotone high-water cursor, NOT a proof that everything below it is gone.
+    /// behind it. It is a high-water cursor, NOT a proof that everything below it is gone.
     if (adopted_generation > keep)
     {
         const uint64_t prune_floor = adopted_generation - keep;   /// prune generations <= prune_floor
@@ -6026,7 +6026,7 @@ void Gc::pruneSupersededGenerations(uint64_t adopted_generation, uint64_t attemp
             /// `deletePrefixWholesale` call this round (never `UINT64_MAX`; the post-CAS hand-off draws
             /// from its own separate reserve, never this one). A generation whose prefix
             /// this call cannot FULLY drain within the remaining budget must not let the cursor advance
-            /// past it -- `snap_pruned_through` is a monotone high-water mark this loop never revisits,
+            /// past it -- `snap_pruned_through` is a high-water mark this loop never revisits,
             /// so stranding a partially-drained generation behind it would leak the remainder forever.
             /// Stop the loop here; `g - 1` (the previous, fully-processed generation) is what gets
             /// persisted below.
@@ -7418,6 +7418,13 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
     next.orphan_manifest_sweep_completed_at_ms = 0;
     /// The rebuilt state has no row, so every intent is an orphan again; the sweep starts over to meet each.
     next.intent_sweep_cursor = "";
+    /// Every run moves to this generation, and no hand-off follows this commit. A generation the prune passed only
+    /// because a run of the replaced seal lived there would never be pruned, so the cursor moves back before the
+    /// earliest one and ordinary pruning takes it once it ages out.
+    if (prior_seal_is_adopted)
+        for (const RunRef & r : prior_seal->blob_target_runs)
+            if (r.key_generation > 0 && r.key_generation <= next.snap_pruned_through)
+                next.snap_pruned_through = r.key_generation - 1;
     /// The lease the next tick of this scheduler renews.
     if (without_lease)
         next.lease = GcLease{gc_id, seal_attempt};
