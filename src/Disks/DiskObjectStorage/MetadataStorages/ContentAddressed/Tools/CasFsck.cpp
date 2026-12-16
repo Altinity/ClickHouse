@@ -1525,8 +1525,9 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
             recordLifelessKeys(NamespaceListing{{}, {{key, "a `.meta` key under `blobs/` that is no legacy marker key of this pool"}}});
     }
     std::sort(legacy_markers.begin(), legacy_markers.end());
-    for (const auto & [_, sz] : present_blobs)
-        report.blobs_listed_stored_bytes += sz;
+    for (const auto & [key, sz] : present_blobs)
+        if (layout.parseBlobKey(key))
+            report.blobs_listed_stored_bytes += sz;
     report.legacy_marker = legacy_markers.size();
     report.coverage.blobs_listed = true;
 
