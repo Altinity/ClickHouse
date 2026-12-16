@@ -1291,7 +1291,7 @@ TEST(CASObjectStorageBackend, ConditionalWriteSelectsSingleAttemptAndLocalStorag
 namespace
 {
 
-/// Records, at finalize, whether a 404 is declared expected on the calling thread: that is where a
+/// Records, at finalize, whether `Expect404ResponseScope` is active on the calling thread: that is where a
 /// real object store sends the conditional `PUT` and where the HTTP client decides the log level.
 class Expect404RecordingWriteBuffer final : public DB::WriteBufferFromFileBase
 {
