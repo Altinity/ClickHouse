@@ -4,7 +4,7 @@ name 2 gc_round_attempt_id
 name 3 gc_round_number
 name 4 status
 name 5 duration_microseconds
-name 6 blobs_condemned
+name 6 blobs_newly_condemned
 name 7 blobs_scheduled_for_deletion
 name 8 blobs_deleted
 name 9 blobs_already_absent
@@ -20,7 +20,7 @@ name 18 blobs_in_pipeline
 type 1 String
 type 2 String
 type 3 Nullable(UInt64)
-type 4 Enum8(\'Ok\' = 0, \'NotLeader\' = 1, \'TooFewChanges\' = 2, \'Failed\' = 3, \'Cancelled\' = 4)
+type 4 LowCardinality(String)
 type 5 UInt64
 type 6 UInt64
 type 7 UInt64

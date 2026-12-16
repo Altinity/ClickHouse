@@ -1633,7 +1633,10 @@ TEST(CASGCRedeleteConcurrency, ApplyPhaseFaultLeavesEveryEntryForTheNextRound)
     store->renewWatermarkOnce();
 
     EXPECT_NE(message.find("injected apply fault"), String::npos) << message;
-    EXPECT_EQ(progress.bodies_deleted, state->applied);
+    EXPECT_LT(state->applied, kBlobs) << "the fault stopped the apply walk";
+    /// The attempt counts each answer when it arrives, so the counts keep the deletes the apply walk did not reach.
+    EXPECT_EQ(progress.bodies_deleted, kBlobs);
+    EXPECT_EQ(progress.deleted, kBlobs);
     EXPECT_EQ(failedCounter() - failed_before, 0u) << "a failed apply is not a failed delete";
     EXPECT_TRUE(allBlobsAbsent(*backend, *store)) << "every delete finished before the apply walk started";
 
@@ -4824,7 +4827,8 @@ TEST(CASGCRedeleteConcurrency, PerKeySlowDownSetsTheCeilingAndKeepsTheSettledKey
 }
 #endif
 
-/// Every delete is answered before the apply walk throws: the round fails, and the event keeps the answered deletes.
+/// Every delete is answered before the apply walk throws: the round fails, and both the event and the `blobs_deleted`
+/// count of the attempt keep the answered deletes.
 TEST(CASObjectEvents, GCFailedRoundKeepsDeletedCounts)
 {
     auto state = std::make_shared<ApplyHookState>();
@@ -4847,8 +4851,11 @@ TEST(CASObjectEvents, GCFailedRoundKeepsDeletedCounts)
     state->armed.store(true);
     const uint64_t deleted_before = ProfileEvents::global_counters[ProfileEvents::CASBlobsDeleted];
 
-    EXPECT_ANY_THROW(gc.runRegularRound({}, /*allow_steal*/ true, UniversePolicy::Authoritative));
+    RoundReport progress;
+    EXPECT_ANY_THROW(gc.runRegularRound({}, /*allow_steal*/ true, UniversePolicy::Authoritative, &progress));
 
     ASSERT_TRUE(allBlobsAbsent(*backend, *store));
     EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASBlobsDeleted] - deleted_before, kBlobs);
+    EXPECT_EQ(progress.deleted, kBlobs);
+    EXPECT_EQ(progress.bodies_deleted, kBlobs);
 }

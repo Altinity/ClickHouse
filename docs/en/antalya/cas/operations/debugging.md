@@ -594,12 +594,12 @@ One row per disk. There is no offline tool for it. A failed round raises its exc
 | `disk_name` | `String` | Disk the round ran on. |
 | `gc_round_attempt_id` | `String` | Id of the attempt. Joins the row to `gc_round_attempt_id` of the round's rows in `system.cas_gc_log` and `system.cas_log`. |
 | `gc_round_number` | `Nullable(UInt64)` | Round the attempt tried, as in `system.cas_gc_log`; a `TooFewChanges` round does not commit it. `NULL` when `NotLeader`. |
-| `status` | `Enum8` | A `status` value of `system.cas_gc_log`. `Ok`: the round folded. `NotLeader`: another server leads. `TooFewChanges`: the round did not fold. `Failed` and `Cancelled` do not occur: a failed or stopped round raises instead. |
+| `status` | `LowCardinality(String)` | A `status` value of `system.cas_gc_log`. `Ok`: the round folded. `NotLeader`: another server leads. `TooFewChanges`: the round did not fold. `Failed` and `Cancelled` do not occur: a failed or stopped round raises instead. |
 | `duration_microseconds` | `UInt64` | Duration of the round. |
-| `blobs_condemned` | `UInt64` | Blobs condemned by this round. |
+| `blobs_newly_condemned` | `UInt64` | Blobs condemned by this round. |
 | `blobs_scheduled_for_deletion` | `UInt64` | Condemned blobs whose deletion intent this round confirmed. |
-| `blobs_deleted` | `UInt64` | Blob deletes answered as removed. |
-| `blobs_already_absent` | `UInt64` | Blob deletes answered as already gone. |
+| `blobs_deleted` | `UInt64` | Blob deletes answered as removed or already absent. |
+| `blobs_already_absent` | `UInt64` | The part of `blobs_deleted` answered as already absent. |
 | `blobs_replaced` | `UInt64` | Blob deletes refused because the body is newer than the one the row condemned. |
 | `blobs_spared` | `UInt64` | Condemned blobs dropped from the pipeline because a ref names them again. |
 | `blob_delete_failures` | `UInt64` | Failed `HEAD` requests, failed deletes and delete jobs the pool refused. |
@@ -642,7 +642,7 @@ A count is `NULL` where the scan did not run the phase that measures it. A scan 
 | Column | Type | Meaning |
 |---|---|---|
 | `disk_name` | `String` | SQL result only. Disk the scan ran on. |
-| `status` | `Enum8` | `Ok` or `Failed`; `Skipped`, `Conflict` and `Deferred` do not occur. `Ok` when no hard finding is nonzero and the scan is complete, else `Failed`. Stale references are checked only by `cas-fsck --detail`, so `Ok` from `SYSTEM CAS FSCK` says nothing about them: `blobs_with_stale_references` is `NULL` there. `Ok` does not mean the payloads were read. With `--namespace PREFIX`, a prefix that matches no namespace also gives `Ok`: check the prefix against the catalog. `ref_records_walked` does not show coverage. |
+| `status` | `LowCardinality(String)` | `Ok` or `Failed`; `Skipped`, `Conflict` and `Deferred` do not occur. `Ok` when no hard finding is nonzero and the scan is complete, else `Failed`. Stale references are checked only by `cas-fsck --detail`, so `Ok` from `SYSTEM CAS FSCK` says nothing about them: `blobs_with_stale_references` is `NULL` there. `Ok` does not mean the payloads were read. With `--namespace PREFIX`, a prefix that matches no namespace also gives `Ok`: check the prefix against the catalog. `ref_records_walked` does not show coverage. |
 | `first_failure_reason` | `LowCardinality(String)` | Empty on `Ok`. Else the first hard finding in the order of the list above: `BlobMissing`, `ManifestMissingOrMismatched`, `ChainBroken`, `GCRunCorrupted`, `KeyUnparsable`, `IntentMalformed`, `CheckFailed`, `PendingWithoutIntent` or `StaleReferences`. A partial scan with no finding is `ScanPartial`. Several findings can apply at once; the counts show all of them. |
 | `is_partial` | `UInt8` | `1` when the scan did not cover the pool: it hit its deadline under `--partial`, or `namespaces_unchecked` is nonzero. |
 | `blobs_missing` | `Nullable(UInt64)` | Hard finding. Blobs a live ref names that the pool does not hold, after a recheck against the ref's current manifest. If that recheck cannot read the manifest, the blob stays counted and its namespace is also counted in `namespaces_unchecked`. |
@@ -694,7 +694,7 @@ One row, or one line per key. The counts describe the work this run did, whateve
 |---|---|---|
 | `disk_name` | `String` | SQL result only. Disk the command ran on. |
 | `server_root_id` | `String` | Pool member the command decommissioned. |
-| `status` | `Enum8` | `Ok` when the owner carries a verified retirement. `RetirementUnverified` when the run stopped before its verified mark; `warnings` say why. |
+| `status` | `LowCardinality(String)` | `Ok` when the owner carries a verified retirement. `RetirementUnverified` when the run stopped before its verified mark; `warnings` say why. |
 | `warnings` | `Array(String)` | Per-object drain failures and other notes. Offline, one `warnings=` pair per element, and none when empty. |
 | `namespaces_removed` | `UInt64` | Namespaces this run dropped. The catalog row of a `Live` namespace stays `Removing` until GC deletes it; see `namespaces_pending_gc`. |
 | `namespaces_already_removed` | `UInt64` | Catalog rows that were already `Removing` when this run reached them. The run completes their removal if it was unfinished; their refs and precommits are not in `refs_removed` or `precommits_removed`. |

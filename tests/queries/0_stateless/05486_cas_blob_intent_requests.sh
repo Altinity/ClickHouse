@@ -46,13 +46,13 @@ Q_DUPLICATE="${CLICKHOUSE_DATABASE}_05486_duplicate"
 Q_CONDEMNED="${CLICKHOUSE_DATABASE}_05486_condemned"
 Q_DELETED="${CLICKHOUSE_DATABASE}_05486_deleted"
 
-# One round of `SYSTEM CAS GC RUN`: prints "<status> <blobs_condemned> <blobs_scheduled_for_deletion> <blob_deletes_answered>
+# One round of `SYSTEM CAS GC RUN`: prints "<status> <blobs_newly_condemned> <blobs_scheduled_for_deletion> <blob_deletes_answered>
 # <blob_delete_failures>".
 gc_round()
 {
     ${CLIENT} -q "SYSTEM CAS GC RUN '${DISK_NAME}'" --format TSVWithNames \
         | awk -F'\t' 'NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
-                      { print $col["status"], $col["blobs_condemned"], $col["blobs_scheduled_for_deletion"], $col["blob_deletes_answered"],
+                      { print $col["status"], $col["blobs_newly_condemned"], $col["blobs_scheduled_for_deletion"], $col["blob_deletes_answered"],
                                     $col["blob_delete_failures"] }'
 }
 
@@ -83,7 +83,7 @@ do
         break
     fi
 done
-echo "condemning round: status blobs_condemned blobs_scheduled_for_deletion blob_deletes_answered = $([ "${CONDEMN_ROUND}" = "Ok ${N} ${N} 0" ] && echo ok || echo "${CONDEMN_ROUND:-none}")"
+echo "condemning round: status blobs_newly_condemned blobs_scheduled_for_deletion blob_deletes_answered = $([ "${CONDEMN_ROUND}" = "Ok ${N} ${N} 0" ] && echo ok || echo "${CONDEMN_ROUND:-none}")"
 ${CLIENT} --query_id "${Q_CONDEMNED}" -q "INSERT INTO t2 ${INSERT_SELECT}"
 
 # 4. Drop again and run rounds until the bodies are deleted: the round that moves the intents to the new bodies,

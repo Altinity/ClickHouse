@@ -1430,7 +1430,7 @@ TEST(CASGCReadAhead, ReduceKeysAreTheKeptSet)
     const std::set<String> kept{
         "candidate_head_takes",
         "pending_head_reads_issued", "pending_head_takes", "pending_head_hinted_at_settle",
-        "reduce_wait_us", "read_ahead_blobs"};
+        "reduce_wait_microseconds", "read_ahead_blobs"};
     /// Every key of the hint and wait families must be one of `kept`, so a new or renamed key fails here.
     const auto inHintOrWaitFamily = [](const String & key)
     {
@@ -3410,7 +3410,7 @@ TEST(CASGCReadAhead, ReduceWaitCountsEveryJobTake)
         EXPECT_GT(out.spare_heads, 0u) << "positive control: no spare HEAD was sent";
         for (size_t i = 0; i < requests_ns.size(); ++i)
         {
-            const UInt64 wait_ns = out.reduce[i].at("reduce_wait_us") * 1000;
+            const UInt64 wait_ns = out.reduce[i].at("reduce_wait_microseconds") * 1000;
             if (width == 1)
                 EXPECT_EQ(wait_ns, requests_ns[i]) << "round " << i;
             else
@@ -3526,7 +3526,7 @@ TEST(CASGCReadAhead, ReduceWaitAtWidthEightIncludesTheTimeOfAnUnansweredJob)
     ASSERT_TRUE(backend->entryWasPublished()) << "the round never read the clock at its job wait";
     EXPECT_EQ(job_wait_entry.entryThread(), getThreadId()) << "the first clock read was not the round thread's";
     ASSERT_EQ(out.condemned, shape.tail);
-    EXPECT_GE(out.reduce.at("reduce_wait_us") * 1000, cost_ns);
+    EXPECT_GE(out.reduce.at("reduce_wait_microseconds") * 1000, cost_ns);
 }
 
 namespace

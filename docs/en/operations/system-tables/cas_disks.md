@@ -34,7 +34,7 @@ Zero counts and false flags are valid measured values. NULL means no value is av
 - `is_read_only` ([UInt8](/sql-reference/data-types/int-uint)) — `1` if the disk was opened without a writable incarnation (the `readonly` setting of the disk). Such a disk can be `Live` and still refuse writes.
 - `writer_epoch` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Writer epoch of this server's writable incarnation. `NULL` on a read-only disk and when no pool is mounted.
 - `write_admission_remaining_milliseconds` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — How long this server still admits writes without a committed lease renewal. It counts down to the point where the lease has too little time left for one write and the safety margin, and reads `0` from then on. `NULL` on a read-only disk, when no pool is mounted, and in the terminal states `IdentityLost`, `PoolReplaced` and `PoolForgotten`.
-- `lease_renewal_state` ([Enum8](/sql-reference/data-types/enum)) — State of the mount lease renewal driver. See [Lease renewal states](#renewal-states).
+- `lease_renewal_state` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — State of the mount lease renewal driver. See [Lease renewal states](#renewal-states).
 - `is_lease_renewal_in_progress` ([UInt8](/sql-reference/data-types/int-uint)) — `1` while a lease renewal runs.
 - `lease_renewal_attempts` ([UInt64](/sql-reference/data-types/int-uint)) — Conditional writes sent by the current renewal, or by the last one once it ended. `0` before the first renewal.
 - `last_lease_renewal_error` ([String](/sql-reference/data-types/string)) — The last failed request of that renewal: `<VERB> <key>: <refused|transport> <code> <message>`. Empty when none failed. The next renewal starts with it empty. The address of the failing request is in the message. The endpoint itself is the `<endpoint>` key of the disk in the `storage_configuration` the server loaded.
@@ -68,8 +68,8 @@ Zero counts and false flags are valid measured values. NULL means no value is av
 
 ## Compatibility {#compatibility}
 
-`lease_renewal_state` values keep their numbers and only grow. A monitor must accept a `state` or
-`lease_renewal_state` value it does not know: during an upgrade, servers of two versions answer.
+A monitor must accept a `state` or `lease_renewal_state` value it does not know: during an upgrade,
+servers of two versions answer.
 
 ## Examples {#examples}
 

@@ -127,7 +127,7 @@ TEST(CASDiskMetrics, FieldsThatWereNotMeasuredHaveNoMetric)
     EXPECT_TRUE(names.contains("CASFsckBlobsMissing"));
 }
 
-/// `status` is its `Enum8` number, and the description lists every number with its name.
+/// `status` is a number, and the description lists every number with its name.
 TEST(CASDiskMetrics, FsckStatusIsItsNumber)
 {
     FsckReport clean;

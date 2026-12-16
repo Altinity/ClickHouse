@@ -50,13 +50,13 @@ Zero counts and false flags are valid measured values. NULL means no value is av
 - `phase_work_total` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Units of work the phase has. `NULL` when the phase does not know it in advance; `0` when it has nothing to do.
 - `phase_metrics` ([Map(LowCardinality(String), UInt64)](/sql-reference/data-types/map)) — Counts of the phase that move while it runs. Each is a key of the phase's row in `system.cas_gc_log`.
 - `ProfileEvents` ([Map(LowCardinality(String), UInt64)](/sql-reference/data-types/map)) — Counters of the attempt in flight so far, including its I/O workers. For a manual round, without what its query counted before the round. Empty unless `state` is `Running`.
-- `last_round_status` ([Nullable(Enum8)](/sql-reference/data-types/nullable)) — `status` of the `RoundFinish` row of the last finished attempt on this server: `Ok`, `NotLeader`, `TooFewChanges`, `Failed` or `Cancelled`, as described in [statuses](/operations/system-tables/cas_gc_log#statuses). `NULL` before one.
+- `last_round_status` ([LowCardinality(Nullable(String))](/sql-reference/data-types/lowcardinality)) — `status` of the `RoundFinish` row of the last finished attempt on this server: `Ok`, `NotLeader`, `TooFewChanges`, `Failed` or `Cancelled`, as described in [statuses](/operations/system-tables/cas_gc_log#statuses). `NULL` before one.
 - `last_round_end_time` ([Nullable(DateTime)](/sql-reference/data-types/nullable)) — End of the last finished attempt.
 - `last_round_duration_microseconds` ([Nullable(UInt64)](/sql-reference/data-types/nullable)) — Duration of the last finished attempt.
 - `last_error_code` ([Int32](/sql-reference/data-types/int-uint)) — Exception code of the last finished attempt when it was `Failed` or `Cancelled`. `0` otherwise.
 - `last_error` ([String](/sql-reference/data-types/string)) — `error` of the last finished attempt, as in `system.cas_gc_log`: the exception message.
 - `last_success_time` ([Nullable(DateTime)](/sql-reference/data-types/nullable)) — End of the last attempt that led a round: `Ok` or `TooFewChanges`.
-- `deferred_rounds` ([UInt64](/sql-reference/data-types/int-uint)) — Consecutive finished attempts that deferred the fold.
+- `too_few_changes_rounds` ([UInt64](/sql-reference/data-types/int-uint)) — Consecutive finished attempts that ended `TooFewChanges`.
 
 ## Live values {#live-values}
 

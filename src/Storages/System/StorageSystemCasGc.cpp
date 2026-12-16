@@ -45,6 +45,8 @@ ColumnsDescription StorageSystemCasGc::getColumnsDescription()
     auto counters_map = std::make_shared<DataTypeMap>(lc_string, std::make_shared<DataTypeUInt64>());
     auto nullable_date_time = std::make_shared<DataTypeNullable>(std::make_shared<DataTypeDateTime>());
     auto nullable_uint64 = std::make_shared<DataTypeNullable>(std::make_shared<DataTypeUInt64>());
+    /// `Nullable` cannot wrap `LowCardinality`, so the nullability goes inside.
+    auto lc_nullable_string = std::make_shared<DataTypeLowCardinality>(std::make_shared<DataTypeNullable>(std::make_shared<DataTypeString>()));
     auto state_enum = enumDataType<LiveState::State>();
 
     return ColumnsDescription
@@ -66,8 +68,7 @@ ColumnsDescription StorageSystemCasGc::getColumnsDescription()
             "NULL until it read the same owner twice, and after the owner changed."},
         {"gc_round_attempt_id", std::make_shared<DataTypeString>(), "Id of the round attempt in flight, as in `system.cas_gc_log`. Empty unless `Running`."},
         {"gc_round_number", nullable_uint64, "The round number the attempt works toward. NULL until it holds the GC lease, and unless `Running`."},
-        /// `Nullable` cannot wrap `LowCardinality`, so the nullability goes inside.
-        {"trigger", std::make_shared<DataTypeLowCardinality>(std::make_shared<DataTypeNullable>(std::make_shared<DataTypeString>())),
+        {"trigger", lc_nullable_string,
             "`Scheduled` or `Manual` for the attempt in flight. NULL unless `Running`."},
         {"query_id", std::make_shared<DataTypeString>(), "Query that runs a manual round."},
         {"round_start_time", std::make_shared<DataTypeNullable>(std::make_shared<DataTypeDateTime64>(6)), "Start of the attempt in flight."},
@@ -82,7 +83,7 @@ ColumnsDescription StorageSystemCasGc::getColumnsDescription()
         {"phase_work_total", nullable_uint64, "Units of work the phase has. NULL when not known in advance; 0 when the phase has nothing to do."},
         {"phase_metrics", counters_map, "Counts of the phase that move while it runs."},
         {"ProfileEvents", counters_map, "Counters of the attempt in flight so far; for a manual round, without what its query counted before. Empty unless `Running`."},
-        {"last_round_status", std::make_shared<DataTypeNullable>(ContentAddressedGarbageCollectionLogElement::statusDataType()),
+        {"last_round_status", lc_nullable_string,
             "How the last finished attempt here ended, as `status` in `system.cas_gc_log`. `Ok`: it folded and committed. "
             "`NotLeader`: another server holds the GC lease. `TooFewChanges`: it led but did not fold. `Failed`: an exception "
             "ended it. `Cancelled`: a stop ended it. "
@@ -92,7 +93,7 @@ ColumnsDescription StorageSystemCasGc::getColumnsDescription()
         {"last_error_code", std::make_shared<DataTypeInt32>(), "Exception code of the last finished attempt when it was `Failed` or `Cancelled`; 0 otherwise."},
         {"last_error", std::make_shared<DataTypeString>(), "`error` of the last finished attempt, as in `system.cas_gc_log`: the exception message."},
         {"last_success_time", nullable_date_time, "End of the last attempt that led a round: `Ok` or `TooFewChanges`."},
-        {"deferred_rounds", std::make_shared<DataTypeUInt64>(), "Consecutive finished attempts that deferred the fold."},
+        {"too_few_changes_rounds", std::make_shared<DataTypeUInt64>(), "Consecutive finished attempts that ended `TooFewChanges`."},
     };
 }
 
@@ -143,13 +144,14 @@ void StorageSystemCasGc::appendRow(MutableColumns & res_columns, const String & 
     res_columns[i++]->insert(in_phase ? optional_uint64(s.phase.work_total) : Field());
     res_columns[i++]->insert(in_phase ? map_of(s.phase.keys) : Map());
     res_columns[i++]->insert(running ? map_of(s.roundProfileEvents()) : Map());
-    res_columns[i++]->insert(s.last_round_status ? Field(static_cast<Int8>(*s.last_round_status)) : Field());
+    res_columns[i++]->insert(
+        s.last_round_status ? Field(ContentAddressedGarbageCollectionLogElement::statusName(*s.last_round_status)) : Field());
     res_columns[i++]->insert(nullableDateTime(s.last_round_end_time));
     res_columns[i++]->insert(optional_uint64(s.last_round_duration_microseconds));
     res_columns[i++]->insert(s.last_error_code);
     res_columns[i++]->insert(s.last_error);
     res_columns[i++]->insert(nullableDateTime(s.last_success_time));
-    res_columns[i++]->insert(s.deferred_rounds);
+    res_columns[i++]->insert(s.too_few_changes_rounds);
 }
 
 void StorageSystemCasGc::fillData(MutableColumns & res_columns, ContextPtr context, const ActionsDAG::Node *, std::vector<UInt8>) const
