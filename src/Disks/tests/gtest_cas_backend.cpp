@@ -1282,7 +1282,7 @@ private:
     void finalizeImpl() override
     {
         next();
-        seen.push_back(DB::Expect404ResponseScope::is404Expected() && DB::Expect404ResponseScope::is404SkippedInErrorCounters());
+        seen.push_back(DB::Expect404ResponseScope::is404Expected());
     }
 
     std::vector<bool> & seen;
@@ -1294,45 +1294,16 @@ public:
     using DB::LocalObjectStorage::LocalObjectStorage;
 
     std::unique_ptr<DB::WriteBufferFromFileBase> writeObject(
-        const DB::StoredObject &, DB::WriteMode, std::optional<DB::ObjectAttributes>, size_t, const DB::WriteSettings &) override
+        const DB::StoredObject &, DB::WriteMode, std::optional<DB::ObjectAttributes>, size_t, const DB::WriteSettings & settings) override
     {
+        /// What `WriteBufferFromS3` declares on the conditional request: a missing key to an `If-Match` write.
+        missing_key_declared.push_back(
+            settings.object_storage_write_condition_failure_is_expected && !settings.object_storage_write_if_match.empty());
         return std::make_unique<Expect404RecordingWriteBuffer>(expected_404_at_finalize);
     }
 
     std::vector<bool> expected_404_at_finalize;
-};
-
-/// Answers every conditional removal with `NotFound` and records whether the request was sent under a
-/// 404-skipping scope.
-class Skip404RecordingRemoveStorage final : public DB::LocalObjectStorage
-{
-public:
-    using DB::LocalObjectStorage::LocalObjectStorage;
-    using DB::LocalObjectStorage::removeObjectIfTokenMatches;
-
-    DB::ConditionalRemoveResult removeObjectIfTokenMatches(
-        const DB::StoredObject &, const std::string &, const DB::ObjectStorageControlRequest &) override
-    {
-        single_removals_skip_404.push_back(skipsAbsentKeyAnswer());
-        return DB::ConditionalRemoveResult{.outcome = DB::ConditionalRemoveOutcome::NotFound};
-    }
-
-    std::vector<DB::ConditionalBatchRemoveResult> removeObjectsIfTokensMatch(
-        std::vector<DB::ConditionalRemoveObject> && objects, const DB::ObjectStorageControlRequest &) override
-    {
-        batch_removals_skip_404.push_back(skipsAbsentKeyAnswer());
-        return std::vector<DB::ConditionalBatchRemoveResult>(
-            objects.size(), DB::ConditionalRemoveResult{.outcome = DB::ConditionalRemoveOutcome::NotFound});
-    }
-
-    std::vector<bool> single_removals_skip_404;
-    std::vector<bool> batch_removals_skip_404;
-
-private:
-    static bool skipsAbsentKeyAnswer()
-    {
-        return DB::Expect404ResponseScope::is404Expected() && DB::Expect404ResponseScope::is404SkippedInErrorCounters();
-    }
+    std::vector<bool> missing_key_declared;
 };
 
 }
@@ -1341,8 +1312,8 @@ private:
 /// `finalizeConditionalWrite` maps that to a lost precondition. The HTTP client logs an undeclared 404
 /// at Error; a stateless test whose stderr is checked then fails on the log line alone (seen when GC
 /// deleted a blob's `.meta` marker between a writer's read and its `If-Match` write). So the request is
-/// sent under an `Expect404ResponseScope` that skips the error counters. An `If-None-Match` write names no existing object: a 404 there
-/// is not an ordinary answer and stays loud.
+/// sent under an `Expect404ResponseScope` and declares the missing key. An `If-None-Match` write names no existing
+/// object: a 404 there is not an ordinary answer and stays loud.
 TEST(CASObjectStorageBackend, IfMatchWriteDeclaresAnAbsentKeyExpected)
 {
     const auto root_owner = tests::makeLocalObjectStorageForTest();
@@ -1361,43 +1332,67 @@ TEST(CASObjectStorageBackend, IfMatchWriteDeclaresAnAbsentKeyExpected)
     ASSERT_EQ(storage->expected_404_at_finalize.size(), 2u);
     EXPECT_TRUE(storage->expected_404_at_finalize[0]);
     EXPECT_FALSE(storage->expected_404_at_finalize[1]);
+    EXPECT_EQ(storage->missing_key_declared, (std::vector<bool>{true, false}));
     EXPECT_FALSE(DB::Expect404ResponseScope::is404Expected());
 }
 
-/// A conditional delete of a key that is already gone answers 404, which the backend maps to `Gone`. The
-/// request is sent under a scope that skips the error counters, so the answer is not counted as a request error.
-TEST(CASObjectStorageBackend, ConditionalRemoveDeclaresAnAbsentKeyExpected)
+namespace
 {
-    const auto root_owner = tests::makeLocalObjectStorageForTest();
-    DB::LocalObjectStorageSettings settings("test", root_owner->getCommonKeyPrefix(), /*read_only_=*/false);
-    auto storage = std::make_shared<Skip404RecordingRemoveStorage>(std::move(settings));
-    auto backend = std::make_shared<ObjectStorageBackend>(storage, ObjectStorageBackend::Mode::Native);
 
-    EXPECT_EQ(backend->removeForTest("k/marker", "\"etag\""), Backend::RawRemoval::Gone);
-
-    ASSERT_EQ(storage->single_removals_skip_404.size(), 1u);
-    EXPECT_TRUE(storage->single_removals_skip_404[0]);
-    EXPECT_FALSE(DB::Expect404ResponseScope::is404Expected());
-}
-
-TEST(CASObjectStorageBackend, ConditionalBatchRemoveDeclaresAnAbsentKeyExpected)
+/// Answers every read with `NoSuchKey` and keeps the missing-object declaration each read carried.
+class MissingObjectDeclarationRecordingStorage final : public DB::LocalObjectStorage
 {
-    const auto root_owner = tests::makeLocalObjectStorageForTest();
-    DB::LocalObjectStorageSettings settings("test", root_owner->getCommonKeyPrefix(), /*read_only_=*/false);
-    auto storage = std::make_shared<Skip404RecordingRemoveStorage>(std::move(settings));
-    auto backend = std::make_shared<ObjectStorageBackend>(storage, ObjectStorageBackend::Mode::Native);
+public:
+    using DB::LocalObjectStorage::LocalObjectStorage;
 
-    const auto results = backend->removeManyIfTokensMatchForTest({{"k/first", "\"etag-1\""}, {"k/second", "\"etag-2\""}});
-
-    ASSERT_EQ(results.size(), 2u);
-    for (const auto & result : results)
+    std::unique_ptr<DB::ReadBufferFromFileBase> readObject(
+        const DB::StoredObject &, const DB::ReadSettings & read_settings, std::optional<size_t>, bool, bool) const override
     {
-        ASSERT_TRUE(result.has_value());
-        EXPECT_EQ(*result, Backend::RawRemoval::Gone);
+        answerAbsent(read_settings);
     }
-    ASSERT_EQ(storage->batch_removals_skip_404.size(), 1u);
-    EXPECT_TRUE(storage->batch_removals_skip_404[0]);
-    EXPECT_FALSE(DB::Expect404ResponseScope::is404Expected());
+
+    DB::SmallObjectDataWithMetadata readSmallObjectAndGetObjectMetadata( /// NOLINT
+        const DB::StoredObject &, const DB::ReadSettings & read_settings, size_t, std::optional<size_t>) const override
+    {
+        answerAbsent(read_settings);
+    }
+
+    mutable std::vector<bool> reads_declared;
+
+private:
+    [[noreturn]] void answerAbsent(const DB::ReadSettings & read_settings) const
+    {
+        reads_declared.push_back(read_settings.object_storage_missing_object_is_expected);
+        throw DB::S3Exception("NoSuchKey: The specified key does not exist.", Aws::S3::S3Errors::NO_SUCH_KEY);
+    }
+};
+
+}
+
+/// `readUnder` and `stream` handle an absent key as an answer, so their GET declares it.
+TEST(CASObjectStorageBackend, OptionalReadsDeclareAnAbsentKey)
+{
+    const auto root_owner = tests::makeLocalObjectStorageForTest();
+    for (const auto mode : {ObjectStorageBackend::Mode::Native, ObjectStorageBackend::Mode::EmulatedSingleProcess})
+    {
+        SCOPED_TRACE(mode == ObjectStorageBackend::Mode::Native ? "native" : "emulated");
+        DB::LocalObjectStorageSettings settings("test", root_owner->getCommonKeyPrefix(), /*read_only_=*/false);
+        auto storage = std::make_shared<MissingObjectDeclarationRecordingStorage>(std::move(settings));
+        auto backend = std::make_shared<ObjectStorageBackend>(storage, mode);
+        CasRequests requests = openRequestsForTest(backend);
+        CasOperation op = requests.admit();
+
+        std::vector<bool> expected_reads_declared{true};
+        EXPECT_EQ(op.stream("k/blob", Retry::once()), nullptr);
+        if (mode == ObjectStorageBackend::Mode::Native)
+        {
+            /// The emulated `readUnder` checks that the file exists first and reads nothing here.
+            EXPECT_FALSE(op.read("k/marker", Retry::once()).has_value());
+            expected_reads_declared.push_back(true);
+        }
+
+        EXPECT_EQ(storage->reads_declared, expected_reads_declared);
+    }
 }
 
 /// The Native conditional-PUT path discriminates a lost precondition by the canonical S3 error code
@@ -1481,13 +1476,6 @@ TEST(CASS3Signal, FinalizeClassifierCountsAnUnmappedUncountedAnswer)
         DB::S3::constructNotCounted([] { return DB::S3Exception("412", Aws::S3::S3Errors::UNKNOWN, "PreconditionFailed"); }));
     EXPECT_EQ(finalizeConditionalWrite(mapped), DB::Cas::detail::ConditionalWriteOutcome::PreconditionLost);
     EXPECT_EQ(s3_errors() - before_mapped, 0u);
-}
-
-TEST(CASObjectStorageBackend, ConditionalWriteSettingsDeclareConditionFailures)
-{
-    auto backend = std::make_shared<ObjectStorageBackend>(
-        tests::makeLocalObjectStorageForTest(), ObjectStorageBackend::Mode::Native);
-    EXPECT_TRUE(backend->conditionalWriteSettingsForTest().object_storage_write_condition_failure_is_expected);
 }
 
 namespace
