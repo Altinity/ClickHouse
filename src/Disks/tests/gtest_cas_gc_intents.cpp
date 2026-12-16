@@ -2769,7 +2769,7 @@ TEST(CASGCRebuild, RebuildSendsNoCandidateHeadAndNoIntentWrite)
     pool.drop("tbl");
     pool.backend->clearJournal();
 
-    const RebuildReport rebuilt = pool.gc->rebuildBaseline(/*force*/ true);
+    const RebuildReport rebuilt = pool.gc->runRebuildRound(/*force*/ true, {}, nullptr, {});
 
     ASSERT_TRUE(rebuilt.refusal.empty()) << rebuilt.refusal;
     const auto journal = pool.backend->journal();
@@ -2863,7 +2863,7 @@ TEST(CASGcIntents, RebuildResetsTheIntentCursor)
     pool.round();
     ASSERT_FALSE(intentSweepCursor(pool).empty()) << "positive control: the cursor moved";
 
-    const RebuildReport rebuilt = pool.gc->rebuildBaseline(/*force*/ true);
+    const RebuildReport rebuilt = pool.gc->runRebuildRound(/*force*/ true, {}, nullptr, {});
     ASSERT_TRUE(rebuilt.refusal.empty()) << rebuilt.refusal;
     EXPECT_EQ(intentSweepCursor(pool), "");
     OperationForTest op(*pool.backend);
@@ -2886,7 +2886,7 @@ TEST(CASGcIntents, RebuildOnAPoolWithIntentsReadoptsEveryIntent)
     ASSERT_TRUE(isPending(pool.row(2)));
     const std::set<String> intents{pool.intentKey(1, pool.row(1)->token), pool.intentKey(2, pool.row(2)->token)};
 
-    ASSERT_TRUE(pool.gc->rebuildBaseline(/*force*/ true).refusal.empty());
+    ASSERT_TRUE(pool.gc->runRebuildRound(/*force*/ true, {}, nullptr, {}).refusal.empty());
     ASSERT_FALSE(pool.row(1).has_value());
     ASSERT_FALSE(pool.row(2).has_value());
     const AdoptionCount adopted(*pool.gc);
@@ -3048,7 +3048,7 @@ TEST(CASGcIntents, LeaderDiesAfterTheCreateThenAdoptionConfirms)
         pool.commitThenDrop({1});
         pool.round();
         ASSERT_TRUE(isPending(pool.row(1)));
-        ASSERT_TRUE(pool.gc->rebuildBaseline(/*force*/ true).refusal.empty());
+        ASSERT_TRUE(pool.gc->runRebuildRound(/*force*/ true, {}, nullptr, {}).refusal.empty());
         ASSERT_FALSE(pool.row(1).has_value());
         const AdoptionCount adopted(*pool.gc);
 
@@ -3167,7 +3167,7 @@ TEST_P(CASGcIntentsSharded, RebuildThenSweepNeverAdoptsAReferencedBody)
     const String held = plantCurrentIntent(pool, referenced);
     const String orphan_intent = plantCurrentIntent(pool, orphan);
 
-    ASSERT_TRUE(pool.gc->rebuildBaseline(/*force*/ true).refusal.empty());
+    ASSERT_TRUE(pool.gc->runRebuildRound(/*force*/ true, {}, nullptr, {}).refusal.empty());
     ASSERT_EQ(intentSweepCursor(pool), "");
     pool.backend->clearJournal();
 
@@ -8658,7 +8658,7 @@ TEST(CASGcRoundPoint, RebuildBetweenTheTwoRoundsOfARelayKeepsTheBody)
     ASSERT_NO_FATAL_FAILURE(pool.commitPendingUnderAMissedWriter());
     pool.relayRound("test/b_middle", "test/c_source", "copy", "test/c_source", "w");
 
-    const RebuildReport rebuilt = pool.gc->rebuildBaseline(/*force*/ true);
+    const RebuildReport rebuilt = pool.gc->runRebuildRound(/*force*/ true, {}, nullptr, {});
     ASSERT_TRUE(rebuilt.refusal.empty()) << rebuilt.refusal;
     pool.store->renewWatermarkOnce();
 

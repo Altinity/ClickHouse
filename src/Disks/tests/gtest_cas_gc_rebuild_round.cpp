@@ -25,7 +25,7 @@ extern const int MEMORY_LIMIT_EXCEEDED;
 extern const int NETWORK_ERROR;
 }
 
-/// Pins of the CAS GC baseline rebuild (`Gc::rebuildBaseline`) against writers that run while it does. Every
+/// Pins of the CAS GC baseline rebuild (`Gc::runRebuildRound`) against writers that run while it does. Every
 /// namespace lives under the pool's own mounted server root `test`, so the build-watermark floor and the
 /// orphan-manifest sweep judge it as they judge a real table.
 
@@ -152,7 +152,7 @@ TEST(CASGCRebuildRound, RecordAppendedAfterItsLifeWasReplayedFoldsNextRound)
     reclaimingRounds(store, gc, 2);
 
     armWriterAfterReplay(backend, store, lifeOf(*backend, layout, ns), [&] { publishPart(store, ns, "b", {shared, only_b}); });
-    const RebuildReport rep = gc.rebuildBaseline(/*force*/ true);
+    const RebuildReport rep = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
     ASSERT_TRUE(backend->didFire());
     ASSERT_TRUE(rep.performed) << rep.refusal;
     ASSERT_EQ(rep.committed_refs, 1u) << "the appended part must land after the replay of its life";
@@ -203,7 +203,7 @@ TEST(CASGCRebuildRound, PromoteAfterTheEndOfTheReplayIsFoldedOnceNextRound)
     /// The replay reads the second record itself; planning reads the first record, the listed tail and the key after it.
     const NamespaceLifeId life = lifeOf(*backend, layout, ns);
     backend->arm(layout.refLogKey(life, RefTxnId{1, 2}), 1, [&] { build->promote(ns, "b", build->buildId(), manifest); });
-    const RebuildReport rep = gc.rebuildBaseline(/*force*/ true);
+    const RebuildReport rep = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
     ASSERT_TRUE(backend->didFire());
     ASSERT_TRUE(rep.performed) << rep.refusal;
     EXPECT_EQ(rep.committed_refs, 1u);
@@ -238,7 +238,7 @@ TEST(CASGCRebuildRound, LifeBornAfterTheCatalogCutFoldsFromItsFirstRecord)
         publishPart(store, born, "n1", {shared});
         publishPart(store, born, "n2", {shared});
     });
-    const RebuildReport rep = gc.rebuildBaseline(/*force*/ true);
+    const RebuildReport rep = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
     ASSERT_TRUE(backend->didFire());
     ASSERT_TRUE(rep.performed) << rep.refusal;
     ASSERT_EQ(rep.namespaces, 1u) << "the new table must be born after the catalog cut";
@@ -279,7 +279,7 @@ TEST(CASGCRebuildRound, CreatingLifeAtTheCutFoldsFromItsFirstRecord)
         publishPart(store, creating, "c1", {shared});
         publishPart(store, creating, "c2", {shared});
     });
-    const RebuildReport rep = gc.rebuildBaseline(/*force*/ true);
+    const RebuildReport rep = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
     ASSERT_TRUE(backend->didFire());
     ASSERT_TRUE(rep.performed) << rep.refusal;
     ASSERT_EQ(rep.namespaces, 1u) << "a Creating life is not in the rebuild's universe";
@@ -328,7 +328,7 @@ TEST(CASGCRebuildRound, PartRemovedAndItsManifestDeletedBeforeTheRebuild)
         else
             reclaimingRounds(store, gc, 1);
 
-        const RebuildReport rep = gc.rebuildBaseline(/*force*/ true);
+        const RebuildReport rep = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
         EXPECT_TRUE(rep.performed) << rep.refusal;
         EXPECT_EQ(rep.committed_refs, 1u);
         return adoptedEdges(*backend, layout);
@@ -376,7 +376,7 @@ TEST(CASGCRebuildRound, SameGcFoldsAfterItsOwnRebuild)
         EXPECT_EQ(rebuilder.refFoldMemoSizeForTest(), same_gc ? 1u : 0u);
         const NamespaceLifeId life = lifeOf(*backend, layout, ns);
         armWriterAfterReplay(backend, store, life, [&] { publishPart(store, ns, "third", {third}); });
-        const RebuildReport rep = rebuilder.rebuildBaseline(/*force*/ true);
+        const RebuildReport rep = rebuilder.runRebuildRound(/*force*/ true, {}, nullptr, {});
         EXPECT_TRUE(backend->didFire());
         EXPECT_TRUE(rep.performed) << rep.refusal;
         EXPECT_EQ(rep.committed_refs, 2u);
@@ -453,7 +453,7 @@ TEST(CASGCRebuildRound, PendingRowWithIntentIsReclaimed)
     Gc gc(store, kGc);
     seedCondemnedBlob(backend, store, gc, ns, condemned);
 
-    const RebuildReport rep = gc.rebuildBaseline(/*force*/ true);
+    const RebuildReport rep = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
     ASSERT_TRUE(rep.performed) << rep.refusal;
     ASSERT_FALSE(hasCondemnedRowFor(*backend, layout, condemned)) << "a rebuilt baseline carries no condemned row";
 
@@ -476,7 +476,7 @@ TEST(CASGCRebuildRound, ReferencedAgainIsNotDeleted)
     const auto condemned_intent = intentKeyOfCurrentBody(*backend, layout, idOf(condemned));
 
     armWriterAfterReplay(backend, store, lifeOf(*backend, layout, ns), [&] { publishPart(store, ns, "again", {condemned}); });
-    const RebuildReport rep = gc.rebuildBaseline(/*force*/ true);
+    const RebuildReport rep = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
     ASSERT_TRUE(backend->didFire());
     ASSERT_TRUE(rep.performed) << rep.refusal;
     ASSERT_NE(intentKeyOfCurrentBody(*backend, layout, idOf(condemned)), condemned_intent)
@@ -523,7 +523,7 @@ TEST(CASGCRebuildRound, UnfinishedPartAliveAcrossASnapshotAndRefLogCleanupIsCoun
             << "GC must have cleaned the ref log " << sequence << " below the snapshot";
     ASSERT_TRUE(readObj(*backend, layout.manifestKey(unfinished_manifest)).has_value());
 
-    const RebuildReport rep = gc.rebuildBaseline(/*force*/ true);
+    const RebuildReport rep = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
     ASSERT_TRUE(rep.performed) << rep.refusal;
     EXPECT_EQ(rep.live_precommits, 1u);
     EXPECT_EQ(rep.committed_refs, 1u);
@@ -833,7 +833,7 @@ TEST(CASGCRebuildRound, CommittedPartOfAQuietLifeIsCountedByTheReplay)
     Gc gc(store, kGc);
     reclaimingRounds(store, gc, 2);
 
-    const RebuildReport rep = gc.rebuildBaseline(/*force*/ true);
+    const RebuildReport rep = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
     ASSERT_TRUE(rep.performed) << rep.refusal;
     EXPECT_EQ(rep.committed_refs, 2u);
     EXPECT_EQ(adoptedEdges(*backend, layout), edgesOf(layout, {{shared, 2}, {only_b, 1}}));
@@ -859,7 +859,7 @@ TEST(CASGCRebuildRound, PartCommittedWhileTheRebuildReadsItsLifeIsCountedByTheNe
     reclaimingRounds(store, gc, 2);
 
     backend->arm(layout.manifestKey(a), 1, [&] { publishPart(store, ns, "b", {shared, only_b}); });
-    const RebuildReport rep = gc.rebuildBaseline(/*force*/ true);
+    const RebuildReport rep = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
     ASSERT_TRUE(backend->didFire());
     ASSERT_TRUE(rep.performed) << rep.refusal;
     ASSERT_EQ(rep.committed_refs, 1u) << "part b must land after the replay of its life";
@@ -894,7 +894,7 @@ TEST(CASGCRebuildRound, BuildInProgressAcrossTheRebuildCommitsIntact)
     build->putBlob(idOf(uploaded), BlobSource::fromString(uploaded));
     reclaimingRounds(store, gc, 1);
 
-    const RebuildReport rep = gc.rebuildBaseline(/*force*/ true);
+    const RebuildReport rep = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
     ASSERT_TRUE(rep.performed) << rep.refusal;
     EXPECT_EQ(rep.live_precommits, 1u);
     EXPECT_EQ(rep.committed_refs, 1u);
@@ -932,7 +932,7 @@ TEST(CASGCRebuildRound, ManifestWrittenBeforeTheRebuildIsCountedWhenItsPrecommit
     auto build = beginBuild(store, ns, "staged");
     const ManifestId id = build->stageManifest(blobEntriesOf({shared, own}));
     backend->arm(layout.manifestKey(x), 1, [&] { build->precommitAdd(ns, "staged", id); });
-    const RebuildReport rep = gc.rebuildBaseline(/*force*/ true);
+    const RebuildReport rep = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
     ASSERT_TRUE(backend->didFire());
     ASSERT_TRUE(rep.performed) << rep.refusal;
     ASSERT_EQ(rep.live_precommits, 0u) << "the precommit must land after the replay of its life";
@@ -966,7 +966,7 @@ TEST(CASGCRebuildRound, ManifestWrittenBeforeTheRebuildOverABlobThatLostItsLastP
 
     auto build = beginBuild(store, ns, "staged");
     const ManifestId id = build->stageManifest(blobEntriesOf({shared}));
-    const RebuildReport rep = gc.rebuildBaseline(/*force*/ true);
+    const RebuildReport rep = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
     ASSERT_TRUE(rep.performed) << rep.refusal;
 
     store->dropRef(ns, "x");
@@ -1016,7 +1016,7 @@ TEST(CASGCRebuildRound, PartMovedBetweenTheReplaysOfItsTwoTablesIsCountedByTheNe
         publishPart(store, destination, "p", {moved});
         store->dropRef(source, "p");
     });
-    const RebuildReport rep = gc.rebuildBaseline(/*force*/ true);
+    const RebuildReport rep = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
     ASSERT_TRUE(backend->didFire());
     ASSERT_TRUE(rep.performed) << rep.refusal;
     ASSERT_EQ(rep.committed_refs, 2u) << "the move must fall between the replay of the destination and of the source";
@@ -1069,7 +1069,7 @@ TEST(CASGCRebuildRound, BuildOfAWriterThatLostItsMountIsReclaimedAfterTheRebuild
     Gc gc(store, kGc);
     reclaimingRounds(store, gc, 1);
 
-    const RebuildReport rep = gc.rebuildBaseline(/*force*/ true);
+    const RebuildReport rep = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
     ASSERT_TRUE(rep.performed) << rep.refusal;
     EXPECT_EQ(rep.live_precommits, 1u);
     EXPECT_EQ(adoptedEdges(*backend, layout), edgesOf(layout, {{shared, 2}, {own, 1}}));

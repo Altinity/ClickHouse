@@ -205,7 +205,7 @@ RebuildRun runRebuild(const std::shared_ptr<BackendT> & backend, const PoolPtr &
     run.outcome = outcomeOf([&]
     {
         Gc gc(store, kRebuildGc, [] { return kNowMs; }, [] { return kMonoMs; });
-        return gc.rebuildBaseline(/*force*/ false);
+        return gc.runRebuildRound(/*force*/ false, {}, nullptr, {});
     });
 
     std::set<String> written_keys;
@@ -314,7 +314,7 @@ String rebuildWithFault(uint64_t concurrency, Fault fault, const String & faulty
     const auto rebuild = [&]
     {
         Gc gc(store, kRebuildGc, [] { return kNowMs; }, [] { return kMonoMs; });
-        return gc.rebuildBaseline(/*force*/ false);
+        return gc.runRebuildRound(/*force*/ false, {}, nullptr, {});
     };
     if (fault != Fault::KilledQuery)
         return outcomeOf(rebuild);
@@ -640,7 +640,7 @@ TEST(CASGCRebuildReadAhead, AThrowWaitsForTheReadsSentAhead)
         outcome = outcomeOf([&]
         {
             Gc gc(store, kRebuildGc, [] { return kNowMs; }, [] { return kMonoMs; });
-            return gc.rebuildBaseline(/*force*/ false);
+            return gc.runRebuildRound(/*force*/ false, {}, nullptr, {});
         });
         in_flight_at_return = backend->inFlight();
         returned = true;

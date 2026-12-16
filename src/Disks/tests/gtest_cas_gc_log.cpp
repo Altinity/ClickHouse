@@ -1541,7 +1541,7 @@ TEST(CASGCLog, PhaseRecordsNameTheRoundKindTheyRanIn)
     gc.setPhaseSink([&](const GcPhaseRecord & rec) { kinds.push_back(rec.round_kind); });
     ASSERT_TRUE(gc.runRegularRound().acquired_lease);
     const size_t folding = kinds.size();
-    const RebuildReport rebuilt = gc.rebuildBaseline(/*force*/ true);
+    const RebuildReport rebuilt = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
     ASSERT_TRUE(rebuilt.performed) << rebuilt.refusal;
     const size_t rebuild_end = kinds.size();
     store->renewWatermarkOnce();

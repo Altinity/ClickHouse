@@ -739,8 +739,50 @@ TEST(CASGCRebuildRound, RequestWhoseTickFindsTheStateHealthyFails)
     EXPECT_EQ(fin.status, Rec::Status::Failed);
     /// A refusal throws nothing, so the refusal text is all a reader of the `Failed` row has.
     EXPECT_EQ(fin.error_code, 0);
-    EXPECT_NE(fin.error.find("healthy"), String::npos) << fin.error;
+    EXPECT_NE(fin.error.find("gc/state is readable; FORCE replaces a readable baseline"), String::npos) << fin.error;
     EXPECT_FALSE(fin.gc_generation.has_value());
+}
+
+/// The same request whose tick finds the state readable again, with a run of its seal gone, refuses too: the request
+/// was queued without `FORCE`, and a readable state is replaced only with it.
+TEST(CASGCRebuildRound, RequestWhoseTickFindsAReadableStateWithAMissingRunFails)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
+    const Layout & layout = store->layout();
+    publishPart(store, kNs, "a", "the blob of part a");
+    RowSink sink;
+    CasGcScheduler sched(store, kRequestedRoundsOnly, "test::gc", "ca", sink.logger());
+    std::atomic<bool> repair{false};
+    String readable_bytes;
+    sched.setBeforeTickLockHookForTest([&]
+    {
+        if (repair.exchange(false))
+            overwrite(*backend, layout.gcStateKey(), readable_bytes);
+    });
+    sched.start();
+    requestedRound(sched, sink);
+    const GcState readable = stateOf(*backend, layout);
+    readable_bytes = encodeGcState(readable);
+    const CasFoldSeal seal = decodeFoldSeal(*bytesAt(*backend, layout.foldSealKey(readable.snap_generation, readable.snap_attempt)));
+    ASSERT_FALSE(seal.blob_target_runs.empty());
+    {
+        OperationForTest op(*backend);
+        ASSERT_EQ((*op).removeCurrent(seal.blob_target_runs.front().key, Retry::standard()), Removal::Removed);
+    }
+    overwrite(*backend, layout.gcStateKey(), "not a gc/state");
+
+    repair = true;
+    sched.queueRebuild(/*force*/ false);
+    ASSERT_TRUE(sink.waitForFinishes(1, Rec::Trigger::Rebuild));
+    sched.stop();
+    ASSERT_FALSE(repair.load()) << "the tick did not repair the state";
+    const Rec fin = finishOf(sink.lastAttemptOf(Rec::Trigger::Rebuild));
+    EXPECT_EQ(fin.status, Rec::Status::Failed);
+    EXPECT_EQ(fin.error_code, 0);
+    EXPECT_NE(fin.error.find("gc/state is readable; FORCE replaces a readable baseline"), String::npos) << fin.error;
+    EXPECT_FALSE(fin.gc_generation.has_value());
+    EXPECT_EQ(stateOf(*backend, layout).snap_generation, readable.snap_generation);
 }
 
 /// `SYSTEM CAS GC STOP` with a queued request returns, and the request never runs, also after `START`.

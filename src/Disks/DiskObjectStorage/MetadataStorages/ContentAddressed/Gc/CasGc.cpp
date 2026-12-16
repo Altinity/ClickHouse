@@ -6670,11 +6670,6 @@ RoundInput Gc::listRefPrefix(const GcState & state, const std::optional<Etag> & 
     return RoundInput{std::move(scan), catalog_cut};
 }
 
-RebuildReport Gc::rebuildBaseline(bool force)
-{
-    return rebuildBaselineGuarded(force, nullptr);
-}
-
 RebuildReport Gc::runRebuildRound(bool force, std::function<void()> on_lease_acquired, RoundReport * progress,
                                   const String & round_attempt_id)
 {
@@ -6685,10 +6680,10 @@ RebuildReport Gc::runRebuildRound(bool force, std::function<void()> on_lease_acq
         .round_attempt_id = round_attempt_id};
     *as_round.progress = RoundReport{};
     round_stop_observed = false;
-    return rebuildBaselineGuarded(force, &as_round);
+    return rebuildBaselineGuarded(force, as_round);
 }
 
-RebuildReport Gc::rebuildBaselineGuarded(bool force, const RebuildAsRound * as_round)
+RebuildReport Gc::rebuildBaselineGuarded(bool force, const RebuildAsRound & as_round)
 {
     phase_hooks.round_kind = GcRoundKind::Rebuild;
     std::optional<String> state_decode_error;
@@ -6717,7 +6712,7 @@ RebuildReport Gc::rebuildBaselineGuarded(bool force, const RebuildAsRound * as_r
 }
 
 RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_decode_error,
-                                          const RebuildAsRound * as_round)
+                                          const RebuildAsRound & as_round)
 {
     /// The `gc/state` disaster-recovery command.
     /// DRY: the engine is the round's own bricks — one catalog cut for the universe,
@@ -6765,18 +6760,13 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
     std::optional<OwnerScope> scheduler_owner;
     GcReadAhead reads(op, store->openRequests(), *io_pool, store->poolConfig().gc_io_concurrency);
 
-    /// Read bookkeeping health before the lease (the lease acquire on an absent state CREATES a
-    /// bootstrap body, which must not make scenario (а) look healthy). A generation-0 ref-baseline
-    /// check is deliberately postponed to the sole post-LIST work cut below.
     /// The prior seal, when `gc/state` claims one. It is the ONLY place holds live, so the rebuild
     /// either reads it and carries forward every hold its replay does not pass, or refuses (see the refusal below).
     std::optional<CasFoldSeal> prior_seal;
     /// False when the prior seal is only the newest listed one, which may be an attempt `gc/state` never adopted.
     bool prior_seal_is_adopted = false;
-    bool healthy = false;
     /// `gc/state` decoded before the lease step. Only a lost state numbers the generation above the listed ones.
     bool state_readable = false;
-    bool validate_generation_zero_ref_baseline = false;
     /// No lease exists: `gc/state` does not decode, or is absent on a pool with GC history. The round then writes
     /// `gc/state` only at its commit, conditional on `lost_state_token` (a create when absent), so a stopped round
     /// leaves the lost state in place and every regular round keeps failing on it.
@@ -6819,15 +6809,7 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
         if (decoded)
         {
             const GcState & st = *decoded;
-            healthy = true;
             state_readable = true;
-            if (st.snap_generation == 0)
-            {
-                /// This check needs the rebuild universe. Delay it until after lease acquisition, the
-                /// zero-mutation generation-0 drain, the completed hot LIST and the sole fresh work cut.
-                /// No pre-lease catalog snapshot may become authority for successor construction.
-                validate_generation_zero_ref_baseline = true;
-            }
             if (st.snap_generation > 0)
             {
                 /// THE REFUSAL. The prior seal is where every hold lives, and a rebuild
@@ -6862,9 +6844,6 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
                         "that dropped them would bless a baseline whose frontier is unproven. GC refuses "
                         "to rebuild; this pool must be recreated.",
                         st.snap_generation, st.snap_attempt);
-                for (const RunRef & r : seal->blob_target_runs)
-                    if (!op.head(r.key, Retry::standard()))
-                        healthy = false;
                 prior_seal = std::move(seal);
                 prior_seal_is_adopted = true;
                 rep.adopted_seal_generation = st.snap_generation;
@@ -6932,10 +6911,10 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
         }
     }
     scheduler_owner.reset();
-    if (healthy && !force && !validate_generation_zero_ref_baseline)
+    /// Checked when the round runs, not only when it was queued: the state may have become readable since.
+    if (state_readable && !force)
     {
-        rep.refusal = "gc/state and every referenced artifact are healthy — a rebuild would discard "
-                      "live bookkeeping; re-run with FORCE to rebuild deliberately";
+        rep.refusal = "gc/state is readable; FORCE replaces a readable baseline";
         return rep;
     }
 
@@ -6962,13 +6941,12 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
             return rep;
         }
     }
-    RoundReport one_shot_report;
-    RoundReport & round_report = as_round ? *as_round->progress : one_shot_report;
+    RoundReport & round_report = *as_round.progress;
     const auto lease_acquired = [&]
     {
         round_report.acquired_lease = true;
-        if (as_round && as_round->on_lease_acquired)
-            as_round->on_lease_acquired();
+        if (as_round.on_lease_acquired)
+            as_round.on_lease_acquired();
     };
     if (!without_lease)
         lease_acquired();
@@ -7016,47 +6994,6 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
     const CheckpointWitnesses rebuild_checkpoints
         = readCheckpointWitnesses(reads, {}, rebuild_walk_plan.catalogCut(), throw_unless_may_continue);
     throw_unless_may_continue();
-
-    if (validate_generation_zero_ref_baseline)
-    {
-        /// A generation-0 state is healthy only when no table proves that a now-lost cursor cleaned
-        /// covered logs. The check consumes the same catalog-built universe as reconstruction; it does
-        /// not own an earlier catalog cut or a second admission rule.
-        for (const NamespaceLifeId & life : rebuild_walk_universe)
-        {
-            throw_unless_may_continue();
-            std::vector<String> table_keys;
-            op.forEachListedKey(layout.namespaceStreamPrefix(life),
-                [&](const ListedKey & lk) { table_keys.push_back(lk.key); return true; },
-                Retry::standard(), CasOperation::kCasListPageKeys, {}, throw_unless_may_continue);
-            std::map<NamespaceLifePhysicalId, RefTableListing> grouped;
-            try
-            {
-                grouped = groupRefKeys(layout, table_keys);
-            }
-            catch (const Exception & e)
-            {
-                if (e.code() != ErrorCodes::CORRUPTED_DATA)
-                    throw;
-                healthy = false;
-                break;
-            }
-            const auto grouped_it = grouped.find(life.incarnation);
-            if (grouped_it != grouped.end() && !grouped_it->second.snapshots.empty()
-                && (grouped_it->second.logs.empty()
-                    || grouped_it->second.snapshots.back() < grouped_it->second.logs.front()))
-            {
-                healthy = false;
-                break;
-            }
-        }
-        if (healthy && !force)
-        {
-            rep.refusal = "gc/state and every referenced artifact are healthy — a rebuild would discard "
-                          "live bookkeeping; re-run with FORCE to rebuild deliberately";
-            return rep;
-        }
-    }
 
     /// The listed generations are a floor for the round number.
     uint64_t max_gen = state.snap_generation;
@@ -7343,7 +7280,7 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
             seal.blob_target_runs.push_back(r);
 
     const GcEventRound event_round{
-        .round_attempt_id = as_round ? as_round->round_attempt_id : String(), .round_number = round};
+        .round_attempt_id = as_round.round_attempt_id, .round_number = round};
     FoldStatsHead statistics_head;
     checkMountLeases(op, event_round, round_report, statistics_head, throw_unless_may_continue);
     throw_unless_may_continue();

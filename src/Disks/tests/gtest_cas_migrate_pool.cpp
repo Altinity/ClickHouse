@@ -2977,7 +2977,7 @@ TEST(CASGcIntents, RebuildOnAMigratedPoolKeepsHeader4AndAdoptsEveryIntent)
     Gc gc(server, hexToU128("000000000000000000000000000000c4"));
     /// The rebuild needs the lease; the round that takes it also settles the inherited rows.
     ASSERT_TRUE(roundAfterMigration(server, gc).acquired_lease);
-    const RebuildReport rebuilt = gc.rebuildBaseline(/*force*/ true);
+    const RebuildReport rebuilt = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
     ASSERT_TRUE(rebuilt.refusal.empty()) << rebuilt.refusal;
     ASSERT_EQ(f.gcState()->header_generation, G_BLOB_INTENTS);
     EXPECT_TRUE(f.gcState()->intent_sweep_cursor.empty());

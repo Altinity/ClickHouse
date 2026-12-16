@@ -105,7 +105,7 @@ struct SeededBlob
 /// ref — so the blob reaches a folded in-degree of zero and the ORDINARY pipeline condemns it by
 /// transition-to-zero. The caller then runs the rounds that fold the `+1` and the `-1`.
 ///
-/// These tests used to seed a blob no manifest ever named and lean on `rebuildBaseline`'s LIST/HEAD
+/// These tests used to seed a blob no manifest ever named and lean on the rebuild's LIST/HEAD
 /// sweep, which was the only path that could condemn such a blob. That sweep is GONE (spec §7: a
 /// rebuild condemns nothing — it was the r5-finding-4 data-loss vector), and a blob nothing names is
 /// now retained by design. What these tests actually guard — that a blob is recognized under its OWN
@@ -376,7 +376,7 @@ TEST(CASPluggableHash, Xxh3BlobLandsUnderAlgoSegmentAndIsDiscoveredCleanByFsck)
 /// CAS pluggable-blob-hash Phase 2 Task 5 -- THE CRUX (anti-silent-leak regression gate).
 ///
 /// Two sites classify a blob by parsing its object-key hex into a hash set: `CasGc.cpp`'s condemn
-/// path (the fold's transition-to-zero, and — until spec §7 removed it — `Gc::rebuildBaseline`'s
+/// path (the fold's transition-to-zero, and — until spec §7 removed it — the rebuild's
 /// LIST/HEAD sweep) and `CasFsck.cpp`'s
 /// present-but-unreferenced classification. Both used to route through the bare, fixed-width
 /// `hexToU128` (32-hex-only) inside a `catch(...) continue` / no-catch-at-all — so a 64-hex `sha256`
@@ -622,7 +622,7 @@ TEST(CASPluggableHash, StaleAlgoRegistryRefreshOnMiss)
     /// CORRUPTED_DATA ("manifest entry algo sha256 not admitted"); with it, the miss triggers exactly
     /// one `refreshAdmittedAlgos()` and the fold proceeds.
     Gc gc(store_b, UInt128(1));
-    const RebuildReport rep = gc.rebuildBaseline(/*force*/ true);
+    const RebuildReport rep = gc.runRebuildRound(/*force*/ true, {}, nullptr, {});
     ASSERT_TRUE(rep.performed) << rep.refusal;
     EXPECT_EQ(rep.committed_refs, 1u);
     EXPECT_TRUE(store_b->isAlgoAdmitted(BlobHashAlgo::Sha256)) << "the miss must have unioned B's cache";

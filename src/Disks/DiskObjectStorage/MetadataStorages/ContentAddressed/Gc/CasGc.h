@@ -122,7 +122,7 @@ struct RoundAnomaly
     String reason;
 };
 
-/// Outcome of `Gc::rebuildBaseline` and `Gc::runRebuildRound`: either a live-conservative baseline was published,
+/// Outcome of `Gc::runRebuildRound`: either a live-conservative baseline was published,
 /// with its minted numbering and coverage counters, or the rebuild was refused. Refusal is fail-closed: `refusal`
 /// says why and no partial baseline is committed.
 struct RebuildReport
@@ -874,13 +874,12 @@ public:
     /// it). The {preview} ⊆ {genuinely-unreachable} guarantee holds ONLY at quiescence. No CAS/delete.
     DeletePreview previewDeletes();
 
-    /// Raw baseline rebuild by a caller that owns this instance, without a scheduler. Recomputes
-    /// the in-degree snapshot from raw owner state (committed refs and live precommits at the end of each ref
-    /// chain), mints round/generation above every surviving ack/number,
-    /// publishes EMPTY retired lists, and CASes gc/state. Live-conservative; fail-closed refusals.
-    RebuildReport rebuildBaseline(bool force);
-
-    /// `rebuildBaseline` as a round of the scheduler that holds the GC lease: the lease is this instance's and is
+    /// The baseline rebuild. Recomputes the in-degree snapshot from raw owner state (committed refs and live
+    /// precommits at the end of each ref chain), mints round/generation above every surviving ack/number, publishes
+    /// EMPTY retired lists, and CASes gc/state. Live-conservative; fail-closed refusals. A readable `gc/state` is
+    /// replaced only with `force`.
+    ///
+    /// It runs as a round of the scheduler that holds the GC lease: the lease is this instance's and is
     /// never stolen, and `on_lease_acquired` runs once it is renewed, as in `runRegularRound`. The round shares the
     /// phases of a regular round and the pool statistics object, and sends no delete. A true stop signal ends it with
     /// nothing committed. `progress` receives the lease verdict, the mounts fenced and, once committed, the round.
@@ -1059,7 +1058,7 @@ private:
     /// free lease and renewing our own are unaffected.
     bool acquireOrRenewLease(GcState & state, std::optional<Etag> & state_etag, bool allow_steal);
 
-    /// What `runRebuildRound` adds to `rebuildBaseline`.
+    /// What `runRebuildRound` passes to the rebuild.
     struct RebuildAsRound
     {
         std::function<void()> on_lease_acquired;
@@ -1067,13 +1066,13 @@ private:
         String round_attempt_id;
     };
 
-    /// `rebuildBaseline` and `runRebuildRound`: the rebuild, with the stop it saw latched and the `gc/state` decode
-    /// error added to an exception that does not already carry it.
-    RebuildReport rebuildBaselineGuarded(bool force, const RebuildAsRound * as_round);
+    /// The rebuild, with the stop it saw latched and the `gc/state` decode error added to an exception that does not
+    /// already carry it.
+    RebuildReport rebuildBaselineGuarded(bool force, const RebuildAsRound & as_round);
 
     /// The rebuild. `state_decode_error` receives the error of an undecodable `gc/state`.
     RebuildReport rebuildBaselineBody(bool force, std::optional<String> & state_decode_error,
-                                      const RebuildAsRound * as_round);
+                                      const RebuildAsRound & as_round);
 
     /// Phase `CheckMountLeases`: fences the mounts whose lease this instance watched expire, with one
     /// `MountFence` row each. Adds the fenced mounts to `report` and the mount counts to `head`.
@@ -1503,7 +1502,7 @@ private:
     /// name a DEAD incarnation of the same namespace name. Fresh pool (no catalog entries yet) => empty
     /// result.
     ///
-    /// Used by the fold (as the R11-guarded frontier universe) and by `rebuildBaseline`'s
+    /// Used by the fold (as the R11-guarded frontier universe) and by the rebuild's
     /// disaster-recovery scan. The pool-wide ref LIST (`enumerateRefPrefix`/`groupRefKeys`) remains the
     /// INTRA-namespace hint -- what a namespace this call already named has listed -- never the
     /// discovery source for WHICH namespaces exist.

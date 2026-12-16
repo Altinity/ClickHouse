@@ -345,7 +345,7 @@ TEST(CASGCRebuildLostState, GarbageStateIsReplacedOnItsToken)
 
     Gc rebuilder(store, kRebuilder);
     backend->clearJournal();
-    const RebuildReport rep = rebuilder.rebuildBaseline(/*force*/ false);
+    const RebuildReport rep = rebuilder.runRebuildRound(/*force*/ false, {}, nullptr, {});
     ASSERT_TRUE(rep.performed) << rep.refusal;
     std::vector<std::pair<JournalVerb, String>> state_requests;
     for (const JournalEntry & entry : backend->journal())
@@ -392,7 +392,7 @@ TEST(CASGCRebuildLostState, GarbageReplacedDuringTheRunInstallsNothing)
     };
     Gc rebuilder(store, kRebuilder);
     std::optional<RebuildReport> rep;
-    const Thrown thrown = thrownBy([&] { rep = rebuilder.rebuildBaseline(/*force*/ true); });
+    const Thrown thrown = thrownBy([&] { rep = rebuilder.runRebuildRound(/*force*/ true, {}, nullptr, {}); });
     backend->before_write = {};
     ASSERT_EQ(thrown.code, 0) << thrown.message;
     ASSERT_TRUE(replaced);
@@ -437,7 +437,7 @@ TEST(CASGCRebuildLostState, TwoRunsOverGarbageInstallOneBaseline)
             {
                 std::lock_guard lock(holder_mutex);
             }
-            slow_thrown = thrownBy([&] { slow_rep = slow.rebuildBaseline(/*force*/ false); });
+            slow_thrown = thrownBy([&] { slow_rep = slow.runRebuildRound(/*force*/ false, {}, nullptr, {}); });
             gate.finish();
         });
         holder = slow_thread.get_id();
@@ -450,7 +450,7 @@ TEST(CASGCRebuildLostState, TwoRunsOverGarbageInstallOneBaseline)
         {
             if (writer_between)
                 publishPart(store, "b", {"the blob of part b"});
-            fast_thrown = thrownBy([&] { fast_rep = fast.rebuildBaseline(/*force*/ false); });
+            fast_thrown = thrownBy([&] { fast_rep = fast.runRebuildRound(/*force*/ false, {}, nullptr, {}); });
         }
         gate.release();
         slow_thread.join();
@@ -501,7 +501,7 @@ TEST(CASGCRebuildLostState, StoppedRunOverGarbageLeavesTheGarbage)
     cutAtGenerationWrite(*backend, layout, 2, seen);
     Gc rebuilder(store, kRebuilder);
     rebuilder.setRebuildEdgeBudgetForTest(1);
-    const Thrown thrown = thrownBy([&] { (void)rebuilder.rebuildBaseline(/*force*/ false); });
+    const Thrown thrown = thrownBy([&] { (void)rebuilder.runRebuildRound(/*force*/ false, {}, nullptr, {}); });
     backend->before_write = {};
     EXPECT_NE(thrown.code, 0);
     ASSERT_GE(seen->load(), 2u) << "the round did not reach its second write under gc/gen/: " << thrown.message;
@@ -558,7 +558,7 @@ TEST(CASGCRebuildLostState, RunStoppedBeforeItsSealIsRebuiltAgain)
             cutAtGenerationWrite(*backend, layout, 2, seen);
             Gc stopped(store, kRebuilder);
             stopped.setRebuildEdgeBudgetForTest(1);
-            const Thrown cut = thrownBy([&] { (void)stopped.rebuildBaseline(/*force*/ false); });
+            const Thrown cut = thrownBy([&] { (void)stopped.runRebuildRound(/*force*/ false, {}, nullptr, {}); });
             backend->before_write = {};
             ASSERT_GE(seen->load(), 2u) << "the round did not reach its second write under gc/gen/: " << cut.message;
             EXPECT_EQ(bytesAt(*backend, layout.gcStateKey()), lost);
@@ -573,7 +573,7 @@ TEST(CASGCRebuildLostState, RunStoppedBeforeItsSealIsRebuiltAgain)
             EXPECT_EQ(bytesAt(*backend, layout.gcStateKey()), lost);
 
             Gc again(store, kRebuilder);
-            const RebuildReport rep = again.rebuildBaseline(/*force*/ false);
+            const RebuildReport rep = again.runRebuildRound(/*force*/ false, {}, nullptr, {});
             ASSERT_TRUE(rep.performed) << rep.refusal;
             EXPECT_GT(rep.generation, debris_generation);
             EXPECT_EQ(rep.adopted_seal_generation, sealed_generation);
@@ -607,7 +607,7 @@ TEST(CASGCRebuildLostState, InterruptedFirstRebuildIsRebuiltWithForce)
     cutAtGenerationWrite(*backend, layout, 2, seen);
     Gc stopped(store, kRebuilder);
     stopped.setRebuildEdgeBudgetForTest(1);
-    const Thrown cut = thrownBy([&] { (void)stopped.rebuildBaseline(/*force*/ false); });
+    const Thrown cut = thrownBy([&] { (void)stopped.runRebuildRound(/*force*/ false, {}, nullptr, {}); });
     backend->before_write = {};
     ASSERT_GE(seen->load(), 2u) << "the round did not reach its second write under gc/gen/: " << cut.message;
     ASSERT_EQ(stateOf(*backend, layout).snap_generation, 0u);
@@ -617,7 +617,7 @@ TEST(CASGCRebuildLostState, InterruptedFirstRebuildIsRebuiltWithForce)
 
     Gc again(store, kRebuilder);
     std::optional<RebuildReport> rep;
-    const Thrown thrown = thrownBy([&] { rep = again.rebuildBaseline(/*force*/ true); });
+    const Thrown thrown = thrownBy([&] { rep = again.runRebuildRound(/*force*/ true, {}, nullptr, {}); });
     ASSERT_EQ(thrown.code, 0) << thrown.message;
     ASSERT_TRUE(rep->performed) << rep->refusal;
     EXPECT_GT(rep->generation, debris_generation);
@@ -656,7 +656,7 @@ TEST(CASGCRebuildLostState, StateLostBeforeAnyGenerationIsRebuiltByTheServerThat
         EXPECT_EQ(thrownBy([&] { first.runRegularRound(); }).code, DB::ErrorCodes::CORRUPTED_DATA);
 
         std::optional<RebuildReport> rep;
-        const Thrown thrown = thrownBy([&] { rep = first.rebuildBaseline(force); });
+        const Thrown thrown = thrownBy([&] { rep = first.runRebuildRound(force, {}, nullptr, {}); });
         ASSERT_EQ(thrown.code, 0) << thrown.message;
         ASSERT_TRUE(rep->performed) << rep->refusal;
         const GcState rebuilt = stateOf(*backend, layout);
@@ -753,7 +753,7 @@ TEST(CASGCRebuildLostState, UndecodableNewestSealRefusesTheRebuild)
         overwrite(*backend, layout.gcStateKey(), kGarbage);
 
         Gc rebuilder(store, kRebuilder);
-        const Thrown refused = thrownBy([&] { (void)rebuilder.rebuildBaseline(/*force*/ false); });
+        const Thrown refused = thrownBy([&] { (void)rebuilder.runRebuildRound(/*force*/ false, {}, nullptr, {}); });
         EXPECT_EQ(refused.code, DB::ErrorCodes::CORRUPTED_DATA) << refused.message;
         EXPECT_NE(refused.message.find("UNDECODABLE"), String::npos) << refused.message;
         EXPECT_EQ(bytesAt(*backend, layout.gcStateKey()), kGarbage);
@@ -779,7 +779,7 @@ TEST(CASGCRebuildLostState, SealNamedKeyOfAnotherShapeRefusesTheRebuild)
     overwrite(*backend, layout.gcStateKey(), kGarbage);
 
     Gc rebuilder(store, kRebuilder);
-    const Thrown refused = thrownBy([&] { (void)rebuilder.rebuildBaseline(/*force*/ false); });
+    const Thrown refused = thrownBy([&] { (void)rebuilder.runRebuildRound(/*force*/ false, {}, nullptr, {}); });
     EXPECT_EQ(refused.code, DB::ErrorCodes::CORRUPTED_DATA) << refused.message;
     EXPECT_NE(refused.message.find(odd_key), String::npos) << refused.message;
     EXPECT_EQ(bytesAt(*backend, layout.gcStateKey()), kGarbage);
@@ -818,7 +818,7 @@ TEST(CASGCRebuildLostState, HoldAtOrBelowTheSnapshotIsResolvedByTheRebuild)
         seedFoldCursorForTest(*backend, layout, kNs, RefTxnId{held.writer_epoch, held.ref_sequence - 1}, planted,
                               adopted.snap_generation, adopted.snap_attempt);
 
-        const RebuildReport rep = first.rebuildBaseline(/*force*/ true);
+        const RebuildReport rep = first.runRebuildRound(/*force*/ true, {}, nullptr, {});
         ASSERT_TRUE(rep.performed) << rep.refusal;
         const auto row_of_adopted = [&]
         {
@@ -873,7 +873,7 @@ TEST(CASGCRebuildLostState, MissingManifestHoldBelowTheSnapshotRefusesUntilTheMa
     ASSERT_GE(*snapshot, held.hold->offending_position);
     const GcState adopted = stateOf(*backend, layout);
 
-    const RebuildReport refused = first.rebuildBaseline(/*force*/ true);
+    const RebuildReport refused = first.runRebuildRound(/*force*/ true, {}, nullptr, {});
     EXPECT_FALSE(refused.performed);
     EXPECT_NE(refused.refusal.find("committed ref '" + kNs.string() + "/b' names a missing or invalid part manifest"), String::npos)
         << refused.refusal;
@@ -886,7 +886,7 @@ TEST(CASGCRebuildLostState, MissingManifestHoldBelowTheSnapshotRefusesUntilTheMa
         OperationForTest op(*backend);
         ASSERT_TRUE(std::holds_alternative<Committed>((*op).create(layout.manifestKey(b), manifest_bytes, Retry::standard())));
     }
-    const RebuildReport rebuilt = first.rebuildBaseline(/*force*/ true);
+    const RebuildReport rebuilt = first.runRebuildRound(/*force*/ true, {}, nullptr, {});
     ASSERT_TRUE(rebuilt.performed) << rebuilt.refusal;
     EXPECT_FALSE(row_of_adopted().hold.has_value());
     std::vector<EdgeRow> owned = edgesOfPart(layout, a, {"the blob of part a"});
@@ -938,7 +938,7 @@ TEST(CASGCRebuildLostState, OlderServerBootstrapDuringRecoveryIsRebuiltWithForce
         ASSERT_TRUE(std::holds_alternative<Committed>((*op).create(layout.gcStateKey(), encodeGcState(bootstrap), Retry::standard())));
     };
     Gc recovering(store, kRebuilder);
-    const RebuildReport lost = recovering.rebuildBaseline(/*force*/ false);
+    const RebuildReport lost = recovering.runRebuildRound(/*force*/ false, {}, nullptr, {});
     backend->before_write = {};
     ASSERT_TRUE(bootstrapped);
     EXPECT_FALSE(lost.performed);
@@ -949,7 +949,7 @@ TEST(CASGCRebuildLostState, OlderServerBootstrapDuringRecoveryIsRebuiltWithForce
     const uint64_t listed = highestListedGeneration(*backend, layout);
 
     Gc upgraded(store, kOther);
-    const RebuildReport rep = upgraded.rebuildBaseline(/*force*/ true);
+    const RebuildReport rep = upgraded.runRebuildRound(/*force*/ true, {}, nullptr, {});
     ASSERT_TRUE(rep.performed) << rep.refusal;
     EXPECT_EQ(rep.committed_refs, 2u);
     EXPECT_GT(rep.generation, listed);
@@ -991,7 +991,7 @@ TEST(CASGCRebuildLostState, NewerStateFormatIsNeverReplaced)
     for (const bool force : {false, true})
     {
         Gc rebuilder(store, kRebuilder);
-        EXPECT_EQ(thrownBy([&] { (void)rebuilder.rebuildBaseline(force); }).code, DB::ErrorCodes::UNKNOWN_FORMAT_VERSION);
+        EXPECT_EQ(thrownBy([&] { (void)rebuilder.runRebuildRound(force, {}, nullptr, {}); }).code, DB::ErrorCodes::UNKNOWN_FORMAT_VERSION);
     }
     EXPECT_EQ(bytesAt(*backend, layout.gcStateKey()), stored);
     EXPECT_EQ(keysUnder(*backend, generationsTop(layout)), generations);
