@@ -804,13 +804,14 @@ TEST(CASEventSink, IsTruthyOnlyWhileInstalledAndEnabled)
     EXPECT_TRUE(static_cast<bool>(CasEventSink([](CasEvent) {})));
 }
 
-TEST(CASEvent, DisabledLogBuildsNoEventOnPartWriteGcOrMountAndEnablingLaterDelivers)
+TEST(CASEvent, DisabledLogDeliversNothingOnPartWriteGcOrMountAndEnablingLaterDelivers)
 {
     auto b = std::make_shared<InMemoryBackend>();
     const SwitchableSink sink;
     auto s = Pool::open(b, PoolConfig{.pool_prefix = "p", .server_root_id = "test", .event_sink = sink.make()});
 
-    /// The sink is installed but its log is not enabled: no emitter may build an event.
+    /// The sink is installed but its log is not enabled. Only the standalone `EventEmitter` call below observes
+    /// event construction; the part, GC and mount paths are checked by delivery count only.
     EXPECT_FALSE(s->hasEventSink());
     EXPECT_FALSE(static_cast<bool>(s->mountEventSink()));
     EventEmitter(*s).emit([](CasEvent &) { FAIL() << "an event was built while the log is disabled"; });
@@ -832,7 +833,7 @@ TEST(CASEvent, DisabledLogBuildsNoEventOnPartWriteGcOrMountAndEnablingLaterDeliv
     EXPECT_GT(sink.delivered->load(), 0u);
 }
 
-TEST(CASEvent, MountClaimBuildsNoEventWhileTheLogIsDisabled)
+TEST(CASEvent, MountClaimDeliversNothingWhileTheLogIsDisabled)
 {
     auto b = std::make_shared<InMemoryBackend>();
     const SwitchableSink sink;
