@@ -105,6 +105,8 @@ public:
     std::atomic<bool> refuse_intent_creates{false};
     /// Intent deletes refused.
     std::atomic<bool> refuse_intent_deletes{false};
+    /// Intent delete requests of more than one key answered as a store without batch delete answers.
+    std::atomic<bool> reject_intent_delete_batches{false};
     /// Intent delete requests still delivered before every later one is refused; negative means no limit.
     std::atomic<int> intent_delete_requests_allowed{-1};
     std::atomic<int> intent_delete_requests_seen{0};
@@ -202,6 +204,8 @@ public:
 
     void removeManyWriteOnce(const std::vector<WriteOnceKey> & keys, TransportAccess & access) override
     {
+        if (reject_intent_delete_batches && keys.size() > 1)
+            throw DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "the store has no batch delete");
         if (refuse_intent_deletes || (intent_delete_requests_allowed >= 0 && intent_delete_requests_seen++ >= intent_delete_requests_allowed))
         {
             CountingBackend::removeManyWriteOnce({}, access);
@@ -3647,6 +3651,38 @@ TEST(CASGcIntents, IntentDeleteRowsOfDeliveredChunksSurviveALaterChunkFailure)
         intents_left += pool.exists(pool.intentKey(b, pool.row(b)->token));
     EXPECT_EQ(intents_left, 2u) << "one request was delivered";
     EXPECT_EQ(rows, 1u) << "one row per deleted intent";
+}
+
+/// A store without batch delete takes the keys of a chunk one by one: the keys deleted before a failing
+/// single delete keep their rows.
+TEST(CASGcIntents, IntentDeleteRowsOfOneByOneKeysSurviveALaterKeyFailure)
+{
+    auto pool = makePool({.delete_chunk_keys = 3});
+    const auto events = recordEvents(pool);
+    ASSERT_NO_FATAL_FAILURE(pool.makeStanding({1, 2, 3}));
+    events->clear();
+    pool.backend->reject_intent_delete_batches = true;
+    pool.backend->intent_delete_requests_allowed = 1;
+
+    EXPECT_ANY_THROW(pool.round());
+
+    std::vector<CasEvent> rows;
+    for (const CasEvent & e : events->snapshot())
+        if (e.event_type == CasLogEventType::BlobIntentDelete)
+            rows.push_back(e);
+    ASSERT_EQ(rows.size(), 1u) << "one row per deleted intent";
+    size_t deleted_blob = 0;
+    size_t intents_left = 0;
+    for (uint64_t b : {1, 2, 3})
+    {
+        if (pool.exists(pool.intentKey(b, pool.row(b)->token)))
+            ++intents_left;
+        else
+            deleted_blob = b;
+    }
+    EXPECT_EQ(intents_left, 2u) << "one single delete was delivered";
+    ASSERT_NE(deleted_blob, 0u);
+    EXPECT_EQ(rows.front().object_version, versionOf(pool.row(deleted_blob)->token)) << "the row names the deleted key";
 }
 
 /// The store answered "gone" to a delete that was sent: the body is absent, but the delete is this round's.
