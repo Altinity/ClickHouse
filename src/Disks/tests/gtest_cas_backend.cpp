@@ -30,6 +30,9 @@
 #include <Disks/WriteMode.h>
 #include <IO/ReadBufferFromFileBase.h>
 #include <IO/S3Common.h>
+#include <Disks/tests/cas_killable_query.h>
+#include <Common/CurrentThread.h>
+#include <Common/ErrorCodes.h>
 #include <chrono>
 #include <filesystem>
 #include <map>
@@ -47,6 +50,7 @@ namespace DB::ErrorCodes
 extern const int CAS_DELETE_MARKER;
 extern const int CORRUPTED_DATA;
 extern const int NOT_IMPLEMENTED;
+extern const int S3_ERROR;
 extern const int LOGICAL_ERROR;
 }
 
@@ -1318,12 +1322,16 @@ public:
     using DB::LocalObjectStorage::LocalObjectStorage;
 
     std::unique_ptr<DB::WriteBufferFromFileBase> writeObject(
-        const DB::StoredObject &, DB::WriteMode, std::optional<DB::ObjectAttributes>, size_t, const DB::WriteSettings &) override
+        const DB::StoredObject &, DB::WriteMode, std::optional<DB::ObjectAttributes>, size_t, const DB::WriteSettings & settings) override
     {
+        /// What `WriteBufferFromS3` declares on the conditional request: a missing key to an `If-Match` write.
+        missing_key_declared.push_back(
+            settings.object_storage_write_condition_failure_is_expected && !settings.object_storage_write_if_match.empty());
         return std::make_unique<Expect404RecordingWriteBuffer>(expected_404_at_finalize);
     }
 
     std::vector<bool> expected_404_at_finalize;
+    std::vector<bool> missing_key_declared;
 };
 
 }
@@ -1332,8 +1340,8 @@ public:
 /// `finalizeConditionalWrite` maps that to a lost precondition. The HTTP client logs an undeclared 404
 /// at Error; a stateless test whose stderr is checked then fails on the log line alone (seen when GC
 /// deleted a blob's `.meta` marker between a writer's read and its `If-Match` write). So the request is
-/// sent under `Expect404ResponseScope`. An `If-None-Match` write names no existing object: a 404 there
-/// is not an ordinary answer and stays loud.
+/// sent under an `Expect404ResponseScope` and declares the missing key. An `If-None-Match` write names no existing
+/// object: a 404 there is not an ordinary answer and stays loud.
 TEST(CASObjectStorageBackend, IfMatchWriteDeclaresAnAbsentKeyExpected)
 {
     const auto root_owner = tests::makeLocalObjectStorageForTest();
@@ -1352,7 +1360,67 @@ TEST(CASObjectStorageBackend, IfMatchWriteDeclaresAnAbsentKeyExpected)
     ASSERT_EQ(storage->expected_404_at_finalize.size(), 2u);
     EXPECT_TRUE(storage->expected_404_at_finalize[0]);
     EXPECT_FALSE(storage->expected_404_at_finalize[1]);
+    EXPECT_EQ(storage->missing_key_declared, (std::vector<bool>{true, false}));
     EXPECT_FALSE(DB::Expect404ResponseScope::is404Expected());
+}
+
+namespace
+{
+
+/// Answers every read with `NoSuchKey` and keeps the missing-object declaration each read carried.
+class MissingObjectDeclarationRecordingStorage final : public DB::LocalObjectStorage
+{
+public:
+    using DB::LocalObjectStorage::LocalObjectStorage;
+
+    std::unique_ptr<DB::ReadBufferFromFileBase> readObject(
+        const DB::StoredObject &, const DB::ReadSettings & read_settings, std::optional<size_t>, bool, bool) const override
+    {
+        answerAbsent(read_settings);
+    }
+
+    DB::SmallObjectDataWithMetadata readSmallObjectAndGetObjectMetadata( /// NOLINT
+        const DB::StoredObject &, const DB::ReadSettings & read_settings, size_t, std::optional<size_t>) const override
+    {
+        answerAbsent(read_settings);
+    }
+
+    mutable std::vector<bool> reads_declared;
+
+private:
+    [[noreturn]] void answerAbsent(const DB::ReadSettings & read_settings) const
+    {
+        reads_declared.push_back(read_settings.object_storage_missing_object_is_expected);
+        throw DB::S3Exception("NoSuchKey: The specified key does not exist.", Aws::S3::S3Errors::NO_SUCH_KEY);
+    }
+};
+
+}
+
+/// `readUnder` and `stream` handle an absent key as an answer, so their GET declares it.
+TEST(CASObjectStorageBackend, OptionalReadsDeclareAnAbsentKey)
+{
+    const auto root_owner = tests::makeLocalObjectStorageForTest();
+    for (const auto mode : {ObjectStorageBackend::Mode::Native, ObjectStorageBackend::Mode::EmulatedSingleProcess})
+    {
+        SCOPED_TRACE(mode == ObjectStorageBackend::Mode::Native ? "native" : "emulated");
+        DB::LocalObjectStorageSettings settings("test", root_owner->getCommonKeyPrefix(), /*read_only_=*/false);
+        auto storage = std::make_shared<MissingObjectDeclarationRecordingStorage>(std::move(settings));
+        auto backend = std::make_shared<ObjectStorageBackend>(storage, mode);
+        CasRequests requests = openRequestsForTest(backend);
+        CasOperation op = requests.admit();
+
+        std::vector<bool> expected_reads_declared{true};
+        EXPECT_EQ(op.stream("k/blob", Retry::once()), nullptr);
+        if (mode == ObjectStorageBackend::Mode::Native)
+        {
+            /// The emulated `readUnder` checks that the file exists first and reads nothing here.
+            EXPECT_FALSE(op.read("k/marker", Retry::once()).has_value());
+            expected_reads_declared.push_back(true);
+        }
+
+        EXPECT_EQ(storage->reads_declared, expected_reads_declared);
+    }
 }
 
 /// The Native conditional-PUT path discriminates a lost precondition by the canonical S3 error code
@@ -1417,6 +1485,68 @@ TEST(CASS3Signal, FinalizeClassifierMapsPreconditionLossExactly)
 
     ThrowOnFinalizeBuffer clean;
     EXPECT_EQ(finalizeConditionalWrite(clean), DB::Cas::detail::ConditionalWriteOutcome::Applied);
+}
+
+/// An answer the buffer built uncounted but the classifier does not map is a real failure: it must reach
+/// `system.errors` on the way out. A mapped one stays uncounted.
+TEST(CASS3Signal, FinalizeClassifierCountsAnUnmappedUncountedAnswer)
+{
+    using DB::Cas::detail::finalizeConditionalWrite;
+    auto s3_errors = [] { return static_cast<UInt64>(DB::ErrorCodes::values[DB::ErrorCodes::S3_ERROR].get().local.count); };
+
+    const auto before_unmapped = s3_errors();
+    ThrowOnFinalizeBuffer unmapped(DB::S3::constructNotCounted([] { return DB::S3Exception("503", Aws::S3::S3Errors::UNKNOWN, "SlowDown"); }));
+    EXPECT_THROW(finalizeConditionalWrite(unmapped), DB::S3Exception);
+    EXPECT_EQ(s3_errors() - before_unmapped, 1u);
+
+    const auto before_mapped = s3_errors();
+    ThrowOnFinalizeBuffer mapped(
+        DB::S3::constructNotCounted([] { return DB::S3Exception("412", Aws::S3::S3Errors::UNKNOWN, "PreconditionFailed"); }));
+    EXPECT_EQ(finalizeConditionalWrite(mapped), DB::Cas::detail::ConditionalWriteOutcome::PreconditionLost);
+    EXPECT_EQ(s3_errors() - before_mapped, 0u);
+}
+
+namespace
+{
+
+/// Finalize runs the query check, as the S3 client does after a failed answer.
+class CancellationCheckingBuffer final : public DB::WriteBuffer
+{
+public:
+    CancellationCheckingBuffer() : DB::WriteBuffer(nullptr, 0) {}
+
+private:
+    void nextImpl() override {}
+    void finalizeImpl() override { DB::CurrentThread::checkIfNotCancelled(); }
+};
+
+}
+
+/// A stopped query's stored cause says nothing about the write, even when it is a `412`: it is rethrown
+/// before the classifier looks at it and is not recorded a second time.
+TEST(CASS3Signal, StoredCause412IsRethrown)
+{
+    DB::Cas::tests::onKillableQueryThread([](DB::Cas::tests::CasKillableQuery & query)
+    {
+        query.kill(std::make_exception_ptr(
+            DB::S3Exception("the query's stored cause", Aws::S3::S3Errors::UNKNOWN, "PreconditionFailed")));
+
+        auto s3_errors = [] { return static_cast<UInt64>(DB::ErrorCodes::values[DB::ErrorCodes::S3_ERROR].get().local.count); };
+        const auto before = s3_errors();
+        CancellationCheckingBuffer buf;
+        std::exception_ptr thrown;
+        try
+        {
+            DB::Cas::detail::finalizeConditionalWrite(buf);
+        }
+        catch (...)
+        {
+            thrown = std::current_exception();
+        }
+        ASSERT_TRUE(thrown) << "the stored 412 was mapped to an outcome";
+        EXPECT_TRUE(DB::Cas::isQueryStoredCause(thrown));
+        EXPECT_EQ(s3_errors() - before, 0u);
+    });
 }
 
 namespace

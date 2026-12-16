@@ -279,15 +279,18 @@ detail::ConditionalWriteOutcome detail::finalizeConditionalWrite(WriteBuffer & b
     {
         buf.finalize();
     }
-    catch (const S3Exception & e)
+    catch (S3Exception & e)
     {
         /// A stopped query's stored cause can be a `412` and says nothing about the write; any other `412` is the store's.
+        /// Not recorded here: the stored cause was recorded where the query failed.
         if (isQueryStoredCause(std::current_exception()))
             throw;
         if (e.isPreconditionFailed()
             || e.getExceptionName() == "NoSuchKey"
             || e.getS3ErrorCode() == Aws::S3::S3Errors::NO_SUCH_KEY)
             return ConditionalWriteOutcome::PreconditionLost;
+        /// The buffer built a declared answer unrecorded; an answer not mapped above is an error, so record it.
+        e.recordToSystemErrors();
         throw;
     }
     return ConditionalWriteOutcome::Applied;
@@ -667,8 +670,10 @@ std::optional<Backend::Raw> ObjectStorageBackend::readUnder(const String & key, 
             /// replaced: without the scope the HTTP client logs the 404 at Error, and a stateless
             /// test whose stderr is checked fails on the log line alone.
             Expect404ResponseScope scope;
+            auto read_settings = readSettingsFor(request);
+            read_settings.object_storage_missing_object_is_expected = true;
             auto got = object_storage->readSmallObjectAndGetObjectMetadata(
-                StoredObject(key), readSettingsFor(request), casMaxStoredObjectBytes());
+                StoredObject(key), read_settings, casMaxStoredObjectBytes());
             return Raw{std::move(got.data), normalizeTokenValue(got.metadata.etag)};
         }
         catch (const std::exception & e)
@@ -721,15 +726,17 @@ std::unique_ptr<ReadBuffer> ObjectStorageBackend::stream(const String & key, Tra
     {
         /// Same reason as `readUnder`: a not-found is an ordinary answer, not an error to log.
         Expect404ResponseScope scope;
+        auto read_settings = getReadSettings();
+        read_settings.object_storage_missing_object_is_expected = true;
         std::unique_ptr<ReadBufferFromFileBase> buf;
         if (mode == Mode::Native)
-            buf = object_storage->readObject(StoredObject(key), getReadSettings(), /*read_hint=*/std::nullopt);
+            buf = object_storage->readObject(StoredObject(key), read_settings, /*read_hint=*/std::nullopt);
         else
         {
             /// Same lock the other emulated paths take, held across the open alone: there is no token
             /// to observe here, so nothing else needs to be serialized with it.
             std::lock_guard lock(emu_mutex);
-            buf = object_storage->readObject(StoredObject(emuPath(key)), getReadSettings(), /*read_hint=*/std::nullopt);
+            buf = object_storage->readObject(StoredObject(emuPath(key)), read_settings, /*read_hint=*/std::nullopt);
         }
         buf->nextIfAtEnd();
         return buf;
@@ -847,6 +854,7 @@ WriteSettings ObjectStorageBackend::conditionalWriteSettings(size_t attempt_no) 
 {
     WriteSettings ws;
     ws.object_storage_request_mode = ObjectStorageRequestMode::NativeConditional;
+    ws.object_storage_write_condition_failure_is_expected = true;
     if (native_token_type == Dialect::Generation)
         ws.s3_force_single_part_upload = true;
     ws.s3_check_objects_after_upload_override = false;
