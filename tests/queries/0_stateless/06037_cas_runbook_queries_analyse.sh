@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 
 # Extracts every fenced `sql` block of the CAS runbook and system-table pages and analyses each SELECT against
-# the real system tables, so a renamed column, a removed table or an unknown event in a page fails here.
+# the real system tables, so a renamed column, a removed table or an unknown profile event in a page fails here.
 # Analysis only: `EXPLAIN QUERY TREE` resolves tables and columns and runs nothing, and no CAS disk is needed.
 # Statements that change state (SYSTEM, BACKUP, RESTORE, ALTER, CREATE, DROP, INSERT) are counted and not run.
-# Not covered: a literal of an `Enum8` column inside `IN (...)` is not checked at analysis time.
+# Checks tables, columns and the quoted `CAS*` profile events of `system.events` queries.
+# Not covered: CAS log event names, reasons, results and other `Enum8` literals inside `IN (...)` are not checked at analysis time.
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
@@ -37,7 +38,8 @@ rm -rf "$WORK"
 mkdir -p "$WORK"
 
 # System log tables are created on the first flush; without a CAS disk `cas_log` and `cas_gc_log` have no other trigger.
-${CLICKHOUSE_CLIENT} -q "SYSTEM FLUSH LOGS"
+# The pages query exactly these four log tables.
+${CLICKHOUSE_CLIENT} -q "SYSTEM FLUSH LOGS cas_log, cas_gc_log, asynchronous_metric_log, query_log"
 
 # Table the examples of the pages query (`FROM events`): a user table in the test's own database.
 ${CLICKHOUSE_CLIENT} -q "CREATE TABLE events (event_date Date, event_id UInt64, payload String) ENGINE = MergeTree ORDER BY event_id"
@@ -54,8 +56,8 @@ do
     fi
     awk -v dir="$WORK" -v idx="$i" '
         function flush() { if (buf != "") { close(file); buf = ""; n++ } }
-        /^```sql/ { infence = 1; n = 0; start = NR; next }
-        /^```/ { if (infence) { flush(); infence = 0 } next }
+        /^[[:space:]]*```sql[[:space:]]*$/ { infence = 1; n = 0; start = NR; next }
+        /^[[:space:]]*```[[:space:]]*$/ { if (infence) { flush(); infence = 0 } next }
         infence {
             file = sprintf("%s/%02d_%05d_%03d.sql", dir, idx, start, n)
             print >> file
