@@ -1364,7 +1364,6 @@ void PartWriteTxn::abandon()
             || precommit_removal_attempted
             || precommit_binding_not_appended;
         const bool previous_removal_attempted = precommit_removal_attempted;
-        precommit_removal_attempted = true;
         /// Whether the builder's last invocation appended the removal.
         const std::shared_ptr<bool> removed = makeAuditFlag(*store);
         /// Whether the last invocation found the binding absent where absence is an anomaly. Such a removal
@@ -1372,6 +1371,8 @@ void PartWriteTxn::abandon()
         const auto strict_absent = std::make_shared<bool>(false);
         RefTxnId txn_id;
         uint32_t append_attempts = 0;
+        /// After the allocations above: a throw from them must not mark a removal that was never submitted.
+        precommit_removal_attempted = true;
         try
         {
             txn_id = store->appendRefOps(precommit_target_ns, MutationScope::ref(precommit_final_ref),
