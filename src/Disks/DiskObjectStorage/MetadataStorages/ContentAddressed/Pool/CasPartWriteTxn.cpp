@@ -513,7 +513,6 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
                 if (readBlobIntent(op, store->layout(), ref, *identity, Retry::standard()))
                 {
                     reason = BlobPublicationReason::IntentPresent;
-                    ProfileEvents::increment(ProfileEvents::CASBlobsWrittenOverIntent);
                     EventEmitter{*store}.emitContained([&](CasEvent & event)
                     {
                         classifyEvent(event, CasLogEventType::BlobIntentObserve, CasEventStatus::Ok);
@@ -632,6 +631,8 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
         /// Counted before the fence check: the body was published even if it cannot become proof.
         ProfileEvents::increment(ProfileEvents::CASBlobsWritten);
         ProfileEvents::increment(ProfileEvents::CASBlobsWrittenBytes, source.size);
+        if (reason == BlobPublicationReason::IntentPresent)
+            ProfileEvents::increment(ProfileEvents::CASBlobsWrittenOverIntent);
         /// A publication may land just as this mount loses its fence. The bytes are harmless debris,
         /// but they cannot become dependency proof for the fenced transaction.
         requireAdmitted("before the publication is recorded");
