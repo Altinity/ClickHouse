@@ -1141,6 +1141,19 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
 
         if (object_info->getPath().empty())
             return {};
+#if USE_AVRO
+        /// A replica of a cluster function does not get the name mapping of a data file: it is the one of the metadata
+        /// version the column mapper of the query was made from.
+        if (auto * iceberg_object = dynamic_cast<IcebergDataObjectInfo *>(object_info.get());
+            iceberg_object && !iceberg_object->name_mapping.has_value())
+        {
+            NameMappingPtr name_mapping;
+            if (format_filter_info && format_filter_info->column_mapper)
+                name_mapping = format_filter_info->column_mapper->getNameMappingPtr();
+            iceberg_object->name_mapping
+                = name_mapping ? std::make_shared<const Iceberg::MetadataNameMapping>(name_mapping) : nullptr;
+        }
+#endif
         if (!object_info->getObjectMetadata())
         {
             bool with_tags = read_from_format_info.requested_virtual_columns.contains("_tags");

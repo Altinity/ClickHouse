@@ -275,5 +275,27 @@ NameMappingPtr parseNameMapping(const String & name_mapping_json)
     return root;
 }
 
+NameMappingPtr MetadataNameMapping::get() const
+{
+    if (json.empty())
+        return parsed;
+    /// If parsing throws, the flag stays unset, and the next caller gets the same exception.
+    std::call_once(parse_once, [this] { parsed = parseNameMapping(json); });
+    return parsed;
+}
+
+MetadataNameMappingPtr getMetadataNameMapping(const Poco::JSON::Object::Ptr & metadata_object)
+{
+    if (!metadata_object->has(f_properties) || metadata_object->isNull(f_properties))
+        return nullptr;
+    auto properties = metadata_object->getObject(f_properties);
+    if (!properties->has(name_mapping_property))
+        return nullptr;
+    auto json = properties->getValue<String>(name_mapping_property);
+    if (json.empty())
+        return nullptr;
+    return std::make_shared<const MetadataNameMapping>(std::move(json));
+}
+
 }
 }

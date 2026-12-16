@@ -7,6 +7,7 @@
 #include <Poco/JSON/Array.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/IcebergMetadataFilesCache.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/ManifestFile.h>
+#include <Storages/ObjectStorage/DataLakes/Iceberg/NameMapping.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/SnapshotSummary.h>
 
 namespace DB::Iceberg
@@ -30,6 +31,8 @@ struct IcebergDataSnapshot
     std::optional<String> partition_key;
     std::optional<String> sorting_key;
     Poco::JSON::Array::Ptr partition_specs;
+    /// The name mapping of the metadata the snapshot was taken from. May be null.
+    MetadataNameMappingPtr name_mapping;
 
     std::optional<size_t> getTotalRows() const
     {

@@ -8,6 +8,7 @@
 #include <Poco/JSON/Array.h>
 #include <Poco/JSON/Object.h>
 
+#include <mutex>
 #include <optional>
 
 namespace DB::Iceberg
@@ -33,5 +34,29 @@ std::optional<String> updateNameMappingProperty(const Poco::JSON::Object::Ptr & 
 
 /// Parses the value of the name mapping property. Throws on a malformed value.
 NameMappingPtr parseNameMapping(const String & name_mapping_json);
+
+/// The name mapping of one version of the table metadata. A query takes it from the metadata it reads, not from
+/// the table, so that concurrent queries of other versions do not change it. The value is parsed when first needed,
+/// so that a malformed property fails only the reads that use it.
+class MetadataNameMapping
+{
+public:
+    explicit MetadataNameMapping(String json_) : json(std::move(json_)) {}
+    /// An already parsed mapping, e.g. the one of the column mapper of a query.
+    explicit MetadataNameMapping(NameMappingPtr parsed_) : parsed(std::move(parsed_)) {}
+
+    /// Throws on a malformed value.
+    NameMappingPtr get() const;
+
+private:
+    const String json;
+    mutable std::once_flag parse_once;
+    mutable NameMappingPtr parsed;
+};
+
+using MetadataNameMappingPtr = std::shared_ptr<const MetadataNameMapping>;
+
+/// The name mapping (`schema.name-mapping.default`) of the table metadata, or nullptr if it has none.
+MetadataNameMappingPtr getMetadataNameMapping(const Poco::JSON::Object::Ptr & metadata_object);
 
 }

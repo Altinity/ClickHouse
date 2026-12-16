@@ -287,6 +287,7 @@ public:
 
 private:
     /// The schema a data file is read with: the schema it was written with, or the schema of the query (see the definition).
+    static Iceberg::MetadataNameMappingPtr getNameMappingOfObject(const IcebergDataObjectInfo & object_info);
     Int32 getReadSchemaId(const IcebergDataObjectInfo & object_info) const;
 
     static std::pair<Iceberg::PersistentTableComponents, Iceberg::MetadataFileWithInfo> initializePersistentTableComponents(

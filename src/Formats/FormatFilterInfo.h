@@ -85,6 +85,7 @@ public:
     /// Used to resolve columns of files without field ids. May be null.
     void setNameMapping(NameMappingPtr name_mapping_) { name_mapping = std::move(name_mapping_); }
     const NameMappingNode * getNameMapping() const { return name_mapping.get(); }
+    const NameMappingPtr & getNameMappingPtr() const { return name_mapping; }
 
     /// Storage encoding of the schema the file was written with, set when the file is read with another schema.
     /// The name mapping can give two columns of a file without field ids the same field (a column renamed onto the
