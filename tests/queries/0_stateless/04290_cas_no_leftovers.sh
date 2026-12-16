@@ -14,10 +14,9 @@
 #   (2) CREATE a MergeTree on the CA disk and INSERT several distinct batches to make many blobs,
 #   (3) assert the count rose above baseline,
 #   (4) DROP TABLE ... SYNC so the refs are unlinked and the blobs/footers become GC fodder,
-#   (5) drain the retire pipeline deterministically via `SYSTEM CAS GC RUN` (bounded
-#       loop on the `FSCK` findings, NOT a fixed sleep), then run `FSCK` directly on the running
-#       disk (T13): a clean reachability audit reading back zero `unreachable`/`dangling` is a
-#       strictly stronger no-leftovers oracle than polling the pool directory ever was.
+#   (5) drain the retire pipeline via `SYSTEM CAS GC RUN` (bounded loop on the `FSCK` findings,
+#       not a fixed sleep), then run `FSCK` directly on the running disk (T13): zero unreferenced
+#       and zero missing blobs and manifests.
 # `_pool_meta` (durable single-owner marker) and the `store/` metadata tree are expected to remain.
 # Teardown is fail-closed (spec rev.8 §5/§9): `SYSTEM CAS FORGET` the disk (force-Vanish,
 # node-local), verify it reads `PoolForgotten` in system.cas_disks, and only then
@@ -32,6 +31,42 @@ POOL_DIR="${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_TEST_UNIQUE_NAME}_04290_${RANDO
 # Fresh pool dir for this run.
 rm -rf "${POOL_DIR:?}"
 mkdir -p "${POOL_DIR}"
+
+# Runs `SYSTEM CAS GC RUN` until `SYSTEM CAS FSCK` reads zero in every named column, at most 60 rounds; returns 1
+# if it never does. The loop reads FSCK, not the figures of a round: a round that did not fold reports none, and the
+# scheduled round may do the last fold. A column missing from the FSCK header fails the test instead of reading as 0.
+drain_gc_until_fsck_zero()
+{
+    local disk_name=$1
+    local columns=$2
+    local leftovers=""
+
+    for _ in $(seq 1 60); do
+        $CLICKHOUSE_CLIENT --query "SYSTEM CAS GC RUN '${disk_name}'" > /dev/null
+        leftovers=$($CLICKHOUSE_CLIENT --query "SYSTEM CAS FSCK '${disk_name}'" --format TSVWithNames \
+            | awk -F'\t' -v names="${columns}" '
+                NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
+                {
+                    n = split(names, wanted, " ")
+                    sum = 0
+                    for (i = 1; i <= n; i++)
+                    {
+                        if (!(wanted[i] in col)) { print "missing " wanted[i]; exit }
+                        if ($col[wanted[i]] == "\\N") { print "null " wanted[i]; exit }
+                        sum += $col[wanted[i]]
+                    }
+                    print sum
+                }')
+        case "${leftovers}" in
+            missing*) echo "SYSTEM CAS FSCK has no column '${leftovers#missing }'" >&2; exit 1 ;;
+            0) return 0 ;;
+        esac
+        sleep 0.5
+    done
+
+    echo "GC did not drain ${disk_name}: ${columns} read ${leftovers}" >&2
+    return 1
+}
 
 # Count regular files (objects) currently living under blobs/ and parts/ in the pool.
 count_pool_objects() {
@@ -84,28 +119,11 @@ fi
 # (4) Drop: refs unlinked synchronously, blobs/footers become unreferenced GC fodder.
 $CLICKHOUSE_CLIENT --query "DROP TABLE t_cas_leftovers SYNC"
 
-# (5) Drain GC deterministically: loop `SYSTEM CAS GC RUN` rounds until `SYSTEM CAS FSCK` reads
-#     zero `unreachable` + `dangling`. FSCK, not the `blobs_in_pipeline` gauge, because a round that
-#     did not fold reports no gauge, and the scheduled round may do the last fold. Bounded (~60 rounds,
-#     half-second spacing), not a fixed sleep; columns are looked up BY HEADER NAME (not position).
-FSCK_LEFTOVERS=1
-for _ in $(seq 1 60); do
-    $CLICKHOUSE_CLIENT --query "SYSTEM CAS GC RUN '${DISK_NAME}'" > /dev/null
-    FSCK_LEFTOVERS=$($CLICKHOUSE_CLIENT --query "SYSTEM CAS FSCK '${DISK_NAME}'" --format TSVWithNames \
-        | awk -F'\t' 'NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
-                      { print $col["unreachable"] + $col["dangling"] }')
-    [ "${FSCK_LEFTOVERS}" = "0" ] && break
-    sleep 0.5
-done
-
-if [ "${FSCK_LEFTOVERS}" != "0" ]; then
-    echo "FAIL: GC left unreachable/dangling objects within the bounded loop (unreachable+dangling=${FSCK_LEFTOVERS})" >&2
-    exit 1
-fi
+# (5) Drain GC: the FSCK columns asserted below must read zero.
+drain_gc_until_fsck_zero "${DISK_NAME}" "blobs_unreferenced manifests_unreferenced blobs_missing manifests_missing_or_mismatched" || exit 1
 
 # (6) FSCK runs directly on the running disk (T13): a reachability audit that must read back zero
-#     unreachable/dangling objects. This is a strictly stronger no-leftovers oracle than the old
-#     dir-poll.
+#     unreferenced or missing objects.
 $CLICKHOUSE_CLIENT --query "SYSTEM CAS FSCK '${DISK_NAME}'" --format TSVWithNames \
     | awk -F'\t' 'function total(a, b) { return ($col[a] == "\\N" || $col[b] == "\\N") ? "NULL" : $col[a] + $col[b] }
                   NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
