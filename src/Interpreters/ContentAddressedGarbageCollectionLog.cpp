@@ -154,9 +154,9 @@ std::shared_ptr<ContentAddressedGarbageCollectionLog::Queue> ContentAddressedGar
     return logQueue().tryGet();
 }
 
-void ContentAddressedGarbageCollectionLog::createLogQueueEarly(const Context & context)
+void ContentAddressedGarbageCollectionLog::createLogQueueEarly(const Context & context_)
 {
-    logQueue().createEarly(context);
+    logQueue().createEarly(context_);
 }
 
 }

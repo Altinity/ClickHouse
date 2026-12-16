@@ -97,9 +97,9 @@ std::shared_ptr<ContentAddressedLog::Queue> ContentAddressedLog::tryGetLogQueue(
     return logQueue().tryGet();
 }
 
-void ContentAddressedLog::createLogQueueEarly(const Context & context)
+void ContentAddressedLog::createLogQueueEarly(const Context & context_)
 {
-    logQueue().createEarly(context);
+    logQueue().createEarly(context_);
 }
 
 }

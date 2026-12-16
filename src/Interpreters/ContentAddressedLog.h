@@ -53,7 +53,7 @@ public:
     static std::shared_ptr<Queue> tryGetLogQueue();
     /// Called at CAS disk mount, before the system logs exist: creates the queue in a server whose config has
     /// the `cas_log` section, so rows emitted before the log starts are kept.
-    static void createLogQueueEarly(const Context & context);
+    static void createLogQueueEarly(const Context & context_);
 };
 
 }

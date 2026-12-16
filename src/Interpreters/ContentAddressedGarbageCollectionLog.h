@@ -81,7 +81,7 @@ public:
     static std::shared_ptr<Queue> tryGetLogQueue();
     /// Called when a CAS disk builds its GC round logger, which can be before the system logs exist: creates the
     /// queue in a server whose config has the `cas_gc_log` section, so rows emitted before the log starts are kept.
-    static void createLogQueueEarly(const Context & context);
+    static void createLogQueueEarly(const Context & context_);
 };
 
 }
