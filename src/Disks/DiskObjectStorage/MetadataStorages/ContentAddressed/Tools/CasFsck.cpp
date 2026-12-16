@@ -277,6 +277,7 @@ std::optional<RefTableState> recoverLateRefTable(
     catch (const Exception & e)
     {
         rethrowIfNotAboutTheNamespace(e);
+        deadline.rethrowIfOutOfTime(op, e, kWalkingRefs);
         record_unchecked(authority.life.ns, layout.refCkptKey(authority.life),
             "late ref recheck: the original life checkpoint or replay is unreadable: " + e.message());
         return std::nullopt;
