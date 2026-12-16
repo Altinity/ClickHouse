@@ -37,7 +37,7 @@ namespace DB::ErrorCodes
     extern const int MEMORY_LIMIT_EXCEEDED;
     extern const int FAULT_INJECTED;
     extern const int BAD_ARGUMENTS;
-    extern const int CORRUPTED_DATA;
+    extern const int UNKNOWN_FORMAT_VERSION;
 }
 
 namespace DB::FailPoints
@@ -266,7 +266,7 @@ RebuildRequestReport CasGcScheduler::queueRebuild(bool force)
         }
         catch (const Exception & e)
         {
-            if (e.code() != ErrorCodes::CORRUPTED_DATA)
+            if (!isMalformedStoredRecordError(e) || e.code() == ErrorCodes::UNKNOWN_FORMAT_VERSION)
                 throw;
         }
     }

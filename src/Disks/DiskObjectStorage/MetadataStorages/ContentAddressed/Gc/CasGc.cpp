@@ -6990,7 +6990,7 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
             {
                 /// Only undecodable bytes are scenario (а); a newer format version or a stopped owner is not.
                 rethrowIfStoppedOwnersFailure();
-                if (e.code() != ErrorCodes::CORRUPTED_DATA)
+                if (!isMalformedStoredRecordError(e) || e.code() == ErrorCodes::UNKNOWN_FORMAT_VERSION)
                     throw;
                 state_decode_error = e.message();
                 without_lease = true;
