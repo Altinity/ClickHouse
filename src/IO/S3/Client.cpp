@@ -874,6 +874,9 @@ Client::doRequestWithRetryNetworkErrors(RequestType & request, RequestFn request
         Int64 attempt_no = 1;
         std::invoke_result_t<RequestFn, RequestType &> outcome;
 
+        /// Keep the caught types equal to those `Client::BuildAWSError` hands over, or an attempt counts twice or never.
+        /// A request the signer sends for this one (S3 Express `CreateSession`, STS `AssumeRole`) whose error document
+        /// fails to parse counts here and in its own transport.
         auto net_exception_handler = [&]() -> bool /// return true if we should retry
         {
             incrementProfileEvents<IsReadMethod>(ProfileEvents::S3ReadRequestsErrors, ProfileEvents::S3WriteRequestsErrors);

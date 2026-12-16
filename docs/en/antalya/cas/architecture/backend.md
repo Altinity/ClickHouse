@@ -55,6 +55,10 @@ its token dialect from `IObjectStorage::conditionalOpsUseGenerationTokens`:
 | `AWS` (default) | `ETag` | `If-None-Match: *` / `If-Match: <etag>` sent as-is |
 | `GCS` | `Generation` | The backend rewrites conditional headers before the request goes out: `If-None-Match: *` becomes `x-goog-if-generation-match: 0`, and `If-Match: <etag>` becomes `x-goog-if-generation-match: <generation>` (`applyGcsConditionalDialectToRequest`, `IO/S3/GCSConditionalDialect.cpp`) |
 
+Do not set `If-Match`, `If-None-Match` or `x-goog-if-generation-match` with `<header>` on a CAS disk.
+The header goes on every request, so the store can evaluate it instead of the request's own
+condition: CAS can misread the outcome, and the S3 error counters can be wrong.
+
 The GCS dialect is opted into by client configuration (`http_client = gcs_hmac` or `gcp_oauth`), not
 auto-detected from the endpoint host. Within such a disk it applies only to `CAS`'s own requests;
 ordinary reads, writes, copies, and all blob-body publications through the same disk keep standard
@@ -73,9 +77,6 @@ KMS-based or with a customer-supplied key, because GCS expresses encryption thro
 contract than `x-amz-server-side-encryption*`; and any custom `x-amz-*` header set on the disk with
 `<header>`. Both fail with a clear error rather than being sent under a guessed `x-goog-` name GCS
 would not honour. Configure such a disk against an AWS-compatible endpoint instead.
-
-A conditional header such as `If-Match` or `If-None-Match` set on the disk with `<header>` is
-unsupported: CAS behaviour is then undefined, and wrong error accounting is the smallest surprise.
 
 `gcs_max_conditional_put_bytes` bounds every conditional non-blob `PUT` on a generation dialect,
 including create-if-absent metadata/control artifacts and conditional replacements. It does not

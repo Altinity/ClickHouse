@@ -719,6 +719,7 @@ bool WriteBufferFromS3::completeMultipartUpload()
     size_t max_retry = std::max<UInt64>(request_settings[S3RequestSetting::max_unexpected_write_error_retries].value, 1UL);
     Aws::S3::S3Errors last_error_type = Aws::S3::S3Errors::NO_SUCH_KEY;
     String last_error_details;
+    /// Only the last answer decides whether the summary exception is recorded; a CAS write makes one attempt.
     bool last_answer_declared = false;
     for (size_t i = 0; i < max_retry; ++i)
     {
@@ -835,6 +836,7 @@ void WriteBufferFromS3::makeSinglepartUpload(WriteBufferFromS3::PartData && data
         size_t content_length = request.GetContentLength();
 
         size_t max_retry = std::max<UInt64>(request_settings[S3RequestSetting::max_unexpected_write_error_retries].value, 1UL);
+        /// Only the last answer decides whether the summary exception is recorded; a CAS write makes one attempt.
         bool last_answer_declared = false;
         for (size_t i = 0; i < max_retry; ++i)
         {

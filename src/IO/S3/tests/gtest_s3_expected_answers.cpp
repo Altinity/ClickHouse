@@ -339,7 +339,6 @@ public:
     }
 };
 
-/// Upstream takes `HTTPConnectionGroupType` instead of `bool for_disk_s3` and `NormalizedHTTPHeaderEntries` instead of `HTTPHeaderEntries`.
 DB::S3::PocoHTTPClientConfiguration makeExpectedAnswersClientConfiguration(const std::string & url, bool for_disk_s3, unsigned sdk_retries)
 {
     static DB::RemoteHostFilter remote_host_filter;

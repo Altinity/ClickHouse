@@ -282,13 +282,14 @@ detail::ConditionalWriteOutcome detail::finalizeConditionalWrite(WriteBuffer & b
     catch (S3Exception & e)
     {
         /// A stopped query's stored cause can be a `412` and says nothing about the write; any other `412` is the store's.
+        /// Not recorded here: the stored cause was recorded where the query failed.
         if (isQueryStoredCause(std::current_exception()))
             throw;
         if (e.isPreconditionFailed()
             || e.getExceptionName() == "NoSuchKey"
             || e.getS3ErrorCode() == Aws::S3::S3Errors::NO_SUCH_KEY)
             return ConditionalWriteOutcome::PreconditionLost;
-        /// The buffer may have built it uncounted, expecting it to map above.
+        /// The buffer built a declared answer unrecorded; an answer not mapped above is an error, so record it.
         e.recordToSystemErrors();
         throw;
     }

@@ -64,8 +64,8 @@ inline void setChecksumAlgorithm(R & request)
 };
 
 /// Non-template interface so callers that only see the SDK's `Aws::AmazonWebServiceRequest` base
-/// (e.g. `Client::BuildHttpRequest`) can still ask whether a request opted into the typed
-/// `NativeConditional` request mode, without knowing which `ExtendedRequest<BaseRequest>` it is.
+/// (e.g. `Client::BuildHttpRequest`) can read what a request carries for its HTTP attempts: the typed
+/// `NativeConditional` request mode, the expected answers and whether the caller counts network errors.
 class RequestWithNativeConditionalMode
 {
 public:
@@ -177,6 +177,8 @@ private:
     void setNetworkErrorsCountedByCaller(bool value) const { call_declaration.network_errors_counted_by_caller = value; }
 
     /// Belongs to one call of the request: a copy is another call and starts empty, a move keeps it.
+    /// `ExtendedRequest` must keep its implicit move: `getPutRequest`'s result moves into the upload task with it.
+    /// No lock: one thread sends a request at a time.
     struct CallDeclaration
     {
         ExpectedAnswers expected_answers;
