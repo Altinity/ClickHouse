@@ -5444,6 +5444,81 @@ TEST(CASFsck, PhantomDanglingFromDroppedRefIsReresolvedAway)
     EXPECT_TRUE(rep.clean());
 }
 
+/// Refs such as `detached/<part>` and `moving/<part>` carry a slash in the ref name; the late recheck
+/// must still look up the owning namespace, not a prefix of the label.
+class CASFsckSlashedRefName : public ::testing::TestWithParam<const char *>
+{
+};
+
+TEST_P(CASFsckSlashedRefName, DroppedRefWithADeletedBlobIsNotReportedMissing)
+{
+    auto backend = std::make_shared<RepublishOnListBackend>();
+    auto store = openPoolForTest(backend);
+    const RootNamespace ns{"00/aa@cas@"};
+    const String ref_name = GetParam();
+    const ManifestRef r1 = ref(1, 0xA1);
+    const DB::UInt128 h1 = u128Of("slashed-ref-dropped");
+
+    writeBlobBody(*backend, store->layout(), h1);
+    writeManifestRaw(*backend, store->layout(), ns, r1, {blobEntryFor("a", h1)});
+    const uint64_t initial_sequence = publishCommittedTransition(
+        *backend, store->layout(), ns, ref_name, std::nullopt, r1);
+    writeFsckCheckpoint(*backend, store->layout(), ns, RefTxnId{1, initial_sequence});
+
+    backend->armOnFirstList(store->layout().blobsPrefix(), [&]
+    {
+        const uint64_t drop_sequence = dropRefTransition(*backend, store->layout(), ns, ref_name, r1);
+        writeFsckCheckpoint(*backend, store->layout(), ns, RefTxnId{1, drop_sequence});
+
+        const String old_key = store->layout().blobKey(BlobRef{BlobHashAlgo::CityHash128, BlobDigest::fromU128(h1)});
+        OperationForTest nested_op(*backend);
+        const auto head = (*nested_op).head(old_key, Retry::once());
+        ASSERT_TRUE(head.has_value());
+        (*nested_op).remove(old_key, head->etag, Retry::once());
+    });
+
+    const FsckReport rep = runFsck(*store, /*detail*/true);
+    EXPECT_EQ(rep.dangling(), 0u);
+    EXPECT_EQ(rep.unchecked, 0u);
+    EXPECT_TRUE(rep.clean());
+}
+
+TEST_P(CASFsckSlashedRefName, CommittedRefWithADeletedBlobIsReportedMissingWithItsOwner)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = openPoolForTest(backend);
+    const RootNamespace ns{"00/aa@cas@"};
+    const String ref_name = GetParam();
+    const ManifestRef r1 = ref(1, 0xA1);
+    const DB::UInt128 h1 = u128Of("slashed-ref-committed");
+
+    writeBlobBody(*backend, store->layout(), h1);
+    writeManifestRaw(*backend, store->layout(), ns, r1, {blobEntryFor("a", h1)});
+    const uint64_t sequence = publishCommittedTransition(*backend, store->layout(), ns, ref_name, std::nullopt, r1);
+    writeFsckCheckpoint(*backend, store->layout(), ns, RefTxnId{1, sequence});
+
+    const String key = store->layout().blobKey(BlobRef{BlobHashAlgo::CityHash128, BlobDigest::fromU128(h1)});
+    OperationForTest op(*backend);
+    const auto head = (*op).head(key, Retry::once());
+    ASSERT_TRUE(head.has_value());
+    (*op).remove(key, head->etag, Retry::once());
+
+    const FsckReport rep = runFsck(*store, /*detail*/true);
+    EXPECT_EQ(rep.blobs_missing, 1u);
+    EXPECT_EQ(rep.unchecked, 0u);
+    bool found = false;
+    for (const FsckObject & o : rep.objects)
+        if (o.key == key)
+        {
+            found = true;
+            ASSERT_EQ(o.reachable_from.size(), 1u);
+            EXPECT_EQ(o.reachable_from.front(), ns.string() + "/" + ref_name);
+        }
+    EXPECT_TRUE(found);
+}
+
+INSTANTIATE_TEST_SUITE_P(DetachedAndMoving, CASFsckSlashedRefName, ::testing::Values("detached/p1", "moving/p1"));
+
 /// Companion: the fix must never HIDE a real loss. A blob that a CURRENT ref still names, but whose
 /// object is genuinely gone (an operator error, a storage-layer bug — NOT a legitimate GC delete),
 /// stays `dangling` after the re-resolve.
