@@ -246,7 +246,7 @@ private:
 
     ConditionalRemoveResult removeObjectIfTokenMatchesImpl(
         const StoredObject & object, const std::string & etag, const std::shared_ptr<const S3::Client> & used_client,
-        size_t attempt_seed);
+        size_t attempt_seed, bool missing_object_is_expected);
 
     void removeObjectsIfExistImpl(
         const StoredObjects & objects, const std::shared_ptr<const S3::Client> & used_client, size_t attempt_seed);

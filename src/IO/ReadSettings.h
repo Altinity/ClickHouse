@@ -207,6 +207,11 @@ struct ReadSettings
     /// attempt ≥ 2.
     size_t object_storage_attempt_number = 0;
 
+    /// A `404 NoSuchKey` to any GET of a reader built from these settings is an answer to the caller: no request
+    /// error, no `ReadBufferFromS3RequestsErrors`, no `system.errors`. Set it only on settings that build a reader
+    /// directly: a cache layer can hand the reader to another caller.
+    bool object_storage_missing_object_is_expected = false;
+
     ReadSettings adjustBufferSize(size_t file_size) const;
 
     /// Verification/metadata-read mode: disable every read-side cache (and the

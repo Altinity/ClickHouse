@@ -6,7 +6,6 @@
 
 #if USE_AWS_S3
 
-#include <IO/ExpectPreconditionFailedResponseScope.h>
 #include <IO/S3Common.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/ObjectStorageIteratorAsync.h>
 
@@ -642,13 +641,17 @@ void S3ObjectStorage::removeObjectsIfExist(const StoredObjects & objects)
 
 ConditionalRemoveResult S3ObjectStorage::removeObjectIfTokenMatches(const StoredObject & object, const std::string & etag)
 {
-    return removeObjectIfTokenMatchesImpl(object, etag, client.get(), /*attempt_seed=*/0);
+    return removeObjectIfTokenMatchesImpl(object, etag, client.get(), /*attempt_seed=*/0, /*missing_object_is_expected=*/false);
 }
 
 ConditionalRemoveResult S3ObjectStorage::removeObjectIfTokenMatches(
     const StoredObject & object, const std::string & etag, const ObjectStorageControlRequest & request)
 {
-    const auto remove = [&] { return removeObjectIfTokenMatchesImpl(object, etag, clientForRetryProfile(request), request.attempt_number); };
+    const auto remove = [&]
+    {
+        return removeObjectIfTokenMatchesImpl(
+            object, etag, clientForRetryProfile(request), request.attempt_number, request.missing_object_is_expected);
+    };
     return request.profile == ObjectStorageRetryProfile::SingleAttempt ? remove() : refreshAndRetryOnExpiredCredentials(remove);
 }
 
@@ -927,7 +930,7 @@ std::vector<ConditionalBatchRemoveResult> S3ObjectStorage::removeObjectsIfTokens
 
 ConditionalRemoveResult S3ObjectStorage::removeObjectIfTokenMatchesImpl(
     const StoredObject & object, const std::string & etag, const std::shared_ptr<const S3::Client> & used_client,
-    size_t attempt_seed)
+    size_t attempt_seed, bool missing_object_is_expected)
 {
     S3::DeleteObjectRequest request;
     request.SetBucket(uri.bucket);
@@ -936,6 +939,8 @@ ConditionalRemoveResult S3ObjectStorage::removeObjectIfTokenMatchesImpl(
     /// This is a content-addressed exact-token DELETE: mark it eligible for the typed NativeConditional
     /// mode, so a GCS-native client can send the generation token this etag actually encodes.
     request.setNativeConditional();
+    /// A 412 is the token mismatch this function returns as an outcome.
+    request.setExpectedAnswers({.missing_key = missing_object_is_expected, .precondition_failed = true});
     if (attempt_seed != 0)
         S3::setClickHouseAttemptNumber(request, attempt_seed);
 
@@ -947,13 +952,7 @@ ConditionalRemoveResult S3ObjectStorage::removeObjectIfTokenMatchesImpl(
             blob_storage_log->addEvent(BlobStorageLogElement::EventType::Delete, uri.bucket, object.remote_path,
                                        object.local_path, object.bytes_size, elapsed, code, message);
     };
-    /// A 412 is the token mismatch this function returns as an outcome, so it is declared for this one call.
-    /// A 404 needs no scope here: `S3::Client::DeleteObject` opens `Expect404ResponseScope` itself.
-    const auto [outcome, elapsed] = S3::measureDeleteRequest(1, [&]
-    {
-        ExpectPreconditionFailedResponseScope token_mismatch_is_an_outcome;
-        return used_client->DeleteObject(request);
-    }, log_object);
+    const auto [outcome, elapsed] = S3::measureDeleteRequest(1, [&] { return used_client->DeleteObject(request); }, log_object);
 
     if (outcome.IsSuccess())
     {

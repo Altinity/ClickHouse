@@ -15,7 +15,6 @@
 #include <Interpreters/FileCache/FileCache.h>
 
 #include <IO/Expect404ResponseScope.h>
-#include <IO/ExpectPreconditionFailedResponseScope.h>
 #include <IO/WriteHelpers.h>
 #include <IO/S3Common.h>
 #include <IO/S3/Requests.h>
@@ -99,13 +98,19 @@ bool isConditionFailureDeclared(const WriteSettings & settings)
         && (!settings.object_storage_write_if_match.empty() || !settings.object_storage_write_if_none_match.empty());
 }
 
-/// True when the write declares a failed condition and `error` is such a failure, see `S3::isWriteConditionFailedAnswer`.
-/// A 412 whose body does not name `PreconditionFailed` is not declared.
-bool isDeclaredWriteAnswer(const Aws::S3::S3Error & error, const WriteSettings & settings)
+/// The answers a declared conditional `PutObject` or `CompleteMultipartUpload` expects: 412 to its condition, and a
+/// missing key to an `If-Match` write. The other requests of an upload expect nothing.
+S3::ExpectedAnswers expectedWriteAnswers(const WriteSettings & settings)
 {
     if (!isConditionFailureDeclared(settings))
-        return false;
-    return S3::isWriteConditionFailedAnswer(error, /*is_if_match_write=*/ !settings.object_storage_write_if_match.empty());
+        return {};
+    return {.missing_key = !settings.object_storage_write_if_match.empty(), .precondition_failed = true};
+}
+
+/// Decided as for the request counter, so the buffer skips exactly the answers that counter skips.
+bool isDeclaredWriteAnswer(const Aws::S3::S3Error & error, const Aws::AmazonWebServiceRequest & request, Aws::Http::HttpMethod method)
+{
+    return S3::isExpectedAnswer(S3::Client::getConfirmableAnswers(request, method), error);
 }
 
 }
@@ -708,6 +713,7 @@ bool WriteBufferFromS3::completeMultipartUpload()
     /// createMultipartUpload throws first). Marking it anyway lets Task 4's native adapter reject a
     /// conditional CompleteMultipartUpload outright if that invariant is ever violated.
     req.setNativeConditional(write_settings.object_storage_request_mode == ObjectStorageRequestMode::NativeConditional);
+    req.setExpectedAnswers(expectedWriteAnswers(write_settings));
 
     Aws::S3::Model::CompletedMultipartUpload multipart_upload;
     for (size_t i = 0; i < multipart_tags.size(); ++i)
@@ -732,13 +738,7 @@ bool WriteBufferFromS3::completeMultipartUpload()
             ProfileEvents::increment(ProfileEvents::DiskS3CompleteMultipartUpload);
 
         Stopwatch watch;
-        auto outcome = [&]
-        {
-            std::optional<ExpectPreconditionFailedResponseScope> condition_failure_is_expected;
-            if (isConditionFailureDeclared(write_settings))
-                condition_failure_is_expected.emplace();
-            return object_creation_client->CompleteMultipartUpload(req);
-        }();
+        auto outcome = object_creation_client->CompleteMultipartUpload(req);
         auto elapsed = watch.elapsedMicroseconds();
 
         ProfileEvents::increment(ProfileEvents::WriteBufferFromS3Microseconds, elapsed);
@@ -755,7 +755,7 @@ bool WriteBufferFromS3::completeMultipartUpload()
             return true;
         }
 
-        last_answer_declared = isDeclaredWriteAnswer(outcome.GetError(), write_settings);
+        last_answer_declared = isDeclaredWriteAnswer(outcome.GetError(), req, Aws::Http::HttpMethod::HTTP_POST);
         if (!last_answer_declared)
             ProfileEvents::increment(ProfileEvents::WriteBufferFromS3RequestsErrors, 1);
 
@@ -823,6 +823,7 @@ S3::PutObjectRequest WriteBufferFromS3::getPutRequest(PartData & data)
     /// The actual PUT that produces a CAS incarnation token: eligible for the typed NativeConditional
     /// HTTP mode when the caller marked this write as such (see WriteSettings::object_storage_request_mode).
     req.setNativeConditional(write_settings.object_storage_request_mode == ObjectStorageRequestMode::NativeConditional);
+    req.setExpectedAnswers(expectedWriteAnswers(write_settings));
 
     return req;
 }
@@ -853,14 +854,7 @@ void WriteBufferFromS3::makeSinglepartUpload(WriteBufferFromS3::PartData && data
             CurrentThread::WriteThrottlingScope write_throttling_scope(write_settings.remote_throttler);
 
             Stopwatch watch;
-            /// Opened here, on the thread that runs the upload, which may be a pool thread.
-            auto outcome = [&]
-            {
-                std::optional<ExpectPreconditionFailedResponseScope> condition_failure_is_expected;
-                if (isConditionFailureDeclared(write_settings))
-                    condition_failure_is_expected.emplace();
-                return object_creation_client->PutObject(request);
-            }();
+            auto outcome = object_creation_client->PutObject(request);
             auto elapsed = watch.elapsedMicroseconds();
 
             ProfileEvents::increment(ProfileEvents::WriteBufferFromS3Microseconds, elapsed);
@@ -876,7 +870,7 @@ void WriteBufferFromS3::makeSinglepartUpload(WriteBufferFromS3::PartData && data
                 return;
             }
 
-            last_answer_declared = isDeclaredWriteAnswer(outcome.GetError(), write_settings);
+            last_answer_declared = isDeclaredWriteAnswer(outcome.GetError(), request, Aws::Http::HttpMethod::HTTP_PUT);
             if (!last_answer_declared)
                 ProfileEvents::increment(ProfileEvents::WriteBufferFromS3RequestsErrors, 1);
 
