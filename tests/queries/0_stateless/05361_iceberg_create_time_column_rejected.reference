@@ -1,9 +1,12 @@
-Unsupported type for iceberg Time
-Unsupported type for iceberg Time
-Unsupported type for iceberg Time
-Unsupported type for iceberg Time
-Unsupported type for iceberg Time
-Unsupported type for iceberg Time
-Unsupported type for iceberg Time
+Unsupported type for iceberg Time64(9)
+Unsupported type for iceberg Time64(9)
+Unsupported type for iceberg Time64(9)
+Unsupported type for iceberg Time64(9)
+Unsupported type for iceberg Time64(9)
+Unsupported type for iceberg Time64(9)
+Unsupported type for iceberg Time64(9)
+1	01:02:03.000000	7
+2	\N	\N
 id	Int64
+tm	Nullable(Time64(6))
 c	Nullable(Int64)
