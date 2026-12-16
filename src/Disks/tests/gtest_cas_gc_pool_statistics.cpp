@@ -1234,6 +1234,37 @@ TEST(CASGCPoolStatistics, StuckRemovalIsCountedAtThePublishedRound)
     EXPECT_EQ(gc.poolStatistics().head()->namespaces_stuck_removing, std::optional<uint64_t>(1));
 }
 
+/// A rebuild whose own round is the first at which the removal reaches `gc_stuck_removal_rounds` counts it as stuck,
+/// though the round it replaces did not.
+TEST(CASGCPoolStatistics, RebuildAtTheStuckThresholdCountsTheRemovalAsStuck)
+{
+    Scenario s;
+    const std::vector<uint64_t> zero = blobsInShard(0, 2);
+    s.publish(kNsA, "t1", {zero[0]});
+    s.publish(kNsB, "t2", {zero[1]});
+    Gc gc(s.store, kGc);
+    foldRound(gc);
+    const uint64_t threshold = s.store->poolConfig().gc_stuck_removal_rounds;
+    ASSERT_GT(threshold, 1u);
+    s.startRemoving(kNsA, stateOf(*s.backend, s.layout()).round);
+    for (;;)
+    {
+        foldRound(gc);
+        const std::optional<uint64_t> age = removingAgeOf(adoptedStats(*s.backend, s.layout()).head);
+        ASSERT_TRUE(age.has_value());
+        ASSERT_LT(*age, threshold);
+        if (*age + 1 == threshold)
+            break;
+    }
+    ASSERT_EQ(adoptedStats(*s.backend, s.layout()).head.namespaces_stuck_removing, std::optional<uint64_t>(0));
+
+    const RebuildReport rebuilt = gc.runRebuildRound(/*force=*/true, {}, nullptr, {});
+    ASSERT_TRUE(rebuilt.performed) << rebuilt.refusal;
+    const FoldStatsHead after = adoptedStats(*s.backend, s.layout()).head;
+    ASSERT_EQ(removingAgeOf(after), std::optional<uint64_t>(threshold));
+    EXPECT_EQ(after.namespaces_stuck_removing, std::optional<uint64_t>(1));
+}
+
 /// A rebuild of a pool with nothing removing publishes zero stuck removals, not an unknown figure.
 TEST(CASGCPoolStatistics, RebuildPublishesZeroStuckRemovals)
 {
