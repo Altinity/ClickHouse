@@ -7352,6 +7352,38 @@ TEST(CASFsckPartial, ALateRecheckThatRunsOutOfTimeEndsTheScanAsPartialInsteadOfK
     EXPECT_EQ(report.blobs_missing, 0u) << "the loss was never confirmed: " << formatFsckSummary(report);
 }
 
+/// The late recheck's read of the manifest that names the missing blob gives up with less time left than one attempt:
+/// that is the scan's timeout too, not an unchecked namespace under a missing-blob verdict the recheck never confirmed.
+TEST(CASFsckPartial, ALateRecheckManifestReadThatRunsOutOfTimeEndsTheScanAsPartial)
+{
+    auto backend = std::make_shared<EnvelopeFsckFaultBackend>();
+    PoolPtr store = openPoolForTest(backend);
+    const Layout & layout = store->layout();
+    const RootNamespace ns{"00/late_manifest_out_of_time@cas@"};
+    const ManifestRef r = ref(9, 0xBB);
+    writeManifestRaw(*backend, layout, ns, r, {blobEntryFor("a", numberedBlobHash(1))});
+    writeFsckCheckpoint(*backend, layout, ns,
+        RefTxnId{1, publishCommittedTransition(*backend, layout, ns, "tbl", std::nullopt, r)});
+    const String manifest_key = layout.manifestKey(ManifestId{ns, r});
+    const FsckReport control = runFsck(*store, /*detail=*/false);
+    ASSERT_EQ(control.blobs_missing, 1u) << "positive control: the late recheck confirms the loss";
+
+    const auto clock = VirtualRetryClock::installOn(store);
+    const ToolDeadline deadline = fsckDeadlineIn(*store, std::chrono::seconds(2));
+    backend->beforeHead(layout.blobKey(blobRefOf(1)), [&]
+    {
+        advanceUntilLeft(*clock, deadline, kFsckEnvelopeMs / 2);
+        backend->timed_out_reads.insert(manifest_key);
+    });
+
+    const FsckReport report = runFsck(*store, /*detail=*/false, {}, deadline, /*partial_on_deadline=*/true);
+
+    ASSERT_TRUE(report.partial) << formatFsckSummary(report);
+    EXPECT_NE(report.partial_reason.find("exceeded the deadline during 'walking refs'"), String::npos) << report.partial_reason;
+    EXPECT_EQ(report.unchecked, 0u) << formatFsckSummary(report);
+    EXPECT_EQ(report.blobs_missing, 0u) << "the loss was never confirmed: " << formatFsckSummary(report);
+}
+
 /// The scan's last phase reads the owner of each orphan manifest: a deadline that passes there ends the scan as
 /// partial instead of returning a finished one.
 TEST(CASFsckPartial, ADeadlinePassingInTheOrphanManifestReadsEndsTheDetailScanAsPartial)
