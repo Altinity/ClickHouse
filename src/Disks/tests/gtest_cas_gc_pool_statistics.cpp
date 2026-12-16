@@ -3541,8 +3541,54 @@ std::pair<std::set<String>, std::set<String>> ownedKeys(const Scenario & s)
 
 }
 
-/// Seeded random histories with `FORCE` rebuilds at random points after the first fold. Every fold equals both
-/// oracles. After quiescence no garbage is left, nothing owned is deleted, and a further rebuild changes nothing.
+namespace
+{
+
+/// Writes a snapshot of `ns` at the end of its chain, from the history's own record of its owners, and names it in
+/// the checkpoint. False when the table has no checkpoint yet or one already names its last record.
+bool snapshotTable(Churn & h, const RootNamespace & ns, const std::map<String, Churn::Precommit> & bodiless)
+{
+    OperationForTest op(*h.s.backend);
+    const std::optional<NamespaceLifeId> life = CasRefCatalog::lifeIfCataloged(*op, h.s.layout(), ns);
+    if (!life)
+        return false;
+    const std::optional<CkptSample> sample = readCkpt(*op, h.s.layout(), *life);
+    if (!sample || !sample->ckpt.committed_through || sample->ckpt.checkpoint_snapshot_id == sample->ckpt.committed_through)
+        return false;
+    const RefTxnId through = *sample->ckpt.committed_through;
+    RefTableSnapshot snapshot = minimalLiveSnapshot(ns.string(), through);
+    for (const auto & [table, manifest] : h.s.live)
+        if (manifest.ns == ns)
+            snapshot.committed.push_back(committedRow(table, manifest.manifest_ref));
+    std::map<String, ManifestRef> precommits;
+    for (const std::map<String, Churn::Precommit> * owners : {&std::as_const(h.precommits), &bodiless})
+        for (const auto & [table, precommit] : *owners)
+            if (precommit.ns == ns)
+                precommits.emplace(table, precommit.manifest_ref);
+    for (const auto & [table, manifest_ref] : precommits)
+        snapshot.precommits.push_back(RefOwnerBinding{RefOwnerKind::Precommit, table, manifest_ref});
+    writeRefSnapshotRaw(*h.s.backend, h.s.layout(), snapshot);
+    RefCkpt next = sample->ckpt;
+    next.checkpoint_snapshot_id = through;
+    replaceRecoverableCkptForRawFixture(*h.s.backend, h.s.layout(), ns, next);
+    return true;
+}
+
+bool anyLifeHeld(Scenario & s)
+{
+    for (const auto & [life_id, row] : adoptedSeal(s).ref_lives)
+        if (row.coverage.hold)
+            return true;
+    return false;
+}
+
+}
+
+/// Seeded random histories with `FORCE` rebuilds at random points after the first fold. A precommit whose manifest
+/// lands later holds its table, so a rebuild can count that table at the end of its chain and the others at their
+/// cursors; a snapshot can lie above a table's cursor. Every fold with no table held equals both oracles. After
+/// quiescence nothing owned is deleted, no garbage is left but the keys `may_stay` names, and a further rebuild
+/// changes nothing.
 /// `CAS_REBUILD_SEED` replays one history; `CAS_REBUILD_SEEDS` sets how many run.
 TEST(CASGCRebuild, RandomHistoryWithRebuildsLeavesNoGarbage)
 {
@@ -3587,19 +3633,84 @@ TEST(CASGCRebuild, RandomHistoryWithRebuildsLeavesNoGarbage)
                     tables.push_back(table);
             return tables;
         };
+        /// Precommits whose manifest is not written yet: the fold holds their table at the first of them until it
+        /// lands. Each is kept with the operation that added it.
+        std::map<String, Churn::Precommit> bodiless;
+        std::map<String, int> bodiless_since;
+        /// The owners at the start of the operation, and those it landed.
+        std::map<uint64_t, std::pair<RootNamespace, ManifestRef>> owned_before;
+        const auto land = [&](String table)
+        {
+            const Churn::Precommit precommit = bodiless.at(table);
+            h.s.writeSized(precommit.ns, precommit.blobs, inlineFiles(), precommit.manifest_ref);
+            h.s.owned[precommit.manifest_ref.build_sequence] = {precommit.ns, precommit.manifest_ref};
+            owned_before[precommit.manifest_ref.build_sequence] = {precommit.ns, precommit.manifest_ref};
+            h.precommits[table] = precommit;
+            bodiless.erase(table);
+            bodiless_since.erase(table);
+        };
+        /// Keys a correct GC may leave, which this history does not reclaim with the orphan manifest sweep:
+        /// - a fold with a held table deletes no manifest body, so the bodies whose removal it folds stay;
+        /// - a rebuild counts a held table at the end of its chain, so the parts removed after its cursor stay with
+        ///   their blobs.
+        std::set<String> may_stay;
+        /// The parts of each table removed after its fold cursor: build sequence to the operation that removed it.
+        std::map<RootNamespace, std::map<uint64_t, int>> removed_after_cursor;
+        /// The operation that wrote the record a held table's cursor stops before.
+        std::map<RootNamespace, int> held_at;
+        const auto fold = [&]
+        {
+            const bool suppressed = h.fold().deletion_suppressed;
+            const CasFoldSeal seal = adoptedSeal(h.s);
+            OperationForTest operation(*h.s.backend);
+            std::map<RootNamespace, int> held_now;
+            for (const auto & [table, since] : bodiless_since)
+            {
+                const RootNamespace & ns = bodiless.at(table).ns;
+                const auto life = CasRefCatalog::lifeIfCataloged(*operation, h.s.layout(), ns);
+                const auto row = life ? seal.ref_lives.find(life->incarnation) : seal.ref_lives.end();
+                if (row != seal.ref_lives.end() && row->second.coverage.hold)
+                    held_now[ns] = held_now.contains(ns) ? std::min(held_now[ns], since) : since;
+            }
+            held_at = held_now;
+            for (auto & [ns, removed] : removed_after_cursor)
+            {
+                const int folded_before = held_at.contains(ns) ? held_at.at(ns) : std::numeric_limits<int>::max();
+                std::erase_if(removed, [&](const auto & part)
+                {
+                    if (part.second >= folded_before)
+                        return false;
+                    if (suppressed)
+                        may_stay.insert(h.s.layout().manifestKey(ManifestId{ns, ref(part.first, 1)}));
+                    return true;
+                });
+            }
+        };
         const auto quiesce = [&]
         {
-            for (int round = 0; round < 6; ++round)
+            for (int round = 0; round < 6 || (round < 40 && anyLifeHeld(h.s)); ++round)
             {
-                h.fold();
+                fold();
                 h.s.store->renewWatermarkOnce();
             }
+        };
+        const auto expect_no_garbage = [&](const std::set<String> & owned, const String & prefix)
+        {
+            const std::set<String> present = keysUnder(*h.s.backend, prefix);
+            std::set<String> unexpected;
+            std::set_difference(present.begin(), present.end(), owned.begin(), owned.end(),
+                                std::inserter(unexpected, unexpected.end()));
+            std::erase_if(unexpected, [&](const String & key) { return may_stay.contains(key); });
+            EXPECT_TRUE(unexpected.empty()) << "garbage under " << prefix << ": " << *unexpected.begin();
+            EXPECT_TRUE(std::includes(present.begin(), present.end(), owned.begin(), owned.end()))
+                << "a deleted owner under " << prefix;
         };
 
         constexpr int operations = 60;
         for (int op = 0; op < operations && !::testing::Test::HasFailure(); ++op)
         {
-            const uint64_t kind = below(20);
+            owned_before = h.s.owned;
+            const uint64_t kind = below(22);
             const std::vector<String> tables = liveTables();
             String executed = "none";
             if (kind < 5)
@@ -3663,6 +3774,9 @@ TEST(CASGCRebuild, RandomHistoryWithRebuildsLeavesNoGarbage)
             {
                 executed = "drop table";
                 const size_t at = below(tables_ns.size());
+                /// The removal names every owner of the table, so its pending manifests land first.
+                while (!bodiless.empty())
+                    land(bodiless.begin()->first);
                 h.removeNamespace(tables_ns[at]);
                 tables_ns[at] = churnNamespace(next_table_ns++);
             }
@@ -3670,31 +3784,80 @@ TEST(CASGCRebuild, RandomHistoryWithRebuildsLeavesNoGarbage)
             {
                 /// Before the first fold no seal is adopted, and the rebuild counts every table at the end of its chain.
                 executed = "rebuild";
-                rebuildRound(*h.gc);
+                const bool any_held = anyLifeHeld(h.s);
+                const RebuildReport rep = h.gc->runRebuildRound(/*force*/ true, {}, nullptr, {});
+                if (!rep.performed)
+                {
+                    /// A held table is counted at the end of its chain, which reads its precommit.
+                    executed = "rebuild refused";
+                    EXPECT_FALSE(bodiless.empty()) << rep.refusal;
+                    EXPECT_NE(rep.refusal.find("live precommit"), String::npos) << rep.refusal;
+                }
+                else if (any_held)
+                {
+                    executed = "rebuild over a held table";
+                    for (const auto & [ns, since] : held_at)
+                        for (const auto & [sequence, removed_by] : removed_after_cursor[ns])
+                        {
+                            may_stay.insert(h.s.layout().manifestKey(ManifestId{ns, ref(sequence, 1)}));
+                            for (const uint64_t blob : h.s.written.at(sequence).blobs)
+                                may_stay.insert(h.s.layout().blobKey(blobOf(blob)));
+                        }
+                }
+                if (rep.performed)
+                {
+                    for (const auto & [ns, since] : held_at)
+                        removed_after_cursor.erase(ns);
+                    held_at.clear();
+                }
             }
             else if (kind < 19)
             {
                 executed = "restart";
                 h.restart();
             }
+            else if (kind < 20)
+            {
+                executed = "bodiless precommit";
+                const String table = "t" + std::to_string(h.next_table++);
+                const RootNamespace ns = tableNamespace();
+                const ManifestRef manifest_ref = ref(h.s.next_sequence++, 1);
+                addPrecommitTransition(*h.s.backend, h.s.layout(), ns, UInt128(0), table, std::nullopt, manifest_ref);
+                bodiless[table] = Churn::Precommit{ns, manifest_ref, freshBlobs()};
+                bodiless_since[table] = op;
+            }
+            else if (kind < 21 && !bodiless.empty())
+            {
+                executed = "manifest lands";
+                land(bodiless.begin()->first);
+            }
+            else if (kind < 22 && snapshotTable(h, tableNamespace(), bodiless))
+                executed = "snapshot";
             ++kinds[executed];
+            for (const auto & [sequence, owner] : owned_before)
+                if (!h.s.owned.contains(sequence))
+                    removed_after_cursor[owner.first].emplace(sequence, op);
             SCOPED_TRACE("operation " + std::to_string(op) + ", " + executed);
-            if (executed != "rebuild" && below(3) == 0)
+            if (!executed.starts_with("rebuild") && below(3) == 0)
             {
                 ++kinds["fold"];
-                h.fold();
+                fold();
                 h.s.store->renewWatermarkOnce();
-                h.expectEqualsOracles("operation " + std::to_string(op));
+                if (!anyLifeHeld(h.s))
+                    h.expectEqualsOracles("operation " + std::to_string(op));
             }
         }
         if (::testing::Test::HasFailure())
             break;
 
+        while (!bodiless.empty())
+            land(bodiless.begin()->first);
         quiesce();
+        ASSERT_FALSE(anyLifeHeld(h.s)) << "a table is still held at quiescence";
         h.expectEqualsOracles("quiescence");
         const auto [manifests, blobs] = ownedKeys(h.s);
-        EXPECT_EQ(keysUnder(*h.s.backend, manifests_root), manifests) << "garbage or a deleted owner among the manifests";
-        EXPECT_EQ(keysUnder(*h.s.backend, h.s.layout().blobsPrefix()), blobs) << "garbage or a deleted owner among the blobs";
+        expect_no_garbage(manifests, manifests_root);
+        expect_no_garbage(blobs, h.s.layout().blobsPrefix());
 
         const CasFoldSeal before = adoptedSeal(h.s);
         rebuildRound(*h.gc);
@@ -3703,8 +3866,8 @@ TEST(CASGCRebuild, RandomHistoryWithRebuildsLeavesNoGarbage)
         EXPECT_EQ(after.ref_lives, before.ref_lives) << "a rebuild at quiescence changed a row";
         quiesce();
         h.expectEqualsOracles("quiescence after the last rebuild");
-        EXPECT_EQ(keysUnder(*h.s.backend, manifests_root), manifests);
-        EXPECT_EQ(keysUnder(*h.s.backend, h.s.layout().blobsPrefix()), blobs);
+        expect_no_garbage(manifests, manifests_root);
+        expect_no_garbage(blobs, h.s.layout().blobsPrefix());
         if (::testing::Test::HasFailure())
             break;
     }
@@ -3713,7 +3876,8 @@ TEST(CASGCRebuild, RandomHistoryWithRebuildsLeavesNoGarbage)
         std::cout << " " << name << "=" << count;
     std::cout << std::endl;
     for (const char * name : {"add", "drop", "merge", "precommit", "promote", "remove precommit", "rename", "freeze", "unfreeze",
-                              "drop table", "rebuild", "restart", "fold"})
+                              "drop table", "rebuild", "restart", "fold", "bodiless precommit", "manifest lands", "snapshot",
+                              "rebuild over a held table"})
         EXPECT_GT(kinds[name], 0u) << name << " never happened";
 }
 
