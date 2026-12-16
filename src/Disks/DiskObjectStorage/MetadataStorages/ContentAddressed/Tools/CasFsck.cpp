@@ -2043,6 +2043,7 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
             ++report.manifests_unreferenced;
             if (detail)
             {
+                deadline.check("listing manifests");
                 BuildPrefix prefix;
                 const bool parsed = parseBuildPrefix(layout, mkey, prefix);
                 FsckObject o;
@@ -2059,6 +2060,8 @@ void runFsckImpl(Pool & store, bool detail, const FsckProgress & on_progress, co
         }
     }
     debris_phase.end();
+    /// The reads above are not bounded by the deadline, so a scan over its limit must not return as finished.
+    deadline.check("listing manifests");
     report.coverage.manifests_listed = true;
 }
 

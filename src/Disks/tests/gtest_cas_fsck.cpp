@@ -7360,6 +7360,7 @@ TEST(CASFsckPartial, ADeadlinePassingInTheOrphanManifestReadsEndsTheDetailScanAs
     PoolPtr store = openPoolForTest(backend);
     const Layout & layout = store->layout();
     const RootNamespace ns{"00/orphan_deadline@cas@"};
+    writeFsckCheckpoint(*backend, layout, ns, RefTxnId{1, appendRefLogSeed(*backend, layout, ns, {})});
     writeManifestRaw(*backend, layout, ns, ref(1, 0xC1), {blobEntryFor("a", numberedBlobHash(1))});
     const FsckReport control = runFsck(*store, /*detail=*/true);
     ASSERT_EQ(control.manifests_unreferenced, 1u) << "positive control: the manifest is an orphan";
