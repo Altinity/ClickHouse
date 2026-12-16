@@ -7153,6 +7153,7 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
     if (state_readable && !force)
     {
         rep.refusal = "gc/state is readable; FORCE replaces a readable baseline";
+        rep.is_refused_before_lease = true;
         return rep;
     }
 

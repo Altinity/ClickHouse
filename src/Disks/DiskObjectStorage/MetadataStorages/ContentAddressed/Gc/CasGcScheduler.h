@@ -173,8 +173,9 @@ private:
     void onLeaseAcquired();
 
     /// Runs the round of one attempt into `report` and returns how it ended. Fills `error` when the round returned
-    /// without doing what it was run for.
-    using RoundBody = std::function<GcRoundLogRecord::Status(Cas::RoundReport & report, const String & round_attempt_id, String & error)>;
+    /// without doing what it was run for, and sets `is_refused_before_lease` when it refused before taking the GC lease.
+    using RoundBody = std::function<GcRoundLogRecord::Status(
+        Cas::RoundReport & report, const String & round_attempt_id, String & error, bool & is_refused_before_lease)>;
 
     /// One round attempt: the kind of round its body runs, known before the body's first request, and the body.
     struct Round
@@ -213,8 +214,9 @@ private:
         Cas::GcPhase current_phase = Cas::GcPhase::AcquireLease;
     };
 
-    /// Ends the attempt in `live` and records how it finished.
-    void publishAttemptEnd(const GcRoundLogRecord & fin) noexcept;
+    /// Ends the attempt in `live` and records how it finished. A `Failed` attempt counts in `CASGCRoundsFailed` unless
+    /// it was refused before taking the GC lease.
+    void publishAttemptEnd(const GcRoundLogRecord & fin, bool is_refused_before_lease) noexcept;
 
     const Cas::PoolPtr store;
     const std::chrono::seconds interval;

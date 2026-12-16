@@ -783,7 +783,8 @@ TEST(CASGCRebuildRound, RequestWhoseTickFindsTheLeaseGoneIsDropped)
 }
 
 /// A request queued without `FORCE` over an undecodable `gc/state` whose tick finds the state healthy again refuses.
-/// The refusal is `Failed`, not `NotLeader`: this server still holds the lease.
+/// The refusal is `Failed`, not `NotLeader`: this server still holds the lease. It is refused before the round takes
+/// the lease, so it is not counted in `CASGCRoundsFailed`.
 TEST(CASGCRebuildRound, RequestWhoseTickFindsTheStateHealthyFails)
 {
     auto backend = std::make_shared<CountingBackend>();
@@ -805,12 +806,15 @@ TEST(CASGCRebuildRound, RequestWhoseTickFindsTheStateHealthyFails)
     overwrite(*backend, layout.gcStateKey(), "not a gc/state");
 
     repair = true;
+    const uint64_t failed_before = ProfileEvents::global_counters[ProfileEvents::CASGCRoundsFailed];
     sched.queueRebuild(/*force*/ false);
     ASSERT_TRUE(sink.waitForFinishes(1, Rec::Trigger::Rebuild));
+    const uint64_t failed_after = ProfileEvents::global_counters[ProfileEvents::CASGCRoundsFailed];
     sched.stop();
     ASSERT_FALSE(repair.load()) << "the tick did not repair the state";
     const Rec fin = finishOf(sink.lastAttemptOf(Rec::Trigger::Rebuild));
     EXPECT_EQ(fin.status, Rec::Status::Failed);
+    EXPECT_EQ(failed_after - failed_before, 0u) << "a rebuild refused before it took the lease is not a failed round";
     /// A refusal throws nothing, so the refusal text is all a reader of the `Failed` row has.
     EXPECT_EQ(fin.error_code, 0);
     EXPECT_NE(fin.error.find("gc/state is readable; FORCE replaces a readable baseline"), String::npos) << fin.error;
@@ -898,7 +902,8 @@ TEST(CASGCRebuildRound, StopWithAQueuedRequestDropsIt)
 }
 
 /// A rebuild round that refuses does not count as a successful GC round in the scheduler's health; one that installs a
-/// baseline does. The scheduler holds the lease and has run no other round.
+/// baseline does. The scheduler holds the lease and has run no other round. The refusal comes after the round took the
+/// lease, so it counts in `CASGCRoundsFailed`.
 TEST(CASGCRebuildRound, RefusedRebuildIsNotASuccessInTheHealth)
 {
     for (const bool refused : {true, false})
@@ -928,12 +933,15 @@ TEST(CASGCRebuildRound, RefusedRebuildIsNotASuccessInTheHealth)
                 ASSERT_EQ((*op).removeCurrent(key, Retry::standard()), Removal::Removed);
         }
 
+        const uint64_t failed_before = ProfileEvents::global_counters[ProfileEvents::CASGCRoundsFailed];
         sched.queueRebuild(/*force*/ true);
         ASSERT_TRUE(sink.waitForFinishes(1, Rec::Trigger::Rebuild));
+        const uint64_t failed_after = ProfileEvents::global_counters[ProfileEvents::CASGCRoundsFailed];
         const CasGcScheduler::GcHealth health = sched.gcHealth();
         sched.stop();
         const Rec fin = finishOf(sink.lastAttemptOf(Rec::Trigger::Rebuild));
         EXPECT_EQ(fin.status, refused ? Rec::Status::Failed : Rec::Status::Ok) << fin.error;
+        EXPECT_EQ(failed_after - failed_before, refused ? 1u : 0u);
         EXPECT_EQ(health.ever_succeeded, !refused);
     }
 }

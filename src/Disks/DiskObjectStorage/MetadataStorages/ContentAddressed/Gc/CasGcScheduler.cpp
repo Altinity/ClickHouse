@@ -319,7 +319,7 @@ void CasGcScheduler::onLeaseAcquired()
 
 CasGcScheduler::Round CasGcScheduler::regularRound(bool allow_steal)
 {
-    return {Cas::GcRoundKind::Folding, [this, allow_steal](Cas::RoundReport & report, const String & round_attempt_id, String &)
+    return {Cas::GcRoundKind::Folding, [this, allow_steal](Cas::RoundReport & report, const String & round_attempt_id, String &, bool &)
     {
         (void)gc.runRegularRound([this] { onLeaseAcquired(); }, allow_steal, Cas::UniversePolicy::kDefault, &report,
             round_attempt_id);
@@ -329,11 +329,13 @@ CasGcScheduler::Round CasGcScheduler::regularRound(bool allow_steal)
 
 CasGcScheduler::Round CasGcScheduler::rebuildRound(bool force)
 {
-    return {Cas::GcRoundKind::Rebuild, [this, force](Cas::RoundReport & report, const String & round_attempt_id, String & error)
+    return {Cas::GcRoundKind::Rebuild,
+        [this, force](Cas::RoundReport & report, const String & round_attempt_id, String & error, bool & is_refused_before_lease)
     {
         const Cas::RebuildReport rebuilt = gc.runRebuildRound(force, [this] { onLeaseAcquired(); }, &report, round_attempt_id);
         if (!rebuilt.performed)
             error = rebuilt.refusal;
+        is_refused_before_lease = rebuilt.is_refused_before_lease;
         return Cas::rebuildRoundVerdict(rebuilt);
     }};
 }
@@ -520,7 +522,8 @@ Cas::RoundReport CasGcScheduler::runRoundLogged(GcRoundLogRecord::Trigger trigge
     try
     {
         String error;
-        const Rec::Status verdict = round.body(rep, round_attempt_id, error);
+        bool is_refused_before_lease = false;
+        const Rec::Status verdict = round.body(rep, round_attempt_id, error, is_refused_before_lease);
         /// A rebuild that holds the lease and refuses is not a success.
         if (verdict == Rec::Status::Ok || verdict == Rec::Status::TooFewChanges)
         {
@@ -546,7 +549,7 @@ Cas::RoundReport CasGcScheduler::runRoundLogged(GcRoundLogRecord::Trigger trigge
         {
             tryLogCurrentException(log, "CA GC round counters dropped");
         }
-        publishAttemptEnd(fin);
+        publishAttemptEnd(fin, is_refused_before_lease);
         attempt_end_published = true;
         log_finish();
         emit(fin);
@@ -577,14 +580,14 @@ Cas::RoundReport CasGcScheduler::runRoundLogged(GcRoundLogRecord::Trigger trigge
         {
         }
         if (!attempt_end_published)
-            publishAttemptEnd(fin);
+            publishAttemptEnd(fin, /*is_refused_before_lease=*/ false);
         log_finish();
         emit(fin);
         throw;
     }
 }
 
-void CasGcScheduler::publishAttemptEnd(const GcRoundLogRecord & fin) noexcept
+void CasGcScheduler::publishAttemptEnd(const GcRoundLogRecord & fin, bool is_refused_before_lease) noexcept
 {
     using Status = GcRoundLogRecord::Status;
     /// Copied before the lock: an allocation failure drops the text, never the end of the attempt.
@@ -612,7 +615,7 @@ void CasGcScheduler::publishAttemptEnd(const GcRoundLogRecord & fin) noexcept
     live.phases_in_round = 0;
     std::swap(ended_group, live.round_group);
     std::swap(ended_baseline, live.round_baseline);
-    if (fin.status == Status::Failed)
+    if (fin.status == Status::Failed && !is_refused_before_lease)
         ProfileEvents::incrementNoTrace(ProfileEvents::CASGCRoundsFailed);
     else if (fin.status == Status::Cancelled)
         ProfileEvents::incrementNoTrace(ProfileEvents::CASGCRoundsCancelled);

@@ -131,6 +131,8 @@ struct RebuildReport
     bool is_forced = false;
     /// Refused because another server holds the GC lease: the round ends as `NotLeader`, like a regular round.
     bool is_lease_held_elsewhere = false;
+    /// Refused before the round took the GC lease: `gc/state` is readable and the request has no `FORCE`.
+    bool is_refused_before_lease = false;
     String refusal;
     uint64_t round = 0;
     uint64_t generation = 0;
