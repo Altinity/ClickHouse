@@ -446,7 +446,8 @@ SYSTEM CAS GC REBUILD FORCE cas;
 - **Progress.** `system.cas_gc` shows `trigger = 'Rebuild'` and the live `phase`. The outcome is the `RoundFinish` row
   with `trigger = 'Rebuild'` in `system.cas_gc_log`. The figures of the new baseline are in `phase_metrics` of that
   round's `ReplayOwners` row.
-- **Not kept.** A queued request is lost on `SYSTEM CAS GC STOP` and on a restart. A stopped round commits nothing.
+- **Not kept.** A queued request is one attempt. It is lost on `SYSTEM CAS GC STOP`, on a restart and when its round
+  fails; the server log then says `the request is dropped`. Run the command again. A stopped round commits nothing.
 
 The `phase_metrics` keys of the rebuild's `ReplayOwners` row:
 
