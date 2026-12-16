@@ -386,7 +386,7 @@ SYSTEM CAS GC RUN cas;
 Run it on the GC leader (`is_leader = 1` in `system.cas_gc`). One node leads each pool; a non-leader
 returns `status = 'NotLeader'`, zero counts and no error; the lease holder it saw may be a stale incumbent whose lease has not yet expired. On a pool that `cas-migrate-pool` migrated before any GC ran, `gc/state` holds a lease that was
 never held, and a manual run takes it at once. A manual run never takes a lease another server holds. It renews its own
-lease and takes a free or never-held one, also on a stopped scheduler. It creates an absent `gc/state` only if this scheduler has no earlier observation of it; otherwise it fails with `CORRUPTED_DATA`. Avoid manual runs while GC is held for an investigation, and after `gc/state` was lost.
+lease and takes a free or never-held one, also on a stopped scheduler. It creates an absent `gc/state` only if this scheduler has no earlier observation of it; otherwise it fails with `CORRUPTED_DATA`. A manual run that returns `NotLeader` records no such observation, so it does not protect against a later loss of `gc/state`. Avoid manual runs while GC is held for an investigation, and after `gc/state` was lost.
 
 One row per disk it ran on; the columns are in [command output](#output-gc-run). `status` is `Ok`, `NotLeader` or `TooFewChanges`; a failed round raises its exception.
 `gc_round_attempt_id` joins the row to the round's rows in `system.cas_gc_log`. `blobs_pending_delete` and `blobs_in_pipeline` describe the pipeline after the
