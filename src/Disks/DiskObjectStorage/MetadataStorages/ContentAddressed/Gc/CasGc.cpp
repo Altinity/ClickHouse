@@ -2803,8 +2803,8 @@ std::optional<std::pair<uint64_t, uint64_t>> Gc::newestFoldSealRef(bool unsealed
     if (newest)
         return newest;
 
-    /// THE VIRGIN VERDICT, and everything it rests on. `gc/state` is already known absent or
-    /// unreadable (the caller's precondition); the wide listing found nothing; and one narrow probe of
+    /// THE VIRGIN VERDICT, and everything it rests on. `gc/state` is already known to adopt no fold
+    /// seal (the caller's precondition); the wide listing found no seal; and one narrow probe of
     /// generation 1 -- the first generation any pool would ever mint -- also finds nothing. That is
     /// three pieces of ENUMERATION evidence and no point read, because the seal key's attempt component
     /// has no arithmetic successor to probe. A caller that reads unsealed generations as debris gets the
@@ -2833,14 +2833,17 @@ std::optional<std::pair<uint64_t, uint64_t>> Gc::newestFoldSealRef(bool unsealed
 
     LOG_WARNING(logger,
         "CAS GC rebuild PROCEEDING AS NEVER-SEALED: no fold seal was found by the broad listing of {} "
-        "or by the generation-1 probe, and gc/state is absent or unreadable, so NO durable hold is "
-        "carried forward. IMPLICATION: if this pool HAS sealed and then pruned, generation 1 is gone "
-        "legitimately and this verdict rests on a total enumeration blackout -- holds may be lost and "
+        "or by the generation-1 probe{}, and gc/state adopts no fold seal (it is absent, unreadable or at "
+        "generation 0), so NO durable hold is carried forward. IMPLICATION: if this pool HAS sealed and "
+        "then pruned, generation 1 is gone legitimately and this verdict rests on a total enumeration "
+        "blackout -- holds may be lost and "
         "GC may reclaim blobs a held namespace still protects. The verdict rests on ENUMERATION ALONE: "
         "no point read can prove it, because a fold seal key needs an attempt component that is a "
         "lease sequence number. Verify with the store operator that the object listing is complete "
         "before trusting this rebuild.",
-        top);
+        top,
+        listed_anything || genesis.generation_exists
+            ? "; the generations they found hold no seal and are taken as debris of an interrupted round" : "");
     return std::nullopt;
 }
 
