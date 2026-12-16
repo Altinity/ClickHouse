@@ -33,4 +33,4 @@ last_round_duration_microseconds	Nullable(UInt64)
 last_error_code	Int32
 last_error	String
 last_success_time	Nullable(DateTime)
-deferred_rounds	UInt64
+too_few_changes_rounds	UInt64

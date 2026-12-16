@@ -92,7 +92,7 @@ ColumnsDescription StorageSystemCasGc::getColumnsDescription()
         {"last_error_code", std::make_shared<DataTypeInt32>(), "Exception code of the last finished attempt when it was `Failed` or `Cancelled`; 0 otherwise."},
         {"last_error", std::make_shared<DataTypeString>(), "`error` of the last finished attempt, as in `system.cas_gc_log`: the exception message."},
         {"last_success_time", nullable_date_time, "End of the last attempt that led a round: `Ok` or `TooFewChanges`."},
-        {"deferred_rounds", std::make_shared<DataTypeUInt64>(), "Consecutive finished attempts that deferred the fold."},
+        {"too_few_changes_rounds", std::make_shared<DataTypeUInt64>(), "Consecutive finished attempts that ended `TooFewChanges`."},
     };
 }
 
@@ -149,7 +149,7 @@ void StorageSystemCasGc::appendRow(MutableColumns & res_columns, const String & 
     res_columns[i++]->insert(s.last_error_code);
     res_columns[i++]->insert(s.last_error);
     res_columns[i++]->insert(nullableDateTime(s.last_success_time));
-    res_columns[i++]->insert(s.deferred_rounds);
+    res_columns[i++]->insert(s.too_few_changes_rounds);
 }
 
 void StorageSystemCasGc::fillData(MutableColumns & res_columns, ContextPtr context, const ActionsDAG::Node *, std::vector<UInt8>) const

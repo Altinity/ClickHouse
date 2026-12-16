@@ -510,7 +510,7 @@ void CasGcScheduler::publishAttemptEnd(const GcRoundLogRecord & fin) noexcept
         live.last_success_time = now;
         live.last_led_round_duration_microseconds = fin.duration_microseconds;
     }
-    live.deferred_rounds = fin.status == Status::TooFewChanges ? live.deferred_rounds + 1 : 0;
+    live.too_few_changes_rounds = fin.status == Status::TooFewChanges ? live.too_few_changes_rounds + 1 : 0;
 }
 
 void CasGcScheduler::LivePublisher::phaseStarted(Cas::GcPhase phase) noexcept

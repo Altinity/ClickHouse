@@ -56,7 +56,7 @@ Zero counts and false flags are valid measured values. NULL means no value is av
 - `last_error_code` ([Int32](/sql-reference/data-types/int-uint)) — Exception code of the last finished attempt when it was `Failed` or `Cancelled`. `0` otherwise.
 - `last_error` ([String](/sql-reference/data-types/string)) — `error` of the last finished attempt, as in `system.cas_gc_log`: the exception message.
 - `last_success_time` ([Nullable(DateTime)](/sql-reference/data-types/nullable)) — End of the last attempt that led a round: `Ok` or `TooFewChanges`.
-- `deferred_rounds` ([UInt64](/sql-reference/data-types/int-uint)) — Consecutive finished attempts that deferred the fold.
+- `too_few_changes_rounds` ([UInt64](/sql-reference/data-types/int-uint)) — Consecutive finished attempts that ended `TooFewChanges`.
 
 ## Live values {#live-values}
 

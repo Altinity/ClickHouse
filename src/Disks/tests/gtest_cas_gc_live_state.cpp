@@ -377,15 +377,15 @@ TEST(CASGCLiveState, StoppedAndManualRun)
     EXPECT_FALSE(after.next_tick_time.has_value());
 }
 
-/// `deferred_rounds` counts the trailing run of deferred attempts and returns to 0 after a fold.
-TEST(CASGCLiveState, DeferredRoundsCountAndReset)
+/// `too_few_changes_rounds` counts the trailing run of `TooFewChanges` attempts and returns to 0 after a fold.
+TEST(CASGCLiveState, TooFewChangesRoundsCountAndReset)
 {
     auto backend = std::make_shared<InMemoryBackend>();
     auto store = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test"});
     std::vector<Rec> rows;
     CasGcScheduler sched(store, kRequestedRoundsOnly, "test::gc", "ca", [&](const Rec & r) { rows.push_back(r); });
 
-    const auto trailing_deferred = [&]
+    const auto trailing_too_few_changes = [&]
     {
         UInt64 count = 0;
         for (auto it = rows.rbegin(); it != rows.rend(); ++it)
@@ -402,19 +402,19 @@ TEST(CASGCLiveState, DeferredRoundsCountAndReset)
     for (int i = 0; i < 2; ++i)
     {
         ASSERT_TRUE(sched.runOneRoundNow(Rec::Trigger::Manual).deferred) << "round " << i;
-        EXPECT_EQ(sched.liveState().deferred_rounds, trailing_deferred());
+        EXPECT_EQ(sched.liveState().too_few_changes_rounds, trailing_too_few_changes());
     }
-    EXPECT_EQ(sched.liveState().deferred_rounds, 2u);
+    EXPECT_EQ(sched.liveState().too_few_changes_rounds, 2u);
 
     seedGarbageBlobs(store, 2);
     bool folded = false;
     for (int i = 0; i < 8 && !folded; ++i)
     {
         folded = !sched.runOneRoundNow(Rec::Trigger::Manual).deferred;
-        EXPECT_EQ(sched.liveState().deferred_rounds, trailing_deferred()) << "round " << i;
+        EXPECT_EQ(sched.liveState().too_few_changes_rounds, trailing_too_few_changes()) << "round " << i;
     }
     ASSERT_TRUE(folded) << "no round folded within eight rounds";
-    EXPECT_EQ(sched.liveState().deferred_rounds, 0u);
+    EXPECT_EQ(sched.liveState().too_few_changes_rounds, 0u);
 }
 
 /// A reader returns while `stop` is joining a round held inside a request.
@@ -1682,7 +1682,7 @@ TEST(CASGCLiveState, ColumnOrderAndTypes)
         "phase_number", "phases_in_round", "phase", "phase_elapsed_microseconds", "phase_work_done", "phase_work_total",
         "phase_metrics", "ProfileEvents",
         "last_round_status", "last_round_end_time", "last_round_duration_microseconds", "last_error_code", "last_error",
-        "last_success_time", "deferred_rounds"};
+        "last_success_time", "too_few_changes_rounds"};
     EXPECT_EQ(names, expected);
 
     EXPECT_EQ(description.get("gc_stopped_since").type->getName(), "Nullable(DateTime)");
