@@ -630,9 +630,13 @@ TEST(CASGCRebuildLostState, HoldOfTheNewestSealSurvivesARebuildOverGarbage)
         overwrite(*backend, layout.gcStateKey(), kGarbage);
 
         Gc rebuilder(store, kRebuilder);
-        const RebuildReport rep = rebuilder.rebuildBaseline(/*force*/ false);
+        RoundReport progress;
+        const RebuildReport rep = rebuilder.runRebuildRound(/*force*/ false, {}, &progress, {});
         ASSERT_TRUE(rep.performed) << rep.refusal;
         EXPECT_EQ(rep.adopted_seal_generation, newer.snap_generation);
+        EXPECT_EQ(progress.namespaces_held, 1u) << "the round's own report counts the carried hold";
+        ASSERT_TRUE(rebuilder.poolStatistics().head().has_value());
+        EXPECT_EQ(rebuilder.poolStatistics().head()->namespaces_held, std::optional<uint64_t>(1));
         const auto row_of_adopted = [&]
         {
             const GcState st = stateOf(*backend, layout);

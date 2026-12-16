@@ -100,6 +100,23 @@ void countCatalogStates(std::span<const CatalogEntry> entries, FoldStatsHead & h
     head.oldest_removing_round = is_oldest_unknown ? std::nullopt : oldest_removing;
 }
 
+uint64_t countStuckRemovals(std::span<const CatalogEntry> entries, const std::map<UInt128, RefLifeFoldState> & published_lives,
+                            uint64_t round, uint64_t threshold_rounds)
+{
+    uint64_t stuck = 0;
+    for (const CatalogEntry & entry : entries)
+    {
+        if (entry.state != NsState::Removing || !entry.removal_started_round)
+            continue;
+        if (const auto life = published_lives.find(entry.incarnation); life != published_lives.end() && life->second.cleanup_evidence)
+            continue;
+        const uint64_t started = *entry.removal_started_round;
+        if (round >= started && round - started >= threshold_rounds)
+            ++stuck;
+    }
+    return stuck;
+}
+
 UInt128 foldSealChecksum(std::string_view stored_bytes)
 {
     return sourceEdgeRunChecksum(stored_bytes);

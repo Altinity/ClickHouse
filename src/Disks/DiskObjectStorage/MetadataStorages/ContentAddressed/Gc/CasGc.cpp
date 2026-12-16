@@ -1759,7 +1759,7 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
         GcPhaseTimer t(phase_hooks, GcPhase::PlanFold);
         const bool row_decision_due = rowDecisionDue(state, new_round);
         walk_plan.emplace(buildRefWalkPlan(listRefPrefix(state, state_etag, &t, throw_if_round_stopped)));
-        statistics_head.namespaces_stuck_removing = reportStuckRemovals(*walk_plan, state.round);
+        reportStuckRemovals(*walk_plan, state.round);
         const RefScanSummary & ref_scan = walk_plan->refScan();
         const size_t changed = walk_plan->changedRows();
         defer_round = shouldDeferRound(changed, row_decision_due, rounds_since_last_fold_,
@@ -1855,6 +1855,8 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
     tryStatisticsStep("the collection", [&]
     {
         countCatalogStates(walk_plan->catalogCut().catalog.entries, statistics_head);
+        statistics_head.namespaces_stuck_removing = countStuckRemovals(walk_plan->catalogCut().catalog.entries,
+            folded.fold_seal.ref_lives, new_round, store->poolConfig().gc_stuck_removal_rounds);
         statistics_head.namespaces_held = report.namespaces_held;
         uint64_t condemned = 0;
         uint64_t oldest_candidate = std::numeric_limits<uint64_t>::max();
@@ -2482,9 +2484,8 @@ RoundReport Gc::runRegularRound(std::function<void()> on_lease_acquired, bool al
     return report;
 }
 
-uint64_t Gc::reportStuckRemovals(const RefPlan & plan, uint64_t current_round)
+void Gc::reportStuckRemovals(const RefPlan & plan, uint64_t current_round)
 {
-    uint64_t stuck = 0;
     for (const UInt128 & life_id : plan.lifeIds())
     {
         const auto warning = stuckRemovalWarning(
@@ -2494,9 +2495,7 @@ uint64_t Gc::reportStuckRemovals(const RefPlan & plan, uint64_t current_round)
             continue;
         ProfileEvents::increment(ProfileEvents::CASGCStuckRemovals);
         LOG_WARNING(logger, "{}", *warning);
-        ++stuck;
     }
-    return stuck;
 }
 
 std::optional<ManifestFigures> Gc::foldManifestEdges(GcReadAhead & reads, const ManifestId & id, int sign, std::vector<BlobDelta> & deltas,
@@ -7306,6 +7305,7 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
             row.cleanup_evidence = RefCleanupEvidence{.remove_txn_id = *st.getRemoveTxnId()};
     }
     rep.namespaces = seen_ns.size();
+    round_report.namespaces_held = namespaces_held;
 
     /// A REBUILD CONDEMNS NOTHING. Condemning every listed body under `blobs/` that the traversal did not
     /// reach would condemn the blobs of a part appended after the replay of its life.
@@ -7388,6 +7388,8 @@ RebuildReport Gc::rebuildBaselineBody(bool force, std::optional<String> & state_
     tryStatisticsStep("the collection", [&]
     {
         countCatalogStates(rebuild_walk_plan.catalogCut().catalog.entries, statistics_head);
+        statistics_head.namespaces_stuck_removing = countStuckRemovals(rebuild_walk_plan.catalogCut().catalog.entries,
+            seal.ref_lives, round, store->poolConfig().gc_stuck_removal_rounds);
         statistics_head.namespaces_held = namespaces_held;
         uint64_t ref_log_keys = 0;
         for (const auto & [scanned_life, ids] : rebuild_ref_scan.logs_by_life)

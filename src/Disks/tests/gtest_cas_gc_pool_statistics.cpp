@@ -1191,6 +1191,50 @@ TEST(CASGCPoolStatistics, RebuildRoundRecordsTheSameOldestRemovingRound)
     EXPECT_EQ(removingAgeOf(after), std::optional<uint64_t>(after.round - dropped));
 }
 
+/// A `Removing` namespace with no cleanup evidence counts as stuck once its age at the round the head is published for
+/// reaches `gc_stuck_removal_rounds`, the age the head shows; a rebuild counts it the same way.
+TEST(CASGCPoolStatistics, StuckRemovalIsCountedAtThePublishedRound)
+{
+    Scenario s;
+    const std::vector<uint64_t> zero = blobsInShard(0, 2);
+    s.publish(kNsA, "t1", {zero[0]});
+    s.publish(kNsB, "t2", {zero[1]});
+    Gc gc(s.store, kGc);
+    foldRound(gc);
+    const uint64_t threshold = s.store->poolConfig().gc_stuck_removal_rounds;
+    ASSERT_GT(threshold, 1u);
+    s.startRemoving(kNsA, stateOf(*s.backend, s.layout()).round);
+    for (;;)
+    {
+        foldRound(gc);
+        const FoldStatsHead head = adoptedStats(*s.backend, s.layout()).head;
+        const std::optional<uint64_t> age = removingAgeOf(head);
+        ASSERT_TRUE(age.has_value());
+        EXPECT_EQ(head.namespaces_stuck_removing, std::optional<uint64_t>(*age >= threshold ? 1 : 0)) << "age " << *age;
+        if (*age >= threshold)
+            break;
+    }
+
+    const RebuildReport rebuilt = gc.runRebuildRound(/*force=*/true, {}, nullptr, {});
+    ASSERT_TRUE(rebuilt.performed) << rebuilt.refusal;
+    const FoldStatsHead after = adoptedStats(*s.backend, s.layout()).head;
+    EXPECT_EQ(after.namespaces_stuck_removing, std::optional<uint64_t>(1));
+    ASSERT_TRUE(gc.poolStatistics().head().has_value());
+    EXPECT_EQ(gc.poolStatistics().head()->namespaces_stuck_removing, std::optional<uint64_t>(1));
+}
+
+/// A rebuild of a pool with nothing removing publishes zero stuck removals, not an unknown figure.
+TEST(CASGCPoolStatistics, RebuildPublishesZeroStuckRemovals)
+{
+    Scenario s;
+    s.publish(kNsA, "t1", {blobsInShard(0, 1)[0]});
+    Gc gc(s.store, kGc);
+    foldRound(gc);
+    const RebuildReport rebuilt = gc.runRebuildRound(/*force=*/true, {}, nullptr, {});
+    ASSERT_TRUE(rebuilt.performed) << rebuilt.refusal;
+    EXPECT_EQ(adoptedStats(*s.backend, s.layout()).head.namespaces_stuck_removing, std::optional<uint64_t>(0));
+}
+
 /// A drop that found no `gc/state` stamps round 0, which names no round: the age is unknown, not the round of the
 /// pool, and no other row's round stands in for it.
 TEST(CASGCPoolStatistics, RemovingNamespaceStampedWithRoundZeroHasNoAge)

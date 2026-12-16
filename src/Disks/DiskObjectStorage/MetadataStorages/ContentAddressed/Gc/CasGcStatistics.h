@@ -5,6 +5,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasRefCatalogFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasBlobInDegree.h>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -24,6 +25,12 @@ bool isBoundTo(const FoldStatsHead & head, uint64_t generation, uint64_t attempt
 /// `oldest_removing_round`. A `Removing` row with round 0 leaves it unset: a drop that found no `gc/state` stamps 0,
 /// which names no round, so the oldest is unknown rather than the round of another row.
 void countCatalogStates(std::span<const CatalogEntry> entries, FoldStatsHead & head);
+
+/// The `Removing` rows of `entries` without cleanup evidence in `published_lives` whose removal started at least
+/// `threshold_rounds` rounds before `round`, the round the figures are published for. Shared by the fold and the
+/// rebuild, so both publish the same count for the same catalog and coverage.
+uint64_t countStuckRemovals(std::span<const CatalogEntry> entries, const std::map<UInt128, RefLifeFoldState> & published_lives,
+                            uint64_t round, uint64_t threshold_rounds);
 
 /// What the round did for one GC shard.
 struct FoldStatsShardInput

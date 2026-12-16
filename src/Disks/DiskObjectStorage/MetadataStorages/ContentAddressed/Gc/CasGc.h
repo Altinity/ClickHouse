@@ -1117,8 +1117,8 @@ private:
     IntentCreateResult createIntentOnWorker(CasOperation & worker, const Layout & layout, const BlobRef & ref,
                                             const CanonicalIdentity & identity) const;
 
-    /// Returns the number of lives it warned about.
-    uint64_t reportStuckRemovals(const RefPlan & plan, uint64_t current_round);
+    /// Warns about every life whose removal is stuck. The published count is `countStuckRemovals`.
+    void reportStuckRemovals(const RefPlan & plan, uint64_t current_round);
 
     /// What one fold produced. The blob deltas are sealed
     /// into a write-once generation; `fold_seal` is the durable index of WHAT WAS FOLDED (a CasFoldSeal),
