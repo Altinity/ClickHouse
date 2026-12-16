@@ -591,7 +591,7 @@ The command returns one row per disk it ran on (multiple rows when `disk_name` i
 
 The `blobs_pending_delete` and `blobs_in_pipeline` gauges describe the pipeline after the round, not the round's own work, and are `NULL` unless `status = 'Ok'`: a round that did not fold measured nothing. `blobs_in_pipeline = 0` over several rounds in a row, with `blobs_awaiting_fold = 0` in a complete `cas-fsck --detail` scan, shows that the pipeline is empty. Counts of a round that did no work are `0`. One node leads each pool, and a non-leader returns `NotLeader`, a `NULL` `gc_round_number`, zero counts and no error. These are node-local results. `ON CLUSTER` returns the distributed DDL status instead, not this row.
 
-A manual run always executes, regardless of [`SYSTEM CAS GC STOP`](#system-cas-gc-stop-start): `STOP` pauses only the background scheduler on that disk. A manual run never takes a lease another server holds: it returns `NotLeader`. It renews its own lease, claims a free one (owner and sequence `0`) and creates an absent `gc/state`, also on a stopped scheduler. Avoid manual runs while GC is held for an investigation, and after `gc/state` was lost.
+A manual run always executes, regardless of [`SYSTEM CAS GC STOP`](#system-cas-gc-stop-start): `STOP` pauses only the background scheduler on that disk. A manual run never takes a lease another server holds: it returns `NotLeader`. It renews its own lease, claims a free one (owner and sequence `0`) and creates an absent `gc/state` if this scheduler has no earlier observation of it, also on a stopped scheduler. Avoid manual runs while GC is held for an investigation, and after `gc/state` was lost.
 
 ### `SYSTEM CAS GC REBUILD` {#system-cas-gc-rebuild}
 
@@ -611,8 +611,8 @@ listed in [CAS command output](/antalya/cas/operations/debugging#output-gc-rebui
 The disk stays in service meanwhile.
 
 The command needs a writable disk with GC enabled. It never takes a GC lease over: it runs when `gc/state` is absent
-or holds a free lease (owner and sequence `0`). Any held lease, also one of a stopped local scheduler, refuses it with
-`another GC leader holds the lease`. It also refuses when `gc/state` was written by a newer build or is below generation 4.
+or holds a free lease (owner and sequence `0`). Any held lease, also one of a stopped local scheduler, refuses it. `FORCE` does not bypass that check: the error is
+`another GC leader holds the lease`, and without `FORCE` a healthy adopted baseline is refused first. It also refuses when `gc/state` was written by a newer build or is below generation 4.
 Without `FORCE` it refuses a readable `gc/state` with a healthy adopted baseline. `FORCE` skips only that check, and the
 check can confirm that objects exist without validating their contents. A `gc/state` that does not decode fails the
 command with `CORRUPTED_DATA`, with or without `FORCE`: the command does not repair it. With `ON CLUSTER` the command

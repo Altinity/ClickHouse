@@ -111,8 +111,8 @@ of the old life that is still running stops in `IdentityLost` at its next remoun
 | `previous life remains` | `ABORTED` | the message names the first part left: catalog rows (with the first namespaces and their state), `cas/manifests/<server_root_id>/` or `roots/<server_root_id>/` |
 | `kept changing` | `ABORTED` | the owner or the slot changed under every rejoin attempt of this start; restart |
 
-For `previous life remains`, catalog rows and manifests are removed by GC over several rounds: run `SYSTEM CAS GC RUN '<disk>'` on the GC leader
-(`is_leader = 1` in `system.cas_gc`) and restart. A late object under `roots/<server_root_id>/` is not reclaimed by GC and blocks the rejoin. Do not delete it by hand: it can belong to another member. Escalate.
+For `previous life remains`, catalog rows and manifests are removed by GC over several rounds. First check that no one stopped GC on purpose (a manual run and a restart bypass a stop; see [GC does not run](/antalya/cas/operations/health#gc-not-running)). Then wait for background cleanup, or run `SYSTEM CAS GC RUN '<disk>'` on the GC leader
+(`is_leader = 1` in `system.cas_gc`), and restart after the cleanup. A late object under `roots/<server_root_id>/` is not reclaimed by GC and blocks the rejoin. Do not delete it by hand: it can belong to another member. Escalate.
 The operator rule for rerunning a decommission is in [bringing a member back](/antalya/cas/operations/migration#rejoin-rerun-rule).
 
 ## The mount lease {#mount-lease}

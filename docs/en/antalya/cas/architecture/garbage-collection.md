@@ -148,7 +148,7 @@ signals stayed frozen across two paced observations; the candidate then rewrites
 increments `seq`, and `CAS`es. A conflict is re-observed and re-decided; if the refreshed state
 shows a live incumbent the steal declines and the round finishes `NotLeader`. A new process has no
 recorded observations, so it can never steal on first sight. A manual `SYSTEM CAS GC RUN` may
-acquire or renew but never steals, and it records nothing of a foreign lease it reads, so it cannot start the observation window of a later takeover.
+acquire or renew but never steals. It records the foreign lease it reads as an observation, like any round, but never acts on it.
 
 **A lease that was never held.** A `gc/state` whose lease reads `owner = 0` and `seq = 0` was written by no GC:
 `cas-migrate-pool` leaves it on a pool that never ran one. Any caller takes it with the conditional write at once,
@@ -1453,7 +1453,7 @@ that a `GC` round refuses as corrupt).
 
 | Command | Effect |
 |---|---|
-| `SYSTEM CAS GC RUN [<disk>]` | One synchronous round execution on the contacted node; only the lease holder (the GC leader, `is_leader = 1` in `system.cas_gc`) makes progress, and on any other node the command returns `status = 'NotLeader'`, zero counts and no error. The disk is optional: without it every content-addressed disk on the node runs one round. It runs even while the scheduler is stopped, and it can take a free lease, renew its own and create an absent `gc/state` there; it never takes a lease another server holds |
+| `SYSTEM CAS GC RUN [<disk>]` | One synchronous round execution on the contacted node; only the lease holder (the GC leader, `is_leader = 1` in `system.cas_gc`) makes progress, and on any other node the command returns `status = 'NotLeader'`, zero counts and no error. The disk is optional: without it every content-addressed disk on the node runs one round. It runs even while the scheduler is stopped, and it can take a free lease, renew its own and, if this scheduler has not observed a `gc/state` before, create an absent one; it never takes a lease another server holds |
 | `SYSTEM CAS GC STOP <disk>` / `SYSTEM CAS GC START <disk>` | Stop or resume future background rounds on that disk's scheduler, preserving its identity. The disk is required |
 | `SYSTEM CAS GC REBUILD [FORCE] <disk>` (`clickhouse-disks --query 'cas-gc-rebuild'`) | Rebuilds the `GC` baseline from the ref logs, the ref snapshots and the part manifests they name. It never takes a lease over, and it deletes no blob and no manifest. Eligibility, refusals, `FORCE` and what the rebuild carries over are in [`SYSTEM CAS GC REBUILD`](/antalya/cas/operations/debugging#sql-gc-rebuild). The disk is required |
 | `clickhouse-disks --query 'cas-gc-dryrun'` | Opens the disk read-only, constructs a non-leader `GC`, and prints the condemned rows of the adopted state with a reason per entry. Write-free, resolves runs through the seal's references, and leaves out a GC shard a round refuses as corrupt, naming it instead. Prints its header, shard and row lines as described in [command output](/antalya/cas/operations/debugging#output-gc-dryrun) (a shard a round would refuse is a `Failed` line; no shard lines when `gc/state` is absent), and fails with `CORRUPTED_DATA` when `gc/state` names a fold seal that is absent. It does not fold new owner events, so away from quiescence it can over-report, and its listed keys need not be a subset of what a later round deletes. Its output must never feed a real delete |

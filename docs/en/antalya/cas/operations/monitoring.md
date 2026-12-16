@@ -78,7 +78,7 @@ ORDER BY server_root_id;
 **Is a dead server's slot holding GC back?** A slot of a dead server that GC has not yet fenced is the candidate: an `Expired`
 slot, or a `Corrupt` one. GC skips clean and already fenced slots, so a `Terminated` or `Fenced` slot does not hold it back. GC fences a
 dead server only after it has observed the same lease token unchanged for the longer of its own and the declared lease, plus 5 % of that, plus `cas_mount_renew_period_ms`: 52 s at the earliest with the defaults. How long it takes in practice depends on the observation cadence of a stable leader. The query shows candidates only. The `CheckMountLeases` phase rows of `system.cas_gc_log` give totals only: slots that are live,
-released, already fenced, and the ones the round fenced; `mounts_fenced` of the `RoundFinish` row counts the new fences. The per-slot fact is the `MountFence` row of
+released and already fenced. Read `mounts_fenced` from the `RoundFinish` row for the new fences. The per-slot fact is the `MountFence` row of
 `system.cas_log`, written by the GC leader with the fenced slot's `server_root_id`.
 
 ```sql
