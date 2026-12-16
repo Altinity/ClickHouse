@@ -35,7 +35,8 @@ mkdir -p "${PACKED_POOL}" "${DISABLED_POOL}"
 
 # Runs `SYSTEM CAS GC RUN` until `SYSTEM CAS FSCK` reads zero in every named column, at most 60 rounds; returns 1
 # if it never does. The loop reads FSCK, not the figures of a round: a round that did not fold reports none, and the
-# scheduled round may do the last fold. A column missing from the FSCK header fails the test instead of reading as 0.
+# scheduled round may do the last fold. A column missing from the FSCK header, or a non-numeric value, fails the test
+# instead of reading as 0.
 drain_gc_until_fsck_zero()
 {
     local disk_name=$1
@@ -55,12 +56,14 @@ drain_gc_until_fsck_zero()
                     for (i = 1; i <= n; i++)
                     {
                         if ($col[wanted[i]] == "\\N") { print "null " wanted[i]; exit }
+                        if ($col[wanted[i]] !~ /^[0-9]+$/) { print "nonnumeric " wanted[i] "=" $col[wanted[i]]; exit }
                         sum += $col[wanted[i]]
                     }
                     print sum
                 }')
         case "${leftovers}" in
             missing*) echo "SYSTEM CAS FSCK has no column '${leftovers#missing }'" >&2; exit 1 ;;
+            nonnumeric*) echo "SYSTEM CAS FSCK returned a non-numeric value: ${leftovers#nonnumeric }" >&2; exit 1 ;;
             0) return 0 ;;
         esac
         sleep 0.5
@@ -75,7 +78,7 @@ drain_gc()
     local disk_name=$1
     local output_name=$2
 
-    drain_gc_until_fsck_zero "${disk_name}" "blobs_unreferenced manifests_unreferenced blobs_missing manifests_missing_or_mismatched" || exit 1
+    drain_gc_until_fsck_zero "${disk_name}" "blobs_unreferenced manifests_unreferenced blobs_missing manifests_missing_or_mismatched intents_listed" || exit 1
     echo "${output_name}_gc_drained" 1
 }
 
