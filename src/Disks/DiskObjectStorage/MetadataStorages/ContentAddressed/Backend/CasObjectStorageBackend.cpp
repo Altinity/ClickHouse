@@ -1,6 +1,8 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasObjectStorageBackend.h>
 
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasEtag.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasOwner.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasUploadGuard.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequests.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFormat.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/Local/LocalObjectStorage.h>
@@ -122,6 +124,21 @@ void recordConditionalWriteOutcome(CasWriteOutcome outcome)
             ProfileEvents::increment(ProfileEvents::CASConditionalWriteUnresolved);
             return;
     }
+}
+
+Backend::RawRemoval toRawRemoval(const ConditionalRemoveResult & result)
+{
+    switch (result.outcome)
+    {
+        case ConditionalRemoveOutcome::Removed:
+            /// A delete marker can hide a version whose bytes still occupy storage.
+            return result.created_delete_marker ? Backend::RawRemoval::DeleteMarker : Backend::RawRemoval::Removed;
+        case ConditionalRemoveOutcome::TokenMismatch:
+            return Backend::RawRemoval::Mismatch;
+        case ConditionalRemoveOutcome::NotFound:
+            return Backend::RawRemoval::Gone;
+    }
+    UNREACHABLE();
 }
 
 }
@@ -262,12 +279,18 @@ detail::ConditionalWriteOutcome detail::finalizeConditionalWrite(WriteBuffer & b
     {
         buf.finalize();
     }
-    catch (const S3Exception & e)
+    catch (S3Exception & e)
     {
+        /// A stopped query's stored cause can be a `412` and says nothing about the write; any other `412` is the store's.
+        /// Not recorded here: the stored cause was recorded where the query failed.
+        if (isQueryStoredCause(std::current_exception()))
+            throw;
         if (e.isPreconditionFailed()
             || e.getExceptionName() == "NoSuchKey"
             || e.getS3ErrorCode() == Aws::S3::S3Errors::NO_SUCH_KEY)
             return ConditionalWriteOutcome::PreconditionLost;
+        /// The buffer built a declared answer unrecorded; an answer not mapped above is an error, so record it.
+        e.recordToSystemErrors();
         throw;
     }
     return ConditionalWriteOutcome::Applied;
@@ -355,6 +378,10 @@ std::expected<String, Backend::RawConflict> ObjectStorageBackend::nativeConditio
 /// Any other error (network, auth, throttle, corruption) propagates unchanged — fail-closed.
 static bool isObjectNotFound(const std::exception & e)
 {
+    /// A stopped query's stored cause can carry a not-found code and says nothing about the key. Any other miss
+    /// is the store's answer: the S3 client replaces a miss it sees under a killed query with the query's exception.
+    if (isQueryStoredCause(std::current_exception()))
+        return false;
 #if USE_AWS_S3
     if (const auto * s3e = dynamic_cast<const S3Exception *>(&e))
         return s3e->getS3ErrorCode() == Aws::S3::S3Errors::NO_SUCH_KEY
@@ -643,8 +670,10 @@ std::optional<Backend::Raw> ObjectStorageBackend::readUnder(const String & key, 
             /// replaced: without the scope the HTTP client logs the 404 at Error, and a stateless
             /// test whose stderr is checked fails on the log line alone.
             Expect404ResponseScope scope;
+            auto read_settings = readSettingsFor(request);
+            read_settings.object_storage_missing_object_is_expected = true;
             auto got = object_storage->readSmallObjectAndGetObjectMetadata(
-                StoredObject(key), readSettingsFor(request), casMaxStoredObjectBytes());
+                StoredObject(key), read_settings, casMaxStoredObjectBytes());
             return Raw{std::move(got.data), normalizeTokenValue(got.metadata.etag)};
         }
         catch (const std::exception & e)
@@ -697,15 +726,17 @@ std::unique_ptr<ReadBuffer> ObjectStorageBackend::stream(const String & key, Tra
     {
         /// Same reason as `readUnder`: a not-found is an ordinary answer, not an error to log.
         Expect404ResponseScope scope;
+        auto read_settings = getReadSettings();
+        read_settings.object_storage_missing_object_is_expected = true;
         std::unique_ptr<ReadBufferFromFileBase> buf;
         if (mode == Mode::Native)
-            buf = object_storage->readObject(StoredObject(key), getReadSettings(), /*read_hint=*/std::nullopt);
+            buf = object_storage->readObject(StoredObject(key), read_settings, /*read_hint=*/std::nullopt);
         else
         {
             /// Same lock the other emulated paths take, held across the open alone: there is no token
             /// to observe here, so nothing else needs to be serialized with it.
             std::lock_guard lock(emu_mutex);
-            buf = object_storage->readObject(StoredObject(emuPath(key)), getReadSettings(), /*read_hint=*/std::nullopt);
+            buf = object_storage->readObject(StoredObject(emuPath(key)), read_settings, /*read_hint=*/std::nullopt);
         }
         buf->nextIfAtEnd();
         return buf;
@@ -765,6 +796,9 @@ SentinelProbeResult ObjectStorageBackend::probeSentinelUnder(const String & key,
 #if USE_AWS_S3
         catch (const S3Exception & e)
         {
+            /// A stopped query's stored cause says nothing about the key; any other error is the store's answer.
+            if (isQueryStoredCause(std::current_exception()))
+                return {ProbeOutcome::Indeterminate, std::nullopt};
             /// `read` already answers the key-absent half of the store's 404 family (see
             /// `isObjectNotFound`), so what reaches here is what it deliberately does not flatten.
             /// The limit of the one-read shape: every case below classifies an error a GET raised, so
@@ -784,6 +818,8 @@ SentinelProbeResult ObjectStorageBackend::probeSentinelUnder(const String & key,
 #endif
         catch (...)
         {
+            if (isLocalFault(std::current_exception()))
+                throw;
             return {ProbeOutcome::Indeterminate, std::nullopt};
         }
     }
@@ -803,6 +839,8 @@ SentinelProbeResult ObjectStorageBackend::probeSentinelUnder(const String & key,
     }
     catch (...)
     {
+        if (isLocalFault(std::current_exception()))
+            throw;
         return {ProbeOutcome::Indeterminate, std::nullopt};
     }
 }
@@ -816,6 +854,7 @@ WriteSettings ObjectStorageBackend::conditionalWriteSettings(size_t attempt_no) 
 {
     WriteSettings ws;
     ws.object_storage_request_mode = ObjectStorageRequestMode::NativeConditional;
+    ws.object_storage_write_condition_failure_is_expected = true;
     if (native_token_type == Dialect::Generation)
         ws.s3_force_single_part_upload = true;
     ws.s3_check_objects_after_upload_override = false;
@@ -913,12 +952,14 @@ void ObjectStorageBackend::publish(const BlobPublishRequest & request, Transport
 
         /// Unconditional rewrite: default request mode and multipart policy, so generation stores are
         /// not restricted by the conditional single-PUT cap.
+        WriteSettings write_settings = blobPublicationWriteSettings();
+        write_settings.remote_throttler = BodyGuardScope::forKey(request.destination_key);
         auto out = object_storage->writeObject(
             StoredObject(request.destination_key),
             WriteMode::Rewrite,
             /*attributes=*/std::nullopt,
             blob_publication_detail::blobWriteBufferSize(streaming->fresh_envelope.size() + streaming->payload_size),
-            blobPublicationWriteSettings());
+            write_settings);
         out->write(streaming->fresh_envelope.data(), streaming->fresh_envelope.size());
         blob_publication_detail::copyVerifiedPayloadAndFinalize(*payload, *out, *streaming, request.destination_key,
             "ObjectStorageBackend::publish: source yielded {}{} payload bytes for {}, declared {} -- upload aborted, nothing published");
@@ -966,19 +1007,7 @@ Backend::RawRemoval ObjectStorageBackend::removeUnder(
     {
         /// `NOT_IMPLEMENTED` from a storage that does not enforce conditional removal propagates —
         /// fail-closed by construction.
-        auto result = object_storage->removeObjectIfTokenMatches(StoredObject(key), expected_value, request);
-        switch (result.outcome)
-        {
-            case ConditionalRemoveOutcome::Removed:
-                /// A delete marker means the storage archived a noncurrent version instead of
-                /// reclaiming the current object -- a removal that did not reclaim.
-                return result.created_delete_marker ? RawRemoval::DeleteMarker : RawRemoval::Removed;
-            case ConditionalRemoveOutcome::TokenMismatch:
-                return RawRemoval::Mismatch;
-            case ConditionalRemoveOutcome::NotFound:
-                return RawRemoval::Gone;
-        }
-        UNREACHABLE();
+        return toRawRemoval(object_storage->removeObjectIfTokenMatches(StoredObject(key), expected_value, request));
     }
 
     std::lock_guard lock(emu_mutex);
@@ -1013,6 +1042,18 @@ size_t ObjectStorageBackend::bulkDeleteKeyLimit() const
     return mode == Mode::Native ? object_storage->batchDeleteKeyLimit() : kBulkDeleteMaxKeys;
 }
 
+size_t ObjectStorageBackend::conditionalBatchDeleteKeyLimit() const
+{
+    if (mode != Mode::Native || !conditional_batch_delete_supported.load())
+        return 1;
+    return object_storage->configuredBatchDeleteKeyLimit();
+}
+
+void ObjectStorageBackend::pinConditionalBatchDeleteSupport(const bool supported)
+{
+    conditional_batch_delete_supported.store(supported);
+}
+
 void ObjectStorageBackend::removeManyWriteOnce(const std::vector<WriteOnceKey> & keys, TransportAccess & access)
 {
     if (keys.empty())
@@ -1037,6 +1078,59 @@ void ObjectStorageBackend::removeManyWriteOnce(const std::vector<WriteOnceKey> &
             continue;
         object_storage->removeObjectIfExists(StoredObject(emuPath(key.str())));
         emuForgetDeletedToken(key.str());
+    }
+}
+
+std::vector<Backend::RawBatchRemoveResult> ObjectStorageBackend::removeManyIfTokensMatch(
+    const std::vector<RawConditionalRemove> & removals, TransportAccess & access)
+{
+    if (removals.empty())
+        return {};
+    if (mode != Mode::Native)
+    {
+        std::vector<RawBatchRemoveResult> results;
+        results.reserve(removals.size());
+        for (const RawConditionalRemove & removal : removals)
+            results.push_back(removeUnder(removal.key, removal.expected_token, controlRequest(access.attemptNo())));
+        return results;
+    }
+
+    std::vector<ConditionalRemoveObject> objects;
+    objects.reserve(removals.size());
+
+    for (const RawConditionalRemove & removal : removals)
+    {
+        if (!isValidTokenValue(dialect(), removal.expected_token))
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "CAS backend: malformed conditional removal token for {}", removal.key);
+        objects.push_back({StoredObject(removal.key), removal.expected_token});
+    }
+
+    /// Allocated before the request: once the answers can carry a delete marker, converting them allocates nothing that
+    /// could fail and replace it.
+    std::vector<RawBatchRemoveResult> results;
+    results.reserve(removals.size());
+    const auto to_raw = [&results](const std::vector<ConditionalBatchRemoveResult> & storage_results)
+    {
+        for (const auto & result : storage_results)
+            results.push_back(result.transform(toRawRemoval));
+        return std::move(results);
+    };
+    try
+    {
+        return to_raw(object_storage->removeObjectsIfTokensMatch(std::move(objects), controlRequest(access.attemptNo())));
+    }
+    catch (const ConditionalBatchDeleteMarker & marker)
+    {
+        std::vector<RawBatchRemoveResult> answers;
+        try
+        {
+            answers = to_raw(marker.answers);
+        }
+        catch (...) // NOLINT(bugprone-empty-catch)
+        {
+            /// The marker outranks a failure to convert the answers, so it goes without them.
+        }
+        throw BatchDeleteMarker(marker, std::move(answers));
     }
 }
 

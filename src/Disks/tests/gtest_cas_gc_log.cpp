@@ -434,6 +434,22 @@ TEST(CASGCLog, FinishLogLineMatchesCasGcLogRow)
     }
 }
 
+/// The first round this scheduler leads names the blob-delete request limit; a later round it leads does not repeat it.
+TEST(CASGCLog, TheFirstLedRoundLogsTheBlobDeleteRequestLimit)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    PoolConfig config{.pool_prefix = "p", .server_root_id = "test"};
+    config.gc_bulk_delete_chunk_keys = 64;
+    auto store = Pool::open(backend, std::move(config));
+    DB::Cas::CasGcScheduler sched(store, std::chrono::seconds(1), "test::gc", "ca", [](const Rec &) {});
+
+    DB::Cas::tests::ScopedLogCapture capture("test::gc", "information");
+    ASSERT_TRUE(sched.runOneRoundNow(Rec::Trigger::Manual).acquired_lease);
+    ASSERT_TRUE(sched.runOneRoundNow(Rec::Trigger::Manual).acquired_lease);
+    EXPECT_EQ(capture.count("CA GC: this mount leads GC; a conditional blob-delete request carries at most 64 keys"), 1u)
+        << capture.captured();
+}
+
 /// A `Deferred` round completed as leader: it counts as a success for health, and like `NotALeader` it
 /// writes no `Information` line.
 TEST(CASGCLog, ADeferredRoundCountsAsASuccessAndLogsNoFinishLine)
@@ -942,7 +958,7 @@ TEST(CASGCLog, FoldingRoundEmitsEveryPhaseInOrder)
         "fold_ref_group", "fold_seal_read", "fold_ref_intake", "intent_sweep_list",
         "fold_reduce", "fold_seal_write",
         "pending_deletes", "round_commit", "handoff_reclaim",
-        "manifest_deletes", "namespace_cleanup", "ref_object_cleanup", "orphan_sweep"};
+        "manifest_deletes", "orphan_sweep", "namespace_cleanup", "ref_object_cleanup"};
     EXPECT_EQ(phaseNames(rows, 0), expected);
 
     /// Every phase row is a Phase row of THIS round and carries a duration field (0 is a legitimate

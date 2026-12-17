@@ -1,7 +1,10 @@
 <clickhouse>
     <enable_token_forwarding>1</enable_token_forwarding>
+    <allow_experimental_export_merge_tree_partition>1</allow_experimental_export_merge_tree_partition>
     <remote_url_allow_hosts>
         <host>sts</host>
+        <host>glue</host>
+        <host>minio1</host>
     </remote_url_allow_hosts>
     <token_processors>
         <hs256>

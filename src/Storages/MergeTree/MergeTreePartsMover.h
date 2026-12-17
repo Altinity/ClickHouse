@@ -8,6 +8,7 @@
 #include <Storages/MergeTree/IMergeTreeDataPart.h>
 #include <Storages/MergeTree/MovesList.h>
 #include <Common/ActionBlocker.h>
+#include <Common/ThreadStatus.h>
 
 namespace DB
 {
@@ -66,14 +67,20 @@ public:
         const std::lock_guard<std::mutex> & moving_parts_lock);
 
     /// Copies part to selected reservation in detached folder. Throws exception if part already exists.
-    TemporaryClonedPart clonePart(const MergeTreeMoveEntry & moving_part, const ReadSettings & read_settings, const WriteSettings & write_settings) const;
+    /// `throw_if_cancelled` is called between the steps of the copy; it throws when the move must stop.
+    TemporaryClonedPart clonePart(
+        const MergeTreeMoveEntry & moving_part,
+        const ReadSettings & read_settings,
+        const WriteSettings & write_settings,
+        const ThrowIfQueryCanceledPredicate & throw_if_cancelled) const;
 
     /// Replaces cloned part from detached directory into active data parts set.
     /// Replacing part changes state to DeleteOnDestroy and will be removed from disk after destructor of
     /// IMergeTreeDataPart called. If replacing part doesn't exists or not active (committed) than
     /// cloned part will be removed and log message will be reported. It may happen in case of concurrent
     /// merge or mutation.
-    void swapClonedPart(TemporaryClonedPart & cloned_part) const;
+    /// `throw_if_cancelled` is called once before the part is locked and renamed.
+    void swapClonedPart(TemporaryClonedPart & cloned_part, const ThrowIfQueryCanceledPredicate & throw_if_cancelled) const;
 
     /// Rename cloned part from `moving/` directory to the actual part storage
     void renameClonedPart(IMergeTreeDataPart & part) const;

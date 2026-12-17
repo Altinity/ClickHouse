@@ -577,6 +577,20 @@ class ClickHouseProc:
         )
         tsan_options = env["TSAN_OPTIONS"]
         print(f"TSAN_OPTIONS = {tsan_options}")
+        # With `poison_in_dtor=1` every destructor stores a stack in the MSan stack
+        # depot. With the default depth of 20 almost every stack is unique, the
+        # fixed-size depot fills up, and the server slows down during the run.
+        env["MSAN_OPTIONS"] = " ".join(
+            filter(
+                lambda x: x is not None,
+                [
+                    env.get("MSAN_OPTIONS", None),
+                    "malloc_context_size=8",
+                ],
+            )
+        )
+        msan_options = env["MSAN_OPTIONS"]
+        print(f"MSAN_OPTIONS = {msan_options}")
         proc = subprocess.Popen(
             command,
             stderr=subprocess.STDOUT,

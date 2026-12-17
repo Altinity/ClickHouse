@@ -28,7 +28,7 @@ SETTINGS disk = disk(
     cas_unsafe_remount_no_delay = 1,
     cas_server_root_id = '${CLICKHOUSE_DATABASE}_04283',
     name = '${CLICKHOUSE_DATABASE}_04283_cas_repl',
-    path = '${CLICKHOUSE_DATABASE}_04283_cas_repl_pool/');
+    path = '${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_04283_cas_repl_pool/');
 
 INSERT INTO t_cas_repl VALUES (1, 10), (2, 20);
 SELECT 'repl_count', count() FROM t_cas_repl;
@@ -45,7 +45,7 @@ SETTINGS disk = disk(
     cas_unsafe_remount_no_delay = 1,
     cas_server_root_id = '${CLICKHOUSE_DATABASE}_04283',
     name = '${CLICKHOUSE_DATABASE}_04283_cas_plain',
-    path = '${CLICKHOUSE_DATABASE}_04283_cas_plain_pool/');
+    path = '${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_04283_cas_plain_pool/');
 
 INSERT INTO t_cas_plain SELECT number, number * 2 FROM numbers(100);
 SELECT 'plain_count', count() FROM t_cas_plain;
