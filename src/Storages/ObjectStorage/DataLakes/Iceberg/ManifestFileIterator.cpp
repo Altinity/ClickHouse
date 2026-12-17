@@ -250,6 +250,10 @@ namespace
             return std::nullopt;
         }
 
+        /// Mixed-scale timestamp stats can decode to lower > upper; skip min/max for this column.
+        if (DB::Range::less(*right, *left))
+            return std::nullopt;
+
         return ColumnBounds{*declared_left, *declared_right, *left, *right};
     }
 }
