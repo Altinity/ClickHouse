@@ -39,6 +39,9 @@ void addSettingChangesHistory(
 void addAntalyaSettingsChangesHistory([[maybe_unused]] VersionToSettingsChangesMap & history)
 {
     // clang-format off
+    /// 26.8.54.20001.altinityantalya
+    addSettingChangesHistory(history, "input_format_parquet_bloom_filter_coalesce_max_bytes", {{"26.8.54.20001.altinityantalya", 0, 64 * 1024 * 1024, "Read contiguous Parquet bloom filters, or a small file that has many of them, in one request."}});
+
     /// 26.8.39.20001.altinityantalya
     // addSettingChangesHistory(history, "allow_aggregate_function_states_in_open_formats", {{"26.8.39.20001.altinityantalya", false, false, "New setting allowing aggregate function states in Parquet files and Iceberg tables. With it disabled, the ClickHouse types recorded in them are not applied, a state column reads as `String`, and writing a state throws `SUPPORT_IS_DISABLED`."}});
     // addSettingChangesHistory(history, "export_merge_tree_part_check_destination_schema_staleness_ms", {{"26.8.39.20001.altinityantalya", 0, 5000, "New setting: how stale the latest Iceberg destination metadata version may be when each part export task checks that the destination schema and partition spec did not change since the export was scheduled."}});
