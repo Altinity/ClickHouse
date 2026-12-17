@@ -1,6 +1,6 @@
 # CAS alert scenarios
 
-This manual Docker Compose test checks the [Prometheus rules](../alerts/cas-alerts-prometheus.yml) on a local CAS pool. Each rule has one scenario. The runner injects a fault, observes the target firing, repairs the fault and checks that the target clears. It runs outside CI. The stand has no operator exporter, so the [operator rules](../alerts/cas-alerts-operator.yml) have separate [promtool tests](../alerts/tests).
+This manual Docker Compose test checks the [Prometheus rules](../alerts/cas-alerts-prometheus.yml) on a local CAS pool. Each rule has one scenario, except the four pool-statistics rules (`CasPoolBlobSumsUnknown`, `CasPoolManifestSumsUnknown`, `CasGarbageShareHigh`, `CasOldestGarbageAgeHigh`), which only have promtool tests. The runner injects a fault, observes the target firing, repairs the fault and checks that the target clears. It runs outside CI. The stand has no operator exporter, so the [operator rules](../alerts/cas-alerts-operator.yml) have separate [promtool tests](../alerts/tests).
 
 ## Run
 

@@ -887,3 +887,378 @@ tests:
       - eval_time: 10m
         alertname: CasStoreErrorRatioHigh
         exp_alerts: []
+  - interval: 15s
+    # statistics are shown, one blob figure has no series for over an hour: fires; before the hour it is pending
+    input_series:
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="h1"}'
+        values: '5x300'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferenced_cas{hostname="h1"}'
+        values: '7x300'
+      - series: 'chi_clickhouse_metric_CASPoolBlobReferences_cas{hostname="h1"}'
+        values: '7x300'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_cas{hostname="h1"}'
+        values: '7x300'
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: CasPoolBlobSumsUnknown
+        exp_alerts: []
+      - eval_time: 70m
+        alertname: CasPoolBlobSumsUnknown
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "CAS pool blob statistics are unknown"
+              description: "The newest GC statistics show no value for at least one blob figure (blobs referenced, references, or their payload bytes), so the live data, garbage share and deduplication panels are empty. It is normal after an upgrade until SYSTEM CAS GC REBUILD FORCE has run once on the GC leader, hence the 1 hour wait. Drain deletion candidates before the rebuild: it drops every condemned row. Otherwise the GC leader logged a WARNING with the cause. First check: SELECT disk_name, statistics_generation, blobs_referenced_payload_bytes FROM system.cas_gc, then is_blob_sums_known in phase_metrics of the WritePoolStatistics row of system.cas_gc_log."
+              runbook_url: "docs/en/antalya/cas/operations/monitoring.md#pool-statistics-unknown-sums"
+  - interval: 15s
+    # statistics are shown and all four blob figures have series: silent
+    input_series:
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="h1"}'
+        values: '5x300'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferenced_cas{hostname="h1"}'
+        values: '7x300'
+      - series: 'chi_clickhouse_metric_CASPoolBlobReferences_cas{hostname="h1"}'
+        values: '7x300'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_cas{hostname="h1"}'
+        values: '7x300'
+      - series: 'chi_clickhouse_metric_CASPoolBlobReferencesPayloadBytes_cas{hostname="h1"}'
+        values: '7x300'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: CasPoolBlobSumsUnknown
+        exp_alerts: []
+  - interval: 15s
+    # no statistics at all, so no figure either: silent (an absent pool is the GC rules' business)
+    input_series:
+      - series: 'chi_clickhouse_metric_CASGCIsLeader_cas{hostname="h1"}'
+        values: '1x300'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: CasPoolBlobSumsUnknown
+        exp_alerts: []
+  - interval: 15s
+    # a lagging server shows older statistics without the blob figures while the newest generation has them: silent
+    input_series:
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="h1"}'
+        values: '6x300'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferenced_cas{hostname="h1"}'
+        values: '7x300'
+      - series: 'chi_clickhouse_metric_CASPoolBlobReferences_cas{hostname="h1"}'
+        values: '7x300'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_cas{hostname="h1"}'
+        values: '7x300'
+      - series: 'chi_clickhouse_metric_CASPoolBlobReferencesPayloadBytes_cas{hostname="h1"}'
+        values: '7x300'
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="h2"}'
+        values: '5x300'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: CasPoolBlobSumsUnknown
+        exp_alerts: []
+  - interval: 15s
+    # the newest generation lacks the blob figures while a lagging server still shows them: fires
+    input_series:
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="h1"}'
+        values: '6x300'
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="h2"}'
+        values: '5x300'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferenced_cas{hostname="h2"}'
+        values: '7x300'
+      - series: 'chi_clickhouse_metric_CASPoolBlobReferences_cas{hostname="h2"}'
+        values: '7x300'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_cas{hostname="h2"}'
+        values: '7x300'
+      - series: 'chi_clickhouse_metric_CASPoolBlobReferencesPayloadBytes_cas{hostname="h2"}'
+        values: '7x300'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: CasPoolBlobSumsUnknown
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "CAS pool blob statistics are unknown"
+              description: "The newest GC statistics show no value for at least one blob figure (blobs referenced, references, or their payload bytes), so the live data, garbage share and deduplication panels are empty. It is normal after an upgrade until SYSTEM CAS GC REBUILD FORCE has run once on the GC leader, hence the 1 hour wait. Drain deletion candidates before the rebuild: it drops every condemned row. Otherwise the GC leader logged a WARNING with the cause. First check: SELECT disk_name, statistics_generation, blobs_referenced_payload_bytes FROM system.cas_gc, then is_blob_sums_known in phase_metrics of the WritePoolStatistics row of system.cas_gc_log."
+              runbook_url: "docs/en/antalya/cas/operations/monitoring.md#pool-statistics-unknown-sums"
+  - interval: 15s
+    # statistics are shown, one manifest figure has no series for over an hour: fires; before the hour it is pending
+    input_series:
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="h1"}'
+        values: '5x300'
+      - series: 'chi_clickhouse_metric_CASPoolManifestsOwned_cas{hostname="h1"}'
+        values: '7x300'
+      - series: 'chi_clickhouse_metric_CASPoolManifestsOwnedStoredBytes_cas{hostname="h1"}'
+        values: '7x300'
+      - series: 'chi_clickhouse_metric_CASPoolInlineFiles_cas{hostname="h1"}'
+        values: '7x300'
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: CasPoolManifestSumsUnknown
+        exp_alerts: []
+      - eval_time: 70m
+        alertname: CasPoolManifestSumsUnknown
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "CAS pool manifest statistics are unknown"
+              description: "The newest GC statistics show no value for at least one manifest figure (manifests owned, their stored bytes, inline files or inline bytes), so the manifest and inline panels are empty. It is normal after an upgrade until SYSTEM CAS GC REBUILD FORCE has run once on the GC leader. It also follows a sweep that deleted a manifest the fold still counted (cause matched_retirement). Drain deletion candidates before the rebuild: it drops every condemned row. First check: SELECT disk_name, statistics_generation, manifests_owned FROM system.cas_gc, then is_manifest_sums_known in phase_metrics of the WritePoolStatistics row of system.cas_gc_log and the GC leader WARNING."
+              runbook_url: "docs/en/antalya/cas/operations/monitoring.md#pool-statistics-unknown-sums"
+  - interval: 15s
+    # statistics are shown and all four manifest figures have series: silent
+    input_series:
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="h1"}'
+        values: '5x300'
+      - series: 'chi_clickhouse_metric_CASPoolManifestsOwned_cas{hostname="h1"}'
+        values: '7x300'
+      - series: 'chi_clickhouse_metric_CASPoolManifestsOwnedStoredBytes_cas{hostname="h1"}'
+        values: '7x300'
+      - series: 'chi_clickhouse_metric_CASPoolInlineFiles_cas{hostname="h1"}'
+        values: '7x300'
+      - series: 'chi_clickhouse_metric_CASPoolInlinePayloadBytes_cas{hostname="h1"}'
+        values: '7x300'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: CasPoolManifestSumsUnknown
+        exp_alerts: []
+  - interval: 15s
+    # no statistics at all, so no figure either: silent (an absent pool is the GC rules' business)
+    input_series:
+      - series: 'chi_clickhouse_metric_CASGCIsLeader_cas{hostname="h1"}'
+        values: '1x300'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: CasPoolManifestSumsUnknown
+        exp_alerts: []
+  - interval: 15s
+    # a lagging server shows older statistics without the manifest figures while the newest generation has them: silent
+    input_series:
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="h1"}'
+        values: '6x300'
+      - series: 'chi_clickhouse_metric_CASPoolManifestsOwned_cas{hostname="h1"}'
+        values: '7x300'
+      - series: 'chi_clickhouse_metric_CASPoolManifestsOwnedStoredBytes_cas{hostname="h1"}'
+        values: '7x300'
+      - series: 'chi_clickhouse_metric_CASPoolInlineFiles_cas{hostname="h1"}'
+        values: '7x300'
+      - series: 'chi_clickhouse_metric_CASPoolInlinePayloadBytes_cas{hostname="h1"}'
+        values: '7x300'
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="h2"}'
+        values: '5x300'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: CasPoolManifestSumsUnknown
+        exp_alerts: []
+  - interval: 15s
+    # the newest generation lacks the manifest figures while a lagging server still shows them: fires
+    input_series:
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="h1"}'
+        values: '6x300'
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="h2"}'
+        values: '5x300'
+      - series: 'chi_clickhouse_metric_CASPoolManifestsOwned_cas{hostname="h2"}'
+        values: '7x300'
+      - series: 'chi_clickhouse_metric_CASPoolManifestsOwnedStoredBytes_cas{hostname="h2"}'
+        values: '7x300'
+      - series: 'chi_clickhouse_metric_CASPoolInlineFiles_cas{hostname="h2"}'
+        values: '7x300'
+      - series: 'chi_clickhouse_metric_CASPoolInlinePayloadBytes_cas{hostname="h2"}'
+        values: '7x300'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: CasPoolManifestSumsUnknown
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "CAS pool manifest statistics are unknown"
+              description: "The newest GC statistics show no value for at least one manifest figure (manifests owned, their stored bytes, inline files or inline bytes), so the manifest and inline panels are empty. It is normal after an upgrade until SYSTEM CAS GC REBUILD FORCE has run once on the GC leader. It also follows a sweep that deleted a manifest the fold still counted (cause matched_retirement). Drain deletion candidates before the rebuild: it drops every condemned row. First check: SELECT disk_name, statistics_generation, manifests_owned FROM system.cas_gc, then is_manifest_sums_known in phase_metrics of the WritePoolStatistics row of system.cas_gc_log and the GC leader WARNING."
+              runbook_url: "docs/en/antalya/cas/operations/monitoring.md#pool-statistics-unknown-sums"
+  - interval: 15s
+    # garbage 3 GiB against 1 GiB payload and 1000 blobs (share 0.75): pending at 5 hours, fires after 6
+    input_series:
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="h1"}'
+        values: '5x1500'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_cas{hostname="h1"}'
+        values: '3221225472x1500'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_cas{hostname="h1"}'
+        values: '1073741824x1500'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferenced_cas{hostname="h1"}'
+        values: '1000x1500'
+    alert_rule_test:
+      - eval_time: 5h
+        alertname: CasGarbageShareHigh
+        exp_alerts: []
+      - eval_time: 370m
+        alertname: CasGarbageShareHigh
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "Over half of the CAS pool is garbage"
+              description: "Garbage (stored bytes of condemned blobs) is above half of garbage plus live data, and above 1 GiB, for 6 hours. Dropping a large table gives this until GC deletes its blobs, which takes hours on a big pool. Six hours and one half are guesses that no run on a real pool has checked: tune them. Live data counts a blob header of 256 bytes: change it if the pool was created with another value. First check: that GC runs (CasNoGcLeader, CasGcStopped), last_error in system.cas_gc, and the garbage panels of the GC dashboard."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#check-garbage"
+  - interval: 15s
+    # garbage 1.5 GiB against 4.5 GiB payload (share 0.25): silent
+    input_series:
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="h1"}'
+        values: '5x1500'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_cas{hostname="h1"}'
+        values: '1610612736x1500'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_cas{hostname="h1"}'
+        values: '4831838208x1500'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferenced_cas{hostname="h1"}'
+        values: '1000x1500'
+    alert_rule_test:
+      - eval_time: 370m
+        alertname: CasGarbageShareHigh
+        exp_alerts: []
+  - interval: 15s
+    # share 0.9 but garbage only 900 MiB, under the 1 GiB floor: silent
+    input_series:
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="h1"}'
+        values: '5x1500'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_cas{hostname="h1"}'
+        values: '943718400x1500'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_cas{hostname="h1"}'
+        values: '104857600x1500'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferenced_cas{hostname="h1"}'
+        values: '10x1500'
+    alert_rule_test:
+      - eval_time: 370m
+        alertname: CasGarbageShareHigh
+        exp_alerts: []
+  - interval: 15s
+    # a lagging server at an older generation shows share 0.75 while the newest generation shows 0.25: silent
+    input_series:
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="h1"}'
+        values: '6x1500'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_cas{hostname="h1"}'
+        values: '1610612736x1500'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_cas{hostname="h1"}'
+        values: '4831838208x1500'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferenced_cas{hostname="h1"}'
+        values: '1000x1500'
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="h2"}'
+        values: '5x1500'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_cas{hostname="h2"}'
+        values: '3221225472x1500'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_cas{hostname="h2"}'
+        values: '1073741824x1500'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferenced_cas{hostname="h2"}'
+        values: '1000x1500'
+    alert_rule_test:
+      - eval_time: 370m
+        alertname: CasGarbageShareHigh
+        exp_alerts: []
+  - interval: 15s
+    # the newest generation shows share 0.75 and a lagging server 0.25: fires
+    input_series:
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="h1"}'
+        values: '6x1500'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_cas{hostname="h1"}'
+        values: '3221225472x1500'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_cas{hostname="h1"}'
+        values: '1073741824x1500'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferenced_cas{hostname="h1"}'
+        values: '1000x1500'
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="h2"}'
+        values: '5x1500'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_cas{hostname="h2"}'
+        values: '1610612736x1500'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_cas{hostname="h2"}'
+        values: '4831838208x1500'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferenced_cas{hostname="h2"}'
+        values: '1000x1500'
+    alert_rule_test:
+      - eval_time: 370m
+        alertname: CasGarbageShareHigh
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "Over half of the CAS pool is garbage"
+              description: "Garbage (stored bytes of condemned blobs) is above half of garbage plus live data, and above 1 GiB, for 6 hours. Dropping a large table gives this until GC deletes its blobs, which takes hours on a big pool. Six hours and one half are guesses that no run on a real pool has checked: tune them. Live data counts a blob header of 256 bytes: change it if the pool was created with another value. First check: that GC runs (CasNoGcLeader, CasGcStopped), last_error in system.cas_gc, and the garbage panels of the GC dashboard."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#check-garbage"
+  - interval: 15s
+    # one figure of the share has no series: no value, silent
+    input_series:
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="h1"}'
+        values: '5x1500'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_cas{hostname="h1"}'
+        values: '3221225472x1500'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferenced_cas{hostname="h1"}'
+        values: '1000x1500'
+    alert_rule_test:
+      - eval_time: 370m
+        alertname: CasGarbageShareHigh
+        exp_alerts: []
+  - interval: 15s
+    # oldest candidate waited 121 rounds: pending at 10 minutes, fires after 15
+    input_series:
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="h1"}'
+        values: '5x120'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsCondemnedOldestAgeRounds_cas{hostname="h1"}'
+        values: '121x120'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: CasOldestGarbageAgeHigh
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: CasOldestGarbageAgeHigh
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "A condemned CAS blob has waited over 120 GC rounds"
+              description: "The oldest condemned blob that has no deletion intent yet has waited over 120 GC rounds (2 hours at the default 60 s interval). With cas_gc_round_intent_create_budget unset, a blob gets its intent in the round that condemns it, so a wait this long means intent creates fail or the budget caps them, and garbage is not reclaimed. Statistics freeze while GC is stopped and then the age does not grow: CasGcStopped covers that. First check: last_error in system.cas_gc, failed phases on the GC dashboard, and cas_gc_round_intent_create_budget."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#check-garbage"
+  - interval: 15s
+    # exactly 120 rounds: silent
+    input_series:
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="h1"}'
+        values: '5x120'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsCondemnedOldestAgeRounds_cas{hostname="h1"}'
+        values: '120x120'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: CasOldestGarbageAgeHigh
+        exp_alerts: []
+  - interval: 15s
+    # no candidate, so the age has no series: silent
+    input_series:
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="h1"}'
+        values: '5x120'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: CasOldestGarbageAgeHigh
+        exp_alerts: []
+  - interval: 15s
+    # a lagging server at an older generation shows age 500 while the newest generation shows 5: silent
+    input_series:
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="h1"}'
+        values: '6x120'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsCondemnedOldestAgeRounds_cas{hostname="h1"}'
+        values: '5x120'
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="h2"}'
+        values: '5x120'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsCondemnedOldestAgeRounds_cas{hostname="h2"}'
+        values: '500x120'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: CasOldestGarbageAgeHigh
+        exp_alerts: []
+  - interval: 15s
+    # the newest generation shows age 500: fires
+    input_series:
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="h1"}'
+        values: '6x120'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsCondemnedOldestAgeRounds_cas{hostname="h1"}'
+        values: '500x120'
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="h2"}'
+        values: '5x120'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsCondemnedOldestAgeRounds_cas{hostname="h2"}'
+        values: '5x120'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: CasOldestGarbageAgeHigh
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "A condemned CAS blob has waited over 120 GC rounds"
+              description: "The oldest condemned blob that has no deletion intent yet has waited over 120 GC rounds (2 hours at the default 60 s interval). With cas_gc_round_intent_create_budget unset, a blob gets its intent in the round that condemns it, so a wait this long means intent creates fail or the budget caps them, and garbage is not reclaimed. Statistics freeze while GC is stopped and then the age does not grow: CasGcStopped covers that. First check: last_error in system.cas_gc, failed phases on the GC dashboard, and cas_gc_round_intent_create_budget."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#check-garbage"

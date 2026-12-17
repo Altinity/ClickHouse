@@ -7,6 +7,7 @@
 #     [a-zA-Z0-9_:] become `_` (disk `my-disk` gives `_my_disk`). With several CAS disks, copy once per disk only the rules whose
 #     metric name ends in the disk name, and rename the copies. Rules on profile events, dimensional metrics or `up` are per server: keep one copy.
 #   * Pool size: `CasPoolMemberMissing` uses 3. Set it to the number of writable servers in the pool.
+#   * Blob header: `CasGarbageShareHigh` uses 256, the default `blob_header_len` of a pool.
 #   * Scrape selectors: add `job="..."` or cluster labels to the selectors if another pool has a disk of the same name.
 #     `CasServerDown` expects the scrape job to be named `clickhouse`.
 #   * `runbook_url`: docs paths from the repository root. Replace them with your docs URL.
@@ -260,3 +261,51 @@ groups:
           summary: "A CAS FSCK run failed on {{ $labels.instance }}"
           description: "SYSTEM CAS FSCK ended with an exception, so that check did not finish and its result is unknown. The last shown FSCK result is from an older run. First check: run SYSTEM CAS FSCK again and read the exception. The alert stays true for 10 minutes after the last event."
           runbook_url: "docs/en/antalya/cas/operations/debugging.md#sql-fsck"
+  - name: cas-pool-statistics
+    rules:
+      # Pool-level, like CasGcNoFirstSuccess: the newest statistics are shown but a blob figure has no series. A lagging
+      # server with an older generation does not count. After an upgrade the figures stay unknown until one rebuild, so
+      # the rule waits an hour.
+      - alert: CasPoolBlobSumsUnknown
+        expr: max(ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas) and on () (absent(ClickHouseAsyncMetrics_CASPoolBlobsReferenced_cas and on (instance) (ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas == scalar(max(ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas)))) or absent(ClickHouseAsyncMetrics_CASPoolBlobReferences_cas and on (instance) (ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas == scalar(max(ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas)))) or absent(ClickHouseAsyncMetrics_CASPoolBlobsReferencedPayloadBytes_cas and on (instance) (ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas == scalar(max(ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas)))) or absent(ClickHouseAsyncMetrics_CASPoolBlobReferencesPayloadBytes_cas and on (instance) (ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas == scalar(max(ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas)))))
+        for: 1h
+        labels:
+          severity: ticket
+        annotations:
+          summary: "CAS pool blob statistics are unknown"
+          description: "The newest GC statistics show no value for at least one blob figure (blobs referenced, references, or their payload bytes), so the live data, garbage share and deduplication panels are empty. It is normal after an upgrade until SYSTEM CAS GC REBUILD FORCE has run once on the GC leader, hence the 1 hour wait. Drain deletion candidates before the rebuild: it drops every condemned row. Otherwise the GC leader logged a WARNING with the cause. First check: SELECT disk_name, statistics_generation, blobs_referenced_payload_bytes FROM system.cas_gc, then is_blob_sums_known in phase_metrics of the WritePoolStatistics row of system.cas_gc_log."
+          runbook_url: "docs/en/antalya/cas/operations/monitoring.md#pool-statistics-unknown-sums"
+      # Same for the four manifest figures. The cause matched_retirement can also make them unknown in normal use.
+      - alert: CasPoolManifestSumsUnknown
+        expr: max(ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas) and on () (absent(ClickHouseAsyncMetrics_CASPoolManifestsOwned_cas and on (instance) (ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas == scalar(max(ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas)))) or absent(ClickHouseAsyncMetrics_CASPoolManifestsOwnedStoredBytes_cas and on (instance) (ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas == scalar(max(ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas)))) or absent(ClickHouseAsyncMetrics_CASPoolInlineFiles_cas and on (instance) (ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas == scalar(max(ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas)))) or absent(ClickHouseAsyncMetrics_CASPoolInlinePayloadBytes_cas and on (instance) (ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas == scalar(max(ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas)))))
+        for: 1h
+        labels:
+          severity: ticket
+        annotations:
+          summary: "CAS pool manifest statistics are unknown"
+          description: "The newest GC statistics show no value for at least one manifest figure (manifests owned, their stored bytes, inline files or inline bytes), so the manifest and inline panels are empty. It is normal after an upgrade until SYSTEM CAS GC REBUILD FORCE has run once on the GC leader. It also follows a sweep that deleted a manifest the fold still counted (cause matched_retirement). Drain deletion candidates before the rebuild: it drops every condemned row. First check: SELECT disk_name, statistics_generation, manifests_owned FROM system.cas_gc, then is_manifest_sums_known in phase_metrics of the WritePoolStatistics row of system.cas_gc_log and the GC leader WARNING."
+          runbook_url: "docs/en/antalya/cas/operations/monitoring.md#pool-statistics-unknown-sums"
+      # garbage / (garbage + live), per server at the newest generation. Live data = referenced payload bytes + 256 x referenced
+      # blobs (blob_header_len, a pool constant: change 256 if the pool uses another value). The 1 GiB floor keeps small pools
+      # quiet. One half and 6 hours are not measured on a real pool: dropping a large table raises the share until GC has
+      # deleted its blobs, at 34 to 100 blobs per second in the drain benchmarks.
+      - alert: CasGarbageShareHigh
+        expr: max((ClickHouseAsyncMetrics_CASPoolBlobsCondemnedStoredBytes_cas / (ClickHouseAsyncMetrics_CASPoolBlobsCondemnedStoredBytes_cas + ClickHouseAsyncMetrics_CASPoolBlobsReferencedPayloadBytes_cas + 256 * ClickHouseAsyncMetrics_CASPoolBlobsReferenced_cas) > 0.5) and on (instance) (ClickHouseAsyncMetrics_CASPoolBlobsCondemnedStoredBytes_cas > 1073741824) and on (instance) (ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas == scalar(max(ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas))))
+        for: 6h
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Over half of the CAS pool is garbage"
+          description: "Garbage (stored bytes of condemned blobs) is above half of garbage plus live data, and above 1 GiB, for 6 hours. Dropping a large table gives this until GC deletes its blobs, which takes hours on a big pool. Six hours and one half are guesses that no run on a real pool has checked: tune them. Live data counts a blob header of 256 bytes: change it if the pool was created with another value. First check: that GC runs (CasNoGcLeader, CasGcStopped), last_error in system.cas_gc, and the garbage panels of the GC dashboard."
+          runbook_url: "docs/en/antalya/cas/operations/health.md#check-garbage"
+      # 120 rounds is 2 hours at the default cas_gc_interval_sec of 60 and equals the red mark of the dashboard table.
+      # The age is in rounds, so a longer interval stretches the time.
+      - alert: CasOldestGarbageAgeHigh
+        expr: max(ClickHouseAsyncMetrics_CASPoolBlobsCondemnedOldestAgeRounds_cas and on (instance) (ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas == scalar(max(ClickHouseAsyncMetrics_CASPoolStatisticsGeneration_cas)))) > 120
+        for: 15m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "A condemned CAS blob has waited over 120 GC rounds"
+          description: "The oldest condemned blob that has no deletion intent yet has waited over 120 GC rounds (2 hours at the default 60 s interval). With cas_gc_round_intent_create_budget unset, a blob gets its intent in the round that condemns it, so a wait this long means intent creates fail or the budget caps them, and garbage is not reclaimed. Statistics freeze while GC is stopped and then the age does not grow: CasGcStopped covers that. First check: last_error in system.cas_gc, failed phases on the GC dashboard, and cas_gc_round_intent_create_budget."
+          runbook_url: "docs/en/antalya/cas/operations/health.md#check-garbage"
