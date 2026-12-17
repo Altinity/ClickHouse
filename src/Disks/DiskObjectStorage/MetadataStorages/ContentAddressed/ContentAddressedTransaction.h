@@ -67,8 +67,9 @@ public:
     /// Returns no removal list: shared CAS objects are reclaimed only by garbage collection.
     StoredObjects getSubmittedForRemovalBlobs() override;
 
-    /// Resolves a staged entry to its committed-style storage description. Pending blobs return no
-    /// object because their bytes still reside in staging and must be read through the overlay path.
+    /// Inline entries and staged inline candidates return a sized placeholder with an empty remote path.
+    /// A borrowed blob has a real key. Other pending uploads and unstaged paths return `std::nullopt`.
+    /// Use `tryGetInFlightFileSize` to distinguish the two and `tryReadFileInFlight` to read staged bytes.
     std::optional<StoredObjects> tryGetInFlightStorageObjects(const std::string & path) const override;
     /// Opens an inline entry, pending local/S3 staging object, or already uploaded blob for a
     /// read-your-writes operation; returns null when the path is outside this transaction's overlay.

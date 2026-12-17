@@ -950,8 +950,9 @@ std::optional<StoredObjects> ContentAddressedTransaction::tryGetInFlightStorageO
     {
         if (entry->placement == Cas::EntryPlacement::Blob)
         {
-            /// A pending blob has not been uploaded yet — its storage object does not exist in
-            /// the pool. Return empty so the caller reads the private staging file through tryReadFileInFlight.
+            /// A staged inline candidate has the same placeholder as a committed inline file, even
+            /// after a local spill. Only `commit` decides whether its bytes go into the manifest.
+            /// For other pending uploads the caller can still get the size via `tryGetInFlightFileSize`.
             if (auto staged_payload = findStagedPayload(it->second, entry->path))
             {
                 if (staged_payload->isInlineCandidate(entry->blob_size))
