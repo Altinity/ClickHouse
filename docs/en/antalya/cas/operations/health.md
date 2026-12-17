@@ -134,11 +134,14 @@ Prometheus: the events `ClickHouseProfileEvents_CASGCRoundsFailed` and `ClickHou
 ## Check 5. Garbage does not pile up, on the leader {#check-garbage}
 
 ```sql
-SELECT disk_name, statistics_time, blobs_condemned, blobs_condemned_stored_bytes, blobs_condemned_oldest_age_rounds
+SELECT disk_name, statistics_time, blobs_condemned, blobs_condemned_stored_bytes, blobs_condemned_oldest_age_rounds,
+       blobs_condemned_stored_bytes / nullIf(blobs_condemned_stored_bytes + blobs_referenced_payload_bytes + blobs_referenced * 256, 0) AS garbage_share
 FROM system.cas_gc;
 ```
 
 Read `statistics_time` first. The other columns are as of that time.
+
+`garbage_share` is the condemned bytes over the condemned bytes plus the stored bytes of the referenced blobs, with a blob header of 256 bytes (`blob_header_len`). It is approximate, and a lower bound: blobs that no part references but GC has not condemned yet are not counted. It is `NULL` while the blob sums are unknown, for example after an upgrade: see [unknown sums](/antalya/cas/operations/monitoring#pool-statistics-unknown-sums). Run `SYSTEM CAS GC REBUILD FORCE` there, after the candidates are drained. The dashboards show the share as `Garbage share`; see [size, garbage and deduplication](/antalya/cas/operations/monitoring#size-garbage-dedup).
 
 Healthy:
 
@@ -155,7 +158,7 @@ Warnings:
 
 - The `GC` leader writes these numbers. When `GC` stops, they stop changing. They can show `0` while garbage grows.
 - Servers can show different numbers for a short time. Each server shows the last `GC` result it has read.
-- For an estimate of the garbage, run `clickhouse-client --format Vertical --query "SYSTEM CAS FSCK cas"`. The default client format prints one row without column names. Run it twice under a quiet workload. Use the result only if the scan was complete and successful. The estimate is `blobs_listed_stored_bytes` minus `blobs_reachable_stored_bytes`. Blobs of work in flight are included, so it is not a guaranteed saving, and `GC` is not promised to reclaim all of it. The command lists the whole pool and reads the manifest of every committed part, so run it rarely on a big pool, and not during an incident (see [how long it runs](/antalya/cas/operations/debugging#fsck-duration)). For the meaning of the counters, see [reading the unreferenced counters](/antalya/cas/operations/debugging#fsck-unreferenced).
+- `SYSTEM CAS FSCK` measures the bucket, which the statistics cannot. For an estimate of the garbage in the bucket, run `clickhouse-client --format Vertical --query "SYSTEM CAS FSCK cas"`. The default client format prints one row without column names. Run it twice under a quiet workload. Use the result only if the scan was complete and successful. The estimate is `blobs_listed_stored_bytes` minus `blobs_reachable_stored_bytes`. Blobs of work in flight are included, so it is not a guaranteed saving, and `GC` is not promised to reclaim all of it. The command lists the whole pool and reads the manifest of every committed part, so run it rarely on a big pool, and not during an incident (see [how long it runs](/antalya/cas/operations/debugging#fsck-duration)). For the meaning of the counters, see [reading the unreferenced counters](/antalya/cas/operations/debugging#fsck-unreferenced).
 
 ## Bad state A. Writes are paused {#writes-paused}
 
