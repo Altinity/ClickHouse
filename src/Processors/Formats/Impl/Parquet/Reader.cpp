@@ -3599,7 +3599,7 @@ static constexpr size_t max_gap_bytes_to_coalesce = 128;
 /// Wider values cost more to copy again when dropping the gap than the skip saves.
 static constexpr size_t max_coalesced_value_bytes = 8;
 
-void Reader::decodePrimitiveColumn(ColumnChunk & column, const PrimitiveColumnInfo & column_info, ColumnSubchunk & subchunk, RowGroup & row_group, RowSubgroup & row_subgroup)
+void Reader::decodePrimitiveColumn(ColumnChunk & column, const PrimitiveColumnInfo & column_info, ColumnSubchunk & subchunk, RowGroup & row_group, RowSubgroup & row_subgroup, MemoryUsageDiff & diff)
 {
     /// Allocate columns for values, null map, and array offsets.
     /// Size hints from the metadata are trusted only if their reserves stay below the allocator's size limit.
@@ -3857,6 +3857,19 @@ void Reader::decodePrimitiveColumn(ColumnChunk & column, const PrimitiveColumnIn
     }
 
     chassert(subchunk.column->getDataType() == column_info.output_type->getColumnType());
+
+    /// The scheduleTask charge was an estimate; reconcile up to the actual decoded footprint here,
+    /// before formOutputColumn (below) moves `subchunk.column`, so the scheduler stops decoding ahead
+    /// before real RAM exceeds the cap. Grow-only (fail-closed).
+    size_t actual_bytes = subchunk.column->allocatedBytes();
+    for (const auto & offsets : subchunk.arrays_offsets)
+        if (offsets)
+            actual_bytes += offsets->allocatedBytes();
+    if (subchunk.group_null_map)
+        actual_bytes += subchunk.group_null_map->allocatedBytes();
+    size_t already_charged = subchunk.column_and_offsets_memory.charged();
+    if (actual_bytes > already_charged)
+        subchunk.column_and_offsets_memory.add(actual_bytes - already_charged, &diff);
 
     if (column_info.levels_only_arrays)
     {

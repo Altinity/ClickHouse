@@ -97,7 +97,7 @@ struct SharedResourcesExt
         size_t parsing_threads;
     };
 
-    static Limits getLimitsPerReader(const FormatParserSharedResources & parser_shared_resources, double fraction);
+    static Limits getLimitsPerReader(const FormatParserSharedResources & parser_shared_resources, double memory_fraction, double thread_fraction);
     static double getMemoryFractionPerReader(const FormatParserSharedResources & parser_shared_resources, double fraction);
 };
 
@@ -137,6 +137,9 @@ enum class ReadStage
     ColumnIndexAndOffsetIndex,
 
     OffsetIndex,
+    /// Issues the compressed data-page reads (startPrefetch), no decode. Own memory budget, so many
+    /// row groups prefetch ahead while only a few decode at once. Decouples fetch from decode depth.
+    ColumnDataPrefetch,
     ColumnData,
 
     Deliver,
@@ -234,6 +237,9 @@ public:
         diff->allocated(amount);
         val += amount;
     }
+
+    /// How much memory this token currently charges.
+    size_t charged() const { return val; }
 
 private:
     ReadStage alloc_stage = ReadStage::Deallocated;
