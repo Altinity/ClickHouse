@@ -1663,7 +1663,7 @@
   {
    "type": "stat",
    "title": "Store error rate",
-   "description": "Share of object-store requests that failed in the range, read and write, all servers selected. Throttling (429, 503) is counted separately. Orange at 3 %, red at 10 %. A small steady share is normal: a test pool under load shows about 0.6 %.",
+   "description": "Share of object-store requests that failed in the range, read and write, all servers selected. Throttling (429, 503) is counted separately. Orange at 3 %, red at 10 %. A small steady share is normal: a test pool under load shows about 0.6 %. The error count includes the expected 404 answers of the HEAD that precedes each new CAS blob, so a healthy writing server reads above zero; the alert rules subtract them.",
    "targets": [
     {
      "refId": "A",
@@ -1901,7 +1901,7 @@
   {
    "type": "stat",
    "title": "Oldest garbage",
-   "description": "How many GC rounds the oldest condemned blob has waited for deletion, from the newest statistics of each disk. Grows when GC cannot delete. Empty when no blob is condemned.",
+   "description": "How many GC rounds the oldest condemned blob has waited for deletion, from the newest statistics of each disk. Grows when GC cannot delete. Empty when no candidate exists. Covers only candidates without a deletion intent: a blob whose body is already deleted does not count.",
    "targets": [
     {
      "refId": "A",
@@ -2667,7 +2667,7 @@
   {
    "type": "timeseries",
    "title": "Throttling and object-store errors per second",
-   "description": "S3 events are server-wide, not CAS-only. S3ReadRequestsErrors/S3WriteRequestsErrors exclude throttling, and a 404 that a CAS request expects for an absent key; other S3 code counts a 404 as an error. CASRequestRefused covers 403-class denials.",
+   "description": "S3 events are server-wide, not CAS-only. S3ReadRequestsErrors/S3WriteRequestsErrors exclude throttling, and a 404 to a GET that declares the key may be absent; a 404 to a HEAD always counts. CASRequestRefused covers 403-class denials. The error count includes the expected 404 answers of the HEAD that precedes each new CAS blob, so a healthy writing server reads above zero; the alert rules subtract them.",
    "targets": [
     {
      "refId": "A",
@@ -3151,7 +3151,7 @@
   {
    "type": "timeseries",
    "title": "Failed or throttled share of S3 requests (5 min)",
-   "description": "Share of S3 requests in the last 5 minutes that failed or were throttled (429, 503), reads and writes together, server-wide (not CAS only). Above 5 % means the object store is hurting this server: check the store status, then the object-store panels on the incident dashboard. Points with fewer than 100 requests in the window are not drawn. The alert also needs at least 10 such requests in the last minute (see the one-minute panel).",
+   "description": "Share of S3 requests in the last 5 minutes that failed or were throttled (429, 503), reads and writes together, server-wide (not CAS only). Above 5 % means the object store is hurting this server: check the store status, then the object-store panels on the incident dashboard. Points with fewer than 100 requests in the window are not drawn. The alert also needs at least 10 such requests in the last minute (see the one-minute panel). The error count includes the expected 404 answers of the HEAD that precedes each new CAS blob, so a healthy writing server reads above zero; the alert rules subtract them.",
    "targets": [
     {
      "refId": "A",
@@ -3317,7 +3317,7 @@
   {
    "type": "timeseries",
    "title": "Failed or throttled S3 requests in the last minute",
-   "description": "Requests that failed or were throttled (429, 503) in the last minute, reads and writes together, server-wide (not CAS only). The alert on the 5-minute share also needs this to be at least 10: after a burst of traffic ends, the share can stay above 5 % for minutes although the store has recovered.",
+   "description": "Requests that failed or were throttled (429, 503) in the last minute, reads and writes together, server-wide (not CAS only). The alert on the 5-minute share also needs this to be at least 10: after a burst of traffic ends, the share can stay above 5 % for minutes although the store has recovered. The error count includes the expected 404 answers of the HEAD that precedes each new CAS blob, so a healthy writing server reads above zero; the alert rules subtract them.",
    "targets": [
     {
      "refId": "A",
@@ -3413,7 +3413,7 @@
   {
    "type": "stat",
    "title": "Live data (stored)",
-   "description": "Bytes the pool holds for blobs that at least one part references: payload bytes plus one blob header per blob. Approximate: the header size is the variable header_len (256 unless the pool was created with another value). It counts a referenced blob whose body is missing from the bucket, and leaves out garbage and manifests. Shows \"no value\", never 0, when the pool shows no statistics or the blob sums are unknown. Disks that mount one pool show the same figures and are added up here: select one disk per pool. The figure is as old as the newest GC fold: see statistics_age_s in the table Garbage now.",
+   "description": "Bytes the pool holds for blobs that at least one part references: payload bytes plus one blob header per blob. Approximate: the header size is the variable header_len (256 unless the pool was created with another value). It counts a referenced blob whose body is missing from the bucket, and leaves out garbage and manifests. It counts everything a manifest references, including outdated parts that are not yet removed (compare with system.parts where active = 0). Shows \"no value\", never 0, when the pool shows no statistics or the blob sums are unknown. Disks that mount one pool show the same figures and are added up here: select one disk per pool. The figure is as old as the newest GC fold: see statistics_age_s in the table Garbage now.",
    "targets": [
     {
      "refId": "A",
@@ -3565,7 +3565,7 @@
   {
    "type": "stat",
    "title": "Deduplication (bytes)",
-   "description": "Payload bytes summed over all references divided by payload bytes of the distinct referenced blobs. 1 means no sharing; 2 means each stored byte is used twice. Exact for the adopted fold. It includes sharing between replicas of one table on the pool, so three replicas read at least 3: it is not the saving of content deduplication alone. Bytes saved = references payload bytes minus distinct payload bytes (panel Deduplication: referenced and stored bytes). Shows \"no value\", never 0, when the pool shows no statistics or the figure is unknown (the sums are unknown after an upgrade until SYSTEM CAS GC REBUILD FORCE). Disks that mount one pool show the same figures and are added up here: select one disk per pool. The figure is as old as the newest GC fold: see statistics_age_s in the table Garbage now.",
+   "description": "Payload bytes summed over all references divided by payload bytes of the distinct referenced blobs. 1 means no sharing; 2 means each stored byte is used twice. Exact for the adopted fold. It includes sharing between replicas of one table on the pool, so N replicas of one table on the pool read N: it is not the saving of content deduplication alone. Bytes saved = references payload bytes minus distinct payload bytes (panel Deduplication: referenced and stored bytes). Shows \"no value\", never 0, when the pool shows no statistics or the figure is unknown (the sums are unknown after an upgrade until SYSTEM CAS GC REBUILD FORCE). Disks that mount one pool show the same figures and are added up here: select one disk per pool. The figure is as old as the newest GC fold: see statistics_age_s in the table Garbage now.",
    "targets": [
     {
      "refId": "A",

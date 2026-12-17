@@ -1123,7 +1123,7 @@ tests:
           - exp_labels: {severity: ticket, instance: server-1}
             exp_annotations:
               summary: "More than 5% of object-store requests fail or are throttled on server-1"
-              description: "In the last 5 minutes more than 5% of this server's S3 requests (at least 100) ended in an error or in throttling (429, 503), and at least 10 did so in the last minute. The count is server-wide, not only CAS. The 5% threshold was calibrated on a local S3 emulator; a real store may need another value. First check: SELECT name, code, value, last_error_time, last_error_message FROM system.errors ORDER BY last_error_time DESC LIMIT 10; then the object store's status. The alert clears about a minute after the failures stop."
+              description: "In the last 5 minutes more than 5% of this server's S3 requests (at least 100) ended in an error or in throttling (429, 503), and at least 10 did so in the last minute. The count is server-wide, not only CAS, and leaves out the expected 404 answers of the HEAD that precedes each new CAS blob. The 5% threshold was calibrated on a local S3 emulator; a real store may need another value. First check: SELECT name, code, value, last_error_time, last_error_message FROM system.errors ORDER BY last_error_time DESC LIMIT 10; then the object store's status. The alert clears about a minute after the failures stop."
               runbook_url: "docs/en/antalya/cas/operations/health.md#store-throttling"
       - eval_time: 12m
         alertname: CasStoreErrorRatioHigh
@@ -1145,7 +1145,7 @@ tests:
           - exp_labels: {severity: ticket, instance: server-1}
             exp_annotations:
               summary: "More than 5% of object-store requests fail or are throttled on server-1"
-              description: "In the last 5 minutes more than 5% of this server's S3 requests (at least 100) ended in an error or in throttling (429, 503), and at least 10 did so in the last minute. The count is server-wide, not only CAS. The 5% threshold was calibrated on a local S3 emulator; a real store may need another value. First check: SELECT name, code, value, last_error_time, last_error_message FROM system.errors ORDER BY last_error_time DESC LIMIT 10; then the object store's status. The alert clears about a minute after the failures stop."
+              description: "In the last 5 minutes more than 5% of this server's S3 requests (at least 100) ended in an error or in throttling (429, 503), and at least 10 did so in the last minute. The count is server-wide, not only CAS, and leaves out the expected 404 answers of the HEAD that precedes each new CAS blob. The 5% threshold was calibrated on a local S3 emulator; a real store may need another value. First check: SELECT name, code, value, last_error_time, last_error_message FROM system.errors ORDER BY last_error_time DESC LIMIT 10; then the object store's status. The alert clears about a minute after the failures stop."
               runbook_url: "docs/en/antalya/cas/operations/health.md#store-throttling"
   - interval: 15s
     # healthy traffic with 2 % errors: CasStoreErrorRatioHigh stays silent
@@ -1192,6 +1192,44 @@ tests:
       - eval_time: 10m
         alertname: CasStoreErrorRatioHigh
         exp_alerts: []
+  - interval: 15s
+    # healthy writing server: 20 % of requests are read errors, all of them the expected 404 of blob HEADs (cas_requests_total head miss): CasStoreErrorRatioHigh stays silent
+    input_series:
+      - series: 'ClickHouseProfileEvents_S3ReadRequestsCount{instance="server-1"}'
+        values: '0+100x120'
+      - series: 'ClickHouseProfileEvents_S3ReadRequestsErrors{instance="server-1"}'
+        values: '0+20x120'
+      - series: 'ClickHouseDimensionalMetrics_cas_requests_total{instance="server-1",request="head",outcome="miss"}'
+        values: '0+20x120'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: CasStoreErrorRatioHigh
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: CasStoreErrorRatioHigh
+        exp_alerts: []
+  - interval: 15s
+    # real errors on top of HEAD misses: 30 read errors per 100 requests, 20 of them HEAD misses, so 10 % remain and the alert fires. Head hits and GET misses are not subtracted: subtracting them would leave no net errors
+    input_series:
+      - series: 'ClickHouseProfileEvents_S3ReadRequestsCount{instance="server-1"}'
+        values: '0+100x120'
+      - series: 'ClickHouseProfileEvents_S3ReadRequestsErrors{instance="server-1"}'
+        values: '0+30x120'
+      - series: 'ClickHouseDimensionalMetrics_cas_requests_total{instance="server-1",request="head",outcome="miss"}'
+        values: '0+20x120'
+      - series: 'ClickHouseDimensionalMetrics_cas_requests_total{instance="server-1",request="head",outcome="hit"}'
+        values: '0+20x120'
+      - series: 'ClickHouseDimensionalMetrics_cas_requests_total{instance="server-1",request="get",outcome="miss"}'
+        values: '0+20x120'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: CasStoreErrorRatioHigh
+        exp_alerts:
+          - exp_labels: {severity: ticket, instance: server-1}
+            exp_annotations:
+              summary: "More than 5% of object-store requests fail or are throttled on server-1"
+              description: "In the last 5 minutes more than 5% of this server's S3 requests (at least 100) ended in an error or in throttling (429, 503), and at least 10 did so in the last minute. The count is server-wide, not only CAS, and leaves out the expected 404 answers of the HEAD that precedes each new CAS blob. The 5% threshold was calibrated on a local S3 emulator; a real store may need another value. First check: SELECT name, code, value, last_error_time, last_error_message FROM system.errors ORDER BY last_error_time DESC LIMIT 10; then the object store's status. The alert clears about a minute after the failures stop."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#store-throttling"
   - interval: 15s
     # statistics are shown, one blob figure has no series for over an hour: fires; before the hour it is pending
     input_series:

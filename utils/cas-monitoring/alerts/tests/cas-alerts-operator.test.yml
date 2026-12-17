@@ -552,7 +552,7 @@ tests:
           - exp_labels: {severity: page, hostname: h1}
             exp_annotations:
               summary: "Over a quarter of object-store requests fail on h1"
-              description: "More than 25% of S3 requests failed or were throttled (429, 503) over 2 minutes, with more than 20 requests. A healthy server stays under 5%. The counters cover all S3 use of the server, not only CAS. First check: object-store status and the network path from this server."
+              description: "More than 25% of S3 requests failed or were throttled (429, 503) over 2 minutes, with more than 20 requests. A healthy server stays under 5%. The counters cover all S3 use of the server, not only CAS, and subtract an approximation of the expected 404 answers of the HEAD that precedes each new CAS blob. First check: object-store status and the network path from this server."
               runbook_url: "docs/en/antalya/cas/operations/health.md#store-throttling"
   - interval: 15s
     # the store answers 503 to everything: only throttling counters grow, fires
@@ -568,7 +568,7 @@ tests:
           - exp_labels: {severity: page, hostname: h1}
             exp_annotations:
               summary: "Over a quarter of object-store requests fail on h1"
-              description: "More than 25% of S3 requests failed or were throttled (429, 503) over 2 minutes, with more than 20 requests. A healthy server stays under 5%. The counters cover all S3 use of the server, not only CAS. First check: object-store status and the network path from this server."
+              description: "More than 25% of S3 requests failed or were throttled (429, 503) over 2 minutes, with more than 20 requests. A healthy server stays under 5%. The counters cover all S3 use of the server, not only CAS, and subtract an approximation of the expected 404 answers of the HEAD that precedes each new CAS blob. First check: object-store status and the network path from this server."
               runbook_url: "docs/en/antalya/cas/operations/health.md#store-throttling"
   - interval: 15s
     # 1 error in 3 requests on a quiet server: below the volume floor, does not fire
@@ -818,7 +818,7 @@ tests:
           - exp_labels: {severity: ticket, hostname: h1}
             exp_annotations:
               summary: "More than 5% of object-store requests fail or are throttled on h1"
-              description: "In the last 5 minutes more than 5% of this server's S3 requests (at least 100) ended in an error or in throttling (429, 503), and at least 10 did so in the last minute. The count is server-wide, not only CAS. The 5% threshold was calibrated on a local S3 emulator; a real store may need another value. First check: SELECT name, code, value, last_error_time, last_error_message FROM system.errors ORDER BY last_error_time DESC LIMIT 10; then the object store's status. The alert clears about a minute after the failures stop."
+              description: "In the last 5 minutes more than 5% of this server's S3 requests (at least 100) ended in an error or in throttling (429, 503), and at least 10 did so in the last minute. The count is server-wide, not only CAS, and subtracts an approximation of the expected 404 answers of the HEAD that precedes each new CAS blob (blobs written minus blobs written over an intent). The 5% threshold was calibrated on a local S3 emulator; a real store may need another value. First check: SELECT name, code, value, last_error_time, last_error_message FROM system.errors ORDER BY last_error_time DESC LIMIT 10; then the object store's status. The alert clears about a minute after the failures stop."
               runbook_url: "docs/en/antalya/cas/operations/health.md#store-throttling"
       - eval_time: 12m
         alertname: CasStoreErrorRatioHigh
@@ -840,7 +840,7 @@ tests:
           - exp_labels: {severity: ticket, hostname: h1}
             exp_annotations:
               summary: "More than 5% of object-store requests fail or are throttled on h1"
-              description: "In the last 5 minutes more than 5% of this server's S3 requests (at least 100) ended in an error or in throttling (429, 503), and at least 10 did so in the last minute. The count is server-wide, not only CAS. The 5% threshold was calibrated on a local S3 emulator; a real store may need another value. First check: SELECT name, code, value, last_error_time, last_error_message FROM system.errors ORDER BY last_error_time DESC LIMIT 10; then the object store's status. The alert clears about a minute after the failures stop."
+              description: "In the last 5 minutes more than 5% of this server's S3 requests (at least 100) ended in an error or in throttling (429, 503), and at least 10 did so in the last minute. The count is server-wide, not only CAS, and subtracts an approximation of the expected 404 answers of the HEAD that precedes each new CAS blob (blobs written minus blobs written over an intent). The 5% threshold was calibrated on a local S3 emulator; a real store may need another value. First check: SELECT name, code, value, last_error_time, last_error_message FROM system.errors ORDER BY last_error_time DESC LIMIT 10; then the object store's status. The alert clears about a minute after the failures stop."
               runbook_url: "docs/en/antalya/cas/operations/health.md#store-throttling"
   - interval: 15s
     # healthy traffic with 2 % errors: CasStoreErrorRatioHigh stays silent
@@ -887,6 +887,88 @@ tests:
       - eval_time: 10m
         alertname: CasStoreErrorRatioHigh
         exp_alerts: []
+  - interval: 15s
+    # healthy writing server: 20 % of requests are read errors and the new blobs (30 written, 10 over an intent) account for 20 of them: CasStoreErrorRatioHigh stays silent
+    input_series:
+      - series: 'chi_clickhouse_event_S3ReadRequestsCount{hostname="h1"}'
+        values: '0+100x120'
+      - series: 'chi_clickhouse_event_S3ReadRequestsErrors{hostname="h1"}'
+        values: '0+20x120'
+      - series: 'chi_clickhouse_event_CASBlobsWritten{hostname="h1"}'
+        values: '0+30x120'
+      - series: 'chi_clickhouse_event_CASBlobsWrittenOverIntent{hostname="h1"}'
+        values: '0+10x120'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: CasStoreErrorRatioHigh
+        exp_alerts: []
+  - interval: 15s
+    # real errors on top of the HEAD misses: 30 errors per 100 requests, 20 explained by new blobs (30 written, 10 over an intent), so 10 % remain and the alert fires. A sign error on the over-intent term would hide it
+    input_series:
+      - series: 'chi_clickhouse_event_S3ReadRequestsCount{hostname="h1"}'
+        values: '0+100x120'
+      - series: 'chi_clickhouse_event_S3ReadRequestsErrors{hostname="h1"}'
+        values: '0+30x120'
+      - series: 'chi_clickhouse_event_CASBlobsWritten{hostname="h1"}'
+        values: '0+30x120'
+      - series: 'chi_clickhouse_event_CASBlobsWrittenOverIntent{hostname="h1"}'
+        values: '0+10x120'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: CasStoreErrorRatioHigh
+        exp_alerts:
+          - exp_labels: {severity: ticket, hostname: h1}
+            exp_annotations:
+              summary: "More than 5% of object-store requests fail or are throttled on h1"
+              description: "In the last 5 minutes more than 5% of this server's S3 requests (at least 100) ended in an error or in throttling (429, 503), and at least 10 did so in the last minute. The count is server-wide, not only CAS, and subtracts an approximation of the expected 404 answers of the HEAD that precedes each new CAS blob (blobs written minus blobs written over an intent). The 5% threshold was calibrated on a local S3 emulator; a real store may need another value. First check: SELECT name, code, value, last_error_time, last_error_message FROM system.errors ORDER BY last_error_time DESC LIMIT 10; then the object store's status. The alert clears about a minute after the failures stop."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#store-throttling"
+  - interval: 15s
+    # no CAS blob series are exported: the correction is 0 and the rule still evaluates, 20 % errors fire
+    input_series:
+      - series: 'chi_clickhouse_event_S3ReadRequestsCount{hostname="h1"}'
+        values: '0+100x120'
+      - series: 'chi_clickhouse_event_S3ReadRequestsErrors{hostname="h1"}'
+        values: '0+20x120'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: CasStoreErrorRatioHigh
+        exp_alerts:
+          - exp_labels: {severity: ticket, hostname: h1}
+            exp_annotations:
+              summary: "More than 5% of object-store requests fail or are throttled on h1"
+              description: "In the last 5 minutes more than 5% of this server's S3 requests (at least 100) ended in an error or in throttling (429, 503), and at least 10 did so in the last minute. The count is server-wide, not only CAS, and subtracts an approximation of the expected 404 answers of the HEAD that precedes each new CAS blob (blobs written minus blobs written over an intent). The 5% threshold was calibrated on a local S3 emulator; a real store may need another value. First check: SELECT name, code, value, last_error_time, last_error_message FROM system.errors ORDER BY last_error_time DESC LIMIT 10; then the object store's status. The alert clears about a minute after the failures stop."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#store-throttling"
+  - interval: 15s
+    # half of the requests are read errors, all explained by 50 new blobs per 100 requests: CasStoreErrorShare stays silent
+    input_series:
+      - series: 'chi_clickhouse_event_S3ReadRequestsCount{hostname="h1"}'
+        values: '0+100x40'
+      - series: 'chi_clickhouse_event_S3ReadRequestsErrors{hostname="h1"}'
+        values: '0+50x40'
+      - series: 'chi_clickhouse_event_CASBlobsWritten{hostname="h1"}'
+        values: '0+50x40'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: CasStoreErrorShare
+        exp_alerts: []
+  - interval: 15s
+    # 80 read errors per 100 requests, 50 explained by new blobs: 30 % remain and CasStoreErrorShare fires
+    input_series:
+      - series: 'chi_clickhouse_event_S3ReadRequestsCount{hostname="h1"}'
+        values: '0+100x40'
+      - series: 'chi_clickhouse_event_S3ReadRequestsErrors{hostname="h1"}'
+        values: '0+80x40'
+      - series: 'chi_clickhouse_event_CASBlobsWritten{hostname="h1"}'
+        values: '0+50x40'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: CasStoreErrorShare
+        exp_alerts:
+          - exp_labels: {severity: page, hostname: h1}
+            exp_annotations:
+              summary: "Over a quarter of object-store requests fail on h1"
+              description: "More than 25% of S3 requests failed or were throttled (429, 503) over 2 minutes, with more than 20 requests. A healthy server stays under 5%. The counters cover all S3 use of the server, not only CAS, and subtract an approximation of the expected 404 answers of the HEAD that precedes each new CAS blob. First check: object-store status and the network path from this server."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#store-throttling"
   - interval: 15s
     # statistics are shown, one blob figure has no series for over an hour: fires; before the hour it is pending
     input_series:

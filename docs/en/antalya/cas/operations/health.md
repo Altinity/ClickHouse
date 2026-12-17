@@ -150,6 +150,8 @@ Healthy:
 
 A `NULL` age means that no candidate waits, or that the statistics are not available. Other blobs can still wait for a delete.
 
+`blobs_condemned` also counts rows whose body GC already deleted and whose deletion intent waits for the next fold; `blobs_condemned_stored_bytes` does not. A count with `0` bytes means the bodies are gone, so "N blobs, 0 bytes" for one statistics generation is normal; the count drops to `0` after the next `Ok` round.
+
 Prometheus: `ClickHouseAsyncMetrics_CASPoolBlobsCondemned_cas`, `..._CASPoolBlobsCondemnedStoredBytes_cas`, `..._CASPoolBlobsCondemnedOldestAgeRounds_cas` and `..._CASPoolStatisticsAgeSeconds_cas`. A value that is unknown has no metric, so it is never reported as `0`. This is a different case from frozen statistics, below.
 
 While `GC` is stopped on every server, no round writes new statistics. `blobs_condemned` and the `CASPoolBlobsCondemned` metrics then keep their last values (often `0`) and `CASPoolStatisticsAgeSeconds` keeps growing, while garbage piles up in the bucket. Use `SYSTEM CAS FSCK` to measure it.
@@ -298,6 +300,7 @@ If a server ran under that id after the tombstone time, stop and investigate. A 
 - Prometheus: the events `S3ReadRequestsThrottling` and `S3WriteRequestsThrottling` rise. They count 429 and 503 answers together, not each status. The event `CASRequestReissue` rises too: the request engine retries.
 - These events count every S3 request of the server, not only CAS. If they rise while `CASRequestReissue` does not, look for other S3 users, for example in `system.query_log`.
 - Timeouts, 500 answers and `RequestTimeout` are not counted as throttling. They show in `CASRequestReissue` and in `S3ReadRequestsErrors` and `S3WriteRequestsErrors`.
+- `S3ReadRequestsErrors` is not zero on a healthy server that writes. A CAS write sends a `HEAD` before each new blob, and the `404` answer for a missing blob counts as a read error, because a `HEAD` cannot declare a missing key as an ordinary answer. The alert `CasStoreErrorRatioHigh` subtracts these answers: `cas_requests_total` with `request = 'head'` and `outcome = 'miss'` in the Prometheus rules, and `CASBlobsWritten` minus `CASBlobsWrittenOverIntent` as an approximation in the operator rules.
 - Dashboard: the panel "Throttling (429 and 503) per second" in `cas-prom-overview` (operator metric names), or "Throttling and object-store errors per second" in `cas-sql-overview`.
 - `system.cas_gc_log`: `phase_metrics['delete_blob_throttle_answers']` above `0` in `DeleteScheduledBlobs` phase rows, for GC deletes.
 - `last_lease_renewal_error` in `system.cas_disks` names the failing request, when lease renewals fail.
