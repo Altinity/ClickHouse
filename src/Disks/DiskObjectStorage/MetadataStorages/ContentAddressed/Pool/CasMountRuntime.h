@@ -440,7 +440,7 @@ public:
 
     /// Forward renewer events to the injected sink. The sink is held by reference so it observes the
     /// owning pool's current event routing for the runtime's entire lifetime.
-    void emitEvent(CasEvent && e) const { if (event_sink) event_sink(std::move(e)); }
+    void emitEvent(CasEvent && e) const { if (event_sink.installed()) event_sink(std::move(e)); }
 
 private:
     class DriverLease

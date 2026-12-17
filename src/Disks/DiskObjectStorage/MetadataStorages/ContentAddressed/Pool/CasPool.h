@@ -918,28 +918,37 @@ public:
 
     /// ---- event audit (system.cas_log) ----
     /// The wiring injects a sink (CasEvent -> SystemLog row) when the log is configured; null sink
-    /// (unit tests, log disabled) makes emitEvent a no-op single branch. PartWriteTxn/Gc reach this via
+    /// (unit tests) installs nothing.
+    /// A disabled gate makes `EventEmitter::emit` skip building the event (the single `hasEventSink` branch); a direct
+    /// `emitEvent` still reaches an installed sink. PartWriteTxn/Gc reach this via
     /// their owning Pool. `reason`/`detail` on the event carry the decision's full rationale.
     /// Intended only for pre-open wiring or tests with no active mount thread; later installation races emitters.
     /// Every component that emits (this `Pool`, the ref ledger, the manifest reader, the mount
-    /// renewer) holds a reference to `event_sink_`, so routing that ONE `std::function` through the
+    /// renewer) holds a reference to `event_sink_`, so routing that one sink through the
     /// single `event_dispatcher_` funnels every emitter into serialized, reentrancy-safe delivery.
     /// The forwarder is installed only when a real sink is present so
     /// `hasEventSink`/`event_sink_` stays a truthful "delivery enabled" predicate and the disabled hot
     /// path still skips constructing events entirely.
     void setEventSink(CasEventSink sink)
     {
+        const CasEventSink installed_sink = sink;
         event_dispatcher_.setSink(std::move(sink));
         if (event_dispatcher_.hasSink())
-            event_sink_ = [this](CasEvent e) { event_dispatcher_.emit(std::move(e)); };
+            event_sink_ = installed_sink.withDelivery([this](CasEvent e) { event_dispatcher_.emit(std::move(e)); });
         else
             event_sink_ = {};
     }
+    /// The sink for mount-protocol emitters. Falsy while no event can be delivered, so
+    /// `emitMountEvent` builds nothing; follows a later `setEventSink`. Valid for the lifetime of this `Pool`.
+    CasEventSink mountEventSink() const
+    {
+        return CasEventSink([this](CasEvent e) { emitEvent(std::move(e)); }, [this] { return hasEventSink(); });
+    }
     /// Rvalue-only: forces every call site to `std::move` its (dead-after) `CasEvent` local, so a
     /// site a future edit forgets to update is a COMPILE ERROR here rather than a silent deep copy.
-    void emitEvent(CasEvent && e) const { if (event_sink_) event_sink_(std::move(e)); }
+    void emitEvent(CasEvent && e) const { if (event_sink_.installed()) event_sink_(std::move(e)); }
     /// Cheap predicate so query-frequency hooks can skip constructing the CasEvent (+ its detail map)
-    /// entirely when the log is disabled (sink null) — a true no-op on the production hot path.
+    /// entirely when the sink is off (not installed, or its gate refuses) — a true no-op on the production hot path.
     bool hasEventSink() const noexcept { return static_cast<bool>(event_sink_); }
 
     /// Read the current GC round from `gc/state`. Returns 0 when `gc/state` is absent (pool

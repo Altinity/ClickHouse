@@ -26,6 +26,14 @@ Content-addressed (`CAS`) storage exposes three system tables and a family of `C
 so a transient backend error on one disk is skipped rather than blinding the whole query. The other
 two are ordinary `system.*_log` tables and follow the usual flush/retention settings.
 
+Rows emitted before a log starts wait in the log's queue. When the log starts, they enter its normal flush
+cycle and are written at the next flush: after `flush_interval_milliseconds`, at the size threshold, or on
+`SYSTEM FLUSH LOGS`. The queue takes its settings from the log's config section when it is first created, and keeps
+them until restart. A CAS disk creates it, or the log itself if no disk did. The queue holds at most `max_size_rows` rows. Rows above that are dropped and their number is
+written to the server log when the queue is next drained, so not at all if the log never starts. A server whose
+system logs never start keeps the rows in memory until it exits and never writes them. `clickhouse-disks` and
+`clickhouse-local` keep no rows emitted before their logs start.
+
 ## Key metrics {#key-metrics}
 
 Every `CAS`-related profile event carries a `CAS` or `CASGC` prefix. This table is a curated

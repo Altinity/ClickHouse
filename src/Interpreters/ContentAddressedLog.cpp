@@ -1,4 +1,5 @@
 #include <Interpreters/ContentAddressedLog.h>
+#include <Interpreters/CasSystemLogQueue.h>
 #include <base/getFQDNOrHostName.h>
 #include <DataTypes/DataTypeDate.h>
 #include <DataTypes/DataTypeDateTime.h>
@@ -68,6 +69,42 @@ void ContentAddressedLogElement::appendToBlock(MutableColumns & columns) const
             map.push_back(Tuple{k, v});
         columns[i++]->insert(map);
     }
+}
+
+namespace
+{
+
+CasSystemLogQueue<ContentAddressedLogElement> & logQueue()
+{
+    static CasSystemLogQueue<ContentAddressedLogElement> instance("cas_log");
+    return instance;
+}
+
+}
+
+ContentAddressedLog::ContentAddressedLog(ContextPtr context_, const SystemLogSettings & settings_)
+    : SystemLog<ContentAddressedLogElement>(context_, settings_, getLogQueue(settings_.queue_settings))
+{
+}
+
+std::shared_ptr<ContentAddressedLog::Queue> ContentAddressedLog::getLogQueue(const SystemLogQueueSettings & settings)
+{
+    return logQueue().getOrCreate(settings);
+}
+
+std::shared_ptr<ContentAddressedLog::Queue> ContentAddressedLog::tryGetLogQueue()
+{
+    return logQueue().tryGet();
+}
+
+bool ContentAddressedLog::hasLogQueue() noexcept
+{
+    return logQueue().exists();
+}
+
+void ContentAddressedLog::createLogQueueEarly(const Context & context_)
+{
+    logQueue().createEarly(context_);
 }
 
 }

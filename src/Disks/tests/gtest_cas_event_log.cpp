@@ -3,6 +3,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasEvent.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasServerRoot.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasInMemoryBackend.h>
 #include <Disks/tests/cas_test_helpers.h>
 #include <Interpreters/ContentAddressedLog.h>
@@ -760,4 +761,94 @@ TEST(CASEvent, LifecycleReconstructionFromRows)
     ASSERT_GE(i_delete, 0) << "the blob's blob_delete must be in its chain";
     EXPECT_LT(i_indeg, i_observe) << "in-degree hit 0 before GC observed it";
     EXPECT_LT(i_observe, i_delete) << "GC observed it before deleting it";
+}
+
+namespace
+{
+
+/// A sink whose destination log can be switched on and off, the way `cas_log` is absent until the
+/// system logs are initialized. `delivered` counts events that reached the sink.
+struct SwitchableSink
+{
+    std::shared_ptr<std::atomic<bool>> enabled = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<std::atomic<size_t>> delivered = std::make_shared<std::atomic<size_t>>(0);
+    std::shared_ptr<DB::Cas::tests::SharedEventLog> seen = std::make_shared<DB::Cas::tests::SharedEventLog>();
+
+    CasEventSink make() const
+    {
+        return CasEventSink(
+            [counter = delivered, log = seen](CasEvent event)
+            {
+                ++*counter;
+                log->push(std::move(event));
+            },
+            [flag = enabled] { return flag->load(); });
+    }
+};
+
+}
+
+TEST(CASEventSink, IsTruthyOnlyWhileInstalledAndEnabled)
+{
+    EXPECT_FALSE(static_cast<bool>(CasEventSink{}));
+    EXPECT_FALSE(CasEventSink{}.installed());
+
+    const SwitchableSink sink;
+    const CasEventSink built = sink.make();
+    EXPECT_TRUE(built.installed());
+    EXPECT_FALSE(static_cast<bool>(built));
+    *sink.enabled = true;
+    EXPECT_TRUE(static_cast<bool>(built));
+
+    /// A plain callable has no switch: it is enabled whenever it is installed.
+    EXPECT_TRUE(static_cast<bool>(CasEventSink([](CasEvent) {})));
+}
+
+TEST(CASEvent, DisabledLogDeliversNothingOnPartWriteGcOrMountAndEnablingLaterDelivers)
+{
+    auto b = std::make_shared<InMemoryBackend>();
+    const SwitchableSink sink;
+    auto s = Pool::open(b, PoolConfig{.pool_prefix = "p", .server_root_id = "test", .event_sink = sink.make()});
+
+    /// The sink is installed but its log is not enabled. Only the standalone `EventEmitter` call below observes
+    /// event construction; the part, GC and mount paths are checked by delivery count only.
+    EXPECT_FALSE(s->hasEventSink());
+    EXPECT_FALSE(static_cast<bool>(s->mountEventSink()));
+    EventEmitter(*s).emit([](CasEvent &) { FAIL() << "an event was built while the log is disabled"; });
+
+    const RootNamespace ns{"srv1/tbl"};
+    publishOneBlobPart(s, ns.string(), "all_0_0_0", "disabled-log-payload");
+    s->dropRef(ns, "all_0_0_0");
+    s->renewWatermarkOnce();
+    Gc gc(s, u128Of("gc-disabled-log"));
+    runGcToFixpoint(s, gc);
+    EXPECT_EQ(sink.delivered->load(), 0u) << "events reached a sink whose log is disabled, first: "
+        << (sink.seen->snapshot().empty() ? String{} : toString(sink.seen->snapshot().front().type));
+
+    /// The log appears after the pool was opened: the same pool starts delivering.
+    *sink.enabled = true;
+    EXPECT_TRUE(s->hasEventSink());
+    EXPECT_TRUE(static_cast<bool>(s->mountEventSink()));
+    publishOneBlobPart(s, ns.string(), "all_1_1_0", "enabled-log-payload");
+    EXPECT_GT(sink.delivered->load(), 0u);
+}
+
+TEST(CASEvent, MountClaimDeliversNothingWhileTheLogIsDisabled)
+{
+    auto b = std::make_shared<InMemoryBackend>();
+    const SwitchableSink sink;
+    const Layout l("p");
+    DB::Cas::tests::OperationForTest op(b);
+    const ObserveRefCatalog empty_catalog = [] { return RefCatalog{}; };
+    claimOwnerOrThrow(*op, l, "r", UInt128(1), empty_catalog);
+    ASSERT_EQ(claimMount(*op, l, "r", UInt128(1), /*our_epoch=*/1, /*now_ms=*/1000, /*ttl_ms=*/30000,
+                  /*proven_dead_incarnation=*/{}, sink.make()).kind,
+              MountClaimResult::Claimed);
+    EXPECT_EQ(sink.delivered->load(), 0u);
+
+    *sink.enabled = true;
+    ASSERT_EQ(claimMount(*op, l, "r2", UInt128(2), /*our_epoch=*/1, /*now_ms=*/1000, /*ttl_ms=*/30000,
+                  /*proven_dead_incarnation=*/{}, sink.make()).kind,
+              MountClaimResult::Claimed);
+    EXPECT_EQ(sink.delivered->load(), 1u) << "one MountClaim event per mint";
 }

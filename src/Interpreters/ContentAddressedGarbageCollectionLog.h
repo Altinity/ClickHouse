@@ -4,6 +4,8 @@
 #include <Core/NamesAndAliases.h>
 #include <Storages/ColumnsDescription.h>
 
+#include <map>
+
 namespace DB
 {
 
@@ -67,7 +69,21 @@ struct ContentAddressedGarbageCollectionLogElement
 
 class ContentAddressedGarbageCollectionLog : public SystemLog<ContentAddressedGarbageCollectionLogElement>
 {
-    using SystemLog<ContentAddressedGarbageCollectionLogElement>::SystemLog;
+public:
+    using Queue = SystemLogQueue<ContentAddressedGarbageCollectionLogElement>;
+
+    ContentAddressedGarbageCollectionLog(ContextPtr context_, const SystemLogSettings & settings_);
+
+    /// The process-wide queue, created with `settings` if none exists. Defined out of line: a static local in a
+    /// header gives every shared object its own copy.
+    static std::shared_ptr<Queue> getLogQueue(const SystemLogQueueSettings & settings);
+    /// The queue, or null if none was created. Producers add rows only through it.
+    static std::shared_ptr<Queue> tryGetLogQueue();
+    /// True once the queue exists. Takes no lock and does not throw.
+    static bool hasLogQueue() noexcept;
+    /// Called when a CAS disk builds its GC round logger, which can be before the system logs exist: creates the
+    /// queue in a server whose config has the `cas_gc_log` section, so rows emitted before the log starts are kept.
+    static void createLogQueueEarly(const Context & context_);
 };
 
 }
