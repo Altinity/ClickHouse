@@ -61,6 +61,7 @@
 #include <Storages/System/StorageSystemDatabaseReplicas.h>
 #include <Storages/System/StorageSystemReplicationQueue.h>
 #include <Storages/System/StorageSystemDistributionQueue.h>
+#include <Storages/System/StorageSystemHybridWatermarks.h>
 #include <Storages/System/StorageSystemServerSettings.h>
 #include <Storages/System/StorageSystemSettings.h>
 #include <Storages/System/StorageSystemSettingsChanges.h>
@@ -3188,6 +3189,10 @@ last_exception:
 
 .see_also
 - [Distributed table engine](/reference/engines/table-engines/special/distributed)
+)DOCS_MD");
+    attach<StorageSystemHybridWatermarks>(context, system_database, "hybrid_watermarks", R"DOCS_MD(
+.description
+Current effective watermark values for Hybrid-engine tables. One row per declared hybridParam() name, or one diagnostic row with last_exception on read failure.
 )DOCS_MD");
     attach<StorageSystemDictionaries>(context, system_database, "dictionaries", R"DOCS_MD(
 .description

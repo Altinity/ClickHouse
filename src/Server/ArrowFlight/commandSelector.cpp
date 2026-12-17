@@ -369,6 +369,7 @@ static SQLSet commandGetPrimaryKeys(const arrow::flight::protocol::sql::CommandG
     {"HDFS", "REMOTE TABLE"},
     {"Hive", "REMOTE TABLE"},
     {"Hudi", "REMOTE TABLE"},
+    {"Hybrid", "REMOTE TABLE"},
     {"Iceberg", "REMOTE TABLE"},
     {"IcebergAzure", "REMOTE TABLE"},
     {"IcebergHDFS", "REMOTE TABLE"},

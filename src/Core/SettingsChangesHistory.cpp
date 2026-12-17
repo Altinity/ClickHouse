@@ -88,9 +88,9 @@ void addAntalyaSettingsChangesHistory([[maybe_unused]] VersionToSettingsChangesM
     // addSettingChangesHistory(history, "export_merge_tree_partition_force_export", {{"25.8.16.20001.altinityantalya", false, false, "New setting."}});
     // addSettingChangesHistory(history, "export_merge_tree_partition_max_retries", {{"25.8.16.20001.altinityantalya", 3, 3, "New setting."}});
     // addSettingChangesHistory(history, "export_merge_tree_part_file_already_exists_policy", {{"25.8.16.20001.altinityantalya", "skip", "skip", "New setting."}});
-    // addSettingChangesHistory(history, "hybrid_table_auto_cast_columns", {{"25.8.16.20001.altinityantalya", true, true, "New setting to automatically cast Hybrid table columns when segments disagree on types. Default enabled."}});
-    // addSettingChangesHistory(history, "allow_experimental_hybrid_table", {{"25.8.16.20001.altinityantalya", false, false, "Added new setting to allow the Hybrid table engine."}});
-    // addSettingChangesHistory(history, "enable_alias_marker", {{"25.8.16.20001.altinityantalya", true, true, "New setting."}});
+    addSettingChangesHistory(history, "hybrid_table_auto_cast_columns", {{"25.8.16.20001.altinityantalya", true, true, "New setting to automatically cast Hybrid table columns when segments disagree on types. Default enabled."}});
+    addSettingChangesHistory(history, "allow_experimental_hybrid_table", {{"25.8.16.20001.altinityantalya", false, false, "Added new setting to allow the Hybrid table engine."}});
+    addSettingChangesHistory(history, "enable_alias_marker", {{"25.8.16.20001.altinityantalya", true, true, "New setting."}});
     // addSettingChangesHistory(history, "export_merge_tree_part_max_bytes_per_file", {{"25.8.16.20001.altinityantalya", 0, 0, "New setting."}});
     // addSettingChangesHistory(history, "export_merge_tree_part_max_rows_per_file", {{"25.8.16.20001.altinityantalya", 0, 0, "New setting."}});
     // addSettingChangesHistory(history, "export_merge_tree_part_throw_on_pending_mutations", {{"25.8.16.20001.altinityantalya", true, true, "New setting."}});
