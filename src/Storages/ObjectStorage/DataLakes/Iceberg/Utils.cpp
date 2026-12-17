@@ -1032,7 +1032,7 @@ static Poco::JSON::Object::Ptr getMetadataJSONObjectImpl(
             IcebergSchemaProcessor::checkTableSchemas(metadata);
         };
     return metadata_cache->getOrSetTableMetadata(
-        IcebergMetadataFilesCache::getKey(*table_uuid, metadata_file_path),
+        IcebergMetadataFilesCache::getKey(*object_storage, *table_uuid, metadata_file_path),
         [&]()
         {
             auto metadata_json_str = read_fn();
