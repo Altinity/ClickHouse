@@ -18,7 +18,7 @@ SELECT s, toUnixTimestamp(parseDateTime(s, '%Y-%m-%d %H:%i:%s', 'America/New_Yor
 FROM (SELECT formatDateTime(toDateTime('2026-11-01 00:00:00', 'UTC') + number * 1800, '%Y-%m-%d %H:%i:%s', 'UTC') AS s FROM numbers(10));
 
 SELECT 'other functions and formats';
-SELECT parseDateTime64('2026-10-25 01:00:00.5', '%Y-%m-%d %H:%i:%s.%f', 'Europe/Berlin');
+SELECT parseDateTime64('2026-10-25 01:00:00.500000', '%Y-%m-%d %H:%i:%s.%f', 'Europe/Berlin');
 SELECT parseDateTimeInJodaSyntax('2026-10-25 01:00:00', 'yyyy-MM-dd HH:mm:ss', 'Europe/Berlin');
 SELECT parseDateTimeOrNull('2026-10-25 01:00:00', '%Y-%m-%d %H:%i:%s', 'Europe/Berlin');
 SELECT parseDateTime('2026-10-25 01:00:00 AM', '%Y-%m-%d %h:%i:%s %p', 'Europe/Berlin');
