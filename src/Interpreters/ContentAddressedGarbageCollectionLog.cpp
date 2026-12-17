@@ -1,4 +1,5 @@
 #include <Interpreters/ContentAddressedGarbageCollectionLog.h>
+#include <Interpreters/CasSystemLogQueue.h>
 #include <base/getFQDNOrHostName.h>
 #include <DataTypes/DataTypeDate.h>
 #include <DataTypes/DataTypeDateTime.h>
@@ -125,6 +126,42 @@ void ContentAddressedGarbageCollectionLogElement::appendToBlock(MutableColumns &
             map.push_back(Tuple{k, v});
         columns[i++]->insert(map);
     }
+}
+
+namespace
+{
+
+CasSystemLogQueue<ContentAddressedGarbageCollectionLogElement> & logQueue()
+{
+    static CasSystemLogQueue<ContentAddressedGarbageCollectionLogElement> instance("cas_gc_log");
+    return instance;
+}
+
+}
+
+ContentAddressedGarbageCollectionLog::ContentAddressedGarbageCollectionLog(ContextPtr context_, const SystemLogSettings & settings_)
+    : SystemLog<ContentAddressedGarbageCollectionLogElement>(context_, settings_, getLogQueue(settings_.queue_settings))
+{
+}
+
+std::shared_ptr<ContentAddressedGarbageCollectionLog::Queue> ContentAddressedGarbageCollectionLog::getLogQueue(const SystemLogQueueSettings & settings)
+{
+    return logQueue().getOrCreate(settings);
+}
+
+std::shared_ptr<ContentAddressedGarbageCollectionLog::Queue> ContentAddressedGarbageCollectionLog::tryGetLogQueue()
+{
+    return logQueue().tryGet();
+}
+
+bool ContentAddressedGarbageCollectionLog::hasLogQueue() noexcept
+{
+    return logQueue().exists();
+}
+
+void ContentAddressedGarbageCollectionLog::createLogQueueEarly(const Context & context_)
+{
+    logQueue().createEarly(context_);
 }
 
 }

@@ -26,6 +26,14 @@ command (`trigger = 'Manual'`).
 The table is created only if the `cas_gc_log` server setting is
 specified (it is enabled by default in the shipped `config.xml`).
 
+Rows of a round that runs before the log starts wait in the log's queue. When the log starts, they enter its
+normal flush cycle and are written at the next flush: after `flush_interval_milliseconds`, at the size threshold, or
+on `SYSTEM FLUSH LOGS`. The queue takes its settings from the `cas_gc_log` section as read when it is first created,
+and keeps them until restart. The first GC scheduler of a CAS disk creates it, or the log itself if none did. It holds at most `max_size_rows` rows. Rows above that are dropped.
+The number of dropped rows is written to the server log when the queue is next drained, so not at all if the log
+never starts. A server whose system logs never start keeps the rows in memory until it exits and never writes
+them. `clickhouse-disks` and `clickhouse-local` keep no rows emitted before their logs start.
+
 ## Columns {#columns}
 
 - `hostname` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — Host name of the server executing the round.

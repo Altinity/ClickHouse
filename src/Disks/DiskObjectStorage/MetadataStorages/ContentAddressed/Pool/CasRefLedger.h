@@ -412,7 +412,7 @@ public:
 
     /// Hooks required by `EventEmitter`: events are delivered to the injected sink when one is present.
     bool hasEventSink() const noexcept { return static_cast<bool>(event_sink); }
-    void emitEvent(CasEvent && e) const { if (event_sink) event_sink(std::move(e)); }
+    void emitEvent(CasEvent && e) const { if (event_sink.installed()) event_sink(std::move(e)); }
 
     /// Replaces the mount plane's inter-attempt delay seam for deterministic tests; production callers
     /// leave it untouched.
