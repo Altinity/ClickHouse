@@ -159,6 +159,7 @@ private:
         ThrottlerPtr remote_throttler;  /// The original writer's bandwidth limiter follows the file through hardlinks and moves.
         bool allow_inline_by_name = false;  /// Set from the original write path, before any hardlink or rename.
         bool registered = false;  /// The local writer owns its scratch path until registration succeeds.
+        /// Hardlinks share this flag so only the first publication attempt may copy the staged envelope verbatim.
         mutable std::atomic<bool> publication_attempted{false};
 
         bool isInlineCandidate(uint64_t size) const noexcept { return allow_inline_by_name && size <= Cas::kMaxManifestInlineEntryBytes; }
