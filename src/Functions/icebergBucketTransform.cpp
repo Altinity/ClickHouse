@@ -13,6 +13,7 @@
 #include <Interpreters/Context.h>
 #include <Columns/ColumnsDateTime.h>
 #include <Core/ColumnWithTypeAndName.h>
+#include <Core/DecimalFunctions.h>
 #include <Core/Field.h>
 #include <Core/Types.h>
 #include <DataTypes/DataTypeDateTime64.h>
