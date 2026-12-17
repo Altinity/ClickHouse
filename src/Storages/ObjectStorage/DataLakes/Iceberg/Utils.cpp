@@ -2637,9 +2637,6 @@ PartitionColumnValues getIdentityPartitionColumnValues(
         {
             value = convertFieldToTypeOrThrow(raw_value, *name_and_type->type);
         }
-        if (value.isNull())
-            continue;
-
         result.emplace_back(name_and_type->name, std::move(value));
     }
 

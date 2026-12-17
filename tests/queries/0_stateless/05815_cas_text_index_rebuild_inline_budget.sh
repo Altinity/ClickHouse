@@ -13,6 +13,20 @@ set -e -o pipefail
 CLIENT="${CLICKHOUSE_CLIENT} --allow_experimental_full_text_index=1"
 ROWS=100
 
+cleanup()
+{
+    local test_status=$? cleanup_status=0 suffix
+    for suffix in merge mat; do
+        # Only remove a pool after its table is gone and FORGET has stopped the disk's background work.
+        ${CLIENT} -q "DROP TABLE IF EXISTS t_${suffix} SYNC" &&
+            ${CLIENT} --allow_repeated_settings --send_logs_level=fatal -q "SYSTEM CAS FORGET '${CLICKHOUSE_DATABASE}_${suffix}'" &&
+            rm -rf -- "${CLICKHOUSE_USER_FILES_UNIQUE:?}_${suffix}_pool" || cleanup_status=1
+    done
+    if (( test_status != 0 )); then exit "$test_status"; fi
+    exit "$cleanup_status"
+}
+trap cleanup EXIT
+
 disk() {
     echo "disk(type = object_storage, object_storage_type = local, metadata_type = cas, cas_unsafe_remount_no_delay = 1, cas_server_root_id = '${CLICKHOUSE_DATABASE}_$1', name = '${CLICKHOUSE_DATABASE}_$1', path = '${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_TEST_UNIQUE_NAME}_$1_pool/')"
 }
@@ -71,6 +85,3 @@ ${CLIENT} -q "ALTER TABLE t_mat ADD INDEX idx_s (s) TYPE text(tokenizer = 'split
 ${CLIENT} -q "ALTER TABLE t_mat MATERIALIZE INDEX idx_s SETTINGS mutations_sync = 2, max_block_size = 5"
 segments t_mat MutatePart
 check t_mat
-
-${CLIENT} -q "DROP TABLE t_merge SYNC"
-${CLIENT} -q "DROP TABLE t_mat SYNC"

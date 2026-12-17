@@ -475,6 +475,7 @@ def _runner_args(**overrides):
     args.memory_limit = 0
     args.no_random_settings = True
     args.no_random_merge_tree_settings = True
+    args.collect_per_test_coverage = False
     for name, value in overrides.items():
         setattr(args, name, value)
     return args
