@@ -160,6 +160,8 @@ private:
         bool registered = false;  /// The local writer owns its scratch path until registration succeeds.
         mutable std::atomic<bool> publication_attempted{false};
 
+        bool isInlineCandidate(uint64_t size) const noexcept { return allow_inline_by_name && size <= Cas::kMaxManifestInlineEntryBytes; }
+
         ~StagedPartFilePayload();
     };
     using StagedPartFilePayloadPtr = std::shared_ptr<const StagedPartFilePayload>;

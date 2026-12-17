@@ -549,7 +549,7 @@ std::vector<Cas::BlobUploadRequest> ContentAddressedTransaction::applyManifestIn
     for (auto & entry : part_staging.entries)
     {
         const auto staged_payload = findStagedPayload(part_staging, entry.path);
-        if (entry.placement == Cas::EntryPlacement::Inline || (staged_payload && staged_payload->allow_inline_by_name && entry.blob_size <= Cas::kMaxManifestInlineEntryBytes))
+        if (entry.placement == Cas::EntryPlacement::Inline || (staged_payload && staged_payload->isInlineCandidate(entry.blob_size)))
         {
             inline_placement_candidates.push_back(&entry);
             inline_bytes_with_candidates += entry.size();
@@ -954,7 +954,7 @@ std::optional<StoredObjects> ContentAddressedTransaction::tryGetInFlightStorageO
             /// the pool. Return empty so the caller reads the private staging file through tryReadFileInFlight.
             if (auto staged_payload = findStagedPayload(it->second, entry->path))
             {
-                if (staged_payload->allow_inline_by_name && entry->blob_size <= Cas::kMaxManifestInlineEntryBytes)
+                if (staged_payload->isInlineCandidate(entry->blob_size))
                     return StoredObjects{StoredObject("", path, entry->blob_size)};
                 return {};
             }
@@ -1803,7 +1803,7 @@ void ContentAddressedTransaction::moveDirectory(const std::string & path_from, c
                     const auto & blob = source_is_blob ? entry : *existing;
                     const auto & inlined = source_is_blob ? *existing : entry;
                     const auto staged_payload = findStagedPayload(source_is_blob ? src_st : dst_st, blob.path);
-                    if (staged_payload && staged_payload->allow_inline_by_name && blob.blob_size <= Cas::kMaxManifestInlineEntryBytes
+                    if (staged_payload && staged_payload->isInlineCandidate(blob.blob_size)
                         && Cas::poolContentHash(blob.ref.algo, inlined.inline_bytes) == blob.ref)
                         continue;
                 }
