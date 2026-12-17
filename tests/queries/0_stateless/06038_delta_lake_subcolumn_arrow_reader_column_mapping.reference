@@ -1,0 +1,28 @@
+--- created with native reader v3 = 0, selected with 0
+1
+2
+hello
+world
+('hello',1)
+('world',2)
+--- created with native reader v3 = 0, selected with 1
+1
+2
+hello
+world
+('hello',1)
+('world',2)
+--- created with native reader v3 = 1, selected with 0
+1
+2
+hello
+world
+('hello',1)
+('world',2)
+--- created with native reader v3 = 1, selected with 1
+1
+2
+hello
+world
+('hello',1)
+('world',2)
