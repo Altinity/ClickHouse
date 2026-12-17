@@ -49,7 +49,7 @@ void addAntalyaSettingsChangesHistory([[maybe_unused]] VersionToSettingsChangesM
 
     /// 26.8.34.20001.altinityantalya
     // addSettingChangesHistory(history, "allow_object_storage_cluster_distributed_join", {{"26.8.34.20001.altinityantalya", false, false, "New setting to dispatch a whole `JOIN` query to the cluster of its driving `DataLake` table. A query that cannot be dispatched uses `object_storage_cluster_join_mode`."}});
-    // addSettingChangesHistory(history, "input_format_parquet_detect_variant_by_structure", {{"26.8.34.20001.altinityantalya", false, true, "New setting to read Spark variant columns, which have no `VARIANT` logical type, as `Dynamic` instead of `Tuple`"}});
+    addSettingChangesHistory(history, "input_format_parquet_detect_variant_by_structure", {{"26.8.34.20001.altinityantalya", false, true, "New setting to read Spark variant columns, which have no `VARIANT` logical type, as `Dynamic` instead of `Tuple`"}});
     // addSettingChangesHistory(history, "use_iceberg_manifest_list_partition_pruning", {{"26.8.34.20001.altinityantalya", false, true, "New setting to skip Iceberg manifest files whose manifest-list partition summaries cannot match the query filter, without reading them."}});
     // addSettingChangesHistory(history, "allow_experimental_iceberg_add_files", {{"26.8.34.20001.altinityantalya", false, false, "New setting to gate the experimental Iceberg command `ALTER TABLE ... EXECUTE add_files`."}});
 
