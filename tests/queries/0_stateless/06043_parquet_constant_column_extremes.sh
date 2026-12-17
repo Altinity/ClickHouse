@@ -20,12 +20,14 @@ ${CLICKHOUSE_CLIENT} -q "
 echo "-- extremes with constant-column optimization on"
 ${CLICKHOUSE_CLIENT} --extremes=1 -q "
   SELECT c FROM file('${DATA_FILE}', Parquet, 'c Int64')
+  ORDER BY c
   SETTINGS input_format_parquet_verify_checksums = 0, input_format_parquet_use_constant_column_optimization = 1, max_threads = 1
 "
 
 echo "-- extremes with constant-column optimization off"
 ${CLICKHOUSE_CLIENT} --extremes=1 -q "
   SELECT c FROM file('${DATA_FILE}', Parquet, 'c Int64')
+  ORDER BY c
   SETTINGS input_format_parquet_verify_checksums = 0, input_format_parquet_use_constant_column_optimization = 0, max_threads = 1
 "
 
