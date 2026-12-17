@@ -20,9 +20,30 @@
 
 using namespace DB;
 
-namespace DB::ErrorCodes
+namespace DB
+{
+namespace ErrorCodes
 {
     extern const int ACCESS_DENIED;
+}
+
+void registerReadFromObjectStorageStep(QueryPlanStepRegistry & registry);
+}
+
+namespace
+{
+
+void tryRegisterReadFromObjectStorageStep()
+{
+    static struct Register
+    {
+        Register()
+        {
+            registerReadFromObjectStorageStep(QueryPlanStepRegistry::instance());
+        }
+    } registered;
+}
+
 }
 
 TEST(ReadFromObjectStorageStep, RejectsUntrustedClientDirect)
@@ -63,7 +84,9 @@ TEST(ReadFromObjectStorageStep, RejectsUntrustedClientDirect)
 
 TEST(ReadFromObjectStorageStep, RejectsUntrustedClientViaQueryPlanDeserialize)
 {
-    QueryPlanStepRegistry::registerPlanSteps();
+    /// `registerStep` rejects duplicate names, and other tests in this binary register
+    /// overlapping subsets. Register only the step deserialized in this test file.
+    tryRegisterReadFromObjectStorageStep();
 
     /// Build a minimal QueryPlan wire stream with a single ReadFromObjectStorage step
     /// matching QueryPlan::deserialize framing, and verify that QueryPlan::deserialize
