@@ -293,7 +293,18 @@ QueryPlanAndSets QueryPlan::deserialize(ReadBuffer & in, const ContextPtr & cont
         }
 
         IQueryPlanStep::Deserialization ctx{
-            in, sets_registry, {}, context, input_headers, output_header, settings, max_type_complexity, flags.version, flags.skip_data, flags.from_untrusted_client};
+            .in = in,
+            .registry = sets_registry,
+            .storage_holders = {},
+            .context = context,
+            .input_headers = input_headers,
+            .output_header = output_header,
+            .settings = settings,
+            .max_type_complexity = max_type_complexity,
+            .version = flags.version,
+            .skipping = flags.skip_data,
+            .from_untrusted_client = flags.from_untrusted_client,
+        };
         auto step = step_registry.createStep(step_name, ctx);
 
         /// The plan tree assumes that a step has exactly one input per child, e.g. optimizations iterate

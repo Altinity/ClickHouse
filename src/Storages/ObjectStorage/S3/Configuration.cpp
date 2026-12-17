@@ -922,12 +922,20 @@ static void addStructureAndFormatToArgsIfNeededS3(
 
         size_t count = StorageURL::evalArgsAndCollectHeaders(args, tmp_headers, context);
 
+        /// `evalArgsAndCollectHeaders` rotates any `headers(...)` argument to the end of `args`
+        /// and returns the prefix length without it. Scan only that prefix for key-value arguments,
+        /// then keep any trailing `headers(...)` arguments together with `key_value_asts` so they
+        /// are preserved after positional format/structure arguments are inserted.
+        ASTs args_without_headers(args.begin(), args.begin() + count);
+        auto kv_it_in_prefix = getFirstKeyValueArgument(args_without_headers);
+        auto first_key_value_arg_it = (kv_it_in_prefix != args_without_headers.end())
+            ? args.begin() + std::distance(args_without_headers.begin(), kv_it_in_prefix)
+            : args.begin() + count;
         ASTs key_value_asts;
-        auto first_key_value_arg_it = getFirstKeyValueArgument(args);
         if (first_key_value_arg_it != args.end())
         {
             key_value_asts = ASTs(first_key_value_arg_it, args.end());
-            count -= key_value_asts.size();
+            count = std::distance(args.begin(), first_key_value_arg_it);
         }
 
         if (!count)

@@ -51,3 +51,6 @@ test_s3_table_id	200
 20	190
 -- 18. StorageS3 without SETTINGS clause ignores query-level format_csv_delimiter (3 buckets)
 20	190	1900
+-- 19. object_storage_cluster and s3Cluster with NOSIGN, format, compression, and headers(...)
+20	190
+20	190

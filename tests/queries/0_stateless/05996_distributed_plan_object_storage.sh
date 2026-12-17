@@ -300,3 +300,13 @@ ${CLICKHOUSE_CLIENT} "${DIST_SETTINGS[@]}" --query "
     SELECT count(), sum(a), sum(b) FROM test_s3_csv_def_delim SETTINGS format_csv_delimiter = ';';
 "
 ${CLICKHOUSE_CLIENT} --query "DROP TABLE IF EXISTS test_s3_csv_def_delim;"
+
+echo "-- 19. object_storage_cluster and s3Cluster with NOSIGN, format, compression, and headers(...)"
+${CLICKHOUSE_CLIENT} --query "
+    DROP TABLE IF EXISTS test_s3_cluster_nosign;
+    CREATE TABLE test_s3_cluster_nosign (k UInt64)
+    ENGINE = S3('${URL}/comp_no_ext_{1,2}.dat', NOSIGN, 'CSV', 'gzip', headers('X-Custom-Header' = 'test-value'));
+    SELECT count(), sum(k) FROM test_s3_cluster_nosign SETTINGS object_storage_cluster = 'test_cluster_two_shards_localhost';
+    SELECT count(), sum(k) FROM s3Cluster('test_cluster_two_shards_localhost', '${URL}/comp_no_ext_{1,2}.dat', NOSIGN, 'CSV', 'k UInt64', 'gzip', headers('X-Custom-Header' = 'test-value'));
+    DROP TABLE IF EXISTS test_s3_cluster_nosign;
+"
