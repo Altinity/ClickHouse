@@ -16,7 +16,6 @@
 #include <functional>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -44,6 +43,9 @@ namespace DB
 /// Inline-eligible files share a transaction-wide memory budget and spill to local staging
 /// when a write exceeds either memory limit. Commit chooses placement per manifest from the
 /// final paths and sizes. Readers and uploads can retain the source after publication.
+///
+/// Each part file updates the same staging state on finalization. Callers must serialize
+/// these finalizations with each other and with all other access to that state, including `commit`.
 class ContentAddressedTransaction : public IMetadataTransaction
 {
 public:
@@ -191,8 +193,6 @@ private:
     };
 
     std::shared_ptr<Cas::InlineWriteMemoryBudget> inline_write_budget;
-    /// Separate writers may finalize concurrently. Commit and other overlay operations follow writer finalization.
-    std::mutex file_registration_mutex;
 
     /// Keyed by (namespace string, ref name) — the routed identity, so live/detached/shadow
     /// stagings never collide.
