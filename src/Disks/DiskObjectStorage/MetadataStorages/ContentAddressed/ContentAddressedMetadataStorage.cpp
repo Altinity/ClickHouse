@@ -42,7 +42,6 @@ namespace fs = std::filesystem;
 namespace ProfileEvents
 {
     extern const Event CASDetachedWorkDrainTimeouts;
-    extern const Event CASEventDroppedContextExpired;
 }
 
 namespace DB
@@ -91,6 +90,8 @@ namespace ContentAddressedSetting
     extern const ContentAddressedSettingsUInt64 manifest_decode_cache_bytes;
     extern const ContentAddressedSettingsUInt64 gc_io_concurrency;
     extern const ContentAddressedSettingsUInt64 gc_bulk_delete_chunk_keys;
+    extern const ContentAddressedSettingsUInt64 gc_blob_delete_initial_chunk_keys;
+    extern const ContentAddressedSettingsUInt64 gc_blob_delete_max_keys_in_flight;
     extern const ContentAddressedSettingsUInt64 attempt_timeout_ms;
     extern const ContentAddressedSettingsUInt64 lease_safety_margin_ms;
     extern const ContentAddressedSettingsUInt64 request_window_ms;
@@ -318,6 +319,8 @@ ContentAddressedMetadataStorage::ContentAddressedMetadataStorage(
     , manifest_decode_cache_bytes(settings_[ContentAddressedSetting::manifest_decode_cache_bytes].value)
     , gc_io_concurrency(settings_[ContentAddressedSetting::gc_io_concurrency].value)
     , gc_bulk_delete_chunk_keys(settings_[ContentAddressedSetting::gc_bulk_delete_chunk_keys].value)
+    , gc_blob_delete_initial_chunk_keys(settings_[ContentAddressedSetting::gc_blob_delete_initial_chunk_keys].value)
+    , gc_blob_delete_max_keys_in_flight(settings_[ContentAddressedSetting::gc_blob_delete_max_keys_in_flight].value)
     , cas_attempt_timeout_ms(settings_[ContentAddressedSetting::attempt_timeout_ms].value)
     , cas_lease_safety_margin_ms(settings_[ContentAddressedSetting::lease_safety_margin_ms].value)
     , cas_request_window_ms(settings_[ContentAddressedSetting::request_window_ms].value)
@@ -487,22 +490,17 @@ Cas::GcRoundLogger ContentAddressedMetadataStorage::makeGcRoundLogger() const
     const std::function<void(const Cas::GcRoundLogRecord &)> hook = gc_round_row_hook_for_test;
     if (!context)
         return hook ? Cas::GcRoundLogger(hook) : Cas::GcRoundLogger{};
-    const ContextWeakPtr weak_context = *context;
+    if (const auto context_now = context->lock())
+        ContentAddressedGarbageCollectionLog::createLogQueueEarly(*context_now);
     /// The configured disk name (threaded from the metadata-storage factory); falls back to
     /// storage_path_prefix for callers that don't supply one (e.g. unit tests).
     const String disk = disk_name;
-    return [weak_context, disk, hook](const Cas::GcRoundLogRecord & r)
+    return [disk, hook](const Cas::GcRoundLogRecord & r)
     {
         if (hook)
             hook(r);
-        auto ctx = weak_context.lock();
-        if (!ctx)
-        {
-            ProfileEvents::increment(ProfileEvents::CASEventDroppedContextExpired);
-            return;
-        }
-        auto log = ctx->getContentAddressedGarbageCollectionLog();
-        if (!log)
+        const auto queue = ContentAddressedGarbageCollectionLog::tryGetLogQueue();
+        if (!queue)
             return;
         ContentAddressedGarbageCollectionLogElement e;
         const auto now = std::chrono::system_clock::now();
@@ -571,8 +569,11 @@ Cas::GcRoundLogger ContentAddressedMetadataStorage::makeGcRoundLogger() const
         e.phase = r.phase;
         e.phase_duration_microseconds = r.phase_duration_microseconds;
         e.phase_metrics = r.phase_metrics;
-        /// Best-effort: SystemLog::add never blocks GC; a full queue drops the row with a warning.
-        log->add([&](ContentAddressedGarbageCollectionLogElement & element) { element = std::move(e); });
+        /// Best-effort: `add` does not wait for a flush; a full queue drops the row and logs an aggregate error when the queue is next drained.
+        queue->add([&](ContentAddressedGarbageCollectionLogElement & element)
+        {
+            element = std::move(e);
+        });
     };
 }
 
@@ -581,20 +582,21 @@ Cas::CasEventSink ContentAddressedMetadataStorage::makeCasEventSink() const
     /// Unit tests pass a null context (no system logs); the Pool then runs without a sink.
     if (!context)
         return {};
-    const ContextWeakPtr weak_context = *context;
+    const auto context_now = context->lock();
+    if (!context_now)
+        return {};
     /// The configured disk name (threaded from the metadata-storage factory); falls back to
     /// storage_path_prefix for callers that don't supply one (e.g. unit tests).
     const String disk = disk_name;
-    return [weak_context, disk](Cas::CasEvent ev)
+    ContentAddressedLog::createLogQueueEarly(*context_now);
+    auto log_enabled = []
     {
-        auto ctx = weak_context.lock();
-        if (!ctx)
-        {
-            ProfileEvents::increment(ProfileEvents::CASEventDroppedContextExpired);
-            return;
-        }
-        auto log = ctx->getContentAddressedLog();
-        if (!log)
+        return ContentAddressedLog::hasLogQueue();
+    };
+    auto deliver = [disk](Cas::CasEvent ev)
+    {
+        const auto queue = ContentAddressedLog::tryGetLogQueue();
+        if (!queue)
             return;
         ContentAddressedLogElement e;
         const auto now = std::chrono::system_clock::now();
@@ -615,9 +617,13 @@ Cas::CasEventSink ContentAddressedMetadataStorage::makeCasEventSink() const
         e.thread_id = getThreadId();
         e.query_id = CurrentThread::getQueryId();
         e.detail = std::move(ev.detail);
-        /// Best-effort: SystemLog::add never blocks the Core; a full queue drops the row with a warning.
-        log->add([&](ContentAddressedLogElement & element) { element = std::move(e); });
+        /// Best-effort: `add` does not wait for a flush; a full queue drops the row and logs an aggregate error when the queue is next drained.
+        queue->add([&](ContentAddressedLogElement & element)
+        {
+            element = std::move(e);
+        });
     };
+    return Cas::CasEventSink(std::move(deliver), std::move(log_enabled));
 }
 
 Cas::RoundReport ContentAddressedMetadataStorage::runGarbageCollectionRoundNow()
@@ -810,6 +816,7 @@ ContentAddressedMetadataStorage::PoolView ContentAddressedMetadataStorage::openP
     pool_config.background_watermark = context_available && !read_only;
     pool_config.read_only = read_only;
     pool_config.skip_access_check = skip_access_check;
+    pool_config.probe_conditional_batch_delete = Cas::conditionalBatchProbeApplies(*object_storage);
     /// The node-local write algorithm: `PoolMeta::createOrValidate` accepts it with no write once
     /// it is a member of the pool's `algos_used`; a not-yet-admitted algo is admitted via
     /// `blob_hash_allow_new` or refused (BAD_ARGUMENTS, the default).
@@ -832,6 +839,8 @@ ContentAddressedMetadataStorage::PoolView ContentAddressedMetadataStorage::openP
     pool_config.gc_round_outcome_entry_budget = gc_round_outcome_entry_budget;
     pool_config.gc_io_concurrency = gc_io_concurrency;
     pool_config.gc_bulk_delete_chunk_keys = gc_bulk_delete_chunk_keys;
+    pool_config.gc_blob_delete_initial_chunk_keys = gc_blob_delete_initial_chunk_keys;
+    pool_config.gc_blob_delete_max_keys_in_flight = gc_blob_delete_max_keys_in_flight;
     pool_config.cas_request_budget.attempt_timeout_ms = cas_attempt_timeout_ms;
     pool_config.cas_request_budget.lease_safety_margin_ms = cas_lease_safety_margin_ms;
     setCasRequestWindow(pool_config.cas_request_budget, cas_request_window_ms);

@@ -684,8 +684,10 @@ private:
     const uint64_t manifest_decode_cache_bytes;
     /// Maximum number of threads in the GC I/O pool; 1 disables parallel GC I/O.
     const uint64_t gc_io_concurrency;
-    /// Keys per batch delete request for the write-once families.
+    /// Maximum keys per GC delete request, shared by conditional and write-once deletes.
     const uint64_t gc_bulk_delete_chunk_keys;
+    const uint64_t gc_blob_delete_initial_chunk_keys;
+    const uint64_t gc_blob_delete_max_keys_in_flight;
     /// The budget for one HTTP attempt of a writable Native mount's control-plane requests; feeds
     /// `Cas::PoolConfig::cas_request_budget.attempt_timeout_ms` and the backend's own
     /// `attemptTimeoutMs()`.
@@ -819,16 +821,17 @@ private:
     /// themselves in their per-shape arms, exactly as before this refactor.
     DirRoute classifyDirectory(const std::string & path) const;
 
-    /// Build the GC round sink: the std::function the scheduler calls per Start/Finish. Captures the
-    /// weak `Context` reference, converts the POD GcRoundLogRecord into a
-    /// ContentAddressedGarbageCollectionLogElement, and appends it to the SystemLog (best-effort).
-    /// Returns an empty sink when context is null.
+    /// Build the GC round sink: the std::function the scheduler calls per Start/Finish. Calls the test hook,
+    /// then converts the POD GcRoundLogRecord into a ContentAddressedGarbageCollectionLogElement and adds it
+    /// to the process-wide `cas_gc_log` queue (best-effort). Returns only the test hook when context is null.
     Cas::GcRoundLogger makeGcRoundLogger() const;
 
     /// Builds the per-event CAS audit sink: the `std::function` the pool calls on every
-    /// content-addressed decision. Captures the weak `Context` reference, converts the decoupled Core POD
-    /// `Cas::CasEvent` into a ContentAddressedLogElement, and appends it to the SystemLog
-    /// (best-effort). Returns an empty sink when context is null (unit tests).
+    /// content-addressed decision. Converts the decoupled Core POD `Cas::CasEvent` into a
+    /// ContentAddressedLogElement and adds it to the process-wide `cas_log` queue (best-effort), which also
+    /// holds rows emitted before the system logs exist. Returns an empty sink when context is null or
+    /// expired. The sink is falsy while `ContentAddressedLog::tryGetLogQueue` returns null, so emitters build
+    /// no event.
     Cas::CasEventSink makeCasEventSink() const;
 
     /// Backing state for the `*ForTest` promote fault-injection/hook seam declared above. Empty in

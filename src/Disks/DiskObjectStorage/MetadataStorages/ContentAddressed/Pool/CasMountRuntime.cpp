@@ -445,7 +445,7 @@ void CasMountRuntime::installRenewer(
         mount_requests, lease_requests, layout, server_root_id, our_uuid, writer_epoch, last_unclean_epoch,
         config.mount_lease_ttl_ms, now_ms,
         [this] { return minActive(); },
-        [this](CasEvent e) { emitEvent(std::move(e)); },
+        CasEventSink([this](CasEvent e) { emitEvent(std::move(e)); }, [this] { return static_cast<bool>(event_sink); }),
         std::chrono::milliseconds(cas_request_budget.lease_safety_margin_ms),
         [this] { return bootMsNow(); });
 

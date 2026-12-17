@@ -19,6 +19,16 @@ which only records one `Start`/`Finish` row per GC round.
 The table is created only if the `cas_log` server setting is
 specified (it is enabled by default in the shipped `config.xml`).
 
+A disk mounts before the server creates its system logs. Rows emitted before the log starts, such as
+`mount_claim`, wait in the log's queue. When the log starts, they enter its normal flush cycle and are written at
+the next flush: after `flush_interval_milliseconds`, at the size threshold, or on `SYSTEM FLUSH LOGS`. The queue takes
+its settings from the `cas_log` section as read when it is first created, and keeps them until restart. A CAS disk
+mount creates it, or the log itself if no mount did. It holds at most
+`max_size_rows` rows. Rows above that are dropped. The number of dropped rows is written to the server log when
+the queue is next drained, so not at all if the log never starts. A server whose system logs never start keeps
+the rows in memory until it exits and never writes them. `clickhouse-disks` and `clickhouse-local` keep no rows
+emitted before their logs start.
+
 ## Columns {#columns}
 
 - `hostname` ([LowCardinality(String)](/sql-reference/data-types/lowcardinality)) — Host name of the server that emitted the event.
@@ -51,6 +61,10 @@ of that incarnation and emits one of three events:
 | `blob_reuse_adopt` | `observed` | No intent exists for the body's incarnation: the writer adopted the body and published nothing |
 | `blob_reuse_resurrect` | `intent_present` | An intent exists: `GC` may be about to delete the body, so the writer published a fresh body |
 | `blob_put` | `published` | The writer published a body. `detail['publication_reason']` is `absent` (no body), `intent_present` (see above) or `token_rejected` (the body's token names no incarnation, so it can never be adopted) |
+
+## Order and time of the condemn chain {#condemn-chain-order}
+
+The events of one blob's condemn chain keep their order. A chain's events are written together. Above `1` in `cas_gc_io_concurrency`, events of a later blob can precede the chain of an earlier blob whose job has not answered. The `event_time` of a chain is the time the round thread takes the blob's answer, not the time of the request. A job that failed leaves no event. See [`cas_gc_io_concurrency`](/antalya/cas/configuration).
 
 ## GC decisions on deletion intents {#gc-intent-events}
 
