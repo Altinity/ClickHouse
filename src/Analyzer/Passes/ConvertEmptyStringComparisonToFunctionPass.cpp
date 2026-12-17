@@ -76,7 +76,15 @@ public:
         if (!expr_type)
             return;
 
-        if (!expr_type || !isStringOrFixedString(removeLowCardinality(expr_type)))
+        /// LowCardinality is supported only over String: `KeyCondition` does not analyze `empty`
+        /// of fixed strings, so for LowCardinality(FixedString(N)) the rewrite would lose primary key pruning.
+        /// Nullable types are not rewritten on this branch, including LowCardinality(Nullable(String)).
+        if (expr_type->lowCardinality())
+        {
+            if (!isString(removeLowCardinality(expr_type)))
+                return;
+        }
+        else if (!isStringOrFixedString(expr_type))
             return;
 
         const String replacement_func = (func_name == "equals") ? "empty" : "notEmpty";

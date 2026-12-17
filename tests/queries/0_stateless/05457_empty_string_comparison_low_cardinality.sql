@@ -1,10 +1,12 @@
--- Comparisons with an empty string over LowCardinality(String) and LowCardinality(Nullable(String))
--- are rewritten to `empty`/`notEmpty`, while bloom filter and primary key analysis keep working.
+-- Comparisons with an empty string over LowCardinality(String) are rewritten to `empty`/`notEmpty`,
+-- while bloom filter and primary key analysis keep working.
+-- On this branch, Nullable types (including LowCardinality(Nullable(String))) are not rewritten.
 
 SET enable_analyzer = 1;
 SET optimize_empty_string_comparisons = 1;
 SET use_skip_indexes = 1;
 SET use_skip_indexes_on_data_read = 0;
+SET enable_parallel_replicas = 0; -- The plan of `EXPLAIN indexes` differs with parallel replicas.
 
 DROP TABLE IF EXISTS t_lc_empty;
 DROP TABLE IF EXISTS t_lc_fixed_empty;
