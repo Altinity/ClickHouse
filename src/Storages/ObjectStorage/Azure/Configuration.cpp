@@ -22,6 +22,7 @@
 #include <azure/identity/client_secret_credential.hpp>
 #include <Core/Settings.h>
 #include <Common/RemoteHostFilter.h>
+#include <Common/maskSensitiveQueryParameters.h>
 #include <Parsers/ASTIdentifier.h>
 #include <Parsers/ASTFunction.h>
 #include <Parsers/ASTLiteral.h>
@@ -216,7 +217,10 @@ void AzureStorageParsedArguments::fillBlobsFromURLCommon(String & connection_url
         if (pos_slash == std::string::npos || pos_at == std::string::npos|| pos_dot == std::string::npos || pos_net == std::string::npos
             || pos_at <= pos_slash + 3 || pos_dot <= pos_at + 1)
         {
-            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Incorrect url format for a abfss url {}", connection_url);
+            throw Exception(
+                ErrorCodes::BAD_ARGUMENTS,
+                "Incorrect url format for a abfss url {}",
+                maskSensitiveQueryParametersInURI(connection_url));
         }
         auto container_name_abfss = connection_url.substr(pos_slash+3, pos_at-pos_slash-3);
         auto name = connection_url.substr(pos_at+1, pos_dot-pos_at-1);
