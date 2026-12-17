@@ -2042,7 +2042,7 @@ std::unique_ptr<ReadBufferFromFileBase> createReadBuffer(
         && (((use_filesystem_cache || use_page_cache) && !object_info.metadata->getContentCacheToken())
             || (use_distributed_cache && !object_info.metadata->isEtagUsableAsCacheKey())))
     {
-        object_info.metadata = getObjectMetadataForRead(*object_storage, object_info, /*with_tags=*/ false);
+        object_info.metadata = object_storage->getObjectMetadata(object_info, /*with_tags=*/ false);
     }
 
     if (use_page_cache && !object_info.metadata->getContentCacheToken())
