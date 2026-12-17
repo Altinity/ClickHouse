@@ -1,7 +1,7 @@
-"""An Iceberg `time` column is exposed as `Int64` microseconds since midnight. The manifest bounds,
-partition values and ORC/Avro data files all carry that number, so the Parquet data files written by a
-spec writer (TIME(MICROS)) must be decoded to it as well: otherwise `WHERE t = <value>` is pruned
-against bounds in another unit and the shown value depends on the partition spec."""
+"""An Iceberg `time` column is exposed as `Time64(6)`, whose value is the microseconds since midnight.
+The manifest bounds, partition values and ORC/Avro data files all carry that number, so the Parquet data
+files written by a spec writer (TIME(MICROS)) must be decoded to it as well: otherwise `WHERE t = <value>`
+is pruned against bounds in another unit and the shown value depends on the partition spec."""
 
 import datetime
 import re
@@ -68,6 +68,11 @@ def micros_of(i):
     return ((i % 3) * 3600 + 30 * 60) * 1_000_000 + 250000
 
 
+def shown(i):
+    """The value of row `i` as ClickHouse shows a `Time64(6)`."""
+    return time_of(i).strftime("%H:%M:%S.%f")
+
+
 def rows(ids):
     return pa.Table.from_pydict(
         {
@@ -82,7 +87,7 @@ def rows(ids):
 
 def expected(ids, nested=True):
     return "\n".join(
-        f"{i}\t{micros_of(i)}\t{micros_of(i)}\t[{micros_of(i)}]" if nested else f"{i}\t{micros_of(i)}"
+        f"{i}\t{shown(i)}\t{shown(i)}\t['{shown(i)}']" if nested else f"{i}\t{shown(i)}"
         for i in ids
     )
 
@@ -204,7 +209,7 @@ def test_iceberg_time_column_reads_microseconds(started_cluster_iceberg_no_spark
     )
     table.add_files([path])
     added_rows = "\n".join(
-        f"{i}\t{micros_of(i)}\t{micros_of(i)}\t[{micros_of(i)}]\t{{{micros_of(i)}:{i}}}" for i in range(8)
+        f"{i}\t{shown(i)}\t{shown(i)}\t['{shown(i)}']\t{{'{shown(i)}':{i}}}" for i in range(8)
     )
 
     matching = "1\n4\n7"
@@ -217,7 +222,7 @@ def test_iceberg_time_column_reads_microseconds(started_cluster_iceberg_no_spark
     ):
         source = tables.source(key_prefix)
         assert tables.query(f"SELECT {columns} FROM {source} ORDER BY id") == expected_rows, key_prefix
-        for where in (f"t = {micros_of(1)}", "t >= 5400000000 AND t < 9000000000"):
+        for where in (f"t = '{shown(1)}'", "t >= '01:30:00' AND t < '02:30:00'"):
             for settings in ({}, NO_PARQUET_PUSH_DOWN, {"use_iceberg_partition_pruning": 0}):
                 assert tables.query(f"SELECT id FROM {source} WHERE {where} ORDER BY id", settings) == matching, (
                     key_prefix,
@@ -228,7 +233,7 @@ def test_iceberg_time_column_reads_microseconds(started_cluster_iceberg_no_spark
     # Every data file is Parquet while the table is configured as ORC.
     source = tables.source(flat, "ORC")
     assert tables.query(f"SELECT id, t FROM {source} ORDER BY id") == expected(range(8), nested=False)
-    assert tables.query(f"SELECT id FROM {source} WHERE t = {micros_of(1)} ORDER BY id") == matching
+    assert tables.query(f"SELECT id FROM {source} WHERE t = '{shown(1)}' ORDER BY id") == matching
 
     # The row assertions above make these non-vacuous: two empty results also compare equal.
     for table_name, key_prefix, event in (
@@ -242,7 +247,7 @@ def test_iceberg_time_column_reads_microseconds(started_cluster_iceberg_no_spark
             {**SETTINGS, "use_iceberg_partition_pruning": 0},
             {**SETTINGS, "use_iceberg_partition_pruning": 1},
             event,
-            f"SELECT id, t FROM {tables.source(key_prefix)} WHERE t = {micros_of(1)} ORDER BY id",
+            f"SELECT id, t FROM {tables.source(key_prefix)} WHERE t = '{shown(1)}' ORDER BY id",
         )
         assert pruned == 2, (key_prefix, event, pruned)
 
@@ -266,7 +271,7 @@ def test_iceberg_time_column_reads_microseconds(started_cluster_iceberg_no_spark
             )
     query_id = f"time_row_groups_{uuid.uuid4()}"
     result = tables.instance.query(
-        f"SELECT id FROM {tables.source(tgroups)} WHERE t = {micros_of(1)} ORDER BY id",
+        f"SELECT id FROM {tables.source(tgroups)} WHERE t = '{shown(1)}' ORDER BY id",
         settings={**SETTINGS, "use_iceberg_partition_pruning": 0},
         query_id=query_id,
     )
@@ -376,4 +381,4 @@ def test_iceberg_time_column_equality_delete_and_compaction(started_cluster_iceb
     read_files = set(tables.query(f"SELECT DISTINCT _file FROM {source}").split())
     assert read_files and read_files.isdisjoint(written_by_pyiceberg), (read_files, written_by_pyiceberg)
     assert tables.query(f"SELECT id, t FROM {source} ORDER BY id") == expected(range(1, 8), nested=False)
-    assert tables.query(f"SELECT id FROM {source} WHERE t = {micros_of(1)} ORDER BY id") == "1\n4\n7"
+    assert tables.query(f"SELECT id FROM {source} WHERE t = '{shown(1)}' ORDER BY id") == "1\n4\n7"

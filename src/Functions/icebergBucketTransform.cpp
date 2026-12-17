@@ -158,6 +158,34 @@ public:
                 result_data[i] = hashLong(value_int);
             }
         }
+        else if (which.isTime())
+        {
+            /// Iceberg `time` is hashed as a `long` of microseconds since midnight; `Time` holds whole seconds.
+            for (size_t i = 0; i < input_rows_count; ++i)
+                result_data[i] = hashLong(column->getInt(i) * 1'000'000);
+        }
+        else if (which.isTime64())
+        {
+            const IColumn * wrapper_column = arguments[0].column.get();
+            size_t idx_mask = ~size_t(0);
+            if (const ColumnConst * const_column = checkAndGetColumn<ColumnConst>(arguments[0].column.get()))
+            {
+                wrapper_column = &const_column->getDataColumn();
+                idx_mask = 0;
+            }
+            const auto & time_column = checkAndGetColumn<ColumnTime64>(*wrapper_column);
+            const UInt32 scale = time_column.getScale();
+            for (size_t i = 0; i < input_rows_count; ++i)
+            {
+                /// Iceberg `time` is hashed as a `long` of microseconds since midnight.
+                Int64 value = time_column.getElement(i & idx_mask).value;
+                if (scale < 6)
+                    value *= DecimalUtils::scaleMultiplier<Int64>(6 - scale);
+                else if (scale > 6)
+                    value = floorDivide(value, DecimalUtils::scaleMultiplier<Int64>(scale - 6));
+                result_data[i] = hashLong(value);
+            }
+        }
         else if (which.isDecimal())
         {
             const IColumn * wrapper_column = arguments[0].column.get();
