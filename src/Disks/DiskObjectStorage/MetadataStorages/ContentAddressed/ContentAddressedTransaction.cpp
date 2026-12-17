@@ -1741,14 +1741,54 @@ void ContentAddressedTransaction::moveDirectory(const std::string & path_from, c
         /// The committed manifest the source staging was based on (a rename of a committed part with
         /// staged edits, e.g. a rollback's `delete_tmp_`); the re-key below drops it from the overlay.
         std::optional<Cas::ManifestRef> staged_source_base;
-        bool replacing_source_segments = false;
+        bool staged_source_looks_like_full_part = false;
         if (auto src_it = parts.find(src_key); src_it != parts.end())
         {
             had_staged_source = true;
             PartStaging & dst_st = parts[dst_key];
             PartStaging & src_st = src_it->second;
             staged_source_base = src_st.base_manifest_ref;
-            replacing_source_segments = src_st.has_finalized_file_write && hasTopLevelFile(src_st.entries);
+
+            /// Decide whether we can treat the files already published under the source name as temporary
+            /// and safely omit them from the manifest of the new `MergeTree` part.
+            ///
+            /// The ref log records changes to the binding between a part name and an immutable manifest.
+            /// - Drop the source ref. At commit, `publishStaging` builds the destination manifest solely from
+            ///   `st.entries`, without carrying over any entries from the source manifest.
+            /// - Rename the source ref if it still points to the base we staged against. At commit, `publishStaging`
+            ///   combines unchanged base entries with `st.entries` and repoints the renamed ref to the new manifest.
+            ///
+            /// Drop the source ref only when all three conditions hold.
+            /// 1. At least one file write was finalized for the staged source.
+            ///    One finalized write for this part rules out staging built solely from hardlinks and file moves.
+            ///
+            ///    Per-file operation                     Adds to `st.entries`    Sets `has_finalized_file_write`
+            ///    `writeFile` followed by `finalize`     yes                     yes
+            ///    `createHardLink` from another part     yes                     no
+            ///    `moveFile` from another part           yes                     no
+            ///
+            /// 2. The staged source contains a top-level file (possibly a different file).
+            ///    A complete part has files at its root. Nested writes alone may just add files to a subdirectory.
+            ///    Dropping the ref in that case would omit unchanged nested files from the destination manifest.
+            ///
+            /// 3. The committed source manifest has no top-level files (checked below).
+            ///    A top-level file such as `checksums.txt` suggests the source may already be a complete part.
+            ///    Without this check, we could omit unchanged column files from the new manifest or silently
+            ///    drop the ref another writer published under the source name.
+            ///
+            /// For example, a merge can replace the temporary segments published by a separate transaction
+            /// under `text_index_tmp/` in the new part once it has written the final text index.
+            ///
+            /// By "full part" we mean that this transaction appears to have all the entries needed to build
+            /// the final manifest without carrying over any entries from the committed source manifest.
+            ///
+            /// These three checks are a heuristic. They do not prove that the committed files are temporary.
+            /// When all three hold, we assume the final part needs no files found only in the committed
+            /// source manifest. If any of those nested files are still needed, building the destination
+            /// manifest solely from `st.entries` would omit them and could cause silent data loss.
+            /// We know of no SQL execution path that violates this assumption.
+            staged_source_looks_like_full_part = src_st.has_finalized_file_write && hasTopLevelFile(src_st.entries);
+
             /// A written file still has provisional Blob placement. A borrowed Inline can
             /// represent the same bytes, so compare its payload to the staged file's full hash.
             /// Check every collision before moving ownership out of the source.
@@ -1811,8 +1851,6 @@ void ContentAddressedTransaction::moveDirectory(const std::string & path_from, c
 
         if (had_staged_source)
         {
-            /// A separate transaction can publish `text_index_tmp/` segments under the temporary part name.
-            /// Only a staged part with a finalized write and a top-level file can replace those segments.
             /// With nested writes alone, rename the base we staged against or reject a competing publication.
             const auto committed_at_src = metadata_storage.partAccess()->getView(src->refKey(), Cas::Freshness::ForceFresh);
             if (staged_source_base && !committed_at_src)
@@ -1823,7 +1861,9 @@ void ContentAddressedTransaction::moveDirectory(const std::string & path_from, c
                 const Cas::ManifestRef committed_ref = committed_at_src->manifestId().ref;
                 const auto & base_entries = committed_at_src->manifest()->entries;
                 const bool ours = staged_source_base && *staged_source_base == committed_ref;
-                if (!ours && (!replacing_source_segments || hasTopLevelFile(base_entries)))
+                const bool should_drop_source_ref = staged_source_looks_like_full_part && !hasTopLevelFile(base_entries);
+
+                if (!ours && !should_drop_source_ref)
                     Cas::throwCasOwnershipConflict("ContentAddressedTransaction: {} was published as a part by another writer while a staged part is renamed from it",
                         path_from);
                 /// Our staged edits ride on their base: rename the committed ref now (durable at this call, like
@@ -1831,7 +1871,7 @@ void ContentAddressedTransaction::moveDirectory(const std::string & path_from, c
                 /// `publishStaging` merges the delta into it under the new name the way it does for an edit in
                 /// place; files neither removed nor rewritten survive. The rename is conditional on the manifest
                 /// the ownership check read.
-                if (ours && (!replacing_source_segments || hasTopLevelFile(base_entries)))
+                if (ours && !should_drop_source_ref)
                 {
                     const auto renamed = metadata_storage.partAccess()->renameCommittedRef(src->refKey(), dst->refKey(), committed_ref);
                     if (!renamed)
