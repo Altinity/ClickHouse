@@ -262,20 +262,35 @@ void ReadFromObjectStorageStep::initializePipeline(QueryPipelineBuilder & pipeli
 
     createIterator();
 
+    auto iterator = iterator_wrapper;
+
     /// When this step is part of a distributed query plan, each worker task is given a 'bucket_id'
     /// and 'total_buckets' parameter; keep only the files that hash to this bucket so the workers
     /// together read every file exactly once. See BucketFilterObjectIterator.
-    if (distributed_read_bucket_count > 1 && build_settings.parameter_lookup)
+    if (distributed_read_bucket_count > 1)
     {
+        if (!build_settings.parameter_lookup)
+            throw Exception(
+                ErrorCodes::LOGICAL_ERROR,
+                "Distributed ReadFromObjectStorageStep requires task parameters for {} buckets, but parameter_lookup is not set",
+                distributed_read_bucket_count);
+
         const size_t bucket_id = parse<UInt64>(build_settings.parameter_lookup->getParameter("bucket_id").safeGet<String>());
         const size_t num_buckets = build_settings.parameter_lookup->getParameter("total_buckets").safeGet<UInt64>();
-        if (num_buckets > 1)
-            iterator_wrapper = std::make_shared<BucketFilterObjectIterator>(iterator_wrapper, bucket_id, num_buckets);
+        if (num_buckets != distributed_read_bucket_count || bucket_id >= num_buckets)
+            throw Exception(
+                ErrorCodes::LOGICAL_ERROR,
+                "Inconsistent distributed bucket parameters for ReadFromObjectStorageStep: bucket_id={}, total_buckets={}, expected total_buckets={}",
+                bucket_id,
+                num_buckets,
+                distributed_read_bucket_count);
+
+        iterator = std::make_shared<BucketFilterObjectIterator>(iterator, bucket_id, num_buckets);
     }
 
     Pipes pipes;
     auto context = getContext();
-    size_t estimated_keys_count = iterator_wrapper->estimatedKeysCount();
+    size_t estimated_keys_count = iterator->estimatedKeysCount();
 
     if (estimated_keys_count > 1)
         num_streams = std::min(num_streams, estimated_keys_count);
@@ -309,7 +324,7 @@ void ReadFromObjectStorageStep::initializePipeline(QueryPipelineBuilder & pipeli
             format_settings,
             context,
             max_block_size,
-            iterator_wrapper,
+            iterator,
             parser_shared_resources,
             format_filter_info,
             need_only_count,
