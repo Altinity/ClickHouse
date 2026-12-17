@@ -57,7 +57,7 @@ run 1 "select count() from file('${DATA_FILE}', Parquet) where category = 5"
 echo "results are identical regardless of the memory budget"
 diff \
     <(${CH} --input_format_parquet_memory_high_watermark=4000000000 --query="select category, count(), sum(n) from file('${DATA_FILE}', Parquet) where category in (5, 100007, 100, 116383) group by category order by category") \
-    <(${CH} --input_format_parquet_memory_high_watermark=24000000--query="select category, count(), sum(n) from file('${DATA_FILE}', Parquet) where category in (5, 100007, 100, 116383) group by category order by category") \
+    <(${CH} --input_format_parquet_memory_high_watermark=24000000 --query="select category, count(), sum(n) from file('${DATA_FILE}', Parquet) where category in (5, 100007, 100, 116383) group by category order by category") \
     && echo "OK"
 
 # The extra default-value hash added under `input_format_null_as_default`: row group 0 holds 4096
