@@ -930,7 +930,7 @@ static void addStructureAndFormatToArgsIfNeededS3(
         auto kv_it_in_prefix = getFirstKeyValueArgument(args_without_headers);
         auto first_key_value_arg_it = (kv_it_in_prefix != args_without_headers.end())
             ? args.begin() + std::distance(args_without_headers.begin(), kv_it_in_prefix)
-            : args.begin() + count;
+            : args.end();
         ASTs key_value_asts;
         if (first_key_value_arg_it != args.end())
         {
