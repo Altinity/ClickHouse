@@ -99,6 +99,10 @@ public:
         String initial_user;
         String authenticated_user;
         ForwardedAuthTokenPtr forwarded_auth_token;
+        /// Host of `initial_address`, which a remote shard over an interserver secret authenticates the user against.
+        /// Empty unless the user is restricted to specific hosts, so that inserts from different clients still coalesce.
+        /// Part of the batching key.
+        String auth_initial_address;
         std::unique_ptr<Settings> settings;
 
         AsynchronousInsertQueueDataKind data_kind;
@@ -113,7 +117,8 @@ public:
             const String & authenticated_user_,
             const ForwardedAuthTokenPtr & forwarded_auth_token_,
             const Settings & settings_,
-            AsynchronousInsertQueueDataKind data_kind_);
+            AsynchronousInsertQueueDataKind data_kind_,
+            const String & auth_initial_address_ = {});
 
         InsertQuery(const InsertQuery & other);
         InsertQuery & operator=(const InsertQuery & other);
@@ -125,7 +130,7 @@ public:
         {
             return std::tie(
                 data_kind, query_str_with_secrets, user_id, current_roles, current_user, initial_user,
-                authenticated_user, forwarded_auth_token_fingerprint, setting_changes);
+                authenticated_user, forwarded_auth_token_fingerprint, auth_initial_address, setting_changes);
         }
 
         String forwarded_auth_token_fingerprint;
