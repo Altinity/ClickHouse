@@ -66,13 +66,21 @@ TEST(ReadFromObjectStorageStep, RejectsUntrustedClientViaQueryPlanDeserialize)
     QueryPlanStepRegistry::registerPlanSteps();
 
     /// Build a minimal QueryPlan wire stream with a single ReadFromObjectStorage step
-    /// and verify that QueryPlan::deserialize propagates from_untrusted_client = true.
+    /// matching QueryPlan::deserialize framing, and verify that QueryPlan::deserialize
+    /// propagates from_untrusted_client = true into ReadFromObjectStorageStep::deserialize.
     WriteBufferFromOwnString out;
     writeVarUInt(DBMS_QUERY_PLAN_SERIALIZATION_VERSION, out);
-    writeStringBinary("ReadFromObjectStorage", out);
+    if constexpr (DBMS_QUERY_PLAN_SERIALIZATION_VERSION >= DBMS_MIN_QUERY_PLAN_SERIALIZATION_VERSION_WITH_EXECUTION_LIMITS)
+    {
+        writeVarUInt(0, out); /// plan.max_threads
+        writeBinary(false, out); /// plan.concurrency_control
+    }
     writeVarUInt(0, out); /// num_children
-    writeStringBinary("", out); /// step description
-    writeVarUInt(0, out); /// flags (no output header, no settings)
+    writeStringBinary("ReadFromObjectStorage", out); /// step_name
+    writeStringBinary("", out); /// step_description
+    writeVarUInt(0, out); /// output_header (0 columns)
+    QueryPlanSerializationSettings settings;
+    settings.writeChangedBinary(out);
 
     ReadBufferFromString in(out.str());
     ContextPtr context = getContext().context;
