@@ -10259,21 +10259,21 @@ but makes distributed index analysis less efficient if large tables are used in 
 Enable distributed index analysis even for non SharedMergeTree (cloud only engine).
 )", 0, \
         {"26.1", false, false, "New setting"}) \
-    DECLARE_WITH_ALIAS(Bool, allow_database_iceberg, false, R"(
+    DECLARE_WITH_ALIAS(Bool, allow_database_iceberg, true, R"(
 Allow database engine `DataLakeCatalog` with `catalog_type = 'iceberg'`
 
 Cloud default value: `1`.
 )", BETA, allow_experimental_database_iceberg, \
         {"25.8", false, false, "Added an alias for setting `allow_experimental_database_iceberg`"}, \
         {"24.12", false, false, "New setting. At the time the setting was named `allow_experimental_database_iceberg`, which is now an alias of it."}) \
-    DECLARE_WITH_ALIAS(Bool, allow_database_unity_catalog, false, R"(
+    DECLARE_WITH_ALIAS(Bool, allow_database_unity_catalog, true, R"(
 Allow database engine `DataLakeCatalog` with `catalog_type = 'unity'`
 
 Cloud default value: `1`.
 )", BETA, allow_experimental_database_unity_catalog, \
         {"25.8", false, false, "Added an alias for setting `allow_experimental_database_unity_catalog`"}, \
         {"25.3", false, false, "Allow experimental database engine DataLakeCatalog with catalog_type = 'unity'. At the time the setting was named `allow_experimental_database_unity_catalog`, which is now an alias of it."}) \
-    DECLARE_WITH_ALIAS(Bool, allow_database_glue_catalog, false, R"(
+    DECLARE_WITH_ALIAS(Bool, allow_database_glue_catalog, true, R"(
 Allow database engine `DataLakeCatalog` with `catalog_type = 'glue'`
 
 Cloud default value: `1`.
