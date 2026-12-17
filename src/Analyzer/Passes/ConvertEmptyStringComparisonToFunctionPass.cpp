@@ -7,6 +7,8 @@
 #include <Analyzer/Utils.h>
 #include <Core/Settings.h>
 #include <DataTypes/DataTypeString.h>
+#include <DataTypes/DataTypeLowCardinality.h>
+#include <DataTypes/DataTypeNullable.h>
 #include <Functions/FunctionFactory.h>
 #include <Parsers/ASTLiteral.h>
 #include <Common/FieldVisitors.h>
@@ -71,8 +73,18 @@ public:
         size_t expr_idx = 1 - const_idx;
         const auto & expr_node = args[expr_idx];
 
+        /// LowCardinality is supported only over String and Nullable(String), because `empty` of
+        /// LowCardinality(FixedString) is not analyzed by the primary key.
         const auto expr_type = expr_node->getResultType();
-        if (!expr_type || !isStringOrFixedString(expr_type))
+        if (!expr_type)
+            return;
+
+        if (expr_type->lowCardinality())
+        {
+            if (!isString(removeNullable(removeLowCardinality(expr_type))))
+                return;
+        }
+        else if (!isStringOrFixedString(expr_type))
             return;
 
         const String replacement_func = (func_name == "equals") ? "empty" : "notEmpty";
