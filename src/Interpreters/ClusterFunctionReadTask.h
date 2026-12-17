@@ -45,6 +45,8 @@ struct ClusterFunctionReadTaskResponse
     /// Deserialize. Protocol version will be received from `in`
     /// and the result will be deserialized accordingly.
     /// `antalya_protocol_version` is the version negotiated with the peer that wrote the packet.
+    void deserialize(ReadBuffer & in, UInt64 antalya_protocol_version, const ContextPtr & context);
+    /// Uses the global context.
     void deserialize(ReadBuffer & in, UInt64 antalya_protocol_version = 0);
 };
 

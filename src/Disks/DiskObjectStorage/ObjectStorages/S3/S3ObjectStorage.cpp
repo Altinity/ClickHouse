@@ -935,6 +935,8 @@ ConditionalRemoveResult S3ObjectStorage::removeObjectIfTokenMatchesImpl(
     /// This is a content-addressed exact-token DELETE: mark it eligible for the typed NativeConditional
     /// mode, so a GCS-native client can send the generation token this etag actually encodes.
     request.setNativeConditional();
+    /// Both are outcomes this function returns: a 412 as `TokenMismatch`, a missing key as `NotFound`.
+    request.setExpectedAnswers({.missing_key = true, .precondition_failed = true});
     if (attempt_seed != 0)
         S3::setClickHouseAttemptNumber(request, attempt_seed);
 

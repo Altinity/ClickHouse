@@ -3152,6 +3152,21 @@ JoinTreeQueryPlan buildQueryPlanForTableExpression(TableExpressionNodePtr table_
             else
             {
                 const auto * column_identifier = table_expression_data.getColumnIdentifierOrNull(output_node->result_name);
+
+                /// `IStorageCluster` read up to `FetchColumns` (a join or `IN` subquery kept on the initiator) returns the
+                /// shard's identifiers. The shard re-analyzes a single-table query, so they are `__table1.<column>`,
+                /// while this table may be `__table2` or later here. Map them to this table's identifiers.
+                if (!column_identifier)
+                {
+                    const auto & read_storage = table_node ? table_node->getStorage()
+                        : (table_function_node ? table_function_node->getStorage() : StoragePtr{});
+                    static constexpr std::string_view shard_table_prefix = "__table1.";
+                    if (dynamic_cast<const IStorageCluster *>(read_storage.get())
+                        && output_node->result_name.starts_with(shard_table_prefix))
+                        column_identifier = table_expression_data.getColumnIdentifierOrNull(
+                            output_node->result_name.substr(shard_table_prefix.size()));
+                }
+
                 if (!column_identifier)
                 {
                     /// This is needed only for distributed over distributed case with plan serialization as well.
