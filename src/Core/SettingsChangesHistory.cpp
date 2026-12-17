@@ -75,9 +75,9 @@ void addAntalyaSettingsChangesHistory([[maybe_unused]] VersionToSettingsChangesM
     // addSettingChangesHistory(history, "export_merge_tree_partition_manifest_ttl", {{"26.1.3.20001.altinityantalya", 180, 86400, "Reasonable default for real usage"}, {"25.8.16.20001.altinityantalya", 180, 180, "New setting."}});
 
     /// 25.8.16.20001.altinityantalya
-    // addSettingChangesHistory(history, "allow_database_iceberg", {{"25.8.16.20001.altinityantalya", false, true, "Turned ON by default for Antalya."}});
-    // addSettingChangesHistory(history, "allow_database_unity_catalog", {{"25.8.16.20001.altinityantalya", false, true, "Turned ON by default for Antalya."}});
-    // addSettingChangesHistory(history, "allow_database_glue_catalog", {{"25.8.16.20001.altinityantalya", false, true, "Turned ON by default for Antalya."}});
+    addSettingChangesHistory(history, "allow_database_iceberg", {{"25.8.16.20001.altinityantalya", false, true, "Turned ON by default for Antalya."}});
+    addSettingChangesHistory(history, "allow_database_unity_catalog", {{"25.8.16.20001.altinityantalya", false, true, "Turned ON by default for Antalya."}});
+    addSettingChangesHistory(history, "allow_database_glue_catalog", {{"25.8.16.20001.altinityantalya", false, true, "Turned ON by default for Antalya."}});
     // addSettingChangesHistory(history, "iceberg_timezone_for_timestamptz", {{"25.8.16.20001.altinityantalya", "UTC", "UTC", "New setting."}});
     // addSettingChangesHistory(history, "object_storage_remote_initiator", {{"25.8.16.20001.altinityantalya", false, false, "New setting."}});
     // addSettingChangesHistory(history, "allow_experimental_iceberg_read_optimization", {{"25.8.16.20001.altinityantalya", true, true, "New setting."}});
