@@ -385,10 +385,13 @@ if (ENABLE_JEMALLOC AND OS_LINUX) # gives compile errors with jemalloc enabled f
   list (APPEND THIRDPARTY_LIBS ch_contrib::jemalloc)
 endif ()
 
-if (ENABLE_LIBURING)
-  target_compile_definitions(_rocksdb PRIVATE -DROCKSDB_IOURING_PRESENT)
-  list (APPEND THIRDPARTY_LIBS ch_contrib::liburing)
-endif ()
+# RocksDB is built without io_uring (no ROCKSDB_IOURING_PRESENT) even when ENABLE_LIBURING is on.
+# RocksDB uses io_uring only when the application defines the weak hook `RocksDbIOUringEnable()`
+# to return true, and ClickHouse does not define it, so io_uring would never serve a read anyway.
+# With ROCKSDB_IOURING_PRESENT, the PosixFileSystem constructor still probes io_uring on every
+# start (with IORING_SETUP_DEFER_TASKRUN, which kernels older than 6.1 reject with EINVAL), and
+# on failure it prints "CreateIOUring failed: ..." to stdout. That line ends up in the query
+# output of clickhouse-local.
 
 if (WITH_SNAPPY)
   target_compile_definitions(_rocksdb PRIVATE -DSNAPPY)
