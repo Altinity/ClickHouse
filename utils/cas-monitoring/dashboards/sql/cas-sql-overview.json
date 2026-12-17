@@ -130,6 +130,44 @@
     "options": [],
     "regex": "",
     "hide": 0
+   },
+   {
+    "name": "header_len",
+    "label": "Blob header bytes (blob_header_len)",
+    "type": "textbox",
+    "query": "256",
+    "current": {
+     "selected": false,
+     "text": "256",
+     "value": "256"
+    },
+    "options": [
+     {
+      "selected": true,
+      "text": "256",
+      "value": "256"
+     }
+    ],
+    "hide": 0
+   },
+   {
+    "name": "gc_interval_sec",
+    "label": "GC interval, s (cas_gc_interval_sec)",
+    "type": "textbox",
+    "query": "60",
+    "current": {
+     "selected": false,
+     "text": "60",
+     "value": "60"
+    },
+    "options": [
+     {
+      "selected": true,
+      "text": "60",
+      "value": "60"
+     }
+    ],
+    "hide": 0
    }
   ]
  },
@@ -1948,7 +1986,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 13
+    "y": 18
    },
    "id": 25
   },
@@ -2124,7 +2162,7 @@
     "h": 8,
     "w": 14,
     "x": 0,
-    "y": 14
+    "y": 19
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -2289,7 +2327,7 @@
     "h": 8,
     "w": 10,
     "x": 14,
-    "y": 14
+    "y": 19
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -2392,7 +2430,7 @@
     "h": 6,
     "w": 12,
     "x": 0,
-    "y": 22
+    "y": 27
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -2463,7 +2501,7 @@
     "h": 6,
     "w": 12,
     "x": 12,
-    "y": 22
+    "y": 27
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -2473,7 +2511,7 @@
   {
    "type": "table",
    "title": "Garbage now: bytes, blobs, age",
-   "description": "Garbage = condemned blobs (candidates, pending, standing). Age is in GC rounds (x cas_gc_interval_sec for seconds). Live bytes are not published, so a garbage share needs the last fsck (storage dashboard). Statistics come from the freshest adopted fold.",
+   "description": "Garbage = condemned blobs (candidates, pending, standing). Age is in GC rounds (x cas_gc_interval_sec for seconds). For the share of garbage in the pool see the Garbage share tile above. Statistics come from the freshest adopted fold; statistics_age_s is their age.",
    "targets": [
     {
      "refId": "A",
@@ -2606,7 +2644,7 @@
     "h": 5,
     "w": 24,
     "x": 0,
-    "y": 28
+    "y": 33
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -2622,7 +2660,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 33
+    "y": 38
    },
    "id": 31
   },
@@ -2702,7 +2740,7 @@
     "h": 8,
     "w": 12,
     "x": 0,
-    "y": 34
+    "y": 39
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -2768,7 +2806,7 @@
     "h": 8,
     "w": 8,
     "x": 12,
-    "y": 34
+    "y": 39
    },
    "options": {
     "legend": {
@@ -2859,7 +2897,7 @@
     "h": 8,
     "w": 12,
     "x": 0,
-    "y": 42
+    "y": 47
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -2925,7 +2963,7 @@
     "h": 8,
     "w": 8,
     "x": 12,
-    "y": 42
+    "y": 47
    },
    "options": {
     "legend": {
@@ -2999,7 +3037,7 @@
     "h": 8,
     "w": 8,
     "x": 0,
-    "y": 50
+    "y": 55
    },
    "options": {
     "legend": {
@@ -3090,7 +3128,7 @@
     "h": 8,
     "w": 8,
     "x": 8,
-    "y": 50
+    "y": 55
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -3106,7 +3144,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 58
+    "y": 63
    },
    "id": 38
   },
@@ -3178,7 +3216,7 @@
     "h": 8,
     "w": 12,
     "x": 0,
-    "y": 59
+    "y": 64
    },
    "options": {
     "legend": {
@@ -3261,7 +3299,7 @@
     "h": 8,
     "w": 12,
     "x": 12,
-    "y": 59
+    "y": 64
    },
    "options": {
     "legend": {
@@ -3344,7 +3382,7 @@
     "h": 8,
     "w": 12,
     "x": 0,
-    "y": 67
+    "y": 72
    },
    "options": {
     "legend": {
@@ -3358,6 +3396,491 @@
     }
    },
    "id": 41
+  },
+  {
+   "type": "row",
+   "title": "Pool size, garbage and deduplication (newest GC statistics; select one disk per pool)",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 13
+   },
+   "id": 42
+  },
+  {
+   "type": "stat",
+   "title": "Live data (stored)",
+   "description": "Bytes the pool holds for blobs that at least one part references: payload bytes plus one blob header per blob. Approximate: the header size is the variable header_len (256 unless the pool was created with another value). It counts a referenced blob whose body is missing from the bucket, and leaves out garbage and manifests. Shows \"no value\", never 0, when the pool shows no statistics or the blob sums are unknown. Disks that mount one pool show the same figures and are added up here: select one disk per pool. The figure is as old as the newest GC fold: see statistics_age_s in the table Garbage now.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT if(countIf(isNull(v)) > 0, NULL, sum(v)) AS live_stored_bytes\nFROM (\nSELECT disk_name, argMax(tuple(blobs_referenced_payload_bytes + blobs_referenced * $header_len), statistics_generation).1 AS v\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\nGROUP BY disk_name\n)",
+     "rawQuery": "SELECT if(countIf(isNull(v)) > 0, NULL, sum(v)) AS live_stored_bytes\nFROM (\nSELECT disk_name, argMax(tuple(blobs_referenced_payload_bytes + blobs_referenced * $header_len), statistics_generation).1 AS v\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\nGROUP BY disk_name\n)",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "bytes",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "noValue": "no value"
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 43,
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 0,
+    "y": 14
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Garbage share",
+   "description": "Garbage divided by garbage plus live data. Garbage is the stored bytes of the blobs in the deletion pipeline (condemned); live data is as in Live data (stored), so header_len applies. Approximate, and a lower bound: blobs that no part references but GC has not yet condemned, and blobs GC never accounted for, are not counted as garbage. It rises when a large table is dropped and falls as GC deletes. For the bucket itself run SYSTEM CAS FSCK. Shows \"no value\", never 0, when the pool shows no statistics or the figure is unknown (the sums are unknown after an upgrade until SYSTEM CAS GC REBUILD FORCE). Disks that mount one pool show the same figures and are added up here: select one disk per pool. The figure is as old as the newest GC fold: see statistics_age_s in the table Garbage now.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT if(countIf(g IS NULL OR l IS NULL) > 0, NULL, sum(g) / nullIf(sum(g) + sum(l), 0)) AS garbage_share\nFROM (\nSELECT disk_name, argMax(tuple(blobs_condemned_stored_bytes), statistics_generation).1 AS g,\n       argMax(tuple(blobs_referenced_payload_bytes + blobs_referenced * $header_len), statistics_generation).1 AS l\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\nGROUP BY disk_name\n)",
+     "rawQuery": "SELECT if(countIf(g IS NULL OR l IS NULL) > 0, NULL, sum(g) / nullIf(sum(g) + sum(l), 0)) AS garbage_share\nFROM (\nSELECT disk_name, argMax(tuple(blobs_condemned_stored_bytes), statistics_generation).1 AS g,\n       argMax(tuple(blobs_referenced_payload_bytes + blobs_referenced * $header_len), statistics_generation).1 AS l\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\nGROUP BY disk_name\n)",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 0.2
+       },
+       {
+        "color": "red",
+        "value": 0.4
+       }
+      ]
+     },
+     "noValue": "no value"
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 44,
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 4,
+    "y": 14
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Deduplication (bytes)",
+   "description": "Payload bytes summed over all references divided by payload bytes of the distinct referenced blobs. 1 means no sharing; 2 means each stored byte is used twice. Exact for the adopted fold. It includes sharing between replicas of one table on the pool, so three replicas read at least 3: it is not the saving of content deduplication alone. Bytes saved = references payload bytes minus distinct payload bytes (panel Deduplication: referenced and stored bytes). Shows \"no value\", never 0, when the pool shows no statistics or the figure is unknown (the sums are unknown after an upgrade until SYSTEM CAS GC REBUILD FORCE). Disks that mount one pool show the same figures and are added up here: select one disk per pool. The figure is as old as the newest GC fold: see statistics_age_s in the table Garbage now.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT if(countIf(r IS NULL OR d IS NULL) > 0, NULL, sum(r) / nullIf(sum(d), 0)) AS dedup_by_bytes\nFROM (\nSELECT disk_name, argMax(tuple(blob_references_payload_bytes), statistics_generation).1 AS r,\n       argMax(tuple(blobs_referenced_payload_bytes), statistics_generation).1 AS d\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\nGROUP BY disk_name\n)",
+     "rawQuery": "SELECT if(countIf(r IS NULL OR d IS NULL) > 0, NULL, sum(r) / nullIf(sum(d), 0)) AS dedup_by_bytes\nFROM (\nSELECT disk_name, argMax(tuple(blob_references_payload_bytes), statistics_generation).1 AS r,\n       argMax(tuple(blobs_referenced_payload_bytes), statistics_generation).1 AS d\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\nGROUP BY disk_name\n)",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "noValue": "no value",
+     "decimals": 2
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 45,
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 8,
+    "y": 14
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Dropped tables waiting, oldest",
+   "description": "Seconds since the oldest dropped table (a namespace in state Removing) was dropped: GC rounds times the variable gc_interval_sec (cas_gc_interval_sec, 60 unless changed). Approximate when the interval differs or a round runs longer than the interval. The number of dropped tables waiting is ns_removing in the pool inventory table. Shows \"no value\" when none waits, when the drop round is unknown, and when the pool shows no statistics.  The figure is as old as the newest GC fold: see statistics_age_s in the table Garbage now.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT if(countIf(r IS NULL) = count(), NULL, max(r) * $gc_interval_sec) AS oldest_removing_s\nFROM (\nSELECT disk_name, argMax(tuple(namespaces_removing_oldest_age_rounds), statistics_generation).1 AS r\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\nGROUP BY disk_name\n)",
+     "rawQuery": "SELECT if(countIf(r IS NULL) = count(), NULL, max(r) * $gc_interval_sec) AS oldest_removing_s\nFROM (\nSELECT disk_name, argMax(tuple(namespaces_removing_oldest_age_rounds), statistics_generation).1 AS r\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\nGROUP BY disk_name\n)",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "noValue": "no value"
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 46,
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 12,
+    "y": 14
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Pool statistics: unknown sums",
+   "description": "Whether the pool statistics have all eight byte and count sums. 0: all known. 1: a blob figure is unknown, so Live data, Garbage share and Deduplication show no value. 2: a manifest figure is unknown, so manifest and inline panels show no value. 3: both. Unknown is normal after an upgrade until SYSTEM CAS GC REBUILD FORCE has run (drain condemned candidates first); otherwise see the WARNING of the GC leader for the cause. Shows \"no value\" when the pool shows no statistics.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT if(count() = 0, NULL, groupBitOr(u)) AS sums_unknown\nFROM (\nSELECT disk_name, argMax(tuple(toUInt8(blobs_referenced IS NULL OR blob_references IS NULL OR blobs_referenced_payload_bytes IS NULL OR blob_references_payload_bytes IS NULL) + 2 * toUInt8(manifests_owned IS NULL OR manifests_owned_stored_bytes IS NULL OR inline_files IS NULL OR inline_payload_bytes IS NULL)), statistics_generation).1 AS u\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\nGROUP BY disk_name\n)",
+     "rawQuery": "SELECT if(count() = 0, NULL, groupBitOr(u)) AS sums_unknown\nFROM (\nSELECT disk_name, argMax(tuple(toUInt8(blobs_referenced IS NULL OR blob_references IS NULL OR blobs_referenced_payload_bytes IS NULL OR blob_references_payload_bytes IS NULL) + 2 * toUInt8(manifests_owned IS NULL OR manifests_owned_stored_bytes IS NULL OR inline_files IS NULL OR inline_payload_bytes IS NULL)), statistics_generation).1 AS u\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\nGROUP BY disk_name\n)",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 1
+       }
+      ]
+     },
+     "noValue": "no value",
+     "mappings": [
+      {
+       "type": "value",
+       "options": {
+        "0": {
+         "text": "all known",
+         "color": "green",
+         "index": 0
+        },
+        "1": {
+         "text": "blob sums unknown",
+         "color": "orange",
+         "index": 1
+        },
+        "2": {
+         "text": "manifest sums unknown",
+         "color": "orange",
+         "index": 2
+        },
+        "3": {
+         "text": "blob and manifest sums unknown",
+         "color": "orange",
+         "index": 3
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 47,
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 16,
+    "y": 14
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Live data growth per day (range)",
+   "description": "Change of Live data (stored) over the dashboard time range, first to last known point, scaled to one day. Approximate: it uses header_len, and a GC rebuild writes absolute sums, so the series can step at a rebuild. Negative when data was dropped. Shows \"no value\" when the figure is unknown for the range. Select one disk per pool.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT (argMax(live, t) - argMin(live, t)) / nullIf(max(t) - min(t), 0) * 86400 * 1000 AS growth_bytes_per_day\nFROM\n(\n  SELECT t, if(countIf(isNull(live)) > 0, NULL, sum(live)) AS live\n  FROM\n  (\n    SELECT $timeSeries AS t, substring(metric, position(metric, '_') + 1) AS disk,\n           if(countIf(startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_')) = 0 OR countIf(startsWith(metric, 'CASPoolBlobsReferenced_')) = 0, NULL, maxIf(value, startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_')) + $header_len * maxIf(value, startsWith(metric, 'CASPoolBlobsReferenced_'))) AS live\n    FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n    WHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_') OR startsWith(metric, 'CASPoolBlobsReferenced_'))\n    GROUP BY t, disk\n  )\n  GROUP BY t\n)\nWHERE live IS NOT NULL",
+     "rawQuery": "SELECT (argMax(live, t) - argMin(live, t)) / nullIf(max(t) - min(t), 0) * 86400 * 1000 AS growth_bytes_per_day\nFROM\n(\n  SELECT t, if(countIf(isNull(live)) > 0, NULL, sum(live)) AS live\n  FROM\n  (\n    SELECT $timeSeries AS t, substring(metric, position(metric, '_') + 1) AS disk,\n           if(countIf(startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_')) = 0 OR countIf(startsWith(metric, 'CASPoolBlobsReferenced_')) = 0, NULL, maxIf(value, startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_')) + $header_len * maxIf(value, startsWith(metric, 'CASPoolBlobsReferenced_'))) AS live\n    FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n    WHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_') OR startsWith(metric, 'CASPoolBlobsReferenced_'))\n    GROUP BY t, disk\n  )\n  GROUP BY t\n)\nWHERE live IS NOT NULL",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "bytes",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "noValue": "no value"
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 48,
+   "gridPos": {
+    "h": 4,
+    "w": 8,
+    "x": 16,
+    "y": 55
+   }
   }
  ]
 }

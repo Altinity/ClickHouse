@@ -130,6 +130,25 @@
     "options": [],
     "regex": "",
     "hide": 0
+   },
+   {
+    "name": "header_len",
+    "label": "Blob header bytes (blob_header_len)",
+    "type": "textbox",
+    "query": "256",
+    "current": {
+     "selected": false,
+     "text": "256",
+     "value": "256"
+    },
+    "options": [
+     {
+      "selected": true,
+      "text": "256",
+      "value": "256"
+     }
+    ],
+    "hide": 0
    }
   ]
  },
@@ -1800,19 +1819,19 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 84
+    "y": 92
    },
    "id": 24
   },
   {
    "type": "table",
    "title": "Pool inventory (latest GC statistics)",
-   "description": "NULL/absent counts are unknown, never zero (the payload and manifest sums stay unknown until a rebuild after an upgrade). dedup_by_count = references per referenced blob. Tables by state, server roots live and fenced, ref-log objects, blobs referenced, references, condemned blobs and bytes. Absent counts mean unknown, not zero.",
+   "description": "NULL is unknown, never zero: the payload and manifest sums are unknown until a rebuild after an upgrade. dedup_by_count = references per referenced blob; dedup_by_bytes = reference payload bytes over distinct payload bytes. live_stored = referenced payload bytes + blobs_referenced x header_len (approximate); garbage_share = condemned_bytes / (condemned_bytes + live_stored). manifests and manifest_bytes: owned part manifests and their stored size; inline_files, inline_bytes: files stored inside them. oldest_removing_age_rounds: GC rounds since the oldest dropped table was dropped. Tables by state, server roots, ref-log objects and the other counts are as of the freshest adopted fold.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT disk_name,\n       argMax(namespaces_live, statistics_generation) AS ns_live,\n       argMax(namespaces_creating, statistics_generation) AS ns_creating,\n       argMax(namespaces_removing, statistics_generation) AS ns_removing,\n       argMax(namespaces_stuck_removing, statistics_generation) AS ns_stuck_removing,\n       argMax(namespaces_held, statistics_generation) AS ns_held,\n       argMax(server_roots_live, statistics_generation) AS roots_live,\n       argMax(server_roots_fenced, statistics_generation) AS roots_fenced,\n       argMax(ref_log_objects, statistics_generation) AS ref_log_objects,\n       argMax(blobs_referenced, statistics_generation) AS blobs_referenced,\n       argMax(blob_references, statistics_generation) AS blob_references,\n       round(blob_references / nullIf(blobs_referenced, 0), 3) AS dedup_by_count,\n       argMax(blobs_condemned, statistics_generation) AS blobs_condemned,\n       argMax(blobs_condemned_stored_bytes, statistics_generation) AS condemned_bytes,\n       max(statistics_generation) AS generation,\n       dateDiff('second', max(statistics_time), now()) AS stats_age_s\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\nGROUP BY disk_name\nORDER BY disk_name",
-     "rawQuery": "SELECT disk_name,\n       argMax(namespaces_live, statistics_generation) AS ns_live,\n       argMax(namespaces_creating, statistics_generation) AS ns_creating,\n       argMax(namespaces_removing, statistics_generation) AS ns_removing,\n       argMax(namespaces_stuck_removing, statistics_generation) AS ns_stuck_removing,\n       argMax(namespaces_held, statistics_generation) AS ns_held,\n       argMax(server_roots_live, statistics_generation) AS roots_live,\n       argMax(server_roots_fenced, statistics_generation) AS roots_fenced,\n       argMax(ref_log_objects, statistics_generation) AS ref_log_objects,\n       argMax(blobs_referenced, statistics_generation) AS blobs_referenced,\n       argMax(blob_references, statistics_generation) AS blob_references,\n       round(blob_references / nullIf(blobs_referenced, 0), 3) AS dedup_by_count,\n       argMax(blobs_condemned, statistics_generation) AS blobs_condemned,\n       argMax(blobs_condemned_stored_bytes, statistics_generation) AS condemned_bytes,\n       max(statistics_generation) AS generation,\n       dateDiff('second', max(statistics_time), now()) AS stats_age_s\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\nGROUP BY disk_name\nORDER BY disk_name",
+     "query": "SELECT disk_name,\n       argMax(namespaces_live, statistics_generation) AS ns_live,\n       argMax(namespaces_creating, statistics_generation) AS ns_creating,\n       argMax(namespaces_removing, statistics_generation) AS ns_removing,\n       argMax(namespaces_stuck_removing, statistics_generation) AS ns_stuck_removing,\n       argMax(namespaces_held, statistics_generation) AS ns_held,\n       argMax(server_roots_live, statistics_generation) AS roots_live,\n       argMax(server_roots_fenced, statistics_generation) AS roots_fenced,\n       argMax(ref_log_objects, statistics_generation) AS ref_log_objects,\n       argMax(tuple(blobs_referenced), statistics_generation).1 AS blobs_referenced,\n       argMax(tuple(blob_references), statistics_generation).1 AS blob_references,\n       round(blob_references / nullIf(blobs_referenced, 0), 3) AS dedup_by_count,\n       argMax(blobs_condemned, statistics_generation) AS blobs_condemned,\n       argMax(blobs_condemned_stored_bytes, statistics_generation) AS condemned_bytes,\n       argMax(tuple(blobs_referenced_payload_bytes), statistics_generation).1 AS referenced_payload_bytes,\n       argMax(tuple(blob_references_payload_bytes), statistics_generation).1 AS reference_payload_bytes,\n       referenced_payload_bytes + blobs_referenced * $header_len AS live_stored,\n       condemned_bytes / nullIf(condemned_bytes + live_stored, 0) AS garbage_share,\n       round(reference_payload_bytes / nullIf(referenced_payload_bytes, 0), 3) AS dedup_by_bytes,\n       argMax(tuple(manifests_owned), statistics_generation).1 AS manifests,\n       argMax(tuple(manifests_owned_stored_bytes), statistics_generation).1 AS manifest_bytes,\n       argMax(tuple(inline_files), statistics_generation).1 AS inline_files,\n       argMax(tuple(inline_payload_bytes), statistics_generation).1 AS inline_bytes,\n       argMax(tuple(namespaces_removing_oldest_age_rounds), statistics_generation).1 AS oldest_removing_age_rounds,\n       max(statistics_generation) AS generation,\n       dateDiff('second', max(statistics_time), now()) AS stats_age_s\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\nGROUP BY disk_name\nORDER BY disk_name",
+     "rawQuery": "SELECT disk_name,\n       argMax(namespaces_live, statistics_generation) AS ns_live,\n       argMax(namespaces_creating, statistics_generation) AS ns_creating,\n       argMax(namespaces_removing, statistics_generation) AS ns_removing,\n       argMax(namespaces_stuck_removing, statistics_generation) AS ns_stuck_removing,\n       argMax(namespaces_held, statistics_generation) AS ns_held,\n       argMax(server_roots_live, statistics_generation) AS roots_live,\n       argMax(server_roots_fenced, statistics_generation) AS roots_fenced,\n       argMax(ref_log_objects, statistics_generation) AS ref_log_objects,\n       argMax(tuple(blobs_referenced), statistics_generation).1 AS blobs_referenced,\n       argMax(tuple(blob_references), statistics_generation).1 AS blob_references,\n       round(blob_references / nullIf(blobs_referenced, 0), 3) AS dedup_by_count,\n       argMax(blobs_condemned, statistics_generation) AS blobs_condemned,\n       argMax(blobs_condemned_stored_bytes, statistics_generation) AS condemned_bytes,\n       argMax(tuple(blobs_referenced_payload_bytes), statistics_generation).1 AS referenced_payload_bytes,\n       argMax(tuple(blob_references_payload_bytes), statistics_generation).1 AS reference_payload_bytes,\n       referenced_payload_bytes + blobs_referenced * $header_len AS live_stored,\n       condemned_bytes / nullIf(condemned_bytes + live_stored, 0) AS garbage_share,\n       round(reference_payload_bytes / nullIf(referenced_payload_bytes, 0), 3) AS dedup_by_bytes,\n       argMax(tuple(manifests_owned), statistics_generation).1 AS manifests,\n       argMax(tuple(manifests_owned_stored_bytes), statistics_generation).1 AS manifest_bytes,\n       argMax(tuple(inline_files), statistics_generation).1 AS inline_files,\n       argMax(tuple(inline_payload_bytes), statistics_generation).1 AS inline_bytes,\n       argMax(tuple(namespaces_removing_oldest_age_rounds), statistics_generation).1 AS oldest_removing_age_rounds,\n       max(statistics_generation) AS generation,\n       dateDiff('second', max(statistics_time), now()) AS stats_age_s\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\nGROUP BY disk_name\nORDER BY disk_name",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -1842,7 +1861,8 @@
       "cellOptions": {
        "type": "auto"
       }
-     }
+     },
+     "noValue": "no value"
     },
     "overrides": [
      {
@@ -1928,6 +1948,66 @@
         }
        }
       ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "live_stored"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "bytes"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "manifest_bytes"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "bytes"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "inline_bytes"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "bytes"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "garbage_share"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "percentunit"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "dedup_by_bytes"
+      },
+      "properties": [
+       {
+        "id": "decimals",
+        "value": 2
+       }
+      ]
      }
     ]
    },
@@ -1937,10 +2017,10 @@
    },
    "id": 25,
    "gridPos": {
-    "h": 5,
+    "h": 7,
     "w": 24,
     "x": 0,
-    "y": 85
+    "y": 93
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -2023,7 +2103,7 @@
     "h": 7,
     "w": 8,
     "x": 0,
-    "y": 90
+    "y": 100
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -2106,7 +2186,7 @@
     "h": 7,
     "w": 8,
     "x": 8,
-    "y": 90
+    "y": 100
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -2116,7 +2196,7 @@
   {
    "type": "timeseries",
    "title": "Dedup: references per blob",
-   "description": "By count, not bytes. Bytes after dedup come from SYSTEM CAS FSCK (blobs_reachable_stored_bytes, blob_references_payload_bytes).",
+   "description": "Deduplication by count: references per referenced blob. Dedup by bytes is in the panel Deduplication: referenced and stored payload bytes, and in the pool inventory table.",
    "targets": [
     {
      "refId": "A",
@@ -2189,7 +2269,7 @@
     "h": 7,
     "w": 8,
     "x": 16,
-    "y": 90
+    "y": 100
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -2255,7 +2335,7 @@
     "h": 8,
     "w": 8,
     "x": 0,
-    "y": 97
+    "y": 107
    },
    "options": {
     "legend": {
@@ -2335,7 +2415,7 @@
     "h": 4,
     "w": 4,
     "x": 8,
-    "y": 97
+    "y": 107
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -2344,8 +2424,8 @@
   },
   {
    "type": "stat",
-   "title": "Inline share",
-   "description": "Share of written bytes stored inline in the manifest. Share of bytes written into manifests rather than blobs. Shows \"no inserts in the window\" when no rows were written in the range. Pool-wide inline share and tiny-object counts are not published.",
+   "title": "Inline share of written bytes",
+   "description": "Share of written bytes stored inline in the manifest: bytes written into manifests rather than blobs, over the selected range. A write rate, not a stock: the share of bytes held inline now is the tile Inline share of stored file bytes. Shows \"no inserts in the window\" when no rows were written in the range.",
    "targets": [
     {
      "refId": "A",
@@ -2407,7 +2487,7 @@
     "h": 4,
     "w": 4,
     "x": 12,
-    "y": 97
+    "y": 107
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -2490,7 +2570,7 @@
     "h": 7,
     "w": 8,
     "x": 16,
-    "y": 97
+    "y": 107
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -2561,7 +2641,7 @@
     "h": 7,
     "w": 24,
     "x": 0,
-    "y": 105
+    "y": 115
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -2577,7 +2657,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 112
+    "y": 138
    },
    "id": 34
   },
@@ -2657,7 +2737,7 @@
     "h": 7,
     "w": 8,
     "x": 0,
-    "y": 113
+    "y": 139
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -2740,7 +2820,7 @@
     "h": 7,
     "w": 8,
     "x": 8,
-    "y": 113
+    "y": 139
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -2823,7 +2903,7 @@
     "h": 7,
     "w": 8,
     "x": 16,
-    "y": 113
+    "y": 139
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -2839,7 +2919,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 120
+    "y": 146
    },
    "id": 38,
    "description": ""
@@ -2920,7 +3000,7 @@
     "h": 7,
     "w": 12,
     "x": 0,
-    "y": 121
+    "y": 147
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -3004,7 +3084,7 @@
     "h": 7,
     "w": 12,
     "x": 12,
-    "y": 121
+    "y": 147
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -3064,13 +3144,640 @@
     "h": 7,
     "w": 24,
     "x": 0,
-    "y": 128
+    "y": 154
    },
    "options": {
     "showHeader": true,
     "cellHeight": "sm"
    },
    "id": 41
+  },
+  {
+   "type": "timeseries",
+   "title": "Reclaimed bytes per second",
+   "description": "Payload bytes of blob bodies that GC deleted, per second, summed over the selected servers (event CASBlobsDeletedBytes, header not counted, from the size GC recorded when it condemned the blob). Compare with Garbage bytes: reclaim should follow garbage.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT $timeSeries AS t,\n       sum(ProfileEvent_CASBlobsDeletedBytes) / $interval AS reclaimed_bytes_per_second\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host)\nGROUP BY t\nORDER BY t",
+     "rawQuery": "SELECT $timeSeries AS t,\n       sum(ProfileEvent_CASBlobsDeletedBytes) / $interval AS reclaimed_bytes_per_second\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host)\nGROUP BY t\nORDER BY t",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "Bps",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     },
+     "noValue": "no value",
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 43,
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 0,
+    "y": 84
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Garbage arrival (estimate), bytes per second",
+   "description": "Estimate of the rate at which blobs become garbage: reclaimed bytes plus growth of condemned stored bytes, never below 0. Approximate: condemned bytes include the header and reclaimed bytes do not, and the figure counts only blobs GC condemned. The statistics change once per fold, so the line is steppy.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT t, greatest(reclaimed + (garbage - prev_garbage) / $interval, 0) AS garbage_arrival_bytes_per_second\nFROM\n(\n  SELECT t, reclaimed, garbage, lagInFrame(garbage) OVER (ORDER BY t ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prev_garbage\n  FROM\n  (\n    SELECT g.t AS t, g.garbage AS garbage, ifNull(d.reclaimed, 0) AS reclaimed\n    FROM\n    (\n      SELECT t, if(countIf(isNull(garbage)) > 0, NULL, sum(garbage)) AS garbage\n      FROM\n      (\n        SELECT $timeSeries AS t, substring(metric, position(metric, '_') + 1) AS disk, max(value) AS garbage\n        FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n        WHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND startsWith(metric, 'CASPoolBlobsCondemnedStoredBytes_')\n        GROUP BY t, disk\n      )\n      GROUP BY t\n    ) AS g\n    LEFT JOIN\n    (\n      SELECT $timeSeries AS t, sum(ProfileEvent_CASBlobsDeletedBytes) / $interval AS reclaimed\n      FROM clusterAllReplicas('$cluster', system.metric_log)\n      WHERE $timeFilter AND hostname IN ($host)\n      GROUP BY t\n    ) AS d\n    ON g.t = d.t\n  )\n)\nWHERE prev_garbage IS NOT NULL AND garbage IS NOT NULL\nORDER BY t",
+     "rawQuery": "SELECT t, greatest(reclaimed + (garbage - prev_garbage) / $interval, 0) AS garbage_arrival_bytes_per_second\nFROM\n(\n  SELECT t, reclaimed, garbage, lagInFrame(garbage) OVER (ORDER BY t ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prev_garbage\n  FROM\n  (\n    SELECT g.t AS t, g.garbage AS garbage, ifNull(d.reclaimed, 0) AS reclaimed\n    FROM\n    (\n      SELECT t, if(countIf(isNull(garbage)) > 0, NULL, sum(garbage)) AS garbage\n      FROM\n      (\n        SELECT $timeSeries AS t, substring(metric, position(metric, '_') + 1) AS disk, max(value) AS garbage\n        FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n        WHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND startsWith(metric, 'CASPoolBlobsCondemnedStoredBytes_')\n        GROUP BY t, disk\n      )\n      GROUP BY t\n    ) AS g\n    LEFT JOIN\n    (\n      SELECT $timeSeries AS t, sum(ProfileEvent_CASBlobsDeletedBytes) / $interval AS reclaimed\n      FROM clusterAllReplicas('$cluster', system.metric_log)\n      WHERE $timeFilter AND hostname IN ($host)\n      GROUP BY t\n    ) AS d\n    ON g.t = d.t\n  )\n)\nWHERE prev_garbage IS NOT NULL AND garbage IS NOT NULL\nORDER BY t",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "Bps",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     },
+     "noValue": "no value",
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 44,
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 12,
+    "y": 84
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Pool bytes by class (stacked)",
+   "description": "Bytes by class, stacked: live data (referenced blobs, stored), garbage (condemned, stored) and part manifests (stored). Not the bucket size: blobs not yet condemned, blobs GC never accounted for, ref logs and GC state are not counted. Live data uses header_len (approximate). A gap means the figure is unknown or the pool showed no statistics. Select one disk per pool.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT t, concat(disk, ' ', kv.1) AS series, kv.2 AS v\nFROM\n(\n  SELECT $timeSeries AS t, substring(metric, position(metric, '_') + 1) AS disk,\n         if(countIf(startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_')) = 0 OR countIf(startsWith(metric, 'CASPoolBlobsReferenced_')) = 0, NULL, maxIf(value, startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_')) + $header_len * maxIf(value, startsWith(metric, 'CASPoolBlobsReferenced_'))) AS live,\n         if(countIf(startsWith(metric, 'CASPoolBlobsCondemnedStoredBytes_')) = 0, NULL, maxIf(value, startsWith(metric, 'CASPoolBlobsCondemnedStoredBytes_'))) AS garbage,\n         if(countIf(startsWith(metric, 'CASPoolManifestsOwnedStoredBytes_')) = 0, NULL, maxIf(value, startsWith(metric, 'CASPoolManifestsOwnedStoredBytes_'))) AS manifests\n  FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n  WHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_') OR startsWith(metric, 'CASPoolBlobsReferenced_') OR startsWith(metric, 'CASPoolBlobsCondemnedStoredBytes_') OR startsWith(metric, 'CASPoolManifestsOwnedStoredBytes_'))\n  GROUP BY t, disk\n)\nARRAY JOIN [('live data (stored)', live), ('garbage (stored)', garbage), ('manifests (stored)', manifests)] AS kv\nORDER BY t",
+     "rawQuery": "SELECT t, concat(disk, ' ', kv.1) AS series, kv.2 AS v\nFROM\n(\n  SELECT $timeSeries AS t, substring(metric, position(metric, '_') + 1) AS disk,\n         if(countIf(startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_')) = 0 OR countIf(startsWith(metric, 'CASPoolBlobsReferenced_')) = 0, NULL, maxIf(value, startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_')) + $header_len * maxIf(value, startsWith(metric, 'CASPoolBlobsReferenced_'))) AS live,\n         if(countIf(startsWith(metric, 'CASPoolBlobsCondemnedStoredBytes_')) = 0, NULL, maxIf(value, startsWith(metric, 'CASPoolBlobsCondemnedStoredBytes_'))) AS garbage,\n         if(countIf(startsWith(metric, 'CASPoolManifestsOwnedStoredBytes_')) = 0, NULL, maxIf(value, startsWith(metric, 'CASPoolManifestsOwnedStoredBytes_'))) AS manifests\n  FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n  WHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_') OR startsWith(metric, 'CASPoolBlobsReferenced_') OR startsWith(metric, 'CASPoolBlobsCondemnedStoredBytes_') OR startsWith(metric, 'CASPoolManifestsOwnedStoredBytes_'))\n  GROUP BY t, disk\n)\nARRAY JOIN [('live data (stored)', live), ('garbage (stored)', garbage), ('manifests (stored)', manifests)] AS kv\nORDER BY t",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "bytes",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 20,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "normal",
+       "group": "A"
+      }
+     },
+     "noValue": "no value",
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 45,
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 0,
+    "y": 122
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Deduplication: referenced and stored payload bytes",
+   "description": "Left axis: payload bytes summed over all references, and payload bytes of the distinct referenced blobs. Right axis: their ratio, the deduplication by bytes. The distance between the two byte lines is the bytes deduplication saves. Exact for the adopted fold; includes sharing between replicas of one table. A gap means the blob sums are unknown.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT t, concat(disk, ' ', kv.1) AS series, kv.2 AS v\nFROM\n(\n  SELECT $timeSeries AS t, substring(metric, position(metric, '_') + 1) AS disk,\n         if(countIf(startsWith(metric, 'CASPoolBlobReferencesPayloadBytes_')) = 0, NULL, maxIf(value, startsWith(metric, 'CASPoolBlobReferencesPayloadBytes_'))) AS refs,\n         if(countIf(startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_')) = 0, NULL, maxIf(value, startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_'))) AS distinct,\n         if(countIf(startsWith(metric, 'CASPoolBlobReferencesPayloadBytes_')) = 0 OR countIf(startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_')) = 0, NULL, maxIf(value, startsWith(metric, 'CASPoolBlobReferencesPayloadBytes_')) / nullIf(maxIf(value, startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_')), 0)) AS ratio\n  FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n  WHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolBlobReferencesPayloadBytes_') OR startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_'))\n  GROUP BY t, disk\n)\nARRAY JOIN [('payload bytes, each reference counted', refs), ('payload bytes, each blob once', distinct), ('dedup ratio', ratio)] AS kv\nORDER BY t",
+     "rawQuery": "SELECT t, concat(disk, ' ', kv.1) AS series, kv.2 AS v\nFROM\n(\n  SELECT $timeSeries AS t, substring(metric, position(metric, '_') + 1) AS disk,\n         if(countIf(startsWith(metric, 'CASPoolBlobReferencesPayloadBytes_')) = 0, NULL, maxIf(value, startsWith(metric, 'CASPoolBlobReferencesPayloadBytes_'))) AS refs,\n         if(countIf(startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_')) = 0, NULL, maxIf(value, startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_'))) AS distinct,\n         if(countIf(startsWith(metric, 'CASPoolBlobReferencesPayloadBytes_')) = 0 OR countIf(startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_')) = 0, NULL, maxIf(value, startsWith(metric, 'CASPoolBlobReferencesPayloadBytes_')) / nullIf(maxIf(value, startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_')), 0)) AS ratio\n  FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n  WHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolBlobReferencesPayloadBytes_') OR startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_'))\n  GROUP BY t, disk\n)\nARRAY JOIN [('payload bytes, each reference counted', refs), ('payload bytes, each blob once', distinct), ('dedup ratio', ratio)] AS kv\nORDER BY t",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "bytes",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     },
+     "noValue": "no value",
+     "min": 0
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": "/dedup ratio$/"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "none"
+       },
+       {
+        "id": "custom.axisPlacement",
+        "value": "right"
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 46,
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 12,
+    "y": 122
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Inline stock: bytes and files",
+   "description": "Inline stock: bytes (left) and number of files (right) stored inline in the manifests of the owned parts. Different from the write-rate panel: that shows what was written, this shows what is held now. A gap means the manifest sums are unknown.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT t, concat(disk, ' ', kv.1) AS series, kv.2 AS v\nFROM\n(\n  SELECT $timeSeries AS t, substring(metric, position(metric, '_') + 1) AS disk,\n         if(countIf(startsWith(metric, 'CASPoolInlinePayloadBytes_')) = 0, NULL, maxIf(value, startsWith(metric, 'CASPoolInlinePayloadBytes_'))) AS bytes,\n         if(countIf(startsWith(metric, 'CASPoolInlineFiles_')) = 0, NULL, maxIf(value, startsWith(metric, 'CASPoolInlineFiles_'))) AS files\n  FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n  WHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolInlinePayloadBytes_') OR startsWith(metric, 'CASPoolInlineFiles_'))\n  GROUP BY t, disk\n)\nARRAY JOIN [('inline payload bytes', bytes), ('inline files', files)] AS kv\nORDER BY t",
+     "rawQuery": "SELECT t, concat(disk, ' ', kv.1) AS series, kv.2 AS v\nFROM\n(\n  SELECT $timeSeries AS t, substring(metric, position(metric, '_') + 1) AS disk,\n         if(countIf(startsWith(metric, 'CASPoolInlinePayloadBytes_')) = 0, NULL, maxIf(value, startsWith(metric, 'CASPoolInlinePayloadBytes_'))) AS bytes,\n         if(countIf(startsWith(metric, 'CASPoolInlineFiles_')) = 0, NULL, maxIf(value, startsWith(metric, 'CASPoolInlineFiles_'))) AS files\n  FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n  WHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolInlinePayloadBytes_') OR startsWith(metric, 'CASPoolInlineFiles_'))\n  GROUP BY t, disk\n)\nARRAY JOIN [('inline payload bytes', bytes), ('inline files', files)] AS kv\nORDER BY t",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "bytes",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     },
+     "noValue": "no value",
+     "min": 0
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": "/inline files$/"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "short"
+       },
+       {
+        "id": "custom.axisPlacement",
+        "value": "right"
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 47,
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 0,
+    "y": 130
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Inline share of stored file bytes",
+   "description": "Inline payload bytes divided by inline payload bytes plus payload bytes of all blob references. Exact for the adopted fold, as a stock, not a write rate; both terms count once per reference or manifest. Shows \"no value\" when a sum is unknown. Disks that mount one pool show the same figures and are added up here: select one disk per pool. The figure is as old as the newest GC fold: see stats_age_s in the Pool inventory table.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT if(countIf(i IS NULL OR r IS NULL) > 0, NULL, sum(i) / nullIf(sum(i) + sum(r), 0)) AS inline_share_of_file_bytes\nFROM (\nSELECT disk_name, argMax(tuple(inline_payload_bytes), statistics_generation).1 AS i,\n       argMax(tuple(blob_references_payload_bytes), statistics_generation).1 AS r\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\nGROUP BY disk_name\n)",
+     "rawQuery": "SELECT if(countIf(i IS NULL OR r IS NULL) > 0, NULL, sum(i) / nullIf(sum(i) + sum(r), 0)) AS inline_share_of_file_bytes\nFROM (\nSELECT disk_name, argMax(tuple(inline_payload_bytes), statistics_generation).1 AS i,\n       argMax(tuple(blob_references_payload_bytes), statistics_generation).1 AS r\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\nGROUP BY disk_name\n)",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "noValue": "no value"
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 48,
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 8,
+    "y": 130
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Manifests: count and mean size",
+   "description": "Manifests of the owned parts (committed and unfinished): count (right axis) and mean stored size (left axis), the stored bytes of all manifests divided by their number. Exact for the adopted fold. A gap means the manifest sums are unknown.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT t, concat(disk, ' ', kv.1) AS series, kv.2 AS v\nFROM\n(\n  SELECT $timeSeries AS t, substring(metric, position(metric, '_') + 1) AS disk,\n         if(countIf(startsWith(metric, 'CASPoolManifestsOwned_')) = 0, NULL, maxIf(value, startsWith(metric, 'CASPoolManifestsOwned_'))) AS count,\n         if(countIf(startsWith(metric, 'CASPoolManifestsOwnedStoredBytes_')) = 0 OR countIf(startsWith(metric, 'CASPoolManifestsOwned_')) = 0, NULL, maxIf(value, startsWith(metric, 'CASPoolManifestsOwnedStoredBytes_')) / nullIf(maxIf(value, startsWith(metric, 'CASPoolManifestsOwned_')), 0)) AS mean\n  FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n  WHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolManifestsOwned_') OR startsWith(metric, 'CASPoolManifestsOwnedStoredBytes_'))\n  GROUP BY t, disk\n)\nARRAY JOIN [('manifests', count), ('mean manifest size', mean)] AS kv\nORDER BY t",
+     "rawQuery": "SELECT t, concat(disk, ' ', kv.1) AS series, kv.2 AS v\nFROM\n(\n  SELECT $timeSeries AS t, substring(metric, position(metric, '_') + 1) AS disk,\n         if(countIf(startsWith(metric, 'CASPoolManifestsOwned_')) = 0, NULL, maxIf(value, startsWith(metric, 'CASPoolManifestsOwned_'))) AS count,\n         if(countIf(startsWith(metric, 'CASPoolManifestsOwnedStoredBytes_')) = 0 OR countIf(startsWith(metric, 'CASPoolManifestsOwned_')) = 0, NULL, maxIf(value, startsWith(metric, 'CASPoolManifestsOwnedStoredBytes_')) / nullIf(maxIf(value, startsWith(metric, 'CASPoolManifestsOwned_')), 0)) AS mean\n  FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n  WHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolManifestsOwned_') OR startsWith(metric, 'CASPoolManifestsOwnedStoredBytes_'))\n  GROUP BY t, disk\n)\nARRAY JOIN [('manifests', count), ('mean manifest size', mean)] AS kv\nORDER BY t",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "bytes",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     },
+     "noValue": "no value",
+     "min": 0
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": "/ manifests$/"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "short"
+       },
+       {
+        "id": "custom.axisPlacement",
+        "value": "right"
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 49,
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 12,
+    "y": 130
+   }
   }
  ]
 }
