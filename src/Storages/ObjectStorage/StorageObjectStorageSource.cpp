@@ -56,6 +56,7 @@
 #include <Storages/ObjectStorage/Utils.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/ExternalPathResolver.h>
 #include <Storages/VirtualColumnUtils.h>
+#include <boost/algorithm/string/predicate.hpp>
 #include <boost/operators.hpp>
 #include <Common/FailPoint.h>
 #include <Poco/String.h>
@@ -1148,11 +1149,8 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
             auto metadata_object = object_info->relative_path_with_metadata;
             metadata_object.relative_path = path;
 
-<<<<<<< HEAD
             ObjectStoragePtr storage_to_use = object_info->getResolvedStorage(object_storage);
 
-            if (query_settings.ignore_non_existent_file)
-=======
             /// Parquet and ORC locate their footer from the size, so a wrong size fails the read instead of dropping rows.
             const auto size_from_table = object_info->getFileSizeHint();
             const auto file_format = object_info->getFileFormat().value_or(configuration->format);
@@ -1173,7 +1171,6 @@ StorageObjectStorageSource::ReaderHolder StorageObjectStorageSource::createReade
                                 configuration->getDataSourceDescription(), *size_from_table)));
             }
             else if (query_settings.ignore_non_existent_file)
->>>>>>> ae673f9c1f79 (Merge pull request #127099 from groeneai/iceberg-no-head-for-recorded-sizes)
             {
                 auto metadata = storage_to_use->tryGetObjectMetadata(metadata_object, with_tags);
                 if (!metadata)

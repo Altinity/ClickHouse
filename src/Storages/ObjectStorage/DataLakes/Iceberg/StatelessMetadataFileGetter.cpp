@@ -150,13 +150,9 @@ Iceberg::ManifestFileCacheableInfo getManifestFile(
             persistent_table_components.table_location, filename.serialize(), object_storage, external_storages, local_context,
             persistent_table_components.path_resolver);
 
-<<<<<<< HEAD
         RelativePathWithMetadata manifest_object_info(resolved_key_in_storage);
-=======
-        RelativePathWithMetadata manifest_object_info(persistent_table_components.path_resolver.resolve(filename));
         /// `manifest_length` is not always exact, so the manifest is read to the end without a size.
         manifest_object_info.metadata = ObjectMetadata::fromTableRecords(std::nullopt);
->>>>>>> ae673f9c1f79 (Merge pull request #127099 from groeneai/iceberg-no-head-for-recorded-sizes)
 
         auto read_settings = local_context->getReadSettings();
         /// Do not utilize filesystem cache if more precise cache enabled

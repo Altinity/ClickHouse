@@ -39,93 +39,6 @@ static Parquet::ReadOptions convertReadOptions(const FormatSettings & format_set
     return options;
 }
 
-<<<<<<< HEAD
-=======
-/// The source whose `READ` grant is required to see the cached entries of a file in `system.columns_cache`.
-static std::optional<AccessTypeObjects::Source> getColumnsCacheSource(ObjectStorageType storage_type)
-{
-    switch (storage_type)
-    {
-        case ObjectStorageType::S3: return AccessTypeObjects::Source::S3;
-        case ObjectStorageType::Azure: return AccessTypeObjects::Source::AZURE;
-        case ObjectStorageType::HDFS: return AccessTypeObjects::Source::HDFS;
-        case ObjectStorageType::Web: return AccessTypeObjects::Source::URL;
-        case ObjectStorageType::Local: return AccessTypeObjects::Source::FILE;
-        case ObjectStorageType::None:
-        case ObjectStorageType::Max:
-            return std::nullopt;
-    }
-}
-
-/// The columns cache options for reading a file, or nullptr if the read does not use the cache.
-/// The cache is used only for a file whose content is identified by a strong version token:
-/// an ETag of an object in an object storage, the identity of an immutable file recorded by its
-/// table, or the version token of a local file once it has settled (see `StorageFile`), the same
-/// as for the userspace page cache. The file must also be
-/// identified among all storages, see `RelativePathWithMetadata::path_for_content_cache`.
-static std::shared_ptr<const Parquet::ColumnsCacheOptions> getColumnsCacheOptions(
-    const ContextPtr & context, const FormatSettings & format_settings, const std::optional<RelativePathWithMetadata> & object_with_metadata)
-{
-    const auto & settings = context->getSettingsRef();
-    if (!settings[Setting::use_columns_cache])
-        return nullptr;
-
-    const bool enable_reads = settings[Setting::enable_reads_from_columns_cache];
-    const bool enable_writes = settings[Setting::enable_writes_to_columns_cache];
-    if (!enable_reads && !enable_writes)
-        return nullptr;
-
-    if (!object_with_metadata || !object_with_metadata->metadata)
-        return nullptr;
-    const auto content_token = object_with_metadata->metadata->getContentCacheToken();
-    if (!content_token)
-        return nullptr;
-
-    if (!object_with_metadata->path_for_content_cache)
-        return nullptr;
-    const auto source = getColumnsCacheSource(object_with_metadata->storage_type_for_content_cache);
-    if (!source)
-        return nullptr;
-
-    /// A zero-sized cache accepts nothing, so it is not even looked up.
-    ColumnsCachePtr cache = context->getColumnsCache();
-    if (!cache || cache->maxSizeInBytes() == 0)
-        return nullptr;
-
-    auto options = std::make_shared<Parquet::ColumnsCacheOptions>();
-    options->cache = std::move(cache);
-    options->file_path = object_with_metadata->getPath();
-    options->table_uuid = object_with_metadata->table_uuid_for_content_cache;
-    options->source = *source;
-    options->enable_reads = enable_reads;
-    options->enable_writes = enable_writes;
-    options->max_bytes_to_write = settings[Setting::columns_cache_max_bytes_to_write_to_cache];
-    options->max_estimated_bytes_to_write = settings[Setting::columns_cache_max_estimated_bytes_to_write_to_cache];
-    options->write_budget = context->getColumnsCacheWriteBudget();
-    if (!options->write_budget)
-        options->write_budget = std::make_shared<ColumnsCacheWriteBudget>();
-
-    const ObjectMetadata & metadata = *object_with_metadata->metadata;
-    SipHash hash;
-    hash.update(*object_with_metadata->path_for_content_cache);
-    hash.update(*content_token);
-    hash.update(metadata.size_bytes);
-    /// The format settings that change the values decoded from the file without changing their
-    /// types. The types are part of the identity of every column, see `Reader::initColumnsCache`.
-    hash.update(format_settings.null_as_default);
-    hash.update(format_settings.parquet.allow_geoparquet_parser);
-    hash.update(format_settings.parquet.enable_json_parsing);
-    hash.update(format_settings.parquet.local_time_as_utc);
-    hash.update(format_settings.parquet.detect_variant_by_structure);
-    hash.update(format_settings.json.type_json_use_partial_match_to_skip_paths_by_regexp);
-    hash.update(format_settings.precise_float_parsing);
-    hash.update(static_cast<UInt64>(format_settings.date_time_overflow_behavior));
-    options->file_identity = hash.get64();
-
-    return options;
-}
-
->>>>>>> ae673f9c1f79 (Merge pull request #127099 from groeneai/iceberg-no-head-for-recorded-sizes)
 ParquetV3BlockInputFormat::ParquetV3BlockInputFormat(
     ReadBuffer & buf,
     SharedHeader header_,
@@ -215,10 +128,9 @@ void ParquetV3BlockInputFormat::initializeIfNeeded()
 parquet::format::FileMetaData ParquetV3BlockInputFormat::getFileMetadata(Parquet::Prefetcher & prefetcher) const
 {
     if (metadata_cache && object_with_metadata.has_value() && object_with_metadata->metadata.has_value())
-<<<<<<< HEAD
     {
         String file_name = object_with_metadata->getPath();
-        String etag = object_with_metadata->metadata->etag;
+        String etag = object_with_metadata->metadata->getContentCacheToken().value_or(object_with_metadata->metadata->etag);
         ParquetMetadataCacheKey cache_key = ParquetMetadataCache::createKey(file_name, etag);
         return metadata_cache->getOrSetMetadata(
             cache_key, [&]() { return Parquet::Reader::readFileMetaData(prefetcher, read_options.format.parquet.footer_read_size); });
@@ -227,12 +139,6 @@ parquet::format::FileMetaData ParquetV3BlockInputFormat::getFileMetadata(Parquet
     {
         return Parquet::Reader::readFileMetaData(prefetcher, read_options.format.parquet.footer_read_size);
     }
-=======
-        return ParquetMetadataCache::createKey(
-            object_with_metadata->getPath(),
-            object_with_metadata->metadata->getContentCacheToken().value_or(object_with_metadata->metadata->etag));
-    return std::nullopt;
->>>>>>> ae673f9c1f79 (Merge pull request #127099 from groeneai/iceberg-no-head-for-recorded-sizes)
 }
 
 void ParquetV3BlockInputFormat::prepareNeedOnlyCountRowGroups(const parquet::format::FileMetaData & file_metadata)
