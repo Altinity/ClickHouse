@@ -35,7 +35,7 @@ sequenceDiagram
     MT->>TX: writeFile count.txt, columns.txt, ...
     TX->>TX: buffer inline candidates in memory or spill to local scratch
     MT->>TX: moveDirectory tmp_insert to final name
-    Note over TX: pure overlay re-key, not a publish
+    Note over TX: No committed source ref, rename affects only the overlay
     end
 
     rect rgba(120,160,255,0.12)
@@ -75,9 +75,18 @@ continues writing there. This limits memory held in payload buffers at the cost 
 I/O, even with `cas_staging_backend = s3`. To track spills caused by the shared budget, use
 [`CASInlineWriteMemoryBudgetSpills`](/antalya/metrics-and-events#cas-manifest-inline-budget).
 
-A rename staged before the commit (`tmp_ → final` inside one transaction) is a pure overlay re-key.
-Writers commit the part right after `finalize`, under its temporary name; the rename that follows is
-one ref-log `Move` of the committed ref (see [replication](replication.md)).
+For a new part with no committed ref under its temporary name, a rename before
+`commit` (`tmp_ → final` inside one transaction) only changes the name in the
+transaction's overlay.
+
+When renaming a part with staged edits that preserve the base manifest,
+`moveDirectory` renames the committed ref immediately. Other readers can
+already see the original files under the new name. The staged edits become
+visible at `commit`.
+
+Writers commit the part right after `finalize`, under its temporary name.
+The subsequent rename is one ref-log `Move` of the committed ref
+(see [replication](replication.md)).
 
 **Step 1 — `stageManifest`.** At commit, CAS chooses which files to store inline using the
 [manifest limits](/antalya/cas/architecture/manifests-and-refs#part-manifests) of 1 MiB per file
