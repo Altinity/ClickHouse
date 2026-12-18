@@ -1180,7 +1180,7 @@ TEST(CASTransactionRepoint, RemountAfterRepointPublishDoesNotFailTheCommit)
     DB::readStringUntilEOF(actual, *reader);
     EXPECT_TRUE(actual == bytes);
     const DB::Cas::FsckReport report = storage->runFsckNow(/*detail=*/true);
-    EXPECT_EQ(report.dangling, 0u) << DB::Cas::formatFsckSummary(report);
+    EXPECT_EQ(report.dangling(), 0u) << DB::Cas::formatFsckSummary(report);
 
     /// The next ref mutation settles the duty left by the failed scratch `abandon`.
     store->dropRef(ns, part);
