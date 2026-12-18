@@ -432,6 +432,143 @@ unknown command name.
 [migration page](/antalya/cas/operations/migration#decommission) alongside the SQL form, since
 decommissioning a pool member is a migration/scale-down operation, not an incident-time tool.
 
+## Command output {#command-output}
+
+Columns of `SYSTEM CAS GC RUN`, `GC REBUILD` and `DROP POOL MEMBER`, and keys of the offline tools `cas-gc-rebuild`, `cas-drop-member`, `cas-gc-dryrun` and `cas-migrate-pool`. This section is the one place that lists them. `cas-inspect` prints the field names of the wire format and is not listed.
+
+Rules that hold for all of them:
+
+- A SQL row starts with `disk_name`. `status` is the verdict. `GC RUN` uses the `status` values of `system.cas_gc_log`; `DROP POOL MEMBER` returns `Ok` or `RetirementUnverified`. The shard lines of `cas-gc-dryrun` and the line of `cas-migrate-pool` carry `status` and a `reason_code` that is `None` when there is nothing to add.
+- A name is the name of the same fact in `system.cas_gc_log` and `system.cas_log` where one exists.
+- Counts are `UInt64`. A flag is a `UInt8` that starts with `is_`. A byte count ends in `_bytes` and says `stored` (bytes as stored, envelope included) or `payload`. A duration ends in `_microseconds`.
+- Zero counts and false flags are valid measured values. NULL means no value is available for this row, including unmeasured, unknown, or inapplicable values. Non-nullable coordinates may use documented zero or empty sentinels. Partial-scan counts may be lower bounds.
+- An offline tool prints the SQL names in the SQL order as `name=value` pairs on one line, without `disk_name`. A list prints one pair per element. A `NULL` value prints no pair: an absent key means not measured.
+- A command that throws returns no row. The exception is documented with the command.
+
+In the tables, a meaning that starts with `SQL result only.` describes a column the offline line does not print. A meaning that starts with `Tool line only.` describes a key the SQL row does not have.
+
+### `SYSTEM CAS GC RUN` {#output-gc-run}
+
+One row per disk. There is no offline tool for it. A failed round raises its exception and returns no row.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `disk_name` | `String` | Disk the round ran on. |
+| `gc_round_attempt_id` | `String` | Id of the attempt. Joins the row to `gc_round_attempt_id` of the round's rows in `system.cas_gc_log` and `system.cas_log`. |
+| `gc_round_number` | `Nullable(UInt64)` | Round the attempt tried, as in `system.cas_gc_log`; a `TooFewChanges` round does not commit it. `NULL` when `NotLeader`. |
+| `status` | `LowCardinality(String)` | A `status` value of `system.cas_gc_log`. `Ok`: the round folded. `NotLeader`: another server leads. `TooFewChanges`: the round did not fold. `Failed` and `Cancelled` do not occur: a failed or stopped round raises instead. |
+| `duration_microseconds` | `UInt64` | Duration of the round. |
+| `blobs_newly_condemned` | `UInt64` | Blobs condemned by this round. |
+| `blobs_scheduled_for_deletion` | `UInt64` | Condemned blobs whose deletion intent this round confirmed. |
+| `blobs_deleted` | `UInt64` | Blob deletes answered as removed or already absent. |
+| `blobs_already_absent` | `UInt64` | The part of `blobs_deleted` answered as already absent. |
+| `blobs_replaced` | `UInt64` | Blob deletes refused because the body is newer than the one the row condemned. |
+| `blobs_spared` | `UInt64` | Condemned blobs dropped from the pipeline because a ref names them again. |
+| `blob_delete_failures` | `UInt64` | Failed `HEAD` requests, failed deletes and delete jobs the pool refused. |
+| `blob_deletes_answered` | `UInt64` | Blob body deletes that got any answer. |
+| `manifests_deleted` | `UInt64` | Manifests of removed parts whose delete request returned. A batch delete does not tell removed from already absent. |
+| `mounts_fenced` | `UInt64` | Mounts with an expired lease that the round fenced. |
+| `anomalies` | `UInt64` | Fold anomalies the round recorded. |
+| `blobs_pending_delete` | `Nullable(UInt64)` | Blobs with a confirmed deletion intent in the `gc/state` the round committed. `NULL` unless `status` is `Ok`. |
+| `blobs_in_pipeline` | `Nullable(UInt64)` | Every condemned blob in the `gc/state` the round committed, with or without a confirmed deletion intent. `0` means nothing is left to reclaim. `NULL` unless `status` is `Ok`. |
+
+### `SYSTEM CAS GC REBUILD` and `cas-gc-rebuild` {#output-gc-rebuild}
+
+One row, or one line. A refusal raises an exception and returns no row. The columns describe the rebuilt baseline.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `disk_name` | `String` | SQL result only. Disk the rebuild ran on. |
+| `round_number` | `UInt64` | Round number minted for the rebuild, above every surviving round. |
+| `gc_generation` | `UInt64` | Generation of the rebuilt baseline. |
+| `namespaces_read` | `UInt64` | Distinct namespaces the rebuild found. |
+| `gc_shards` | `UInt64` | GC shards of the rebuilt `gc/state`. |
+| `refs_committed` | `UInt64` | Committed refs counted into the baseline. |
+| `precommits_live` | `UInt64` | Live precommits counted into the baseline. |
+| `manifests_unowned` | `UInt64` | Manifests no ref owns that the rebuild could not prove dead and kept protected. |
+| `blob_references` | `UInt64` | Blob references emitted into the baseline. |
+| `is_baseline_absent` | `UInt8` | `1` when no fold seal was found and no hold was carried forward. On a pool that completed a round this means the object listing lied. |
+| `adopted_gc_generation` | `UInt64` | Generation of the fold seal the holds were carried from. `0` when none was carried. |
+| `is_forced` | `UInt8` | `1` when the command ran with `FORCE`, or with `--force` offline. |
+
+### `SYSTEM CAS DROP POOL MEMBER` and `cas-drop-member` {#output-drop-pool-member}
+
+One row, or one line per key. The counts describe the work this run did, whatever `status` is.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `disk_name` | `String` | SQL result only. Disk the command ran on. |
+| `server_root_id` | `String` | Pool member the command decommissioned. |
+| `status` | `LowCardinality(String)` | `Ok` when the owner carries a verified retirement. `RetirementUnverified` when the run stopped before its verified mark; `warnings` say why. |
+| `warnings` | `Array(String)` | Per-object drain failures and other notes. Offline, one `warnings=` pair per element, and none when empty. |
+| `namespaces_removed` | `UInt64` | Namespaces this run dropped. The catalog row of a `Live` namespace stays `Removing` until GC deletes it; see `namespaces_pending_gc`. |
+| `namespaces_already_removed` | `UInt64` | Catalog rows that were already `Removing` when this run reached them. |
+| `namespaces_pending_gc` | `UInt64` | Catalog rows GC still has to delete. They need no rerun. |
+| `refs_removed` | `UInt64` | Committed refs of the member this run removed. |
+| `precommits_removed` | `UInt64` | Precommits of the member this run removed. |
+| `manifests_deleted` | `UInt64` | Manifest debris objects of the member this run deleted. |
+| `staging_objects_deleted` | `UInt64` | Staging objects of the member this run deleted. |
+| `mount_objects_deleted` | `UInt64` | Mountpoint objects of the member this run deleted. |
+
+### `cas-gc-dryrun` {#output-gc-dryrun}
+
+Offline only; read-only. The output has three kinds of line: two header lines, one line per GC shard of `gc/state`, and one tab-separated row per previewed blob. Rows have no header line. A shard a round would refuse as corrupt is `Failed`; the command prints the rest of the preview and then throws `CORRUPTED_DATA`. When `gc/state` is absent there are no shard lines.
+
+#### Header lines {#output-gc-dryrun-header}
+
+Two lines, `name=value`:
+
+| Key | Type | Meaning |
+|---|---|---|
+| `blobs_previewed` | `UInt64` | Rows below. The sum of the shard counts. |
+| `is_snapshot_adopted` | `UInt8` | `1` when the fold seal named by `gc/state` was read, also when it holds no row. `0` when there is no baseline yet. |
+
+#### Shard lines {#output-gc-dryrun-shard}
+
+One line per GC shard, `name=value` separated by spaces:
+
+| Key | Type | Meaning |
+|---|---|---|
+| `gc_shard` | `UInt64` | GC shard of `gc/state`. |
+| `blobs_previewed` | `Nullable(UInt64)` | Rows of this shard among the rows below. Absent from the line of a refused shard. |
+| `status` | `Enum8` | `Ok` or `Failed`. `Skipped`, `Conflict` and `Deferred` do not occur. |
+| `reason_code` | `LowCardinality(String)` | `None` with `Ok`. `GCRunCorrupted` with `Failed`: a round refuses the shard's runs as corrupt. |
+| `detail` | `String` | Printed only for a refused shard: the refusal text, which names the run key. Last on the line. |
+
+#### Rows {#output-gc-dryrun-row}
+
+One row per previewed blob, columns separated by a tab, in this order:
+
+| Column | Type | Meaning |
+|---|---|---|
+| `blob_state` | `Enum8` | Why the blob is eligible. `Unreachable`: no ref and no row name it. `Candidate`: condemned, intent not yet confirmed. `Pending`: condemned with a confirmed intent. `Standing`: condemned and its body is gone; the row names the blob's deletion intent. |
+| `object_key` | `String` | Key of the body. For `Standing` the key of the deletion intent, since the body is gone. |
+| `stored_bytes` | `UInt64` | Stored bytes, envelope included. `Unreachable`: the body now at the key. `Pending` and `Candidate`: the body as it was when the row was written, which can have changed since. `Standing`: the size of the canonical deletion intent record, whether or not its key exists. |
+
+### `cas-migrate-pool` {#output-migrate-pool}
+
+Offline only. Progress lines go to stdout before the summary line. The summary line is `name=value` pairs. A refusal throws and prints no summary line.
+
+| Key | Type | Meaning |
+|---|---|---|
+| `status` | `Enum8` | `Skipped` for a dry run, else `Ok`. `Conflict`, `Deferred` and `Failed` do not occur: a run that cannot migrate the pool throws. |
+| `reason_code` | `LowCardinality(String)` | `None` when the run completed. `DryRun` for a dry run. `MarkersKept` when the pool is migrated and `--keep-markers` left the legacy markers. |
+| `min_reader_generation` | `UInt64` | Reader generation floor of the pool, read at the start of the run. `4` means an earlier run migrated the pool. |
+| `probes_run` | `UInt64` | `1` when the run sent the capability probe write, else `0`. |
+| `slots_read` | `UInt64` | Mount slots listed when the run checked that no member renews. |
+| `blobs_condemned_read` | `UInt64` | Condemned rows, candidate or pending, read from the runs of the adopted fold seal. |
+| `legacy_markers_read` | `UInt64` | Legacy `.meta` markers listed under `blobs/`. |
+| `blobs_listed` | `UInt64` | Blob bodies listed under `blobs/` while the markers were read. |
+| `intents_confirmed` | `UInt64` | Deletion intent creates the store confirmed, an intent that was already present included. A blob can have more than one intent. |
+| `control_objects_written` | `UInt64` | Control objects written before the final floor raise: the raise of the floor to `3` on a pool below it, and the `gc/state` rewrite that landed. |
+| `slots_reread` | `UInt64` | Mount slots read again right before the floor raise. |
+| `is_min_reader_generation_raised` | `UInt8` | `1` when this run sent the write that raised the floor to `4`. |
+| `legacy_markers_deleted` | `UInt64` | Markers the run removed. |
+| `legacy_markers_changed` | `UInt64` | Markers replaced between their `HEAD` and the delete, and left. A rerun removes them. |
+| `legacy_markers_absent` | `UInt64` | Markers that were gone when the removal reached them. |
+| `is_migrated` | `UInt8` | `1` when the floor is `4`, raised by this run or an earlier one. |
+| `is_completed` | `UInt8` | `1` when the pool is migrated and the marker removal ran to its end. |
+
 ## Upgrading a pool with GC enabled {#upgrade-gc}
 
 A build that uses blob deletion intents refuses to mount a pool of an older generation. The pool is converted once,

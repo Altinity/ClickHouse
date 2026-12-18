@@ -64,7 +64,7 @@ struct WriteSettings
     /// The caller handles a failed condition of this write. `WriteBufferFromS3` still throws, but the conditional
     /// `PutObject` or `CompleteMultipartUpload` declares a 412 `PreconditionFailed`, and for an `If-Match` write a 404
     /// `NoSuchKey`, so no S3 error counter and no `system.errors` entry counts them. Every other answer counts.
-    /// The 404 log line and `DiskS3NoSuchKeyErrors` follow `Expect404ResponseScope` instead.
+    /// The 404 log line follows `Expect404ResponseScope` instead.
     bool object_storage_write_condition_failure_is_expected = false;
 
     /// Store a file of at most this many bytes inline in its metadata instead of uploading a blob.

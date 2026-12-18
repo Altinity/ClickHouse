@@ -11,7 +11,7 @@
 #include <variant>
 #include <vector>
 
-/// `removeChunkWriteOnceOrOneByOne` (CasGc.h) is what both GC bulk-delete call sites (manifest_deletes'
+/// `removeChunkWriteOnceOrOneByOne` (CasGc.h) is what both GC bulk-delete call sites (`DeleteRemovedPartManifests`'
 /// flush() and cleanupRefObjects' chunk loop) use to survive a backend without `DeleteObjects`. Tested
 /// here in isolation, directly against the engine, rather than only through the much larger machinery of
 /// a full GC round.

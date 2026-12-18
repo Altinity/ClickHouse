@@ -273,11 +273,11 @@ TEST(CASGCShardIncarnation, CurrentLifeCheckpointIsReadByExactKeyOutsideHotList)
         << "the post-page catalog cut retains the current life even when LIST omitted its checkpoint";
     const auto cleanup = std::find_if(phases.begin(), phases.end(), [](const GcPhaseRecord & phase)
     {
-        return phase.phase == "namespace_cleanup";
+        return phase.phase == gcPhaseName(GcPhase::DeleteRemovedNamespaceObjects);
     });
     ASSERT_NE(cleanup, phases.end());
-    EXPECT_EQ(cleanup->metrics.at("janitor_pages"), 1u);
-    EXPECT_EQ(cleanup->metrics.at("janitor_deleted"), 0u);
+    EXPECT_EQ(cleanup->metrics.at(GcKey::removed_namespace_pages), 1u);
+    EXPECT_EQ(cleanup->metrics.at(GcKey::removed_namespace_objects_deleted), 0u);
     bool saw_anomaly_for_ns = false;
     for (const RoundAnomaly & a : report.anomalies)
         if (a.ns.string() == ns.string())
@@ -394,11 +394,11 @@ TEST(CASGCShardIncarnation, StateCheckpointsOutsideCatalogAreInertToHotWalk)
         << "catalog absence is inert to the hot walk but authorizes the later janitor exact-token delete";
     const auto cleanup = std::find_if(phases.begin(), phases.end(), [](const GcPhaseRecord & phase)
     {
-        return phase.phase == "namespace_cleanup";
+        return phase.phase == gcPhaseName(GcPhase::DeleteRemovedNamespaceObjects);
     });
     ASSERT_NE(cleanup, phases.end());
-    EXPECT_EQ(cleanup->metrics.at("janitor_pages"), 1u);
-    EXPECT_EQ(cleanup->metrics.at("janitor_deleted"), 1u);
+    EXPECT_EQ(cleanup->metrics.at(GcKey::removed_namespace_pages), 1u);
+    EXPECT_EQ(cleanup->metrics.at(GcKey::removed_namespace_objects_deleted), 1u);
 }
 
 /// `listNamespaces` projects the authoritative catalog; physical streams never contribute names.

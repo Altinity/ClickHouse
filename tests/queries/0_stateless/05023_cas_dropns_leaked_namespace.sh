@@ -164,7 +164,7 @@ for i in 1 2 3; do
 done
 echo "cycle_leaks_after_sync_drop ${CYCLE_LEAK_COUNT}"
 
-# ---- (5) drive manual GC to a bounded fixpoint (Task 7 `pending_*` gauges, not a fixed sleep), then
+# ---- (5) drive manual GC to a bounded fixpoint (`blobs_in_pipeline` gauge, not a fixed sleep), then
 #      assert every captured namespace's catalog row is gone. ----
 ALL_NS=("${EMPTY_NS}" "${ONE_PART_NS}" "${CYCLE_NS_LIST[@]}")
 
@@ -172,7 +172,7 @@ PENDING=1
 for _ in $(seq 1 60); do
     PENDING=$($CLICKHOUSE_CLIENT --query "SYSTEM CAS GC RUN '${DISK_NAME}'" --format TSVWithNames \
         | awk -F'\t' 'NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
-                      { print $col["pending_condemned"] }')
+                      { print $col["blobs_in_pipeline"] }')
     [ "${PENDING}" = "0" ] && break
     sleep 0.5
 done
@@ -201,9 +201,9 @@ $CLICKHOUSE_CLIENT --allow_repeated_settings --send_logs_level=fatal \
     --query "SYSTEM CAS FORGET '${DISK_NAME}'" || {
     echo "FORGET failed — leaving pool dir in place (fail-closed)"; exit 1; }
 LIFECYCLE=$($CLICKHOUSE_CLIENT --query "
-    SELECT lifecycle || '(' || lifecycle_reason || ')' FROM system.cas_mounts
-    WHERE disk = '${DISK_NAME}'")
-[ "${LIFECYCLE}" = "vanished(forgotten)" ] || {
+    SELECT state FROM system.cas_disks
+    WHERE disk_name = '${DISK_NAME}'")
+[ "${LIFECYCLE}" = "PoolForgotten" ] || {
     echo "unexpected lifecycle after FORGET: ${LIFECYCLE}"; exit 1; }
 
 rm -rf "${POOL_DIR:?}"   # safe: FORGET stopped and joined every CAS thread for this disk

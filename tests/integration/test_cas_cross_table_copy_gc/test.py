@@ -52,14 +52,12 @@ SCHEMA = (
 
 # Fields of the `SYSTEM CAS GC RUN` row that count as work done by a round.
 GC_WORK_FIELDS = (
-    "candidates_marked",
-    "objects_deleted",
+    "blobs_deleted",
     "manifests_deleted",
-    "entries_condemned",
-    "entries_intent_confirmed",
-    "entries_bodies_deleted",
-    "pending_candidates",
-    "pending_condemned",
+    "blobs_newly_condemned",
+    "blobs_scheduled_for_deletion",
+    "blob_deletes_answered",
+    "blobs_in_pipeline",
 )
 
 # The hard findings of `SYSTEM CAS FSCK`: every term of the report's `clean` that the row carries.
@@ -182,7 +180,7 @@ def drain_gc(nodes):
 
     The background scheduler is paused meanwhile. Manual and scheduled rounds share one deferral counter and
     the ninth round folds. When the scheduler's period is a little shorter than this loop's, the scheduler
-    wins every fold and every manual round here reports `deferred`: the drain never sees a quiet round.
+    wins every fold and every manual round here reports `TooFewChanges`: the drain never sees a quiet round.
     """
     for node in nodes:
         node.query("SYSTEM CAS GC STOP {}".format(DISK))
@@ -191,7 +189,7 @@ def drain_gc(nodes):
         for rounds in range(1, DRAIN_MAX_ROUNDS + 1):
             for node in nodes:
                 row = gc_round(node)
-                if not row["acquired_lease"] or row["deferred"]:
+                if row["status"] != "Ok":
                     continue
                 if sum(int(row[f]) for f in GC_WORK_FIELDS) == 0:
                     quiet += 1
@@ -635,7 +633,7 @@ def test_gc_rebuild_force_on_a_pool_with_gc_history():
         node.query("SYSTEM FLUSH LOGS")
         finished = int(
             node.query(
-                "SELECT count() FROM system.cas_gc_log WHERE event_type = 'Finish' AND outcome = 'Success'"
+                "SELECT count() FROM system.cas_gc_log WHERE event_type = 'RoundFinish' AND status = 'Ok'"
             ).strip()
         )
         if finished > 0:

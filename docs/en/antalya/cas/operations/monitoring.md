@@ -14,17 +14,20 @@ Content-addressed (`CAS`) storage exposes three system tables and a family of `C
 [debugging](/antalya/cas/operations/debugging) for incident-time tooling and
 [troubleshooting](/antalya/cas/operations/troubleshooting) for symptom-driven diagnosis.
 
-## The three system tables {#system-tables}
+## The system tables {#system-tables}
 
 | Table | Grain | Use it for |
 |---|---|---|
-| [`system.cas_mounts`](/operations/system-tables/cas_mounts) | One row per mount slot in the pool, read live from the backend on every query | Who is in the pool right now, lease/epoch state, which node holds GC leadership |
+| [`system.cas_pool_members`](/operations/system-tables/cas_pool_members) | One row per mount slot in the pool, read live from the store on every query | Who is in the pool right now and the lease and epoch state of each slot |
+| [`system.cas_disks`](/operations/system-tables/cas_disks) | One row per CAS disk of this server, from memory | The local state of each disk: mounted or not, lease, write pauses |
+| [`system.cas_gc`](/operations/system-tables/cas_gc) | One row per CAS disk of this server, from memory | Whether this server leads GC, when GC last succeeded, the round in flight |
 | [`system.cas_gc_log`](/operations/system-tables/cas_gc_log) | One `Start`/`Finish` row per GC round, plus one `Phase` row per phase reached | GC round outcomes, duration, and where a round's `LIST`/`GET`/`PUT`/`DELETE` budget went |
 | [`system.cas_log`](/operations/system-tables/cas_log) | One row per writer/GC decision (blob puts, dedup adoptions, retire decisions, dangling-access findings) | Fine-grained forensics for one part, one blob hash, or one round |
 
-`system.cas_mounts` is the only one of the three with no persisted backing log — it is a live view,
-so a transient backend error on one disk is skipped rather than blinding the whole query. The other
-two are ordinary `system.*_log` tables and follow the usual flush/retention settings.
+`system.cas_pool_members`, `system.cas_disks` and `system.cas_gc` have no persisted backing log. Only
+`system.cas_pool_members` sends requests to the store, and an unreachable pool fails the query unless a filter on `disk_name`
+alone leaves it out. `system.cas_gc_log` and `system.cas_log` are ordinary `system.*_log` tables and follow the
+usual flush/retention settings.
 
 Rows emitted before a log starts wait in the log's queue. When the log starts, they enter its normal flush
 cycle and are written at the next flush: after `flush_interval_milliseconds`, at the size threshold, or on
@@ -127,6 +130,26 @@ present at zero — query with `system_events_show_zero_values = 1` to tell "nev
 shown". A server restart resets `system.events` to zero, so a cumulative `CAS` total across a
 restart has to be computed from summed per-second deltas in `system.metric_log`, not read directly
 off `system.events`.
+
+## Disk metrics {#disk-metrics}
+
+Asynchronous metrics `<metric>_<disk>` of a CAS disk. `<disk>` is the CAS disk: a cache disk over it gets no metrics of its own.
+
+After `SYSTEM CAS FORGET`, a shutdown, or an identity loss or replacement of the pool, the disk no longer holds its pool. The `CASGCLastSuccessfulRoundDurationSeconds` and `CASNamespacesWedged` metrics of the disk then disappear at the next asynchronous metrics update. On a remounted pool, `CASNamespacesWedged` returns at mount; `CASGCLastSuccessfulRoundDurationSeconds` returns after this server leads an attempt that ends `Ok` or `TooFewChanges`.
+
+### Duration of the last round {#disk-metrics-duration}
+
+| Metric | Counts | Written by | Absent when |
+|---|---|---|---|
+| `CASGCLastSuccessfulRoundDurationSeconds` | Duration of the last round this server led that ended `Ok` or `TooFewChanges` | This server | This server has not led such a round since it started |
+
+A pool has no round duration: a follower cannot measure it. Read it on the server with `CASGCIsLeader` = 1.
+
+### Wedged namespaces {#disk-metrics-wedged}
+
+| Metric | Counts | Written by | Absent when |
+|---|---|---|---|
+| `CASNamespacesWedged` | Namespaces whose ref appends are stopped until an uncertain write resolves; `namespaces_wedged` in `system.cas_disks` | This server | The disk does not hold its pool |
 
 ## Reading GC health from cas_gc_log {#gc-health}
 

@@ -42,9 +42,11 @@ do
         ${CLICKHOUSE_CLIENT} --query "INSERT INTO sweep_${suffix} VALUES (${value})"
         ${CLICKHOUSE_CLIENT} --query "SYSTEM CAS GC RUN '${schedule_disk}'" >/dev/null
         ${CLICKHOUSE_CLIENT} --query "SYSTEM FLUSH LOGS cas_gc_log"
-        ${CLICKHOUSE_CLIENT} --query "SELECT '${suffix}_${value}', phase_metrics['orphan_manifest_sweep_page_listed']
-            FROM system.cas_gc_log WHERE disk_name = '${schedule_disk}' AND event_type = 'Phase'
-                AND phase = 'orphan_sweep' ORDER BY event_time_microseconds DESC LIMIT 1"
+        ${CLICKHOUSE_CLIENT} --query "SELECT '${suffix}_${value}', phase_metrics['manifest_keys_listed'] > 0
+            FROM system.cas_gc_log WHERE disk_name = '${schedule_disk}' AND event_type = 'PhaseFinish'
+                AND phase = 'DeleteOrphanManifests' AND gc_round_attempt_id = (SELECT gc_round_attempt_id FROM system.cas_gc_log
+                    WHERE disk_name = '${schedule_disk}' AND event_type = 'RoundFinish' ORDER BY event_time_microseconds DESC LIMIT 1)
+                ORDER BY event_time_microseconds DESC LIMIT 1"
     done
     ${CLICKHOUSE_CLIENT} --query "SELECT '${suffix}_data', count(), sum(x) FROM sweep_${suffix}"
     ${CLICKHOUSE_CLIENT} --query "SYSTEM CAS FSCK '${schedule_disk}'" --format TSVWithNames \

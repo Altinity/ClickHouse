@@ -3378,7 +3378,7 @@ std::set<String> previewedKeys(const Gc::DeletePreview & preview)
 {
     std::set<String> keys;
     for (const Gc::PreviewEntry & e : preview.deletes)
-        keys.insert(e.reason + " " + e.key);
+        keys.insert(String(magic_enum::enum_name(e.state)) + " " + e.key);
     return keys;
 }
 
@@ -3476,7 +3476,7 @@ TEST(CASGcPreview, RunPrunedUnderAMovedStateIsPreviewedFromTheNewState)
     EXPECT_EQ(racing.snapshot, Gc::SnapshotVerdict::Adopted);
     f.backend->beforeEachStream("/blob_target/", {});
     const Gc::DeletePreview settled = f.gc->previewDeletes();
-    EXPECT_TRUE(previewedKeys(settled).contains("pending " + f.bodyKey(2))) << "positive control: blob 2 is condemned";
+    EXPECT_TRUE(previewedKeys(settled).contains("Pending " + f.bodyKey(2))) << "positive control: blob 2 is condemned";
     EXPECT_EQ(previewedKeys(racing), previewedKeys(settled));
 }
 
@@ -3561,7 +3561,7 @@ TEST(CASGcPreview, ReadSnapshotIsAdoptedAlsoWhenEmpty)
     f.round();
     const Gc::DeletePreview dropped = f.gc->previewDeletes();
     EXPECT_EQ(dropped.snapshot, Gc::SnapshotVerdict::Adopted);
-    EXPECT_TRUE(previewedKeys(dropped).contains("pending " + f.bodyKey(1))) << "positive control: the dropped blob is condemned";
+    EXPECT_TRUE(previewedKeys(dropped).contains("Pending " + f.bodyKey(1))) << "positive control: the dropped blob is condemned";
 }
 
 /// The seal `gc/state` names is absent and `gc/state` did not move: damage, confirmed by one `HEAD` of `gc/state`.

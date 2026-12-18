@@ -7,6 +7,13 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include "cas_test_helpers.h"
 
+#include <Common/ProfileEvents.h>
+
+namespace ProfileEvents
+{
+    extern const Event CASGCUnmatchedRemoveDeltas;
+}
+
 namespace DB::ErrorCodes
 {
 extern const int CORRUPTED_DATA;
@@ -209,12 +216,9 @@ TEST(CASOrphanNomination, RetiresExactManifestSourcesBeforeDelete)
 {
     ReadyFixture f = makeReadyFixture();
 
-    /// The nominating round's own `fold_reduce` phase carries probe B1/B2's per-round verdict; capture
-    /// it so the orphan-sourced retirement can be proven accounting-neutral on the real end-to-end path,
-    /// not only on the synthetic `foldDeltasIntoGeneration` call `SourceRetirementIsAccountingNeutral`
-    /// drives below.
-    std::optional<GcPhaseRecord> fold_reduce;
-    f.gc->setPhaseSink([&](const GcPhaseRecord & rec) { if (rec.phase == "fold_reduce") fold_reduce = rec; });
+    /// Proves the orphan-sourced retirement accounting-neutral on the real end-to-end path, not only on the
+    /// synthetic `foldDeltasIntoGeneration` call `SourceRetirementIsAccountingNeutral` drives below.
+    const uint64_t unmatched_before = ProfileEvents::global_counters[ProfileEvents::CASGCUnmatchedRemoveDeltas];
 
     ASSERT_TRUE(runRegularRoundReclaiming(*f.gc).acquired_lease);
 
@@ -231,12 +235,8 @@ TEST(CASOrphanNomination, RetiresExactManifestSourcesBeforeDelete)
     }
     EXPECT_EQ(condemnedCount(op, f.store->layout()), 2u);
 
-    ASSERT_TRUE(fold_reduce.has_value());
-    EXPECT_EQ(fold_reduce->metrics.at("unmatched_removes"), 0u)
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASGCUnmatchedRemoveDeltas] - unmatched_before, 0u)
         << "the orphan source retirements are exact removes against a present edge, never an unmatched one";
-    EXPECT_EQ(fold_reduce->metrics.at("transactions_unapplied"), 0u)
-        << "the retirement input rides the reducer alongside ordinary deltas without stranding a "
-           "committed+produced ref transaction unapplied";
 }
 
 /// A page reads the body of a candidate only. Five live manifests share the namespace with the one
@@ -275,13 +275,13 @@ TEST(CASOrphanNomination, CorruptManifestIsRetainedAndSurfaced)
     (*op).replace(f.backend->watched_manifest_key, "not a sealed manifest", got->etag, Retry::standard());
 
     std::optional<GcPhaseRecord> orphan_sweep;
-    f.gc->setPhaseSink([&](const GcPhaseRecord & rec) { if (rec.phase == "orphan_sweep") orphan_sweep = rec; });
+    f.gc->setPhaseSink([&](const GcPhaseRecord & rec) { if (rec.phase == gcPhaseName(GcPhase::DeleteOrphanManifests)) orphan_sweep = rec; });
 
     RoundReport report;
     ASSERT_NO_THROW(report = runRegularRoundReclaiming(*f.gc));
     EXPECT_TRUE(report.acquired_lease);
     ASSERT_TRUE(orphan_sweep.has_value());
-    EXPECT_EQ(orphan_sweep->metrics.at("undecodable"), 1u);
+    EXPECT_EQ(orphan_sweep->metrics.at(GcKey::manifests_undecodable), 1u);
     {
         DB::Cas::tests::OperationForTest head_op(f.backend);
         EXPECT_TRUE((*head_op).head(f.backend->watched_manifest_key, Retry::standard()).has_value());
@@ -311,16 +311,17 @@ TEST(CASOrphanNomination, SuppressedRoundNominatesNothing)
     ReadyFixture f = makeReadyFixture();
 
     std::optional<GcPhaseRecord> orphan_sweep;
-    f.gc->setPhaseSink([&](const GcPhaseRecord & rec) { if (rec.phase == "orphan_sweep") orphan_sweep = rec; });
+    f.gc->setPhaseSink([&](const GcPhaseRecord & rec) { if (rec.phase == gcPhaseName(GcPhase::DeleteOrphanManifests)) orphan_sweep = rec; });
 
-    ASSERT_TRUE(f.gc->runRegularRound({}, /*allow_steal*/true,
-                                     UniversePolicy::StageA_Suppressed).acquired_lease);
+    const RoundReport round = f.gc->runRegularRound({}, /*allow_steal*/true, UniversePolicy::StageA_Suppressed);
+    ASSERT_TRUE(round.acquired_lease);
 
     ASSERT_TRUE(orphan_sweep.has_value());
-    EXPECT_EQ(orphan_sweep->metrics.at("suppressed"), 1u);
-    EXPECT_EQ(orphan_sweep->metrics.at("listed"), 0u)
+    EXPECT_TRUE(round.deletion_suppressed);
+    EXPECT_EQ(orphan_sweep->metrics.at(GcKey::is_deletion_suppressed), 1u) << "the sweep phase must report the suppression";
+    EXPECT_EQ(orphan_sweep->metrics.at(GcKey::manifest_keys_listed), 0u)
         << "planning is gated on !suppress_destructive; a suppressed pass must not even LIST candidates";
-    EXPECT_EQ(orphan_sweep->metrics.at("deleted"), 0u);
+    EXPECT_EQ(orphan_sweep->metrics.at(GcKey::orphan_manifests_deleted), 0u);
     EXPECT_TRUE(manifestExists(*f.backend, f.store->layout(), f.candidate))
         << "the orphan body must survive a suppressed round";
 }

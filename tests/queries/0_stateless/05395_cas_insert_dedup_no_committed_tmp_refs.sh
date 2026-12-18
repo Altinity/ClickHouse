@@ -24,9 +24,9 @@ ${CLICKHOUSE_CLIENT} -q "SELECT 'active_parts', count() FROM system.parts WHERE 
 ${CLICKHOUSE_CLIENT} -q "SYSTEM FLUSH LOGS cas_log"
 # Published under tmp_*: two (both inserts committed a part); moved: one; dropped: one; nothing left.
 ${CLICKHOUSE_CLIENT} -q "SELECT 'tmp_refs',
-        countIf(event_type = 'build_publish' AND startsWith(ref_name, 'tmp_')) AS published,
-        countIf(event_type = 'ref_move' AND startsWith(ref_name, 'tmp_')) AS moved,
-        countIf(event_type = 'ref_drop' AND startsWith(ref_name, 'tmp_')) AS dropped,
+        countIf(event_type = 'RefPublish' AND startsWith(ref_name, 'tmp_')) AS published,
+        countIf(event_type = 'RefMove' AND startsWith(old_ref_name, 'tmp_')) AS moved,
+        countIf(event_type = 'RefDrop' AND startsWith(ref_name, 'tmp_')) AS dropped,
         published - moved - dropped AS left_behind
     FROM system.cas_log WHERE disk_name = '${D}'"
 ${CLICKHOUSE_CLIENT} -q "DROP TABLE t_dd1 SYNC"

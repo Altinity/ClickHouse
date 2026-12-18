@@ -196,7 +196,18 @@ def test_long_body_with_a_lost_response_commits(node):
 
 
 def _remount_attempts(node):
-    return int(node.query("SELECT sum(value) FROM system.events WHERE event = 'CASRemountAttempts'").strip())
+    node.query("SYSTEM FLUSH LOGS cas_log")
+    return int(node.query("SELECT count() FROM system.cas_log WHERE event_type = 'MountRemount'").strip())
+
+
+def _window_disk_mount(node):
+    """Writer epoch and renewal state of the disk of `POLICY`. A `MountRemount` row is written when an attempt
+    ends, so a remount still in flight shows only here, as `RemountCall`."""
+    epoch, state = node.query(
+        "SELECT writer_epoch, lease_renewal_state FROM system.cas_disks WHERE disk_name IN "
+        "(SELECT arrayJoin(disks) FROM system.storage_policies WHERE policy_name = '{}') FORMAT TSV".format(POLICY)
+    ).strip().split("\t")
+    return epoch, state
 
 
 def test_slow_catalog_read_then_drop(node):
@@ -204,6 +215,7 @@ def test_slow_catalog_read_then_drop(node):
     _create(node, "slow_catalog")
     node.query("INSERT INTO slow_catalog VALUES (1, 'x')")
     remounts_before = _remount_attempts(node)
+    mount_before = _window_disk_mount(node)
     retries_before = node.count_in_log("Will retry later").strip()
     _arm(
         modes=["trickle"], methods=["GET"], path_substring=CATALOG, remaining_faults=1,
@@ -222,6 +234,8 @@ def test_slow_catalog_read_then_drop(node):
                          or node.count_in_log("Will retry later").strip() != retries_before) and settled(), timeout=60)
     trace = sorted(_stats()["trace"], key=lambda r: r["t_mono_ms"])
     assert _remount_attempts(node) == remounts_before
+    mount_after = _window_disk_mount(node)
+    assert mount_after[0] == mount_before[0] and mount_after[1] != "RemountCall", (mount_before, mount_after)
 
     slowed = trace[0]
     assert slowed["fault"] == "trickle" and slowed["method"] == "GET" and slowed["status"] == 200, trace
@@ -948,7 +962,7 @@ def test_manual_gc_kill_preserves_owner_code(node_gc):
     # The first round adopts a generation; only then does a round's drain read the catalog.
     first = json.loads(node_gc.http_query("SYSTEM CAS GC RUN {}".format(GC_DISK),
                                           params={"default_format": "JSONEachRow"}, method="POST"))
-    assert first["acquired_lease"] in (1, True), first
+    assert first["status"] in ("Ok", "TooFewChanges"), first
     catalog = GC_POOL + "/cas/ref_catalog"
     control_call(cluster.proxy_url, "/config",
              {"rules": [_rule("GET", catalog, "hold")], "trace": True, "trace_path_substring": GC_POOL})
@@ -1127,7 +1141,7 @@ def _server_throttled_bytes(node):
 
 
 def _guard_mount(node):
-    rows = node.query("SELECT writer_epoch, renewal_sequence FROM system.cas_mounts WHERE disk = '{}' "
+    rows = node.query("SELECT writer_epoch, lease_renewal_number FROM system.cas_pool_members WHERE disk_name = '{}' "
                       "AND server_root_id = 'itest-cas-guard'".format(GUARD_DISK)).strip().splitlines()
     assert len(rows) == 1, rows
     return tuple(int(v) for v in rows[0].split("\t"))

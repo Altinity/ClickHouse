@@ -917,3 +917,32 @@ TEST(CASContentAddressedSettings, RequestWindowSettingSetsTheWindow)
     DB::Cas::setCasRequestWindow(pool_config.cas_request_budget, s[ContentAddressedSetting::request_window_ms].value);
     EXPECT_EQ(pool_config.cas_request_budget.request_window_ms, 90'000u);
 }
+
+TEST(CASContentAddressedSettings, DescribeEffectiveListsResolvedValuesAndSkipsRetiredOnes)
+{
+    auto cfg = makeConfig(
+        "<cas_server_root_id>srv1</cas_server_root_id><cas_gc_interval_sec>7</cas_gc_interval_sec>"
+        "<skip_access_check>true</skip_access_check>");
+    ContentAddressedSettings s;
+    s.loadFromConfig(*cfg, "disk", "/data", "/data/scratch", identity_macros);
+
+    const std::string text = s.describeEffective();
+    EXPECT_NE(text.find("cas_gc_interval_sec=7 "), std::string::npos) << text;
+    EXPECT_NE(text.find("cas_server_root_id=srv1 "), std::string::npos) << text;
+    EXPECT_NE(text.find("cas_mount_lease_ttl_ms=40000 "), std::string::npos) << text;
+    EXPECT_NE(text.find("skip_access_check=true"), std::string::npos) << text;
+    EXPECT_EQ(text.find("gc_meta_pool_size"), std::string::npos) << text;
+    EXPECT_EQ(text.find("gc_round_graduation_budget"), std::string::npos) << text;
+}
+
+TEST(CASContentAddressedSettings, DescribeEffectivePrintsClampedValueNotConfiguredOne)
+{
+    auto cfg = makeConfig(
+        "<cas_server_root_id>srv1</cas_server_root_id>"
+        "<cas_gc_snapshot_generations_to_keep>1</cas_gc_snapshot_generations_to_keep>");
+    ContentAddressedSettings s;
+    s.loadFromConfig(*cfg, "disk", "/data", "/data/scratch", identity_macros);
+
+    const std::string text = s.describeEffective();
+    EXPECT_NE(text.find("cas_gc_snapshot_generations_to_keep=2 "), std::string::npos) << text;
+}

@@ -56,7 +56,7 @@ NUM_ROWS = 10000
 #   BYTES RAN    -> the receiver's `Download of part <p> onto disk <d> finished.` from
 #                   `downloadPartToDisk`, plus the specific line naming WHY relink was declined.
 #
-# The blob-count / `CASBlobPut == 0` checks are kept as corroboration, never as the proof.
+# The blob-count / blob-write-request unchanged checks are kept as corroboration, never as the proof.
 # ----------------------------------------------------------------------------------------------------
 
 
@@ -184,7 +184,14 @@ def assert_no_new_blobs(before_keys):
 
 
 def cas_blob_puts(node):
-    return int(node.query("SELECT sum(value) FROM system.events WHERE event = 'CASBlobPut'") or 0)
+    """Blob writes of every outcome from `cas_requests_total`: creates, conditional replaces and body uploads."""
+    return int(
+        node.query(
+            "SELECT sum(value) FROM system.dimensional_metrics WHERE metric = 'cas_requests_total' "
+            "AND labels['object'] = 'blob' AND labels['request'] IN ('put', 'compare_and_swap')"
+        )
+        or 0
+    )
 
 
 def active_part_names(node, table):
@@ -359,7 +366,7 @@ def test_relink_happy_path_proof():
     """Task 16 step 2 — the happy path, proved POSITIVELY.
 
     Taxonomy row 4 (confirm `yes` -> `promote` -> `Committed`). The proof is the receiver's
-    `... finished (no bytes transferred)` line, which no other row can reach; `CASBlobPut == 0` and the
+    `... finished (no bytes transferred)` line, which no other row can reach; the blob write requests unchanged and the
     flat blob count are corroboration only (see the note at the top of this file).
     """
     node1 = cluster.instances["node1"]
@@ -1063,7 +1070,7 @@ def test_stalled_publish_protects_source_blobs_and_commits_nothing():
         rounds += int(
             n.query(
                 "SELECT count() FROM system.cas_gc_log "
-                "WHERE event_type = 'Finish' AND outcome = 'Success'"
+                "WHERE event_type = 'RoundFinish' AND status = 'Ok'"
             ).strip()
             or 0
         )

@@ -364,6 +364,26 @@ TEST_F(CASMigratePoolCli, DryRunOnAMigratedPoolWritesNothing)
     EXPECT_EQ(snapshotFiles(pool_dir()), before);
 }
 
+/// A generation-0 `gc/state` with no seal is a known state with one shard and nothing to preview: the command names
+/// that shard.
+TEST_F(CASMigratePoolCli, GcDryRunPrintsAShardLineForAGenerationZeroState)
+{
+    seedGenerationFourPool();
+    {
+        OperationForTest op(store());
+        ASSERT_FALSE((*op).read(layout.gcStateKey(), Retry::standard())) << "the fixture no longer leaves gc/state absent";
+        GcState state;
+        state.header_generation = G_BLOB_INTENTS;
+        state.gc_shards = 1;
+        state.snap_generation = 0;
+        ASSERT_TRUE(std::holds_alternative<Committed>((*op).create(layout.gcStateKey(), encodeGcState(state), Retry::standard())));
+    }
+
+    const String out = runTool(DB::makeCommandCaGcDryRun(), {}, /*defer=*/false, /*read_only=*/true, /*gc_enabled=*/false);
+
+    EXPECT_EQ(out, "blobs_previewed=0\nis_snapshot_adopted=0\ngc_shard=0 blobs_previewed=0 status=Ok reason_code=None\n");
+}
+
 /// A read-only local object storage refuses every delete, so the marker repair is refused before the scan, and the
 /// refusal names the command that removes the markers on this store.
 TEST_F(CASMigratePoolCli, MarkerRepairOnAReadOnlyLocalStoreIsRefusedUpFront)

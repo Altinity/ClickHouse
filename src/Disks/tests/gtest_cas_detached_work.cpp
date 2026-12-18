@@ -24,6 +24,7 @@ using namespace DB::Cas;
 namespace ProfileEvents
 {
 extern const Event CASDetachedWorkDrainTimeouts;
+extern const Event CASRefSnapshotPublishBackoffs;
 }
 
 namespace DB::ErrorCodes
@@ -713,6 +714,7 @@ TEST(CASDetachedWork, ThrowingPublishAttemptIsPacedByTheBackoff)
     };
     auto store = openPublishingPool(backend, config);
     const RootNamespace ns{"srv1/throwing_publisher_pacing"};
+    const uint64_t backoffs_before = ProfileEvents::global_counters[ProfileEvents::CASRefSnapshotPublishBackoffs];
 
     auto attempts = std::make_shared<std::atomic<uint64_t>>(0);
     store->setSnapshotAfterCaptureHookForTest([attempts]
@@ -774,6 +776,8 @@ TEST(CASDetachedWork, ThrowingPublishAttemptIsPacedByTheBackoff)
         << "no elapsed backoff ever admitted a further publish attempt: the gate is a wedge, not a pace";
 
     EXPECT_EQ(error_hook_calls->load(), attempts->load());
+    EXPECT_GE(ProfileEvents::global_counters[ProfileEvents::CASRefSnapshotPublishBackoffs] - backoffs_before, attempts->load())
+        << "every failed attempt arms the backoff";
     /// The publisher is detached work: a redispatch admitted by the last elapsed backoff can still be
     /// running when this body returns, and it reads `fake_boot` through `boot_ms_fn`. Stop and drain it
     /// while the locals it reads are alive.

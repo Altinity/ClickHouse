@@ -1,15 +1,19 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <new>
 #include <optional>
+#include <string_view>
 
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasBlobInDegree.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcPhaseNames.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcShardPlan.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasInMemoryBackend.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasWireVocab.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include <Common/ProfileEvents.h>
+#include <base/scope_guard.h>
 #include "cas_test_helpers.h"
 #include "config.h"
 
@@ -23,9 +27,7 @@ extern const int NETWORK_ERROR;
 
 namespace ProfileEvents
 {
-extern const Event CASGCEnumerationPages;
 extern const Event CASMountExclusivityViolation;
-extern const Event CASGCRetiredSpared;
 }
 
 using namespace DB::Cas;
@@ -695,7 +697,7 @@ TEST(CASGCRound, PreviewReportsCondemnedRowsAndIsWriteFree)
     ASSERT_EQ(awaiting.size(), 1u) << "exactly the one condemned blob is previewed";
     EXPECT_EQ(awaiting[0].ref, (DB::Cas::BlobRef{DB::Cas::BlobHashAlgo::CityHash128, DB::Cas::BlobDigest::fromU128(blob)}));
     EXPECT_EQ(awaiting[0].key, store->layout().blobKey(DB::Cas::BlobRef{DB::Cas::BlobHashAlgo::CityHash128, DB::Cas::BlobDigest::fromU128(blob)}));
-    EXPECT_EQ(awaiting[0].reason, "pending");
+    EXPECT_EQ(awaiting[0].state, Gc::PreviewBlobState::Pending);
     EXPECT_FALSE(awaiting[0].token.value.empty()) << "must carry the stored condemn-time incarnation";
     EXPECT_GT(awaiting[0].condemn_round, 0u) << "must carry the stored condemn round";
 
@@ -704,11 +706,73 @@ TEST(CASGCRound, PreviewReportsCondemnedRowsAndIsWriteFree)
     const std::vector<Gc::PreviewEntry> standing = gc.previewDeletes().deletes;
     ASSERT_EQ(standing.size(), 1u);
     EXPECT_EQ(standing[0].ref, (DB::Cas::BlobRef{DB::Cas::BlobHashAlgo::CityHash128, DB::Cas::BlobDigest::fromU128(blob)}));
-    EXPECT_EQ(standing[0].reason, "standing");
+    EXPECT_EQ(standing[0].state, Gc::PreviewBlobState::Standing);
     EXPECT_FALSE(standing[0].token.value.empty());
 
     runRegularRoundReclaiming(gc);                 /// intent removal round: the row leaves
     EXPECT_TRUE(gc.previewDeletes().deletes.empty()) << "nothing to preview once the intent is removed";
+}
+
+/// The last column of every row is the stored size of the object at the row's key.
+TEST(CASGCRound, PreviewSizesAreTheStoredBytesAtTheKey)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = openPoolForTest(backend);
+    const RootNamespace ns{"00/aa@cas@"};
+    const ManifestRef r = ref(1, 0xAA);
+    const UInt128 blob = DB::UInt128(1);
+    /// A header length other than the pool's 256 keeps a size copied from a default body from passing.
+    constexpr uint64_t body_header_len = 512;
+    writeBlobBody(*backend, store->layout(), blob, body_header_len);
+    writeManifestRaw(*backend, store->layout(), ns, r, {blobEntryFor("a", blob)});
+    publishCommittedTransition(*backend, store->layout(), ns, "tbl", std::nullopt, r);
+
+    Gc gc(store, kGc);
+    runRegularRoundReclaiming(gc);
+    dropRefTransition(*backend, store->layout(), ns, "tbl", r);
+    runRegularRoundReclaiming(gc);                 /// condemning round: a pending row
+
+    CasRequests requests = openRequestsForTest(backend);
+    CasOperation op = requests.admit();
+    const std::vector<Gc::PreviewEntry> pending = gc.previewDeletes().deletes;
+    ASSERT_EQ(pending.size(), 1u);
+    ASSERT_EQ(pending[0].state, Gc::PreviewBlobState::Pending);
+    ASSERT_EQ(pending[0].key, store->layout().blobKey(
+        DB::Cas::BlobRef{DB::Cas::BlobHashAlgo::CityHash128, DB::Cas::BlobDigest::fromU128(blob)}));
+    EXPECT_EQ(pending[0].size, body_header_len + 1) << "the envelope plus the one payload byte";
+    const auto pending_head = op.head(pending[0].key, Retry::standard());
+    ASSERT_TRUE(pending_head.has_value());
+    EXPECT_EQ(pending[0].size, pending_head->size);
+
+    runRegularRoundReclaiming(gc);                 /// body delete round: a standing row
+    const std::vector<Gc::PreviewEntry> standing = gc.previewDeletes().deletes;
+    ASSERT_EQ(standing.size(), 1u);
+    ASSERT_EQ(standing[0].state, Gc::PreviewBlobState::Standing);
+    ASSERT_TRUE(standing[0].key.starts_with(store->layout().blobIntentsPrefix())) << "a standing row names its deletion intent";
+    const auto standing_head = op.head(standing[0].key, Retry::standard());
+    ASSERT_TRUE(standing_head.has_value());
+    EXPECT_EQ(standing[0].size, standing_head->size);
+}
+
+TEST(CASGCRound, PreviewUnreachableSizeIsTheStoredBytesAtTheKey)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = openPoolForTest(backend);
+    Gc gc(store, kGc);
+    runRegularRoundReclaiming(gc);
+    writeBlobBody(*backend, store->layout(), numberedBlobHash(1));
+    injectSourceEdgeRun(*backend, store->layout(), 0,
+        {SourceEdgeRecord{.ref = blobRefOf(1), .source_id = DB::UInt128{0}, .marker = RunMarker::Zero}});
+
+    CasRequests requests = openRequestsForTest(backend);
+    CasOperation op = requests.admit();
+    const std::vector<Gc::PreviewEntry> rows = gc.previewDeletes().deletes;
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].state, Gc::PreviewBlobState::Unreachable);
+    EXPECT_EQ(rows[0].key, store->layout().blobKey(blobRefOf(1)));
+    const auto head = op.head(rows[0].key, Retry::standard());
+    ASSERT_TRUE(head.has_value());
+    EXPECT_EQ(rows[0].size, head->size);
 }
 
 /// A fully idle fold pure-carries every shard's authoritative rows verbatim. The parent is first made
@@ -858,10 +922,6 @@ TEST(CASGCRound, RoundSummaryCountsManifestBodyDeletes)
 
     dropRefTransition(*backend, store->layout(), ns, "tbl", r);
 
-    /// §0 introspection: both counters are captured BEFORE the condemn+delete pipeline below, which
-    /// drives the round's meta pool (condemn/spare/delete) and its own orphan-sweep cursor pass.
-    const auto pages_before = ProfileEvents::global_counters[ProfileEvents::CASGCEnumerationPages];
-
     /// Ack-floor drift: the owner-removed manifest body is deleted in the CONDEMNING round (post-CAS,
     /// after its -1 is adopted), while the blob's exact-token delete happens a few rounds later once the
     /// ack floor graduates its retired entry. So the two deletes fall in DIFFERENT reports now — accumulate
@@ -889,13 +949,9 @@ TEST(CASGCRound, RoundSummaryCountsManifestBodyDeletes)
     /// The manifest body is gone and the blob is gone — no-leak / no-dangle.
     EXPECT_FALSE(manifestExists(*backend, store->layout(), id));
     EXPECT_FALSE(blobExists(*backend, store->layout(), DB::UInt128(3)));
-
-    /// Every round ran its own orphan-manifest-sweep cursor pass (default `manifest_sweep_list_budget_keys`
-    /// is nonzero), fetching at least one LIST page directly.
-    EXPECT_GE(ProfileEvents::global_counters[ProfileEvents::CASGCEnumerationPages] - pages_before, 1);
 }
 
-/// Manifest-body cleanup (post-CAS `manifest_deletes` phase) has no cap: the ref-log intake cursor that
+/// Manifest-body cleanup (post-CAS `DeleteRemovedPartManifests` phase) has no cap: the ref-log intake cursor that
 /// discovers each owner-removed manifest commits in the SAME round's CAS that produces `mf_cleanup`, so an
 /// entry a cap declined would never be re-derived by this pipeline -- a bounded burst would become a
 /// permanent leak. Five tables' manifests are all owner-removed in one fold; the round must delete all
@@ -936,28 +992,6 @@ TEST(CASGCRound, ManifestCleanupDrainsEntireRoundWithNoSkips)
     for (const ManifestId & id : ids)
         EXPECT_FALSE(manifestExists(*backend, store->layout(), id))
             << "an unbudgeted cleanup must leave nothing surviving the round it was discovered in";
-}
-
-/// §0 introspection follow-up: `CASGCEnumerationPages` must not depend on the orphan-manifest sweep alone
-/// (`manifest_sweep_list_budget_keys` zeroed below disables that pass entirely). The mandatory per-round
-/// `cas/ns/stream/` scan -- `listRefPrefix`'s pre-fold DEFER signal and the fold share its result --
-/// must still land at least one page each round.
-TEST(CASGCRound, EnumerationPagesCountedEvenWithSweepBudgetZeroed)
-{
-    std::shared_ptr<InMemoryBackend> backend;
-    PoolConfig config;
-    config.pool_prefix = "p";
-    config.server_root_id = "test";
-    config.manifest_sweep_list_budget_keys = 0;   /// disables the orphan sweep's own LIST entirely
-    config.gc_fold_max_defer_rounds = 0;          /// force fold-every-round (Phase-4 Lever A would defer)
-    auto store = openTestPoolWithConfig(backend, config);
-
-    Gc gc(store, kGc);
-    const auto pages_before = ProfileEvents::global_counters[ProfileEvents::CASGCEnumerationPages];
-    ASSERT_TRUE(gc.runRegularRound().acquired_lease);
-    EXPECT_GE(ProfileEvents::global_counters[ProfileEvents::CASGCEnumerationPages] - pages_before, 1)
-        << "the round's own cas/ns/stream/ enumeration must count pages independent of "
-           "the orphan sweep";
 }
 
 /// M1 REGRESSION (cross-round fold cursor must survive independent of trim): a folded-but-untrimmed owner
@@ -1040,8 +1074,7 @@ TEST(CASGCRound, SharedBlobSparedUntilBothRefsDrop)
 /// decision itself. Five blobs are condemned (owner dropped, indegree 0, durable retired rows), then --
 /// BEFORE graduation -- a fresh manifest re-references all five (the `CASThreeCursorMerge.RecoverySpares`
 /// shape, scaled up and driven through the real round path): recovery wins unconditionally for every one
-/// of them. `CASGCRetiredSpared` and blob survival prove all five decisions happened regardless of the
-/// budget. With a budget of 2, only 2 of the 5 get a row in the round's `GcOutcomes` log, yet
+/// of them. Blob survival proves all five decisions happened regardless of the budget. With a budget of 2, only 2 of the 5 get a row in the round's `GcOutcomes` log, yet
 /// `RoundReport::spared` counts all 5 and the phase row reports the 3 dropped rows.
 TEST(CASGCRound, OutcomeEntryBudgetCapsSparedLogRowsWithoutRecondemning)
 {
@@ -1081,11 +1114,10 @@ TEST(CASGCRound, OutcomeEntryBudgetCapsSparedLogRowsWithoutRecondemning)
     writeManifestRaw(*backend, store->layout(), ns, r2, entries);
     publishCommittedTransition(*backend, store->layout(), ns, "tbl2", std::nullopt, r2);
 
-    const auto spared_events_before = ProfileEvents::global_counters[ProfileEvents::CASGCRetiredSpared];
     std::optional<std::map<String, UInt64>> pending_metrics;
     gc.setPhaseSink([&](const GcPhaseRecord & rec)
     {
-        if (rec.phase == "pending_deletes")
+        if (rec.phase == gcPhaseName(GcPhase::DeleteScheduledBlobs))
             pending_metrics = rec.metrics;
     });
     const RoundReport rep = runRegularRoundReclaiming(gc);
@@ -1094,11 +1126,9 @@ TEST(CASGCRound, OutcomeEntryBudgetCapsSparedLogRowsWithoutRecondemning)
 
     EXPECT_EQ(rep.spared, static_cast<uint64_t>(kBlobs)) << "the counter counts every decision, not every audit row";
     ASSERT_TRUE(pending_metrics.has_value());
-    ASSERT_TRUE(pending_metrics->contains("outcome_rows_dropped"));
-    EXPECT_EQ(pending_metrics->at("outcome_rows_dropped"), static_cast<uint64_t>(kBlobs) - 2)
+    ASSERT_TRUE(pending_metrics->contains(GcKey::outcome_rows_dropped));
+    EXPECT_EQ(pending_metrics->at(GcKey::outcome_rows_dropped), static_cast<uint64_t>(kBlobs) - 2)
         << "GcOutcomes rows must be capped at gc_round_outcome_entry_budget, not one per spared entry";
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASGCRetiredSpared] - spared_events_before, kBlobs)
-        << "every spared decision must still happen even when its audit row is capped";
     for (int i = 0; i < kBlobs; ++i)
     {
         EXPECT_TRUE(blobExists(*backend, store->layout(), DB::UInt128(i + 1)))
@@ -1206,8 +1236,8 @@ TEST(CASGCRound, OutcomeLogByteLimitIsPerShardAndWarnsPerShard)
     uint64_t rows_dropped = 0;
     gc.setPhaseSink([&](const GcPhaseRecord & rec)
     {
-        if (rec.phase == "pending_deletes" && rec.metrics.contains("outcome_rows_dropped"))
-            rows_dropped += rec.metrics.at("outcome_rows_dropped");
+        if (rec.phase == gcPhaseName(GcPhase::DeleteScheduledBlobs) && rec.metrics.contains(GcKey::outcome_rows_dropped))
+            rows_dropped += rec.metrics.at(GcKey::outcome_rows_dropped);
     });
     ScopedLogCapture capture("CasGc", "warning");
     for (int round = 0; round < 8 && deleted_reported < static_cast<uint64_t>(kBlobs); ++round)
@@ -1285,10 +1315,8 @@ TEST(CASGCRound, SparedOutcomeLogStaysUnderItsByteLimit)
     writeManifestRaw(*backend, store->layout(), ns, r2, entries);
     publishCommittedTransition(*backend, store->layout(), ns, "tbl2", std::nullopt, r2);
 
-    const auto spared_events_before = ProfileEvents::global_counters[ProfileEvents::CASGCRetiredSpared];
     const RoundReport rep = runRegularRoundReclaiming(gc);
     ASSERT_TRUE(rep.acquired_lease);
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASGCRetiredSpared] - spared_events_before, kBlobs);
     EXPECT_EQ(rep.spared, static_cast<uint64_t>(kBlobs)) << "rows past the byte limit are still counted";
 
     size_t spared_rows = 0;
@@ -1884,6 +1912,70 @@ TEST(CASGCRetention, HandOffDeletesSupersededRef)
     /// The now-referenced blob 2 is intact; folding through the fresh run resolves it.
     EXPECT_TRUE(blobExists(*backend, store->layout(), DB::UInt128(2)));
     EXPECT_EQ(inDegreeOf(*backend, store->layout(), DB::UInt128(2)), 1);
+}
+
+namespace
+{
+
+/// Throws when one phase starts, as a publisher out of memory would.
+struct PhaseStartThrowingPublisher final : GcLivePublisher
+{
+    const char * throw_at = nullptr;
+    int thrown = 0;
+
+    void phaseStarted(GcPhase phase) override
+    {
+        if (std::string_view(gcPhaseName(phase)) == throw_at)
+        {
+            ++thrown;
+            throw std::bad_alloc();
+        }
+    }
+    void phaseEnded() noexcept override { }
+    void roundNumberKnown(UInt64) noexcept override { }
+    void phaseProgress(std::optional<UInt64>, std::optional<UInt64>,
+                       std::initializer_list<std::pair<std::string_view, UInt64>>) noexcept override
+    {
+    }
+    void leaderObserved(UInt128, std::optional<std::chrono::system_clock::time_point>) noexcept override { }
+};
+
+}
+
+/// A live publisher that fails after the round's commit does not skip the one-shot hand-off delete.
+TEST(CASGCRetention, HandOffSurvivesAFailingLivePublisher)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test", .gc_snapshot_generations_to_keep = 2, .gc_fold_max_defer_rounds = 0});
+    const RootNamespace ns{"00/aa@cas@"};
+    const ManifestRef r1 = ref(1, 0xAA);
+
+    writeBlobBody(*backend, store->layout(), DB::UInt128(1));
+    writeManifestRaw(*backend, store->layout(), ns, r1, {blobEntryFor("a", DB::UInt128(1))});
+    publishCommittedTransition(*backend, store->layout(), ns, "tbl", std::nullopt, r1);
+
+    Gc gc(store, kGc);
+    runRegularRoundReclaiming(gc);
+    const uint64_t old_gen = readState(*backend, *store).snap_generation;
+    const String old_prefix = store->layout().gcGenPrefix(old_gen);
+    for (int i = 0; i < 6; ++i)
+        ASSERT_TRUE(runRegularRoundReclaiming(gc).acquired_lease);
+    ASSERT_GT(readState(*backend, *store).snap_pruned_through, old_gen);
+    ASSERT_FALSE(listOf(*backend, old_prefix, "", 1000).keys.empty());
+
+    const ManifestRef r2 = ref(2, 0xBB);
+    writeBlobBody(*backend, store->layout(), DB::UInt128(2));
+    writeManifestRaw(*backend, store->layout(), ns, r2, {blobEntryFor("b", DB::UInt128(2))});
+    publishCommittedTransition(*backend, store->layout(), ns, "tbl", r1, r2);
+
+    PhaseStartThrowingPublisher publisher;
+    publisher.throw_at = gcPhaseName(GcPhase::ReclaimUnusedGenerations);
+    gc.setLivePublisher(&publisher);
+    SCOPE_EXIT({ gc.setLivePublisher(nullptr); });
+    ASSERT_TRUE(runRegularRoundReclaiming(gc).acquired_lease);
+
+    EXPECT_EQ(publisher.thrown, 1) << "the failure was not injected";
+    EXPECT_TRUE(listOf(*backend, old_prefix, "", 1000).keys.empty()) << "the hand-off delete was skipped";
 }
 
 /// The post-CAS hand-off draws from its OWN reserve, so a prune that spends its ENTIRE (separate, tiny)

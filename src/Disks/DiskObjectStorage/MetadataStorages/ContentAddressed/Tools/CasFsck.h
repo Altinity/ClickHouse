@@ -222,7 +222,7 @@ struct FsckReport
     /// Canonical namespace-life keys whose life is absent from a catalog cut taken AFTER the physical
     /// listing (see `FsckClass::JanitorPending`). SOFT: never in `kFsckHardFindings`, never fails the
     /// report. Persistent non-convergence across authorized janitor cycles is an operational leak
-    /// question (`CASGCNamespaceCleanupLeaks`, the `namespace_cleanup` GC-log phase), not an integrity
+    /// question (`CASGCNamespaceCleanupLeaks`, the `DeleteRemovedNamespaceObjects` GC-log phase), not an integrity
     /// finding this counter can answer on its own -- one snapshot cannot prove an unbounded leak.
     uint64_t namespace_janitor_pending = 0;
     uint64_t namespace_janitor_pending_bytes = 0;
@@ -398,6 +398,7 @@ struct LegacyMarkerRemoval
 {
     uint64_t deleted = 0;
     uint64_t changed = 0;   /// replaced between its `HEAD` and the delete, and left
+    uint64_t absent = 0;    /// no marker at `HEAD`, or gone at the delete
 };
 
 /// The one removal of legacy markers, for `cas-migrate-pool` and `cas-fsck --fix legacy-markers`. Of `keys` it deletes

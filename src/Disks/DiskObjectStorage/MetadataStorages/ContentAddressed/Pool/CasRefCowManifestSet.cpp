@@ -1,6 +1,5 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasRefCowManifestSet.h>
 #include <Common/Exception.h>
-#include <Common/ProfileEvents.h>
 
 namespace DB
 {
@@ -8,12 +7,6 @@ namespace ErrorCodes
 {
     extern const int CORRUPTED_DATA;
 }
-}
-
-namespace ProfileEvents
-{
-    extern const Event CASRefMaterializeInPlace;
-    extern const Event CASRefMaterializeCopy;
 }
 
 namespace DB::Cas
@@ -82,7 +75,6 @@ void RefCowManifestSet::materialize()
     /// (base, overlay, net_delta) exactly coherent and a later `materialize` resumable.
     if (base.use_count() == 1)
     {
-        ProfileEvents::increment(ProfileEvents::CASRefMaterializeInPlace);
         for (auto it = overlay.begin(); it != overlay.end(); )
         {
             if (it->second)
@@ -102,7 +94,6 @@ void RefCowManifestSet::materialize()
     }
     /// A copy still shares this base, so fold into a FRESH one and swap -- strong guarantee, the shared
     /// holder stays byte-unchanged.
-    ProfileEvents::increment(ProfileEvents::CASRefMaterializeCopy);
     auto fresh = std::make_shared<Base>(*base);
     for (const auto & [m, present] : overlay)
     {

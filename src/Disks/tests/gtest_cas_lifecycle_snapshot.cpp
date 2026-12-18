@@ -6,6 +6,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include <Disks/tests/cas_test_helpers.h>
 #include <Common/Exception.h>
+#include <Common/ProfileEvents.h>
 
 #include <chrono>
 #include <filesystem>
@@ -13,17 +14,21 @@
 #include <memory>
 #include <string>
 
-/// Task 12 (rev.7 spec §7, [C5]-visibility): the NON-GATED lifecycle snapshot backing
-/// `system.cas_mounts`. A Factory-class read (spec §1): I/O-free, no `store()`/`poolAccess`,
-/// truthful in EVERY state — so a not-live / stopped / vanished / never-started disk stays VISIBLE to the
-/// operator instead of silently missing from the table. These tests exercise the accessor directly (the
-/// SQL-level assertions land in Task 14): `ContentAddressedMetadataStorage::lifecycleSnapshot` at the
-/// storage level, and `Pool::lifecycleSnapshot` at the pool level (including the zero-backend-op proof).
+/// The NON-GATED lifecycle snapshot backing `system.cas_disks`. I/O-free, no
+/// `store()`/`poolAccess`, truthful in EVERY state — so a not-live / stopped / vanished / never-started disk
+/// stays VISIBLE to the operator instead of silently missing from the table. These tests exercise the
+/// accessors directly: `ContentAddressedMetadataStorage::diskSnapshot` at the storage level, and
+/// `Pool::lifecycleSnapshot` at the pool level (including the zero-backend-op proof).
 /// Harness patterns follow gtest_cas_operation_gate.cpp / gtest_cas_forget.cpp.
 
 namespace DB::ErrorCodes
 {
 extern const int INVALID_STATE;
+}
+
+namespace ProfileEvents
+{
+extern const Event CASMountWritePauses;
 }
 
 using namespace DB;
@@ -76,27 +81,24 @@ void deleteKeyExact(DB::Cas::Backend & backend, const String & key)
 
 }
 
-/// (a) Live: the snapshot reads `live` with no reason and no `since`, and always carries the disk's
+/// (a) Live: the snapshot reads `Live` with no reason and no start time, and always carries the disk's
 /// last-known identity (pool_id + server_root_id).
 TEST(CASLifecycleSnapshot, LiveIsTruthfulWithIdentity)
 {
     auto storage = openSnapshotStorage();
     commitOnePart(*storage);
 
-    const CasLifecycleSnapshot snap = storage->lifecycleSnapshot();
-    EXPECT_EQ(snap.lifecycle, "live");
-    EXPECT_TRUE(snap.reason.empty()) << snap.reason;
-    EXPECT_TRUE(snap.detail.empty()) << snap.detail;
-    EXPECT_EQ(snap.since, 0) << "a live pool has no lifecycle `since`";
+    const CasDiskSnapshot snap = storage->diskSnapshot();
+    EXPECT_EQ(snap.state, CasDiskState::Live);
+    EXPECT_TRUE(snap.state_detail.empty()) << snap.state_detail;
+    EXPECT_FALSE(snap.non_live_start_time.has_value()) << "a live pool has no non-live start time";
     EXPECT_EQ(snap.server_root_id, storage->serverRootId());
     EXPECT_FALSE(snap.pool_id.empty()) << "a started disk knows its pool identity";
     EXPECT_EQ(snap.pool_id, storage->getPoolUUID());
 }
 
 /// (b) IdentityLost (forced from Live on the captured handle, the gate-test idiom): the snapshot names the
-/// non-auto-recovering `identity_lost` state with the [D5] detail present and `since` set. The enum-clean
-/// `reason` word is empty here — it carries only the `vanished` sub-state, and `identity_lost` is already
-/// fully named by the `lifecycle` column.
+/// non-auto-recovering `IdentityLost` state with the [D5] detail present and the start time set.
 TEST(CASLifecycleSnapshot, IdentityLostHasDetailAndSince)
 {
     auto storage = openSnapshotStorage();
@@ -105,20 +107,18 @@ TEST(CASLifecycleSnapshot, IdentityLostHasDetailAndSince)
 
     pool->setLifecycleForTest(PoolLifecycle::IdentityLost);
 
-    const CasLifecycleSnapshot snap = storage->lifecycleSnapshot();
-    EXPECT_EQ(snap.lifecycle, "identity_lost");
-    EXPECT_TRUE(snap.reason.empty()) << "reason is the vanish sub-state word only: " << snap.reason;
-    EXPECT_NE(snap.detail.find("identity lost"), std::string::npos) << snap.detail;
-    EXPECT_NE(snap.since, 0) << "a not-live state carries the wall-clock instant it was entered";
+    const CasDiskSnapshot snap = storage->diskSnapshot();
+    EXPECT_EQ(snap.state, CasDiskState::IdentityLost);
+    EXPECT_NE(snap.state_detail.find("identity lost"), std::string::npos) << snap.state_detail;
+    ASSERT_TRUE(snap.non_live_start_time.has_value()) << "a not-live state carries the wall-clock instant it was entered";
+    EXPECT_NE(*snap.non_live_start_time, 0);
     /// Identity survives a terminal state — the disk stays introspectable under it.
     EXPECT_EQ(snap.pool_id, storage->getPoolUUID());
 }
 
-/// (c) VanishedForgotten via the REAL verb (`storage->forgetDisk()`): the snapshot reads `vanished` with the
-/// enum-clean `reason` word `forgotten` (so Task 14's `lifecycle || '(' || lifecycle_reason || ')'` reads
-/// EXACTLY `vanished(forgotten)`), the [D5] `detail` carrying the operator's decommission timestamp, `since`
-/// set, and the identity still present.
-TEST(CASLifecycleSnapshot, VanishedForgottenIsEnumCleanWithTimestampedDetail)
+/// (c) VanishedForgotten via the REAL verb (`storage->forgetDisk()`): the snapshot reads `PoolForgotten`, with
+/// the detail carrying the operator's decommission timestamp, the start time set, and the identity still present.
+TEST(CASLifecycleSnapshot, VanishedForgottenHasTimestampedDetail)
 {
     auto storage = openSnapshotStorage();
     commitOnePart(*storage);
@@ -126,21 +126,18 @@ TEST(CASLifecycleSnapshot, VanishedForgottenIsEnumCleanWithTimestampedDetail)
 
     storage->forgetDisk();
 
-    const CasLifecycleSnapshot snap = storage->lifecycleSnapshot();
-    EXPECT_EQ(snap.lifecycle, "vanished");
-    EXPECT_EQ(snap.reason, "forgotten");
-    /// Task 14's teardown check depends on this exact concatenation.
-    EXPECT_EQ(snap.lifecycle + "(" + snap.reason + ")", "vanished(forgotten)");
-    EXPECT_NE(snap.detail.find("SYSTEM CAS FORGET at "), std::string::npos) << snap.detail;
-    EXPECT_NE(snap.detail.find("erasure was NOT verified"), std::string::npos) << snap.detail;
-    EXPECT_NE(snap.since, 0);
+    const CasDiskSnapshot snap = storage->diskSnapshot();
+    EXPECT_EQ(snap.state, CasDiskState::PoolForgotten);
+    EXPECT_NE(snap.state_detail.find("SYSTEM CAS FORGET at "), std::string::npos) << snap.state_detail;
+    EXPECT_NE(snap.state_detail.find("erasure was NOT verified"), std::string::npos) << snap.state_detail;
+    EXPECT_TRUE(snap.non_live_start_time.has_value());
     /// The disk stays registered and introspectable under its identity after FORGET.
     EXPECT_EQ(snap.pool_id, pool_id_before);
     EXPECT_EQ(snap.server_root_id, storage->serverRootId());
 }
 
-/// (d) A null pool never crashes the accessor and reports the storage-level lifecycle: `constructing`
-/// before the first startup, `shutdown` after teardown. reason/since stay empty/0 (no terminal cause).
+/// (d) A null pool never crashes the accessor and reports the storage-level lifecycle: `Constructing`
+/// before the first startup, `Shutdown` after teardown. Reason and start time stay empty (no terminal cause).
 TEST(CASLifecycleSnapshot, NullPoolReportsConstructingThenShutdown)
 {
     auto settings = Cas::tests::makeSettingsForTest(
@@ -149,20 +146,19 @@ TEST(CASLifecycleSnapshot, NullPoolReportsConstructingThenShutdown)
         Cas::tests::makeLocalObjectStorageForTest(), "pool", "srv1", "", nullptr, settings);
 
     /// Constructed but never started: no pool published.
-    const CasLifecycleSnapshot before = storage->lifecycleSnapshot();
-    EXPECT_EQ(before.lifecycle, "constructing");
-    EXPECT_TRUE(before.reason.empty());
-    EXPECT_TRUE(before.detail.empty());
-    EXPECT_EQ(before.since, 0);
+    const CasDiskSnapshot before = storage->diskSnapshot();
+    EXPECT_EQ(before.state, CasDiskState::Constructing);
+    EXPECT_TRUE(before.state_detail.empty());
+    EXPECT_FALSE(before.non_live_start_time.has_value());
     EXPECT_TRUE(before.pool_id.empty()) << "no identity before startup";
     EXPECT_EQ(before.server_root_id, kSrid) << "the identity is known from config even pre-startup";
 
     storage->startup();
-    ASSERT_EQ(storage->lifecycleSnapshot().lifecycle, "live");
+    ASSERT_EQ(storage->diskSnapshot().state, CasDiskState::Live);
 
     storage->shutdown();
-    const CasLifecycleSnapshot after = storage->lifecycleSnapshot();
-    EXPECT_EQ(after.lifecycle, "shutdown") << "a torn-down disk is distinguishable from a never-started one";
+    const CasDiskSnapshot after = storage->diskSnapshot();
+    EXPECT_EQ(after.state, CasDiskState::Shutdown) << "a torn-down disk is distinguishable from a never-started one";
     EXPECT_FALSE(after.pool_id.empty()) << "the last-known identity survives shutdown";
 }
 
@@ -237,8 +233,8 @@ TEST(CASLifecycleSnapshot, NaturalIdentityLostMatchesThrowDetail)
         << "\n  thrown: " << thrown;
 }
 
-/// An expired lease while the lifecycle stays `Live`: `not_live` / `lease_expired`, `since` is before the
-/// deadline, and a deadline back in the future returns the row to `live`.
+/// An expired lease while the lifecycle stays `Live`: `WritesPaused`, the start
+/// time is before the deadline, and a deadline back in the future returns the row to `Live`.
 TEST(CASLifecycleSnapshot, ExpiredLeaseIsNotLiveUntilRestored)
 {
     auto storage = openSnapshotStorage();
@@ -251,24 +247,23 @@ TEST(CASLifecycleSnapshot, ExpiredLeaseIsNotLiveUntilRestored)
     };
 
     pool->setMountDeadline(pool->bootMsNow() - 5'000);
-    const CasLifecycleSnapshot expired = storage->lifecycleSnapshot();
+    const CasDiskSnapshot expired = storage->diskSnapshot();
     const int64_t after_s = wall_now_s();
 
-    EXPECT_EQ(expired.lifecycle, "not_live");
-    EXPECT_EQ(expired.reason, "lease_expired");
-    EXPECT_GT(static_cast<int64_t>(expired.since), 0);
-    EXPECT_LE(static_cast<int64_t>(expired.since), after_s - 4);
+    EXPECT_EQ(expired.state, CasDiskState::WritesPaused);
+    ASSERT_TRUE(expired.non_live_start_time.has_value());
+    EXPECT_GT(static_cast<int64_t>(*expired.non_live_start_time), 0);
+    EXPECT_LE(static_cast<int64_t>(*expired.non_live_start_time), after_s - 4);
     EXPECT_EQ(pool->lifecycle(), PoolLifecycle::Live) << "the lifecycle enum is not touched";
 
     pool->setMountDeadline(pool->bootMsNow() + 60'000);
-    const CasLifecycleSnapshot restored = storage->lifecycleSnapshot();
-    EXPECT_EQ(restored.lifecycle, "live");
-    EXPECT_TRUE(restored.reason.empty()) << restored.reason;
-    EXPECT_EQ(restored.since, 0);
+    const CasDiskSnapshot restored = storage->diskSnapshot();
+    EXPECT_EQ(restored.state, CasDiskState::Live);
+    EXPECT_FALSE(restored.non_live_start_time.has_value());
 }
 
-/// The row is `not_live` from the moment the lease has too little time left to admit a write, before the
-/// deadline itself, and `since` moves with the deadline.
+/// The row is `WritesPaused` from the moment the lease has too little time left to admit a write, before the
+/// deadline itself, and the start time moves with the deadline.
 TEST(CASLifecycleSnapshot, NotLiveOnceTheLeaseCannotAdmitAWrite)
 {
     auto storage = openSnapshotStorage();
@@ -276,14 +271,43 @@ TEST(CASLifecycleSnapshot, NotLiveOnceTheLeaseCannotAdmitAWrite)
     auto pool = storage->store();
 
     pool->setMountDeadline(pool->bootMsNow() + 3'000);
-    const CasLifecycleSnapshot closing = storage->lifecycleSnapshot();
+    const CasDiskSnapshot closing = storage->diskSnapshot();
     EXPECT_TRUE(pool->mayMutate()) << "the deadline has not passed";
-    EXPECT_EQ(closing.lifecycle, "not_live");
-    EXPECT_EQ(closing.reason, "lease_expired");
+    EXPECT_EQ(closing.state, CasDiskState::WritesPaused);
 
     pool->setMountDeadline(pool->bootMsNow() - 5'000);
-    const CasLifecycleSnapshot expired = storage->lifecycleSnapshot();
-    const int64_t moved_s = static_cast<int64_t>(closing.since) - static_cast<int64_t>(expired.since);
+    const CasDiskSnapshot expired = storage->diskSnapshot();
+    ASSERT_TRUE(closing.non_live_start_time.has_value());
+    ASSERT_TRUE(expired.non_live_start_time.has_value());
+    const int64_t moved_s = static_cast<int64_t>(*closing.non_live_start_time) - static_cast<int64_t>(*expired.non_live_start_time);
     EXPECT_GE(moved_s, 7);
     EXPECT_LE(moved_s, 9);
+}
+
+/// The snapshot behind `system.cas_disks` and the asynchronous metrics sees a pause that no renewal attempt reports.
+TEST(CASLifecycleSnapshot, SnapshotCountsAWritePauseOnce)
+{
+    auto backend = std::make_shared<DB::Cas::InMemoryBackend>();
+    auto store = DB::Cas::tests::openPoolForTest(backend);
+    const uint64_t before = ProfileEvents::global_counters[ProfileEvents::CASMountWritePauses];
+
+    store->setMountDeadline(store->bootMsNow() + 1);
+    EXPECT_TRUE(store->lifecycleSnapshot().writes_paused);
+    EXPECT_TRUE(store->lifecycleSnapshot().writes_paused);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASMountWritePauses] - before, 1u);
+    store->setMountDeadline(store->bootMsNow() + 600'000);
+}
+
+/// A pool that is still published with a lost fence refuses writes, so the snapshot must say so.
+TEST(CASLifecycleSnapshot, LiveWithALostFenceHasWritesPaused)
+{
+    auto backend = std::make_shared<DB::Cas::InMemoryBackend>();
+    auto store = DB::Cas::tests::openPoolForTest(backend);
+    EXPECT_FALSE(store->lifecycleSnapshot().writes_paused);
+
+    store->tripMountLost();
+    store->setLifecycleForTest(PoolLifecycle::Live);
+    const DB::Cas::Pool::LifecycleSnapshot snap = store->lifecycleSnapshot();
+    EXPECT_EQ(snap.lifecycle, PoolLifecycle::Live);
+    EXPECT_TRUE(snap.writes_paused);
 }

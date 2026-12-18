@@ -31,7 +31,8 @@ The full chain for a blob-backed file is: resolve the ref, read the manifest, lo
 build a blob view plan, ranged `GET`, then `ReadBufferFromFileView`. Because the payload always
 starts at a pool-constant offset (the manifest's `blob_header_len`), no header parse is needed to
 locate content — see the [envelope format](/antalya/cas/architecture/storage-layout#envelope-format)
-on the storage-layout page.
+on the storage-layout page. The view buffer reports a store "no such key" answer to
+[`system.cas_log`](/operations/system-tables/cas_log#missing-blob-bodies) and rethrows it unchanged.
 
 Part manifests themselves are read whole after opening the object: there is no on-disk random
 access, `seek`, or streaming requirement for their entry records — a manifest is small enough that
