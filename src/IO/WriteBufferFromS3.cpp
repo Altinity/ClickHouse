@@ -746,7 +746,8 @@ bool WriteBufferFromS3::completeMultipartUpload()
         }
 
         last_answer_declared = S3::isExpectedAnswer(
-            S3::Client::getConfirmableAnswers(req, Aws::Http::HttpMethod::HTTP_POST), outcome.GetError());
+            S3::Client::getConfirmableAnswers(req, Aws::Http::HttpMethod::HTTP_POST), Aws::Http::HttpMethod::HTTP_POST,
+            outcome.GetError());
         if (!last_answer_declared)
             ProfileEvents::increment(ProfileEvents::WriteBufferFromS3RequestsErrors, 1);
 
@@ -865,7 +866,8 @@ void WriteBufferFromS3::makeSinglepartUpload(WriteBufferFromS3::PartData && data
             }
 
             last_answer_declared = S3::isExpectedAnswer(
-                S3::Client::getConfirmableAnswers(request, Aws::Http::HttpMethod::HTTP_PUT), outcome.GetError());
+                S3::Client::getConfirmableAnswers(request, Aws::Http::HttpMethod::HTTP_PUT), Aws::Http::HttpMethod::HTTP_PUT,
+                outcome.GetError());
             if (!last_answer_declared)
                 ProfileEvents::increment(ProfileEvents::WriteBufferFromS3RequestsErrors, 1);
 

@@ -242,7 +242,8 @@ private:
         bool with_tags,
         ObjectStorageRequestMode request_mode,
         const std::shared_ptr<const S3::Client> & used_client,
-        size_t attempt_seed = 0) const;
+        size_t attempt_seed = 0,
+        bool missing_object_is_expected = false) const;
 
     ConditionalRemoveResult removeObjectIfTokenMatchesImpl(
         const StoredObject & object, const std::string & etag, const std::shared_ptr<const S3::Client> & used_client,

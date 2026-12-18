@@ -30,6 +30,9 @@ struct ObjectStorageControlRequest
     /// A listing that stops after the page it was asked for sets this to false: the next page is then
     /// requested only when the consumer steps past the current one. Storages without lazy paging ignore it.
     bool prefetch_next_page = true;
+    /// A metadata request that finds no object reports an ordinary answer, not a request error. Storages without
+    /// request error accounting ignore it.
+    bool missing_object_is_expected = false;
 };
 
 }
