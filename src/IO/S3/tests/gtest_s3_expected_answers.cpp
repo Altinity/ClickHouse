@@ -332,7 +332,7 @@ public:
         return state->all_methods;
     }
 
-    /// Every scripted non-HEAD answer was served and no request came after them. HEAD statuses are scripted apart.
+    /// Every scripted non-HEAD answer was served, with no extra non-HEAD requests. HEAD requests are checked separately.
     ::testing::AssertionResult scriptConsumedExactly() const
     {
         std::lock_guard lock(state->mutex);
