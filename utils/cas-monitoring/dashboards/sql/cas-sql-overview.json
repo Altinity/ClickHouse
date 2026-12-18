@@ -3678,7 +3678,7 @@
   {
    "type": "stat",
    "title": "Dropped tables waiting, oldest (GC rounds)",
-   "description": "GC rounds since the oldest dropped table (a namespace in state Removing) was dropped. Rounds, not seconds: a table dropped seconds ago already counts one round, and a round is the round length plus `cas_gc_interval_sec`: the next tile shows seconds. A small age with a growing count means rounds got longer, not that GC stalled: see docs/en/antalya/cas/operations/troubleshooting.md#dropped-tables-growing. Shows \"no value\" when none waits, when the drop round is unknown, and when the pool shows no statistics. The figure is as old as the newest GC fold: see statistics_age_s in the table Garbage now.",
+   "description": "GC rounds since the oldest dropped table (a namespace in state Removing) was dropped. Rounds, not seconds: a table dropped seconds ago already counts one round, and a round is the round length plus `cas_gc_interval_sec`: the next tile shows seconds. A small age with a growing count means drops arrive faster or rounds got longer, not that GC stalled: see docs/en/antalya/cas/operations/troubleshooting.md#dropped-tables-growing. Shows \"no value\" when none waits, when the drop round is unknown, and when the pool shows no statistics. The figure is as old as the newest GC fold: see statistics_age_s in the table Garbage now.",
    "targets": [
     {
      "refId": "A",

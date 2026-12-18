@@ -88,17 +88,29 @@ GC erases the catalog row of a dropped table in the round after the one that sea
 
 **Will it catch up?** Compare three figures.
 
-Round length and tables erased per round. The leader writes these rows; run it on every server, or through `clusterAllReplicas`:
+Round length and tables erased between good rounds. GC erases finished removals at the start of every attempt, before it decides to fold, so a deferred (`TooFewChanges`) or failed attempt can erase rows too. The query sums `removing_rows_erased` over every `ReconcileNamespaceCatalog` row up to each good folding round, and leaves out `SYSTEM CAS GC REBUILD` rounds, whose length is not that of an ordinary round. The leader writes these rows and the leader can move: on a cluster read `clusterAllReplicas('<cluster>', system.cas_gc_log)` instead of `system.cas_gc_log`.
 
 ```sql
-SELECT max(event_time) AS finished,
-       gc_round_number,
-       round(maxIf(duration_microseconds, event_type = 'RoundFinish') / 1e6, 1) AS round_s,
-       maxIf(phase_metrics['removing_rows_erased'], event_type = 'PhaseFinish' AND phase = 'ReconcileNamespaceCatalog') AS tables_erased
-FROM system.cas_gc_log
-WHERE disk_name = 'cas' AND event_time > now() - INTERVAL 2 HOUR
-GROUP BY gc_round_attempt_id, gc_round_number
-HAVING countIf(event_type = 'RoundFinish' AND status = 'Ok') = 1
+SELECT r.finished AS finished,
+       r.gc_round_number AS gc_round_number,
+       r.round_s AS round_s,
+       sum(e.erased) AS tables_erased
+FROM
+(
+    SELECT disk_name, event_time_microseconds AS t, phase_metrics['removing_rows_erased'] AS erased
+    FROM system.cas_gc_log
+    WHERE disk_name = 'cas' AND event_time > now() - INTERVAL 2 HOUR
+      AND event_type = 'PhaseFinish' AND phase = 'ReconcileNamespaceCatalog'
+) AS e
+ASOF JOIN
+(
+    SELECT disk_name, event_time_microseconds AS finished, gc_round_number, round(duration_microseconds / 1e6, 1) AS round_s
+    FROM system.cas_gc_log
+    WHERE disk_name = 'cas' AND event_time > now() - INTERVAL 2 HOUR
+      AND event_type = 'RoundFinish' AND status = 'Ok' AND trigger != 'Rebuild'
+) AS r
+ON e.disk_name = r.disk_name AND e.t <= r.finished
+GROUP BY finished, gc_round_number, round_s
 ORDER BY finished DESC
 LIMIT 20;
 ```
@@ -113,11 +125,11 @@ GROUP BY minute
 ORDER BY minute;
 ```
 
-Drops per round is drops per minute times the minutes between two good rounds: the difference of `finished` between consecutive rows. That is the round length plus `cas_gc_interval_sec`, not `round_s` alone. Read the two together:
+Drops per round is drops per minute times the minutes between two good rounds: the difference of `finished` between consecutive rows. It includes `cas_gc_interval_sec` and any deferred attempts between them, not `round_s` alone. Read the two together:
 
 - `tables_erased` is close to the drops of the previous round: GC keeps up. The backlog is bounded, follows the round length, and falls to 0 about two rounds after the last drop. To shrink it, shorten the rounds: the panel `Phase time and object-store requests over the range` on the SQL GC dashboard shows which phase grew.
 - `tables_erased` is lower than the drops of a round, round after round: the backlog grows until the drops slow down.
-- `tables_erased` is 0 and the count grows: no row has cleanup evidence yet. Check `state` in `system.cas_gc` (`CasGcStopped`) and `namespaces_stuck_removing`, then the stuck removal row of the table above.
+- `tables_erased` stays 0 for several rounds while the count grows: check `state` in `system.cas_gc` (`CasGcStopped`) and `namespaces_stuck_removing`, then the stuck removal row of the table above.
 
 ## Many departed pool members {#many-departed-members}
 
