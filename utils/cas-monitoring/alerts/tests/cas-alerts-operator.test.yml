@@ -49,7 +49,7 @@ tests:
           - exp_labels: {severity: page, hostname: h1}
             exp_annotations:
               summary: "The exporter cannot read metrics from h1"
-              description: "The operator's exporter failed to query system.metrics on this host: it is down, restarting or unreachable. First check: is the pod running."
+              description: "The operator's exporter failed to query system.metrics on this host: it is down, restarting or unreachable. First check: is the pod running. A server that runs but waits for its old mount lease after a hard kill fails the exporter's query until the wait ends: its log says `Attempting to mount content-addressed server root`, and after it returns `system.cas_log` has `MountClaim` rows with status `Deferred` and reason `HolderMaybeAlive`. The wait is described under bad state C."
               runbook_url: "docs/en/antalya/cas/operations/health.md#member-gone"
   - interval: 15s
     # healthy start-up: no leader for 60 s, then one. Does not fire
