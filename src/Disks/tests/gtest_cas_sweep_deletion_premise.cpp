@@ -193,8 +193,8 @@ TEST(CASSweepDeletionPremise, AKilledJanitorAfterTheCommitLeavesNoNominatedBody)
             Gc gc(f.store, hexToU128("00000000000000000000000000000001"));
             gc.setPhaseSink([&](const GcPhaseRecord & phase)
             {
-                if (phase.phase == "orphan_sweep")
-                    nominations_deleted = phase.metrics.at("deleted");
+                if (phase.phase == gcPhaseName(GcPhase::DeleteOrphanManifests))
+                    nominations_deleted = phase.metrics.at(GcKey::orphan_manifests_deleted);
             });
             try
             {
@@ -330,8 +330,8 @@ TEST(CASSweepDeletionPremise, ConsecutiveRoundsSurviveAnOrphanOfAnEmptyRefStream
     uint64_t pages_listed = 0;
     gc.setPhaseSink([&](const GcPhaseRecord & phase)
     {
-        if (phase.phase == "orphan_sweep")
-            pages_listed += phase.metrics.at("orphan_manifest_sweep_page_listed");
+        if (phase.phase == gcPhaseName(GcPhase::DeleteOrphanManifests))
+            pages_listed += phase.metrics.at(GcKey::is_manifest_page_listed);
     });
 
     const RoundReport first = runRegularRoundReclaiming(gc);
@@ -352,7 +352,7 @@ TEST(CASSweepDeletionPremise, ConsecutiveRoundsSurviveAnOrphanOfAnEmptyRefStream
 }
 
 /// The retention summary's total covers every class the "most of them" figure ranks, the work-budget class
-/// included (otherwise the line reads "2 of 1"), and the `orphan_sweep` phase row reports that class too.
+/// included (otherwise the line reads "2 of 1"), and the `DeleteOrphanManifests` phase row reports that class too.
 TEST(CASSweepDeletionPremise, TheRetentionSummaryAndPhaseRowCountTheWorkBudgetClass)
 {
     auto backend = std::make_shared<InMemoryBackend>();
@@ -378,7 +378,7 @@ TEST(CASSweepDeletionPremise, TheRetentionSummaryAndPhaseRowCountTheWorkBudgetCl
     /// One namespace gets a view and is retained for lack of coverage; the two beyond the cap are
     /// retained on the work budget, and the phase row carries both counts.
     const auto sweep_phase = std::find_if(phases.begin(), phases.end(),
-        [](const GcPhaseRecord & phase) { return phase.phase == "orphan_sweep"; });
+        [](const GcPhaseRecord & phase) { return phase.phase == gcPhaseName(GcPhase::DeleteOrphanManifests); });
     ASSERT_NE(sweep_phase, phases.end());
     ASSERT_TRUE(sweep_phase->metrics.contains("retained_work_budget"));
     EXPECT_EQ(sweep_phase->metrics.at("retained_work_budget"), 2u);

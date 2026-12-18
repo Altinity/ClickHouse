@@ -44,10 +44,16 @@ namespace DB::ErrorCodes
 namespace ProfileEvents
 {
 extern const Event CASRefRollbackBestEffortDropFailed;
-extern const Event CASOwnershipConflict;
-extern const Event CASRefMove;
+extern const Event CASPartFolderCacheMisses;
+extern const Event CASPartFolderCacheOversizedBypasses;
+extern const Event CASPartFolderCacheInvalidations;
+extern const Event CASPartFolderCacheValidationMismatches;
 extern const Event CASRelinkConfirmRefusedStateLockBusy;
 extern const Event CASRelinkConfirmRefusedSlotUnreadable;
+extern const Event CASBlobsReused;
+extern const Event CASBlobsWritten;
+extern const Event CASInlineFilesWrittenBytes;
+extern const Event CASManifestsWritten;
 }
 
 using namespace DB;
@@ -390,9 +396,7 @@ TEST(CASPartFolderAccess, RepointAbortsWhenCommittedRefRepointedBeforePromote)
     auto prepared = access.prepareEntries({ns, "p"}, {inlineEntry("f", "v2")}, Cas::ProvenanceOp::Other);
     access.repointRef({ns, "p"}, {inlineEntry("f", "v3")}, Cas::ProvenanceOp::Other, expected_old);   /// the other writer wins
 
-    const uint64_t conflicts_before = ProfileEvents::global_counters[ProfileEvents::CASOwnershipConflict];
     expectThrowsCode(DB::ErrorCodes::CAS_OWNERSHIP_CONFLICT, [&] { prepared.promote(Cas::PublishPolicy::replaceIfCurrent(expected_old)); });
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASOwnershipConflict], conflicts_before + 1) << "every conflict is counted";
     auto view = access.getView({ns, "p"}, Cas::Freshness::ForceFresh);
     ASSERT_NE(view, nullptr);
     EXPECT_EQ(view->inlineBytes("f"), std::optional<String>("v3")) << "the newer binding must survive";
@@ -721,11 +725,11 @@ TEST(CASPartFolderAccess, RepublishRefRefusesASourceRepointedBeforeThePromote)
     auto seen = std::make_shared<SharedEventLog>();
     store->setEventSink([seen](const Cas::CasEvent & e) { seen->push(e); });
     SCOPE_EXIT({ store->setEventSink(nullptr); });
-    const auto dst_events = [&](Cas::CasEventType type)
+    const auto dst_events = [&](Cas::CasLogEventType type)
     {
-        const std::vector<Cas::CasEvent> observed = seen->snapshot();
+        const std::vector<Cas::CasEvent> observed = seen->typed(type);
         return std::count_if(observed.begin(), observed.end(), [&](const Cas::CasEvent & e)
-            { return e.type == type && e.namespace_ == to.string() && e.ref_name == "dst"; });
+            { return e.namespace_ == to.string() && e.ref_name == "dst"; });
     };
 
     access.setHookForTest(Cas::CachedPartFolderAccess::TestHook::BeforeDestinationPublish, [&]
@@ -736,9 +740,9 @@ TEST(CASPartFolderAccess, RepublishRefRefusesASourceRepointedBeforeThePromote)
     expectThrowsCode(DB::ErrorCodes::NO_REPLICA_HAS_PART, [&] { access.republishRef({from, "src"}, {to, "dst"}); });
     access.setHookForTest(Cas::CachedPartFolderAccess::TestHook::BeforeDestinationPublish, nullptr);
 
-    EXPECT_EQ(dst_events(Cas::CasEventType::Precommit), 1) << "positive control: the destination was precommitted";
-    EXPECT_EQ(dst_events(Cas::CasEventType::BuildPublish), 0) << "the destination was promoted, if only for a while";
-    EXPECT_EQ(dst_events(Cas::CasEventType::PrecommitRemoved), 1) << "the precommit was not abandoned";
+    EXPECT_EQ(dst_events(Cas::CasLogEventType::PrecommitAdd), 1) << "positive control: the destination was precommitted";
+    EXPECT_EQ(dst_events(Cas::CasLogEventType::RefPublish), 0) << "the destination was promoted, if only for a while";
+    EXPECT_EQ(dst_events(Cas::CasLogEventType::PrecommitRemove), 1) << "the precommit was not abandoned";
     EXPECT_FALSE(access.existsRef({to, "dst"}, Cas::Freshness::ForceFresh));
     EXPECT_TRUE(store->livePrecommitsForTest(to).empty()) << "the refused republish left its precommit";
     EXPECT_EQ(access.getView({from, "src"}, Cas::Freshness::ForceFresh)->inlineBytes("f"), std::optional<String>("newer"));
@@ -1578,9 +1582,13 @@ TEST(CASPartFolderAccess, MismatchRebuildAfterRepublish)
     const auto id2 = publishPart(store, ns, "part_1", {inlineEntry("f", "DIFFERENT")});
     const String manifest_key2 = layout.manifestKey(id2);
     backend->resetCounts();
+    const uint64_t mismatches_before = ProfileEvents::global_counters[ProfileEvents::CASPartFolderCacheValidationMismatches];
+    const uint64_t misses_before = ProfileEvents::global_counters[ProfileEvents::CASPartFolderCacheMisses];
 
     auto view = access.getView(key, Cas::Freshness::CachedForLoad);
     ASSERT_NE(view, nullptr);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASPartFolderCacheValidationMismatches] - mismatches_before, 1u);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASPartFolderCacheMisses] - misses_before, 1u) << "also a miss";
     EXPECT_NE(view->findFile("f"), nullptr);
     EXPECT_EQ(view->findFile("f")->inline_bytes, "DIFFERENT");    /// never the stale view
     EXPECT_EQ(backend->getCount(manifest_key2), 1u);              /// one new manifest GET
@@ -1661,7 +1669,9 @@ TEST(CASPartFolderAccess, AbsenceIsNeverRetained)
     const Cas::PartRefKey key{ns, "part_1"};
 
     ASSERT_NE(access.getView(key, Cas::Freshness::CachedForLoad), nullptr);   /// retained
+    const uint64_t invalidations_before = ProfileEvents::global_counters[ProfileEvents::CASPartFolderCacheInvalidations];
     access.dropRef(key);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASPartFolderCacheInvalidations] - invalidations_before, 1u);
     EXPECT_EQ(access.getView(key, Cas::Freshness::CachedForLoad), nullptr);   /// absent: nullptr, never retained
 
     /// Re-publish under the SAME ref name: immediately visible, no stale absence remembered.
@@ -1671,12 +1681,11 @@ TEST(CASPartFolderAccess, AbsenceIsNeverRetained)
     EXPECT_EQ(view->inlineBytes("f"), std::optional<String>("y"));
 }
 
-/// Task 23 (URF plan phase 7): `getView` emits a `RefResolve` audit event only when the access does
-/// real resolve work -- a warm `CachedForLoad` hit whose retained view already matches the fresh
-/// resolve serves the call with no new information, so it must add no row. `resolveRef` itself defers
-/// the emit on this call path (`ResolveAudit::Deferred`, `CachedPartFolderAccess::resolve`), and
-/// `getView` re-emits the identical event on every OTHER path -- cold builds and `ForceFresh`.
-TEST(CASPartFolderAccess, GetViewEmitsRefResolveOnlyOnRealResolveWork)
+/// `getView` reports a resolve only when the access does real resolve work: a warm `CachedForLoad` hit whose
+/// retained view already matches the fresh resolve serves the call with no new information, so it reports
+/// nothing. `resolveRef` itself defers the report on this call path (`ResolveAudit::Deferred`,
+/// `CachedPartFolderAccess::resolve`), and `getView` reports on every OTHER path: cold builds and `ForceFresh`.
+TEST(CASPartFolderAccess, GetViewReportsAResolveOnlyOnRealResolveWork)
 {
     auto backend = std::make_shared<CountingBackend>();
     auto store = openPoolForTest(backend);
@@ -1686,35 +1695,24 @@ TEST(CASPartFolderAccess, GetViewEmitsRefResolveOnlyOnRealResolveWork)
 
     /// Heap-owned, not a plain local: the Pool can outlive this stack frame (a background publish holds
     /// `shared_from_this()`), so a by-reference capture of a local would dangle.
-    auto seen = std::make_shared<SharedEventLog>();
-    store->setEventSink([seen](const Cas::CasEvent & e)
-    {
-        seen->push(e);
-    });
+    auto reported = std::make_shared<std::atomic<size_t>>(0);
+    store->setRefResolveHookForTest([reported](const Cas::RootNamespace &, const String &) { ++*reported; });
     Cas::CachedPartFolderAccess access(store, cacheOn());   /// retention on
 
-    const auto refResolveCount = [&]
-    {
-        const std::vector<Cas::CasEvent> observed = seen->snapshot();
-        return std::count_if(observed.begin(), observed.end(),
-            [](const Cas::CasEvent & e) { return e.type == Cas::CasEventType::RefResolve; });
-    };
-
-    /// Cold CachedForLoad build: real resolve work -> exactly one RefResolve.
+    /// Cold CachedForLoad build: real resolve work -> exactly one report.
     ASSERT_NE(access.getView(key, Cas::Freshness::CachedForLoad), nullptr);
-    EXPECT_EQ(refResolveCount(), 1);
+    EXPECT_EQ(reported->load(), 1u);
 
     /// Warm hit: the retained view still matches the fresh resolve, so this call serves the SAME
-    /// manifest with no new information -- before this fix it would emit a SECOND RefResolve
-    /// (resolveRef emitted unconditionally); after the fix it must add none.
+    /// manifest with no new information and must add none.
     ASSERT_NE(access.getView(key, Cas::Freshness::CachedForLoad), nullptr);
-    EXPECT_EQ(refResolveCount(), 1) << "a warm view-cache hit must not add a RefResolve row";
+    EXPECT_EQ(reported->load(), 1u) << "a warm view-cache hit must not report a resolve";
 
     /// ForceFresh always bypasses the retained view, so this is real resolve work again -> +1.
     ASSERT_NE(access.getView(key, Cas::Freshness::ForceFresh), nullptr);
-    EXPECT_EQ(refResolveCount(), 2);
+    EXPECT_EQ(reported->load(), 2u);
 
-    store->setEventSink(nullptr);
+    store->setRefResolveHookForTest(nullptr);
 }
 
 TEST(CASPartFolderAccess, OversizedViewServedNotRetained)
@@ -1732,11 +1730,13 @@ TEST(CASPartFolderAccess, OversizedViewServedNotRetained)
     const Cas::PartRefKey key{ns, "part_1"};
     const String manifest_key = layout.manifestKey(id);
 
+    const uint64_t bypasses_before = ProfileEvents::global_counters[ProfileEvents::CASPartFolderCacheOversizedBypasses];
     auto view1 = access.getView(key, Cas::Freshness::CachedForLoad);
     ASSERT_NE(view1, nullptr);
     EXPECT_FALSE(access.explain(key).retained);
     EXPECT_EQ(access.explain(key).last_decision,
               Cas::CachedPartFolderAccess::LastDecision::OversizedBypass);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASPartFolderCacheOversizedBypasses] - bypasses_before, 1u);
 
     backend->resetCounts();
     auto view2 = access.getView(key, Cas::Freshness::CachedForLoad);
@@ -2457,7 +2457,9 @@ TEST(CASPartFolderAccess, DropNamespaceErasesAllViews)
     EXPECT_TRUE(access.explain(key1).retained);
     EXPECT_TRUE(access.explain(key2).retained);
 
+    const uint64_t invalidations_before = ProfileEvents::global_counters[ProfileEvents::CASPartFolderCacheInvalidations];
     access.dropNamespace(ns);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASPartFolderCacheInvalidations] - invalidations_before, 1u);
 
     /// dropNamespace removes the namespace via the ref-log `remove_namespace` transaction AND erases every
     /// cached view: the dropped entries must not masquerade as "retained", and no stale key1/key2 view may
@@ -2609,12 +2611,12 @@ TEST(CASPartFolderAccess, APostCommitFailureLeavesTheHandleTerminal)
     /// the audit trail of a publish that is reported as thrown away while its ref is committed.
     const std::vector<Cas::CasEvent> observed = seen->snapshot();
     const auto build_aborts = std::count_if(observed.begin(), observed.end(),
-        [](const Cas::CasEvent & e) { return e.type == Cas::CasEventType::BuildAbort; });
+        [](const Cas::CasEvent & e) { return e.event_type == Cas::CasLogEventType::BuildAbort; });
     EXPECT_EQ(build_aborts, 0)
         << "a build whose promote is DURABLE was abandoned by the failed-promote catch: the handle had "
            "not yet recorded the commit when the post-commit work threw";
     EXPECT_EQ(std::count_if(observed.begin(), observed.end(),
-        [](const Cas::CasEvent & e) { return e.type == Cas::CasEventType::BuildPublish; }), 1);
+        [](const Cas::CasEvent & e) { return e.event_type == Cas::CasLogEventType::RefPublish; }), 1);
 }
 
 /// Part B review, MAJOR 4: move ASSIGNMENT is deleted rather than implemented.
@@ -2696,9 +2698,7 @@ TEST(CASPartFolderAccess, RenameCommittedRefRepublishesAcrossNamespaces)
     const Cas::RootNamespace other{"srv/t2"};
     Cas::CachedPartFolderAccess access(store);
     publishPart(store, ns, "src", {inlineEntry("f", "v1")});
-    const uint64_t moves_before = ProfileEvents::global_counters[ProfileEvents::CASRefMove];
     ASSERT_TRUE(access.renameCommittedRef({ns, "src"}, {other, "dst"}).has_value());
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRefMove], moves_before);
     EXPECT_FALSE(access.existsRef({ns, "src"}, Cas::Freshness::ForceFresh));
     EXPECT_EQ(access.getView({other, "dst"}, Cas::Freshness::ForceFresh)->inlineBytes("f"), std::optional<String>("v1"));
     EXPECT_FALSE(access.renameCommittedRef({ns, "src"}, {other, "dst"}).has_value()) << "an absent source renames nothing";
@@ -2714,19 +2714,14 @@ TEST(CASPartFolderAccess, RenameCommittedRefConflictsWhenSourceNamesAnotherManif
     publishPart(store, ns, "other", {inlineEntry("f", "v2")});
     const auto m_src = access.resolve({ns, "src"}, Cas::Freshness::ForceFresh)->manifest_id.ref;
     const auto m_other = access.resolve({ns, "other"}, Cas::Freshness::ForceFresh)->manifest_id.ref;
-    const uint64_t moves_before = ProfileEvents::global_counters[ProfileEvents::CASRefMove];
-    const uint64_t conflicts_before = ProfileEvents::global_counters[ProfileEvents::CASOwnershipConflict];
     /// The caller read `other`'s manifest for `src`: a concurrent repoint happened in between.
     expectThrowsCode(DB::ErrorCodes::CAS_OWNERSHIP_CONFLICT, [&] { access.renameCommittedRef({ns, "src"}, {ns, "dst"}, m_other); });
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASOwnershipConflict], conflicts_before + 1);
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRefMove], moves_before) << "nothing moved";
     EXPECT_TRUE(access.existsRef({ns, "src"}, Cas::Freshness::ForceFresh));
     EXPECT_FALSE(access.existsRef({ns, "dst"}, Cas::Freshness::ForceFresh));
     /// With the manifest the source really names the rename is one Move and returns that manifest.
     const auto renamed = access.renameCommittedRef({ns, "src"}, {ns, "dst"}, m_src);
     ASSERT_TRUE(renamed.has_value());
     EXPECT_TRUE(renamed->destination == m_src);
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRefMove], moves_before + 1);
 }
 
 TEST(CASPartFolderAccess, MoveRefExactAbortsOnDestinationPrecommit)
@@ -2752,17 +2747,62 @@ TEST(CASPartFolderAccess, AuditSinkFailureDoesNotFailTheDurableMoveOrDrop)
     Cas::CachedPartFolderAccess access(store);
     publishPart(store, ns, "src", {inlineEntry("f", "v1")});
     const auto m = access.resolve({ns, "src"}, Cas::Freshness::ForceFresh)->manifest_id.ref;
-    std::vector<Cas::CasEventType> seen;
-    store->setEventSink([&](Cas::CasEvent e) { seen.push_back(e.type); throw std::runtime_error("audit sink is down"); });
+    std::vector<Cas::CasLogEventType> seen;
+    store->setEventSink([&](Cas::CasEvent e)
+    {
+        seen.push_back(e.event_type);
+        throw std::runtime_error("audit sink is down");
+    });
 
     EXPECT_TRUE(access.moveRefExact({ns, "src"}, {ns, "dst"}, m));
     EXPECT_FALSE(access.existsRef({ns, "src"}, Cas::Freshness::ForceFresh));
     EXPECT_TRUE(access.existsRef({ns, "dst"}, Cas::Freshness::ForceFresh));
     EXPECT_EQ(access.dropRefExact({ns, "dst"}, m), Cas::Removal::Removed);
     EXPECT_FALSE(access.existsRef({ns, "dst"}, Cas::Freshness::ForceFresh));
-    EXPECT_EQ(std::ranges::count(seen, Cas::CasEventType::RefMove), 1) << "the move's audit event reached the sink";
-    EXPECT_EQ(std::ranges::count(seen, Cas::CasEventType::RefDrop), 1) << "the drop's audit event reached the sink";
+    EXPECT_EQ(std::ranges::count(seen, Cas::CasLogEventType::RefMove), 1) << "the move's audit event reached the sink";
+    EXPECT_EQ(std::ranges::count(seen, Cas::CasLogEventType::RefDrop), 1) << "the drop's audit event reached the sink";
     store->setEventSink(nullptr);
+}
+
+TEST(CASPartFolderAccess, MoveAndDropWriteTypedRowsWithTheirLogRecords)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto store = openPoolForTest(backend);
+    const Cas::RootNamespace ns{"srv/t1"};
+    Cas::CachedPartFolderAccess access(store);
+    publishPart(store, ns, "src", {inlineEntry("f", "v1")});
+    const auto m = access.resolve({ns, "src"}, Cas::Freshness::ForceFresh)->manifest_id.ref;
+    auto seen = std::make_shared<SharedEventLog>();
+    store->setEventSink([seen](Cas::CasEvent e) { seen->push(std::move(e)); });
+    SCOPE_EXIT({ store->setEventSink(nullptr); });
+
+    ASSERT_TRUE(access.moveRefExact({ns, "src"}, {ns, "dst"}, m));
+    ASSERT_EQ(access.dropRefExact({ns, "dst"}, m), Cas::Removal::Removed);
+    EXPECT_EQ(access.dropRefExact({ns, "dst"}, m), Cas::Removal::Gone);
+
+    const auto moves = seen->typed(Cas::CasLogEventType::RefMove);
+    ASSERT_EQ(moves.size(), 1u);
+    EXPECT_EQ(moves[0].status, Cas::CasEventStatus::Ok);
+    EXPECT_EQ(moves[0].reason, Cas::CasReasonCode::None);
+    EXPECT_EQ(moves[0].namespace_, ns.string());
+    EXPECT_EQ(moves[0].ref_name, "dst");
+    EXPECT_EQ(moves[0].old_ref_name, "src");
+    EXPECT_EQ(moves[0].manifest_id, Cas::manifestRefDebugString(m));
+    EXPECT_EQ(moves[0].attempts, std::optional<UInt64>(1));
+    const auto move_log_id = Cas::parseRefTxnId(moves[0].ref_log_id);
+    ASSERT_TRUE(move_log_id.has_value()) << moves[0].ref_log_id;
+
+    const auto drops = seen->typed(Cas::CasLogEventType::RefDrop);
+    ASSERT_EQ(drops.size(), 1u) << "a drop that found nothing writes no row";
+    EXPECT_EQ(drops[0].status, Cas::CasEventStatus::Ok);
+    EXPECT_EQ(drops[0].reason, Cas::CasReasonCode::None);
+    EXPECT_EQ(drops[0].namespace_, ns.string());
+    EXPECT_EQ(drops[0].ref_name, "dst");
+    EXPECT_EQ(drops[0].manifest_id, Cas::manifestRefDebugString(m));
+    EXPECT_EQ(drops[0].attempts, std::optional<UInt64>(1));
+    const auto drop_log_id = Cas::parseRefTxnId(drops[0].ref_log_id);
+    ASSERT_TRUE(drop_log_id.has_value()) << drops[0].ref_log_id;
+    EXPECT_GT(*drop_log_id, *move_log_id);
 }
 
 TEST(CASPartFolderAccess, SecondMoveFailureLeavesFirstMoved)
@@ -3245,4 +3285,37 @@ TEST(CASPartFolderAccess, StoppedOwnersFailedSlotReadIsNotCountedAsUnreadable)
 
     EXPECT_EQ(code, ErrorCodes::QUERY_WAS_CANCELLED);
     EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRelinkConfirmRefusedSlotUnreadable] - before, 0u);
+}
+
+TEST(CASObjectEvents, ManifestWrittenWithInlinePayloadBytes)
+{
+    auto store = openPoolForTest(std::make_shared<CountingBackend>());
+    const Cas::RootNamespace ns{"srv/events"};
+    auto build = store->beginPartWrite(Cas::PartWriteInfo{.intended_ref = ns.string() + "/part_1",
+                                                  .intended_namespace = ns, .op = Cas::ProvenanceOp::Insert});
+    const uint64_t manifests_before = ProfileEvents::global_counters[ProfileEvents::CASManifestsWritten];
+    const uint64_t inline_before = ProfileEvents::global_counters[ProfileEvents::CASInlineFilesWrittenBytes];
+
+    (void)build->stageManifest({inlineEntry("a.txt", String(10, 'a')), inlineEntry("b.txt", String(20, 'b')),
+                                blobEntryFor("data.bin", u128Of("events-manifest-blob"), 1000)});
+
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASManifestsWritten] - manifests_before, 1u);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASInlineFilesWrittenBytes] - inline_before, 30u);
+}
+
+TEST(CASObjectEvents, InlineOnlyPartWritesNoBlob)
+{
+    auto store = openPoolForTest(std::make_shared<CountingBackend>());
+    const Cas::RootNamespace ns{"srv/events"};
+    const uint64_t manifests_before = ProfileEvents::global_counters[ProfileEvents::CASManifestsWritten];
+    const uint64_t inline_before = ProfileEvents::global_counters[ProfileEvents::CASInlineFilesWrittenBytes];
+    const uint64_t written_before = ProfileEvents::global_counters[ProfileEvents::CASBlobsWritten];
+    const uint64_t reused_before = ProfileEvents::global_counters[ProfileEvents::CASBlobsReused];
+
+    publishPart(store, ns, "part_1", {inlineEntry("checksums.txt", "inline-only")});
+
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASManifestsWritten] - manifests_before, 1u);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASInlineFilesWrittenBytes] - inline_before, String("inline-only").size());
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASBlobsWritten] - written_before, 0u);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASBlobsReused] - reused_before, 0u);
 }

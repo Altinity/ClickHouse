@@ -214,7 +214,6 @@ WriteResult CasHotKeys::hold(const String & key, CasOperation & op, const Retry 
     }
     const auto read_base = [&]() -> std::optional<WriteResult>
     {
-        ProfileEvents::increment(ProfileEvents::CASHotKeyReadStarts);
         CasOperation::Resolved resolved = op.observe(key, policy);
         state.last_seen = resolved.seen;
         base.reset();
@@ -225,8 +224,11 @@ WriteResult CasHotKeys::hold(const String & key, CasOperation & op, const Retry 
         return std::nullopt;
     };
     if (!from_cache)
+    {
+        ProfileEvents::increment(ProfileEvents::CASHotKeyReadStarts);
         if (auto refused = read_base())
             return *refused;
+    }
 
     std::optional<String> candidate;
     bool verdict_on_hint = false;

@@ -234,7 +234,7 @@ A pool moves to blob deletion intents, generation 4, once, with `clickhouse-disk
 where they are; nothing is copied. Only the conversion is offline; removing the legacy markers is not.
 
 1. Check the pool with the older build, before you stop its servers. Run its `cas-fsck` (`SYSTEM CAS FSCK '<disk>'`
-   on a running server, or `clickhouse-disks cas-fsck`) and resolve every hard finding first, `dangling` above all.
+   on a running server, or `clickhouse-disks cas-fsck`) and resolve every hard finding first, `blobs_missing` above all.
    The tool reads no references, and `cas-fsck` of this build refuses a pool below generation 4, so this is the
    last check before the conversion.
 2. Grant the rights the servers of this build need under `<pool>/blob-intents/` (see

@@ -54,16 +54,25 @@ SEGMENTS="index_granularity = 5, merge_max_block_size = 5, text_index_max_proces
     default_compression_codec = 'LZ4',
     max_bytes_to_merge_at_max_space_in_pool = 1, text_index_max_memory_usage_before_flush = '1Gi'"
 
-# Check writer spills and manifest placement separately for the successful operation that produced the readable part.
+# Check the segment count and writer spills for the successful operation that produced the readable part.
+# A manifest over the inline budget moves its largest inline files to blobs until the rest fits: its inline payload
+# ends within one inline file of the budget, and it holds a blob no larger than an inline file. The manifest is the
+# commit of the `text_index_tmp/` directory: it is published under the temporary part name and dropped before the
+# part gets its final name, so it is found by its file names. The disk holds this one table.
 segments() {
-    ${CLIENT} -q "SYSTEM FLUSH LOGS part_log"
+    local operation="database = currentDatabase() AND table = '$1' AND event_type = '$2' AND error = 0
+          AND part_name IN (SELECT name FROM system.parts WHERE database = currentDatabase() AND table = '$1' AND active)"
+    ${CLIENT} -q "SYSTEM FLUSH LOGS part_log, cas_log"
     ${CLIENT} -q "SELECT '$1', count() = 1,
             max(ProfileEvents['TextIndexTemporarySegmentsWritten']) >= 20,
             max(ProfileEvents['CASInlineWriteMemoryBudgetSpills']) > 0,
-            max(ProfileEvents['CASManifestInlineEntriesSelectedForBlob']) > 0
+            (SELECT count() > 0 FROM system.cas_log
+                WHERE disk_name = '${CLICKHOUSE_DATABASE}_${1#t_}' AND event_type = 'ManifestWrite'
+                  AND arrayExists(f -> startsWith(f, 'text_index_tmp/'), files.name)
+                  AND arraySum((b, s) -> if(s = 'inline', b, 0), files.payload_bytes, files.storage) > 15 * 1048576
+                  AND arrayExists((b, s) -> s = 'blob' AND b <= 1048576, files.payload_bytes, files.storage))
         FROM system.part_log
-        WHERE database = currentDatabase() AND table = '$1' AND event_type = '$2' AND error = 0
-          AND part_name IN (SELECT name FROM system.parts WHERE database = currentDatabase() AND table = '$1' AND active)"
+        WHERE ${operation}"
 }
 
 # A merge that may reduce rows rebuilds the index of the result part.

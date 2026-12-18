@@ -56,7 +56,7 @@ NUM_ROWS = 10000
 #   BYTES RAN    -> the receiver's `Download of part <p> onto disk <d> finished.` from
 #                   `downloadPartToDisk`, plus the specific line naming WHY relink was declined.
 #
-# The blob-count / `CASBlobPut == 0` checks are kept as corroboration, never as the proof.
+# The blob-count / blob-write-request unchanged checks are kept as corroboration, never as the proof.
 # ----------------------------------------------------------------------------------------------------
 
 
@@ -184,7 +184,14 @@ def assert_no_new_blobs(before_keys):
 
 
 def cas_blob_puts(node):
-    return int(node.query("SELECT sum(value) FROM system.events WHERE event = 'CASBlobPut'") or 0)
+    """Blob writes of every outcome from `cas_requests_total`: creates, conditional replaces and body uploads."""
+    return int(
+        node.query(
+            "SELECT sum(value) FROM system.dimensional_metrics WHERE metric = 'cas_requests_total' "
+            "AND labels['object'] = 'blob' AND labels['request'] IN ('put', 'compare_and_swap')"
+        )
+        or 0
+    )
 
 
 def active_part_names(node, table):
@@ -245,8 +252,13 @@ def fsck(node, disk=CA_DISK):
     ).splitlines()
     header, row = out[0].split("\t"), out[1].split("\t")
     summary = dict(zip(header, row))
-    assert "dangling" in summary, "unexpected FSCK summary shape: {}".format(out)
+    assert "blobs_missing" in summary, "unexpected FSCK summary shape: {}".format(out)
     return summary
+
+
+def missing_objects(summary):
+    """Blobs and manifest bodies a committed ref names and the pool does not hold."""
+    return int(summary["blobs_missing"]) + int(summary["manifests_missing_or_mismatched"])
 
 
 def gc_round(node, disk=CA_DISK):
@@ -359,7 +371,7 @@ def test_relink_happy_path_proof():
     """Task 16 step 2 — the happy path, proved POSITIVELY.
 
     Taxonomy row 4 (confirm `yes` -> `promote` -> `Committed`). The proof is the receiver's
-    `... finished (no bytes transferred)` line, which no other row can reach; `CASBlobPut == 0` and the
+    `... finished (no bytes transferred)` line, which no other row can reach; the blob write requests unchanged and the
     flat blob count are corroboration only (see the note at the top of this file).
     """
     node1 = cluster.instances["node1"]
@@ -1042,7 +1054,7 @@ def test_stalled_publish_protects_source_blobs_and_commits_nothing():
     # No dangling reference anywhere in the pool, from either mounter's point of view.
     for node in (node1, node2):
         summary = fsck(node)
-        assert summary["dangling"] == "0", "{} fsck: {}".format(node.name, summary)
+        assert missing_objects(summary) == 0, "{} fsck: {}".format(node.name, summary)
 
     # THE SOUNDNESS GUARD, and it is what makes the survival asserted earlier mean anything: with the
     # part gone from both replicas and the stalled attempt abandoned, its unique blobs are unreachable,
@@ -1063,7 +1075,7 @@ def test_stalled_publish_protects_source_blobs_and_commits_nothing():
         rounds += int(
             n.query(
                 "SELECT count() FROM system.cas_gc_log "
-                "WHERE event_type = 'Finish' AND outcome = 'Success'"
+                "WHERE event_type = 'RoundFinish' AND status = 'Ok'"
             ).strip()
             or 0
         )
@@ -1399,7 +1411,7 @@ def test_stopped_byte_fetch_leaves_no_tmp_fetch_ref(policy, disk):
         )
         entries = list_disk_dir(node2, disk, table_path) + list_disk_dir(node2, disk, table_path + "detached")
         assert not [e for e in entries if e.startswith("tmp-fetch_")], entries
-        assert fsck(node2, disk)["dangling"] == "0"
+        assert missing_objects(fsck(node2, disk)) == 0
         assert any_state_part_count(node2, table, part) == 0
 
         node2.query("SYSTEM START FETCHES {}".format(table))

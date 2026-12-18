@@ -2,7 +2,7 @@
 # Tags: no-fasttest
 # ^ cas is an object-storage metadata type; keep it off the minimal fasttest image.
 
-# Before this server's GC has succeeded once, `system.cas_mounts.last_success_age_seconds` is NULL and the
+# Before this server's GC has succeeded once, `system.cas_gc.last_success_time` is NULL and the
 # asynchronous metric `CASGCLastSuccessAgeSeconds_<disk>` is absent; both appear after the first round.
 # The long `cas_gc_interval_sec` keeps the background loop from running a round before `SYSTEM CAS GC RUN`.
 
@@ -31,7 +31,7 @@ SETTINGS disk = disk(
 INSERT INTO t_cas_gc_success_age_null SELECT number FROM numbers(100);
 """
 
-query_age="SELECT last_success_age_seconds IS NULL, last_success_age_seconds < 60 FROM system.cas_mounts WHERE disk LIKE '%${DISK}%' AND is_leader IS NOT NULL"
+query_age="SELECT last_success_time IS NULL, dateDiff('second', last_success_time, now()) < 60 FROM system.cas_gc WHERE disk_name = '${DISK}'"
 query_metric="SELECT count() FROM system.asynchronous_metrics WHERE metric = 'CASGCLastSuccessAgeSeconds_${DISK}'"
 
 echo 'before the first round'

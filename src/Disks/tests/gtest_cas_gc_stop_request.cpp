@@ -76,6 +76,7 @@ BlobMaterializationAction writeOnePart(const PoolPtr & store, const String & ns,
 UInt64 metricOr(const std::map<String, UInt64> & metrics, const String & name)
 {
     const auto it = metrics.find(name);
+    EXPECT_NE(it, metrics.end()) << "missing phase metric " << name;
     return it == metrics.end() ? 0 : it->second;
 }
 
@@ -298,9 +299,9 @@ public:
         });
         gc->setPhaseSink([&out](const GcPhaseRecord & record)
         {
-            if (record.phase == "fold_ref_intake")
+            if (record.phase == gcPhaseName(GcPhase::ReadRefChanges))
                 out.intake = record.metrics;
-            else if (record.phase == "fold_reduce")
+            else if (record.phase == gcPhaseName(GcPhase::ReduceBlobReferences))
                 out.reduce = record.metrics;
         });
         const size_t from = backend->journal().size();
@@ -379,8 +380,8 @@ private:
 void expectTheNextRoundContinuesFrom(HotLivesPool & pool, const std::map<String, RefTxnId> & reached)
 {
     const HotLivesPool::Round next = pool.run(/*step_ms=*/std::nullopt);
-    EXPECT_GT(metricOr(next.intake, "frontier_namespaces"), 0u);
-    EXPECT_EQ(metricOr(next.intake, "frontier_proven"), metricOr(next.intake, "frontier_namespaces")) << next.log;
+    EXPECT_GT(next.report.namespaces_in_frontier, 0u);
+    EXPECT_EQ(next.report.namespaces_proven, next.report.namespaces_in_frontier) << next.log;
     for (const String & ns : pool.hot)
     {
         SCOPED_TRACE(ns);
@@ -436,8 +437,8 @@ TEST(CASGcStopRequest, AStopDuringPlanningEndsTheLifeBeforeItsNextProbe)
     EXPECT_NE(cut.log.find("asked to stop"), String::npos) << cut.log;
     EXPECT_NE(cut.log.find("intake_slice_cut="), String::npos) << cut.log;
     EXPECT_EQ(cut.log.find("discovery_incomplete="), String::npos) << "an unplanned life was walked past its plan: " << cut.log;
-    EXPECT_GT(metricOr(cut.intake, "frontier_namespaces"), 0u);
-    EXPECT_EQ(metricOr(cut.intake, "frontier_proven"), 0u) << cut.log;
+    EXPECT_GT(cut.report.namespaces_in_frontier, 0u);
+    EXPECT_EQ(cut.report.namespaces_proven, 0u) << cut.log;
     EXPECT_EQ(cut.report.bodies_deleted, 0u);
     EXPECT_EQ(pool.backend->deleteTotal(), deleted_before) << "the stopped round deleted an object";
     EXPECT_TRUE(objectPresent(*pool.backend, body_key));
@@ -480,12 +481,19 @@ struct EmptyPoolWithCondemnedBlob
         return entry && entry->delete_pending;
     }
 
-    /// One round; the reduce phase's metrics. With `stop_at_catalog_read`, a stop is requested right after the
-    /// round's catalog read.
-    std::map<String, UInt64> round(bool stop_at_catalog_read)
+    struct ReduceRound
+    {
+        std::map<String, UInt64> reduce;
+        RoundReport report;
+    };
+
+    /// One round: the reduce phase's metrics and the report. With `stop_at_catalog_read`, a stop is requested right
+    /// after the round's catalog read.
+    ReduceRound round(bool stop_at_catalog_read)
     {
         std::atomic<bool> stop{false};
-        std::map<String, UInt64> reduce;
+        ReduceRound out;
+        auto & reduce = out.reduce;
         gc->setStopSignal([&stop] { return stop.load(); });
         gc->setRoundPointHookForTest([&](const Gc::RoundPointSiteForTest & site)
         {
@@ -494,15 +502,15 @@ struct EmptyPoolWithCondemnedBlob
         });
         gc->setPhaseSink([&reduce](const GcPhaseRecord & record)
         {
-            if (record.phase == "fold_reduce")
+            if (record.phase == gcPhaseName(GcPhase::ReduceBlobReferences))
                 reduce = record.metrics;
         });
-        runGateRound(store, *gc);
+        out.report = runGateRound(store, *gc);
         gc->setPhaseSink({});
         gc->setRoundPointHookForTest({});
         gc->setStopSignal({});
         EXPECT_EQ(stop.load(), stop_at_catalog_read) << "the round did not reach its catalog read";
-        return reduce;
+        return out;
     }
 
     std::shared_ptr<CountingBackend> backend = std::make_shared<CountingBackend>();
@@ -539,16 +547,16 @@ TEST(CASGcStopRequest, AStopAfterTheCatalogReadOfAnEmptyPoolSuppressesTheDeletin
     ASSERT_TRUE(pool.rowPending()) << "the round before the deleting one must leave the row pending";
 
     pool.backend->resetCounts();
-    const std::map<String, UInt64> stopped = pool.round(/*stop_at_catalog_read=*/true);
-    EXPECT_EQ(metricOr(stopped, "frontier_complete"), 1u) << "the proved-empty catalog completes the frontier";
-    EXPECT_EQ(metricOr(stopped, "suppress_destructive"), 1u) << "the stop must suppress the round's destructive work";
+    const auto stopped = pool.round(/*stop_at_catalog_read=*/true);
+    EXPECT_EQ(metricOr(stopped.reduce, GcKey::is_frontier_complete), 1u) << "the proved-empty catalog completes the frontier";
+    EXPECT_EQ(stopped.report.deletion_suppressed, true) << "the stop must suppress the round's destructive work";
     EXPECT_EQ(pool.backend->deleteCountForKeysContaining("/blobs/"), 0u) << "the stopped round deleted the body";
     EXPECT_EQ(pool.backend->deleteTotal(), 0u) << "the stopped round deleted an object";
     EXPECT_TRUE(pool.bodyPresent());
     EXPECT_TRUE(pool.rowPending()) << "the stopped round dropped the pending row";
 
-    const std::map<String, UInt64> next = pool.round(/*stop_at_catalog_read=*/false);
-    EXPECT_EQ(metricOr(next, "suppress_destructive"), 0u);
+    const auto next = pool.round(/*stop_at_catalog_read=*/false);
+    EXPECT_EQ(next.report.deletion_suppressed, false);
     EXPECT_FALSE(pool.bodyPresent()) << "the round after the stopped one must delete the body";
 }
 
@@ -560,7 +568,7 @@ TEST(CASGcStopRequest, AStopAtTheLastWalkSuppressesARoundWhoseFrontierIsComplete
         HotLivesPool control;
         ASSERT_NO_FATAL_FAILURE(control.prepare(/*parts=*/5));
         const HotLivesPool::Round round = control.run(/*step_ms=*/std::nullopt);
-        ASSERT_EQ(metricOr(round.reduce, "suppress_destructive"), 0u) << round.log;
+        ASSERT_EQ(round.report.deletion_suppressed, false) << round.log;
         ASSERT_FALSE(objectPresent(*control.backend, control.store->layout().blobKey(idOf(control.payload))))
             << "positive control: the unstopped round deletes the pending body";
     }
@@ -583,11 +591,11 @@ TEST(CASGcStopRequest, AStopAtTheLastWalkSuppressesARoundWhoseFrontierIsComplete
     pool.gc->setStopSignal({});
     ASSERT_EQ(final_walks, 1u) << "the stop must be raised at the intake's last walk only";
 
-    EXPECT_GT(metricOr(cut.intake, "frontier_namespaces"), 0u);
-    EXPECT_EQ(metricOr(cut.intake, "frontier_proven"), metricOr(cut.intake, "frontier_namespaces"))
+    EXPECT_GT(cut.report.namespaces_in_frontier, 0u);
+    EXPECT_EQ(cut.report.namespaces_proven, cut.report.namespaces_in_frontier)
         << "every life must finish its walk before the stop: " << cut.log;
-    EXPECT_EQ(metricOr(cut.reduce, "frontier_complete"), 1u) << cut.log;
-    EXPECT_EQ(metricOr(cut.reduce, "suppress_destructive"), 1u) << cut.log;
+    EXPECT_EQ(metricOr(cut.reduce, GcKey::is_frontier_complete), 1u) << cut.log;
+    EXPECT_EQ(cut.report.deletion_suppressed, true) << cut.log;
     EXPECT_NE(cut.log.find("asked to stop"), String::npos) << cut.log;
     EXPECT_EQ(cut.report.bodies_deleted, 0u);
     EXPECT_EQ(pool.backend->deleteTotal(), deleted_before) << "the stopped round deleted an object";
@@ -595,7 +603,7 @@ TEST(CASGcStopRequest, AStopAtTheLastWalkSuppressesARoundWhoseFrontierIsComplete
     EXPECT_TRUE(pool.row() && pool.row()->delete_pending) << "the stopped round dropped pending(t)";
 
     const HotLivesPool::Round next = pool.run(/*step_ms=*/std::nullopt);
-    EXPECT_EQ(metricOr(next.reduce, "suppress_destructive"), 0u) << next.log;
+    EXPECT_EQ(next.report.deletion_suppressed, false) << next.log;
     EXPECT_FALSE(objectPresent(*pool.backend, body_key)) << "the round after the stopped one must delete the body";
 }
 
@@ -620,9 +628,9 @@ TEST(CASGcStopRequest, ATickAfterAStopRequestSkipsTheOwnerCleanup)
         if (record.trigger != GcRoundLogRecord::Trigger::Scheduled)
             return;
         std::lock_guard lock(mutex);
-        if (record.event_type == GcRoundLogRecord::EventType::Start)
+        if (record.event_type == GcRoundLogRecord::EventType::RoundStart)
             gets_at_round_start.push_back(backend->getCount(catalog_key));
-        else if (record.event_type == GcRoundLogRecord::EventType::Finish && gets_at_round_start.size() == 1)
+        else if (record.event_type == GcRoundLogRecord::EventType::RoundFinish && gets_at_round_start.size() == 1)
             first_round_finished.set_value();
     });
     sched.setBeforeTickLockHookForTest([&]

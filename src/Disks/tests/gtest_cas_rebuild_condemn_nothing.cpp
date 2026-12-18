@@ -467,7 +467,7 @@ TEST(CASRebuildCondemnNothingFsck, HealthyArithmeticPoolIsClean)
     EXPECT_EQ(rep.chain_broken, 0u);
     EXPECT_EQ(rep.unchecked, 0u) << "a healthy namespace is PROVEN, not merely uncomplained-about";
     EXPECT_EQ(rep.ref_records_walked, 3u);
-    EXPECT_EQ(rep.dangling, 0u);
+    EXPECT_EQ(rep.dangling(), 0u);
 }
 
 /// A 404 BELOW a durable same-epoch id. Ids are dense `1..T` within `(namespace, epoch)` (INV-1), so
@@ -499,7 +499,7 @@ TEST(CASRebuildCondemnNothingFsck, MidChainHoleBelowAWitnessIsChainBroken)
         << "a finding is RECORDED, never thrown — an fsck that dies reports nothing";
     EXPECT_EQ(rep.chain_broken, 1u);
     EXPECT_FALSE(rep.clean()) << "chain-broken is a hard finding";
-    EXPECT_NE(formatFsckSummary(rep).find("chain_broken=1"), String::npos) << formatFsckSummary(rep);
+    EXPECT_NE(formatFsckSummary(rep).find("namespaces_chain_broken=1"), String::npos) << formatFsckSummary(rep);
 
     bool row = false;
     for (const FsckObject & o : rep.objects)
@@ -640,5 +640,5 @@ TEST(CASRebuildCondemnNothingFsck, OneBadNamespaceDoesNotAbortTheAudit)
     ASSERT_NO_THROW(rep = runFsck(*store, /*detail=*/true));
     EXPECT_EQ(rep.chain_broken, 1u);
     EXPECT_GE(rep.reachable, 1u) << "the namespace AFTER the broken one must still have been examined";
-    EXPECT_EQ(rep.dangling, 0u) << "`ns_b` is healthy; a wedged scan would have reported nothing about it";
+    EXPECT_EQ(rep.dangling(), 0u) << "`ns_b` is healthy; a wedged scan would have reported nothing about it";
 }

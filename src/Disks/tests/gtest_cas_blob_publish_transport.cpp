@@ -17,6 +17,7 @@
 #include <IO/ReadBufferFromString.h>
 #include <IO/S3/tests/CountingS3Server.h>
 #include <Common/CurrentThread.h>
+#include <Common/logger_useful.h>
 #include <Common/MemoryTracker.h>
 #include <Common/ProfileEvents.h>
 #include <Common/ThreadStatus.h>
@@ -225,11 +226,20 @@ TEST(CASBlobPublishTransport, LostPutIsRepublishedWithAFreshEnvelope)
     auto build = startBuild(pool, payload);
     const std::string path = s3Path(pool->layout().blobKey(DB::Cas::tests::idOf(payload)));
     const uint64_t failed_before = failedPublicationAttempts();
+    auto events = std::make_shared<DB::Cas::tests::SharedEventLog>();
+    pool->setEventSink([events](DB::Cas::CasEvent e) { events->push(std::move(e)); });
 
     DB::Cas::BlobSource source;
     source.size = payload.size();
     source.open = [payload] { return std::make_unique<DB::ReadBufferFromOwnString>(payload); };
     EXPECT_EQ(build->putBlob(DB::Cas::tests::idOf(payload), std::move(source)).size, payload.size());
+    pool->setEventSink(nullptr);
+
+    /// Both `PUT`s are on the row of the publication that landed; both `HEAD`s were answered on their first attempt.
+    EXPECT_TRUE(events->typed(DB::Cas::CasLogEventType::BlobProbe).empty());
+    const auto writes = events->typed(DB::Cas::CasLogEventType::BlobWrite);
+    ASSERT_EQ(writes.size(), 1u);
+    EXPECT_EQ(writes[0].attempts, std::optional<UInt64>(2));
 
     const auto puts = requestsTo(store, Verb::PutObject, path);
     ASSERT_EQ(puts.size(), 2u);
@@ -260,7 +270,28 @@ TEST(CASBlobPublishTransport, FirstFailedAttemptIsBelowWarning)
     build->putBlob(DB::Cas::tests::idOf(payload), std::move(source));
 
     EXPECT_EQ(capture.count("failed, attempt 1 of"), 0u) << capture.captured();
-    EXPECT_EQ(capture.count("failed, attempt 2 of"), 1u) << capture.captured();
+}
+
+/// The log limiter is process-wide per logger name, so the real logger's allowance may be spent by other tests; a
+/// logger of its own isolates it. The level is read off the captured message, not off the level helper.
+TEST(CASBlobPublishTransport, OnlyARepeatedFailedPublicationIsLoggedAsWarning)
+{
+    EXPECT_EQ(DB::Cas::publicationFailureLogLevel(0), DB::LogsLevel::information);
+    EXPECT_EQ(DB::Cas::publicationFailureLogLevel(1), DB::LogsLevel::warning);
+    EXPECT_EQ(DB::Cas::publicationFailureLogLevel(2), DB::LogsLevel::warning);
+
+    const String logger_name = "CasBlobPublishAttemptLevels";
+    DB::Cas::tests::ScopedLogCapture capture(logger_name, "information");
+    const auto log = getLogger(logger_name);
+    const uint64_t failed_before = failedPublicationAttempts();
+    DB::Cas::recordFailedPublicationAttempt(log, "k", DB::Cas::BlobPublicationTransport::Streaming, 0, 3, "first");
+    DB::Cas::recordFailedPublicationAttempt(log, "k", DB::Cas::BlobPublicationTransport::Streaming, 1, 3, "second");
+
+    EXPECT_EQ(failedPublicationAttempts() - failed_before, 2u);
+    EXPECT_EQ(capture.prioritiesOf("attempt 1 of 3: first"), std::vector<Poco::Message::Priority>{Poco::Message::PRIO_INFORMATION})
+        << capture.captured();
+    EXPECT_EQ(capture.prioritiesOf("attempt 2 of 3: second"), std::vector<Poco::Message::Priority>{Poco::Message::PRIO_WARNING})
+        << capture.captured();
 }
 
 /// A lost staged `CopyObject` is not resent: the staged copy is spent, so the retry streams.

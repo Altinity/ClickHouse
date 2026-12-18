@@ -2,11 +2,10 @@
 # Tags: no-fasttest
 # ^ cas is an object-storage metadata type; keep it off the minimal fasttest image.
 
-# Loading a table on a cas disk must not issue one S3 LIST per part file: checkSize asks
-# existsDirectory for every checksum entry of every part, and that probe used to LIST the table's
-# _files/ prefix each time. ATTACH reloads every part synchronously inside the query, so the ATTACH
-# query's own ProfileEvents (unaffected by parallel tests and by background work) are the oracle:
-# the LIST count of a 200-part table equals that of a 20-part table and stays below the part count.
+# ATTACH of a table on a cas disk reloads every part through checkSize, which asks existsDirectory for
+# every checksum entry of every part. The LIST count of the `existsDirectory` probes alone is pinned by
+# `CASDirectoryProbes.CheckSizeProbesOfFiftyPartsAddNoList`. This test checks that the parts load. The LIST
+# count of the ATTACH is pinned by `test_cas_s3::test_attach_lists_do_not_grow_with_parts`.
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
@@ -27,21 +26,9 @@ for n in 20 200; do
     ${CLICKHOUSE_CLIENT} -q "SELECT 'parts_$n', count() FROM system.parts
         WHERE database = currentDatabase() AND table = 't_$n' AND active"
     ${CLICKHOUSE_CLIENT} -q "DETACH TABLE t_$n"
-    ${CLICKHOUSE_CLIENT} --query_id "${CLICKHOUSE_DATABASE}_attach_$n" -q "ATTACH TABLE t_$n"
+    ${CLICKHOUSE_CLIENT} -q "ATTACH TABLE t_$n"
     ${CLICKHOUSE_CLIENT} -q "SELECT 'rows_after_attach_$n', count() FROM t_$n"
 done
-
-${CLICKHOUSE_CLIENT} -q "SYSTEM FLUSH LOGS query_log"
-
-${CLICKHOUSE_CLIENT} -q "
-WITH
-    (SELECT ProfileEvents['CASRootList'] FROM system.query_log
-      WHERE current_database = currentDatabase() AND type = 'QueryFinish'
-        AND query_id = '${CLICKHOUSE_DATABASE}_attach_20' ORDER BY event_time DESC LIMIT 1) AS l20,
-    (SELECT ProfileEvents['CASRootList'] FROM system.query_log
-      WHERE current_database = currentDatabase() AND type = 'QueryFinish'
-        AND query_id = '${CLICKHOUSE_DATABASE}_attach_200' ORDER BY event_time DESC LIMIT 1) AS l200
-SELECT 'lists_equal', l200 = l20, 'lists_below_parts', l200 < 20, 'lists_positive', l20 > 0"
 
 ${CLICKHOUSE_CLIENT} -q "DROP TABLE t_20"
 ${CLICKHOUSE_CLIENT} -q "DROP TABLE t_200"

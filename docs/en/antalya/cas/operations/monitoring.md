@@ -14,17 +14,20 @@ Content-addressed (`CAS`) storage exposes three system tables and a family of `C
 [debugging](/antalya/cas/operations/debugging) for incident-time tooling and
 [troubleshooting](/antalya/cas/operations/troubleshooting) for symptom-driven diagnosis.
 
-## The three system tables {#system-tables}
+## The system tables {#system-tables}
 
 | Table | Grain | Use it for |
 |---|---|---|
-| [`system.cas_mounts`](/operations/system-tables/cas_mounts) | One row per mount slot in the pool, read live from the backend on every query | Who is in the pool right now, lease/epoch state, which node holds GC leadership |
+| [`system.cas_pool_members`](/operations/system-tables/cas_pool_members) | One row per mount slot in the pool, read live from the store on every query | Who is in the pool right now and the lease and epoch state of each slot |
+| [`system.cas_disks`](/operations/system-tables/cas_disks) | One row per CAS disk of this server, from memory | The local state of each disk: mounted or not, lease, write pauses |
+| [`system.cas_gc`](/operations/system-tables/cas_gc) | One row per CAS disk of this server, from memory | Whether this server leads GC, when GC last succeeded, the round in flight |
 | [`system.cas_gc_log`](/operations/system-tables/cas_gc_log) | One `Start`/`Finish` row per GC round, plus one `Phase` row per phase reached | GC round outcomes, duration, and where a round's `LIST`/`GET`/`PUT`/`DELETE` budget went |
 | [`system.cas_log`](/operations/system-tables/cas_log) | One row per writer/GC decision (blob puts, dedup adoptions, retire decisions, dangling-access findings) | Fine-grained forensics for one part, one blob hash, or one round |
 
-`system.cas_mounts` is the only one of the three with no persisted backing log — it is a live view,
-so a transient backend error on one disk is skipped rather than blinding the whole query. The other
-two are ordinary `system.*_log` tables and follow the usual flush/retention settings.
+`system.cas_pool_members`, `system.cas_disks` and `system.cas_gc` have no persisted backing log. Only
+`system.cas_pool_members` sends requests to the store, and an unreachable pool fails the query unless a filter on `disk_name`
+alone leaves it out. `system.cas_gc_log` and `system.cas_log` are ordinary `system.*_log` tables and follow the
+usual flush/retention settings.
 
 Rows emitted before a log starts wait in the log's queue. When the log starts, they enter its normal flush
 cycle and are written at the next flush: after `flush_interval_milliseconds`, at the size threshold, or on
@@ -127,6 +130,48 @@ present at zero — query with `system_events_show_zero_values = 1` to tell "nev
 shown". A server restart resets `system.events` to zero, so a cumulative `CAS` total across a
 restart has to be computed from summed per-second deltas in `system.metric_log`, not read directly
 off `system.events`.
+
+## Disk metrics {#disk-metrics}
+
+Asynchronous metrics `<metric>_<disk>` of a CAS disk. `<disk>` is the CAS disk: a cache disk over it gets no metrics of its own.
+
+After `SYSTEM CAS FORGET`, a shutdown, or an identity loss or replacement of the pool, the disk no longer holds its pool. The `CASGCLastSuccessfulRoundDurationSeconds`, `CASNamespacesWedged` and `CASFsck*` metrics of the disk then disappear at the next asynchronous metrics update. On a remounted pool, `CASNamespacesWedged` returns at mount; `CASGCLastSuccessfulRoundDurationSeconds` returns after this server leads an attempt that ends `Ok` or `TooFewChanges`; `CASFsck*` return after the next `SYSTEM CAS FSCK`.
+
+### Duration of the last round {#disk-metrics-duration}
+
+| Metric | Counts | Written by | Absent when |
+|---|---|---|---|
+| `CASGCLastSuccessfulRoundDurationSeconds` | Duration of the last round this server led that ended `Ok` or `TooFewChanges` | This server | This server has not led such a round since it started |
+
+A pool has no round duration: a follower cannot measure it. Read it on the server with `CASGCIsLeader` = 1.
+
+### Wedged namespaces {#disk-metrics-wedged}
+
+| Metric | Counts | Written by | Absent when |
+|---|---|---|---|
+| `CASNamespacesWedged` | Namespaces whose ref appends are stopped until an uncertain write resolves; `namespaces_wedged` in `system.cas_disks` | This server | The disk does not hold its pool |
+
+### The last `fsck` {#disk-metrics-fsck}
+
+The server that runs `SYSTEM CAS FSCK` keeps some numbers of the last scan in memory and shows them as metrics. Each
+metric is `CASFsck` plus a field of the statement's result in PascalCase, with the word `gc` as `GC`; the fields are
+described in [command output](/antalya/cas/operations/debugging#output-fsck). Only the fields below are metrics; the
+rest of the result is in SQL only. The metrics are written by the server that ran the scan, are absent until it runs
+one, and are lost at a restart. Other servers of the pool never have them. A scan that fails with an exception keeps
+the previous numbers and raises `CASFsckRunsFailed`; a scan stopped by `KILL QUERY` or `max_execution_time` keeps them and raises nothing. A field that the scan did not measure has no metric.
+
+| Metric | Field of the result |
+|---|---|
+| `CASFsckAgeSeconds` | Seconds since the scan finished |
+| `CASFsckStatus` | `status` as a number: `Ok` = 1 or `Failed` = 5. `Skipped`, `Conflict` and `Deferred` do not occur. |
+| `CASFsckIsPartial` | `is_partial` |
+| `CASFsckBlobsMissing` | `blobs_missing` |
+| `CASFsckManifestsMissingOrMismatched` | `manifests_missing_or_mismatched` |
+| `CASFsckNamespacesChainBroken` | `namespaces_chain_broken` |
+| `CASFsckGCRunsCorrupted` | `gc_runs_corrupted` |
+| `CASFsckBlobsUnaccounted` | `blobs_unaccounted` |
+| `CASFsckBlobsUnreferenced` | `blobs_unreferenced` |
+| `CASFsckBlobsListedStoredBytes` | `blobs_listed_stored_bytes` |
 
 ## Reading GC health from cas_gc_log {#gc-health}
 
