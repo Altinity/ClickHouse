@@ -188,7 +188,7 @@
   {
    "type": "stat",
    "title": "Disks not live",
-   "description": "Servers whose CAS disk does not accept writes: writes paused, lost pool identity, startup or shutdown (asynchronous metric `CASDiskIsLive`, 0 means not live). `state` in `system.cas_disks` tells which. Red above 0.",
+   "description": "Servers whose CAS disk does not accept writes: writes paused, lost pool identity, startup or shutdown (asynchronous metric `CASDiskIsLive`, 0 means not live). `state` in `system.cas_disks` tells which. Red above 0. A server that is down drops out of this count: see `Servers not answering`.",
    "targets": [
     {
      "refId": "A",
@@ -2681,7 +2681,7 @@
    "id": 30,
    "gridPos": {
     "h": 5,
-    "w": 24,
+    "w": 16,
     "x": 0,
     "y": 33
    },
@@ -3452,7 +3452,7 @@
   {
    "type": "stat",
    "title": "Live data (stored)",
-   "description": "Bytes the pool holds for blobs that at least one part references: payload bytes plus one blob header per blob. Approximate: the header size is the variable header_len (256 unless the pool was created with another value). It counts a referenced blob whose body is missing from the bucket, and leaves out garbage and manifests. It counts everything a manifest references, including outdated parts that are not yet removed (compare with system.parts where active = 0). Shows \"no value\", never 0, when the pool shows no statistics or the blob sums are unknown. Disks that mount one pool show the same figures and are added up here: select one disk per pool. The figure is as old as the newest GC fold: see statistics_age_s in the table Garbage now.",
+   "description": "Bytes the pool holds for blobs that at least one part references: payload bytes plus one blob header per blob. Approximate: the header size is the variable header_len (256 unless the pool was created with another value). It counts a referenced blob whose body is missing from the bucket, and leaves out garbage and manifests. It counts everything a manifest references, including outdated parts that are not yet removed (compare with system.parts where active = 0). Frequent full-table mutations or merges keep the old parts for `old_parts_lifetime` (8 minutes by default) and remove them in batches, so the figure can stay several times the active size for 8 to 13 minutes: see docs/en/antalya/cas/operations/troubleshooting.md#outdated-parts-hold-bytes. Shows \"no value\", never 0, when the pool shows no statistics or the blob sums are unknown. Disks that mount one pool show the same figures and are added up here: select one disk per pool. The figure is as old as the newest GC fold: see statistics_age_s in the table Garbage now.",
    "targets": [
     {
      "refId": "A",
@@ -3516,7 +3516,7 @@
    "id": 43,
    "gridPos": {
     "h": 4,
-    "w": 4,
+    "w": 3,
     "x": 0,
     "y": 14
    }
@@ -3596,8 +3596,8 @@
    "id": 44,
    "gridPos": {
     "h": 4,
-    "w": 4,
-    "x": 4,
+    "w": 3,
+    "x": 3,
     "y": 14
    }
   },
@@ -3669,15 +3669,15 @@
    "id": 45,
    "gridPos": {
     "h": 4,
-    "w": 4,
-    "x": 8,
+    "w": 3,
+    "x": 6,
     "y": 14
    }
   },
   {
    "type": "stat",
    "title": "Dropped tables waiting, oldest (GC rounds)",
-   "description": "GC rounds since the oldest dropped table (a namespace in state Removing) was dropped. Rounds, not seconds: a table dropped seconds ago already counts one round. Multiply by cas_gc_interval_sec (60 unless changed) for an approximate time. The number of dropped tables waiting is ns_removing in the pool inventory table. Shows \"no value\" when none waits, when the drop round is unknown, and when the pool shows no statistics. The figure is as old as the newest GC fold: see statistics_age_s in the table Garbage now.",
+   "description": "GC rounds since the oldest dropped table (a namespace in state Removing) was dropped. Rounds, not seconds: a table dropped seconds ago already counts one round, and a round is the round length plus `cas_gc_interval_sec`: the next tile shows seconds. A small age with a growing count means rounds got longer, not that GC stalled: see docs/en/antalya/cas/operations/troubleshooting.md#dropped-tables-growing. Shows \"no value\" when none waits, when the drop round is unknown, and when the pool shows no statistics. The figure is as old as the newest GC fold: see statistics_age_s in the table Garbage now.",
    "targets": [
     {
      "refId": "A",
@@ -3741,8 +3741,8 @@
    "id": 46,
    "gridPos": {
     "h": 4,
-    "w": 4,
-    "x": 12,
+    "w": 3,
+    "x": 9,
     "y": 14
    }
   },
@@ -3844,8 +3844,8 @@
    "id": 47,
    "gridPos": {
     "h": 4,
-    "w": 4,
-    "x": 16,
+    "w": 3,
+    "x": 18,
     "y": 14
    }
   },
@@ -3919,6 +3919,512 @@
     "w": 8,
     "x": 16,
     "y": 55
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Dropped tables waiting (count)",
+   "description": "Number of dropped tables (namespaces in state Removing) that GC has not erased yet. About the number of tables dropped during the last two rounds when GC keeps up, so it grows when drops arrive faster than rounds finish. A count that keeps growing while the age tile stays small is the signal: ticket rule `CasNamespaceBacklogGrowing` in the Prometheus rules, docs/en/antalya/cas/operations/troubleshooting.md#dropped-tables-growing. Shows \"no value\" when the pool shows no statistics. The figure is as old as the newest GC fold: see statistics_age_s in the table Garbage now.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT if(countIf(r IS NULL) = count(), NULL, max(r)) AS removing_count\nFROM (\nSELECT disk_name, argMax(tuple(namespaces_removing), statistics_generation).1 AS r\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\nGROUP BY disk_name\n)",
+     "rawQuery": "SELECT if(countIf(r IS NULL) = count(), NULL, max(r)) AS removing_count\nFROM (\nSELECT disk_name, argMax(tuple(namespaces_removing), statistics_generation).1 AS r\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\nGROUP BY disk_name\n)",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "noValue": "no value"
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 49,
+   "gridPos": {
+    "h": 4,
+    "w": 3,
+    "x": 12,
+    "y": 14
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Dropped tables waiting, oldest (about s)",
+   "description": "Oldest dropped table age in seconds, estimated as rounds x (length of the leader's last finished round + `gc_interval_sec`). The rounds are exact and the length is the last one, so the figure is approximate. Shows \"no value\" when none waits or the pool shows no statistics.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT (SELECT max(r) FROM (\nSELECT disk_name, argMax(tuple(namespaces_removing_oldest_age_rounds), statistics_generation).1 AS r\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\nGROUP BY disk_name\n)) * ((SELECT max(last_round_duration_microseconds) / 1000000\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND is_leader = 1) + $gc_interval_sec) AS oldest_removing_about_s",
+     "rawQuery": "SELECT (SELECT max(r) FROM (\nSELECT disk_name, argMax(tuple(namespaces_removing_oldest_age_rounds), statistics_generation).1 AS r\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\nGROUP BY disk_name\n)) * ((SELECT max(last_round_duration_microseconds) / 1000000\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND is_leader = 1) + $gc_interval_sec) AS oldest_removing_about_s",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "noValue": "no value"
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 50,
+   "gridPos": {
+    "h": 4,
+    "w": 3,
+    "x": 15,
+    "y": 14
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Servers not answering",
+   "description": "Servers that the selected `cluster` lists but that do not answer: the cluster definition minus the servers that return a row. Needs `skip_unavailable_shards = 1` for the datasource user; without it one unreachable server fails every panel that reads all servers. Red above 0. A running server that waits for its old mount lease at start also does not answer: see docs/en/antalya/cas/operations/health.md#restart-wait.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT (SELECT count() FROM system.clusters WHERE cluster = '$cluster') - (SELECT uniqExact(hostName()) FROM clusterAllReplicas('$cluster', system.one)) AS not_answering",
+     "rawQuery": "SELECT (SELECT count() FROM system.clusters WHERE cluster = '$cluster') - (SELECT uniqExact(hostName()) FROM clusterAllReplicas('$cluster', system.one)) AS not_answering",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 1
+       }
+      ]
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 51,
+   "gridPos": {
+    "h": 4,
+    "w": 3,
+    "x": 21,
+    "y": 9
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "table",
+   "title": "Pool members by state",
+   "description": "Every mount slot of the pool by state, `Terminated` and `Fenced` included. `Pool members that can hold GC back` lists only the slots that can hold GC back, and the Prometheus panels carry `Live` and `Fenced` only. Runs on the server the datasource points to. `cas_pool_members` LISTs and GETs the pool on every query: refresh at 1 min or slower, do not wrap it in `clusterAllReplicas`. GC reads every slot each round, so hundreds of `Terminated` or `Fenced` slots (throw-away or renamed replicas) lengthen the round: see docs/en/antalya/cas/operations/troubleshooting.md#many-departed-members. Reads the object store, so it fails during an outage.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT disk_name, state, count() AS members, min(lease_expiration_time) AS oldest_lease_expiration, max(lease_expiration_time) AS newest_lease_expiration\nFROM system.cas_pool_members\nWHERE disk_name IN ($disk)\nGROUP BY disk_name, state\nORDER BY disk_name, state",
+     "rawQuery": "SELECT disk_name, state, count() AS members, min(lease_expiration_time) AS oldest_lease_expiration, max(lease_expiration_time) AS newest_lease_expiration\nFROM system.cas_pool_members\nWHERE disk_name IN ($disk)\nGROUP BY disk_name, state\nORDER BY disk_name, state",
+     "format": "table",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "align": "auto",
+      "cellOptions": {
+       "type": "auto"
+      }
+     },
+     "noValue": "none"
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "state"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "value",
+          "options": {
+           "Expired": {
+            "color": "red",
+            "index": 0
+           },
+           "Corrupt": {
+            "color": "red",
+            "index": 1
+           },
+           "Fenced": {
+            "color": "orange",
+            "index": 2
+           },
+           "Terminated": {
+            "color": "orange",
+            "index": 3
+           },
+           "Retired": {
+            "color": "text",
+            "index": 4
+           },
+           "Live": {
+            "color": "green",
+            "index": 5
+           }
+          }
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm"
+   },
+   "id": 52,
+   "gridPos": {
+    "h": 5,
+    "w": 8,
+    "x": 16,
+    "y": 33
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "row",
+   "title": "INSERT pressure: delayed, rejected, parts per partition",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 80
+   },
+   "id": 53
+  },
+  {
+   "type": "timeseries",
+   "title": "Delayed and rejected INSERTs per second",
+   "description": "Blocks that a MergeTree table delayed (`DelayedInserts`, the first sign) or rejected with `TOO_MANY_PARTS`, code 252 (`RejectedInserts`, the client sees an error), because a partition has too many active parts. Server-wide, all MergeTree tables. Many very small INSERTs on a CAS disk make one part and one manifest each: see docs/en/antalya/cas/operations/troubleshooting.md#inserts-too-many-parts.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT $timeSeries AS t,\n       sum(ProfileEvent_DelayedInserts) / $interval AS delayed,\n       sum(ProfileEvent_RejectedInserts) / $interval AS rejected\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host)\nGROUP BY t\nORDER BY t",
+     "rawQuery": "SELECT $timeSeries AS t,\n       sum(ProfileEvent_DelayedInserts) / $interval AS delayed,\n       sum(ProfileEvent_RejectedInserts) / $interval AS rejected\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host)\nGROUP BY t\nORDER BY t",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "reqps",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 54,
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 0,
+    "y": 81
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Most parts in one partition",
+   "description": "Largest number of active parts in one partition over all MergeTree tables of the server (`MaxPartCountForPartition`). INSERTs into that partition are delayed at the table setting `parts_to_delay_insert` and rejected at `parts_to_throw_insert`: read both for the table from `system.tables.engine_full` or the table definition, not from `system.merge_tree_settings`, which shows the server default. See docs/en/antalya/cas/operations/troubleshooting.md#inserts-too-many-parts.",
+   "targets": [
+    {
+     "refId": "A",
+     "query": "SELECT $timeSeries AS t, hostname AS series, max(value) AS v\nFROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\nWHERE $timeFilter AND hostname IN ($host) AND metric = 'MaxPartCountForPartition'\nGROUP BY t, series\nORDER BY t",
+     "rawQuery": "SELECT $timeSeries AS t, hostname AS series, max(value) AS v\nFROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\nWHERE $timeFilter AND hostname IN ($host) AND metric = 'MaxPartCountForPartition'\nGROUP BY t, series\nORDER BY t",
+     "format": "time_series",
+     "intervalFactor": 1,
+     "interval": "",
+     "round": "0s",
+     "extrapolate": true,
+     "skip_comments": true,
+     "add_metadata": false,
+     "contextWindowSize": "10",
+     "editorMode": "sql",
+     "database": "system",
+     "table": "",
+     "dateTimeColDataType": "event_time",
+     "dateColDataType": "event_date",
+     "dateTimeType": "DATETIME",
+     "useWindowFuncForTimeSeries": false,
+     "datasource": {
+      "type": "vertamedia-clickhouse-datasource",
+      "uid": "${ds}"
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "table",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 55,
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 12,
+    "y": 81
+   },
+   "datasource": {
+    "type": "vertamedia-clickhouse-datasource",
+    "uid": "${ds}"
    }
   }
  ]

@@ -238,11 +238,11 @@
   {
    "type": "stat",
    "title": "Disks not live",
-   "description": "Servers whose CAS disk does not accept writes: writes paused, lost pool identity, startup or shutdown (`CASDiskIsLive` is 0). Red above 0. The state name is in `system.cas_disks`.",
+   "description": "Servers whose CAS disk does not accept writes: writes paused, lost pool identity, startup or shutdown (`CASDiskIsLive` is 0), plus servers that are not scraped (see `Servers not scraped`): a server that is down reports no disk metric, so without that term it would not count. Red above 0. The state name is in `system.cas_disks`.",
    "targets": [
     {
      "refId": "A",
-     "expr": "count({__name__=~\"chi_clickhouse_metric_CASDiskIsLive_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == 0) or vector(0)",
+     "expr": "(count({__name__=~\"chi_clickhouse_metric_CASDiskIsLive_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == 0) or vector(0)) + (count(up{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == 0) or vector(0)) + (count(chi_clickhouse_metric_fetch_errors{fetch_type=\"system_metrics\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == 1) or vector(0))",
      "legendFormat": "",
      "instant": true,
      "range": false,
@@ -431,11 +431,11 @@
   {
    "type": "stat",
    "title": "No mounted pool",
-   "description": "Hosts that report no mounted CAS pool. The metric `CASNamespacesWedged` exists only while the disk holds its pool, so a host without it has no mounted pool. The exact disk state is in `system.cas_disks`. Counts hosts that lack every selected disk. Assumes every selected host has a CAS disk.",
+   "description": "Hosts that report no mounted CAS pool, plus servers that are not scraped (see `Servers not scraped`). The metric `CASNamespacesWedged` exists only while the disk holds its pool, so a host without it has no mounted pool. The exact disk state is in `system.cas_disks`. Counts hosts that lack every selected disk. Assumes every selected host has a CAS disk. A server that waits for its old mount lease at start has no mounted pool yet: see docs/en/antalya/cas/operations/health.md#restart-wait.",
    "targets": [
     {
      "refId": "A",
-     "expr": "count(chi_clickhouse_metric_Uptime{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) - (count(count by (chi, namespace, hostname)({__name__=~\"chi_clickhouse_metric_CASNamespacesWedged_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})) or vector(0))",
+     "expr": "count(chi_clickhouse_metric_Uptime{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) - (count(count by (chi, namespace, hostname)({__name__=~\"chi_clickhouse_metric_CASNamespacesWedged_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})) or vector(0)) + (count(up{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == 0) or vector(0)) + (count(chi_clickhouse_metric_fetch_errors{fetch_type=\"system_metrics\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == 1) or vector(0))",
      "legendFormat": "__auto",
      "instant": true,
      "range": false,
@@ -1840,13 +1840,25 @@
   },
   {
    "type": "timeseries",
-   "title": "Object-store error ratio",
-   "description": "Non-throttling errors over all S3 requests, server-wide. Above 5 % for 5 min needs a look. No split into 4xx, 5xx and timeouts. The panel subtracts the expected 404 answers of the HEAD that precedes each new CAS blob. The exporter has no such counter, so they are approximated as blobs written minus blobs written over a deletion intent: the panel can read a little low, never below 0.",
+   "title": "Object-store error ratio (5 min)",
+   "description": "Non-throttling errors over all S3 requests, server-wide, over the same 5 minutes as the rule `CasStoreErrorRatioHigh`, which also needs at least 100 requests and 10 failures in the last minute. Above 5 % for 5 min needs a look. No split into 4xx, 5xx and timeouts. The solid line subtracts the expected 404 answers of the HEAD that precedes each new CAS blob. The exporter has no such counter, so they are approximated as blobs written minus blobs written over a deletion intent: the line can read a little low, never below 0. The dashed `raw` line counts every error, expected 404s included: the gap between the lines is that correction. A burst that ended a few minutes ago still shows here; the last-minute count is in the panel `Failed or throttled S3 requests in the last minute`.",
    "targets": [
     {
      "refId": "A",
-     "expr": "clamp_min(sum by (hostname) (label_replace(rate(chi_clickhouse_event_S3ReadRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"S3ReadRequestsErrors\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_S3WriteRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"S3WriteRequestsErrors\", \"__name__\", \".*\")) - ((sum by (hostname) (rate(chi_clickhouse_event_CASBlobsWritten{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) or on (hostname) 0 * sum by (hostname) (label_replace(rate(chi_clickhouse_event_S3ReadRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"S3ReadRequestsErrors\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_S3WriteRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"S3WriteRequestsErrors\", \"__name__\", \".*\"))) - (sum by (hostname) (rate(chi_clickhouse_event_CASBlobsWrittenOverIntent{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) or on (hostname) 0 * sum by (hostname) (label_replace(rate(chi_clickhouse_event_S3ReadRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"S3ReadRequestsErrors\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_S3WriteRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"S3WriteRequestsErrors\", \"__name__\", \".*\")))), 0) / sum by (hostname) (label_replace(rate(chi_clickhouse_event_S3ReadRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"S3ReadRequestsCount\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_S3WriteRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"S3WriteRequestsCount\", \"__name__\", \".*\"))",
+     "expr": "clamp_min(sum by (hostname) (label_replace(rate(chi_clickhouse_event_S3ReadRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[5m]), \"event\", \"S3ReadRequestsErrors\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_S3WriteRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[5m]), \"event\", \"S3WriteRequestsErrors\", \"__name__\", \".*\")) - ((sum by (hostname) (rate(chi_clickhouse_event_CASBlobsWritten{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[5m])) or on (hostname) 0 * sum by (hostname) (label_replace(rate(chi_clickhouse_event_S3ReadRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[5m]), \"event\", \"S3ReadRequestsErrors\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_S3WriteRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[5m]), \"event\", \"S3WriteRequestsErrors\", \"__name__\", \".*\"))) - (sum by (hostname) (rate(chi_clickhouse_event_CASBlobsWrittenOverIntent{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[5m])) or on (hostname) 0 * sum by (hostname) (label_replace(rate(chi_clickhouse_event_S3ReadRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[5m]), \"event\", \"S3ReadRequestsErrors\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_S3WriteRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[5m]), \"event\", \"S3WriteRequestsErrors\", \"__name__\", \".*\")))), 0) / sum by (hostname) (label_replace(rate(chi_clickhouse_event_S3ReadRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[5m]), \"event\", \"S3ReadRequestsCount\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_S3WriteRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[5m]), \"event\", \"S3WriteRequestsCount\", \"__name__\", \".*\"))",
      "legendFormat": "{{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "B",
+     "expr": "sum by (hostname) (label_replace(rate(chi_clickhouse_event_S3ReadRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[5m]), \"event\", \"S3ReadRequestsErrors\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_S3WriteRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[5m]), \"event\", \"S3WriteRequestsErrors\", \"__name__\", \".*\")) / sum by (hostname) (label_replace(rate(chi_clickhouse_event_S3ReadRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[5m]), \"event\", \"S3ReadRequestsCount\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_S3WriteRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[5m]), \"event\", \"S3WriteRequestsCount\", \"__name__\", \".*\"))",
+     "legendFormat": "raw {{hostname}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -1888,7 +1900,30 @@
       }
      }
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": "^raw .*"
+      },
+      "properties": [
+       {
+        "id": "custom.lineStyle",
+        "value": {
+         "fill": "dash",
+         "dash": [
+          6,
+          6
+         ]
+        }
+       },
+       {
+        "id": "custom.lineWidth",
+        "value": 1
+       }
+      ]
+     }
+    ]
    },
    "options": {
     "legend": {
@@ -2665,7 +2700,7 @@
   {
    "type": "stat",
    "title": "Live data (stored)",
-   "description": "Bytes the pool holds for blobs that at least one part references: payload bytes plus one blob header per blob. Approximate: the header size is the variable header_len (256 unless the pool was created with another value). It counts a referenced blob whose body is missing from the bucket, and leaves out garbage and manifests. It counts everything a manifest references, including outdated parts that are not yet removed (compare with system.parts where active = 0). Shows \"no value\", never 0, when the pool shows no statistics or the blob sums are unknown. Disks that mount one pool show the same figures and are added up here: select one disk per pool. The figure is as old as the newest GC fold: see the Statistics age tile.",
+   "description": "Bytes the pool holds for blobs that at least one part references: payload bytes plus one blob header per blob. Approximate: the header size is the variable header_len (256 unless the pool was created with another value). It counts a referenced blob whose body is missing from the bucket, and leaves out garbage and manifests. It counts everything a manifest references, including outdated parts that are not yet removed (compare with system.parts where active = 0). Frequent full-table mutations or merges keep the old parts for `old_parts_lifetime` (8 minutes by default) and remove them in batches, so the figure can stay several times the active size for 8 to 13 minutes: see docs/en/antalya/cas/operations/troubleshooting.md#outdated-parts-hold-bytes. Shows \"no value\", never 0, when the pool shows no statistics or the blob sums are unknown. Disks that mount one pool show the same figures and are added up here: select one disk per pool. The figure is as old as the newest GC fold: see the Statistics age tile.",
    "targets": [
     {
      "refId": "A",
@@ -2717,7 +2752,7 @@
    "id": 39,
    "gridPos": {
     "h": 4,
-    "w": 4,
+    "w": 3,
     "x": 0,
     "y": 14
    }
@@ -2785,8 +2820,8 @@
    "id": 40,
    "gridPos": {
     "h": 4,
-    "w": 4,
-    "x": 4,
+    "w": 3,
+    "x": 3,
     "y": 14
    }
   },
@@ -2846,15 +2881,15 @@
    "id": 41,
    "gridPos": {
     "h": 4,
-    "w": 4,
-    "x": 8,
+    "w": 3,
+    "x": 6,
     "y": 14
    }
   },
   {
    "type": "stat",
    "title": "Dropped tables waiting, oldest (GC rounds)",
-   "description": "GC rounds since the oldest dropped table (a namespace in state Removing) was dropped. Rounds, not seconds: a table dropped seconds ago already counts one round. Multiply by cas_gc_interval_sec (60 unless changed) for an approximate time. The number of dropped tables waiting is ns_removing in the pool inventory table. Shows \"no value\" when none waits, when the drop round is unknown, and when the pool shows no statistics. The figure is as old as the newest GC fold: see the Statistics age tile.",
+   "description": "GC rounds since the oldest dropped table (a namespace in state Removing) was dropped. Rounds, not seconds: a table dropped seconds ago already counts one round, and a round is the round length plus `cas_gc_interval_sec`: the next tile shows seconds. A small age with a growing count means rounds got longer, not that GC stalled: see docs/en/antalya/cas/operations/troubleshooting.md#dropped-tables-growing. Shows \"no value\" when none waits, when the drop round is unknown, and when the pool shows no statistics. The figure is as old as the newest GC fold: see the Statistics age tile.",
    "targets": [
     {
      "refId": "A",
@@ -2906,8 +2941,8 @@
    "id": 42,
    "gridPos": {
     "h": 4,
-    "w": 4,
-    "x": 12,
+    "w": 3,
+    "x": 9,
     "y": 14
    }
   },
@@ -2974,8 +3009,8 @@
    "id": 43,
    "gridPos": {
     "h": 4,
-    "w": 4,
-    "x": 16,
+    "w": 3,
+    "x": 18,
     "y": 14
    }
   },
@@ -3065,8 +3100,8 @@
    "id": 44,
    "gridPos": {
     "h": 4,
-    "w": 4,
-    "x": 20,
+    "w": 3,
+    "x": 21,
     "y": 14
    }
   },
@@ -3129,6 +3164,338 @@
     "x": 16,
     "y": 35
    }
+  },
+  {
+   "type": "stat",
+   "title": "Servers not scraped",
+   "description": "Scrape targets that are down or unreachable: `up` is 0, or the operator exporter reports `fetch_errors` for `system_metrics`. A server that is down has no series, so the other tiles cannot show it. Red above 0. The `up` term counts only targets that carry the `namespace`, `chi` and `hostname` labels, as in `scrape-config-example.yml`; with the operator exporter the `fetch_errors` term covers each server. See docs/en/antalya/cas/operations/health.md#member-gone.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "(count(up{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == 0) or vector(0)) + (count(chi_clickhouse_metric_fetch_errors{fetch_type=\"system_metrics\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == 1) or vector(0))",
+     "legendFormat": "",
+     "instant": true,
+     "range": false,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 1
+       }
+      ]
+     }
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 3,
+    "x": 21,
+    "y": 9
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 46
+  },
+  {
+   "type": "stat",
+   "title": "Dropped tables waiting (count)",
+   "description": "Number of dropped tables (namespaces in state Removing) that GC has not erased yet. About the number of tables dropped during the last two rounds when GC keeps up, so it grows when drops arrive faster than rounds finish. A count that keeps growing while the age tile stays small is the signal: ticket rule `CasNamespaceBacklogGrowing`, docs/en/antalya/cas/operations/troubleshooting.md#dropped-tables-growing. Shows \"no value\" when the pool shows no statistics. The figure is as old as the newest GC fold: see the Statistics age tile.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "max({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesRemoving_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == scalar(max({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))))",
+     "legendFormat": "__auto",
+     "instant": true,
+     "range": false,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "noValue": "no value"
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 47,
+   "gridPos": {
+    "h": 4,
+    "w": 3,
+    "x": 12,
+    "y": 14
+   }
+  },
+  {
+   "type": "stat",
+   "title": "Dropped tables waiting, oldest (about s)",
+   "description": "Oldest dropped table age in seconds, estimated as rounds x (length of the leader's last good round + `gc_interval_sec`). The rounds are exact and the length is the last one, so the figure is approximate. Shows \"no value\" when none waits or the pool shows no statistics.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "(max({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesRemovingOldestAgeRounds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == scalar(max({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))))) * (max(max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASGCLastSuccessfulRoundDurationSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASGCLastSuccessfulRoundDurationSeconds_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASGCIsLeader_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASGCIsLeader_(.*)\") == 1))) + $gc_interval_sec)",
+     "legendFormat": "__auto",
+     "instant": true,
+     "range": false,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "noValue": "no value"
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "auto",
+    "orientation": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "id": 48,
+   "gridPos": {
+    "h": 4,
+    "w": 3,
+    "x": 15,
+    "y": 14
+   }
+  },
+  {
+   "type": "row",
+   "title": "INSERT pressure: delayed, rejected, parts per partition",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 53
+   },
+   "id": 49
+  },
+  {
+   "type": "timeseries",
+   "title": "Delayed and rejected INSERTs per second",
+   "description": "Blocks that a MergeTree table delayed (`DelayedInserts`, the first sign) or rejected with `TOO_MANY_PARTS`, code 252 (`RejectedInserts`, the client sees an error), because a partition has too many active parts. Server-wide, all MergeTree tables. Many very small INSERTs on a CAS disk make one part and one manifest each: see docs/en/antalya/cas/operations/troubleshooting.md#inserts-too-many-parts. Alert: `CasInsertsRejected`.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "sum by (hostname) (rate(chi_clickhouse_event_DelayedInserts{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "delayed {{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    },
+    {
+     "refId": "B",
+     "expr": "sum by (hostname) (rate(chi_clickhouse_event_RejectedInserts{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "rejected {{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "ops",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": true
+     }
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 0,
+    "y": 54
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 50
+  },
+  {
+   "type": "timeseries",
+   "title": "Most parts in one partition",
+   "description": "Largest number of active parts in one partition over all MergeTree tables of the server (`MaxPartCountForPartition`). INSERTs into that partition are delayed at the table setting `parts_to_delay_insert` and rejected at `parts_to_throw_insert`: read both for the table from `system.tables.engine_full` or the table definition, not from `system.merge_tree_settings`, which shows the server default. See docs/en/antalya/cas/operations/troubleshooting.md#inserts-too-many-parts.",
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "max by (hostname) (chi_clickhouse_metric_MaxPartCountForPartition{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "legendFormat": "{{hostname}}",
+     "instant": false,
+     "range": true,
+     "editorMode": "code",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${datasource}"
+     }
+    }
+   ],
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": true
+     }
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 12,
+    "y": 54
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 51
   }
  ]
 }
