@@ -342,8 +342,8 @@
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT min(value) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASWriteAdmissionRemainingSeconds_') AND substring(metric, position(metric, '_') + 1) IN ($disk)",
-     "rawQuery": "SELECT min(value) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASWriteAdmissionRemainingSeconds_') AND substring(metric, position(metric, '_') + 1) IN ($disk)",
+     "query": "SELECT minOrNull(value) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASWriteAdmissionRemainingSeconds_') AND substring(metric, position(metric, '_') + 1) IN ($disk)",
+     "rawQuery": "SELECT minOrNull(value) AS v FROM clusterAllReplicas('$cluster', system.asynchronous_metrics) WHERE startsWith(metric, 'CASWriteAdmissionRemainingSeconds_') AND substring(metric, position(metric, '_') + 1) IN ($disk)",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -1902,7 +1902,7 @@
   {
    "type": "stat",
    "title": "Oldest garbage (GC rounds)",
-   "description": "How many GC rounds the oldest condemned blob has waited for deletion, from the newest statistics of each disk. Grows when GC cannot delete. Empty when no candidate exists. Covers only candidates without a deletion intent: a blob whose body is already deleted does not count. Orange at 5 rounds, red at 120 rounds, where the rule `CasOldestGarbageAgeHigh` fires.",
+   "description": "How many GC rounds the oldest condemned blob has waited for deletion, from the newest statistics of each disk. Grows when GC cannot confirm intents (`CASGCIntentCreatesUnconfirmed`) or folds are suppressed (`CASGCFoldsSuppressed`), which holds the intent creates of older candidates. Empty when no candidate exists. Covers only candidates without a confirmed deletion intent: a blob whose intent GC confirmed, or whose body is already deleted, does not count. Orange at 5 rounds, red at 120 rounds. The rule `CasOldestGarbageAgeHigh` fires above 120 for 15 minutes.",
    "targets": [
     {
      "refId": "A",
@@ -2173,12 +2173,12 @@
   {
    "type": "table",
    "title": "GC leader and last success per disk",
-   "description": "last_success_age_s is the minimum over servers: the age of the freshest success anywhere on the disk.",
+   "description": "last_success_age_s is the minimum over servers: the age of the freshest success anywhere on the disk. NULL until a server of the disk has led a good round since start. Orange at 120 s, red at 600 s, as on the tile Last good GC.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT disk_name,\n       countIf(is_leader = 1) AS leaders,\n       count() AS servers,\n       countIf(state = 'Running') AS running_now,\n       argMaxIf(hostName(), last_success_time, is_leader = 1) AS leader_host,\n       min(if(last_success_time IS NULL, 4294967295, dateDiff('second', last_success_time, now()))) AS last_success_age_s,\n       maxIf(too_few_changes_rounds, is_leader = 1) AS too_few_changes_rounds,\n       anyIf(last_round_status, is_leader = 1) AS leader_last_status\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND state != 'Disabled'\nGROUP BY disk_name\nORDER BY disk_name",
-     "rawQuery": "SELECT disk_name,\n       countIf(is_leader = 1) AS leaders,\n       count() AS servers,\n       countIf(state = 'Running') AS running_now,\n       argMaxIf(hostName(), last_success_time, is_leader = 1) AS leader_host,\n       min(if(last_success_time IS NULL, 4294967295, dateDiff('second', last_success_time, now()))) AS last_success_age_s,\n       maxIf(too_few_changes_rounds, is_leader = 1) AS too_few_changes_rounds,\n       anyIf(last_round_status, is_leader = 1) AS leader_last_status\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND state != 'Disabled'\nGROUP BY disk_name\nORDER BY disk_name",
+     "query": "SELECT disk_name,\n       countIf(is_leader = 1) AS leaders,\n       count() AS servers,\n       countIf(state = 'Running') AS running_now,\n       argMaxIf(hostName(), last_success_time, is_leader = 1) AS leader_host,\n       min(dateDiff('second', last_success_time, now())) AS last_success_age_s,\n       maxIf(too_few_changes_rounds, is_leader = 1) AS too_few_changes_rounds,\n       anyIf(last_round_status, is_leader = 1) AS leader_last_status\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND state != 'Disabled'\nGROUP BY disk_name\nORDER BY disk_name",
+     "rawQuery": "SELECT disk_name,\n       countIf(is_leader = 1) AS leaders,\n       count() AS servers,\n       countIf(state = 'Running') AS running_now,\n       argMaxIf(hostName(), last_success_time, is_leader = 1) AS leader_host,\n       min(dateDiff('second', last_success_time, now())) AS last_success_age_s,\n       maxIf(too_few_changes_rounds, is_leader = 1) AS too_few_changes_rounds,\n       anyIf(last_round_status, is_leader = 1) AS leader_last_status\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND state != 'Disabled'\nGROUP BY disk_name\nORDER BY disk_name",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -2262,11 +2262,11 @@
           },
           {
            "color": "orange",
-           "value": 1200
+           "value": 120
           },
           {
            "color": "red",
-           "value": 2400
+           "value": 600
           }
          ]
         }
@@ -2513,7 +2513,7 @@
   {
    "type": "table",
    "title": "Garbage now: bytes, blobs, age",
-   "description": "Garbage = condemned blobs (candidates, pending, standing). Age is in GC rounds (x cas_gc_interval_sec for seconds). For the share of garbage in the pool see the Garbage share tile above. Statistics come from the freshest adopted fold; statistics_age_s is their age. statistics_age_s is the age of the newest fold any server shows; oldest_server_age_s and oldest_server name the server whose figures are the oldest, so one server that stopped adopting folds does not hide behind fresh ones.",
+   "description": "Garbage = condemned blobs (candidates, pending, standing). Age is in GC rounds; rounds x cas_gc_interval_sec estimates the wait for scheduled rounds and leaves out the round length. For the share of garbage in the pool see the Garbage share tile above. Statistics come from the freshest adopted fold; statistics_age_s is their age. statistics_age_s is the age of the newest fold any server shows; oldest_server_age_s and oldest_server name the server whose figures are the oldest, so one server that stopped adopting folds does not hide behind fresh ones.",
    "targets": [
     {
      "refId": "A",
@@ -2707,7 +2707,7 @@
   {
    "type": "timeseries",
    "title": "Throttling and object-store errors per second",
-   "description": "S3 events are server-wide, not CAS-only. S3ReadRequestsErrors/S3WriteRequestsErrors exclude throttling, and a 404 to a GET that declares the key may be absent. CASRequestRefused covers 403-class denials. Read errors include the 404 answers to the blob `HEAD` before each new CAS blob on a server that counts them as errors: see `utils/cas-monitoring/README.md`.",
+   "description": "S3 events are server-wide, not CAS-only. S3ReadRequestsErrors/S3WriteRequestsErrors exclude throttling, and a 404 with code NoSuchKey to a GET that declares the key may be absent; a NoSuchBucket 404 still counts. CASRequestRefused covers 403-class denials. Read errors include the 404 answers to the blob `HEAD` before each new CAS blob on a server that counts them as errors: see `utils/cas-monitoring/README.md`.",
    "targets": [
     {
      "refId": "A",
@@ -3191,7 +3191,7 @@
   {
    "type": "timeseries",
    "title": "Failed or throttled share of S3 requests (5 min)",
-   "description": "Share of S3 requests in the last 5 minutes that failed or were throttled (429, 503), reads and writes together, server-wide (not CAS only). Above 5 % means the object store is hurting this server: check the store status, then the object-store panels on the incident dashboard. Points with fewer than 100 requests in the window are not drawn. The alert also needs at least 10 such requests in the last minute (see the one-minute panel).",
+   "description": "Share of S3 requests in the last 5 minutes that failed or were throttled (429, 503), reads and writes together, server-wide (not CAS only). Above 5 % usually means the object store is hurting this server. A server without pull request 3165 counts the 404 answers to blob HEAD requests as read errors, so a healthy pool that writes reads a few percent here. Check the store status, then the object-store panels on the incident dashboard. Points with fewer than 100 requests in the window are not drawn. The alert also needs at least 10 such requests in the last minute (see the one-minute panel).",
    "targets": [
     {
      "refId": "A",
@@ -3750,7 +3750,7 @@
   {
    "type": "stat",
    "title": "Pool statistics: unknown sums",
-   "description": "Whether the pool statistics have all eight byte and count sums. 0: all known. 1: a blob figure is unknown, so Live data, Garbage share and Deduplication show no value. 2: a manifest figure is unknown, so manifest and inline panels show no value. 3: both. Unknown is normal after an upgrade until SYSTEM CAS GC REBUILD FORCE has run (drain condemned candidates first); otherwise see the WARNING of the GC leader for the cause. Shows \"no value\" when the pool shows no statistics.",
+   "description": "Whether the pool statistics have all eight byte and count sums. 0: all known. 1: a blob figure is unknown, so the panels that use it (Live data, Garbage share, Deduplication) show no value. 2: a manifest figure is unknown, so the manifest and inline panels that use it show no value. 3: both. Unknown is normal after an upgrade until SYSTEM CAS GC REBUILD FORCE has run (drain condemned candidates first); otherwise see the WARNING of the GC leader for the cause. Shows \"no value\" when the pool shows no statistics.",
    "targets": [
     {
      "refId": "A",

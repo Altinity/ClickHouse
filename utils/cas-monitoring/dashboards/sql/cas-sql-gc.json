@@ -3242,7 +3242,7 @@
   {
    "type": "timeseries",
    "title": "Garbage arrival (estimate), bytes per second",
-   "description": "Estimate of the rate at which blobs become garbage: reclaimed bytes plus growth of condemned stored bytes, never below 0. Approximate: condemned bytes include the header and reclaimed bytes do not, and the figure counts only blobs GC condemned. The statistics change once per fold, so the line is steppy. Each point uses the servers that show the newest statistics generation of the disk in that interval.",
+   "description": "Estimate of the rate at which blobs become garbage: reclaimed bytes plus growth of condemned stored bytes, never below 0. Approximate: condemned bytes include the header and reclaimed bytes do not, and the figure counts only blobs GC condemned. The statistics change once per fold, so the line is steppy. Each point uses the servers that show the newest statistics generation of the disk in that interval. `CASBlobsDeletedBytes` counts deletions of every CAS disk of the selected servers, so with several CAS disks the estimate includes deletions on disks that are not selected.",
    "targets": [
     {
      "refId": "A",

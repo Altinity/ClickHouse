@@ -559,7 +559,7 @@
   },
   {
    "type": "timeseries",
-   "title": "Hosts that rejoined (process start time)",
+   "title": "Hosts that rejoined (uptime)",
    "description": "Uptime of every host. A sudden drop means the server restarted.",
    "targets": [
     {

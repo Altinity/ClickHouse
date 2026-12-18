@@ -37,9 +37,9 @@ Times below are observed seconds. The limits are the maximum seconds to fire and
 
 | Rule | Fault and recovery | Fire (s) | Clear (s) | Limits (s) | Allowed companions |
 |---|---|---:|---:|---:|---|
-| [`CasWritesPaused`](scenarios/01_writes_paused.py) | Return 503 on mount renewal for one server, then allow writes. | 52–62 | 10 | 150 / 150 | `CasMountLeaseTrouble`, `CasMountsFencedByGC`, `CasPoolMemberMissing`, `CasRequestGaveUp`, `CasServerRootCasErrors` |
+| [`CasWritesPaused`](scenarios/01_writes_paused.py) | Return 503 on mount renewal for one server, then allow writes. | 52–62 | 10 | 150 / 150 | `CasMountLeaseTrouble`, `CasMountsFencedByGC`, `CasPoolMemberMissing`, `CasRequestGaveUp`, `CasServerRootCasErrors`, `CasWritesPausedRepeatedly` |
 | [`CasServerRootListErrors`](scenarios/02_server_root_list_errors.py) | Return 503 on server-root LIST, then allow it. | 50–56 | 60 | 120 / 120 | `CasGcRoundsFailed` |
-| [`CasServerRootCasErrors`](scenarios/03_server_root_cas_errors.py) | Return 503 on a mount write until two attempts fail, then allow writes. | 7–16 | 120–125 | 90 / 180 | `CasMountLeaseTrouble`, `CasRequestGaveUp`, `CasWritesPaused` |
+| [`CasServerRootCasErrors`](scenarios/03_server_root_cas_errors.py) | Return 503 on a mount write until two attempts fail, then allow writes. | 7–16 | 120–125 | 90 / 180 | `CasMountLeaseTrouble`, `CasRequestGaveUp`, `CasWritesPaused`, `CasWritesPausedRepeatedly` |
 | [`CasOtherGetErrors`](scenarios/04_other_get_errors.py) | Return 503 on ref catalog GET during `SYSTEM CAS FSCK`, then allow reads and scan again. | 5–9 | 57–61 | 100 / 120 | `CasFsckRunFailed`, `CasGcRoundsFailed`, `CasRequestGaveUp` |
 | [`CasConnectFailures`](scenarios/05_connect_failures.py) | Stop the proxy and start it again. | 19–20 | 60 | 90 / 130 | `CasGcRoundsFailed`, `CasMountLeaseTrouble`, `CasOtherGetErrors`, `CasRequestGaveUp`, `CasServerRootCasErrors`, `CasServerRootListErrors`, `CasWritesPaused` |
 | [`CasRequestGaveUp`](scenarios/06_request_gave_up.py) | Block ref-log writes and read-back with 503 during an insert, then allow requests and insert again. | 73–76 | 234–235 | 180 / 390 | `CasGcRoundsFailed`, `CasGcSuccessStale`, `CasRefAppendStuck` |

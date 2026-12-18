@@ -2418,7 +2418,7 @@
   {
    "type": "timeseries",
    "title": "Failed or throttled share of S3 requests (5 min)",
-   "description": "Share of S3 requests in the last 5 minutes that failed or were throttled (429, 503), reads and writes together, server-wide (not CAS only). Above 5 % means the object store is hurting this server: check the store status, then the object-store panels on the incident dashboard. Points with fewer than 100 requests in the window are not drawn. The alert also needs at least 10 such requests in the last minute (see the one-minute panel).",
+   "description": "Share of S3 requests in the last 5 minutes that failed or were throttled (429, 503), reads and writes together, server-wide (not CAS only). Above 5 % usually means the object store is hurting this server. A server without pull request 3165 counts the 404 answers to blob HEAD requests as read errors, so a healthy pool that writes reads a few percent here. Check the store status, then the object-store panels on the incident dashboard. Points with fewer than 100 requests in the window are not drawn. The alert also needs at least 10 such requests in the last minute (see the one-minute panel).",
    "targets": [
     {
      "refId": "A",
@@ -2917,7 +2917,7 @@
   {
    "type": "stat",
    "title": "Oldest garbage (GC rounds)",
-   "description": "How many GC rounds the oldest condemned blob has waited, from the newest statistics. Covers only candidates without a deletion intent: a blob whose body is already deleted does not count. Grows when GC cannot delete. Shows \"no value\" when no such blob exists or the pool shows no statistics. Rounds are not seconds: multiply by cas_gc_interval_sec (60 s by default). One tile per disk of each pool (`namespace`, `chi`, disk). Orange at 5 rounds, red at 120 rounds, where the rule `CasOldestGarbageAgeHigh` fires.",
+   "description": "How many GC rounds the oldest condemned blob has waited, from the newest statistics. Covers only candidates without a confirmed deletion intent: a blob whose intent GC confirmed, or whose body is already deleted, does not count. Grows when GC cannot confirm intents (`CASGCIntentCreatesUnconfirmed`) or folds are suppressed (`CASGCFoldsSuppressed`), which holds the intent creates of older candidates. Shows \"no value\" when no such blob exists or the pool shows no statistics. Rounds are not seconds: rounds x cas_gc_interval_sec (60 s by default) estimates the wait for scheduled rounds and leaves out the round length. One tile per disk of each pool (`namespace`, `chi`, disk). Orange at 5 rounds, red at 120 rounds. The rule `CasOldestGarbageAgeHigh` fires above 120 for 15 minutes.",
    "targets": [
     {
      "refId": "A",
@@ -2985,7 +2985,7 @@
   {
    "type": "stat",
    "title": "Pool statistics: unknown sums",
-   "description": "Whether the pool statistics have all eight byte and count sums. 0: all known. 1: a blob figure is unknown, so Live data, Garbage share and Deduplication show no value. 2: a manifest figure is unknown, so manifest and inline panels show no value. 3: both. Unknown is normal after an upgrade until SYSTEM CAS GC REBUILD FORCE has run (drain condemned candidates first); otherwise see the WARNING of the GC leader for the cause. Shows \"no value\" when the pool shows no statistics. One tile per disk of each pool (`namespace`, `chi`, disk).",
+   "description": "Whether the pool statistics have all eight byte and count sums. 0: all known. 1: a blob figure is unknown, so the panels that use it (Live data, Garbage share, Deduplication) show no value. 2: a manifest figure is unknown, so the manifest and inline panels that use it show no value. 3: both. Unknown is normal after an upgrade until SYSTEM CAS GC REBUILD FORCE has run (drain condemned candidates first); otherwise see the WARNING of the GC leader for the cause. Shows \"no value\" when the pool shows no statistics. One tile per disk of each pool (`namespace`, `chi`, disk).",
    "targets": [
     {
      "refId": "A",

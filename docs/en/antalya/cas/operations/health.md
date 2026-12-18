@@ -330,7 +330,7 @@ The `GC` leader logs a warning with `declares a lease of <N> ms` when the lease 
 
 **What you see:**
 
-- Prometheus: the events `S3ReadRequestsThrottling` and `S3WriteRequestsThrottling` rise. They count 429 and 503 answers together, not each status, and no other server counter, metric or table column splits them today. The store's access log does. The event `CASRequestReissue` rises too: the request engine retries.
+- Prometheus: the events `S3ReadRequestsThrottling` and `S3WriteRequestsThrottling` rise. They count 429 and 503 answers together, not each status, and no other server counter, metric or table column splits them today. The store's access log does. The event `CASRequestReissue` can rise too, when the CAS request engine retries; a throttled answer that the S3 client retries by itself does not reach it.
 - These events count every S3 request of the server, not only CAS. If they rise while `CASRequestReissue` does not, look for other S3 users, for example in `system.query_log`.
 - Timeouts, 500 answers and `RequestTimeout` are not counted as throttling. They show in `CASRequestReissue` and in `S3ReadRequestsErrors` and `S3WriteRequestsErrors`.
 - On a server without [pull request 3165](https://github.com/Altinity/ClickHouse/pull/3165), `S3ReadRequestsErrors` also counts the `404` answers to the blob `HEAD` before each new blob, so it is not zero on a healthy server that writes. See [reading `cas_requests_total`](/antalya/cas/operations/monitoring#reading-cas-requests-total).
@@ -339,7 +339,7 @@ The `GC` leader logs a warning with `declares a lease of <N> ms` when the lease 
 - `last_lease_renewal_error` in `system.cas_disks` names the failing request, when lease renewals fail.
 - Writes slow down. See [troubleshooting](/antalya/cas/operations/troubleshooting) for the full symptom.
 
-**`system.cas_log` does not show it.** The table records decisions, not individual store retries. The exception is the mount lease renewal: a renewal that needed a retry is a `MountLeaseRenew` row with `status = 'Ok'`, `reason = 'AttemptRetried'` and `attempts` above `1`. A renewal settled by a read-back is the same row with `reason = 'OutcomeReadBack'`; its `attempts` can be `1`. Any other request that succeeded after retries is an ordinary `Ok` row.
+**`system.cas_log` does not show it.** The table records decisions, not individual store retries. Two exceptions: a mount lease renewal that needed a retry is a `MountLeaseRenew` row with `status = 'Ok'`, `reason = 'AttemptRetried'` and `attempts` above `1`, and a blob `HEAD` before a write that needed more than one attempt is a `BlobProbe` row with the same reason. A renewal settled by a read-back is the same row with `reason = 'OutcomeReadBack'`; its `attempts` can be `1`. Any other request that succeeded after retries is an ordinary `Ok` row.
 
 **Is it over?** Take the rate of the two throttling events over the last minute, for example `rate(ClickHouseProfileEvents_S3ReadRequestsThrottling[1m])`. It is `0` when no answer was throttled. The counters themselves never go down, so a total says nothing about now.
 

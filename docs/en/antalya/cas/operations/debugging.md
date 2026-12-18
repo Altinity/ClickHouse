@@ -302,8 +302,8 @@ WHERE event IN ('S3ReadMicroseconds', 'S3ReadRequestsCount', 'S3WriteMicrosecond
                 'S3HeadObjectMicroseconds', 'S3HeadObject');
 ```
 
-The tail of the calls the disk logged, per operation, from `system.blob_storage_log` (no rows when that log is not
-enabled). A batch delete writes one row per key with the call time divided by the number of keys, so its quantiles
+The tail of the calls the disk logged, per operation, from `system.blob_storage_log`. The query needs that log
+enabled in the server config; without it the table can be missing and the query fails with `UNKNOWN_TABLE`. A batch delete writes one row per key with the call time divided by the number of keys, so its quantiles
 are not the time of one call:
 
 ```sql
