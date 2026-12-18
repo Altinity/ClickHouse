@@ -763,7 +763,7 @@
   {
    "type": "timeseries",
    "title": "S3 calls per second, by kind",
-   "description": "Per verb, server-wide. The split by component (write, read, GC) is only in cas_gc_log phase rows and cas_requests_total.",
+   "description": "Per verb, server-wide. DELETE counts the calls a disk makes, including the conditional deletes of CAS GC; deletes outside a disk, such as BACKUP, are not in it. The split by component (write, read, GC) is only in cas_gc_log phase rows and cas_requests_total.",
    "targets": [
     {
      "refId": "A",
@@ -815,8 +815,8 @@
     },
     {
      "refId": "E",
-     "expr": "sum(rate(chi_clickhouse_event_S3DeleteObjects{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
-     "legendFormat": "DELETE",
+     "expr": "sum(rate(chi_clickhouse_event_DiskS3DeleteObjects{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "DELETE (disk)",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -1194,7 +1194,8 @@
       "fillOpacity": 8,
       "showPoints": "never",
       "spanNulls": true
-     }
+     },
+     "noValue": "none"
     },
     "overrides": []
    },
@@ -1220,11 +1221,11 @@
   {
    "type": "timeseries",
    "title": "Failed or throttled share of S3 requests, read and write (5 min)",
-   "description": "The 5-minute failed-or-throttled share, split by direction, line at 5 %. Timeouts and refused connections count as errors on reads and writes; HTTP 429 and 503 count as throttling. Points with fewer than 100 requests in the window are not drawn. The alert also needs at least 10 failed or throttled requests in the last minute. The error count includes the expected 404 answers of the HEAD that precedes each new CAS blob, so a healthy writing server reads above zero; the alert rules subtract them.",
+   "description": "The 5-minute failed-or-throttled share, split by direction, line at 5 %. Timeouts and refused connections count as errors on reads and writes; HTTP 429 and 503 count as throttling. Points with fewer than 100 requests in the window are not drawn. The alert also needs at least 10 failed or throttled requests in the last minute. The panel subtracts the expected 404 answers of the HEAD that precedes each new CAS blob. The exporter has no such counter, so they are approximated as blobs written minus blobs written over a deletion intent: the panel can read a little low, never below 0. Only the read side is corrected, because the HEAD is a read.",
    "targets": [
     {
      "refId": "A",
-     "expr": "(increase(sum by (hostname) ({__name__=~\"chi_clickhouse_event_S3ReadRequests(Errors|Throttling)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) or 0 * increase(sum by (hostname) ({__name__=~\"chi_clickhouse_event_S3ReadRequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s])) / (increase(sum by (hostname) ({__name__=~\"chi_clickhouse_event_S3ReadRequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) >= 100)",
+     "expr": "clamp_min((increase(sum by (hostname) ({__name__=~\"chi_clickhouse_event_S3ReadRequests(Errors|Throttling)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) or 0 * increase(sum by (hostname) ({__name__=~\"chi_clickhouse_event_S3ReadRequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s])) - (increase((sum by (hostname) (chi_clickhouse_event_CASBlobsWritten{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) or on (hostname) 0 * sum by (hostname) (chi_clickhouse_event_S3ReadRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))[5m:15s]) - increase((sum by (hostname) (chi_clickhouse_event_CASBlobsWrittenOverIntent{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) or on (hostname) 0 * sum by (hostname) (chi_clickhouse_event_S3ReadRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))[5m:15s])), 0) / (increase(sum by (hostname) ({__name__=~\"chi_clickhouse_event_S3ReadRequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) >= 100)",
      "legendFormat": "read {{hostname}}",
      "instant": false,
      "range": true,

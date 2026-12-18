@@ -285,7 +285,8 @@
       "cellOptions": {
        "type": "auto"
       }
-     }
+     },
+     "noValue": "none"
     },
     "overrides": []
    },
@@ -308,12 +309,12 @@
   {
    "type": "timeseries",
    "title": "S3 requests per second, by kind",
-   "description": "Object-store requests of this server, by kind: GET, HEAD, PUT, LIST, DELETE. Server-wide, not only CAS.",
+   "description": "Object-store requests of this server, by kind: GET, HEAD, PUT, LIST, DELETE. Server-wide, not only CAS. DELETE counts the calls a disk makes, including the conditional deletes of CAS GC; deletes outside a disk, such as BACKUP, are not in it.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT $timeSeries AS t, sum(ProfileEvent_S3GetObject) / $interval AS get, sum(ProfileEvent_S3HeadObject) / $interval AS head,\n       sum(ProfileEvent_S3PutObject) / $interval AS put, sum(ProfileEvent_S3ListObjects) / $interval AS list, sum(ProfileEvent_S3DeleteObjects) / $interval AS delete\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host) GROUP BY t ORDER BY t",
-     "rawQuery": "SELECT $timeSeries AS t, sum(ProfileEvent_S3GetObject) / $interval AS get, sum(ProfileEvent_S3HeadObject) / $interval AS head,\n       sum(ProfileEvent_S3PutObject) / $interval AS put, sum(ProfileEvent_S3ListObjects) / $interval AS list, sum(ProfileEvent_S3DeleteObjects) / $interval AS delete\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host) GROUP BY t ORDER BY t",
+     "query": "SELECT $timeSeries AS t, sum(ProfileEvent_S3GetObject) / $interval AS get, sum(ProfileEvent_S3HeadObject) / $interval AS head,\n       sum(ProfileEvent_S3PutObject) / $interval AS put, sum(ProfileEvent_S3ListObjects) / $interval AS list, sum(ProfileEvent_DiskS3DeleteObjects) / $interval AS delete\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host) GROUP BY t ORDER BY t",
+     "rawQuery": "SELECT $timeSeries AS t, sum(ProfileEvent_S3GetObject) / $interval AS get, sum(ProfileEvent_S3HeadObject) / $interval AS head,\n       sum(ProfileEvent_S3PutObject) / $interval AS put, sum(ProfileEvent_S3ListObjects) / $interval AS list, sum(ProfileEvent_DiskS3DeleteObjects) / $interval AS delete\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE $timeFilter AND hostname IN ($host) GROUP BY t ORDER BY t",
      "format": "time_series",
      "intervalFactor": 1,
      "interval": "",
@@ -552,8 +553,8 @@
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT * FROM (SELECT concat('GC phase ', phase) AS component, sum(ProfileEvents['S3GetObject']) AS get, sum(ProfileEvents['S3HeadObject']) AS head,\n       sum(ProfileEvents['S3PutObject']) AS put, sum(ProfileEvents['S3ListObjects']) AS list, sum(ProfileEvents['S3DeleteObjects']) AS delete\nFROM clusterAllReplicas('$cluster', system.cas_gc_log) WHERE $timeFilter AND event_type = 'PhaseFinish' AND disk_name IN ($disk) AND hostname IN ($host) GROUP BY component\nUNION ALL\nSELECT concat('part ', toString(event_type)), sum(ProfileEvents['S3GetObject']), sum(ProfileEvents['S3HeadObject']), sum(ProfileEvents['S3PutObject']),\n       sum(ProfileEvents['S3ListObjects']), sum(ProfileEvents['S3DeleteObjects'])\nFROM clusterAllReplicas('$cluster', system.part_log) WHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host) GROUP BY event_type)\nORDER BY put + get DESC",
-     "rawQuery": "SELECT * FROM (SELECT concat('GC phase ', phase) AS component, sum(ProfileEvents['S3GetObject']) AS get, sum(ProfileEvents['S3HeadObject']) AS head,\n       sum(ProfileEvents['S3PutObject']) AS put, sum(ProfileEvents['S3ListObjects']) AS list, sum(ProfileEvents['S3DeleteObjects']) AS delete\nFROM clusterAllReplicas('$cluster', system.cas_gc_log) WHERE $timeFilter AND event_type = 'PhaseFinish' AND disk_name IN ($disk) AND hostname IN ($host) GROUP BY component\nUNION ALL\nSELECT concat('part ', toString(event_type)), sum(ProfileEvents['S3GetObject']), sum(ProfileEvents['S3HeadObject']), sum(ProfileEvents['S3PutObject']),\n       sum(ProfileEvents['S3ListObjects']), sum(ProfileEvents['S3DeleteObjects'])\nFROM clusterAllReplicas('$cluster', system.part_log) WHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host) GROUP BY event_type)\nORDER BY put + get DESC",
+     "query": "SELECT * FROM (SELECT concat('GC phase ', phase) AS component, sum(ProfileEvents['S3GetObject']) AS get, sum(ProfileEvents['S3HeadObject']) AS head,\n       sum(ProfileEvents['S3PutObject']) AS put, sum(ProfileEvents['S3ListObjects']) AS list, sum(ProfileEvents['DiskS3DeleteObjects']) AS delete\nFROM clusterAllReplicas('$cluster', system.cas_gc_log) WHERE $timeFilter AND event_type = 'PhaseFinish' AND disk_name IN ($disk) AND hostname IN ($host) GROUP BY component\nUNION ALL\nSELECT concat('part ', toString(event_type)), sum(ProfileEvents['S3GetObject']), sum(ProfileEvents['S3HeadObject']), sum(ProfileEvents['S3PutObject']),\n       sum(ProfileEvents['S3ListObjects']), sum(ProfileEvents['DiskS3DeleteObjects'])\nFROM clusterAllReplicas('$cluster', system.part_log) WHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host) GROUP BY event_type)\nORDER BY put + get DESC",
+     "rawQuery": "SELECT * FROM (SELECT concat('GC phase ', phase) AS component, sum(ProfileEvents['S3GetObject']) AS get, sum(ProfileEvents['S3HeadObject']) AS head,\n       sum(ProfileEvents['S3PutObject']) AS put, sum(ProfileEvents['S3ListObjects']) AS list, sum(ProfileEvents['DiskS3DeleteObjects']) AS delete\nFROM clusterAllReplicas('$cluster', system.cas_gc_log) WHERE $timeFilter AND event_type = 'PhaseFinish' AND disk_name IN ($disk) AND hostname IN ($host) GROUP BY component\nUNION ALL\nSELECT concat('part ', toString(event_type)), sum(ProfileEvents['S3GetObject']), sum(ProfileEvents['S3HeadObject']), sum(ProfileEvents['S3PutObject']),\n       sum(ProfileEvents['S3ListObjects']), sum(ProfileEvents['DiskS3DeleteObjects'])\nFROM clusterAllReplicas('$cluster', system.part_log) WHERE $timeFilter AND disk_name IN ($disk) AND hostname IN ($host) GROUP BY event_type)\nORDER BY put + get DESC",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -657,7 +658,8 @@
       "cellOptions": {
        "type": "auto"
       }
-     }
+     },
+     "noValue": "none"
     },
     "overrides": [
      {
@@ -806,7 +808,8 @@
       "cellOptions": {
        "type": "auto"
       }
-     }
+     },
+     "noValue": "none"
     },
     "overrides": []
    },
@@ -871,7 +874,8 @@
         "value": null
        }
       ]
-     }
+     },
+     "noValue": "none"
     },
     "overrides": []
    },
@@ -932,7 +936,8 @@
         "value": null
        }
       ]
-     }
+     },
+     "noValue": "none"
     },
     "overrides": []
    },
@@ -1181,7 +1186,8 @@
       "cellOptions": {
        "type": "auto"
       }
-     }
+     },
+     "noValue": "none"
     },
     "overrides": []
    },
@@ -1563,12 +1569,12 @@
   {
    "type": "timeseries",
    "title": "Failed or throttled share of S3 requests, read and write (5 min)",
-   "description": "The 5-minute failed-or-throttled share, split by direction, line at 5 %. Timeouts and refused connections count as errors on reads and writes; HTTP 429 and 503 count as throttling. Points with fewer than 100 requests in the window are not drawn. The alert also needs at least 10 failed or throttled requests in the last minute. The error count includes the expected 404 answers of the HEAD that precedes each new CAS blob, so a healthy writing server reads above zero; the alert rules subtract them.",
+   "description": "The 5-minute failed-or-throttled share, split by direction, line at 5 %. Timeouts and refused connections count as errors on reads and writes; HTTP 429 and 503 count as throttling. Points with fewer than 100 requests in the window are not drawn. The alert also needs at least 10 failed or throttled requests in the last minute. The panel subtracts the expected 404 answers of the HEAD that precedes each new CAS blob, approximated as blobs written minus blobs written over a deletion intent: it can read a little low, never below 0. Only the read side is corrected, because the HEAD is a read.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT t, groupArray((concat('read ', hostname), sum_num / nullIf(sum_den, 0))) AS v\nFROM (\n  SELECT t, hostname,\n         sum(num) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_num,\n         sum(den) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_den\n  FROM (\n    SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, hostname, sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3ReadRequestsThrottling) AS num, sum(ProfileEvent_S3ReadRequestsCount) AS den\n    FROM clusterAllReplicas('$cluster', system.metric_log)\n    WHERE $timeFilter AND hostname IN ($host)\n    GROUP BY t, hostname\n  )\n) WHERE sum_den >= 100\nGROUP BY t ORDER BY t",
-     "rawQuery": "SELECT t, groupArray((concat('read ', hostname), sum_num / nullIf(sum_den, 0))) AS v\nFROM (\n  SELECT t, hostname,\n         sum(num) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_num,\n         sum(den) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_den\n  FROM (\n    SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, hostname, sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3ReadRequestsThrottling) AS num, sum(ProfileEvent_S3ReadRequestsCount) AS den\n    FROM clusterAllReplicas('$cluster', system.metric_log)\n    WHERE $timeFilter AND hostname IN ($host)\n    GROUP BY t, hostname\n  )\n) WHERE sum_den >= 100\nGROUP BY t ORDER BY t",
+     "query": "SELECT t, groupArray((concat('read ', hostname), sum_num / nullIf(sum_den, 0))) AS v\nFROM (\n  SELECT t, hostname,\n         sum(num) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_num,\n         sum(den) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_den\n  FROM (\n    SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, hostname, greatest(0, toInt64(sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3ReadRequestsThrottling)) - sum(toInt64(ProfileEvent_CASBlobsWritten) - toInt64(ProfileEvent_CASBlobsWrittenOverIntent))) AS num, sum(ProfileEvent_S3ReadRequestsCount) AS den\n    FROM clusterAllReplicas('$cluster', system.metric_log)\n    WHERE $timeFilter AND hostname IN ($host)\n    GROUP BY t, hostname\n  )\n) WHERE sum_den >= 100\nGROUP BY t ORDER BY t",
+     "rawQuery": "SELECT t, groupArray((concat('read ', hostname), sum_num / nullIf(sum_den, 0))) AS v\nFROM (\n  SELECT t, hostname,\n         sum(num) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_num,\n         sum(den) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_den\n  FROM (\n    SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, hostname, greatest(0, toInt64(sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3ReadRequestsThrottling)) - sum(toInt64(ProfileEvent_CASBlobsWritten) - toInt64(ProfileEvent_CASBlobsWrittenOverIntent))) AS num, sum(ProfileEvent_S3ReadRequestsCount) AS den\n    FROM clusterAllReplicas('$cluster', system.metric_log)\n    WHERE $timeFilter AND hostname IN ($host)\n    GROUP BY t, hostname\n  )\n) WHERE sum_den >= 100\nGROUP BY t ORDER BY t",
      "format": "time_series",
      "intervalFactor": 1,
      "interval": "",

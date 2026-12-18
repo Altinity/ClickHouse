@@ -623,8 +623,8 @@
   },
   {
    "type": "stat",
-   "title": "Longest GC round",
-   "description": "Longest time a GC round on any server has been running now, in seconds; 0 when none runs. A value that keeps growing is a stuck round: see the GC dashboard.",
+   "title": "GC round running now",
+   "description": "Time the GC round that is running now has taken, in seconds; the longest over all servers. 0 between rounds: this is not the longest round of the range (see the GC dashboard). A value that keeps growing is a stuck round: see the GC dashboard.",
    "targets": [
     {
      "refId": "A",
@@ -1682,12 +1682,12 @@
   },
   {
    "type": "stat",
-   "title": "Statistics age",
-   "description": "Age of the newest GC statistics any server shows. Large means no GC fold was adopted for that long.",
+   "title": "Statistics age (oldest server)",
+   "description": "Age of the GC statistics on the server whose figures are the oldest. One server that stopped adopting folds shows here even when the others are fresh. The age also grows on a quiet pool, where GC has nothing to fold. The newest age over all servers is the `statistics_age_s` column of the SQL overview.",
    "targets": [
     {
      "refId": "A",
-     "expr": "min by (__name__) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
+     "expr": "max by (__name__) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsAgeSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
      "legendFormat": "{{__name__}}",
      "instant": true,
      "range": false,
@@ -1841,11 +1841,11 @@
   {
    "type": "timeseries",
    "title": "Object-store error ratio",
-   "description": "Non-throttling errors over all S3 requests, server-wide. Above 5 % for 5 min needs a look. No split into 4xx, 5xx and timeouts. The error count includes the expected 404 answers of the HEAD that precedes each new CAS blob, so a healthy writing server reads above zero; the alert rules subtract them.",
+   "description": "Non-throttling errors over all S3 requests, server-wide. Above 5 % for 5 min needs a look. No split into 4xx, 5xx and timeouts. The panel subtracts the expected 404 answers of the HEAD that precedes each new CAS blob. The exporter has no such counter, so they are approximated as blobs written minus blobs written over a deletion intent: the panel can read a little low, never below 0.",
    "targets": [
     {
      "refId": "A",
-     "expr": "sum by (hostname) (label_replace(rate(chi_clickhouse_event_S3ReadRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"S3ReadRequestsErrors\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_S3WriteRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"S3WriteRequestsErrors\", \"__name__\", \".*\")) / sum by (hostname) (label_replace(rate(chi_clickhouse_event_S3ReadRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"S3ReadRequestsCount\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_S3WriteRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"S3WriteRequestsCount\", \"__name__\", \".*\"))",
+     "expr": "clamp_min(sum by (hostname) (label_replace(rate(chi_clickhouse_event_S3ReadRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"S3ReadRequestsErrors\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_S3WriteRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"S3WriteRequestsErrors\", \"__name__\", \".*\")) - ((sum by (hostname) (rate(chi_clickhouse_event_CASBlobsWritten{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) or on (hostname) 0 * sum by (hostname) (label_replace(rate(chi_clickhouse_event_S3ReadRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"S3ReadRequestsErrors\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_S3WriteRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"S3WriteRequestsErrors\", \"__name__\", \".*\"))) - (sum by (hostname) (rate(chi_clickhouse_event_CASBlobsWrittenOverIntent{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) or on (hostname) 0 * sum by (hostname) (label_replace(rate(chi_clickhouse_event_S3ReadRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"S3ReadRequestsErrors\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_S3WriteRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"S3WriteRequestsErrors\", \"__name__\", \".*\")))), 0) / sum by (hostname) (label_replace(rate(chi_clickhouse_event_S3ReadRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"S3ReadRequestsCount\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_S3WriteRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]), \"event\", \"S3WriteRequestsCount\", \"__name__\", \".*\"))",
      "legendFormat": "{{hostname}}",
      "instant": false,
      "range": true,
@@ -2415,11 +2415,11 @@
   {
    "type": "timeseries",
    "title": "Failed or throttled share of S3 requests (5 min)",
-   "description": "Share of S3 requests in the last 5 minutes that failed or were throttled (429, 503), reads and writes together, server-wide (not CAS only). Above 5 % means the object store is hurting this server: check the store status, then the object-store panels on the incident dashboard. Points with fewer than 100 requests in the window are not drawn. The alert also needs at least 10 such requests in the last minute (see the one-minute panel). The error count includes the expected 404 answers of the HEAD that precedes each new CAS blob, so a healthy writing server reads above zero; the alert rules subtract them.",
+   "description": "Share of S3 requests in the last 5 minutes that failed or were throttled (429, 503), reads and writes together, server-wide (not CAS only). Above 5 % means the object store is hurting this server: check the store status, then the object-store panels on the incident dashboard. Points with fewer than 100 requests in the window are not drawn. The alert also needs at least 10 such requests in the last minute (see the one-minute panel). The panel subtracts the expected 404 answers of the HEAD that precedes each new CAS blob. The exporter has no such counter, so they are approximated as blobs written minus blobs written over a deletion intent: the panel can read a little low, never below 0.",
    "targets": [
     {
      "refId": "A",
-     "expr": "(increase(sum by (hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)Requests(Errors|Throttling)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) or 0 * increase(sum by (hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)RequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s])) / (increase(sum by (hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)RequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) >= 100)",
+     "expr": "clamp_min((increase(sum by (hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)Requests(Errors|Throttling)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) or 0 * increase(sum by (hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)RequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s])) - (increase((sum by (hostname) (chi_clickhouse_event_CASBlobsWritten{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) or on (hostname) 0 * sum by (hostname) (chi_clickhouse_event_S3ReadRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))[5m:15s]) - increase((sum by (hostname) (chi_clickhouse_event_CASBlobsWrittenOverIntent{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) or on (hostname) 0 * sum by (hostname) (chi_clickhouse_event_S3ReadRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))[5m:15s])), 0) / (increase(sum by (hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)RequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) >= 100)",
      "legendFormat": "{{hostname}}",
      "instant": false,
      "range": true,
@@ -2573,11 +2573,11 @@
   {
    "type": "timeseries",
    "title": "Failed or throttled S3 requests in the last minute",
-   "description": "Requests that failed or were throttled (429, 503) in the last minute, reads and writes together, server-wide (not CAS only). The alert on the 5-minute share also needs this to be at least 10: after a burst of traffic ends, the share can stay above 5 % for minutes although the store has recovered. The error count includes the expected 404 answers of the HEAD that precedes each new CAS blob, so a healthy writing server reads above zero; the alert rules subtract them.",
+   "description": "Requests that failed or were throttled (429, 503) in the last minute, reads and writes together, server-wide (not CAS only). The alert on the 5-minute share also needs this to be at least 10: after a burst of traffic ends, the share can stay above 5 % for minutes although the store has recovered. The panel subtracts the expected 404 answers of the HEAD that precedes each new CAS blob. The exporter has no such counter, so they are approximated as blobs written minus blobs written over a deletion intent: the panel can read a little low, never below 0.",
    "targets": [
     {
      "refId": "A",
-     "expr": "increase(sum by (hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)Requests(Errors|Throttling)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[1m:15s]) or 0 * increase(sum by (hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)RequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[1m:15s])",
+     "expr": "clamp_min((increase(sum by (hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)Requests(Errors|Throttling)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[1m:15s]) or 0 * increase(sum by (hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)RequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[1m:15s])) - (increase((sum by (hostname) (chi_clickhouse_event_CASBlobsWritten{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) or on (hostname) 0 * sum by (hostname) (chi_clickhouse_event_S3ReadRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))[1m:15s]) - increase((sum by (hostname) (chi_clickhouse_event_CASBlobsWrittenOverIntent{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) or on (hostname) 0 * sum by (hostname) (chi_clickhouse_event_S3ReadRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))[1m:15s])), 0)",
      "legendFormat": "{{hostname}}",
      "instant": false,
      "range": true,
@@ -2853,12 +2853,12 @@
   },
   {
    "type": "stat",
-   "title": "Dropped tables waiting, oldest",
-   "description": "Seconds since the oldest dropped table (a namespace in state Removing) was dropped: GC rounds times the variable gc_interval_sec (cas_gc_interval_sec, 60 unless changed). Approximate when the interval differs or a round runs longer than the interval. The number of dropped tables waiting is ns_removing in the pool inventory table. Shows \"no value\" when none waits, when the drop round is unknown, and when the pool shows no statistics.  The figure is as old as the newest GC fold: see the Statistics age tile.",
+   "title": "Dropped tables waiting, oldest (GC rounds)",
+   "description": "GC rounds since the oldest dropped table (a namespace in state Removing) was dropped. Rounds, not seconds: a table dropped seconds ago already counts one round. Multiply by cas_gc_interval_sec (60 unless changed) for an approximate time. The number of dropped tables waiting is ns_removing in the pool inventory table. Shows \"no value\" when none waits, when the drop round is unknown, and when the pool shows no statistics. The figure is as old as the newest GC fold: see the Statistics age tile.",
    "targets": [
     {
      "refId": "A",
-     "expr": "max({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesRemovingOldestAgeRounds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == scalar(max({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})))) * $gc_interval_sec",
+     "expr": "max({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesRemovingOldestAgeRounds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == scalar(max({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))))",
      "legendFormat": "__auto",
      "instant": true,
      "range": false,
@@ -2875,7 +2875,7 @@
    },
    "fieldConfig": {
     "defaults": {
-     "unit": "s",
+     "unit": "suffix: rounds",
      "thresholds": {
       "mode": "absolute",
       "steps": [
@@ -3072,12 +3072,12 @@
   },
   {
    "type": "stat",
-   "title": "Live data growth per day (range)",
-   "description": "Change of Live data (stored) over the dashboard time range, first to last known point, scaled to one day. Approximate: it uses header_len, and a GC rebuild writes absolute sums, so the series can step at a rebuild. Negative when data was dropped. Shows \"no value\" when the figure is unknown for the range. Select one disk per pool.",
+   "title": "Live data growth per day (range of 6 h or more)",
+   "description": "Change of Live data (stored) over the dashboard time range, scaled to one day. Shows \"no value\" when the range is under 6 hours or when the figure is unknown. A pool younger than the range shows its start-up fill, not a daily rate: pick a range that starts after the pool filled. Approximate: it uses header_len, and a GC rebuild writes absolute sums, so the series can step at a rebuild. Negative when data was dropped. Select one disk per pool.",
    "targets": [
     {
      "refId": "A",
-     "expr": "deriv((max({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == scalar(max({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})))) + $header_len * max({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == scalar(max({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})))))[$__range:5m]) * 86400",
+     "expr": "(deriv((max({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == scalar(max({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})))) + $header_len * max({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == scalar(max({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})))))[$__range:5m]) * 86400) and on () (vector($__range_s) >= 21600)",
      "legendFormat": "__auto",
      "instant": true,
      "range": false,

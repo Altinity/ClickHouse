@@ -35,7 +35,7 @@ Each file has a fixed `uid`, so a second import replaces the first.
 
 | Dashboard | Answers |
 |---|---|
-| Overview | Is the pool healthy now: disks live, writes paused, write time left, GC leaders, GC stopped, last good GC round, longest GC round, fsck findings, store error rate. How big is the pool: live data, garbage share, deduplication by bytes, dropped tables waiting, oldest garbage, whether the sums are known, growth per day. State per server and trends. |
+| Overview | Is the pool healthy now: disks live, writes paused, write time left, GC leaders, GC stopped, last good GC round, GC round running now, fsck findings, store error rate. How big is the pool: live data, garbage share, deduplication by bytes, dropped tables waiting, oldest garbage, whether the sums are known, growth per day. State per server and trends. |
 | GC and garbage | Does GC run, how long are rounds, did rounds fail, how much garbage waits, how fast it is reclaimed and arrives, pool bytes by class, deduplication by bytes, inline stock, manifest size, cache rates. |
 | Incident and requests | Object-store errors and latency, lease losses, write pauses, fences, remounts. SQL set also finds one part, table, blob or query. |
 

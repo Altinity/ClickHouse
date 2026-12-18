@@ -341,7 +341,8 @@
       "cellOptions": {
        "type": "auto"
       }
-     }
+     },
+     "noValue": "none"
     },
     "overrides": [
      {
@@ -752,7 +753,8 @@
       "cellOptions": {
        "type": "auto"
       }
-     }
+     },
+     "noValue": "none"
     },
     "overrides": [
      {
@@ -1117,8 +1119,8 @@
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT phase, count() AS rows, countIf(status = 'Failed') AS failed,\n       quantile(0.5)(duration_microseconds) / 1e6 AS p50_s,\n       quantile(0.99)(duration_microseconds) / 1e6 AS p99_s,\n       max(duration_microseconds) / 1e6 AS max_s,\n       sum(ProfileEvents['S3ListObjects']) AS lists,\n       sum(ProfileEvents['S3GetObject']) AS gets,\n       sum(ProfileEvents['S3PutObject']) AS puts,\n       sum(ProfileEvents['S3DeleteObjects']) AS deletes,\n       sum(ProfileEvents['S3HeadObject']) AS heads\nFROM clusterAllReplicas('$cluster', system.cas_gc_log)\nWHERE $timeFilter AND event_type = 'PhaseFinish' AND disk_name IN ($disk) AND hostname IN ($host)\nGROUP BY phase\nORDER BY p99_s DESC",
-     "rawQuery": "SELECT phase, count() AS rows, countIf(status = 'Failed') AS failed,\n       quantile(0.5)(duration_microseconds) / 1e6 AS p50_s,\n       quantile(0.99)(duration_microseconds) / 1e6 AS p99_s,\n       max(duration_microseconds) / 1e6 AS max_s,\n       sum(ProfileEvents['S3ListObjects']) AS lists,\n       sum(ProfileEvents['S3GetObject']) AS gets,\n       sum(ProfileEvents['S3PutObject']) AS puts,\n       sum(ProfileEvents['S3DeleteObjects']) AS deletes,\n       sum(ProfileEvents['S3HeadObject']) AS heads\nFROM clusterAllReplicas('$cluster', system.cas_gc_log)\nWHERE $timeFilter AND event_type = 'PhaseFinish' AND disk_name IN ($disk) AND hostname IN ($host)\nGROUP BY phase\nORDER BY p99_s DESC",
+     "query": "SELECT phase, count() AS rows, countIf(status = 'Failed') AS failed,\n       quantile(0.5)(duration_microseconds) / 1e6 AS p50_s,\n       quantile(0.99)(duration_microseconds) / 1e6 AS p99_s,\n       max(duration_microseconds) / 1e6 AS max_s,\n       sum(ProfileEvents['S3ListObjects']) AS lists,\n       sum(ProfileEvents['S3GetObject']) AS gets,\n       sum(ProfileEvents['S3PutObject']) AS puts,\n       sum(ProfileEvents['DiskS3DeleteObjects']) AS deletes,\n       sum(ProfileEvents['S3HeadObject']) AS heads\nFROM clusterAllReplicas('$cluster', system.cas_gc_log)\nWHERE $timeFilter AND event_type = 'PhaseFinish' AND disk_name IN ($disk) AND hostname IN ($host)\nGROUP BY phase\nORDER BY p99_s DESC",
+     "rawQuery": "SELECT phase, count() AS rows, countIf(status = 'Failed') AS failed,\n       quantile(0.5)(duration_microseconds) / 1e6 AS p50_s,\n       quantile(0.99)(duration_microseconds) / 1e6 AS p99_s,\n       max(duration_microseconds) / 1e6 AS max_s,\n       sum(ProfileEvents['S3ListObjects']) AS lists,\n       sum(ProfileEvents['S3GetObject']) AS gets,\n       sum(ProfileEvents['S3PutObject']) AS puts,\n       sum(ProfileEvents['DiskS3DeleteObjects']) AS deletes,\n       sum(ProfileEvents['S3HeadObject']) AS heads\nFROM clusterAllReplicas('$cluster', system.cas_gc_log)\nWHERE $timeFilter AND event_type = 'PhaseFinish' AND disk_name IN ($disk) AND hostname IN ($host)\nGROUP BY phase\nORDER BY p99_s DESC",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -1304,7 +1306,8 @@
       "cellOptions": {
        "type": "auto"
       }
-     }
+     },
+     "noValue": "none"
     },
     "overrides": []
    },
