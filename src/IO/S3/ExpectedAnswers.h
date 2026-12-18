@@ -20,7 +20,7 @@ struct ExpectedAnswers
 {
     /// Any 404 to a HEAD, or a 404 whose parsed `<Code>` is `NoSuchKey` to a GET or to a write or delete with its own
     /// `If-Match`. A HEAD answer has no body, so it cannot tell a missing bucket from a missing key: a missing bucket
-    /// is not counted through a declaring HEAD, the next request with a body reports it.
+    /// is not counted through a declaring HEAD. A later request with an error document can report it, if one is sent.
     bool missing_key = false;
     /// A 412 `PreconditionFailed` to a write, for the condition the write itself sends.
     bool precondition_failed = false;
