@@ -376,7 +376,9 @@ Iceberg::ManifestIteratorPtr IcebergIterator::createManifestIterator(
         manifest_list_entry.first_row_id,
         local_context,
         manifest_filter_dag,
-        table_state_snapshot->schema_id);
+        table_state_snapshot->schema_id,
+        /* parquet_files_read_by_name_mapping */ data_snapshot && data_snapshot->name_mapping
+            && data_snapshot->name_mapping_schema_id == table_schema_id);
 }
 
 Iceberg::ProcessedManifestFileEntryPtr IcebergIterator::nextDataFileEntry()

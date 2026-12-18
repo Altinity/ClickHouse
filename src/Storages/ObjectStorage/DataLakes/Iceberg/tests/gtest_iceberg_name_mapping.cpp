@@ -9,6 +9,11 @@
 
 #include <Poco/JSON/Parser.h>
 
+namespace DB::ErrorCodes
+{
+extern const int ICEBERG_SPECIFICATION_VIOLATION;
+}
+
 using namespace DB;
 using namespace DB::Iceberg;
 
@@ -200,6 +205,38 @@ TEST(IcebergNameMapping, ParseEntryWithoutFieldId)
 TEST(IcebergNameMapping, ParseRejectsNonArray)
 {
     EXPECT_THROW(parseNameMapping(R"({"field-id": 1})"), Exception);
+}
+
+TEST(IcebergNameMapping, ParseRejectsMalformedValuesWithOneErrorNamingTheProperty)
+{
+    for (const String value :
+         {R"({"x":1})",
+          "[1]",
+          "not json",
+          R"([{"field-id":1,"names":[1]}])",
+          R"([{"field-id":"1","names":["a"]}])",
+          R"([{"field-id":1}])",
+          R"([{"field-id":1,"names":"a"}])",
+          R"([{"field-id":1,"names":["a"],"fields":{"x":1}}])",
+          R"([{"field-id":1,"names":["a"],"fields":[{"field-id":2,"names":[2]}]}])"})
+    {
+        try
+        {
+            parseNameMapping(value);
+            FAIL() << "A malformed name mapping was accepted: " << value;
+        }
+        catch (const Exception & e)
+        {
+            EXPECT_EQ(e.code(), ErrorCodes::ICEBERG_SPECIFICATION_VIOLATION) << value << ": " << e.message();
+            EXPECT_NE(e.message().find("schema.name-mapping.default"), String::npos) << value << ": " << e.message();
+        }
+    }
+}
+
+TEST(IcebergNameMapping, MergeRejectsMalformedExistingMapping)
+{
+    EXPECT_THROW(
+        mergeSchemaIntoNameMapping(R"([1])", parseFields(R"([{"id": 1, "name": "a", "required": false, "type": "int"}])")), Exception);
 }
 
 #endif

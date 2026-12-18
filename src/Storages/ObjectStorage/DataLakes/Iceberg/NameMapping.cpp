@@ -7,6 +7,8 @@
 #include <Poco/JSON/Parser.h>
 #include <Poco/JSON/Stringifier.h>
 
+#include <fmt/format.h>
+
 #include <sstream>
 
 namespace DB
@@ -38,13 +40,65 @@ String stringifyMapping(const Poco::JSON::Array::Ptr & mapping)
     return result;
 }
 
+[[noreturn]] void throwMalformedNameMapping(const String & reason)
+{
+    throw Exception(
+        ErrorCodes::ICEBERG_SPECIFICATION_VIOLATION, "The `{}` property of the Iceberg table is malformed: {}", name_mapping_property, reason);
+}
+
+/// A name mapping is an array of entries: `{"field-id": <integer, optional>, "names": [<string>...], "fields": [<entry>...] (optional)}`.
+void validateMappingArray(const Poco::JSON::Array::Ptr & entries, const String & path)
+{
+    for (unsigned i = 0; i < entries->size(); ++i)
+    {
+        const String entry_path = fmt::format("{}[{}]", path, i);
+        const auto entry_var = entries->get(i);
+        if (entry_var.type() != typeid(Poco::JSON::Object::Ptr))
+            throwMalformedNameMapping(fmt::format("{} must be a JSON object", entry_path));
+        const auto & entry = entry_var.extract<Poco::JSON::Object::Ptr>();
+
+        if (entry->has(name_mapping_field_id) && !entry->isNull(name_mapping_field_id))
+        {
+            const auto field_id = entry->get(name_mapping_field_id);
+            if (!field_id.isInteger())
+                throwMalformedNameMapping(fmt::format("`{}` of {} must be an integer", name_mapping_field_id, entry_path));
+        }
+
+        if (!entry->has(name_mapping_names) || entry->isNull(name_mapping_names))
+            throwMalformedNameMapping(fmt::format("{} has no `{}`", entry_path, name_mapping_names));
+        const auto names_var = entry->get(name_mapping_names);
+        if (names_var.type() != typeid(Poco::JSON::Array::Ptr))
+            throwMalformedNameMapping(fmt::format("`{}` of {} must be an array", name_mapping_names, entry_path));
+        for (const auto & name : *names_var.extract<Poco::JSON::Array::Ptr>())
+            if (!name.isString())
+                throwMalformedNameMapping(fmt::format("`{}` of {} must have only strings", name_mapping_names, entry_path));
+
+        if (entry->has(name_mapping_fields) && !entry->isNull(name_mapping_fields))
+        {
+            const auto fields_var = entry->get(name_mapping_fields);
+            if (fields_var.type() != typeid(Poco::JSON::Array::Ptr))
+                throwMalformedNameMapping(fmt::format("`{}` of {} must be an array", name_mapping_fields, entry_path));
+            validateMappingArray(fields_var.extract<Poco::JSON::Array::Ptr>(), entry_path + "." + name_mapping_fields);
+        }
+    }
+}
+
 Poco::JSON::Array::Ptr parseMappingArray(const String & json)
 {
-    Poco::JSON::Parser parser;
-    auto parsed = parser.parse(json);
+    Poco::Dynamic::Var parsed;
+    try
+    {
+        parsed = Poco::JSON::Parser().parse(json);
+    }
+    catch (const Poco::Exception & e)
+    {
+        throwMalformedNameMapping(fmt::format("not valid JSON: {}", e.displayText()));
+    }
     if (parsed.type() != typeid(Poco::JSON::Array::Ptr))
-        throw Exception(ErrorCodes::ICEBERG_SPECIFICATION_VIOLATION, "Iceberg name mapping must be a JSON array");
-    return parsed.extract<Poco::JSON::Array::Ptr>();
+        throwMalformedNameMapping("it must be a JSON array");
+    auto result = parsed.extract<Poco::JSON::Array::Ptr>();
+    validateMappingArray(result, "$");
+    return result;
 }
 
 bool hasName(const Poco::JSON::Array::Ptr & names, const String & name)

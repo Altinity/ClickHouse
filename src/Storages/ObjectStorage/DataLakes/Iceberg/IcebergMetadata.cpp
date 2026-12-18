@@ -2115,10 +2115,13 @@ void IcebergMetadata::addDeleteTransformers(
             for (const auto & output : dag.getOutputs())
                 outputs.emplace(output->result_name, output);
             /// select columns to use in 'notIn' function
+            /// The header has the names of the schema the data file is read with: the schema of the query for a Parquet
+            /// file of a table with a name mapping, and the schema the file was written with otherwise.
+            const Int32 read_schema_id = getReadSchemaId(*iceberg_object_info);
             for (Int32 col_id : equality_ids)
             {
-                NameAndTypePair name_and_type = persistent_components.schema_processor->getFieldCharacteristics(
-                    iceberg_object_info->info.underlying_format_read_schema_id, col_id);
+                NameAndTypePair name_and_type
+                    = persistent_components.schema_processor->getFieldCharacteristics(read_schema_id, col_id);
                 auto it = outputs.find(name_and_type.name);
                 if (it == outputs.end())
                     throw Exception(ErrorCodes::LOGICAL_ERROR, "Cannot find column {} in dag outputs", name_and_type.name);

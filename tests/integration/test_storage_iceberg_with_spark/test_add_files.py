@@ -730,3 +730,47 @@ def test_add_files_nulls_in_required_column(started_cluster_iceberg_with_spark, 
     counts = env.add_files(env.table_path("data/import", "required.parquet"))
     assert counts["files_registered"] == 1, f"got {counts}"
     assert env.count() == 2
+
+
+@pytest.mark.parametrize("storage_type", ["local", "s3"])
+def test_add_files_filter_after_rename_and_readd_column(started_cluster_iceberg_with_spark, storage_type):
+    """The statistics of a registered file are keyed by the field ids of the schema it was registered with. After a
+    column is renamed and its old name is added again, the file's column `a` is the new field and `c` is absent from it,
+    so a filter must not prune the file by the statistics of the old field."""
+    cluster = started_cluster_iceberg_with_spark
+    env = AddFilesTestEnv(
+        cluster, storage_type, "test_filter_rename_readd",
+        schema="(a Nullable(Int32), b Nullable(String))",
+    )
+    env.write_parquet_arrow("data/import", "file.parquet", pa.table({
+        "a": pa.array([1, 2], type=pa.int32()),
+        "b": pa.array(["x", "y"], type=pa.string()),
+    }))
+    env.add_files(env.table_path("data/import", "file.parquet"))
+    env.query(f"ALTER TABLE {env.table_name} RENAME COLUMN a TO c")
+    env.query(f"ALTER TABLE {env.table_name} ADD COLUMN a Nullable(Int32)")
+
+    assert env.query(f"SELECT countIf(c IS NULL) FROM {env.table_name}") == "2\n"
+    assert env.query(f"SELECT count() FROM {env.table_name} WHERE c IS NULL") == "2\n"
+
+
+@pytest.mark.parametrize("storage_type", ["local", "s3"])
+def test_add_files_filter_after_rotating_column_names(started_cluster_iceberg_with_spark, storage_type):
+    cluster = started_cluster_iceberg_with_spark
+    env = AddFilesTestEnv(
+        cluster, storage_type, "test_filter_rotate",
+        schema="(a Nullable(Int32), b Nullable(Int32))",
+    )
+    env.write_parquet_arrow("data/import", "file.parquet", pa.table({
+        "a": pa.array([1, 2], type=pa.int32()),
+        "b": pa.array([10, 20], type=pa.int32()),
+    }))
+    env.add_files(env.table_path("data/import", "file.parquet"))
+    env.query(f"ALTER TABLE {env.table_name} RENAME COLUMN a TO tmp")
+    env.query(f"ALTER TABLE {env.table_name} RENAME COLUMN b TO a")
+    env.query(f"ALTER TABLE {env.table_name} RENAME COLUMN tmp TO b")
+
+    for column in ("a", "b"):
+        for value in (1, 2, 10, 20):
+            expected = env.query(f"SELECT countIf({column} = {value}) FROM {env.table_name}")
+            assert env.query(f"SELECT count() FROM {env.table_name} WHERE {column} = {value}") == expected

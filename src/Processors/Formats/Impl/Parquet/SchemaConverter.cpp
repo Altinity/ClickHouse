@@ -129,10 +129,27 @@ void SchemaConverter::prepareForReading()
         TraversalNode node;
         node.sibling_names = &top_level_names;
         processSubtree(node);
-        if (!node.element->__isset.field_id)
+        if (node.element->__isset.field_id)
+        {
+            if (top_level_field_ids)
+                top_level_field_ids->insert(node.element->field_id);
+        }
+        else if (node.name_mapping && !node.name_mapping->field_id)
+        {
+            /// A column of a file without field ids that the name mapping lists without a field id: it is not in the
+            /// Iceberg schema, so it says nothing about the columns of the schema that the file has.
+        }
+        else if (node.name_mapping)
+        {
+            /// A column of a file without field ids that the name mapping resolved to a field of the schema.
+            if (top_level_field_ids)
+                top_level_field_ids->insert(*node.name_mapping->field_id);
+        }
+        else
+        {
+            /// A column that the name mapping does not list is matched by its name: which field it is, is unknown.
             top_level_field_ids.reset();
-        else if (top_level_field_ids)
-            top_level_field_ids->insert(node.element->field_id);
+        }
     }
 
     /// Check that all requested columns were found.

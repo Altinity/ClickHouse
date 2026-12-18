@@ -238,7 +238,8 @@ std::shared_ptr<ManifestFileIterator> ManifestFileIterator::create(
     std::optional<UInt64> inherited_first_row_id_,
     DB::ContextPtr context_,
     std::shared_ptr<const ActionsDAG> filter_dag_,
-    Int32 table_snapshot_schema_id_)
+    Int32 table_snapshot_schema_id_,
+    bool parquet_files_read_by_name_mapping_)
 {
     auto dump_metadata = [&]()->String { return manifest_file_deserializer_->getMetadataContent(); };
     insertRowToLogTable(
@@ -336,7 +337,8 @@ std::shared_ptr<ManifestFileIterator> ManifestFileIterator::create(
         partition_key.partition_spec_fields_count,
         total_rows,
         std::move(filter_dag_),
-        table_snapshot_schema_id_));
+        table_snapshot_schema_id_,
+        parquet_files_read_by_name_mapping_));
 }
 
 ManifestFileIterator::ManifestFileIterator(
@@ -356,7 +358,8 @@ ManifestFileIterator::ManifestFileIterator(
     size_t partition_spec_fields_count_,
     size_t total_rows_,
     std::shared_ptr<const ActionsDAG> filter_dag_,
-    Int32 table_snapshot_schema_id_)
+    Int32 table_snapshot_schema_id_,
+    bool parquet_files_read_by_name_mapping_)
     : manifest_file_deserializer(std::move(manifest_file_deserializer_))
     , path_to_manifest_file(path_to_manifest_file_)
     , format_version(format_version_)
@@ -370,6 +373,7 @@ ManifestFileIterator::ManifestFileIterator(
     , partition_key_spec_positions(std::move(partition_key_spec_positions_))
     , partition_spec_fields_count(partition_spec_fields_count_)
     , table_snapshot_schema_id(table_snapshot_schema_id_)
+    , parquet_files_read_by_name_mapping(parquet_files_read_by_name_mapping_)
     , total_rows(total_rows_)
     , data_files_without_deleted(std::make_shared<std::vector<ProcessedManifestFileEntryPtr>>())
     , position_deletes_files_without_deleted(std::make_shared<std::vector<ProcessedManifestFileEntryPtr>>())
@@ -507,8 +511,13 @@ ProcessedManifestFileEntryPtr ManifestFileIterator::processRow(size_t row_index)
         std::unordered_map<Int32, DB::Range> hyperrectangles;
         if (parsed_entry->content_type == FileContentType::DATA)
         {
+            const bool statistics_describe_current_columns = !(
+                parquet_files_read_by_name_mapping && entry->resolved_schema_id != table_snapshot_schema_id
+                && Poco::toLower(parsed_entry->file_format) == "parquet");
             for (const auto & [column_id, column_type] : current_pruner->getMinMaxColumnTypes())
             {
+                if (!statistics_describe_current_columns)
+                    break;
                 auto bounds_it = parsed_entry->value_bounds.find(column_id);
                 if (bounds_it == parsed_entry->value_bounds.end())
                     continue;
