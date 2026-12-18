@@ -90,7 +90,7 @@
     "options": [],
     "regex": "",
     "hide": 0,
-    "allValue": ".*"
+    "allValue": ".+"
    },
    {
     "name": "chi",
@@ -121,7 +121,7 @@
     "options": [],
     "regex": "",
     "hide": 0,
-    "allValue": ".*"
+    "allValue": ".+"
    },
    {
     "name": "hostname",
@@ -152,7 +152,7 @@
     "options": [],
     "regex": "",
     "hide": 0,
-    "allValue": ".*"
+    "allValue": ".+"
    },
    {
     "name": "disk",
