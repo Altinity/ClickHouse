@@ -180,13 +180,13 @@ LIMIT 10;
 
 | Message starts with | Limit |
 |---|---|
-| `Too many parts (N with average size of ...) in table` | Active parts in one partition: `parts_to_throw_insert`. `DelayedInserts` rises before it, from `parts_to_delay_insert` |
+| `Too many parts (N with average size of ...) in table` | Active parts in the largest partition of the table: `parts_to_throw_insert`. `DelayedInserts` (from `parts_to_delay_insert`) can rise first, but a fast burst can be rejected without a delay. Neither applies while the average part size of that partition is above `max_avg_part_size_for_too_many_parts` |
 | `Too many parts (N) in all partitions in total` | `max_parts_in_total` |
 | `Too many inactive parts` | `inactive_parts_to_throw_insert`: outdated parts are not removed fast enough |
 | `Too many dead blobs in queue` | Blobs waiting for cleanup on the disks of the table |
 | `Too many partitions for single INSERT block` | `max_partitions_per_insert_block`: one block spans too many partitions |
 
-For the active-parts limit, find the partitions with the most parts:
+For the active-parts limit, find the partitions with the most parts. The limit counts the largest partition of the table, whichever partition the `INSERT` writes to:
 
 ```sql
 SELECT database, table, partition, count() AS parts, round(avg(rows)) AS avg_rows
@@ -197,9 +197,9 @@ ORDER BY parts DESC
 LIMIT 10;
 ```
 
-The limits are the table settings `parts_to_delay_insert` and `parts_to_throw_insert`. Read them from the table: `system.tables.engine_full` or `SHOW CREATE TABLE`. `system.merge_tree_settings` shows the server default, not the table value.
+The limits are the table settings `parts_to_delay_insert` and `parts_to_throw_insert`. A non-zero query or profile setting of the same name overrides them. Read the table values from the table: `system.tables.engine_full` or `SHOW CREATE TABLE`. `system.merge_tree_settings` shows the server default, not the table value.
 
-**Why it hits a `CAS` disk.** Every `INSERT` block makes one part, and every part has a manifest in the bucket. Small files are stored inside it. Each part also adds ref-log records that a `GC` round folds. With many tiny `INSERT`s the parts, manifests, inline files and ref-log objects grow, merges fall behind, and `GC` work grows with them. See the panels `Manifests: count and mean size`, `Inline stock: bytes and files`, `Ref-log objects` and `Length of last good round (leader)` on the GC dashboard.
+**Why it hits a `CAS` disk.** Every `INSERT` block makes at least one part, one per partition it touches, and every part has a manifest in the bucket. Small files are stored inside it. Each part also adds ref-log records that a `GC` round folds. With many tiny `INSERT`s the parts, manifests, inline files and ref-log objects grow, merges fall behind, and `GC` work grows with them. See the panels `Manifests: count and mean size`, `Inline stock: bytes and files`, `Ref-log objects` and `Length of last good round (leader)` on the GC dashboard.
 
 **What to do.**
 

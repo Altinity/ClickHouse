@@ -4265,7 +4265,7 @@
   {
    "type": "timeseries",
    "title": "Delayed and rejected INSERTs per second",
-   "description": "Blocks that a MergeTree table delayed (`DelayedInserts`) or rejected with `TOO_MANY_PARTS`, code 252 (`RejectedInserts`, the client sees an error). A rejection names its limit: active parts in a partition, parts in all partitions, inactive parts, dead blobs, or partitions in one INSERT block. Summed over the selected servers, all MergeTree tables. Many very small INSERTs on a CAS disk make one part and one manifest each: see docs/en/antalya/cas/operations/troubleshooting.md#inserts-too-many-parts. Alert: `CasInsertsRejected`.",
+   "description": "Blocks that a MergeTree table delayed (`DelayedInserts`) or rejected with `TOO_MANY_PARTS`, code 252 (`RejectedInserts`, the client sees an error). A rejection names its limit: active parts in a partition, parts in all partitions, inactive parts, dead blobs, or partitions in one INSERT block. Summed over the selected servers, all MergeTree tables. Many very small INSERTs on a CAS disk make at least one part and one manifest each: see docs/en/antalya/cas/operations/troubleshooting.md#inserts-too-many-parts. Alert: `CasInsertsRejected`.",
    "targets": [
     {
      "refId": "A",
@@ -4348,7 +4348,7 @@
   {
    "type": "timeseries",
    "title": "Most parts in one partition",
-   "description": "Largest number of active parts in one partition over all MergeTree tables of the server (`MaxPartCountForPartition`). INSERTs into that partition are delayed at the table setting `parts_to_delay_insert` and rejected at `parts_to_throw_insert`: read both for the table from `system.tables.engine_full` or the table definition, not from `system.merge_tree_settings`, which shows the server default. See docs/en/antalya/cas/operations/troubleshooting.md#inserts-too-many-parts.",
+   "description": "Largest number of active parts in one partition over all MergeTree tables of the server (`MaxPartCountForPartition`). INSERTs into a table are delayed when its largest partition reaches the table setting `parts_to_delay_insert` and rejected at `parts_to_throw_insert`, unless the average part size there is above `max_avg_part_size_for_too_many_parts`. A non-zero query or profile setting of the same name overrides the table value. Read the table values from `system.tables.engine_full` or the table definition, not from `system.merge_tree_settings`, which shows the server default. See docs/en/antalya/cas/operations/troubleshooting.md#inserts-too-many-parts.",
    "targets": [
     {
      "refId": "A",
