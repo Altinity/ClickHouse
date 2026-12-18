@@ -265,7 +265,7 @@ A manual `SYSTEM CAS GC RUN` and a server restart both bypass a stop. A manual r
 **The server will come back.** Start it.
 
 - After a restart, `system.cas_log` has a new `MountClaim` row with a higher `writer_epoch`; `old_writer_epoch` is the earlier one. The `reason` is `HolderShutDown` after a clean shutdown, and another one after a hard kill, such as `HolderObservedDead` or `HolderFenced`.
-- After a hard kill and a quick restart, the server watches its old slot unchanged for 47 s with default settings (40 s lease + 2 s + 5 s poll step), sampling every 5 s: about 50 s plus the start time. It waits longer if the old lease was longer or the slot keeps changing. Queries can fail with code 210 meanwhile.
+- After a hard kill and a quick restart, the server waits until its old slot has stayed unchanged for `L + L / 20 + P / 2`: 47 s with default settings, plus the start time. Queries can fail with code 210 meanwhile. Read the formula, how to find `L` and what a restart does to the wait in [the restart wait](#restart-wait).
 - A server that was down for a long time can still wait. With no other server to fence its old slot, it must first observe the slot unchanged.
 
 **The server is gone for good.** Remove it from the pool only after these checks:
@@ -292,6 +292,39 @@ SYSTEM CAS DROP POOL MEMBER 'replica-2' FROM DISK 'cas';
 - no server used the id since the removal started.
 
 If a server ran under that id after the tombstone time, stop and investigate. A rerun deletes what that server wrote. The full rule and the repair steps are in [removing a pool member](/antalya/cas/operations/migration#rejoin-rerun-rule).
+
+### Restart wait after a hard kill {#restart-wait}
+
+A server that died without releasing its mount waits at its next start until its old slot has stayed unchanged for a fixed time. Until then the disk is not mounted: `INSERT` and `SELECT` on `CAS` tables fail with code 210, and the server may not answer scrapes yet.
+
+**Formula.** Wait = `L + L / 20 + P / 2`, counted from the first start of the process.
+
+- `L` is the longer of this server's `cas_mount_lease_ttl_ms` and the lease the old slot declared.
+- `P` is `cas_mount_renew_period_ms`. The server samples the old slot every `P / 2`.
+- Defaults: `L` = 40 s and `P` = 10 s give 40 + 2 + 5 = 47 s, plus the start time. A 600 s lease gives 600 + 30 + 5 = 635 s, plus the start time.
+
+**Find `L`.** Ask a surviving server for the slot of the dead one. The lease length is the expiration minus the last stamp of the writer:
+
+```sql
+SELECT server_root_id, state, lease_renewal_time, lease_expiration_time,
+       dateDiff('second', lease_renewal_time, lease_expiration_time) AS lease_s
+FROM system.cas_pool_members
+WHERE disk_name = 'cas' AND server_root_id = 'replica-2';
+```
+
+The `GC` leader logs a warning with `declares a lease of <N> ms` when the lease of a slot differs from its own `cas_mount_lease_ttl_ms`, so the log is a second source for `L`. Observers wait for the longer of the two.
+
+**What you see while it waits.**
+
+- The server log of the restarting server has `Attempting to mount content-addressed server root <id> after node change or hard restart; waiting ~<N> ms`. `N` is the computed wait.
+- After the server answers, `system.cas_log` has a `MountClaim` row with `status = 'Deferred'` and `reason = 'HolderMaybeAlive'`. It means the old slot is held by an incarnation that is not proven dead, so the server keeps waiting. It is not an error.
+- The claim that ends the wait has `status = 'Ok'` and a `reason` such as `HolderObservedDead` (the slot stayed unchanged) or `HolderFenced` (a `GC` round fenced it first, which ends the wait at the next sample).
+
+**What resets the wait.**
+
+- The count lives in the starting process. Restarting the server during the wait starts it again from zero. Wait it out.
+- A change of the old slot, for example its holder renewing it, also starts the count again. After three such restarts the start stops waiting and reports a live holder.
+- `cas_unsafe_remount_no_delay` skips the wait. Use it only where one process per `server_uuid` is guaranteed: see [lease TTL costs](/antalya/cas/configuration#mount-lease-costs).
 
 ## Bad state D. The store answers 429 or 503 {#store-throttling}
 

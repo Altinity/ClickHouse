@@ -177,7 +177,7 @@ FROM system.cas_gc
 WHERE disk_name = 'cas' AND statistics_generation IS NOT NULL;
 ```
 
-**Which dropped tables still wait?** See [dropped tables waiting for cleanup](/antalya/cas/operations/troubleshooting#dropped-tables-waiting): `namespaces_removing` is the count and `namespaces_removing_oldest_age_rounds` the age of the oldest, in GC rounds.
+**Which dropped tables still wait?** See [dropped tables waiting for cleanup](/antalya/cas/operations/troubleshooting#dropped-tables-waiting): `namespaces_removing` is the count and `namespaces_removing_oldest_age_rounds` the age of the oldest, in GC rounds. A count that grows while the age stays small is [a backlog](/antalya/cas/operations/troubleshooting#dropped-tables-growing).
 
 ## Monitoring recipe {#monitoring-recipe}
 
