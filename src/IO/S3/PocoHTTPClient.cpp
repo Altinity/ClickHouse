@@ -858,7 +858,7 @@ void PocoHTTPClient::makeRequestInternalImpl(
             /// Counted after the last statement that can throw: an exception above is counted by the handlers below.
             if (is_error_answer)
             {
-                /// Whether the answer is one the request declared is known only after its error document is parsed.
+                /// `Client::BuildAWSError` decides whether to count the answer.
                 if (isErrorCountedAfterParsing(request))
                 {
                     const auto [event, disk_event] = getMetricEvents(request, S3MetricType::Errors);
