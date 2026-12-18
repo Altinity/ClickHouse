@@ -398,7 +398,7 @@ TEST(CASProtocol, AbandonLeavesDebrisAndDisables)
     EXPECT_TRUE(s->listRefs(ns).empty());
 
     /// Further build ops ⇒ LOGICAL_ERROR (requireAlive).
-    EXPECT_DEATH(
+    CAS_EXPECT_DEATH(
         {
             DB::abort_on_logical_error.store(true, std::memory_order_relaxed);
             build->stageManifest({blobEntry("data.bin", "payload-X")});
@@ -560,8 +560,8 @@ TEST(CASProtocol, NewNamespacePublishGatedByShardFenceFloor)
     /// absent scan (INV-NO-DANGLE-via-fsck).
     EXPECT_TRUE(s->resolveRef(RootNamespace{"srv2/new"}, "part_x").has_value());
     const FsckReport rep = runFsck(*s, /*detail=*/true);
-    EXPECT_GE(rep.dangling, 1u) << "§4 D4 backstop: part_x committed over the GC-deleted blob; fsck must "
-                                   "report it dangling (dangling=" << rep.dangling << ")";
+    EXPECT_GE(rep.dangling(), 1u) << "§4 D4 backstop: part_x committed over the GC-deleted blob; fsck must "
+                                   "report it dangling (dangling=" << rep.dangling() << ")";
 }
 
 TEST(CASProtocol, FreshEvidenceDepWithViewHitIsResolvedByGate)

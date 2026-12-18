@@ -6,8 +6,8 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasInMemoryBackend.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasInstrumentedBackend.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasObjectStorageBackend.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequestMetrics.h>
 #include <Disks/tests/cas_test_helpers.h>
-#include <Common/ProfileEvents.h>
 #include <IO/Expect404ResponseScope.h>
 #include <IO/ReadBufferFromString.h>
 #include <IO/ReadHelpers.h>
@@ -30,6 +30,9 @@
 #include <Disks/WriteMode.h>
 #include <IO/ReadBufferFromFileBase.h>
 #include <IO/S3Common.h>
+#include <Disks/tests/cas_killable_query.h>
+#include <Common/CurrentThread.h>
+#include <Common/ErrorCodes.h>
 #include <chrono>
 #include <filesystem>
 #include <map>
@@ -47,6 +50,7 @@ namespace DB::ErrorCodes
 extern const int CAS_DELETE_MARKER;
 extern const int CORRUPTED_DATA;
 extern const int NOT_IMPLEMENTED;
+extern const int S3_ERROR;
 extern const int LOGICAL_ERROR;
 }
 
@@ -515,75 +519,52 @@ TEST(CASBackendStream, StreamsWholeBodyOrNullWhenAbsent)
 }
 
 // =====================================================================
-// B168 P0: InstrumentedBackend per-namespace/op ProfileEvents
+// InstrumentedBackend
 // =====================================================================
 
-namespace ProfileEvents
+TEST(CASInstrumentedBackend, ClassifierAndRequestCells)
 {
-extern const Event CASBlobPut;
-extern const Event CASBlobPutDeduplicated;
-extern const Event CASBlobHead;
-extern const Event CASBlobHeadMiss;
-extern const Event CASGCPut;
-}
-
-TEST(CASInstrumentedBackend, ClassifierAndPerNamespaceOpEvents)
-{
-    /// Namespace classification by substring.
-    EXPECT_EQ(classifyCasNs("pool/blobs/ab/abcdef", "pool"), CasNs::Blob);
-    EXPECT_EQ(classifyCasNs("pool/gc/registry", "pool"), CasNs::Gc);   /// gc/ prefix covers GC state (state, retired sets, etc.)
-    EXPECT_EQ(classifyCasNs("pool/roots/default/_files/x", "pool"), CasNs::Root);
-    EXPECT_EQ(classifyCasNs("pool/gc/state", "pool"), CasNs::Gc);
-    /// D3: the old per-server-control key shapes (`_watermark`, `_precommits/<n>`) have no producer
-    /// anymore -- control state now lives under `/gc/server-roots/...` (classifies as Gc). A key of
-    /// this legacy shape, if it ever showed up, would fall through to the generic /roots/ rule.
-    EXPECT_EQ(classifyCasNs("pool/roots/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/_watermark", "pool"), CasNs::Root);
-    EXPECT_EQ(classifyCasNs("pool/roots/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/_precommits/3", "pool"), CasNs::Root);
-    EXPECT_EQ(classifyCasNs("pool/_pool_meta", "pool"), CasNs::Other);
-    /// Final opaque-life layout: both immutable streams and point/path-addressed state remain Root
-    /// instrumentation, while part manifests remain Manifest. None may fall into Other (the
-    /// 2026-07-03 operator-stand CREATE storm misread as CASOtherHeadMiss=102 because of this).
-    EXPECT_EQ(classifyCasNs("pool/cas/ns/stream/00000000000000000000000000000017/_log/1-1.zst", "pool"), CasNs::Root);
-    EXPECT_EQ(classifyCasNs("pool/cas/ns/state/00000000000000000000000000000017/_ckpt.zst", "pool"), CasNs::Root);
-    EXPECT_EQ(classifyCasNs("pool/cas/ns/state/00000000000000000000000000000017/_files/format_version.txt", "pool"), CasNs::Root);
-    EXPECT_EQ(classifyCasNs("pool/cas/manifests/0/srv/store/d18/uuid@cas@/24/1/000001.proto", "pool"), CasNs::Manifest);
+    EXPECT_EQ(classifyCasObject("pool/blobs/ab/abcdef", "pool"), CasObject::Blob);
+    EXPECT_EQ(classifyCasObject("pool/gc/registry", "pool"), CasObject::GcState);
+    EXPECT_EQ(classifyCasObject("pool/roots/default/_files/x", "pool"), CasObject::Ref);
+    EXPECT_EQ(classifyCasObject("pool/gc/state", "pool"), CasObject::GcState);
+    EXPECT_EQ(classifyCasObject("pool/roots/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/_watermark", "pool"), CasObject::Ref);
+    EXPECT_EQ(classifyCasObject("pool/roots/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/_precommits/3", "pool"), CasObject::Ref);
+    EXPECT_EQ(classifyCasObject("pool/_pool_meta", "pool"), CasObject::Other);
+    EXPECT_EQ(classifyCasObject("pool/cas/ns/stream/00000000000000000000000000000017/_log/1-1.zst", "pool"), CasObject::Ref);
+    EXPECT_EQ(classifyCasObject("pool/cas/ns/state/00000000000000000000000000000017/_ckpt.zst", "pool"), CasObject::Ref);
+    EXPECT_EQ(classifyCasObject("pool/cas/ns/state/00000000000000000000000000000017/_files/format_version.txt", "pool"), CasObject::Ref);
+    EXPECT_EQ(classifyCasObject("pool/cas/manifests/0/srv/store/d18/uuid@cas@/24/1/000001.proto", "pool"), CasObject::Manifest);
 
     auto inner = std::make_shared<InMemoryBackend>();
     auto instrumented = std::make_shared<InstrumentedBackend>(inner, "pool");
     CasRequests requests = openRequestsForTest(instrumented);
     CasOperation op = requests.admit();
 
-    using ProfileEvents::global_counters;
-    const auto blob_put_before   = global_counters[ProfileEvents::CASBlobPut];
-    const auto blob_dedup_before = global_counters[ProfileEvents::CASBlobPutDeduplicated];
-    const auto blob_head_before  = global_counters[ProfileEvents::CASBlobHead];
-    const auto blob_miss_before  = global_counters[ProfileEvents::CASBlobHeadMiss];
-    const auto gc_put_before     = global_counters[ProfileEvents::CASGCPut];
+    const auto cell = [](CasObject object, CasRequest request, CasRequestOutcome outcome)
+    {
+        return casRequestCount(object, request, outcome);
+    };
+    const double blob_put_before = cell(CasObject::Blob, CasRequest::Put, CasRequestOutcome::Ok);
+    const double blob_exists_before = cell(CasObject::Blob, CasRequest::Put, CasRequestOutcome::Exists);
+    const double blob_head_before = cell(CasObject::Blob, CasRequest::Head, CasRequestOutcome::Ok);
+    const double blob_miss_before = cell(CasObject::Blob, CasRequest::Head, CasRequestOutcome::Miss);
+    const double gc_put_before = cell(CasObject::GcState, CasRequest::Put, CasRequestOutcome::Ok);
 
     const String blob_key = "pool/blobs/ab/abcdef0123456789";
 
-    /// First create of a blob ⇒ Put.
     EXPECT_TRUE(std::holds_alternative<Committed>(op.create(blob_key, "payload", Retry::once())));
-    /// Second create of the same key ⇒ PutDeduplicated (content already exists).
     EXPECT_TRUE(std::holds_alternative<Conflict>(op.create(blob_key, "payload", Retry::once())));
-    /// head of an absent blob key ⇒ HeadMiss (the 404 signal).
     EXPECT_FALSE(op.head("pool/blobs/zz/absent", Retry::once()).has_value());
-    /// head of the present blob key ⇒ Head.
+    EXPECT_FALSE(op.head("pool/blobs/zz/absent2", Retry::once()).has_value());
     EXPECT_TRUE(op.head(blob_key, Retry::once()).has_value());
-    /// create on a gc key ⇒ Gc Put.
     EXPECT_TRUE(std::holds_alternative<Committed>(op.create("pool/gc/state", "g1", Retry::once())));
-    /// Under coverage builds ProfileEvents propagate into a thread-local subtree that does not reach
-    /// `global_counters`; deltas read 0 there only (see gtest_unique_key_index_cache).
-#if !WITH_COVERAGE
-    EXPECT_EQ(global_counters[ProfileEvents::CASBlobPut]      - blob_put_before,   1u);
-    EXPECT_EQ(global_counters[ProfileEvents::CASBlobPutDeduplicated] - blob_dedup_before, 1u);
-    EXPECT_EQ(global_counters[ProfileEvents::CASBlobHead]     - blob_head_before,  1u);
-    EXPECT_EQ(global_counters[ProfileEvents::CASBlobHeadMiss] - blob_miss_before,  1u);
-    EXPECT_EQ(global_counters[ProfileEvents::CASGCPut]        - gc_put_before,     1u);
-#else
-    (void)blob_put_before; (void)blob_dedup_before; (void)blob_head_before;
-    (void)blob_miss_before; (void)gc_put_before;
-#endif
+
+    EXPECT_EQ(cell(CasObject::Blob, CasRequest::Put, CasRequestOutcome::Ok) - blob_put_before, 1);
+    EXPECT_EQ(cell(CasObject::Blob, CasRequest::Put, CasRequestOutcome::Exists) - blob_exists_before, 1);
+    EXPECT_EQ(cell(CasObject::Blob, CasRequest::Head, CasRequestOutcome::Ok) - blob_head_before, 1);
+    EXPECT_EQ(cell(CasObject::Blob, CasRequest::Head, CasRequestOutcome::Miss) - blob_miss_before, 2);
+    EXPECT_EQ(cell(CasObject::GcState, CasRequest::Put, CasRequestOutcome::Ok) - gc_put_before, 1);
 }
 
 TEST(CASInstrumentedBackend, PublishBlobDelegatesOnceAndRecordsOnePhysicalBlobWrite)
@@ -593,8 +574,7 @@ TEST(CASInstrumentedBackend, PublishBlobDelegatesOnceAndRecordsOnePhysicalBlobWr
     CasRequests requests = openRequestsForTest(backend);
     CasOperation op = requests.admit();
 
-    using ProfileEvents::global_counters;
-    const auto blob_put_before = global_counters[ProfileEvents::CASBlobPut];
+    const double blob_put_before = casRequestCount(CasObject::Blob, CasRequest::Put, CasRequestOutcome::Ok);
 
     const auto request = streamingPublication("pool/blobs/ab/published", "fresh", "payload", 7);
     op.publish(request, Retry::once());
@@ -605,11 +585,7 @@ TEST(CASInstrumentedBackend, PublishBlobDelegatesOnceAndRecordsOnePhysicalBlobWr
     const auto published = inner_op.read("pool/blobs/ab/published", Retry::once());
     ASSERT_TRUE(published.has_value());
     EXPECT_EQ(published->bytes, "freshpayload");
-#if !WITH_COVERAGE
-    EXPECT_EQ(global_counters[ProfileEvents::CASBlobPut] - blob_put_before, 1u);
-#else
-    (void)blob_put_before;
-#endif
+    EXPECT_EQ(casRequestCount(CasObject::Blob, CasRequest::Put, CasRequestOutcome::Ok) - blob_put_before, 1);
 }
 
 // =====================================================================
@@ -1287,7 +1263,7 @@ TEST(CASObjectStorageBackend, ConditionalWriteSelectsSingleAttemptAndLocalStorag
 namespace
 {
 
-/// Records, at finalize, whether a 404 is declared expected on the calling thread: that is where a
+/// Records, at finalize, whether `Expect404ResponseScope` is active on the calling thread: that is where a
 /// real object store sends the conditional `PUT` and where the HTTP client decides the log level.
 class Expect404RecordingWriteBuffer final : public DB::WriteBufferFromFileBase
 {
@@ -1318,12 +1294,16 @@ public:
     using DB::LocalObjectStorage::LocalObjectStorage;
 
     std::unique_ptr<DB::WriteBufferFromFileBase> writeObject(
-        const DB::StoredObject &, DB::WriteMode, std::optional<DB::ObjectAttributes>, size_t, const DB::WriteSettings &) override
+        const DB::StoredObject &, DB::WriteMode, std::optional<DB::ObjectAttributes>, size_t, const DB::WriteSettings & settings) override
     {
+        /// What `WriteBufferFromS3` declares on the conditional request: a missing key to an `If-Match` write.
+        missing_key_declared.push_back(
+            settings.object_storage_write_condition_failure_is_expected && !settings.object_storage_write_if_match.empty());
         return std::make_unique<Expect404RecordingWriteBuffer>(expected_404_at_finalize);
     }
 
     std::vector<bool> expected_404_at_finalize;
+    std::vector<bool> missing_key_declared;
 };
 
 }
@@ -1332,8 +1312,8 @@ public:
 /// `finalizeConditionalWrite` maps that to a lost precondition. The HTTP client logs an undeclared 404
 /// at Error; a stateless test whose stderr is checked then fails on the log line alone (seen when GC
 /// deleted a blob's `.meta` marker between a writer's read and its `If-Match` write). So the request is
-/// sent under `Expect404ResponseScope`. An `If-None-Match` write names no existing object: a 404 there
-/// is not an ordinary answer and stays loud.
+/// sent under an `Expect404ResponseScope` and declares the missing key. An `If-None-Match` write names no existing
+/// object: a 404 there is not an ordinary answer and stays loud.
 TEST(CASObjectStorageBackend, IfMatchWriteDeclaresAnAbsentKeyExpected)
 {
     const auto root_owner = tests::makeLocalObjectStorageForTest();
@@ -1352,7 +1332,67 @@ TEST(CASObjectStorageBackend, IfMatchWriteDeclaresAnAbsentKeyExpected)
     ASSERT_EQ(storage->expected_404_at_finalize.size(), 2u);
     EXPECT_TRUE(storage->expected_404_at_finalize[0]);
     EXPECT_FALSE(storage->expected_404_at_finalize[1]);
+    EXPECT_EQ(storage->missing_key_declared, (std::vector<bool>{true, false}));
     EXPECT_FALSE(DB::Expect404ResponseScope::is404Expected());
+}
+
+namespace
+{
+
+/// Answers every read with `NoSuchKey` and keeps the missing-object declaration each read carried.
+class MissingObjectDeclarationRecordingStorage final : public DB::LocalObjectStorage
+{
+public:
+    using DB::LocalObjectStorage::LocalObjectStorage;
+
+    std::unique_ptr<DB::ReadBufferFromFileBase> readObject(
+        const DB::StoredObject &, const DB::ReadSettings & read_settings, std::optional<size_t>, bool, bool) const override
+    {
+        answerAbsent(read_settings);
+    }
+
+    DB::SmallObjectDataWithMetadata readSmallObjectAndGetObjectMetadata( /// NOLINT
+        const DB::StoredObject &, const DB::ReadSettings & read_settings, size_t, std::optional<size_t>) const override
+    {
+        answerAbsent(read_settings);
+    }
+
+    mutable std::vector<bool> reads_declared;
+
+private:
+    [[noreturn]] void answerAbsent(const DB::ReadSettings & read_settings) const
+    {
+        reads_declared.push_back(read_settings.object_storage_missing_object_is_expected);
+        throw DB::S3Exception("NoSuchKey: The specified key does not exist.", Aws::S3::S3Errors::NO_SUCH_KEY);
+    }
+};
+
+}
+
+/// `readUnder` and `stream` handle an absent key as an answer, so their GET declares it.
+TEST(CASObjectStorageBackend, OptionalReadsDeclareAnAbsentKey)
+{
+    const auto root_owner = tests::makeLocalObjectStorageForTest();
+    for (const auto mode : {ObjectStorageBackend::Mode::Native, ObjectStorageBackend::Mode::EmulatedSingleProcess})
+    {
+        SCOPED_TRACE(mode == ObjectStorageBackend::Mode::Native ? "native" : "emulated");
+        DB::LocalObjectStorageSettings settings("test", root_owner->getCommonKeyPrefix(), /*read_only_=*/false);
+        auto storage = std::make_shared<MissingObjectDeclarationRecordingStorage>(std::move(settings));
+        auto backend = std::make_shared<ObjectStorageBackend>(storage, mode);
+        CasRequests requests = openRequestsForTest(backend);
+        CasOperation op = requests.admit();
+
+        std::vector<bool> expected_reads_declared{true};
+        EXPECT_EQ(op.stream("k/blob", Retry::once()), nullptr);
+        if (mode == ObjectStorageBackend::Mode::Native)
+        {
+            /// The emulated `readUnder` checks that the file exists first and reads nothing here.
+            EXPECT_FALSE(op.read("k/marker", Retry::once()).has_value());
+            expected_reads_declared.push_back(true);
+        }
+
+        EXPECT_EQ(storage->reads_declared, expected_reads_declared);
+    }
 }
 
 /// The Native conditional-PUT path discriminates a lost precondition by the canonical S3 error code
@@ -1417,6 +1457,68 @@ TEST(CASS3Signal, FinalizeClassifierMapsPreconditionLossExactly)
 
     ThrowOnFinalizeBuffer clean;
     EXPECT_EQ(finalizeConditionalWrite(clean), DB::Cas::detail::ConditionalWriteOutcome::Applied);
+}
+
+/// An answer the buffer built uncounted but the classifier does not map is a real failure: it must reach
+/// `system.errors` on the way out. A mapped one stays uncounted.
+TEST(CASS3Signal, FinalizeClassifierCountsAnUnmappedUncountedAnswer)
+{
+    using DB::Cas::detail::finalizeConditionalWrite;
+    auto s3_errors = [] { return static_cast<UInt64>(DB::ErrorCodes::values[DB::ErrorCodes::S3_ERROR].get().local.count); };
+
+    const auto before_unmapped = s3_errors();
+    ThrowOnFinalizeBuffer unmapped(DB::S3::constructNotCounted([] { return DB::S3Exception("503", Aws::S3::S3Errors::UNKNOWN, "SlowDown"); }));
+    EXPECT_THROW(finalizeConditionalWrite(unmapped), DB::S3Exception);
+    EXPECT_EQ(s3_errors() - before_unmapped, 1u);
+
+    const auto before_mapped = s3_errors();
+    ThrowOnFinalizeBuffer mapped(
+        DB::S3::constructNotCounted([] { return DB::S3Exception("412", Aws::S3::S3Errors::UNKNOWN, "PreconditionFailed"); }));
+    EXPECT_EQ(finalizeConditionalWrite(mapped), DB::Cas::detail::ConditionalWriteOutcome::PreconditionLost);
+    EXPECT_EQ(s3_errors() - before_mapped, 0u);
+}
+
+namespace
+{
+
+/// Finalize runs the query check, as the S3 client does after a failed answer.
+class CancellationCheckingBuffer final : public DB::WriteBuffer
+{
+public:
+    CancellationCheckingBuffer() : DB::WriteBuffer(nullptr, 0) {}
+
+private:
+    void nextImpl() override {}
+    void finalizeImpl() override { DB::CurrentThread::checkIfNotCancelled(); }
+};
+
+}
+
+/// A stopped query's stored cause says nothing about the write, even when it is a `412`: it is rethrown
+/// before the classifier looks at it and is not recorded a second time.
+TEST(CASS3Signal, StoredCause412IsRethrown)
+{
+    DB::Cas::tests::onKillableQueryThread([](DB::Cas::tests::CasKillableQuery & query)
+    {
+        query.kill(std::make_exception_ptr(
+            DB::S3Exception("the query's stored cause", Aws::S3::S3Errors::UNKNOWN, "PreconditionFailed")));
+
+        auto s3_errors = [] { return static_cast<UInt64>(DB::ErrorCodes::values[DB::ErrorCodes::S3_ERROR].get().local.count); };
+        const auto before = s3_errors();
+        CancellationCheckingBuffer buf;
+        std::exception_ptr thrown;
+        try
+        {
+            DB::Cas::detail::finalizeConditionalWrite(buf);
+        }
+        catch (...)
+        {
+            thrown = std::current_exception();
+        }
+        ASSERT_TRUE(thrown) << "the stored 412 was mapped to an outcome";
+        EXPECT_TRUE(DB::Cas::isQueryStoredCause(thrown));
+        EXPECT_EQ(s3_errors() - before, 0u);
+    });
 }
 
 namespace
@@ -1612,7 +1714,7 @@ TEST(CASObjectStorageBackendDeathTest, EmuTokenSurvivesProcessRestartAcrossRecre
     /// See EmuTokenSurvivesProcessRestartAcrossRecreate above for the property under test; a
     /// LOGICAL_ERROR aborts the process under DEBUG_OR_SANITIZER_BUILD, so this arm pins the refusal
     /// via EXPECT_DEATH instead of an exception.
-    EXPECT_DEATH(
+    CAS_EXPECT_DEATH(
         { op2.remove("k/restart", stale_token, Retry::once()); },
         "cannot be the precondition for");
 }
@@ -1918,7 +2020,7 @@ TEST(CASObjectStorageBackend, EnsureBackendMatchesBudgetRejectsAMismatchedConnec
     /// The mismatch is a programmer error (LOGICAL_ERROR): under DEBUG_OR_SANITIZER_BUILD it aborts the
     /// process before it can be caught, so that arm pins the refusal via EXPECT_DEATH.
 #if defined(DEBUG_OR_SANITIZER_BUILD)
-    EXPECT_DEATH({ ensureBackendMatchesBudget(*backend, budget); }, "does not match the pool's request budget");
+    CAS_EXPECT_DEATH({ ensureBackendMatchesBudget(*backend, budget); }, "does not match the pool's request budget");
 #else
     EXPECT_THROW(ensureBackendMatchesBudget(*backend, budget), DB::Exception);
 #endif
@@ -1934,7 +2036,7 @@ TEST(CASObjectStorageBackend, EnsureBackendMatchesBudgetRejectsAMismatchedAttemp
         /*single_attempt_control_plane_=*/false, /*attempt_timeout_ms_=*/6000, *budget.connect_timeout_cap_ms);
     /// Same split as the connect-cap twin above: a LOGICAL_ERROR aborts under DEBUG_OR_SANITIZER_BUILD.
 #if defined(DEBUG_OR_SANITIZER_BUILD)
-    EXPECT_DEATH({ ensureBackendMatchesBudget(*backend, budget); }, "does not match the pool's request budget");
+    CAS_EXPECT_DEATH({ ensureBackendMatchesBudget(*backend, budget); }, "does not match the pool's request budget");
 #else
     EXPECT_THROW(ensureBackendMatchesBudget(*backend, budget), DB::Exception);
 #endif

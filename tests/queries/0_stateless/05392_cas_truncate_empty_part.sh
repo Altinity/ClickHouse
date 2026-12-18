@@ -7,13 +7,13 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
-DISK="disk(type = object_storage, object_storage_type = local, metadata_type = cas, cas_unsafe_remount_no_delay = 1, cas_server_root_id = '${CLICKHOUSE_DATABASE}_tr', name = '${CLICKHOUSE_DATABASE}_tr', path = '${CLICKHOUSE_DATABASE}_tr_pool/')"
+DISK="disk(type = object_storage, object_storage_type = local, metadata_type = cas, cas_unsafe_remount_no_delay = 1, cas_server_root_id = '${CLICKHOUSE_DATABASE}_tr', name = '${CLICKHOUSE_DATABASE}_tr', path = '${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_tr_pool/')"
 
 # Prints the event counts accumulated since the previous call (nothing for an empty label).
 PREV="0 0 0"
 counts() {
     ${CLICKHOUSE_CLIENT} -q "SYSTEM FLUSH LOGS cas_log"
-    CUR=$(${CLICKHOUSE_CLIENT} -q "SELECT countIf(event_type = 'build_publish'), countIf(event_type = 'manifest_put'), countIf(event_type = 'ref_move')
+    CUR=$(${CLICKHOUSE_CLIENT} -q "SELECT countIf(event_type = 'RefPublish'), countIf(event_type = 'ManifestWrite'), countIf(event_type = 'RefMove')
         FROM system.cas_log WHERE disk_name = '${CLICKHOUSE_DATABASE}_tr'")
     read -r p0 m0 r0 <<< "$PREV"
     read -r p1 m1 r1 <<< "$CUR"

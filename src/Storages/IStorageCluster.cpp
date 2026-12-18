@@ -16,6 +16,7 @@
 #include <Interpreters/ClusterProxy/executeQuery.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/getHeaderForProcessingStage.h>
+#include <Planner/Utils.h>
 #include <Interpreters/SelectQueryOptions.h>
 #include <Interpreters/InterpreterSelectQuery.h>
 #include <Interpreters/AddDefaultDatabaseVisitor.h>
@@ -31,6 +32,7 @@
 #include <QueryPipeline/RemoteQueryExecutor.h>
 #include <QueryPipeline/QueryPipelineBuilder.h>
 #include <Storages/IStorage.h>
+#include <Storages/removeGroupingFunctionSpecializations.h>
 #include <Storages/SelectQueryInfo.h>
 #include <Storages/VirtualColumnUtils.h>
 #include <Storages/buildQueryTreeForShard.h>
@@ -769,6 +771,14 @@ void IStorageCluster::read(
             else
                 sample_block = getHeaderForProcessingStage(column_names, storage_snapshot, query_info_for_header, context, processed_stage);
         }
+        else if (query_to_send == query_info.query && query_info.query_tree)
+        {
+            /// The replicas re-analyze this query, so it must not name CTEs or `grouping` specializations of the initiator's query tree.
+            auto query_tree_to_send = query_info.query_tree->clone();
+            removeGroupingFunctionSpecializations(query_tree_to_send);
+            query_to_send = queryNodeToDistributedSelectQuery(query_tree_to_send);
+            sample_block = InterpreterSelectQueryAnalyzer::getSampleBlock(query_to_send, context, SelectQueryOptions(processed_stage));
+        }
         else
             sample_block = InterpreterSelectQueryAnalyzer::getSampleBlock(query_to_send, context, SelectQueryOptions(processed_stage));
     }
@@ -1049,12 +1059,22 @@ Pipe buildClusterFunctionRemotePipe(
 
         /// We're taking all replicas as shards,
         /// so each shard will have only one address to connect to.
+        ///
+        /// A remote shard is pinged before the pooled connection is used. `ReplicasAsShards` gives
+        /// this server's own address a real TCP pool too, and `isLocal` is how that shard is told
+        /// apart: pinging it cannot discover a dead peer. A remote peer that stopped without
+        /// closing the socket otherwise stays in the pipeline and the query waits for
+        /// `receive_timeout`. No `Pong` within `sync_request_timeout` drops that socket and opens
+        /// one new connection. The handshake on that connection is capped by `sync_request_timeout`.
+        const bool ping_pooled_connection = !shard_info.isLocal();
         auto try_results = shard_info.pool->getMany(
             timeouts,
             current_settings,
             PoolMode::GET_ONE,
             {},
-            /*skip_unavailable_endpoints=*/true);
+            /*skip_unavailable_endpoints=*/true,
+            /*priority_func=*/{},
+            ping_pooled_connection);
 
         if (try_results.empty())
             continue;

@@ -2,10 +2,13 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPartWriteTxn.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasBlobUploadPool.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasBlobHashingWriteBuffer.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasManifestEvent.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasBlobEnvelopeFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasByteBudget.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasTextFormat.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasOwner.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequests.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasUploadGuard.h>
 #include <IO/ReadBufferFromString.h>
 #include <IO/WriteBufferFromString.h>
 #include <IO/WriteHelpers.h>
@@ -13,6 +16,7 @@
 #include <Common/LoggingHelpers.h>
 #include <Common/logger_useful.h>
 #include <Common/ProfileEvents.h>
+#include <Common/Stopwatch.h>
 #include <Common/thread_local_rng.h>
 #include <Common/config_version.h>
 #include <base/defines.h>
@@ -24,12 +28,16 @@
 
 namespace ProfileEvents
 {
-    extern const Event CASBlobBodyPutAvoided;
     extern const Event CASBlobPublishAttemptFailed;
     extern const Event CASBlobPublishGaveUp;
-    extern const Event CASBlobAdoptTrusted;
-    extern const Event CASBlobReuseIntentPresent;
     extern const Event CASBlobReuseTokenRejected;
+    extern const Event CASBlobsReused;
+    extern const Event CASBlobsReusedBytes;
+    extern const Event CASBlobsWritten;
+    extern const Event CASBlobsWrittenOverIntent;
+    extern const Event CASBlobsWrittenBytes;
+    extern const Event CASInlineFilesWrittenBytes;
+    extern const Event CASManifestsWritten;
 }
 
 namespace DB
@@ -51,13 +59,30 @@ namespace ErrorCodes
 namespace DB::Cas
 {
 
+LogsLevel publicationFailureLogLevel(int attempt)
+{
+    return attempt == 0 ? LogsLevel::information : LogsLevel::warning;
+}
+
+/// Rate-limited, because under an outage every blob of every write fails here; the counter has them all.
+/// The first failure is routine and the next attempt usually succeeds, so only a repeat is a warning.
+void recordFailedPublicationAttempt(
+    const LoggerPtr & log_, const String & key, BlobPublicationTransport transport, int attempt, int max_attempts, const String & error)
+{
+    ProfileEvents::increment(ProfileEvents::CASBlobPublishAttemptFailed);
+    LogSeriesLimiter log(log_, /*allowed_count=*/5, /*interval_s=*/30);
+    const char * transport_name = transport == BlobPublicationTransport::Streaming ? "streaming" : "server-side copy";
+    if (publicationFailureLogLevel(attempt) == LogsLevel::information)
+        LOG_INFO(log, "Publication of CAS blob {} ({}) failed, attempt {} of {}: {}", key, transport_name, attempt + 1, max_attempts, error);
+    else
+        LOG_WARNING(log, "Publication of CAS blob {} ({}) failed, attempt {} of {}: {}", key, transport_name, attempt + 1, max_attempts, error);
+}
+
 namespace
 {
 
 /// Backpressure caps, enforced fail-closed in stageManifest before the body write returns.
 constexpr uint64_t kMaxManifestEntries = 1048576;
-constexpr uint64_t kMaxManifestInlineBytesTotal = 16ULL << 20;     /// 16 MiB
-constexpr uint64_t kMaxLargestInlineEntryBytes = 1ULL << 20;       /// 1 MiB
 
 /// Two thread_local_rng draws composed into a UInt128. Used both to mint build ids and to mint, on
 /// every upload/re-upload, a FRESH incarnation_tag (W-FRESH-TAG).
@@ -80,46 +105,52 @@ bool readBlobIntent(CasOperation & op, const Layout & layout, const BlobRef & re
     }
     catch (Exception & e)
     {
-        e.addMessage("while reading the deletion intent `{}`; a writer needs GET and LIST on `{}`, and a store that denies "
-            "LIST answers 403 for an absent intent", key, layout.blobIntentsPrefix());
+        addMessageUnlessQueryStoredCause(e, fmt::format("while reading the deletion intent `{}`; a writer needs GET and LIST on `{}`, "
+            "and a store that denies LIST answers 403 for an absent intent", key, layout.blobIntentsPrefix()));
         throw;
     }
 }
 
-std::string_view publicationReasonWord(BlobPublicationReason reason)
+CasReasonCode publicationReasonCode(BlobPublicationReason reason)
 {
     switch (reason)
     {
-        case BlobPublicationReason::Absent: return "absent";
-        case BlobPublicationReason::IntentPresent: return "intent_present";
-        case BlobPublicationReason::TokenRejected: return "token_rejected";
+        case BlobPublicationReason::Absent: return CasReasonCode::None;
+        case BlobPublicationReason::IntentPresent: return CasReasonCode::IntentPresent;
+        case BlobPublicationReason::TokenRejected: return CasReasonCode::VersionUnrecognized;
     }
     UNREACHABLE();
 }
 
-std::string_view publicationReasonText(BlobPublicationReason reason)
+/// The flag an append builder sets for the audit row. Null without a sink, and when it cannot be
+/// allocated: the row is skipped then, and the append is unaffected.
+std::shared_ptr<bool> makeAuditFlag(const Pool & store) noexcept
 {
-    switch (reason)
+    try
     {
-        case BlobPublicationReason::Absent: return "blob was absent after mandatory `HEAD`";
-        case BlobPublicationReason::IntentPresent: return "the observed incarnation has a deletion intent";
-        case BlobPublicationReason::TokenRejected: return "the observed token names no incarnation";
+        if (store.hasEventSink())
+            return std::make_shared<bool>(false);
     }
-    UNREACHABLE();
+    catch (...)   // NOLINT(bugprone-empty-catch)
+    {
+    }
+    return nullptr;
 }
 
-/// Rate-limited, because under an outage every blob of every write fails here; the counter has them all.
-/// The first failure is routine and the next attempt usually succeeds, so only a repeat is a warning.
-void recordFailedPublicationAttempt(
-    const String & key, BlobPublicationTransport transport, int attempt, int max_attempts, const String & error)
+/// The failure that a stopped query's veto of the next publication ends with. A credential refusal becomes retry-later
+/// carrying it, so it does not read as damage.
+[[noreturn]] void rethrowVetoedPublicationFailure(const String & key, const std::exception_ptr & failure)
 {
-    ProfileEvents::increment(ProfileEvents::CASBlobPublishAttemptFailed);
-    LogSeriesLimiter log(getLogger("CasBlobPublishAttempt"), /*allowed_count=*/5, /*interval_s=*/30);
-    const char * transport_name = transport == BlobPublicationTransport::Streaming ? "streaming" : "server-side copy";
-    if (attempt == 0)
-        LOG_INFO(log, "Publication of CAS blob {} ({}) failed, attempt {} of {}: {}", key, transport_name, attempt + 1, max_attempts, error);
-    else
-        LOG_WARNING(log, "Publication of CAS blob {} ({}) failed, attempt {} of {}: {}", key, transport_name, attempt + 1, max_attempts, error);
+    try
+    {
+        std::rethrow_exception(failure);
+    }
+    catch (const std::exception & e)
+    {
+        if (isRefreshableCredentialError(e) && !isQueryStoredCause(failure))
+            detail::throwVetoedCredentialRetry("publish", key, e);
+        throw;
+    }
 }
 
 bool isDeterministicBlobPublicationFailure(const std::exception & error)
@@ -169,11 +200,23 @@ BlobSource BlobSource::fromString(String bytes)
 {
     BlobSource source;
     source.size = bytes.size();
-    /// Owning reader: `ReadBufferFromString` only borrows, and this factory outlives no single call
-    /// -- an owning copy per attempt removes the question entirely for a source that is small by
-    /// construction (this helper exists for tests and inline payloads).
-    source.open = [b = std::move(bytes)]() -> std::unique_ptr<ReadBuffer>
-    { return std::make_unique<ReadBufferFromOwnString>(b); };
+    /// Requests copied into the upload queue and readers opened on retry share the payload.
+    /// Each reader owns a reference independently of the lifetime of the request.
+    class Reader final : public ReadBufferFromString
+    {
+    public:
+        explicit Reader(std::shared_ptr<const String> bytes_)
+            : ReadBufferFromString(*bytes_), payload_owner(std::move(bytes_))
+        {
+        }
+
+    private:
+        std::shared_ptr<const String> payload_owner;
+    };
+    source.open = [owner = std::make_shared<const String>(std::move(bytes))]
+    {
+        return std::make_unique<Reader>(owner);
+    };
     return source;
 }
 
@@ -186,16 +229,19 @@ PartWriteTxn::PartWriteTxn(PoolPtr store_, UInt128 build_id_,
     , epoch(epoch_)
     , info(std::move(info_))
 {
-    /// A build began. `build_id`, `build_seq`, and `epoch` identify it for token-join attribution
-    /// against the GC delete rows.
     EventEmitter{*store}.emit([&](CasEvent & e)
     {
-        e.type = CasEventType::BuildStart;
-        e.ref_name = info.intended_ref.value_or("");
-        e.token = u128ToHex(build_id);
-        e.outcome = "started";
-        e.reason = "beginPartWrite: build in-flight";
-        e.detail = {{"build_seq", std::to_string(build_seq)}, {"epoch", std::to_string(epoch)}};
+        classifyEvent(e, CasLogEventType::BuildStart, CasEventStatus::Ok);
+        /// `intended_ref` is `<namespace>/<ref>`; a ref may hold `/`, so the ref is what follows the namespace.
+        if (info.intended_namespace)
+        {
+            e.namespace_ = info.intended_namespace->string();
+            const String prefix = e.namespace_ + "/";
+            if (info.intended_ref && info.intended_ref->starts_with(prefix))
+                e.ref_name = info.intended_ref->substr(prefix.size());
+        }
+        e.build_id = u128ToHex(build_id);
+        e.writer_epoch = epoch;
     });
 }
 
@@ -239,6 +285,16 @@ void PartWriteTxn::requireAlive() const
             "the mount was fenced out and self-remounted; restart the build", epoch, live));
 }
 
+void PartWriteTxn::requireAdoptable(std::string_view where) const
+{
+    requireAlive();
+    throwIfBackgroundStopped();
+    if (!store->mountRequests().resume(txn_generation).admitted())
+        throwCasTransientUnavailable(
+            fmt::format("PartWriteTxn::{}", where),
+            "the mount no longer admits the generation this build began under, so its upload results are not adopted");
+}
+
 PutBlobResult PartWriteTxn::putBlob(const BlobRef & ref, BlobSource source)
 {
     /// Serial API preserved for existing callers: run the transaction-detached primitive, then fold its
@@ -248,6 +304,9 @@ PutBlobResult PartWriteTxn::putBlob(const BlobRef & ref, BlobSource source)
     /// the request's `declared_size` mirrors it.
     const uint64_t declared_size = source.size;
     const BlobUploadResult r = uploadBlobDetached(BlobUploadRequest{ref, std::move(source), declared_size});
+    if (adoption_hook_for_test)
+        adoption_hook_for_test(1);
+    requireAdoptable("putBlob");
     deps.insert_or_assign(r.ref, r.dep);
     return PutBlobResult{r.ref, r.dep.size};
 }
@@ -284,7 +343,7 @@ void PartWriteTxn::mergeBlobUploadResults(std::span<const BlobUploadResult> resu
 
     /// Build-and-swap: apply every result into a COPY of the live `deps`. The live member is touched
     /// ONLY by the final `swap` below, which runs after every result has applied -- so a mid-loop
-    /// exception (a `bad_alloc` from map-node allocation, or one injected by `setMergeHookForTest`'s
+    /// exception (a `bad_alloc` from map-node allocation, or one injected by `setAdoptionHookForTest`'s
     /// hook) leaves `deps` byte-for-byte as it was before this call. Applying an already-validated
     /// duplicate a second time is idempotent (identical value, same key).
     std::map<DepKey, BlobDepRecord> candidate = deps;
@@ -293,9 +352,10 @@ void PartWriteTxn::mergeBlobUploadResults(std::span<const BlobUploadResult> resu
     {
         candidate.insert_or_assign(r.ref, r.dep);
         ++applied;
-        if (merge_hook_for_test)
-            merge_hook_for_test(applied);
+        if (adoption_hook_for_test)
+            adoption_hook_for_test(applied);
     }
+    requireAdoptable("mergeBlobUploadResults");
     deps.swap(candidate);
 }
 
@@ -323,17 +383,6 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
     /// a dependency under an incarnation the precommit never saw. The build's own facts -- cancellation
     /// and a superseded writer epoch -- stay in `requireAlive`, where each states which one refused.
     CasOperation op = store->mountRequests().resume(txn_generation);
-    /// ONE bound for the whole publication loop, frozen before it starts: every HEAD and intent read
-    /// below shares this deadline, so a body whose publication keeps coming back ambiguous is refused
-    /// as retry-later inside one standard window instead of spending a fresh window per verb across
-    /// eight iterations. The paced retry is a bare sleep that does not consult the deadline, so the
-    /// loop can sleep one backoff (at most 5 s) past it before the next verb refuses to start. The
-    /// attempt cap below is the secondary bound.
-    const Retry policy = op.freeze(Retry::standard());
-    /// The unrepeatable publication, under the SAME bound: the engine may never reissue an envelope
-    /// (see the publication call below), but the loop's deadline still governs whether one may start.
-    const Retry publication_policy = policy.asSingleAttempt();
-
     const BlobRef & ref = req.ref;
     const BlobSource & source = req.source;
     const String key = store->layout().blobKey(ref);
@@ -350,7 +399,7 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
                 fmt::format("PartWriteTxn::ensureBlobPresent of '{}'", key),
                 fmt::format("the mount no longer admits this build {} -- either a lease loss the disk "
                             "auto-recovers from, or a FORGET decommission / lost identity that does NOT "
-                            "recover; consult system.cas_mounts for the disk's lifecycle before retrying",
+                            "recover; consult system.cas_disks (`state`, `state_detail`) for the disk before retrying",
                             verdict));
     };
 
@@ -366,9 +415,60 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
     };
 
     constexpr int max_publication_attempts = 8;
-    /// Every exit by exception after a failed attempt gave up on the blob, the attempt cap and the
-    /// loop's deadline alike.
+    /// Every exit by exception after a failed attempt gave up on the blob.
     int failed_attempts = 0;
+    /// The latest failed publication: what a query stopped before the next one ends with.
+    std::exception_ptr last_failure;
+    /// The publications sent so far, common to the three events emitted after a `HEAD`.
+    auto reportPuts = [&](CasEvent & event, int puts_sent)
+    {
+        if (puts_sent > 0)
+            event.attempts = static_cast<UInt64>(puts_sent);
+    };
+    /// A `HEAD` answered on its first attempt writes nothing. A retried one leaves a row, and a store give-up
+    /// leaves a row before its exception propagates unchanged.
+    auto probeBlob = [&]() -> std::optional<Meta>
+    {
+        Stopwatch watch;
+        auto describe = [&](CasEvent & event, uint32_t sent)
+        {
+            event.attempts = sent;
+            event.blob_hash = blobIdOf(ref);
+            event.object_key = key;
+            event.duration_microseconds = watch.elapsedMicroseconds();
+            event.build_id = u128ToHex(build_id);
+        };
+        try
+        {
+            std::optional<Meta> found = op.head(key, Retry::standard());
+            const uint32_t sent = op.lastReadAttempts();
+            if (sent > 1)
+            {
+                EventEmitter{*store}.emitContained([&](CasEvent & event)
+                {
+                    classifyEvent(event, CasLogEventType::BlobProbe, CasEventStatus::Ok, CasReasonCode::AttemptRetried);
+                    describe(event, sent);
+                });
+            }
+            return found;
+        }
+        catch (const Exception & error)
+        {
+            /// A lost fence and a stopped owner also throw `NETWORK_ERROR`; they are local verdicts, not a store failure.
+            if (error.code() == ErrorCodes::NETWORK_ERROR && op.lastReadAttempts() >= 1 && op.admitted()
+                && !backgroundStopRequested() && !queryStopRequested())
+            {
+                EventEmitter{*store}.emitContained([&](CasEvent & event)
+                {
+                    classifyEvent(event, CasLogEventType::BlobProbe, CasEventStatus::Failed, CasReasonCode::RequestDeadlineExceeded);
+                    describe(event, op.lastReadAttempts());
+                    event.error_code = error.code();
+                    event.error = error.message();
+                });
+            }
+            throw;
+        }
+    };
     const int exceptions_at_entry = std::uncaught_exceptions();
     SCOPE_EXIT({
         if (failed_attempts > 0 && std::uncaught_exceptions() > exceptions_at_entry)
@@ -380,10 +480,11 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
         /// Pace the reissues the way the request engine paces its own, and through the engine's own
         /// clock: an ambiguous publication is most often a store under load, and a large body
         /// republished eight times back to back is what makes that worse. After `requireAlive`, so a
-        /// cancelled or superseded build fails closed instead of spending a backoff first.
-        if (attempt > 0)
-            op.pause(Retry::backoff(attempt));
-        const std::optional<Meta> present = op.head(key, policy);
+        /// cancelled or superseded build fails closed instead of spending a backoff first. A query stopped in the
+        /// pause ends the upload with the failed publication's own error.
+        if (attempt > 0 && !sleepUnlessQueryStops(Retry::backoff(attempt), [&op](uint64_t ms) { op.sleepFor(ms); }))
+            rethrowVetoedPublicationFailure(key, last_failure);
+        const std::optional<Meta> present = probeBlob();
         BlobPublicationReason reason = BlobPublicationReason::Absent;
 
         if (present)
@@ -409,33 +510,34 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
                 /// Sent after this `HEAD` answered. A 404 does not prove no round condemned this incarnation: a transition
                 /// deletes the old intent after condemning. Adopting is safe because the edge was durable before the
                 /// `HEAD`, so the next destructive cut counts it.
-                if (readBlobIntent(op, store->layout(), ref, *identity, policy))
+                if (readBlobIntent(op, store->layout(), ref, *identity, Retry::standard()))
                 {
                     reason = BlobPublicationReason::IntentPresent;
-                    ProfileEvents::increment(ProfileEvents::CASBlobReuseIntentPresent);
-                    EventEmitter{*store}.emit([&](CasEvent & event)
+                    EventEmitter{*store}.emitContained([&](CasEvent & event)
                     {
-                        event.type = CasEventType::BlobReuseResurrect;
-                        event.object_kind = CasEventObjectKind::Blob;
-                        event.object_hash = blobIdOf(ref);
-                        event.token = present->etag.render();
-                        event.outcome = "intent_present";
-                        event.reason = "the observed incarnation has a deletion intent; publishing a fresh body";
+                        classifyEvent(event, CasLogEventType::BlobIntentObserve, CasEventStatus::Ok);
+                        reportPuts(event, failed_attempts);
+                        event.blob_hash = blobIdOf(ref);
+                        event.object_version = present->etag.render();
+                        event.payload_bytes = source.size;
+                        event.stored_bytes = present->size;
+                        event.build_id = u128ToHex(build_id);
                     });
                 }
                 else
                 {
                     requireAdmitted("before the body-put-avoided observation is recorded");
-                    ProfileEvents::increment(ProfileEvents::CASBlobBodyPutAvoided);
-                    EventEmitter{*store}.emit([&](CasEvent & event)
+                    ProfileEvents::increment(ProfileEvents::CASBlobsReused);
+                    ProfileEvents::increment(ProfileEvents::CASBlobsReusedBytes, source.size);
+                    EventEmitter{*store}.emitContained([&](CasEvent & event)
                     {
-                        event.type = CasEventType::BlobReuseAdopt;
-                        event.object_kind = CasEventObjectKind::Blob;
-                        event.object_hash = blobIdOf(ref);
-                        event.token = present->etag.render();
-                        event.outcome = "observed";
-                        event.reason = "a present blob whose incarnation has no deletion intent was observed after mandatory `HEAD`";
-                        event.detail = {{"action", "observed"}, {"size", std::to_string(source.size)}};
+                        classifyEvent(event, CasLogEventType::BlobReuse, CasEventStatus::Ok);
+                        reportPuts(event, failed_attempts);
+                        event.blob_hash = blobIdOf(ref);
+                        event.object_version = present->etag.render();
+                        event.payload_bytes = source.size;
+                        event.stored_bytes = present->size;
+                        event.build_id = u128ToHex(build_id);
                     });
                     requireAdmitted("before the observed dependency proof is returned");
                     return BlobUploadResult{
@@ -456,6 +558,11 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
             }
         }
 
+        /// A stop before a publication ends the upload: with the previous publication's failure if there is one.
+        if (!last_failure)
+            throwIfQueryStopped();
+        else if (queryStopRequested())
+            rethrowVetoedPublicationFailure(key, last_failure);
         const bool first_publication = source.beginPublication();
 
         BlobPublicationTransport transport;
@@ -488,55 +595,56 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
             /// each iteration of this loop builds one. The verbatim staged copy is additionally
             /// once-only per staging object: `beginPublication` spends a flag that the caller shares
             /// among every source over that object.
-            op.publish(BlobPublishRequest{key, std::move(publication)}, publication_policy);
+            std::optional<BodyGuardScope> body_guard;
+            if (transport == BlobPublicationTransport::Streaming)
+                body_guard.emplace(key, makeUploadGuard(source.remote_throttler, UploadStopScope::current()));
+            op.publish(BlobPublishRequest{key, std::move(publication)}, Retry::once());
         }
-        catch (const std::exception & error)
+        catch (...)
         {
+            /// A stopped owner's failure is no store answer and is not retried: a landed body stays debris, never adopted.
+            /// The background verdict first; a query's veto converts a credential refusal as the pause does.
+            if (auto stop = backgroundStopRequested())
+                std::rethrow_exception(std::move(stop));
+            if (queryStopRequested())
+                rethrowVetoedPublicationFailure(key, std::current_exception());
             /// A publication this build is no longer admitted to make is not an ambiguity to retry:
             /// every further request of this operation refuses the same way.
-            if (isDeterministicBlobPublicationFailure(error) || !op.admitted())
+            if (const auto * error = current_exception_cast<const std::exception *>();
+                error && (isDeterministicBlobPublicationFailure(*error) || !op.admitted()))
                 throw;
             ++failed_attempts;
-            recordFailedPublicationAttempt(key, transport, attempt, max_publication_attempts, error.what());
+            last_failure = std::current_exception();
+            /// `Poco::Exception::what` is only the class name; the message carries the cause.
+            const String message = getCurrentExceptionMessage(/*with_stacktrace=*/false);
+            recordFailedPublicationAttempt(getLogger("CasBlobPublishAttempt"), key, transport, attempt, max_publication_attempts, message);
             if (attempt + 1 == max_publication_attempts)
                 throwCasWriteRetryLater(fmt::format(
                     "PartWriteTxn::ensureBlobPresent: publication of {} remained ambiguous after {} "
                     "attempts: {}",
                     key,
                     max_publication_attempts,
-                    error.what()));
-            continue;
-        }
-        catch (...)
-        {
-            ++failed_attempts;
-            recordFailedPublicationAttempt(
-                key, transport, attempt, max_publication_attempts, getCurrentExceptionMessage(/*with_stacktrace=*/false));
-            if (attempt + 1 == max_publication_attempts)
-                throwCasWriteRetryLater(fmt::format(
-                    "PartWriteTxn::ensureBlobPresent: publication of {} remained ambiguous after {} "
-                    "attempts",
-                    key,
-                    max_publication_attempts));
+                    message));
             continue;
         }
 
+        /// Counted before the fence check: the body was published even if it cannot become proof.
+        ProfileEvents::increment(ProfileEvents::CASBlobsWritten);
+        ProfileEvents::increment(ProfileEvents::CASBlobsWrittenBytes, source.size);
+        if (reason == BlobPublicationReason::IntentPresent)
+            ProfileEvents::increment(ProfileEvents::CASBlobsWrittenOverIntent);
         /// A publication may land just as this mount loses its fence. The bytes are harmless debris,
         /// but they cannot become dependency proof for the fenced transaction.
         requireAdmitted("before the publication is recorded");
-        EventEmitter{*store}.emit([&](CasEvent & event)
+        EventEmitter{*store}.emitContained([&](CasEvent & event)
         {
-            event.type = CasEventType::BlobPut;
-            event.object_kind = CasEventObjectKind::Blob;
-            event.object_hash = blobIdOf(ref);
-            event.outcome = "published";
-            event.reason = String(publicationReasonText(reason));
-            event.detail = {
-                {"action", "published"},
-                {"publication_reason", String(publicationReasonWord(reason))},
-                {"transport", transport == BlobPublicationTransport::Streaming ? "streaming" : "server_side_copy"},
-                {"size", std::to_string(source.size)},
-                {"build_id", u128ToHex(build_id)}};
+            classifyEvent(event, CasLogEventType::BlobWrite, CasEventStatus::Ok, publicationReasonCode(reason));
+            reportPuts(event, failed_attempts + 1);
+            event.blob_hash = blobIdOf(ref);
+            event.payload_bytes = source.size;
+            event.stored_bytes = pool_meta.blob_header_len + source.size;
+            event.build_id = u128ToHex(build_id);
+            event.transport = transport == BlobPublicationTransport::Streaming ? "streaming" : "server_side_copy";
         });
         requireAdmitted("before the published dependency proof is returned");
         return BlobUploadResult{
@@ -600,11 +708,17 @@ String describeManifestPutGiveUp(const GaveUp & gave_up)
             if (lease)
                 return "was not sent: the mount lease has too little time left, so writes are paused";
             return "was not sent: the request window ran out before the first attempt";
+        case GaveUp::Why::Attempts:
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "A single part write is never capped by a decision count");
         case GaveUp::Why::Unresolved:
-            if (gave_up.sent_any)
+            if (gave_up.sent_any && std::holds_alternative<NotObserved>(gave_up.last_seen))
                 return fmt::format(
                     "is UNCERTAIN: {} attempt(s) sent and the resolving read did not complete ({}); the body may have landed",
                     gave_up.attempts_sent, detail::renderObservation(gave_up.last_seen));
+            if (gave_up.sent_any)
+                return fmt::format(
+                    "is UNCERTAIN: {} attempt(s) sent and not sent again after the resolving read found {}; the body may "
+                    "have landed", gave_up.attempts_sent, detail::renderObservation(gave_up.last_seen));
             return fmt::format(
                 "was not sent: a read of the current object did not complete ({})",
                 detail::renderObservation(gave_up.last_seen));
@@ -627,10 +741,10 @@ ManifestId PartWriteTxn::stageManifest(std::vector<ManifestEntry> entries)
     {
         if (e.placement == EntryPlacement::Inline)
         {
-            if (e.inline_bytes.size() > kMaxLargestInlineEntryBytes)
+            if (e.inline_bytes.size() > kMaxManifestInlineEntryBytes)
                 throw Exception(ErrorCodes::LIMIT_EXCEEDED,
                     "stageManifest: inline entry '{}' of {} bytes exceeds cap {}",
-                    e.path, e.inline_bytes.size(), kMaxLargestInlineEntryBytes);
+                    e.path, e.inline_bytes.size(), kMaxManifestInlineEntryBytes);
             inline_total += e.inline_bytes.size();
         }
     }
@@ -689,6 +803,7 @@ ManifestId PartWriteTxn::stageManifest(std::vector<ManifestEntry> entries)
     /// `encodePartManifest` is canonical/deterministic), so the engine's resolve read can prove whether
     /// an ambiguous attempt landed. Still NO preliminary HEAD.
     WriteResult staged = store->stagingPutIfAbsent(key, encoded);
+    const uint32_t put_attempts = attemptsSent(staged);
     const Etag manifest_incarnation = std::visit(detail::Overload{
         [](Committed & committed) -> Etag { return std::move(committed.etag); },
         [&](Conflict & conflict) -> Etag
@@ -723,18 +838,24 @@ ManifestId PartWriteTxn::stageManifest(std::vector<ManifestEntry> entries)
                 key, describeManifestPutGiveUp(gave_up)));
         }},
         staged);
+    ProfileEvents::increment(ProfileEvents::CASManifestsWritten);
+    ProfileEvents::increment(ProfileEvents::CASInlineFilesWrittenBytes, inline_total);
 
-    EventEmitter{*store}.emit([&](CasEvent & e)
+    /// Recorded before the row, so a dropped row cannot hide the body from writer cleanup.
+    staged_manifests.push_back(id);
+    EventEmitter{*store}.emitContained([&](CasEvent & e)
     {
-        e.type = CasEventType::ManifestPut;
+        classifyEvent(e, CasLogEventType::ManifestWrite, CasEventStatus::Ok);
+        if (put_attempts)
+            e.attempts = put_attempts;
         e.namespace_ = owning_ns.string();
-        e.object_kind = CasEventObjectKind::Manifest;
-        e.object_hash = manifestRefDebugString(id.ref);
-        e.token = manifest_incarnation.render();
-        e.reason = "stageManifest: part-manifest body written";
+        e.manifest_id = manifestRefDebugString(id.ref);
+        e.object_version = manifest_incarnation.render();
+        e.build_id = u128ToHex(build_id);
+        e.stored_bytes = encoded.size();
+        fillManifestContents(e, body.entries, store->maxEventFileListEntries());
     });
 
-    staged_manifests.push_back(id);
     staged_manifest_leaves.emplace(id, std::move(leaves));
     return id;
 }
@@ -781,76 +902,112 @@ void PartWriteTxn::precommitAdd(const RootNamespace & target_ns, const String & 
     /// live precommit with no cleanup owner and no body. Same discipline, and same reason, as the ref
     /// lane's preconstructed wedge. The three fields are plain assignments of already-materialized
     /// values, so this cannot throw between the record and the append.
+    /// A refusal restores what an earlier invocation of this transaction recorded, including its duty.
+    RootNamespace previous_target_ns = precommit_target_ns;
+    String previous_final_ref = precommit_final_ref;
+    const ManifestRef previous_manifest = precommit_manifest;
+    const PrecommitState previous_state = precommit_state;
     precommit_target_ns = target_ns;
     precommit_final_ref = final_ref_name;
     precommit_manifest = id.ref;
     precommit_state = PrecommitState::Uncertain;
 
-    store->appendRefOps(target_ns, MutationScope::ref(final_ref_name),
-        /// Capture everything the closure reads BY VALUE (the `store` handle, target namespace, ref name,
-        /// and manifest id) rather than `[&]`: defense-in-depth so a closure that ever outlives this
-        /// stack frame (e.g. if the append lane stranded its item) never dereferences a dead stack. The
-        /// ref-lane leadership guard is the real fix; this makes the closure self-contained regardless.
-        [pool = store, target_ns, final_ref_name, id, id_staged_by_this_txn, txn_build_id = build_id](const RefTableState & state) -> std::vector<RefOp>
-        {
-            /// Idempotent re-add: the target ref is ALREADY committed to this EXACT manifest_ref (a
-            /// legitimate re-drive calling precommitAdd+promote again for content that is already
-            /// live -- see `promote`'s matching no-op guard). Nothing to append: re-adding a precommit
-            /// for an already-owned manifest would violate "no conflicting owner may name the same
-            /// manifest", which the state machine enforces for every OTHER case.
-            ///
-            /// A3 mint-tightening's enforcement lives HERE, gated on this SAME live-state read, rather
-            /// than unconditionally before the closure: a legitimate re-drive can be handed an id that
-            /// this exact `PartWriteTxn` object never staged (e.g. a fresh build re-precommitting
-            /// content a PRIOR, since-destroyed build already promoted -- `CasPromoteRepublish.
-            /// PromoteSameManifestIsIdempotent`). That case is not a fresh ownership grant: the manifest
-            /// is already `final_ref_name`'s live, currently-protected binding, so re-affirming it
-            /// creates no new ABA surface. Checking membership-or-committed-match atomically under the
-            /// SAME state read (rather than a separate pre-check against a possibly-stale resolve) is
-            /// what keeps this race-free: a snapshot taken before the closure could see "already
-            /// committed to id.ref" and let a later closure invocation append a fresh owner_transition
-            /// after a concurrent repoint moved the ref away from id.ref in between -- exactly the
-            /// re-ownership of a dropped identity this check exists to prevent.
-            if (const auto it = state.getCommitted().find(final_ref_name);
-                it != state.getCommitted().end() && it->second.manifest_ref == id.ref)
-                return {};
-            if (!id_staged_by_this_txn)
-                throw Exception(ErrorCodes::LOGICAL_ERROR,
-                    "precommitAdd: manifest '{}' was not staged by this transaction (build {}) and is not the current "
-                    "committed manifest of ref '{}' in namespace '{}' -- refusing to re-own a foreign or previously-dropped identity",
-                    manifestRefDebugString(id.ref), u128ToHex(txn_build_id), final_ref_name, target_ns.string());
-
-            std::vector<RefOp> ops;
-            if (state.getLifecycle() != RefLifecycle::Live)
+    /// Whether the builder's last invocation appended the binding; an already committed manifest appends nothing.
+    const std::shared_ptr<bool> appended = makeAuditFlag(*store);
+    /// Unlike `appended`, set whether or not a sink is attached: `abandon` depends on it.
+    const auto already_committed = std::make_shared<bool>(false);
+    RefTxnId txn_id;
+    uint32_t append_attempts = 0;
+    try
+    {
+        txn_id = store->appendRefOps(target_ns, MutationScope::ref(final_ref_name),
+            /// Capture everything the closure reads BY VALUE (the `store` handle, target namespace, ref name,
+            /// and manifest id) rather than `[&]`: defense-in-depth so a closure that ever outlives this
+            /// stack frame (e.g. if the append lane stranded its item) never dereferences a dead stack. The
+            /// ref-lane leadership guard is the real fix; this makes the closure self-contained regardless.
+            [pool = store, target_ns, final_ref_name, id, id_staged_by_this_txn, txn_build_id = build_id, appended, already_committed](
+                const RefTableState & state) -> std::vector<RefOp>
             {
-                /// Reaching an empty runtime here means catalog resolution admitted a new life. A
-                /// predecessor still `Removing` was refused before recovery, so rebirth needs no
-                /// physical marker or empty-prefix proof.
-                RefOp birth;
-                birth.kind = RefOpKind::NamespaceBirth;
-                ops.push_back(birth);
-            }
-            RefOp add;
-            add.kind = RefOpKind::OwnerTransition;
-            add.new_binding = RefOwnerBinding{RefOwnerKind::Precommit, final_ref_name, id.ref};
-            ops.push_back(add);
-            return ops;
-        },
-        RootMutationOrigin::Writer, RootMutationKind::Precommit);
+                if (appended)
+                    *appended = false;
+                *already_committed = false;
+                /// Idempotent re-add: the target ref is ALREADY committed to this EXACT manifest_ref (a
+                /// legitimate re-drive calling precommitAdd+promote again for content that is already
+                /// live -- see `promote`'s matching no-op guard). Nothing to append: re-adding a precommit
+                /// for an already-owned manifest would violate "no conflicting owner may name the same
+                /// manifest", which the state machine enforces for every OTHER case.
+                ///
+                /// A3 mint-tightening's enforcement lives HERE, gated on this SAME live-state read, rather
+                /// than unconditionally before the closure: a legitimate re-drive can be handed an id that
+                /// this exact `PartWriteTxn` object never staged (e.g. a fresh build re-precommitting
+                /// content a PRIOR, since-destroyed build already promoted -- `CasPromoteRepublish.
+                /// PromoteSameManifestIsIdempotent`). That case is not a fresh ownership grant: the manifest
+                /// is already `final_ref_name`'s live, currently-protected binding, so re-affirming it
+                /// creates no new ABA surface. Checking membership-or-committed-match atomically under the
+                /// SAME state read (rather than a separate pre-check against a possibly-stale resolve) is
+                /// what keeps this race-free: a snapshot taken before the closure could see "already
+                /// committed to id.ref" and let a later closure invocation append a fresh owner_transition
+                /// after a concurrent repoint moved the ref away from id.ref in between -- exactly the
+                /// re-ownership of a dropped identity this check exists to prevent.
+                if (const auto it = state.getCommitted().find(final_ref_name);
+                    it != state.getCommitted().end() && it->second.manifest_ref == id.ref)
+                {
+                    *already_committed = true;
+                    return {};
+                }
+                if (!id_staged_by_this_txn)
+                    throw Exception(ErrorCodes::LOGICAL_ERROR,
+                        "precommitAdd: manifest '{}' was not staged by this transaction (build {}) and is not the current "
+                        "committed manifest of ref '{}' in namespace '{}' -- refusing to re-own a foreign or previously-dropped identity",
+                        manifestRefDebugString(id.ref), u128ToHex(txn_build_id), final_ref_name, target_ns.string());
+
+                std::vector<RefOp> ops;
+                if (state.getLifecycle() != RefLifecycle::Live)
+                {
+                    /// Reaching an empty runtime here means catalog resolution admitted a new life. A
+                    /// predecessor still `Removing` was refused before recovery, so rebirth needs no
+                    /// physical marker or empty-prefix proof.
+                    RefOp birth;
+                    birth.kind = RefOpKind::NamespaceBirth;
+                    ops.push_back(birth);
+                }
+                RefOp add;
+                add.kind = RefOpKind::OwnerTransition;
+                add.new_binding = RefOwnerBinding{RefOwnerKind::Precommit, final_ref_name, id.ref};
+                ops.push_back(add);
+                if (appended)
+                    *appended = true;
+                return ops;
+            },
+            RootMutationOrigin::Writer, RootMutationKind::Precommit, /*skip_stale_precommit_sweep=*/false, &append_attempts);
+    }
+    catch (const RefAdmissionRefusedException &)
+    {
+        /// Refused before the lane queued the append: this invocation created no binding and owes no duty.
+        precommit_target_ns = std::move(previous_target_ns);
+        precommit_final_ref = std::move(previous_final_ref);
+        precommit_manifest = previous_manifest;
+        precommit_state = previous_state;
+        throw;
+    }
 
     /// The append returned: the precommit binding is durably this build's, so the duty settles from
     /// `Uncertain` to `Durable` and `ensureBlobPresent`'s materialization gate opens.
     precommit_state = PrecommitState::Durable;
+    precommit_binding_not_appended = *already_committed;
 
-    EventEmitter{*store}.emit([&](CasEvent & e)
+    if (!appended || !*appended)
+        return;
+    EventEmitter{*store}.emitContained([&](CasEvent & e)
     {
-        e.type = CasEventType::Precommit;
+        classifyEvent(e, CasLogEventType::PrecommitAdd, CasEventStatus::Ok);
+        if (append_attempts)
+            e.attempts = append_attempts;
         e.namespace_ = target_ns.string();
         e.ref_name = final_ref_name;
-        e.token = u128ToHex(build_id);
-        e.outcome = "ok";
-        e.reason = "precommitAdd: build-intent owner add in the target shard (owner = precommit(build_id))";
-        e.detail = {{"build_seq", std::to_string(build_seq)}};
+        e.manifest_id = manifestRefDebugString(id.ref);
+        e.build_id = u128ToHex(build_id);
+        e.ref_log_id = renderRefTxnId(txn_id);
     });
 }
 
@@ -881,6 +1038,13 @@ bool PartWriteTxn::promote(const RootNamespace & target_ns, const String & final
     /// or a genuine first-time bind (no committed row -> true). Same in-closure-output pattern as
     /// `repoint_old` immediately below; read by the caller only after `appendRefOps` returns.
     bool created = false;
+    /// Outputs of the builder's last invocation: whether it appended anything, and the trusted leaves it
+    /// passed. Their rows are written only once the append returns.
+    bool appended = false;
+    std::vector<std::pair<BlobRef, uint64_t>> trusted_leaves;
+    /// Counted by the caller: the builder may run on another query's thread, the ref lane's leader.
+    uint64_t trusted_blobs = 0;
+    uint64_t trusted_bytes = 0;
     const auto staged_it = staged_manifest_leaves.find(id);
     std::shared_ptr<const std::vector<BlobRef>> staged_leaves
         = staged_it == staged_manifest_leaves.end() ? nullptr : staged_it->second;
@@ -891,7 +1055,8 @@ bool PartWriteTxn::promote(const RootNamespace & target_ns, const String & final
     /// may not.
     commit_state = CommitState::Uncertain;
     destination_occupied = false;
-    store->appendRefOps(target_ns, MutationScope::ref(final_ref_name),
+    uint32_t append_attempts = 0;
+    const RefTxnId txn_id = store->appendRefOps(target_ns, MutationScope::ref(final_ref_name),
         /// Capture the closure's INPUTS by value (ref name, manifest id, promote build id, repoint flag,
         /// staged leaves) rather than `[&]`, as defense-in-depth against a closure outliving this stack.
         /// Unlike `precommitAdd`, this closure cannot be made fully self-contained: `dependencyProof` reads
@@ -899,9 +1064,13 @@ bool PartWriteTxn::promote(const RootNamespace & target_ns, const String & final
         /// read after the call returns (so they stay references). The ref-lane leadership guard is the real
         /// fix; the residual by-reference state is safe because the guard guarantees the closure is never
         /// invoked after this frame unwinds.
-        [this, target_ns, final_ref_name, id, promote_build_id, policy, staged_leaves, &repoint_old, &created]
+        [this, target_ns, final_ref_name, id, promote_build_id, policy, staged_leaves, &repoint_old, &created, &appended, &trusted_leaves, &trusted_blobs, &trusted_bytes]
         (const RefTableState & state) -> std::vector<RefOp>
         {
+            appended = false;
+            trusted_leaves.clear();
+            trusted_blobs = 0;
+            trusted_bytes = 0;
             created = !state.getCommitted().contains(final_ref_name);
             destination_occupied = false;
 
@@ -986,15 +1155,10 @@ bool PartWriteTxn::promote(const RootNamespace & target_ns, const String & final
                         /// edge removed first could let a round delete the leaf before this edge exists. The backstop for
                         /// the (production-unreachable) genuinely-absent case is fsck's reachable-but-absent scan
                         /// (`CasFsck.cpp`, `++report.dangling`), not this gate.
-                        ProfileEvents::increment(ProfileEvents::CASBlobAdoptTrusted);
-                        EventEmitter{*store}.emit([&](CasEvent & ev)
-                        {
-                            ev.type = CasEventType::BlobReuseAdopt;
-                            ev.object_kind = CasEventObjectKind::Blob;
-                            ev.object_hash = blobIdOf(leaf);
-                            ev.outcome = "adopt";
-                            ev.reason = "manifest-trust";   /// distinguishable trusted-adopt class (empty token)
-                        });
+                        ++trusted_blobs;
+                        trusted_bytes += deps.at(leaf).size;
+                        if (store->hasEventSink())
+                            trusted_leaves.emplace_back(leaf, deps.at(leaf).size);
                         continue;
                 }
 
@@ -1057,27 +1221,47 @@ bool PartWriteTxn::promote(const RootNamespace & target_ns, const String & final
             ops.push_back(transition);
 
             ops.push_back(makeSetPublishedAtOp(final_ref_name, id.ref, Cas::nowMs()));
+            appended = true;
             return ops;
         },
-        RootMutationOrigin::Writer, RootMutationKind::Promote);
+        RootMutationOrigin::Writer, RootMutationKind::Promote, /*skip_stale_precommit_sweep=*/false, &append_attempts);
 
     commit_state = CommitState::Durable;
     /// The owed terminal operation is discharged. `Settled`, not `NotAttempted`: the manifest body now
     /// belongs to a committed ref, so it stays out of `cleanupStagedManifestDebrisBestEffort`'s reach.
     precommit_state = PrecommitState::Settled;
     store->retireBuildSeq(build_seq);
+    if (!appended)
+        return created;
+    ProfileEvents::increment(ProfileEvents::CASBlobsReused, trusted_blobs);
+    ProfileEvents::increment(ProfileEvents::CASBlobsReusedBytes, trusted_bytes);
+    try
+    {
+        for (const auto & [leaf, payload_bytes] : trusted_leaves)
+            EventEmitter{*store}.emit([&](CasEvent & e)
+            {
+                classifyEvent(e, CasLogEventType::BlobReuse, CasEventStatus::Ok, CasReasonCode::BlobReferencedByManifest);
+                e.blob_hash = blobIdOf(leaf);
+                e.payload_bytes = payload_bytes;
+                e.build_id = u128ToHex(promote_build_id);
+            });
+    }
+    catch (...)
+    {
+        tryLogCurrentException(getLogger("CasPartWriteTxn"), "CAS event emission after durable promote");
+    }
     try
     {
         EventEmitter{*store}.emit([&](CasEvent & e)
         {
-            e.type = CasEventType::BuildPublish;
+            classifyEvent(e, CasLogEventType::RefPublish, CasEventStatus::Ok);
+            if (append_attempts)
+                e.attempts = append_attempts;
             e.namespace_ = target_ns.string();
             e.ref_name = final_ref_name;
-            e.object_hash = manifestRefDebugString(id.ref);
-            e.token = u128ToHex(promote_build_id);
-            e.outcome = "promoted";
-            e.reason = "promote: atomic owner move precommit(build_id) -> ref(final_ref_name)";
-            e.detail = {{"build_seq", std::to_string(build_seq)}};
+            e.manifest_id = manifestRefDebugString(id.ref);
+            e.build_id = u128ToHex(promote_build_id);
+            e.ref_log_id = renderRefTxnId(txn_id);
         });
     }
     catch (...)
@@ -1085,26 +1269,22 @@ bool PartWriteTxn::promote(const RootNamespace & target_ns, const String & final
         tryLogCurrentException(getLogger("CasPartWriteTxn"), "CAS event emission after durable promote");
     }
 
-    /// The low-level audit event for an intended repoint. The ProfileEvent counter + LOG_WARNING are
-    /// owned by `CachedPartFolderAccess::repointRef`,
-    /// the user-facing primitive that calls into this promote -- adding them here too would double-fire
-    /// once the caller-level instrumentation is installed. This event alone is per-call-site accurate regardless of which caller opted
-    /// into a replacing `PublishPolicy`.
+    /// The low-level audit event for an intended repoint, whichever caller opted into a replacing `PublishPolicy`.
     if (repoint_old)
     {
         try
         {
             EventEmitter{*store}.emit([&](CasEvent & e)
             {
-                e.type = CasEventType::RefRepoint;
+                classifyEvent(e, CasLogEventType::RefRepoint, CasEventStatus::Ok);
+                if (append_attempts)
+                    e.attempts = append_attempts;
                 e.namespace_ = target_ns.string();
                 e.ref_name = final_ref_name;
-                e.object_kind = CasEventObjectKind::Manifest;
-                e.object_hash = manifestRefDebugString(id.ref);
-                e.outcome = "repointed";
-                e.reason = "promote: committed ref retargeted from an old manifest to a "
-                           "new one in one ref-log record -- standalone write/remove on a committed part";
-                e.detail = {{"old_manifest", manifestRefDebugString(*repoint_old)}};
+                e.manifest_id = manifestRefDebugString(id.ref);
+                e.old_manifest_id = manifestRefDebugString(*repoint_old);
+                e.build_id = u128ToHex(promote_build_id);
+                e.ref_log_id = renderRefTxnId(txn_id);
             });
         }
         catch (...)
@@ -1137,12 +1317,10 @@ void PartWriteTxn::abandon()
         {
             EventEmitter{*store}.emit([&](CasEvent & e)
             {
-                e.type = CasEventType::BuildAbort;
-                e.token = u128ToHex(build_id);
-                e.outcome = "cancelled";
-                e.reason = "cancelForNamespaceRemoval: owning namespace removed (dropNamespace); best-effort "
-                           "deleted staged _manifests debris; precommit body (if any) left for GC";
-                e.detail = {{"build_seq", std::to_string(build_seq)}, {"staged", std::to_string(staged_manifests.size())}};
+                classifyEvent(e, CasLogEventType::BuildAbort, CasEventStatus::Ok, CasReasonCode::NamespaceRemoved);
+                e.build_id = u128ToHex(build_id);
+                if (info.intended_namespace)
+                    e.namespace_ = info.intended_namespace->string();
             });
         }
         catch (...)
@@ -1177,37 +1355,85 @@ void PartWriteTxn::abandon()
         /// that in fact never landed would make every `abandon` of this build fail forever, destructor
         /// retries included. Under `Uncertain` the closure therefore reads the CURRENT table state and
         /// emits NO op when the binding is not there: same read, same flush, no race. Under `Durable`
-        /// the binding is known to have been appended, so an absent one is a genuine anomaly and the
-        /// strict form is kept -- a fail-closed error is the right report for it.
-        const bool tolerate_absent = precommit_state == PrecommitState::Uncertain;
-        store->appendRefOps(precommit_target_ns, MutationScope::ref(precommit_final_ref),
-            /// By-value capture of the values the closure reads (ref name, manifest and the tolerance
-            /// flag) rather than `[&]`: defense-in-depth so the closure is self-contained if it ever
-            /// outlives this stack.
-            [ref_name = precommit_final_ref, manifest = precommit_manifest, tolerate_absent]
+        /// the binding is known to have been appended. If this object has attempted neither a promote
+        /// nor a removal, an absent binding is a genuine anomaly and the strict form is kept. After
+        /// either attempt the append may have landed and consumed the binding, so absence is expected.
+        /// An idempotent precommit appended no binding, so its absence is expected too.
+        const bool tolerate_absent = precommit_state == PrecommitState::Uncertain
+            || commit_state == CommitState::Uncertain
+            || precommit_removal_attempted
+            || precommit_binding_not_appended;
+        const bool previous_removal_attempted = precommit_removal_attempted;
+        /// Whether the builder's last invocation appended the removal.
+        const std::shared_ptr<bool> removed = makeAuditFlag(*store);
+        /// Whether the last invocation found the binding absent where absence is an anomaly. Such a removal
+        /// is rejected before any request, so it must not make a retry tolerant.
+        const auto strict_absent = std::make_shared<bool>(false);
+        RefTxnId txn_id;
+        uint32_t append_attempts = 0;
+        /// By-value capture of the values the closure reads (ref name, manifest and the tolerance
+        /// flag) rather than `[&]`: defense-in-depth so the closure is self-contained if it ever
+        /// outlives this stack.
+        MutationScope scope = MutationScope::ref(precommit_final_ref);
+        std::function<std::vector<RefOp>(const RefTableState &)> build_ops =
+            [ref_name = precommit_final_ref, manifest = precommit_manifest, tolerate_absent, removed, strict_absent]
             (const RefTableState & state) -> std::vector<RefOp>
             {
-                if (tolerate_absent && !state.getPrecommits().contains({ref_name, manifest}))
+                if (removed)
+                    *removed = false;
+                const bool absent = !state.getPrecommits().contains({ref_name, manifest});
+                *strict_absent = absent && !tolerate_absent;
+                if (tolerate_absent && absent)
                     return {};
                 RefOp op;
                 op.kind = RefOpKind::OwnerTransition;
                 op.old_binding = RefOwnerBinding{RefOwnerKind::Precommit, ref_name, manifest};
+                if (removed)
+                    *removed = true;
                 return {op};
-            },
-            RootMutationOrigin::Writer, RootMutationKind::Abandon);
+            };
+        /// After every allocation above: a throw from them must not mark a removal that was never submitted.
+        precommit_removal_attempted = true;
+        try
+        {
+            txn_id = store->appendRefOps(precommit_target_ns, std::move(scope), std::move(build_ops),
+                RootMutationOrigin::Writer, RootMutationKind::Abandon, /*skip_stale_precommit_sweep=*/false, &append_attempts);
+        }
+        catch (const RefAdmissionRefusedException &)
+        {
+            precommit_removal_attempted = previous_removal_attempted;
+            throw;
+        }
+        catch (...)
+        {
+            if (*strict_absent)
+                precommit_removal_attempted = previous_removal_attempted;
+            throw;
+        }
         precommit_state = PrecommitState::Settled;
 
         try
         {
-            EventEmitter{*store}.emit([&](CasEvent & e)
+            if (removed)
             {
-                e.type = CasEventType::PrecommitRemoved;
-                e.namespace_ = precommit_target_ns.string();
-                e.ref_name = precommit_final_ref;
-                e.object_kind = CasEventObjectKind::Root;
-                e.object_hash = manifestRefDebugString(precommit_manifest);
-                e.reason = "abandon: precommit binding removed";
-            });
+                EventEmitter{*store}.emit([&](CasEvent & e)
+                {
+                    if (*removed)
+                    {
+                        classifyEvent(e, CasLogEventType::PrecommitRemove, CasEventStatus::Ok);
+                        if (append_attempts)
+                            e.attempts = append_attempts;
+                        e.ref_log_id = renderRefTxnId(txn_id);
+                    }
+                    else
+                        classifyEvent(e, CasLogEventType::PrecommitRemove, CasEventStatus::Skipped, CasReasonCode::ObjectAbsent);
+                    e.namespace_ = precommit_target_ns.string();
+                    e.ref_name = precommit_final_ref;
+                    e.manifest_id = manifestRefDebugString(precommit_manifest);
+                    e.writer_epoch = precommit_manifest.writer_epoch;
+                    e.build_id = u128ToHex(build_id);
+                });
+            }
         }
         catch (...)
         {
@@ -1217,9 +1443,8 @@ void PartWriteTxn::abandon()
 
     /// `alive` flips to false only AFTER the correctness-bearing precommit removal above is durable: if
     /// `appendRefOps` threw, `alive` stays true and `precommit_state` keeps owing the removal, so a
-    /// caller that catches the failure can retry `abandon()` on this same object. A retry after an
-    /// ambiguous already-appended failure re-validates `old_binding` and errors (or, under the
-    /// `Uncertain` tolerance above, no-ops) -- it never corrupts.
+    /// caller that catches the failure can retry `abandon` on this same object. A retry after a
+    /// removal that landed with an unknown outcome finds the binding absent and is a no-op.
     alive = false;
 
     /// No longer in-flight: retire the seq so the per-server active-build floor (`min_active_build_sequence`) can advance
@@ -1239,12 +1464,8 @@ void PartWriteTxn::abandon()
     {
         EventEmitter{*store}.emit([&](CasEvent & e)
         {
-            e.type = CasEventType::BuildAbort;
-            e.token = u128ToHex(build_id);
-            e.outcome = "abandoned";
-            e.reason = "abandon: appended a precommit-removal event for the live precommit (body left for GC); "
-                       "best-effort deleted the never-precommitted _manifests debris; remainder reaped by the orphan sweep";
-            e.detail = {{"build_seq", std::to_string(build_seq)}, {"staged", std::to_string(staged_manifests.size())}};
+            classifyEvent(e, CasLogEventType::BuildAbort, CasEventStatus::Ok);
+            e.build_id = u128ToHex(build_id);
         });
     }
     catch (...)

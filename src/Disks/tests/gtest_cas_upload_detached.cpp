@@ -25,7 +25,10 @@ using DB::Cas::tests::expectThrowsCode;  // NOLINT(misc-unused-using-decls): onl
 
 namespace ProfileEvents
 {
-extern const Event CASBlobBodyPutAvoided;
+extern const Event CASBlobsReused;
+extern const Event CASBlobsReusedBytes;
+extern const Event CASBlobsWritten;
+extern const Event CASBlobsWrittenBytes;
 }
 
 namespace DB::ErrorCodes
@@ -174,7 +177,6 @@ TEST(CASUploadDetached, ExistingBodyWithoutIntentHeadsAndObservesWithoutPublicat
     seedPresentBody(*backend, store->layout(), store->poolMeta(), ref, payload);
     auto build = precommitBuildFor(store, RootNamespace{"srv1/protocol-clean"}, "part", payload);
     backend->clearJournal();
-    const uint64_t avoided_before = ProfileEvents::global_counters[ProfileEvents::CASBlobBodyPutAvoided];
 
     const BlobUploadResult result = build->uploadBlobDetached(
         BlobUploadRequest{ref, BlobSource::fromString(payload), payload.size()});
@@ -183,7 +185,6 @@ TEST(CASUploadDetached, ExistingBodyWithoutIntentHeadsAndObservesWithoutPublicat
 
     EXPECT_EQ(result.dep.proof, BlobDependencyProof::Materialized);
     EXPECT_EQ(operations, (std::vector<String>{"head", "intent-get"}));
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASBlobBodyPutAvoided], avoided_before + 1);
 }
 
 TEST(CASUploadDetached, AbsentBodyPublishesWithNoIntentRead)
@@ -226,7 +227,6 @@ TEST(CASUploadDetached, PresentWithIntentPublishesFreshAndQueuedOldDeleteMisses)
     DB::Cas::tests::OperationForTest condemned_probe(*backend);
     const Etag condemned_token = (*condemned_probe).head(blob_key, Retry::standard())->etag;
     backend->clearJournal();
-    const uint64_t avoided_before = ProfileEvents::global_counters[ProfileEvents::CASBlobBodyPutAvoided];
 
     const BlobUploadResult result = build->uploadBlobDetached(
         BlobUploadRequest{ref, BlobSource::fromString(payload), payload.size()});
@@ -235,7 +235,6 @@ TEST(CASUploadDetached, PresentWithIntentPublishesFreshAndQueuedOldDeleteMisses)
     EXPECT_EQ(result.dep.proof, BlobDependencyProof::Materialized);
     EXPECT_EQ(result.diagnostics.reason, BlobPublicationReason::IntentPresent);
     EXPECT_EQ(operations, (std::vector<String>{"head", "intent-get", "publish"}));
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASBlobBodyPutAvoided], avoided_before);
     {
         DB::Cas::tests::OperationForTest op(*backend);
         EXPECT_EQ((*op).remove(blob_key, condemned_token, Retry::once()), Removal::Mismatch);
@@ -444,7 +443,7 @@ TEST(CASUploadDetached, MergeFailureLeavesBuildUntouched)
     const auto pre_merge_snapshot = build->depsSnapshotForTest();
     ASSERT_EQ(pre_merge_snapshot.size(), 1u);   /// only the pre-existing dep; the detached uploads folded nothing
 
-    build->setMergeHookForTest([](size_t applied_so_far)
+    build->setAdoptionHookForTest([](size_t applied_so_far)
     {
         if (applied_so_far == 1)
             throw std::bad_alloc();
@@ -513,7 +512,86 @@ TEST(CASUploadDetachedDeathTest, MergeValidatesSizesAborts)
     BlobUploadResult conflicting = r;
     conflicting.dep.size = r.dep.size + 1;   /// same ref, conflicting declared size
 
-    EXPECT_DEATH(
+    CAS_EXPECT_DEATH(
         { build->mergeBlobUploadResults(std::vector<BlobUploadResult>{r, conflicting}); }, "");
 }
 #endif
+
+namespace
+{
+
+uint64_t counter(ProfileEvents::Event event)
+{
+    return ProfileEvents::global_counters[event];
+}
+
+/// Growth of the blob write and reuse events across one `uploadBlobDetached` of `payload`.
+struct BlobEventDeltas
+{
+    uint64_t written = 0;
+    uint64_t written_bytes = 0;
+    uint64_t reused = 0;
+    uint64_t reused_bytes = 0;
+};
+
+BlobEventDeltas uploadCountingBlobEvents(PartWriteTxn & build, const String & payload)
+{
+    const BlobEventDeltas before{
+        counter(ProfileEvents::CASBlobsWritten), counter(ProfileEvents::CASBlobsWrittenBytes),
+        counter(ProfileEvents::CASBlobsReused), counter(ProfileEvents::CASBlobsReusedBytes)};
+    (void)build.uploadBlobDetached(BlobUploadRequest{idOf(payload), BlobSource::fromString(payload), payload.size()});
+    return BlobEventDeltas{
+        counter(ProfileEvents::CASBlobsWritten) - before.written,
+        counter(ProfileEvents::CASBlobsWrittenBytes) - before.written_bytes,
+        counter(ProfileEvents::CASBlobsReused) - before.reused,
+        counter(ProfileEvents::CASBlobsReusedBytes) - before.reused_bytes};
+}
+
+}
+
+TEST(CASObjectEvents, NewBlobIsWrittenOnceWithItsPayloadBytes)
+{
+    const String payload(1000, 'n');
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = openUploadPool(backend);
+    auto build = precommitBuildFor(store, RootNamespace{"srv1/events-new"}, "part", payload);
+
+    const BlobEventDeltas deltas = uploadCountingBlobEvents(*build, payload);
+
+    EXPECT_EQ(deltas.written, 1u);
+    EXPECT_EQ(deltas.written_bytes, 1000u);
+    EXPECT_EQ(deltas.reused, 0u);
+    EXPECT_EQ(deltas.reused_bytes, 0u);
+}
+
+TEST(CASObjectEvents, PresentBlobIsReusedWithItsPayloadBytes)
+{
+    const String payload(1000, 'p');
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = openUploadPool(backend);
+    seedPresentBody(*backend, store->layout(), store->poolMeta(), idOf(payload), payload);
+    auto build = precommitBuildFor(store, RootNamespace{"srv1/events-present"}, "part", payload);
+
+    const BlobEventDeltas deltas = uploadCountingBlobEvents(*build, payload);
+
+    EXPECT_EQ(deltas.reused, 1u);
+    EXPECT_EQ(deltas.reused_bytes, 1000u);
+    EXPECT_EQ(deltas.written, 0u);
+    EXPECT_EQ(deltas.written_bytes, 0u);
+}
+
+TEST(CASObjectEvents, BlobOverADeletionIntentIsWritten)
+{
+    const String payload(1000, 'i');
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = openUploadPool(backend);
+    seedPresentBody(*backend, store->layout(), store->poolMeta(), idOf(payload), payload);
+    plantIntentForCurrentBody(*backend, store->layout(), idOf(payload));
+    auto build = precommitBuildFor(store, RootNamespace{"srv1/events-intent"}, "part", payload);
+
+    const BlobEventDeltas deltas = uploadCountingBlobEvents(*build, payload);
+
+    EXPECT_EQ(deltas.written, 1u);
+    EXPECT_EQ(deltas.written_bytes, 1000u);
+    EXPECT_EQ(deltas.reused, 0u);
+}

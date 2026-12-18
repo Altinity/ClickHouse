@@ -362,7 +362,7 @@ TEST(CASPluggableHash, Xxh3BlobLandsUnderAlgoSegmentAndIsDiscoveredCleanByFsck)
 
     const FsckReport rep = runFsck(*store, /*detail=*/true);
     EXPECT_TRUE(rep.clean());
-    EXPECT_EQ(rep.dangling, 0u);
+    EXPECT_EQ(rep.dangling(), 0u);
     EXPECT_GE(rep.reachable, 1u);
 
     /// Not merely "clean by omission" (e.g. a bug that silently LISTed nothing): the physical listing
@@ -397,7 +397,7 @@ TEST(CASPluggableHash, Xxh3BlobLandsUnderAlgoSegmentAndIsDiscoveredCleanByFsck)
 ///
 /// MUST GO RED if either port is reverted to `hexToU128`: reverting `CasGc.cpp`'s fold leaves
 /// `condemned_total == 0` (never condemned) and `previewDeletes()` empty; reverting `CasFsck.cpp`'s
-/// sites either throws out of `runFsck` or leaves the blob unclassified/absent from `unreachable`.
+/// sites either throws out of `runFsck` or leaves the blob unclassified/absent from `blobs_unreferenced`.
 TEST(CASPluggableHash, Sha256BlobSeenByCondemnSweepAndFsckNotSilentlySkipped)
 {
     auto backend = std::make_shared<InMemoryBackend>();
@@ -455,7 +455,7 @@ TEST(CASPluggableHash, Sha256BlobSeenByCondemnSweepAndFsckNotSilentlySkipped)
     /// physically account for the blob.
     FsckReport frep;
     ASSERT_NO_THROW(frep = runFsck(*store, /*detail=*/true));
-    EXPECT_GE(frep.unreachable, 1u)
+    EXPECT_GE(frep.blobs_unreferenced, 1u)
         << "THE CRUX: fsck's physical listing must count the sha256 blob as unreachable-but-present, "
            "not silently omit it";
     const auto oit = std::find_if(frep.objects.begin(), frep.objects.end(),
@@ -561,7 +561,7 @@ TEST(CASPluggableHash, Sha256BuildWritesFullWidthDigestAndInlineEqualsBlob)
     /// The write -> GC -> fsck loop must agree end-to-end on the 64-hex key: clean, no dangling.
     const FsckReport rep = runFsck(*store, /*detail=*/true);
     EXPECT_TRUE(rep.clean());
-    EXPECT_EQ(rep.dangling, 0u);
+    EXPECT_EQ(rep.dangling(), 0u);
     EXPECT_GE(rep.reachable, 1u);
 }
 
@@ -630,8 +630,8 @@ TEST(CASPluggableHash, StaleAlgoRegistryRefreshOnMiss)
 
 /// spec §9.4 half: an object whose key names an algo THIS BUILD has never heard of (a genuinely
 /// foreign top-level segment, e.g. planted by a different/future tool) must never be treated as one
-/// of ours -- the GC must skip it (never condemn or delete it) and fsck must classify it into the
-/// generic `Unaccounted` bucket (never throw, never silently drop it from the physical listing).
+/// of ours -- the GC must skip it (never condemn or delete it) and fsck must report it as a key no parser
+/// accepts, a hard finding (never throw, never silently drop it from the physical listing).
 /// In the SAME pass, a 2-algo pool's OWN blobs under `blobs/ch128/` and `blobs/sha256/` must both
 /// still be classified normally -- the foreign segment must not make the fold/fsck narrow to one
 /// algo or blind them to the others.
@@ -685,14 +685,13 @@ TEST(CASPluggableHash, ForeignAlgoSegmentIsDebrisNotOurs)
     EXPECT_TRUE(existsAt(*backend, foreign_key)) << "the foreign object must never be touched by the fold";
 
     const FsckReport frep = runFsck(*store, /*detail=*/true);
-    /// The physical listing counts all THREE unreferenced objects (two ours + one foreign).
-    EXPECT_EQ(frep.unreachable, 3u);
+    /// The two unreferenced blobs are ours; the foreign object is no blob.
+    EXPECT_EQ(frep.blobs_unreferenced, 2u);
+    EXPECT_EQ(frep.lifeless_keys, 1u);
     const auto foreign_obj = std::find_if(frep.objects.begin(), frep.objects.end(),
         [&](const FsckObject & o) { return o.key == foreign_key; });
     ASSERT_NE(foreign_obj, frep.objects.end()) << "the foreign object must still appear in the physical listing";
-    /// ... but classified as generic Unaccounted -- it can never pair against the GC snapshot, which
-    /// only ever knows about OUR two algo-segmented refs.
-    EXPECT_EQ(foreign_obj->cls, FsckClass::Unaccounted);
+    EXPECT_EQ(foreign_obj->cls, FsckClass::LifelessKey);
 
     /// The two OWN blobs are recognized under their OWN algo segment in the SAME pass.
     const auto ch_obj = std::find_if(frep.objects.begin(), frep.objects.end(),
@@ -878,7 +877,7 @@ TEST(CASPluggableHash, TwoAlgoBlobsBothFullyReclaimed)
 
     const FsckReport frep = runFsck(*store, /*detail=*/true);
     EXPECT_TRUE(frep.clean());
-    EXPECT_EQ(frep.dangling, 0u);
+    EXPECT_EQ(frep.dangling(), 0u);
 }
 
 /// spec §9.5 -- same-digest-different-algo end-to-end. `ch128:X` and `xxh3:X` share the SAME 16-byte
@@ -1004,7 +1003,7 @@ TEST(CASPluggableHash, SameDigestDifferentAlgoDistinctBodiesAndSettlement)
 
     const FsckReport frep = runFsck(*store, /*detail=*/true);
     EXPECT_TRUE(frep.clean());
-    EXPECT_EQ(frep.dangling, 0u);
+    EXPECT_EQ(frep.dangling(), 0u);
 }
 
 /// A streamed body that does not hash to its key under the pool's own algorithm is refused.

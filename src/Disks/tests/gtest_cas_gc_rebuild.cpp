@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <expected>
 #include <stdexcept>
@@ -9,25 +10,28 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcShardPlan.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasRefCkptFormat.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasGcStateFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasServerRoot.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
-#include <Common/ProfileEvents.h>
+#include "cas_killable_query.h"
 #include "cas_sweep_test_support.h"
 #include "cas_test_helpers.h"
+#include <Common/ThreadStatus.h>
+#include <Common/tests/gtest_global_context.h>
+#include <thread>
 
 using namespace DB::Cas;
 using namespace DB::Cas::tests;
 
-namespace ProfileEvents
-{
-extern const Event CASGCRefWalkPlansBuilt;
-}
 
 namespace DB::ErrorCodes
 {
 extern const int CORRUPTED_DATA;
 extern const int NETWORK_ERROR;
+extern const int NOT_IMPLEMENTED;
+extern const int QUERY_WAS_CANCELLED;
+extern const int UNKNOWN_FORMAT_VERSION;
 }
 
 namespace
@@ -245,16 +249,76 @@ TEST(CASGCRebuild, HealthyStateRequiresForce)
     EXPECT_NE(refused.refusal.find("FORCE"), String::npos);
 
     backend->resetCounts();
-    const uint64_t plans_before
-        = ProfileEvents::global_counters[ProfileEvents::CASGCRefWalkPlansBuilt];
     const RebuildReport forced = gc.rebuildBaseline(/*force*/ true);
     ASSERT_TRUE(forced.performed) << forced.refusal;
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASGCRefWalkPlansBuilt] - plans_before, 1u)
-        << "healthy FORCE REBUILD must share the same one-shot authoritative plan builder";
     EXPECT_EQ(backend->getCount(store->layout().refCatalogKey()), 2u)
         << "healthy FORCE REBUILD may read the catalog for the conclusive drain and the one post-LIST cut only";
     EXPECT_EQ(backend->listCount(store->layout().namespaceStreamRootPrefix()), 1u);
     EXPECT_NO_THROW(gc.runRegularRound());
+}
+
+/// A rebuild re-derives the baseline from every live manifest without activating any of them: it writes its one
+/// state row and no manifest row, and the row belongs to no scheduled attempt.
+TEST(CASGCRebuild, RebuildWritesItsStateRowAndNoManifestRow)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = openPoolForTest(backend);
+    const RootNamespace ns{"00/aa@cas@"};
+    const ManifestRef r = ref(1, 0xA1);
+    writeBlobBody(*backend, store->layout(), DB::UInt128(1));
+    writeManifestRaw(*backend, store->layout(), ns, r, {blobEntryFor("a", DB::UInt128(1))});
+    publishCommittedTransition(*backend, store->layout(), ns, "tbl", std::nullopt, r);
+    Gc gc(store, kGc);
+    gc.runRegularRound();
+
+    auto sink = std::make_shared<SharedEventLog>();
+    store->setEventSink([sink](CasEvent e) { sink->push(std::move(e)); });
+    const RebuildReport rep = gc.rebuildBaseline(/*force*/ true);
+    store->setEventSink(nullptr);
+    ASSERT_TRUE(rep.performed) << rep.refusal;
+    ASSERT_EQ(rep.committed_refs, 1u) << "positive control: the rebuild read the live manifest";
+    EXPECT_TRUE(rep.is_forced);
+
+    const auto rows = sink->snapshot();
+    ASSERT_EQ(rows.size(), 1u);
+    const CasEvent & row = rows[0];
+    EXPECT_EQ(row.event_type, CasLogEventType::GCStateRebuild);
+    EXPECT_EQ(row.status, CasEventStatus::Ok);
+    EXPECT_EQ(row.reason, CasReasonCode::None);
+    EXPECT_EQ(row.gc_round_number, rep.round);
+    EXPECT_TRUE(row.gc_round_attempt_id.empty());
+}
+
+/// `gc_shards` is the pool's GC shard count, not the number of tables read, and `adopted_seal_generation` names the
+/// fold seal whose holds the rebuild carried.
+TEST(CASGCRebuild, RebuildReportCountsShardsAndNamesTheSealOfTheHolds)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = Pool::open(backend, PoolConfig{.pool_prefix = "p", .server_root_id = "test", .gc_shards = 3,
+                                                .gc_fold_max_defer_rounds = 8});
+    const RootNamespace ns{"00/aa@cas@"};
+    for (uint64_t part = 1; part <= 2; ++part)
+    {
+        const ManifestRef r = ref(part, 0xA0 + part);
+        writeBlobBody(*backend, store->layout(), DB::UInt128(part));
+        writeManifestRaw(*backend, store->layout(), ns, r, {blobEntryFor("a", DB::UInt128(part))});
+        publishCommittedTransition(*backend, store->layout(), ns, "tbl" + std::to_string(part), std::nullopt, r);
+    }
+    Gc gc(store, kGc);
+    gc.runRegularRound();
+    const uint64_t adopted_generation = decodeGcState(readObj(*backend, store->layout().gcStateKey())->bytes).snap_generation;
+    ASSERT_GT(adopted_generation, 0u);
+
+    const RebuildReport rep = gc.rebuildBaseline(/*force*/ true);
+    ASSERT_TRUE(rep.performed) << rep.refusal;
+    EXPECT_EQ(rep.namespaces, 1u);
+    EXPECT_EQ(rep.gc_shards, 3u);
+    EXPECT_EQ(rep.committed_refs, 2u);
+    EXPECT_EQ(rep.live_precommits, 0u);
+    EXPECT_EQ(rep.edges, 2u);
+    EXPECT_EQ(rep.adopted_seal_generation, adopted_generation);
+    EXPECT_TRUE(rep.is_forced);
+    EXPECT_FALSE(rep.virgin_by_enumeration);
 }
 
 /// A durable log on the chain is history: REBUILD walks past the frontier of a generation 1 `_ckpt` to
@@ -410,15 +474,14 @@ TEST(CASGCRebuild, DamagedGenerationZeroStatePerformsNoCatalogDrainMutation)
         .committed_through = std::nullopt,
         .checkpoint_snapshot_id = std::nullopt,
         .last_epoch_seal = std::nullopt}, 1));
-    const uint64_t catalog_cas_before = backend->putOverwriteCount(layout.refCatalogKey());
-    const uint64_t plans_before
-        = ProfileEvents::global_counters[ProfileEvents::CASGCRefWalkPlansBuilt];
-
     Gc gc(store, kGc);
+    backend->resetCounts();
     const RebuildReport report = gc.rebuildBaseline(/*force*/ false);
     ASSERT_TRUE(report.performed) << report.refusal;
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASGCRefWalkPlansBuilt] - plans_before, 1u);
-    EXPECT_EQ(backend->putOverwriteCount(layout.refCatalogKey()), catalog_cas_before);
+    EXPECT_EQ(backend->putOverwriteCount(layout.refCatalogKey()), 0u);
+    /// A rebuild that finds no seal lists the namespace streams once and reads the catalog once.
+    EXPECT_EQ(backend->listCount(layout.namespaceStreamRootPrefix()), 1u);
+    EXPECT_EQ(backend->getCount(layout.refCatalogKey()), 1u);
     const CasRefCatalog::Snapshot catalog = CasRefCatalog::read(op, layout);
     ASSERT_EQ(catalog.catalog.entries.size(), 1u);
     EXPECT_EQ(catalog.catalog.entries[0].state, NsState::Removing);
@@ -484,7 +547,7 @@ TEST(CASGCRebuild, LivePrecommitEdgesIncluded)
     const RebuildReport rep = gc2.rebuildBaseline(/*force*/ false);
     ASSERT_TRUE(rep.performed) << rep.refusal;
     EXPECT_EQ(rep.live_precommits, 1u);
-    EXPECT_EQ(rep.clamped_shards, 0u);
+    EXPECT_FALSE(rep.is_forced);
 
     /// The precommit's blob is edge-protected: rounds never reclaim it while the precommit lives.
     for (int i = 0; i < 4; ++i)
@@ -632,6 +695,217 @@ TEST(CASGCRebuild, LeaseConflictRefuses)
     EXPECT_NE(rep.refusal.find("leader"), String::npos) << rep.refusal;
 }
 
+namespace
+{
+
+/// A pool with one committed part and one finished round, so `gc/state` names a seal.
+PoolPtr openPoolWithOneRound(const std::shared_ptr<Backend> & backend)
+{
+    auto store = openPoolForTest(backend);
+    const RootNamespace ns{"00/aa@cas@"};
+    const ManifestRef r = ref(1, 0xA1);
+    writeBlobBody(*backend, store->layout(), DB::UInt128(1));
+    writeManifestRaw(*backend, store->layout(), ns, r, {blobEntryFor("a", DB::UInt128(1))});
+    publishCommittedTransition(*backend, store->layout(), ns, "tbl", std::nullopt, r);
+    Gc gc(store, kGc);
+    gc.runRegularRound();
+    return store;
+}
+
+void overwriteGcState(Backend & backend, const Layout & layout, const String & bytes)
+{
+    OperationForTest op(backend);
+    const auto current = (*op).read(layout.gcStateKey(), Retry::once());
+    ASSERT_TRUE(current.has_value());
+    ASSERT_TRUE(std::holds_alternative<Committed>((*op).replace(layout.gcStateKey(), bytes, current->etag, Retry::once())));
+}
+
+String decodeErrorOf(const String & bytes)
+{
+    try
+    {
+        (void)decodeGcState(bytes);
+    }
+    catch (const DB::Exception & e)
+    {
+        EXPECT_EQ(e.code(), DB::ErrorCodes::CORRUPTED_DATA) << e.message();
+        return e.message();
+    }
+    ADD_FAILURE() << "the bytes decode";
+    return {};
+}
+
+/// Runs a rebuild with a fresh identity and returns the exception it threw and the rows it wrote.
+struct ThrownRebuild
+{
+    int code = 0;
+    String message;
+    std::vector<CasEvent> rows;
+};
+
+ThrownRebuild rebuildExpectingThrow(const PoolPtr & store, bool force)
+{
+    auto sink = std::make_shared<SharedEventLog>();
+    store->setEventSink([sink](CasEvent e) { sink->push(std::move(e)); });
+    ThrownRebuild result;
+    try
+    {
+        Gc rebuild(store, hexToU128("00000000000000000000000000000031"));
+        const RebuildReport rep = rebuild.rebuildBaseline(force);
+        ADD_FAILURE() << "the rebuild returned, refusal: " << rep.refusal;
+    }
+    catch (const DB::Exception & e)
+    {
+        result.code = e.code();
+        result.message = e.message();
+    }
+    store->setEventSink(nullptr);
+    result.rows = sink->snapshot();
+    return result;
+}
+
+}
+
+/// An undecodable `gc/state` refuses, and the refusal row names the decode error and classifies it.
+TEST(CASGCRebuild, UndecodableStateRefusalNamesTheDecodeError)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = openPoolWithOneRound(backend);
+    const String garbage = "not a gc state\n";
+    overwriteGcState(*backend, store->layout(), garbage);
+    const String decode_error = decodeErrorOf(garbage);
+    ASSERT_FALSE(decode_error.empty());
+
+    for (const bool force : {false, true})
+    {
+        SCOPED_TRACE(force ? "FORCE" : "no FORCE");
+        const ThrownRebuild thrown = rebuildExpectingThrow(store, force);
+        EXPECT_EQ(thrown.code, DB::ErrorCodes::CORRUPTED_DATA) << thrown.message;
+        EXPECT_NE(thrown.message.find(decode_error), String::npos) << thrown.message;
+        ASSERT_EQ(thrown.rows.size(), 1u);
+        const CasEvent & row = thrown.rows[0];
+        EXPECT_EQ(row.event_type, CasLogEventType::GCStateRebuild);
+        EXPECT_EQ(row.status, CasEventStatus::Failed);
+        EXPECT_EQ(row.reason, CasReasonCode::GcStateInvalid);
+        EXPECT_EQ(row.error_code, DB::ErrorCodes::CORRUPTED_DATA);
+        EXPECT_NE(row.error.find(decode_error), String::npos) << row.error;
+    }
+}
+
+/// A store error on the `GET` of `gc/state` propagates as itself; neither the exception nor the row calls the state
+/// undecodable.
+TEST(CASGCRebuild, StoreErrorOnTheStateReadIsNotUndecodable)
+{
+    auto backend = std::make_shared<SweepReadHookBackend>();
+    auto store = openPoolWithOneRound(backend);
+    overwriteGcState(*backend, store->layout(), "not a gc state\n");
+    backend->arm(store->layout().gcStateKey(), 1, []
+    {
+        throw DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "injected refusal of the gc/state read");
+    });
+
+    const ThrownRebuild thrown = rebuildExpectingThrow(store, /*force*/ true);
+    ASSERT_TRUE(backend->didFire());
+    EXPECT_EQ(thrown.code, DB::ErrorCodes::NOT_IMPLEMENTED) << thrown.message;
+    EXPECT_NE(thrown.message.find("injected refusal of the gc/state read"), String::npos) << thrown.message;
+    EXPECT_EQ(thrown.message.find("did not decode"), String::npos) << thrown.message;
+    ASSERT_EQ(thrown.rows.size(), 1u);
+    const CasEvent & row = thrown.rows[0];
+    EXPECT_EQ(row.status, CasEventStatus::Failed);
+    EXPECT_EQ(row.reason, CasReasonCode::None);
+    EXPECT_EQ(row.error_code, DB::ErrorCodes::NOT_IMPLEMENTED);
+    EXPECT_NE(row.error.find("injected refusal of the gc/state read"), String::npos) << row.error;
+}
+
+/// A `gc/state` written by a newer build is a version refusal, not undecodable bytes.
+TEST(CASGCRebuild, NewerStateVersionIsNotUndecodable)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = openPoolWithOneRound(backend);
+    GcState newer = decodeGcState(readObj(*backend, store->layout().gcStateKey())->bytes);
+    newer.header_generation = G_BUILD + 1;
+    overwriteGcState(*backend, store->layout(), encodeGcState(newer));
+
+    const ThrownRebuild thrown = rebuildExpectingThrow(store, /*force*/ true);
+    EXPECT_EQ(thrown.code, DB::ErrorCodes::UNKNOWN_FORMAT_VERSION) << thrown.message;
+    EXPECT_EQ(thrown.message.find("did not decode"), String::npos) << thrown.message;
+    ASSERT_EQ(thrown.rows.size(), 1u);
+    EXPECT_EQ(thrown.rows[0].status, CasEventStatus::Failed);
+    EXPECT_EQ(thrown.rows[0].reason, CasReasonCode::None);
+    EXPECT_EQ(thrown.rows[0].error_code, DB::ErrorCodes::UNKNOWN_FORMAT_VERSION);
+}
+
+/// A forced rebuild that refuses over a committed ref whose manifest is gone returns the refusal and writes one
+/// `Failed` row with it. The report still has what the rebuild knew before the replay.
+TEST(CASGCRebuild, RefusalOverAMissingManifestWritesAFailedRow)
+{
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto store = openPoolWithOneRound(backend);
+    {
+        OperationForTest op(*backend);
+        std::vector<String> manifests;
+        (*op).forEachListedKey(store->layout().manifestNamespacePrefix(RootNamespace{"00/aa@cas@"}),
+            [&](const ListedKey & k) { manifests.push_back(k.key); return true; }, Retry::standard());
+        ASSERT_FALSE(manifests.empty());
+        for (const String & key : manifests)
+            ASSERT_EQ((*op).removeCurrent(key, Retry::standard()), Removal::Removed);
+    }
+    auto sink = std::make_shared<SharedEventLog>();
+    store->setEventSink([sink](CasEvent e) { sink->push(std::move(e)); });
+    Gc rebuild(store, kGc);
+    const RebuildReport rep = rebuild.rebuildBaseline(/*force*/ true);
+    store->setEventSink(nullptr);
+    ASSERT_FALSE(rep.performed);
+    ASSERT_NE(rep.refusal.find("names a missing or invalid part manifest"), String::npos) << rep.refusal;
+    EXPECT_TRUE(rep.is_forced);
+    EXPECT_FALSE(rep.virgin_by_enumeration);
+    EXPECT_GT(rep.adopted_seal_generation, 0u);
+
+    const auto rows = sink->snapshot();
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].event_type, CasLogEventType::GCStateRebuild);
+    EXPECT_EQ(rows[0].status, CasEventStatus::Failed);
+    EXPECT_EQ(rows[0].reason, CasReasonCode::None);
+    EXPECT_EQ(rows[0].error_code, 0);
+    EXPECT_EQ(rows[0].error, rep.refusal);
+}
+
+/// The two refusals a healthy pool meets each write one row, with the refusal text in `error`.
+TEST(CASGCRebuild, ReturnedRefusalsWriteOneRow)
+{
+    struct Case
+    {
+        const char * name;
+        bool second_identity;
+        bool force;
+        CasEventStatus status;
+        CasReasonCode reason;
+    };
+    for (const Case & c : {
+             Case{"lease held", true, true, CasEventStatus::Conflict, CasReasonCode::GcLeaseHeld},
+             Case{"healthy, no FORCE", false, false, CasEventStatus::Skipped, CasReasonCode::GcStateHealthy}})
+    {
+        SCOPED_TRACE(c.name);
+        auto backend = std::make_shared<InMemoryBackend>();
+        auto store = openPoolWithOneRound(backend);
+        auto sink = std::make_shared<SharedEventLog>();
+        store->setEventSink([sink](CasEvent e) { sink->push(std::move(e)); });
+        Gc rebuild(store, c.second_identity ? hexToU128("00000000000000000000000000000002") : kGc);
+        const RebuildReport rep = rebuild.rebuildBaseline(c.force);
+        store->setEventSink(nullptr);
+        EXPECT_FALSE(rep.performed);
+
+        const auto rows = sink->snapshot();
+        ASSERT_EQ(rows.size(), 1u);
+        EXPECT_EQ(rows[0].event_type, CasLogEventType::GCStateRebuild);
+        EXPECT_EQ(rows[0].status, c.status);
+        EXPECT_EQ(rows[0].reason, c.reason);
+        EXPECT_EQ(rows[0].error_code, 0);
+        EXPECT_EQ(rows[0].error, rep.refusal);
+        EXPECT_EQ(rows[0].gc_round_number, 0u);
+    }
+}
+
 /// A rebuild CONDEMNS NOTHING (spec §7). The zero-edge condemnation that used to live here — a
 /// `blobs/` LIST whose every unreached body was condemned into the rebuilt run — was the
 /// r5-finding-4 data-loss vector: the rebuild's own traversal is listing-driven, so a hidden
@@ -680,10 +954,10 @@ TEST(CASGCClampSuppression, LandedEdgeBehindClampNeverDeleted)
 
     /// Rounds with acks current: X reaches folded in-degree 0 and is condemned, but every pass is
     /// CLAMPED (the bodiless precommit persists), so nothing may graduate or delete.
-    /// Observability (2026-07-03): every clamp emits a gc_fold_clamp event with the reason.
+    /// Every clamped pass writes a hold row naming the manifest it waits for.
     store->setEventSink([seen](const CasEvent & e)
     {
-        if (e.type == CasEventType::GcFoldClamp)
+        if (e.event_type == CasLogEventType::NamespaceFoldHold)
             seen->push(e);
     });
     const String blob_key = store->layout().blobKey(BlobRef{BlobHashAlgo::CityHash128, BlobDigest::fromU128(DB::UInt128(1))});
@@ -696,14 +970,18 @@ TEST(CASGCClampSuppression, LandedEdgeBehindClampNeverDeleted)
     }
 
     const std::vector<CasEvent> observed_events = seen->snapshot();
-    ASSERT_FALSE(observed_events.empty()) << "each clamped pass must emit a gc_fold_clamp event";
-    EXPECT_NE(observed_events.front().reason.find("fold barrier"), String::npos);
-    /// Snapshot+log ref model: the clamp is per-table (one ref-log stream per namespace, no ref shards),
-    /// so the event names the clamped `log` and the `resolved_through` cursor rather than a shard number.
-    EXPECT_TRUE(observed_events.front().detail.contains("log"))
-        << "clamp event must name the clamped log id";
-    EXPECT_TRUE(observed_events.front().detail.contains("resolved_through"))
-        << "clamp event must name the cursor it resolved through";
+    ASSERT_EQ(observed_events.size(), 6u) << "each clamped pass must write one hold row";
+    const CasEvent & first = observed_events.front();
+    EXPECT_EQ(first.status, CasEventStatus::Deferred);
+    EXPECT_EQ(first.reason, CasReasonCode::PrecommitManifestPending);
+    EXPECT_EQ(first.namespace_, ns.string());
+    EXPECT_EQ(first.manifest_id, manifestRefDebugString(pre));
+    /// The clamp is per namespace: the row names the clamped log, and the cursor it resolved through is in `error`.
+    EXPECT_TRUE(parseRefTxnId(first.ref_log_id).has_value()) << first.ref_log_id;
+    EXPECT_NE(first.error.find("resolved through"), String::npos) << first.error;
+    EXPECT_EQ(first.attempts, 1u);
+    EXPECT_EQ(observed_events.back().attempts, observed_events.size()) << "the same clamp is counted across rounds";
+    EXPECT_EQ(first.ref_log_id, observed_events.back().ref_log_id);
     store->setEventSink(nullptr);
 
     /// Release the clamp: the precommit's body lands (the build finished staging). The next rounds
@@ -1081,6 +1359,104 @@ TEST(CASGCRebuild, FailingLeaseGiveBackLeavesTheRefusalToTheCaller)
         << "a failed give-back leaves the claim in place";
 }
 
+/// A rebuild whose query is killed after its lease claim still gives the claim back: the give-back is owed
+/// to the claimed resource, so the next rebuild is not refused as a competing leader.
+TEST(CASGCRebuild, KilledRebuildGivesBackClaimedLease)
+{
+    auto backend = std::make_shared<SweepReadHookBackend>();
+    auto store = openPoolForTest(backend);
+    const Layout & layout = store->layout();
+    const ManifestId missing = seedLostStateWithMissingCommittedManifest(*backend, store);
+    ASSERT_FALSE(readObj(*backend, layout.gcStateKey()).has_value());
+
+    std::thread rebuild_thread([&]
+    {
+        std::optional<DB::ThreadStatus> thread_status;
+        thread_status.emplace();
+        CasKillableQuery query(getContext().context);
+        backend->arm(layout.manifestKey(missing), 1, [&] { query.kill(); });
+        Gc killed(store, hexToU128("00000000000000000000000000000026"));
+        try
+        {
+            const RebuildReport refused = killed.rebuildBaseline(/*force*/ false);
+            EXPECT_FALSE(refused.performed);
+        }
+        catch (const DB::Exception & e)
+        {
+            EXPECT_EQ(e.code(), DB::ErrorCodes::QUERY_WAS_CANCELLED) << e.message();
+        }
+    });
+    rebuild_thread.join();
+
+    ASSERT_TRUE(backend->didFire()) << "the query was not killed after the lease claim";
+    const auto given_back = readObj(*backend, layout.gcStateKey());
+    ASSERT_TRUE(given_back.has_value()) << "the claim created gc/state";
+    EXPECT_EQ(decodeGcState(given_back->bytes).lease.owner, DB::UInt128(0)) << "the claim was given back";
+
+    Gc next(store, hexToU128("00000000000000000000000000000027"));
+    const RebuildReport rep = next.rebuildBaseline(/*force*/ true);
+    EXPECT_EQ(rep.refusal.find("another GC leader holds the lease"), String::npos) << rep.refusal;
+}
+
+/// A rebuild whose query is killed while it reads a fold seal reports the read's own failure, not an undecodable
+/// seal that tells the operator to recreate the pool: for the adopted seal, and for the newest one found by
+/// listing when `gc/state` is gone.
+TEST(CASGCRebuild, KilledRebuildIsNotUndecodableSeal)
+{
+    for (const bool state_lost : {false, true})
+    {
+        SCOPED_TRACE(state_lost ? "newest listed seal" : "adopted seal");
+        auto backend = std::make_shared<SweepReadHookBackend>();
+        auto store = openPoolForTest(backend);
+        const Layout & layout = store->layout();
+        const RootNamespace ns{"00/aa@cas@"};
+        writeBlobBody(*backend, layout, DB::UInt128(1));
+        writeManifestRaw(*backend, layout, ns, ref(1, 0xAA), {blobEntryFor("a", DB::UInt128(1))});
+        publishCommittedTransition(*backend, layout, ns, "tbl", std::nullopt, ref(1, 0xAA));
+        Gc gc(store, kGc);
+        gc.runRegularRound();
+        const GcState st = decodeGcState(readObj(*backend, layout.gcStateKey())->bytes);
+        ASSERT_GT(st.snap_generation, 0u);
+        if (state_lost)
+        {
+            const auto state_meta = headObj(*backend, layout.gcStateKey());
+            ASSERT_TRUE(state_meta);
+            ASSERT_EQ(removeExact(*backend, layout.gcStateKey(), state_meta->etag), Removal::Removed);
+        }
+
+        std::optional<int> code;
+        String message;
+        std::thread rebuild_thread([&]
+        {
+            std::optional<DB::ThreadStatus> thread_status;
+            thread_status.emplace();
+            CasKillableQuery query(getContext().context);
+            backend->arm(layout.foldSealKey(st.snap_generation, st.snap_attempt), 1, [&]
+            {
+                query.kill();
+                throw DB::Exception(DB::ErrorCodes::NETWORK_ERROR, "injected fold seal read failure");
+            });
+            try
+            {
+                Gc rebuild(store, hexToU128("00000000000000000000000000000028"));
+                (void)rebuild.rebuildBaseline(/*force*/ true);
+            }
+            catch (const DB::Exception & e)
+            {
+                code = e.code();
+                message = e.message();
+            }
+        });
+        rebuild_thread.join();
+
+        ASSERT_TRUE(backend->didFire()) << "the rebuild never read the fold seal";
+        ASSERT_TRUE(code) << "the killed rebuild returned normally";
+        EXPECT_EQ(*code, DB::ErrorCodes::NETWORK_ERROR) << message;
+        EXPECT_NE(message.find("injected fold seal read failure"), String::npos) << message;
+        EXPECT_EQ(message.find("UNDECODABLE"), String::npos) << message;
+    }
+}
+
 /// The refusal is a wait, not a verdict: once the manifest is readable, a rebuild with a fresh GC identity,
 /// as each run of `clickhouse-disks cas-gc-rebuild` takes, counts the precommit.
 TEST(CASGCRebuild, RebuildRefusedForAnUnreadableManifestSucceedsOnceItIsReadable)
@@ -1101,5 +1477,5 @@ TEST(CASGCRebuild, RebuildRefusedForAnUnreadableManifestSucceedsOnceItIsReadable
     const RebuildReport rep = retry.rebuildBaseline(/*force*/ true);
     ASSERT_TRUE(rep.performed) << rep.refusal;
     EXPECT_EQ(rep.live_precommits, 1u);
-    EXPECT_EQ(rep.clamped_shards, 0u);
+    EXPECT_TRUE(rep.is_forced);
 }

@@ -17,9 +17,13 @@
 #include <DataTypes/DataTypeVariant.h>
 #include <DataTypes/DataTypeUUID.h>
 #include <DataTypes/NestedUtils.h>
+#include <Formats/ClickHouseTypeAnnotationUtils.h>
 #include <Formats/FormatFilterInfo.h>
 #include <Functions/DateTimeTransforms.h>
 #include <Processors/Formats/Impl/Parquet/Decoding.h>
+#include <Processors/Formats/Impl/Parquet/Write.h>
+#include <Processors/Formats/Impl/ClickHouseColumnTypesMetadata.h>
+#include <DataTypes/DataTypeAggregateFunction.h>
 
 #include <array>
 #include <fmt/ranges.h>
@@ -58,6 +62,49 @@ SchemaConverter::SchemaConverter(
             }
         }
     }
+
+    /// An explicit structure takes precedence over type annotations in the footer. Without
+    /// allow_aggregate_function_states_in_open_formats they are not looked at, and every column has its parquet type.
+    if (!sample_block && options.format.parquet.allow_aggregate_function_states)
+    {
+        for (const auto & kv : file_metadata.key_value_metadata)
+        {
+            if (kv.key == clickhouse_column_types_key)
+            {
+                annotated_column_type_names = parseClickHouseColumnTypesMetadata(kv.value);
+                break;
+            }
+        }
+    }
+}
+
+bool SchemaConverter::isAbsentFromFile(const String & path) const
+{
+    const auto & encoding = column_mapper->getStorageColumnEncoding();
+    auto field_id = encoding.find(path);
+    if (field_id == encoding.end())
+        return false;
+
+    const std::optional<UnorderedSetWithMemoryTracking<Int64>> * level_field_ids = &top_level_field_ids;
+    if (const String parent = column_mapper->getIcebergParentPath(path); !parent.empty())
+    {
+        auto it = struct_field_ids.find(parent);
+        if (it == struct_field_ids.end())
+        {
+            /// The struct is not in the file either: the field has a value only if the struct has a default.
+            const Field * parent_default = column_mapper->getIcebergInitialDefault(parent);
+            return parent_default && parent_default->getType() == Field::Types::Tuple && isAbsentFromFile(parent);
+        }
+        level_field_ids = &it->second;
+    }
+    return level_field_ids->has_value() && !(*level_field_ids)->contains(field_id->second);
+}
+
+std::optional<Field> SchemaConverter::getAbsentFieldDefault(const String & field, const String & path, const DataTypePtr & type) const
+{
+    if (!column_mapper || !column_mapper->getIcebergInitialDefault(field) || !isAbsentFromFile(field))
+        return {};
+    return column_mapper->getIcebergInitialDefault(field, path, type);
 }
 
 void SchemaConverter::checkHasColumns()
@@ -75,10 +122,15 @@ void SchemaConverter::prepareForReading()
 
     /// DFS the schema tree.
     size_t top_level_columns = size_t(file_metadata.schema.at(0).num_children);
+    top_level_field_ids.emplace();
     for (size_t i = 0; i < top_level_columns; ++i)
     {
         TraversalNode node;
         processSubtree(node);
+        if (!node.element->__isset.field_id)
+            top_level_field_ids.reset();
+        else if (top_level_field_ids)
+            top_level_field_ids->insert(node.element->field_id);
     }
 
     /// Check that all requested columns were found.
@@ -115,17 +167,47 @@ void SchemaConverter::prepareForReading()
     {
         if (found_columns[i])
             continue;
-        if (!options.format.parquet.allow_missing_columns)
-            throw Exception(ErrorCodes::THERE_IS_NO_COLUMN, "Column {} was not found in parquet schema", sample_block->getByPosition(i).name);
+        const auto & missing_column = sample_block->getByPosition(i);
+        const String field = column_mapper ? column_mapper->getIcebergFieldPath(missing_column.name) : String{};
+        auto missing_column_default = getAbsentFieldDefault(field, missing_column.name, missing_column.type);
+        if (!options.format.parquet.allow_missing_columns && !missing_column_default)
+            throw Exception(ErrorCodes::THERE_IS_NO_COLUMN, "Column {} was not found in parquet schema", missing_column.name);
 
         OutputColumnInfo & missing_output = output_columns.emplace_back();
         missing_output.idx_in_output_block = i;
-        missing_output.name = sample_block->getByPosition(i).name;
-        missing_output.input_type = sample_block->getByPosition(i).type;
+        missing_output.name = missing_column.name;
+        missing_output.input_type = missing_column.type;
         missing_output.output_type = missing_output.input_type;
         missing_output.is_missing_column = true;
+        missing_output.missing_column_default = std::move(missing_column_default);
     }
 
+}
+
+DataTypePtr SchemaConverter::resolveAnnotatedType(const String & column_name, const String & type_name, const DataTypePtr & derived_type) const
+{
+    DataTypePtr annotated_type;
+    try
+    {
+        annotated_type = getAnnotatedDataType(type_name);
+    }
+    catch (Exception & e)
+    {
+        throw Exception(
+            ErrorCodes::INCORRECT_DATA,
+            "Parquet file records ClickHouse type {} for column {} in its `{}` metadata, which this "
+            "server cannot resolve: {}",
+            type_name, column_name, clickhouse_column_types_key, e.message());
+    }
+
+    if (!annotatedTypeMatchesDerived(annotated_type, derived_type))
+        throw Exception(
+            ErrorCodes::INCORRECT_DATA,
+            "Parquet file records ClickHouse type {} for column {} in its `{}` metadata, but the "
+            "parquet schema for that column reads as {}",
+            annotated_type->getName(), column_name, clickhouse_column_types_key, derived_type->getName());
+
+    return annotated_type;
 }
 
 NamesAndTypesList SchemaConverter::inferSchema()
@@ -142,7 +224,27 @@ NamesAndTypesList SchemaConverter::inferSchema()
         if (node.output_idx.has_value())
         {
             const OutputColumnInfo & col = output_columns.at(node.output_idx.value());
-            res.emplace_back(col.name, col.output_type);
+            auto it = annotated_column_type_names.find(col.name);
+            if (it == annotated_column_type_names.end())
+            {
+                res.emplace_back(col.name, col.output_type);
+                continue;
+            }
+
+            DataTypePtr annotated_type;
+            try
+            {
+                annotated_type = resolveAnnotatedType(col.name, it->second, col.output_type);
+            }
+            catch (Exception & e)
+            {
+                if (options.format.parquet.skip_columns_with_unsupported_types_in_schema_inference
+                    && (e.code() == ErrorCodes::INCORRECT_DATA || e.code() == ErrorCodes::NOT_IMPLEMENTED))
+                    continue;
+                throw;
+            }
+
+            res.emplace_back(col.name, annotated_type);
         }
     }
     return res;
@@ -445,11 +547,11 @@ bool SchemaConverter::processSubtreePrimitive(TraversalNode & node)
         }
     }
 
-    /// GeoParquet types like Point or Polygon can't be inside Nullable.
-    /// Geometry (Variant) is also not Nullable-compatible.
+    /// These types cannot be nested in `Nullable`.
     if (typeid_cast<const DataTypeArray *>(inferred_type.get())
         || typeid_cast<const DataTypeTuple *>(inferred_type.get())
-        || typeid_cast<const DataTypeVariant *>(inferred_type.get()))
+        || typeid_cast<const DataTypeVariant *>(inferred_type.get())
+        || typeid_cast<const DataTypeAggregateFunction *>(inferred_type.get()))
     {
         output_nullable = false;
         output_nullable_if_not_json = false;
@@ -930,8 +1032,14 @@ void SchemaConverter::processSubtreeTuple(TraversalNode & node)
     size_t output_start = output_columns.size();
     size_t skipped_unsupported_columns = 0;
     std::vector<String> element_names_in_file;
+    std::optional<UnorderedSetWithMemoryTracking<Int64>> element_field_ids{std::in_place};
     for (size_t i = 0; i < size_t(node.element->num_children); ++i)
     {
+        if (!file_metadata.schema.at(schema_idx).__isset.field_id)
+            element_field_ids.reset();
+        else if (element_field_ids)
+            element_field_ids->insert(file_metadata.schema.at(schema_idx).field_id);
+
         bool not_in_schema = false;
         const String & element_name = element_names_in_file.emplace_back(
             useColumnMapperIfNeeded(file_metadata.schema.at(schema_idx), node.name, not_in_schema));
@@ -997,6 +1105,11 @@ void SchemaConverter::processSubtreeTuple(TraversalNode & node)
         }
     }
 
+    /// Only for a struct that is the field of the mapper with its id: one with another id can have the same name.
+    if (column_mapper && column_mapper->hasIcebergInitialDefaults() && node.element->__isset.field_id
+        && column_mapper->getFieldIdToClickHouseName().contains(node.element->field_id))
+        struct_field_ids[node.name] = std::move(element_field_ids);
+
     if (!node.requested)
         return;
 
@@ -1013,15 +1126,19 @@ void SchemaConverter::processSubtreeTuple(TraversalNode & node)
         {
             if (elements[i] != UINT64_MAX)
                 continue;
-            if (!options.format.parquet.allow_missing_columns)
+            String missing_name = node.name + "." + (tuple_type_hint->hasExplicitNames() ? tuple_type_hint->getNameByPosition(i + 1) : std::to_string(i + 1));
+            const DataTypePtr & missing_type = tuple_type_hint->getElement(i);
+            auto missing_column_default = getAbsentFieldDefault(missing_name, missing_name, missing_type);
+            if (!options.format.parquet.allow_missing_columns && !missing_column_default)
                 throw Exception(ErrorCodes::THERE_IS_NO_COLUMN, "Requested tuple element {} of column {} was not found in parquet schema ({})", tuple_type_hint->getNameByPosition(i + 1), node.getNameForLogging(), element_names_in_file);
 
             elements[i] = output_columns.size();
             OutputColumnInfo & missing_output = output_columns.emplace_back();
-            missing_output.name = node.name + "." + (tuple_type_hint->hasExplicitNames() ? tuple_type_hint->getNameByPosition(i + 1) : std::to_string(i + 1));
-            missing_output.input_type = tuple_type_hint->getElement(i);
+            missing_output.name = std::move(missing_name);
+            missing_output.input_type = missing_type;
             missing_output.output_type = missing_output.input_type;
             missing_output.is_missing_column = true;
+            missing_output.missing_column_default = std::move(missing_column_default);
         }
         output_type = node.type_hint;
     }
@@ -1207,6 +1324,20 @@ void SchemaConverter::processPrimitiveColumn(
             out_decoder.fixed_size_converter = std::move(converter);
             return;
         }
+    }
+
+    if (typeid_cast<const DataTypeAggregateFunction *>(type_hint.get()))
+    {
+        if (type != parq::Type::BYTE_ARRAY)
+            throw Exception(
+                ErrorCodes::TYPE_MISMATCH,
+                "Column is requested as {} but its parquet physical type is {}, not BYTE_ARRAY",
+                type_hint->getName(), thriftToString(type));
+
+        out_inferred_type = type_hint;
+        out_decoder.allow_stats = false;
+        out_decoder.string_converter = std::make_shared<AggregateFunctionStateConverter>(type_hint->getDefaultSerialization());
+        return;
     }
 
     /// GeoParquet.

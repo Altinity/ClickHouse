@@ -7,6 +7,8 @@
 #include <Core/Field.h>
 #include <Poco/Util/AbstractConfiguration.h>
 
+#include <type_traits>
+
 #include "config.h"
 
 #if USE_AWS_S3
@@ -80,7 +82,8 @@ public:
 
     /// True for a conditional-request 412 (a lost `If-Match`/`If-None-Match`). The thrown exception
     /// discards the HTTP status, so it matches on the canonical `<Code>` name and the raw message —
-    /// see `S3::isPreconditionFailedError` for the full (response-code-aware) policy.
+    /// see `S3::isPreconditionFailedError` for the full (response-code-aware) policy. It accepts either
+    /// the name or the message, so it is broader than `S3::isExpectedAnswer`.
     bool isPreconditionFailed() const;
 
     S3Exception * clone() const override { return new S3Exception(*this); }
@@ -94,11 +97,29 @@ private:
 namespace S3
 {
 
+/// Returns `make()` without recording it in `system.errors`. An `Exception` thrown by `make` itself is recorded,
+/// because it is a failure of its own, not the expected answer. `make` must not suspend: the scope is per thread.
+template <typename Make>
+std::invoke_result_t<Make> constructNotCounted(Make && make)
+{
+    try
+    {
+        Exception::SuppressErrorCodesScope scope;
+        return std::forward<Make>(make)();
+    }
+    catch (Exception & e)
+    {
+        e.recordToSystemErrors();
+        throw;
+    }
+}
+
 /// One policy for "is this error a conditional-request 412 (`PreconditionFailed`)?", shared by the
 /// retry strategy and the CA conditional delete/copy paths. The HTTP status is authoritative — a
 /// non-AWS body (e.g. RustFS) leaves the SDK-parsed `ExceptionName` empty — with the canonical `<Code>`
 /// name and the raw message as fallbacks. Fail-safe by direction: over-matching only forces a caller
-/// re-validate, never a false success.
+/// re-validate, never a false success. To hide an error from `system.errors` use the stricter
+/// `isExpectedAnswer`.
 template <typename ErrorType>
 inline bool isPreconditionFailedError(const Aws::Client::AWSError<ErrorType> & error)
 {

@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import time
 
 from helpers.export_partition_helpers import (
     MINIO_PASS,
@@ -203,8 +204,13 @@ def test_export_partition_where_every_row_is_deleted(cluster, source_engine):
     assert count == 0, f"Expected the Iceberg table to stay empty, got {count} rows"
 
 
-def setup_stats_tables(node, mt_table: str, iceberg_table: str, engine: str = "ReplicatedMergeTree"):
-    """Local variant of setup_tables using the wider schema with a Nullable column."""
+def setup_stats_tables(
+    node, mt_table: str, iceberg_table: str, engine: str = "ReplicatedMergeTree", write_full_path: bool = False
+):
+    """Local variant of setup_tables using the wider schema with a Nullable column.
+
+    With *write_full_path* the Iceberg table is created with `write_full_path_in_iceberg_metadata`, so its location is a
+    full `s3://bucket/...` URI."""
     columns = "id Int32, name String, tag Nullable(String), year Int32"
 
     make_source(
@@ -221,7 +227,10 @@ engine=engine)
         """
     )
 
-    make_iceberg_s3(node, iceberg_table, columns, partition_by="year")
+    make_iceberg_s3(
+        node, iceberg_table, columns, partition_by="year",
+        settings={"write_full_path_in_iceberg_metadata": 1} if write_full_path else None,
+    )
 
 
 def test_export_partition_writes_column_statistics(cluster, source_engine):
@@ -257,3 +266,64 @@ def test_export_partition_writes_column_statistics(cluster, source_engine):
 
     entries = fetch_manifest_entries(node, query_id)
     assert_exported_stats(entries)
+
+
+def test_export_partition_writes_full_data_file_paths(cluster, source_engine):
+    """
+    The data file paths an export registers in the manifest must be metadata paths, as a regular
+    INSERT writes them: `s3://<bucket>/...` for a table whose location has a scheme. ClickHouse
+    also reads a bare object key back, but other engines (e.g. Athena) reject it with
+    "No scheme for file system location".
+    """
+    node = cluster.instances["replica1"]
+
+    uid = unique_suffix()
+    mt_table = f"mt_full_path_{uid}"
+    iceberg_table = f"iceberg_full_path_{uid}"
+
+    setup_stats_tables(node, mt_table, iceberg_table, engine=source_engine, write_full_path=True)
+
+    node.query(
+        f"ALTER TABLE {mt_table} EXPORT PARTITION ID '2020' TO TABLE {iceberg_table}",
+        settings={"allow_insert_into_iceberg": 1},
+    )
+    wait_for_export_status(node, mt_table, iceberg_table, "2020", "COMPLETED")
+
+    count = int(node.query(f"SELECT count() FROM {iceberg_table}").strip())
+    assert count == 3, f"Expected 3 rows in Iceberg table after export, got {count}"
+
+    query_id = f"full_path_{uid}"
+    node.query(
+        f"SELECT * FROM {iceberg_table} ORDER BY id",
+        query_id=query_id,
+        settings={"iceberg_metadata_log_level": "manifest_file_entry"},
+    )
+
+    entries = fetch_manifest_entries(node, query_id)
+    paths = [
+        entry["data_file"]["file_path"]
+        for entry in entries
+        if (entry.get("data_file") or {}).get("content", 0) in (0, None)
+    ]
+    assert paths, "No data-file manifest entry found in system.iceberg_metadata_log"
+
+    expected_prefix = f"s3://root/data/{iceberg_table}/data/"
+    assert all(path.startswith(expected_prefix) for path in paths), (
+        f"Expected every data file path to start with {expected_prefix!r}, got {paths!r}"
+    )
+
+    # The system table lists the same full paths, so that the files of replicas that wrote to different
+    # locations can be told apart. The replicated engine mirrors Keeper on its next poll, hence the wait.
+    displayed = []
+    deadline = time.time() + 90
+    while time.time() < deadline:
+        displayed = node.query(
+            f"SELECT arrayJoin(arrayFlatten(mapValues(destination_file_paths))) FROM system.partition_exports"
+            f" WHERE source_table = '{mt_table}' AND destination_table = '{iceberg_table}' AND partition_id = '2020'"
+        ).split()
+        if displayed and not any(path.startswith("<") for path in displayed):
+            break
+        time.sleep(1)
+    assert displayed and all(path.startswith(expected_prefix) for path in displayed), (
+        f"Expected system.partition_exports.destination_file_paths to start with {expected_prefix!r}, got {displayed!r}"
+    )

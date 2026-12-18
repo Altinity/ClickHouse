@@ -1,18 +1,29 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcScheduler.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasOwner.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcCounters.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcPhaseNames.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasTypes.h>
 #include <Common/CurrentThread.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
+#include <Common/ThreadGroupSwitcher.h>
+#include <Common/ThreadStatus.h>
 #include <Common/ProfileEvents.h>
-#include <Common/ProfileEventsScope.h>
 #include <Common/logger_useful.h>
 #include <Common/setThreadName.h>
 #include <Common/thread_local_rng.h>
 #include <Common/UniqueLock.h>
+#include <base/EnumReflection.h>
 #include <base/scope_guard.h>
 #include <algorithm>
 #include <optional>
+
+namespace ProfileEvents
+{
+extern const Event CASGCRoundsFailed;
+extern const Event CASGCRoundsCancelled;
+}
 
 namespace DB::ErrorCodes
 {
@@ -20,6 +31,7 @@ namespace DB::ErrorCodes
     extern const int NETWORK_ERROR;
     extern const int ABORTED;
     extern const int TIMEOUT_EXCEEDED;
+    extern const int QUERY_WAS_CANCELLED;
     extern const int SOCKET_TIMEOUT;
     extern const int MEMORY_LIMIT_EXCEEDED;
     extern const int FAULT_INJECTED;
@@ -52,19 +64,13 @@ bool isTransientGcRoundError(int code)
 
 namespace
 {
-    /// Non-zero events of a per-round snapshot, keyed by event name. The snapshot is already a
-    /// delta when produced by a ProfileEventsScope (its counters start at zero on this thread).
-    std::map<String, UInt64> snapshotToMap(const ProfileEvents::Counters::Snapshot & snap)
-    {
-        std::map<String, UInt64> out;
-        for (ProfileEvents::Event e = ProfileEvents::Event(0); e < ProfileEvents::Counters::num_counters; ++e)
-        {
-            const auto value = snap[e];
-            if (value != 0)
-                out.emplace(String(ProfileEvents::getName(e)), static_cast<UInt64>(value));
-        }
-        return out;
-    }
+
+UInt64 elapsedMicroseconds(std::chrono::steady_clock::time_point since)
+{
+    return static_cast<UInt64>(std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - since).count());
+}
+
 }
 
 CasGcScheduler::CasGcScheduler(
@@ -72,7 +78,8 @@ CasGcScheduler::CasGcScheduler(
     std::chrono::seconds interval_,
     const String & log_name,
     String disk_name_,
-    GcRoundLogger logger_)
+    GcRoundLogger logger_,
+    ContextPtr global_context_)
     : store(std::move(store_))
     , interval(interval_)
     /// Keep the advisory pulse comfortably inside the follower's observation window. The lower
@@ -86,6 +93,7 @@ CasGcScheduler::CasGcScheduler(
     , gc_id((static_cast<UInt128>(thread_local_rng()) << 64) | thread_local_rng())
     , disk_name(std::move(disk_name_))
     , logger(std::move(logger_))
+    , global_context(global_context_)
     /// Thread this scheduler's own disk/srid-scoped logger (built from `log_name` above) into the
     /// round engine, so `Gc`'s log lines carry the same scope as the round-outcome log records.
     , gc(store, gc_id, {}, {}, log)
@@ -105,6 +113,9 @@ void CasGcScheduler::start()
         if (scheduler_state == SchedulerState::Running)
             return;
         scheduler_state = SchedulerState::Running;
+        loop_exited = false;
+        live.gc_stopped_since.reset();
+        live.stopped_since.reset();
     }
     try
     {
@@ -125,6 +136,8 @@ void CasGcScheduler::start()
             std::lock_guard lock(mutex);
             scheduler_state = SchedulerState::Stopped;
             round_requested = false;
+            live.next_tick_time.reset();
+            recordStopTime();
         }
         wake.notify_all();
         if (thread.joinable())
@@ -148,6 +161,8 @@ void CasGcScheduler::stop()
         }
         scheduler_state = SchedulerState::Stopped;
         round_requested = false;
+        live.next_tick_time.reset();
+        recordStopTime();
     }
     wake.notify_all();
     if (thread.joinable())
@@ -161,6 +176,14 @@ void CasGcScheduler::stop()
     /// next round's normal acquisition, never by inheriting a stale hint. This is what lets `SYSTEM CONTENT
     /// ADDRESSED GC STOP` keep the scheduler object alive (restartable) yet report "no longer leading".
     i_am_leader.store(false, std::memory_order_relaxed);
+}
+
+void CasGcScheduler::recordStopTime()
+{
+    if (live.gc_stopped_since)
+        return;
+    live.gc_stopped_since = std::chrono::system_clock::now();
+    live.stopped_since = std::chrono::steady_clock::now();
 }
 
 bool CasGcScheduler::stopRequested()
@@ -182,7 +205,10 @@ void CasGcScheduler::requestRoundSoon()
 
 void CasGcScheduler::onLeaseAcquired()
 {
-    i_am_leader.store(true, std::memory_order_relaxed);
+    /// Only the leader deletes blobs, so the limit the mount probe settled is logged when a mount starts leading.
+    if (!i_am_leader.exchange(true, std::memory_order_relaxed))
+        LOG_INFO(log, "CA GC: this mount leads GC; a conditional blob-delete request carries at most {} keys",
+            gc.conditionalDeleteKeyLimit());
     try
     {
         Cas::Gc::pulseHeartbeat(*store, gc_id);
@@ -221,19 +247,49 @@ Cas::RoundReport CasGcScheduler::runRoundLogged(Cas::Gc & round_gc, GcRoundLogRe
         }
     };
 
-    /// The correlator every row of this round attempt carries -- see `GcRoundLogRecord::round_id` for why
-    /// it is a fresh id rather than the round number.
-    const String round_id = Cas::u128ToHex(
+    const String round_attempt_id = Cas::u128ToHex(
         (static_cast<UInt128>(thread_local_rng()) << 64) | thread_local_rng());
 
+    /// GC I/O workers join the round thread's group, so a scheduled round needs one for their requests to
+    /// be counted. A manual round keeps its query's group: the workers' owner-stop checks compare with it.
+    /// Destroyed after the snapshots and the phase sink guard below, so both differences are taken in it.
+    ThreadGroupPtr attempt_group;
+    std::optional<ThreadGroupSwitcher> attempt_group_switcher;
+    if (CurrentThread::isInitialized() && !CurrentThread::getGroup())
+    {
+        if (const ContextPtr context = global_context.lock())
+        {
+            attempt_group = ThreadGroup::createForBackgroundOperation(context, nullptr);
+            attempt_group_switcher.emplace(attempt_group, getThreadName());
+            /// The switcher logs and swallows an attach failure; the round then counts this thread only.
+            if (CurrentThread::getGroup() != attempt_group && !attempt_group_attach_failure_logged.exchange(true))
+                LOG_WARNING(log, "CA GC round could not join its thread group; `ProfileEvents` of its `system.cas_gc_log` "
+                    "rows count the round thread only");
+        }
+    }
+
+    /// A difference of two snapshots of the attempt's counters rather than a `ProfileEventsScope`, which
+    /// sees only this thread.
+    const ProfileEvents::Counters * const round_counters = gcAttemptCounters();
+    ProfileEvents::Counters::Snapshot round_baseline;
+    if (round_counters)
+        round_baseline = round_counters->getPartiallyAtomicSnapshot();
+
     Rec start;
-    start.event_type = Rec::EventType::Start;
+    start.event_type = Rec::EventType::RoundStart;
     start.trigger = trigger;
+    start.query_id = trigger == Rec::Trigger::Manual ? String(CurrentThread::getQueryId()) : String();
     start.disk_name = disk_name;
-    start.srid = store->poolConfig().server_root_id;
+    start.server_root_id = store->poolConfig().server_root_id;
     start.gc_id = Cas::u128ToHex(gc_id);
-    start.round_id = round_id;
-    emit(start);
+    start.gc_round_attempt_id = round_attempt_id;
+
+    /// Published by the round once it holds the lease; read on the round's thread.
+    const auto known_round_number = [this]
+    {
+        std::lock_guard lock(mutex);
+        return live.gc_round_number.value_or(0);
+    };
 
     /// The phase sink handed to the round engine for the duration of THIS round. Same best-effort
     /// discipline as `emit`: a throwing sink must never break GC. Cleared on the way out (on the
@@ -242,82 +298,112 @@ Cas::RoundReport CasGcScheduler::runRoundLogged(Cas::Gc & round_gc, GcRoundLogRe
     UInt64 keys_listed = 0;
     round_gc.setPhaseSink([&](const Cas::GcPhaseRecord & p)
     {
-        if (p.phase == "defer_decision")
+        if (p.phase == gcPhaseName(Cas::GcPhase::PlanFold))
         {
-            if (const auto it = p.metrics.find("ref_keys_listed"); it != p.metrics.end())
+            if (const auto it = p.metrics.find(Cas::GcKey::ref_keys_listed); it != p.metrics.end())
                 keys_listed = it->second;
         }
         Rec row = start;
-        row.event_type = Rec::EventType::Phase;
+        row.event_type = Rec::EventType::PhaseFinish;
+        row.gc_round_number = known_round_number();
+        row.status = p.failed ? Rec::Status::Failed : Rec::Status::Ok;
+        row.phase_number = Cas::gcPhaseNumber(p.kind);
         row.phase = p.phase;
-        row.phase_duration_microseconds = p.duration_us;
-        row.phase_metrics = p.metrics;
+        row.duration_microseconds = p.duration_us;
+        row.phase_metrics = Cas::publishedPhaseMetrics(p.kind, p.metrics);
         row.profile_events = p.profile_events;
         emit(row);
     });
     SCOPE_EXIT({ round_gc.setPhaseSink({}); });
+    round_gc.setLivePublisher(&live_publisher);
+    SCOPE_EXIT({ round_gc.setLivePublisher(nullptr); });
 
     const auto t0 = std::chrono::steady_clock::now();
-    /// ProfileEventsScope requires an attached ThreadStatus (CurrentThread::get throws otherwise).
-    /// On the server it always is: the Scheduled path runs on a ThreadFromGlobalPool, the Manual
-    /// path on the query thread. In unit tests calling runOneRoundNow on a bare gtest thread there
-    /// is none — skip the per-round delta there rather than fail the round.
-    std::optional<ProfileEventsScope> profile_scope;
-    if (CurrentThread::isInitialized())
-        profile_scope.emplace();
-
     auto collect_profile_events = [&]() -> std::map<String, UInt64>
     {
-        if (!profile_scope)
+        if (!round_counters)
             return {};
-        return snapshotToMap(*profile_scope->getSnapshot());
+        return gcCountersDifference(round_baseline, round_counters->getPartiallyAtomicSnapshot());
     };
 
     Rec fin = start;
-    fin.event_type = Rec::EventType::Finish;
+    fin.event_type = Rec::EventType::RoundFinish;
     /// Lives OUTSIDE the try and is filled progressively by the round (the `progress` out-parameter of
-    /// `runRegularRound`), so the Finish row of a THROWING round still carries everything the round
-    /// durably did before it died -- `round != 0` on such a row proves the round's `gc/state` CAS
-    /// committed and the failure hit the post-CAS tail.
+    /// `runRegularRound`), so the RoundFinish row of a THROWING round still carries everything the round
+    /// durably did before it died.
     Cas::RoundReport rep;
-    const auto fill_counters = [&fin](const Cas::RoundReport & r)
+    const auto fill_counters = [&]
     {
-        fin.round = r.round;
-        fin.candidates_marked = r.candidates;
-        fin.objects_deleted = r.deleted;
-        fin.objects_absent = r.absent;
-        fin.objects_replaced = r.replaced;
-        fin.objects_spared = r.spared;
-        fin.manifests_deleted = r.manifests_deleted;
-        fin.entries_condemned = r.condemned;
-        fin.entries_intent_confirmed = r.intent_confirmed;
-        fin.entries_bodies_deleted = r.bodies_deleted;
-        fin.entries_body_delete_failed = r.body_delete_failed;
-        fin.fence_outs = r.fence_outs;
-        fin.anomalies = r.anomalies.size();
+        fin.gc_round_number = known_round_number();
+        fin.gc_generation = rep.committed_generation;
+        fin.blobs_newly_condemned = rep.condemned;
+        fin.blobs_scheduled_for_deletion = rep.intent_confirmed;
+        fin.blobs_deleted = rep.deleted;
+        fin.blobs_already_absent = rep.absent;
+        fin.blobs_replaced = rep.replaced;
+        fin.blobs_spared = rep.spared;
+        fin.blob_delete_failures = rep.body_delete_failed;
+        fin.blob_deletes_answered = rep.bodies_deleted;
+        fin.manifests_deleted = rep.manifests_deleted;
+        fin.mounts_fenced = rep.fence_outs;
+        fin.anomalies = rep.anomalies.size();
+        fin.is_deletion_suppressed = rep.deletion_suppressed;
+        fin.namespaces_held = rep.namespaces_held;
+        fin.namespaces_in_frontier = rep.namespaces_in_frontier;
+        fin.namespaces_proven = rep.namespaces_proven;
+        fin.blobs_pending_delete = rep.blobs_pending_delete;
     };
     /// A follower ticks every interval and a deferred round did no work, so neither is worth an `Information` line.
     const auto log_finish = [&]
     {
-        const char * outcome_name = nullptr;
-        switch (fin.outcome)
-        {
-            case Rec::Outcome::Success: outcome_name = "Success"; break;
-            case Rec::Outcome::Aborted: outcome_name = "Aborted"; break;
-            case Rec::Outcome::Failed: outcome_name = "Error"; break;
-            case Rec::Outcome::Stopped: outcome_name = "Stopped"; break;
-            case Rec::Outcome::Unknown:
-            case Rec::Outcome::NotALeader:
-            case Rec::Outcome::Deferred:
-                return;
-        }
-        LOG_INFO(log, "GC round finished: round={} outcome={} trigger={} duration_ms={} deleted={} condemned={} error_code={} keys_listed={}",
-            fin.round, outcome_name, fin.trigger == Rec::Trigger::Manual ? "Manual" : "Scheduled",
-            fin.duration_ms, fin.objects_deleted, fin.entries_condemned, fin.error_code, keys_listed);
+        if (fin.status == Rec::Status::NotLeader || fin.status == Rec::Status::TooFewChanges)
+            return;
+        LOG_INFO(log, "GC round finished: gc_round_number={} status={} trigger={} duration_microseconds={} "
+            "blobs_deleted={} blobs_newly_condemned={} error_code={} keys_listed={}",
+            fin.gc_round_number, magic_enum::enum_name(fin.status), magic_enum::enum_name(fin.trigger), fin.duration_microseconds,
+            fin.blobs_deleted, fin.blobs_newly_condemned,
+            fin.error_code, keys_listed);
     };
+    {
+        /// Without memory for them the attempt is shown without its ids or counters; the round still runs.
+        String live_round_attempt_id;
+        String query_id;
+        ThreadGroupPtr group;
+        std::shared_ptr<const ProfileEvents::Counters::Snapshot> baseline;
+        try
+        {
+            live_round_attempt_id = round_attempt_id;
+            query_id = start.query_id;
+            /// Only a group's counters outlive the attempt and include its I/O workers.
+            group = CurrentThread::isInitialized() ? CurrentThread::getGroup() : nullptr;
+            if (group && round_counters == &group->performance_counters)
+                baseline = std::make_shared<const ProfileEvents::Counters::Snapshot>(round_baseline);
+        }
+        catch (...) // NOLINT(bugprone-empty-catch)
+        {
+        }
+        if (!baseline)
+            group = nullptr;
+        const auto start_time = std::chrono::system_clock::now();
+        std::lock_guard lock(mutex);
+        live.gc_round_attempt_id = std::move(live_round_attempt_id);
+        live.query_id = std::move(query_id);
+        live.gc_round_number.reset();
+        live.trigger = trigger;
+        live.round_start_time = start_time;
+        live.round_start = t0;
+        live.phase = {};
+        live.phases_in_round = static_cast<UInt8>(std::size(Cas::kRoundPhases));
+        live.round_group = std::move(group);
+        live.round_baseline = std::move(baseline);
+        live.attempt_in_flight = true;
+    }
+    /// After every step that can throw before the round, so a `RoundStart` row always gets its `RoundFinish`.
+    emit(start);
+    bool attempt_end_published = false;
     try
     {
-        (void)round_gc.runRegularRound(std::move(on_lease_acquired), allow_steal, Cas::UniversePolicy::kDefault, &rep);
+        (void)round_gc.runRegularRound(std::move(on_lease_acquired), allow_steal, Cas::UniversePolicy::kDefault, &rep, round_attempt_id);
         if (rep.acquired_lease)
         {
             /// Keep health state per scheduler. Process-global gauges cannot distinguish multiple
@@ -330,13 +416,22 @@ Cas::RoundReport CasGcScheduler::runRoundLogged(Cas::Gc & round_gc, GcRoundLogRe
                     std::chrono::steady_clock::now().time_since_epoch()).count()),
                 std::memory_order_relaxed);
         }
-        fin.outcome = !rep.acquired_lease ? Rec::Outcome::NotALeader
-                    : rep.deferred        ? Rec::Outcome::Deferred
-                                           : Rec::Outcome::Success;
-        fill_counters(rep);
-        fin.duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - t0).count();
-        fin.profile_events = collect_profile_events();
+        fin.status = Cas::roundVerdict(rep);
+        fill_counters();
+        fin.duration_microseconds = elapsedMicroseconds(t0);
+        rep.duration_microseconds = fin.duration_microseconds;
+        /// Reporting only: running out of memory here must not turn a committed round into a failed one.
+        try
+        {
+            rep.round_attempt_id = round_attempt_id;
+            fin.profile_events = collect_profile_events();
+        }
+        catch (...)
+        {
+            tryLogCurrentException(log, "CA GC round counters dropped");
+        }
+        publishAttemptEnd(fin);
+        attempt_end_published = true;
         log_finish();
         emit(fin);
         return rep;
@@ -344,20 +439,151 @@ Cas::RoundReport CasGcScheduler::runRoundLogged(Cas::Gc & round_gc, GcRoundLogRe
     catch (...)
     {
         fin.error_code = getCurrentExceptionCode();
-        /// Non-transient first, so a bug that coincides with a restart is never masked; then the
-        /// teardown flag, the only witness of a refused teardown fence (see `Outcome::Stopped`).
-        fin.outcome = !isTransientGcRoundError(fin.error_code) ? Rec::Outcome::Failed
-                    : store->teardownBegun()                    ? Rec::Outcome::Stopped
-                                                                : Rec::Outcome::Aborted;
-        fin.error = getCurrentExceptionMessage(false);
-        fill_counters(rep);
-        fin.duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - t0).count();
-        fin.profile_events = collect_profile_events();
+        /// A stopped query ends a manual round with its verdict or with a transient code it caused, such as a
+        /// sent write left unresolved. Scheduler stops use the round's recorded observation. Non-transient before
+        /// the stop and teardown flags, so a bug that coincides with a stop or restart is never masked. The
+        /// teardown flag is the only witness of a refused teardown fence: the engine reports it like a lost
+        /// mount fence, a transient code.
+        const bool query_stopped = fin.error_code == ErrorCodes::QUERY_WAS_CANCELLED
+            || (isTransientGcRoundError(fin.error_code) && Cas::queryStopRequested());
+        const bool stopped = query_stopped
+            || (isTransientGcRoundError(fin.error_code) && (store->teardownBegun() || round_gc.roundStopObserved()));
+        fin.status = stopped ? Rec::Status::Cancelled : Rec::Status::Failed;
+        fin.duration_microseconds = elapsedMicroseconds(t0);
+        /// The error text and the counters allocate; the attempt must still end exactly once, with the original exception.
+        try
+        {
+            fin.error = getCurrentExceptionMessage(false);
+            fill_counters();
+            fin.profile_events = collect_profile_events();
+        }
+        catch (...) // NOLINT(bugprone-empty-catch)
+        {
+        }
+        if (!attempt_end_published)
+            publishAttemptEnd(fin);
         log_finish();
         emit(fin);
         throw;
     }
+}
+
+void CasGcScheduler::publishAttemptEnd(const GcRoundLogRecord & fin) noexcept
+{
+    using Status = GcRoundLogRecord::Status;
+    /// Copied before the lock: an allocation failure drops the text, never the end of the attempt.
+    String error;
+    try
+    {
+        error = fin.error;
+    }
+    catch (...) // NOLINT(bugprone-empty-catch)
+    {
+    }
+    const auto now = std::chrono::system_clock::now();
+    const bool led = fin.status == Status::Ok || fin.status == Status::TooFewChanges;
+    /// Released after the lock: the last reference to a group may be this one.
+    GcLivePhase ended_phase;
+    ThreadGroupPtr ended_group;
+    std::shared_ptr<const ProfileEvents::Counters::Snapshot> ended_baseline;
+    std::lock_guard lock(mutex);
+    live.attempt_in_flight = false;
+    live.gc_round_attempt_id.clear();
+    live.query_id.clear();
+    live.gc_round_number.reset();
+    live.round_start_time.reset();
+    std::swap(ended_phase, live.phase);
+    live.phases_in_round = 0;
+    std::swap(ended_group, live.round_group);
+    std::swap(ended_baseline, live.round_baseline);
+    if (fin.status == Status::Failed)
+        ProfileEvents::incrementNoTrace(ProfileEvents::CASGCRoundsFailed);
+    else if (fin.status == Status::Cancelled)
+        ProfileEvents::incrementNoTrace(ProfileEvents::CASGCRoundsCancelled);
+    live.last_round_status = fin.status;
+    live.last_round_end_time = now;
+    live.last_round_duration_microseconds = fin.duration_microseconds;
+    live.last_error_code = fin.error_code;
+    std::swap(live.last_error, error);
+    if (led)
+    {
+        live.last_success_time = now;
+        live.last_led_round_duration_microseconds = fin.duration_microseconds;
+    }
+    live.too_few_changes_rounds = fin.status == Status::TooFewChanges ? live.too_few_changes_rounds + 1 : 0;
+}
+
+void CasGcScheduler::LivePublisher::phaseStarted(Cas::GcPhase phase) noexcept
+{
+    current_phase = phase;
+    GcLivePhase started;
+    try
+    {
+        started.name = Cas::gcPhaseName(phase);
+    }
+    catch (...)
+    {
+        /// Ok: without memory for the name the phase is not shown; the round goes on.
+        return;
+    }
+    started.number = Cas::gcPhaseNumber(phase);
+    started.start = std::chrono::steady_clock::now();
+    std::lock_guard lock(scheduler.mutex);
+    std::swap(scheduler.live.phase, started);
+}
+
+void CasGcScheduler::LivePublisher::phaseEnded() noexcept
+{
+    GcLivePhase ended;
+    std::lock_guard lock(scheduler.mutex);
+    std::swap(scheduler.live.phase, ended);
+}
+
+void CasGcScheduler::LivePublisher::roundNumberKnown(UInt64 round) noexcept
+{
+    std::lock_guard lock(scheduler.mutex);
+    scheduler.live.gc_round_number = round;
+}
+
+void CasGcScheduler::LivePublisher::phaseProgress(std::optional<UInt64> done, std::optional<UInt64> total,
+    std::initializer_list<std::pair<std::string_view, UInt64>> keys) noexcept
+{
+    /// Built before the lock and released after it.
+    std::vector<std::pair<String, UInt64>> published;
+    try
+    {
+        published.reserve(keys.size());
+        for (const auto & [key, value] : keys)
+            if (Cas::isPublishedPhaseKey(current_phase, key))
+                published.emplace_back(key, value);
+    }
+    catch (...)
+    {
+        /// Ok: without memory for the keys the update is dropped; the next one replaces what is shown.
+        return;
+    }
+    std::lock_guard lock(scheduler.mutex);
+    scheduler.live.phase.work_done = done;
+    scheduler.live.phase.work_total = total;
+    std::swap(scheduler.live.phase.keys, published);
+}
+
+void CasGcScheduler::LivePublisher::leaderObserved(
+    UInt128 owner, std::optional<std::chrono::system_clock::time_point> last_progress) noexcept
+{
+    String owner_hex;
+    try
+    {
+        owner_hex = Cas::u128ToHex(owner);
+    }
+    catch (...)
+    {
+        /// Ok: without memory for the id the sighting is dropped; the next round shows its own.
+        return;
+    }
+    std::lock_guard lock(scheduler.mutex);
+    std::swap(scheduler.live.leader_gc_id, owner_hex);
+    scheduler.live.leader_last_progress_time = last_progress;
 }
 
 Cas::RoundReport CasGcScheduler::runOneRoundNow(GcRoundLogRecord::Trigger trigger)
@@ -375,11 +601,21 @@ void CasGcScheduler::loop()
 {
     setThreadName(ThreadName::CAS_GC_SCHEDULER);
     size_t consecutive_backoffs = 0;
-    const auto exit_if_pool_terminal = [this]
+    const auto mark_loop_exited = [this]
+    {
+        std::lock_guard lock(mutex);
+        loop_exited = true;
+        live.next_tick_time.reset();
+        recordStopTime();
+    };
+    SCOPE_EXIT({ mark_loop_exited(); });
+    const auto exit_if_pool_terminal = [this, &mark_loop_exited]
     {
         if (!poolTerminalOrForgetting())
             return false;
         i_am_leader.store(false, std::memory_order_relaxed);
+        /// Before the test notification below, so a test that saw the exit reads `Stopped`.
+        mark_loop_exited();
         {
             std::lock_guard exit_lock(terminal_exit_mutex);
             loop_exited_on_terminal_for_test.store(true, std::memory_order_release);
@@ -390,12 +626,15 @@ void CasGcScheduler::loop()
     while (true)
     {
         {
+            const auto next_tick = std::chrono::system_clock::now() + interval;
             UniqueLock lock(mutex);
+            live.next_tick_time = next_tick;
             wake.wait_for(lock.getUnderlyingLock(), interval, [this]() TSA_NO_THREAD_SAFETY_ANALYSIS
                 { return scheduler_state == SchedulerState::Stopped || round_requested; });
             if (scheduler_state == SchedulerState::Stopped)
                 return;
             round_requested = false;
+            live.last_tick_time = std::chrono::system_clock::now();
         }
         /// rev.7 §3 [C1] + rev.8 §9 item 8: self-exit the pacing loop the moment the pool reaches — or is
         /// being driven toward — ANY terminal state. A NATURAL terminal transition (`VanishedReplaced` after
@@ -415,6 +654,8 @@ void CasGcScheduler::loop()
             return;
         if (before_tick_lock_hook_for_test)
             before_tick_lock_hook_for_test();
+        /// Read under the round mutex: a manual round resets the observation as soon as the mutex is free.
+        bool round_stopped_by_scheduler = false;
         try
         {
             /// LOW/benign: if stop() flips `scheduler_state` while we're blocked here (a concurrent manual
@@ -445,6 +686,9 @@ void CasGcScheduler::loop()
                     if (store->teardownBegun() && isTransientGcRoundError(getCurrentExceptionCode()))
                         LOG_INFO(log, "CA GC cleanup of this mount's own `Creating` rows stopped by the disk's teardown: {}",
                             getCurrentExceptionMessage(false));
+                    else if (stopRequested() && isTransientGcRoundError(getCurrentExceptionCode()))
+                        LOG_INFO(log, "CA GC cleanup of this mount's own `Creating` rows stopped by the scheduler's stop: {}",
+                            getCurrentExceptionMessage(false));
                     else
                         tryLogCurrentException(log, "CA GC cleanup of this mount's own `Creating` rows failed (will retry next tick)");
                 }
@@ -467,7 +711,18 @@ void CasGcScheduler::loop()
             /// Only the background round: a manual round runs on a stopped scheduler too.
             gc.setStopSignal(stop_requested);
             SCOPE_EXIT({ gc.setStopSignal({}); });
-            const Cas::RoundReport report = runRoundLogged(gc, GcRoundLogRecord::Trigger::Scheduled, [this] { onLeaseAcquired(); });
+            const Cas::RoundReport report = [&]
+            {
+                try
+                {
+                    return runRoundLogged(gc, GcRoundLogRecord::Trigger::Scheduled, [this] { onLeaseAcquired(); });
+                }
+                catch (...)
+                {
+                    round_stopped_by_scheduler = gc.roundStopObserved();
+                    throw;
+                }
+            }();
             i_am_leader.store(report.acquired_lease, std::memory_order_relaxed);
             if (report.acquired_lease)
             {
@@ -503,11 +758,19 @@ void CasGcScheduler::loop()
         }
         catch (...)
         {
+            if (tick_failure_hook_for_test)
+                tick_failure_hook_for_test();
             if (store->teardownBegun() && isTransientGcRoundError(getCurrentExceptionCode()))
             {
                 /// The disk is being torn down and the round was cut at its next request: expected,
                 /// recorded as `Stopped` by `runRoundLogged`, not an error to raise.
                 LOG_INFO(log, "CA GC round stopped by the disk's teardown: {}", getCurrentExceptionMessage(false));
+                continue;
+            }
+            if (round_stopped_by_scheduler && isTransientGcRoundError(getCurrentExceptionCode()))
+            {
+                /// `SYSTEM CAS GC STOP` ended the round, as asked; `runRoundLogged` recorded it as `Stopped`.
+                LOG_INFO(log, "CA GC round stopped by the scheduler's stop: {}", getCurrentExceptionMessage(false));
                 continue;
             }
             /// Idempotent round - the next tick retries; failures must never kill the pacing thread.
@@ -593,8 +856,32 @@ CasGcScheduler::GcHealth CasGcScheduler::gcHealth() const
             std::chrono::steady_clock::now().time_since_epoch()).count());
         h.last_success_age_seconds = now_ms > last_ms ? (now_ms - last_ms) / 1000 : 0;
     }
-    h.wedged_namespace_count = store->wedgedRefLaneCount();
     return h;
+}
+
+GcLiveState CasGcScheduler::liveState() const
+{
+    GcLiveState s;
+    bool stopped = false;
+    {
+        std::lock_guard lock(mutex);
+        s = live;
+        stopped = scheduler_state == SchedulerState::Stopped || loop_exited;
+    }
+    s.server_root_id = store->poolConfig().server_root_id;
+    s.gc_id = Cas::u128ToHex(gc_id);
+    s.is_leader = i_am_leader.load(std::memory_order_relaxed);
+    if (s.attempt_in_flight)
+    {
+        s.state = GcLiveState::State::Running;
+        /// The due time of the tick that started the attempt has passed, and a manual round runs while the loop waits.
+        s.next_tick_time.reset();
+    }
+    else if (stopped)
+        s.state = GcLiveState::State::Stopped;
+    else
+        s.state = s.is_leader ? GcLiveState::State::Idle : GcLiveState::State::Follower;
+    return s;
 }
 
 bool CasGcScheduler::poolTerminalOrForgetting() const

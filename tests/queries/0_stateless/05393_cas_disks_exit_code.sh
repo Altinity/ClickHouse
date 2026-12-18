@@ -10,7 +10,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$CUR_DIR"/../shell_config.sh
 
 DISK_NAME="ca_exit_${CLICKHOUSE_TEST_UNIQUE_NAME}_${RANDOM}"
-POOL_DIR="${CLICKHOUSE_USER_FILES_UNIQUE}_disks_exit_${RANDOM}"
+POOL_DIR="${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_TEST_UNIQUE_NAME}_disks_exit_${RANDOM}"
 LOCAL_DIR="${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}_local"
 rm -rf "${POOL_DIR:?}" "${LOCAL_DIR:?}"
 mkdir -p "${POOL_DIR}" "${LOCAL_DIR}"
@@ -44,14 +44,16 @@ function disks()
     echo "$label $rc $(grep -c -E "$pattern" "$OUT")"
 }
 
-disks clean_fsck cas_ro_05393 "cas-fsck" 'dangling=0 unreachable=0'
+disks clean_fsck cas_ro_05393 "cas-fsck" 'blobs_missing=0 manifests_missing_or_mismatched=0 .* blobs_unreferenced=0 .*manifests_unreferenced=0 '
 
 # A canonical blob key nothing references is a soft finding (the GC pipeline and in-flight builds look the
 # same from outside), reported but not an error.
 blob=$(find "${POOL_DIR}" -path '*/blobs/*' -type f ! -name '*.meta' | head -1)
-stray="$(dirname "$blob")/$(basename "$blob" | tr '0-9a-f' '1-9a-f0')"
+stray_name=$(basename "$blob" | tr '0-9a-f' '1-9a-f0')
+stray="$(dirname "$(dirname "$blob")")/${stray_name:0:2}/${stray_name}"
+mkdir -p "$(dirname "$stray")"
 cp "$blob" "$stray"
-disks unreachable_fsck cas_ro_05393 "cas-fsck" 'dangling=0 unreachable=1'
+disks unreachable_fsck cas_ro_05393 "cas-fsck" 'blobs_missing=0 manifests_missing_or_mismatched=0 .* blobs_unreferenced=1 .*manifests_unreferenced=0 '
 
 # A blob a committed manifest names is gone: a hard finding.
 rm -f "$blob"

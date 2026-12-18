@@ -33,16 +33,7 @@ extern const int NOT_IMPLEMENTED;
 
 namespace ProfileEvents
 {
-extern const Event CASRefGlobalListPages;
-extern const Event CASRefLogBodyGets;
-extern const Event CASRefManifestBodyFoldGets;
-extern const Event CASRefEmittedEdges;
-extern const Event CASRefCleanupObjectsDeleted;
-extern const Event CASRefCleanupObjectsPlanned;
-extern const Event CASRefCleanupNamespacesSkipped;
-extern const Event CASRefCleanupStoppedLeaseMoved;
 extern const Event CASRefCleanupStoppedAuthorityUnverified;
-extern const Event CASRefCleanupChunksUnderCatalogChange;
 }
 
 namespace
@@ -184,18 +175,18 @@ public:
     /// chunk's later fresh reads observe it.
     ///
     /// `Authority::Catalog` moves the catalog's token directly, right there in the hook: the round's
-    /// own `round_commit` CAS (phase 13) never touches the catalog, so nothing downstream collides.
+    /// own `CommitRound` CAS (phase 13) never touches the catalog, so nothing downstream collides.
     /// `Authority::GcFence` cannot do the same for `gc/state`: bumping its lease THERE lands strictly
-    /// BEFORE `round_commit`'s own `gc/state` replace (which still holds the etag from lease adoption,
+    /// BEFORE `CommitRound`'s own `gc/state` replace (which still holds the etag from lease adoption,
     /// phase 1), so that replace loses its own CAS and the round throws before `cleanupRefObjects`
     /// (phase 17) ever runs -- the "nothing deleted" assertions would pass vacuously, not because
     /// cleanup refused. Instead, the hook only ARMS `armGcFenceMoveOnLicenceRevalidationForTest`: the
     /// actual lease bump is deferred to a LATER read of `gc/state`. Not the next one -- namespace
-    /// janitor / orphan-sweep bookkeeping between `round_commit` and `cleanupRefObjects` also touches
+    /// janitor / orphan-sweep bookkeeping between `CommitRound` and `cleanupRefObjects` also touches
     /// the catalog and `gc/state`, and its authority probe (`Gc::refreshAuthority`) reads `gc/state`
     /// right after the hot-scan cut's catalog read. So the seam skips that first catalog-then-`gc/state`
     /// adjacency and fires on the next one, which is `licenceForChunk`'s own catalog read followed by
-    /// its `gc/state` read, well after `round_commit`.
+    /// its `gc/state` read, well after `CommitRound`.
     static void moveRefCleanupAuthorityBeforeFirstChunk(Authority authority_, CasOperation & op, const Layout & layout)
     {
         if (authority_ == Authority::GcFence)
@@ -244,7 +235,7 @@ public:
     }
 
     /// `read` also runs on the GC read-ahead pool's threads (`CasGcReadAhead.cpp` schedules
-    /// `CasOperation::read` there; `gc_io_concurrency` defaults to 16), concurrently with the round
+    /// `CasOperation::read` there; `gc_io_concurrency` is above 1 by default), concurrently with the round
     /// thread's own reads -- `armed_gc_state_fault` and `last_control_key_read` below are shared mutable
     /// state a pool thread's read can land between `licenceForChunk`'s two reads, so both are read AND
     /// written only under `seam_mutex`. `last_control_key_read` tracks only the catalog and `gc/state`
@@ -764,9 +755,16 @@ TEST(CASRefGc, RefObjectCleanupRespectsRoundBudgetAndConvergesAcrossRounds)
         << "nothing cleaned before the first round even runs";
 
     using ProfileEvents::global_counters;
-    const auto lease_moved_before = global_counters[ProfileEvents::CASRefCleanupStoppedLeaseMoved];
     const auto unverified_before = global_counters[ProfileEvents::CASRefCleanupStoppedAuthorityUnverified];
-    const auto skipped_before = global_counters[ProfileEvents::CASRefCleanupNamespacesSkipped];
+    uint64_t lease_moves = 0;
+    uint64_t skips = 0;
+    gc.setPhaseSink([&](const GcPhaseRecord & record)
+    {
+        if (record.phase != gcPhaseName(GcPhase::DeleteFoldedRefObjects))
+            return;
+        lease_moves += record.metrics.at(GcKey::is_stopped_by_lease_move);
+        skips += record.metrics.at(GcKey::namespaces_skipped);
+    });
 
     /// The SAME round that folds the whole tail also runs post-CAS cleanup, and with
     /// `gc_round_ref_cleanup_budget = 1` deletes exactly one of the five deletable candidates.
@@ -781,9 +779,10 @@ TEST(CASRefGc, RefObjectCleanupRespectsRoundBudgetAndConvergesAcrossRounds)
         << "the whole deletable tail must eventually drain under repeated budgeted rounds";
 
     /// Running out of budget is not a licence refusal.
-    EXPECT_EQ(global_counters[ProfileEvents::CASRefCleanupStoppedLeaseMoved], lease_moved_before);
+    gc.setPhaseSink({});
+    EXPECT_EQ(lease_moves, 0u);
     EXPECT_EQ(global_counters[ProfileEvents::CASRefCleanupStoppedAuthorityUnverified], unverified_before);
-    EXPECT_EQ(global_counters[ProfileEvents::CASRefCleanupNamespacesSkipped], skipped_before);
+    EXPECT_EQ(skips, 0u);
 }
 
 TEST(CASRefGc, ZeroCleanupBudgetProcessesEveryEntryInOneRound)
@@ -946,7 +945,7 @@ TEST(CASRefGcCleanupAuthority, CatalogTokenMoveBetweenChunksAllowsBothChunks)
     EXPECT_EQ(backend->deleteCount(keys.second_log_key), 1u);
 }
 
-/// Keeps the metrics of the latest `ref_object_cleanup` phase row of `gc`; empty until a row is emitted.
+/// Keeps the metrics of the latest `DeleteFoldedRefObjects` phase row of `gc`; empty until a row is emitted.
 struct RefCleanupPhaseCapture
 {
     std::map<String, UInt64> metrics;
@@ -957,7 +956,7 @@ struct RefCleanupPhaseCapture
         gc.setPhaseSink([this](const GcPhaseRecord & rec)
         {
             emitted_phases.insert(rec.phase);
-            if (rec.phase == "ref_object_cleanup")
+            if (rec.phase == gcPhaseName(GcPhase::DeleteFoldedRefObjects))
                 metrics = rec.metrics;
         });
     }
@@ -983,7 +982,7 @@ TEST(CASRefGcCleanupAuthority, GcFenceMoveBeforeFirstChunkRefusesEveryRefObjectD
 
     Gc gc(store, kGc);
     /// Bumping `gc/state`'s lease directly from the hot-scan hook (as `Authority::Catalog` bumps the
-    /// catalog above) would land BEFORE the round's own `round_commit` CAS (phase 13), which still
+    /// catalog above) would land BEFORE the round's own `CommitRound` CAS (phase 13), which still
     /// holds the etag from lease adoption (phase 1) -- that CAS would then lose and the round would
     /// throw before `cleanupRefObjects` (phase 17) ever runs, so "nothing deleted" would hold
     /// vacuously. Instead, only ARM the seam here: the actual bump happens on `licenceForChunk`'s own
@@ -999,7 +998,7 @@ TEST(CASRefGcCleanupAuthority, GcFenceMoveBeforeFirstChunkRefusesEveryRefObjectD
     bool fired_inside_ref_cleanup = false;
     backend->setGcStateFaultObserver([&]
     {
-        fired_inside_ref_cleanup = phase.emitted("namespace_cleanup") && !phase.emitted("ref_object_cleanup");
+        fired_inside_ref_cleanup = phase.emitted(gcPhaseName(GcPhase::DeleteRemovedNamespaceObjects)) && !phase.emitted(gcPhaseName(GcPhase::DeleteFoldedRefObjects));
     });
     ASSERT_TRUE(runRegularRoundReclaiming(gc).acquired_lease);
     ASSERT_TRUE(hook_fired) << "the race hook never fired -- this test proves nothing about the race";
@@ -1047,49 +1046,24 @@ std::shared_ptr<RefCleanupAuthorityRaceBackend> openChunkOfOneBackend(PoolPtr & 
     return backend;
 }
 
-struct RefCleanupCounters
+/// The metrics of the last ref cleanup phase `phase` saw.
+struct RefCleanupMetrics
 {
     uint64_t planned = 0;
     uint64_t deleted = 0;
     uint64_t skipped = 0;
     uint64_t stopped_lease_moved = 0;
     uint64_t stopped_authority_unverified = 0;
-    uint64_t under_catalog_change = 0;
 };
 
-RefCleanupCounters readRefCleanupCounters()
+RefCleanupMetrics cleanupMetrics(const RefCleanupPhaseCapture & phase)
 {
-    using ProfileEvents::global_counters;
-    return RefCleanupCounters{
-        .planned = global_counters[ProfileEvents::CASRefCleanupObjectsPlanned],
-        .deleted = global_counters[ProfileEvents::CASRefCleanupObjectsDeleted],
-        .skipped = global_counters[ProfileEvents::CASRefCleanupNamespacesSkipped],
-        .stopped_lease_moved = global_counters[ProfileEvents::CASRefCleanupStoppedLeaseMoved],
-        .stopped_authority_unverified = global_counters[ProfileEvents::CASRefCleanupStoppedAuthorityUnverified],
-        .under_catalog_change = global_counters[ProfileEvents::CASRefCleanupChunksUnderCatalogChange]};
-}
-
-RefCleanupCounters refCleanupCountersSince(const RefCleanupCounters & before)
-{
-    const RefCleanupCounters now = readRefCleanupCounters();
-    return RefCleanupCounters{
-        .planned = now.planned - before.planned,
-        .deleted = now.deleted - before.deleted,
-        .skipped = now.skipped - before.skipped,
-        .stopped_lease_moved = now.stopped_lease_moved - before.stopped_lease_moved,
-        .stopped_authority_unverified = now.stopped_authority_unverified - before.stopped_authority_unverified,
-        .under_catalog_change = now.under_catalog_change - before.under_catalog_change};
-}
-
-/// The phase row repeats the counter deltas of the same round, plus the 0/1 stop flags.
-void expectPhaseMatchesCounters(const RefCleanupPhaseCapture & phase, const RefCleanupCounters & delta)
-{
-    EXPECT_EQ(phase.metric("objects_planned"), delta.planned);
-    EXPECT_EQ(phase.metric("objects_deleted"), delta.deleted);
-    EXPECT_EQ(phase.metric("namespaces_skipped"), delta.skipped);
-    EXPECT_EQ(phase.metric("stopped_lease_moved"), delta.stopped_lease_moved);
-    EXPECT_EQ(phase.metric("stopped_authority_unverified"), delta.stopped_authority_unverified);
-    EXPECT_EQ(phase.metric("chunks_under_catalog_change"), delta.under_catalog_change);
+    return RefCleanupMetrics{
+        .planned = phase.metric(GcKey::ref_objects_planned),
+        .deleted = phase.metric(GcKey::ref_objects_deleted),
+        .skipped = phase.metric(GcKey::namespaces_skipped),
+        .stopped_lease_moved = phase.metric(GcKey::is_stopped_by_lease_move),
+        .stopped_authority_unverified = phase.metric(GcKey::is_stopped_by_unverified_authority)};
 }
 
 bool present(RefCleanupAuthorityRaceBackend & backend, const String & key)
@@ -1129,14 +1103,13 @@ TEST(CASRefGcCleanupAuthority, UnrelatedNamespaceCreatedBetweenCutAndCleanupStil
             .ns = kNsUnrelated, .state = NsState::Creating, .incarnation = UInt128(777),
             .creator = kTestCreator});
     });
-    const RefCleanupCounters before = readRefCleanupCounters();
+    RefCleanupPhaseCapture phase(gc);
     ASSERT_TRUE(runRegularRoundReclaiming(gc).acquired_lease);
     ASSERT_TRUE(hook_fired);
 
     EXPECT_FALSE(present(*backend, keys.first_log_key));
     EXPECT_FALSE(present(*backend, keys.second_log_key));
-    const RefCleanupCounters delta = refCleanupCountersSince(before);
-    EXPECT_EQ(delta.under_catalog_change, 2u) << "both single-key chunks ran under a changed catalog etag";
+    const RefCleanupMetrics delta = cleanupMetrics(phase);
     EXPECT_EQ(delta.skipped, 0u);
 }
 
@@ -1158,7 +1131,7 @@ TEST(CASRefGcCleanupAuthority, UnrelatedNamespaceDroppedBetweenCutAndCleanupStil
             = CasRefCatalog::beginRemoving(*race_op, layout, rowOf(*backend, layout, kNsB), 1);
         EXPECT_EQ(outcome, CasRefCatalog::BeginRemovingOutcome::Transitioned);
     });
-    const RefCleanupCounters before = readRefCleanupCounters();
+    RefCleanupPhaseCapture phase(gc);
     ASSERT_TRUE(runRegularRoundReclaiming(gc).acquired_lease);
     ASSERT_TRUE(hook_fired);
 
@@ -1166,7 +1139,7 @@ TEST(CASRefGcCleanupAuthority, UnrelatedNamespaceDroppedBetweenCutAndCleanupStil
     EXPECT_FALSE(present(*backend, a.second_log_key));
     EXPECT_TRUE(present(*backend, b.first_log_key)) << "the namespace whose row moved keeps its keys";
     EXPECT_TRUE(present(*backend, b.second_log_key));
-    const RefCleanupCounters delta = refCleanupCountersSince(before);
+    const RefCleanupMetrics delta = cleanupMetrics(phase);
     EXPECT_EQ(delta.skipped, 1u);
     EXPECT_EQ(delta.planned, 4u);
     EXPECT_EQ(delta.deleted, 2u);
@@ -1194,7 +1167,7 @@ TEST(CASRefGcCleanupAuthority, UnrelatedNamespaceErasedBetweenCutAndCleanupStill
             (*race_op).replace(layout.refCatalogKey(), encodeRefCatalog(next), *snap.etag, Retry::standard())))
             << "the erase must land, or the test races nothing";
     });
-    const RefCleanupCounters before = readRefCleanupCounters();
+    RefCleanupPhaseCapture phase(gc);
     ASSERT_TRUE(runRegularRoundReclaiming(gc).acquired_lease);
     ASSERT_TRUE(hook_fired);
 
@@ -1204,7 +1177,7 @@ TEST(CASRefGcCleanupAuthority, UnrelatedNamespaceErasedBetweenCutAndCleanupStill
     /// round before cleanup plans them. Cleanup itself deletes only A's keys and never counts B as skipped.
     EXPECT_FALSE(present(*backend, b.first_log_key));
     EXPECT_FALSE(present(*backend, b.second_log_key));
-    const RefCleanupCounters delta = refCleanupCountersSince(before);
+    const RefCleanupMetrics delta = cleanupMetrics(phase);
     EXPECT_EQ(delta.deleted, 2u);
     EXPECT_EQ(delta.skipped, 0u);
     EXPECT_EQ(delta.stopped_lease_moved, 0u);
@@ -1228,7 +1201,7 @@ TEST(CASRefGcCleanupAuthority, OwnRowMovedBeforeItsFirstChunkSkipsOnlyThatNamesp
         EXPECT_EQ(CasRefCatalog::beginRemoving(*race_op, layout, rowOf(*backend, layout, kNsA), 1),
                   CasRefCatalog::BeginRemovingOutcome::Transitioned);
     });
-    const RefCleanupCounters before = readRefCleanupCounters();
+    RefCleanupPhaseCapture phase(gc);
     ASSERT_TRUE(runRegularRoundReclaiming(gc).acquired_lease);
     ASSERT_TRUE(hook_fired);
 
@@ -1236,7 +1209,7 @@ TEST(CASRefGcCleanupAuthority, OwnRowMovedBeforeItsFirstChunkSkipsOnlyThatNamesp
     EXPECT_TRUE(present(*backend, a.second_log_key));
     EXPECT_FALSE(present(*backend, b.first_log_key)) << "a later namespace in the plan is still cleaned";
     EXPECT_FALSE(present(*backend, b.second_log_key));
-    const RefCleanupCounters delta = refCleanupCountersSince(before);
+    const RefCleanupMetrics delta = cleanupMetrics(phase);
     EXPECT_EQ(delta.skipped, 1u);
     EXPECT_EQ(delta.stopped_lease_moved, 0u);
     EXPECT_EQ(delta.stopped_authority_unverified, 0u);
@@ -1253,16 +1226,15 @@ TEST(CASRefGcCleanupAuthority, TrimDisabledRoundReportsZeroCleanupMetricsAndDele
     Gc gc(store, kGc);
     gc.setTrimEnabledForTest(false);
     RefCleanupPhaseCapture phase(gc);
-    const RefCleanupCounters before = readRefCleanupCounters();
-    ASSERT_TRUE(runRegularRoundReclaiming(gc).acquired_lease);
+    const RoundReport round = runRegularRoundReclaiming(gc);
+    ASSERT_TRUE(round.acquired_lease);
     gc.setTrimEnabledForTest(true);
 
-    EXPECT_EQ(phase.metric("trim_enabled"), 0u);
-    EXPECT_EQ(phase.metric("suppressed"), 0u);
-    for (const char * name : {"objects_planned", "objects_deleted", "namespaces_skipped", "stopped_lease_moved",
-                              "stopped_authority_unverified", "chunks_under_catalog_change"})
+    EXPECT_FALSE(round.deletion_suppressed);
+    for (const char * name : {GcKey::ref_objects_planned, GcKey::ref_objects_deleted, GcKey::namespaces_skipped, GcKey::is_stopped_by_lease_move,
+                              GcKey::is_stopped_by_unverified_authority})
         EXPECT_EQ(phase.metric(name), 0u) << name;
-    const RefCleanupCounters delta = refCleanupCountersSince(before);
+    const RefCleanupMetrics delta = cleanupMetrics(phase);
     EXPECT_EQ(delta.planned, 0u);
     EXPECT_EQ(delta.deleted, 0u);
     EXPECT_TRUE(present(*backend, a.first_log_key));
@@ -1318,7 +1290,6 @@ TEST(CASRefGcCleanupAuthority, OwnRowMoveRefusesOnlyThatNamespace)
 
     Gc gc(store, kGc);
     RefCleanupPhaseCapture phase(gc);
-    const RefCleanupCounters before = readRefCleanupCounters();
     ASSERT_TRUE(runRegularRoundReclaiming(gc).acquired_lease);
 
     EXPECT_FALSE(present(*backend, a.first_log_key)) << "the chunk in flight completes";
@@ -1326,13 +1297,12 @@ TEST(CASRefGcCleanupAuthority, OwnRowMoveRefusesOnlyThatNamespace)
     EXPECT_FALSE(present(*backend, b.first_log_key));
     EXPECT_FALSE(present(*backend, b.second_log_key));
 
-    const RefCleanupCounters delta = refCleanupCountersSince(before);
+    const RefCleanupMetrics delta = cleanupMetrics(phase);
     EXPECT_EQ(delta.skipped, 1u);
     EXPECT_EQ(delta.planned, 4u);
     EXPECT_EQ(delta.deleted, 3u);
     EXPECT_EQ(delta.stopped_lease_moved, 0u);
     EXPECT_EQ(delta.stopped_authority_unverified, 0u);
-    expectPhaseMatchesCounters(phase, delta);
 }
 
 TEST(CASRefGcCleanupAuthority, OwnRowErasedDuringCleanupSkipsThatNamespace)
@@ -1346,14 +1316,14 @@ TEST(CASRefGcCleanupAuthority, OwnRowErasedDuringCleanupSkipsThatNamespace)
                  RefCleanupAuthorityRaceBackend::Timing::DuringChunk, layout, a.first_log_key, kNsA);
 
     Gc gc(store, kGc);
-    const RefCleanupCounters before = readRefCleanupCounters();
+    RefCleanupPhaseCapture phase(gc);
     ASSERT_TRUE(runRegularRoundReclaiming(gc).acquired_lease);
 
     EXPECT_FALSE(present(*backend, a.first_log_key)) << "the chunk in flight completes";
     EXPECT_TRUE(present(*backend, a.second_log_key));
     EXPECT_FALSE(present(*backend, b.first_log_key));
     EXPECT_FALSE(present(*backend, b.second_log_key));
-    EXPECT_EQ(refCleanupCountersSince(before).skipped, 1u);
+    EXPECT_EQ(cleanupMetrics(phase).skipped, 1u);
 }
 
 TEST(CASRefGcCleanupAuthority, GcFenceMoveRefusesEveryNamespace)
@@ -1367,7 +1337,7 @@ TEST(CASRefGcCleanupAuthority, GcFenceMoveRefusesEveryNamespace)
                  RefCleanupAuthorityRaceBackend::Timing::DuringChunk, layout, a.first_log_key);
 
     Gc gc(store, kGc);
-    const RefCleanupCounters before = readRefCleanupCounters();
+    RefCleanupPhaseCapture phase(gc);
     ASSERT_TRUE(runRegularRoundReclaiming(gc).acquired_lease);
 
     EXPECT_FALSE(present(*backend, a.first_log_key)) << "the chunk in flight completes";
@@ -1375,7 +1345,7 @@ TEST(CASRefGcCleanupAuthority, GcFenceMoveRefusesEveryNamespace)
     EXPECT_TRUE(present(*backend, b.first_log_key));
     EXPECT_TRUE(present(*backend, b.second_log_key));
 
-    const RefCleanupCounters delta = refCleanupCountersSince(before);
+    const RefCleanupMetrics delta = cleanupMetrics(phase);
     EXPECT_EQ(delta.stopped_lease_moved, 1u);
     EXPECT_EQ(delta.skipped, 0u) << "a moved lease stops the pass; it is not a per-namespace skip";
 }
@@ -1404,9 +1374,8 @@ void expectGcStateFaultStopsAsUnverified(RefCleanupAuthorityRaceBackend::GcState
     bool fired_inside_ref_cleanup = false;
     backend->setGcStateFaultObserver([&]
     {
-        fired_inside_ref_cleanup = phase.emitted("namespace_cleanup") && !phase.emitted("ref_object_cleanup");
+        fired_inside_ref_cleanup = phase.emitted(gcPhaseName(GcPhase::DeleteRemovedNamespaceObjects)) && !phase.emitted(gcPhaseName(GcPhase::DeleteFoldedRefObjects));
     });
-    const RefCleanupCounters before = readRefCleanupCounters();
     EXPECT_NO_THROW((void)runRegularRoundReclaiming(gc));
     ASSERT_TRUE(hook_fired);
     EXPECT_EQ(backend->gcStateAdjacenciesSkipped(), 1u) << "the janitor's adjacency must pass unfaulted first";
@@ -1414,12 +1383,11 @@ void expectGcStateFaultStopsAsUnverified(RefCleanupAuthorityRaceBackend::GcState
 
     EXPECT_TRUE(present(*backend, a.first_log_key));
     EXPECT_TRUE(present(*backend, a.second_log_key));
-    const RefCleanupCounters delta = refCleanupCountersSince(before);
+    const RefCleanupMetrics delta = cleanupMetrics(phase);
     EXPECT_EQ(delta.stopped_authority_unverified, 1u);
     EXPECT_EQ(delta.stopped_lease_moved, 0u);
     EXPECT_EQ(delta.deleted, 0u);
     EXPECT_EQ(delta.skipped, 0u);
-    expectPhaseMatchesCounters(phase, delta);
 }
 }
 
@@ -1443,20 +1411,18 @@ TEST(CASRefGcCleanupAuthority, PhaseMetricsSurviveADeleteChunkThatThrows)
 
     Gc gc(store, kGc);
     RefCleanupPhaseCapture phase(gc);
-    const RefCleanupCounters before = readRefCleanupCounters();
     expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { (void)runRegularRoundReclaiming(gc); });
 
     EXPECT_FALSE(present(*backend, a.first_log_key)) << "the first chunk was deleted";
     EXPECT_TRUE(present(*backend, a.second_log_key));
-    const RefCleanupCounters delta = refCleanupCountersSince(before);
+    const RefCleanupMetrics delta = cleanupMetrics(phase);
     ASSERT_EQ(delta.planned, 2u);
     ASSERT_EQ(delta.deleted, 1u);
-    for (const char * name : {"objects_planned", "objects_deleted", "namespaces_skipped", "stopped_lease_moved",
-                              "stopped_authority_unverified", "chunks_under_catalog_change"})
+    for (const char * name : {GcKey::ref_objects_planned, GcKey::ref_objects_deleted, GcKey::namespaces_skipped, GcKey::is_stopped_by_lease_move,
+                              GcKey::is_stopped_by_unverified_authority})
         EXPECT_TRUE(phase.metrics.contains(name)) << name;
-    EXPECT_EQ(phase.metric("objects_planned"), 2u);
-    EXPECT_EQ(phase.metric("objects_deleted"), 1u);
-    expectPhaseMatchesCounters(phase, delta);
+    EXPECT_EQ(phase.metric(GcKey::ref_objects_planned), 2u);
+    EXPECT_EQ(phase.metric(GcKey::ref_objects_deleted), 1u);
 }
 
 TEST(CASRefGcCleanupAuthority, AliasingIncarnationAdmittedDuringCleanupRefusesThePass)
@@ -1470,7 +1436,7 @@ TEST(CASRefGcCleanupAuthority, AliasingIncarnationAdmittedDuringCleanupRefusesTh
                  RefCleanupAuthorityRaceBackend::Timing::DuringChunk, layout, a.first_log_key, kNsA);
 
     Gc gc(store, kGc);
-    const RefCleanupCounters before = readRefCleanupCounters();
+    RefCleanupPhaseCapture phase(gc);
     ASSERT_TRUE(runRegularRoundReclaiming(gc).acquired_lease);
 
     EXPECT_FALSE(present(*backend, a.first_log_key)) << "the chunk in flight completes";
@@ -1478,7 +1444,7 @@ TEST(CASRefGcCleanupAuthority, AliasingIncarnationAdmittedDuringCleanupRefusesTh
     EXPECT_TRUE(present(*backend, b.first_log_key));
     EXPECT_TRUE(present(*backend, b.second_log_key));
 
-    const RefCleanupCounters delta = refCleanupCountersSince(before);
+    const RefCleanupMetrics delta = cleanupMetrics(phase);
     EXPECT_EQ(delta.stopped_authority_unverified, 1u);
 }
 
@@ -1515,7 +1481,7 @@ TEST(CASRefGcCleanupAuthority, RebirthDuringAChunkDeletesOnlyTheOldLifesKeys)
                  RefCleanupAuthorityRaceBackend::Timing::DuringChunk, layout, keys.first_log_key, ns);
 
     Gc gc(store, kGc);
-    const RefCleanupCounters before = readRefCleanupCounters();
+    RefCleanupPhaseCapture phase(gc);
     ASSERT_TRUE(runRegularRoundReclaiming(gc).acquired_lease);
 
     OperationForTest raw_op(*backend);
@@ -1523,7 +1489,7 @@ TEST(CASRefGcCleanupAuthority, RebirthDuringAChunkDeletesOnlyTheOldLifesKeys)
     EXPECT_TRUE((*raw_op).head(keys.second_log_key, Retry::once()).has_value());
     EXPECT_FALSE((*raw_op).head(later.first_log_key, Retry::once()).has_value()) << "a later namespace is still cleaned";
     EXPECT_FALSE((*raw_op).head(later.second_log_key, Retry::once()).has_value());
-    const RefCleanupCounters first_round = refCleanupCountersSince(before);
+    const RefCleanupMetrics first_round = cleanupMetrics(phase);
     EXPECT_EQ(first_round.skipped, 1u) << "a moved life skips the namespace";
     EXPECT_EQ(first_round.stopped_authority_unverified, 0u);
     EXPECT_EQ(first_round.stopped_lease_moved, 0u);
@@ -1555,46 +1521,37 @@ TEST(CASRefGcCleanupAuthority, RebirthDuringAChunkDeletesOnlyTheOldLifesKeys)
     /// namespace janitor deletes anyway, or a reborn one". So the key does NOT survive; it survives
     /// past `cleanupRefObjects` specifically, then is reclaimed by a wholly separate, pre-existing
     /// mechanism this task never touches. Attribute the delete precisely rather than asserting
-    /// "survives" and being right for an unrelated reason: capture the `ref_object_cleanup` phase's
-    /// `suppressed` metric (to confirm the round actually ran, not merely suppressed everything, which
-    /// an unusable checkpoint ANYWHERE would do -- see the checkpoint seeded above) and the
-    /// `namespace_cleanup` phase's `janitor_deleted` metric, and independently confirm `cleanupRefObjects`
-    /// itself deleted nothing this round via the GLOBAL `CASRefCleanupObjectsDeleted` counter (the
-    /// `GcPhaseRecord::profile_events` delta is unavailable here: it needs a `CurrentThread` with an
-    /// attached `ThreadStatus`, which a bare gtest thread does not have).
-    std::optional<uint64_t> ref_cleanup_suppressed;
+    /// "survives" and being right for an unrelated reason: check the round did not suppress deletion (to confirm it
+    /// actually ran, not merely suppressed everything, which an unusable checkpoint ANYWHERE would do -- see the
+    /// checkpoint seeded above) and capture the `DeleteRemovedNamespaceObjects` phase's
+    /// `removed_namespace_objects_deleted` metric.
     std::optional<uint64_t> ref_cleanup_objects_deleted;
     std::optional<uint64_t> ref_cleanup_namespaces_skipped;
     std::optional<uint64_t> janitor_deleted;
     gc.setPhaseSink([&](const GcPhaseRecord & rec)
     {
-        if (rec.phase == "ref_object_cleanup")
+        if (rec.phase == gcPhaseName(GcPhase::DeleteFoldedRefObjects))
         {
-            if (const auto it = rec.metrics.find("suppressed"); it != rec.metrics.end())
-                ref_cleanup_suppressed = it->second;
-            if (const auto it = rec.metrics.find("objects_deleted"); it != rec.metrics.end())
+            if (const auto it = rec.metrics.find(GcKey::ref_objects_deleted); it != rec.metrics.end())
                 ref_cleanup_objects_deleted = it->second;
-            if (const auto it = rec.metrics.find("namespaces_skipped"); it != rec.metrics.end())
+            if (const auto it = rec.metrics.find(GcKey::namespaces_skipped); it != rec.metrics.end())
                 ref_cleanup_namespaces_skipped = it->second;
         }
-        if (rec.phase == "namespace_cleanup")
-            if (const auto it = rec.metrics.find("janitor_deleted"); it != rec.metrics.end())
+        if (rec.phase == gcPhaseName(GcPhase::DeleteRemovedNamespaceObjects))
+            if (const auto it = rec.metrics.find(GcKey::removed_namespace_objects_deleted); it != rec.metrics.end())
                 janitor_deleted = it->second;
     });
-    using ProfileEvents::global_counters;
-    const auto ref_cleanup_deleted_before = global_counters[ProfileEvents::CASRefCleanupObjectsDeleted];
-    ASSERT_TRUE(runRegularRoundReclaiming(gc).acquired_lease);
-    ASSERT_TRUE(ref_cleanup_suppressed.has_value()) << "the ref_object_cleanup phase row never fired";
-    EXPECT_EQ(*ref_cleanup_suppressed, 0u)
+    const RoundReport round_two = runRegularRoundReclaiming(gc);
+    ASSERT_TRUE(round_two.acquired_lease);
+    EXPECT_FALSE(round_two.deletion_suppressed)
         << "round two must actually run destructive work, not merely leave everything alone because it was suppressed";
-    ASSERT_TRUE(ref_cleanup_objects_deleted.has_value()) << "the phase row lacks `objects_deleted`";
-    EXPECT_EQ(*ref_cleanup_objects_deleted, 0u);
-    ASSERT_TRUE(ref_cleanup_namespaces_skipped.has_value()) << "the phase row lacks `namespaces_skipped`";
-    EXPECT_EQ(*ref_cleanup_namespaces_skipped, 0u);
-    EXPECT_EQ(global_counters[ProfileEvents::CASRefCleanupObjectsDeleted], ref_cleanup_deleted_before)
+    ASSERT_TRUE(ref_cleanup_objects_deleted.has_value()) << "the DeleteFoldedRefObjects phase row never fired";
+    EXPECT_EQ(*ref_cleanup_objects_deleted, 0u)
         << "cleanupRefObjects' own plan/cohort must delete NOTHING this round: the old life is not in it "
            "(no catalog entry names it) and the reborn life's own checkpoint-named log is not yet deletable";
-    ASSERT_TRUE(janitor_deleted.has_value()) << "the namespace_cleanup phase row never fired";
+    ASSERT_TRUE(ref_cleanup_namespaces_skipped.has_value()) << "the phase row lacks `namespaces_skipped`";
+    EXPECT_EQ(*ref_cleanup_namespaces_skipped, 0u);
+    ASSERT_TRUE(janitor_deleted.has_value()) << "the DeleteRemovedNamespaceObjects phase row never fired";
     EXPECT_GE(*janitor_deleted, 1u)
         << "the old cohort's second key is expected to be reclaimed by the namespace janitor, not to survive";
     EXPECT_FALSE((*raw_op).head(keys.second_log_key, Retry::once()).has_value())
@@ -1719,37 +1676,29 @@ TEST(CASRefGc, RefObjectCleanupFallsBackToOnePerKeyWhenBatchDeleteIsUnsupported)
     /// supported"; the fallback's per-key calls that follow are not armed and succeed.
     backend->failNextBulkRemoveWith(std::make_exception_ptr(
         DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "no batch delete")));
-    const auto cleaned_before = ProfileEvents::global_counters[ProfileEvents::CASRefCleanupObjectsDeleted];
     /// The open's intent probe sent a bulk delete of its own.
     const size_t bulk_calls_before = backend->bulkRemoveCalls();
 
     OperationForTest op(*backend);
     Gc gc(store, kGc);
+    RefCleanupPhaseCapture phase(gc);
     ASSERT_TRUE(runRegularRoundReclaiming(gc).acquired_lease);
 
     for (const RefTxnId & id : plan.deletable_logs)
         EXPECT_FALSE((*op).head(layout.refLogKey(life, id), Retry::once()).has_value());
     for (const RefTxnId & id : plan.deletable_snapshots)
         EXPECT_FALSE((*op).head(layout.refSnapshotKey(life, id), Retry::once()).has_value());
-    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASRefCleanupObjectsDeleted] - cleaned_before, cohort_size)
-        << "the budget/profile-event accounting counts objects, unaffected by the fallback";
+    EXPECT_EQ(phase.metric(GcKey::ref_objects_deleted), cohort_size)
+        << "the budget accounting counts objects, unaffected by the fallback";
     /// 1 failed bulk attempt + one request per key in the cohort.
     EXPECT_EQ(backend->bulkRemoveCalls() - bulk_calls_before, 1 + cohort_size);
 }
 
-/// Task 13 (spec §implementation-impact / §GC Budget): one fold+clean round increments every ref-intake
-/// observability counter -- global LIST pages (Q), log-body GETs (K), manifest-body fold GETs (H), emitted
-/// manifest edges, and cleaned old ref objects (D). Before/after deltas prove each site actually fires.
-TEST(CASRefGc, RefIntakeIncrementsObservabilityCounters)
+/// Rounds to a fixpoint list the ref prefix, read the log bodies, fold the manifest bodies into blob deltas and
+/// delete the folded ref objects.
+TEST(CASRefGc, RefIntakeListsReadsFoldsAndCleans)
 {
-    using ProfileEvents::global_counters;
-    const auto list_pages_before = global_counters[ProfileEvents::CASRefGlobalListPages];
-    const auto log_gets_before   = global_counters[ProfileEvents::CASRefLogBodyGets];
-    const auto mf_gets_before    = global_counters[ProfileEvents::CASRefManifestBodyFoldGets];
-    const auto edges_before      = global_counters[ProfileEvents::CASRefEmittedEdges];
-    const auto cleaned_before    = global_counters[ProfileEvents::CASRefCleanupObjectsDeleted];
-
-    auto backend = std::make_shared<InMemoryBackend>();
+    auto backend = std::make_shared<CountingBackend>();
     auto store = openPoolForTest(backend, /*gc_fold_max_defer_rounds*/ 0);
     const Layout & layout = store->layout();
     const RootNamespace ns{"00/aa@cas@"};
@@ -1772,13 +1721,33 @@ TEST(CASRefGc, RefIntakeIncrementsObservabilityCounters)
     (void)v1;
 
     Gc gc(store, kGc);
+    uint64_t manifest_takes = 0;
+    uint64_t deltas_emitted = 0;
+    gc.setPhaseSink([&](const GcPhaseRecord & rec)
+    {
+        for (const char * key : {GcKey::manifest_reads_ahead_used, GcKey::manifest_reads_inline})
+            if (const auto it = rec.metrics.find(key); it != rec.metrics.end())
+                manifest_takes += it->second;
+        if (const auto it = rec.metrics.find(GcKey::deltas_emitted); it != rec.metrics.end())
+            deltas_emitted += it->second;
+    });
+    backend->clearJournal();
     runToFixpoint(store, gc);
 
-    EXPECT_GT(global_counters[ProfileEvents::CASRefGlobalListPages], list_pages_before);
-    EXPECT_GT(global_counters[ProfileEvents::CASRefLogBodyGets], log_gets_before);
-    EXPECT_GT(global_counters[ProfileEvents::CASRefManifestBodyFoldGets], mf_gets_before);
-    EXPECT_GT(global_counters[ProfileEvents::CASRefEmittedEdges], edges_before);
-    EXPECT_GT(global_counters[ProfileEvents::CASRefCleanupObjectsDeleted], cleaned_before);
+    const auto requests = backend->journal();
+    const auto issued = [&](JournalVerb verb, std::string_view key_part)
+    {
+        return std::ranges::count_if(requests, [&](const JournalEntry & e)
+        {
+            return e.verb == verb && std::ranges::any_of(e.keys, [&](const String & k) { return k.contains(key_part); });
+        });
+    };
+    EXPECT_GT(backend->listCount(layout.casRefsPrefix()), 0u) << "the ref prefix was never listed";
+    EXPECT_GT(issued(JournalVerb::Read, "/_log/"), 0) << "no ref log body was read";
+    EXPECT_GT(manifest_takes, 0u) << "the fold took no manifest body";
+    EXPECT_GT(deltas_emitted, 0u) << "the folded manifests emitted no blob delta";
+    EXPECT_GT(issued(JournalVerb::Remove, "/_log/") + issued(JournalVerb::RemoveMany, "/_log/"), 0)
+        << "no folded ref log was deleted";
 }
 
 /// Task 13 e2e (in-process regression twin of the rustfs integration test): the whole snapshot+log
@@ -1843,7 +1812,7 @@ TEST(CASRefGc, RefSnaplogLifecycleE2E)
     /// while cas-gc-dryrun has no pending content deletes. Covered LIST debris is not diagnostic authority.
     const FsckReport rep = runFsck(*store, /*detail*/true);
     EXPECT_TRUE(rep.clean());
-    EXPECT_EQ(rep.dangling, 0u);
+    EXPECT_EQ(rep.dangling(), 0u);
     const Gc::DeletePreview dry_run = gc.previewDeletes();
     EXPECT_EQ(dry_run.snapshot, Gc::SnapshotVerdict::Adopted);
     EXPECT_TRUE(dry_run.deletes.empty()) << "cas-gc-dryrun equivalent: no pending content deletes";
@@ -1888,7 +1857,7 @@ TEST(CASRefGc, MalformedRefKeyAbortsRefFoldingNoPartialDelta)
 ///
 /// It gets its own test because the failure mode is worse than a lost round. The parser REFUSES this
 /// shape by name rather than returning `std::nullopt`, so it is the one malformed key that can throw
-/// from the round's global `cas/ns/stream/` enumeration, which runs in `defer_decision` -- before the fold,
+/// from the round's global `cas/ns/stream/` enumeration, which runs in `PlanFold` -- before the fold,
 /// and outside the fold's catch. Escaping there does not merely fail one round: GC is the only thing
 /// that could ever delete the key, so a round that dies on it dies on it again every time, forever.
 /// The enumeration must therefore absorb the refusal per key and leave the key unindexed in
@@ -2148,12 +2117,12 @@ RefCleanupRun runRefCleanupUnderStorageLimit(size_t storage_limit, uint64_t tabl
     RefCleanupRun run;
     run.cohort_size = plan.deletable_logs.size() + plan.deletable_snapshots.size();
 
-    const auto deleted_before = ProfileEvents::global_counters[ProfileEvents::CASRefCleanupObjectsDeleted];
     const uint64_t state_reads_before = backend->getCount(layout.gcStateKey());
     const size_t calls_before = backend->callSizes().size();
     Gc gc(store, kGc);
+    RefCleanupPhaseCapture phase(gc);
     EXPECT_TRUE(runRegularRoundReclaiming(gc).acquired_lease);
-    run.deleted_metric = ProfileEvents::global_counters[ProfileEvents::CASRefCleanupObjectsDeleted] - deleted_before;
+    run.deleted_metric = phase.metric(GcKey::ref_objects_deleted);
     run.gc_state_reads = backend->getCount(layout.gcStateKey()) - state_reads_before;
     const std::vector<size_t> sizes = backend->callSizes();
     run.call_sizes.assign(sizes.begin() + calls_before, sizes.end());

@@ -1,9 +1,11 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasClock.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Tools/CasDecommission.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasBackend.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasOwner.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequests.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasServerRootFormats.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasEvent.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasNamespaceLifeId.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasOrphanManifestSweep.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasRefCatalog.h>
@@ -12,8 +14,10 @@
 #include <base/defines.h>
 #include <base/scope_guard.h>
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 #include <algorithm>
 #include <chrono>
+#include <optional>
 #include <set>
 #include <tuple>
 
@@ -54,13 +58,16 @@ std::string_view removalName(Removal r)
 ///
 /// A per-object failure — a backend exception, a `Mismatch` or `Gone` outcome, or an object
 /// disappearing between `LIST` and `HEAD` — is recorded as a warning and does not prevent the remaining
-/// objects from being attempted while `op` is still admitted. Returns only the objects whose
-/// exact-incarnation delete was reported as `Removed`.
+/// objects from being attempted while `op` is still admitted. A stopped owner ends the drain at the next object with
+/// its verdict; a delete that failed after its query stopped ends it with that failure.
+/// Returns only the objects whose exact-incarnation delete was reported as `Removed`.
 uint64_t deleteListedPrefix(CasOperation & op, const String & prefix, std::vector<String> & warnings)
 {
     uint64_t deleted = 0;
     op.forEachListedKey(prefix, [&](const ListedKey & listed)
     {
+        throwIfQueryStopped();
+        throwIfBackgroundStopped();
         try
         {
             std::optional<Etag> etag = listed.etag;
@@ -84,6 +91,7 @@ uint64_t deleteListedPrefix(CasOperation & op, const String & prefix, std::vecto
         }
         catch (...)
         {
+            rethrowIfStoppedOwnersFailure();
             warnings.push_back("decommission drain: " + listed.key + " delete failed: "
                                 + getCurrentExceptionMessage(/*with_stacktrace=*/false));
             return op.admitted();
@@ -280,7 +288,7 @@ bool ownerHoldsVerifiedRetirement(CasOperation & op, const Layout & layout, cons
             {
                 warnings.push_back(fmt::format(
                     "the owner moved on to life {} after this run's tombstone (a rejoin or another run's rollback); "
-                    "read system.cas_mounts and the owner object '{}' before rerunning",
+                    "read system.cas_pool_members and the owner object '{}' before rerunning",
                     owner.owner_life, layout.ownerKey(srid)));
                 return false;
             }
@@ -336,6 +344,32 @@ bool verifyAndMark(CasOperation & op, const Layout & layout, const String & srid
     return true;
 }
 
+/// The `PoolMemberRemove` row. `error_code` is set when the run threw; otherwise the row fails exactly when
+/// the member is not retired, and `error` lists the report's warnings.
+void fillRemovalEnd(CasEvent & e, const String & victim_srid, uint64_t admin_epoch,
+                    const DecommissionReport & report, Int32 error_code, const String & error)
+{
+    if (error_code != 0)
+        classifyEvent(e, CasLogEventType::PoolMemberRemove, CasEventStatus::Failed);
+    else if (report.member_retired)
+        classifyEvent(e, CasLogEventType::PoolMemberRemove, CasEventStatus::Ok);
+    else
+        classifyEvent(e, CasLogEventType::PoolMemberRemove, CasEventStatus::Failed, CasReasonCode::RetirementUnverified);
+    e.server_root_id = victim_srid;
+    e.writer_epoch = admin_epoch;
+    e.error_code = error_code;
+    e.error = error_code != 0 ? error : fmt::format("{}", fmt::join(report.warnings, "; "));
+}
+
+void emitRemovalEnd(const CasEventSink & sink, const String & victim_srid, uint64_t admin_epoch,
+                    const DecommissionReport & report)
+{
+    sink.emitContained([&](CasEvent & e)
+    {
+        fillRemovalEnd(e, victim_srid, admin_epoch, report, /*error_code=*/0, /*error=*/{});
+    });
+}
+
 /// The drain on the admin's fenced mount plane: victim namespaces, manifest debris, staging, roots. Per-object
 /// failures land in `report.warnings`; a namespace that changed or lost its checkpoint throws.
 void drainVictim(Pool & admin, const CasRefCatalog::Snapshot & catalog_cut, const String & victim_srid,
@@ -350,6 +384,7 @@ void drainVictim(Pool & admin, const CasRefCatalog::Snapshot & catalog_cut, cons
     std::vector<std::pair<CatalogEntry, NamespaceLifeId>> owned_lives;
     for (const CatalogEntry & entry : catalog_cut.catalog.entries)
     {
+        throwIfQueryStopped();
         if (entry.ns.string() != victim_srid && !entry.ns.string().starts_with(victim_namespace_prefix))
             continue;
         const auto life = catalog_cut.life_index.resolve(entry.incarnation);
@@ -361,6 +396,7 @@ void drainVictim(Pool & admin, const CasRefCatalog::Snapshot & catalog_cut, cons
 
     for (const auto & [selected_entry, life] : owned_lives)
     {
+        throwIfQueryStopped();
         const RootNamespace & ns = life.ns;
         const String & ns_str = ns.string();
 
@@ -408,14 +444,13 @@ void drainVictim(Pool & admin, const CasRefCatalog::Snapshot & catalog_cut, cons
         report.precommits_removed += stats.precommits;
         report.edge_deltas_emitted += stats.committed_refs + stats.precommits;
 
-        EventEmitter{admin}.emit([&](CasEvent & e)
+        EventEmitter{admin}.emitContained([&](CasEvent & e)
         {
-            e.type = CasEventType::MemberDecommission;
-            e.outcome = "namespace_removed";
-            e.reason = "decommission dropped a victim namespace";
-            e.detail = {{"server_root_id", victim_srid}, {"namespace", ns_str},
-                        {"committed", std::to_string(stats.committed_refs)},
-                        {"precommits", std::to_string(stats.precommits)}};
+            classifyEvent(e, CasLogEventType::NamespaceRemove, CasEventStatus::Ok);
+            e.namespace_ = ns_str;
+            e.server_root_id = victim_srid;
+            e.namespace_life_id = renderIncarnation(life.incarnation);
+            e.writer_epoch = admin.writerEpoch();
         });
     }
 
@@ -428,15 +463,24 @@ void drainVictim(Pool & admin, const CasRefCatalog::Snapshot & catalog_cut, cons
     {
         const String debris_prefix = admin.layout().casManifestsServerPrefix(victim_srid);
         std::set<std::tuple<String, uint64_t, uint64_t>> groups;   /// (namespace, writer epoch, build sequence)
-        op.forEachListedKey(debris_prefix, [&](const ListedKey & listed)
+        /// Checked before each page is requested and again once it arrives, for a kill that landed during the fetch.
+        String cursor;
+        do
         {
-            if (const auto parsed = admin.layout().parseManifestKey(listed.key))
-                groups.emplace(parsed->root_namespace.string(), parsed->ref.writer_epoch, parsed->ref.build_sequence);
-            return true;
-        }, Retry::standard());
+            throwIfQueryStopped();
+            ListPage page = op.list(debris_prefix, cursor, CasOperation::kCasListPageKeys, Retry::standard());
+            throwIfQueryStopped();
+            for (const ListedKey & listed : page.keys)
+                if (const auto parsed = admin.layout().parseManifestKey(listed.key))
+                    groups.emplace(parsed->root_namespace.string(), parsed->ref.writer_epoch, parsed->ref.build_sequence);
+            cursor = std::move(page.next_cursor);
+        } while (!cursor.empty());
         for (const auto & [ns_str, writer_epoch, build_sequence] : groups)
+        {
+            throwIfQueryStopped();
             report.manifest_debris_removed += sweepNamespace(
                 admin, RootNamespace(ns_str), BuildPrefix{writer_epoch, build_sequence}, &report.warnings);
+        }
     }
 
     /// Drain the victim's own `<pool_prefix>/staging/<srid>/` area. The live-mount staging helper uses
@@ -470,6 +514,40 @@ void drainVictim(Pool & admin, const CasRefCatalog::Snapshot & catalog_cut, cons
     }
 }
 
+}
+
+DropPoolMemberStatus dropPoolMemberStatus(const DecommissionReport & report)
+{
+    return report.member_retired ? DropPoolMemberStatus::Ok : DropPoolMemberStatus::RetirementUnverified;
+}
+
+namespace
+{
+
+ReportCell dropPoolMemberStatusCell(const DecommissionReport & report)
+{
+    return reportLabelCell(dropPoolMemberStatus(report));
+}
+
+}
+
+std::span<const ReportField<DecommissionReport>> decommissionReportFields()
+{
+    using R = DecommissionReport;
+    static const std::vector<ReportField<R>> fields{
+        {"server_root_id", ReportKind::Text, reportText<R, &R::srid>},
+        {"status", ReportKind::Label, dropPoolMemberStatusCell},
+        {"warnings", ReportKind::TextList, reportTextList<R, &R::warnings>},
+        {"namespaces_removed", ReportKind::Count, reportCount<R, &R::namespaces_removed>},
+        {"namespaces_already_removed", ReportKind::Count, reportCount<R, &R::namespaces_already_removed>},
+        {"namespaces_pending_gc", ReportKind::Count, reportCount<R, &R::namespaces_pending_gc>},
+        {"refs_removed", ReportKind::Count, reportCount<R, &R::committed_refs_removed>},
+        {"precommits_removed", ReportKind::Count, reportCount<R, &R::precommits_removed>},
+        {"manifests_deleted", ReportKind::Count, reportCount<R, &R::manifest_debris_removed>},
+        {"staging_objects_deleted", ReportKind::Count, reportCount<R, &R::staging_objects_removed>},
+        {"mount_objects_deleted", ReportKind::Count, reportCount<R, &R::mountpoint_objects_removed>},
+    };
+    return fields;
 }
 
 bool adminClaimStillHeld(CasOperation & op, const Layout & layout, const String & srid, UInt128 victim_uuid, uint64_t admin_epoch)
@@ -514,7 +592,16 @@ DecommissionReport decommissionPoolMember(BackendPtr backend, PoolConfig config,
         if (!config.retry_sleep_fn)
             config.retry_sleep_fn = drain_sleep_fn;
     }
-    config.event_sink = sink;
+    /// The admin pool's mount rows carry no `server_root_id`, and the sink of the host fills an empty one with the
+    /// host's own id. Stamp the removed member, whose slot they describe.
+    config.event_sink = sink.installed()
+        ? sink.withDelivery([sink, victim_srid](CasEvent event)
+        {
+            if (event.server_root_id.empty())
+                event.server_root_id = victim_srid;
+            sink(std::move(event));
+        })
+        : sink;
 
     /// The admin claim. `NoWait` refuses a live victim and accepts a tombstoned owner.
     PoolPtr admin = Pool::openForDecommission(std::move(backend), std::move(config), victim_srid);
@@ -533,16 +620,30 @@ DecommissionReport decommissionPoolMember(BackendPtr backend, PoolConfig config,
     }
     CasOperation control = control_requests.admit();
 
-    EventEmitter{*admin}.emit([&](CasEvent & e)
+    EventEmitter{*admin}.emitContained([&](CasEvent & e)
     {
-        e.type = CasEventType::MemberDecommission;
-        e.outcome = "begin";
-        e.reason = "operator decommission of pool member";
-        e.detail = {{"server_root_id", victim_srid}, {"server_uuid", u128ToHex(victim_uuid)}};
+        classifyEvent(e, CasLogEventType::PoolMemberRemoveStart, CasEventStatus::Ok);
+        e.server_root_id = victim_srid;
+        e.writer_epoch = admin_epoch;
     });
 
-    /// From here on every exit decides the tombstone's fate (`confirmClaimOrRollBack`).
-    const Tombstone tombstone = writeTombstone(control, *admin, layout, victim_srid, victim_uuid, admin_epoch, report.warnings);
+    /// From here on every exit decides the tombstone's fate (`confirmClaimOrRollBack`). A failed write has no
+    /// tombstone to decide about, but the start row still needs its end row.
+    std::optional<Tombstone> written;
+    try
+    {
+        written = writeTombstone(control, *admin, layout, victim_srid, victim_uuid, admin_epoch, report.warnings);
+    }
+    catch (...)
+    {
+        sink.emitContained([&](CasEvent & e)
+        {
+            fillRemovalEnd(e, victim_srid, admin_epoch, report, getCurrentExceptionCode(),
+                           getCurrentExceptionMessage(/*with_stacktrace=*/false));
+        });
+        throw;
+    }
+    const Tombstone & tombstone = *written;
 
     bool drain_started = false;
     try
@@ -568,6 +669,12 @@ DecommissionReport decommissionPoolMember(BackendPtr backend, PoolConfig config,
         confirmClaimOrRollBack(control, layout, victim_srid, victim_uuid, admin_epoch, tombstone, drain_started,
                                report.warnings);
         logWarnings(victim_srid, report.warnings);
+        /// The row cannot replace the exception the run reports.
+        sink.emitContained([&](CasEvent & e)
+        {
+            fillRemovalEnd(e, victim_srid, admin_epoch, report, getCurrentExceptionCode(),
+                           getCurrentExceptionMessage(/*with_stacktrace=*/false));
+        });
         throw;
     }
 
@@ -584,21 +691,7 @@ DecommissionReport decommissionPoolMember(BackendPtr backend, PoolConfig config,
     logWarnings(victim_srid, report.warnings);
 
     /// Emitted through `sink` directly: `admin` is gone by now.
-    if (sink)
-    {
-        CasEvent e;
-        e.type = CasEventType::MemberDecommission;
-        e.outcome = "end";
-        e.reason = "decommission finished";
-        e.detail = {{"server_root_id", victim_srid},
-                    {"server_uuid", u128ToHex(victim_uuid)},
-                    {"owner_life", std::to_string(tombstone.owner.owner_life)},
-                    {"namespaces_removed", std::to_string(report.namespaces_removed)},
-                    {"namespaces_pending_gc", std::to_string(report.namespaces_pending_gc)},
-                    {"warnings", std::to_string(report.warnings.size())},
-                    {"member_retired", report.member_retired ? "1" : "0"}};
-        sink(std::move(e));
-    }
+    emitRemovalEnd(sink, victim_srid, admin_epoch, report);
     return report;
 }
 

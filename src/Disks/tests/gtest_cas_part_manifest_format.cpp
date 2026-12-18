@@ -1,4 +1,5 @@
 #include "cas_format_test_battery.h"
+#include <Disks/tests/cas_test_helpers.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasPartManifestFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasTypes.h>
 #include <Common/Exception.h>
@@ -73,11 +74,10 @@ CAS_BATTERY_COVERS(PartManifest);
 TEST(CASFormatBattery, PartManifest)
 {
     const PartManifest m = sample();
-    /// Interpolate the REAL digest (never hand-compute a CityHash128 hex by hand) so the golden text
-    /// stays self-consistent with whatever sample() produces, now that decode verifies payload_digest.
+    /// Pin the stored digest along with the canonical bytes used to compute it.
     const String golden =
         currentFormatHeader("cas_part_manifest") +
-        "{\"epoch\":\"5\",\"build\":\"15\",\"ord\":1,\"namespace\":\"00/aa@cas@\",\"payload_digest\":\"" + u128ToHex(m.payload_digest) + "\"}\n" // NOLINT(modernize-raw-string-literal): mixes '\"' quoting with '\n' line endings across this concatenated literal; a raw string can't hold the newline as-is.
+        "{\"epoch\":\"5\",\"build\":\"15\",\"ord\":1,\"namespace\":\"00/aa@cas@\",\"payload_digest\":\"dd3aabd8e491516ad60dd43e1e4a3700\"}\n" // NOLINT(modernize-raw-string-literal): mixes '\"' quoting with '\n' line endings across this concatenated literal; a raw string can't hold the newline as-is.
         "{\"path\":\"a/b.bin\",\"place\":\"blob\",\"algo\":\"ch128\",\"digest\":\"00112233445566778899aabbccddeeff\",\"size\":4096}\n"
         "{\"path\":\"c/small.txt\",\"place\":\"inline\",\"size\":12}\n"
         "{\"n\":2}\n"
@@ -576,7 +576,7 @@ TEST(CASPartManifestFormat, EncodeRejectsMalformedEntryPaths)
 TEST(CASPartManifestFormatDeathTest, DuplicatePathRejectedOnEncode)
 {
     const PartManifest m = sampleWithDuplicatePath();
-    EXPECT_DEATH(
+    CAS_EXPECT_DEATH(
         {
             static_cast<void>(encodePartManifest(m));
             std::_Exit(0);
@@ -591,7 +591,7 @@ TEST(CASPartManifestFormatDeathTest, EncodeRejectsMalformedEntryPaths)
         SCOPED_TRACE(path);
         PartManifest m = manifestWithSinglePath("placeholder");
         m.entries[0].path = path;
-        EXPECT_DEATH(
+        CAS_EXPECT_DEATH(
             {
                 static_cast<void>(encodePartManifest(m));
                 std::_Exit(0);

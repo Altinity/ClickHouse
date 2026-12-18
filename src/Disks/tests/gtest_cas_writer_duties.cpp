@@ -1,27 +1,42 @@
 #include <gtest/gtest.h>
 
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasOwner.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPartWriteTxn.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasInMemoryBackend.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasServerRootFormats.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGc.h>
+#include <Disks/tests/cas_killable_query.h>
 #include <Disks/tests/cas_test_helpers.h>
+#include <Common/ThreadStatus.h>
+#include <Common/tests/gtest_global_context.h>
+#include <base/scope_guard.h>
 
 #include <Poco/Exception.h>
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <future>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <thread>
 #include <vector>
 
 namespace DB::ErrorCodes
 {
+extern const int ABORTED;
+extern const int CORRUPTED_DATA;
 extern const int NETWORK_ERROR;
 }
 
 using namespace DB::Cas;
 using DB::Cas::tests::SharedWaitLog;
+using DB::Cas::tests::StoppedBy;
+using DB::Cas::tests::exceptionCodeOf;
 
 namespace
 {
@@ -273,9 +288,244 @@ TEST(CASWriterDuties, WedgeResolvedAsRejectDrainsTheDutyAsNoOp)
     EXPECT_TRUE(store->livePrecommitsForTest(ns).empty());
 }
 
+/// A promote whose append landed but reported an unknown outcome consumes the precommit; the stale
+/// transaction's `abandon` must then treat the absent binding as settled instead of reporting corruption.
+TEST(CASWriterDuties, AbandonAfterLandedPromoteWithUnknownOutcomeIsANoOp)
+{
+    auto backend = std::make_shared<LatchedChunkFaultBackend>();
+    auto store = openSingleAttemptPool(backend);
+    auto clock = DB::Cas::tests::VirtualRetryClock::installOn(store);
+    const RootNamespace ns{"srv1/abandon_after_landed_promote"};
+    DB::Cas::tests::casAdmitRecoverableEntry(*backend, store->layout(), ns, store->liveWriterEpoch());
+
+    ManifestId id;
+    auto build = stageEmptyManifest(store, ns, "r", id);
+    build->precommitAdd(ns, "r", id);
+    ASSERT_EQ(build->precommitState(), PartWriteTxn::PrecommitState::Durable);
+
+    backend->fault_substr = store->layout().namespaceStreamPrefix(DB::Cas::tests::fixture::fixtureLife(ns)) + "_log/";
+    backend->mode = DB::Cas::tests::ChunkFaultBackend::Mode::LandedThenLost;
+    backend->fault_count = 1;
+    driveToNetworkErrorGiveUp(*backend, *clock, [&] { build->promote(ns, "r", build->buildId(), id); });
+    ASSERT_TRUE(store->refLaneWedgedForTest(ns));
+    ASSERT_EQ(build->commitState(), PartWriteTxn::CommitState::Uncertain);
+    ASSERT_EQ(build->precommitState(), PartWriteTxn::PrecommitState::Durable);
+
+    backend->mode = DB::Cas::tests::ChunkFaultBackend::Mode::None;
+    publishEmptyRef(store, ns, "other");
+    ASSERT_FALSE(store->refLaneWedgedForTest(ns));
+    EXPECT_EQ(store->livePrecommitsForTest(ns).count({"r", id.ref}), 0u) << "the landed promote consumed the precommit";
+    const auto committed = store->resolveRef(ns, "r");
+    ASSERT_TRUE(committed.has_value()) << "the promote landed, so the ref is committed";
+    EXPECT_EQ(committed->manifest_id.ref, id.ref);
+
+    const uint64_t writes_before = backend->writeTotal();
+    const uint64_t deletes_before = backend->deleteTotal();
+    EXPECT_NO_THROW(build->abandon());
+    EXPECT_EQ(backend->writeTotal(), writes_before) << "abandoning a consumed precommit writes nothing";
+    EXPECT_EQ(backend->deleteTotal(), deletes_before) << "abandoning a consumed precommit deletes nothing";
+    const auto after = store->resolveRef(ns, "r");
+    ASSERT_TRUE(after.has_value());
+    EXPECT_EQ(after->manifest_id.ref, id.ref) << "the published part is still the ref's";
+    EXPECT_EQ(build->precommitState(), PartWriteTxn::PrecommitState::Settled);
+    EXPECT_GT(store->minActive(), build->buildSeq()) << "abandon itself must retire the build";
+}
+
+/// Same state, but `abandon` is the first mutation after the outage and resolves the wedge itself.
+TEST(CASWriterDuties, AbandonResolvingTheWedgeAfterLandedPromoteIsANoOp)
+{
+    auto backend = std::make_shared<LatchedChunkFaultBackend>();
+    auto store = openSingleAttemptPool(backend);
+    auto clock = DB::Cas::tests::VirtualRetryClock::installOn(store);
+    const RootNamespace ns{"srv1/abandon_resolves_wedge"};
+    DB::Cas::tests::casAdmitRecoverableEntry(*backend, store->layout(), ns, store->liveWriterEpoch());
+
+    ManifestId id;
+    auto build = stageEmptyManifest(store, ns, "r", id);
+    build->precommitAdd(ns, "r", id);
+
+    backend->fault_substr = store->layout().namespaceStreamPrefix(DB::Cas::tests::fixture::fixtureLife(ns)) + "_log/";
+    backend->mode = DB::Cas::tests::ChunkFaultBackend::Mode::LandedThenLost;
+    backend->fault_count = 1;
+    driveToNetworkErrorGiveUp(*backend, *clock, [&] { build->promote(ns, "r", build->buildId(), id); });
+    ASSERT_TRUE(store->refLaneWedgedForTest(ns));
+    backend->mode = DB::Cas::tests::ChunkFaultBackend::Mode::None;
+
+    EXPECT_NO_THROW(build->abandon());
+    EXPECT_FALSE(store->refLaneWedgedForTest(ns));
+    EXPECT_EQ(build->precommitState(), PartWriteTxn::PrecommitState::Settled);
+    const auto committed = store->resolveRef(ns, "r");
+    ASSERT_TRUE(committed.has_value());
+    EXPECT_EQ(committed->manifest_id.ref, id.ref);
+}
+
+/// An `abandon` whose removal landed with an unknown outcome consumed the binding, so its retry must
+/// find the precommit absent and settle instead of reporting corruption.
+TEST(CASWriterDuties, SecondAbandonAfterLandedRemovalWithUnknownOutcomeIsANoOp)
+{
+    auto backend = std::make_shared<LatchedChunkFaultBackend>();
+    auto store = openSingleAttemptPool(backend);
+    auto clock = DB::Cas::tests::VirtualRetryClock::installOn(store);
+    const RootNamespace ns{"srv1/second_abandon_after_landed_removal"};
+    DB::Cas::tests::casAdmitRecoverableEntry(*backend, store->layout(), ns, store->liveWriterEpoch());
+
+    ManifestId id;
+    auto build = stageEmptyManifest(store, ns, "r", id);
+    build->precommitAdd(ns, "r", id);
+    ASSERT_EQ(build->precommitState(), PartWriteTxn::PrecommitState::Durable);
+
+    backend->fault_substr = store->layout().namespaceStreamPrefix(DB::Cas::tests::fixture::fixtureLife(ns)) + "_log/";
+    backend->mode = DB::Cas::tests::ChunkFaultBackend::Mode::LandedThenLost;
+    backend->fault_count = 1;
+    driveToNetworkErrorGiveUp(*backend, *clock, [&] { build->abandon(); });
+    ASSERT_TRUE(store->refLaneWedgedForTest(ns));
+    ASSERT_EQ(build->precommitState(), PartWriteTxn::PrecommitState::Durable);
+
+    backend->mode = DB::Cas::tests::ChunkFaultBackend::Mode::None;
+    publishEmptyRef(store, ns, "other");
+    ASSERT_FALSE(store->refLaneWedgedForTest(ns));
+    EXPECT_EQ(store->livePrecommitsForTest(ns).count({"r", id.ref}), 0u) << "the landed removal consumed the precommit";
+
+    const uint64_t writes_before = backend->writeTotal();
+    const uint64_t deletes_before = backend->deleteTotal();
+    EXPECT_NO_THROW(build->abandon());
+    EXPECT_EQ(backend->writeTotal(), writes_before) << "the retry of a landed removal writes nothing";
+    EXPECT_EQ(backend->deleteTotal(), deletes_before) << "the retry of a landed removal deletes nothing";
+    EXPECT_EQ(build->precommitState(), PartWriteTxn::PrecommitState::Settled);
+    EXPECT_GT(store->minActive(), build->buildSeq()) << "the settled build no longer holds the active-build floor";
+}
+
+/// A promote refused before its append is reported as `Uncertain` too, but the precommit is still bound,
+/// so `abandon` must still remove it.
+TEST(CASWriterDuties, AbandonAfterRefusedPromoteRemovesThePrecommit)
+{
+    auto backend = std::make_shared<DB::Cas::InMemoryBackend>();
+    auto store = openFrozenSingleAttemptPool(backend);
+    const RootNamespace ns{"srv1/abandon_after_refused_promote"};
+
+    ManifestId id;
+    auto build = stageEmptyManifest(store, ns, "r", id);
+    build->precommitAdd(ns, "r", id);
+
+    store->setMountDeadline(100);
+    DB::Cas::tests::expectThrowsCode(
+        DB::ErrorCodes::NETWORK_ERROR, [&] { build->promote(ns, "r", build->buildId(), id); });
+    ASSERT_EQ(build->commitState(), PartWriteTxn::CommitState::Uncertain);
+    store->setMountDeadline(30000);
+    ASSERT_EQ(store->livePrecommitsForTest(ns).count({"r", id.ref}), 1u);
+
+    EXPECT_NO_THROW(build->abandon());
+    EXPECT_TRUE(store->livePrecommitsForTest(ns).empty());
+}
+
+/// A durable precommit whose promote was never attempted cannot legitimately be absent, so `abandon`
+/// keeps reporting it.
+TEST(CASWriterDuties, AbandonReportsAbsentPrecommitWhenPromoteWasNeverAttempted)
+{
+    auto backend = std::make_shared<DB::Cas::InMemoryBackend>();
+    auto store = openFrozenSingleAttemptPool(backend);
+    const RootNamespace ns{"srv1/abandon_strict_absent"};
+
+    ManifestId id;
+    auto build = stageEmptyManifest(store, ns, "r", id);
+    build->precommitAdd(ns, "r", id);
+    ASSERT_EQ(build->commitState(), PartWriteTxn::CommitState::NotAttempted);
+
+    store->appendRefOps(ns, MutationScope::ref("r"),
+        [ref = String("r"), manifest = id.ref](const RefTableState &) -> std::vector<RefOp>
+        {
+            RefOp op;
+            op.kind = RefOpKind::OwnerTransition;
+            op.old_binding = RefOwnerBinding{RefOwnerKind::Precommit, ref, manifest};
+            return {op};
+        },
+        RootMutationOrigin::Writer, RootMutationKind::Abandon);
+    ASSERT_EQ(store->livePrecommitsForTest(ns).count({"r", id.ref}), 0u);
+
+    DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { build->abandon(); });
+}
+
+/// A strict `abandon` that reported an absent precommit appended nothing, so a retry must report it again
+/// instead of settling the absence it already called corruption.
+TEST(CASWriterDuties, AbandonRetryAfterStrictAbsenceReportsItAgain)
+{
+    auto backend = std::make_shared<DB::Cas::InMemoryBackend>();
+    auto store = openFrozenSingleAttemptPool(backend);
+    const RootNamespace ns{"srv1/abandon_strict_absent_retry"};
+
+    ManifestId id;
+    auto build = stageEmptyManifest(store, ns, "r", id);
+    build->precommitAdd(ns, "r", id);
+    store->appendRefOps(ns, MutationScope::ref("r"),
+        [ref = String("r"), manifest = id.ref](const RefTableState &) -> std::vector<RefOp>
+        {
+            RefOp op;
+            op.kind = RefOpKind::OwnerTransition;
+            op.old_binding = RefOwnerBinding{RefOwnerKind::Precommit, ref, manifest};
+            return {op};
+        },
+        RootMutationOrigin::Writer, RootMutationKind::Abandon);
+    ASSERT_EQ(store->livePrecommitsForTest(ns).count({"r", id.ref}), 0u);
+
+    DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { build->abandon(); });
+    DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::CORRUPTED_DATA, [&] { build->abandon(); });
+}
+
+/// A precommit of a manifest that is already committed at the ref appends no binding, so the same build's
+/// `abandon` has nothing to remove and must not report the missing binding as corruption.
+static void expectAbandonAfterIdempotentPrecommitIsANoOp(const bool with_sink)
+{
+    auto backend = std::make_shared<DB::Cas::tests::CountingBackend>();
+    auto store = openFrozenSingleAttemptPool(backend);
+    const RootNamespace ns{"srv1/abandon_after_idempotent_precommit"};
+
+    ManifestId id;
+    auto first = stageEmptyManifest(store, ns, "r", id);
+    first->precommitAdd(ns, "r", id);
+    first->promote(ns, "r", first->buildId(), id);
+
+    if (with_sink)
+        store->setEventSink([](const CasEvent &) {});
+    auto second = store->beginPartWrite(PartWriteInfo{.intended_ref = ns.string() + "/r", .intended_namespace = ns});
+    second->precommitAdd(ns, "r", id);
+    const uint64_t writes_before = backend->writeTotal();
+    const uint64_t deletes_before = backend->deleteTotal();
+    EXPECT_NO_THROW(second->abandon());
+    EXPECT_EQ(backend->writeTotal(), writes_before) << "abandoning an idempotent precommit writes nothing";
+    EXPECT_EQ(backend->deleteTotal(), deletes_before) << "abandoning an idempotent precommit deletes nothing";
+    store->setEventSink(nullptr);
+
+    EXPECT_EQ(second->precommitState(), PartWriteTxn::PrecommitState::Settled);
+    const auto committed = store->resolveRef(ns, "r");
+    ASSERT_TRUE(committed.has_value());
+    EXPECT_EQ(committed->manifest_id.ref, id.ref);
+}
+
+TEST(CASWriterDuties, AbandonAfterIdempotentPrecommitIsANoOpWithSink)
+{
+    expectAbandonAfterIdempotentPrecommitIsANoOp(true);
+}
+
+TEST(CASWriterDuties, AbandonAfterIdempotentPrecommitIsANoOpWithoutSink)
+{
+    expectAbandonAfterIdempotentPrecommitIsANoOp(false);
+}
+
 /// Removing `mutateRefsAfterWriterCleanup` from the `dropRef` delegate leaves the rejected build at
 /// `minActive` even though the ref removal succeeds. The observable floor proves the direct API
 /// serviced the inherited cleanup duty before performing its own mutation.
+/// A precommit append refused after admission may already be on its way, so it keeps its cleanup duty and the build
+/// floor. Only a closed removal lane refuses before the append is queued, and that refusal owes nothing.
+TEST(CASWriterDuties, PrecommitRefusedAfterAdmissionKeepsItsDuty)
+{
+    auto backend = std::make_shared<DB::Cas::InMemoryBackend>();
+    auto store = openFrozenSingleAttemptPool(backend);
+    const RootNamespace ns{"srv1/writer_duty_refused_after_admission"};
+    publishEmptyRef(store, ns, "target");
+    leaveRejectedCleanupDuty(store, ns);
+    EXPECT_TRUE(store->writerCleanupDutiesPendingForTest());
+}
+
 TEST(CASWriterDuties, DropRefServicesPendingDutyBeforeRemovingTheRef)
 {
     auto backend = std::make_shared<DB::Cas::InMemoryBackend>();
@@ -643,4 +893,207 @@ TEST(CASWriterDuties, DutySurvivesSettlementFailureForRetry)
     EXPECT_FALSE(store->resolveRef(ns, "target").has_value());
     EXPECT_EQ(store->minActive(), store->peekNextBuildSeq())
         << "the retried drain settles the retained duty and lets the mutation proceed";
+}
+
+namespace
+{
+
+constexpr auto STOP_WATCHDOG = std::chrono::seconds(30);
+
+/// Leaves one duty per ref, each owing a real `OwnerTransition` removal: durable precommits destroyed
+/// unsettled. Every precommit lands before the first destruction, since a precommit drains pending duties.
+std::vector<uint64_t> leaveDurableCleanupDuties(const PoolPtr & store, const RootNamespace & ns, const std::vector<String> & ref_names)
+{
+    std::vector<PartWriteTxnPtr> builds;
+    std::vector<uint64_t> seqs;
+    for (const auto & ref_name : ref_names)
+    {
+        ManifestId id;
+        builds.push_back(stageEmptyManifest(store, ns, ref_name, id));
+        seqs.push_back(builds.back()->buildSeq());
+        builds.back()->precommitAdd(ns, ref_name, id);
+    }
+    for (auto & build : builds)
+        build.reset();
+    return seqs;
+}
+
+/// Runs `call` on a thread with a killable query and a background owner; `arm` gets the stop of `owner` before
+/// `call` runs.
+int runAsStoppable(StoppedBy owner, const std::function<void(const std::function<void()> &)> & arm, const std::function<void()> & call)
+{
+    int code = 0;
+    DB::Cas::tests::onKillableQueryThread([&](DB::Cas::tests::CasKillableQuery & query)
+    {
+        auto background_stopped = std::make_shared<std::atomic<bool>>(false);
+        const auto background = DB::Cas::tests::backgroundOwnerStoppedBy(background_stopped);
+        arm(DB::Cas::tests::stopperOf(owner, query, background_stopped));
+        code = exceptionCodeOf(call);
+    });
+    return code;
+}
+
+void updateLater(const PoolPtr & store, const RootNamespace & ns)
+{
+    store->updateRefPublishedAt(ns, "later", [](RefPublishedAtUpdate & update) { update.published_at_ms = 17; });
+}
+
+}
+
+namespace
+{
+
+/// A caller's owner stops in the cleanup-duty drain: once while it waits behind another drainer, once while it drains
+/// itself between two duties.
+void runCleanupDrainWithStoppedCaller(StoppedBy owner)
+{
+    {
+        SCOPED_TRACE("waiting behind another drainer");
+        auto backend = std::make_shared<DB::Cas::InMemoryBackend>();
+        auto store = openFrozenSingleAttemptPool(backend);
+        const RootNamespace ns{"srv1/writer_duty_stopped_waiter"};
+        publishEmptyRef(store, ns, "target");
+        publishEmptyRef(store, ns, "later");
+        const uint64_t duty_seq = leaveDurableCleanupDuties(store, ns, {"durable"}).front();
+        ASSERT_TRUE(store->writerCleanupDutiesPendingForTest());
+
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool drainer_parked = false;
+        bool release_drainer = false;
+        bool drainer_left = false;
+        std::atomic<bool> entered{false};
+        store->setRefPreCarveHookForTest([&]
+        {
+            if (entered.exchange(true))
+                return;
+            std::unique_lock lock(mutex);
+            drainer_parked = true;
+            cv.notify_all();
+            cv.wait_for(lock, STOP_WATCHDOG, [&] { return release_drainer; });
+            drainer_left = true;
+        });
+        SCOPE_EXIT({ store->setRefPreCarveHookForTest(nullptr); });
+        /// A killed query keeps waiting, so the parked drainer is released once that caller is seen waiting.
+        store->setWriterCleanupWaitHookForTest([&]
+        {
+            if (owner != StoppedBy::Query)
+                return;
+            std::lock_guard lock(mutex);
+            release_drainer = true;
+            cv.notify_all();
+        });
+        SCOPE_EXIT({ store->setWriterCleanupWaitHookForTest(nullptr); });
+        std::future<int> drainer
+            = std::async(std::launch::async, [&] { return exceptionCodeOf([&] { store->dropRef(ns, "target"); }); });
+        {
+            std::unique_lock lock(mutex);
+            ASSERT_TRUE(cv.wait_for(lock, STOP_WATCHDOG, [&] { return drainer_parked; }));
+        }
+
+        bool returned_while_drainer_parked = false;
+        bool draining_on_return = false;
+        bool pending_on_return = false;
+        uint64_t floor_on_return = 0;
+        const int code = runAsStoppable(owner, [](const std::function<void()> & stop) { stop(); }, [&]
+        {
+            SCOPE_EXIT({
+                draining_on_return = store->writerCleanupDrainingForTest(ns);
+                pending_on_return = store->writerCleanupDutiesPendingForTest();
+                floor_on_return = store->minActive();
+                std::lock_guard lock(mutex);
+                returned_while_drainer_parked = !drainer_left;
+                release_drainer = true;
+                cv.notify_all();
+            });
+            updateLater(store, ns);
+        });
+        ASSERT_EQ(drainer.wait_for(STOP_WATCHDOG), std::future_status::ready);
+
+        if (owner == StoppedBy::Background)
+        {
+            EXPECT_EQ(code, DB::ErrorCodes::ABORTED);
+            EXPECT_TRUE(returned_while_drainer_parked) << "the stopped caller waited for the other drainer";
+            EXPECT_TRUE(draining_on_return) << "the other drainer's claim must stay";
+            EXPECT_TRUE(pending_on_return);
+            EXPECT_EQ(floor_on_return, duty_seq);
+        }
+        else
+        {
+            EXPECT_EQ(code, 0) << "a killed query waits for the other drainer and proceeds";
+            EXPECT_FALSE(returned_while_drainer_parked) << "the killed query returned before the drainer was released";
+            EXPECT_FALSE(draining_on_return);
+            EXPECT_FALSE(pending_on_return);
+        }
+        EXPECT_EQ(drainer.get(), 0);
+        EXPECT_FALSE(store->writerCleanupDutiesPendingForTest());
+        EXPECT_EQ(store->minActive(), store->peekNextBuildSeq());
+        EXPECT_NO_THROW(updateLater(store, ns)) << "a later caller is admitted";
+    }
+
+    {
+        SCOPED_TRACE("draining, stopped between duties");
+        auto backend = std::make_shared<DB::Cas::InMemoryBackend>();
+        auto store = openFrozenSingleAttemptPool(backend);
+        const RootNamespace ns{"srv1/writer_duty_stopped_drainer"};
+        publishEmptyRef(store, ns, "later");
+        const uint64_t next_seq = leaveDurableCleanupDuties(store, ns, {"settled", "next"}).back();
+
+        std::atomic<bool> stopped{false};
+        std::atomic<int> tenures_after_stop{0};
+        const int code = runAsStoppable(owner, [&](const std::function<void()> & stop)
+        {
+            /// The first duty's append is installed when the owner stops; it completes as shared work.
+            store->setCarveHookForTest([&, stop](CasRefLedger::CarvePhaseForTest phase)
+            {
+                if (phase == CasRefLedger::CarvePhaseForTest::PostInstallPreAck && !stopped.exchange(true))
+                    stop();
+            });
+            store->setRefPreTenureHookForTest([&]
+            {
+                if (stopped.load())
+                    ++tenures_after_stop;
+            });
+        }, [&] { updateLater(store, ns); });
+        store->setCarveHookForTest(nullptr);
+        store->setRefPreTenureHookForTest(nullptr);
+
+        EXPECT_TRUE(stopped.load());
+        EXPECT_FALSE(store->writerCleanupDrainingForTest(ns));
+        if (owner == StoppedBy::Background)
+        {
+            EXPECT_EQ(code, DB::ErrorCodes::ABORTED);
+            EXPECT_EQ(tenures_after_stop.load(), 0) << "a stopped drainer starts no append for the next duty";
+            EXPECT_TRUE(store->writerCleanupDutiesPendingForTest());
+            EXPECT_EQ(store->minActive(), next_seq) << "the settled duty is retired, the next one is not";
+            const auto live = store->livePrecommitsForTest(ns);
+            ASSERT_EQ(live.size(), 1u);
+            EXPECT_EQ(live.begin()->first, "next");
+            EXPECT_NO_THROW(updateLater(store, ns)) << "a later caller drains the next duty";
+        }
+        else
+        {
+            EXPECT_EQ(code, 0) << "a killed query drains every duty and runs its own mutation";
+            EXPECT_GT(tenures_after_stop.load(), 0) << "the next duty's append ran after the kill";
+            EXPECT_TRUE(store->livePrecommitsForTest(ns).empty());
+        }
+        EXPECT_FALSE(store->writerCleanupDutiesPendingForTest());
+        EXPECT_EQ(store->minActive(), store->peekNextBuildSeq());
+    }
+}
+
+}
+
+/// A caller whose background owner stops leaves the cleanup-duty drain without changing it: waiting behind another
+/// drainer, it leaves that drainer's claim, the queued duty and the build floor; draining itself, it stops between
+/// duties only after the settled one is retired and popped, and starts no append for the next one.
+TEST(CASWriterDuties, BackgroundStoppedCleanupDrainerLeavesDutyAndFloor)
+{
+    runCleanupDrainWithStoppedCaller(StoppedBy::Background);
+}
+
+/// A killed query is not a background owner: it waits for the other drainer, and drains every duty itself.
+TEST(CASWriterDuties, KilledQueryWaitsForTheDrainerAndDrainsEveryDuty)
+{
+    runCleanupDrainWithStoppedCaller(StoppedBy::Query);
 }

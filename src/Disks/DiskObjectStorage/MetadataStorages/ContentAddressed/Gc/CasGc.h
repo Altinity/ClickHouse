@@ -3,24 +3,36 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasBlobInDegree.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CatalogLifecycleReconciler.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcReadAhead.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcRoundLogRecord.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcPhaseNames.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasFoldSealFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasGcStateFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasGcOutcomesFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasPartManifestFormat.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasEvent.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasReportFields.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasTypes.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasOrphanManifestSweep.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasRefCatalog.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasRefProtocol.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include <Common/Logger.h>
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <exception>
 #include <functional>
+#include <initializer_list>
+#include <iosfwd>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -84,7 +96,7 @@ enum class UniversePolicy : uint8_t
 /// (there is no signal available here to tell "sent and rejected" apart from "refused locally, unsent";
 /// `S3ObjectStorage::removeObjectsIfExistImpl` reports both as the same NOT_IMPLEMENTED). This is call
 /// COUNT, not a distinct network-request count -- the same granularity `CountingBackend::bulkRemoveCalls`
-/// and the `CASBulkDeleteRequests` profile event already use elsewhere for "request".
+/// uses for "request".
 /// Declared here (not file-local) so a unit test can drive it directly against a scripted backend,
 /// rather than only through a full GC round.
 uint64_t removeChunkWriteOnceOrOneByOne(CasOperation & op, const std::vector<WriteOnceKey> & chunk, const Retry & policy);
@@ -114,17 +126,21 @@ struct RoundAnomaly
 struct RebuildReport
 {
     bool performed = false;
+    bool is_forced = false;
     String refusal;
+    /// How the `GCStateRebuild` row classifies a returned refusal.
+    CasEventStatus refusal_status = CasEventStatus::Failed;
+    CasReasonCode refusal_reason = CasReasonCode::None;
     uint64_t round = 0;
     uint64_t generation = 0;
     uint64_t namespaces = 0;
-    uint64_t shards = 0;
+    /// The pool's GC shard count, set once the rebuild knows it.
+    uint64_t gc_shards = 0;
     uint64_t committed_refs = 0;
     uint64_t live_precommits = 0;
     /// Trimmed-but-live manifests kept over-protected because ownership could not be proved.
     uint64_t unowned_alive_manifests = 0;
     uint64_t edges = 0;
-    uint64_t clamped_shards = 0;
     /// This rebuild concluded FROM ENUMERATION ALONE that the pool had never sealed a baseline, and so
     /// carried NO durable hold forward. It is the single route by which a hold can still be dropped
     /// silently, so the hand-run disaster command REPORTS it rather than leaving it to a log line: on a
@@ -146,35 +162,43 @@ struct RoundReport
     /// True iff this round deferred (re-adopted the sealed
     /// in-degree generation instead of folding). A deferred round performs no fold, no pre-CAS
     /// deletes, and no gc/state CAS -- every other RoundReport field below is meaningless/zero on it,
-    /// EXCEPT `round` (below), which a deferred round still sets to the honest, already-adopted round
-    /// number (see the defer branch of runRegularRound, CasGc.cpp) -- it just never advances it.
+    /// EXCEPT `round` (below).
     bool deferred = false;
+    /// The round this attempt tried, set when it defers or commits; 0 until then, so 0 without the lease.
     uint64_t round = 0;
+    /// The generation of the `gc/state` this attempt committed; unset until it commits one.
+    std::optional<uint64_t> committed_generation;
     uint64_t candidates = 0;      /// retired entries WRITTEN this round (absent candidates are skipped)
+    /// Answers to this attempt's blob deletes, counted as each answer arrives. `deleted`: answered removed or already
+    /// absent, as `CASBlobsDeleted` counts; `absent` is the part of `deleted` answered already absent.
     uint64_t deleted = 0;
     uint64_t absent = 0;
     uint64_t replaced = 0;        /// 412-saves — a health metric
-    uint64_t spared = 0;
-    uint64_t manifests_deleted = 0;  /// owner-removed manifest bodies deleted, distinct from blob deletes
+    uint64_t spared = 0;          /// rows this attempt dropped because their blob is referenced again
+    /// Owner-removed manifest bodies whose delete request completed, distinct from blob deletes.
+    uint64_t manifests_deleted = 0;
     /// Retired-cursor pipeline observability: the pipeline's per-round transitions.
     size_t condemned = 0;         /// entries newly condemned into the retired list this round
     size_t intent_confirmed = 0;  /// rows committed `pending` this round: intent creates confirmed in this round
     size_t bodies_deleted = 0;    /// body deletes answered this round
-    /// Counts one failed `HEAD`, conditional `DELETE`, or refused delete enqueue per affected `pending` row.
+    /// Counts each pending row with a failed `HEAD` or body-delete job, plus one per refused job enqueue.
     size_t body_delete_failed = 0;
     size_t fence_outs = 0;        /// expired mounts fenced-out by the round's heartbeat floor
     std::vector<RoundAnomaly> anomalies;   /// fold clamps surfaced this round (never wedge the round)
 
-    /// Retire-pipeline REMAINING sizes as of the gc/state this round's single CAS just published --
-    /// unlike `condemned`/`intent_confirmed`/`bodies_deleted` above (this round's DELTAs), these are the pipeline's
-    /// current outstanding totals, summed over every gc-shard's sealed `CondemnedSummary`
-    /// (`Formats/CasFoldSealFormat.h`). `pending_retired` = `pending` and `standing` rows;
-    /// `pending_candidates` = `candidate` rows;
-    /// `pending_condemned` = their total (candidates + retired), the overall pipeline gauge. Left at 0 on
-    /// a `!acquired_lease`/`deferred` round -- those flags already mark the row non-authoritative.
-    size_t pending_candidates = 0;
-    size_t pending_condemned = 0;
-    size_t pending_retired = 0;
+    /// What the fold found; left at 0 by a round that did not reach the step that computes it.
+    bool deletion_suppressed = false;
+    uint64_t namespaces_held = 0;
+    uint64_t namespaces_in_frontier = 0;
+    uint64_t namespaces_proven = 0;
+    /// `pending` and `standing` rows of the seal the fold proposed; durable only once the round commits.
+    uint64_t blobs_pending_delete = 0;
+    /// Every condemned row of the seal this round committed: candidates, `pending` and `standing` rows. 0 until it commits.
+    uint64_t pending_condemned = 0;
+
+    /// Set by the scheduler: the attempt's id in `system.cas_gc_log` and its duration.
+    String round_attempt_id;
+    uint64_t duration_microseconds = 0;
 
     /// Record a fold/recheck anomaly (a clamped cursor). Surfacing, never throwing.
     void recordAnomaly(const RootNamespace & ns_, uint64_t shard_, const ManifestId & id_, const char * reason_)
@@ -192,13 +216,21 @@ struct RoundReport
     }
 };
 
+/// The `system.cas_gc_log` status of a round that returned.
+GcRoundLogRecord::Status roundVerdict(const RoundReport & report);
+
+/// Columns of `SYSTEM CAS GC RUN` (after `disk_name`). The gauges of a round
+/// are `NULL` unless the round led and folded.
+std::span<const ReportField<RoundReport>> roundReportFields();
+std::span<const ReportField<RebuildReport>> rebuildReportFields();
+
 /// One phase of one GC round. Pure data with no Interpreters dependency -- the same discipline
 /// `GcRoundLogRecord` follows, so the round engine can be instrumented without linking the system-log
-/// machinery. `CasGcScheduler` converts it into one `Phase` row of
+/// machinery. `CasGcScheduler` converts it into one `PhaseFinish` row of
 /// `system.cas_gc_log`.
 ///
-/// DELIBERATELY NO VERB COLUMNS. `profile_events` is this phase's delta of the ordinary process
-/// counters, so `ProfileEvents['S3ListObjects']` on a `Phase` row answers "which phase burns the LIST
+/// DELIBERATELY NO VERB COLUMNS. `profile_events` is this phase's delta of the round attempt's thread
+/// group counters, so `ProfileEvents['S3ListObjects']` on a `Phase` row answers "which phase burns the LIST
 /// budget" with no schema invention; `metrics` carries only the semantic counts a phase computes for
 /// itself and no counter can supply.
 ///
@@ -207,8 +239,12 @@ struct RoundReport
 /// it there would make the include cycle.
 struct GcPhaseRecord
 {
+    GcPhase kind = GcPhase::AcquireLease;
+    /// `gcPhaseName(kind)`; `GcPhaseTimer` is the only writer of a record, so the two cannot disagree.
     String phase;
     UInt64 duration_us = 0;
+    /// An exception ended the phase; `metrics` holds the keys set before it.
+    bool failed = false;
     std::map<String, UInt64> metrics;
     std::map<String, UInt64> profile_events;   /// this phase's ProfileEvents delta
 };
@@ -216,6 +252,50 @@ struct GcPhaseRecord
 /// Where a phase record goes. Installed for the duration of one round by `CasGcScheduler`; empty
 /// elsewhere (a unit test driving `Gc` directly emits nothing).
 using GcPhaseSink = std::function<void(const GcPhaseRecord &)>;
+
+class GcPhaseTimer;
+
+/// Receives what the round in flight does now, for `system.cas_gc`. Called by the round's thread only. Borrowed:
+/// `CasGcScheduler` installs it around one `runRegularRound`, like the phase sink.
+class GcLivePublisher
+{
+public:
+    virtual ~GcLivePublisher() = default;
+    virtual void phaseStarted(GcPhase phase) = 0;
+    virtual void phaseEnded() noexcept = 0;
+    /// The round number the round works toward, once the lease is held.
+    virtual void roundNumberKnown(UInt64 round) noexcept = 0;
+    /// The progress of the phase in flight; replaces what the phase published before.
+    virtual void phaseProgress(std::optional<UInt64> done, std::optional<UInt64> total,
+                               std::initializer_list<std::pair<std::string_view, UInt64>> keys) noexcept = 0;
+    /// The GC lease owner this round read, and when this server last saw that owner advance its lease or its
+    /// heartbeat; empty after the owner changed.
+    virtual void leaderObserved(UInt128 owner, std::optional<std::chrono::system_clock::time_point> last_progress) noexcept = 0;
+};
+
+/// Where `GcPhaseTimer` reports. Either part may be empty.
+struct GcPhaseHooks
+{
+    GcPhaseSink sink;
+    GcLivePublisher * live = nullptr;
+};
+
+/// The round attempt a GC row of `system.cas_log` belongs to. Built once per `runRegularRound` and passed by
+/// const reference to every emitter of the round.
+struct GcEventRound
+{
+    /// The scheduler's id of the attempt, the `gc_round_attempt_id` of its `system.cas_gc_log` rows. Empty when no scheduler
+    /// runs the round.
+    String round_attempt_id;
+    /// The round the attempt works toward.
+    UInt64 round_number = 0;
+
+    void stamp(CasEvent & event) const
+    {
+        event.gc_round_attempt_id = round_attempt_id;
+        event.gc_round_number = round_number;
+    }
+};
 
 /// What one `Gc::cleanupRefObjects` pass did and why it ended. All zero when the pass did not run.
 struct RefCleanupPassStats
@@ -226,8 +306,6 @@ struct RefCleanupPassStats
     uint64_t namespaces_skipped = 0;
     bool stopped_lease_moved = false;
     bool stopped_authority_unverified = false;
-    /// Chunks deleted while the catalog etag differed from the fold's cut.
-    uint64_t chunks_under_catalog_change = 0;
 };
 
 /// The round's one hint enumeration of `cas/ns/stream/`, taken before the defer decision and consumed by
@@ -407,6 +485,190 @@ struct TxnApplyLedger
     }
 };
 
+/// Default of `gc_blob_delete_max_keys_in_flight`: what AWS S3 takes on a fresh prefix without refusing whole requests.
+inline constexpr size_t kBlobKeysInFlightDefault = 3072;
+/// Answered regular requests a ceiling holds after a bad answer. Each bad answer makes the next hold four times longer,
+/// within these bounds.
+inline constexpr size_t kBlobChunkCeilingHoldMin = 256;
+inline constexpr size_t kBlobChunkCeilingHoldMax = 4096;
+/// Fewest workers of a wave that runs trial rounds: fewer leave too few regular requests beside the trial ones.
+inline constexpr size_t kBlobTrialMinWorkers = 8;
+/// Trial requests in flight per tried size.
+inline constexpr size_t kBlobTrialWorkersPerSize = 2;
+/// Answered regular requests after a round that moved nothing before the next round, and after a move before a verdict
+/// may move the size back.
+inline constexpr size_t kBlobTrialPause = 256;
+/// Provisional, fitted to the time per key of AWS S3 and RustFS: answers per tried size that end a round, the factor
+/// to the larger tried size, and the share of the regular time per key a tried size must not exceed to win.
+inline constexpr size_t kBlobTrialSamples = 4;
+inline constexpr size_t kBlobTrialStep = 4;
+inline constexpr uint64_t kBlobTrialWinNumerator = 4;
+inline constexpr uint64_t kBlobTrialWinDenominator = 5;
+/// Answers of regular requests of the whole current size, taken during a round, that the round waits for besides the
+/// trial answers: tried sizes that answer fast would otherwise end the round before any regular request answered.
+inline constexpr size_t kBlobTrialRegularSamples = 8;
+
+/// Keys per conditional blob-delete request. All workers send the current size, which starts at the configured value.
+/// On a large wave with enough workers a trial round sends a few requests of two other sizes beside the regular ones,
+/// `kBlobTrialStep` times the size and one key, and moves the size to a tried size whose time per key is clearly lower.
+/// A bad answer (slower than half the attempt timeout, a retryable per-key error, or a retryable failure of the whole
+/// request, a one-key request that ran out of retries included) sets a ceiling at the last size that worked below the
+/// request and holds it for a number of answered regular requests. Every change of the size or the ceiling ends the
+/// running round, and only a request taken after the last change says anything: a late answer of an older one is
+/// ignored. Not thread-safe.
+class BlobChunkSize
+{
+public:
+    enum class Kind : uint8_t
+    {
+        Regular,
+        TrialLarger,
+        TrialSingle,
+        /// The configured size again after a hold, sent by one worker while the others keep the lowered size.
+        Recovery,
+    };
+
+    struct Chunk
+    {
+        size_t keys = 0;
+        Kind kind = Kind::Regular;
+        /// A regular request of the whole current size: only its answer is a sample of the current size.
+        bool full = false;
+        /// The number of changes of the size or the ceiling before the chunk was taken.
+        uint64_t changes_at_take = 0;
+        /// The trial round running when the chunk was taken.
+        uint64_t round_at_take = 0;
+
+        bool trial() const { return kind == Kind::TrialLarger || kind == Kind::TrialSingle; }
+    };
+
+    BlobChunkSize() = default;
+    explicit BlobChunkSize(size_t initial_keys_, size_t max_keys_in_flight_ = kBlobKeysInFlightDefault)
+        : initial_keys(initial_keys_), keys(initial_keys_), max_keys_in_flight(max_keys_in_flight_)
+    {
+    }
+
+    /// Keys of a regular request: the current size within `limit`, the ceiling and the bound of the last wave.
+    size_t next(size_t limit) const { return std::min(current(), std::max<size_t>(limit, 1)); }
+    /// The largest size used or tried while the hold lasts, 0 when there is none.
+    size_t ceiling() const { return ceiling_keys; }
+    /// Answered regular requests still needed before the hold ends and the ceiling, if any, goes away.
+    size_t ceilingHold() const { return hold_left; }
+    /// The length of the hold the next bad answer starts.
+    size_t nextHold() const { return hold_length; }
+    /// Bad answers that set or lowered the ceiling.
+    uint64_t lowerings() const { return ceiling_lowerings; }
+    bool trialRunning() const { return larger.keys || single.keys; }
+
+    /// Bounds the size by `limit` and by `max_keys_in_flight / workers`. A wave runs trial rounds only when it starts
+    /// with `kBlobTrialMinWorkers` workers and enough of its `rows` for one; a wave that does not, sends one recovery
+    /// request after a hold.
+    void startWave(size_t limit, size_t workers, size_t rows);
+    /// Cancels a trial round that is still running.
+    void endWave() { endRound(); }
+
+    /// Takes the next request when `available` keys can go into one request, a worker's even share of the wave is
+    /// `share` keys and `keys_left` keys wait in the queue. Starts a trial round when one is due. Every chunk taken must
+    /// end in exactly one of the calls below.
+    Chunk take(size_t available, size_t share, size_t keys_left);
+
+    /// The store answered every key after `elapsed`. Over half of `attempt_timeout_ms` is a bad answer.
+    void onAnswered(const Chunk & chunk, std::chrono::microseconds elapsed, uint64_t attempt_timeout_ms);
+    /// The whole request failed in the store or the transport: a bad answer. Returns the most keys a request may carry
+    /// when the chunk's keys are sent again.
+    size_t onFailed(const Chunk & chunk);
+    /// The store answered some keys and returned a retryable error for the others: a bad answer.
+    void onPartlyAnswered(const Chunk & chunk);
+    /// The chunk ended without telling anything about the size: a final failure that a retry would repeat, or its
+    /// worker failed. After a recovery request the next one waits for the end of a hold.
+    void onAbandoned(const Chunk & chunk);
+
+private:
+    /// Elapsed time and keys of the answers a trial round measured for one size. A sample counts at most `kMaxSampleUs`
+    /// (about 12 days): with at most `kBlobTrialSamples` answers per tried size and fewer than 2^64 regular answers,
+    /// every product of the verdict stays below 2^128.
+    struct Sums
+    {
+        static constexpr uint64_t kMaxSampleUs = 1ULL << 40;
+
+        unsigned __int128 elapsed_us = 0;
+        unsigned __int128 keys = 0;
+
+        void add(uint64_t elapsed, uint64_t chunk_keys);
+    };
+    /// One tried size of a round; `keys` is 0 when the round skips it or no round runs.
+    struct Arm
+    {
+        size_t keys = 0;
+        Sums sums;
+        size_t taken = 0;
+        size_t answered = 0;
+    };
+
+    size_t initial_keys = 1;
+    size_t keys = 1;
+    /// A heuristic for one GC; other traffic shares the store.
+    size_t max_keys_in_flight = kBlobKeysInFlightDefault;
+    size_t wave_limit = std::numeric_limits<size_t>::max();
+    size_t wave_bound = std::numeric_limits<size_t>::max();
+    size_t wave_workers = 1;
+    /// Whether the running wave runs trial rounds.
+    bool wave_trials = false;
+    uint64_t changes = 0;
+
+    size_t ceiling_keys = 0;
+    size_t hold_left = 0;
+    size_t hold_length = kBlobChunkCeilingHoldMin;
+    uint64_t ceiling_lowerings = 0;
+    /// The ceiling the last hold removed, until `kBlobChunkCeilingHoldMin` clean regular requests above it reset
+    /// `hold_length`.
+    size_t old_ceiling = 0;
+    size_t clean_above_old_ceiling = 0;
+    /// The size the last verdict moved from, 0 when the last change of the size was not a verdict.
+    size_t moved_from = 0;
+    /// Regular answers still needed before a verdict may move the size the other way than the last one.
+    size_t reversal_guard_left = 0;
+    /// The last hold ended below the configured size and no recovery request was taken since.
+    bool recovery_due = false;
+    /// Trial and recovery requests in flight by kind, whatever round took them: only the end of a request frees its slot.
+    std::array<size_t, 4> in_flight{};
+
+    uint64_t rounds = 0;
+    size_t pause_left = 0;
+    Arm larger;
+    Arm single;
+    Sums regular;
+    size_t regular_answered = 0;
+
+    size_t current() const;
+    bool fresh(const Chunk & chunk) const { return chunk.changes_at_take == changes; }
+    bool inRunningRound(const Chunk & chunk) const { return trialRunning() && chunk.round_at_take == rounds; }
+    Arm & armOf(const Chunk & chunk) { return chunk.kind == Kind::TrialLarger ? larger : single; }
+    size_t & inFlight(Kind kind) { return in_flight[static_cast<size_t>(kind)]; }
+    size_t largerTrialKeys() const;
+    /// Keys a wave must still hold to admit a trial round around the current size.
+    size_t trialAdmissionKeys() const;
+    void startRoundIfDue(size_t keys_left);
+    void endRound();
+    /// Frees the slot of a trial or recovery request; every end of a request calls it once.
+    void release(const Chunk & chunk);
+    void countRegularAnswer(const Chunk & chunk, uint64_t elapsed_us);
+    void countTrialAnswer(const Chunk & chunk, uint64_t elapsed_us);
+    bool roundComplete() const;
+    void decideRound();
+    /// The only writer of `keys` and `ceiling_keys`. Ends the running round and makes every request in flight stale.
+    /// `verdict_from` is the size a verdict moves from, 0 for any other change; a change of the ceiling alone keeps the
+    /// last verdict.
+    void change(size_t new_keys, size_t new_ceiling, size_t verdict_from = 0);
+    void onBadAnswer(const Chunk & chunk);
+    void endHold();
+
+    /// A wave without trial rounds has no other way back to the configured size after a hold. One request of that size
+    /// goes out per hold while the others keep the lowered size, so a store that refuses it costs one request per hold.
+    size_t recoveryKeys(size_t fits) const;
+    void onRecoveryAnswered(const Chunk & chunk);
+};
+
 /// Leader-paced regular GC: one pass per round — heartbeat
 /// ack floor -> fold (two-cursor merge) -> pre-CAS deletes of previously-published pending
 /// entries -> single `gc/state` CAS -> post-CAS cleanup/trim, over the root-local part-manifest model. The lease is work deduplication only —
@@ -473,25 +735,46 @@ public:
     /// after the round's single `gc/state` CAS commits, so `progress->round != 0` on a failed round
     /// proves the round committed and died in the post-CAS tail. On the success path `*progress` equals
     /// the returned report.
+    /// `round_attempt_id` goes into `GcEventRound::round_attempt_id` of every `system.cas_log` row the round writes.
     RoundReport runRegularRound(std::function<void()> on_lease_acquired = {}, bool allow_steal = true,
                                 UniversePolicy policy = UniversePolicy::kDefault,
-                                RoundReport * progress = nullptr);
+                                RoundReport * progress = nullptr, const String & round_attempt_id = {});
 
     /// Advisory heartbeat: bump <prefix>/gc/hb to {gc_id, hb_seq+1}. Best-effort (a lost CAS is
     /// harmless — the next pulse retries). Touches NO Gc instance state. Static by design.
     static void pulseHeartbeat(Pool & store, UInt128 gc_id);
 
 
-    /// One deletion that the next regular round would preview, with the reason it is eligible. This is
+    /// The state of the row that makes a blob eligible, as `cas-gc-dryrun` prints it in `blob_state`.
+    enum class PreviewBlobState : int8_t
+    {
+        Unreachable = 1,
+        Standing = 2,
+        Pending = 3,
+        Candidate = 4,
+    };
+
+    /// The `reason_code` of a shard line of `cas-gc-dryrun`.
+    enum class PreviewReason : int8_t
+    {
+        None = 0,
+        GCRunCorrupted = 1,
+    };
+
+    /// One deletion that the next regular round would preview, with the state that makes it eligible. This is
     /// diagnostic data only and does not carry the durable token or authorization for a delete by itself.
     struct PreviewEntry
     {
         ObjectKind kind = ObjectKind::Blob;
         BlobRef ref{};
-        String key;             /// the body's key; for "standing", whose body is gone, the key of its deletion intent
+        String key;             /// the body's key; for `Standing`, whose body is gone, the key of its deletion intent
+        /// Stored size of the incarnation GC observed, envelope included for body rows: for `Pending` and
+        /// `Candidate`, the body as it was when the row was written (a recorded size can be carried into a new row
+        /// after the body changes); for `Unreachable`, the body now; for `Standing`, the canonical deletion intent
+        /// record, whether or not its key exists. The body at `key` may have changed or gone since.
         uint64_t size = 0;
-        String reason;          /// "unreachable" | "standing" | "pending" | "candidate"
-        PersistedEtag token;   /// stored condemn-time incarnation (empty for "unreachable")
+        PreviewBlobState state = PreviewBlobState::Unreachable;
+        PersistedEtag token;   /// stored condemn-time incarnation (empty for `Unreachable`)
         uint64_t condemn_round = 0;
     };
 
@@ -504,16 +787,43 @@ public:
         Unread,        /// gc/state moved at every attempt, vanished, or went back a generation; `unread` says which
     };
 
+    /// The first lines of the `cas-gc-dryrun` output.
+    struct PreviewHeader
+    {
+        uint64_t blobs_previewed = 0;
+        bool is_snapshot_adopted = false;
+    };
+
+    /// One line per GC shard of `gc/state`. A shard a round would refuse has no count and carries the refusal in `detail`.
+    struct PreviewShardLine
+    {
+        uint64_t gc_shard = 0;
+        std::optional<uint64_t> blobs_previewed;
+        String detail;
+    };
+
+    /// The fields of the three kinds of `cas-gc-dryrun` line, in print order. A row is the tab-separated values of
+    /// `previewRowFields`; the other two print `name=value`.
+    static std::span<const ReportField<PreviewHeader>> previewHeaderFields();
+    static std::span<const ReportField<PreviewShardLine>> previewShardFields();
+    static std::span<const ReportField<PreviewEntry>> previewRowFields();
+
     struct DeletePreview
     {
         SnapshotVerdict snapshot = SnapshotVerdict::NoBaseline;
         /// Set only with `SealMissing`.
         String missing_seal;
         std::vector<PreviewEntry> deletes;
-        /// One message per GC shard whose runs a round would refuse as corrupt; that shard has no row in `deletes`.
+        /// One message per GC shard whose runs a round would refuse as corrupt, in shard order; that shard has no row in `deletes`.
         std::vector<String> refused_shards;
+        /// Every shard of `gc/state` with its row count in `deletes`, or `nullopt` for a shard a round would refuse.
+        std::map<uint64_t, std::optional<uint64_t>> shard_deletes;
         /// Why the snapshot was not read: `gc/state` moved at every read, or vanished while a read was confirmed. `deletes` and `refused_shards` are empty.
         String unread;
+
+        /// The `cas-gc-dryrun` output: the header lines, one line per entry of `shard_deletes` (the message of the
+        /// matching `refused_shards` entry as `detail` for `nullopt`), then the rows.
+        void writeTo(std::ostream & out) const;
     };
 
     /// WRITE-FREE preview of the next round's deletes, derived from the DURABLE sealed in-degree
@@ -533,23 +843,52 @@ public:
     /// installs it around one `runRegularRound` and clears it afterwards, so the sink never outlives the
     /// scheduler locals it captures. Not thread-safe, like the rest of `Gc`: one pacing thread drives one
     /// instance, and the scheduler holds `gc_round_mutex` across both the install and the round.
-    void setPhaseSink(GcPhaseSink sink) { phase_sink = std::move(sink); }
+    void setPhaseSink(GcPhaseSink sink) { phase_hooks.sink = std::move(sink); }
 
-    /// Install (or clear) the stop signal of the rounds that follow. Planning asks it before each read, the walk
-    /// before each step, and the intake once more after its last walk. Once it answers true, the intake reads no
-    /// further ref log, every namespace it has not finished stays unproven, and the round deletes nothing; the
-    /// reduce and the commit still run. A stop after the final intake poll does not affect the round. Not asked:
-    /// the pre-fold drain of catalog rows, the checkpoint reads before planning, and a cold cursor's resolution,
-    /// which may follow one backlink per epoch. Installed and cleared like `setPhaseSink`.
+    /// Install (or clear) the live publisher of the round that is about to run, like `setPhaseSink`.
+    void setLivePublisher(GcLivePublisher * publisher) { phase_hooks.live = publisher; }
+
+    /// Install (or clear) the stop signal of the rounds that follow, like `setPhaseSink`. The drain, the pre-listing
+    /// poll and the pages of the mount-slot and ref listings throw `ABORTED` and set `roundStopObserved`. During
+    /// intake, a stop ends reads and suppresses deletion. Reduce and commit still run. Checkpoint reads and cold cursor
+    /// resolution do not poll. The callback may run under a CAS mutex, so it must be lock-free or take only a leaf lock.
     void setStopSignal(std::function<bool()> signal) { stop_signal = std::move(signal); }
+
+    /// Whether the current or last `runRegularRound` found the stop signal true before or during its hot listing.
+    bool roundStopObserved() const { return round_stop_observed; }
+
 
     /// Keys per GC write-once delete request: `gc_bulk_delete_chunk_keys` capped by the storage's batch
     /// limit, clamped to [1, `kBulkDeleteMaxKeys`] because an empty request would never advance.
     size_t bulkDeleteChunkKeys() const;
+    /// Keys of the next regular conditional blob-delete request: the current size of this `Gc`, capped by
+    /// `gc_bulk_delete_chunk_keys`, the storage limit and the bound of the last wave, at least 1.
+    size_t conditionalDeleteKeysPerChunk() const;
+    /// The largest conditional blob-delete request used or tried while a hold lasts, 0 when there is none.
+    size_t conditionalDeleteKeysCeiling() const;
+    /// `gc_bulk_delete_chunk_keys` capped by the storage's conditional batch limit, in [1, `kBulkDeleteMaxKeys`].
+    size_t conditionalDeleteKeyLimit() const;
+    /// TEST SEAM: forgets what the earlier requests taught and starts again at `keys` keys per request, as a `Gc` with
+    /// `gc_blob_delete_initial_chunk_keys = keys` does.
+    void setConditionalDeleteKeysPerChunkForTest(size_t keys)
+    {
+        std::lock_guard lock(blob_chunk_mutex);
+        blob_chunk_size = BlobChunkSize(keys, store->poolConfig().gc_blob_delete_max_keys_in_flight);
+    }
+    /// TEST SEAM: the monotonic microsecond clock that times blob delete requests and their wave. Called by every worker.
+    void setBlobDeleteClockForTest(std::function<uint64_t()> mono_us_fn_) { mono_us_fn = std::move(mono_us_fn_); }
+    /// TEST SEAM: called under the wave's lock, on the worker's thread, when the worker takes a chunk (`ended` false) and
+    /// when the chunk ends (`ended` true). Must not throw.
+    void setBlobChunkHookForTest(std::function<void(const BlobChunkSize::Chunk &, bool ended)> hook)
+    {
+        std::lock_guard lock(blob_chunk_mutex);
+        blob_chunk_hook = std::move(hook);
+    }
 
     /// Deletes intent keys in requests of `bulkDeleteChunkKeys` keys, one by one on a store without batch
     /// delete. An absent key is success; a refused or unanswered request throws naming a key of its chunk.
-    void sendIntentDeletes(CasOperation & op, const std::vector<WriteOnceKey> & keys);
+    /// `delivered`, when set, holds the leading keys of whole chunks already deleted, also when this throws.
+    void sendIntentDeletes(CasOperation & op, const std::vector<WriteOnceKey> & keys, size_t * delivered = nullptr);
 
     void setRebuildEdgeBudgetForTest(uint64_t n) { rebuild_edge_budget_override = n; }
 
@@ -603,6 +942,10 @@ public:
         round_point_hook_for_test = std::move(hook);
     }
 
+    /// Runs `hook` on the round thread where a round records the counts of its `ReconcileNamespaceCatalog` row, so an
+    /// exception it throws is a failure of that record. Empty in production.
+    void setReconcileMetricsHookForTest(std::function<void()> hook) { reconcile_metrics_hook_for_test = std::move(hook); }
+
     /// Replaces the clock of the fold's intake family accounting, so a test can assert exact durations.
     void setIntakeClockForTest(UInt64 (*clock)() noexcept) { intake_clock_ns = clock; }
 
@@ -613,7 +956,7 @@ public:
     /// ref logs. GC never invents a ref transition, because doing so could make the fold disagree with the
     /// writer's durable ownership history.
 
-    /// DELETE-SITE INVARIANT: the round's `pending_deletes` phase in `runRegularRound` holds the ONLY content (blob
+    /// DELETE-SITE INVARIANT: the round's `DeleteScheduledBlobs` phase in `runRegularRound` holds the ONLY content (blob
     /// reachability) delete in the whole core, restricted to rows the adopted state published `pending`.
     /// The recheck's manifest-body exact-token delete (after its decrements are sealed), the retired-set
     /// drop, the resume path (GC metadata), dropNamespace (verbatim files), and the capability probe
@@ -628,6 +971,15 @@ private:
     /// committed write claimed a lease nobody held (or created an absent `gc/state`).
     bool acquireOrRenewLease(GcState & state, std::optional<Etag> & state_etag, bool allow_steal,
                              bool * claimed_never_held = nullptr);
+
+    /// `rebuildBaseline` without its row. `state_decode_error` receives the error of an undecodable `gc/state`.
+    RebuildReport rebuildBaselineUnlogged(bool force, std::optional<String> & state_decode_error);
+
+    /// Phase `CheckMountLeases`: fences the mounts whose lease this instance watched expire, with one
+    /// `MountFence` row each. Adds the fenced mounts to `report`.
+    /// `throw_if_stopped` runs before each page of the slot listing after the first; it throws to end the round.
+    void checkMountLeases(CasOperation & op, const GcEventRound & event_round, RoundReport & report,
+                          const std::function<void()> & throw_if_stopped);
 
     /// Restores the never-held lease over this rebuild's own claim, with one conditional write. Never
     /// throws: a lost or unanswered write is logged, and the caller's refusal stands.
@@ -664,6 +1016,12 @@ private:
     /// before it returns. A failed job leaks the keys it did not delete, and so does a job the pool refused.
     void removeWriteOnceOnIoPool(CasOperation & op, const std::vector<WriteOnceKey> & keys, NamespaceJanitorResult & out);
 
+    /// The intent create of one blob on an admitted worker operation. Logs a failure and counts an unconfirmed
+    /// create in `CASGCIntentCreatesUnconfirmed` on the calling thread.
+    IntentCreateResult createIntentOnWorker(CasOperation & worker, const Layout & layout, const BlobRef & ref,
+                                            const CanonicalIdentity & identity) const;
+
+    /// Returns the number of lives it warned about.
     void reportStuckRemovals(const RefPlan & plan, uint64_t current_round);
 
     /// What one fold produced. The blob deltas are sealed
@@ -751,7 +1109,7 @@ private:
         /// non-vacuity term can be satisfied, alongside `frontier_namespaces > 0`.
         bool catalog_cut_proved_empty = false;
 
-        /// The universe's size and how much of it this round proved, for the `fold_ref_intake` row: a
+        /// The universe's size and how much of it this round proved, for the `ReadRefChanges` row: a
         /// round that suppressed everything owes the reader the two numbers that explain why.
         uint64_t frontier_namespaces = 0;
         uint64_t frontier_proven = 0;
@@ -848,18 +1206,23 @@ private:
                     const RefPlan & walk_plan, UniversePolicy policy,
                     /// One instance for the WHOLE round, owned by `runRegularRound` and threaded through
                     /// every destructive-work family the round touches — see `GcRoundWorkBudget`.
-                    GcRoundWorkBudget & work_budget, bool run_orphan_manifest_sweep);
-
-    struct RedeleteIo
-    {
-        String blob_key;
-        Removal del = Removal::Gone;
-    };
+                    GcRoundWorkBudget & work_budget, bool run_orphan_manifest_sweep,
+                    const GcEventRound & event_round);
 
     struct IndexedException
     {
         size_t index;
         std::exception_ptr exception;
+    };
+
+    struct IoJobsResult
+    {
+        /// Jobs enqueued on the pool.
+        size_t scheduled = 0;
+        bool ran_inline = false;
+        /// What a job threw, the pool's first, the calling thread's last.
+        std::vector<std::exception_ptr> job_errors;
+        std::optional<IndexedException> job_schedule_error;
     };
 
     /// The settlement decisions of one shard in a round, counted where each is made: a decision whose
@@ -877,28 +1240,34 @@ private:
 
     struct RedeleteRoundContext
     {
-        uint64_t new_round;
-        uint64_t snap_generation;
+        const GcEventRound & event_round;
         uint64_t shard;
         GcRoundWorkBudget & round_work_budget;
         RoundReport & report;
         std::map<uint64_t, OutcomeLog> & outcomes;
         std::map<uint64_t, OutcomeTally> & outcome_tallies;
-        uint64_t & jobs_scheduled;
+        uint64_t & delete_jobs_scheduled;
+        uint64_t & delete_chunk_jobs_failed;
+        uint64_t & delete_chunk_job_schedule_failures;
+        uint64_t & delete_chunks;
+        ConditionalDeleteAttemptStats & delete_attempt_stats;
+        size_t & delete_blob_keys_per_chunk;
+        uint64_t & delete_blob_wave_microseconds;
     };
 
-    /// Sends the exact-token delete when the fold's `HEAD` showed the row's own incarnation; no request otherwise.
-    static RedeleteIo performRedeleteIo(const BodyDelete & body_delete, const Layout & layout, CasOperation & op);
+    /// Runs `job` `workers` times at once: `workers - 1` times on `pool`, enqueued first, then on the calling thread.
+    /// Each run gets its own operation under `op`'s generation and `liveness`. Returns after every enqueued job finished.
+    /// A refused enqueue ends the enqueueing; when nothing was enqueued, the calling thread does not run `job` either.
+    IoJobsResult runRedeleteIoJobs(ThreadPool & pool, size_t workers, const CasOperation & op, const Liveness & liveness,
+                                   const std::function<void(CasOperation &)> & job);
 
-    void applyRedeleteOutcome(RedeleteRoundContext & ctx, const RetiredEntry & entry, const RedeleteIo & io);
+    void applyRedeleteOutcome(RedeleteRoundContext & ctx, const BodyDelete & body_delete, Removal removal);
 
-    void reportRedeleteFailure(
-        RedeleteRoundContext & ctx,
-        const RetiredEntry & entry,
-        const Layout & layout,
-        std::exception_ptr exception,
-        std::optional<size_t> unsent_count = std::nullopt);
-
+    /// Deletes the bodies of `entries` with up to `concurrency` workers sharing one queue, then applies the answered
+    /// rows in `entries` order. Keys a multi-key request left unanswered after a store or transport failure go back to
+    /// the queue. Any other failure is final for its rows; only a delete marker, `LOGICAL_ERROR`, a stop and a lost
+    /// admission stop new requests. The rows not deleted count as failed and the first failure is rethrown, a delete
+    /// marker before any other.
     void redeleteBlobs(
         RedeleteRoundContext & ctx,
         const std::vector<BodyDelete> & entries,
@@ -971,8 +1340,7 @@ private:
     ///
     /// THROWS `CORRUPTED_DATA` on that refusal, and on a pool whose enumeration yielded no seal but
     /// which is not provably new. Returning `nullopt` is the VIRGIN verdict — logged at WARNING with
-    /// its evidence enumerated and counted by `CASGCRebuildVirginByEnumeration`, because it rests on
-    /// enumeration alone and no point read can prove it.
+    /// its evidence enumerated, because it rests on enumeration alone and no point read can prove it.
     std::optional<std::pair<uint64_t, uint64_t>> newestFoldSealRef();
 
     /// Read ONE part manifest named by `id`, validate it, and append sign*(+1) blob deltas for each
@@ -981,8 +1349,12 @@ private:
     /// PRESENT but fails refMatchesBody / manifestNamespaceMatches throws CORRUPTED_DATA.
     /// `txn_ordinal` stamps every delta this call pushes with the round-local ordinal of the ref
     /// transaction that emitted it (probe B2 — see `TxnApplyLedger`).
+    /// `staged_events`, when set and the store has an event sink, gets the manifest's `ManifestActivate` or
+    /// `ManifestRelease` event with what the body alone tells; the caller completes and emits it once the
+    /// transaction merges.
     bool foldManifestEdges(GcReadAhead & reads, const ManifestId & id, int sign, std::vector<BlobDelta> & deltas,
-                           std::map<ManifestId, Etag> & mf_cleanup, uint32_t txn_ordinal);
+                           std::map<ManifestId, Etag> & mf_cleanup, uint32_t txn_ordinal,
+                           std::vector<CasEvent> * staged_events = nullptr);
 
 
 
@@ -1003,7 +1375,7 @@ private:
     /// cursor). A namespace with no checkpoint base, or an invalid triple, is leak-only this pass.
     void cleanupRefObjects(
         const FoldResult & folded, const GcLease & adopted_lease, bool suppress_destructive,
-        GcRoundWorkBudget & work_budget, RefCleanupPassStats & stats);
+        GcRoundWorkBudget & work_budget, RefCleanupPassStats & stats, GcPhaseTimer & progress);
 
     /// Emit the sweep's per-pass retention rollup, throttled (see `last_retain_rollup`). Separate from
     /// the pass itself so the phase row and the log line read the SAME counters rather than two
@@ -1042,12 +1414,16 @@ private:
     /// the fold does the strict validation and the round-abort. This never throws on a malformed key,
     /// including the one shape `parseRefObjectKey` refuses by name -- see
     /// `parseRefObjectKeyForEnumeration`.
-    RefScanSummary enumerateRefPrefix();
+    /// `progress`, when set, shows the pages listed so far. `throw_if_stopped` runs before each page after the first;
+    /// it throws to end the enumeration.
+    RefScanSummary enumerateRefPrefix(GcPhaseTimer * progress = nullptr, const std::function<void()> & throw_if_stopped = {});
 
     /// The round's ONE hint enumeration (`enumerateRefPrefix`), followed by its one fresh catalog cut
     /// and the validated adopted-parent rows. Its `RoundInput` can only be moved into the authoritative
     /// plan builder; the resulting `RefPlan` owns all three and is the only value that reaches consumers.
-    RoundInput listRefPrefix(const GcState & state, const std::optional<Etag> & state_etag);
+    /// `throw_if_stopped` is passed to `enumerateRefPrefix`.
+    RoundInput listRefPrefix(const GcState & state, const std::optional<Etag> & state_etag, GcPhaseTimer * progress = nullptr,
+                             const std::function<void()> & throw_if_stopped = {});
 
     /// (`reclaimDroppedShards` was removed with the snapshot+log ref model: there is no mutable
     /// per-namespace shard object to tombstone and reclaim; the perpetual janitor owns dead-life bytes.)
@@ -1072,10 +1448,14 @@ private:
     /// round declined to delete would strand that generation's whole prefix permanently.
     void pruneSupersededGenerations(uint64_t adopted_generation, uint64_t attempt, GcState & next,
                                     const std::set<uint64_t> & referenced_generations,
-                                    bool suppress_destructive, GcRoundWorkBudget & work_budget);
+                                    bool suppress_destructive, GcRoundWorkBudget & work_budget, GcPhaseTimer & progress);
 
     /// Read the fold seal for (generation, attempt) (nullopt when absent). Used by resume + parent-cursor reads.
     std::optional<CasFoldSeal> readFoldSeal(uint64_t generation, uint64_t attempt);
+
+    /// The counts of the `ReconcileNamespaceCatalog` row. Called from a scope guard, also while an exception unwinds, so a
+    /// failure is logged and the row lacks the counts.
+    void recordReconcileMetrics(GcPhaseTimer & t, uint64_t completed_erases, uint64_t cancelled_creating) const noexcept;
 
     /// Update the remembered observation (steal protocol step 3/4).
     void rememberObservation(const GcLease & lease);
@@ -1086,11 +1466,12 @@ private:
     void refreshAuthority(uint64_t admitted_generation, const Retry & policy = Retry::standard());
 
     PoolPtr store;
-    /// Where `GcPhaseTimer` sends one record per GC phase. Empty unless a `CasGcScheduler` installed one
-    /// for the current round, in which case every phase of that round emits a row.
-    GcPhaseSink phase_sink;
+    /// Where `GcPhaseTimer` reports each GC phase. Empty unless a `CasGcScheduler` installed them for the current
+    /// round, in which case every phase of that round emits a row and shows in its live state.
+    GcPhaseHooks phase_hooks;
     /// See `setStopSignal`. Empty: the intake is never stopped.
     std::function<bool()> stop_signal;
+    bool round_stop_observed = false;
     UInt128 gc_id{};   /// this leader's identity (random u128, never 0)
     /// Every round-engine log line goes through this logger (see the constructor's `log_` doc
     /// comment) so multi-disk processes can attribute GC logs to the disk/srid that produced them.
@@ -1101,6 +1482,9 @@ private:
     /// monotonic on this process, injected (tests), defaults to `Pool::bootMs()`. Never compared
     /// against another node's clock; see `computeHeartbeatFloor`.
     std::function<uint64_t()> mono_ms_fn;
+    /// Times blob delete requests, which a store can answer in well under a millisecond.
+    std::function<uint64_t()> mono_us_fn;
+    std::function<void(const BlobChunkSize::Chunk &, bool ended)> blob_chunk_hook;
 
     /// The successor of a fold cursor, remembered from this process's own fold that ended at an absent
     /// key. In-process only: nothing is persisted and `cas_fold_seal` does not change.
@@ -1118,6 +1502,8 @@ private:
     std::function<void()> post_hot_scan_catalog_read_hook_for_test;
     /// TEST SEAM ONLY: see setRoundPointHookForTest. Empty in production.
     std::function<void(const RoundPointSiteForTest &)> round_point_hook_for_test;
+    /// TEST SEAM ONLY: see setReconcileMetricsHookForTest.
+    std::function<void()> reconcile_metrics_hook_for_test;
     /// TEST SEAM ONLY: see setIntakeClockForTest.
     UInt64 (*intake_clock_ns)() noexcept = &steadyNowNs;
     /// TEST SEAM ONLY: see setRefPlanRetainedBytesForTest.
@@ -1164,6 +1550,18 @@ private:
     UInt128 last_seen_hb_owner{};
     uint64_t last_seen_hb_seq = 0;
 
+    /// The lease owner as `system.cas_gc` shows it. Kept apart from the steal observations above: every lease read
+    /// updates it, a manual round's included, and nothing reads it to decide.
+    struct LeaderSighting
+    {
+        GcLease lease;
+        std::optional<GcHeartbeat> heartbeat;
+    };
+    std::optional<LeaderSighting> leader_sighting;
+    std::optional<std::chrono::system_clock::time_point> leader_progress_time;
+    /// Records a read of the lease, with the heartbeat read beside it if any, and shows it through the live publisher.
+    void noteLeaderSighting(const GcLease & lease, const std::optional<GcHeartbeat> & heartbeat) noexcept;
+
     /// The heartbeat gate's cross-round, per-srid
     /// write-token observation (`computeHeartbeatFloor`'s `obs` argument). In-memory only — a new
     /// leader (after a steal, or a process restart) starts empty, which only delays fencing an
@@ -1184,19 +1582,23 @@ private:
     std::optional<std::pair<SweepRetainClass, uint64_t>> last_retain_rollup;
     uint64_t retain_rollup_passes_since_report = 0;
 
-    /// The GC I/O pool: the fold's and rebuild's read-ahead, the orphan-manifest sweep planning reads,
-    /// the `pending_deletes` fan-out and the namespace janitor's batch deletes, sized by `gc_io_concurrency`. A
+    /// The GC I/O pool: the fold's and rebuild's read-ahead, the fold's jobs, the orphan-manifest sweep planning reads,
+    /// the `DeleteScheduledBlobs` fan-out and the namespace janitor's batch deletes, sized by `gc_io_concurrency`. A
     /// `unique_ptr` because the size comes from `store->poolConfig()`, which may only be read after the
     /// constructor body has validated `store`.
     std::unique_ptr<ThreadPool> io_pool;
     std::optional<size_t> io_pool_refuse_at_for_test;
+
+    /// Guards `blob_chunk_size` and the queue of the running `redeleteBlobs` call; never held across a request.
+    mutable std::mutex blob_chunk_mutex;
+    BlobChunkSize blob_chunk_size;
 
     /// Probe B1's two numbers for the round: the ref-log POSITIONS the sealed coverage declares covered
     /// (counted arithmetically over each namespace's cut -- not by listed ids, which under arithmetic
     /// intake say nothing about what was applied), and the ref logs that actually folded. They are EQUAL
     /// on every committed round (the fold throws otherwise) -- carrying them is what turns "they are
     /// always equal" from an assumption into an observable property once the per-phase GC row emitter
-    /// reports them on the `fold_ref_intake` row.
+    /// reports them on the `ReadRefChanges` row.
     /// Both stay 0 on a ref-folding abort, where the identity does not apply.
     uint64_t logs_accounted_this_round = 0;
     uint64_t logs_applied_this_round = 0;

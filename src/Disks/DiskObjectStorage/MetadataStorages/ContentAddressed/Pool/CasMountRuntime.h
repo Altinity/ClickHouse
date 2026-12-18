@@ -269,7 +269,7 @@ public:
 
     /// One-way terminal transition to `IdentityLost`, from `TransientNotLive` only (a compare-exchange
     /// FROM `TransientNotLive`, so it is idempotent and cannot fire from `Live`/`Vanished`). On the
-    /// transition it emits ONE WARN and one `CASIdentityLost` ProfileEvent. `IdentityLost` is a
+    /// transition it emits ONE WARN and one `CASDisksIdentityLost` ProfileEvent. `IdentityLost` is a
     /// fail-loud TERMINAL state — `remountTerminal` reports it, so the remount worker self-exits
     /// (and the GC scheduler self-exits, through `Pool`) at its next boundary; there is no demoted observer.
     /// It deliberately does NOT publish the `vanished_intent` latch (which is reserved for the `Vanished*`
@@ -296,7 +296,7 @@ public:
     /// One-way transition to a fully-terminal `Vanished` value (spec §3). Publishes the terminal-intent
     /// latch (so the runtime stops scheduling remount work and the remount loop exits at its next step
     /// boundary) if it is not already published, records `reason`, stores the state, then emits ONE WARN +
-    /// one `CASDataRootVanished` ProfileEvent. Idempotent: the first terminal STATE transition wins (a
+    /// one `CASDisksVanished` ProfileEvent. Idempotent: the first terminal STATE transition wins (a
     /// dedicated latch keyed separately from `vanished_intent`, because FORGET publishes that intent latch
     /// early at step 1). `which` MUST be one of the two `Vanished*` values (`VanishedReplaced` or
     /// `VanishedForgotten`). `reason` is retained and
@@ -315,8 +315,8 @@ public:
     const String & vanishedReason() const { return vanished_reason; }
 
     /// Wall-clock second (`system_clock`, seconds since epoch) at which the pool ENTERED its current
-    /// non-`Live` lifecycle state, or 0 while `Live`. This is the `since` the non-gated
-    /// `system.cas_mounts` lifecycle snapshot (spec §7) reports. Written (release) at each
+    /// non-`Live` lifecycle state, or 0 while `Live`. This is the value
+    /// `system.cas_disks.non_live_start_time` reports. Written (release) at each
     /// lifecycle edge — `noteLeaseLost`/`enterIdentityLost`/`enterVanished` set it to now, `noteRemounted`
     /// clears it to 0 — and by `setLifecycleForTest`, so a forced state carries a `since` indistinguishable
     /// from a naturally-reached one.
@@ -342,6 +342,20 @@ public:
     /// `Live` and the fence is not lost: the renewal keeps retrying and writes are paused. Empty while
     /// writes are admitted. I/O-free.
     std::optional<uint64_t> writesPausedSinceBootMs() const;
+    /// Counts `CASMountWritePauses` once per lease deadline that writes paused under. Cheap and lock-free, so
+    /// the renewal attempts and the lifecycle snapshot of every metrics update both call it.
+    void countWritePause() const;
+    /// Whether the mount fence is lost: writes are refused whatever the lifecycle says, for example while a forget
+    /// runs, when the pool stays `Live` until it vanishes.
+    bool mountFenceLost() const { return mount_fence.lost.load(std::memory_order_acquire); }
+
+    /// Milliseconds of write admission left under the armed lease deadline, after the room one write and the
+    /// safety margin need: 0 once writes are paused or the fence is lost, empty while no deadline is armed.
+    /// Reads only atomics, so it never waits on a renewal.
+    std::optional<uint64_t> writeAdmissionRemainingMs() const;
+
+    /// The renewal driver's state. Takes `driver_mutex`, which is never held across a store request.
+    RenewalDriverState renewalDriverState() const;
 
     /// TRUE once the pool has reached — or is being driven toward — a state on which the self-remount
     /// worker must stop: a published terminal `Vanished` intent (`vanished_intent` — set early by
@@ -440,7 +454,7 @@ public:
 
     /// Forward renewer events to the injected sink. The sink is held by reference so it observes the
     /// owning pool's current event routing for the runtime's entire lifetime.
-    void emitEvent(CasEvent && e) const { if (event_sink) event_sink(std::move(e)); }
+    void emitEvent(CasEvent && e) const { if (event_sink.installed()) event_sink(std::move(e)); }
 
 private:
     class DriverLease
@@ -571,6 +585,8 @@ private:
     /// `fenceGeneration`/`checkFenceOrThrow`.
     std::atomic<uint64_t> fence_generation{0};
     std::atomic<bool> writes_paused_warned{false};
+    /// The latest lease deadline a write pause was counted under, zero before the first; only moves forward.
+    mutable std::atomic<uint64_t> write_pause_counted_deadline{0};
     std::function<void()> arm_mount_fence_interposition_hook_for_test;
 
     /// The pool lifecycle condition. Starts `Live`. Non-terminal transitions

@@ -192,6 +192,7 @@ namespace ErrorCodes
     extern const int TOO_MANY_COLUMNS;
     extern const int UNSUPPORTED_METHOD;
     extern const int ACCESS_DENIED;
+    extern const int SUPPORT_IS_DISABLED;
 }
 
 namespace
@@ -2852,8 +2853,27 @@ JoinTreeQueryPlan buildQueryPlanForTableExpression(TableExpressionNodePtr table_
                     if (query_context->canUseParallelReplicasCustomKey() && to_stage_supports_custom_key
                         && query_context->getClientInfo().distributed_depth == 0)
                     {
-                        if (auto cluster = query_context->getClusterForParallelReplicas();
-                            query_context->canUseParallelReplicasCustomKeyForCluster(*cluster))
+                        auto cluster = query_context->getClusterForParallelReplicas();
+
+                        /// The replicas receive this read as query text and match `additional_table_filters` on their own:
+                        /// against their own current database and against the table expression renamed to `__table1`.
+                        /// A filter that matched here can miss there, and the replicas would return the rows it excludes.
+                        /// The custom-key read cannot ship the plan with the filters applied (`serialize_query_plan`), so
+                        /// keep the local read, as the task-based path does. The text is the whole query, so filters set in
+                        /// any of its subqueries count.
+                        bool use_custom_key = query_context->canUseParallelReplicasCustomKeyForCluster(*cluster);
+                        if (use_custom_key && queryTreeSetsAdditionalTableFilters(table_expression_query_info.query_tree.get()))
+                        {
+                            if (settings[Setting::allow_experimental_parallel_reading_from_replicas] >= 2)
+                                throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+                                    "additional_table_filters is not supported with parallel replicas with a custom key");
+
+                            LOG_DEBUG(getLogger("Planner"),
+                                "Disabling parallel replicas with a custom key to execute a query with additional_table_filters");
+                            use_custom_key = false;
+                        }
+
+                        if (use_custom_key)
                         {
                             /// The key is evaluated on the replicas on behalf of this user.
                             auto custom_key_ast = parseCustomKeyForTable(settings[Setting::parallel_replicas_custom_key], *query_context);
@@ -3132,6 +3152,21 @@ JoinTreeQueryPlan buildQueryPlanForTableExpression(TableExpressionNodePtr table_
             else
             {
                 const auto * column_identifier = table_expression_data.getColumnIdentifierOrNull(output_node->result_name);
+
+                /// `IStorageCluster` read up to `FetchColumns` (a join or `IN` subquery kept on the initiator) returns the
+                /// shard's identifiers. The shard re-analyzes a single-table query, so they are `__table1.<column>`,
+                /// while this table may be `__table2` or later here. Map them to this table's identifiers.
+                if (!column_identifier)
+                {
+                    const auto & read_storage = table_node ? table_node->getStorage()
+                        : (table_function_node ? table_function_node->getStorage() : StoragePtr{});
+                    static constexpr std::string_view shard_table_prefix = "__table1.";
+                    if (dynamic_cast<const IStorageCluster *>(read_storage.get())
+                        && output_node->result_name.starts_with(shard_table_prefix))
+                        column_identifier = table_expression_data.getColumnIdentifierOrNull(
+                            output_node->result_name.substr(shard_table_prefix.size()));
+                }
+
                 if (!column_identifier)
                 {
                     /// This is needed only for distributed over distributed case with plan serialization as well.

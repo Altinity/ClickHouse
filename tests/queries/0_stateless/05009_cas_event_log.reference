@@ -1,4 +1,8 @@
 rows	2000
 1
 has_blob_put	1
+blob_write	1
+manifest_write	1	1
+manifest_files	1	1	1
+ref_publish	1	1
 ok

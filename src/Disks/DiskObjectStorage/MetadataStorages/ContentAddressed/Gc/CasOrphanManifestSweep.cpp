@@ -1,4 +1,5 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasOrphanManifestSweep.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasOwner.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequests.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasEvent.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
@@ -12,7 +13,6 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcShardPlan.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcKeyReader.h>
 #include <Common/Exception.h>
-#include <Common/ProfileEvents.h>
 #include <Common/ThreadPool.h>
 #include <Common/logger_useful.h>
 #include <algorithm>
@@ -21,23 +21,11 @@
 #include <set>
 #include <limits>
 
-namespace ProfileEvents
-{
-    extern const Event CASGCEnumerationPages;
-}
-
 namespace DB::Cas
 {
 
 namespace
 {
-
-/// Hook used by this file's GC-owned enumeration calls to `forEachListedKey` and `recoverRefTable`.
-/// It increments once per physical LIST page, never once per listed key.
-void onGcEnumerationPage()
-{
-    ProfileEvents::increment(ProfileEvents::CASGCEnumerationPages);
-}
 
 /// The durable build floor is stored in the per-server mount lease together with the writer epoch. A
 /// namespace is rooted by `server_root_id`, but that id is a clean relative path and can contain slashes.
@@ -636,6 +624,8 @@ uint64_t sweepNamespace(Pool & store, const RootNamespace & ns, const BuildPrefi
     }
     catch (const Exception & e)
     {
+        /// Skipped with a warning, a stopped owner's failure would let the drain go on after the stop.
+        rethrowIfStoppedOwnersFailure();
         LOG_WARNING(getLogger("CasOrphanManifestSweep"),
                     "CAS orphan sweep: namespace {} protection view unavailable ({}); skipping its deletions",
                     ns.string(), e.message());
@@ -653,6 +643,8 @@ uint64_t sweepNamespace(Pool & store, const RootNamespace & ns, const BuildPrefi
     uint64_t deleted = 0;
     op.forEachListedKey(prefix_key, [&](const ListedKey & listed)
     {
+        throwIfQueryStopped();
+        throwIfBackgroundStopped();
         if (protection.active.contains(listed.key))
             return true;   /// owned by a committed or precommit owner — never sweep
 
@@ -676,7 +668,7 @@ uint64_t sweepNamespace(Pool & store, const RootNamespace & ns, const BuildPrefi
         /// already reclaimed it" race, not a failure. A THROWN exception (a transient backend hiccup)
         /// is the one thing `warnings` changes: opted-in (non-null), it is recorded and the sweep moves
         /// to the next key; opted-out (nullptr, every pre-existing caller), it propagates exactly as
-        /// before (fail-close).
+        /// before (fail-close). A failure after an owner stopped propagates either way.
         try
         {
             const std::optional<Meta> head = op.head(listed.key, Retry::standard());
@@ -687,6 +679,7 @@ uint64_t sweepNamespace(Pool & store, const RootNamespace & ns, const BuildPrefi
         }
         catch (...)
         {
+            rethrowIfStoppedOwnersFailure();
             if (!warnings)
                 throw;
             warnings->push_back("CAS orphan sweep: " + listed.key + " delete failed: "
@@ -694,7 +687,7 @@ uint64_t sweepNamespace(Pool & store, const RootNamespace & ns, const BuildPrefi
             return op.admitted();
         }
         return true;
-    }, Retry::standard(), CasOperation::kCasListPageKeys, onGcEnumerationPage);
+    }, Retry::standard());
     return deleted;
 }
 
@@ -729,9 +722,6 @@ ManifestSweepResult planManifestCursorPage(
         reader = std::make_unique<InlineKeyReader>(op);
     const ListPage page = op.list(layout.casManifestsPrefix(), cursor, list_budget, Retry::standard());
     result.orphan_manifest_sweep_page_listed = true;
-    /// This pass fetches exactly one page per round (the cursor advances across rounds, not within this
-    /// call), so the metric increments once per call, not once per listed key.
-    ProfileEvents::increment(ProfileEvents::CASGCEnumerationPages);
 
     /// One seal and one later catalog cut for the whole page; every namespace joins through those same
     /// immutable observations.

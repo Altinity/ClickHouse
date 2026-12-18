@@ -268,9 +268,9 @@ public:
 
     /// Ref-only resolution (per-part reads, part-dir existence, publish stamps): no
     /// manifest is read. `CachedForLoad` = stale-tolerant; other modes force-fresh. `audit` defaults to
-    /// `Emit` so every caller other than `getView` keeps emitting `RefResolve` unchanged; `getView`
-    /// passes `Deferred` and re-emits the event itself once it knows whether a warm view-cache hit
-    /// served the call without doing any real resolve work.
+    /// `Emit` so every caller other than `getView` reports the resolve unchanged; `getView` passes
+    /// `Deferred` and reports it itself once it knows whether a warm view-cache hit served the call
+    /// without doing any real resolve work.
     std::optional<Cas::Resolved> resolve(const PartRefKey & key, Freshness freshness,
                                          Cas::ResolveAudit audit = Cas::ResolveAudit::Emit) const;
     bool existsRef(const PartRefKey & key, Freshness freshness) const;
@@ -323,7 +323,8 @@ public:
     /// committed map alone could be a drop that is durable but not yet applied. Reads the pinned table only, then
     /// reads the mount slot when the ledger confirms. Anything but `Yes` is a refusal: `No` when the source is
     /// not the current binding, `Unknown` when it cannot be shown to be before the request deadline. A transient
-    /// transport failure of the slot read is reissued until that deadline; any other failure propagates at once.
+    /// transport failure of the slot read is reissued until the end of the read's own request window;
+    /// any other failure propagates at once.
     /// Call it with no ledger lock held.
     ConfirmAnswer confirmCopySource(const CopySource & source) const;
     /// Moves a committed ref by publishing the source entries at `dst` and then dropping `src` only while it still
@@ -459,11 +460,6 @@ private:
             tryLogCurrentException(getLogger("CachedPartFolderAccess"), failure_message);
         }
     }
-    /// Emits the same `RefResolve` `CasEvent` `CasRefLedger::resolveRef` would have emitted for
-    /// `resolved`, a no-op when no sink is installed. Used by `getView`, which defers the emit from its
-    /// own `resolve(..., ResolveAudit::Deferred)` call so it can skip it on a warm view-cache hit that
-    /// served without any real resolve work.
-    void emitResolveEvent(const PartRefKey & key, const Cas::Resolved & resolved) const;
 
     /// Decision journal for `explain` (test/log-only). Bounded by wholesale
     /// clear — debug state, never consulted by the read/write paths.

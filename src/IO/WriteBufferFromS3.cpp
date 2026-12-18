@@ -8,6 +8,7 @@
 
 #include <Common/OpenTelemetryTraceContext.h>
 #include <Common/ThreadPoolTaskTracker.h>
+#include <Common/ThreadStatus.h>
 #include <Common/logger_useful.h>
 #include <Common/ProfileEvents.h>
 #include <Common/Throttler.h>
@@ -86,6 +87,20 @@ struct WriteBufferFromS3::PartData
         return data_size == 0;
     }
 };
+
+namespace
+{
+
+/// `S3::constructNotCounted(make)` when `expected`, otherwise `make()`.
+template <typename Make>
+S3Exception constructRecordedUnless(bool expected, Make && make)
+{
+    if (expected)
+        return S3::constructNotCounted(std::forward<Make>(make));
+    return std::forward<Make>(make)();
+}
+
+}
 
 static BufferAllocationPolicyPtr createBufferAllocationPolicy(const S3::S3RequestSettings & settings)
 {
@@ -493,6 +508,9 @@ void WriteBufferFromS3::abortMultipartUpload()
         return;
     }
 
+    /// Keep the retries of this cleanup when the query or merge is cancelled. The in-flight parts are already waited for.
+    ThreadStatus::QueryCancellationBlocker cancellation_blocker;
+
     LOG_INFO(log, "Abort multipart upload. {}", getVerboseLogDetails());
 
     S3::AbortMultipartUploadRequest req;
@@ -682,6 +700,9 @@ bool WriteBufferFromS3::completeMultipartUpload()
     /// createMultipartUpload throws first). Marking it anyway lets Task 4's native adapter reject a
     /// conditional CompleteMultipartUpload outright if that invariant is ever violated.
     req.setNativeConditional(write_settings.object_storage_request_mode == ObjectStorageRequestMode::NativeConditional);
+    req.setExpectedAnswers(
+        {.missing_key = write_settings.object_storage_write_condition_failure_is_expected,
+         .precondition_failed = write_settings.object_storage_write_condition_failure_is_expected});
 
     Aws::S3::Model::CompletedMultipartUpload multipart_upload;
     for (size_t i = 0; i < multipart_tags.size(); ++i)
@@ -698,6 +719,8 @@ bool WriteBufferFromS3::completeMultipartUpload()
     size_t max_retry = std::max<UInt64>(request_settings[S3RequestSetting::max_unexpected_write_error_retries].value, 1UL);
     Aws::S3::S3Errors last_error_type = Aws::S3::S3Errors::NO_SUCH_KEY;
     String last_error_details;
+    /// Only the last answer decides whether the summary exception is recorded; a CAS write makes one attempt.
+    bool last_answer_declared = false;
     for (size_t i = 0; i < max_retry; ++i)
     {
         ProfileEvents::increment(ProfileEvents::S3CompleteMultipartUpload);
@@ -722,7 +745,11 @@ bool WriteBufferFromS3::completeMultipartUpload()
             return true;
         }
 
-        ProfileEvents::increment(ProfileEvents::WriteBufferFromS3RequestsErrors, 1);
+        /// The method must be the HTTP method of the request that was sent: the declaration depends on it.
+        last_answer_declared = S3::isExpectedAnswer(
+            S3::Client::getConfirmableAnswers(req, Aws::Http::HttpMethod::HTTP_POST), outcome.GetError());
+        if (!last_answer_declared)
+            ProfileEvents::increment(ProfileEvents::WriteBufferFromS3RequestsErrors, 1);
 
         const auto & error = outcome.GetError();
         if (isTransientCompleteMultipartUploadError(error))
@@ -736,18 +763,24 @@ bool WriteBufferFromS3::completeMultipartUpload()
         {
             /// Pass the canonical S3 error name: a conditional-write 412 is UNMODELED for the SDK
             /// (the error type is UNKNOWN), so the name is the caller's only typed signal.
-            throw S3Exception(
-                PreformattedMessage::create("Message: {}, Key: {}, Bucket: {}, Tags: {}",
-                    error.GetMessage(), key, bucket, fmt::join(multipart_tags.begin(), multipart_tags.end(), " ")),
-                error.GetErrorType(),
-                error.GetExceptionName());
+            throw constructRecordedUnless(last_answer_declared, [&]
+            {
+                return S3Exception(
+                    PreformattedMessage::create("Message: {}, Key: {}, Bucket: {}, Tags: {}",
+                        error.GetMessage(), key, bucket, fmt::join(multipart_tags.begin(), multipart_tags.end(), " ")),
+                    error.GetErrorType(),
+                    error.GetExceptionName());
+            });
         }
     }
 
-    throw S3Exception(
-        last_error_type,
-        "Message: Multipart upload failed with a transient error ({}), retries {}, Key: {}, Bucket: {}",
-        last_error_details, max_retry, key, bucket);
+    throw constructRecordedUnless(last_answer_declared, [&]
+    {
+        return S3Exception(
+            last_error_type,
+            "Message: Multipart upload failed with a transient error ({}), retries {}, Key: {}, Bucket: {}",
+            last_error_details, max_retry, key, bucket);
+    });
 }
 
 S3::PutObjectRequest WriteBufferFromS3::getPutRequest(PartData & data)
@@ -782,6 +815,9 @@ S3::PutObjectRequest WriteBufferFromS3::getPutRequest(PartData & data)
     /// The actual PUT that produces a CAS incarnation token: eligible for the typed NativeConditional
     /// HTTP mode when the caller marked this write as such (see WriteSettings::object_storage_request_mode).
     req.setNativeConditional(write_settings.object_storage_request_mode == ObjectStorageRequestMode::NativeConditional);
+    req.setExpectedAnswers(
+        {.missing_key = write_settings.object_storage_write_condition_failure_is_expected,
+         .precondition_failed = write_settings.object_storage_write_condition_failure_is_expected});
 
     return req;
 }
@@ -801,6 +837,8 @@ void WriteBufferFromS3::makeSinglepartUpload(WriteBufferFromS3::PartData && data
         size_t content_length = request.GetContentLength();
 
         size_t max_retry = std::max<UInt64>(request_settings[S3RequestSetting::max_unexpected_write_error_retries].value, 1UL);
+        /// Only the last answer decides whether the summary exception is recorded; a CAS write makes one attempt.
+        bool last_answer_declared = false;
         for (size_t i = 0; i < max_retry; ++i)
         {
             ProfileEvents::increment(ProfileEvents::S3PutObject);
@@ -827,7 +865,11 @@ void WriteBufferFromS3::makeSinglepartUpload(WriteBufferFromS3::PartData && data
                 return;
             }
 
-            ProfileEvents::increment(ProfileEvents::WriteBufferFromS3RequestsErrors, 1);
+            /// The method must be the HTTP method of the request that was sent: the declaration depends on it.
+            last_answer_declared = S3::isExpectedAnswer(
+                S3::Client::getConfirmableAnswers(request, Aws::Http::HttpMethod::HTTP_PUT), outcome.GetError());
+            if (!last_answer_declared)
+                ProfileEvents::increment(ProfileEvents::WriteBufferFromS3RequestsErrors, 1);
 
             if (outcome.GetError().GetErrorType() == Aws::S3::S3Errors::NO_SUCH_KEY)
             {
@@ -853,18 +895,24 @@ void WriteBufferFromS3::makeSinglepartUpload(WriteBufferFromS3::PartData && data
                               outcome.GetError().GetExceptionName(), outcome.GetError().GetMessage(), bucket, key, content_length);
                 /// Pass the canonical S3 error name: a conditional-write 412 is UNMODELED for the SDK
                 /// (the error type is UNKNOWN), so the name is the caller's only typed signal.
-                throw S3Exception(
-                    PreformattedMessage::create("Message: {}, bucket {}, key {}, object size {}",
-                        outcome.GetError().GetMessage(), bucket, key, content_length),
-                    outcome.GetError().GetErrorType(),
-                    outcome.GetError().GetExceptionName());
+                throw constructRecordedUnless(last_answer_declared, [&]
+                {
+                    return S3Exception(
+                        PreformattedMessage::create("Message: {}, bucket {}, key {}, object size {}",
+                            outcome.GetError().GetMessage(), bucket, key, content_length),
+                        outcome.GetError().GetErrorType(),
+                        outcome.GetError().GetExceptionName());
+                });
             }
         }
 
-        throw S3Exception(
-            Aws::S3::S3Errors::NO_SUCH_KEY,
-            "Message: Single part upload failed with NO_SUCH_KEY error, retries {}, Key: {}, Bucket: {}",
-            max_retry, key, bucket);
+        throw constructRecordedUnless(last_answer_declared, [&]
+        {
+            return S3Exception(
+                Aws::S3::S3Errors::NO_SUCH_KEY,
+                "Message: Single part upload failed with NO_SUCH_KEY error, retries {}, Key: {}, Bucket: {}",
+                max_retry, key, bucket);
+        });
     };
 
     task_tracker->add(std::move(upload_worker));

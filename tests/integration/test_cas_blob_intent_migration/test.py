@@ -35,6 +35,13 @@ TOOL_CONFIG = "tool_disk.xml"
 
 MAX_ROUNDS = 40
 
+# The tables of the shared pool. The duplicate insert of the current image must reproduce the bytes of the part the
+# 26.6.4 image wrote, so no file of the part may depend on the build's compressors: the output of `lz4` and `zstd`
+# changes between their versions (e.g. `lz4` 1.10 -> 1.11). The columns, the marks and the primary index are stored
+# uncompressed.
+TABLE_COLUMNS = "(a UInt64 CODEC(NONE), s String CODEC(NONE))"
+TABLE_SETTINGS = "storage_policy = 'cas_shared', compress_marks = 0, compress_primary_key = 0"
+
 # A bounded wait on the background GC loop of the upgraded server, which takes the stopped server's lease over.
 GC_TAKEOVER_RETRIES = 120
 GC_TAKEOVER_SLEEP = 1.0
@@ -105,6 +112,7 @@ def marker_keys():
 
 
 def gc_round(node, disk):
+    # The `old` instance runs the 26.6.4 image: its row keeps the column names of that release.
     rows = node.query("SYSTEM CAS GC RUN '{}'".format(disk), parse="dict")
     assert len(rows) == 1, rows
     return rows[0]
@@ -153,8 +161,9 @@ def condemned_pool():
 
     for table, offset in (("t_keep", 0), ("t_a", 1000000), ("t_b", 2000000)):
         old.query(
-            "CREATE TABLE {} (a UInt64, s String) ENGINE = MergeTree ORDER BY a "
-            "SETTINGS storage_policy = 'cas_shared'".format(table)
+            "CREATE TABLE {} {} ENGINE = MergeTree ORDER BY a SETTINGS {}".format(
+                table, TABLE_COLUMNS, TABLE_SETTINGS
+            )
         )
         old.query(
             "INSERT INTO {} SELECT number + {}, toString(number) FROM numbers(1000)".format(
@@ -286,8 +295,9 @@ def upgraded_new_server(condemned_pool, migrated_pool):
     new.start_clickhouse()
     # The server root of the old image: the table of the old image keeps its namespace.
     new.query(
-        "ATTACH TABLE t_keep UUID '{}' (a UInt64, s String) ENGINE = MergeTree ORDER BY a "
-        "SETTINGS storage_policy = 'cas_shared'".format(condemned_pool["keep_uuid"])
+        "ATTACH TABLE t_keep UUID '{}' {} ENGINE = MergeTree ORDER BY a SETTINGS {}".format(
+            condemned_pool["keep_uuid"], TABLE_COLUMNS, TABLE_SETTINGS
+        )
     )
     return new
 
@@ -306,14 +316,14 @@ def test_data_reads_back(upgraded_new_server):
     assert new.query("SELECT sum(length(s)) FROM t_keep").strip() == "2890"
 
 
+# An insert sends `HEAD` only to blobs and `GET` only to deletion intents; its other `PUT`s, of the manifest and the
+# ref logs, are the same for both inserts.
 DUPLICATE_INSERT_EVENTS = (
-    "CASBlobUploadFanoutTasks",
-    "CASBlobHead",
-    "CASBlobHeadMiss",
-    "CASBlobIntentGet",
-    "CASBlobPut",
-    "CASBlobReuseIntentPresent",
-    "CASBlobBodyPutAvoided",
+    "S3HeadObject",
+    "S3GetObject",
+    "S3PutObject",
+    "CASBlobsWritten",
+    "CASBlobsReused",
 )
 
 
@@ -322,8 +332,7 @@ def duplicate_inserts(upgraded_new_server, migrated_pool):
     """The rows of `t_keep`, which the old image wrote, inserted twice into a new table."""
     new = upgraded_new_server
     new.query(
-        "CREATE TABLE t_dup (a UInt64, s String) ENGINE = MergeTree ORDER BY a "
-        "SETTINGS storage_policy = 'cas_shared'"
+        "CREATE TABLE t_dup {} ENGINE = MergeTree ORDER BY a SETTINGS {}".format(TABLE_COLUMNS, TABLE_SETTINGS)
     )
     insert = "INSERT INTO t_dup SELECT number, toString(number) FROM numbers(1000)"
     new.query(insert, query_id="dup_first")
@@ -346,25 +355,23 @@ def test_duplicate_insert_reuses_with_two_reads(upgraded_new_server, duplicate_i
     reuses every one with `HEAD` and an intent `GET`, and sends no body.
     """
     first, second = duplicate_inserts["first"], duplicate_inserts["second"]
-    blobs = first["CASBlobUploadFanoutTasks"]
+    blobs = first["S3HeadObject"]
     assert blobs > 0, first
-    assert first["CASBlobHead"] + first["CASBlobHeadMiss"] == blobs, first
+    # Only a `HEAD` that finds a body is followed by an intent `GET`, so the intent reads count the bodies found.
     # A body found by the first insert is one of the old image's: it has an intent, so it is published again.
-    assert first["CASBlobHead"] > 0, first
-    assert first["CASBlobReuseIntentPresent"] == first["CASBlobHead"], first
-    assert first["CASBlobIntentGet"] == first["CASBlobHead"], first
-    assert first["CASBlobPut"] == blobs, first
-    assert first["CASBlobBodyPutAvoided"] == 0, first
-    assert len(duplicate_inserts["republished"]) == first["CASBlobHead"], duplicate_inserts
+    found = first["S3GetObject"]
+    assert found > 0, first
+    assert first["CASBlobsWritten"] == blobs, first
+    assert first["CASBlobsReused"] == 0, first
+    assert len(duplicate_inserts["republished"]) == found, duplicate_inserts
     print("first insert:", first)
 
-    assert second["CASBlobUploadFanoutTasks"] == blobs, second
-    assert second["CASBlobHead"] == blobs, second
-    assert second["CASBlobHeadMiss"] == 0, second
-    assert second["CASBlobIntentGet"] == blobs, second
-    assert second["CASBlobPut"] == 0, second
-    assert second["CASBlobReuseIntentPresent"] == 0, second
-    assert second["CASBlobBodyPutAvoided"] == blobs, second
+    assert second["S3HeadObject"] == blobs, second
+    assert second["S3GetObject"] == blobs, second
+    assert second["CASBlobsWritten"] == 0, second
+    assert second["CASBlobsReused"] == blobs, second
+    # The bodies are the only `PUT`s one insert sends and the other does not.
+    assert first["S3PutObject"] - second["S3PutObject"] == blobs, (first, second)
     print("second insert:", second)
     assert upgraded_new_server.query("SELECT count() FROM t_dup").strip() == "2000"
 
@@ -399,8 +406,8 @@ def test_fsck_reports_no_dangling_ref_and_no_marker(upgraded_new_server, migrate
     new.query("SYSTEM FLUSH LOGS")
     bodies_deleted = int(
         new.query(
-            "SELECT sum(entries_bodies_deleted) FROM system.cas_gc_log "
-            "WHERE disk_name = '{}' AND event_type = 'Finish'".format(DISK)
+            "SELECT sum(blob_deletes_answered) FROM system.cas_gc_log "
+            "WHERE disk_name = '{}' AND event_type = 'RoundFinish'".format(DISK)
         ).strip()
     )
     assert bodies_deleted >= len(reclaimed), bodies_deleted
@@ -408,20 +415,10 @@ def test_fsck_reports_no_dangling_ref_and_no_marker(upgraded_new_server, migrate
     fsck = new.query("SYSTEM CAS FSCK '{}'".format(DISK), parse="dict")
     assert len(fsck) == 1, fsck
     report = fsck[0]
-    # The hard findings of `cas-fsck` (`kFsckHardFindings`), and the markers the tool removed.
-    for finding in (
-        "dangling",
-        "corrupted_runs",
-        "stale_edge",
-        "chain_broken",
-        "lifeless_keys",
-        "intent_malformed",
-        "intent_unread",
-        "pending_without_intent",
-        "legacy_marker",
-    ):
-        assert report[finding] == 0, (finding, report)
-    assert report["reachable"] > 0, report
+    # No hard finding of `cas-fsck`, and the markers the tool removed.
+    assert report["status"] == "Ok", report
+    assert report["legacy_markers"] == 0, report
+    assert report["blobs_reachable"] > 0, report
     assert new.query("SELECT count(), sum(a) FROM t_keep").strip() == "1000\t499500"
 
 
@@ -492,11 +489,11 @@ def test_head_token_form_per_store(case_id, policy, rows, payload_bytes, multipa
     node.query("DROP TABLE {} SYNC".format(table))
     for _ in range(MAX_ROUNDS):
         row = gc_round(node, disk)
-        if row["entries_intent_confirmed"] > 0:
+        if row["blobs_scheduled_for_deletion"] > 0:
             break
     else:
         pytest.fail("no round condemned the bodies of {}".format(table))
-    assert row["entries_bodies_deleted"] == 0, row
+    assert row["blob_deletes_answered"] == 0, row
 
     intents = list_keys(intents_prefix)
     for key, stat in stats.items():

@@ -6,7 +6,7 @@
 # renamed ref, no manifest publish under a ref other than the parts' own. The oracle is `system.cas_log`,
 # selected by what the events name (the table's namespace and the part ref names the test knows), not by
 # time: audit events are timestamped at delivery and can arrive after the removal returns. The test
-# waits for the terminal records, one `ref_drop` per outdated part, before counting. Background GC is off
+# waits for the terminal records, one `RefDrop` per outdated part, before counting. Background GC is off
 # on the disk. The namespace filter drops the disk's mount and watermark events and needs a table with a
 # UUID (an `Atomic` or `Replicated` database). Publications under a `tmp_` name are not counted: a part is
 # published once under its `tmp_*` name and then moved, so the oracle counts the committed name.
@@ -20,7 +20,7 @@ DISK="disk(type = object_storage, object_storage_type = local, metadata_type = c
     cas_server_root_id = '${CLICKHOUSE_DATABASE}_05054',
     cas_gc_enabled = 0,
     name = '${DISK_NAME}',
-    path = '${CLICKHOUSE_DATABASE}_05054_cas_pool/')"
+    path = '${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_05054_cas_pool/')"
 
 run_case()
 {
@@ -68,7 +68,7 @@ run_case()
     for _ in {1..120}
     do
         ${CLICKHOUSE_CLIENT} -q "SYSTEM FLUSH LOGS cas_log"
-        drops=$(${CLICKHOUSE_CLIENT} -q "SELECT countIf(event_type = 'ref_drop' AND has($outdated_names, ref_name))
+        drops=$(${CLICKHOUSE_CLIENT} -q "SELECT countIf(event_type = 'RefDrop' AND has($outdated_names, ref_name))
             FROM system.cas_log WHERE disk_name = '${DISK_NAME}' AND position(namespace, '$table_uuid') > 0")
         [ "$drops" -ge "$outdated" ] && break
         sleep 0.5
@@ -78,10 +78,10 @@ run_case()
         SELECT
             '$name',
             'delete_tmp_events', countIf(position(ref_name, 'delete_tmp_') > 0),
-            'ref_repoint', countIf(event_type = 'ref_repoint'),
-            'extra_manifest_publish', countIf(event_type = 'build_publish' AND NOT has($all_names, ref_name) AND NOT startsWith(ref_name, 'tmp_')),
-            'ref_drop_per_part', countIf(event_type = 'ref_drop' AND has($outdated_names, ref_name)) / $outdated,
-            'active_part_ref_drops', countIf(event_type = 'ref_drop' AND ref_name = '$active_name')
+            'ref_repoint', countIf(event_type = 'RefRepoint'),
+            'extra_manifest_publish', countIf(event_type = 'RefPublish' AND NOT has($all_names, ref_name) AND NOT startsWith(ref_name, 'tmp_')),
+            'ref_drop_per_part', countIf(event_type = 'RefDrop' AND has($outdated_names, ref_name)) / $outdated,
+            'active_part_ref_drops', countIf(event_type = 'RefDrop' AND ref_name = '$active_name')
         FROM system.cas_log
         WHERE disk_name = '${DISK_NAME}' AND position(namespace, '$table_uuid') > 0"
 

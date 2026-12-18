@@ -11,7 +11,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$CUR_DIR"/../shell_config.sh
 
 DISK_NAME="ca_05026_${CLICKHOUSE_TEST_UNIQUE_NAME}_${RANDOM}"
-POOL_DIR="${CLICKHOUSE_USER_FILES_UNIQUE}_05026_${RANDOM}"
+POOL_DIR="${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_TEST_UNIQUE_NAME}_05026_${RANDOM}"
 TABLE="t_05026_${CLICKHOUSE_TEST_UNIQUE_NAME}"
 
 ${CLICKHOUSE_CLIENT} --query "DROP TABLE IF EXISTS ${TABLE};"
@@ -48,8 +48,9 @@ ${CLICKHOUSE_CLIENT} --query "SELECT v, count() FROM ${TABLE} GROUP BY v ORDER B
 # No manifest body without a committed owner: the successful `INSERT` left nothing orphaned, and on the
 # broken tree the failed one did -- that object wedged every later collection round.
 ${CLICKHOUSE_CLIENT} --query "SYSTEM CAS FSCK '${DISK_NAME}'" --format TSVWithNames \
-    | awk -F'\t' 'NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
-                  { print "unreachable", $col["unreachable"]; print "dangling", $col["dangling"] }'
+    | awk -F'\t' 'function total(a, b) { return ($col[a] == "\\N" || $col[b] == "\\N") ? "NULL" : $col[a] + $col[b] }
+                  NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
+                  { print "unreachable", total("blobs_unreferenced", "manifests_unreferenced"); print "dangling", total("blobs_missing", "manifests_missing_or_mismatched") }'
 
 ${CLICKHOUSE_CLIENT} --query "DROP TABLE ${TABLE};"
 ${CLICKHOUSE_CLIENT} --query "SELECT 'dropped_ok';"

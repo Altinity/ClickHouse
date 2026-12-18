@@ -52,26 +52,12 @@ SCHEMA = (
 
 # Fields of the `SYSTEM CAS GC RUN` row that count as work done by a round.
 GC_WORK_FIELDS = (
-    "candidates_marked",
-    "objects_deleted",
+    "blobs_deleted",
     "manifests_deleted",
-    "entries_condemned",
-    "entries_intent_confirmed",
-    "entries_bodies_deleted",
-    "pending_candidates",
-    "pending_condemned",
-)
-
-# The hard findings of `SYSTEM CAS FSCK`: every term of the report's `clean` that the row carries.
-FSCK_HARD_FINDINGS = (
-    "dangling",
-    "stale_edge",
-    "corrupted_runs",
-    "chain_broken",
-    "lifeless_keys",
-    "intent_malformed",
-    "intent_unread",
-    "pending_without_intent",
+    "blobs_newly_condemned",
+    "blobs_scheduled_for_deletion",
+    "blob_deletes_answered",
+    "blobs_in_pipeline",
 )
 
 BAD_LOG_PATTERN = r"LOGICAL_ERROR|Logical error|CORRUPTED_DATA|[Bb]lob.* is missing|is missing.*[Bb]lob"
@@ -178,20 +164,31 @@ class GcLoop(threading.Thread):
 
 
 def drain_gc(nodes):
-    """Rounds on every node until the leader reports no work twice in a row; returns the rounds run."""
-    quiet = 0
-    for rounds in range(1, DRAIN_MAX_ROUNDS + 1):
+    """Rounds on every node until the leader reports no work twice in a row; returns the rounds run.
+
+    The background scheduler is paused meanwhile. Manual and scheduled rounds share one deferral counter and
+    the ninth round folds. When the scheduler's period is a little shorter than this loop's, the scheduler
+    wins every fold and every manual round here reports `TooFewChanges`: the drain never sees a quiet round.
+    """
+    for node in nodes:
+        node.query("SYSTEM CAS GC STOP {}".format(DISK))
+    try:
+        quiet = 0
+        for rounds in range(1, DRAIN_MAX_ROUNDS + 1):
+            for node in nodes:
+                row = gc_round(node)
+                if row["status"] != "Ok":
+                    continue
+                if sum(int(row[f]) for f in GC_WORK_FIELDS) == 0:
+                    quiet += 1
+                else:
+                    quiet = 0
+                if quiet >= DRAIN_QUIET_ROUNDS:
+                    return rounds
+        raise AssertionError("GC did not drain in {} rounds".format(DRAIN_MAX_ROUNDS))
+    finally:
         for node in nodes:
-            row = gc_round(node)
-            if not row["acquired_lease"] or row["deferred"]:
-                continue
-            if sum(int(row[f]) for f in GC_WORK_FIELDS) == 0:
-                quiet += 1
-            else:
-                quiet = 0
-            if quiet >= DRAIN_QUIET_ROUNDS:
-                return rounds
-    raise AssertionError("GC did not drain in {} rounds".format(DRAIN_MAX_ROUNDS))
+            node.query("SYSTEM CAS GC START {}".format(DISK))
 
 
 class Stats:
@@ -250,8 +247,7 @@ def pool_check(nodes, offsets):
     """The pool-level oracle: fsck through SQL and through the offline tool, and the server logs since `offsets`."""
     for node in nodes:
         row = json.loads(node.query("SYSTEM CAS FSCK {}".format(DISK), settings={"default_format": "JSONEachRow"}).strip())
-        bad = {k: row[k] for k in FSCK_HARD_FINDINGS if int(row[k]) != 0}
-        assert not bad, "SYSTEM CAS FSCK on {} has hard findings: {}".format(node.name, bad)
+        assert row["status"] == "Ok", "SYSTEM CAS FSCK on {} is {}: {}".format(node.name, row["status"], row)
 
         offline = node.exec_in_container(
             [
@@ -261,9 +257,7 @@ def pool_check(nodes, offsets):
                 "--disk {} --save-logs --query {}".format(RO_DISK, shlex.quote("cas-fsck")),
             ]
         )
-        dangling = re.search(r"dangling=(\d+)", offline)
-        assert dangling, "no `dangling=` in the offline cas-fsck output: {}".format(offline)
-        assert int(dangling.group(1)) == 0, offline
+        assert "status=Ok " in offline, "no `status=Ok` in the offline cas-fsck output: {}".format(offline)
 
         size = int(node.exec_in_container(["bash", "-c", "stat -c %s {}".format(SERVER_LOG)]).strip())
         assert size >= offsets[node.name], "the server log of {} was rotated during the test".format(node.name)
@@ -624,7 +618,7 @@ def test_gc_rebuild_force_on_a_pool_with_gc_history():
         node.query("SYSTEM FLUSH LOGS")
         finished = int(
             node.query(
-                "SELECT count() FROM system.cas_gc_log WHERE event_type = 'Finish' AND outcome = 'Success'"
+                "SELECT count() FROM system.cas_gc_log WHERE event_type = 'RoundFinish' AND status = 'Ok'"
             ).strip()
         )
         if finished > 0:

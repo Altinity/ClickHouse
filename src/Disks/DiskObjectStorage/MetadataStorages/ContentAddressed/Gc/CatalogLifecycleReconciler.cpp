@@ -1,8 +1,8 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CatalogLifecycleReconciler.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasOwner.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequests.h>
 
 #include <Common/Exception.h>
-#include <Common/ProfileEvents.h>
 #include <Common/logger_useful.h>
 #include <fmt/format.h>
 #include <algorithm>
@@ -14,11 +14,6 @@ namespace ErrorCodes
 {
     extern const int LOGICAL_ERROR;
 }
-}
-
-namespace ProfileEvents
-{
-    extern const Event CASGCStalledCreatingCancelled;
 }
 
 namespace DB::Cas
@@ -39,6 +34,7 @@ bool CatalogLifecycleReconciler::isCreatorTerminal(const CreatorFence & creator)
     const auto [it, inserted] = creator_slots.try_emplace({creator.server_root_id, creator.writer_epoch});
     if (!inserted)
         return it->second == CreatorSlotStatus::Terminal;
+    throwIfBackgroundStopped();
     try
     {
         it->second = probe_creator_slot(creator);
@@ -47,6 +43,7 @@ bool CatalogLifecycleReconciler::isCreatorTerminal(const CreatorFence & creator)
     {
         if (e.code() == ErrorCodes::LOGICAL_ERROR)
             throw;
+        rethrowIfStoppedOwnersFailure();
         /// A deposed leader's read fails too; the drain's own verdict reports that, not this creator.
         if (op.admitted())
             LOG_WARNING(getLogger("CatalogLifecycleReconciler"),
@@ -72,7 +69,6 @@ std::optional<CatalogResolution> CatalogLifecycleReconciler::cancelStalledCreati
     if (cancelled)
     {
         ++cancelled_creating;
-        ProfileEvents::increment(ProfileEvents::CASGCStalledCreatingCancelled);
         retired_lives.push_back(NamespaceLifeId::fromCatalogEntry(observed.ns, observed.incarnation));
         LOG_INFO(getLogger("CatalogLifecycleReconciler"),
             "CAS GC catalog drain: cancelled the `Creating` row of namespace '{}': its creator '{}' at writer epoch {} "
@@ -91,6 +87,7 @@ std::optional<CatalogEntry> CatalogLifecycleReconciler::selectEligible(
 {
     for (const CatalogEntry & entry : catalog.catalog.entries)
     {
+        throwIfQueryStopped();
         if (entry.state == NsState::Creating)
         {
             /// The probe reads the creator's mount slot, which a deposed leader may not do; the verdict
@@ -141,6 +138,8 @@ CatalogLifecycleReconcileResult CatalogLifecycleReconciler::reconcile(
 
     for (;;)
     {
+        throwIfQueryStopped();
+        throwIfBackgroundStopped();
         const std::optional<CatalogEntry> eligible = selectEligible(catalog);
         if (!eligible)
         {

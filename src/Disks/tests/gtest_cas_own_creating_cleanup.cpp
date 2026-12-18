@@ -2,17 +2,17 @@
 
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasRefCatalog.h>
-#include <Common/ProfileEvents.h>
 #include "cas_test_helpers.h"
 
 #include <fmt/format.h>
 
+#include <atomic>
 #include <chrono>
 #include <memory>
 
-namespace ProfileEvents
+namespace DB::ErrorCodes
 {
-extern const Event CASOwnCreatingCancelled;
+extern const int ABORTED;
 }
 
 using namespace DB::Cas;
@@ -33,11 +33,6 @@ CreatorFence liveFenceOf(const PoolPtr & store)
 {
     return CreatorFence{.server_root_id = store->poolConfig().server_root_id,
                         .writer_epoch = store->writerEpoch(), .fence_generation = store->fenceGeneration()};
-}
-
-uint64_t ownCancels()
-{
-    return ProfileEvents::global_counters[ProfileEvents::CASOwnCreatingCancelled];
 }
 
 uint64_t requestTotal(const CountingBackend & backend)
@@ -86,13 +81,13 @@ TEST(CASOwnCreatingCleanup, AStopRequestAfterTheFirstCancelEndsThePass)
     CasOperation op = requests.admit();
     seedThreeOwnRows(op, store);
 
-    const uint64_t cancels = ownCancels();
-    store->cancelIdleOwnCreatingRows([&] { return ownCancels() - cancels >= 1; });
-    EXPECT_EQ(ownCancels() - cancels, 1u);
+    /// Each cancel is one catalog write here: nothing else writes the catalog.
+    const String catalog_key = store->layout().refCatalogKey();
+    const uint64_t catalog_writes = backend->writeCount(catalog_key);
+    store->cancelIdleOwnCreatingRows([&] { return backend->writeCount(catalog_key) - catalog_writes >= 1; });
     EXPECT_EQ(ownCreatingRows(op, store), 2u);
 
     store->cancelIdleOwnCreatingRows();
-    EXPECT_EQ(ownCancels() - cancels, 3u);
     EXPECT_EQ(ownCreatingRows(op, store), 0u) << "the rows the stopped pass left wait for the next one";
 }
 
@@ -107,5 +102,43 @@ TEST(CASOwnCreatingCleanup, AStopRequestBeforeThePassSendsNothing)
     const uint64_t before = requestTotal(*backend);
     store->cancelIdleOwnCreatingRows([] { return true; });
     EXPECT_EQ(requestTotal(*backend) - before, 0u);
+    EXPECT_EQ(ownCreatingRows(op, store), 3u);
+}
+
+/// A stop request that lands while the first row's cancel loses the catalog to another writer ends the pass at
+/// that cancel's next submission, before any further catalog write.
+TEST(CASOwnCreatingCleanup, AStopRequestDuringARowsConflictEndsThePass)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    PoolConfig config{.pool_prefix = "p", .server_root_id = "test", .gc_fold_max_defer_rounds = 0};
+    config.mount_renew_period = std::chrono::milliseconds{3'600'000};
+    config.retry_sleep_fn = [](uint64_t) {};
+    PoolPtr store = Pool::open(backend, config);
+    CasRequests requests = openRequestsForTest(backend);
+    CasOperation op = requests.admit();
+    seedThreeOwnRows(op, store);
+    const String key = store->layout().refCatalogKey();
+
+    std::atomic<bool> stop = false;
+    size_t catalog_writes = 0;
+    bool in_hook = false;
+    /// Every catalog write of the pass meets an incarnation another writer just moved, as on a hot catalog.
+    backend->onBeforeWrite(key, [&]
+    {
+        if (in_hook)
+            return;
+        in_hook = true;
+        ++catalog_writes;
+        CasRequests other_requests = openRequestsForTest(backend);
+        CasOperation other = other_requests.admit();
+        const auto current = other.read(key, Retry::once());
+        EXPECT_TRUE(current && std::holds_alternative<Committed>(other.replace(key, current->bytes, current->etag, Retry::once())));
+        in_hook = false;
+        stop = true;
+    });
+
+    DB::Cas::tests::expectThrowsCode(DB::ErrorCodes::ABORTED, [&] { store->cancelIdleOwnCreatingRows([&] { return stop.load(); }); });
+    backend->onBeforeWrite(key, {});
+    EXPECT_EQ(catalog_writes, 1u) << "the stopped cancel submitted again";
     EXPECT_EQ(ownCreatingRows(op, store), 3u);
 }

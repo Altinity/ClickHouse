@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "cas_test_helpers.h"
+#include "cas_killable_query.h"
 
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasEtag.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasBlobIntentFormat.h>
@@ -14,14 +15,18 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Tools/CasFsck.h>
 #include <Common/CurrentMetrics.h>
 #include <Common/ProfileEvents.h>
+#include <Common/ThreadPool.h>
 
+#include <base/getThreadId.h>
 #include <base/scope_guard.h>
 #include <Poco/Exception.h>
+#include <magic_enum.hpp>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <future>
@@ -30,6 +35,7 @@
 #include <mutex>
 #include <set>
 #include <span>
+#include <sstream>
 #include <thread>
 #include <vector>
 
@@ -40,28 +46,22 @@ extern const Metric LocalThreadScheduled;
 
 namespace ProfileEvents
 {
-extern const Event CASGCIntentAdopted;
-extern const Event CASGCIntentConfirmedExisting;
 extern const Event CASGCIntentTokenRejected;
-extern const Event CASGCIntentUnconfirmedCarry;
+extern const Event CASGCIntentCreatesUnconfirmed;
 extern const Event CASGCUndecodableBlobBody;
+extern const Event CASGCReadAheadHits;
+extern const Event CASGCReadAheadMisses;
+extern const Event CASGCReadAheadWasted;
 extern const Event CASGCIntentStandingAnomaly;
-extern const Event CASGCIntentDeleted;
-extern const Event CASGCIntentDeletedOnSpare;
-extern const Event CASGCIntentLeftOnSpare;
-extern const Event CASGCReadAheadHit;
-extern const Event CASGCRetiredIntentConfirmed;
-extern const Event CASGCRetiredBodyDeleted;
-extern const Event CASGCRetiredBodyDeleteFailed;
-extern const Event CASGCRetiredGraduated;
-extern const Event CASGCRetiredRedeleted;
-extern const Event CASGCRetiredRedeleteFailed;
+extern const Event CASBlobsDeleted;
+extern const Event CASBlobsDeletedBytes;
 }
 
 namespace DB::ErrorCodes
 {
 extern const int ABORTED;
 extern const int BAD_ARGUMENTS;
+extern const int CANNOT_SCHEDULE_TASK;
 extern const int CANNOT_PARSE_ESCAPE_SEQUENCE;
 extern const int CORRUPTED_DATA;
 extern const int MEMORY_LIMIT_EXCEEDED;
@@ -105,6 +105,11 @@ public:
     std::atomic<bool> refuse_intent_creates{false};
     /// Intent deletes refused.
     std::atomic<bool> refuse_intent_deletes{false};
+    /// Intent delete requests of more than one key answered as a store without batch delete answers.
+    std::atomic<bool> reject_intent_delete_batches{false};
+    /// Intent delete requests still delivered before every later one is refused; negative means no limit.
+    std::atomic<int> intent_delete_requests_allowed{-1};
+    std::atomic<int> intent_delete_requests_seen{0};
     /// Body deletes thrown as unanswered, never applied.
     std::atomic<bool> lose_body_deletes{false};
     /// Blob `HEAD`s answered with the stored token wrapped in one pair of quotes.
@@ -174,31 +179,34 @@ public:
 
     RawRemoval remove(const String & key, const String & expected_value, TransportAccess & access) override
     {
-        if (!isBody(key))
-            return HeadHookBackend::remove(key, expected_value, access);
-        if (auto hook = takeOnce(before_body_delete))
-            hook(key);
-        if (on_body_delete)
-            on_body_delete(key);
-        if (lose_body_deletes)
-        {
-            CountingBackend::remove(key + ".never", expected_value, access);
-            throw Poco::TimeoutException("the body delete was never answered");
-        }
-        const auto current = InMemoryBackend::read(key, access);
-        if (!current)
-            return HeadHookBackend::remove(key, expected_value, access);
-        String stored_form = expected_value;
-        if (quote_blob_tokens && stored_form.size() >= 2 && stored_form.front() == '"')
-            stored_form = stored_form.substr(1, stored_form.size() - 2);
-        if (content_tokens && stored_form == contentValue(current->bytes))
-            stored_form = current->value;
-        return HeadHookBackend::remove(key, stored_form, access);
+        RawConditionalRemove removal{key, expected_value};
+        bool unanswered = false;
+        prepareBodyDelete(removal, access, unanswered);
+        const auto result = CountingBackend::remove(removal.key, removal.expected_token, access);
+        throwIfUnanswered(unanswered);
+        return result;
+    }
+
+    std::vector<RawBatchRemoveResult> removeManyIfTokensMatch(
+        const std::vector<RawConditionalRemove> & removals, TransportAccess & access) override
+    {
+        if (removals.size() <= 1)
+            return CountingBackend::removeManyIfTokensMatch(removals, access);
+
+        auto prepared = removals;
+        bool unanswered = false;
+        for (auto & removal : prepared)
+            prepareBodyDelete(removal, access, unanswered);
+        auto results = CountingBackend::removeManyIfTokensMatch(prepared, access);
+        throwIfUnanswered(unanswered);
+        return results;
     }
 
     void removeManyWriteOnce(const std::vector<WriteOnceKey> & keys, TransportAccess & access) override
     {
-        if (refuse_intent_deletes)
+        if (reject_intent_delete_batches && keys.size() > 1)
+            throw DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "the store has no batch delete");
+        if (refuse_intent_deletes || (intent_delete_requests_allowed >= 0 && intent_delete_requests_seen++ >= intent_delete_requests_allowed))
         {
             CountingBackend::removeManyWriteOnce({}, access);
             throw std::runtime_error("the store refused the intent delete");
@@ -207,6 +215,37 @@ public:
     }
 
 private:
+    void prepareBodyDelete(RawConditionalRemove & removal, TransportAccess & access, bool & unanswered)
+    {
+        if (!isBody(removal.key))
+            return;
+        if (auto hook = takeOnce(before_body_delete))
+            hook(removal.key);
+        if (on_body_delete)
+            on_body_delete(removal.key);
+        if (lose_body_deletes)
+        {
+            /// Journal the attempt without deleting the body, then lose the reply to the whole request.
+            removal.key += ".never";
+            unanswered = true;
+            return;
+        }
+        const auto current = InMemoryBackend::read(removal.key, access);
+        if (!current)
+            return;
+        String & token = removal.expected_token;
+        if (quote_blob_tokens && token.size() >= 2 && token.front() == '"')
+            token = token.substr(1, token.size() - 2);
+        if (content_tokens && token == contentValue(current->bytes))
+            token = current->value;
+    }
+
+    static void throwIfUnanswered(bool unanswered)
+    {
+        if (unanswered)
+            throw Poco::TimeoutException("the body delete was never answered");
+    }
+
     /// Requests of a round arrive on several threads: clearing a once-hook is a write they must not race.
     std::function<void(const String &)> takeOnce(std::function<void(const String &)> & hook)
     {
@@ -226,6 +265,7 @@ struct PoolOptions
     uint64_t create_budget = 0;
     uint64_t redelete_budget = 0;
     uint64_t io_concurrency = 1;
+    uint64_t delete_chunk_keys = PoolConfig{}.gc_bulk_delete_chunk_keys;
     uint64_t intent_sweep_page = PoolConfig{}.intent_sweep_list_budget_keys;
     uint64_t max_defer_rounds = PoolConfig{}.gc_fold_max_defer_rounds;
 };
@@ -248,6 +288,7 @@ struct IntentPool
         config.gc_round_intent_create_budget = options.create_budget;
         config.gc_round_redelete_budget = options.redelete_budget;
         config.gc_io_concurrency = options.io_concurrency;
+        config.gc_bulk_delete_chunk_keys = options.delete_chunk_keys;
         config.intent_sweep_list_budget_keys = options.intent_sweep_page;
         config.gc_fold_max_defer_rounds = options.max_defer_rounds;
         store = Pool::open(backend, std::move(config));
@@ -407,6 +448,30 @@ uint64_t counter(ProfileEvents::Event event)
     return static_cast<uint64_t>(ProfileEvents::global_counters[event]);
 }
 
+/// The intents `gc` adopted in the rounds it ran while this was alive, from `intents_adopted`. Replaces any phase
+/// sink installed on `gc`.
+class AdoptionCount
+{
+public:
+    explicit AdoptionCount(Gc & gc_) : gc(gc_)
+    {
+        gc.setPhaseSink([this](const GcPhaseRecord & record)
+        {
+            if (const auto it = record.metrics.find(GcKey::intents_adopted); it != record.metrics.end())
+                total += it->second;
+        });
+    }
+    ~AdoptionCount() { gc.setPhaseSink({}); }
+    AdoptionCount(const AdoptionCount &) = delete;
+    AdoptionCount & operator=(const AdoptionCount &) = delete;
+
+    uint64_t operator()() const { return total; }
+
+private:
+    Gc & gc;
+    uint64_t total = 0;
+};
+
 uint64_t committedRound(Backend & backend, const Layout & layout)
 {
     OperationForTest op(backend);
@@ -505,14 +570,12 @@ TEST(CASGcIntents, EqualOccupantConfirms)
         OperationForTest op(*pool.backend);
         (*op).create(pool.currentIntentKey(1), blobIntentRecord(), Retry::standard());
     }
-    const uint64_t before = counter(ProfileEvents::CASGCIntentConfirmedExisting);
 
     const RoundReport report = pool.round();
 
     EXPECT_EQ(report.intent_confirmed, 1u);
     ASSERT_TRUE(pool.row(1));
     EXPECT_TRUE(pool.row(1)->delete_pending);
-    EXPECT_EQ(counter(ProfileEvents::CASGCIntentConfirmedExisting) - before, 1u);
 }
 
 TEST(CASGcIntents, UnansweredCreateCommitsCandidate)
@@ -520,7 +583,7 @@ TEST(CASGcIntents, UnansweredCreateCommitsCandidate)
     auto pool = makePool();
     pool.commitThenDrop({1});
     pool.backend->lose_intent_creates = true;
-    const uint64_t before = counter(ProfileEvents::CASGCIntentUnconfirmedCarry);
+    const uint64_t before = counter(ProfileEvents::CASGCIntentCreatesUnconfirmed);
 
     const RoundReport report = pool.round();
 
@@ -528,7 +591,7 @@ TEST(CASGcIntents, UnansweredCreateCommitsCandidate)
     EXPECT_EQ(report.intent_confirmed, 0u);
     ASSERT_TRUE(pool.row(1));
     EXPECT_FALSE(pool.row(1)->delete_pending) << "an unanswered create was counted as confirmed";
-    EXPECT_EQ(counter(ProfileEvents::CASGCIntentUnconfirmedCarry) - before, 1u);
+    EXPECT_EQ(counter(ProfileEvents::CASGCIntentCreatesUnconfirmed) - before, 1u);
     EXPECT_FALSE(pool.exists(pool.currentIntentKey(1)));
 }
 
@@ -681,7 +744,6 @@ TEST(CASGcIntents, SpareDropsStandingAndLeavesAnOrphanIntent)
     ASSERT_NO_FATAL_FAILURE(pool.makeStanding({1}));
     const String intent = pool.intentKey(1, pool.row(1)->token);
     pool.commit("again", {1});
-    const uint64_t kept_before = counter(ProfileEvents::CASGCIntentLeftOnSpare);
     pool.backend->clearJournal();
 
     const RoundReport report = pool.round();
@@ -691,7 +753,6 @@ TEST(CASGcIntents, SpareDropsStandingAndLeavesAnOrphanIntent)
     EXPECT_FALSE(pool.row(1).has_value());
     EXPECT_TRUE(pool.exists(intent));
     EXPECT_EQ(requests, (std::vector<Request>{{JournalVerb::Head, pool.bodyKey(1)}})) << "an absent body deletes no intent";
-    EXPECT_EQ(counter(ProfileEvents::CASGCIntentLeftOnSpare) - kept_before, 1u);
 }
 
 TEST(CASGcIntents, SpareDropsPendingAndKeepsTheIntent)
@@ -796,7 +857,7 @@ TEST(CASGcIntents, DecisionHeadsAreSentAfterTheCut)
         /// The body lands at the end of intake, after the ref-log reads that made the key reach zero.
         pool.gc->setPhaseSink([&](const GcPhaseRecord & record)
         {
-            if (record.phase == "fold_ref_intake")
+            if (record.phase == gcPhaseName(GcPhase::ReadRefChanges))
             {
                 pool.writeBodies({1});
                 pool.backend->mark("cut_complete");
@@ -900,11 +961,13 @@ namespace
 
 /// Counts the jobs the round has scheduled since the cut when the first row of `ordered` sends its `HEAD`. That
 /// `HEAD` waits until one of the rows behind it reaches the store, and their workers wait until it is sent, so every
-/// job the scan scheduled is still counted there. `on_cut` runs at the cut.
+/// job the scan scheduled is still counted there. `on_cut` runs at the cut; `on_phase` sees every phase record.
 class ReadAheadWindowProbe
 {
 public:
-    ReadAheadWindowProbe(IntentPool<> & pool, const std::vector<uint64_t> & ordered, std::function<void()> on_cut = {})
+    ReadAheadWindowProbe(
+        IntentPool<> & pool, const std::vector<uint64_t> & ordered, std::function<void()> on_cut = {},
+        std::function<void(const GcPhaseRecord &)> on_phase = {})
     {
         std::set<String> read_ahead;
         for (size_t i = 1; i < ordered.size(); ++i)
@@ -916,9 +979,11 @@ public:
             first_read_ahead_->open();
             workers_->wait();
         };
-        pool.gc->setPhaseSink([this, at_cut = std::move(on_cut)](const GcPhaseRecord & record)
+        pool.gc->setPhaseSink([this, at_cut = std::move(on_cut), at_phase = std::move(on_phase)](const GcPhaseRecord & record)
         {
-            if (record.phase == "fold_ref_intake")
+            if (at_phase)
+                at_phase(record);
+            if (record.phase == gcPhaseName(GcPhase::ReadRefChanges))
             {
                 scheduled_at_cut = CurrentMetrics::get(CurrentMetrics::LocalThreadScheduled);
                 if (at_cut)
@@ -1119,6 +1184,47 @@ TEST(CASGcIntents, CreatesOfARoundRunConcurrentlyWithinTheIoBound)
         EXPECT_TRUE(pool.row(b) && pool.row(b)->delete_pending && pool.exists(pool.intentKey(b, pool.row(b)->token))) << b;
 }
 
+/// The round takes answers in send order, so while the oldest job is unanswered it sends later jobs past the width,
+/// up to the read-ahead window. The window's value and the merge's exact use of it have their own tests.
+TEST(CASGcIntents, JobsSentBehindAnUnansweredJobFillTheReadAheadWindow)
+{
+    constexpr uint64_t concurrency = 8;
+    constexpr size_t window = 4 * concurrency;
+    std::vector<uint64_t> blobs;
+    for (uint64_t b = 1; b <= window + 8; ++b)
+        blobs.push_back(b);
+    const std::vector<uint64_t> ordered = inRunOrder(blobs);
+    auto pool = makePool({.io_concurrency = concurrency});
+    pool.commitThenDrop(ordered);
+
+    const String oldest = pool.bodyKey(ordered.front());
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool oldest_answering = false;
+    size_t sent_behind = 0;   /// `HEAD`s of later jobs that reached the store before the oldest job's `HEAD` returns
+    size_t sent_behind_at_answer = 0;
+    pool.backend->on_blob_head = [&](const String & key)
+    {
+        std::unique_lock lock(mutex);
+        if (key != oldest)
+        {
+            if (!oldest_answering)
+                ++sent_behind;
+            cv.notify_all();
+            return;
+        }
+        cv.wait_for(lock, std::chrono::seconds(10), [&] { return sent_behind >= window - 1; });
+        sent_behind_at_answer = sent_behind;
+        oldest_answering = true;
+    };
+
+    const RoundReport report = pool.round();
+    pool.backend->on_blob_head = {};
+
+    EXPECT_GE(sent_behind_at_answer, window - 1) << "jobs sent while the oldest answer was not taken";
+    EXPECT_EQ(report.intent_confirmed, blobs.size()) << "positive control: every create was sent and confirmed";
+}
+
 TEST(CASGcIntents, EachRowIsRecordedFromItsOwnCreate)
 {
     /// Unanswered creates alternate with answered ones in run order; each row must follow its own answer.
@@ -1136,51 +1242,86 @@ TEST(CASGcIntents, EachRowIsRecordedFromItsOwnCreate)
             if (lost.contains(key))
                 throw Poco::TimeoutException("the intent create was never answered");
         };
+        std::optional<UInt64> candidate_head_takes;
+        pool.gc->setPhaseSink([&](const GcPhaseRecord & record)
+        {
+            if (record.phase == gcPhaseName(GcPhase::ReduceBlobReferences))
+                if (const auto it = record.metrics.find("candidate_head_takes"); it != record.metrics.end())
+                    candidate_head_takes = it->second;
+        });
 
         const RoundReport report = pool.round();
 
+        ASSERT_TRUE(candidate_head_takes.has_value());
+        EXPECT_EQ(*candidate_head_takes, ordered.size()) << "positive control: every blob was decided by a fresh-transition job";
         EXPECT_EQ(report.intent_confirmed, ordered.size() / 2);
         for (size_t i = 0; i < ordered.size(); ++i)
         {
             ASSERT_TRUE(pool.row(ordered[i])) << i;
             EXPECT_EQ(pool.row(ordered[i])->delete_pending, i % 2 == 1) << "row " << i << " took another create's answer";
         }
+
+        pool.backend->on_intent_create = {};
+        pool.round();
+        for (size_t i = 0; i < ordered.size(); ++i)
+            EXPECT_TRUE(pool.row(ordered[i]) && pool.row(ordered[i])->delete_pending) << "row " << i << " was never created";
     }
 }
 
 namespace
 {
 
+struct RoundFailure
+{
+    int code = 0;   /// 0 when the round threw something other than a `DB::Exception`, or nothing
+    String message;
+};
+
 /// Runs a round that fails while `held` parks one of its jobs: once `wait_until_in_flight` returns, the round must
 /// still be running, and it returns its failure only after `held` is released and the parked job is `held_done`.
-void expectThrowingRoundToDrain(IntentPool<> & pool, ManualBarrier & held, const std::atomic<bool> & held_done,
-                                const std::function<void()> & wait_until_in_flight, std::string_view held_job,
-                                std::string_view failure)
+/// `on_round_thread` runs on the round's own thread before the round starts.
+RoundFailure expectThrowingRoundToDrain(IntentPool<> & pool, ManualBarrier & held, const std::atomic<bool> & held_done,
+                                        const std::function<void()> & wait_until_in_flight, std::string_view held_job,
+                                        std::string_view failure, const std::function<void()> & on_round_thread = {})
 {
+    struct Outcome
+    {
+        std::optional<RoundFailure> failure;
+        bool held_done_at_return = false;   /// read when the round returns, so a missing drain fails without timing
+    };
     /// The outcome is returned rather than asserted on the round's thread, where a failure is not reported.
     auto round = std::async(std::launch::async, [&]
     {
+        Outcome outcome;
+        if (on_round_thread)
+            on_round_thread();
         try
         {
             pool.round();
-            return false;
+        }
+        catch (const DB::Exception & e)
+        {
+            outcome.failure = RoundFailure{.code = e.code(), .message = e.message()};
         }
         catch (...)
         {
-            return true;
-            /// Ok: a failed round is the outcome this waits for.
+            outcome.failure = RoundFailure{.code = 0, .message = DB::getCurrentExceptionMessage(false)};
         }
+        outcome.held_done_at_return = held_done.load();
+        return outcome;
     });
     /// Before the future's destructor, which waits for the round.
     SCOPE_EXIT({ held.release(); });
     wait_until_in_flight();
-    EXPECT_EQ(round.wait_for(std::chrono::seconds(2)), std::future_status::timeout)
+    EXPECT_EQ(round.wait_for(std::chrono::milliseconds(300)), std::future_status::timeout)
         << "the round returned while a " << held_job << " was still held";
     EXPECT_FALSE(held_done.load());
 
     held.release();
-    EXPECT_TRUE(round.get()) << "the " << failure << " did not fail the round";
-    EXPECT_TRUE(held_done.load());
+    const Outcome outcome = round.get();
+    EXPECT_TRUE(outcome.failure.has_value()) << "the " << failure << " did not fail the round";
+    EXPECT_TRUE(outcome.held_done_at_return) << "the round returned before the held " << held_job << " finished";
+    return outcome.failure.value_or(RoundFailure{});
 }
 
 }
@@ -1226,6 +1367,250 @@ TEST(CASGcIntents, ThrowingRoundDrainsItsCreatesBeforeReturning)
     EXPECT_EQ(committedRound(*pool.backend, pool.layout()), round_before);
     for (uint64_t b : rows)
         EXPECT_FALSE(pool.row(b).has_value()) << b;
+}
+
+namespace
+{
+
+/// The blob-target runs of `shard` under `generation`, of any attempt.
+std::set<String> runKeysOfShard(IntentPool<> & pool, uint64_t generation, uint64_t shard)
+{
+    std::set<String> keys;
+    OperationForTest op(*pool.backend);
+    (*op).forEachListedKey(pool.layout().gcGenPrefix(generation), [&](const ListedKey & k)
+    {
+        if (const auto parsed = pool.layout().parseBlobTargetRunKey(k.key); parsed && parsed->shard == shard)
+            keys.insert(k.key);
+        return true;
+    }, Retry::standard(), CasOperation::kCasListPageKeys);
+    return keys;
+}
+
+GcState committedState(IntentPool<> & pool)
+{
+    OperationForTest op(*pool.backend);
+    return decodeGcState((*op).read(pool.layout().gcStateKey(), Retry::standard())->bytes);
+}
+
+/// What a round that fails in the fold of `shard` must leave: `gc/state`'s round unchanged and no run of the shard for
+/// the generation it was folding. Then the next round, with the fault removed, commits and leaves every one of `blobs`
+/// `pending` with the intent of its row's token.
+class FailedRoundCheck
+{
+public:
+    FailedRoundCheck(IntentPool<> & pool_, uint64_t shard_) : pool(pool_), shard(shard_), before(committedState(pool_)) {}
+
+    void expectNoTrace() const
+    {
+        EXPECT_EQ(committedRound(*pool.backend, pool.layout()), before.round) << "the failed round committed";
+        EXPECT_TRUE(runKeysOfShard(pool, before.snap_generation + 1, shard).empty()) << "the failed round wrote a run of its shard";
+    }
+
+    void expectACleanNextRound(const std::vector<uint64_t> & blobs) const
+    {
+        pool.round();
+        EXPECT_EQ(committedRound(*pool.backend, pool.layout()), before.round + 1);
+        EXPECT_FALSE(runKeysOfShard(pool, before.snap_generation + 1, shard).empty()) << "positive control: the next round wrote the run";
+        for (uint64_t b : blobs)
+        {
+            const auto row = pool.row(b);
+            EXPECT_TRUE(row && row->delete_pending && !row->standing) << "blob " << b;
+            EXPECT_TRUE(row && pool.exists(pool.intentKey(b, row->token))) << "intent of blob " << b;
+        }
+    }
+
+private:
+    IntentPool<> & pool;
+    const uint64_t shard;
+    const GcState before;
+};
+
+}
+
+TEST(CASGcIntents, ThrowingRoundDrainsItsFreshTransitionJobsBeforeReturning)
+{
+    /// The merge decodes the next record before it closes a blob, so `f`'s job starts only once the record after it
+    /// decodes: a blob sits between `f` and the corrupt `z`.
+    const std::vector<uint64_t> rows = inRunOrder({1, 2, 3});
+    const uint64_t f = rows[0];
+    const uint64_t z = rows[2];
+    auto pool = makePool({.io_concurrency = 8});
+    pool.commitThenDrop(rows);
+    const FailedRoundCheck check(pool, 0);
+
+    /// One byte of `z`'s record in the committed run is no longer hex: the merge starts `f`'s job, then fails on `z`.
+    const GcState st = committedState(pool);
+    const String run_key = pool.layout().blobTargetRunKey(st.snap_generation, st.snap_attempt, /*shard*/ 0, /*seq*/ 0);
+    OperationForTest op(*pool.backend);
+    const auto run = (*op).read(run_key, Retry::standard());
+    ASSERT_TRUE(run.has_value());
+    const String z_key = pool.bodyKey(z);
+    const String z_hex = z_key.substr(z_key.rfind('/') + 1);
+    const size_t at = run->bytes.find(z_hex);
+    ASSERT_NE(at, String::npos) << "positive control: z's record is in the run";
+    ASSERT_EQ(run->bytes.find(z_hex, at + 1), String::npos);
+    String corrupt = run->bytes;
+    corrupt[at + z_hex.size() / 2] = 'x';
+    ASSERT_TRUE(DB::Cas::orThrow((*op).replace(run_key, corrupt, run->etag, Retry::standard()), "corrupt the run").has_value());
+
+    ManualBarrier held;
+    std::atomic<bool> held_job_done{false};
+    pool.backend->on_blob_head = [&](const String & key)
+    {
+        if (key == pool.bodyKey(f))
+        {
+            held.arriveAndWait();
+            held_job_done = true;
+        }
+    };
+
+    const RoundFailure failure = expectThrowingRoundToDrain(pool, held, held_job_done, [&]
+    {
+        try
+        {
+            held.waitUntilArrived();
+        }
+        catch (...) // Ok: reported as a test failure
+        {
+            ADD_FAILURE() << "f's HEAD was never in flight";
+        }
+    }, "fresh-transition job", "corrupt run record");
+    EXPECT_EQ(failure.code, DB::ErrorCodes::CORRUPTED_DATA) << failure.message;
+    EXPECT_EQ(failure.message.find("CAS test barrier"), String::npos) << failure.message;
+    check.expectNoTrace();
+
+    pool.backend->on_blob_head = {};
+    const auto now = (*op).read(run_key, Retry::standard());
+    ASSERT_TRUE(DB::Cas::orThrow((*op).replace(run_key, run->bytes, now->etag, Retry::standard()), "restore the run").has_value());
+    check.expectACleanNextRound(rows);
+}
+
+TEST(CASGcIntents, APoolRefusalOfAFreshTransitionJobFailsTheRound)
+{
+    /// No pending rows and intake done, so every pool submission while the refusal is armed is a job's.
+    constexpr uint64_t concurrency = 2;
+    constexpr size_t window = 4 * concurrency;
+    std::vector<uint64_t> blobs;
+    for (uint64_t b = 1; b <= window + 2; ++b)
+        blobs.push_back(b);
+    const std::vector<uint64_t> rows = inRunOrder(blobs);
+    auto pool = makePool({.io_concurrency = concurrency});
+    pool.commitThenDrop(rows);
+    const FailedRoundCheck check(pool, 0);
+
+    /// The second job arms the refusal and is held; the first answers only after that. The round sends the job past
+    /// the window only after it takes the first answer, so a submission, that one at the latest, is refused while the
+    /// second job is still running.
+    std::atomic<std::thread::id> round_thread;
+    std::atomic<bool> armed{false};
+    ManualBarrier held;
+    std::atomic<bool> held_job_done{false};
+    SCOPE_EXIT({ CannotAllocateThreadFaultInjector::setFaultProbability(0); });
+    pool.backend->on_blob_head = [&](const String & key)
+    {
+        /// A refusal is visible only to a submission; a job run on the round thread was never submitted.
+        if (std::this_thread::get_id() == round_thread.load())
+            ADD_FAILURE() << "the HEAD of " << key << " ran on the round thread";
+        else if (key == pool.bodyKey(rows[0]))
+            held.waitUntilArrived();
+        else if (key == pool.bodyKey(rows[1]))
+        {
+            armed = true;
+            CannotAllocateThreadFaultInjector::setFaultProbability(1.0);
+            held.arriveAndWait();
+            held_job_done = true;
+        }
+    };
+
+    const RoundFailure failure = expectThrowingRoundToDrain(pool, held, held_job_done, [&] { held.waitUntilArrived(); },
+                                                            "fresh-transition job", "refused submission",
+                                                            [&] { round_thread = std::this_thread::get_id(); });
+    EXPECT_EQ(failure.code, DB::ErrorCodes::CANNOT_SCHEDULE_TASK) << failure.message;
+    EXPECT_NE(failure.message.find("fault injected"), String::npos) << failure.message;
+    CannotAllocateThreadFaultInjector::setFaultProbability(0);
+    pool.backend->on_blob_head = {};
+    EXPECT_TRUE(armed.load()) << "positive control: the second job's HEAD was sent on a worker";
+    check.expectNoTrace();
+    check.expectACleanNextRound(rows);
+}
+
+TEST(CASGcIntents, AnInlineFreshTransitionJobThatThrowsFailsTheRound)
+{
+    const std::vector<uint64_t> rows = inRunOrder({1, 2});
+    auto pool = makePool({.io_concurrency = 1});
+    pool.commitThenDrop(rows);
+    const FailedRoundCheck check(pool, 0);
+    const String failing = pool.bodyKey(rows.back());
+    pool.backend->on_blob_head = [&](const String & key)
+    {
+        if (key == failing)
+            throw DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "the HEAD was refused");
+    };
+
+    expectThrowsCodeWithMessage(DB::ErrorCodes::NOT_IMPLEMENTED, "the HEAD was refused", [&] { pool.round(); });
+    pool.backend->on_blob_head = {};
+    check.expectNoTrace();
+    check.expectACleanNextRound(rows);
+}
+
+TEST(CASGcIntents, AFailedFreshTransitionHeadNamesItsBlobInTheLog)
+{
+    for (const uint64_t concurrency : {1, 8})
+    {
+        const std::vector<uint64_t> rows = inRunOrder({1, 2, 3});
+        auto pool = makePool({.io_concurrency = concurrency});
+        pool.commitThenDrop(rows);
+        const uint64_t failing_blob = rows.back();
+        const String failing = pool.bodyKey(failing_blob);
+        pool.backend->on_blob_head = [&](const String & key)
+        {
+            if (key == failing)
+                throw DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "the HEAD was refused");
+        };
+
+        ScopedLogCapture capture("CasGc", "warning");
+        expectThrowsCodeWithMessage(DB::ErrorCodes::NOT_IMPLEMENTED, "the HEAD was refused", [&] { pool.round(); });
+        const String blob_id = blobIdOf(blobRefOf(failing_blob));
+        EXPECT_NE(capture.captured().find("candidate blob " + blob_id), String::npos) << concurrency << ": " << capture.captured();
+        EXPECT_NE(capture.captured().find(failing), String::npos) << concurrency << ": " << capture.captured();
+    }
+}
+
+TEST(CASGcIntents, APoolFreshTransitionJobThatThrowsFailsTheRound)
+{
+    const std::vector<uint64_t> rows = inRunOrder({1, 2, 3, 4});
+    auto pool = makePool({.io_concurrency = 8});
+    pool.commitThenDrop(rows);
+    const FailedRoundCheck check(pool, 0);
+    const String failing = pool.currentIntentKey(rows.front());
+    /// The first job's create is refused once the last job's `HEAD` is in flight, and that `HEAD` is held.
+    ManualBarrier held;
+    std::atomic<bool> held_job_done{false};
+    pool.backend->on_intent_create = [&](const String & key)
+    {
+        if (key == failing)
+        {
+            held.waitUntilArrived();
+            throw DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "the intent create was refused");
+        }
+    };
+    pool.backend->on_blob_head = [&](const String & key)
+    {
+        if (key == pool.bodyKey(rows.back()))
+        {
+            held.arriveAndWait();
+            held_job_done = true;
+        }
+    };
+
+    const RoundFailure failure = expectThrowingRoundToDrain(pool, held, held_job_done, [&] { held.waitUntilArrived(); },
+                                                            "fresh-transition job", "refused create");
+    EXPECT_EQ(failure.code, DB::ErrorCodes::NOT_IMPLEMENTED) << failure.message;
+    EXPECT_EQ(failure.message, "the intent create was refused");
+    pool.backend->on_intent_create = {};
+    pool.backend->on_blob_head = {};
+    check.expectNoTrace();
+    check.expectACleanNextRound(rows);
 }
 
 TEST(CASGcIntents, UnboundedCreateBudgetCreatesEveryCandidate)
@@ -1316,36 +1701,6 @@ TEST(CASGcIntents, UnansweredBodyDeleteFailsTheRoundAndKeepsPending)
     pool.backend->lose_body_deletes = false;
     pool.round();
     EXPECT_FALSE(pool.bodyMeta(1).has_value());
-}
-
-/// The released counter names grow with the counters that replaced them: by one round that confirms an intent, one that
-/// fails to delete the body and one that deletes it.
-TEST(CASGcIntents, ReleasedCounterNamesGrowWithTheirSuccessors)
-{
-    using ProfileEvents::Event;
-    const std::vector<std::pair<Event, Event>> pairs = {
-        {ProfileEvents::CASGCRetiredIntentConfirmed, ProfileEvents::CASGCRetiredGraduated},
-        {ProfileEvents::CASGCRetiredBodyDeleted, ProfileEvents::CASGCRetiredRedeleted},
-        {ProfileEvents::CASGCRetiredBodyDeleteFailed, ProfileEvents::CASGCRetiredRedeleteFailed},
-    };
-    std::vector<std::pair<uint64_t, uint64_t>> before;
-    for (const auto & [successor, released] : pairs)
-        before.emplace_back(counter(successor), counter(released));
-
-    auto pool = makePool();
-    ASSERT_NO_FATAL_FAILURE(pool.makePending({1, 2}));
-    pool.backend->lose_body_deletes = true;
-    EXPECT_ANY_THROW(pool.round());
-    pool.backend->lose_body_deletes = false;
-    pool.round();
-    ASSERT_FALSE(pool.bodyMeta(1).has_value()) << "positive control: the body was deleted";
-
-    for (size_t i = 0; i < pairs.size(); ++i)
-    {
-        const uint64_t successor_growth = counter(pairs[i].first) - before[i].first;
-        EXPECT_GE(successor_growth, 1u) << "positive control: pair " << i;
-        EXPECT_EQ(counter(pairs[i].second) - before[i].second, successor_growth) << "pair " << i;
-    }
 }
 
 TEST(CASGcIntents, FailedIntentDeleteFailsTheRound)
@@ -1538,17 +1893,17 @@ TEST(CASGcIntents, PreviewNamesEachRowState)
 
     std::map<String, Gc::PreviewEntry> entries;
     for (const Gc::PreviewEntry & e : pool.gc->previewDeletes().deletes)
-        if (e.reason != "unreachable")
+        if (e.state != Gc::PreviewBlobState::Unreachable)
             entries[e.key] = e;
     /// The body of a standing row is gone; the next round removes its intent.
     const String standing_intent = pool.intentKey(1, pool.row(1)->token);
     ASSERT_TRUE(pool.exists(standing_intent)) << "positive control: the object the preview names is there";
     EXPECT_FALSE(entries.contains(pool.bodyKey(1)));
     ASSERT_TRUE(entries.contains(standing_intent));
-    EXPECT_EQ(entries[standing_intent].reason, "standing");
+    EXPECT_EQ(entries[standing_intent].state, Gc::PreviewBlobState::Standing);
     EXPECT_EQ(entries[standing_intent].size, blobIntentRecord().size());
-    EXPECT_EQ(entries[pool.bodyKey(2)].reason, "pending");
-    EXPECT_EQ(entries[pool.bodyKey(3)].reason, "candidate");
+    EXPECT_EQ(entries[pool.bodyKey(2)].state, Gc::PreviewBlobState::Pending);
+    EXPECT_EQ(entries[pool.bodyKey(3)].state, Gc::PreviewBlobState::Candidate);
 }
 
 /// ---- Leader changes and failure schedules ----
@@ -1651,11 +2006,9 @@ TEST(CASGcIntents, SparedThenRecondemnedBlobIsDeleted)
     pool.round();
     ASSERT_FALSE(pool.row(1).has_value());
     pool.drop("again");
-    const uint64_t before = counter(ProfileEvents::CASGCIntentConfirmedExisting);
 
     const RoundReport condemning = pool.round();
-    EXPECT_EQ(condemning.intent_confirmed, 1u);
-    EXPECT_EQ(counter(ProfileEvents::CASGCIntentConfirmedExisting) - before, 1u) << "the standing intent confirms";
+    EXPECT_EQ(condemning.intent_confirmed, 1u) << "the standing intent confirms";
     pool.round();
     EXPECT_FALSE(pool.bodyMeta(1).has_value());
 }
@@ -1663,7 +2016,7 @@ TEST(CASGcIntents, SparedThenRecondemnedBlobIsDeleted)
 TEST(CASGcIntents, ThrowingRoundDrainsItsDeleteJobsBeforeReturning)
 {
     const std::vector<uint64_t> rows = inRunOrder({1, 2, 3});
-    auto pool = makePool({.io_concurrency = 4});
+    auto pool = makePool({.io_concurrency = 4, .delete_chunk_keys = 1});
     ASSERT_NO_FATAL_FAILURE(pool.makePending(rows));
     const uint64_t round_before = committedRound(*pool.backend, pool.layout());
 
@@ -1899,7 +2252,7 @@ void lateIntentDeleteSparesTheSuccessorsIntent(OldDeleteLands when)
         gc_b.setPhaseSink([&](const GcPhaseRecord & record)
         {
             /// The condemning round created `I(B,u)` in its fold and has not committed `pending(u)` yet.
-            if (record.phase != "pending_deletes" || released || !objectPresent(*backend, new_intent))
+            if (record.phase != gcPhaseName(GcPhase::DeleteScheduledBlobs) || released || !objectPresent(*backend, new_intent))
                 return;
             released = true;
             released_before_the_commit = !row().has_value();
@@ -1946,14 +2299,14 @@ TEST(CASGcIntents, UndecodableIntentBytesCarryTheRow)
         OperationForTest op(*pool.backend);
         (*op).create(pool.currentIntentKey(1), "not an intent record", Retry::standard());
     }
-    const uint64_t before = counter(ProfileEvents::CASGCIntentUnconfirmedCarry);
+    const uint64_t before = counter(ProfileEvents::CASGCIntentCreatesUnconfirmed);
 
     const RoundReport report = pool.round();
 
     EXPECT_EQ(report.intent_confirmed, 0u);
     ASSERT_TRUE(pool.row(1));
     EXPECT_FALSE(pool.row(1)->delete_pending);
-    EXPECT_EQ(counter(ProfileEvents::CASGCIntentUnconfirmedCarry) - before, 1u);
+    EXPECT_EQ(counter(ProfileEvents::CASGCIntentCreatesUnconfirmed) - before, 1u);
     pool.round();
     EXPECT_TRUE(pool.bodyMeta(1).has_value()) << "a row confirmed by foreign bytes deleted the body";
 }
@@ -2032,7 +2385,6 @@ TEST(CASGcIntents, OrphanOverTheCurrentBodyBecomesACandidate)
     const Etag current = pool.bodyMeta(1)->etag;
     const String intent = plantCurrentIntent(pool, 1);
     markCutComplete(*pool.gc, *pool.backend);
-    const uint64_t adopted_before = counter(ProfileEvents::CASGCIntentAdopted);
     pool.backend->clearJournal();
 
     pool.round();
@@ -2051,10 +2403,29 @@ TEST(CASGcIntents, OrphanOverTheCurrentBodyBecomesACandidate)
     const auto row = pool.row(1);
     ASSERT_TRUE(isCandidate(row));
     EXPECT_TRUE(sameIncarnation(row->token, current));
-    EXPECT_EQ(counter(ProfileEvents::CASGCIntentAdopted) - adopted_before, 1u);
     const auto requests = blobRequests(journal);
     EXPECT_EQ(requests, (std::vector<Request>{{JournalVerb::Head, pool.bodyKey(1)}})) << "adoption sends one HEAD";
     EXPECT_TRUE(pool.exists(intent));
+}
+
+TEST(CASGcIntents, PreviewOfACandidateReportsTheStoredBytesAtItsKey)
+{
+    auto pool = makeSweepingPool();
+    /// A header length other than the pool's 256 keeps a size copied from a default body from passing.
+    constexpr uint64_t body_header_len = 512;
+    writeBlobBody(*pool.backend, pool.layout(), numberedBlobHash(1), body_header_len);
+    plantCurrentIntent(pool, 1);
+    markCutComplete(*pool.gc, *pool.backend);
+    pool.round();
+
+    const auto head = pool.bodyMeta(1);
+    ASSERT_TRUE(head.has_value());
+    const std::vector<Gc::PreviewEntry> rows = pool.gc->previewDeletes().deletes;
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].state, Gc::PreviewBlobState::Candidate);
+    EXPECT_EQ(rows[0].key, pool.bodyKey(1));
+    EXPECT_EQ(head->size, body_header_len + 1) << "the envelope plus the one payload byte";
+    EXPECT_EQ(rows[0].size, body_header_len + 1);
 }
 
 /// A strong ETag whose tag starts with `W/` is spelled quoted on the wire; the intent of that body is the same
@@ -2067,7 +2438,7 @@ TEST(CASGcIntents, OrphanOverAQuotedTagStartingWithTheWeakPrefixBecomesACandidat
     const Etag current = pool.bodyMeta(1)->etag;
     ASSERT_TRUE(current.canonical()) << "positive control: the quoted tag is a strong ETag";
     plantCurrentIntent(pool, 1);
-    const uint64_t adopted_before = counter(ProfileEvents::CASGCIntentAdopted);
+    const AdoptionCount adopted(*pool.gc);
 
     pool.round();
     const auto row = pool.row(1);
@@ -2076,7 +2447,7 @@ TEST(CASGcIntents, OrphanOverAQuotedTagStartingWithTheWeakPrefixBecomesACandidat
 
     pool.round();
     pool.round();
-    EXPECT_EQ(counter(ProfileEvents::CASGCIntentAdopted) - adopted_before, 1u) << "a later sweep adopted the intent again";
+    EXPECT_EQ(adopted(), 1u) << "a later sweep adopted the intent again";
 }
 
 TEST(CASGcIntents, OrphanOverAnAbsentBodyBecomesStanding)
@@ -2123,12 +2494,12 @@ TEST(CASGcIntents, AdoptionDeletesNothingInItsRound)
     plantCurrentIntent(pool, 1);
     plantIntent(pool, 2, staleIdentity(2));
     plantIntent(pool, 3, staleIdentity(3));
-    const uint64_t adopted_before = counter(ProfileEvents::CASGCIntentAdopted);
+    const AdoptionCount adopted(*pool.gc);
     pool.backend->clearJournal();
 
     pool.round();
 
-    EXPECT_EQ(counter(ProfileEvents::CASGCIntentAdopted) - adopted_before, 3u) << "positive control: three adoptions";
+    EXPECT_EQ(adopted(), 3u) << "positive control: three adoptions";
     EXPECT_TRUE(isCandidate(pool.row(1)));
     EXPECT_TRUE(isStanding(pool.row(2)));
     EXPECT_TRUE(isStanding(pool.row(3)));
@@ -2142,7 +2513,7 @@ TEST(CASGcIntents, SweepSkipsAKeyWithARow)
     ASSERT_NO_FATAL_FAILURE(pool.makeStanding({1}));
     const String own = pool.intentKey(1, pool.row(1)->token);
     const String other = plantIntent(pool, 1, staleIdentity(1));
-    const uint64_t adopted_before = counter(ProfileEvents::CASGCIntentAdopted);
+    const AdoptionCount adopted(*pool.gc);
     pool.backend->clearJournal();
 
     pool.round();
@@ -2150,7 +2521,7 @@ TEST(CASGcIntents, SweepSkipsAKeyWithARow)
     EXPECT_EQ(intentLists(pool, pool.backend->journal()), 1u) << "positive control: the round listed both intents";
     EXPECT_FALSE(pool.exists(own)) << "the intent removal of the standing row did not run";
     EXPECT_FALSE(pool.row(1).has_value()) << "the key had a row in the adopted state; adoption must skip it";
-    EXPECT_EQ(counter(ProfileEvents::CASGCIntentAdopted), adopted_before);
+    EXPECT_EQ(adopted(), 0u);
     EXPECT_TRUE(pool.exists(other));
 
     /// A later sweep meets the other intent.
@@ -2171,13 +2542,13 @@ TEST_P(CASGcIntentsSharded, SweepSkipsAKeyTheFoldGivesARow)
         for (const uint64_t b : blobs)
             plantIntent(pool, b, staleIdentity(b));
         pool.backend->lose_intent_creates = lose_creates;
-        const uint64_t adopted_before = counter(ProfileEvents::CASGCIntentAdopted);
+        const AdoptionCount adopted(*pool.gc);
         pool.backend->clearJournal();
 
         pool.round();
 
         EXPECT_EQ(intentLists(pool, pool.backend->journal()), 1u) << "positive control: the stale intents were listed";
-        EXPECT_EQ(counter(ProfileEvents::CASGCIntentAdopted), adopted_before);
+        EXPECT_EQ(adopted(), 0u);
         const auto requests = blobRequests(pool.backend->journal());
         for (const uint64_t b : blobs)
         {
@@ -2210,6 +2581,219 @@ TEST(CASGcIntents, TouchedKeyTheFoldGivesNoRowIsAdopted)
         << "the fresh transition's HEAD, then the adoption's";
 }
 
+/// `a` has no body and an intent under a stale token; `b` has a body and no intent. With a create cap of one, `a`'s
+/// create slot is spent when its `HEAD` is sent, so `b` records a candidate and sends no `PUT`.
+TEST(CASGcIntents, WidthOneRequestTraceOfFreshTransitions)
+{
+    for (const bool capped : {false, true})
+    {
+        SCOPED_TRACE(capped ? "create cap 1" : "no create cap");
+        auto pool = capped ? makeSweepingPool({.create_budget = 1, .io_concurrency = 1}) : makeSweepingPool({.io_concurrency = 1});
+        const std::vector<uint64_t> ordered = inRunOrder({1, 2});
+        const uint64_t a = ordered[0];
+        const uint64_t b = ordered[1];
+        pool.writeBodies({b});
+        pool.commit("tbl", {a, b});
+        pool.round();
+        pool.drop("tbl");
+        plantIntent(pool, a, staleIdentity(a));
+        const String intent_b = pool.currentIntentKey(b);
+        pool.backend->clearJournal();
+
+        pool.round();
+
+        std::vector<Request> expected{
+            {JournalVerb::Head, pool.bodyKey(a)}, {JournalVerb::Head, pool.bodyKey(a)}, {JournalVerb::Head, pool.bodyKey(b)}};
+        if (!capped)
+            expected.push_back({JournalVerb::Write, intent_b});
+        EXPECT_EQ(blobRequests(pool.backend->journal()), expected);
+        if (capped)
+        {
+            EXPECT_TRUE(isCandidate(pool.row(b)));
+            EXPECT_FALSE(pool.exists(intent_b));
+            EXPECT_TRUE(isStanding(pool.row(a))) << "positive control: the nomination of the absent body was adopted";
+        }
+    }
+}
+
+namespace
+{
+
+/// The state and token of each blob's row, in the order of `blobs`.
+std::vector<String> rowStates(const IntentPool<> & pool, const std::vector<uint64_t> & blobs)
+{
+    std::vector<String> out;
+    for (const uint64_t b : blobs)
+    {
+        const auto row = pool.row(b);
+        out.push_back(!row ? "none"
+            : fmt::format("{} {}", isStanding(row) ? "standing" : isPending(row) ? "pending" : "candidate", row->token.value));
+    }
+    return out;
+}
+
+}
+
+/// A fresh transition admitted to create spends its slot when its `HEAD` is sent, also when the body is absent. A
+/// cohort of candidate rows and fresh transitions across two shards rotates through the cap round by round.
+TEST(CASGcIntents, CreateBudgetChargedAtSendRotatesOverRounds)
+{
+    constexpr uint64_t kShards = 2;
+    constexpr size_t kCap = 3;
+    /// Blob ids in run order: by shard, then by blob.
+    std::vector<uint64_t> run_order;
+    for (uint64_t b = 1; b <= 16; ++b)
+        run_order.push_back(b);
+    std::sort(run_order.begin(), run_order.end(), [](uint64_t x, uint64_t y)
+    {
+        return std::pair(blobShard(blobRefOf(x), kShards), blobRefOf(x)) < std::pair(blobShard(blobRefOf(y), kShards), blobRefOf(y));
+    });
+    /// By run position: dropped one round before the measured ones; then the measured fresh transitions, some of
+    /// them without a body, interleaved with the candidates the earlier round leaves, and one before its resume.
+    const std::set<size_t> earlier{1, 2, 3, 6, 8, 10, 12, 14};
+    const std::set<size_t> fresh_absent{4, 5, 9, 13};
+    const std::set<size_t> fresh_present{0, 7, 11, 15};
+    const auto idsAt = [&](const std::set<size_t> & positions)
+    {
+        std::vector<uint64_t> ids;
+        for (const size_t position : positions)
+            ids.push_back(run_order[position]);
+        return ids;
+    };
+
+    struct Trace
+    {
+        std::vector<std::vector<String>> rows;
+        std::vector<std::set<size_t>> created;
+    };
+    const auto runAt = [&](uint64_t width, Trace & trace)
+    {
+        auto pool = makeSweepingPool({.gc_shards = kShards, .create_budget = kCap, .io_concurrency = width});
+        std::vector<uint64_t> present = idsAt(earlier);
+        for (const uint64_t b : idsAt(fresh_present))
+            present.push_back(b);
+        pool.writeBodies(present);
+        std::map<String, size_t> position_of_intent;
+        for (size_t position = 0; position < run_order.size(); ++position)
+            if (!fresh_absent.contains(position))
+                position_of_intent[pool.currentIntentKey(run_order[position])] = position;
+        pool.commit("earlier", idsAt(earlier));
+        std::vector<uint64_t> measured = idsAt(fresh_absent);
+        for (const uint64_t b : idsAt(fresh_present))
+            measured.push_back(b);
+        pool.commit("measured", measured);
+        pool.round();
+
+        std::set<size_t> ever_created;
+        const auto measure = [&]
+        {
+            pool.backend->clearJournal();
+            pool.round();
+            std::set<size_t> created;
+            for (const auto & [verb, key] : blobRequests(pool.backend->journal()))
+                if (verb == JournalVerb::Write && key.find("/blob-intents/") != String::npos)
+                    created.insert(position_of_intent.at(key));
+            ever_created.insert(created.begin(), created.end());
+            trace.created.push_back(created);
+            trace.rows.push_back(rowStates(pool, run_order));
+        };
+        pool.drop("earlier");
+        measure();
+        pool.drop("measured");
+        for (size_t round = 1; round <= 8 && ever_created.size() < present.size(); ++round)
+            measure();
+        ASSERT_EQ(ever_created.size(), present.size()) << "a present blob was never created at width " << width;
+    };
+
+    Trace one;
+    Trace eight;
+    ASSERT_NO_FATAL_FAILURE(runAt(1, one));
+    ASSERT_NO_FATAL_FAILURE(runAt(8, eight));
+
+    /// Positions created per round, numbered from 0. Round 1 resumes after position 3, which skips position 0, and
+    /// admits the absent 4 and 5 before 6, so only 6 is created. Each later round resumes after the last position that
+    /// took a slot; round 5 wraps to position 0.
+    const std::vector<std::set<size_t>> expected{{1, 2, 3}, {6}, {7, 8, 10}, {11, 12, 14}, {15}, {0}};
+    for (const Trace * trace : {&one, &eight})
+    {
+        SCOPED_TRACE(trace == &one ? "width 1" : "width 8");
+        EXPECT_EQ(trace->created, expected);
+    }
+    EXPECT_EQ(one.rows, eight.rows);
+}
+
+/// A round whose `gc/state` commit fails after its fold sent creates publishes no create resume position: the
+/// next round admits from the position the last committed round published.
+TEST(CASGcIntents, AFailedCommitKeepsTheCreateResumePosition)
+{
+    const std::vector<uint64_t> ordered = inRunOrder({1, 2});
+    const uint64_t a = ordered[0];
+    const uint64_t b = ordered[1];
+    auto pool = makeSweepingPool({.create_budget = 1});
+    pool.commitThenDrop(ordered);
+    const String intent_b = pool.currentIntentKey(b);
+    pool.round();
+    ASSERT_TRUE(isPending(pool.row(a)));
+    ASSERT_TRUE(isCandidate(pool.row(b)));
+
+    /// The next round admits `b`. A `gc/state` write before the reduce is a lease write, so the fault waits for it.
+    bool refuse_commit = false;
+    pool.gc->setPhaseSink([&](const GcPhaseRecord & record)
+    {
+        if (record.phase == gcPhaseName(GcPhase::ReduceBlobReferences))
+            refuse_commit = true;
+    });
+    pool.backend->before_write = [&](const String & key)
+    {
+        if (refuse_commit && key == pool.layout().gcStateKey())
+        {
+            refuse_commit = false;
+            throw DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "the round commit was refused");
+        }
+    };
+    expectThrowsCode(DB::ErrorCodes::NOT_IMPLEMENTED, [&] { pool.round(); });
+    pool.backend->before_write = {};
+    pool.gc->setPhaseSink({});
+    ASSERT_TRUE(pool.exists(intent_b)) << "positive control: the failed round sent b's create";
+    ASSERT_TRUE(isCandidate(pool.row(b)));
+
+    pool.backend->clearJournal();
+    pool.round();
+    EXPECT_EQ(countOf(blobRequests(pool.backend->journal()), JournalVerb::Write, intent_b), 1u)
+        << "the round after the failed commit admitted from the failed round's position";
+    EXPECT_TRUE(isPending(pool.row(b)));
+}
+
+/// A rebuild folds activations only, so no blob reaches the intent rules: its fold sends no blob `HEAD` and writes no
+/// intent. The live table makes the fold run whatever the unowned-manifest pass decides.
+TEST(CASGCRebuild, RebuildSendsNoCandidateHeadAndNoIntentWrite)
+{
+    auto pool = makeSweepingPool();
+    pool.writeBodies({1, 2, 3});
+    pool.commit("tbl", {1, 2});
+    pool.commit("live", {3});
+    pool.round();
+    pool.drop("tbl");
+    pool.backend->clearJournal();
+
+    const RebuildReport rebuilt = pool.gc->rebuildBaseline(/*force*/ true);
+
+    ASSERT_TRUE(rebuilt.refusal.empty()) << rebuilt.refusal;
+    const auto journal = pool.backend->journal();
+    EXPECT_TRUE(std::any_of(journal.begin(), journal.end(), [&](const JournalEntry & e)
+    {
+        return e.verb == JournalVerb::Write && std::any_of(e.keys.begin(), e.keys.end(), [&](const String & key)
+        {
+            return pool.layout().parseBlobTargetRunKey(key).has_value();
+        });
+    })) << "positive control: the rebuild wrote a blob-target run";
+    for (const auto & [verb, key] : blobRequests(journal))
+    {
+        EXPECT_FALSE(verb == JournalVerb::Head && key.find("/blobs/") != String::npos) << key;
+        EXPECT_FALSE(verb == JournalVerb::Write && key.find("/blob-intents/") != String::npos) << key;
+    }
+}
+
 TEST(CASGcIntents, SweepSkipsAKeyAtPositiveInDegree)
 {
     auto pool = makeSweepingPool();
@@ -2229,10 +2813,8 @@ TEST(CASGcIntents, SweepSkipsAKeyAtPositiveInDegree)
 
     /// Once the reference goes, the fold condemns the key and confirms on the standing intent.
     pool.drop("tbl");
-    const uint64_t before = counter(ProfileEvents::CASGCIntentConfirmedExisting);
-    pool.round();
+    EXPECT_EQ(pool.round().intent_confirmed, 1u);
     EXPECT_TRUE(isPending(pool.row(1)));
-    EXPECT_EQ(counter(ProfileEvents::CASGCIntentConfirmedExisting) - before, 1u);
 }
 
 TEST(CASGcIntents, OneOrphanPerKeyPerRound)
@@ -2264,17 +2846,17 @@ TEST(CASGcIntents, SweepCursorAdvancesOnePagePerRound)
     for (uint64_t b = 1; b <= 5; ++b)
         keys.push_back(plantIntent(pool, b, staleIdentity(b)));
     ASSERT_TRUE(std::is_sorted(keys.begin(), keys.end()));
-    const uint64_t adopted_before = counter(ProfileEvents::CASGCIntentAdopted);
+    const AdoptionCount adopted(*pool.gc);
 
     pool.round();
     EXPECT_EQ(intentSweepCursor(pool), keys[1]);
-    EXPECT_EQ(counter(ProfileEvents::CASGCIntentAdopted) - adopted_before, 2u);
+    EXPECT_EQ(adopted(), 2u);
     pool.round();
     EXPECT_EQ(intentSweepCursor(pool), keys[3]);
-    EXPECT_EQ(counter(ProfileEvents::CASGCIntentAdopted) - adopted_before, 4u);
+    EXPECT_EQ(adopted(), 4u);
     pool.round();
     EXPECT_EQ(intentSweepCursor(pool), "") << "the last page wraps the cursor";
-    EXPECT_EQ(counter(ProfileEvents::CASGCIntentAdopted) - adopted_before, 5u);
+    EXPECT_EQ(adopted(), 5u);
     for (uint64_t b = 1; b <= 5; ++b)
         EXPECT_TRUE(pool.row(b) || !pool.exists(keys[b - 1])) << "blob " << b << " was never adopted";
 }
@@ -2314,10 +2896,10 @@ TEST(CASGcIntents, RebuildOnAPoolWithIntentsReadoptsEveryIntent)
     ASSERT_TRUE(pool.gc->rebuildBaseline(/*force*/ true).refusal.empty());
     ASSERT_FALSE(pool.row(1).has_value());
     ASSERT_FALSE(pool.row(2).has_value());
-    const uint64_t adopted_before = counter(ProfileEvents::CASGCIntentAdopted);
+    const AdoptionCount adopted(*pool.gc);
 
     pool.round();
-    EXPECT_EQ(counter(ProfileEvents::CASGCIntentAdopted) - adopted_before, 2u);
+    EXPECT_EQ(adopted(), 2u);
     EXPECT_TRUE(isStanding(pool.row(1)));
     EXPECT_TRUE(isCandidate(pool.row(2)));
     for (int i = 0; i < 5; ++i)
@@ -2444,7 +3026,7 @@ TEST(CASGcIntents, LeaderDiesAfterTheCreateThenAdoptionConfirms)
         bool refuse_commit = false;
         pool.gc->setPhaseSink([&](const GcPhaseRecord & record)
         {
-            if (record.phase == "fold_reduce")
+            if (record.phase == gcPhaseName(GcPhase::ReduceBlobReferences))
                 refuse_commit = true;
         });
         pool.backend->before_write = [&](const String & key)
@@ -2461,10 +3043,8 @@ TEST(CASGcIntents, LeaderDiesAfterTheCreateThenAdoptionConfirms)
         ASSERT_TRUE(pool.exists(intent)) << "positive control: the create landed";
         ASSERT_FALSE(pool.row(1).has_value());
 
-        const uint64_t confirmed_before = counter(ProfileEvents::CASGCIntentConfirmedExisting);
-        pool.round();
+        EXPECT_EQ(pool.round().intent_confirmed, 1u);
         EXPECT_TRUE(isPending(pool.row(1)));
-        EXPECT_EQ(counter(ProfileEvents::CASGCIntentConfirmedExisting) - confirmed_before, 1u);
         pool.round();
         EXPECT_FALSE(pool.bodyMeta(1).has_value());
     }
@@ -2477,19 +3057,59 @@ TEST(CASGcIntents, LeaderDiesAfterTheCreateThenAdoptionConfirms)
         ASSERT_TRUE(isPending(pool.row(1)));
         ASSERT_TRUE(pool.gc->rebuildBaseline(/*force*/ true).refusal.empty());
         ASSERT_FALSE(pool.row(1).has_value());
-        const uint64_t confirmed_before = counter(ProfileEvents::CASGCIntentConfirmedExisting);
-        const uint64_t adopted_before = counter(ProfileEvents::CASGCIntentAdopted);
+        const AdoptionCount adopted(*pool.gc);
 
         pool.round();
         EXPECT_TRUE(isCandidate(pool.row(1)));
-        EXPECT_EQ(counter(ProfileEvents::CASGCIntentAdopted) - adopted_before, 1u);
+        EXPECT_EQ(adopted(), 1u);
         EXPECT_TRUE(pool.bodyMeta(1).has_value());
-        pool.round();
+        EXPECT_EQ(pool.round().intent_confirmed, 1u);
         EXPECT_TRUE(isPending(pool.row(1)));
-        EXPECT_EQ(counter(ProfileEvents::CASGCIntentConfirmedExisting) - confirmed_before, 1u);
         pool.round();
         EXPECT_FALSE(pool.bodyMeta(1).has_value());
     }
+}
+
+/// A replacement create that lands in a round that fails later is not recorded: the next round sees the old row,
+/// decides it again, and confirms on the intent the failed round created.
+TEST(CASGcIntents, AReplacementCreateInAFailedRoundIsDecidedAgain)
+{
+    const std::vector<uint64_t> ordered = inRunOrder({1, 2});
+    const uint64_t p = ordered[0];
+    const uint64_t z = ordered[1];
+    auto pool = makePool({.io_concurrency = 1});
+    pool.writeBodies({z});
+    pool.commit("z", {z});
+    ASSERT_NO_FATAL_FAILURE(pool.makePending({p}));
+    const PersistedEtag old_token = pool.row(p)->token;
+    const String old_intent = pool.intentKey(p, old_token);
+    displaceBlobToken(*pool.backend, pool.layout(), blobRefOf(p));
+    const String replacement = pool.currentIntentKey(p);
+    pool.drop("z");
+    const String failing = pool.currentIntentKey(z);
+    const FailedRoundCheck check(pool, 0);
+    pool.backend->on_intent_create = [&](const String & key)
+    {
+        if (key == failing)
+            throw DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "the intent create was refused");
+    };
+
+    expectThrowsCodeWithMessage(DB::ErrorCodes::NOT_IMPLEMENTED, "the intent create was refused", [&] { pool.round(); });
+    pool.backend->on_intent_create = {};
+    EXPECT_TRUE(pool.exists(replacement)) << "positive control: the replacement create landed";
+    ASSERT_TRUE(isPending(pool.row(p)));
+    EXPECT_EQ(pool.row(p)->token.value, old_token.value) << "the failed round recorded the replacement";
+    check.expectNoTrace();
+
+    size_t replacement_creates = 0;
+    pool.backend->on_intent_create = [&](const String & key) { replacement_creates += key == replacement; };
+    check.expectACleanNextRound(ordered);
+    pool.backend->on_intent_create = {};
+    EXPECT_EQ(replacement_creates, 1u) << "the replacement was not decided again";
+    ASSERT_TRUE(pool.row(p));
+    ASSERT_TRUE(pool.bodyMeta(p));
+    EXPECT_TRUE(sameIncarnation(pool.row(p)->token, pool.bodyMeta(p)->etag));
+    EXPECT_FALSE(pool.exists(old_intent));
 }
 
 TEST(CASGcIntents, OrphanOverTheCurrentBodyLeadsToItsDeletion)
@@ -2694,13 +3314,15 @@ namespace
 UInt64 metricOr(const std::map<String, UInt64> & metrics, const String & name)
 {
     const auto it = metrics.find(name);
+    EXPECT_NE(it, metrics.end()) << "missing phase metric " << name;
     return it == metrics.end() ? 0 : it->second;
 }
 
-/// The `intent_sweep_list` and `fold_reduce` metrics of one round that folded.
+/// The `ListDeletionIntents`, `ReadRefChanges` and `ReduceBlobReferences` metrics of one round that folded.
 struct FoldMetrics
 {
     std::map<String, UInt64> sweep;
+    std::map<String, UInt64> intake;
     std::map<String, UInt64> reduce;
 };
 
@@ -2709,9 +3331,11 @@ void recordFolds(IntentPool<> & pool, std::vector<FoldMetrics> & folds)
     auto current = std::make_shared<FoldMetrics>();
     pool.gc->setPhaseSink([&folds, current](const GcPhaseRecord & record)
     {
-        if (record.phase == "intent_sweep_list")
+        if (record.phase == gcPhaseName(GcPhase::ListDeletionIntents))
             current->sweep = record.metrics;
-        if (record.phase == "fold_reduce")
+        if (record.phase == gcPhaseName(GcPhase::ReadRefChanges))
+            current->intake = record.metrics;
+        if (record.phase == gcPhaseName(GcPhase::ReduceBlobReferences))
         {
             current->reduce = record.metrics;
             folds.push_back(*current);
@@ -2722,8 +3346,66 @@ void recordFolds(IntentPool<> & pool, std::vector<FoldMetrics> & folds)
 
 }
 
-/// The rows a scheduled round leaves on file are in its `fold_reduce` row, so a backlog carried round after round is
-/// visible in the GC log.
+/// Fresh transitions that carry nominations, some of them over absent bodies, decide the same at width 8 as at
+/// width 1: the same rows, the same adoptions and the same bytes in every blob-target run.
+TEST(CASGcIntents, FreshTransitionsCarryingNominationsDecideTheSameAtWidthOneAndEight)
+{
+    constexpr uint64_t kShards = 2;
+    constexpr uint64_t kBlobs = 12;
+    struct Outcome
+    {
+        std::vector<String> rows;
+        UInt64 adopted = 0;
+        std::map<String, String> runs;
+    };
+    const auto run = [&](uint64_t width)
+    {
+        auto pool = makeSweepingPool({.gc_shards = kShards, .io_concurrency = width});
+        std::vector<uint64_t> blobs;
+        std::vector<uint64_t> present;
+        for (uint64_t b = 1; b <= kBlobs; ++b)
+        {
+            blobs.push_back(b);
+            if (b % 3 != 0)
+                present.push_back(b);
+        }
+        pool.writeBodies(present);
+        pool.commit("tbl", blobs);
+        pool.round();
+        pool.drop("tbl");
+        /// Nominations over present and absent bodies alike; the remaining blobs carry none.
+        for (uint64_t b = 1; b <= kBlobs / 2; ++b)
+            plantIntent(pool, b, staleIdentity(b));
+        std::vector<FoldMetrics> folds;
+        recordFolds(pool, folds);
+
+        pool.round();
+
+        Outcome out;
+        EXPECT_EQ(folds.size(), 1u);
+        if (!folds.empty())
+            out.adopted = metricOr(folds[0].reduce, GcKey::intents_adopted);
+        out.rows = rowStates(pool, blobs);
+        const uint64_t generation = committedState(pool).snap_generation;
+        OperationForTest op(*pool.backend);
+        for (uint64_t shard = 0; shard < kShards; ++shard)
+            for (const String & key : runKeysOfShard(pool, generation, shard))
+                out.runs[key] = (*op).read(key, Retry::standard())->bytes;
+        return out;
+    };
+
+    const Outcome one = run(1);
+    const Outcome eight = run(8);
+
+    EXPECT_GT(one.adopted, 0u) << "positive control: a nomination was adopted";
+    EXPECT_FALSE(one.runs.empty());
+    EXPECT_EQ(eight.adopted, one.adopted);
+    EXPECT_EQ(eight.rows, one.rows);
+    EXPECT_EQ(eight.runs, one.runs);
+}
+
+/// The rows a scheduled round leaves on file are on its `ReduceBlobReferences` row and in its report, so a backlog
+/// carried round after round is visible in the GC log.
 TEST(CASGcIntents, FoldReduceRowCountsTheRowsOnFile)
 {
     auto pool = makePool({.create_budget = 1});
@@ -2733,8 +3415,8 @@ TEST(CASGcIntents, FoldReduceRowCountsTheRowsOnFile)
     const RoundReport report = pool.round();
     ASSERT_EQ(folds.size(), 1u);
     ASSERT_EQ(report.intent_confirmed, 1u) << "positive control: the budget of one create made one row pending";
-    EXPECT_EQ(metricOr(folds.front().reduce, "condemned_rows"), 3u);
-    EXPECT_EQ(metricOr(folds.front().reduce, "pending_rows"), 1u);
+    EXPECT_EQ(metricOr(folds.front().reduce, GcKey::seal_blobs_condemned), 3u);
+    EXPECT_EQ(report.blobs_pending_delete, 1u);
 }
 
 TEST_P(CASGcIntentsSharded, IdleRoundsWithAnIntentOverAReferencedBlobWriteNoRun)
@@ -2757,16 +3439,16 @@ TEST_P(CASGcIntentsSharded, IdleRoundsWithAnIntentOverAReferencedBlobWriteNoRun)
     size_t merging = 0;
     for (const FoldMetrics & fold : folds)
     {
-        EXPECT_EQ(metricOr(fold.sweep, "nominated"), 1u) << "positive control: the intent was listed";
-        if (metricOr(fold.reduce, "shards_pure_carry") == shards())
+        EXPECT_EQ(metricOr(fold.sweep, GcKey::blobs_nominated), 1u) << "positive control: the intent was listed";
+        if (metricOr(fold.reduce, GcKey::gc_shards_carried) == shards())
         {
             ++idle;
-            EXPECT_EQ(metricOr(fold.reduce, "nominations_waiting"), 1u);
+            EXPECT_EQ(metricOr(fold.reduce, GcKey::intent_nominations_waiting), 1u);
         }
         else
         {
             ++merging;
-            EXPECT_EQ(metricOr(fold.reduce, "shards_pure_carry"), shards() - 1);
+            EXPECT_EQ(metricOr(fold.reduce, GcKey::gc_shards_carried), shards() - 1);
         }
     }
     EXPECT_EQ(idle, 2 * max_defer) << "a nomination alone took a shard off the pure carry";
@@ -2870,22 +3552,49 @@ TEST(CASGcIntents, UncanonicalTokenErrorNamesItsBlob)
 namespace
 {
 
-/// The events of `type` for blob `b`, in emission order.
-std::vector<CasEvent> eventsOf(const std::vector<CasEvent> & events, CasEventType type, uint64_t b)
+/// The typed rows of `type` for blob `b`, in emission order.
+std::vector<CasEvent> rowsOf(const std::vector<CasEvent> & events, CasLogEventType type, uint64_t b)
 {
     std::vector<CasEvent> out;
     for (const CasEvent & e : events)
-        if (e.type == type && e.object_hash == blobIdOf(blobRefOf(b)))
+        if (e.event_type == type && e.blob_hash == blobIdOf(blobRefOf(b)))
             out.push_back(e);
     return out;
 }
 
-/// Installs a sink that keeps every event the pool emits.
-std::shared_ptr<std::vector<CasEvent>> recordEvents(IntentPool<> & pool)
+/// Every event the pool emits, kept under a lock because a sink may be called from any thread.
+struct RecordedEvents
 {
-    auto events = std::make_shared<std::vector<CasEvent>>();
-    pool.store->setEventSink([events](CasEvent e) { events->push_back(std::move(e)); });
-    return events;
+    mutable std::mutex mutex;
+    std::vector<CasEvent> events;
+
+    std::vector<CasEvent> snapshot() const
+    {
+        std::lock_guard lock(mutex);
+        return events;
+    }
+
+    void clear()
+    {
+        std::lock_guard lock(mutex);
+        events.clear();
+    }
+};
+
+std::shared_ptr<RecordedEvents> recordEvents(IntentPool<> & pool)
+{
+    auto recorded = std::make_shared<RecordedEvents>();
+    pool.store->setEventSink([recorded](CasEvent e)
+    {
+        std::lock_guard lock(recorded->mutex);
+        recorded->events.push_back(std::move(e));
+    });
+    return recorded;
+}
+
+String versionOf(const PersistedEtag & token)
+{
+    return token.dialect + ":" + token.value;
 }
 
 }
@@ -2895,40 +3604,293 @@ TEST(CASGcIntents, StandingAndIntentDeleteReachTheEventLog)
     auto pool = makePool();
     const auto events = recordEvents(pool);
     ASSERT_NO_FATAL_FAILURE(pool.makePending({1}));
-    const String intent = pool.intentKey(1, pool.row(1)->token);
-    const String token = pool.row(1)->token.dialect + ":" + pool.row(1)->token.value;
+    const RetiredEntry pending = *pool.row(1);
+    const uint64_t stored = pool.bodyMeta(1)->size;
+    const uint64_t header = pool.store->poolMeta().blob_header_len;
+    events->clear();
 
-    pool.round();
+    const RoundReport deleting = pool.round();
     ASSERT_TRUE(isStanding(pool.row(1)));
-    std::vector<CasEvent> standing;
-    for (const CasEvent & e : eventsOf(*events, CasEventType::GcRecheckVerdict, 1))
-        if (e.outcome == "standing")
-            standing.push_back(e);
-    ASSERT_EQ(standing.size(), 1u);
-    EXPECT_EQ(standing.front().token, token);
+    const auto deletes = rowsOf(events->snapshot(), CasLogEventType::BlobDelete, 1);
+    ASSERT_EQ(deletes.size(), 1u) << "one row per sent delete, and none for the row it leaves standing";
+    EXPECT_EQ(deletes.front().status, CasEventStatus::Ok);
+    EXPECT_EQ(deletes.front().reason, CasReasonCode::None);
+    EXPECT_EQ(deletes.front().object_version, versionOf(pending.token));
+    EXPECT_EQ(deletes.front().stored_bytes, stored);
+    EXPECT_EQ(deletes.front().payload_bytes, stored - header);
+    EXPECT_EQ(deletes.front().gc_condemn_round_number, pending.condemn_round);
+    EXPECT_EQ(deletes.front().gc_round_number, deleting.round);
+    events->clear();
 
     pool.round();
     ASSERT_FALSE(pool.row(1).has_value()) << "positive control: the intent removal ran";
-    const auto deletes = eventsOf(*events, CasEventType::BlobIntentDelete, 1);
-    ASSERT_EQ(deletes.size(), 1u);
-    EXPECT_EQ(deletes.front().detail.at("key"), intent);
-    EXPECT_EQ(toString(CasEventType::BlobIntentDelete), "blob_intent_delete");
+    const auto intent_deletes = rowsOf(events->snapshot(), CasLogEventType::BlobIntentDelete, 1);
+    ASSERT_EQ(intent_deletes.size(), 1u);
+    EXPECT_EQ(intent_deletes.front().status, CasEventStatus::Ok);
+    EXPECT_EQ(intent_deletes.front().reason, CasReasonCode::None);
+    EXPECT_EQ(intent_deletes.front().object_version, versionOf(pending.token));
+    EXPECT_TRUE(intent_deletes.front().object_key.empty()) << "a parsed key is named by its blob and version";
 }
 
+/// A later chunk of the intent deletes fails: the chunks already deleted keep their rows.
+TEST(CASGcIntents, IntentDeleteRowsOfDeliveredChunksSurviveALaterChunkFailure)
+{
+    auto pool = makePool({.delete_chunk_keys = 1});
+    const auto events = recordEvents(pool);
+    ASSERT_NO_FATAL_FAILURE(pool.makeStanding({1, 2, 3}));
+    events->clear();
+    pool.backend->intent_delete_requests_allowed = 1;
+
+    EXPECT_ANY_THROW(pool.round());
+
+    size_t rows = 0;
+    for (const CasEvent & e : events->snapshot())
+        rows += e.event_type == CasLogEventType::BlobIntentDelete;
+    size_t intents_left = 0;
+    for (uint64_t b : {1, 2, 3})
+        intents_left += pool.exists(pool.intentKey(b, pool.row(b)->token));
+    EXPECT_EQ(intents_left, 2u) << "one request was delivered";
+    EXPECT_EQ(rows, 1u) << "one row per deleted intent";
+}
+
+/// A store without batch delete takes the keys of a chunk one by one: the keys deleted before a failing
+/// single delete keep their rows.
+TEST(CASGcIntents, IntentDeleteRowsOfOneByOneKeysSurviveALaterKeyFailure)
+{
+    auto pool = makePool({.delete_chunk_keys = 3});
+    const auto events = recordEvents(pool);
+    ASSERT_NO_FATAL_FAILURE(pool.makeStanding({1, 2, 3}));
+    events->clear();
+    pool.backend->reject_intent_delete_batches = true;
+    pool.backend->intent_delete_requests_allowed = 1;
+
+    EXPECT_ANY_THROW(pool.round());
+
+    std::vector<CasEvent> rows;
+    for (const CasEvent & e : events->snapshot())
+        if (e.event_type == CasLogEventType::BlobIntentDelete)
+            rows.push_back(e);
+    ASSERT_EQ(rows.size(), 1u) << "one row per deleted intent";
+    size_t deleted_blob = 0;
+    size_t intents_left = 0;
+    for (uint64_t b : {1, 2, 3})
+    {
+        if (pool.exists(pool.intentKey(b, pool.row(b)->token)))
+            ++intents_left;
+        else
+            deleted_blob = b;
+    }
+    EXPECT_EQ(intents_left, 2u) << "one single delete was delivered";
+    ASSERT_NE(deleted_blob, 0u);
+    EXPECT_EQ(rows.front().object_version, versionOf(pool.row(deleted_blob)->token)) << "the row names the deleted key";
+}
+
+/// The store answered "gone" to a delete that was sent: the body is absent, but the delete is this round's.
+TEST(CASGcIntents, ADeleteAnsweredGoneIsAnOkRow)
+{
+    auto pool = makePool();
+    const auto events = recordEvents(pool);
+    ASSERT_NO_FATAL_FAILURE(pool.makePending({1}));
+    const auto meta = pool.bodyMeta(1);
+    ASSERT_TRUE(meta.has_value());
+    pool.backend->before_body_delete = [&](const String & key)
+    {
+        OperationForTest op(*pool.backend);
+        ASSERT_EQ((*op).remove(key, meta->etag, Retry::standard()), Removal::Removed);
+    };
+    events->clear();
+
+    pool.round();
+
+    ASSERT_FALSE(pool.backend->before_body_delete) << "positive control: the delete was sent";
+    const auto deletes = rowsOf(events->snapshot(), CasLogEventType::BlobDelete, 1);
+    ASSERT_EQ(deletes.size(), 1u);
+    EXPECT_EQ(deletes.front().status, CasEventStatus::Ok);
+    EXPECT_EQ(deletes.front().reason, CasReasonCode::ObjectAbsent);
+}
+
+/// A body found absent before any delete is sent is a skipped delete, and the row keeps the size it was condemned with.
+TEST(CASGcIntents, ABodyFoundAbsentBeforeTheDeleteIsASkippedRow)
+{
+    auto pool = makePool();
+    const auto events = recordEvents(pool);
+    ASSERT_NO_FATAL_FAILURE(pool.makePending({1}));
+    const RetiredEntry pending = *pool.row(1);
+    {
+        OperationForTest op(*pool.backend);
+        ASSERT_EQ((*op).remove(pool.bodyKey(1), pool.bodyMeta(1)->etag, Retry::standard()), Removal::Removed);
+    }
+    pool.backend->clearJournal();
+    events->clear();
+
+    pool.round();
+
+    ASSERT_EQ(countOf(blobRequests(pool.backend->journal()), JournalVerb::Remove, pool.bodyKey(1)), 0u)
+        << "positive control: no delete was sent";
+    const auto deletes = rowsOf(events->snapshot(), CasLogEventType::BlobDelete, 1);
+    ASSERT_EQ(deletes.size(), 1u);
+    EXPECT_EQ(deletes.front().status, CasEventStatus::Skipped);
+    EXPECT_EQ(deletes.front().reason, CasReasonCode::ObjectAbsent);
+    EXPECT_EQ(deletes.front().payload_bytes, pending.size);
+    EXPECT_EQ(deletes.front().gc_condemn_round_number, pending.condemn_round);
+}
+
+/// An adopted intent whose body is absent has no size to report: the column is NULL, not 0.
 TEST(CASGcIntents, OrphanAdoptionReachesTheEventLog)
 {
     auto pool = makeSweepingPool();
     const auto events = recordEvents(pool);
-    const String intent = plantIntent(pool, 1, staleIdentity(1));
+    plantIntent(pool, 1, staleIdentity(1));
 
     pool.round();
 
     ASSERT_TRUE(isStanding(pool.row(1))) << "positive control: the orphan was adopted";
-    const auto adoptions = eventsOf(*events, CasEventType::BlobIntentAdopt, 1);
+    const auto adoptions = rowsOf(events->snapshot(), CasLogEventType::BlobIntentAdopt, 1);
     ASSERT_EQ(adoptions.size(), 1u);
-    EXPECT_EQ(adoptions.front().outcome, "standing");
-    EXPECT_EQ(adoptions.front().detail.at("key"), intent);
-    EXPECT_EQ(toString(CasEventType::BlobIntentAdopt), "blob_intent_adopt");
+    EXPECT_EQ(adoptions.front().status, CasEventStatus::Ok);
+    EXPECT_EQ(adoptions.front().reason, CasReasonCode::BodyAbsentOrReplaced);
+    EXPECT_EQ(adoptions.front().object_version, versionOf(pool.row(1)->token));
+    EXPECT_FALSE(adoptions.front().payload_bytes.has_value()) << *adoptions.front().payload_bytes;
+}
+
+TEST(CASGcIntents, AnAbsentCandidateIsASkippedCondemnation)
+{
+    auto pool = makePool();
+    const auto events = recordEvents(pool);
+    pool.commitThenDrop({1});
+    {
+        OperationForTest op(*pool.backend);
+        ASSERT_EQ((*op).remove(pool.bodyKey(1), pool.bodyMeta(1)->etag, Retry::standard()), Removal::Removed);
+    }
+    events->clear();
+
+    pool.round();
+
+    ASSERT_FALSE(pool.row(1).has_value()) << "positive control: nothing was condemned";
+    const auto condemns = rowsOf(events->snapshot(), CasLogEventType::BlobCondemn, 1);
+    ASSERT_EQ(condemns.size(), 1u);
+    EXPECT_EQ(condemns.front().status, CasEventStatus::Skipped);
+    EXPECT_EQ(condemns.front().reason, CasReasonCode::ObjectAbsent);
+    EXPECT_FALSE(condemns.front().payload_bytes.has_value());
+}
+
+TEST(CASGcIntents, AnUncanonicalCandidateIsASkippedCondemnationWithItsSize)
+{
+    auto pool = makePool();
+    const auto events = recordEvents(pool);
+    pool.commitThenDrop({1});
+    const uint64_t stored = pool.bodyMeta(1)->size;
+    pool.backend->blob_head_value = "W/\"weak\"";
+    events->clear();
+
+    pool.round();
+
+    ASSERT_FALSE(pool.row(1).has_value()) << "positive control: nothing was condemned";
+    const auto condemns = rowsOf(events->snapshot(), CasLogEventType::BlobCondemn, 1);
+    ASSERT_EQ(condemns.size(), 1u);
+    EXPECT_EQ(condemns.front().status, CasEventStatus::Skipped);
+    EXPECT_EQ(condemns.front().reason, CasReasonCode::VersionUnrecognized);
+    EXPECT_FALSE(condemns.front().object_version.empty());
+    EXPECT_EQ(condemns.front().stored_bytes, stored);
+    EXPECT_EQ(condemns.front().payload_bytes, stored - pool.store->poolMeta().blob_header_len);
+}
+
+/// Rows from a round run with pool workers carry the attempt id the caller passed, on every row.
+TEST(CASGcIntents, EveryRowOfARoundCarriesItsAttemptId)
+{
+    constexpr uint64_t kBlobs = 8;
+    auto pool = makePool({.io_concurrency = 4});
+    const auto events = recordEvents(pool);
+    std::vector<uint64_t> blobs;
+    for (uint64_t b = 1; b <= kBlobs; ++b)
+        blobs.push_back(b);
+    ASSERT_NO_FATAL_FAILURE(pool.makePending(blobs));
+    events->clear();
+
+    const RoundReport report = pool.gc->runRegularRound({}, /*allow_steal*/ true, UniversePolicy::Authoritative, nullptr, "attempt-x");
+
+    const auto rows = events->snapshot();
+    size_t deletes = 0;
+    for (const CasEvent & e : rows)
+    {
+        EXPECT_EQ(e.gc_round_attempt_id, "attempt-x") << magic_enum::enum_name(e.event_type);
+        EXPECT_EQ(e.gc_round_number, report.round) << magic_enum::enum_name(e.event_type);
+        deletes += e.event_type == CasLogEventType::BlobDelete;
+    }
+    EXPECT_EQ(deletes, kBlobs) << "positive control: the workers deleted every body";
+}
+
+/// A sink that is installed but disabled gets nothing from a round that condemns and deletes, and the same rounds
+/// with the sink enabled do deliver: a site that builds without asking the gate would deliver here.
+TEST(CASGcIntents, ADisabledSinkGetsNoRowFromTheDeleteLoop)
+{
+    for (const bool enabled : {false, true})
+    {
+        SCOPED_TRACE(enabled);
+        auto pool = makePool();
+        auto delivered = std::make_shared<std::atomic<size_t>>(0);
+        pool.store->setEventSink(CasEventSink([delivered](CasEvent) { ++*delivered; }, [enabled] { return enabled; }));
+        ASSERT_NO_FATAL_FAILURE(pool.makeStanding({1, 2}));
+        pool.round();
+        ASSERT_FALSE(pool.row(1).has_value()) << "positive control: the rounds ran through the intent delete";
+        if (enabled)
+            EXPECT_GT(delivered->load(), 0u);
+        else
+            EXPECT_EQ(delivered->load(), 0u);
+    }
+}
+
+/// A manifest's rows list at most the sink's cap of its files and still count all of them.
+TEST(CASGcIntents, ManifestRowsListTheBlobsUpToTheCap)
+{
+    auto pool = makePool();
+    auto recorded = std::make_shared<RecordedEvents>();
+    pool.store->setEventSink(CasEventSink([recorded](CasEvent e)
+    {
+        std::lock_guard lock(recorded->mutex);
+        recorded->events.push_back(std::move(e));
+    }).withMaxFileListEntries(1));
+    pool.writeBodies({1, 2, 3});
+    pool.commit("tbl", {1, 2, 3});
+    const ManifestRef manifest = pool.refs.at("tbl");
+
+    const auto manifestRows = [&](CasLogEventType type)
+    {
+        std::vector<CasEvent> out;
+        for (const CasEvent & e : recorded->snapshot())
+            if (e.event_type == type)
+                out.push_back(e);
+        recorded->clear();
+        return out;
+    };
+    const auto expectContents = [&](const CasEvent & e, const RoundReport & report)
+    {
+        EXPECT_EQ(e.status, CasEventStatus::Ok);
+        EXPECT_EQ(e.namespace_, pool.ns.string());
+        EXPECT_EQ(e.manifest_id, manifestRefDebugString(manifest));
+        EXPECT_FALSE(e.namespace_life_id.empty());
+        EXPECT_TRUE(parseRefTxnId(e.ref_log_id).has_value()) << e.ref_log_id;
+        EXPECT_FALSE(e.object_version.empty());
+        EXPECT_TRUE(e.stored_bytes.has_value());
+        EXPECT_EQ(e.files_count, 3u);
+        ASSERT_EQ(e.files.size(), 1u);
+        EXPECT_EQ(e.files[0].storage, CasLogFileStorage::Blob);
+        EXPECT_FALSE(e.files[0].blob_hash.empty());
+        EXPECT_TRUE(e.is_files_truncated);
+        EXPECT_EQ(e.gc_round_number, report.round);
+    };
+
+    const RoundReport activating = pool.round();
+    const auto activations = manifestRows(CasLogEventType::ManifestActivate);
+    ASSERT_EQ(activations.size(), 1u);
+    expectContents(activations[0], activating);
+
+    pool.drop("tbl");
+    const RoundReport releasing = pool.round();
+    const auto releases = manifestRows(CasLogEventType::ManifestRelease);
+    ASSERT_EQ(releases.size(), 1u);
+    expectContents(releases[0], releasing);
+    EXPECT_NE(releases[0].ref_log_id, activations[0].ref_log_id);
 }
 
 TEST(CASGcIntents, OpenLogsThePoolGenerationAndTokenDialect)
@@ -2949,7 +3911,7 @@ TEST(CASGcIntents, AStuckCreateDoesNotStarveLaterCandidatesUnderABudget)
         OperationForTest op(*pool.backend);
         ASSERT_TRUE(std::holds_alternative<Committed>((*op).create(stuck, "not an intent record", Retry::standard())));
     }
-    const uint64_t unconfirmed_before = counter(ProfileEvents::CASGCIntentUnconfirmedCarry);
+    const uint64_t unconfirmed_before = counter(ProfileEvents::CASGCIntentCreatesUnconfirmed);
     /// A later round retries the create, so the summary is a warning.
     ScopedLogCapture capture("CasGc", "warning");
 
@@ -2969,7 +3931,7 @@ TEST(CASGcIntents, AStuckCreateDoesNotStarveLaterCandidatesUnderABudget)
     EXPECT_EQ(confirmed.size(), 2u) << "a later candidate starved behind the stuck create";
     EXPECT_LE(rounds, 3u);
     EXPECT_TRUE(isCandidate(pool.row(ordered[0])));
-    EXPECT_GE(counter(ProfileEvents::CASGCIntentUnconfirmedCarry) - unconfirmed_before, 1u);
+    EXPECT_GE(counter(ProfileEvents::CASGCIntentCreatesUnconfirmed) - unconfirmed_before, 1u);
     const std::vector<Poco::Message::Priority> priorities = capture.prioritiesOf(stuck);
     ASSERT_FALSE(priorities.empty()) << capture.captured();
     for (const Poco::Message::Priority priority : priorities)
@@ -3067,9 +4029,9 @@ TEST(CASGcIntents, SweepSkipsTheProbeScratchObject)
     pool.round();
 
     ASSERT_EQ(folds.size(), 1u);
-    EXPECT_EQ(metricOr(folds[0].sweep, "listed"), 2u) << "positive control: the page held both keys";
-    EXPECT_EQ(metricOr(folds[0].sweep, "nominated"), 1u) << "positive control: the orphan was nominated";
-    EXPECT_EQ(metricOr(folds[0].sweep, "unparsed"), 0u) << "the scratch object is skipped, not counted as unparsed";
+    EXPECT_EQ(metricOr(folds[0].sweep, GcKey::intent_keys_listed), 2u) << "positive control: the page held both keys";
+    EXPECT_EQ(metricOr(folds[0].sweep, GcKey::blobs_nominated), 1u) << "positive control: the orphan was nominated";
+    EXPECT_EQ(metricOr(folds[0].sweep, GcKey::intent_keys_unparsed), 0u) << "the scratch object is skipped, not counted as unparsed";
     EXPECT_TRUE(pool.exists(scratch));
 }
 
@@ -3118,17 +4080,6 @@ size_t indexOfLastRequest(const std::vector<JournalEntry> & journal, JournalVerb
     return journal.size();
 }
 
-/// Counter deltas over one scope: intents deleted at a spare, all intents deleted, intents kept at a spare.
-struct SpareCounters
-{
-    uint64_t deleted_on_spare = counter(ProfileEvents::CASGCIntentDeletedOnSpare);
-    uint64_t deleted = counter(ProfileEvents::CASGCIntentDeleted);
-    uint64_t kept = counter(ProfileEvents::CASGCIntentLeftOnSpare);
-
-    uint64_t deletedOnSpare() const { return counter(ProfileEvents::CASGCIntentDeletedOnSpare) - deleted_on_spare; }
-    uint64_t deletedAll() const { return counter(ProfileEvents::CASGCIntentDeleted) - deleted; }
-    uint64_t keptOnSpare() const { return counter(ProfileEvents::CASGCIntentLeftOnSpare) - kept; }
-};
 
 }
 
@@ -3144,7 +4095,6 @@ TEST_P(CASGcIntentsSharded, SpareOverAnotherIncarnationDeletesTheIntent)
         ASSERT_NO_FATAL_FAILURE(prepareSpare(pool, blob(), state, old_intent));
         const String body = pool.bodyKey(blob());
         const String new_intent = pool.currentIntentKey(blob());
-        const SpareCounters counters;
         markCutComplete(*pool.gc, *pool.backend);
         pool.backend->clearJournal();
 
@@ -3166,9 +4116,6 @@ TEST_P(CASGcIntentsSharded, SpareOverAnotherIncarnationDeletesTheIntent)
         EXPECT_FALSE(pool.exists(old_intent));
         EXPECT_FALSE(pool.exists(new_intent));
         EXPECT_TRUE(pool.bodyMeta(blob()).has_value());
-        EXPECT_EQ(counters.deletedOnSpare(), 1u);
-        EXPECT_EQ(counters.deletedAll(), 1u);
-        EXPECT_EQ(counters.keptOnSpare(), 0u);
     }
 }
 
@@ -3179,7 +4126,6 @@ TEST(CASGcIntents, SpareOverATokenWithNoIdentityKeepsTheIntent)
     const String intent = pool.intentKey(1, pool.row(1)->token);
     pool.commit("again", {1});
     pool.backend->blob_head_value = "W/\"x\"";
-    const SpareCounters counters;
     pool.backend->clearJournal();
 
     const RoundReport report = pool.round();
@@ -3188,8 +4134,6 @@ TEST(CASGcIntents, SpareOverATokenWithNoIdentityKeepsTheIntent)
     EXPECT_EQ(report.spared, 1u);
     EXPECT_FALSE(pool.row(1).has_value());
     EXPECT_TRUE(pool.exists(intent));
-    EXPECT_EQ(counters.deletedOnSpare(), 0u);
-    EXPECT_EQ(counters.keptOnSpare(), 1u);
 }
 
 /// A body shorter than the envelope decides nothing, but a spare never carries its row: the row is dropped beside the
@@ -3208,7 +4152,6 @@ TEST(CASGcIntents, SpareOverAShortBodyDropsTheRow)
         ASSERT_NO_FATAL_FAILURE(truncateBody(pool, 1));
         pool.commit("again", {1});
         const uint64_t undecodable_before = counter(ProfileEvents::CASGCUndecodableBlobBody);
-        const SpareCounters counters;
         const auto events = recordEvents(pool);
         pool.backend->clearJournal();
         std::optional<RoundReport> report;
@@ -3226,11 +4169,12 @@ TEST(CASGcIntents, SpareOverAShortBodyDropsTheRow)
         EXPECT_TRUE(pool.exists(intent));
         EXPECT_TRUE(pool.exists(pool.bodyKey(1)));
         EXPECT_EQ(counter(ProfileEvents::CASGCUndecodableBlobBody) - undecodable_before, 1u);
-        EXPECT_EQ(counters.keptOnSpare(), 1u);
-        EXPECT_EQ(counters.deletedOnSpare(), 0u);
-        const auto decodes = eventsOf(*events, CasEventType::CorruptDecode, 1);
+        const auto decodes = rowsOf(events->snapshot(), CasLogEventType::BlobHeaderValidate, 1);
         ASSERT_EQ(decodes.size(), 1u);
-        EXPECT_EQ(decodes.front().outcome, "spared");
+        EXPECT_EQ(decodes.front().status, CasEventStatus::Failed);
+        EXPECT_EQ(decodes.front().reason, CasReasonCode::BlobReferencedAgain);
+        EXPECT_EQ(decodes.front().error_code, DB::ErrorCodes::CORRUPTED_DATA);
+        EXPECT_TRUE(decodes.front().stored_bytes.has_value());
         EXPECT_NE(errors.find("dropped their rows"), String::npos) << errors;
         EXPECT_NE(errors.find(pool.bodyKey(1)), String::npos) << errors;
         EXPECT_EQ(errors.find("carried their rows"), String::npos) << errors;
@@ -3288,14 +4232,21 @@ TEST(CASGcIntents, SpareHeadsAreReadAheadAfterTheCut)
     }
     pool.commit("again", cohort);
 
-    ReadAheadWindowProbe probe(pool, ordered, [&] { pool.backend->mark("cut_complete"); });
-    const uint64_t hits_before = counter(ProfileEvents::CASGCReadAheadHit);
-    const SpareCounters counters;
+    std::map<String, UInt64> reduce;
+    ReadAheadWindowProbe probe(pool, ordered, [&] { pool.backend->mark("cut_complete"); }, [&](const GcPhaseRecord & record)
+    {
+        if (record.phase == gcPhaseName(GcPhase::ReduceBlobReferences))
+            reduce = record.metrics;
+    });
     pool.backend->clearJournal();
 
     const RoundReport report = pool.round();
 
     EXPECT_EQ(report.spared, cohort.size());
+    EXPECT_EQ(metricOr(reduce, GcKey::spare_head_reads_ahead), cohort.size());
+    EXPECT_EQ(metricOr(reduce, GcKey::spare_head_reads_ahead_used), cohort.size()) << "a HEAD was read ahead and not taken";
+    EXPECT_EQ(metricOr(reduce, GcKey::spare_head_reads_inline), 0u);
+    EXPECT_EQ(metricOr(reduce, GcKey::spare_head_hinted_at_settle), 1u) << "only the first row of the stretch is reached before it was offered";
     ASSERT_TRUE(probe.outstanding.has_value()) << "the first spared row never sent its HEAD";
     EXPECT_GE(*probe.outstanding, 2) << "no spare HEAD was read ahead";
     EXPECT_LE(*probe.outstanding, window) << "the read-ahead ran past its window";
@@ -3310,8 +4261,6 @@ TEST(CASGcIntents, SpareHeadsAreReadAheadAfterTheCut)
     }
     for (const String & intent : old_intents)
         EXPECT_FALSE(pool.exists(intent)) << intent;
-    EXPECT_GE(counter(ProfileEvents::CASGCReadAheadHit) - hits_before, cohort.size() - 1);
-    EXPECT_EQ(counters.deletedOnSpare(), cohort.size());
 }
 
 /// Parks blob `HEAD`s at the store and records the peak number parked at once. They are released when the pool is
@@ -3426,8 +4375,8 @@ TEST(CASGcIntents, ReadAheadBlobSetsAreKeptOnlyForPendingParentRows)
             pool.round();
 
             ASSERT_EQ(folds.size(), 1u);
-            EXPECT_GE(metricOr(folds[0].reduce, "deltas_in"), cohort.size()) << "positive control: the additions were folded";
-            EXPECT_EQ(metricOr(folds[0].reduce, "read_ahead_blobs"), 0u);
+            EXPECT_GE(metricOr(folds[0].intake, GcKey::deltas_emitted), cohort.size()) << "positive control: the additions were folded";
+            EXPECT_EQ(metricOr(folds[0].reduce, GcKey::read_ahead_blobs), 0u);
         }
         {
             SCOPED_TRACE("additions over pending rows");
@@ -3436,15 +4385,125 @@ TEST(CASGcIntents, ReadAheadBlobSetsAreKeptOnlyForPendingParentRows)
             pool.commit("again", cohort);
             std::vector<FoldMetrics> folds;
             recordFolds(pool, folds);
-            const uint64_t hits_before = counter(ProfileEvents::CASGCReadAheadHit);
 
             const RoundReport report = pool.round();
 
             EXPECT_EQ(report.spared, cohort.size());
             ASSERT_EQ(folds.size(), 1u);
-            EXPECT_EQ(metricOr(folds[0].reduce, "read_ahead_blobs"), cohort.size()) << "each referenced blob once";
-            EXPECT_GE(counter(ProfileEvents::CASGCReadAheadHit) - hits_before, cohort.size()) << "the spare HEADs were not read ahead";
+            EXPECT_EQ(metricOr(folds[0].reduce, GcKey::read_ahead_blobs), cohort.size()) << "each referenced blob once";
+            EXPECT_EQ(metricOr(folds[0].reduce, GcKey::spare_head_reads_ahead_used), cohort.size());
+            EXPECT_EQ(metricOr(folds[0].reduce, GcKey::spare_head_reads_inline), 0u);
         }
+        /// The probe gates the HEAD of the first row in run order, which only one shard guarantees to come first.
+        if (shards == 1)
+        {
+            SCOPED_TRACE("the spare HEADs over pending rows are read ahead");
+            auto pool = makePool({.gc_shards = shards, .io_concurrency = concurrency});
+            ASSERT_NO_FATAL_FAILURE(pool.makePending(cohort));
+            pool.commit("again", cohort);
+            ReadAheadWindowProbe probe(pool, inRunOrder(cohort));
+
+            const RoundReport report = pool.round();
+
+            EXPECT_EQ(report.spared, cohort.size());
+            ASSERT_TRUE(probe.outstanding.has_value()) << "the first spared row never sent its HEAD";
+            EXPECT_GE(*probe.outstanding, 2) << "no spare HEAD was read ahead";
+        }
+    }
+}
+
+/// At `gc_io_concurrency` 1 nothing is read ahead: no blob set is kept.
+TEST(CASGcIntents, NoBlobSetIsKeptAtWidthOne)
+{
+    const std::vector<uint64_t> cohort{1, 2, 3, 4, 5, 6};
+    for (const uint64_t shards : {uint64_t{1}, uint64_t{4}})
+    {
+        SCOPED_TRACE(shards);
+        auto pool = makePool({.gc_shards = shards, .io_concurrency = 1});
+        ASSERT_NO_FATAL_FAILURE(pool.makePending(cohort));
+        pool.commit("again", cohort);
+        std::vector<FoldMetrics> folds;
+        recordFolds(pool, folds);
+
+        const RoundReport report = pool.round();
+
+        EXPECT_EQ(report.spared, cohort.size()) << "positive control: every pending row was spared";
+        ASSERT_EQ(folds.size(), 1u);
+        EXPECT_EQ(metricOr(folds[0].reduce, "read_ahead_blobs"), 0u);
+        EXPECT_EQ(metricOr(folds[0].reduce, GcKey::spare_head_reads_ahead), 0u);
+        EXPECT_EQ(metricOr(folds[0].reduce, GcKey::spare_head_reads_ahead_used), 0u);
+        EXPECT_EQ(metricOr(folds[0].reduce, GcKey::spare_head_reads_inline), cohort.size());
+        EXPECT_EQ(metricOr(folds[0].reduce, GcKey::spare_head_hinted_at_settle), 0u);
+    }
+}
+
+/// One shard of a four-shard pool sees the whole stretch of spared rows, so its HEADs are read ahead as at one shard.
+TEST(CASGcIntents, SpareHeadsOfOneShardAreReadAheadAtFourShards)
+{
+    auto pool = makePool({.gc_shards = 4, .io_concurrency = 4});
+    const std::vector<uint64_t> cohort = blobsInShard(0, 4, 6);
+    ASSERT_NO_FATAL_FAILURE(pool.makePending(cohort));
+    pool.commit("again", cohort);
+    std::vector<FoldMetrics> folds;
+    recordFolds(pool, folds);
+
+    const RoundReport report = pool.round();
+
+    EXPECT_EQ(report.spared, cohort.size());
+    ASSERT_EQ(folds.size(), 1u);
+    EXPECT_EQ(metricOr(folds[0].reduce, GcKey::spare_head_reads_ahead_used), cohort.size());
+    EXPECT_EQ(metricOr(folds[0].reduce, GcKey::spare_head_reads_inline), 0u);
+    EXPECT_EQ(metricOr(folds[0].reduce, GcKey::spare_head_hinted_at_settle), 1u) << "only the first row of the stretch is reached before it was offered";
+}
+
+/// A round adds to the read-ahead events what the per-family phase metrics of the same round sum to. Pending rows
+/// have no `*_reads_inline` key: their `HEAD`s are all hinted above width 1 and all inline at width 1.
+TEST(CASGcIntents, ReadAheadEventsAreTheSumsOfTheFamilyMetrics)
+{
+    const std::vector<uint64_t> cohort{1, 2, 3, 4, 5, 6, 7, 8};
+    const std::vector<uint64_t> spared{1, 2, 3, 4};
+    for (const uint64_t concurrency : {uint64_t{1}, uint64_t{4}})
+    {
+        SCOPED_TRACE(concurrency);
+        auto pool = makePool({.io_concurrency = concurrency});
+        ASSERT_NO_FATAL_FAILURE(pool.makePending(cohort));
+        pool.commit("again", spared);
+        std::vector<FoldMetrics> folds;
+        recordFolds(pool, folds);
+        const uint64_t hits_before = counter(ProfileEvents::CASGCReadAheadHits);
+        const uint64_t misses_before = counter(ProfileEvents::CASGCReadAheadMisses);
+        const uint64_t wasted_before = counter(ProfileEvents::CASGCReadAheadWasted);
+
+        const RoundReport report = pool.round();
+
+        EXPECT_EQ(report.spared, spared.size()) << "positive control: the spared rows were spared";
+        EXPECT_EQ(report.bodies_deleted, cohort.size() - spared.size()) << "positive control: the others were decided at zero";
+        ASSERT_EQ(folds.size(), 1u);
+        const auto & intake = folds[0].intake;
+        const auto & reduce = folds[0].reduce;
+        const uint64_t pending_issued = metricOr(reduce, GcKey::pending_head_reads_issued);
+        const uint64_t pending_takes = metricOr(reduce, GcKey::pending_head_takes);
+        uint64_t hits = concurrency > 1 ? pending_takes : 0;
+        uint64_t misses = concurrency > 1 ? 0 : pending_takes;
+        uint64_t wasted = pending_issued - pending_takes;
+        for (const char * family : {"checkpoint", "ref_log", "manifest"})
+        {
+            hits += metricOr(intake, String(family) + "_reads_ahead_used");
+            misses += metricOr(intake, String(family) + "_reads_inline");
+            wasted += metricOr(intake, String(family) + "_reads_ahead") - metricOr(intake, String(family) + "_reads_ahead_used");
+        }
+        hits += metricOr(reduce, GcKey::spare_head_reads_ahead_used);
+        misses += metricOr(reduce, GcKey::spare_head_reads_inline);
+        wasted += metricOr(reduce, GcKey::spare_head_reads_ahead) - metricOr(reduce, GcKey::spare_head_reads_ahead_used);
+
+        EXPECT_EQ(counter(ProfileEvents::CASGCReadAheadHits) - hits_before, hits);
+        EXPECT_EQ(counter(ProfileEvents::CASGCReadAheadMisses) - misses_before, misses);
+        EXPECT_EQ(counter(ProfileEvents::CASGCReadAheadWasted) - wasted_before, wasted);
+        EXPECT_GT(hits + misses, 0u) << "positive control: the round read through the families";
+        if (concurrency > 1)
+            EXPECT_GT(hits, 0u) << "positive control: some read was started ahead";
+        else
+            EXPECT_EQ(hits, 0u);
     }
 }
 
@@ -3564,11 +4623,16 @@ TEST(CASGcIntents, SpareIntentDeleteReachesTheEventLog)
     pool.round();
 
     ASSERT_FALSE(pool.exists(old_intent)) << "positive control: the spare deleted the intent";
-    const auto deletes = eventsOf(*events, CasEventType::BlobIntentDelete, 1);
+    const auto deletes = rowsOf(events->snapshot(), CasLogEventType::BlobIntentDelete, 1);
     ASSERT_EQ(deletes.size(), 1u);
-    EXPECT_EQ(deletes.front().outcome, "deleted");
-    EXPECT_EQ(deletes.front().detail.at("key"), old_intent);
-    EXPECT_NE(deletes.front().reason.find("referenced again"), String::npos) << deletes.front().reason;
+    EXPECT_EQ(deletes.front().status, CasEventStatus::Ok);
+    EXPECT_EQ(deletes.front().reason, CasReasonCode::BlobReferencedAgain);
+    const auto old_identity = pool.layout().parseBlobIntentKey(old_intent);
+    ASSERT_TRUE(old_identity.has_value());
+    const auto old_tag = opaqueTagFromHex(old_identity->identity.dialect, old_identity->identity.tag_hex);
+    ASSERT_TRUE(old_tag.has_value());
+    EXPECT_EQ(deletes.front().object_version, String(dialectWord(old_identity->identity.dialect)) + ":" + *old_tag);
+    EXPECT_NE(deletes.front().object_version, pool.bodyMeta(1)->etag.render()) << "the row names the deleted incarnation, not the live one";
 }
 
 /// A writer whose `HEAD` saw `t` reads `I(B,t)` after a spare deleted it over `u`, and adopts `u`. GC never deletes
@@ -3580,7 +4644,6 @@ TEST(CASGcIntents, WriterAdoptingAfterASpareDeleteKeepsItsBody)
     ASSERT_NO_FATAL_FAILURE(pool.makePending({b}));
     const String old_intent = pool.intentKey(b, pool.row(b)->token);
     const String body = pool.bodyKey(b);
-    const SpareCounters counters;
 
     const String part = "writer";
     PartWriteInfo info;
@@ -3612,9 +4675,9 @@ TEST(CASGcIntents, WriterAdoptingAfterASpareDeleteKeepsItsBody)
 
     ASSERT_TRUE(spare_round.has_value()) << "the writer never read the intent";
     EXPECT_EQ(spare_round->spared, 1u);
-    ASSERT_EQ(counters.deletedOnSpare(), 1u) << "the spare did not delete I(B,t)";
     const auto journal = pool.backend->journal();
     const size_t spare_delete = indexOfRequest(journal, JournalVerb::RemoveMany, old_intent);
+    ASSERT_LT(spare_delete, journal.size()) << "the spare did not delete I(B,t)";
     const size_t writer_read = indexOfLastRequest(journal, JournalVerb::Read, old_intent);
     ASSERT_LT(writer_read, journal.size());
     EXPECT_LT(spare_delete, writer_read) << "the writer read the intent before the spare deleted it";
@@ -3628,7 +4691,7 @@ TEST(CASGcIntents, WriterAdoptingAfterASpareDeleteKeepsItsBody)
         EXPECT_EQ(pool.bodyMeta(b)->etag.canonical(), adopted) << "round " << i;
     }
     const FsckReport live = runFsck(*pool.store, /*detail=*/true);
-    EXPECT_EQ(live.dangling, 0u) << formatFsckSummary(live);
+    EXPECT_EQ(live.dangling(), 0u) << formatFsckSummary(live);
     EXPECT_TRUE(live.clean()) << formatFsckSummary(live);
 
     pool.store->dropRef(pool.ns, part);
@@ -3637,7 +4700,7 @@ TEST(CASGcIntents, WriterAdoptingAfterASpareDeleteKeepsItsBody)
         pool.round();
     EXPECT_FALSE(pool.bodyMeta(b).has_value()) << "positive control: the body was reclaimed after the reference was dropped";
     const FsckReport dropped = runFsck(*pool.store, /*detail=*/true);
-    EXPECT_EQ(dropped.dangling, 0u) << formatFsckSummary(dropped);
+    EXPECT_EQ(dropped.dangling(), 0u) << formatFsckSummary(dropped);
     EXPECT_TRUE(dropped.clean()) << formatFsckSummary(dropped);
 }
 
@@ -3693,7 +4756,7 @@ void expectBodyKept(CountingBackend & backend, Pool & store, const String & body
     EXPECT_TRUE((*op).read(body_key, Retry::standard()).has_value())
         << "the round deleted the body that a committed part names; deleted=" << round.deleted;
     const FsckReport report = runFsck(store, /*detail=*/true);
-    EXPECT_EQ(report.dangling, 0u) << formatFsckSummary(report);
+    EXPECT_EQ(report.dangling(), 0u) << formatFsckSummary(report);
 }
 
 /// A carried row is the `pending` row of `token`, unchanged; a positive cut drops the row.
@@ -4075,7 +5138,7 @@ TEST(CASGcIntentsRelay, DestinationPartKeepsTheBodyUntilItIsDropped)
         runGateRound(pool.store, *pool.gc);
     EXPECT_FALSE(pool.bodyStored()) << "the body was not reclaimed after the destination part was dropped";
     const FsckReport report = runFsck(*pool.store, /*detail=*/true);
-    EXPECT_EQ(report.dangling, 0u) << formatFsckSummary(report);
+    EXPECT_EQ(report.dangling(), 0u) << formatFsckSummary(report);
 }
 
 /// The cross-namespace case for a blob of a non-zero shard of four.
@@ -4102,16 +5165,16 @@ struct PlanningGapCell
 {
     enum class Row : uint8_t { None, Candidate, Pending, Standing };
 
-    /// The event always lands right after the first life's stop is read absent. At `gc_io_concurrency` 16 planning
+    /// The event always lands right after the first life's stop is read absent. With the width these cells set to 16, planning
     /// starts by reading ahead, on workers, every first key setup already knows; a quiet life's stop is that answer,
     /// a hot life's is fixed by reads in its own turn.
     enum class Schedule : uint8_t
     {
         /// `gc_io_concurrency` 1: before any read of the second life.
         Sequential,
-        /// 16: the read ahead of the second life's first key is still outstanding and is served after the event.
+        /// Width 16: the read ahead of the second life's first key is still outstanding and is served after the event.
         ReadAheadOutstanding,
-        /// 16: the read ahead of the second life's first key was served before the event and is not yet taken.
+        /// Width 16: the read ahead of the second life's first key was served before the event and is not yet taken.
         ReadAheadAnswered,
     };
 
@@ -4322,7 +5385,7 @@ TEST_P(CASInterleavePlanningGap, ACopyBetweenTwoLivesProbesKeepsEveryNamedBody)
         EXPECT_EQ(bodyDeletes(), 0u) << where << ": a body DELETE was sent while a part named the blob";
         EXPECT_TRUE(pool.bodyStored()) << where << ": the body is gone while " << holders.size() << " part(s) name it";
         const FsckReport report = runFsck(*pool.store, /*detail=*/true);
-        EXPECT_EQ(report.dangling, 0u) << where << ": " << formatFsckSummary(report);
+        EXPECT_EQ(report.dangling(), 0u) << where << ": " << formatFsckSummary(report);
     };
 
     /// The lives whose next round reads their first key present: the source's part was written after the last fold.
@@ -4522,7 +5585,7 @@ TEST_P(CASInterleavePlanningGap, ACopyBetweenTwoLivesProbesKeepsEveryNamedBody)
     EXPECT_LE(*reclaimed_in, 4) << "the body was reclaimed only in round " << *reclaimed_in << " after the last drop";
     EXPECT_GE(bodyDeletes(), 1u) << "positive control: the reclaiming DELETE is in the journal";
     const FsckReport report = runFsck(*pool.store, /*detail=*/true);
-    EXPECT_EQ(report.dangling, 0u) << formatFsckSummary(report);
+    EXPECT_EQ(report.dangling(), 0u) << formatFsckSummary(report);
 }
 
 INSTANTIATE_TEST_SUITE_P(CASPlanningGap, CASInterleavePlanningGap, ::testing::ValuesIn(planningGapCells()), planningGapCellName);
@@ -4652,9 +5715,13 @@ public:
         Absent,
         Unanswered,
         Refused,
+        /// A retryable store answer, as the S3 client gives for a failed connection.
+        NetworkError,
     };
 
     std::atomic<StateHead> state_head{StateHead::Store};
+    /// Runs at every `HEAD` of `gc/state`, before its answer.
+    std::function<void()> on_state_head;
     /// Every token of `gc/state` is a weak ETag: a valid precondition with no canonical identity.
     std::atomic<bool> weak_state_tokens{false};
 
@@ -4697,6 +5764,8 @@ public:
             return meta;
         if (meta && weakened(key))
             meta->value = weak(meta->value);
+        if (on_state_head)
+            on_state_head();
         switch (state_head.load())
         {
             case StateHead::Store:
@@ -4707,6 +5776,8 @@ public:
                 throw Poco::TimeoutException("the gc/state HEAD was never answered");
             case StateHead::Refused:
                 throw std::runtime_error("the store refused the gc/state HEAD");
+            case StateHead::NetworkError:
+                throw DB::Exception(DB::ErrorCodes::NETWORK_ERROR, "the gc/state HEAD failed");
         }
         return meta;
     }
@@ -4825,7 +5896,7 @@ struct PausedLeaderPool
         std::map<String, UInt64> reduce;
         gc_a->setPhaseSink([&reduce](const GcPhaseRecord & record)
         {
-            if (record.phase == "fold_reduce")
+            if (record.phase == gcPhaseName(GcPhase::ReduceBlobReferences))
                 reduce = record.metrics;
         });
         try
@@ -4838,7 +5909,7 @@ struct PausedLeaderPool
         }
         ASSERT_EQ(parkedCount(), 1u) << "A's round never read W's precommit";
         parked.reset();
-        ASSERT_EQ(metricOr(reduce, "parent_unconfirmed"), 1u) << "A's round never reached the validation read";
+        ASSERT_EQ(metricOr(reduce, GcKey::is_parent_unconfirmed), 1u) << "A's round never reached the validation read";
     }
 
     /// A's parked round when B removed what the round reads: it must end as a lost leadership that carries
@@ -4989,7 +6060,7 @@ TEST(CASGcIntents, PausedLeaderWhoseLogWasCleanedDeletesNoIntent)
     const FsckReport report = runFsck(*pool.store, /*detail=*/true);
     /// A deleted the body in its `standing` round, before W adopted it without a request, so W's entry is
     /// the one dangling reference. The intent must not turn up as a second finding.
-    EXPECT_EQ(report.dangling, 1u) << formatFsckSummary(report);
+    EXPECT_EQ(report.dangling(), 1u) << formatFsckSummary(report);
     for (const FsckObject & object : report.objects)
         if (object.cls == FsckClass::Dangling)
             EXPECT_EQ(object.key, pool.body_key);
@@ -5113,7 +6184,7 @@ TEST(CASGcIntents, AdoptedSealGoneAtTheDrainOrTheFoldIsALostLeadershipOnlyWhenTh
         bool states_the_consequence;
     };
     for (const Site site : {Site{"", "pre-fold drain: adopted parent seal", false},
-                            Site{"parent_seal_read", "the adopted fold seal (generation", true}})
+                            Site{gcPhaseName(GcPhase::LoadParentRuns), "the adopted fold seal (generation", true}})
     {
         SCOPED_TRACE(site.failure);
         const auto [moved_code, moved_message] = roundWithAdoptedSealGone(StateHead::Absent, site.hide_after);
@@ -5163,7 +6234,7 @@ AdoptedRunGoneRound roundWithAdoptedRunGone(StateHead answer)
     size_t mark = 0;
     pool.gc->setPhaseSink([&](const GcPhaseRecord & record)
     {
-        if (record.phase != "intent_sweep_list")
+        if (record.phase != gcPhaseName(GcPhase::ListDeletionIntents))
             return;
         OperationForTest op(pool.backend);
         for (const String & key : out.removed)
@@ -5250,7 +6321,7 @@ TEST(CASGcIntents, UnconfirmedLeasedStateSuppressesTheRound)
         std::map<String, UInt64> reduce;
         pool.gc->setPhaseSink([&reduce](const GcPhaseRecord & record)
         {
-            if (record.phase == "fold_reduce")
+            if (record.phase == gcPhaseName(GcPhase::ReduceBlobReferences))
                 reduce = record.metrics;
         });
 
@@ -5266,14 +6337,122 @@ TEST(CASGcIntents, UnconfirmedLeasedStateSuppressesTheRound)
         EXPECT_EQ(report.bodies_deleted, 0u);
         EXPECT_TRUE(pool.bodyMeta(1).has_value());
         EXPECT_TRUE(pool.row(1) && pool.row(1)->delete_pending && !pool.row(1)->standing);
-        EXPECT_EQ(metricOr(reduce, "parent_unconfirmed"), 1u);
-        EXPECT_EQ(metricOr(reduce, "suppress_destructive"), 1u);
+        EXPECT_EQ(metricOr(reduce, GcKey::is_parent_unconfirmed), 1u);
+        EXPECT_TRUE(report.deletion_suppressed);
 
         pool.backend->state_head = StateHead::Store;
         reduce.clear();
         report = pool.round();
         EXPECT_EQ(report.bodies_deleted, 1u) << "the confirmed round did not delete the body";
-        EXPECT_EQ(metricOr(reduce, "parent_unconfirmed"), 0u);
+        EXPECT_EQ(metricOr(reduce, GcKey::is_parent_unconfirmed), 0u);
+    }
+}
+
+/// A killed round's intent delete that fails with the query's stored cause propagates it unannotated: the query
+/// rethrows that one object to every thread it stops.
+TEST(CASGcIntents, IntentDeleteLeavesTheStoredQueryExceptionUnchanged)
+{
+    IntentPool<> pool(std::make_shared<IntentBackend>());
+    ASSERT_NO_FATAL_FAILURE(pool.makePending({1}));
+    pool.round();
+    ASSERT_TRUE(pool.row(1) && pool.row(1)->standing) << "the body is deleted, its intent is next";
+    const String stored_text = "the query's stored network failure";
+    const auto cause = std::make_exception_ptr(DB::Exception(DB::ErrorCodes::NETWORK_ERROR, "{}", stored_text));
+    bool fired = false;
+    int code = 0;
+    onKillableQueryThread([&](CasKillableQuery & query)
+    {
+        pool.backend->onBeforeBulkRemove([&]
+        {
+            if (std::exchange(fired, true))
+                return;
+            query.kill(cause);
+            std::rethrow_exception(cause);
+        });
+        try
+        {
+            pool.gc->runRegularRound({}, /*allow_steal*/ true, UniversePolicy::Authoritative);
+        }
+        catch (const DB::Exception & e)
+        {
+            code = e.code();
+        }
+        pool.backend->onBeforeBulkRemove({});
+    });
+
+    ASSERT_TRUE(fired) << "the round sent no intent delete";
+    EXPECT_EQ(code, DB::ErrorCodes::NETWORK_ERROR);
+    try
+    {
+        std::rethrow_exception(cause);
+    }
+    catch (const DB::Exception & e)
+    {
+        EXPECT_EQ(e.message(), stored_text) << "the intent delete annotated the query's stored exception";
+    }
+}
+
+/// The validation read of `gc/state` fails with a retryable error. A live round retries, gives up, records
+/// `parent_unconfirmed` and commits; a killed round's retry is vetoed, so it ends with that failure and writes nothing
+/// after the read.
+TEST(CASGcIntents, AKilledRoundsFailedValidationReadEndsTheRoundBeforeItsWrites)
+{
+    for (const bool killed : {false, true})
+    {
+        SCOPED_TRACE(killed ? "killed query" : "live query");
+        IntentPool<PausedLeaderBackend> pool(std::make_shared<PausedLeaderBackend>());
+        ASSERT_NO_FATAL_FAILURE(pool.makePending({1}));
+        std::map<String, UInt64> reduce;
+        pool.gc->setPhaseSink([&reduce](const GcPhaseRecord & record)
+        {
+            if (record.phase == gcPhaseName(GcPhase::ReduceBlobReferences))
+                reduce = record.metrics;
+        });
+
+        pool.backend->state_head = StateHead::NetworkError;
+        pool.backend->clearJournal();
+        int code = 0;
+        String message;
+        onKillableQueryThread([&](CasKillableQuery & query)
+        {
+            pool.backend->on_state_head = [&]
+            {
+                if (killed)
+                    query.kill();
+            };
+            try
+            {
+                pool.gc->runRegularRound({}, /*allow_steal*/ true, UniversePolicy::Authoritative);
+            }
+            catch (const DB::Exception & e)
+            {
+                code = e.code();
+                message = e.message();
+            }
+            pool.backend->on_state_head = {};
+        });
+        pool.backend->state_head = StateHead::Store;
+
+        const auto journal = pool.backend->journal();
+        const std::vector<size_t> heads = stateHeadIndices(journal);
+        ASSERT_FALSE(heads.empty()) << "positive control: the round sent its validation read";
+        const size_t writes_after = static_cast<size_t>(std::count_if(journal.begin() + heads.back(), journal.end(),
+            [](const JournalEntry & entry) { return entry.verb == JournalVerb::Write; }));
+        if (killed)
+        {
+            EXPECT_EQ(code, DB::ErrorCodes::NETWORK_ERROR) << message;
+            EXPECT_NE(message.find("the gc/state HEAD failed"), String::npos) << message;
+            EXPECT_EQ(heads.size(), 1u) << "the killed round retried the read";
+            EXPECT_EQ(writes_after, 0u) << "the killed round wrote after its failed validation read";
+        }
+        else
+        {
+            EXPECT_EQ(code, 0) << message;
+            EXPECT_GT(heads.size(), 1u) << "the live round retried the read";
+            EXPECT_EQ(metricOr(reduce, GcKey::is_parent_unconfirmed), 1u);
+            EXPECT_GT(writes_after, 0u) << "the live round committed";
+        }
+        EXPECT_TRUE(pool.bodyMeta(1).has_value());
     }
 }
 
@@ -5288,7 +6467,7 @@ TEST(CASGcIntents, ASuppressedRoundKeepsTheRedeletePosition)
     std::map<String, UInt64> reduce;
     pool.gc->setPhaseSink([&reduce](const GcPhaseRecord & record)
     {
-        if (record.phase == "fold_reduce")
+        if (record.phase == gcPhaseName(GcPhase::ReduceBlobReferences))
             reduce = record.metrics;
     });
 
@@ -5297,8 +6476,9 @@ TEST(CASGcIntents, ASuppressedRoundKeepsTheRedeletePosition)
     ASSERT_TRUE(pool.bodyMeta(ordered[1]).has_value()) << "positive control: the carried row took the only slot";
 
     pool.backend->state_head = StateHead::Absent;
-    ASSERT_TRUE(roundWithoutThrowing(pool).has_value());
-    ASSERT_EQ(metricOr(reduce, "suppress_destructive"), 1u) << "positive control: the round was suppressed";
+    const auto suppressed = roundWithoutThrowing(pool);
+    ASSERT_TRUE(suppressed.has_value());
+    ASSERT_TRUE(suppressed->deletion_suppressed) << "positive control: the round was suppressed";
     ASSERT_TRUE(pool.bodyMeta(ordered[1]).has_value());
 
     pool.backend->state_head = StateHead::Store;
@@ -5322,14 +6502,14 @@ TEST(CASGcIntents, ValidationReadIsSentForAPendingRowInALaterShard)
     std::map<String, UInt64> reduce;
     pool.gc->setPhaseSink([&reduce](const GcPhaseRecord & record)
     {
-        if (record.phase == "fold_reduce")
+        if (record.phase == gcPhaseName(GcPhase::ReduceBlobReferences))
             reduce = record.metrics;
     });
     pool.backend->state_head = StateHead::Absent;
     pool.backend->clearJournal();
     const RoundReport report = pool.round();
     EXPECT_EQ(stateHeadIndices(pool.backend->journal()).size(), 1u);
-    EXPECT_EQ(metricOr(reduce, "parent_unconfirmed"), 1u);
+    EXPECT_EQ(metricOr(reduce, GcKey::is_parent_unconfirmed), 1u);
     EXPECT_EQ(report.bodies_deleted, 0u);
     EXPECT_TRUE(pool.bodyMeta(blob).has_value());
 }
@@ -5344,14 +6524,14 @@ TEST(CASGcIntents, ValidationReadConfirmsAStateTokenWithoutACanonicalForm)
     std::map<String, UInt64> reduce;
     pool.gc->setPhaseSink([&reduce](const GcPhaseRecord & record)
     {
-        if (record.phase == "fold_reduce")
+        if (record.phase == gcPhaseName(GcPhase::ReduceBlobReferences))
             reduce = record.metrics;
     });
 
     pool.backend->clearJournal();
     const RoundReport report = pool.round();
     EXPECT_EQ(stateHeadIndices(pool.backend->journal()).size(), 1u) << "positive control: the round sent its validation read";
-    EXPECT_EQ(metricOr(reduce, "parent_unconfirmed"), 0u);
+    EXPECT_EQ(metricOr(reduce, GcKey::is_parent_unconfirmed), 0u);
     EXPECT_EQ(report.bodies_deleted, 1u);
     EXPECT_FALSE(pool.bodyMeta(1).has_value());
 }
@@ -5528,6 +6708,82 @@ TEST(CASGcIntents, PreviewReadsEachRunOnce)
         EXPECT_EQ(reads, 1u) << key;
 }
 
+namespace
+{
+
+String previewText(const Gc::DeletePreview & preview)
+{
+    std::ostringstream out;
+    preview.writeTo(out);
+    return out.str();
+}
+
+String previewRows(const Gc::DeletePreview & preview)
+{
+    String rows;
+    for (const Gc::PreviewEntry & e : preview.deletes)
+        rows += String(magic_enum::enum_name(e.state)) + "	" + e.key + "\t" + std::to_string(e.size) + "\n";
+    return rows;
+}
+
+}
+
+/// The preview names how many rows each GC shard contributes, so a swapped attribution shows.
+TEST(CASGcIntents, PreviewPrintsACountForEachShard)
+{
+    constexpr uint64_t shards = 2;
+    IntentPool<PausedLeaderBackend> pool(std::make_shared<PausedLeaderBackend>(), {.gc_shards = shards});
+    std::vector<uint64_t> blobs = blobsInShard(0, shards, 2);
+    blobs.push_back(blobsInShard(1, shards, 1).front());
+    ASSERT_NO_FATAL_FAILURE(pool.makePending(blobs));
+
+    const Gc::DeletePreview preview = pool.gc->previewDeletes();
+    ASSERT_EQ(preview.snapshot, Gc::SnapshotVerdict::Adopted);
+    ASSERT_EQ(preview.deletes.size(), 3u);
+    EXPECT_EQ(previewText(preview),
+        "blobs_previewed=3\nis_snapshot_adopted=1\n"
+        "gc_shard=0 blobs_previewed=2 status=Ok reason_code=None\n"
+        "gc_shard=1 blobs_previewed=1 status=Ok reason_code=None\n" + previewRows(preview));
+}
+
+/// A shard whose run a round refuses is a `Failed` line with its refusal as `detail` and no count, and the others keep theirs.
+TEST(CASGcIntents, PreviewNamesTheShardARoundRefuses)
+{
+    constexpr uint64_t shards = 3;
+    IntentPool<PausedLeaderBackend> pool(std::make_shared<PausedLeaderBackend>(), {.gc_shards = shards});
+    const uint64_t hidden = blobsInShard(1, shards, 1).front();
+    std::vector<uint64_t> blobs = blobsInShard(0, shards, 2);
+    blobs.push_back(hidden);
+    ASSERT_NO_FATAL_FAILURE(pool.makePending(blobs));
+    const std::optional<RetiredEntry> row = pool.row(hidden);
+    ASSERT_TRUE(row && row->delete_pending);
+    restateAdoptedSummary(*pool.backend, pool.layout(), 1,
+        CondemnedSummary{.condemned_total = 1, .pending_total = 0, .oldest_nonpending_condemn_round = row->condemn_round});
+
+    const Gc::DeletePreview preview = pool.gc->previewDeletes();
+    ASSERT_EQ(preview.snapshot, Gc::SnapshotVerdict::Adopted);
+    ASSERT_EQ(preview.refused_shards.size(), 1u);
+    ASSERT_NE(preview.refused_shards.front().find("CAS GC shard 1 ("), String::npos) << preview.refused_shards.front();
+    ASSERT_EQ(preview.deletes.size(), 2u);
+    EXPECT_EQ(previewText(preview),
+        "blobs_previewed=2\nis_snapshot_adopted=1\n"
+        "gc_shard=0 blobs_previewed=2 status=Ok reason_code=None\n"
+        "gc_shard=1 status=Failed reason_code=GCRunCorrupted detail=" + preview.refused_shards.front() + "\n"
+        "gc_shard=2 blobs_previewed=0 status=Ok reason_code=None\n"
+            + previewRows(preview));
+}
+
+/// Without a `gc/state` no shard is known, so the preview prints the two summary lines and nothing more.
+TEST(CASGcIntents, PreviewWithoutGcStatePrintsNoShardLine)
+{
+    IntentPool<PausedLeaderBackend> pool(std::make_shared<PausedLeaderBackend>(), {.gc_shards = 2});
+    {
+        OperationForTest op(*pool.backend);
+        ASSERT_FALSE((*op).read(pool.layout().gcStateKey(), Retry::standard())) << "the pool already has a gc/state";
+    }
+    EXPECT_EQ(previewText(pool.gc->previewDeletes()), "blobs_previewed=0\nis_snapshot_adopted=0\n");
+}
+
 /// A refusal of the validation read fails the round, as a refusal of any other read of the fold does.
 TEST(CASGcIntents, RefusedValidationReadFailsTheRound)
 {
@@ -5623,7 +6879,7 @@ TEST(CASSourceLiveness, RepublishRefRefusesASourceDroppedBeforeTheDestinationPre
     EXPECT_TRUE(store->livePrecommitsForTest(to).empty()) << "the refused republish left its precommit";
 
     const FsckReport report = runFsck(*store, /*detail=*/true);
-    EXPECT_EQ(report.dangling, 0u) << formatFsckSummary(report);
+    EXPECT_EQ(report.dangling(), 0u) << formatFsckSummary(report);
 }
 
 /// ---- What a round must walk: the intake requirements of the body-delete rule ----
@@ -5905,7 +7161,7 @@ TEST(CASGcIntents, ABucketLevelMissOnARefLogReadEndsTheRoundWithoutADelete)
         runGateRound(store, gc);
     EXPECT_TRUE(objectPresent(*backend, body_key)) << "the part in " << ns_new << " names the blob";
     const FsckReport report = runFsck(*store, /*detail=*/true);
-    EXPECT_EQ(report.dangling, 0u) << formatFsckSummary(report);
+    EXPECT_EQ(report.dangling(), 0u) << formatFsckSummary(report);
 }
 
 #endif
@@ -6127,7 +7383,7 @@ TEST(CASGcIntents, ASavedAbsenceIsUsedOnlyInItsOwnAttempt)
         runGateRound(pool.store, *pool.gc);
     EXPECT_TRUE(pool.bodyStored()) << "the part in " << ns << " names the blob";
     const FsckReport report = runFsck(*pool.store, /*detail=*/true);
-    EXPECT_EQ(report.dangling, 0u) << formatFsckSummary(report);
+    EXPECT_EQ(report.dangling(), 0u) << formatFsckSummary(report);
 
     const std::optional<NamespaceLifeId> life = [&]
     {
@@ -6354,7 +7610,7 @@ public:
         });
         gc->setPhaseSink([&out](const GcPhaseRecord & record)
         {
-            if (record.phase == "fold_ref_intake")
+            if (record.phase == gcPhaseName(GcPhase::ReadRefChanges))
                 out.intake = record.metrics;
         });
         const size_t hot_from = backend->hotReads().size();
@@ -6459,8 +7715,8 @@ TEST(CASGCBoundedWalk, ARoundDeletesWhileWritersAppendPastItsStops)
     const HotLivesPool::Round round = pool.run(/*step_ms=*/10'000);
     EXPECT_GT(round.elapsed_ms, 60'000u) << "positive control: the intake ran past one minute";
     EXPECT_LT(round.elapsed_ms, Gc::kRefIntakeBudgetMs);
-    EXPECT_GT(metricOr(round.intake, "frontier_namespaces"), 0u);
-    EXPECT_EQ(metricOr(round.intake, "frontier_proven"), metricOr(round.intake, "frontier_namespaces")) << round.log;
+    EXPECT_GT(round.report.namespaces_in_frontier, 0u);
+    EXPECT_EQ(round.report.namespaces_proven, round.report.namespaces_in_frontier) << round.log;
     EXPECT_EQ(round.report.bodies_deleted, 1u) << round.log;
     EXPECT_FALSE(objectPresent(*pool.backend, body_key)) << "the confirmed pending(t) was not deleted";
     EXPECT_TRUE(objectPresent(*pool.backend, sentinel_key)) << "the sentinel's body is gone";
@@ -6498,7 +7754,7 @@ TEST(CASGCBoundedWalk, ARoundSlowerThanItsSliceKeepsItsProgressAndDeletesNothing
     const HotLivesPool::Round slow = pool.run(/*step_ms=*/Gc::kRefIntakeBudgetMs / 6);
     EXPECT_GT(slow.elapsed_ms, Gc::kRefIntakeBudgetMs) << "positive control: reading took longer than the slice";
     EXPECT_NE(slow.log.find("intake_slice_cut=2"), String::npos) << slow.log;
-    EXPECT_EQ(metricOr(slow.intake, "frontier_proven") + 2, metricOr(slow.intake, "frontier_namespaces"));
+    EXPECT_EQ(slow.report.namespaces_proven + 2, slow.report.namespaces_in_frontier);
     EXPECT_EQ(slow.report.bodies_deleted, 0u);
     EXPECT_EQ(pool.backend->deleteTotal(), deleted_before) << "the cut round deleted an object";
     EXPECT_TRUE(objectPresent(*pool.backend, body_key));
@@ -6517,8 +7773,8 @@ TEST(CASGCBoundedWalk, ARoundSlowerThanItsSliceKeepsItsProgressAndDeletesNothing
     }
 
     const HotLivesPool::Round next = pool.run(/*step_ms=*/std::nullopt);
-    EXPECT_GT(metricOr(next.intake, "frontier_namespaces"), 0u) << "positive control: the next round folded";
-    EXPECT_EQ(metricOr(next.intake, "frontier_proven"), metricOr(next.intake, "frontier_namespaces")) << next.log;
+    EXPECT_GT(next.report.namespaces_in_frontier, 0u) << "positive control: the next round folded";
+    EXPECT_EQ(next.report.namespaces_proven, next.report.namespaces_in_frontier) << next.log;
     for (const String & ns : pool.hot)
     {
         SCOPED_TRACE(ns);
@@ -6559,8 +7815,8 @@ size_t hotLogReadsBetween(const HotLivesPool & pool, const std::vector<JournalEn
 void expectTheNextRoundContinuesFrom(HotLivesPool & pool, const std::map<String, RefTxnId> & reached)
 {
     const HotLivesPool::Round next = pool.run(/*step_ms=*/std::nullopt);
-    EXPECT_GT(metricOr(next.intake, "frontier_namespaces"), 0u);
-    EXPECT_EQ(metricOr(next.intake, "frontier_proven"), metricOr(next.intake, "frontier_namespaces")) << next.log;
+    EXPECT_GT(next.report.namespaces_in_frontier, 0u);
+    EXPECT_EQ(next.report.namespaces_proven, next.report.namespaces_in_frontier) << next.log;
     for (const String & ns : pool.hot)
     {
         SCOPED_TRACE(ns);
@@ -6612,8 +7868,8 @@ TEST(CASGCBoundedWalk, AStopRequestEndsTheWalkLikeASliceCut)
         << "the walk read on after the stop request, beyond the reads already in flight";
     EXPECT_NE(cut.log.find("asked to stop"), String::npos) << cut.log;
     EXPECT_NE(cut.log.find("intake_slice_cut="), String::npos) << cut.log;
-    EXPECT_GT(metricOr(cut.intake, "frontier_namespaces"), 0u);
-    EXPECT_LE(metricOr(cut.intake, "frontier_proven") + 2, metricOr(cut.intake, "frontier_namespaces"));
+    EXPECT_GT(cut.report.namespaces_in_frontier, 0u);
+    EXPECT_LE(cut.report.namespaces_proven + 2, cut.report.namespaces_in_frontier);
     EXPECT_EQ(cut.report.bodies_deleted, 0u);
     EXPECT_EQ(pool.backend->deleteTotal(), deleted_before) << "the stopped round deleted an object";
     EXPECT_TRUE(objectPresent(*pool.backend, body_key));
@@ -6670,8 +7926,8 @@ TEST(CASGCBoundedWalk, AStopRequestDuringPlanningEndsTheRoundWithoutAWalk)
             && entry.keys.front().find("/_log/") != String::npos && entry.keys.front() != second_first;
     }
     EXPECT_EQ(second_planning_reads, 0u) << "planning went on to the next life after the stop request";
-    EXPECT_GT(metricOr(cut.intake, "frontier_namespaces"), 0u);
-    EXPECT_EQ(metricOr(cut.intake, "frontier_proven"), 0u) << cut.log;
+    EXPECT_GT(cut.report.namespaces_in_frontier, 0u);
+    EXPECT_EQ(cut.report.namespaces_proven, 0u) << cut.log;
     EXPECT_EQ(cut.report.bodies_deleted, 0u);
     EXPECT_EQ(pool.backend->deleteTotal(), deleted_before) << "the stopped round deleted an object";
     EXPECT_TRUE(objectPresent(*pool.backend, body_key));
@@ -7118,7 +8374,7 @@ TEST(CASGcRoundPoint, LeaderDeposedAfterTheValidationDeletesOnlyBodiesNobodyName
     std::optional<BlobMaterializationAction> writer;
     pool.gc_a->setPhaseSink([&](const GcPhaseRecord & record)
     {
-        if (record.phase != "fold_reduce")
+        if (record.phase != gcPhaseName(GcPhase::ReduceBlobReferences))
             return;
         reduce = record.metrics;
         /// After A's decision `HEAD`s and before its deletes.
@@ -7130,7 +8386,7 @@ TEST(CASGcRoundPoint, LeaderDeposedAfterTheValidationDeletesOnlyBodiesNobodyName
     pool.gc_a->setPhaseSink({});
     ASSERT_EQ(deposed.fired(), 1u);
     ASSERT_TRUE(b_observed && b_acquired) << "B did not take the lease inside A's round";
-    EXPECT_EQ(metricOr(reduce, "parent_unconfirmed"), 0u) << "B took the lease before A's validation";
+    EXPECT_EQ(metricOr(reduce, GcKey::is_parent_unconfirmed), 0u) << "B took the lease before A's validation";
     EXPECT_EQ(storedLeaseOwner(*pool.backend, pool.store->layout()), kGateLeaderB) << "A's commit landed after it lost the lease";
     ASSERT_EQ(writer, BlobMaterializationAction::Published) << "the writer met the intent and must upload";
 
@@ -7141,7 +8397,7 @@ TEST(CASGcRoundPoint, LeaderDeposedAfterTheValidationDeletesOnlyBodiesNobodyName
     EXPECT_EQ(countOf(requests, JournalVerb::Remove, pool.bodyKey(rewritten)), 1u) << "A sent its delete for the rewritten blob";
     EXPECT_TRUE(objectPresent(*pool.backend, pool.bodyKey(rewritten))) << "A's delete removed the writer's new incarnation";
     const FsckReport report = runFsck(*pool.store, /*detail=*/true);
-    EXPECT_EQ(report.dangling, 0u) << formatFsckSummary(report);
+    EXPECT_EQ(report.dangling(), 0u) << formatFsckSummary(report);
 }
 
 /// Leader B takes the lease right after A's discovery and before A reads any manifest: B folds, adopts, deletes the
@@ -7193,7 +8449,7 @@ TEST(CASGcRoundPoint, ALeaderDeposedAfterDiscoverySendsNoDelete)
     EXPECT_EQ(after.snap_generation, b_state->snap_generation);
     EXPECT_EQ(after.snap_attempt, b_state->snap_attempt);
     const FsckReport report = runFsck(*pool.store, /*detail=*/true);
-    EXPECT_EQ(report.dangling, 0u) << formatFsckSummary(report);
+    EXPECT_EQ(report.dangling(), 0u) << formatFsckSummary(report);
 }
 
 /// A's body delete is issued and held in the store. A writer of the same content meets the intent and uploads a new
@@ -7256,7 +8512,7 @@ TEST(CASGcRoundPoint, LateBodyDeleteLeavesTheIncarnationAWriterUploaded)
         EXPECT_EQ(writer, BlobMaterializationAction::Published) << "the writer adopted an incarnation under deletion";
         EXPECT_TRUE(objectPresent(*pool.backend, pool.bodyKey(payload))) << "the late delete removed the writer's body";
         const FsckReport report = runFsck(*pool.store, /*detail=*/true);
-        EXPECT_EQ(report.dangling, 0u) << formatFsckSummary(report);
+        EXPECT_EQ(report.dangling(), 0u) << formatFsckSummary(report);
     }
 }
 
@@ -7269,7 +8525,7 @@ TEST(CASGcRoundPoint, LostAnswerOfTheValidationReadSuppressesTheRound)
     std::map<String, UInt64> reduce;
     pool.gc->setPhaseSink([&reduce](const GcPhaseRecord & record)
     {
-        if (record.phase == "fold_reduce")
+        if (record.phase == gcPhaseName(GcPhase::ReduceBlobReferences))
             reduce = record.metrics;
     });
 
@@ -7287,8 +8543,8 @@ TEST(CASGcRoundPoint, LostAnswerOfTheValidationReadSuppressesTheRound)
     const auto requests = blobRequests(journal);
     EXPECT_EQ(countOf(requests, JournalVerb::Remove, pool.bodyKey(1)), 0u);
     EXPECT_EQ(intentDeletes(requests), 0u);
-    EXPECT_EQ(metricOr(reduce, "parent_unconfirmed"), 1u);
-    EXPECT_EQ(metricOr(reduce, "suppress_destructive"), 1u);
+    EXPECT_EQ(metricOr(reduce, GcKey::is_parent_unconfirmed), 1u);
+    EXPECT_TRUE(round.report.deletion_suppressed);
     EXPECT_TRUE(pool.row(1) && pool.row(1)->delete_pending && !pool.row(1)->standing);
 
     EXPECT_EQ(pool.round().bodies_deleted, 1u) << "the answered round did not delete the body";
@@ -7331,7 +8587,7 @@ TEST(CASGcRoundPoint, NamespaceRemovedAndRecreatedBetweenTheReads)
         runGateRound(pool.store, *pool.gc);
     EXPECT_TRUE(pool.bodyStored()) << "the re-created part names a deleted body";
     FsckReport report = runFsck(*pool.store, /*detail=*/true);
-    EXPECT_EQ(report.dangling, 0u) << formatFsckSummary(report);
+    EXPECT_EQ(report.dangling(), 0u) << formatFsckSummary(report);
 
     pool.store->dropRef(RootNamespace{"test/r_table"}, "again");
     pool.store->renewWatermarkOnce();
@@ -7413,7 +8669,7 @@ TEST(CASGcRoundPoint, IntakeSliceCutByTheTimeBudgetReadsANamespaceOverTwoRounds)
     std::map<String, UInt64> reduce;
     gc.setPhaseSink([&reduce](const GcPhaseRecord & record)
     {
-        if (record.phase == "fold_reduce")
+        if (record.phase == gcPhaseName(GcPhase::ReduceBlobReferences))
             reduce = record.metrics;
     });
     const auto logReadsOfW = [&](size_t begin)
@@ -7437,22 +8693,21 @@ TEST(CASGcRoundPoint, IntakeSliceCutByTheTimeBudgetReadsANamespaceOverTwoRounds)
     });
     store->renewWatermarkOnce();
     ASSERT_EQ(cut.fired, 1u);
-    EXPECT_EQ(metricOr(reduce, "suppress_destructive"), 1u) << "the cut round was not suppressed";
+    EXPECT_TRUE(cut.report.deletion_suppressed) << "the cut round was not suppressed";
     EXPECT_EQ(capture->count("intake_slice_cut=1"), 1u) << capture->captured();
     capture.reset();
     EXPECT_GT(logReadsOfW(from), 0u) << "positive control: the cut round read part of the namespace";
     EXPECT_EQ(cut.report.bodies_deleted, 0u);
 
     from = backend->journal().size();
-    runGateRound(store, gc);
-    EXPECT_EQ(metricOr(reduce, "suppress_destructive"), 0u);
+    EXPECT_FALSE(runGateRound(store, gc).deletion_suppressed);
     EXPECT_GT(logReadsOfW(from), 0u) << "the next round did not read the rest of the namespace";
     const auto journal = backend->journal();
     EXPECT_EQ(countOf(blobRequests(std::vector<JournalEntry>(journal.begin() + from, journal.end())), JournalVerb::Remove, body_key), 0u);
     EXPECT_FALSE(row().has_value()) << "the copy's edge spares the blob";
     EXPECT_TRUE(objectPresent(*backend, body_key));
     const FsckReport report = runFsck(*store, /*detail=*/true);
-    EXPECT_EQ(report.dangling, 0u) << formatFsckSummary(report);
+    EXPECT_EQ(report.dangling(), 0u) << formatFsckSummary(report);
 }
 
 /// A state rebuild between the two rounds of a relay: the rebuilt baseline counts the middle copy, and the second hop
@@ -7478,7 +8733,7 @@ TEST(CASGcRoundPoint, RebuildBetweenTheTwoRoundsOfARelayKeepsTheBody)
     }
     EXPECT_TRUE(pool.bodyStored());
     const FsckReport report = runFsck(*pool.store, /*detail=*/true);
-    EXPECT_EQ(report.dangling, 0u) << formatFsckSummary(report);
+    EXPECT_EQ(report.dangling(), 0u) << formatFsckSummary(report);
 }
 
 namespace
@@ -7582,10 +8837,22 @@ TEST(CASGcIntents, PreviewOmitsAStandingRowWithoutACanonicalToken)
 
     std::vector<Gc::PreviewEntry> standing;
     for (const Gc::PreviewEntry & e : pool.gc->previewDeletes().deletes)
-        if (e.reason == "standing")
+        if (e.state == Gc::PreviewBlobState::Standing)
             standing.push_back(e);
     ASSERT_EQ(standing.size(), 1u);
     EXPECT_EQ(standing.front().key, pool.intentKey(1, canonical.token)) << "positive control: the canonical standing row";
+}
+
+TEST(CASGcIntents, PreviewRefusesAPersistedSizeThatOverflowsWithTheEnvelope)
+{
+    auto pool = makePool();
+    pool.round();
+    SourceEdgeRecord row = inheritedRow(pool, 1, committedRound(*pool.backend, pool.layout()));
+    row.size = std::numeric_limits<uint64_t>::max();
+    injectSourceEdgeRun(*pool.backend, pool.layout(), 0, {row});
+
+    expectThrowsCodeWithMessage(DB::ErrorCodes::CORRUPTED_DATA, "overflows with the",
+        [&] { static_cast<void>(pool.gc->previewDeletes()); });
 }
 
 /// A live edge in the run of a shard that does not own its blob would leave the owning shard at zero.
@@ -7783,7 +9050,7 @@ TEST(CASGcIntents, AMemoryLimitWhileTheWalkDecodesARecordFailsTheRoundAndHoldsNo
     std::map<String, UInt64> intake;
     pool.gc->setPhaseSink([&](const GcPhaseRecord & rec)
     {
-        if (rec.phase == "fold_ref_intake")
+        if (rec.phase == gcPhaseName(GcPhase::ReadRefChanges))
             intake = rec.metrics;
     });
     const RoundReport next = pool.round();
@@ -7794,8 +9061,7 @@ TEST(CASGcIntents, AMemoryLimitWhileTheWalkDecodesARecordFailsTheRoundAndHoldsNo
     ASSERT_TRUE(coverage.has_value());
     EXPECT_FALSE(coverage->hold.has_value());
     EXPECT_EQ(coverage->last_folded_ref_id, id);
-    const auto proven = intake.find("frontier_proven");
-    EXPECT_TRUE(proven != intake.end() && proven->second == 1u) << "the next round proved the life";
+    EXPECT_EQ(next.namespaces_proven, 1u) << "the next round proved the life";
     EXPECT_FALSE(pool.bodyMeta(1).has_value()) << "the next round deleted the pending body";
 }
 
@@ -7880,4 +9146,116 @@ TEST(CASGcIntents, ALogNestedTooDeepHoldsTheNamespaceAndDeletesNothing)
         return sealObject(FormatId::RefLog,
                           withHeaderField(validLogText(pool, id), "\"x\":" + String(depth, '[') + String(depth, ']')));
     });
+}
+
+namespace
+{
+
+/// The payload size of blob `b` in the object-event tests: each blob has its own.
+uint64_t eventPayloadSize(uint64_t b)
+{
+    return 100 * b;
+}
+
+/// Pending blobs whose bodies carry `eventPayloadSize` payload bytes; returns the sum of those sizes.
+uint64_t makePendingSized(IntentPool<> & pool, const std::vector<uint64_t> & blobs)
+{
+    uint64_t total = 0;
+    for (uint64_t b : blobs)
+    {
+        EnvelopeHeader header;
+        header.kind = ObjectKind::Blob;
+        header.incarnation_tag = DB::UInt128(0x1234 + b);
+        header.build_id = DB::UInt128(0x5678);
+        const auto header_len = static_cast<uint32_t>(pool.store->poolMeta().blob_header_len);
+        OperationForTest op(*pool.backend);
+        EXPECT_TRUE(std::holds_alternative<Committed>((*op).create(
+            pool.bodyKey(b), encodeEnvelopeHeader(header, header_len) + String(eventPayloadSize(b), 'y'), Retry::standard())));
+        total += eventPayloadSize(b);
+    }
+    pool.makePending(blobs);
+    for (uint64_t b : blobs)
+        EXPECT_EQ(pool.row(b)->size, eventPayloadSize(b)) << "the condemned row records the payload size of blob " << b;
+    return total;
+}
+
+const std::vector<uint64_t> kEventBlobs{1, 2, 3, 4, 5, 6, 7, 8};
+
+}
+
+TEST(CASObjectEvents, GCDeletedBlobsAndPayloadBytes)
+{
+    auto pool = makePool();
+    const uint64_t total = makePendingSized(pool, kEventBlobs);
+    ASSERT_FALSE(HasFailure());
+    const uint64_t deleted_before = counter(ProfileEvents::CASBlobsDeleted);
+    const uint64_t bytes_before = counter(ProfileEvents::CASBlobsDeletedBytes);
+
+    const RoundReport report = pool.round();
+
+    ASSERT_EQ(report.bodies_deleted, kEventBlobs.size());
+    EXPECT_EQ(counter(ProfileEvents::CASBlobsDeleted) - deleted_before, kEventBlobs.size());
+    EXPECT_EQ(counter(ProfileEvents::CASBlobsDeletedBytes) - bytes_before, total);
+}
+
+/// A body gone before the round takes no delete, so nothing counts it.
+TEST(CASObjectEvents, GCAlreadyAbsentBodyIsNotCounted)
+{
+    auto pool = makePool();
+    const uint64_t total = makePendingSized(pool, kEventBlobs);
+    ASSERT_FALSE(HasFailure());
+    {
+        OperationForTest op(*pool.backend);
+        ASSERT_EQ((*op).remove(pool.bodyKey(1), pool.bodyMeta(1)->etag, Retry::standard()), Removal::Removed);
+    }
+    const uint64_t deleted_before = counter(ProfileEvents::CASBlobsDeleted);
+    const uint64_t bytes_before = counter(ProfileEvents::CASBlobsDeletedBytes);
+
+    pool.round();
+
+    EXPECT_FALSE(pool.bodyMeta(2).has_value()) << "the round deleted the other bodies";
+    EXPECT_EQ(counter(ProfileEvents::CASBlobsDeleted) - deleted_before, kEventBlobs.size() - 1);
+    EXPECT_EQ(counter(ProfileEvents::CASBlobsDeletedBytes) - bytes_before, total - eventPayloadSize(1));
+}
+
+/// The body leaves the store between the round's `HEAD` and its delete: the store answers "already absent", and the
+/// event and the `deleted` count of the attempt both count that delete.
+TEST(CASObjectEvents, GCDeleteAnsweredAbsentCountsAsDeleted)
+{
+    auto pool = makePool();
+    makePendingSized(pool, kEventBlobs);
+    ASSERT_FALSE(HasFailure());
+    pool.backend->before_body_delete = [&](const String & key)
+    {
+        OperationForTest op(*pool.backend);
+        const auto meta = (*op).head(key, Retry::standard());
+        ASSERT_TRUE(meta.has_value());
+        ASSERT_EQ((*op).remove(key, meta->etag, Retry::standard()), Removal::Removed);
+    };
+    const uint64_t deleted_before = counter(ProfileEvents::CASBlobsDeleted);
+
+    const RoundReport report = pool.round();
+
+    ASSERT_FALSE(pool.backend->before_body_delete) << "positive control: a delete was sent";
+    ASSERT_EQ(report.absent, 1u);
+    EXPECT_EQ(counter(ProfileEvents::CASBlobsDeleted) - deleted_before, kEventBlobs.size());
+    EXPECT_EQ(report.deleted, kEventBlobs.size());
+}
+
+/// A writer republishes blob 1 between the round's `HEAD` and its delete: the store answers `Mismatch`.
+TEST(CASObjectEvents, GCReplacedBodyIsNotDeleted)
+{
+    auto pool = makePool();
+    const uint64_t total = makePendingSized(pool, kEventBlobs);
+    ASSERT_FALSE(HasFailure());
+    pool.backend->before_body_delete = [&](const String &) { displaceBlobToken(*pool.backend, pool.layout(), blobRefOf(1)); };
+    const uint64_t deleted_before = counter(ProfileEvents::CASBlobsDeleted);
+    const uint64_t bytes_before = counter(ProfileEvents::CASBlobsDeletedBytes);
+
+    const RoundReport report = pool.round();
+
+    ASSERT_EQ(report.replaced, 1u);
+    EXPECT_TRUE(pool.bodyMeta(1).has_value());
+    EXPECT_EQ(counter(ProfileEvents::CASBlobsDeleted) - deleted_before, kEventBlobs.size() - 1);
+    EXPECT_EQ(counter(ProfileEvents::CASBlobsDeletedBytes) - bytes_before, total - eventPayloadSize(1));
 }

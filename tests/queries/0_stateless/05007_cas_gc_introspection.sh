@@ -4,7 +4,7 @@
 
 # Introspection coverage for the content-addressed (CA) garbage collector: the
 # `SYSTEM CAS GC RUN <disk>` command runs one GC round synchronously and
-# the round is recorded in `system.cas_gc_log` (a Start + Finish row
+# the round is recorded in `system.cas_gc_log` (a RoundStart + RoundFinish row
 # per round, like `part_log`). We build a CA disk inline (named, so the SYSTEM command can target it),
 # create garbage by inserting then truncating, run the round a few times, flush the log, and assert
 # the rows are there with the right shape — including a non-empty per-round `ProfileEvents` delta
@@ -33,7 +33,7 @@ SETTINGS disk = disk(
     cas_unsafe_remount_no_delay = 1,
     cas_server_root_id = '${CLICKHOUSE_DATABASE}_05007',
     name = '${CLICKHOUSE_DATABASE}_05007_cas_gc_introspection',
-    path = '${CLICKHOUSE_DATABASE}_05007_cas_gc_introspection_pool/',
+    path = '${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_05007_cas_gc_introspection_pool/',
     cas_gc_enabled = 1,
     cas_gc_interval_sec = 1),
     old_parts_lifetime = 1;
@@ -54,53 +54,53 @@ ${CLICKHOUSE_CLIENT} -q "SYSTEM CAS GC RUN '${CLICKHOUSE_DATABASE}_05007_cas_gc_
 ${CLICKHOUSE_CLIENT} --multiline -q """
 SYSTEM FLUSH LOGS cas_gc_log;
 
--- A Start, a Finish, and a Manual-triggered row were all recorded for this disk.
+-- A RoundStart, a RoundFinish, and a Manual-triggered row were all recorded for this disk.
 SELECT
-    countIf(event_type = 'Start') > 0,
-    countIf(event_type = 'Finish') > 0,
+    countIf(event_type = 'RoundStart') > 0,
+    countIf(event_type = 'RoundFinish') > 0,
     countIf(trigger = 'Manual') > 0
 FROM system.cas_gc_log
 WHERE disk_name LIKE '%${CLICKHOUSE_DATABASE}_05007_cas_gc_introspection%';
 
--- A synchronous Manual Finish captured a non-empty per-round ProfileEvents delta (the round touches
+-- A synchronous Manual RoundFinish captured a non-empty per-round ProfileEvents delta (the round touches
 -- the object storage, so Cas*/Disk*/S3* counters are non-zero). The query thread is always attached,
 -- so capture is active for the Manual path.
 SELECT any(length(ProfileEvents)) > 0
 FROM system.cas_gc_log
 WHERE disk_name LIKE '%${CLICKHOUSE_DATABASE}_05007_cas_gc_introspection%'
-  AND event_type = 'Finish'
+  AND event_type = 'RoundFinish'
   AND trigger = 'Manual';
 
--- Per-phase rows: a folding round emits one Phase row per phase it reached (19 of them), so a run
--- that folded at least once must show most of the phase vocabulary, including the fold's own
--- ref-prefix enumeration and the round-commit CAS.
+-- Per-phase rows: a folding round emits one PhaseFinish row per phase it reached, so a run that folded
+-- at least once must show most of the phase vocabulary, including the grouping of the ref objects and
+-- the round-commit CAS.
 SELECT countDistinct(phase) >= 10,
-       countIf(phase = 'fold_ref_group') > 0,
-       countIf(phase = 'round_commit') > 0
+       countIf(phase = 'GroupRefObjects') > 0,
+       countIf(phase = 'CommitRound') > 0
 FROM system.cas_gc_log
 WHERE disk_name LIKE '%${CLICKHOUSE_DATABASE}_05007_cas_gc_introspection%'
-  AND event_type = 'Phase';
+  AND event_type = 'PhaseFinish';
 
--- The correlator: every row of the most recent round of this disk -- its Start, each Phase, and its
--- Finish -- shares one \`round_id\`, and that round emitted at least one Phase row between them.
-SELECT countIf(event_type = 'Start') = 1,
-       countIf(event_type = 'Finish') = 1,
-       countIf(event_type = 'Phase') > 0
+-- The correlator: every row of the most recent round of this disk -- its RoundStart, each PhaseFinish,
+-- and its RoundFinish -- shares one \`gc_round_attempt_id\`, and that round emitted at least one phase row.
+SELECT countIf(event_type = 'RoundStart') = 1,
+       countIf(event_type = 'RoundFinish') = 1,
+       countIf(event_type = 'PhaseFinish') > 0
 FROM system.cas_gc_log
-WHERE round_id = (
-    SELECT round_id FROM system.cas_gc_log
-    WHERE disk_name LIKE '%${CLICKHOUSE_DATABASE}_05007_cas_gc_introspection%' AND event_type = 'Finish'
+WHERE gc_round_attempt_id = (
+    SELECT gc_round_attempt_id FROM system.cas_gc_log
+    WHERE disk_name LIKE '%${CLICKHOUSE_DATABASE}_05007_cas_gc_introspection%' AND event_type = 'RoundFinish'
     ORDER BY event_time_microseconds DESC LIMIT 1);
 
--- A Phase row's \`ProfileEvents\` is that phase's own delta, not the whole round's: the phase that
+-- A PhaseFinish row's \`ProfileEvents\` is that phase's own delta, not the whole round's: the phase that
 -- enumerates the ref prefix must show fewer events than the round summary it is a part of. That
--- enumeration lives in \`defer_decision\`, which owns the \`cas/refs/\` LIST. It is deliberately NOT
--- \`fold_ref_group\`: that phase is I/O-free by construction -- the keys are already in hand -- so its
+-- enumeration lives in \`PlanFold\`, which owns the \`cas/refs/\` LIST. It is deliberately NOT
+-- \`GroupRefObjects\`: that phase is I/O-free by construction -- the keys are already in hand -- so its
 -- own delta is empty and this assertion would answer 0 there no matter how healthy the round was.
 SELECT max(length(ProfileEvents)) > 0
 FROM system.cas_gc_log
 WHERE disk_name LIKE '%${CLICKHOUSE_DATABASE}_05007_cas_gc_introspection%'
-  AND event_type = 'Phase' AND phase = 'defer_decision';
+  AND event_type = 'PhaseFinish' AND phase = 'PlanFold';
 
 -- The error path: a non-CA disk (the always-present local \`default\`) is rejected.
 SYSTEM CAS GC RUN 'default'; -- { serverError BAD_ARGUMENTS }

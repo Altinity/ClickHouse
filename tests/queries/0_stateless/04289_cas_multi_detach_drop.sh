@@ -30,7 +30,7 @@ SETTINGS disk = disk(
     cas_unsafe_remount_no_delay = 1,
     cas_server_root_id = '${CLICKHOUSE_DATABASE}_04289',
     name = '${CLICKHOUSE_DATABASE}_04289_cas_multi_detach',
-    path = '${CLICKHOUSE_DATABASE}_04289_cas_multi_detach_pool/');
+    path = '${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_04289_cas_multi_detach_pool/');
 
 INSERT INTO t_cas_multi_detach VALUES (1, 1), (2, 2), (3, 3);
 SELECT 'active_parts', count() FROM system.parts WHERE database = currentDatabase() AND table = 't_cas_multi_detach' AND active;

@@ -14,8 +14,9 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 DISK_NAME="ca_fsck_partial_${CLICKHOUSE_TEST_UNIQUE_NAME}_${RANDOM}"
 # Fresh directories: a leftover pool of an earlier run may still be mounted by the server and is never touched.
-POOL_DIR=$(mktemp -d "${CLICKHOUSE_USER_FILES_UNIQUE}_fsck_partial_XXXXXX") || { echo "mktemp failed"; exit 1; }
-COPY_DIR=$(mktemp -d "${CLICKHOUSE_USER_FILES_UNIQUE}_fsck_partial_copy_XXXXXX") || { echo "mktemp failed"; exit 1; }
+mkdir -p "${CLICKHOUSE_DISKS_FILES}"
+POOL_DIR=$(mktemp -d "${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_TEST_UNIQUE_NAME}_fsck_partial_XXXXXX") || { echo "mktemp failed"; exit 1; }
+COPY_DIR=$(mktemp -d "${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_TEST_UNIQUE_NAME}_fsck_partial_copy_XXXXXX") || { echo "mktemp failed"; exit 1; }
 chmod 755 "${POOL_DIR}" "${COPY_DIR}"
 OUT="${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}_fsck.out"
 ERR="${CLICKHOUSE_TMP}/${CLICKHOUSE_TEST_UNIQUE_NAME}_fsck.err"
@@ -42,14 +43,14 @@ SQL
 
 cp -r "${POOL_DIR}/." "${COPY_DIR}/" || { echo "pool copy failed: leaving the pool directory in place"; exit 1; }
 
-# Prints "<label> <exit code> <summary lines> <summary lines with partial=1> <stderr lines with TIMEOUT_EXCEEDED>".
+# Prints "<label> <exit code> <summary lines> <summary lines with is_partial=1> <stderr lines with TIMEOUT_EXCEEDED>".
 function fsck()
 {
     local label="$1"
     shift
     clickhouse-disks -C "$config" --disk cas_ro_05488 --query "cas-fsck $*" > "$OUT" 2> "$ERR"
     local rc=$?
-    echo "$label $rc $(grep -c 'reachable=' "$OUT") $(grep -c 'partial=1' "$OUT") $(grep -c 'TIMEOUT_EXCEEDED' "$ERR")"
+    echo "$label $rc $(grep -c '^status=' "$OUT") $(grep -c 'is_partial=1' "$OUT") $(grep -c 'TIMEOUT_EXCEEDED' "$ERR")"
 }
 
 fsck complete
@@ -67,9 +68,9 @@ ${CLICKHOUSE_CLIENT} --allow_repeated_settings --send_logs_level=fatal \
     --query "SYSTEM CAS FORGET '${DISK_NAME}'" || {
     echo "FORGET failed: leaving the pool directory in place"; exit 1; }
 LIFECYCLE=$(${CLICKHOUSE_CLIENT} --query "
-    SELECT lifecycle || '(' || lifecycle_reason || ')' FROM system.cas_mounts
-    WHERE disk = '${DISK_NAME}'") || {
+    SELECT state FROM system.cas_disks
+    WHERE disk_name = '${DISK_NAME}'") || {
     echo "lifecycle query failed: leaving the pool directory in place"; exit 1; }
-[ "${LIFECYCLE}" = "vanished(forgotten)" ] || {
+[ "${LIFECYCLE}" = "PoolForgotten" ] || {
     echo "unexpected lifecycle after FORGET: ${LIFECYCLE}"; exit 1; }
 rm -rf "${POOL_DIR:?}"

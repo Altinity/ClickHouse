@@ -25,6 +25,8 @@
 #include <Common/CurrentThread.h>
 #include <Common/Exception.h>
 
+#include <algorithm>
+
 #if ENABLE_DISTRIBUTED_CACHE
 #include <DistributedCache/Utils.h>
 #endif
@@ -170,7 +172,7 @@ void ReadPipeline::needLongConnectionLimit(std::shared_ptr<LongConnectionLimit> 
     long_connection_limit = std::move(limit);
 }
 
-void ReadPipeline::needFileView(String file_name, size_t left_bound, size_t right_bound)
+void ReadPipeline::needFileView(String file_name, size_t left_bound, size_t right_bound, FileViewFactory factory)
 {
     if (right_bound < left_bound)
         throw Exception(ErrorCodes::BAD_ARGUMENTS,
@@ -178,7 +180,8 @@ void ReadPipeline::needFileView(String file_name, size_t left_bound, size_t righ
     file_view = FileViewStage{
         .file_name = std::move(file_name),
         .left_bound = left_bound,
-        .right_bound = right_bound};
+        .right_bound = right_bound,
+        .factory = std::move(factory)};
 }
 
 std::unique_ptr<ReadBufferFromFileBase> ReadPipeline::build() const
@@ -794,6 +797,9 @@ std::unique_ptr<ReadBufferFromFileBase> ReadPipeline::wrapFileView(std::unique_p
     if (!file_view)
         return impl;
 
+    if (file_view->factory)
+        return file_view->factory(std::move(impl), file_view->file_name, file_view->left_bound, file_view->right_bound);
+
     return std::make_unique<ReadBufferFromFileView>(
         std::move(impl), file_view->file_name, file_view->left_bound, file_view->right_bound);
 }
@@ -802,6 +808,14 @@ std::unique_ptr<ReadBufferFromFileBase> ReadPipeline::wrapDecryption(std::unique
 {
     /// -- Stage 6: Decryption (may have multiple layers for double encryption) --
 #if USE_SSL
+    /// Bound the source before reading the headers. Every encryption layer adds a header in front of the data it wraps.
+    if (initial_read_until_position)
+    {
+        size_t layers = std::ranges::count_if(decryption_stages, [](const auto & dec) { return dec.key_finder != nullptr; });
+        if (layers)
+            impl->setReadUntilPosition(*initial_read_until_position + layers * FileEncryption::Header::kSize);
+    }
+
     for (const auto & dec : decryption_stages)
     {
         if (!dec.key_finder)

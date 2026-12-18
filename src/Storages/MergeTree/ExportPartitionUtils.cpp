@@ -1,4 +1,7 @@
 #include <Storages/MergeTree/ExportPartitionUtils.h>
+#include <Access/Common/AccessFlags.h>
+#include <Access/Common/AccessType.h>
+#include <Access/ForwardedAuthToken.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ProfileEvents.h>
 #include <Common/FailPoint.h>
@@ -9,6 +12,7 @@
 #include <Storages/MergeTree/MergeTreeData.h>
 #include <Storages/MergeTree/MergeTreePartitionExportTask.h>
 #if USE_AVRO
+#include <Databases/DataLake/ICatalog.h>
 #include <Storages/ObjectStorage/StorageObjectStorage.h>
 #include <Storages/ObjectStorage/StorageObjectStorageCluster.h>
 #endif
@@ -30,6 +34,7 @@
 #include <Functions/FunctionHelpers.h>
 #include <Interpreters/ActionsDAG.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/DatabaseCatalog.h>
 #include <Interpreters/ExpressionActions.h>
 #include <Processors/QueryPlan/Optimizations/actionsDAGUtils.h>
 #include <Storages/ColumnsDescription.h>
@@ -69,6 +74,10 @@ namespace ErrorCodes
     extern const int BAD_ARGUMENTS;
     extern const int NO_SUCH_DATA_PART;
     extern const int UNKNOWN_TABLE;
+    extern const int MEMORY_LIMIT_EXCEEDED;
+    extern const int QUERY_WAS_CANCELLED;
+    extern const int ABORTED;
+    extern const int CATALOG_USER_TOKEN_NOT_AVAILABLE;
     extern const int CORRUPTED_DATA;
     extern const int NETWORK_ERROR;
     extern const int LOGICAL_ERROR;
@@ -76,6 +85,7 @@ namespace ErrorCodes
     extern const int SUPPORT_IS_DISABLED;
     extern const int TYPE_MISMATCH;
     extern const int CANNOT_CONVERT_TYPE;
+    extern const int CANNOT_INSERT_NULL_IN_ORDINARY_COLUMN;
     extern const int ILLEGAL_TYPE_OF_ARGUMENT;
     extern const int ILLEGAL_COLUMN;
     extern const int NUMBER_OF_COLUMNS_DOESNT_MATCH;
@@ -104,7 +114,6 @@ namespace ErrorCodes
 
 namespace Setting
 {
-    extern const SettingsBool export_merge_tree_part_allow_lossy_cast;
 #if USE_AVRO
     extern const SettingsBool allow_insert_into_iceberg;
     extern const SettingsTimezone iceberg_partition_timezone;
@@ -136,6 +145,7 @@ namespace ExportPartitionUtils
             ErrorCodes::BAD_ARGUMENTS,
             ErrorCodes::TYPE_MISMATCH,
             ErrorCodes::CANNOT_CONVERT_TYPE,
+            ErrorCodes::CANNOT_INSERT_NULL_IN_ORDINARY_COLUMN,
             ErrorCodes::ILLEGAL_TYPE_OF_ARGUMENT,
             ErrorCodes::ILLEGAL_COLUMN,
             ErrorCodes::NUMBER_OF_COLUMNS_DOESNT_MATCH,
@@ -169,9 +179,13 @@ namespace ExportPartitionUtils
 
     bool isNonRetryablePlainExportError(int code)
     {
+        /// There is a single server, so an unusable service identity of a catalog destination will not become usable
+        /// on another replica. Failing the task tells the user right away. The replicated export keeps it retryable,
+        /// because a peer replica may be set up differently.
         return isNonRetryableExportError(code)
             || code == ErrorCodes::UNKNOWN_TABLE
-            || code == ErrorCodes::NO_SUCH_DATA_PART;
+            || code == ErrorCodes::NO_SUCH_DATA_PART
+            || code == ErrorCodes::CATALOG_USER_TOKEN_NOT_AVAILABLE;
     }
 
     size_t computeRetryBackoffSeconds(size_t retry_count, size_t initial_backoff_seconds, size_t max_backoff_seconds)
@@ -230,9 +244,8 @@ namespace ExportPartitionUtils
                 partition_id);
 
         const auto metadata_snapshot = storage.getInMemoryMetadataPtr(storage.getContext(), false);
-        const auto & partition_key = metadata_snapshot->getPartitionKey();
         const auto minmax_columns = MergeTreeData::getMinMaxColumns(
-            partition_key, storage.getSettings(), MergeTreePartMinMaxIndexColumns::PARTITION_KEY_ONLY);
+            *metadata_snapshot, storage.getSettings(), MergeTreePartMinMaxIndexColumns::PARTITION_KEY_ONLY);
 
         if (minmax.hyperrectangle.size() < minmax_columns.size())
             throw Exception(ErrorCodes::LOGICAL_ERROR,
@@ -261,6 +274,13 @@ namespace ExportPartitionUtils
         auto context_copy = Context::createCopy(context);
         context_copy->makeQueryContextForExportPart();
         context_copy->setCurrentQueryId(manifest.query_id);
+
+        /// The task runs in the background, possibly on another replica and long after the initiator's session and its
+        /// token have gone, and the token is deliberately not stored in the manifest. So any catalog call made with this
+        /// context (resolving the destination, loading its metadata, committing) authenticates with the catalog's own
+        /// service identity. A catalog that forwards user tokens and has no service credential fails with an explicit error.
+        context_copy->setForwardedAuthToken(makeServiceIdentityAuthToken("export partition task " + manifest.query_id));
+
         context_copy->setSetting("output_format_parallel_formatting", manifest.parallel_formatting);
         context_copy->setSetting("output_format_parquet_parallel_encoding", manifest.parquet_parallel_encoding);
 
@@ -283,6 +303,7 @@ namespace ExportPartitionUtils
         context_copy->setSetting(
             "export_merge_tree_part_ignore_extra_source_columns",
             manifest.ignore_extra_source_columns.value_or(false));
+        context_copy->setSetting("export_merge_tree_part_check_destination_schema_staleness_ms", manifest.check_destination_schema_staleness_ms.value_or(0));
 
         context_copy->setSetting("max_threads", manifest.max_threads);
         context_copy->setSetting("export_merge_tree_part_file_already_exists_policy", String(magic_enum::enum_name(manifest.file_already_exists_policy)));
@@ -304,11 +325,9 @@ namespace ExportPartitionUtils
         /// stalls when the setting is only set at the query level.
         context_copy->setSetting("allow_insert_into_iceberg", true);
 
-        /// Reapply the initiator's lossy-cast decision (persisted in the manifest) so the
-        /// worker's schema revalidation honors the user's choice. Without this, a task
-        /// scheduled without the opt-in could still apply a lossy cast if the destination
-        /// schema drifts to a lossy target between scheduling and execution.
-        context_copy->setSetting("export_merge_tree_part_allow_lossy_cast", manifest.allow_lossy_cast);
+        if (manifest.allow_aggregate_function_states_in_open_formats)
+            context_copy->setSetting(
+                "allow_aggregate_function_states_in_open_formats", *manifest.allow_aggregate_function_states_in_open_formats);
 
         if (manifest.iceberg_partition_timezone)
         {
@@ -321,19 +340,62 @@ namespace ExportPartitionUtils
         return context_copy;
     }
 
+    ContextMutablePtr makeServiceIdentityContext(const ContextPtr & query_context, const String & initiator)
+    {
+        auto context = Context::createCopy(query_context);
+        context->setForwardedAuthToken(makeServiceIdentityAuthToken(initiator));
+        return context;
+    }
+
+    bool usesServiceIdentity(const StoragePtr & dest_storage)
+    {
+#if USE_AVRO
+        std::shared_ptr<DataLake::ICatalog> catalog;
+        if (const auto * object_storage = dynamic_cast<const StorageObjectStorage *>(dest_storage.get()))
+            catalog = object_storage->getCatalog();
+        else if (const auto * object_storage_cluster = dynamic_cast<const StorageObjectStorageCluster *>(dest_storage.get()))
+            catalog = object_storage_cluster->getCatalog();
+
+        return catalog && catalog->forwardsUserTokens() && catalog->hasServiceIdentity();
+#else
+        /// Exporting into a data lake needs Avro (see `getDestinationIcebergMetadataJsonIfDataLake`), so there is no
+        /// catalog destination to carve out in this build.
+        (void)dest_storage;
+        return false;
+#endif
+    }
+
+    void checkServiceIdentityAccess(const StoragePtr & dest_storage, const ContextPtr & query_context)
+    {
+        if (usesServiceIdentity(dest_storage))
+            query_context->checkAccess(AccessType::USE_SERVICE_IDENTITY, dest_storage->getStorageID());
+    }
+
+    void verifyDestinationReachableInBackground(const StorageID & destination_storage_id, const ContextPtr & query_context)
+    {
+        auto background_context = makeServiceIdentityContext(
+            query_context, "export request " + query_context->getCurrentQueryId());
+
+        try
+        {
+            DatabaseCatalog::instance().getTable(destination_storage_id, background_context);
+        }
+        catch (Exception & e)
+        {
+            e.addMessage(
+                "while checking that the background export tasks, which have no user session, can reach the destination table {}",
+                destination_storage_id.getNameForLogs());
+            throw;
+        }
+    }
+
     template ContextPtr getContextCopyWithTaskSettings<ExportReplicatedMergeTreePartitionManifest>(
         const ContextPtr &, const ExportReplicatedMergeTreePartitionManifest &);
     template ContextPtr getContextCopyWithTaskSettings<MergeTreePartitionExportTask>(
         const ContextPtr &, const MergeTreePartitionExportTask &);
 
 #if USE_AVRO
-    std::string verifyAndExtractDestinationIcebergMetadataJson(
-        const StorageMetadataPtr & source_metadata,
-        const StorageMetadataPtr & destination_metadata,
-        const StoragePtr & dest_storage,
-        const MergeTreeData::DataPartsVector & parts,
-        const String & partition_id,
-        const ContextPtr & context)
+    std::string getDestinationIcebergMetadataJson(const StoragePtr & dest_storage, const ContextPtr & context)
     {
         if (!context->getSettingsRef()[Setting::allow_insert_into_iceberg])
             throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
@@ -357,15 +419,39 @@ namespace ExportPartitionUtils
 
         const auto metadata_object = iceberg_metadata->getMetadataJSON(context);
 
-        verifyIcebergPartitionCompatibility(
-            metadata_object, source_metadata, destination_metadata, parts, partition_id, context);
-
         std::ostringstream oss;     // STYLE_CHECK_ALLOW_STD_STRING_STREAM
         oss.exceptions(std::ios::failbit);
         metadata_object->stringify(oss);
         return oss.str();
     }
+
+    void verifyDestinationIcebergPartitionCompatibility(
+        const std::string & iceberg_metadata_json,
+        const StorageMetadataPtr & source_metadata,
+        const StorageMetadataPtr & destination_metadata,
+        const MergeTreeData::DataPartsVector & parts,
+        const String & partition_id,
+        const ContextPtr & context)
+    {
+        Poco::JSON::Parser parser; /// For some reason base/base/JSON.h can not parse this json file
+        const auto metadata_object = parser.parse(iceberg_metadata_json).extract<Poco::JSON::Object::Ptr>();
+
+        verifyIcebergPartitionCompatibility(
+            metadata_object, source_metadata, destination_metadata, parts, partition_id, context);
+    }
 #endif
+
+    std::optional<std::string> getDestinationIcebergMetadataJsonIfDataLake(const StoragePtr & dest_storage, const ContextPtr & context)
+    {
+        if (!dest_storage->isDataLake())
+            return std::nullopt;
+#if USE_AVRO
+        return getDestinationIcebergMetadataJson(dest_storage, context);
+#else
+        (void)context;
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Data lake export requires Avro support");
+#endif
+    }
 
     IStorage::ExportPartitionCommitInfo commitExportOnDestination(
         const String & transaction_id,
@@ -653,6 +739,40 @@ namespace ExportPartitionUtils
         return non_retryable;
     }
 
+    StoragePtr tryResolveDestinationForExport(
+        const StorageID & destination_storage_id,
+        const ContextPtr & context,
+        const zkutil::ZooKeeperPtr & zk,
+        const std::string & entry_path,
+        const std::string & replica_name,
+        const LoggerPtr & log)
+    {
+        try
+        {
+            return DatabaseCatalog::instance().tryGetTable(destination_storage_id, context);
+        }
+        catch (...)
+        {
+            const int code = getCurrentExceptionCode();
+
+            /// These say nothing about this export: stop the pass and let the owning task log it and reschedule,
+            /// instead of going on with the next entries while the memory tracker is firing or the server is shutting down.
+            if (code == ErrorCodes::MEMORY_LIMIT_EXCEEDED || code == ErrorCodes::QUERY_WAS_CANCELLED || code == ErrorCodes::ABORTED)
+                throw;
+
+            const auto message = getCurrentExceptionMessage(/*with_stacktrace=*/ false);
+            LOG_WARNING(log,
+                "ExportPartition: Failed to resolve destination storage {} of export {}: {}",
+                destination_storage_id.getNameForLogs(), entry_path, message);
+
+            /// A failure here (catalog unavailable, service identity rejected, ...) is not necessarily permanent and may be
+            /// specific to this replica, so it is recorded to be visible and the export stays PENDING unless the code is
+            /// non-retryable, exactly like a commit failure.
+            handleCommitFailure(zk, entry_path, code, replica_name, message, log);
+            return nullptr;
+        }
+    }
+
     void appendExceptionOps(
         Coordination::Requests & ops,
         const zkutil::ZooKeeperPtr & zk,
@@ -720,9 +840,17 @@ namespace
     /// is too weak here: it deliberately treats DateTime and DateTime64 with different time zones as equal,
     /// since they are interchangeable for INSERT, but a time zone changes what a temporal transform returns,
     /// so the same expression over the two types can produce different partitions.
-    bool isSameTypeForPartitioning(const DataTypePtr & lhs, const DataTypePtr & rhs)
+    ///
+    /// A destination column that is `Nullable` over a source column that is not counts as the same type: the source
+    /// never produces a NULL, so every transform returns the same value for the two. An Iceberg table created by
+    /// Spark has optional fields, so this is the usual case there. The other direction does not: a `Nullable` source
+    /// may hold NULLs, which a non-nullable destination cannot.
+    bool isSameTypeForPartitioning(const DataTypePtr & source, const DataTypePtr & destination)
     {
-        return lhs->getName() == rhs->getName();
+        if (!source->isNullable() && destination->isNullable())
+            return source->getName() == removeNullable(destination)->getName();
+
+        return source->getName() == destination->getName();
     }
 
     /// The structural match is kind of permissive and is matching terms by name, not by type.
@@ -834,12 +962,14 @@ namespace
     /// source partition key, because rows agreeing on the source key then agree on it as well; the remaining
     /// expressions have to be proven from the partition's min/max values.
     void verifyPartitionKeyCompatibility(
-        const KeyDescription & source_key,
+        const StorageInMemoryMetadata & source_metadata,
         const KeyDescription & destination_key,
         const MergeTreeData::DataPartsVector & parts,
         const String & partition_id,
         const ContextPtr & context)
     {
+        const auto & source_key = source_metadata.getPartitionKey();
+
         /// An unpartitioned destination holds everything in a single partition.
         if (destination_key.column_names.empty())
             return;
@@ -859,7 +989,7 @@ namespace
         const auto matches = matchTrees(source_dag.getOutputs(), destination_dag);
 
         const auto minmax_columns = MergeTreeData::getMinMaxColumns(
-            source_key, parts.front()->storage.getSettings(), MergeTreePartMinMaxIndexColumns::PARTITION_KEY_ONLY);
+            source_metadata, parts.front()->storage.getSettings(), MergeTreePartMinMaxIndexColumns::PARTITION_KEY_ONLY);
         const auto minmax_column_names = minmax_columns.getNames();
         const auto minmax_column_types = minmax_columns.getTypes();
 
@@ -982,7 +1112,7 @@ namespace
             destination_metadata->getSampleBlockNonMaterialized().getNamesAndTypes());
 
         verifyPartitionKeyCompatibility(
-            source_metadata->getPartitionKey(),
+            *source_metadata,
             KeyDescription::getKeyFromAST(partition_key_ast, destination_columns, /*virtuals=*/ {}, context),
             parts, partition_id, context);
     }
@@ -996,7 +1126,7 @@ namespace
         const ContextPtr & context)
     {
         verifyPartitionKeyCompatibility(
-            source_metadata->getPartitionKey(), destination_metadata->getPartitionKey(), parts, partition_id, context);
+            *source_metadata, destination_metadata->getPartitionKey(), parts, partition_id, context);
     }
 
     namespace
@@ -1052,24 +1182,6 @@ namespace
             }
 
             return true;
-        }
-
-        void verifyExportColumnCastIsSafe(
-            const ColumnWithTypeAndName & source_column,
-            const ColumnWithTypeAndName & destination_column,
-            const StorageID & destination_storage_id)
-        {
-            if (canBeSafelyCast(source_column.type, destination_column.type))
-                return;
-
-            throw Exception(ErrorCodes::INCOMPATIBLE_COLUMNS,
-                "Cannot export to {}: column '{}' requires a lossy cast from {} to {}, "
-                "which may change values. Set `export_merge_tree_part_allow_lossy_cast = 1` "
-                "to allow lossy casts during export.",
-                destination_storage_id.getFullTableName(),
-                destination_column.name,
-                source_column.type->getName(),
-                destination_column.type->getName());
         }
 
         void verifyPartitionKeyColumn(
@@ -1181,8 +1293,6 @@ namespace
             partition_key_owner_columns.insert(column_name);
         }
 
-        const bool allow_lossy_cast = context->getSettingsRef()[Setting::export_merge_tree_part_allow_lossy_cast];
-
         switch (schema_match_mode)
         {
             case MergeTreePartExportSchemaMatchMode::NAME: {
@@ -1207,10 +1317,6 @@ namespace
                             source_it->second,
                             destination_storage_id,
                             /*match_by_name=*/true);
-
-                    /// Lossy casts may silently change values, so reject them unless the user opts in.
-                    if (!allow_lossy_cast)
-                        verifyExportColumnCastIsSafe(source_column, destination_column, destination_storage_id);
                 }
                 break;
             }
@@ -1225,10 +1331,6 @@ namespace
                             i,
                             destination_storage_id,
                             /*match_by_name=*/false);
-
-                    /// Lossy casts may silently change values, so reject them unless the user opts in.
-                    if (!allow_lossy_cast)
-                        verifyExportColumnCastIsSafe(source_columns[i], destination_columns[i], destination_storage_id);
                 }
                 break;
             }

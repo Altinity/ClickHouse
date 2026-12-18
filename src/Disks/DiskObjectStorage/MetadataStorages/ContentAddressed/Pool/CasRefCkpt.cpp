@@ -1,15 +1,9 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasRefCkpt.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequests.h>
 #include <Common/Exception.h>
-#include <Common/ProfileEvents.h>
 #include <base/defines.h>
 #include <limits>
 #include <variant>
-
-namespace ProfileEvents
-{
-    extern const Event CASRefCheckpointStamped;
-}
 
 namespace DB
 {
@@ -171,13 +165,14 @@ CkptStampResult stampCkptGeneration3(CasOperation & op, const Layout & layout, c
         encodeGenerationThreeBody(stamped.life_epoch, stamped.checkpoint_snapshot_id), accepted.etag, Retry::once());
     if (const auto * committed = std::get_if<Committed>(&result))
     {
-        ProfileEvents::increment(ProfileEvents::CASRefCheckpointStamped);
         return CkptStampResult{.outcome = CkptStampOutcome::Stamped,
                                .stamped = CkptSample{.ckpt = std::move(stamped), .etag = committed->etag}};
     }
-    if (std::holds_alternative<Conflict>(result))
-        return CkptStampResult{.outcome = CkptStampOutcome::TokenMismatch, .stamped = std::nullopt};
-    return CkptStampResult{.outcome = CkptStampOutcome::Unresolved, .stamped = std::nullopt};
+    if (const auto * conflict = std::get_if<Conflict>(&result))
+        return CkptStampResult{.outcome = CkptStampOutcome::TokenMismatch, .stamped = std::nullopt,
+                               .observed_stop = conflict->observed_stop};
+    const auto * gave_up = std::get_if<GaveUp>(&result);
+    return CkptStampResult{.outcome = CkptStampOutcome::Unresolved, .stamped = std::nullopt, .sent_any = gave_up && gave_up->sent_any};
 }
 
 MissingBaseVerdict classifyMissingSampledBase(const Etag & sampled, const std::optional<Etag> & current)

@@ -7,8 +7,8 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 schedule_default_disk="${CLICKHOUSE_DATABASE}_sweep_default"
 schedule_zero_disk="${CLICKHOUSE_DATABASE}_sweep_zero"
-schedule_default_pool="${CLICKHOUSE_USER_FILES_UNIQUE}_sweep_default"
-schedule_zero_pool="${CLICKHOUSE_USER_FILES_UNIQUE}_sweep_zero"
+schedule_default_pool="${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_TEST_UNIQUE_NAME}_sweep_default"
+schedule_zero_pool="${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_TEST_UNIQUE_NAME}_sweep_zero"
 
 cleanup()
 {
@@ -42,11 +42,14 @@ do
         ${CLICKHOUSE_CLIENT} --query "INSERT INTO sweep_${suffix} VALUES (${value})"
         ${CLICKHOUSE_CLIENT} --query "SYSTEM CAS GC RUN '${schedule_disk}'" >/dev/null
         ${CLICKHOUSE_CLIENT} --query "SYSTEM FLUSH LOGS cas_gc_log"
-        ${CLICKHOUSE_CLIENT} --query "SELECT '${suffix}_${value}', phase_metrics['orphan_manifest_sweep_page_listed']
-            FROM system.cas_gc_log WHERE disk_name = '${schedule_disk}' AND event_type = 'Phase'
-                AND phase = 'orphan_sweep' ORDER BY event_time_microseconds DESC LIMIT 1"
+        ${CLICKHOUSE_CLIENT} --query "SELECT '${suffix}_${value}', phase_metrics['manifest_keys_listed'] > 0
+            FROM system.cas_gc_log WHERE disk_name = '${schedule_disk}' AND event_type = 'PhaseFinish'
+                AND phase = 'DeleteOrphanManifests' AND gc_round_attempt_id = (SELECT gc_round_attempt_id FROM system.cas_gc_log
+                    WHERE disk_name = '${schedule_disk}' AND event_type = 'RoundFinish' ORDER BY event_time_microseconds DESC LIMIT 1)
+                ORDER BY event_time_microseconds DESC LIMIT 1"
     done
     ${CLICKHOUSE_CLIENT} --query "SELECT '${suffix}_data', count(), sum(x) FROM sweep_${suffix}"
     ${CLICKHOUSE_CLIENT} --query "SYSTEM CAS FSCK '${schedule_disk}'" --format TSVWithNames \
-        | awk -F'\t' -v label="${suffix}_fsck" 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == "dangling") field = i; next } { print label "\t" $field }'
+        | awk -F'\t' -v label="${suffix}_fsck" 'function total(a, b) { return ($col[a] == "\\N" || $col[b] == "\\N") ? "NULL" : $col[a] + $col[b] }
+                                                NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; next } { print label "\t" total("blobs_missing", "manifests_missing_or_mismatched") }'
 done

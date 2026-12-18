@@ -2,6 +2,9 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasTypes.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasPartManifestFormat.h>
+#include <Common/IThrottler.h>
+#include <Common/Logger.h>
+#include <Core/LogsLevel.h>
 #include <atomic>
 #include <functional>
 #include <map>
@@ -14,6 +17,12 @@ namespace DB { class WriteBuffer; }
 
 namespace DB::Cas
 {
+
+/// Level at which a failed blob publication is logged: only a repeated failure (`attempt` counts from 0) is a warning.
+LogsLevel publicationFailureLogLevel(int attempt);
+
+inline constexpr uint64_t kMaxManifestInlineEntryBytes = 1ULL << 20;  /// 1 MiB
+inline constexpr uint64_t kMaxManifestInlineBytesTotal = 16ULL << 20; /// 16 MiB
 
 /// Re-readable source for one content-addressed blob upload.
 ///
@@ -30,6 +39,8 @@ struct BlobSource
     std::optional<String> server_side_copy_from;
     std::shared_ptr<std::atomic<bool>> publication_attempted
         = std::make_shared<std::atomic<bool>>(false);
+    /// The bandwidth limit of the writer that produced the bytes; null for none.
+    ThrottlerPtr remote_throttler;
 
     /// Atomically consume the logical source's first-publication privilege -- the verbatim staged copy
     /// is available to exactly one physical publication of this source, whichever one gets here first.
@@ -95,6 +106,12 @@ enum class BlobPublicationTransport : uint8_t
     Streaming,
     ServerSideCopy,
 };
+
+/// Counts a failed blob publication attempt and logs it to `log` at `publicationFailureLogLevel`. The log is
+/// rate-limited per logger name.
+void recordFailedPublicationAttempt(
+    const LoggerPtr & log, const String & key, BlobPublicationTransport transport, int attempt, int max_attempts,
+    const String & error);
 
 /// Independent decision and transport dimensions for one completed materialization.
 struct BlobUploadDiagnostics
@@ -177,18 +194,18 @@ public:
     /// `BlobRef` must carry an identical dep record; a conflict -- most
     /// commonly a conflicting size -- means the fan-out's one-task-per-unique-ref invariant was
     /// violated) -- BEFORE any result is applied. Application then runs against a COPY of `deps` (a
-    /// "build"), so a mid-application exception (including one raised by `setMergeHookForTest`'s hook, or
+    /// "build"), so a mid-application exception (including one raised by `setAdoptionHookForTest`'s hook, or
     /// a `bad_alloc` from map-node allocation) never touches the live `deps`; the copy is committed by a
     /// single no-throw `swap` only after every result has applied. The build is therefore either fully
     /// merged or byte-for-byte untouched -- never partially merged.
     void mergeBlobUploadResults(std::span<const BlobUploadResult> results);
 
-    /// Test-only fault-injection seam (inert in production): invoked after each result has applied to
-    /// the in-progress merge copy, with the count of results applied so far (1-based). A hook that
-    /// throws (e.g. to model a `bad_alloc` mid-merge) aborts `mergeBlobUploadResults` before its final
-    /// swap, so the live `deps` stays untouched -- the seam exists to prove that all-or-nothing property
-    /// under injected failure at every application point, not just the first or the last.
-    void setMergeHookForTest(std::function<void(size_t applied_so_far)> hook) { merge_hook_for_test = std::move(hook); }
+    /// Test-only fault-injection seam (inert in production), run before results are adopted into `deps`
+    /// with the count prepared so far (1-based): in `mergeBlobUploadResults` after each result has applied
+    /// to the merge copy, and in `putBlob` once after the upload. A hook that throws mid-merge aborts
+    /// `mergeBlobUploadResults` before its final swap, so the live `deps` stays untouched -- the seam
+    /// exists to prove that all-or-nothing property at every application point.
+    void setAdoptionHookForTest(std::function<void(size_t prepared)> hook) { adoption_hook_for_test = std::move(hook); }
 
     /// Test-only: runs in `promote` after its liveness checks and before its append. Set before `promote`.
     void setPromoteBeforeAppendHookForTest(std::function<void()> hook) { promote_before_append_hook_for_test = std::move(hook); }
@@ -269,7 +286,7 @@ public:
     /// `policy` (see `PublishPolicy`) says how a committed ref that already names a DIFFERENT manifest is
     /// treated. `create()` keeps the unique-ref guard: the promote is refused. `replaceIfCurrent(m)` retires
     /// the old committed binding in the SAME ref-log record as the ordinary precommit->committed promotion,
-    /// plus a `CasEventType::RefRepoint` audit event -- every effective repoint is loud by construction.
+    /// plus a `RefRepoint` row of `system.cas_log` -- every effective repoint is loud by construction.
     ///
     /// Returns `created`: whether `final_ref_name` had NO committed row before this call. Derived
     /// INSIDE the `appendRefOps` builder (the same in-closure-output pattern the builder already uses
@@ -362,6 +379,9 @@ private:
     /// Reject operations after `abandon`, namespace cancellation, or writer-epoch fencing. These checks happen
     /// before backend work so a stale transaction cannot publish a new owner or stage more debris.
     void requireAlive() const;
+    /// Before an upload result enters `deps`: the build is alive, its owner has not stopped, and the mount
+    /// still admits the generation the build began under.
+    void requireAdoptable(std::string_view where) const;
     /// Best-effort exact-token delete of THIS build's staged `_manifests` debris; the precommit body (if
     /// any) is SKIPPED -- left for GC's delete-after-sealed-decrements. Never throws (the namespace-scoped orphan
     /// sweep is the durable backstop). Shared by the normal and the namespace-removal-cancelled `abandon`
@@ -386,6 +406,11 @@ private:
     std::atomic<bool> cancelled{false};
     PrecommitState precommit_state = PrecommitState::NotAttempted;
     CommitState commit_state = CommitState::NotAttempted;
+    /// Set before `abandon` appends the precommit removal; a retry may find the binding already consumed.
+    /// Restored when the removal fails as a strict absence or the admission refuses it.
+    bool precommit_removal_attempted = false;
+    /// `precommitAdd` found the manifest already committed at the ref and appended no binding, so there is none to remove.
+    bool precommit_binding_not_appended = false;
     bool destination_occupied = false;
 
     /// The precommit's target, recorded by `precommitAdd` BEFORE its append and never cleared
@@ -409,8 +434,8 @@ private:
 
     std::map<DepKey, BlobDepRecord> deps;                 /// dependencies recorded by this build (blobs only)
 
-    /// Backing state for `setMergeHookForTest`; empty (no-op) in production.
-    std::function<void(size_t)> merge_hook_for_test;
+    /// Backing state for `setAdoptionHookForTest`; empty (no-op) in production.
+    std::function<void(size_t)> adoption_hook_for_test;
     /// Backing state for `setPromoteBeforeAppendHookForTest`; empty in production.
     std::function<void()> promote_before_append_hook_for_test;
 };

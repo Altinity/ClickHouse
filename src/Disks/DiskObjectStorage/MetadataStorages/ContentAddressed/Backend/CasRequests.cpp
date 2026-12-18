@@ -1,4 +1,5 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasRequests.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasOwner.h>
 
 #include <Common/ErrorCodes.h>
 #include <Common/ErrnoException.h>
@@ -20,23 +21,24 @@
 
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <ctime>
 #include <limits>
+#include <numeric>
+#include <string_view>
+#include <type_traits>
+#include <unordered_set>
 #include <utility>
 
 namespace ProfileEvents
 {
-    extern const Event CASRequestAttempt;
     extern const Event CASRequestReissue;
-    extern const Event CASRequestConflictPause;
-    extern const Event CASRequestResolveRead;
     extern const Event CASRequestGaveUp;
     extern const Event CASRequestRefused;
-    extern const Event CASRequestFenceLostPostWrite;
     extern const Event CASRequestConnectFailureHint;
-    extern const Event CASRequestFirstAttemptFuse;
+    extern const Event CASRetryLater;
 }
 
 namespace DB::ErrorCodes
@@ -44,6 +46,7 @@ namespace DB::ErrorCodes
     extern const int BAD_ARGUMENTS;
     extern const int CAS_DELETE_MARKER;
     extern const int CORRUPTED_DATA;
+    extern const int LIMIT_EXCEEDED;
     extern const int LOGICAL_ERROR;
     extern const int MEMORY_LIMIT_EXCEEDED;
     extern const int NETWORK_ERROR;
@@ -57,24 +60,9 @@ namespace DB::Cas
 namespace detail
 {
 
-void recordAttempt()
-{
-    ProfileEvents::increment(ProfileEvents::CASRequestAttempt);
-}
-
 void recordReissue()
 {
     ProfileEvents::increment(ProfileEvents::CASRequestReissue);
-}
-
-void recordConflictPause()
-{
-    ProfileEvents::increment(ProfileEvents::CASRequestConflictPause);
-}
-
-void recordFirstAttemptFuse()
-{
-    ProfileEvents::increment(ProfileEvents::CASRequestFirstAttemptFuse);
 }
 
 }
@@ -89,6 +77,7 @@ namespace
 /// CAS logs directly should see it without having to know to look at system.replication_queue.
 void logCasWriteRetryLater(const String & why)
 {
+    ProfileEvents::incrementNoTrace(ProfileEvents::CASRetryLater);
     LogSeriesLimiter log(getLogger("CasWriteRetryLater"), /*allowed_count=*/1, /*interval_s=*/30);
     LOG_WARNING(log, "CAS write could not be committed ({}); retrying later", why);
 }
@@ -100,18 +89,28 @@ void logCasWriteRetryLater(const String & why)
     throw Exception(ErrorCodes::NETWORK_ERROR, "CAS write could not be committed ({}); retrying later", why);
 }
 
+[[noreturn]] void throwDidNotConverge(std::string_view what, uint32_t count, std::string_view unit)
+{
+    throwCasWriteRetryLater(fmt::format("{}: did not converge after {} {}", what, count, unit));
+}
+
 [[noreturn]] void throwCasRequestRetryLater(const String & why)
 {
+    ProfileEvents::incrementNoTrace(ProfileEvents::CASRetryLater);
     LogSeriesLimiter log(getLogger("CasRequestRetryLater"), /*allowed_count=*/1, /*interval_s=*/30);
     LOG_WARNING(log, "CAS request did not complete ({}); retrying later", why);
     throw Exception(ErrorCodes::NETWORK_ERROR, "CAS request did not complete ({}); retrying later", why);
 }
 
-std::exception_ptr makeCasWriteRetryLaterExceptionPtr(const String & why)
+Exception makeCasWriteRetryLaterException(const String & why)
 {
     logCasWriteRetryLater(why);
-    return std::make_exception_ptr(
-        Exception(ErrorCodes::NETWORK_ERROR, "CAS write could not be committed ({}); retrying later", why));
+    return Exception(ErrorCodes::NETWORK_ERROR, "CAS write could not be committed ({}); retrying later", why);
+}
+
+std::exception_ptr makeCasWriteRetryLaterExceptionPtr(const String & why)
+{
+    return std::make_exception_ptr(makeCasWriteRetryLaterException(why));
 }
 
 [[noreturn]] void throwCasTransientUnavailable(const String & subject, const String & condition)
@@ -177,6 +176,15 @@ bool isRefreshableCredentialError([[maybe_unused]] const std::exception & e)
 #endif
 }
 
+bool isAccessRefusal([[maybe_unused]] const std::exception & e)
+{
+#if USE_AWS_S3
+    if (const auto * s3 = dynamic_cast<const S3Exception *>(&e))
+        return S3::isAccessDeniedError(*s3) || isRefreshableCredentialError(e);
+#endif
+    return false;
+}
+
 namespace
 {
 
@@ -200,7 +208,7 @@ bool isAuthoritativeAbsence([[maybe_unused]] const std::exception & e)
 
 GaveUp::Source sourceFor(const Retry::Bound & bound)
 {
-    return bound.lease_bound ? GaveUp::Source::Lease : GaveUp::Source::Policy;
+    return bound.source == Retry::Bound::Source::Lease ? GaveUp::Source::Lease : GaveUp::Source::Policy;
 }
 
 /// Could the precondition this write was built with still be met by what the resolve read saw? A
@@ -265,15 +273,15 @@ bool isDefinitelyRefusedWrite([[maybe_unused]] const std::exception & e)
             return true;
     }
 #if USE_AWS_S3
-    if (const auto * s3 = dynamic_cast<const S3Exception *>(&e))
-        /// The refresh class is included rather than left to overlap: the two name lists agree, but
-        /// `InvalidSignature` carries a code `isAccessDeniedError` does not match, and an error that is
-        /// refreshable without being refusable would spend the whole deadline whenever no refresh is
-        /// available -- which is every CAS disk today.
-        return S3::isMalformedRequestError(*s3) || S3::isEntityTooLargeError(*s3)
-            || S3::isAccessDeniedError(*s3) || isRefreshableCredentialError(e);
+    /// `isAccessRefusal` covers the refresh class too: the two name lists agree, but `InvalidSignature`
+    /// carries a code `isAccessDeniedError` does not match, and an error that is refreshable without
+    /// being refusable would spend the whole deadline whenever no refresh is available -- which is
+    /// every CAS disk today.
+    if (const auto * s3 = dynamic_cast<const S3Exception *>(&e);
+        s3 && (S3::isMalformedRequestError(*s3) || S3::isEntityTooLargeError(*s3)))
+        return true;
 #endif
-    return false;
+    return isAccessRefusal(e);
 }
 
 bool isConnectFailureHint([[maybe_unused]] const std::exception & e)
@@ -317,6 +325,24 @@ bool isStoreAnswer(const std::exception & e)
     return dynamic_cast<const Poco::Exception *>(&e) && !(db && isDeterministicLocalFailure(db->code()));
 }
 
+bool isLocalFault(const std::exception_ptr & e)
+{
+    if (isQueryStoredCause(e))
+        return false;
+    try
+    {
+        std::rethrow_exception(e);
+    }
+    catch (const std::exception & ex)
+    {
+        return !isStoreAnswer(ex);
+    }
+    catch (...)
+    {
+        return true;
+    }
+}
+
 String describeRequestFailure(std::string_view verb, const String & key, const std::exception & e)
 {
     const auto & poco = dynamic_cast<const Poco::Exception &>(e);
@@ -330,6 +356,12 @@ String describeRequestFailure(std::string_view verb, const String & key, const s
     if (code.empty())
         code = poco.name();
     return fmt::format("{} {}: {} {} {}", verb, key, isDefinitelyRefusedWrite(e) ? "refused" : "transport", code, poco.message());
+}
+
+void detail::throwVetoedCredentialRetry(std::string_view verb, const String & subject, const std::exception & e)
+{
+    throwCasRequestRetryLater(fmt::format("the query stopped before the credential retry; {}",
+                                          describeRequestFailure(verb, subject, e)));
 }
 
 CasRequests::CasRequests(BackendPtr backend_, Fence fence_,
@@ -478,11 +510,25 @@ CasOperation::Gate CasOperation::gate(uint64_t needed_ms) const
         case Fence::Admit::NoBudget:      return Gate::NoBudget;
         case Fence::Admit::Ok: break;
     }
-    /// The caller's own facts are the second half of admission, and the engine does not need to know
-    /// which of the two refused: a stopping task and a lost lease end the operation the same way.
+    /// The caller's authority facts and pool teardown are the second half of admission, and the engine
+    /// does not need to know which of the two refused. A query's or a background owner's stop never feeds it.
     if (liveness && !liveness())
         return Gate::FenceLost;
     return Gate::Ok;
+}
+
+std::optional<CasOperation::ReadStop> CasOperation::refusedReadAttempt(const Retry::Bound & bound) const
+{
+    const uint64_t reservation = reservedFor(0, 1);
+    switch (gate(reservation))
+    {
+        case Gate::FenceLost: return ReadStop::FenceLost;
+        case Gate::NoBudget:  return ReadStop::NoBudgetLease;
+        case Gate::Ok: break;
+    }
+    if (!fits(reservation, bound))
+        return ReadStop::PolicyExhausted;
+    return std::nullopt;
 }
 
 uint64_t CasOperation::reservedFor(uint64_t sleep_ms, uint32_t envelopes) const
@@ -493,30 +539,80 @@ uint64_t CasOperation::reservedFor(uint64_t sleep_ms, uint32_t envelopes) const
     return total;
 }
 
-Retry CasOperation::freeze(const Retry & policy) const
+bool CasOperation::oneAttemptFits(const Retry & policy) const
 {
-    if (policy.policy_deadline_ms)
-        return policy;
-    Retry frozen = policy;
-    frozen.policy_deadline_ms = saturatingAdd(owner.now_ms(), policy.window_ms.value_or(owner.default_window_ms));
-    return frozen;
+    return fits(reservedFor(0, 1), owner.bindPolicy(policy));
 }
 
 bool CasOperation::oneAttemptFitsBefore(uint64_t deadline_ms) const
 {
-    return fits(reservedFor(0, 1), Retry::Bound{.deadline_ms = deadline_ms, .lease_bound = false});
+    return fits(reservedFor(0, 1), Retry::Bound{.deadline_ms = deadline_ms, .source = Retry::Bound::Source::OutsideCap});
 }
 
-std::optional<WriteResult> CasOperation::pauseBeforeRedecide(uint64_t ms, const GaveUp & unresolved, const Retry & policy)
+std::optional<GaveUp> CasOperation::pauseAfterUnresolvedWrite(uint64_t ms, const GaveUp & unresolved, const Retry & policy)
 {
     WriteState state;
     state.attempts_sent = unresolved.attempts_sent;
     state.sent_any = unresolved.sent_any;
     state.last_seen = unresolved.last_seen;
-    /// Room for the next decision's two requests: its catalog read and its write.
-    constexpr uint32_t envelopes_for_next_decision = 2;
-    return gatedPause(ms, envelopes_for_next_decision, state, owner.bindPolicy(policy), detail::recordReissue,
-                      /*should_sleep=*/true);
+    return pauseBetweenDecisions(ms, state, policy, PauseAfter::Failure);
+}
+
+std::optional<CasOperation::PauseStop> CasOperation::pauseUnderPolicy(uint64_t ms, const Retry & policy, PauseAfter after,
+                                                                      void (*record)(), bool zero_is_no_pause)
+{
+    /// Admission for `needed_ms` of pause, so a pause never outlives the mount lease. A window belongs to
+    /// one request and the next request binds its own when it is sent, so only the policy's absolute limits
+    /// can refuse a pause. The owner is checked last, so a lost fence or lease stays the typed outcome.
+    auto check_pause = [&](uint64_t needed_ms) -> std::optional<PauseStop>
+    {
+        switch (gate(needed_ms))
+        {
+            case Gate::FenceLost: return PauseStop::FenceLost;
+            case Gate::NoBudget:  return PauseStop::NoBudget;
+            case Gate::Ok: break;
+        }
+        if (policy.lease_deadline_ms && !fits(needed_ms, {.deadline_ms = *policy.lease_deadline_ms, .source = Retry::Bound::Source::Lease}))
+            return PauseStop::Lease;
+        if (policy.outside_cap_ms && !fits(needed_ms, {.deadline_ms = *policy.outside_cap_ms, .source = Retry::Bound::Source::OutsideCap}))
+            return PauseStop::OutsideCap;
+        throwIfBackgroundStopped();
+        if (after == PauseAfter::Failure && !insideOwed() && queryStopRequested())
+            return PauseStop::QueryStopped;
+        return std::nullopt;
+    };
+    if (auto stop = check_pause(ms))
+        return stop;
+    if (ms == 0 && zero_is_no_pause)
+        return std::nullopt;
+    if (record)
+        record();
+    /// A query cut short here is reported by the check below, after the typed bounds.
+    if (after == PauseAfter::Failure)
+        sleepUnlessQueryStops(ms, [this](uint64_t slice_ms) { sleep(slice_ms); });
+    else
+        sleep(ms);
+    /// A sleep can end on or past a limit it fitted before, and `decide` must not run after it.
+    return check_pause(0);
+}
+
+std::optional<GaveUp> CasOperation::pauseBetweenDecisions(uint64_t ms, WriteState & state, const Retry & policy,
+                                                               PauseAfter after, void (*record)(), bool zero_is_no_pause)
+{
+    const std::optional<PauseStop> stop = pauseUnderPolicy(ms, policy, after, record, zero_is_no_pause);
+    if (!stop)
+        return std::nullopt;
+    switch (*stop)
+    {
+        /// Named the way every request names a lost fence: by the bound the policy would get now.
+        case PauseStop::FenceLost:  return gaveUp(GaveUp::Why::FenceLost, sourceFor(owner.bindPolicy(policy)), state);
+        case PauseStop::NoBudget:   return gaveUp(GaveUp::Why::Deadline, GaveUp::Source::Lease, state);
+        case PauseStop::Lease:      return gaveUp(GaveUp::Why::Deadline, GaveUp::Source::Lease, state);
+        case PauseStop::OutsideCap: return gaveUp(GaveUp::Why::Deadline, GaveUp::Source::Policy, state);
+        /// The failure the pause followed stays unresolved; no decision follows it.
+        case PauseStop::QueryStopped: return gaveUp(GaveUp::Why::Unresolved, sourceFor(owner.bindPolicy(policy)), state);
+    }
+    UNREACHABLE();
 }
 
 bool CasOperation::fits(uint64_t needed_ms, const Retry::Bound & bound) const
@@ -530,31 +626,122 @@ bool CasOperation::fits(uint64_t needed_ms, const Retry::Bound & bound) const
     return needed_ms <= bound.deadline_ms - now;
 }
 
+namespace
+{
+
+/// An empty result lets the caller report the marked key outside the retry loop.
+std::optional<Removal> toRemoval(const Backend::RawRemoval raw)
+{
+    switch (raw)
+    {
+        case Backend::RawRemoval::Removed: return Removal::Removed;
+        case Backend::RawRemoval::Gone: return Removal::Gone;
+        case Backend::RawRemoval::Mismatch: return Removal::Mismatch;
+        case Backend::RawRemoval::DeleteMarker: return std::nullopt;
+    }
+    UNREACHABLE();
+}
+
+[[noreturn]] void throwDeleteMarker(std::string_view operation, const String & key)
+{
+    throw Exception(ErrorCodes::CAS_DELETE_MARKER,
+        "CAS {} created a delete marker for '{}'. The store creates delete markers when bucket versioning is enabled or suspended. "
+        "CAS requires a bucket where versioning has never been enabled.", operation, key);
+}
+
+/// Ordered by priority when a complete batch response reports different errors for different keys.
+enum class ReadFaultAction
+{
+    Retry,
+    RefreshCredentials,
+    Propagate,
+};
+
+ReadFaultAction classifyReadFault(const std::exception & e)
+{
+    if (!isStoreAnswer(e))
+        return ReadFaultAction::Propagate;
+    if (isRefreshableCredentialError(e))
+        return ReadFaultAction::RefreshCredentials;
+    if (isDefinitelyRefusedWrite(e) || isAuthoritativeAbsence(e))
+        return ReadFaultAction::Propagate;
+    /// A delete marker the storage reports on its own proves a versioned bucket, and a resend would read as absent.
+    if (const auto * db = dynamic_cast<const Exception *>(&e); db && db->code() == ErrorCodes::CAS_DELETE_MARKER)
+        return ReadFaultAction::Propagate;
+    /// Throttling, a 5xx, a misrouted bucket, or an unmodeled store error may still be transient.
+    return ReadFaultAction::Retry;
+}
+
+ReadFaultAction classifyReadFault(const std::exception_ptr & error)
+{
+    try
+    {
+        std::rethrow_exception(error);
+    }
+    catch (const std::exception & e)
+    {
+        return classifyReadFault(e);
+    }
+}
+
+}
+
+bool isTransientStoreFault(const std::exception & e)
+{
+    return classifyReadFault(e) == ReadFaultAction::Retry;
+}
+
+bool isStoreThrottling([[maybe_unused]] const std::exception & e)
+{
+#if USE_AWS_S3
+    const auto * s3 = dynamic_cast<const S3Exception *>(&e);
+    if (!s3)
+        return false;
+    /// The SDK maps a bodiless 429 to `SLOW_DOWN` and a bodiless 503 to `SERVICE_UNAVAILABLE`.
+    const Aws::S3::S3Errors code = s3->getS3ErrorCode();
+    if (code == Aws::S3::S3Errors::SLOW_DOWN || code == Aws::S3::S3Errors::SERVICE_UNAVAILABLE
+        || code == Aws::S3::S3Errors::THROTTLING)
+        return true;
+    const String & name = s3->getExceptionName();
+    return name == "SlowDown" || name == "ServiceUnavailable" || name == "TooManyRequests" || name == "Throttling";
+#else
+    return false;
+#endif
+}
+
+namespace
+{
+
+bool isThrottled(const std::exception_ptr & error)
+{
+    try
+    {
+        std::rethrow_exception(error);
+    }
+    catch (const std::exception & e)
+    {
+        return isStoreThrottling(e);
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+}
+
 bool CasOperation::refreshAndClassifyReadFault(const std::exception & e, bool & refresh_attempted, bool & refreshed)
 {
-    if (const auto * db_e = dynamic_cast<const Exception *>(&e); db_e && isDeterministicLocalFailure(db_e->code()))
+    const auto action = classifyReadFault(e);
+    if (action != ReadFaultAction::RefreshCredentials)
+        return action == ReadFaultAction::Propagate;
+
+    /// Only one refresh per call. Another client signed with the same credentials would replay the denial.
+    if (refresh_attempted)
         return true;
-    /// A local failure -- a bad allocation, a logic error raised inside the attempt -- is not a
-    /// transport fault, and reissuing it would spend the whole deadline replaying the same bug. Every
-    /// exception the transport raises is a `Poco::Exception`, `DB::Exception` included.
-    if (!dynamic_cast<const Poco::Exception *>(&e))
-        return true;
-    /// A credential failure gets ONE refresh per call -- the storage hands back a fresh client every
-    /// time it is asked, so refreshing per attempt would reissue a permanent denial to the deadline.
-    /// Without new credentials nothing would sign differently, so a read propagates rather than
-    /// spending its policy on a request that cannot start succeeding.
-    if (isRefreshableCredentialError(e))
-    {
-        if (refresh_attempted)
-            return true;
-        refresh_attempted = true;
-        refreshed = owner.backend->refreshCredentials();
-        return !refreshed;
-    }
-    /// The store's own answer decides. A refusal it proved never applied, and an authoritative absence,
-    /// both replay identically; everything else -- a throttle, a 5xx, a missing bucket, an unmodeled
-    /// name an S3-compatible store reports -- may still be transient.
-    return isDefinitelyRefusedWrite(e) || isAuthoritativeAbsence(e);
+    refresh_attempted = true;
+    refreshed = owner.backend->refreshCredentials();
+    return !refreshed;
 }
 
 void CasOperation::giveUpReadFenceLost(std::string_view verb, const String & subject, std::string_view when)
@@ -570,17 +757,17 @@ void CasOperation::giveUpReadNoBudget(std::string_view verb, const String & subj
 }
 
 void CasOperation::giveUpReadDeadline(std::string_view verb, const String & subject,
-                                      const Retry::Bound & bound, uint32_t attempts_made)
+                                      GaveUp::Source source, uint32_t attempts_made, const std::exception_ptr & last_failure)
 {
     last_read_stop = ReadStop::PolicyExhausted;
-    throwCasRequestRetryLater(fmt::format("{} of '{}': gave up at the {} deadline after {} attempt(s)",
-                                          verb, subject, bound.lease_bound ? "lease" : "policy", attempts_made));
+    throwCasRequestRetryLater(fmt::format("{} of '{}': gave up at the {} deadline after {} attempt(s){}",
+                                          verb, subject, source == GaveUp::Source::Lease ? "lease" : "policy", attempts_made,
+                                          last_failure ? "; the last attempt failed: " + getExceptionMessage(last_failure, false) : ""));
 }
 
-std::optional<Object> CasOperation::readUnder(
-    const String & key, const Retry & policy, const Retry::Bound & bound, OnMemoryLimit on_memory_limit)
+std::optional<Object> CasOperation::readUnder(const String & key, const Retry & policy, OnMemoryLimit on_memory_limit)
 {
-    return readLoop("read", key, policy, bound, [&](auto & access) -> std::optional<Object>
+    return readLoop("read", key, policy, [&](auto & access) -> std::optional<Object>
     {
         auto raw = owner.backend->read(key, access);
         if (!raw)
@@ -589,9 +776,9 @@ std::optional<Object> CasOperation::readUnder(
     }, on_memory_limit);
 }
 
-std::optional<Meta> CasOperation::headUnder(const String & key, const Retry & policy, const Retry::Bound & bound)
+std::optional<Meta> CasOperation::headUnder(const String & key, const Retry & policy)
 {
-    return readLoop("head", key, policy, bound, [&](auto & access) -> std::optional<Meta>
+    return readLoop("head", key, policy, [&](auto & access) -> std::optional<Meta>
     {
         auto raw = owner.backend->head(key, access);
         if (!raw)
@@ -600,10 +787,9 @@ std::optional<Meta> CasOperation::headUnder(const String & key, const Retry & po
     });
 }
 
-ListPage CasOperation::listUnder(const String & prefix, const String & cursor, size_t limit,
-                                const Retry & policy, const Retry::Bound & bound)
+ListPage CasOperation::listUnder(const String & prefix, const String & cursor, size_t limit, const Retry & policy)
 {
-    return readLoop("list", prefix, policy, bound, [&](auto & access)
+    return readLoop("list", prefix, policy, [&](auto & access)
     {
         Backend::RawListPage raw = owner.backend->list(prefix, cursor, limit, access);
         ListPage page;
@@ -620,48 +806,44 @@ ListPage CasOperation::listUnder(const String & prefix, const String & cursor, s
     });
 }
 
-Removal CasOperation::removeUnder(const String & key, const String & expected_value,
-                                  const Retry & policy, const Retry::Bound & bound)
+Removal CasOperation::removeUnder(const String & key, const String & expected_value, const Retry & policy)
 {
-    const Backend::RawRemoval raw = readLoop("remove", key, policy, bound, [&](auto & access)
+    /// A mutation, so unlike a read it does not start for a stopped background owner.
+    throwIfBackgroundStopped();
+    const Backend::RawRemoval raw = readLoop("remove", key, policy, [&](auto & access)
     {
         return owner.backend->remove(key, expected_value, access);
     });
-    switch (raw)
-    {
-        case Backend::RawRemoval::Removed:  return Removal::Removed;
-        case Backend::RawRemoval::Gone:     return Removal::Gone;
-        case Backend::RawRemoval::Mismatch: return Removal::Mismatch;
-        case Backend::RawRemoval::DeleteMarker: break;
-    }
-    /// Thrown outside the attempt loop: a versioned bucket answers this way every time, so reissuing
-    /// would spend the whole deadline to be told the same thing.
-    throw Exception(ErrorCodes::CAS_DELETE_MARKER,
-        "CAS remove of '{}' archived a noncurrent version instead of reclaiming the object: "
-        "the bucket has object versioning enabled", key);
+    if (const auto removal = toRemoval(raw))
+        return removal.value();
+    /// Report the observed marker outside the retry loop so a later attempt cannot mask it.
+    throwDeleteMarker("removal", key);
 }
 
 std::optional<Object> CasOperation::read(const String & key, const Retry & policy, OnMemoryLimit on_memory_limit)
 {
-    return readUnder(key, policy, owner.bindPolicy(policy), on_memory_limit);
+    return readUnder(key, policy, on_memory_limit);
 }
 
 std::optional<Meta> CasOperation::head(const String & key, const Retry & policy)
 {
-    return headUnder(key, policy, owner.bindPolicy(policy));
+    return headUnder(key, policy);
 }
 
 ListPage CasOperation::list(const String & prefix, const String & cursor, size_t limit, const Retry & policy)
 {
-    return listUnder(prefix, cursor, limit, policy, owner.bindPolicy(policy));
+    return listUnder(prefix, cursor, limit, policy);
 }
 
 void CasOperation::forEachListedKey(const String & prefix, const ListedKeyFn & fn, const Retry & per_page,
-                                    size_t page_limit, const std::function<void()> & on_page_fetched)
+                                    size_t page_limit, const std::function<void()> & on_page_fetched,
+                                    const std::function<void()> & before_next_page)
 {
     String cursor;
     for (;;)
     {
+        if (!cursor.empty() && before_next_page)
+            before_next_page();
         ListPage page = list(prefix, cursor, page_limit, per_page);
         if (on_page_fetched)
             on_page_fetched();
@@ -682,29 +864,220 @@ void CasOperation::removeManyWriteOnce(const std::vector<WriteOnceKey> & keys, c
             keys.size(), kBulkDeleteMaxKeys);
     if (keys.empty())
         return;
-    const Retry::Bound bound = owner.bindPolicy(policy);
+    throwIfBackgroundStopped();
     const String subject = fmt::format("{} (+{} keys)", keys.front().str(), keys.size() - 1);
-    readLoop("removeManyWriteOnce", subject, policy, bound, [&](auto & access)
+    readLoop("removeManyWriteOnce", subject, policy, [&](auto & access)
     {
         owner.backend->removeManyWriteOnce(keys, access);
         return true;
     });
 }
 
+std::vector<Removal> CasOperation::removeManyByConditional(
+    const std::vector<ConditionalRemove> & removals, const Retry & policy, ConditionalDeleteAttemptStats * stats,
+    std::vector<std::optional<Removal>> * answered)
+{
+    return removeManyByConditional(removals, policy, ConditionalDeletePurpose::Remove, stats, answered);
+}
+
+std::vector<Backend::RawConditionalRemove> CasOperation::prepareRawRemovals(const std::vector<ConditionalRemove> & removals) const
+{
+    std::unordered_set<std::string_view> seen_keys;
+    seen_keys.reserve(removals.size());
+
+    std::vector<Backend::RawConditionalRemove> raw_removals;
+    raw_removals.reserve(removals.size());
+
+    for (const ConditionalRemove & removal : removals)
+    {
+        if (!seen_keys.emplace(removal.key).second)
+            throw Exception(ErrorCodes::LOGICAL_ERROR,
+                "CAS removeManyByConditional: duplicate key '{}' in one chunk", removal.key);
+
+        raw_removals.push_back({removal.key, owner.valueFor(removal.key, removal.expected_token)});
+    }
+
+    return raw_removals;
+}
+
+std::vector<Removal> CasOperation::removeManyByConditional(
+    const std::vector<ConditionalRemove> & removals, const Retry & policy, const ConditionalDeletePurpose purpose,
+    ConditionalDeleteAttemptStats * stats, std::vector<std::optional<Removal>> * answered)
+{
+    const bool probing = purpose == ConditionalDeletePurpose::Probe;
+    const size_t limit = probing ? kBulkDeleteMaxKeys : std::min(kBulkDeleteMaxKeys, owner.backend->conditionalBatchDeleteKeyLimit());
+
+    if (removals.size() > limit)
+        throw Exception(ErrorCodes::LIMIT_EXCEEDED,
+            "CAS removeManyByConditional: {} keys in one chunk, the limit is {}. CAS allows at most {} keys. "
+            "On S3, check objects_chunk_size_to_delete and whether the mount probe verified conditional batch deletion.",
+            removals.size(), limit, kBulkDeleteMaxKeys);
+    if (removals.empty())
+        return {};
+
+    throwIfBackgroundStopped();
+    auto raw_removals = prepareRawRemovals(removals);
+    const auto describe_attempt = [&raw_removals]
+    {
+        if (raw_removals.size() == 1)
+            return raw_removals.front().key;
+        return fmt::format("{} (+{} keys)", raw_removals.front().key, raw_removals.size() - 1);
+    };
+    String subject = describe_attempt();
+
+    std::vector<Removal> results(removals.size());
+    std::vector<size_t> original_positions(removals.size());
+    if (answered)
+        answered->assign(removals.size(), std::nullopt);
+
+    std::iota(original_positions.begin(), original_positions.end(), size_t{0});
+
+    const auto send_attempt = [&](TransportAccess & access)
+    {
+        if (stats && access.attemptNo() > 1)
+            stats->keys_resent += raw_removals.size();
+        try
+        {
+            return owner.backend->removeManyIfTokensMatch(raw_removals, access);
+        }
+        catch (const std::exception & error)
+        {
+            if (!stats)
+                throw;
+            if (isStoreThrottling(error))
+                ++stats->throttle_answers;
+#if USE_AWS_S3
+            if (const auto * s3 = dynamic_cast<const S3Exception *>(&error);
+                s3 && s3->getS3ErrorCode() == Aws::S3::S3Errors::NETWORK_CONNECTION)
+                ++stats->attempts_no_response;
+#endif
+            throw;
+        }
+    };
+
+    /// Rethrown after the answers that came with it are recorded, and outside `readLoop`, where a stopped background owner
+    /// would replace it.
+    std::exception_ptr marker_on_other_key;
+    const auto marker_position = readLoop(
+        "removeManyByConditional", subject, policy, [&](auto & access) -> std::optional<size_t>
+        {
+            std::vector<Backend::RawBatchRemoveResult> reply;
+            try
+            {
+                reply = send_attempt(access);
+            }
+            catch (const Backend::BatchDeleteMarker & marker)
+            {
+                marker_on_other_key = std::current_exception();
+                /// The marker outranks a failure to build or copy its answers, so it goes without them. A layer below
+                /// that failed to build them sends none.
+                if (marker.answers.empty())
+                    return std::nullopt;
+                try
+                {
+                    reply = marker.answers;
+                }
+                catch (...)
+                {
+                    return std::nullopt;
+                }
+            }
+
+            if (reply.size() != raw_removals.size())
+                throw Exception(ErrorCodes::LOGICAL_ERROR,
+                    "CAS removeManyByConditional: backend returned {} results for {} keys", reply.size(), raw_removals.size());
+
+            std::exception_ptr error_to_rethrow;
+            auto error_action = ReadFaultAction::Retry;
+            bool throttled = false;
+            /// The other keys of a reply with a marker are still recorded: the store did answer them.
+            std::optional<size_t> first_marker;
+
+            for (size_t i = 0; i < reply.size(); ++i)
+            {
+                const size_t position = original_positions[i];
+                if (reply[i])
+                {
+                    const auto removal = toRemoval(*reply[i]);
+                    if (!removal)
+                    {
+                        if (!first_marker)
+                            first_marker = position;
+                        continue;
+                    }
+                    results[position] = removal.value();
+                    if (answered)
+                        (*answered)[position] = removal;
+                }
+                else
+                {
+                    const auto & error = reply[i].error();
+                    const auto action = classifyReadFault(error);
+                    throttled = throttled || isThrottled(error);
+                    if (!error_to_rethrow || action > error_action)
+                    {
+                        error_to_rethrow = error;
+                        error_action = action;
+                    }
+                }
+            }
+
+            if (throttled && stats)
+                ++stats->throttle_answers;
+            if (first_marker)
+                return first_marker;
+            if (marker_on_other_key)
+                return std::nullopt;
+            if (error_to_rethrow)
+            {
+                /// The probe needs every outcome from one multi-key request. A singleton retry would only prove DeleteObject.
+                if (!probing)
+                {
+                    /// Collected after the marker checks, so an allocation failure cannot hide a marker. Reserved before the
+                    /// first move, so it cannot leave a moved-from key in `raw_removals` either.
+                    std::vector<Backend::RawConditionalRemove> failed_removals;
+                    std::vector<size_t> failed_positions;
+                    failed_removals.reserve(reply.size());
+                    failed_positions.reserve(reply.size());
+                    for (size_t i = 0; i < reply.size(); ++i)
+                    {
+                        if (reply[i])
+                            continue;
+                        failed_removals.push_back(std::move(raw_removals[i]));
+                        failed_positions.push_back(original_positions[i]);
+                    }
+                    raw_removals = std::move(failed_removals);
+                    original_positions = std::move(failed_positions);
+                    if (raw_removals.size() != reply.size())
+                        subject = describe_attempt();
+                }
+                std::rethrow_exception(error_to_rethrow);
+            }
+
+            return std::nullopt;
+        });
+
+    if (marker_position)
+        throwDeleteMarker("conditional batch removal", removals[*marker_position].key);
+    if (marker_on_other_key)
+        std::rethrow_exception(marker_on_other_key);
+
+    return results;
+}
+
 Removal CasOperation::remove(const String & key, const Etag & seen, const Retry & policy)
 {
-    return removeUnder(key, owner.valueFor(key, seen), policy, owner.bindPolicy(policy));
+    return removeUnder(key, owner.valueFor(key, seen), policy);
 }
 
 Removal CasOperation::removeCurrent(const String & key, const Retry & policy)
 {
-    const Retry::Bound bound = owner.bindPolicy(policy);
     for (uint32_t attempt = 1;; ++attempt)
     {
-        const std::optional<Meta> seen = headUnder(key, policy, bound);
+        const std::optional<Meta> seen = headUnder(key, policy);
         if (!seen)
             return Removal::Gone;
-        const Removal removed = removeUnder(key, owner.valueFor(key, seen->etag), policy, bound);
+        const Removal removed = removeUnder(key, owner.valueFor(key, seen->etag), policy);
         if (removed != Removal::Mismatch)
             return removed;
 
@@ -715,20 +1088,33 @@ Removal CasOperation::removeCurrent(const String & key, const Retry & policy)
             throwCasRequestRetryLater(fmt::format(
                 "removeCurrent of '{}': the observed incarnation was replaced and the policy allows no reissue", key));
 
-        /// Another incarnation became current between the observation and the delete. Re-observe, paced
-        /// like every other reissue: the reservation covers the next `head` and the `remove` after it.
-        const uint64_t pause_ms = Retry::backoff(attempt);
-        const uint64_t needed = reservedFor(pause_ms, 2);
-        switch (gate(needed))
+        if (attempt == kCasMaxDecisions)
         {
-            case Gate::FenceLost: giveUpReadFenceLost("removeCurrent", key, "before the reissue");
-            case Gate::NoBudget:  giveUpReadNoBudget("removeCurrent", key, "for the reissue");
-            case Gate::Ok: break;
+            if (const std::optional<AdmissionLoss> lost = lostAdmission())
+            {
+                if (*lost == AdmissionLoss::Fence)
+                    giveUpReadFenceLost("removeCurrent", key, "at the decision cap");
+                giveUpReadNoBudget("removeCurrent", key, "at the decision cap");
+            }
+            throwDidNotConverge(fmt::format("CAS remove of '{}'", key), kCasMaxDecisions, "decisions");
         }
-        if (!fits(needed, bound))
-            giveUpReadDeadline("removeCurrent", key, bound, attempt);
-        detail::recordReissue();
-        sleep(pause_ms);
+
+        /// Another incarnation became current between the observation and the delete: a lost race. Re-observe
+        /// after the conflict pause; the next `head` and `remove` bind their own windows.
+        if (const std::optional<PauseStop> stop
+            = pauseUnderPolicy(Retry::conflictBackoff(attempt), policy, PauseAfter::Conflict, detail::recordReissue,
+                               /*zero_is_no_pause=*/true))
+        {
+            switch (*stop)
+            {
+                case PauseStop::FenceLost:  giveUpReadFenceLost("removeCurrent", key, "before the reissue");
+                case PauseStop::NoBudget:   giveUpReadNoBudget("removeCurrent", key, "for the reissue");
+                case PauseStop::Lease:      giveUpReadDeadline("removeCurrent", key, GaveUp::Source::Lease, attempt);
+                case PauseStop::OutsideCap: giveUpReadDeadline("removeCurrent", key, GaveUp::Source::Policy, attempt);
+                /// Only a pause after a failure reports a stopped query, and this one follows a conflict.
+                case PauseStop::QueryStopped: UNREACHABLE();
+            }
+        }
     }
 }
 
@@ -739,6 +1125,9 @@ SentinelProbeResult CasOperation::probeSentinel(const String & key, const Retry 
     std::optional<SentinelProbeResult> last_probe;
     for (uint32_t attempt = 1;; ++attempt)
     {
+        /// Not before the first probe: a healthy probe is never refused.
+        if (attempt > 1)
+            throwIfBackgroundStopped();
         const uint64_t reservation = reservedFor(0, 1);
         switch (gate(reservation))
         {
@@ -752,11 +1141,11 @@ SentinelProbeResult CasOperation::probeSentinel(const String & key, const Retry 
             /// answer; before the first one the caller is told no request happened.
             if (last_probe)
                 return *last_probe;
-            giveUpReadDeadline("probeSentinel", key, bound, attempt - 1);
+            giveUpReadDeadline("probeSentinel", key, sourceFor(bound), attempt - 1);
         }
 
-        detail::recordAttempt();
         SentinelProbeResult result{ProbeOutcome::Indeterminate, std::nullopt};
+        std::exception_ptr cause;
         try
         {
             result = owner.withTransportAccess(attempt, [&](auto & access)
@@ -766,6 +1155,12 @@ SentinelProbeResult CasOperation::probeSentinel(const String & key, const Retry 
         }
         catch (const std::exception & e)
         {
+            /// A local fault surfaces unchanged, as in the write loop; a query's stored cause can carry any code.
+            if (!isStoreAnswer(e) && !isQueryStoredCause(std::current_exception()))
+                throw;
+            /// A stopped owner's failure is no store answer: neither reissued nor a credential refresh. A stopped
+            /// query keeps the failure.
+            rethrowIfStoppedOwnersFailure();
             /// The probe never counts a fuse, so whether this fault was a credential reissue is not
             /// interesting here -- only the write and read loops guard a counter with it.
             bool refreshed = false;
@@ -773,6 +1168,22 @@ SentinelProbeResult CasOperation::probeSentinel(const String & key, const Retry 
                 throw;
             /// The probe reports every transport failure as `Indeterminate` rather than by throwing, so
             /// a decorator that does throw is folded onto the same inconclusive outcome.
+            cause = std::current_exception();
+        }
+
+        /// The native and default backends fold a stopped owner's exception into `Indeterminate`, so the
+        /// background verdict is recovered here. A stopped query gets the inconclusive outcome itself, or its cause,
+        /// and no reissue. An authoritative outcome stays a store answer.
+        if (result.outcome == ProbeOutcome::Indeterminate)
+        {
+            if (auto stop = backgroundStopRequested())
+                std::rethrow_exception(stop);
+            if (queryStopRequested())
+            {
+                if (cause)
+                    std::rethrow_exception(cause);
+                return result;
+            }
         }
 
         /// The reissue is driven by the OUTCOME: this is the one primitive whose failures never reach a
@@ -797,14 +1208,18 @@ SentinelProbeResult CasOperation::probeSentinel(const String & key, const Retry 
             return result;
         last_probe = std::move(result);
         detail::recordReissue();
-        sleep(pause_ms);
+        if (!sleepUnlessQueryStops(pause_ms, [this](uint64_t slice_ms) { sleep(slice_ms); }))
+        {
+            if (cause)
+                std::rethrow_exception(cause);
+            return *last_probe;
+        }
     }
 }
 
 std::unique_ptr<ReadBuffer> CasOperation::stream(const String & key, const Retry & policy)
 {
-    const Retry::Bound bound = owner.bindPolicy(policy);
-    std::unique_ptr<ReadBuffer> body = readLoop("stream", key, policy, bound, [&](auto & access)
+    std::unique_ptr<ReadBuffer> body = readLoop("stream", key, policy, [&](auto & access)
     {
         return owner.backend->stream(key, access);
     });
@@ -817,95 +1232,124 @@ std::unique_ptr<ReadBuffer> CasOperation::stream(const String & key, const Retry
 
 void CasOperation::publish(const BlobPublishRequest & request, const Retry & policy)
 {
-    const Retry::Bound bound = owner.bindPolicy(policy);
-    readLoop("publish", request.destination_key, policy, bound, [&](auto & access)
+    throwIfBackgroundStopped();
+    readLoop("publish", request.destination_key, policy, [&](auto & access)
     {
         owner.backend->publish(request, access);
     });
 }
 
-CasOperation::Resolved CasOperation::observe(const String & key, const Retry & policy, const Retry::Bound & bound)
+CasOperation::Resolved CasOperation::observe(const String & key, const Retry & policy, ResolveWith what)
 {
     last_read_stop.reset();
     try
     {
-        auto got = readUnder(key, policy, bound);
-        if (!got)
-            return {ProvenAbsent{}, std::nullopt};
-        return {std::move(*got), std::nullopt};
+        if (what == ResolveWith::Presence)
+        {
+            if (auto meta = headUnder(key, policy))
+                return {std::move(*meta), std::nullopt};
+        }
+        else if (auto object = readUnder(key, policy))
+            return {std::move(*object), std::nullopt};
+        return {ProvenAbsent{}, std::nullopt};
     }
-    catch (const Exception & e)
+    catch (const std::exception & e)
     {
         /// A local bug replays identically on every reissue, so it is never swallowed into "nothing
-        /// observed". Anything else settled nothing -- and `last_read_stop` says whether a bound
-        /// refused the read or the transport itself failed, which the exception cannot.
-        if (isDeterministicLocalFailure(e.code()))
+        /// observed". A stopped owner's failure is not a store answer: it is reported only when a bound
+        /// refused the read or the read is owed. `last_read_stop` says which bound refused it.
+        bool observed_stop = false;
+        if (!isStoreAnswer(e) && !isQueryStoredCause(std::current_exception()))
             throw;
-        return {NotObserved{}, last_read_stop};
-    }
-    catch (const std::exception & e)
-    {
-        /// A failure that is not the transport's is not an observation: it is the same local bug the
-        /// read loop refuses to reissue, and swallowing it here would hide it just as thoroughly.
-        if (!dynamic_cast<const Poco::Exception *>(&e))
+        if (auto stop = backgroundStopRequested())
+        {
+            /// The verdict, not `e`: the stop can land after the read's own check classified `e`.
+            if (!last_read_stop && !insideOwed())
+                std::rethrow_exception(stop);
+        }
+        else if (queryStopRequested())
+        {
+            observed_stop = true;
+            if (!last_read_stop && !insideOwed())
+                throw;
+        }
+        else if (!isStoreAnswer(e))
             throw;
-        return {NotObserved{}, last_read_stop};
+        return {NotObserved{}, last_read_stop, last_read_source, observed_stop};
     }
 }
 
-CasOperation::Resolved CasOperation::observePresence(const String & key, const Retry & policy, const Retry::Bound & bound)
-{
-    last_read_stop.reset();
-    try
-    {
-        auto got = headUnder(key, policy, bound);
-        if (!got)
-            return {ProvenAbsent{}, std::nullopt};
-        return {std::move(*got), std::nullopt};
-    }
-    catch (const Exception & e)
-    {
-        if (isDeterministicLocalFailure(e.code()))
-            throw;
-        return {NotObserved{}, last_read_stop};
-    }
-    catch (const std::exception & e)
-    {
-        if (!dynamic_cast<const Poco::Exception *>(&e))
-            throw;
-        return {NotObserved{}, last_read_stop};
-    }
-}
-
-WriteResult CasOperation::gaveUp(GaveUp::Why why, GaveUp::Source source, WriteState & state) const
+GaveUp CasOperation::gaveUp(GaveUp::Why why, GaveUp::Source source, WriteState & state) const
 {
     ProfileEvents::increment(ProfileEvents::CASRequestGaveUp);
     return GaveUp{why, source, state.sent_any, state.last_seen, state.attempts_sent};
 }
 
-WriteResult CasOperation::gaveUpForReadStop(ReadStop stop, WriteState & state, const Retry::Bound & bound) const
+WriteResult CasOperation::gaveUpForReadStop(ReadStop stop, GaveUp::Source source, WriteState & state) const
 {
     switch (stop)
     {
         case ReadStop::FenceLost:
-            return gaveUp(GaveUp::Why::FenceLost, sourceFor(bound), state);
+            return gaveUp(GaveUp::Why::FenceLost, source, state);
         case ReadStop::NoBudgetLease:
             /// The fence's budget IS the mount lease, so the lease is the bound that ended this call.
             return gaveUp(GaveUp::Why::Deadline, GaveUp::Source::Lease, state);
         case ReadStop::PolicyExhausted:
-            return gaveUp(GaveUp::Why::Deadline, sourceFor(bound), state);
+            return gaveUp(GaveUp::Why::Deadline, source, state);
     }
     UNREACHABLE();
 }
 
-WriteResult CasOperation::gaveUpAfterFailedObservation(std::optional<ReadStop> stop, WriteState & state,
-                                                       const Retry::Bound & bound) const
+WriteResult CasOperation::gaveUpAfterFailedObservation(const Resolved & resolved, WriteState & state) const
 {
-    if (stop)
-        return gaveUpForReadStop(*stop, state, bound);
+    if (resolved.stop)
+        return gaveUpForReadStop(*resolved.stop, resolved.source, state);
     /// No bound refused; the read itself failed. That is what `Unresolved` names, and it is the honest
     /// answer -- claiming a deadline the clock never reached would misreport which bound to widen.
-    return gaveUp(GaveUp::Why::Unresolved, sourceFor(bound), state);
+    return gaveUp(GaveUp::Why::Unresolved, resolved.source, state);
+}
+
+std::optional<CasOperation::AdmissionLoss> CasOperation::lostAdmission() const
+{
+    switch (gate(0))
+    {
+        case Gate::FenceLost: return AdmissionLoss::Fence;
+        case Gate::NoBudget:  return AdmissionLoss::Lease;
+        case Gate::Ok:        return std::nullopt;
+    }
+    UNREACHABLE();
+}
+
+WriteResult CasOperation::gaveUpAfterDecisionCap(WriteState & state, const Retry & policy) const
+{
+    if (const std::optional<AdmissionLoss> lost = lostAdmission())
+        return *lost == AdmissionLoss::Fence
+            ? gaveUp(GaveUp::Why::FenceLost, sourceFor(owner.bindPolicy(policy)), state)
+            : gaveUp(GaveUp::Why::Deadline, GaveUp::Source::Lease, state);
+    return gaveUp(GaveUp::Why::Attempts, GaveUp::Source::Policy, state);
+}
+
+CasOperation::OnCleanRefusal CasOperation::onCleanRefusalBefore(uint32_t decisions, const Retry & policy)
+{
+    /// A decision that another follows after a conflict pause reads again after that pause; the last
+    /// one, and a single attempt, report what the settling read saw.
+    return policy.single_attempt || decisions == kCasMaxDecisions ? OnCleanRefusal::Settle : OnCleanRefusal::ReturnUnobserved;
+}
+
+std::optional<WriteResult> CasOperation::pauseAfterConflict(uint32_t decisions, WriteState & state, const Retry & policy)
+{
+    if (decisions == kCasMaxDecisions)
+        return gaveUpAfterDecisionCap(state, policy);
+    /// A clean conflict is paced by the call's run of consecutive clean ones, which a conflict that settled a
+    /// transport fault ends; that one is paced by the fault schedule. Either way the conflict is an answer, so the
+    /// pause does not consult the query. The first clean conflict of a run is retried at once, after the same checks.
+    if (state.any_ambiguous)
+    {
+        state.clean_conflicts = 0;
+        return pauseBetweenDecisions(reissuePause(state, Retry::backoff(++state.reissues)), state, policy, PauseAfter::Conflict);
+    }
+    return pauseBetweenDecisions(reissuePause(state, Retry::conflictBackoff(++state.clean_conflicts)), state, policy,
+                                 PauseAfter::Conflict, /*record=*/nullptr, /*zero_is_no_pause=*/true);
 }
 
 WriteResult CasOperation::postCommit(Etag inc, bool resolved_by_read, WriteState & state, const Retry::Bound & bound)
@@ -915,7 +1359,6 @@ WriteResult CasOperation::postCommit(Etag inc, bool resolved_by_read, WriteState
     switch (gate(0))
     {
         case Gate::FenceLost:
-            ProfileEvents::increment(ProfileEvents::CASRequestFenceLostPostWrite);
             return gaveUp(GaveUp::Why::FenceLost, sourceFor(bound), state);
         case Gate::NoBudget:
             /// The fence's budget IS the mount lease, so its refusal names the lease as the bound that
@@ -926,7 +1369,7 @@ WriteResult CasOperation::postCommit(Etag inc, bool resolved_by_read, WriteState
     return Committed{std::move(inc), state.attempts_sent, resolved_by_read};
 }
 
-std::optional<WriteResult> CasOperation::gatedPause(uint64_t pause_ms, uint32_t envelopes, WriteState & state,
+CasOperation::PauseOutcome CasOperation::gatedPause(uint64_t pause_ms, uint32_t envelopes, WriteState & state,
                                                     const Retry::Bound & bound, void (*record)(), bool should_sleep)
 {
     const uint64_t needed = reservedFor(pause_ms, envelopes);
@@ -941,12 +1384,15 @@ std::optional<WriteResult> CasOperation::gatedPause(uint64_t pause_ms, uint32_t 
     record();
     /// `should_sleep` is false ONLY for the fuse's zero-pause reissue: that pause is not "zero
     /// milliseconds", it is NO PAUSE AT ALL, so it must not call `sleep_ms` even with a zero argument.
-    /// The three ordinary callers always sleep, even when a drawn jitter happens to be exactly zero --
-    /// `Retry::backoff`'s full jitter includes zero -- so their call to `sleep_ms(0)` is kept
-    /// unconditional here to leave their observable behaviour exactly as it was before this collapse.
-    if (should_sleep)
-        sleep(pause_ms);
-    return std::nullopt;
+    /// The two ordinary callers always sleep, even when a drawn jitter happens to be exactly zero --
+    /// `Retry::backoff`'s full jitter includes zero.
+    const bool query_stopped = should_sleep
+        ? !sleepUnlessQueryStops(pause_ms, [this](uint64_t slice_ms) { sleep(slice_ms); })
+        : !insideOwed() && queryStopRequested();
+    if (!query_stopped)
+        return ResumeAfterPause{};
+    state.observed_stop = true;
+    return QueryVetoedResend{};
 }
 
 uint64_t CasOperation::reissuePause(const WriteState & state, uint64_t unspaced_ms) const
@@ -956,35 +1402,169 @@ uint64_t CasOperation::reissuePause(const WriteState & state, uint64_t unspaced_
     return Retry::pauseAfterAttempt(state.spacing->spacing_ms, state.spacing->attempt_started_ms, owner.now_ms());
 }
 
-std::optional<WriteResult> CasOperation::pauseAndReissue(WriteState & state, const Retry::Bound & bound)
+CasOperation::PauseOutcome CasOperation::pauseAndReissue(WriteState & state, const Retry::Bound & bound)
 {
     const uint64_t pause_ms = reissuePause(state, Retry::backoff(++state.reissues));
     return gatedPause(pause_ms, 2, state, bound, detail::recordReissue, /*should_sleep=*/true);
 }
 
-std::optional<WriteResult> CasOperation::pauseForConflict(WriteState & state, const Retry::Bound & bound)
-{
-    return gatedPause(reissuePause(state, Retry::conflictBackoff()), 2, state, bound, detail::recordConflictPause,
-                      /*should_sleep=*/true);
-}
-
 /// A flat pause before reissuing an attempt whose failure text named a failed connection.
 static constexpr uint64_t kConnectHintPauseMs = 50;
 
-std::optional<WriteResult> CasOperation::pauseFlat(WriteState & state, const Retry::Bound & bound)
+CasOperation::PauseOutcome CasOperation::pauseFlat(WriteState & state, const Retry::Bound & bound)
 {
     return gatedPause(reissuePause(state, kConnectHintPauseMs), 2, state, bound, detail::recordReissue, /*should_sleep=*/true);
 }
 
-std::optional<WriteResult> CasOperation::reissueAtOnce(WriteState & state, const Retry::Bound & bound)
+CasOperation::PauseOutcome CasOperation::reissueAtOnce(WriteState & state, const Retry::Bound & bound)
 {
     return gatedPause(0, 2, state, bound, detail::recordReissue, /*should_sleep=*/false);
 }
 
-WriteResult CasOperation::writeLoop(const String & key, const String & bytes, const std::optional<Etag> & expected,
-                                    const Retry & policy, const Retry::Bound & bound, WriteState & state,
-                                    ResolveWith resolve_refusal_with)
+CasOperation::Resolved CasOperation::settlingRead(const String & key, const Retry & policy, const WriteState & state,
+                                                  ResolveWith resolve_refusal_with)
 {
+    /// Owed to the write: a stopped owner must not lose the proof of what its attempt did.
+    const auto owed = OwnerScope::owed();
+    return observe(key, policy, state.any_ambiguous ? ResolveWith::Body : resolve_refusal_with);
+}
+
+std::optional<WriteResult> CasOperation::adjudicate(const Resolved & resolved, const String & bytes,
+                                                    const std::optional<Etag> & expected, WriteState & state,
+                                                    const Retry::Bound & write_bound)
+{
+    state.last_seen = resolved.seen;
+    state.observed_stop = state.observed_stop || resolved.observed_stop;
+    /// A bound of the resolve read refused it, so say WHICH. Erasing it here is what let a lost
+    /// fence be reported as an ordinary conflict and a lease refusal as a policy deadline.
+    if (resolved.stop)
+        return gaveUpForReadStop(*resolved.stop, resolved.source, state);
+
+    /// No attempt of this inner write is unresolved, so the refused precondition IS the answer.
+    /// Identical bytes here are somebody else's object, and the caller that owns the key's meaning
+    /// decides what that means.
+    if (!state.any_ambiguous)
+        return Conflict{state.last_seen, state.attempts_sent, state.any_ambiguous, state.observed_stop};
+
+    if (!preconditionStillSatisfiable(state.last_seen, expected))
+    {
+        /// The precondition has MOVED, and THAT is what makes byte equality a proof: an attempt
+        /// that never applied leaves the key exactly as it found it, so under an incarnation that
+        /// did not move our own bytes cannot be told from the bytes already there. A create reaches
+        /// here for every object it sees -- an occupied key never satisfies its precondition.
+        if (const auto * obj = std::get_if<Object>(&state.last_seen); obj && obj->bytes == bytes)
+            return postCommit(obj->etag, /*resolved_by_read=*/true, state, write_bound);
+        /// Nothing of this inner write's is at the key, and a reissue would be refused too.
+        return Conflict{state.last_seen, state.attempts_sent, state.any_ambiguous, state.observed_stop};
+    }
+    return std::nullopt;
+}
+
+namespace
+{
+
+/// What one conditional write attempt proved, from its reply alone.
+enum class AttemptKind : uint8_t
+{
+    Committed,
+    /// The precondition was refused: this attempt wrote nothing.
+    Conflict,
+    /// Refused before anything was written, the same way on every resend.
+    Refused,
+    /// Refused before anything was written; fresh credentials may let a resend through.
+    CredentialRefused,
+    /// No proof either way: the attempt may have landed.
+    Ambiguous,
+    /// The query's stored verdict replaced the store's answer, which may have landed.
+    QueryStoredCause,
+    /// Not a store answer: surfaced unchanged.
+    LocalFault,
+};
+
+struct WriteAttempt
+{
+    explicit WriteAttempt(AttemptKind kind_) : kind(kind_) {}
+
+    AttemptKind kind;
+    /// For `Committed`.
+    std::optional<Etag> landed;
+    /// For every thrown kind.
+    std::exception_ptr error;
+    /// For `Refused` and `CredentialRefused`.
+    int refusal_code = 0;
+    String refusal_message;
+    /// An owner had asked to stop when the attempt failed.
+    bool failed_after_stop = false;
+    /// For a thrown store answer: the text named a failed connection.
+    bool connect_hint = false;
+    /// For `Ambiguous`: the first attempt met the adaptive timeout.
+    bool fuse = false;
+};
+
+/// Only the transport can have landed anything, and every exception it raises is a `Poco::Exception`; a local fault
+/// settled by a read would bury the bug behind an outcome the store never gave.
+WriteAttempt classifyWriteFailure(const std::exception & e, size_t attempt_no)
+{
+    WriteAttempt attempt(AttemptKind::Ambiguous);
+    attempt.error = std::current_exception();
+    attempt.failed_after_stop = ownerStopRequested() != nullptr;
+    if (isQueryStoredCause(attempt.error))
+        attempt.kind = AttemptKind::QueryStoredCause;
+    else if (!isStoreAnswer(e))
+        attempt.kind = AttemptKind::LocalFault;
+    else
+    {
+        attempt.connect_hint = isConnectFailureHint(e);
+        if (isDefinitelyRefusedWrite(e))
+        {
+            attempt.kind = isRefreshableCredentialError(e) ? AttemptKind::CredentialRefused : AttemptKind::Refused;
+            const auto & refusal = dynamic_cast<const Exception &>(e);
+            attempt.refusal_code = refusal.code();
+            attempt.refusal_message = refusal.message();
+        }
+        else
+        {
+            /// False when the text is also a hint: such an attempt stays a hint.
+            attempt.fuse = isFirstAttemptFuseTimeout(e, attempt_no);
+        }
+    }
+    return attempt;
+}
+
+/// `on_failure` takes the exception object, which only a rethrow recovers from an `exception_ptr`.
+void reportWriteFailure(const RequestObserver & observer, const String & key, const std::exception_ptr & error)
+{
+    if (!observer.on_failure)
+        return;
+    try
+    {
+        std::rethrow_exception(error);
+    }
+    catch (const std::exception & e)
+    {
+        observer.on_failure("PUT", key, e);
+    }
+}
+
+[[noreturn]] void throwVetoedCredentialRetryOfWrite(const String & key, const std::exception_ptr & refusal)
+{
+    try
+    {
+        std::rethrow_exception(refusal);
+    }
+    catch (const std::exception & e)
+    {
+        detail::throwVetoedCredentialRetry("PUT", key, e);
+    }
+}
+
+}
+
+WriteResult CasOperation::writeLoop(const String & key, const String & bytes, const std::optional<Etag> & expected,
+                                    const Retry & policy, WriteState & state, ResolveWith resolve_refusal_with,
+                                    OnCleanRefusal on_clean_refusal)
+{
+    const Retry::Bound bound = owner.bindPolicy(policy);
     std::optional<String> expected_value;
     if (expected)
         expected_value = owner.valueFor(key, *expected);
@@ -993,11 +1573,54 @@ WriteResult CasOperation::writeLoop(const String & key, const String & bytes, co
     /// write of the same call sent DIFFERENT bytes and ended in a conflict, which proved its attempts
     /// dead -- carrying its ambiguity forward is how a competitor's identical object gets claimed.
     state.any_ambiguous = false;
+    /// False while an ambiguous attempt awaits its settling read: a connect hint resends before reading.
+    bool latest_attempt_settled = true;
+    /// A stopped owner gets its latest attempt settled instead of a reissue.
+    const auto settle_for_stopped_owner = [&]() -> WriteResult
+    {
+        if (!latest_attempt_settled)
+            if (auto settled = adjudicate(settlingRead(key, policy, state, ResolveWith::Body), bytes, expected, state, bound))
+                return *settled;
+        return gaveUp(GaveUp::Why::Unresolved, sourceFor(bound), state);
+    };
+
+    const auto send_attempt = [&]() -> WriteAttempt
+    {
+        std::optional<std::expected<String, Backend::RawConflict>> reply;
+        try
+        {
+            reply = owner.withTransportAccess(state.attempts_sent + policy.attempts_already_sent, [&](auto & access)
+            {
+                return owner.backend->write(key, bytes, expected_value, access);
+            });
+        }
+        catch (const std::exception & e)
+        {
+            return classifyWriteFailure(e, state.attempts_sent + policy.attempts_already_sent);
+        }
+        if (!reply->has_value())
+            return WriteAttempt(AttemptKind::Conflict);
+        /// A 2xx carrying a value no grammar accepts may well have landed: an ambiguity, never a corruption verdict.
+        std::optional<Etag> landed = owner.tryMint(key, std::move(**reply));
+        WriteAttempt attempt(landed ? AttemptKind::Committed : AttemptKind::Ambiguous);
+        attempt.landed = std::move(landed);
+        return attempt;
+    };
 
     for (;;)
     {
-        /// A write reserves TWO envelopes: the attempt, and the exact read that settles it. That is
-        /// what keeps "every conflict is settled by one read" true at the deadline edge.
+        /// A query that stopped during a failure pause gets the latest attempt settled instead of a reissue.
+        if (state.observed_stop)
+            return settle_for_stopped_owner();
+        /// Once an attempt may have landed, a stopped background owner gets that attempt settled instead of its
+        /// verdict. A stopped query is consulted only on the failure path below, which records what it saw.
+        if (!state.any_ambiguous)
+            throwIfBackgroundStopped();
+        else if (!insideOwed() && backgroundStopRequested())
+            return settle_for_stopped_owner();
+
+        /// An attempt starts only with room for TWO envelopes: itself and the read that settles it. This
+        /// bounds when the attempt starts, not when it lands or whether its settling read completes.
         const uint64_t reservation = reservedFor(0, 2);
         switch (gate(reservation))
         {
@@ -1010,313 +1633,185 @@ WriteResult CasOperation::writeLoop(const String & key, const String & bytes, co
 
         if (policy.attempt_spacing_ms)
             state.spacing = WriteState::Spacing{*policy.attempt_spacing_ms, owner.now_ms()};
-        detail::recordAttempt();
         ++state.attempts_sent;
         state.sent_any = true;
         if (observer.on_write_attempt)
             observer.on_write_attempt(state.attempts_sent);
 
-        /// Disengaged means the attempt threw: its fate is unproven, and nothing may be read out of it.
-        std::optional<std::expected<String, Backend::RawConflict>> outcome;
-        /// A credential answer is given BEFORE the store applies anything, so the attempt provably did
-        /// not land. It is the one failure that is neither a commit nor an ambiguity, and keeping it out
-        /// of `any_ambiguous` is what lets a second credential failure of this inner write be refused
-        /// instead of resolved by a read and reissued to the deadline.
-        bool credential_answer = false;
-        bool refreshed = false;
-        /// Set once `refreshed` is known: true only when the credential-owned reissue below (the one
-        /// guarded by this exact expression) is what will actually resend this attempt. An earlier
-        /// ambiguity of this inner write routes the reissue through the ordinary hint/fuse/backoff
-        /// mechanisms instead -- the credential answer never gets to skip their read or their pacing --
-        /// so a hint or fuse counter must still count in that case even though credentials were refreshed.
-        bool refresh_owns_reissue = false;
-        bool connect_hint = false;
-        bool fuse = false;
-        try
+        /// "This attempt did not land" says nothing about an earlier attempt of this write whose reply was lost.
+        const bool earlier_attempt_unanswered = state.any_ambiguous;
+        WriteAttempt attempt = send_attempt();
+        const bool refused = attempt.kind == AttemptKind::Refused || attempt.kind == AttemptKind::CredentialRefused;
+
+        if (attempt.kind == AttemptKind::LocalFault)
+            std::rethrow_exception(attempt.error);
+        if (attempt.kind == AttemptKind::Committed)
+            return postCommit(std::move(*attempt.landed), /*resolved_by_read=*/false, state, bound);
+
+        /// Nothing is resent after the owner stopped: a failure that may have landed, or a refusal that cannot answer
+        /// for an earlier unanswered attempt, is settled and ends the call. A refusal with nothing unanswered is kept.
+        if (attempt.failed_after_stop && !(refused && !earlier_attempt_unanswered))
         {
-            outcome = owner.withTransportAccess(state.attempts_sent + policy.attempts_already_sent, [&](auto & access)
-            {
-                return owner.backend->write(key, bytes, expected_value, access);
-            });
+            state.any_ambiguous = true;
+            latest_attempt_settled = false;
+            state.observed_stop = state.observed_stop || queryStopRequested();
+            return settle_for_stopped_owner();
         }
-        catch (const Exception & e)
+
+        if (attempt.error)
+            reportWriteFailure(observer, key, attempt.error);
+        bool refreshed = false;
+        if (refused)
         {
-            if (isDeterministicLocalFailure(e.code()))
-                throw;
-            if (observer.on_failure)
-                observer.on_failure("PUT", key, e);
-            /// ONE refresh per call, only for the class a credential could explain, and only when a
-            /// reissue could sign with what it installs. So an oversized entity never triggers a
-            /// re-acquisition, a denial fresh credentials do not fix is refused on the second look
-            /// rather than reissued to the deadline (the storage hands back a new client every time it
-            /// is asked), and under a single-attempt policy the refusal below is literally "no refresh
-            /// installed credentials and no earlier ambiguity".
-            credential_answer = isRefreshableCredentialError(e);
-            if (credential_answer && !state.refresh_attempted && !policy.single_attempt)
+            /// One refresh per call, and only when a resend could sign with what it installs.
+            if (attempt.kind == AttemptKind::CredentialRefused && !attempt.failed_after_stop && !state.refresh_attempted
+                && !policy.single_attempt)
             {
                 state.refresh_attempted = true;
                 refreshed = owner.backend->refreshCredentials();
             }
-            /// Mirrors the condition guarding the credential-owned reissue below exactly, so the two
-            /// can never drift: `state.any_ambiguous` here is still this attempt's INCOMING value,
-            /// because the update below only fires when `!credential_answer`, which `refreshed` implies
-            /// false for. `!policy.single_attempt` is redundant today -- `refreshed` can only be set
-            /// above under `!policy.single_attempt` already -- but it is kept so this stays an exact
-            /// copy of the reissue branch's condition rather than a hand-simplified one that could
-            /// silently stop matching it.
-            refresh_owns_reissue = refreshed && !policy.single_attempt && !state.any_ambiguous;
-            /// A refusal that FOLLOWS an ambiguous attempt of this inner write proves nothing about that
-            /// attempt, so it is settled by the read below instead of ending the call here.
-            const bool definitely_refused = !refreshed && isDefinitelyRefusedWrite(e);
-            if (definitely_refused && !state.any_ambiguous)
+            /// With an earlier attempt unanswered the refusal proves nothing about it, so the read below settles it.
+            if (!earlier_attempt_unanswered)
             {
+                if (refreshed)
+                {
+                    PauseOutcome paused = pauseAndReissue(state, bound);
+                    if (auto * ended = std::get_if<WriteResult>(&paused))
+                        return std::move(*ended);
+                    /// The store refused this attempt, so a vetoed resend leaves no outcome unknown.
+                    if (std::holds_alternative<QueryVetoedResend>(paused))
+                        throwVetoedCredentialRetryOfWrite(key, attempt.error);
+                    continue;
+                }
                 ProfileEvents::increment(ProfileEvents::CASRequestRefused);
-                return Refused{e.code(), e.message(), state.attempts_sent};
+                return Refused{attempt.refusal_code, std::move(attempt.refusal_message), state.attempts_sent};
             }
-            /// A refusal-class exception is never a hint, even when an earlier ambiguity of this inner
-            /// write kept it from ending the call above: that earlier attempt's fate is what the read
-            /// below must settle, and a hint reissue would skip it. Both counters below are recorded
-            /// here, at classification, regardless of `policy.single_attempt` (`Retry::once` never acts
-            /// on either, but the attempt's transport error still named what it named) -- except when
-            /// the credential answer OWNS the reissue: a credential answer whose text happens to also
-            /// match a hint or fuse text is a credential reissue, not a hint or fuse one, and must not
-            /// inflate these counts. When an earlier ambiguity of this inner write keeps the credential
-            /// answer from owning the reissue, the hint/fuse mechanism reissues it instead, exactly as
-            /// if credentials had never been refreshed, so the counter must still count it.
-            connect_hint = !definitely_refused && isConnectFailureHint(e);
-            if (connect_hint && !refresh_owns_reissue)
-                ProfileEvents::increment(ProfileEvents::CASRequestConnectFailureHint);
-            /// Checked AFTER the hint, so a hinted attempt stays hinted (reissued before its read); a
-            /// fuse timeout is reissued after the settle read runs below.
-            fuse = isFirstAttemptFuseTimeout(e, state.attempts_sent + policy.attempts_already_sent);
-            if (fuse && !refresh_owns_reissue)
-                ProfileEvents::increment(ProfileEvents::CASRequestFirstAttemptFuse);
         }
-        catch (const std::exception & e)
+        else if (attempt.kind != AttemptKind::Conflict)
         {
-            /// Only the transport can have landed anything, and every exception it raises is a
-            /// `Poco::Exception`. A local fault -- a bad allocation, a logic error raised inside the
-            /// attempt -- is not a store answer, and settling it by a read would bury the bug behind an
-            /// outcome the store never gave. What is left is an unmodeled transport failure that may
-            /// still have landed, so `outcome` stays disengaged and the read below settles it.
-            if (!dynamic_cast<const Poco::Exception *>(&e))
-                throw;
-            if (observer.on_failure)
-                observer.on_failure("PUT", key, e);
-        }
-
-        if (outcome && outcome->has_value())
-        {
-            if (auto inc = owner.tryMint(key, std::move(**outcome)))
-                return postCommit(std::move(*inc), /*resolved_by_read=*/false, state, bound);
-            /// A 2xx carrying a value no grammar accepts: the write may well have landed, so this is an
-            /// ambiguity to settle by reading, never a corruption verdict about the object.
-            outcome.reset();
-        }
-        if (!outcome && !credential_answer)
             state.any_ambiguous = true;
-
-        /// Nothing for a read to settle: this attempt did not apply, and no EARLIER attempt of this
-        /// inner write is unresolved either. Re-send it under the credentials the refresh installed.
-        if (refresh_owns_reissue)
-        {
-            if (auto given_up = pauseAndReissue(state, bound))
-                return *given_up;
-            continue;
+            latest_attempt_settled = false;
         }
 
-        /// The failure text named a failed CONNECTION -- counted above, at classification, whether or
-        /// not this policy or the deadline/fence gates below let the reissue actually happen. A read now
-        /// would meet the same broken condition, so the reissue itself is the cheaper probe: the attempt
-        /// stays ambiguous (`any_ambiguous` is set above), and if the reissue meets a refused precondition
-        /// the read below settles it.
+        /// A refusal that fresh credentials may cure is resent like an ambiguity. Counted whether or not the policy
+        /// or the gates let the resend happen.
+        const bool connect_hint = attempt.connect_hint && (attempt.kind == AttemptKind::Ambiguous || refreshed);
+        if (connect_hint)
+            ProfileEvents::increment(ProfileEvents::CASRequestConnectFailureHint);
+        /// A read now would meet the same broken connection, so the resend is the cheaper probe; a refused
+        /// precondition it meets is settled by the read below.
         if (connect_hint && !policy.single_attempt && policy.resend_unresolved)
         {
-            if (auto given_up = pauseFlat(state, bound))
-                return *given_up;
+            PauseOutcome paused = pauseFlat(state, bound);
+            if (auto * ended = std::get_if<WriteResult>(&paused))
+                return std::move(*ended);
+            if (std::holds_alternative<QueryVetoedResend>(paused))
+                return settle_for_stopped_owner();
             continue;
         }
 
-        /// Every refused precondition, and every ambiguous attempt that was not reissued on a
-        /// connect-failure hint, is settled by ONE exact read, under every policy: a refused
-        /// precondition does not say WHO holds the key, and a 404 and a 412 reach here as the same
-        /// answer. A hinted attempt reaches this read after a reissue that met a refused
-        /// precondition, or at once under a policy that never resends it (`single_attempt`,
-        /// `resend_unresolved = false`). A refused precondition needs only to know WHAT is there, so a presence-only
-        /// caller settles it with a HEAD; proving an ambiguous attempt landed needs the bytes, and there
-        /// the body read is unavoidable.
-        ProfileEvents::increment(ProfileEvents::CASRequestResolveRead);
-        const Resolved resolved = resolve_refusal_with == ResolveWith::Presence && !state.any_ambiguous
-            ? observePresence(key, policy, bound)
-            : observe(key, policy, bound);
-        state.last_seen = resolved.seen;
-        /// A bound refused the resolve, so say WHICH. Erasing it here is what let a lost fence be
-        /// reported as an ordinary conflict and a lease refusal as a policy deadline.
-        if (resolved.stop)
-            return gaveUpForReadStop(*resolved.stop, state, bound);
-
-        /// No attempt of this inner write is unresolved, so the refused precondition IS the answer.
-        /// Identical bytes here are somebody else's object, and the caller that owns the key's meaning
-        /// decides what that means.
-        if (!state.any_ambiguous)
-            return Conflict{state.last_seen, state.attempts_sent, state.any_ambiguous};
-
-        if (!preconditionStillSatisfiable(state.last_seen, expected))
+        if (attempt.kind == AttemptKind::Conflict && !earlier_attempt_unanswered
+            && on_clean_refusal == OnCleanRefusal::ReturnUnobserved)
         {
-            /// The precondition has MOVED, and THAT is what makes byte equality a proof: an attempt
-            /// that never applied leaves the key exactly as it found it, so under an incarnation that
-            /// did not move our own bytes cannot be told from the bytes already there. A create reaches
-            /// here for every object it sees -- an occupied key never satisfies its precondition.
-            if (const auto * obj = std::get_if<Object>(&state.last_seen); obj && obj->bytes == bytes)
-                return postCommit(obj->etag, /*resolved_by_read=*/true, state, bound);
-            /// Nothing of this inner write's is at the key, and a reissue would be refused too.
-            return Conflict{state.last_seen, state.attempts_sent, state.any_ambiguous};
+            state.last_seen = NotObserved{};
+            /// The skipped read would have bound its own window and been refused by these, before any pause the
+            /// caller takes; they are reported as that read reports them.
+            const Retry::Bound read_bound = owner.bindPolicy(policy);
+            if (const std::optional<ReadStop> read_refused = refusedReadAttempt(read_bound))
+                return gaveUpForReadStop(*read_refused, sourceFor(read_bound), state);
+            return Conflict{state.last_seen, state.attempts_sent, state.any_ambiguous, state.observed_stop};
         }
 
-        /// Unresolved but repeatable: the precondition would still be met -- or nothing was observed at
-        /// all, which proves neither way and leaves this write's ambiguity alive. A reissue is what
-        /// settles it, and re-sending the same bytes under the same precondition is safe: it ends at
-        /// the store's own answer. A policy with no reissue has to say it settled nothing.
+        /// One exact read settles every other refused precondition and every ambiguity: a refused precondition does
+        /// not say WHO holds the key. A presence-only caller settles a refusal with a HEAD; proving
+        /// an ambiguous attempt landed needs the bytes.
+        if (auto settled = adjudicate(settlingRead(key, policy, state, resolve_refusal_with), bytes, expected, state, bound))
+            return *settled;
+        latest_attempt_settled = true;
+
+        /// Unresolved: the precondition would still be met, or the read observed nothing. Re-sending the same bytes
+        /// under the same precondition is safe: it ends at the store's own answer.
         if (policy.single_attempt || !policy.resend_unresolved)
             return gaveUp(GaveUp::Why::Unresolved, sourceFor(bound), state);
-        /// The first attempt met the adaptive first-attempt timeout: a connection-quality answer, not a
-        /// store fault. The read above settled nothing new about it, so re-send at once as attempt 2
-        /// under the full attempt budget; the backoff index is untouched because no store fault was
-        /// seen yet.
-        if (fuse)
-        {
-            if (auto given_up = reissueAtOnce(state, bound))
-                return *given_up;
-            continue;
-        }
-        if (auto given_up = pauseAndReissue(state, bound))
-            return *given_up;
+        /// A stop during the settling read ends the call here instead of after a pause.
+        if (state.observed_stop || (!insideOwed() && ownerStopRequested()))
+            return gaveUp(GaveUp::Why::Unresolved, sourceFor(bound), state);
+        /// A first-attempt timeout is a connection-quality answer, not a store fault: resend at once.
+        PauseOutcome paused = attempt.fuse ? reissueAtOnce(state, bound) : pauseAndReissue(state, bound);
+        if (auto * ended = std::get_if<WriteResult>(&paused))
+            return std::move(*ended);
+        if (std::holds_alternative<QueryVetoedResend>(paused))
+            return settle_for_stopped_owner();
     }
 }
 
 WriteResult CasOperation::create(const String & key, const String & bytes, const Retry & policy)
 {
     WriteState state;
-    return writeLoop(key, bytes, std::nullopt, policy, owner.bindPolicy(policy), state, ResolveWith::Body);
+    return writeLoop(key, bytes, std::nullopt, policy, state, ResolveWith::Body);
 }
 
 WriteResult CasOperation::replace(const String & key, const String & bytes, const Etag & seen, const Retry & policy)
 {
     WriteState state;
-    return writeLoop(key, bytes, seen, policy, owner.bindPolicy(policy), state, ResolveWith::Body);
+    return writeLoop(key, bytes, seen, policy, state, ResolveWith::Body);
 }
 
-WriteResult CasOperation::readModifyWrite(const String & key, const DecideOnObject & decide, const Retry & policy)
+template <typename Seen>
+WriteResult CasOperation::readModifyWriteImpl(
+    const String & key, const std::function<std::optional<String>(const std::optional<Seen> &)> & decide, const Retry & policy)
 {
-    const Retry::Bound bound = owner.bindPolicy(policy);
-    WriteState state;
-
-    Resolved resolved = observe(key, policy, bound);
-    state.last_seen = resolved.seen;
-    std::optional<Object> current;
-    if (const auto * obj = std::get_if<Object>(&state.last_seen))
-        current = *obj;
-    else if (!std::holds_alternative<ProvenAbsent>(state.last_seen))
-        return gaveUpAfterFailedObservation(resolved.stop, state, bound);
-
-    for (;;)
+    constexpr bool presence_only = std::is_same_v<Seen, Meta>;
+    constexpr ResolveWith observe_with = presence_only ? ResolveWith::Presence : ResolveWith::Body;
+    /// Proving an ambiguous attempt landed needs the bytes even here; a presence-only verb reports metadata only.
+    const auto reported = [](auto value)
     {
+        if constexpr (presence_only)
+            return withoutBody(std::move(value));
+        else
+            return value;
+    };
+
+    WriteState state;
+    for (uint32_t decisions = 1;; ++decisions)
+    {
+        /// A decision after the first is reached only through the conflict pause, and reads after it: a write
+        /// landing during the pause would refuse a decision taken on any read before it.
+        if (decisions > 1)
+            if (const std::optional<WriteResult> given_up = pauseAfterConflict(decisions - 1, state, policy))
+                return *given_up;
+
+        const Resolved resolved = observe(key, policy, observe_with);
+        state.last_seen = resolved.seen;
+        std::optional<Seen> current;
+        if (const auto * seen = std::get_if<Seen>(&state.last_seen))
+            current = *seen;
+        else if (!std::holds_alternative<ProvenAbsent>(state.last_seen))
+            return gaveUpAfterFailedObservation(resolved, state);
+
+        throwIfBackgroundStopped();
         /// Outside every classification: `decide` is the caller's own control flow, and an exception
         /// from it is theirs to see unchanged.
         const std::optional<String> next = decide(current);
         if (!next)
             return Declined{state.last_seen};
 
-        WriteResult result = writeLoop(key, *next,
-            current ? std::optional<Etag>(current->etag) : std::nullopt, policy, bound, state,
-            ResolveWith::Body);
-        if (!std::holds_alternative<Conflict>(result))
-            return result;
-
-        /// The write's own resolve read IS this iteration's read: a hot key never costs a second GET
-        /// per conflict.
-        if (const auto * obj = std::get_if<Object>(&state.last_seen))
-            current = *obj;
-        else if (std::holds_alternative<ProvenAbsent>(state.last_seen))
-            current.reset();
-
-        if (policy.single_attempt)
-            return result;
-        /// A clean lost race is settled: the resolve read holds the fresh object and the next
-        /// iteration decides on it. Only a conflict that settled a transport fault is paced by the
-        /// growing schedule.
-        if (auto given_up = state.any_ambiguous ? pauseAndReissue(state, bound) : pauseForConflict(state, bound))
-            return *given_up;
-
-        /// Only when the resolve settled nothing is a fresh read owed; otherwise `current` already is
-        /// what the store held.
-        if (std::holds_alternative<NotObserved>(state.last_seen))
-        {
-            resolved = observe(key, policy, bound);
-            state.last_seen = resolved.seen;
-            if (const auto * obj = std::get_if<Object>(&state.last_seen))
-                current = *obj;
-            else if (std::holds_alternative<ProvenAbsent>(state.last_seen))
-                current.reset();
-            else
-                return gaveUpAfterFailedObservation(resolved.stop, state, bound);
-        }
+        WriteResult result = writeLoop(key, *next, current ? std::optional<Etag>(current->etag) : std::nullopt, policy, state,
+            observe_with, onCleanRefusalBefore(decisions, policy));
+        state.last_seen = reported(std::move(state.last_seen));
+        if (!std::holds_alternative<Conflict>(result) || policy.single_attempt || state.observed_stop)
+            return reported(std::move(result));
     }
+}
+
+WriteResult CasOperation::readModifyWrite(const String & key, const DecideOnObject & decide, const Retry & policy)
+{
+    return readModifyWriteImpl<Object>(key, decide, policy);
 }
 
 WriteResult CasOperation::readModifyWriteOnPresence(const String & key, const DecideOnMeta & decide, const Retry & policy)
 {
-    const Retry::Bound bound = owner.bindPolicy(policy);
-    WriteState state;
-
-    Resolved resolved = observePresence(key, policy, bound);
-    state.last_seen = resolved.seen;
-    std::optional<Meta> current;
-    if (const auto * meta = std::get_if<Meta>(&state.last_seen))
-        current = *meta;
-    else if (!std::holds_alternative<ProvenAbsent>(state.last_seen))
-        return gaveUpAfterFailedObservation(resolved.stop, state, bound);
-
-    for (;;)
-    {
-        const std::optional<String> next = decide(current);
-        if (!next)
-            return Declined{state.last_seen};
-
-        WriteResult result = writeLoop(key, *next,
-            current ? std::optional<Etag>(current->etag) : std::nullopt, policy, bound, state,
-            ResolveWith::Presence);
-        /// A refused precondition was settled by a HEAD, but proving an ambiguous attempt landed needs
-        /// the bytes; this loop is presence-only by contract, so that body stops here.
-        state.last_seen = withoutBody(std::move(state.last_seen));
-        if (!std::holds_alternative<Conflict>(result))
-            return withoutBody(std::move(result));
-
-        if (const auto * meta = std::get_if<Meta>(&state.last_seen))
-            current = *meta;
-        else if (std::holds_alternative<ProvenAbsent>(state.last_seen))
-            current.reset();
-
-        if (policy.single_attempt)
-            return Conflict{state.last_seen, state.attempts_sent, state.any_ambiguous};
-        /// A clean lost race is settled: the resolve read holds the fresh object and the next
-        /// iteration decides on it. Only a conflict that settled a transport fault is paced by the
-        /// growing schedule.
-        if (auto given_up = state.any_ambiguous ? pauseAndReissue(state, bound) : pauseForConflict(state, bound))
-            return *given_up;
-
-        if (std::holds_alternative<NotObserved>(state.last_seen))
-        {
-            resolved = observePresence(key, policy, bound);
-            state.last_seen = resolved.seen;
-            if (const auto * meta = std::get_if<Meta>(&state.last_seen))
-                current = *meta;
-            else if (std::holds_alternative<ProvenAbsent>(state.last_seen))
-                current.reset();
-            else
-                return gaveUpAfterFailedObservation(resolved.stop, state, bound);
-        }
-    }
+    return readModifyWriteImpl<Meta>(key, decide, policy);
 }
 
 }

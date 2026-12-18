@@ -42,6 +42,8 @@ enum class DetachedDispatchFault
     ThrowBeforeLaunch,
 };
 
+class BlobReadReporter;
+
 /// Configuration supplied when opening a content-addressed pool. The fields remain flat for the
 /// compatibility of existing wiring and tests, while `refLedgerConfig` and `mountConfig` project
 /// the fields owned by those subsystems into typed values passed by value. The projections avoid an
@@ -97,8 +99,12 @@ struct PoolConfig
     uint64_t intent_sweep_list_budget_keys = 999;
     uint64_t manifest_sweep_delete_budget_keys = 100;
     uint64_t orphan_manifest_sweep_interval_sec = 3600;
-    /// Keys per batch delete request for the write-once families; tests lower it to exercise chunk boundaries.
+    /// Maximum keys per GC delete request, shared by conditional and write-once deletes.
     uint64_t gc_bulk_delete_chunk_keys = 1000;
+    /// Keys per conditional blob-delete request a `Gc` starts from; capped by `gc_bulk_delete_chunk_keys` at use.
+    uint64_t gc_blob_delete_initial_chunk_keys = 8;
+    /// Total keys one `Gc` keeps in concurrent conditional blob-delete requests; a wave divides it by its workers.
+    uint64_t gc_blob_delete_max_keys_in_flight = 3072;
     /// Per-round blob-deletion work envelope. Excess rows are carried unchanged in `still_retired` and retried next
     /// round (never dropped). 0 = unbounded, the default: a count cap is not backpressure, since it throttles the
     /// consumer while the producer is unaware of it, and the carried debt is read in full every round.
@@ -167,24 +173,25 @@ struct PoolConfig
     /// Diagnostic-only threshold for a `Removing` catalog life whose terminal cleanup evidence has
     /// not appeared. Test/config struct seam only; no user-facing setting is registered.
     uint64_t gc_stuck_removal_rounds = 10;
-    /// gc-rebuild: max in-memory edges per gc-shard batch during rebuildBaseline
-    /// (~32 B each => default ~256 MB); each full batch folds into the next attempt number with the
-    /// previous attempt's runs as priors, so memory is O(budget), never O(edges).
+    /// gc-rebuild: max in-memory edges per gc-shard batch during `rebuildBaseline`. Each full batch folds into the
+    /// next attempt number with the previous attempt's runs as priors, so memory is bounded by `gc_shards` batches
+    /// of `kBlobDeltaSize` bytes per edge, never by the pool's edge count.
     uint64_t rebuild_edge_budget = 8000000;
     /// Bounded pool size for the GC requests that overlap: the fold's read-ahead of checkpoints, ref
-    /// logs, manifest bodies and zero-candidate HEADs, the fold's deletion-intent creates, the
-    /// orphan-manifest sweep planning reads, the rebuild read-ahead, and the `pending_deletes` HEAD +
-    /// conditional DELETE fan-out. Every other GC request runs on the round thread.
-    /// Every decision stays on the round thread, in the order it always ran; only the requests
-    /// overlap. `1` issues no read-ahead and no fan-out at all and is the sequential round, request
-    /// for request.
-    uint64_t gc_io_concurrency = 16;
+    /// logs, manifest bodies and row HEADs; the fold's jobs (the HEAD and intent create of a blob that
+    /// reached zero with no row, and the intent create of a row); the orphan-manifest sweep planning
+    /// reads; the rebuild read-ahead; the `DeleteScheduledBlobs` HEAD + conditional DELETE fan-out; and the
+    /// namespace janitor's batch deletes. Every other GC request runs on the round thread. `1` sends the
+    /// covered requests one at a time.
+    uint64_t gc_io_concurrency = 48;
     /// Tests drive `renewWatermarkOnce` explicitly; gates both persistent runtime workers.
     bool background_watermark = false;
     /// See `MountConfig::bounded_background_renewal`.
     bool bounded_background_renewal = false;
     /// Installed on the pool before a writable mount can start its runtime-owned workers.
     CasEventSink event_sink = {};
+    /// Reports store "no such key" answers of blob body reads; built by the metadata storage, shared with the read buffers.
+    std::shared_ptr<BlobReadReporter> blob_read_reporter = {};
 
     /// TEST SEAM: invoked by a detached task's lease at the exact boundary between releasing its pool
     /// reference and decrementing the in-flight count.
@@ -213,6 +220,8 @@ struct PoolConfig
     std::function<void()> teardown_phase3_throw_for_test = {};
 
     std::function<void(const BlobRef &)> gc_redelete_apply_hook_for_test = {};
+    /// TEST SEAM: invoked after a failed blob delete request stopped the shard's delete wave.
+    std::function<void()> gc_blob_wave_stopped_hook_for_test = {};
     std::optional<size_t> gc_io_pool_refuse_at_for_test = std::nullopt;
     /// TEST SEAM: replaces the default per-shard byte limit of a round's outcome log.
     std::optional<uint64_t> gc_outcome_log_byte_limit_for_test = std::nullopt;
@@ -246,6 +255,8 @@ struct PoolConfig
     /// (cas-s3-timeout-retry-control) guards every conditional write this mount will ever issue
     /// against running under the disk's ~500-attempt transparent retry policy.
     bool skip_access_check = false;
+    /// False skips only the batch probe. The metadata storage sets it from `conditionalBatchProbeApplies`.
+    bool probe_conditional_batch_delete = true;
 
     /// The CAS retry controller's budget (cas-s3-timeout-retry-control), validated against
     /// `mount_lease_ttl_ms` at writable open (`Pool::open` calls `validateCasRequestBudget`) — an
@@ -469,7 +480,7 @@ public:
     void beginTeardown() noexcept;
     bool teardownBegun() const noexcept;
     /// The GC scheduler's per-tick cleanup of this mount's own idle `Creating` catalog rows; stops at teardown
-    /// or once `stop_requested` returns true.
+    /// or once `stop_requested` returns true, with `ABORTED` when that happens inside a cancel.
     void cancelIdleOwnCreatingRows(const std::function<bool()> & stop_requested = {});
     bool stopAndDrainDetachedWork(uint64_t deadline_ms);
     uint64_t detachedWorkInFlight() const;
@@ -563,13 +574,13 @@ public:
     /// truth-absent on removes/enumeration — is `checkOpAdmitted`; this covers only the terminal states.
     void throwIfLifecycleTerminal() const;
 
-    /// A non-gated, I/O-free lifecycle snapshot for `system.cas_mounts` (spec §7,
-    /// Factory class). Reads only the runtime's atomics — NO backend op — so it is truthful in EVERY
-    /// state, including the terminal ones the store()-class surface refuses. `detail` is the same
-    /// reason text `throwIfLifecycleTerminal` throws (empty while `Live`/`TransientNotLive`), which spec §1
-    /// requires appear verbatim in the snapshot; `since` is the wall-clock second the current non-`Live`
+    /// A non-gated, I/O-free lifecycle snapshot for `system.cas_disks`.
+    /// Reads only the runtime's atomics — NO backend op — so it is truthful in EVERY
+    /// state, including the terminal ones the store()-class surface refuses. `detail` says why the pool is
+    /// not `Live` and what clears it, empty while `Live` with writes admitted; for a terminal state it is
+    /// the reason text `throwIfLifecycleTerminal` throws; `since` is the wall-clock second the current non-`Live`
     /// state was entered (0 while `Live`). The metadata-storage layer maps `lifecycle` to the operator
-    /// vocabulary and derives the enum-clean sub-state word separately (see `CasLifecycleSnapshot`).
+    /// vocabulary and derives the sub-state separately (see `CasDiskSnapshot`).
     struct LifecycleSnapshot
     {
         PoolLifecycle lifecycle = PoolLifecycle::Live;
@@ -580,6 +591,21 @@ public:
     };
     LifecycleSnapshot lifecycleSnapshot() const;
     RenewalProgress renewalProgress() const { return mount_runtime.renewalProgress(); }
+
+    /// What this server knows locally about the pool, for `system.cas_disks`. Sends no store request and takes
+    /// no lock that a store request holds; every member is a snapshot taken on its own, not one instant.
+    struct LocalState
+    {
+        LifecycleSnapshot lifecycle;
+        /// Empty on a read-only open, and while no writer incarnation is claimed.
+        std::optional<uint64_t> writer_epoch;
+        /// `CasMountRuntime::writeAdmissionRemainingMs`; empty on a read-only open and in a terminal lifecycle.
+        std::optional<uint64_t> write_admission_remaining_ms;
+        RenewalDriverState renewal_driver_state = RenewalDriverState::Dormant;
+        RenewalProgress renewal_progress;
+        size_t wedged_namespaces = 0;
+    };
+    LocalState localState();
 
     /// `SYSTEM CAS FORGET` — the operator force-Vanish (spec §5). Drives THIS pool to
     /// `Vanished(forgotten)` with the fence-first protocol, node-locally, regardless of the current
@@ -624,7 +650,7 @@ public:
         const RootNamespace & ns, const String & ref_name, const ManifestRef & manifest, uint64_t build_seq) noexcept;
 
     /// ---- read side ----
-    /// `audit` defaults to `Emit` so every existing caller keeps emitting `RefResolve` unchanged; see
+    /// `audit` defaults to `Emit` so every existing caller reports the resolve unchanged; see
     /// `ResolveAudit`'s doc comment (`CasRefLedger.h`) for the one `Deferred` call site.
     std::optional<Resolved> resolveRef(const RootNamespace & ns, const String & ref_name, bool allow_stale = false,
                                        ResolveAudit audit = ResolveAudit::Emit);
@@ -637,13 +663,15 @@ public:
     /// throws, and the storage layer answers `Unknown`. Any other ledger answer issues no request.
     ConfirmAnswer confirmExactRef(const RootNamespace & ns, const String & ref_name, const ManifestRef & manifest_ref) const;
     /// The same gate for an in-process copy, on the table runtime `table` pinned when the source was resolved
-    /// (`CasRefLedger::confirmPinnedRef`). One deadline, the request window from the call's start, decides whether the
-    /// ledger waits for a held state lock again and bounds the mount-slot read, which reissues a transient transport failure until then;
-    /// any other failure propagates at once. One wait for the lock is not bounded.
-    /// A pass that answers `Unknown` is asked again, paced by `Retry::backoff`, until `Yes`, `No`, the deadline, a
+    /// (`CasRefLedger::confirmPinnedRef`). The poll's end, the request window from the call's start, decides whether the
+    /// ledger waits for a held state lock again and whether another pass starts. The mount-slot read of a pass binds its own
+    /// request window when it starts, and reissues a transient transport failure until that window ends; any other failure
+    /// propagates at once.
+    /// One wait for the lock is not bounded.
+    /// A pass that answers `Unknown` is asked again, paced by `Retry::backoff`, until `Yes`, `No`, the poll's end, a
     /// refusal of a state the pinned runtime cannot leave, or a pin that can never confirm
-    /// (`CasRefLedger::pinnedTableRetired`). No ledger lock is held between passes. Throws `ABORTED` once the pool's
-    /// teardown has begun.
+    /// (`CasRefLedger::pinnedTableRetired`). A started pass finishes, even past the poll's end.
+    /// No ledger lock is held between passes. Throws `ABORTED` once the pool's teardown has begun.
     ConfirmAnswer confirmPinnedRef(const CasRefLedger::TablePin & table, const RootNamespace & ns, const String & ref_name,
                                    const ManifestRef & manifest_ref) const;
     /// TEST SEAM: runs between the ownership capture and the ledger snapshot.
@@ -766,10 +794,13 @@ public:
     /// `dropNamespace`'s later `build_ops` would see it already gone and undercount
     /// `DropNamespaceStats::precommits`. No other caller passes `true` -- the sweep's behavior for
     /// ordinary writers is unchanged.
+    ///
+    /// `write_attempts`: when set, receives the write attempts of the append that carried the change,
+    /// shared by every caller of that append; 0 when this call appended nothing.
     RefTxnId appendRefOps(const RootNamespace & ns, MutationScope scope,
                          std::function<std::vector<RefOp>(const RefTableState &)> build_ops,
                          RootMutationOrigin origin, RootMutationKind kind,
-                         bool skip_stale_precommit_sweep = false);
+                         bool skip_stale_precommit_sweep = false, uint32_t * write_attempts = nullptr);
 
     /// the synchronous core of one publish attempt -- copies
     /// the live `RefTableState` ONCE under `state_mutex` (candidate `X` = the state's `greatest_applied`
@@ -909,29 +940,40 @@ public:
 
     /// ---- event audit (system.cas_log) ----
     /// The wiring injects a sink (CasEvent -> SystemLog row) when the log is configured; null sink
-    /// (unit tests, log disabled) makes emitEvent a no-op single branch. PartWriteTxn/Gc reach this via
+    /// (unit tests) installs nothing.
+    /// A disabled gate makes `EventEmitter::emit` skip building the event (the single `hasEventSink` branch); a direct
+    /// `emitEvent` still reaches an installed sink. PartWriteTxn/Gc reach this via
     /// their owning Pool. `reason`/`detail` on the event carry the decision's full rationale.
     /// Intended only for pre-open wiring or tests with no active mount thread; later installation races emitters.
     /// Every component that emits (this `Pool`, the ref ledger, the manifest reader, the mount
-    /// renewer) holds a reference to `event_sink_`, so routing that ONE `std::function` through the
+    /// renewer) holds a reference to `event_sink_`, so routing that one sink through the
     /// single `event_dispatcher_` funnels every emitter into serialized, reentrancy-safe delivery.
     /// The forwarder is installed only when a real sink is present so
     /// `hasEventSink`/`event_sink_` stays a truthful "delivery enabled" predicate and the disabled hot
     /// path still skips constructing events entirely.
     void setEventSink(CasEventSink sink)
     {
+        const CasEventSink installed_sink = sink;
         event_dispatcher_.setSink(std::move(sink));
         if (event_dispatcher_.hasSink())
-            event_sink_ = [this](CasEvent e) { event_dispatcher_.emit(std::move(e)); };
+            event_sink_ = installed_sink.withDelivery([this](CasEvent e) { event_dispatcher_.emit(std::move(e)); });
         else
             event_sink_ = {};
     }
+    /// The sink for mount-protocol emitters. Falsy while no event can be delivered, so
+    /// `emitMountEvent` builds nothing; follows a later `setEventSink`. Valid for the lifetime of this `Pool`.
+    CasEventSink mountEventSink() const
+    {
+        return CasEventSink([this](CasEvent e) { emitEvent(std::move(e)); }, [this] { return hasEventSink(); });
+    }
     /// Rvalue-only: forces every call site to `std::move` its (dead-after) `CasEvent` local, so a
     /// site a future edit forgets to update is a COMPILE ERROR here rather than a silent deep copy.
-    void emitEvent(CasEvent && e) const { if (event_sink_) event_sink_(std::move(e)); }
+    void emitEvent(CasEvent && e) const { if (event_sink_.installed()) event_sink_(std::move(e)); }
     /// Cheap predicate so query-frequency hooks can skip constructing the CasEvent (+ its detail map)
-    /// entirely when the log is disabled (sink null) — a true no-op on the production hot path.
+    /// entirely when the sink is off (not installed, or its gate refuses) — a true no-op on the production hot path.
     bool hasEventSink() const noexcept { return static_cast<bool>(event_sink_); }
+    /// The cap on a manifest event's file list; see `CasEventSink::maxFileListEntries`.
+    size_t maxEventFileListEntries() const noexcept { return event_sink_.maxFileListEntries(); }
 
     /// Read the current GC round from `gc/state`. Returns 0 when `gc/state` is absent (pool
     /// never GC'd). Best-effort: its one remaining caller is `tryRemountOnce`'s MountRemount audit
@@ -1033,14 +1075,15 @@ public:
     std::optional<RefTxnId> lastEpochSealForTest(const RootNamespace & ns);
     /// Test seam: this table's append lane state.
     RefLaneState laneStateForTest(const RootNamespace & ns);
+    CasRefLedger::RemovalFlagsForTest removalFlagsForTest(const RootNamespace & ns) { return ref_ledger.removalFlagsForTest(ns); }
 
     /// Whether this resident table still owes a stale-precommit sweep (armed by recovery; re-armed by a
     /// failed attempt; cleared permanently only by a verified-clean sweep).
     bool needsStalePrecommitSweepForTest(const RootNamespace & ns);
 
     /// Number of ref-append lanes currently wedged (an uncertain PUT exhausted its retry budget and
-    /// the lane blocks until the same key resolves durable or is conclusively rejected). Per-disk GC
-    /// health for system.cas_mounts. O(live tables); takes each runtime state lock.
+    /// the lane blocks until the same key resolves durable or is conclusively rejected).
+    /// O(live tables); takes each runtime state lock.
     size_t wedgedRefLaneCount();
 
     /// test seam: blocks until every background snapshot-publish attempt dispatched so far for
@@ -1056,6 +1099,8 @@ public:
     /// test seam: the id of the newest snapshot this resident runtime has confirmed durable (recovered
     /// or published), or `nullopt` if none.
     std::optional<RefTxnId> newestPublishedSnapshotIdForTest(const RootNamespace & ns);
+    /// test seam: the armed snapshot-publish cooldown of resident `ns`, 0 when none or not resident.
+    uint64_t snapshotPublishBackoffMsForTest(const RootNamespace & ns);
 
     /// test seam: whether `ns` has a RECOVERED cached runtime, WITHOUT forcing a recovery to find out.
     bool refTableRecoveredForTest(const RootNamespace & ns);
@@ -1081,6 +1126,11 @@ public:
     /// the direct signal that a settlement failure retained its duty for retry, independent of any
     /// build-floor side effect that could have the same shape for an unrelated reason.
     bool writerCleanupDutiesPendingForTest() const { return writerCleanupDutiesPending(); }
+    /// Test seam: whether a caller is draining the writer cleanup duties of `ns`.
+    bool writerCleanupDrainingForTest(const RootNamespace & ns) const;
+    /// TEST SEAM: runs under the cleanup-duty mutex each time a caller finds another drainer and waits for it.
+    /// Must not take that mutex. Set only while no drain runs.
+    void setWriterCleanupWaitHookForTest(std::function<void()> hook) { writer_cleanup_wait_hook_for_test = std::move(hook); }
 
     /// Test-only hook: called by `flushRefBatch`
     /// right before it carves a batch, i.e. AFTER the table is already recovered -- the one otherwise
@@ -1089,6 +1139,9 @@ public:
     /// caller's item join `rt->pending` before the carve, forcing deterministic co-batching.
     void setRefPreCarveHookForTest(std::function<void()> hook) { ref_ledger.setRefPreCarveHookForTest(std::move(hook)); }
 
+    /// Test-only: fires on a queued ref-log follower at each evaluation of its wait condition.
+    void setRefFollowerWaitHookForTest(std::function<void(FollowerWaitPhase)> hook) { ref_ledger.setRefFollowerWaitHookForTest(std::move(hook)); }
+
     /// Test-only: pre-tenure fault seam for the append-lane leadership acquisition; forwards to
     /// `CasRefLedger::setRefPreTenureHookForTest` (see it for the baton-safety contract).
     void setRefPreTenureHookForTest(std::function<void()> hook) { ref_ledger.setRefPreTenureHookForTest(std::move(hook)); }
@@ -1096,6 +1149,13 @@ public:
     {
         ref_ledger.setAppendAfterRuntimeCaptureHookForTest(std::move(hook));
     }
+    /// Test-only: forwards to `CasRefLedger::setRefResolveHookForTest`.
+    void setRefResolveHookForTest(std::function<void(const RootNamespace &, const String &)> hook)
+    {
+        ref_ledger.setRefResolveHookForTest(std::move(hook));
+    }
+    /// Reports a resolve served from a retained view to the hook above; a no-op without one.
+    void noteRefResolved(const RootNamespace & ns, const String & ref_name) const { ref_ledger.noteRefResolved(ns, ref_name); }
     void setReadBeforeStateLockHookForTest(std::function<void()> hook)
     {
         ref_ledger.setReadBeforeStateLockHookForTest(std::move(hook));
@@ -1188,6 +1248,9 @@ public:
     /// background workers start.
     void setRefRecoveryRetrySleepForTest(
         std::function<void(uint64_t, const std::optional<DetachedStopToken> &)> sleep_fn);
+
+    /// Test-only: replace the single-slice sleep inside the default recovery retry delay. Same rule.
+    void setRefRecoveryRetrySliceSleepForTest(std::function<void(uint64_t)> sleep_fn);
 
     /// Queue depth for the ref-append-lane tests (mirrors `shardQueuePendingForTest`): how many
     /// `appendRefOps` callers are enqueued for `ns` right now.
@@ -1377,6 +1440,8 @@ private:
     /// pool_layout so it is constructed after every dependency it is injected with.
     CasMountRuntime mount_runtime;
 
+    /// TEST SEAM for `setWriterCleanupWaitHookForTest`.
+    std::function<void()> writer_cleanup_wait_hook_for_test = {};
     /// TEST SEAM for `setConfirmAfterOwnershipCaptureHookForTest`; set only while no confirm runs.
     std::function<void()> confirm_after_ownership_capture_hook_for_test = {};
     /// TEST SEAM for `setConfirmAfterLedgerSnapshotHookForTest`; set only while no confirm runs.
@@ -1397,13 +1462,12 @@ private:
 
     mutable std::atomic<bool> blob_token_rejection_reported{false};
 
-    /// The single home of the per-lifecycle reason detail (spec §1) — the human-readable text that
-    /// names the ACTUAL sub-state, WITHOUT the `content-addressed pool '<id>' ` prefix. Both
-    /// `throwIfLifecycleTerminal` (which prefixes it and throws) and the non-gated `lifecycleSnapshot`
-    /// (which surfaces it verbatim in the system table) read it, so the error message and the introspection
-    /// row can never drift. Empty for `Live`/`TransientNotLive` (no terminal detail); for
-    /// `VanishedForgotten` it prefers the stored `vanishedReason()` (carrying the operator's decommission
-    /// timestamp) and falls back to the static text when none was recorded (a forced-for-test state).
+    /// The reason detail of a lifecycle state, WITHOUT the `content-addressed pool '<id>' ` prefix. It holds the
+    /// terminal texts, which `throwIfLifecycleTerminal` (prefixed, thrown) and `lifecycleSnapshot` (verbatim) both
+    /// read, so the error message and the system table agree. Its `TransientNotLive` case calls
+    /// `writesPausedDetail`. Empty for `Live`. For `VanishedForgotten` it prefers the stored `vanishedReason()`
+    /// (carrying the operator's decommission timestamp) and falls back to the static text when none was recorded
+    /// (a forced-for-test state).
     String lifecycleReasonDetail(PoolLifecycle lc) const;
 
     /// The ref-log is never trimmed here: trimming needs GC's fold state

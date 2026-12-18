@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <functional>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -20,7 +21,8 @@ namespace DB::Cas
 /// The deadline of one offline tool run (`cas-fsck`, `cas-migrate-pool`), fixed once on the clock of the request plane
 /// the tool sends through. The tool's checks and the engine's refusal of a late request read that one clock, so running
 /// out of time is the tool's `TIMEOUT_EXCEEDED`, never a failed request. Default-constructed: no deadline.
-/// Safe to read from several threads.
+/// It can also carry an interruption check that every `check` and `bound` runs first, so a caller that has no deadline
+/// can still stop the scan at the same points. Safe to read from several threads if the interruption check is.
 class ToolDeadline
 {
 public:
@@ -34,6 +36,14 @@ public:
         , tool(std::move(tool_))
         , advice(std::move(advice_))
     {
+    }
+
+    /// A copy whose `check` and `bound` call `interrupt` first; it throws to stop the scan.
+    ToolDeadline withInterrupt(std::function<void()> interrupt_) const
+    {
+        ToolDeadline copy = *this;
+        copy.interrupt = std::move(interrupt_);
+        return copy;
     }
 
     bool passed() const { return requests && requests->nowMs() >= deadline_ms; }
@@ -52,9 +62,11 @@ public:
         throw Exception(ErrorCodes::TIMEOUT_EXCEEDED, "{}: exceeded the deadline during '{}' — {}.", tool, phase, advice);
     }
 
-    /// Throws `TIMEOUT_EXCEEDED` naming `phase` once the deadline has passed.
+    /// Runs the interruption check, then throws `TIMEOUT_EXCEEDED` naming `phase` once the deadline has passed.
     void check(std::string_view phase) const
     {
+        if (interrupt)
+            interrupt();
         if (passed())
             throwExceeded(phase);
     }
@@ -66,8 +78,8 @@ public:
         check(phase);
         if (!requests)
             return Retry::standard();
-        const Retry chosen = op.freeze(Retry::standard()).cappedAt(deadline_ms);
-        if (!op.oneAttemptFitsBefore(*chosen.policy_deadline_ms))
+        const Retry chosen = Retry::standard().cappedAt(deadline_ms);
+        if (!op.oneAttemptFits(chosen))
             throwExceeded(phase);
         return chosen;
     }
@@ -91,6 +103,7 @@ private:
     uint64_t deadline_ms = 0;
     std::string tool;
     std::string advice;
+    std::function<void()> interrupt;
 };
 
 }
