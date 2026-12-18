@@ -6,7 +6,6 @@
 
 #include <aws/core/client/AWSError.h>
 #include <aws/core/http/HttpResponse.h>
-#include <aws/core/http/HttpTypes.h>
 
 namespace DB::S3
 {
@@ -18,26 +17,26 @@ namespace DB::S3
 /// evaluate them instead of the request's own condition, and error accounting is then undefined.
 struct ExpectedAnswers
 {
-    /// Any 404 to a HEAD, or a 404 whose parsed `<Code>` is `NoSuchKey` to a GET or to a write or delete with its own
-    /// `If-Match`. A HEAD answer has no body, so it cannot tell a missing bucket from a missing key: a missing bucket
-    /// is not counted through a declaring HEAD. A later request with an error document can report it, if one is sent.
+    /// A 404 whose parsed `<Code>` is `NoSuchKey`, to a GET or to a write or delete with its own `If-Match`.
+    /// A missing bucket or upload, or a 404 without an error document, still counts.
     bool missing_key = false;
     /// A 412 `PreconditionFailed` to a write, for the condition the write itself sends.
     bool precondition_failed = false;
+    /// Any 404. `Client::getConfirmableAnswers` derives it for a HEAD that declares `missing_key` and ignores a
+    /// declaration of it. A HEAD answer has no body, so a missing bucket is not told from a missing key and not counted.
+    bool missing_key_by_status = false;
 };
 
-/// True when the parsed `error` to a request sent with `method` is one of the `expected` answers: the status and the
-/// parsed `<Code>` name must both match, except for a HEAD, whose answer has no `<Code>`. The SDK error type alone does
-/// not do, because the SDK maps a name to it by hash.
+/// True when the parsed `error` is one of the `expected` answers: the status and the parsed `<Code>` name must both
+/// match, unless `missing_key_by_status` makes a 404 enough. The SDK error type alone does not do, because the SDK maps
+/// a name to it by hash.
 template <typename ErrorType>
-bool isExpectedAnswer(
-    const ExpectedAnswers & expected, Aws::Http::HttpMethod method, const Aws::Client::AWSError<ErrorType> & error)
+bool isExpectedAnswer(const ExpectedAnswers & expected, const Aws::Client::AWSError<ErrorType> & error)
 {
     switch (error.GetResponseCode())
     {
         case Aws::Http::HttpResponseCode::NOT_FOUND:
-            return expected.missing_key
-                && (method == Aws::Http::HttpMethod::HTTP_HEAD || error.GetExceptionName() == "NoSuchKey");
+            return expected.missing_key_by_status || (expected.missing_key && error.GetExceptionName() == "NoSuchKey");
         case Aws::Http::HttpResponseCode::PRECONDITION_FAILED:
             return expected.precondition_failed && error.GetExceptionName() == "PreconditionFailed";
         default:

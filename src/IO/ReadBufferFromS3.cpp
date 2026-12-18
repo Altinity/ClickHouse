@@ -775,8 +775,7 @@ Aws::S3::Model::GetObjectResult ReadBufferFromS3::sendRequest(size_t attempt, si
             "retry the query, or set s3_validate_etag_on_read=0 to disable this check",
             bucket, key, expected_etag);
 
-    if (S3::isExpectedAnswer(
-            S3::Client::getConfirmableAnswers(req, Aws::Http::HttpMethod::HTTP_GET), Aws::Http::HttpMethod::HTTP_GET, error))
+    if (S3::isExpectedAnswer(S3::Client::getConfirmableAnswers(req, Aws::Http::HttpMethod::HTTP_GET), error))
         throw S3::constructNotCounted([&] { return DeclaredMissingObject(error.GetMessage(), error.GetErrorType()); });
 
     throw S3Exception(error.GetMessage(), error.GetErrorType());

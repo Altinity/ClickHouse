@@ -974,7 +974,7 @@ RequestResult Client::processRequestResult(
 
     /// A caller under the 404 scope handles the error itself; a declared answer is an outcome, not an error.
     const bool is_expected = Expect404ResponseScope::is404Expected()
-        || S3::isExpectedAnswer(getConfirmableAnswers(request, method), method, outcome.GetError());
+        || S3::isExpectedAnswer(getConfirmableAnswers(request, method), outcome.GetError());
 
     String enriched_message = fmt::format(
         "{} {}",
@@ -1088,8 +1088,8 @@ bool hasHeader(const Aws::Http::HeaderValueCollection & headers, const std::stri
 
 }
 
-/// A 412 only to a write that sends its own condition, a missing key only to a GET, a HEAD, or a write or delete that
-/// sends its own `If-Match`.
+/// A 412 only to a write that sends its own condition, a missing key only to a GET or to a write or delete that sends
+/// its own `If-Match`, and any 404 to a HEAD, whose answer has no `<Code>`.
 ExpectedAnswers Client::getConfirmableAnswers(const Aws::AmazonWebServiceRequest & request, Aws::Http::HttpMethod method)
 {
     const auto * wrapper = dynamic_cast<const RequestWithNativeConditionalMode *>(&request);
@@ -1103,8 +1103,8 @@ ExpectedAnswers Client::getConfirmableAnswers(const Aws::AmazonWebServiceRequest
         || method == Aws::Http::HttpMethod::HTTP_DELETE;
     if (!is_write)
         return {
-            .missing_key = declared.missing_key
-                && (method == Aws::Http::HttpMethod::HTTP_GET || method == Aws::Http::HttpMethod::HTTP_HEAD)};
+            .missing_key = declared.missing_key && method == Aws::Http::HttpMethod::HTTP_GET,
+            .missing_key_by_status = declared.missing_key && method == Aws::Http::HttpMethod::HTTP_HEAD};
 
     const auto own_headers = request.GetHeaders();
     const auto sends_own = [&](const std::string & name)
@@ -1158,8 +1158,7 @@ Aws::Client::AWSError<Aws::Client::CoreErrors> Client::BuildAWSError(const std::
     try
     {
         auto error = Aws::S3::S3Client::BuildAWSError(response);
-        deferred_error.settle(
-            http_request && S3::isExpectedAnswer(http_request->getExpectedAnswers(), http_request->GetMethod(), error));
+        deferred_error.settle(http_request && S3::isExpectedAnswer(http_request->getExpectedAnswers(), error));
         return error;
     }
     catch (...)
