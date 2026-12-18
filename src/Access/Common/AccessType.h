@@ -321,6 +321,8 @@ enum class AccessType : uint16_t
     M(SHOW_HANDLERS, "SHOW HANDLER", GLOBAL, HANDLER_ADMIN) /* allows to see SQL-defined HTTP handlers in system.handlers */\
     M(HANDLER_ADMIN, "", GROUP, ALL) /* allows to create, alter, drop and see SQL-defined HTTP handlers */\
     M(SET_DEFINER, "", DEFINER, ALL) \
+    M(USE_SERVICE_IDENTITY, "", TABLE, ALL) /* allows EXPORT PARTITION or EXPORT PART into a table whose catalog forwards user tokens
+                                               to run as the service identity of the database */ \
     \
     M(TABLE_ENGINE, "TABLE ENGINE", TABLE_ENGINE, ALL) \
     \

@@ -1,4 +1,5 @@
 #include <Interpreters/ContentAddressedGarbageCollectionLog.h>
+#include <Interpreters/CasSystemLogQueue.h>
 #include <base/getFQDNOrHostName.h>
 #include <DataTypes/DataTypeDate.h>
 #include <DataTypes/DataTypeDateTime.h>
@@ -49,7 +50,7 @@ ColumnsDescription ContentAddressedGarbageCollectionLogElement::getColumnsDescri
         {"entries_condemned", std::make_shared<DataTypeUInt64>(), "Retired entries newly condemned this round (retired-cursor pipeline stage 1)."},
         {"entries_intent_confirmed", std::make_shared<DataTypeUInt64>(), "Rows committed `pending` this round: blobs whose deletion intent this round created or found and confirmed. A later round whose cut shows in-degree 0 deletes the body."},
         {"entries_bodies_deleted", std::make_shared<DataTypeUInt64>(), "Exact-token deletes of blob bodies of `pending` rows answered this round."},
-        {"entries_body_delete_failed", std::make_shared<DataTypeUInt64>(), "Pending blob deletes whose HEAD or exact-token DELETE failed this round. Each such row stays `pending` and is retried in the next round; a non-zero value fails the round."},
+        {"entries_body_delete_failed", std::make_shared<DataTypeUInt64>(), "Counts each pending row with a failed `HEAD` or body-delete job, plus one per refused job enqueue. A failure leaves the round uncommitted."},
         {"fence_outs", std::make_shared<DataTypeUInt64>(), "Expired mounts fenced out by this round's heartbeat floor."},
         {"anomalies", std::make_shared<DataTypeUInt64>(), "Fold clamps surfaced (and survived) this round; steady >0 warrants a look at the round log details."},
         {"duration_ms", std::make_shared<DataTypeUInt64>(), "Round wall-clock duration (Finish)."},
@@ -125,6 +126,42 @@ void ContentAddressedGarbageCollectionLogElement::appendToBlock(MutableColumns &
             map.push_back(Tuple{k, v});
         columns[i++]->insert(map);
     }
+}
+
+namespace
+{
+
+CasSystemLogQueue<ContentAddressedGarbageCollectionLogElement> & logQueue()
+{
+    static CasSystemLogQueue<ContentAddressedGarbageCollectionLogElement> instance("cas_gc_log");
+    return instance;
+}
+
+}
+
+ContentAddressedGarbageCollectionLog::ContentAddressedGarbageCollectionLog(ContextPtr context_, const SystemLogSettings & settings_)
+    : SystemLog<ContentAddressedGarbageCollectionLogElement>(context_, settings_, getLogQueue(settings_.queue_settings))
+{
+}
+
+std::shared_ptr<ContentAddressedGarbageCollectionLog::Queue> ContentAddressedGarbageCollectionLog::getLogQueue(const SystemLogQueueSettings & settings)
+{
+    return logQueue().getOrCreate(settings);
+}
+
+std::shared_ptr<ContentAddressedGarbageCollectionLog::Queue> ContentAddressedGarbageCollectionLog::tryGetLogQueue()
+{
+    return logQueue().tryGet();
+}
+
+bool ContentAddressedGarbageCollectionLog::hasLogQueue() noexcept
+{
+    return logQueue().exists();
+}
+
+void ContentAddressedGarbageCollectionLog::createLogQueueEarly(const Context & context_)
+{
+    logQueue().createEarly(context_);
 }
 
 }

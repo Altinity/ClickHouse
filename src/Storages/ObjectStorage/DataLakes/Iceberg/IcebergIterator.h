@@ -17,6 +17,7 @@
 
 #include <condition_variable>
 #include <mutex>
+#include <span>
 #include <vector>
 #include <base/defines.h>
 
@@ -37,6 +38,13 @@ namespace Iceberg
 {
 class ManifestFilesPrefetcher;
 }
+
+/// The deletes of `deletes_objects` (sorted) in the partition of `data_object_` with a sequence number that applies to it.
+std::span<const Iceberg::ProcessedManifestFileEntryPtr> defineDeletesSpan(
+    Iceberg::ProcessedManifestFileEntryPtr data_object_,
+    const std::vector<Iceberg::ProcessedManifestFileEntryPtr> & deletes_objects,
+    bool is_equality_delete,
+    LoggerPtr logger);
 
 class IcebergIterator : public IObjectIterator
 {
@@ -76,6 +84,8 @@ private:
     /// unguarded once it has gone through `ensureDeletesReady`.
     std::vector<Iceberg::ProcessedManifestFileEntryPtr> deletion_vector_files;
     std::vector<Iceberg::ProcessedManifestFileEntryPtr> parquet_position_deletes_files;
+    /// `parquet_position_deletes_files` grouped by the data file path both bounds name.
+    Iceberg::PositionDeletesByDataFile parquet_position_deletes_by_data_file;
     std::vector<Iceberg::ProcessedManifestFileEntryPtr> equality_deletes_files;
     std::mutex deletes_mutex;
     std::condition_variable delete_manifest_parsed;

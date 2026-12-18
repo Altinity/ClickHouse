@@ -43,6 +43,10 @@ struct ClickHouseTypeAnnotation
 /// ClickHouse type annotations in effect for the fields of a schema, by field id.
 using ClickHouseTypeAnnotations = std::map<Int32, ClickHouseTypeAnnotation>;
 
+/// The `initial-default` of the schema field `field` as a value of its ClickHouse type `type`, or nullopt if the field
+/// has none. Throws ICEBERG_SPECIFICATION_VIOLATION if the default is malformed.
+std::optional<Field> getIcebergInitialDefault(const Poco::JSON::Object::Ptr & field, const DataTypePtr & type);
+
 /**
  * Iceberg supports the following data types (see https://iceberg.apache.org/spec/#schemas-and-data-types):
  * - Primitive types:
@@ -148,7 +152,8 @@ public:
     DataTypePtr getClickHouseFieldType(
         const Poco::JSON::Object::Ptr & field, const ClickHouseTypeAnnotations & clickhouse_type_annotations, ContextPtr context_);
 
-    static std::unordered_map<String, Int64> traverseSchema(Poco::JSON::Array::Ptr schema);
+    /// With `struct_paths`, also the paths of `ColumnMapper::getIcebergStructPath`.
+    static std::unordered_map<String, Int64> traverseSchema(Poco::JSON::Array::Ptr schema, std::unordered_map<String, String> * struct_paths = nullptr);
 
     /// The largest field id in `schema`, nested ids included.
     static Int64 getMaxFieldId(Poco::JSON::Array::Ptr schema);
@@ -159,6 +164,9 @@ public:
     /// Paths whose Iceberg field is `optional` (required=false). A complex container is never
     /// Nullable in the ClickHouse type, so a writer emitting Iceberg `required` must consult this.
     static std::unordered_set<String> collectIcebergOptionalPaths(Poco::JSON::Array::Ptr schema);
+
+    /// The effective `initial-default` of the fields (including nested ones) that have one, by the paths of `traverseSchema`.
+    static std::unordered_map<String, ColumnMapper::IcebergInitialDefault> collectIcebergInitialDefaults(Poco::JSON::Array::Ptr schema);
 
     void registerSnapshotWithSchemaId(Int64 snapshot_id, Int32 schema_id);
     Int32 getSchemaIdForSnapshot(Int64 snapshot_id) const;

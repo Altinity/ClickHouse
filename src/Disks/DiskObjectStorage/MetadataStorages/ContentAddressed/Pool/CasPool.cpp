@@ -101,7 +101,7 @@ void logSkippedCapabilityProbe(const String & srid, const String & pool_prefix, 
 {
     LOG_INFO(getLogger("CasPool"),
         "CAS pool '{}' (prefix '{}'): the capability probe was skipped ({}); unverified on this mount: bucket "
-        "versioning, conditional-write support, list-after-write visibility",
+        "versioning, conditional-write support, list-after-write visibility, conditional batch deletion",
         srid, pool_prefix, reason);
 }
 
@@ -583,9 +583,11 @@ PoolPtr Pool::open(BackendPtr backend, PoolConfig config)
             /// namespace only (never the content planes) — acceptable.
             const UInt128 probe_uid = (static_cast<UInt128>(thread_local_rng()) << 64) | thread_local_rng();
             CasOperation probe_op = bootstrap_requests.admit();
-            runCapabilityProbe(probe_op, config.pool_prefix + "/_probe/" + u128ToHex(probe_uid));
+            const CapabilityProbeResult probe_result = runCapabilityProbe(
+                probe_op, config.pool_prefix + "/_probe/" + u128ToHex(probe_uid), config.probe_conditional_batch_delete);
             /// A writable mount may run GC, which creates and deletes intents; its writers read them.
             runIntentPrefixProbe(probe_op, layout, IntentPrefixRights::ReadWrite);
+            probe_backend.pinConditionalBatchDeleteSupport(probe_result.conditional_batch_delete_supported);
         }
         else
         {
@@ -762,7 +764,7 @@ void Pool::mountWritable(PoolPtr & store, UInt128 our_uuid, MountClaimPolicy pol
     CasOperation owner_op = store->gc_requests.admit();
     const uint64_t owner_life = claimOwnerOrThrow(
         owner_op, store->pool_layout, srid, our_uuid, observe_catalog, claim_retired_policy,
-        [s = store.get()](CasEvent e) { s->emitEvent(std::move(e)); });
+        store->mountEventSink());
     store->recorded_owner_life = owner_life;
 
     const auto now_ms = []() -> uint64_t
@@ -816,9 +818,9 @@ void Pool::mountWritable(PoolPtr & store, UInt128 our_uuid, MountClaimPolicy pol
     /// Mount-slot writer audit (the "foreign writer" instrument): route every mount-slot
     /// write/conflict event through the Pool's own sink. The factory installs the configured sink
     /// before this mount protocol starts, including before either runtime worker can emit.
-    /// `s` outlives the lambda: the runtime-owned renewer and workers are stopped before `Pool`
-    /// destruction reaches the event dispatcher.
-    const auto emit_mount_event = [s = store.get()](CasEvent e) { s->emitEvent(std::move(e)); };
+    /// The sink is falsy while no event can be delivered. It points at the `Pool`: the runtime-owned
+    /// renewer and workers that use it stop before `Pool` destruction reaches the event dispatcher.
+    const CasEventSink emit_mount_event = store->mountEventSink();
 
     Pool * raw = store.get();
 
@@ -1670,7 +1672,7 @@ bool Pool::tryRemountOnce()
 
         /// Mount-slot writer audit: `this` is already fully open (setEventSink ran long ago), so
         /// unlike the initial `open`, every event fired below reaches the real sink immediately.
-        const auto emit_mount_event = [this](CasEvent e) { emitEvent(std::move(e)); };
+        const CasEventSink emit_mount_event = mountEventSink();
 
         /// Routes through `mount_runtime.waitSleep` (which itself routes through `config.wait_sleep_fn`
         /// when a test injected one) rather than a bare `sleep_for` directly, so a test intercepting

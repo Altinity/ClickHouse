@@ -103,6 +103,8 @@ std::shared_ptr<const ActionsDAG> makeManifestFilterDag(const ActionsDAG * filte
     return std::make_shared<ActionsDAG>(filter_dag->clone());
 }
 
+}
+
 std::span<const ProcessedManifestFileEntryPtr> defineDeletesSpan(
     ProcessedManifestFileEntryPtr data_object_,
     const std::vector<ProcessedManifestFileEntryPtr> & deletes_objects,
@@ -169,8 +171,6 @@ std::span<const ProcessedManifestFileEntryPtr> defineDeletesSpan(
             data_object_->dumpDeletesMatchingInfo());
     }
     return {beg_it, end_it};
-}
-
 }
 
 IcebergIterator::IcebergIterator(
@@ -283,6 +283,7 @@ void IcebergIterator::ensureDeletesReady()
             std::sort(equality_deletes_files.begin(), equality_deletes_files.end());
             std::sort(deletion_vector_files.begin(), deletion_vector_files.end());
             std::sort(parquet_position_deletes_files.begin(), parquet_position_deletes_files.end());
+            parquet_position_deletes_by_data_file = Iceberg::groupPositionDeletesByDataFile(parquet_position_deletes_files);
             deletes_ready = true;
             delete_manifest_parsed.notify_all();
             break;
@@ -548,41 +549,61 @@ ObjectInfoPtr IcebergIterator::next(size_t)
 
         if (!has_deletion_vector)
         {
-            for (const auto & position_delete :
-                 defineDeletesSpan(manifest_file_entry, parquet_position_deletes_files, /* is_equality_delete */ false, logger))
+            const size_t suitable_position_deletes
+                = defineDeletesSpan(manifest_file_entry, parquet_position_deletes_files, /* is_equality_delete */ false, logger).size();
+            size_t applied_position_deletes = 0;
+            auto apply_position_delete = [&](const Iceberg::ProcessedManifestFileEntryPtr & position_delete)
             {
                 const auto & lower = position_delete->parsed_entry->lower_reference_data_file_path;
                 const auto & upper = position_delete->parsed_entry->upper_reference_data_file_path;
-                bool can_contain_data_file_deletes
-                    = (!lower.has_value() || *lower <= data_file_path)
-                    && (!upper.has_value() || *upper >= data_file_path);
-                /// Skip position deletes that do not match the data file path.
-                if (!can_contain_data_file_deletes)
+                LOG_TEST(
+                    logger,
+                    "Processing position delete file `{}` for data file `{}` with reference data file bounds: "
+                    "(lower bound: `{}`, upper bound: `{}`)",
+                    position_delete->parsed_entry->file_path_key,
+                    data_file_path,
+                    lower.has_value() ? lower->serialize() : "[no lower bound]",
+                    upper.has_value() ? upper->serialize() : "[no upper bound]");
+                object_info->addPositionDeleteObject(position_delete, position_delete->parsed_entry->file_path_key.serialize());
+                ++applied_position_deletes;
+            };
+            if (suitable_position_deletes != 0)
+            {
+                /// Both bounds are this data file path, so no bounds check is needed.
+                if (auto it = parquet_position_deletes_by_data_file.single_data_file.find(data_file_path);
+                    it != parquet_position_deletes_by_data_file.single_data_file.end())
                 {
-                    ProfileEvents::increment(ProfileEvents::IcebergMinMaxPrunedDeleteFiles);
-                    LOG_TEST(
-                        logger,
-                        "Skipping position delete file `{}` for data file `{}` because position delete has out of bounds reference data file "
-                        "bounds: "
-                        "(lower bound: `{}`, upper bound: `{}`)",
-                        position_delete->parsed_entry->file_path_key,
-                        data_file_path,
-                        lower.has_value() ? lower->serialize() : "[no lower bound]",
-                        upper.has_value() ? upper->serialize() : "[no upper bound]");
+                    for (const auto & position_delete :
+                         defineDeletesSpan(manifest_file_entry, it->second, /* is_equality_delete */ false, logger))
+                        apply_position_delete(position_delete);
                 }
-                else
+                for (const auto & position_delete :
+                     defineDeletesSpan(manifest_file_entry, parquet_position_deletes_by_data_file.other, /* is_equality_delete */ false, logger))
                 {
-                    ProfileEvents::increment(ProfileEvents::IcebergMinMaxNonPrunedDeleteFiles);
-                    LOG_TEST(
-                        logger,
-                        "Processing position delete file `{}` for data file `{}` with reference data file bounds: "
-                        "(lower bound: `{}`, upper bound: `{}`)",
-                        position_delete->parsed_entry->file_path_key,
-                        data_file_path,
-                        lower.has_value() ? lower->serialize() : "[no lower bound]",
-                        upper.has_value() ? upper->serialize() : "[no upper bound]");
-                    object_info->addPositionDeleteObject(position_delete, position_delete->parsed_entry->file_path_key.serialize());
+                    const auto & lower = position_delete->parsed_entry->lower_reference_data_file_path;
+                    const auto & upper = position_delete->parsed_entry->upper_reference_data_file_path;
+                    bool can_contain_data_file_deletes
+                        = (!lower.has_value() || *lower <= data_file_path)
+                        && (!upper.has_value() || *upper >= data_file_path);
+                    /// Skip position deletes that do not match the data file path.
+                    if (!can_contain_data_file_deletes)
+                    {
+                        LOG_TEST(
+                            logger,
+                            "Skipping position delete file `{}` for data file `{}` because position delete has out of bounds reference data file "
+                            "bounds: "
+                            "(lower bound: `{}`, upper bound: `{}`)",
+                            position_delete->parsed_entry->file_path_key,
+                            data_file_path,
+                            lower.has_value() ? lower->serialize() : "[no lower bound]",
+                            upper.has_value() ? upper->serialize() : "[no upper bound]");
+                        continue;
+                    }
+                    apply_position_delete(position_delete);
                 }
+                /// Includes the delete files of other data files, which the lookup never visits.
+                ProfileEvents::increment(ProfileEvents::IcebergMinMaxPrunedDeleteFiles, suitable_position_deletes - applied_position_deletes);
+                ProfileEvents::increment(ProfileEvents::IcebergMinMaxNonPrunedDeleteFiles, applied_position_deletes);
             }
         }
 

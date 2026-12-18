@@ -21,11 +21,15 @@
 
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <ctime>
 #include <limits>
+#include <numeric>
+#include <string_view>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
 
 namespace ProfileEvents
@@ -46,6 +50,7 @@ namespace DB::ErrorCodes
     extern const int BAD_ARGUMENTS;
     extern const int CAS_DELETE_MARKER;
     extern const int CORRUPTED_DATA;
+    extern const int LIMIT_EXCEEDED;
     extern const int LOGICAL_ERROR;
     extern const int MEMORY_LIMIT_EXCEEDED;
     extern const int NETWORK_ERROR;
@@ -188,6 +193,15 @@ bool isRefreshableCredentialError([[maybe_unused]] const std::exception & e)
 #endif
 }
 
+bool isAccessRefusal([[maybe_unused]] const std::exception & e)
+{
+#if USE_AWS_S3
+    if (const auto * s3 = dynamic_cast<const S3Exception *>(&e))
+        return S3::isAccessDeniedError(*s3) || isRefreshableCredentialError(e);
+#endif
+    return false;
+}
+
 namespace
 {
 
@@ -276,15 +290,15 @@ bool isDefinitelyRefusedWrite([[maybe_unused]] const std::exception & e)
             return true;
     }
 #if USE_AWS_S3
-    if (const auto * s3 = dynamic_cast<const S3Exception *>(&e))
-        /// The refresh class is included rather than left to overlap: the two name lists agree, but
-        /// `InvalidSignature` carries a code `isAccessDeniedError` does not match, and an error that is
-        /// refreshable without being refusable would spend the whole deadline whenever no refresh is
-        /// available -- which is every CAS disk today.
-        return S3::isMalformedRequestError(*s3) || S3::isEntityTooLargeError(*s3)
-            || S3::isAccessDeniedError(*s3) || isRefreshableCredentialError(e);
+    /// `isAccessRefusal` covers the refresh class too: the two name lists agree, but `InvalidSignature`
+    /// carries a code `isAccessDeniedError` does not match, and an error that is refreshable without
+    /// being refusable would spend the whole deadline whenever no refresh is available -- which is
+    /// every CAS disk today.
+    if (const auto * s3 = dynamic_cast<const S3Exception *>(&e);
+        s3 && (S3::isMalformedRequestError(*s3) || S3::isEntityTooLargeError(*s3)))
+        return true;
 #endif
-    return false;
+    return isAccessRefusal(e);
 }
 
 bool isConnectFailureHint([[maybe_unused]] const std::exception & e)
@@ -628,28 +642,122 @@ bool CasOperation::fits(uint64_t needed_ms, const Retry::Bound & bound) const
     return needed_ms <= bound.deadline_ms - now;
 }
 
+namespace
+{
+
+/// An empty result lets the caller report the marked key outside the retry loop.
+std::optional<Removal> toRemoval(const Backend::RawRemoval raw)
+{
+    switch (raw)
+    {
+        case Backend::RawRemoval::Removed: return Removal::Removed;
+        case Backend::RawRemoval::Gone: return Removal::Gone;
+        case Backend::RawRemoval::Mismatch: return Removal::Mismatch;
+        case Backend::RawRemoval::DeleteMarker: return std::nullopt;
+    }
+    UNREACHABLE();
+}
+
+[[noreturn]] void throwDeleteMarker(std::string_view operation, const String & key)
+{
+    throw Exception(ErrorCodes::CAS_DELETE_MARKER,
+        "CAS {} created a delete marker for '{}'. The store creates delete markers when bucket versioning is enabled or suspended. "
+        "CAS requires a bucket where versioning has never been enabled.", operation, key);
+}
+
+/// Ordered by priority when a complete batch response reports different errors for different keys.
+enum class ReadFaultAction
+{
+    Retry,
+    RefreshCredentials,
+    Propagate,
+};
+
+ReadFaultAction classifyReadFault(const std::exception & e)
+{
+    if (!isStoreAnswer(e))
+        return ReadFaultAction::Propagate;
+    if (isRefreshableCredentialError(e))
+        return ReadFaultAction::RefreshCredentials;
+    if (isDefinitelyRefusedWrite(e) || isAuthoritativeAbsence(e))
+        return ReadFaultAction::Propagate;
+    /// A delete marker the storage reports on its own proves a versioned bucket, and a resend would read as absent.
+    if (const auto * db = dynamic_cast<const Exception *>(&e); db && db->code() == ErrorCodes::CAS_DELETE_MARKER)
+        return ReadFaultAction::Propagate;
+    /// Throttling, a 5xx, a misrouted bucket, or an unmodeled store error may still be transient.
+    return ReadFaultAction::Retry;
+}
+
+ReadFaultAction classifyReadFault(const std::exception_ptr & error)
+{
+    try
+    {
+        std::rethrow_exception(error);
+    }
+    catch (const std::exception & e)
+    {
+        return classifyReadFault(e);
+    }
+}
+
+}
+
+bool isTransientStoreFault(const std::exception & e)
+{
+    return classifyReadFault(e) == ReadFaultAction::Retry;
+}
+
+bool isStoreThrottling([[maybe_unused]] const std::exception & e)
+{
+#if USE_AWS_S3
+    const auto * s3 = dynamic_cast<const S3Exception *>(&e);
+    if (!s3)
+        return false;
+    /// The SDK maps a bodiless 429 to `SLOW_DOWN` and a bodiless 503 to `SERVICE_UNAVAILABLE`.
+    const Aws::S3::S3Errors code = s3->getS3ErrorCode();
+    if (code == Aws::S3::S3Errors::SLOW_DOWN || code == Aws::S3::S3Errors::SERVICE_UNAVAILABLE
+        || code == Aws::S3::S3Errors::THROTTLING)
+        return true;
+    const String & name = s3->getExceptionName();
+    return name == "SlowDown" || name == "ServiceUnavailable" || name == "TooManyRequests" || name == "Throttling";
+#else
+    return false;
+#endif
+}
+
+namespace
+{
+
+bool isThrottled(const std::exception_ptr & error)
+{
+    try
+    {
+        std::rethrow_exception(error);
+    }
+    catch (const std::exception & e)
+    {
+        return isStoreThrottling(e);
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+}
+
 bool CasOperation::refreshAndClassifyReadFault(const std::exception & e, bool & refresh_attempted, bool & refreshed)
 {
-    /// A local failure -- a bad allocation, a logic error raised inside the attempt -- is not a
-    /// transport fault, and reissuing it would spend the whole deadline replaying the same bug.
-    if (!isStoreAnswer(e))
+    const auto action = classifyReadFault(e);
+    if (action != ReadFaultAction::RefreshCredentials)
+        return action == ReadFaultAction::Propagate;
+
+    /// Only one refresh per call. Another client signed with the same credentials would replay the denial.
+    if (refresh_attempted)
         return true;
-    /// A credential failure gets ONE refresh per call -- the storage hands back a fresh client every
-    /// time it is asked, so refreshing per attempt would reissue a permanent denial to the deadline.
-    /// Without new credentials nothing would sign differently, so a read propagates rather than
-    /// spending its policy on a request that cannot start succeeding.
-    if (isRefreshableCredentialError(e))
-    {
-        if (refresh_attempted)
-            return true;
-        refresh_attempted = true;
-        refreshed = owner.backend->refreshCredentials();
-        return !refreshed;
-    }
-    /// The store's own answer decides. A refusal it proved never applied, and an authoritative absence,
-    /// both replay identically; everything else -- a throttle, a 5xx, a missing bucket, an unmodeled
-    /// name an S3-compatible store reports -- may still be transient.
-    return isDefinitelyRefusedWrite(e) || isAuthoritativeAbsence(e);
+    refresh_attempted = true;
+    refreshed = owner.backend->refreshCredentials();
+    return !refreshed;
 }
 
 void CasOperation::giveUpReadFenceLost(std::string_view verb, const String & subject, std::string_view when)
@@ -665,11 +773,12 @@ void CasOperation::giveUpReadNoBudget(std::string_view verb, const String & subj
 }
 
 void CasOperation::giveUpReadDeadline(std::string_view verb, const String & subject,
-                                      GaveUp::Source source, uint32_t attempts_made)
+                                      GaveUp::Source source, uint32_t attempts_made, const std::exception_ptr & last_failure)
 {
     last_read_stop = ReadStop::PolicyExhausted;
-    throwCasRequestRetryLater(fmt::format("{} of '{}': gave up at the {} deadline after {} attempt(s)",
-                                          verb, subject, source == GaveUp::Source::Lease ? "lease" : "policy", attempts_made));
+    throwCasRequestRetryLater(fmt::format("{} of '{}': gave up at the {} deadline after {} attempt(s){}",
+                                          verb, subject, source == GaveUp::Source::Lease ? "lease" : "policy", attempts_made,
+                                          last_failure ? "; the last attempt failed: " + getExceptionMessage(last_failure, false) : ""));
 }
 
 std::optional<Object> CasOperation::readUnder(const String & key, const Retry & policy, OnMemoryLimit on_memory_limit)
@@ -721,18 +830,10 @@ Removal CasOperation::removeUnder(const String & key, const String & expected_va
     {
         return owner.backend->remove(key, expected_value, access);
     });
-    switch (raw)
-    {
-        case Backend::RawRemoval::Removed:  return Removal::Removed;
-        case Backend::RawRemoval::Gone:     return Removal::Gone;
-        case Backend::RawRemoval::Mismatch: return Removal::Mismatch;
-        case Backend::RawRemoval::DeleteMarker: break;
-    }
-    /// Thrown outside the attempt loop: a versioned bucket answers this way every time, so reissuing
-    /// would spend the whole deadline to be told the same thing.
-    throw Exception(ErrorCodes::CAS_DELETE_MARKER,
-        "CAS remove of '{}' archived a noncurrent version instead of reclaiming the object: "
-        "the bucket has object versioning enabled", key);
+    if (const auto removal = toRemoval(raw))
+        return removal.value();
+    /// Report the observed marker outside the retry loop so a later attempt cannot mask it.
+    throwDeleteMarker("removal", key);
 }
 
 std::optional<Object> CasOperation::read(const String & key, const Retry & policy, OnMemoryLimit on_memory_limit)
@@ -783,6 +884,198 @@ void CasOperation::removeManyWriteOnce(const std::vector<WriteOnceKey> & keys, c
         owner.backend->removeManyWriteOnce(keys, access);
         return true;
     });
+}
+
+std::vector<Removal> CasOperation::removeManyByConditional(
+    const std::vector<ConditionalRemove> & removals, const Retry & policy, ConditionalDeleteAttemptStats * stats,
+    std::vector<std::optional<Removal>> * answered)
+{
+    return removeManyByConditional(removals, policy, ConditionalDeletePurpose::Remove, stats, answered);
+}
+
+std::vector<Backend::RawConditionalRemove> CasOperation::prepareRawRemovals(const std::vector<ConditionalRemove> & removals) const
+{
+    std::unordered_set<std::string_view> seen_keys;
+    seen_keys.reserve(removals.size());
+
+    std::vector<Backend::RawConditionalRemove> raw_removals;
+    raw_removals.reserve(removals.size());
+
+    for (const ConditionalRemove & removal : removals)
+    {
+        if (!seen_keys.emplace(removal.key).second)
+            throw Exception(ErrorCodes::LOGICAL_ERROR,
+                "CAS removeManyByConditional: duplicate key '{}' in one chunk", removal.key);
+
+        raw_removals.push_back({removal.key, owner.valueFor(removal.key, removal.expected_token)});
+    }
+
+    return raw_removals;
+}
+
+std::vector<Removal> CasOperation::removeManyByConditional(
+    const std::vector<ConditionalRemove> & removals, const Retry & policy, const ConditionalDeletePurpose purpose,
+    ConditionalDeleteAttemptStats * stats, std::vector<std::optional<Removal>> * answered)
+{
+    const bool probing = purpose == ConditionalDeletePurpose::Probe;
+    const size_t limit = probing ? kBulkDeleteMaxKeys : std::min(kBulkDeleteMaxKeys, owner.backend->conditionalBatchDeleteKeyLimit());
+
+    if (removals.size() > limit)
+        throw Exception(ErrorCodes::LIMIT_EXCEEDED,
+            "CAS removeManyByConditional: {} keys in one chunk, the limit is {}. CAS allows at most {} keys. "
+            "On S3, check objects_chunk_size_to_delete and whether the mount probe verified conditional batch deletion.",
+            removals.size(), limit, kBulkDeleteMaxKeys);
+    if (removals.empty())
+        return {};
+
+    throwIfBackgroundStopped();
+    auto raw_removals = prepareRawRemovals(removals);
+    const auto describe_attempt = [&raw_removals]
+    {
+        if (raw_removals.size() == 1)
+            return raw_removals.front().key;
+        return fmt::format("{} (+{} keys)", raw_removals.front().key, raw_removals.size() - 1);
+    };
+    String subject = describe_attempt();
+
+    std::vector<Removal> results(removals.size());
+    std::vector<size_t> original_positions(removals.size());
+    if (answered)
+        answered->assign(removals.size(), std::nullopt);
+
+    std::iota(original_positions.begin(), original_positions.end(), size_t{0});
+
+    const auto send_attempt = [&](TransportAccess & access)
+    {
+        if (stats && access.attemptNo() > 1)
+            stats->keys_resent += raw_removals.size();
+        try
+        {
+            return owner.backend->removeManyIfTokensMatch(raw_removals, access);
+        }
+        catch (const std::exception & error)
+        {
+            if (!stats)
+                throw;
+            if (isStoreThrottling(error))
+                ++stats->throttle_answers;
+#if USE_AWS_S3
+            if (const auto * s3 = dynamic_cast<const S3Exception *>(&error);
+                s3 && s3->getS3ErrorCode() == Aws::S3::S3Errors::NETWORK_CONNECTION)
+                ++stats->attempts_no_response;
+#endif
+            throw;
+        }
+    };
+
+    /// Rethrown after the answers that came with it are recorded, and outside `readLoop`, where a stopped background owner
+    /// would replace it.
+    std::exception_ptr marker_on_other_key;
+    const auto marker_position = readLoop(
+        "removeManyByConditional", subject, policy, [&](auto & access) -> std::optional<size_t>
+        {
+            std::vector<Backend::RawBatchRemoveResult> reply;
+            try
+            {
+                reply = send_attempt(access);
+            }
+            catch (const Backend::BatchDeleteMarker & marker)
+            {
+                marker_on_other_key = std::current_exception();
+                /// The marker outranks a failure to build or copy its answers, so it goes without them. A layer below
+                /// that failed to build them sends none.
+                if (marker.answers.empty())
+                    return std::nullopt;
+                try
+                {
+                    reply = marker.answers;
+                }
+                catch (...)
+                {
+                    return std::nullopt;
+                }
+            }
+
+            if (reply.size() != raw_removals.size())
+                throw Exception(ErrorCodes::LOGICAL_ERROR,
+                    "CAS removeManyByConditional: backend returned {} results for {} keys", reply.size(), raw_removals.size());
+
+            std::exception_ptr error_to_rethrow;
+            auto error_action = ReadFaultAction::Retry;
+            bool throttled = false;
+            /// The other keys of a reply with a marker are still recorded: the store did answer them.
+            std::optional<size_t> first_marker;
+
+            for (size_t i = 0; i < reply.size(); ++i)
+            {
+                const size_t position = original_positions[i];
+                if (reply[i])
+                {
+                    const auto removal = toRemoval(*reply[i]);
+                    if (!removal)
+                    {
+                        if (!first_marker)
+                            first_marker = position;
+                        continue;
+                    }
+                    results[position] = removal.value();
+                    if (answered)
+                        (*answered)[position] = removal;
+                }
+                else
+                {
+                    const auto & error = reply[i].error();
+                    const auto action = classifyReadFault(error);
+                    throttled = throttled || isThrottled(error);
+                    if (!error_to_rethrow || action > error_action)
+                    {
+                        error_to_rethrow = error;
+                        error_action = action;
+                    }
+                }
+            }
+
+            if (throttled && stats)
+                ++stats->throttle_answers;
+            if (first_marker)
+                return first_marker;
+            if (marker_on_other_key)
+                return std::nullopt;
+            if (error_to_rethrow)
+            {
+                /// The probe needs every outcome from one multi-key request. A singleton retry would only prove DeleteObject.
+                if (!probing)
+                {
+                    /// Collected after the marker checks, so an allocation failure cannot hide a marker. Reserved before the
+                    /// first move, so it cannot leave a moved-from key in `raw_removals` either.
+                    std::vector<Backend::RawConditionalRemove> failed_removals;
+                    std::vector<size_t> failed_positions;
+                    failed_removals.reserve(reply.size());
+                    failed_positions.reserve(reply.size());
+                    for (size_t i = 0; i < reply.size(); ++i)
+                    {
+                        if (reply[i])
+                            continue;
+                        failed_removals.push_back(std::move(raw_removals[i]));
+                        failed_positions.push_back(original_positions[i]);
+                    }
+                    raw_removals = std::move(failed_removals);
+                    original_positions = std::move(failed_positions);
+                    if (raw_removals.size() != reply.size())
+                        subject = describe_attempt();
+                }
+                std::rethrow_exception(error_to_rethrow);
+            }
+
+            return std::nullopt;
+        });
+
+    if (marker_position)
+        throwDeleteMarker("conditional batch removal", removals[*marker_position].key);
+    if (marker_on_other_key)
+        std::rethrow_exception(marker_on_other_key);
+
+    return results;
 }
 
 Removal CasOperation::remove(const String & key, const Etag & seen, const Retry & policy)
