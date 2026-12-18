@@ -12,9 +12,11 @@
 #   * Scrape selectors: add `job="..."` or cluster labels to the selectors if another pool has a disk of the same name.
 #     `CasServerDown` expects the scrape job to be named `clickhouse`.
 #   * `runbook_url`: docs paths from the repository root. Replace them with your docs URL.
-#   * Scrape every 15 s. The one-minute windows need it: with a slower scrape `CasConnectFailures` (`[1m]`) cannot fire,
-#     the last-minute guard of `CasStoreErrorRatioHigh` (`[1m:15s]`) can reset its `for`, and one failed sample can fire
-#     `CasWritesPaused` and `CasServerDown` (`for: 30s`). Other thresholds assume the default 60 s GC interval
+#   * Scrape every 15 s and evaluate every 15 s: each group sets `interval: 15s`, which overrides the global
+#     `evaluation_interval` (1m by default). The one-minute windows need both. With a 60 s scrape a `[1m]` window holds
+#     one sample, so `CasConnectFailures` cannot fire. With a 1m evaluation, consecutive `[1m]` windows can miss a burst
+#     between them. With a slower scrape the last-minute guard of `CasStoreErrorRatioHigh` (`[1m:15s]`) can reset its
+#     `for`, and one failed sample can fire `CasWritesPaused` and `CasServerDown` (`for: 30s`). Other thresholds assume the default 60 s GC interval
 #     (`cas_gc_interval_sec`) and 40 s mount lease (`cas_mount_lease_ttl_ms`).
 #
 # If GC is disabled on every server, no server reports the GC metrics. `CasNoGcLeader`, `CasGcStopped` and
@@ -22,6 +24,7 @@
 # `CasGcNoFirstSuccess` cover a pool that is expected to run GC. Remove them for a pool without GC.
 groups:
   - name: cas-write-path
+    interval: 15s
     rules:
       - alert: CasWritesPaused
         expr: min by (instance) (ClickHouseAsyncMetrics_CASDiskIsLive_cas) == 0 or max by (instance) (ClickHouseAsyncMetrics_CASDiskWritesPaused_cas) == 1
@@ -53,6 +56,7 @@ groups:
           description: "A MergeTree table rejected an INSERT with TOO_MANY_PARTS (code 252), so a client got an error. The counter covers every MergeTree table of the server and five limits: active parts in a partition, parts in all partitions, inactive parts, dead blobs waiting for cleanup, and partitions in one INSERT block. The message names the limit. Many very small INSERTs that merges cannot keep up with are a common cause. The alert stays true for 10 minutes after the last event. First check: SELECT event_time, query_id, exception FROM system.query_log WHERE exception_code = 252 AND event_time > now() - INTERVAL 1 HOUR ORDER BY event_time DESC LIMIT 10, then the limit that the message names."
           runbook_url: "docs/en/antalya/cas/operations/troubleshooting.md#inserts-too-many-parts"
   - name: cas-store
+    interval: 15s
     rules:
       # `error` counts failed attempts, so one retried call adds several. CasServerRootListErrors and CasOtherGetErrors need 5 within a
       # minute, so that a blip that the retry settles does not fire. Like CasServerRootCasErrors, they count a cell that did not exist
@@ -91,7 +95,7 @@ groups:
           severity: page
         annotations:
           summary: "{{ $labels.instance }} cannot connect to the object store"
-          description: "More than 2 failed connection attempts in a minute. The count covers write attempts only; read timeouts show as errors in cas_requests_total and in system.errors. The store is down, blocked or its address is wrong. First check: the store endpoint from this server (for example with curl)."
+          description: "An estimated more than 2 failed connection attempts in a minute: `increase` extrapolates over the window, so 2 observed failures can fire it. The count covers write attempts only; read timeouts show as errors in cas_requests_total and in system.errors. The store is down, blocked or its address is wrong. First check: the store endpoint from this server (for example with curl)."
           runbook_url: "docs/en/antalya/cas/operations/monitoring.md#key-metrics"
       - alert: CasRequestGaveUp
         expr: sum by (instance) (increase(ClickHouseProfileEvents_CASRequestGaveUp[5m])) > 0
@@ -122,6 +126,7 @@ groups:
           description: "In the last 5 minutes more than 5% of this server's S3 requests (at least 100) ended in an error or in throttling (429, 503), and at least 10 did so in the last minute. The count is server-wide, not only CAS. Tune the 5% for your store. First check: SELECT name, code, value, last_error_time, last_error_message FROM system.errors ORDER BY last_error_time DESC LIMIT 10; then the object store's status. The alert clears about a minute after the failures stop."
           runbook_url: "docs/en/antalya/cas/operations/health.md#store-throttling"
   - name: cas-gc
+    interval: 15s
     rules:
       # `for` of CasNoGcLeader is 3 x `cas_gc_interval_sec` (3m at the default 60 s).
       # After a leader stops, another server takes over only after two observations of the frozen lease at least one
@@ -209,6 +214,7 @@ groups:
           description: "The round in flight is stuck in a request or a phase, or the pool is very large. First check: phase and phase_work_done in system.cas_gc, twice a minute apart."
           runbook_url: "docs/en/antalya/cas/operations/debugging.md#gc-round-detail"
   - name: cas-members
+    interval: 15s
     rules:
       - alert: CasServerDown
         expr: up{job="clickhouse"} == 0
@@ -238,6 +244,7 @@ groups:
           description: "GC found a member that missed its lease and fenced it. If the member is one of your servers, it cannot write until it remounts. A member that is not a current server (an autoscaled or throw-away replica, a renamed server) needs no repair, but a pool that collects such members slows GC: see docs/en/antalya/cas/operations/troubleshooting.md#many-departed-members. For a pool of throw-away replicas, lower the severity of this rule. First check: MountFence rows in system.cas_log (server_root_id is the fenced member, reason is HolderObservedDead) and the state of that server. The alert stays true for 5 minutes after the last event."
           runbook_url: "docs/en/antalya/cas/operations/health.md#member-gone"
   - name: cas-guards
+    interval: 15s
     rules:
       - alert: CasMountLeaseTrouble
         expr: sum by (instance) (increase(ClickHouseProfileEvents_CASMountLeasesLost[10m])) > 0 or sum by (instance) (increase(ClickHouseProfileEvents_CASMountRemountsFailed[10m])) > 0 or sum by (instance) (increase(ClickHouseProfileEvents_CASMountRenewalDeadlineExceeded[10m])) > 0
@@ -285,6 +292,7 @@ groups:
           description: "SYSTEM CAS FSCK ended with an exception, so that check did not finish and its result is unknown. The last shown FSCK result is from an older run. First check: run SYSTEM CAS FSCK again and read the exception. The alert stays true for 10 minutes after the last event."
           runbook_url: "docs/en/antalya/cas/operations/debugging.md#sql-fsck"
   - name: cas-pool-statistics
+    interval: 15s
     rules:
       # Pool-level, like CasGcNoFirstSuccess: the newest statistics are shown but a blob figure has no series. A lagging
       # server with an older generation does not count. After an upgrade the figures stay unknown until one rebuild, so

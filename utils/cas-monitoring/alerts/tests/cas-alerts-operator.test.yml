@@ -2143,7 +2143,27 @@ tests:
           - exp_labels: {severity: page, hostname: h1}
             exp_annotations:
               summary: "h1 cannot connect to the object store"
-              description: "More than 2 failed connection attempts in a minute. The count covers write attempts only; read timeouts show as errors in system.errors and, on the server's own endpoint, in cas_requests_total. The store is down, blocked or its address is wrong. First check: the store endpoint from this server (for example with curl)."
+              description: "An estimated more than 2 failed connection attempts in a minute: `increase` extrapolates over the window, so 2 observed failures can fire it. The count covers write attempts only; read timeouts show as errors in system.errors and, on the server's own endpoint, in cas_requests_total. The store is down, blocked or its address is wrong. First check: the store endpoint from this server (for example with curl)."
+              runbook_url: "docs/en/antalya/cas/operations/monitoring.md#key-metrics"
+  - interval: 15s
+    # CasConnectFailures threshold is an estimate: two failures 15 s apart inside the window extrapolate to 2.67 and fire;
+    # one failure extrapolates to 1.33 and stays silent
+    input_series:
+      - series: 'chi_clickhouse_event_CASRequestConnectFailureHint{hostname="h3"}'
+        values: '10x3 11 12x20'
+      - series: 'chi_clickhouse_event_CASRequestConnectFailureHint{hostname="h4"}'
+        values: '10x3 11x20'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: CasConnectFailures
+        exp_alerts: []
+      - eval_time: 1m15s
+        alertname: CasConnectFailures
+        exp_alerts:
+          - exp_labels: {severity: page, hostname: h3}
+            exp_annotations:
+              summary: "h3 cannot connect to the object store"
+              description: "An estimated more than 2 failed connection attempts in a minute: `increase` extrapolates over the window, so 2 observed failures can fire it. The count covers write attempts only; read timeouts show as errors in system.errors and, on the server's own endpoint, in cas_requests_total. The store is down, blocked or its address is wrong. First check: the store endpoint from this server (for example with curl)."
               runbook_url: "docs/en/antalya/cas/operations/monitoring.md#key-metrics"
   - interval: 15s
     # CasRequestGaveUp: one give-up at 5 min on h1: pending at 5m30s, fires at 6m30s, clears 5 minutes after; a counter that stays at 3 on h2 is silent
