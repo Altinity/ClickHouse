@@ -756,15 +756,15 @@ The rule files also have seven rules on the pool statistics. All have severity `
 | `CasPoolBlobSumsUnknown` | The newest statistics are shown and a blob figure has no value | 1h |
 | `CasPoolManifestSumsUnknown` | The same for a manifest figure | 1h |
 | `CasNamespaceBacklogGrowing` | Over 50 dropped tables wait, and more than 10 minutes earlier | 15m |
-| `CasNamespaceRemovalStuck` | A dropped table has stayed `Removing` for 10 rounds or more | 15m |
+| `CasNamespaceRemovalStuck` | A namespace has stayed `Removing` for at least 10 rounds without cleanup evidence | 15m |
 | `CasGarbageShareHigh` | Garbage is over half of garbage plus live data and over 1 GiB | 6h |
-| `CasOldestGarbageAgeHigh` | The oldest condemned blob without a deletion intent has waited over 120 rounds | 15m |
+| `CasOldestGarbageAgeHigh` | The oldest condemned blob without a confirmed deletion intent has waited over 120 rounds | 15m |
 
-- `CasPoolStatisticsMissing` covers a failed statistics step. The GC leader then logs `CAS GC pool statistics: ... failed`, shows no statistics, and the round still succeeds, so the GC rules stay silent and every other rule of this group has no series. A server without [pull request 3144](https://github.com/Altinity/ClickHouse/pull/3144) never shows statistics: remove the rule there.
+- `CasPoolStatisticsMissing` covers statistics absent on every server. A failed statistics step makes the GC leader log `CAS GC pool statistics: ... failed` and show no statistics, while the round still succeeds and the GC rules stay silent. A follower that keeps an older generation keeps the rule silent, so it does not prove that the leader publishes: compare `statistics_generation` across servers. A server without [pull request 3144](https://github.com/Altinity/ClickHouse/pull/3144) never shows statistics: remove the rule there.
 - `CasNamespaceBacklogGrowing` needs a count above its value 10 minutes earlier for 15 minutes, longer than the comparison. A bulk drop that GC works off stops growing within 10 minutes, so it stays silent. A count that stays high without growing does not fire it; a stuck row fires `CasNamespaceRemovalStuck`. See [the backlog grows](/antalya/cas/operations/troubleshooting#dropped-tables-growing).
 - The unknown-sums rules wait an hour because the figures stay unknown after an upgrade until one `SYSTEM CAS GC REBUILD FORCE` has run. See [unknown sums](#pool-statistics-unknown-sums).
 - `CasGarbageShareHigh` takes the blob header as `256`. Change it in the rule if the pool uses another `blob_header_len`.
-- `CasOldestGarbageAgeHigh` counts rounds, so a longer `cas_gc_interval_sec` stretches the time. With the default `cas_gc_round_intent_create_budget` a blob gets its deletion intent in the round that condemns it, unless the round is suppressed (`CASGCFoldsSuppressed`).
+- `CasOldestGarbageAgeHigh` counts rounds, so a longer `cas_gc_interval_sec` stretches the time. With the default `cas_gc_round_intent_create_budget` a blob gets its deletion intent in the round that condemns it. An intent create that GC cannot confirm (`CASGCIntentCreatesUnconfirmed`) leaves the blob a candidate, and a suppressed fold (`CASGCFoldsSuppressed`) holds the intent creates of older candidates. The dashboard tiles turn red at 120; the rule needs over 120 for 15 minutes.
 - None of the rules fires on the age of the statistics alone: a quiet pool does not publish new ones. A stopped GC is covered by `CasGcStopped` and `CasGcStoppedEverywhere`.
 
 ### Alert on paused writes {#writes-paused-alert}

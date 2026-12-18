@@ -72,7 +72,7 @@ FROM system.cas_gc;
 
 - `namespaces_removing` is how many dropped tables wait.
 - `namespaces_removing_oldest_age_rounds` is how many GC rounds the oldest one has waited. It is in rounds, not seconds.
-- `namespaces_stuck_removing` is how many of them wait for 10 rounds (a built-in value, not a setting) or more and have no cleanup evidence yet. Each one logs `CAS GC namespace removal is stuck`.
+- `namespaces_stuck_removing` is how many of them wait for 10 rounds (a built-in value, not a setting) or more and have no cleanup evidence yet. The GC leader logs `CAS GC namespace removal is stuck` for each, starting one planning pass after the count includes it.
 - A value is `NULL` when it is unknown: no statistics yet, no namespace in `Removing`, or a drop whose round is unknown.
 - `namespaces_stuck_removing` above 0 with a `NULL` age is possible. A table dropped before the first GC round existed has no drop round, so its age is unknown, but it is still counted as stuck.
 
