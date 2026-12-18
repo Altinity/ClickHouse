@@ -204,7 +204,7 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "sum by (hostname) (rate(chi_clickhouse_event_CASMountLeasesLost{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "expr": "sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASMountLeasesLost{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
      "legendFormat": "MountLeasesLost {{hostname}}",
      "instant": false,
      "range": true,
@@ -216,7 +216,7 @@
     },
     {
      "refId": "B",
-     "expr": "sum by (hostname) (rate(chi_clickhouse_event_CASMountRemountsFailed{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "expr": "sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASMountRemountsFailed{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
      "legendFormat": "MountRemountsFailed {{hostname}}",
      "instant": false,
      "range": true,
@@ -228,7 +228,7 @@
     },
     {
      "refId": "C",
-     "expr": "sum by (hostname) (rate(chi_clickhouse_event_CASMountRenewalDeadlineExceeded{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "expr": "sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASMountRenewalDeadlineExceeded{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
      "legendFormat": "MountRenewalDeadlineExceeded {{hostname}}",
      "instant": false,
      "range": true,
@@ -240,7 +240,7 @@
     },
     {
      "refId": "D",
-     "expr": "sum by (hostname) (rate(chi_clickhouse_event_CASRemountHeldTransient{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "expr": "sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASRemountHeldTransient{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
      "legendFormat": "RemountHeldTransient {{hostname}}",
      "instant": false,
      "range": true,
@@ -252,7 +252,7 @@
     },
     {
      "refId": "E",
-     "expr": "sum by (hostname) (rate(chi_clickhouse_event_CASMountExclusivityViolation{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "expr": "sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASMountExclusivityViolation{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
      "legendFormat": "MountExclusivityViolation {{hostname}}",
      "instant": false,
      "range": true,
@@ -264,7 +264,7 @@
     },
     {
      "refId": "F",
-     "expr": "sum by (hostname) (rate(chi_clickhouse_event_CASMountWritePauses{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "expr": "sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASMountWritePauses{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
      "legendFormat": "MountWritePauses {{hostname}}",
      "instant": false,
      "range": true,
@@ -335,7 +335,7 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "sum by (hostname) (rate(chi_clickhouse_event_CASRefAppendWedged{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "expr": "sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASRefAppendWedged{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
      "legendFormat": "AppendWedged {{hostname}}",
      "instant": false,
      "range": true,
@@ -347,7 +347,7 @@
     },
     {
      "refId": "B",
-     "expr": "sum by (hostname) (rate(chi_clickhouse_event_CASRefAppendUnwedged{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "expr": "sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASRefAppendUnwedged{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
      "legendFormat": "AppendUnwedged {{hostname}}",
      "instant": false,
      "range": true,
@@ -359,7 +359,7 @@
     },
     {
      "refId": "C",
-     "expr": "sum by (hostname) (rate(chi_clickhouse_event_CASRefNeedsRecovery{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "expr": "sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASRefNeedsRecovery{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
      "legendFormat": "NeedsRecovery {{hostname}}",
      "instant": false,
      "range": true,
@@ -371,7 +371,7 @@
     },
     {
      "refId": "D",
-     "expr": "sum by (hostname) (rate(chi_clickhouse_event_CASRefAppendOccupantUnreadable{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "expr": "sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASRefAppendOccupantUnreadable{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
      "legendFormat": "AppendOccupantUnreadable {{hostname}}",
      "instant": false,
      "range": true,
@@ -383,7 +383,7 @@
     },
     {
      "refId": "E",
-     "expr": "sum by (hostname) (rate(chi_clickhouse_event_CASRefCheckpointNotAdvanced{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "expr": "sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASRefCheckpointNotAdvanced{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
      "legendFormat": "CheckpointNotAdvanced {{hostname}}",
      "instant": false,
      "range": true,
@@ -395,7 +395,7 @@
     },
     {
      "refId": "F",
-     "expr": "sum by (hostname) (rate(chi_clickhouse_event_CASRefRecoveryRetries{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "expr": "sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASRefRecoveryRetries{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
      "legendFormat": "RecoveryRetries {{hostname}}",
      "instant": false,
      "range": true,
@@ -407,7 +407,7 @@
     },
     {
      "refId": "G",
-     "expr": "sum by (hostname) (rate(chi_clickhouse_event_CASRefRollbackBestEffortDropFailed{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "expr": "sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASRefRollbackBestEffortDropFailed{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
      "legendFormat": "RollbackBestEffortDropFailed {{hostname}}",
      "instant": false,
      "range": true,
@@ -478,7 +478,7 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "sum by (hostname) (rate(chi_clickhouse_event_CASRefQueueWaitMicroseconds{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / sum by (hostname) (rate(chi_clickhouse_event_CASRefBatchedMutations{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / 1e3",
+     "expr": "sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASRefQueueWaitMicroseconds{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASRefBatchedMutations{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / 1e3",
      "legendFormat": "{{hostname}}",
      "instant": false,
      "range": true,
@@ -490,7 +490,7 @@
     },
     {
      "refId": "B",
-     "expr": "sum by (hostname) (rate(chi_clickhouse_event_CASHotKeyQueueWaitMicroseconds{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / sum by (hostname) (rate(chi_clickhouse_event_CASRefBatchedMutations{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / 1e3",
+     "expr": "sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASHotKeyQueueWaitMicroseconds{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASRefBatchedMutations{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / 1e3",
      "legendFormat": "hot-key wait per mutation {{hostname}}",
      "instant": false,
      "range": true,
@@ -636,8 +636,8 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "sum(rate(chi_clickhouse_event_S3ReadRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
-     "legendFormat": "read requests",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_S3ReadRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "{{namespace}}/{{chi}} read requests",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -648,8 +648,8 @@
     },
     {
      "refId": "B",
-     "expr": "sum(rate(chi_clickhouse_event_S3WriteRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
-     "legendFormat": "write requests",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_S3WriteRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "{{namespace}}/{{chi}} write requests",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -660,8 +660,8 @@
     },
     {
      "refId": "C",
-     "expr": "sum(rate(chi_clickhouse_event_S3ReadRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
-     "legendFormat": "read errors",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_S3ReadRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "{{namespace}}/{{chi}} read errors",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -672,8 +672,8 @@
     },
     {
      "refId": "D",
-     "expr": "sum(rate(chi_clickhouse_event_S3WriteRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
-     "legendFormat": "write errors",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_S3WriteRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "{{namespace}}/{{chi}} write errors",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -684,8 +684,8 @@
     },
     {
      "refId": "E",
-     "expr": "sum(rate(chi_clickhouse_event_S3ReadRequestsThrottling{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
-     "legendFormat": "read throttled",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_S3ReadRequestsThrottling{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "{{namespace}}/{{chi}} read throttled",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -696,8 +696,8 @@
     },
     {
      "refId": "F",
-     "expr": "sum(rate(chi_clickhouse_event_S3WriteRequestsThrottling{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
-     "legendFormat": "write throttled",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_S3WriteRequestsThrottling{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "{{namespace}}/{{chi}} write throttled",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -767,8 +767,8 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "sum(rate(chi_clickhouse_event_S3GetObject{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
-     "legendFormat": "GET",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_S3GetObject{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "{{namespace}}/{{chi}} GET",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -779,8 +779,8 @@
     },
     {
      "refId": "B",
-     "expr": "sum(rate(chi_clickhouse_event_S3HeadObject{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
-     "legendFormat": "HEAD",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_S3HeadObject{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "{{namespace}}/{{chi}} HEAD",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -791,8 +791,8 @@
     },
     {
      "refId": "C",
-     "expr": "sum(rate(chi_clickhouse_event_S3PutObject{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
-     "legendFormat": "PUT",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_S3PutObject{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "{{namespace}}/{{chi}} PUT",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -803,8 +803,8 @@
     },
     {
      "refId": "D",
-     "expr": "sum(rate(chi_clickhouse_event_S3ListObjects{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
-     "legendFormat": "LIST",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_S3ListObjects{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "{{namespace}}/{{chi}} LIST",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -815,8 +815,8 @@
     },
     {
      "refId": "E",
-     "expr": "sum(rate(chi_clickhouse_event_DiskS3DeleteObjects{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
-     "legendFormat": "DELETE (disk)",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_DiskS3DeleteObjects{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "{{namespace}}/{{chi}} DELETE (disk)",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -886,8 +886,8 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "sum(rate(chi_clickhouse_event_S3ReadMicroseconds{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / sum(rate(chi_clickhouse_event_S3ReadRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / 1e3",
-     "legendFormat": "GET+HEAD ms",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_S3ReadMicroseconds{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / sum by (namespace, chi) (rate(chi_clickhouse_event_S3ReadRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / 1e3",
+     "legendFormat": "{{namespace}}/{{chi}} GET+HEAD ms",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -898,8 +898,8 @@
     },
     {
      "refId": "B",
-     "expr": "sum(rate(chi_clickhouse_event_S3WriteMicroseconds{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / sum(rate(chi_clickhouse_event_S3WriteRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / 1e3",
-     "legendFormat": "write ms",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_S3WriteMicroseconds{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / sum by (namespace, chi) (rate(chi_clickhouse_event_S3WriteRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / 1e3",
+     "legendFormat": "{{namespace}}/{{chi}} write ms",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -910,8 +910,8 @@
     },
     {
      "refId": "C",
-     "expr": "sum(rate(chi_clickhouse_event_S3ListObjectsMicroseconds{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / sum(rate(chi_clickhouse_event_S3ListObjects{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / 1e3",
-     "legendFormat": "LIST ms",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_S3ListObjectsMicroseconds{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / sum by (namespace, chi) (rate(chi_clickhouse_event_S3ListObjects{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / 1e3",
+     "legendFormat": "{{namespace}}/{{chi}} LIST ms",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -922,8 +922,8 @@
     },
     {
      "refId": "D",
-     "expr": "sum(rate(chi_clickhouse_event_S3HeadObjectMicroseconds{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / sum(rate(chi_clickhouse_event_S3HeadObject{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / 1e3",
-     "legendFormat": "HEAD ms",
+     "expr": "sum by (namespace, chi) (rate(chi_clickhouse_event_S3HeadObjectMicroseconds{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / sum by (namespace, chi) (rate(chi_clickhouse_event_S3HeadObject{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) / 1e3",
+     "legendFormat": "{{namespace}}/{{chi}} HEAD ms",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -1006,7 +1006,7 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "sum by (hostname) (increase(chi_clickhouse_event_CASMountLeasesLost{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
+     "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASMountLeasesLost{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
      "legendFormat": "CASMountLeasesLost {{hostname}}",
      "instant": false,
      "range": true,
@@ -1018,7 +1018,7 @@
     },
     {
      "refId": "B",
-     "expr": "sum by (hostname) (increase(chi_clickhouse_event_CASMountRemountsFailed{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
+     "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASMountRemountsFailed{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
      "legendFormat": "CASMountRemountsFailed {{hostname}}",
      "instant": false,
      "range": true,
@@ -1030,7 +1030,7 @@
     },
     {
      "refId": "C",
-     "expr": "sum by (hostname) (increase(chi_clickhouse_event_CASMountsFencedByGC{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
+     "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASMountsFencedByGC{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
      "legendFormat": "CASMountsFencedByGC {{hostname}}",
      "instant": false,
      "range": true,
@@ -1042,7 +1042,7 @@
     },
     {
      "refId": "D",
-     "expr": "sum by (hostname) (increase(chi_clickhouse_event_CASMountExclusivityViolation{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
+     "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASMountExclusivityViolation{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
      "legendFormat": "CASMountExclusivityViolation {{hostname}}",
      "instant": false,
      "range": true,
@@ -1054,7 +1054,7 @@
     },
     {
      "refId": "E",
-     "expr": "sum by (hostname) (increase(chi_clickhouse_event_CASRequestGaveUp{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
+     "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASRequestGaveUp{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
      "legendFormat": "CASRequestGaveUp {{hostname}}",
      "instant": false,
      "range": true,
@@ -1066,7 +1066,7 @@
     },
     {
      "refId": "F",
-     "expr": "sum by (hostname) (increase(chi_clickhouse_event_CASRequestRefused{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
+     "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASRequestRefused{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
      "legendFormat": "CASRequestRefused {{hostname}}",
      "instant": false,
      "range": true,
@@ -1078,7 +1078,7 @@
     },
     {
      "refId": "G",
-     "expr": "sum by (hostname) (increase(chi_clickhouse_event_CASRetryLater{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
+     "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASRetryLater{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
      "legendFormat": "CASRetryLater {{hostname}}",
      "instant": false,
      "range": true,
@@ -1090,7 +1090,7 @@
     },
     {
      "refId": "H",
-     "expr": "sum by (hostname) (increase(chi_clickhouse_event_CASRefAppendWedged{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
+     "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASRefAppendWedged{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
      "legendFormat": "CASRefAppendWedged {{hostname}}",
      "instant": false,
      "range": true,
@@ -1102,7 +1102,7 @@
     },
     {
      "refId": "I",
-     "expr": "sum by (hostname) (increase(chi_clickhouse_event_CASRefNeedsRecovery{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
+     "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASRefNeedsRecovery{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
      "legendFormat": "CASRefNeedsRecovery {{hostname}}",
      "instant": false,
      "range": true,
@@ -1114,7 +1114,7 @@
     },
     {
      "refId": "J",
-     "expr": "sum by (hostname) (increase(chi_clickhouse_event_CASBlobPublishDigestMismatch{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
+     "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASBlobPublishDigestMismatch{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
      "legendFormat": "CASBlobPublishDigestMismatch {{hostname}}",
      "instant": false,
      "range": true,
@@ -1126,7 +1126,7 @@
     },
     {
      "refId": "K",
-     "expr": "sum by (hostname) (increase(chi_clickhouse_event_CASBlobPublishGaveUp{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
+     "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASBlobPublishGaveUp{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
      "legendFormat": "CASBlobPublishGaveUp {{hostname}}",
      "instant": false,
      "range": true,
@@ -1138,7 +1138,7 @@
     },
     {
      "refId": "L",
-     "expr": "sum by (hostname) (increase(chi_clickhouse_event_CASGCStuckRemovals{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
+     "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASGCStuckRemovals{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
      "legendFormat": "CASGCStuckRemovals {{hostname}}",
      "instant": false,
      "range": true,
@@ -1150,7 +1150,7 @@
     },
     {
      "refId": "N",
-     "expr": "sum by (hostname) (increase(chi_clickhouse_event_CASMountWritePauses{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
+     "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASMountWritePauses{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
      "legendFormat": "CASMountWritePauses {{hostname}}",
      "instant": false,
      "range": true,
@@ -1162,7 +1162,7 @@
     },
     {
      "refId": "O",
-     "expr": "sum by (hostname) (increase(chi_clickhouse_event_CASGCRoundsFailed{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
+     "expr": "sum by (namespace, chi, hostname) (increase(chi_clickhouse_event_CASGCRoundsFailed{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__range])) > 0",
      "legendFormat": "CASGCRoundsFailed {{hostname}}",
      "instant": false,
      "range": true,
@@ -1225,7 +1225,7 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "clamp_min((increase(sum by (hostname) ({__name__=~\"chi_clickhouse_event_S3ReadRequests(Errors|Throttling)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) or 0 * increase(sum by (hostname) ({__name__=~\"chi_clickhouse_event_S3ReadRequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s])) - (increase((sum by (hostname) (chi_clickhouse_event_CASBlobsWritten{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) or on (hostname) 0 * sum by (hostname) (chi_clickhouse_event_S3ReadRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))[5m:15s]) - increase((sum by (hostname) (chi_clickhouse_event_CASBlobsWrittenOverIntent{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) or on (hostname) 0 * sum by (hostname) (chi_clickhouse_event_S3ReadRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))[5m:15s])), 0) / (increase(sum by (hostname) ({__name__=~\"chi_clickhouse_event_S3ReadRequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) >= 100)",
+     "expr": "clamp_min((increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3ReadRequests(Errors|Throttling)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) or 0 * increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3ReadRequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s])) - (increase((sum by (namespace, chi, hostname) (chi_clickhouse_event_CASBlobsWritten{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) or on (namespace, chi, hostname) 0 * sum by (namespace, chi, hostname) (chi_clickhouse_event_S3ReadRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))[5m:15s]) - increase((sum by (namespace, chi, hostname) (chi_clickhouse_event_CASBlobsWrittenOverIntent{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) or on (namespace, chi, hostname) 0 * sum by (namespace, chi, hostname) (chi_clickhouse_event_S3ReadRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))[5m:15s])), 0) / (increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3ReadRequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) >= 100)",
      "legendFormat": "read {{hostname}}",
      "instant": false,
      "range": true,
@@ -1237,7 +1237,7 @@
     },
     {
      "refId": "B",
-     "expr": "(increase(sum by (hostname) ({__name__=~\"chi_clickhouse_event_S3WriteRequests(Errors|Throttling)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) or 0 * increase(sum by (hostname) ({__name__=~\"chi_clickhouse_event_S3WriteRequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s])) / (increase(sum by (hostname) ({__name__=~\"chi_clickhouse_event_S3WriteRequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) >= 100)",
+     "expr": "(increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3WriteRequests(Errors|Throttling)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) or 0 * increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3WriteRequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s])) / (increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3WriteRequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) >= 100)",
      "legendFormat": "write {{hostname}}",
      "instant": false,
      "range": true,
@@ -1316,8 +1316,8 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "sum by (object) (rate(ClickHouseDimensionalMetrics_cas_requests_total{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
-     "legendFormat": "{{object}}",
+     "expr": "sum by (namespace, chi, object) (rate(ClickHouseDimensionalMetrics_cas_requests_total{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "{{namespace}}/{{chi}} {{object}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -1328,8 +1328,8 @@
     },
     {
      "refId": "B",
-     "expr": "sum(rate(ClickHouseDimensionalMetrics_cas_requests_total{outcome=~\"error|conflict\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
-     "legendFormat": "errors and conflicts",
+     "expr": "sum by (namespace, chi) (rate(ClickHouseDimensionalMetrics_cas_requests_total{outcome=~\"error|conflict\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval]))",
+     "legendFormat": "{{namespace}}/{{chi}} errors and conflicts",
      "instant": false,
      "range": true,
      "editorMode": "code",

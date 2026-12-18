@@ -45,7 +45,7 @@ tests:
       - eval_time: 12m
         alertname: CasGcNoFirstSuccess
         exp_alerts:
-          - exp_labels: {severity: warning, endpoint: operator}
+          - exp_labels: {severity: warning, endpoint: operator, chi: pool-a}
       - eval_time: 14m
         alertname: CasGcNoFirstSuccess
         exp_alerts: []

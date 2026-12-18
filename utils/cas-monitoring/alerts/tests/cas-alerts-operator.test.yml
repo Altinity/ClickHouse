@@ -1524,3 +1524,163 @@ tests:
       - eval_time: 5m
         alertname: CasInsertsRejected
         exp_alerts: []
+  - interval: 15s
+    # two pools on one Prometheus: pool a has a GC leader, pool b has none. Only pool b fires
+    input_series:
+      - series: 'chi_clickhouse_metric_CASGCIsLeader_cas{namespace="ns1",chi="a",hostname="a1"}'
+        values: '1x40'
+      - series: 'chi_clickhouse_metric_CASGCIsLeader_cas{namespace="ns1",chi="b",hostname="b1"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: CasNoGcLeader
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: CasNoGcLeader
+        exp_alerts:
+          - exp_labels: {severity: page, namespace: ns1, chi: b}
+            exp_annotations:
+              summary: "No server leads CAS GC"
+              description: "No scraped server reports holding the GC lease for over 3 minutes, so no garbage is collected. Causes: the leader died and no server took over, or SYSTEM CAS GC STOP on every server. First check: SELECT * FROM system.cas_gc on any server. It also fires when only the leader's scrape is missing: check CasServerDown first."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#gc-not-running"
+  - interval: 15s
+    # two pools: pool a succeeded 10 s ago, pool b 500 s ago. Only pool b fires
+    input_series:
+      - series: 'chi_clickhouse_metric_CASGCLastSuccessAgeSeconds_cas{namespace="ns1",chi="a",hostname="a1"}'
+        values: '10x40'
+      - series: 'chi_clickhouse_metric_CASGCLastSuccessAgeSeconds_cas{namespace="ns1",chi="b",hostname="b1"}'
+        values: '500x40'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: CasGcSuccessStale
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: ns1, chi: b}
+            exp_annotations:
+              summary: "No good CAS GC round for over 2 minutes"
+              description: "No server finished a good GC round recently. The age is the freshest over all servers: aggregate with `min`, because a former leader's own age keeps growing. First check: state in system.cas_gc (Stopped means SYSTEM CAS GC STOP; find who in system.query_log), then last_error for failed rounds and the failed rounds table on the GC dashboard. Garbage counters do not advance while GC is stopped: measure with SYSTEM CAS FSCK. A missing scrape of the leader can fire it from a former leader's age: check CasServerDown first."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#gc-not-running"
+  - interval: 15s
+    # two pools: GC is stopped on every server of pool a only. Only pool a fires
+    input_series:
+      - series: 'chi_clickhouse_metric_CASGCIsStopped_cas{namespace="ns1",chi="a",hostname="a1"}'
+        values: '1x40'
+      - series: 'chi_clickhouse_metric_CASGCIsStopped_cas{namespace="ns1",chi="b",hostname="b1"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: CasGcStoppedEverywhere
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: CasGcStoppedEverywhere
+        exp_alerts:
+          - exp_labels: {severity: page, namespace: ns1, chi: a}
+            exp_annotations:
+              summary: "CAS GC is stopped on every server"
+              description: "Every server reports GC stopped, so no garbage is collected anywhere and pool statistics freeze. First check: state in system.cas_gc; who stopped it is in system.query_log. Do not start GC before you know why it stopped: a stop can hold an integrity incident, such as nonzero blobs_pending_without_intent. Resume only the servers you mean to, with SYSTEM CAS GC START cas."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#gc-not-running"
+  - interval: 15s
+    # two pools: both have a leader, only pool a has reported a good round. Only pool b fires
+    input_series:
+      - series: 'chi_clickhouse_metric_CASGCIsLeader_cas{namespace="ns1",chi="a",hostname="a1"}'
+        values: '1x60'
+      - series: 'chi_clickhouse_metric_CASGCLastSuccessAgeSeconds_cas{namespace="ns1",chi="a",hostname="a1"}'
+        values: '5x60'
+      - series: 'chi_clickhouse_metric_CASGCIsLeader_cas{namespace="ns1",chi="b",hostname="b1"}'
+        values: '1x60'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: CasGcNoFirstSuccess
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: CasGcNoFirstSuccess
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: ns1, chi: b}
+            exp_annotations:
+              summary: "A CAS GC leader has not finished a good round"
+              description: "A server holds the GC lease but no server has reported a good round since start. CasGcSuccessStale cannot fire before the first success. First check: last_error in system.cas_gc."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#check-gc-rounds"
+  - interval: 15s
+    # two pools with different statistics generations (pool a 5, pool b 1): pool b shows 2 live roots and fires. A cluster-wide newest generation would hide pool b
+    input_series:
+      - series: 'chi_clickhouse_metric_CASPoolServerRootsLive_cas{namespace="ns1",chi="a",hostname="a1"}'
+        values: '3x40'
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{namespace="ns1",chi="a",hostname="a1"}'
+        values: '5x40'
+      - series: 'chi_clickhouse_metric_CASPoolServerRootsLive_cas{namespace="ns1",chi="b",hostname="b1"}'
+        values: '2x40'
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{namespace="ns1",chi="b",hostname="b1"}'
+        values: '1x40'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: CasPoolMemberMissing
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: ns1, chi: b}
+            exp_annotations:
+              summary: "Fewer than 3 live CAS pool members"
+              description: "The newest GC statistics count fewer than 3 live server roots: a server of the pool lost its lease or stopped. Change 3 to your pool size, writable members only. It stays on after SYSTEM CAS DROP POOL MEMBER, until the pool size or this rule changes. First check: SELECT * FROM system.cas_pool_members."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#member-gone"
+  - interval: 15s
+    # two pools: the last scan of pool a is newer and clean, the last scan of pool b is older and found 2 missing blobs. Pool b fires: each pool is judged by its own newest scan
+    input_series:
+      - series: 'chi_clickhouse_metric_CASFsckAgeSeconds_cas{namespace="ns1",chi="a",hostname="a1"}'
+        values: '30x20'
+      - series: 'chi_clickhouse_metric_CASFsckBlobsMissing_cas{namespace="ns1",chi="a",hostname="a1"}'
+        values: '0x20'
+      - series: 'chi_clickhouse_metric_CASFsckManifestsMissingOrMismatched_cas{namespace="ns1",chi="a",hostname="a1"}'
+        values: '0x20'
+      - series: 'chi_clickhouse_metric_CASFsckNamespacesChainBroken_cas{namespace="ns1",chi="a",hostname="a1"}'
+        values: '0x20'
+      - series: 'chi_clickhouse_metric_CASFsckGCRunsCorrupted_cas{namespace="ns1",chi="a",hostname="a1"}'
+        values: '0x20'
+      - series: 'chi_clickhouse_metric_CASFsckAgeSeconds_cas{namespace="ns1",chi="b",hostname="b1"}'
+        values: '900x20'
+      - series: 'chi_clickhouse_metric_CASFsckBlobsMissing_cas{namespace="ns1",chi="b",hostname="b1"}'
+        values: '2x20'
+      - series: 'chi_clickhouse_metric_CASFsckManifestsMissingOrMismatched_cas{namespace="ns1",chi="b",hostname="b1"}'
+        values: '0x20'
+      - series: 'chi_clickhouse_metric_CASFsckNamespacesChainBroken_cas{namespace="ns1",chi="b",hostname="b1"}'
+        values: '0x20'
+      - series: 'chi_clickhouse_metric_CASFsckGCRunsCorrupted_cas{namespace="ns1",chi="b",hostname="b1"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: CasFsckProblem
+        exp_alerts:
+          - exp_labels: {severity: page, namespace: ns1, chi: b}
+            exp_annotations:
+              summary: "FSCK found missing blobs or a broken ref chain"
+              description: "The newest FSCK scan on any server reported lost data, a broken chain or corrupted GC runs. Each server keeps only its own last scan, so the newest one decides. First check: the Last fsck tiles on the overview dashboard and the output of SYSTEM CAS FSCK."
+              runbook_url: "docs/en/antalya/cas/operations/debugging.md#output-fsck"
+  - interval: 1m
+    # two pools: pool a has all four blob figures, pool b lacks the referenced-blobs figure. Only pool b fires, after an hour
+    input_series:
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferenced_cas{namespace="ns1",chi="a",hostname="a1"}'
+        values: '1x80'
+      - series: 'chi_clickhouse_metric_CASPoolBlobReferences_cas{namespace="ns1",chi="a",hostname="a1"}'
+        values: '1x80'
+      - series: 'chi_clickhouse_metric_CASPoolBlobReferences_cas{namespace="ns1",chi="b",hostname="b1"}'
+        values: '1x80'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_cas{namespace="ns1",chi="a",hostname="a1"}'
+        values: '1x80'
+      - series: 'chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_cas{namespace="ns1",chi="b",hostname="b1"}'
+        values: '1x80'
+      - series: 'chi_clickhouse_metric_CASPoolBlobReferencesPayloadBytes_cas{namespace="ns1",chi="a",hostname="a1"}'
+        values: '1x80'
+      - series: 'chi_clickhouse_metric_CASPoolBlobReferencesPayloadBytes_cas{namespace="ns1",chi="b",hostname="b1"}'
+        values: '1x80'
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{namespace="ns1",chi="a",hostname="a1"}'
+        values: '7x80'
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{namespace="ns1",chi="b",hostname="b1"}'
+        values: '7x80'
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: CasPoolBlobSumsUnknown
+        exp_alerts: []
+      - eval_time: 65m
+        alertname: CasPoolBlobSumsUnknown
+        exp_alerts:
+          - exp_labels: {severity: ticket, namespace: ns1, chi: b}
+            exp_annotations:
+              summary: "CAS pool blob statistics are unknown"
+              description: "The newest GC statistics show no value for at least one blob figure (blobs referenced, references, or their payload bytes), so the live data, garbage share and deduplication panels are empty. It is normal after an upgrade until SYSTEM CAS GC REBUILD FORCE has run once on the GC leader, hence the 1 hour wait. Drain deletion candidates before the rebuild: it drops every condemned row. Otherwise the GC leader logged a WARNING with the cause. First check: SELECT disk_name, statistics_generation, blobs_referenced_payload_bytes FROM system.cas_gc, then is_blob_sums_known in phase_metrics of the WritePoolStatistics row of system.cas_gc_log."
+              runbook_url: "docs/en/antalya/cas/operations/monitoring.md#pool-statistics-unknown-sums"
