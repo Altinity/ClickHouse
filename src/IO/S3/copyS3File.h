@@ -85,6 +85,30 @@ void copyS3FileRange(
     const CreateReadBuffer & fallback_file_reader,
     const std::optional<ObjectAttributes> & object_metadata = std::nullopt);
 
+/// Creates `dest_key` in `bucket` as `prefix` followed by the bytes of `src_key` (of size `src_size`), without
+/// reading the bulk of the source through this process.
+///
+/// A source of at most 5 MiB is read and written with one `PutObject`. A larger one becomes a multipart upload whose
+/// first part is `prefix` plus the first source bytes, read through `read_source`, sized to the 5 MiB S3 minimum;
+/// every further part is a ranged `UploadPartCopy`.
+///
+/// Every request that creates the object goes through `object_creation_client`, so a single-attempt client sees each
+/// creation request exactly once. There is no read-write fallback: failure aborts the multipart upload and throws.
+/// `stop_check` runs before each part and may throw to cancel.
+void copyS3FileWithPrefix(
+    std::shared_ptr<const S3::Client> s3_client,
+    const String & bucket,
+    const String & src_key,
+    size_t src_size,
+    const String & prefix,
+    const String & dest_key,
+    const S3::S3RequestSettings & settings,
+    BlobStorageLogWriterPtr blob_storage_log,
+    ThreadPoolCallbackRunnerUnsafe<void> schedule,
+    const CreateReadBuffer & read_source,
+    std::shared_ptr<const S3::Client> object_creation_client,
+    const std::function<void()> & stop_check = {});
+
 /// Copies data from any seekable source to S3.
 /// The same functionality can be done by using the function copyData() and the class WriteBufferFromS3
 /// however copyDataToS3File() is faster and spends less memory.

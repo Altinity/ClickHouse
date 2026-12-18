@@ -91,6 +91,7 @@ struct Request
     std::string path;
     std::string body;
     Poco::URI::QueryParameters query;
+    std::vector<std::pair<std::string, std::string>> headers;
 };
 
 using Responder = std::function<void(const Request & request, Poco::Net::HTTPServerResponse & response)>;
@@ -112,13 +113,17 @@ public:
             Poco::StreamCopier::copyToString64(request.stream(), body);
         const size_t nth = ++counts[static_cast<size_t>(verb)];
         const Poco::URI uri(request.getURI());
+        std::vector<std::pair<std::string, std::string>> headers;
+        for (const auto & [name, value] : request)
+            headers.emplace_back(name, value);
         respond(
             Request{
                 .verb = verb,
                 .nth = nth,
                 .path = uri.getPath(),
                 .body = std::move(body),
-                .query = uri.getQueryParameters()},
+                .query = uri.getQueryParameters(),
+                .headers = std::move(headers)},
             response);
     }
 };

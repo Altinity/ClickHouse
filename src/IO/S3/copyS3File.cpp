@@ -58,6 +58,7 @@ namespace ErrorCodes
     extern const int INVALID_CONFIG_PARAMETER;
     extern const int LOGICAL_ERROR;
     extern const int NOT_IMPLEMENTED;
+    extern const int BAD_ARGUMENTS;
 }
 
 namespace S3RequestSetting
@@ -139,6 +140,7 @@ namespace
         DequeWithMemoryTracking<String> multipart_tags;
         std::atomic<size_t> num_finished_parts = 0;
         std::atomic<bool> has_failed = false;
+        std::function<void()> stop_check;
 
         void fillCreateMultipartRequest(S3::CreateMultipartUploadRequest & request)
         {
@@ -288,10 +290,26 @@ namespace
         void performMultipartUpload(size_t start_offset, size_t size)
         {
             calculatePartSize(size);
-            createMultipartUpload();
 
             size_t position = start_offset;
-            size_t end_position = start_offset + size;
+            const size_t end_position = start_offset + size;
+
+            performMultipartUploadParts([&](size_t) -> std::optional<UploadPartTask>
+            {
+                if (position >= end_position)
+                    return std::nullopt;
+
+                const size_t next_position = std::min(position + normal_part_size, end_position);
+                /// `part_size` is either `normal_part_size` or smaller if it's the final part.
+                const UploadPartTask task = {0, position, next_position - position};
+                position = next_position;
+                return task;
+            });
+        }
+
+        void performMultipartUploadParts(const std::function<std::optional<UploadPartTask>(size_t part_number)> & next_part)
+        {
+            createMultipartUpload();
 
             LogSeriesLimiterPtr limited_log = std::make_shared<LogSeriesLimiter>(log, 1, 5);
             TaskTracker task_tracker(schedule, request_settings[S3RequestSetting::max_inflight_parts_for_one_file], limited_log);
@@ -299,13 +317,20 @@ namespace
             try
             {
                 multipart_tags.resize(num_parts);
-                for (size_t part_number = 1; position < end_position; ++part_number)
+                for (size_t part_number = 1;; ++part_number)
                 {
                     if (has_failed)
                         break;
 
-                    size_t next_position = std::min(position + normal_part_size, end_position);
-                    size_t part_size = next_position - position; /// `part_size` is either `normal_part_size` or smaller if it's the final part.
+                    if (stop_check)
+                        stop_check();
+
+                    auto next = next_part(part_number);
+                    if (!next)
+                        break;
+
+                    const size_t position = next->part_offset;
+                    const size_t part_size = next->part_size;
 
                     LOG_TRACE(log, "Writing part #{} of {}. Bucket: {}, Key: {}, Upload_id: {}, Size: {}", part_number, num_parts, dest_bucket, dest_key, multipart_upload_id, part_size);
 
@@ -318,8 +343,6 @@ namespace
                         UploadPartTask task = {part_number, position, part_size};
                         this->processUploadTask(task, part_tag);
                     });
-
-                    position = next_position;
                 }
 
                 task_tracker.waitAll();
@@ -349,7 +372,7 @@ namespace
             }
         }
 
-        void calculatePartSize(size_t total_size)
+        void calculatePartSize(size_t total_size, size_t reserved_parts = 0)
         {
             if (!total_size)
                 throw Exception(ErrorCodes::LOGICAL_ERROR, "Chosen multipart upload for an empty file. This must not happen");
@@ -360,6 +383,9 @@ namespace
 
             if (!max_part_number)
                 throw Exception(ErrorCodes::INVALID_CONFIG_PARAMETER, "max_part_number must not be 0");
+            if (max_part_number <= reserved_parts)
+                throw Exception(ErrorCodes::INVALID_CONFIG_PARAMETER, "max_part_number = {} leaves no room for {} reserved parts", max_part_number, reserved_parts);
+            const UInt64 available_parts = max_part_number - reserved_parts;
             if (!min_upload_part_size)
                 throw Exception(ErrorCodes::INVALID_CONFIG_PARAMETER, "min_upload_part_size must not be 0");
             if (max_upload_part_size < min_upload_part_size)
@@ -368,9 +394,9 @@ namespace
             size_t part_size = min_upload_part_size;
             num_parts = (total_size + part_size - 1) / part_size;
 
-            if (num_parts > max_part_number)
+            if (num_parts > available_parts)
             {
-                part_size = (total_size + max_part_number - 1) / max_part_number;
+                part_size = (total_size + available_parts - 1) / available_parts;
                 num_parts = (total_size + part_size - 1) / part_size;
             }
 
@@ -383,8 +409,8 @@ namespace
             String error;
             if (num_parts < 1)
                 error = "Number of parts is zero";
-            else if (num_parts > max_part_number)
-                error = fmt::format("Number of parts exceeds {}/{}", num_parts, max_part_number);
+            else if (num_parts > available_parts)
+                error = fmt::format("Number of parts exceeds {}/{}", num_parts, available_parts);
             else if (part_size < min_upload_part_size)
                 error = fmt::format("Size of a part is less than {}/{}", part_size, min_upload_part_size);
             else if (part_size > max_upload_part_size)
@@ -401,6 +427,7 @@ namespace
 
             /// We've calculated the size of a normal part (the final part can be smaller).
             normal_part_size = part_size;
+            num_parts += reserved_parts;
         }
 
         void processUploadTask(UploadPartTask & task, String & part_tag)
@@ -888,6 +915,220 @@ namespace
             return outcome.GetResult().GetCopyPartResult().GetETag();
         }
     };
+
+    /// Helper class to help implementing copyS3FileWithPrefix().
+    class CopyWithPrefixHelper : public UploadHelper
+    {
+    public:
+        CopyWithPrefixHelper(
+            const std::shared_ptr<const S3::Client> & client_ptr_,
+            const String & bucket_,
+            const String & src_key_,
+            size_t src_size_,
+            const String & prefix_,
+            const String & dest_key_,
+            const S3::S3RequestSettings & request_settings_,
+            const std::optional<ObjectAttributes> & object_metadata_,
+            ThreadPoolCallbackRunnerUnsafe<void> schedule_,
+            BlobStorageLogWriterPtr blob_storage_log_,
+            const CreateReadBuffer & create_read_buffer_,
+            const std::shared_ptr<const S3::Client> & object_creation_client_,
+            const std::function<void()> & stop_check_)
+            : UploadHelper(
+                client_ptr_,
+                bucket_,
+                dest_key_,
+                request_settings_,
+                object_metadata_,
+                schedule_,
+                blob_storage_log_,
+                getLogger("copyS3FileWithPrefix"),
+                object_creation_client_)
+            , src_key(src_key_)
+            , src_size(src_size_)
+            , prefix(prefix_)
+            , create_read_buffer(create_read_buffer_)
+        {
+            stop_check = stop_check_;
+        }
+
+        void performCopy()
+        {
+            if (src_size <= MIN_SOURCE_SIZE_FOR_RANGE_COPY)
+                performSinglepartUpload();
+            else
+                performMultipartPrefixUpload();
+
+            if (request_settings[S3RequestSetting::check_objects_after_upload])
+                checkObjectAfterUpload();
+        }
+
+    private:
+        const String & src_key;
+        size_t src_size;
+        const String & prefix;
+        const CreateReadBuffer & create_read_buffer;
+        size_t head_source_bytes = 0;
+
+        std::unique_ptr<StdStreamFromReadBuffer> makePrefixedBody(size_t source_offset, size_t source_size) const
+        {
+            String data;
+            data.resize(prefix.size() + source_size);
+            memcpy(data.data(), prefix.data(), prefix.size());
+
+            if (source_size)
+            {
+                LimitSeekableReadBuffer read_buffer(create_read_buffer(), source_offset, source_size);
+                read_buffer.readStrict(data.data() + prefix.size(), source_size);
+            }
+
+            const size_t total_size = data.size();
+            return std::make_unique<StdStreamFromReadBuffer>(
+                std::make_unique<ReadBufferFromOwnString>(std::move(data)), total_size);
+        }
+
+        void performSinglepartUpload()
+        {
+            if (stop_check)
+                stop_check();
+
+            S3::PutObjectRequest request;
+            request.SetBucket(dest_bucket);
+            request.SetKey(dest_key);
+            request.SetContentLength(prefix.size() + src_size);
+            request.SetBody(makePrefixedBody(0, src_size));
+
+            const auto & storage_class_name = request_settings[S3RequestSetting::storage_class_name];
+            if (!storage_class_name.value.empty())
+                request.SetStorageClass(S3::getStorageClassForName(storage_class_name));
+
+            request.SetContentType("binary/octet-stream");
+            client_ptr->setKMSHeaders(request);
+
+            ProfileEvents::increment(ProfileEvents::S3PutObject);
+            if (client_ptr->isClientForDisk())
+                ProfileEvents::increment(ProfileEvents::DiskS3PutObject);
+
+            Stopwatch watch;
+            auto outcome = object_creation_client->PutObject(request);
+            const auto elapsed = watch.elapsedMicroseconds();
+
+            if (blob_storage_log)
+                blob_storage_log->addEvent(BlobStorageLogElement::EventType::Upload,
+                                           dest_bucket, dest_key, /* local_path_ */ {}, prefix.size() + src_size, elapsed,
+                                           outcome.IsSuccess() ? 0 : static_cast<Int32>(outcome.GetError().GetErrorType()),
+                                           outcome.IsSuccess() ? "" : outcome.GetError().GetMessage());
+
+            if (!outcome.IsSuccess())
+            {
+                ProfileEvents::increment(ProfileEvents::WriteBufferFromS3RequestsErrors, 1);
+                throw S3Exception(
+                    PreformattedMessage::create("Message: {}, Key: {}, Bucket: {}, Object size: {}",
+                        outcome.GetError().GetMessage(), dest_key, dest_bucket, prefix.size() + src_size),
+                    outcome.GetError().GetErrorType(),
+                    outcome.GetError().GetExceptionName());
+            }
+
+            ProfileEvents::increment(ProfileEvents::WriteBufferFromS3Bytes, prefix.size() + src_size);
+            ProfileEvents::increment(ProfileEvents::WriteBufferFromS3Microseconds, elapsed);
+        }
+
+        void performMultipartPrefixUpload()
+        {
+            if (!client_ptr->supportsMultiPartCopy() || !request_settings[S3RequestSetting::allow_multipart_copy]
+                || !request_settings[S3RequestSetting::allow_native_copy])
+                throw Exception(
+                    ErrorCodes::NOT_IMPLEMENTED,
+                    "Server-side multipart copy is unavailable for {} but is required to build the object without reading it", src_key);
+
+            if (prefix.size() >= MIN_SOURCE_SIZE_FOR_RANGE_COPY)
+                throw Exception(ErrorCodes::BAD_ARGUMENTS, "Prefix of {} bytes is not smaller than the minimal multipart part size", prefix.size());
+
+            head_source_bytes = MIN_SOURCE_SIZE_FOR_RANGE_COPY - prefix.size();
+
+            calculatePartSize(src_size - head_source_bytes, /* reserved_parts= */ 1);
+
+            size_t position = head_source_bytes;
+            performMultipartUploadParts([&](size_t part_number) -> std::optional<UploadPartTask>
+            {
+                if (part_number == 1)
+                    return UploadPartTask{1, 0, head_source_bytes};
+
+                if (position >= src_size)
+                    return std::nullopt;
+
+                const size_t part_size = std::min(normal_part_size, src_size - position);
+                const UploadPartTask task = {part_number, position, part_size};
+                position += part_size;
+                return task;
+            });
+        }
+
+        std::unique_ptr<Aws::AmazonWebServiceRequest> makeUploadPartRequest(size_t part_number, size_t part_offset, size_t part_size) const override
+        {
+            if (part_number == 1)
+            {
+                auto request = std::make_unique<S3::UploadPartRequest>();
+                request->SetBucket(dest_bucket);
+                request->SetKey(dest_key);
+                request->SetPartNumber(1);
+                request->SetUploadId(multipart_upload_id);
+                request->SetContentLength(prefix.size() + part_size);
+                request->SetBody(makePrefixedBody(part_offset, part_size));
+                request->SetContentType("binary/octet-stream");
+                return request;
+            }
+
+            auto request = std::make_unique<S3::UploadPartCopyRequest>();
+            request->SetCopySource(dest_bucket + "/" + src_key);
+            request->SetBucket(dest_bucket);
+            request->SetKey(dest_key);
+            request->SetUploadId(multipart_upload_id);
+            request->SetPartNumber(static_cast<int>(part_number));
+            request->SetCopySourceRange(fmt::format("bytes={}-{}", part_offset, part_offset + part_size - 1));
+            return request;
+        }
+
+        String processUploadPartRequest(Aws::AmazonWebServiceRequest & request) override
+        {
+            if (auto * copy_request = typeid_cast<S3::UploadPartCopyRequest *>(&request))
+            {
+                ProfileEvents::increment(ProfileEvents::S3UploadPartCopy);
+                if (client_ptr->isClientForDisk())
+                    ProfileEvents::increment(ProfileEvents::DiskS3UploadPartCopy);
+
+                auto outcome = object_creation_client->UploadPartCopy(*copy_request);
+                if (!outcome.IsSuccess())
+                    throw S3Exception(outcome.GetError().GetMessage(), outcome.GetError().GetErrorType());
+
+                return outcome.GetResult().GetCopyPartResult().GetETag();
+            }
+
+            auto & part_request = typeid_cast<S3::UploadPartRequest &>(request);
+
+            ProfileEvents::increment(ProfileEvents::S3UploadPart);
+            if (client_ptr->isClientForDisk())
+                ProfileEvents::increment(ProfileEvents::DiskS3UploadPart);
+
+            Stopwatch watch;
+            auto outcome = object_creation_client->UploadPart(part_request);
+            const auto elapsed = watch.elapsedMicroseconds();
+
+            if (blob_storage_log)
+                blob_storage_log->addEvent(BlobStorageLogElement::EventType::MultiPartUploadWrite,
+                                           dest_bucket, dest_key, /* local_path_ */ {}, part_request.GetContentLength(), elapsed,
+                                           outcome.IsSuccess() ? 0 : static_cast<Int32>(outcome.GetError().GetErrorType()),
+                                           outcome.IsSuccess() ? "" : outcome.GetError().GetMessage());
+
+            if (!outcome.IsSuccess())
+            {
+                ProfileEvents::increment(ProfileEvents::WriteBufferFromS3RequestsErrors, 1);
+                throw S3Exception(outcome.GetError().GetMessage(), outcome.GetError().GetErrorType());
+            }
+
+            return outcome.GetResult().GetETag();
+        }
+    };
 }
 
 
@@ -1089,6 +1330,42 @@ void copyS3FileRange(
         /* is_ranged_copy= */ true,
         ObjectStorageCopyMode::Default,
         /* object_creation_client= */ nullptr);
+}
+
+
+void copyS3FileWithPrefix(
+    std::shared_ptr<const S3::Client> s3_client,
+    const String & bucket,
+    const String & src_key,
+    size_t src_size,
+    const String & prefix,
+    const String & dest_key,
+    const S3::S3RequestSettings & settings,
+    BlobStorageLogWriterPtr blob_storage_log,
+    ThreadPoolCallbackRunnerUnsafe<void> schedule,
+    const CreateReadBuffer & read_source,
+    std::shared_ptr<const S3::Client> object_creation_client,
+    const std::function<void()> & stop_check)
+{
+    if (!object_creation_client)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "copyS3FileWithPrefix requires an object creation client");
+
+    const std::optional<ObjectAttributes> no_metadata;
+    CopyWithPrefixHelper helper{
+        s3_client,
+        bucket,
+        src_key,
+        src_size,
+        prefix,
+        dest_key,
+        settings,
+        no_metadata,
+        std::move(schedule),
+        std::move(blob_storage_log),
+        read_source,
+        object_creation_client,
+        stop_check};
+    helper.performCopy();
 }
 
 }
