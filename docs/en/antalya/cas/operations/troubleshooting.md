@@ -148,11 +148,9 @@ ORDER BY hour;
 
 **Why `GC` slows.** Each round reads every slot of the pool: one `GET` per slot, one after another, for `Terminated` and `Fenced` slots too. The phase takes roughly the number of slots times the latency of one `GET`.
 
-**What to do.**
+**What to do.** Stop adding members. A `cas_server_root_id` macro that changes with every new pod or host adds one slot each time. Use an identity that survives the restart and keep the `uuid` file on a persistent volume, so a restarted server reclaims its own slot.
 
-1. Decide which members are gone for good. A name that no running server uses, with a `lease_expiration_time` long past, is a candidate.
-2. Remove each one with `SYSTEM CAS DROP POOL MEMBER`, after the checks in [bad state C](/antalya/cas/operations/health#member-gone): the slot is `Terminated` or `Fenced`, you mean to retire this identity, and no other member id extends it with `/`. The command drops the tables that member owned and cannot be undone.
-3. Stop adding members. A `cas_server_root_id` macro that changes with every new pod or host adds one slot each time. Use an identity that survives the restart and keep the `uuid` file on a persistent volume, so a restarted server reclaims its own slot.
+`SYSTEM CAS DROP POOL MEMBER` does not make the rounds shorter: a retired member keeps its mount slot, and `GC` still reads it every round. The command retires a member for good and discards its data, the tables it owned included. Use it only for that, after the checks in [bad state C](/antalya/cas/operations/health#member-gone).
 
 ## `INSERT` fails with `TOO_MANY_PARTS` or is delayed {#inserts-too-many-parts}
 
