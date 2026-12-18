@@ -502,6 +502,20 @@ public:
         const WriteSettings & write_settings,
         std::optional<ObjectAttributes> object_to_attributes = {}) = 0;
 
+    /// True when `copyObjectWithPrefix` can build an object inside the store, reading only the start of the source.
+    virtual bool supportsCopyWithPrefix() const { return false; }
+
+    /// Creates `object_to` as `prefix` followed by the bytes of `object_from` in the same store, without a
+    /// client-side read-write fallback. `object_from.bytes_size` is the size the caller expects and the call
+    /// throws if the stored object differs. `stop_check` runs between parts and may throw to cancel.
+    virtual void copyObjectWithPrefix( /// NOLINT
+        const StoredObject & object_from,
+        const StoredObject & object_to,
+        const String & prefix,
+        const ReadSettings & read_settings,
+        const WriteSettings & write_settings,
+        const std::function<void()> & stop_check = {});
+
     /// Copy object to another instance of object storage
     /// by default just read the object from source object storage and write
     /// to destination through buffers.

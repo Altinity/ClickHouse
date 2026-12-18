@@ -167,6 +167,16 @@ public:
         const WriteSettings & write_settings,
         std::optional<ObjectAttributes> object_to_attributes = {}) override;
 
+    bool supportsCopyWithPrefix() const override { return true; }
+
+    void copyObjectWithPrefix( /// NOLINT
+        const StoredObject & object_from,
+        const StoredObject & object_to,
+        const String & prefix,
+        const ReadSettings & read_settings,
+        const WriteSettings & write_settings,
+        const std::function<void()> & stop_check) override;
+
     void copyObjectToAnotherObjectStorage( /// NOLINT
         const StoredObject & object_from,
         const StoredObject & object_to,

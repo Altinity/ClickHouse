@@ -235,4 +235,16 @@ std::string RelativePathWithMetadata::CommandInTaskResponse::toString() const
     return oss.str();
 }
 
+
+void IObjectStorage::copyObjectWithPrefix( /// NOLINT
+    const StoredObject &,
+    const StoredObject &,
+    const String &,
+    const ReadSettings &,
+    const WriteSettings &,
+    const std::function<void()> &)
+{
+    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "copyObjectWithPrefix is not supported by object storage {}", getName());
+}
+
 }

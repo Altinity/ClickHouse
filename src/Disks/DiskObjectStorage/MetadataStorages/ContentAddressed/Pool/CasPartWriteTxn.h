@@ -32,6 +32,9 @@ struct BlobSource
     uint64_t size = 0;
     std::function<std::unique_ptr<ReadBuffer>()> open;   /// yields exactly `size` bytes, from the start
     std::optional<String> server_side_copy_from;
+    /// An existing object holding exactly `size` bytes of this blob's payload, which the first publication may
+    /// copy in the store behind a fresh envelope. `open` must still read the same bytes for any later publication.
+    std::optional<String> adopt_from;
     std::shared_ptr<std::atomic<bool>> publication_attempted
         = std::make_shared<std::atomic<bool>>(false);
     /// The bandwidth limit of the writer that produced the bytes; null for none.
@@ -100,6 +103,7 @@ enum class BlobPublicationTransport : uint8_t
 {
     Streaming,
     ServerSideCopy,
+    RangedServerSideCopy,
 };
 
 /// Independent decision and transport dimensions for one completed materialization.

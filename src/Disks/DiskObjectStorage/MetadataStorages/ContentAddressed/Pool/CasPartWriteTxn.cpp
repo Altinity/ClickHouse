@@ -115,7 +115,9 @@ void recordFailedPublicationAttempt(
 {
     ProfileEvents::increment(ProfileEvents::CASBlobPublishAttemptFailed);
     LogSeriesLimiter log(getLogger("CasBlobPublishAttempt"), /*allowed_count=*/5, /*interval_s=*/30);
-    const char * transport_name = transport == BlobPublicationTransport::Streaming ? "streaming" : "server-side copy";
+    const char * transport_name = transport == BlobPublicationTransport::Streaming ? "streaming"
+        : transport == BlobPublicationTransport::ServerSideCopy ? "server-side copy"
+        : "ranged server-side copy";
     if (attempt == 0)
         LOG_INFO(log, "Publication of CAS blob {} ({}) failed, attempt {} of {}: {}", key, transport_name, attempt + 1, max_attempts, error);
     else
@@ -499,7 +501,16 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
         BlobPublicationTransport transport;
         BlobPublication publication;
         /// The verbatim copy is not hashed, so it never replaces a body this attempt saw.
-        if (first_publication && !present && source.server_side_copy_from)
+        if (first_publication && !present && source.adopt_from)
+        {
+            transport = BlobPublicationTransport::RangedServerSideCopy;
+            publication = RangedCopyBlobPublication{
+                *source.adopt_from,
+                source.size,
+                buildHeader(),
+                [] { throwIfQueryStopped(); }};
+        }
+        else if (first_publication && !present && source.server_side_copy_from)
         {
             transport = BlobPublicationTransport::ServerSideCopy;
             publication = VerbatimStagedBlobPublication{
@@ -509,6 +520,8 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
         else
         {
             transport = BlobPublicationTransport::Streaming;
+            if (!source.open && source.adopt_from && last_failure)
+                std::rethrow_exception(last_failure);
             if (!source.open)
                 throw Exception(
                     ErrorCodes::LOGICAL_ERROR,
@@ -572,7 +585,9 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
             event.detail = {
                 {"action", "published"},
                 {"publication_reason", String(publicationReasonWord(reason))},
-                {"transport", transport == BlobPublicationTransport::Streaming ? "streaming" : "server_side_copy"},
+                {"transport", transport == BlobPublicationTransport::Streaming ? "streaming"
+                    : transport == BlobPublicationTransport::ServerSideCopy ? "server_side_copy"
+                    : "ranged_server_side_copy"},
                 {"size", std::to_string(source.size)},
                 {"build_id", u128ToHex(build_id)}};
         });

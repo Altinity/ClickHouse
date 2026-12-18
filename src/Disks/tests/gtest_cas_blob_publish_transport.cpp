@@ -379,4 +379,131 @@ TEST(CASBlobPublishTransport, SmallBlobPublicationPeaksAtItsBodySize)
     }
 }
 
+namespace DB::ErrorCodes
+{
+extern const int CORRUPTED_DATA;
+}
+
+namespace
+{
+
+DB::Cas::BlobSource adoptingSource(const std::string & payload, const std::string & source_key)
+{
+    DB::Cas::BlobSource source;
+    source.size = payload.size();
+    source.adopt_from = source_key;
+    return source;
+}
+
+}
+
+TEST(CASBlobPublishTransport, RangedCopyPublishesTheSourceBehindAFreshEnvelope)
+{
+    (void)getContext();
+    CountingS3::ObjectStore store;
+    CountingS3Server server(store.responder());
+    auto pool = openPool(server.getUrl());
+    const std::string payload = "adopted-payload-bytes";
+    auto build = startBuild(pool, payload);
+    const std::string source_key = "plain/disk/object";
+    store.put(s3Path(source_key), payload);
+    const std::string path = s3Path(pool->layout().blobKey(DB::Cas::tests::idOf(payload)));
+
+    EXPECT_EQ(build->putBlob(DB::Cas::tests::idOf(payload), adoptingSource(payload, source_key)).size, payload.size());
+
+    const auto published = store.get(path);
+    ASSERT_TRUE(published.has_value());
+    const size_t header_len = pool->poolMeta().blob_header_len;
+    ASSERT_EQ(published->size(), header_len + payload.size());
+    EXPECT_EQ(published->substr(header_len), payload);
+    EXPECT_EQ(requestsTo(store, Verb::PutObject, path).size(), 1u);
+    EXPECT_EQ(requestsTo(store, Verb::CopyObject, path).size(), 0u);
+}
+
+TEST(CASBlobPublishTransport, RangedCopyOfAPresentBlobCopiesNothing)
+{
+    (void)getContext();
+    CountingS3::ObjectStore store;
+    CountingS3Server server(store.responder());
+    auto pool = openPool(server.getUrl());
+    const std::string payload = "already-present-payload";
+    const std::string path = s3Path(pool->layout().blobKey(DB::Cas::tests::idOf(payload)));
+    {
+        auto first = startBuild(pool, payload);
+        DB::Cas::BlobSource streamed;
+        streamed.size = payload.size();
+        streamed.open = [payload] { return std::make_unique<DB::ReadBufferFromOwnString>(payload); };
+        first->putBlob(DB::Cas::tests::idOf(payload), std::move(streamed));
+    }
+    ASSERT_EQ(requestsTo(store, Verb::PutObject, path).size(), 1u);
+
+    const std::string source_key = "plain/disk/object";
+    store.put(s3Path(source_key), payload);
+    auto second = startBuild(pool, payload);
+    second->putBlob(DB::Cas::tests::idOf(payload), adoptingSource(payload, source_key));
+
+    EXPECT_EQ(requestsTo(store, Verb::PutObject, path).size(), 1u);
+    EXPECT_EQ(requestsTo(store, Verb::GetObject, s3Path(source_key)).size(), 0u) << "the source must not be read";
+}
+
+TEST(CASBlobPublishTransport, LostRangedCopyFailsInsteadOfStreamingTheSource)
+{
+    (void)getContext();
+    CountingS3::ObjectStore store(dropFirst(Verb::PutObject));
+    CountingS3Server server(store.responder());
+    auto pool = openPool(server.getUrl());
+    const std::string payload = "lost-ranged-copy-payload";
+    auto build = startBuild(pool, payload);
+    const std::string source_key = "plain/disk/object";
+    store.put(s3Path(source_key), payload);
+    const std::string path = s3Path(pool->layout().blobKey(DB::Cas::tests::idOf(payload)));
+
+    EXPECT_NE(thrownCode([&] { build->putBlob(DB::Cas::tests::idOf(payload), adoptingSource(payload, source_key)); }), 0);
+    EXPECT_EQ(requestsTo(store, Verb::PutObject, path).size(), 1u);
+    EXPECT_FALSE(store.get(path).has_value());
+}
+
+TEST(CASBlobPublishTransport, RangedCopyOfASourceOfTheWrongSizeIsRefused)
+{
+    (void)getContext();
+    CountingS3::ObjectStore store;
+    CountingS3Server server(store.responder());
+    auto pool = openPool(server.getUrl());
+    const std::string payload = "declared-payload";
+    auto build = startBuild(pool, payload);
+    const std::string source_key = "plain/disk/object";
+    store.put(s3Path(source_key), payload + "-longer");
+    const std::string path = s3Path(pool->layout().blobKey(DB::Cas::tests::idOf(payload)));
+
+    EXPECT_EQ(
+        thrownCode([&] { build->putBlob(DB::Cas::tests::idOf(payload), adoptingSource(payload, source_key)); }),
+        DB::ErrorCodes::CORRUPTED_DATA);
+    EXPECT_EQ(requestsTo(store, Verb::PutObject, path).size(), 0u);
+}
+
+TEST(CASBlobPublishTransport, InMemoryRangedCopyIsEnvelopePlusSource)
+{
+    auto backend = std::make_shared<DB::Cas::InMemoryBackend>();
+    DB::Cas::tests::OperationForTest op(backend);
+    (*op).create("source", "source-bytes", DB::Cas::Retry::once());
+
+    (*op).publish(
+        DB::Cas::BlobPublishRequest{"blob", DB::Cas::RangedCopyBlobPublication{"source", 12, "envelope", {}}},
+        DB::Cas::Retry::once());
+    const auto published = (*op).read("blob", DB::Cas::Retry::once());
+    ASSERT_TRUE(published.has_value());
+    EXPECT_EQ(published->bytes, "envelopesource-bytes");
+
+    EXPECT_EQ(
+        thrownCode(
+            [&]
+            {
+                (*op).publish(
+                    DB::Cas::BlobPublishRequest{"other", DB::Cas::RangedCopyBlobPublication{"source", 13, "envelope", {}}},
+                    DB::Cas::Retry::once());
+            }),
+        DB::ErrorCodes::CORRUPTED_DATA);
+    EXPECT_FALSE((*op).read("other", DB::Cas::Retry::once()).has_value());
+}
+
 #endif

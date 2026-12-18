@@ -89,7 +89,20 @@ struct VerbatimStagedBlobPublication
     uint64_t object_size;
 };
 
-using BlobPublication = std::variant<StreamingBlobPublication, VerbatimStagedBlobPublication>;
+/// A blob built inside the store as `fresh_envelope` followed by the bytes of the existing object
+/// `source_key`, whose size must be exactly `source_size`. The payload is not re-read or re-hashed here:
+/// the caller vouches that it hashes to the blob's key. Like the verbatim copy, this requires a
+/// provider-native same-store copy and never falls back to a client-side read/write of the whole body.
+/// `stop_check`, when set, runs between parts and may throw to cancel.
+struct RangedCopyBlobPublication
+{
+    String source_key;
+    uint64_t source_size;
+    String fresh_envelope;
+    std::function<void()> stop_check;
+};
+
+using BlobPublication = std::variant<StreamingBlobPublication, VerbatimStagedBlobPublication, RangedCopyBlobPublication>;
 
 /// Transport-only request for an unconditional blob rewrite. Publication does not inspect destination
 /// state or freshness metadata and does not produce an incarnation token.

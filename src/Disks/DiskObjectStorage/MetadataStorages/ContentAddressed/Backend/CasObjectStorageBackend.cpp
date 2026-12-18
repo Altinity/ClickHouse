@@ -966,6 +966,31 @@ void ObjectStorageBackend::publish(const BlobPublishRequest & request, Transport
         return;
     }
 
+    if (const auto * ranged = std::get_if<RangedCopyBlobPublication>(&request.publication))
+    {
+        if (mode != Mode::Native)
+            throw Exception(
+                ErrorCodes::NOT_IMPLEMENTED,
+                "ObjectStorageBackend::publish: ranged copy publication requires Native mode");
+
+        WriteSettings ranged_write_settings = blobPublicationWriteSettings();
+        ranged_write_settings.object_storage_copy_mode = ObjectStorageCopyMode::NativeOnly;
+        if (!object_storage->supportsCopyMode(ranged_write_settings.object_storage_copy_mode) || !object_storage->supportsCopyWithPrefix())
+            throw Exception(
+                ErrorCodes::NOT_IMPLEMENTED,
+                "ObjectStorageBackend::publish: object storage {} does not support native-only copy with a prefix",
+                object_storage->getName());
+
+        object_storage->copyObjectWithPrefix(
+            StoredObject(ranged->source_key, /*local_path_=*/"", ranged->source_size),
+            StoredObject(request.destination_key),
+            ranged->fresh_envelope,
+            getReadSettings(),
+            ranged_write_settings,
+            ranged->stop_check);
+        return;
+    }
+
     const auto & staged = std::get<VerbatimStagedBlobPublication>(request.publication);
     if (mode != Mode::Native)
         throw Exception(

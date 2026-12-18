@@ -105,6 +105,7 @@ namespace ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
     extern const int CANNOT_READ_ALL_DATA;
+    extern const int CORRUPTED_DATA;
     extern const int CAS_DELETE_MARKER;
     extern const int LOGICAL_ERROR;
     extern const int NOT_IMPLEMENTED;
@@ -1426,6 +1427,57 @@ void S3ObjectStorage::copyObject( // NOLINT
         object_to_attributes,
         write_settings.object_storage_copy_mode,
         objectCreationClient(write_settings));
+}
+
+void S3ObjectStorage::copyObjectWithPrefix( // NOLINT
+    const StoredObject & object_from,
+    const StoredObject & object_to,
+    const String & prefix,
+    const ReadSettings & read_settings,
+    const WriteSettings & write_settings,
+    const std::function<void()> & stop_check)
+{
+    if (write_settings.object_storage_copy_mode != ObjectStorageCopyMode::NativeOnly || !supportsCopyMode(ObjectStorageCopyMode::NativeOnly))
+        throw Exception(
+            ErrorCodes::NOT_IMPLEMENTED,
+            "copyObjectWithPrefix requires the native-only S3 copy path for object storage {}",
+            getName());
+
+    requireNativeOnlyForSingleAttemptCreation(write_settings);
+
+    const auto creation_client = objectCreationClient(write_settings);
+    if (!creation_client)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "copyObjectWithPrefix requires single-attempt object creation");
+
+    auto current_client = client.get();
+    auto settings_ptr = s3_settings.get();
+    const auto size = S3::getObjectSize(*current_client, uri.bucket, object_from.remote_path, {});
+    if (object_from.bytes_size != StoredObject::UnknownSize && object_from.bytes_size != size)
+        throw Exception(
+            ErrorCodes::CORRUPTED_DATA,
+            "Object {} has {} bytes but {} were expected",
+            object_from.remote_path,
+            size,
+            object_from.bytes_size);
+
+    S3::S3RequestSettings request_settings = settings_ptr->request_settings;
+    applyWriteErrorRetryOverride(request_settings, write_settings);
+    auto scheduler = threadPoolCallbackRunnerUnsafe<void>(getThreadPoolWriter(), ThreadName::S3_COPY_POOL);
+    const auto read_settings_to_use = patchSettings(read_settings);
+
+    copyS3FileWithPrefix(
+        current_client,
+        uri.bucket,
+        object_from.remote_path,
+        size,
+        prefix,
+        object_to.remote_path,
+        request_settings,
+        BlobStorageLogWriter::create(disk_name),
+        scheduler,
+        [&, this] { return readObject(object_from, read_settings_to_use); },
+        creation_client,
+        stop_check);
 }
 
 void S3ObjectStorage::shutdown()

@@ -219,6 +219,33 @@ void InMemoryBackend::publish(const BlobPublishRequest & request, TransportAcces
         return;
     }
 
+    if (const auto * ranged = std::get_if<RangedCopyBlobPublication>(&request.publication))
+    {
+        if (ranged->stop_check)
+            ranged->stop_check();
+
+        std::lock_guard lock(mutex_);
+        const auto source = store_.find(ranged->source_key);
+        if (source == store_.end())
+            throw Exception(
+                ErrorCodes::FILE_DOESNT_EXIST,
+                "InMemoryBackend::publish: ranged copy source {} is absent",
+                ranged->source_key);
+        if (source->second.bytes.size() != ranged->source_size)
+            throw Exception(
+                ErrorCodes::CORRUPTED_DATA,
+                "InMemoryBackend::publish: ranged copy source {} has {} bytes, expected {}",
+                ranged->source_key,
+                source->second.bytes.size(),
+                ranged->source_size);
+
+        Object object;
+        object.bytes = ranged->fresh_envelope + source->second.bytes;
+        object.value = mintValue();
+        store_[request.destination_key] = std::move(object);
+        return;
+    }
+
     const auto & staged = std::get<VerbatimStagedBlobPublication>(request.publication);
     std::lock_guard lock(mutex_);
     const auto source = store_.find(staged.object_key);

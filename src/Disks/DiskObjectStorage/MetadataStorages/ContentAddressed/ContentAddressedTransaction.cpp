@@ -624,6 +624,7 @@ Cas::BlobSource ContentAddressedTransaction::stagedUploadSource(const StagedPart
         .size = size,
         .open = [pool = metadata_storage.store(), staged_payload, size] { return openStagedPayload(staged_payload, size, pool); },
         .server_side_copy_from = staged_payload->remote_storage ? std::optional(staged_payload->staging_path) : std::nullopt,
+        .adopt_from = std::nullopt,
         .publication_attempted = std::shared_ptr<std::atomic<bool>>(staged_payload, &staged_payload->publication_attempted),
         .remote_throttler = staged_payload->remote_throttler,
     };
