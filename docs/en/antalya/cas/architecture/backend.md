@@ -119,7 +119,7 @@ fails the mount only on a delete marker, an access or credentials error on its b
 (`LOGICAL_ERROR`) or an exception that is neither a `DB::Exception` nor a `Poco::Exception`, and any other
 failure leaves GC on one-key deletes. Two further gates run as the battery's opening steps, and one
 sits genuinely alongside it. The distinction matters: because the versioning check runs *inside* the
-battery, skipping the battery used to skip it too, which is exactly why the third gate exists.
+battery, skipping the battery would skip it too, which is exactly why the third gate exists.
 
 - `checkPoolPreconditions` — inside the battery. On the `GCS`-dialect combination only, checks that
   bucket versioning is off. A confirmed `Enabled` throws: what `CAS` would do on a versioned bucket is
