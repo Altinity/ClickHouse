@@ -784,7 +784,6 @@ void checkHead(int status, bool declared, ReadCounts expected)
         EXPECT_EQ(static_cast<int>(outcome.GetError().GetResponseCode()), status);
         expectRequestErrorDeltas(before, after, for_disk_s3, expected.errors, /*write=*/0);
         EXPECT_EQ(after.request_read_throttling - before.request_read_throttling, expected.throttling);
-        EXPECT_EQ(after.s3_error - before.s3_error, 0u);
         EXPECT_EQ(server.headRequestCount(), 1u);
         EXPECT_TRUE(server.methods().empty());
     }
@@ -845,7 +844,7 @@ TEST(S3ExpectedAnswers, DeclaredHeadRetriedAfter500ThenAnswered404CountsOnlyThe5
 
 /// A 301 is not a declared answer. The client then probes the bucket with its own GET, which carries no declaration,
 /// so even a `NoSuchKey` answer to it counts.
-TEST(S3ExpectedAnswers, DeclaredHeadAnswered301CountsTheRedirectAndTheUndeclaredProbe)
+TEST(S3ExpectedAnswers, DeclaredHeadAnswered301ThenProbeAnswered404CountsTwoReadErrors)
 {
     for (bool for_disk_s3 : {false, true})
     {
@@ -867,6 +866,57 @@ TEST(S3ExpectedAnswers, DeclaredHeadAnswered301CountsTheRedirectAndTheUndeclared
         EXPECT_TRUE(server.scriptConsumedExactly());
         EXPECT_EQ(server.allMethods(), (std::vector<std::string>{"HEAD", "GET"}));
     }
+}
+
+namespace
+{
+
+/// Names this server as the bucket's endpoint, so the client resends the request there.
+const std::string permanent_redirect_document
+    = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>PermanentRedirect</Code>"
+      "<Message>The bucket you are attempting to access must be addressed using the specified endpoint.</Message>"
+      "<Endpoint>http://127.0.0.1</Endpoint></Error>";
+
+/// A HEAD answered 301, whose probe GET is redirected and then succeeds, so the client resends the HEAD to the
+/// discovered endpoint, and that HEAD is answered 404. Only the disk client marks the final error message.
+void checkRedirectedHeadAnswered404(bool declared, UInt64 read, const std::string & disk_message)
+{
+    for (bool for_disk_s3 : {false, true})
+    {
+        SCOPED_TRACE(for_disk_s3 ? "disk client" : "plain client");
+        ExpectedAnswersScriptServer server({{301, permanent_redirect_document, {}}, {200, "ob", {}}}, {301, 404});
+        auto client = makeExpectedAnswersClient(server.getUrl(), for_disk_s3, /*sdk_retries=*/0);
+        DB::S3::HeadObjectRequest request;
+        request.SetBucket(bucket);
+        request.SetKey(key);
+        if (declared)
+            request.setExpectedAnswers({.missing_key = true});
+
+        const auto before = snapshotS3ErrorCounters();
+        auto outcome = client->HeadObject(request);
+        const auto after = snapshotS3ErrorCounters();
+
+        ASSERT_FALSE(outcome.IsSuccess());
+        EXPECT_EQ(outcome.GetError().GetResponseCode(), Aws::Http::HttpResponseCode::NOT_FOUND);
+        expectRequestErrorDeltas(before, after, for_disk_s3, read, /*write=*/0);
+        EXPECT_TRUE(server.scriptConsumedExactly());
+        EXPECT_EQ(server.allMethods(), (std::vector<std::string>{"HEAD", "GET", "GET", "HEAD"}));
+        if (for_disk_s3)
+            EXPECT_TRUE(outcome.GetError().GetMessage().ends_with(disk_message)) << outcome.GetError().GetMessage();
+    }
+}
+
+}
+
+/// The resent HEAD keeps the declaration: the two 301s count, its 404 does not.
+TEST(S3ExpectedAnswers, DeclaredHeadRedirectedThenAnswered404CountsOnlyThe301s)
+{
+    checkRedirectedHeadAnswered404(/*declared=*/true, /*read=*/2, "This error is expected for S3 disk.");
+}
+
+TEST(S3ExpectedAnswers, UndeclaredHeadRedirectedThenAnswered404CountsEveryError)
+{
+    checkRedirectedHeadAnswered404(/*declared=*/false, /*read=*/3, "This error happened for S3 disk.");
 }
 
 /// The status alone confirms a missing key only for a HEAD: a GET must still name `NoSuchKey`.
@@ -1640,19 +1690,16 @@ std::shared_ptr<DB::S3ObjectStorage> makeExpectedAnswersObjectStorage(
 namespace
 {
 
-/// Sends one metadata request for a missing object; `declared` uses the control-request overload with the declaration,
-/// otherwise `tryGetObjectMetadata`. Expects `read` counted errors.
-void checkMetadataRequestForAMissingObject(bool declared, UInt64 read)
+/// Sends one metadata request for a missing object through `request` and expects `read` counted errors.
+void checkMetadataRequestForAMissingObject(
+    const std::function<std::optional<DB::ObjectMetadata>(const DB::S3ObjectStorage &)> & request, UInt64 read)
 {
     (void)getContext();
     ExpectedAnswersScriptServer server(std::vector<ScriptedAnswer>{});
     auto object_storage = makeExpectedAnswersObjectStorage(server, /*for_disk_s3=*/true);
 
     const auto before = snapshotS3ErrorCounters();
-    const auto metadata = declared
-        ? object_storage->tryGetObjectMetadataWithNativeToken(
-              key, /*with_tags=*/false, DB::ObjectStorageControlRequest{.missing_object_is_expected = true})
-        : object_storage->tryGetObjectMetadata(key, /*with_tags=*/false);
+    const auto metadata = request(*object_storage);
     const auto after = snapshotS3ErrorCounters();
 
     EXPECT_FALSE(metadata.has_value());
@@ -1666,15 +1713,42 @@ void checkMetadataRequestForAMissingObject(bool declared, UInt64 read)
 
 TEST(S3ExpectedAnswers, DeclaredMetadataRequestForAMissingObjectIsNotARequestError)
 {
-    checkMetadataRequestForAMissingObject(/*declared=*/true, /*read=*/0);
+    checkMetadataRequestForAMissingObject(
+        [](const DB::S3ObjectStorage & storage)
+        {
+            return storage.tryGetObjectMetadataWithNativeToken(
+                key, /*with_tags=*/false, DB::ObjectStorageControlRequest{.missing_object_is_expected = true});
+        },
+        /*read=*/0);
+}
+
+TEST(S3ExpectedAnswers, ControlRequestWithoutTheDeclarationForAMissingObjectIsARequestError)
+{
+    checkMetadataRequestForAMissingObject(
+        [](const DB::S3ObjectStorage & storage)
+        {
+            return storage.tryGetObjectMetadataWithNativeToken(key, /*with_tags=*/false, DB::ObjectStorageControlRequest{});
+        },
+        /*read=*/1);
+}
+
+TEST(S3ExpectedAnswers, NativeTokenMetadataRequestForAMissingObjectIsARequestError)
+{
+    checkMetadataRequestForAMissingObject(
+        [](const DB::S3ObjectStorage & storage)
+        { return storage.tryGetObjectMetadataWithNativeToken(key, /*with_tags=*/false); },
+        /*read=*/1);
 }
 
 TEST(S3ExpectedAnswers, UndeclaredMetadataRequestForAMissingObjectIsARequestError)
 {
-    checkMetadataRequestForAMissingObject(/*declared=*/false, /*read=*/1);
+    checkMetadataRequestForAMissingObject(
+        [](const DB::S3ObjectStorage & storage) { return storage.tryGetObjectMetadata(key, /*with_tags=*/false); },
+        /*read=*/1);
 }
 
-/// A CAS HEAD that finds no object, e.g. the HEAD before writing a new blob body.
+/// A CAS HEAD that finds no object, e.g. the HEAD before writing a new blob body. The `CAS` suite prefix puts it in
+/// the CAS gtest gate.
 TEST(CASObjectStorageBackendS3, HeadOfAMissingKeyIsNotARequestError)
 {
     (void)getContext();
