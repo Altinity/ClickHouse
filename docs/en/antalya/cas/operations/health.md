@@ -150,7 +150,7 @@ Healthy:
 
 A `NULL` age means that no candidate waits, or that the statistics are not available. Other blobs can still wait for a delete.
 
-`blobs_condemned` also counts rows whose body GC already deleted and whose deletion intent waits for the next fold; `blobs_condemned_stored_bytes` does not. A count with `0` bytes means the bodies are gone, so "N blobs, 0 bytes" for one statistics generation is normal; the count drops to `0` after the next `Ok` round.
+`blobs_condemned` also counts rows whose body GC already deleted and whose deletion intent waits for the next fold; `blobs_condemned_stored_bytes` does not. A count with `0` bytes means the bodies are gone, so "N blobs, 0 bytes" is normal. Such rows can stay for more than one round, for example while deletion is suppressed.
 
 Prometheus: `ClickHouseAsyncMetrics_CASPoolBlobsCondemned_cas`, `..._CASPoolBlobsCondemnedStoredBytes_cas`, `..._CASPoolBlobsCondemnedOldestAgeRounds_cas` and `..._CASPoolStatisticsAgeSeconds_cas`. A value that is unknown has no metric, so it is never reported as `0`. This is a different case from frozen statistics, below.
 
@@ -265,7 +265,7 @@ A manual `SYSTEM CAS GC RUN` and a server restart both bypass a stop. A manual r
 **The server will come back.** Start it.
 
 - After a restart, `system.cas_log` has a new `MountClaim` row with a higher `writer_epoch`; `old_writer_epoch` is the earlier one. The `reason` is `HolderShutDown` after a clean shutdown, and another one after a hard kill, such as `HolderObservedDead` or `HolderFenced`.
-- After a hard kill and a quick restart, the server waits until its old slot has stayed unchanged for `L + L / 20 + P / 2`: 47 s with default settings, plus the start time. Queries can fail with code 210 meanwhile. Read the formula, how to find `L` and what a restart does to the wait in [the restart wait](#restart-wait).
+- After a hard kill and a quick restart, the server waits until its old slot has stayed unchanged for `L + L / 20 + P / 2`: 47 s with default settings, so the wait ends at about 50 s, plus the start time. Queries can fail with code 210 meanwhile. Read the formula, how to find `L` and what a restart does to the wait in [the restart wait](#restart-wait).
 - A server that was down for a long time can still wait. With no other server to fence its old slot, it must first observe the slot unchanged.
 
 **The server is gone for good.** Remove it from the pool only after these checks:
@@ -297,17 +297,17 @@ If a server ran under that id after the tombstone time, stop and investigate. A 
 
 A server that died without releasing its mount waits at its next start until its old slot has stayed unchanged for a fixed time. Until then the disk is not mounted: `INSERT` and `SELECT` on `CAS` tables fail with code 210, and the server may not answer scrapes yet.
 
-**Formula.** Wait = `L + L / 20 + P / 2`, counted from the first start of the process.
+**Formula.** The slot must stay unchanged for `L + L / 20 + P / 2`, counted from the first read of the slot by this process. The wait ends at the next sample after that, up to `P / 2` later.
 
 - `L` is the longer of this server's `cas_mount_lease_ttl_ms` and the lease the old slot declared.
 - `P` is `cas_mount_renew_period_ms`. The server samples the old slot every `P / 2`.
-- Defaults: `L` = 40 s and `P` = 10 s give 40 + 2 + 5 = 47 s, plus the start time. A 600 s lease gives 600 + 30 + 5 = 635 s, plus the start time.
+- Defaults: `L` = 40 s and `P` = 10 s give 40 + 2 + 5 = 47 s, so the wait ends at about 50 s, plus the start time. A 600 s lease gives 600 + 30 + 5 = 635 s, plus the start time.
 
 **Find `L`.** Ask a surviving server for the slot of the dead one. The lease length is the expiration minus the last stamp of the writer:
 
 ```sql
 SELECT server_root_id, state, lease_renewal_time, lease_expiration_time,
-       dateDiff('second', lease_renewal_time, lease_expiration_time) AS lease_s
+       dateDiff('millisecond', lease_renewal_time, lease_expiration_time) AS lease_ms
 FROM system.cas_pool_members
 WHERE disk_name = 'cas' AND server_root_id = 'replica-2';
 ```
@@ -323,8 +323,8 @@ The `GC` leader logs a warning with `declares a lease of <N> ms` when the lease 
 **What resets the wait.**
 
 - The count lives in the starting process. Restarting the server during the wait starts it again from zero. Wait it out.
-- A change of the old slot, for example its holder renewing it, also starts the count again. After three such restarts the start stops waiting and reports a live holder.
-- `cas_unsafe_remount_no_delay` skips the wait. Use it only where one process per `server_uuid` is guaranteed: see [lease TTL costs](/antalya/cas/configuration#mount-lease-costs).
+- A change of the old slot, for example its holder renewing it, also starts the count again. Three changes are tolerated; at the fourth the start stops waiting and reports a live holder.
+- `cas_unsafe_remount_no_delay` skips the wait for a slot that carries this server's own `server_uuid`. Use it only where one process per `server_uuid` is guaranteed: see [lease TTL costs](/antalya/cas/configuration#mount-lease-costs).
 
 ## Bad state D. The store answers 429 or 503 {#store-throttling}
 
@@ -333,7 +333,7 @@ The `GC` leader logs a warning with `declares a lease of <N> ms` when the lease 
 - Prometheus: the events `S3ReadRequestsThrottling` and `S3WriteRequestsThrottling` rise. They count 429 and 503 answers together, not each status, and no other server counter, metric or table column splits them today. The store's access log does. The event `CASRequestReissue` rises too: the request engine retries.
 - These events count every S3 request of the server, not only CAS. If they rise while `CASRequestReissue` does not, look for other S3 users, for example in `system.query_log`.
 - Timeouts, 500 answers and `RequestTimeout` are not counted as throttling. They show in `CASRequestReissue` and in `S3ReadRequestsErrors` and `S3WriteRequestsErrors`.
-- `S3ReadRequestsErrors` is not zero on a healthy server that writes. A CAS write sends a `HEAD` before each new blob, and the `404` answer for a missing blob counts as a read error, because a `HEAD` cannot declare a missing key as an ordinary answer. The alert `CasStoreErrorRatioHigh` subtracts these answers: `cas_requests_total` with `request = 'head'` and `outcome = 'miss'` in the Prometheus rules, and `CASBlobsWritten` minus `CASBlobsWrittenOverIntent` as an approximation in the operator rules.
+- On a server without [pull request 3165](https://github.com/Altinity/ClickHouse/pull/3165), `S3ReadRequestsErrors` also counts the `404` answers to the blob `HEAD` before each new blob, so it is not zero on a healthy server that writes. See [reading `cas_requests_total`](/antalya/cas/operations/monitoring#reading-cas-requests-total).
 - Dashboard: the panel "Throttling (429 and 503) per second" in `cas-prom-overview` (operator metric names), or "Throttling and object-store errors per second" in `cas-sql-overview`.
 - `system.cas_gc_log`: `phase_metrics['delete_blob_throttle_answers']` above `0` in `DeleteScheduledBlobs` phase rows, for GC deletes.
 - `last_lease_renewal_error` in `system.cas_disks` names the failing request, when lease renewals fail.

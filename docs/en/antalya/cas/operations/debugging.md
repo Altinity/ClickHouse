@@ -276,7 +276,7 @@ LIMIT 10;
 ```
 
 Where one of these queries spent its time, by `system.cas_log` event. A `BlobProbe` row exists only for a blob `HEAD`
-that needed retries or gave up, so a query without one retried no `HEAD`. A `ManifestRead` row exists only for a read
+that needed retries or gave up. A `ManifestRead` row exists only for a read
 that failed. See [event types](/operations/system-tables/cas_log#event-types).
 
 ```sql
@@ -303,7 +303,8 @@ WHERE event IN ('S3ReadMicroseconds', 'S3ReadRequestsCount', 'S3WriteMicrosecond
 ```
 
 The tail of the calls the disk logged, per operation, from `system.blob_storage_log` (no rows when that log is not
-enabled):
+enabled). A batch delete writes one row per key with the call time divided by the number of keys, so its quantiles
+are not the time of one call:
 
 ```sql
 SELECT event_type, count() AS calls,
@@ -337,7 +338,7 @@ ORDER BY value DESC;
 ```
 
 Reuse. `CASBlobsReused` counts each use of a blob body that was already in the store, so a part write uploaded nothing for
-it. A share near zero on data you write repeatedly is a finding.
+it. A publication whose answer was lost, and whose body the next attempt finds, also counts here. A share near zero on data you write repeatedly is a finding.
 
 ```sql
 SELECT sumIf(value, event = 'CASBlobsReused') AS blobs_reused,
