@@ -863,8 +863,8 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "max by (namespace, chi, __name__) (({__name__=~\"chi_clickhouse_metric_CASPoolBlobsCondemned_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == on (namespace, chi) group_left () max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))))",
-     "legendFormat": "{{namespace}}/{{chi}} {{__name__}}",
+     "expr": "max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsCondemned_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsCondemned_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -934,8 +934,8 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "max by (namespace, chi, __name__) (({__name__=~\"chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == on (namespace, chi) group_left () max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))))",
-     "legendFormat": "{{namespace}}/{{chi}} {{__name__}}",
+     "expr": "max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -1005,8 +1005,8 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "max by (namespace, chi, __name__) (({__name__=~\"chi_clickhouse_metric_CASPoolRefLogObjects_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == on (namespace, chi) group_left () max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))))",
-     "legendFormat": "{{namespace}}/{{chi}} {{__name__}}",
+     "expr": "max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolRefLogObjects_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolRefLogObjects_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -1076,8 +1076,8 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "max by (namespace, chi, __name__) (({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesHeld_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == on (namespace, chi) group_left () max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))))",
-     "legendFormat": "{{namespace}}/{{chi}} held {{__name__}}",
+     "expr": "max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesHeld_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolNamespacesHeld_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))",
+     "legendFormat": "{{namespace}}/{{chi}} held {{disk}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -1088,8 +1088,8 @@
     },
     {
      "refId": "B",
-     "expr": "max by (namespace, chi, __name__) (({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesStuckRemoving_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == on (namespace, chi) group_left () max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))))",
-     "legendFormat": "{{namespace}}/{{chi}} stuck removing {{__name__}}",
+     "expr": "max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesStuckRemoving_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolNamespacesStuckRemoving_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))",
+     "legendFormat": "{{namespace}}/{{chi}} stuck removing {{disk}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -1159,8 +1159,8 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "max by (namespace, chi, __name__) (({__name__=~\"chi_clickhouse_metric_CASPoolServerRootsLive_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == on (namespace, chi) group_left () max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))))",
-     "legendFormat": "{{namespace}}/{{chi}} live {{__name__}}",
+     "expr": "max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolServerRootsLive_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolServerRootsLive_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))",
+     "legendFormat": "{{namespace}}/{{chi}} live {{disk}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -1171,8 +1171,8 @@
     },
     {
      "refId": "B",
-     "expr": "max by (namespace, chi, __name__) (({__name__=~\"chi_clickhouse_metric_CASPoolServerRootsFenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == on (namespace, chi) group_left () max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))))",
-     "legendFormat": "{{namespace}}/{{chi}} fenced {{__name__}}",
+     "expr": "max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolServerRootsFenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolServerRootsFenced_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))",
+     "legendFormat": "{{namespace}}/{{chi}} fenced {{disk}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -1329,8 +1329,8 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "max by (namespace, chi, __name__) (({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == on (namespace, chi) group_left () max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))))",
-     "legendFormat": "{{namespace}}/{{chi}} {{__name__}}",
+     "expr": "max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferenced_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -1341,8 +1341,8 @@
     },
     {
      "refId": "B",
-     "expr": "max by (namespace, chi, __name__) (({__name__=~\"chi_clickhouse_metric_CASPoolBlobReferences_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == on (namespace, chi) group_left () max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))))",
-     "legendFormat": "{{namespace}}/{{chi}} {{__name__}}",
+     "expr": "max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobReferences_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobReferences_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -1412,8 +1412,8 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "max by (namespace, chi) (({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesLive_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == on (namespace, chi) group_left () max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))))",
-     "legendFormat": "{{namespace}}/{{chi}} Live",
+     "expr": "max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesLive_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolNamespacesLive_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}} Live",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -1424,8 +1424,8 @@
     },
     {
      "refId": "B",
-     "expr": "max by (namespace, chi) (({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesCreating_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == on (namespace, chi) group_left () max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))))",
-     "legendFormat": "{{namespace}}/{{chi}} Creating",
+     "expr": "max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesCreating_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolNamespacesCreating_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}} Creating",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -1436,8 +1436,8 @@
     },
     {
      "refId": "C",
-     "expr": "max by (namespace, chi) (({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesRemoving_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == on (namespace, chi) group_left () max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))))",
-     "legendFormat": "{{namespace}}/{{chi}} Removing",
+     "expr": "max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesRemoving_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolNamespacesRemoving_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}} Removing",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -1448,8 +1448,8 @@
     },
     {
      "refId": "D",
-     "expr": "max by (namespace, chi) (({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesStuckRemoving_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == on (namespace, chi) group_left () max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))))",
-     "legendFormat": "{{namespace}}/{{chi}} StuckRemoving",
+     "expr": "max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesStuckRemoving_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolNamespacesStuckRemoving_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}} StuckRemoving",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -1460,8 +1460,8 @@
     },
     {
      "refId": "E",
-     "expr": "max by (namespace, chi) (({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesHeld_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == on (namespace, chi) group_left () max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))))",
-     "legendFormat": "{{namespace}}/{{chi}} Held",
+     "expr": "max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolNamespacesHeld_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolNamespacesHeld_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}} Held",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -1527,12 +1527,12 @@
   {
    "type": "stat",
    "title": "Refs per blob",
-   "description": "Deduplication by count: references per blob. Dedup by bytes is in the panel Deduplication: referenced and stored payload bytes. Sums over the selected disks: select one disk for a per-disk ratio. Shows the newest statistics generation, not the highest value over servers. One tile per pool (`namespace`, `chi`).",
+   "description": "Deduplication by count: references per blob. Dedup by bytes is in the panel Deduplication: referenced and stored payload bytes. Shows the newest statistics generation, not the highest value over servers. One tile per disk of each pool (`namespace`, `chi`, disk).",
    "targets": [
     {
      "refId": "A",
-     "expr": "sum by (namespace, chi) (({__name__=~\"chi_clickhouse_metric_CASPoolBlobReferences_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == on (namespace, chi) group_left () max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})))) / sum by (namespace, chi) (({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == on (namespace, chi) group_left () max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))))",
-     "legendFormat": "{{namespace}}/{{chi}}",
+     "expr": "max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobReferences_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobReferences_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\"))))) / max by (namespace, chi, disk) ((label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferenced_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -2746,12 +2746,12 @@
   {
    "type": "timeseries",
    "title": "Garbage arrival (estimate), bytes per second",
-   "description": "Estimate of the rate at which blobs become garbage: reclaimed bytes plus growth of condemned stored bytes, never below 0. Approximate: condemned bytes include the header and reclaimed bytes do not, and the figure counts only blobs GC condemned. The statistics change once per fold, so the line is steppy.",
+   "description": "Estimate of the rate at which blobs become garbage: reclaimed bytes plus growth of condemned stored bytes, never below 0. Approximate: condemned bytes include the header and reclaimed bytes do not, and the figure counts only blobs GC condemned. The statistics change once per fold, so the line is steppy. `CASBlobsDeletedBytes` counts deletions of every CAS disk of a server, so on a server with several CAS disks each line includes the deletions of the other disks.",
    "targets": [
     {
      "refId": "A",
-     "expr": "clamp_min(sum by (namespace, chi) (rate(chi_clickhouse_event_CASBlobsDeletedBytes{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) + deriv((max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == on (namespace, chi) group_left () max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))))[15m:1m]), 0)",
-     "legendFormat": "{{namespace}}/{{chi}} arrival (estimate)",
+     "expr": "clamp_min(sum by (namespace, chi) (rate(chi_clickhouse_event_CASBlobsDeletedBytes{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[$__rate_interval])) + on (namespace, chi) group_right () deriv((max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))))[15m:1m]), 0)",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}} arrival (estimate)",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -2818,12 +2818,12 @@
   {
    "type": "timeseries",
    "title": "Pool bytes by class (stacked)",
-   "description": "Bytes by class, stacked: live data (referenced blobs, stored), garbage (condemned, stored) and part manifests (stored). Not the bucket size: blobs not yet condemned, blobs GC never accounted for, ref logs and GC state are not counted. Live data uses header_len (approximate). A gap means the figure is unknown or the pool showed no statistics. Select one disk per pool.",
+   "description": "Bytes by class, stacked: live data (referenced blobs, stored), garbage (condemned, stored) and part manifests (stored). Not the bucket size: blobs not yet condemned, blobs GC never accounted for, ref logs and GC state are not counted. Live data uses header_len (approximate). A gap means the figure is unknown or the pool showed no statistics. All series stack together: select one `namespace`, `chi` and disk.",
    "targets": [
     {
      "refId": "A",
-     "expr": "max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == on (namespace, chi) group_left () max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))) + $header_len * max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == on (namespace, chi) group_left () max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})))",
-     "legendFormat": "{{namespace}}/{{chi}} live data (stored)",
+     "expr": "max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))) + $header_len * max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferenced_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\"))))",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}} live data (stored)",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -2834,8 +2834,8 @@
     },
     {
      "refId": "B",
-     "expr": "max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == on (namespace, chi) group_left () max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})))",
-     "legendFormat": "{{namespace}}/{{chi}} garbage (stored)",
+     "expr": "max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsCondemnedStoredBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\"))))",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}} garbage (stored)",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -2846,8 +2846,8 @@
     },
     {
      "refId": "C",
-     "expr": "max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolManifestsOwnedStoredBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == on (namespace, chi) group_left () max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})))",
-     "legendFormat": "{{namespace}}/{{chi}} manifests (stored)",
+     "expr": "max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolManifestsOwnedStoredBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolManifestsOwnedStoredBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\"))))",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}} manifests (stored)",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -2918,8 +2918,8 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolBlobReferencesPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == on (namespace, chi) group_left () max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})))",
-     "legendFormat": "{{namespace}}/{{chi}} payload bytes, each reference counted",
+     "expr": "max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobReferencesPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobReferencesPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\"))))",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}} payload bytes, each reference counted",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -2930,8 +2930,8 @@
     },
     {
      "refId": "B",
-     "expr": "max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == on (namespace, chi) group_left () max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})))",
-     "legendFormat": "{{namespace}}/{{chi}} payload bytes, each blob once",
+     "expr": "max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\"))))",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}} payload bytes, each blob once",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -2942,8 +2942,8 @@
     },
     {
      "refId": "C",
-     "expr": "max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolBlobReferencesPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == on (namespace, chi) group_left () max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))) / (max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == on (namespace, chi) group_left () max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))) > 0)",
-     "legendFormat": "{{namespace}}/{{chi}} dedup ratio",
+     "expr": "max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobReferencesPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobReferencesPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))) / (max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobsReferencedPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))) > 0)",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}} dedup ratio",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -3031,8 +3031,8 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolInlinePayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == on (namespace, chi) group_left () max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})))",
-     "legendFormat": "{{namespace}}/{{chi}} inline payload bytes",
+     "expr": "max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolInlinePayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolInlinePayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\"))))",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}} inline payload bytes",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -3043,8 +3043,8 @@
     },
     {
      "refId": "B",
-     "expr": "max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolInlineFiles_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == on (namespace, chi) group_left () max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})))",
-     "legendFormat": "{{namespace}}/{{chi}} inline files",
+     "expr": "max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolInlineFiles_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolInlineFiles_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\"))))",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}} inline files",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -3128,12 +3128,12 @@
   {
    "type": "stat",
    "title": "Inline share of stored file bytes",
-   "description": "Inline payload bytes divided by inline payload bytes plus payload bytes of all blob references. Exact for the adopted fold, as a stock, not a write rate; both terms count once per reference or manifest. Shows \"no value\" when a sum is unknown. Disks that mount one pool show the same figures and are added up here: select one disk per pool. The figure is as old as the newest GC fold: see the Statistics age tile. One tile per pool (`namespace`, `chi`).",
+   "description": "Inline payload bytes divided by inline payload bytes plus payload bytes of all blob references. Exact for the adopted fold, as a stock, not a write rate; both terms count once per reference or manifest. Shows \"no value\" when a sum is unknown. The figure is as old as the newest GC fold: see the Statistics age tile. One tile per disk of each pool (`namespace`, `chi`, disk).",
    "targets": [
     {
      "refId": "A",
-     "expr": "max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolInlinePayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == on (namespace, chi) group_left () max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))) / ((max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolInlinePayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == on (namespace, chi) group_left () max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))) + max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolBlobReferencesPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == on (namespace, chi) group_left () max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})))) > 0)",
-     "legendFormat": "{{namespace}}/{{chi}}",
+     "expr": "max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolInlinePayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolInlinePayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))) / ((max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolInlinePayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolInlinePayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))) + max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolBlobReferencesPayloadBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolBlobReferencesPayloadBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\"))))) > 0)",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}}",
      "instant": true,
      "range": false,
      "editorMode": "code",
@@ -3192,8 +3192,8 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolManifestsOwned_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == on (namespace, chi) group_left () max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})))",
-     "legendFormat": "{{namespace}}/{{chi}} manifests",
+     "expr": "max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolManifestsOwned_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolManifestsOwned_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\"))))",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}} manifests",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -3204,8 +3204,8 @@
     },
     {
      "refId": "B",
-     "expr": "max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolManifestsOwnedStoredBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == on (namespace, chi) group_left () max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))) / (max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolManifestsOwned_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} and on (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == on (namespace, chi) group_left () max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))) > 0)",
-     "legendFormat": "{{namespace}}/{{chi}} mean manifest size",
+     "expr": "max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolManifestsOwnedStoredBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolManifestsOwnedStoredBytes_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))) / (max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolManifestsOwned_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolManifestsOwned_(.*)\") and on (namespace, chi, hostname, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\") == on (namespace, chi, disk) group_left () max by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASPoolStatisticsGeneration_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASPoolStatisticsGeneration_(.*)\")))) > 0)",
+     "legendFormat": "{{namespace}}/{{chi}} {{disk}} mean manifest size",
      "instant": false,
      "range": true,
      "editorMode": "code",
