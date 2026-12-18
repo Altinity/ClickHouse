@@ -665,22 +665,20 @@ scan re-validates every finding against a fresh authoritative read, so unlike th
 SYSTEM CAS FSCK [ON CLUSTER cluster_name] disk_name
 ```
 
-`disk_name` is **required**. The command returns one row with columns `disk`, `reachable`,
-`dangling`, `unreachable`, `pending_gc`, `awaiting_gc`, `unaccounted`, `stale_edge`,
-`corrupted_runs`, `chain_broken`, `unchecked`, `lifeless_keys`, `namespace_janitor_pending`,
-`namespace_janitor_pending_bytes`, `namespace_janitor_pending_lives`, `ref_records_walked`,
-`physical_bytes`, `referenced_logical_bytes`, `distinct_blobs`, `total_blob_refs`, `intents_listed`,
-`intent_malformed`, `intent_unread`, `pending_without_intent`, `pending_intent_absent`,
-`pending_token_rejected`, `standing_present`, and `legacy_marker`. `dangling` is the one column that
-means data loss. Three intent columns are findings that make a scan unclean: `intent_malformed` (a key
-under `blob-intents/` that is no intent key), `intent_unread` (a read of a deletion intent failed) and
-`pending_without_intent` (a `pending` GC row whose deletion intent is absent while its body is present:
-GC would delete that body without warning any writer, so stop GC on the pool and report it). The rest
-of the intent and marker columns are normal counts. `unreachable`, `pending_gc`, and
-`awaiting_gc` are objects still moving through the normal pipeline (condemn, delete the body, remove the
-intent), not a problem on their own. The scan counts deletion intents from the listing and reads the
-intent of each `pending` GC row; the per-intent verification (`intent_current`, `intent_replaced`,
-`intent_body_gone`, and the check of an intent's bytes) is available only as `cas-fsck --verify-intents`.
+`disk_name` is **required**. The command returns one row. `status` is `Ok` when no hard finding is nonzero and the scan
+covered every namespace, else `Failed`; `first_failure_reason` names the first hard finding, and `is_partial` is `1` when
+the scan did not cover the pool. The columns are listed in the
+[CAS operations guide](/antalya/cas/operations/debugging#output-fsck). Counts the scan did not measure are `NULL`.
+`blobs_missing` and `manifests_missing_or_mismatched` are the counts that mean data loss. Three intent columns are findings that make a scan fail:
+`intents_malformed` (a key under `blob-intents/` that is no intent key), `checks_failed` (a read of a deletion intent
+failed, among other checks) and `blobs_pending_without_intent` (a `pending` GC row whose deletion intent is absent while
+its body is present: GC would delete that body without warning any writer, so stop GC on the pool and report it).
+`blobs_unreferenced`, `blobs_unreferenced_scheduled_for_deletion` and `blobs_awaiting_fold` are objects still moving
+through the normal pipeline (condemn, delete the body, remove the intent), not a problem on their own. The scan counts
+deletion intents from the listing and reads the intent of each `pending` GC row; the per-intent verification
+(`intents_current`, `intents_replaced`, `intents_body_gone`, and the check of an intent's bytes) is available only as
+`cas-fsck --verify-intents`.
+A read that hits the query's memory limit is retried until `cas_request_window_ms` ends, then fails with `NETWORK_ERROR`; see [the CAS operations guide](/antalya/cas/operations/debugging#sql-fsck).
 This is a summary-only scan; per-object detail requires the offline `clickhouse-disks cas-fsck --detail`.
 
 ### SYSTEM CAS FORGET {#system-cas-forget}

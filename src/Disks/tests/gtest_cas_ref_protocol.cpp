@@ -7,7 +7,6 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcKeyReader.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Gc/CasGcReadAhead.h>
 #include <Common/CurrentMetrics.h>
-#include <Common/ProfileEvents.h>
 #include <Common/ThreadPool.h>
 #include "cas_test_helpers.h"
 
@@ -37,10 +36,6 @@ extern const Metric LocalThreadActive;
 extern const Metric LocalThreadScheduled;
 }
 
-namespace ProfileEvents
-{
-extern const Event CASGCReadAheadWasted;
-}
 
 namespace
 {
@@ -480,7 +475,6 @@ TEST(CASRefProtocol, ReadOnlyRecoveryWithoutAFrontierHintsAFewKeysPastTheEnd)
 
     ThreadPool pool{CurrentMetrics::LocalThread, CurrentMetrics::LocalThreadActive,
                     CurrentMetrics::LocalThreadScheduled, /*max_threads*/ 4, /*max_free_threads*/ 4, /*queue_size*/ 0};
-    const uint64_t wasted_before = ProfileEvents::global_counters[ProfileEvents::CASGCReadAheadWasted];
     std::optional<RecoveredRefTable> recovered;
     {
         CasRequests requests = DB::Cas::tests::openRequestsForTest(f.backend);
@@ -490,7 +484,6 @@ TEST(CASRefProtocol, ReadOnlyRecoveryWithoutAFrontierHintsAFewKeysPastTheEnd)
         ASSERT_EQ(reader.window(), 64u) << "the default GC window, or this measures the wrong shape";
         recovered = recoverRefTableDetailedFromAuthority(op, f.layout, f.catalogEntry(), sample, &reader);
     }
-    const uint64_t wasted = ProfileEvents::global_counters[ProfileEvents::CASGCReadAheadWasted] - wasted_before;
     ASSERT_TRUE(recovered.has_value());
     EXPECT_EQ(recovered->next_key, (RefTxnId{2, 3}));
 
@@ -505,10 +498,27 @@ TEST(CASRefProtocol, ReadOnlyRecoveryWithoutAFrontierHintsAFewKeysPastTheEnd)
     const uint64_t past_end = absent_gets(2, 2);
     RecordProperty("absent_gets_past_tombstone", std::to_string(past_tombstone));
     RecordProperty("absent_gets_past_end", std::to_string(past_end));
-    RecordProperty("read_ahead_wasted", std::to_string(wasted));
     EXPECT_LE(past_tombstone, kHintDepth) << "absent GETs past the tombstone " << past_tombstone;
     EXPECT_LE(past_end, 1 + kHintDepth) << "absent GETs past the end " << past_end;
-    EXPECT_LE(wasted, 2 * kHintDepth) << "CASGCReadAheadWasted " << wasted;
+
+    /// Every log GET is on a chain key or counted above: a hint that wasted a request elsewhere fails here.
+    uint64_t chain_reads = 0;
+    for (const RefTxnId id : {RefTxnId{1, 1}, RefTxnId{1, 2}, RefTxnId{2, 1}, RefTxnId{2, 2}})
+    {
+        const uint64_t reads = f.backend->getCount(f.logKey(id));
+        EXPECT_EQ(reads, 1u) << "log key " << f.logKey(id);
+        chain_reads += reads;
+    }
+    std::set<String> log_keys;
+    for (const DB::Cas::tests::JournalEntry & entry : f.backend->journal())
+        if (entry.verb == DB::Cas::tests::JournalVerb::Read)
+            for (const String & key : entry.keys)
+                if (key.contains("/_log/"))
+                    log_keys.insert(key);
+    uint64_t total_log_reads = 0;
+    for (const String & key : log_keys)
+        total_log_reads += f.backend->getCount(key);
+    EXPECT_EQ(total_log_reads, chain_reads + past_tombstone + past_end);
 }
 
 namespace

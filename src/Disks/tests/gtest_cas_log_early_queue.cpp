@@ -177,9 +177,10 @@ TEST(CASLogEarlyQueueExitTest, MountRowWaitsInTheQueueTheLogTakes)
         queue->notifyFlush(queue->getLastLogIndex(), /*should_prepare_tables_anyway=*/false);
         size_t claims = 0;
         for (const auto & row : queue->pop().logs)
-            if (row.event_type == "mount_claim" && row.outcome == "mint")
+            if (row.event.event_type == DB::Cas::CasLogEventType::MountClaim && row.event.status == DB::Cas::CasEventStatus::Ok
+                && row.event.reason == DB::Cas::CasReasonCode::SlotAbsent)
                 ++claims;
-        checks.expect(claims == 1, "the `mount_claim` row of the mount is in the queue, got " + std::to_string(claims));
+        checks.expect(claims == 1, "the `MountClaim` `Ok` `SlotAbsent` row of the mount is in the queue, got " + std::to_string(claims));
     }), ::testing::ExitedWithCode(0), "");
 }
 
@@ -226,8 +227,8 @@ TEST(CASLogEarlyQueueExitTest, GcRoundRowsReachTheQueue)
         size_t finishes = 0;
         for (const auto & row : queue->pop().logs)
         {
-            starts += row.event_type == DB::ContentAddressedGarbageCollectionLogElement::START;
-            finishes += row.event_type == DB::ContentAddressedGarbageCollectionLogElement::FINISH;
+            starts += row.record.event_type == DB::Cas::GcRoundLogRecord::EventType::RoundStart;
+            finishes += row.record.event_type == DB::Cas::GcRoundLogRecord::EventType::RoundFinish;
         }
         checks.expect(starts == 1 && finishes == 1, "a start and a finish row are queued, got " + std::to_string(starts) + "/" + std::to_string(finishes));
     }), ::testing::ExitedWithCode(0), "");

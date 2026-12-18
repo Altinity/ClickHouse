@@ -13,6 +13,7 @@
 #include <Disks/tests/cas_test_helpers.h>
 #include <Common/CurrentMetrics.h>
 #include <Common/Exception.h>
+#include <Common/ProfileEvents.h>
 #include <Common/ThreadPool.h>
 
 #include <atomic>
@@ -35,6 +36,11 @@
 namespace DB::ErrorCodes
 {
 extern const int NETWORK_ERROR;
+}
+
+namespace ProfileEvents
+{
+extern const Event CASGCRoundsCancelled;
 }
 
 namespace CurrentMetrics
@@ -164,14 +170,14 @@ public:
         const auto is_finish = [&]
         {
             for (size_t i = from; i < records.size(); ++i)
-                if (records[i].event_type == GcRoundLogRecord::EventType::Finish)
+                if (records[i].event_type == GcRoundLogRecord::EventType::RoundFinish)
                     return true;
             return false;
         };
         if (!cv.wait_for(lock, timeout, is_finish))
             return std::nullopt;
         for (size_t i = from; i < records.size(); ++i)
-            if (records[i].event_type == GcRoundLogRecord::EventType::Finish)
+            if (records[i].event_type == GcRoundLogRecord::EventType::RoundFinish)
                 return records[i];
         return std::nullopt;
     }
@@ -186,7 +192,7 @@ size_t countStarts(const std::vector<GcRoundLogRecord> & rows)
 {
     size_t n = 0;
     for (const auto & r : rows)
-        if (r.event_type == GcRoundLogRecord::EventType::Start)
+        if (r.event_type == GcRoundLogRecord::EventType::RoundStart)
             ++n;
     return n;
 }
@@ -335,9 +341,9 @@ TEST(CASGCTeardownStop, ShutdownReturnsWhileASynchronousRoundIsParked)
             std::lock_guard lock(rows_mutex);
             rows.push_back(r);
         }
-        /// Park on the `lease` phase row: the round holds `gc_scheduler_mutex` and has more
+        /// Park on the `AcquireLease` phase row: the round holds `gc_scheduler_mutex` and has more
         /// requests ahead of it.
-        if (r.event_type == GcRoundLogRecord::EventType::Phase && r.phase == "lease")
+        if (r.event_type == GcRoundLogRecord::EventType::PhaseFinish && r.phase == gcPhaseName(GcPhase::AcquireLease))
         {
             parked->open();
             release->wait("release");
@@ -364,11 +370,11 @@ TEST(CASGCTeardownStop, ShutdownReturnsWhileASynchronousRoundIsParked)
     {
         std::lock_guard lock(rows_mutex);
         for (const auto & r : rows)
-            if (r.event_type == GcRoundLogRecord::EventType::Finish)
+            if (r.event_type == GcRoundLogRecord::EventType::RoundFinish)
                 finish = r;
     }
     ASSERT_TRUE(finish.has_value());
-    EXPECT_EQ(finish->outcome, GcRoundLogRecord::Outcome::Stopped);
+    EXPECT_EQ(finish->status, GcRoundLogRecord::Status::Cancelled);
 }
 
 /// A background round parked inside a request is refused at its NEXT request: nothing new reaches
@@ -388,13 +394,15 @@ TEST(CASGCTeardownStop, BackgroundRoundIsCutAtItsNextRequest)
     sched.requestRoundSoon();
     entered->wait("entered");
 
+    const uint64_t cancelled_before = ProfileEvents::global_counters[ProfileEvents::CASGCRoundsCancelled];
     store->beginTeardown();
     const uint64_t requests_at_arm = backend->requestsTotal();
     release->open();
 
     const auto finish = sink.waitForFinish(/*from=*/0, std::chrono::seconds(30));
     ASSERT_TRUE(finish.has_value()) << "the parked round never finished";
-    EXPECT_EQ(finish->outcome, GcRoundLogRecord::Outcome::Stopped);
+    EXPECT_EQ(finish->status, GcRoundLogRecord::Status::Cancelled);
+    EXPECT_EQ(ProfileEvents::global_counters[ProfileEvents::CASGCRoundsCancelled] - cancelled_before, 1u);
     sched.stop();
     EXPECT_TRUE(sched.isQuiescent());
     EXPECT_EQ(backend->requestsTotal(), requests_at_arm)

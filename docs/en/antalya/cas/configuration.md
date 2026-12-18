@@ -546,11 +546,12 @@ Set `2` or more on every server that can be GC leader before the first upgraded 
 
 ## Server-level settings {#server-settings}
 
-Source: `ServerSettings.cpp`. This setting is process-wide rather than scoped to one disk block.
+Source: `ServerSettings.cpp`. These settings are process-wide rather than scoped to one disk block.
 
 | Setting | Default | Description |
 |---|---|---|
 | `cas_blob_upload_pool_size` | `64` | Size of the dedicated server-wide thread pool used to upload blobs in parallel when committing a `CAS` part. Zero is rejected: the pool must have at least one thread |
+| `cas_log_max_manifest_entries` | `10000` | The most `files` entries one [`system.cas_log`](/operations/system-tables/cas_log) row keeps for a manifest; `files_count` keeps the full count and `is_files_truncated` is `1` when the list was cut. Read when a CAS disk starts |
 
 ## `SYSTEM CAS` commands {#system-commands}
 

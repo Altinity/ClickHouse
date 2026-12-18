@@ -30,7 +30,6 @@
 namespace ProfileEvents
 {
 extern const Event CASRefSnapshotPublishDispatched;
-extern const Event CASRefSnapshotPublishBackoff;
 }
 
 namespace DB::ErrorCodes
@@ -518,9 +517,9 @@ TEST(CASRefSnapshotPublishOrdering, NotReadyRefusalBacksOffAndResetsAfterDurable
     {
         return global_counters[ProfileEvents::CASRefSnapshotPublishDispatched];
     };
-    const auto backoff_count = [&]
+    const auto backoff_ms = [&]
     {
-        return global_counters[ProfileEvents::CASRefSnapshotPublishBackoff];
+        return store->snapshotPublishBackoffMsForTest(ns);
     };
 
     ASSERT_EQ(publishRef(store, ns, "ref_1", 1), (RefTxnId{store->writerEpoch(), 1}));
@@ -530,16 +529,16 @@ TEST(CASRefSnapshotPublishOrdering, NotReadyRefusalBacksOffAndResetsAfterDurable
         std::make_optional(RefTxnId{store->writerEpoch(), 1}));
 
     /// Direct calls remain one attempt per invocation even while a cooldown is armed. This first
-    /// refusal is also the non-hanging RED discriminator: without the production fix the backoff
-    /// counter is unchanged, so the fatal assertion stops before settlement can redispatch forever.
+    /// refusal is also the non-hanging RED discriminator: without the production fix no cooldown is
+    /// armed, so the fatal assertion stops before settlement can redispatch forever.
     forceAdoptablePublishWedge(store, ns, 2, "ref_2", 2);
     ASSERT_EQ(store->laneStateForTest(ns), RefLaneState::Wedged);
-    const uint64_t warmup_backoffs = backoff_count();
+    ASSERT_EQ(backoff_ms(), 0u);
     EXPECT_FALSE(store->tryPublishSnapshotAndAdvanceCheckpointOnce(ns));
-    ASSERT_EQ(backoff_count(), warmup_backoffs + 1)
+    ASSERT_EQ(backoff_ms(), 200u)
         << "one admitted NotReady refusal must arm the initial snapshot-publish backoff";
     EXPECT_FALSE(store->tryPublishSnapshotAndAdvanceCheckpointOnce(ns));
-    ASSERT_EQ(backoff_count(), warmup_backoffs + 2)
+    ASSERT_EQ(backoff_ms(), 400u)
         << "a direct call is still one admitted attempt per invocation and doubles the cooldown";
 
     /// Resolve the exact wedge through the real append-lane adoption path. Its adopted txn and
@@ -568,13 +567,13 @@ TEST(CASRefSnapshotPublishOrdering, NotReadyRefusalBacksOffAndResetsAfterDurable
     forceAdoptablePublishWedge(store, ns, 5, "ref_5", 5);
     ASSERT_EQ(store->laneStateForTest(ns), RefLaneState::Wedged);
     const uint64_t production_dispatches = dispatch_count();
-    const uint64_t production_backoffs = backoff_count();
+    ASSERT_EQ(backoff_ms(), 0u);
 
     store->resolveRef(ns, "ref_1");
     store->waitForSnapshotPublishSettleForTest(ns);
     ASSERT_EQ(dispatch_count(), production_dispatches + 1)
         << "the over-threshold table must dispatch one admitted refusal";
-    ASSERT_EQ(backoff_count(), production_backoffs + 1)
+    ASSERT_EQ(backoff_ms(), 200u)
         << "the admitted refusal must arm exactly one 200ms cooldown";
 
     /// Settlement re-evaluates immediately. The armed deadline must stop that handoff from becoming a
@@ -582,7 +581,7 @@ TEST(CASRefSnapshotPublishOrdering, NotReadyRefusalBacksOffAndResetsAfterDurable
     store->resolveRef(ns, "ref_1");
     store->waitForSnapshotPublishSettleForTest(ns);
     EXPECT_EQ(dispatch_count(), production_dispatches + 1);
-    EXPECT_EQ(backoff_count(), production_backoffs + 1);
+    EXPECT_EQ(backoff_ms(), 200u);
 
     uint64_t admitted_retries = 0;
     uint64_t delay_ms = 200;
@@ -595,7 +594,7 @@ TEST(CASRefSnapshotPublishOrdering, NotReadyRefusalBacksOffAndResetsAfterDurable
         store->waitForSnapshotPublishSettleForTest(ns);
         EXPECT_EQ(dispatch_count(), production_dispatches + 1 + admitted_retries)
             << "no retry may dispatch one millisecond before the current deadline";
-        EXPECT_EQ(backoff_count(), production_backoffs + 1 + admitted_retries);
+        EXPECT_EQ(backoff_ms(), delay_ms);
 
         ++(*fake_now);
         store->resolveRef(ns, "ref_1");
@@ -603,7 +602,7 @@ TEST(CASRefSnapshotPublishOrdering, NotReadyRefusalBacksOffAndResetsAfterDurable
         ++admitted_retries;
         EXPECT_EQ(dispatch_count(), production_dispatches + 1 + admitted_retries)
             << "exactly one retry must dispatch at the BOOTTIME deadline";
-        EXPECT_EQ(backoff_count(), production_backoffs + 1 + admitted_retries)
+        EXPECT_EQ(backoff_ms(), next_delay_ms)
             << "each admitted NotReady retry advances the same bounded cooldown once";
         delay_ms = next_delay_ms;
     }

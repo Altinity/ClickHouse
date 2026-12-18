@@ -24,14 +24,12 @@ namespace ErrorCodes
 
 namespace ProfileEvents
 {
-    extern const Event CASIdentityLost;
-    extern const Event CASDataRootVanished;
-    extern const Event CASMountLeaseLost;
-    extern const Event CASMountRenewalAttempts;
-    extern const Event CASMountRenewalRetries;
-    extern const Event CASMountRenewalResolved;
-    extern const Event CASMountRenewalRecovered;
+    extern const Event CASDisksIdentityLost;
+    extern const Event CASDisksVanished;
+    extern const Event CASMountLeasesLost;
     extern const Event CASMountRenewalDeadlineExceeded;
+    extern const Event CASMountWritePauses;
+    extern const Event CASMountRenewalRetries;
 }
 
 namespace DB::Cas
@@ -155,7 +153,7 @@ void CasMountRuntime::checkFenceOrThrow(uint64_t admitted_generation) const
             "left (writes are paused and resume once the lease renewal is confirmed), or because this node "
             "no longer holds the mount incarnation it was admitted under -- either a lease loss the disk "
             "auto-recovers from, or a FORGET decommission / lost identity that does NOT recover; consult "
-            "system.cas_mounts for the disk's lifecycle before retrying");
+            "system.cas_disks (`state`, `state_detail`) for the disk before retrying");
 }
 
 Fence::Admit CasMountRuntime::admit(uint64_t admitted_generation, uint64_t needed_ms) const
@@ -199,8 +197,50 @@ std::optional<uint64_t> CasMountRuntime::writesPausedSinceBootMs() const
     return deadline > closing_ms ? deadline - closing_ms : 0;
 }
 
+std::optional<uint64_t> CasMountRuntime::writeAdmissionRemainingMs() const
+{
+    if (mount_fence.lost.load(std::memory_order_acquire))
+        return 0;
+    const uint64_t deadline = mount_fence.deadline_boot_ms.load(std::memory_order_acquire);
+    if (deadline == std::numeric_limits<uint64_t>::max())
+        return std::nullopt;
+    const uint64_t now = bootMsNow();
+    if (now >= deadline)
+        return 0;
+    const uint64_t reservation_ms = writeReservationMs();
+    const uint64_t closing_ms = reservation_ms > std::numeric_limits<uint64_t>::max() - cas_request_budget.lease_safety_margin_ms
+        ? std::numeric_limits<uint64_t>::max()
+        : reservation_ms + cas_request_budget.lease_safety_margin_ms;
+    const uint64_t remaining = deadline - now;
+    return remaining > closing_ms ? remaining - closing_ms : 0;
+}
+
+void CasMountRuntime::countWritePause() const
+{
+    const uint64_t deadline = mount_fence.deadline_boot_ms.load(std::memory_order_acquire);
+    if (!writesPausedSinceBootMs())
+        return;
+    /// A fence lost after the check above, or a renewal that moved the deadline during it, makes the verdict
+    /// stale or not a short-lease pause; the next call decides.
+    if (mount_fence.lost.load(std::memory_order_acquire)
+        || mount_fence.deadline_boot_ms.load(std::memory_order_acquire) != deadline)
+        return;
+    /// Monotonic, so a delayed observation of an older deadline cannot count it again. No trace collection:
+    /// callers are a renewal attempt, which can hold driver locks, and the metrics thread.
+    uint64_t counted = write_pause_counted_deadline.load(std::memory_order_relaxed);
+    while (counted < deadline)
+    {
+        if (write_pause_counted_deadline.compare_exchange_weak(counted, deadline, std::memory_order_relaxed))
+        {
+            ProfileEvents::incrementNoTrace(ProfileEvents::CASMountWritePauses);
+            return;
+        }
+    }
+}
+
 void CasMountRuntime::warnOnceIfWritesPaused()
 {
+    countWritePause();
     const std::optional<uint64_t> paused_at = writesPausedSinceBootMs();
     if (!paused_at || writes_paused_warned.exchange(true, std::memory_order_relaxed))
         return;
@@ -519,11 +559,10 @@ MountRenewOperationEnvironment CasMountRuntime::renewalEnvironment(bool worker_c
             .on_write_attempt = [this](uint32_t attempts_sent)
             {
                 warnOnceIfWritesPaused();
-                ProfileEvents::incrementNoTrace(ProfileEvents::CASMountRenewalAttempts);
-                if (attempts_sent > 1)
-                    ProfileEvents::incrementNoTrace(ProfileEvents::CASMountRenewalRetries);
                 std::lock_guard lock(renewal_progress_mutex);
                 renewal_progress.attempts_sent = attempts_sent;
+                if (attempts_sent > 1)
+                    ProfileEvents::incrementNoTrace(ProfileEvents::CASMountRenewalRetries);
             },
             .on_failure = [this](std::string_view verb, const String & key, const std::exception & e)
             {
@@ -578,11 +617,6 @@ void CasMountRuntime::consumeRenewResult(
 {
     /// Driver ownership has already been restored by `DriverLease::finish`; this is the single logical
     /// consumption boundary and it runs without `driver_mutex` or renewer access.
-    if (result.resolved_by_read)
-        ProfileEvents::incrementNoTrace(ProfileEvents::CASMountRenewalResolved);
-
-    if (result.outcome == MountRenewOutcome::Committed && (result.attempts_sent > 1 || result.resolved_by_read))
-        ProfileEvents::incrementNoTrace(ProfileEvents::CASMountRenewalRecovered);
     if (result.outcome == MountRenewOutcome::Terminal
         && result.deadline_source == GaveUp::Source::Lease)
         ProfileEvents::incrementNoTrace(ProfileEvents::CASMountRenewalDeadlineExceeded);
@@ -1023,7 +1057,7 @@ bool CasMountRuntime::noteLeaseLost()
         /// This transition can be reached while the renewal driver or remount serializer lock is
         /// held. Trace-profile collection may allocate and enqueue a stack trace, so the lock-safe
         /// observability path must remain the direct atomic increment.
-        ProfileEvents::incrementNoTrace(ProfileEvents::CASMountLeaseLost);
+        ProfileEvents::incrementNoTrace(ProfileEvents::CASMountLeasesLost);
         return true;
     }
     return false;
@@ -1093,7 +1127,7 @@ void CasMountRuntime::enterIdentityLost(const String & reason)
 
     driver_cv.notify_all();
 
-    ProfileEvents::increment(ProfileEvents::CASIdentityLost);
+    ProfileEvents::increment(ProfileEvents::CASDisksIdentityLost);
     LOG_WARNING(getLogger("CasPool"),
         "Content-addressed pool '{}' entered IdentityLost: {}. This is a fail-loud TERMINAL state: "
         "store-class access now fails loud and this pool's remount + GC threads self-exit. "
@@ -1166,7 +1200,7 @@ void CasMountRuntime::enterVanished(PoolLifecycle which, const String & reason)
     if (!transitioned)
         return;
 
-    ProfileEvents::increment(ProfileEvents::CASDataRootVanished);
+    ProfileEvents::increment(ProfileEvents::CASDisksVanished);
     LOG_WARNING(getLogger("CasPool"),
         "Content-addressed pool '{}' entered Vanished({}): {}. The disk stays registered but store-class "
         "access now fails loud with a typed error (truth); restart re-registers the name.",
@@ -1216,10 +1250,15 @@ void CasMountRuntime::beginShutdownForTest()
     driver_cv.notify_all();
 }
 
-RenewalDriverState CasMountRuntime::renewalDriverStateForTest() const
+RenewalDriverState CasMountRuntime::renewalDriverState() const
 {
     std::lock_guard lock(driver_mutex);
     return renewal_driver_state;
+}
+
+RenewalDriverState CasMountRuntime::renewalDriverStateForTest() const
+{
+    return renewalDriverState();
 }
 
 void CasMountRuntime::waitForRenewalDriverStateForTest(RenewalDriverState expected) const

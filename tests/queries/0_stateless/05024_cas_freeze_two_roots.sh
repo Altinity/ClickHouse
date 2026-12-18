@@ -59,7 +59,7 @@ drain_gc() {
     for _ in $(seq 1 60); do
         pending=$(${CLICKHOUSE_CLIENT} --query "SYSTEM CAS GC RUN '${DISK_B}'" --format TSVWithNames \
             | awk -F'\t' 'NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
-                           { print $col["pending_condemned"] }')
+                           { print $col["blobs_in_pipeline"] }')
         [ "$pending" = "0" ] && return
         sleep 0.5
     done

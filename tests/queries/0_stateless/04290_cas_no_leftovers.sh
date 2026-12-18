@@ -14,13 +14,12 @@
 #   (2) CREATE a MergeTree on the CA disk and INSERT several distinct batches to make many blobs,
 #   (3) assert the count rose above baseline,
 #   (4) DROP TABLE ... SYNC so the refs are unlinked and the blobs/footers become GC fodder,
-#   (5) drain the retire pipeline deterministically via `SYSTEM CAS GC RUN` (bounded
-#       loop on the `pending_*` gauges, NOT a fixed sleep), then run `FSCK` directly on the running
-#       disk (T13): a clean reachability audit reading back zero `unreachable`/`dangling` is a
-#       strictly stronger no-leftovers oracle than polling the pool directory ever was.
+#   (5) drain the retire pipeline via `SYSTEM CAS GC RUN` (bounded loop on the `FSCK` findings,
+#       not a fixed sleep), then run `FSCK` directly on the running disk (T13): zero unreferenced
+#       and zero missing blobs and manifests.
 # `_pool_meta` (durable single-owner marker) and the `store/` metadata tree are expected to remain.
 # Teardown is fail-closed (spec rev.8 §5/§9): `SYSTEM CAS FORGET` the disk (force-Vanish,
-# node-local), verify it reads `vanished(forgotten)` in system.cas_mounts, and only then
+# node-local), verify it reads `PoolForgotten` in system.cas_disks, and only then
 # `rm -rf` — FORGET stopped and joined every CAS background thread for this disk.
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -32,6 +31,46 @@ POOL_DIR="${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_TEST_UNIQUE_NAME}_04290_${RANDO
 # Fresh pool dir for this run.
 rm -rf "${POOL_DIR:?}"
 mkdir -p "${POOL_DIR}"
+
+# Runs `SYSTEM CAS GC RUN` until `SYSTEM CAS FSCK` reads zero in every named column, at most 60 rounds; returns 1
+# if it never does. The loop reads FSCK, not the figures of a round: a round that did not fold reports none, and the
+# scheduled round may do the last fold. A column missing from the FSCK header, or a non-numeric value, fails the test
+# instead of reading as 0.
+drain_gc_until_fsck_zero()
+{
+    local disk_name=$1
+    local columns=$2
+    local leftovers=""
+
+    for _ in $(seq 1 60); do
+        $CLICKHOUSE_CLIENT --query "SYSTEM CAS GC RUN '${disk_name}'" > /dev/null
+        leftovers=$($CLICKHOUSE_CLIENT --query "SYSTEM CAS FSCK '${disk_name}'" --format TSVWithNames \
+            | awk -F'\t' -v names="${columns}" '
+                NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
+                {
+                    n = split(names, wanted, " ")
+                    for (i = 1; i <= n; i++)
+                        if (!(wanted[i] in col)) { print "missing " wanted[i]; exit }
+                    sum = 0
+                    for (i = 1; i <= n; i++)
+                    {
+                        if ($col[wanted[i]] == "\\N") { print "null " wanted[i]; exit }
+                        if ($col[wanted[i]] !~ /^[0-9]+$/) { print "nonnumeric " wanted[i] "=" $col[wanted[i]]; exit }
+                        sum += $col[wanted[i]]
+                    }
+                    print sum
+                }')
+        case "${leftovers}" in
+            missing*) echo "SYSTEM CAS FSCK has no column '${leftovers#missing }'" >&2; exit 1 ;;
+            nonnumeric*) echo "SYSTEM CAS FSCK returned a non-numeric value: ${leftovers#nonnumeric }" >&2; exit 1 ;;
+            0) return 0 ;;
+        esac
+        sleep 0.5
+    done
+
+    echo "GC did not drain ${disk_name}: ${columns} read ${leftovers}" >&2
+    return 1
+}
 
 # Count regular files (objects) currently living under blobs/ and parts/ in the pool.
 count_pool_objects() {
@@ -84,30 +123,15 @@ fi
 # (4) Drop: refs unlinked synchronously, blobs/footers become unreferenced GC fodder.
 $CLICKHOUSE_CLIENT --query "DROP TABLE t_cas_leftovers SYNC"
 
-# (5) Drain GC deterministically: loop `SYSTEM CAS GC RUN` rounds until the retire
-#     pipeline's `pending_*` gauges (Task 7) read back to empty. Bounded (~60 rounds, half-second
-#     spacing), not a fixed sleep; column values are looked up BY HEADER NAME (not position) so the
-#     loop keeps working if the result set gains columns.
-PENDING=1
-for _ in $(seq 1 60); do
-    PENDING=$($CLICKHOUSE_CLIENT --query "SYSTEM CAS GC RUN '${DISK_NAME}'" --format TSVWithNames \
-        | awk -F'\t' 'NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
-                      { print $col["pending_condemned"] }   # already candidates+retired per its doc in Gc/CasGc.h; summing all three double-counts')
-    [ "${PENDING}" = "0" ] && break
-    sleep 0.5
-done
-
-if [ "${PENDING}" != "0" ]; then
-    echo "FAIL: GC did not drain the retire pipeline within the bounded loop (pending=${PENDING})" >&2
-    exit 1
-fi
+# (5) Drain GC: the FSCK columns asserted below must read zero.
+drain_gc_until_fsck_zero "${DISK_NAME}" "blobs_unreferenced manifests_unreferenced blobs_missing manifests_missing_or_mismatched intents_listed" || exit 1
 
 # (6) FSCK runs directly on the running disk (T13): a reachability audit that must read back zero
-#     unreachable/dangling objects. This is a strictly stronger no-leftovers oracle than the old
-#     dir-poll.
+#     unreferenced or missing objects.
 $CLICKHOUSE_CLIENT --query "SYSTEM CAS FSCK '${DISK_NAME}'" --format TSVWithNames \
-    | awk -F'\t' 'NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
-                  { print "fsck_unreachable", $col["unreachable"]; print "fsck_dangling", $col["dangling"] }'
+    | awk -F'\t' 'function total(a, b) { return ($col[a] == "\\N" || $col[b] == "\\N") ? "NULL" : $col[a] + $col[b] }
+                  NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
+                  { print "fsck_status", $col["status"]; print "fsck_unreachable", total("blobs_unreferenced", "manifests_unreferenced"); print "fsck_dangling", total("blobs_missing", "manifests_missing_or_mismatched") }'
 
 # _pool_meta must still be present (durable single-owner marker is never GC'd).
 if [ -f "${POOL_DIR}/ca/_pool_meta" ]; then
@@ -117,7 +141,7 @@ else
 fi
 
 # (7) Fail-closed teardown (spec rev.8 §5/§9): FORGET the disk (force-Vanish, node-local; the table is
-#     already dropped above), verify it reads exactly `vanished(forgotten)` in the mounts table, and
+#     already dropped above), verify it reads exactly `PoolForgotten` in `system.cas_disks`, and
 #     only then rm. A failed FORGET or an unexpected lifecycle aborts with the pool dir left in place.
 #     FORGET logs an operator WARNING; the harness runs the client at --send_logs_level=warning, so that
 #     expected warning would stream to stderr and be flagged as a failure -- suppress it for this call.
@@ -125,9 +149,9 @@ $CLICKHOUSE_CLIENT --allow_repeated_settings --send_logs_level=fatal \
     --query "SYSTEM CAS FORGET '${DISK_NAME}'" || {
     echo "FORGET failed — leaving pool dir in place (fail-closed)"; exit 1; }
 LIFECYCLE=$($CLICKHOUSE_CLIENT --query "
-    SELECT lifecycle || '(' || lifecycle_reason || ')' FROM system.cas_mounts
-    WHERE disk = '${DISK_NAME}'")
-[ "${LIFECYCLE}" = "vanished(forgotten)" ] || {
+    SELECT state FROM system.cas_disks
+    WHERE disk_name = '${DISK_NAME}'")
+[ "${LIFECYCLE}" = "PoolForgotten" ] || {
     echo "unexpected lifecycle after FORGET: ${LIFECYCLE}"; exit 1; }
 
 rm -rf "${POOL_DIR:?}"   # safe: FORGET stopped and joined every CAS thread for this disk

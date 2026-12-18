@@ -51,19 +51,15 @@ def _assert_fsck_clean(node):
     # dropped temporary ref leaves unreachable blobs that GC has not retired yet), then audit.
     def drained():
         rows = _cli_rows(node, f"SYSTEM CAS GC RUN '{DISK}'")
-        # A row without the GC lease (or a deferred one) reports zero pending counters by construction.
-        # While a killed incarnation still holds the lease, only an authoritative row proves anything.
-        return (
-            rows
-            and rows[0]["acquired_lease"] == "1"
-            and rows[0]["deferred"] == "0"
-            and rows[0]["pending_condemned"] == "0"
-        )
+        # A row without the GC lease (or a deferred one) measures no gauge: `blobs_in_pipeline` is `NULL`.
+        # While a killed incarnation still holds the lease, only a measured row proves anything.
+        return rows and rows[0]["status"] == "Ok" and rows[0]["blobs_in_pipeline"] == "0"
 
     _wait(drained, timeout=60, desc="GC retire pipeline drained")
     rows = _cli_rows(node, f"SYSTEM CAS FSCK '{DISK}'")
     assert rows, rows
-    for column in ("dangling", "unreachable", "unaccounted", "stale_edge", "corrupted_runs", "chain_broken", "lifeless_keys"):
+    assert rows[0]["status"] == "Ok", rows
+    for column in ("blobs_unreferenced", "manifests_unreferenced", "blobs_unaccounted"):
         assert rows[0][column] == "0", rows
 
 
@@ -106,7 +102,7 @@ def test_crash_between_early_commit_and_rename_leaves_no_part(start_cluster):
     _wait(
         lambda: node.query(
             "SYSTEM FLUSH LOGS cas_log; SELECT count() FROM system.cas_log "
-            "WHERE event_type = 'ref_drop' AND ref_name LIKE 'tmp_insert_%'"
+            "WHERE event_type = 'RefDrop' AND ref_name LIKE 'tmp_insert_%'"
         ).strip()
         == "1",
         desc="temporary ref removed by clearOldTemporaryDirectories",
