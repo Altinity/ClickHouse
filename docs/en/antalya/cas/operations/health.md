@@ -297,7 +297,7 @@ If a server ran under that id after the tombstone time, stop and investigate. A 
 
 **What you see:**
 
-- Prometheus: the events `S3ReadRequestsThrottling` and `S3WriteRequestsThrottling` rise. They count 429 and 503 answers together, not each status. The event `CASRequestReissue` rises too: the request engine retries.
+- Prometheus: the events `S3ReadRequestsThrottling` and `S3WriteRequestsThrottling` rise. They count 429 and 503 answers together, not each status, and no other server counter, metric or table column splits them today. The store's access log does. The event `CASRequestReissue` rises too: the request engine retries.
 - These events count every S3 request of the server, not only CAS. If they rise while `CASRequestReissue` does not, look for other S3 users, for example in `system.query_log`.
 - Timeouts, 500 answers and `RequestTimeout` are not counted as throttling. They show in `CASRequestReissue` and in `S3ReadRequestsErrors` and `S3WriteRequestsErrors`.
 - `S3ReadRequestsErrors` is not zero on a healthy server that writes. A CAS write sends a `HEAD` before each new blob, and the `404` answer for a missing blob counts as a read error, because a `HEAD` cannot declare a missing key as an ordinary answer. The alert `CasStoreErrorRatioHigh` subtracts these answers: `cas_requests_total` with `request = 'head'` and `outcome = 'miss'` in the Prometheus rules, and `CASBlobsWritten` minus `CASBlobsWrittenOverIntent` as an approximation in the operator rules.

@@ -576,7 +576,7 @@ Each question has a panel on the overview and GC dashboards of `utils/cas-monito
 |---|---|---|---|
 | How many bytes does the pool hold? | `Live data (stored)`, `Pool bytes by class (stacked)` | `blobs_referenced_payload_bytes + blobs_referenced * blob_header_len`; `CASPoolBlobsReferencedPayloadBytes`, `CASPoolBlobsReferenced` | Approximate: the panels assume `blob_header_len` is 256, set by the dashboard variable `header_len`. It counts a referenced blob whose body is missing. It leaves out garbage, manifests, ref logs and GC state. `SYSTEM CAS FSCK` measures the bucket |
 | How much is garbage? | `Garbage share`, `Garbage bytes`, `Oldest garbage` | `blobs_condemned_stored_bytes / (blobs_condemned_stored_bytes + live bytes)`; `CASPoolBlobsCondemnedStoredBytes` | A lower bound. Blobs that no part references but GC has not condemned yet, and blobs GC never accounted for, are not counted. The share rises when a large table is dropped and falls as GC deletes |
-| How much does deduplication save? | `Deduplication (bytes)`, `Deduplication: referenced and stored payload bytes` | `blob_references_payload_bytes / blobs_referenced_payload_bytes`; the saving is their difference | Exact for the fold. It includes sharing between replicas of one table: three replicas on one pool read at least 3. It is not the saving of content deduplication alone |
+| How much does deduplication save? | `References per stored byte (replicas included)`, `Deduplication: referenced and stored payload bytes` | `blob_references_payload_bytes / blobs_referenced_payload_bytes`; the saving is their difference | Exact for the fold. It includes sharing between replicas of one table: three replicas on one pool read at least 3. It is not the saving of content deduplication alone. Example: one table with 100 GB of data on 3 replicas gives referenced 300 GB over stored 100 GB, a ratio of 3, although no two parts hold the same content. To see content shared between tables, sum `bytes_on_disk` of `system.parts` over the tables on one replica and compare it with `blobs_referenced_payload_bytes`: the difference is content shared between tables (approximate) |
 | How much is inline? | `Inline stock: bytes and files`, `Inline share of stored file bytes` | `inline_payload_bytes`, `inline_files`; `CASPoolInlinePayloadBytes`, `CASPoolInlineFiles` | A stock: what is held now. The tile `Inline share of written bytes` is a write rate over a time range |
 | How big are manifests? | `Manifests: count and mean size` | `manifests_owned_stored_bytes / manifests_owned`; `CASPoolManifestsOwnedStoredBytes`, `CASPoolManifestsOwned` | Exact for the fold. It counts the manifests of committed and unfinished parts. See [how ownership changes move the figures](#pool-statistics-bytes) |
 | How fast is garbage reclaimed? | `Reclaimed bytes per second` | profile event `CASBlobsDeletedBytes` | Payload bytes, header not counted. `Garbage arrival (estimate)` adds the growth of the condemned bytes to it: it is an estimate |
@@ -780,7 +780,17 @@ tolerate. In a 100 s store outage the pause began 24 to 30 s after the outage an
 alert on `up` separately. It also misses a live read-only disk and a disk that is absent. For servers that must write, also check that
 `ClickHouseAsyncMetrics_CASWriteAdmissionRemainingSeconds_cas` exists and is above 0 on every expected target, and confirm `is_read_only` in SQL.
 
-A pause shorter than `for:` never fires this rule. Repeated short pauses show up as `CASMountWritePauses`, which the incident dashboards chart, and can fire `CasRequestGaveUp` or `CasServerRootCasErrors`.
+A pause shorter than `for:` never fires this rule, yet `INSERT` queries fail with code 210 during it. Lowering `for:` would page on every store blip, so a second rule counts the pauses:
+
+```yaml
+- alert: CasWritesPausedRepeatedly
+  expr: sum by (instance) (increase(ClickHouseProfileEvents_CASMountWritePauses[10m])) >= 3
+  for: 0m
+  labels:
+    severity: warning
+```
+
+It fires at 3 pauses in 10 minutes and stays true for 10 minutes after the last one. A pause that ends between two observations is not counted. Repeated short pauses can also fire `CasRequestGaveUp` or `CasServerRootCasErrors`.
 
 GC rows in `system.cas_log` carry the candidate `gc_round_number`. A round attempt can write rows and then fail
 to commit, and a later successful attempt can use the same number. Filtering by `gc_round_number` admits rows of both

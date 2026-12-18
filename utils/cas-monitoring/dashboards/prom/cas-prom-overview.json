@@ -2792,8 +2792,8 @@
   },
   {
    "type": "stat",
-   "title": "Deduplication (bytes)",
-   "description": "Payload bytes summed over all references divided by payload bytes of the distinct referenced blobs. 1 means no sharing; 2 means each stored byte is used twice. Exact for the adopted fold. It includes sharing between replicas of one table on the pool, so N replicas of one table on the pool read N: it is not the saving of content deduplication alone. Bytes saved = references payload bytes minus distinct payload bytes (panel Deduplication: referenced and stored bytes). Shows \"no value\", never 0, when the pool shows no statistics or the figure is unknown (the sums are unknown after an upgrade until SYSTEM CAS GC REBUILD FORCE). Disks that mount one pool show the same figures and are added up here: select one disk per pool. The figure is as old as the newest GC fold: see the Statistics age tile.",
+   "title": "References per stored byte (replicas included)",
+   "description": "Payload bytes summed over all references divided by payload bytes of the distinct referenced blobs. 1 means no sharing; 2 means each stored byte is used twice. Exact for the adopted fold. It includes sharing between replicas of one table on the pool, so N replicas of one table on the pool read N: it is not the saving of content deduplication alone. Example: one table of 100 GB on 3 replicas reads 3 (300 GB referenced over 100 GB stored) although no two parts hold the same content. Bytes saved = references payload bytes minus distinct payload bytes (panel Deduplication: referenced and stored bytes). Shows \"no value\", never 0, when the pool shows no statistics or the figure is unknown (the sums are unknown after an upgrade until SYSTEM CAS GC REBUILD FORCE). Disks that mount one pool show the same figures and are added up here: select one disk per pool. The figure is as old as the newest GC fold: see the Statistics age tile.",
    "targets": [
     {
      "refId": "A",
