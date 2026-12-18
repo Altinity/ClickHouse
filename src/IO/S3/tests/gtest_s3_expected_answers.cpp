@@ -869,39 +869,6 @@ TEST(S3ExpectedAnswers, DeclaredHeadAnswered301CountsTheRedirectAndTheUndeclared
     }
 }
 
-namespace
-{
-
-/// Sends one HEAD answered 404 outside any `Expect404ResponseScope` and returns the priorities of its status log lines.
-std::vector<Poco::Message::Priority> logPrioritiesOfAHead404(bool declared)
-{
-    ExpectedAnswersScriptServer server(std::vector<ScriptedAnswer>{});
-    auto client = makeExpectedAnswersClient(server.getUrl(), /*for_disk_s3=*/true, /*sdk_retries=*/0);
-    DB::S3::HeadObjectRequest request;
-    request.SetBucket(bucket);
-    request.SetKey(key);
-    if (declared)
-        request.setExpectedAnswers({.missing_key = true});
-
-    DB::Cas::tests::ScopedLogCapture capture("AWSClient", "trace");
-    auto outcome = client->HeadObject(request);
-    EXPECT_FALSE(outcome.IsSuccess());
-    EXPECT_EQ(server.headRequestCount(), 1u);
-    return capture.prioritiesOf("Response status: 404");
-}
-
-}
-
-TEST(S3ExpectedAnswers, UndeclaredHeadAnswered404LogsAnError)
-{
-    EXPECT_EQ(logPrioritiesOfAHead404(/*declared=*/false), std::vector<Poco::Message::Priority>{Poco::Message::PRIO_ERROR});
-}
-
-TEST(S3ExpectedAnswers, DeclaredHeadAnswered404LogsNoError)
-{
-    EXPECT_TRUE(logPrioritiesOfAHead404(/*declared=*/true).empty());
-}
-
 /// The status alone confirms a missing key only for a HEAD: a GET must still name `NoSuchKey`.
 TEST(S3ExpectedAnswers, DeclaredGetAnswered404WithoutADocumentIsARequestError)
 {

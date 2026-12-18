@@ -313,14 +313,6 @@ namespace
         const auto * extended_request = dynamic_cast<const ExtendedHttpRequest *>(&request);
         return extended_request && extended_request->isErrorCountedAfterParsing();
     }
-
-    /// A HEAD answer has no error document, so its 404 is known to be the declared answer before any parsing.
-    bool isHeadDeclaringMissingKey(const Aws::Http::HttpRequest & request)
-    {
-        const auto * extended_request = dynamic_cast<const ExtendedHttpRequest *>(&request);
-        return request.GetMethod() == Aws::Http::HttpMethod::HTTP_HEAD && extended_request
-            && extended_request->getExpectedAnswers().missing_key;
-    }
 }
 
 PocoHTTPClient::S3MetricKind PocoHTTPClient::getMetricKind(const Aws::Http::HttpRequest & request)
@@ -776,9 +768,7 @@ void PocoHTTPClient::makeRequestInternalImpl(
                     status_code,
                     poco_response.getReason());
             }
-            else if (
-                Poco::Net::HTTPResponse::HTTP_NOT_FOUND != status_code
-                || !(Expect404ResponseScope::is404Expected() || isHeadDeclaringMissingKey(request)))
+            else if (Poco::Net::HTTPResponse::HTTP_NOT_FOUND != status_code || !Expect404ResponseScope::is404Expected())
             {
                 /// Error statuses are more important so we show them even if `enable_s3_requests_logging == false`.
                 LOG_ERROR(log, "Response status: {}, {}", status_code, poco_response.getReason());
