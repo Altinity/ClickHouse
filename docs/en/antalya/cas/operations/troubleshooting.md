@@ -212,9 +212,9 @@ The limits are the table settings `parts_to_delay_insert` and `parts_to_throw_in
 
 **What you see:** `Live data (stored)` and the bucket stay several times the active size of the tables for minutes after a merge or a mutation, then drop in steps.
 
-**Why.** The figure counts everything a manifest references, including outdated parts that are not removed yet. A merge or a mutation leaves its source parts until `old_parts_lifetime` (default 8 minutes) has passed, and the server removes them in batches. Their blobs become garbage after that, and a `GC` round reclaims them later. A mutation that rewrites the whole table, run often, keeps one more full copy of the table referenced each time.
+**Why.** The figure counts everything a manifest references, including outdated parts that are not removed yet. A merge or a mutation leaves its source parts until `old_parts_lifetime` (default 8 minutes) has passed, and the server removes them in batches. Their blobs become garbage after that, and a `GC` round reclaims them later. A mutation that rewrites the whole table, run often, can keep another copy referenced each time; files whose content does not change reuse their blobs and add no bytes.
 
-**How to check.** Bytes held by outdated parts, per table. These are the logical sizes of the parts: a blob shared between parts or tables is stored once, so the figure bounds the stored bytes and does not equal them.
+**How to check.** Bytes held by outdated parts, per table. These are logical part sizes, not stored bytes: a blob shared between parts or tables is stored once, and part sizes leave out blob headers. Use them to find the tables, not to compute the bucket size.
 
 ```sql
 SELECT database, table,
