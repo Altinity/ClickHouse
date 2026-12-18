@@ -27,7 +27,17 @@ groups:
           severity: page
         annotations:
           summary: "CAS disk cas refuses writes on {{ $labels.instance }}"
-          description: "This server does not accept writes to the CAS disk: its mount lease has too little time left or is lost (CASDiskWritesPaused is 1), or the disk is not Live: identity lost, forgotten, starting or stopping (CASDiskIsLive is 0). INSERTs into CAS tables fail on this server. First check: SELECT state, state_detail, last_lease_renewal_error FROM system.cas_disks; then the object store. A pause shorter than 30 s never fires this rule. Repeated short pauses show in CASMountWritePauses, and can fire CasRequestGaveUp or CasServerRootCasErrors."
+          description: "This server does not accept writes to the CAS disk: its mount lease has too little time left or is lost (CASDiskWritesPaused is 1), or the disk is not Live: identity lost, forgotten, starting or stopping (CASDiskIsLive is 0). INSERTs into CAS tables fail on this server. First check: SELECT state, state_detail, last_lease_renewal_error FROM system.cas_disks; then the object store. A pause shorter than 30 s never fires this rule. Repeated short pauses fire CasWritesPausedRepeatedly."
+          runbook_url: "docs/en/antalya/cas/operations/health.md#writes-paused"
+      # Short pauses never reach the 30 s `for` of CasWritesPaused, so a count of pauses carries them.
+      - alert: CasWritesPausedRepeatedly
+        expr: sum by (instance) (increase(ClickHouseProfileEvents_CASMountWritePauses[10m])) >= 3
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CAS writes paused repeatedly on {{ $labels.instance }}"
+          description: "Writes to the CAS disk paused 3 or more times in 10 minutes, each time because the mount lease had too little time left. Each pause is shorter than the 30 s that CasWritesPaused waits, so that rule stays pending, but INSERTs into CAS tables fail with code 210 while a pause lasts. The usual cause is a slow or failing lease renewal. A pause that ends between two observations is not counted. The alert stays true for 10 minutes after the last pause. First check: SELECT event_time, status, reason, attempts, error FROM system.cas_log WHERE event_type = 'MountLeaseRenew' ORDER BY event_time DESC LIMIT 20, then state, last_lease_renewal_error and lease_renewal_attempts in system.cas_disks. Then the error cells of cas_requests_total for object server_root, request compare_and_swap."
           runbook_url: "docs/en/antalya/cas/operations/health.md#writes-paused"
   - name: cas-store
     rules:
@@ -50,7 +60,7 @@ groups:
           severity: page
         annotations:
           summary: "CAS compare-and-swap on server roots fails on {{ $labels.instance }}"
-          description: "Two or more compare-and-swap calls on the server root failed within 2 minutes. Lease renewals use them, so the mount lease is at risk. A single failure that a retry or read-back settles does not page. First check: object-store status; then Write time left on the overview dashboard."
+          description: "Two or more compare-and-swap calls on the server root failed within 2 minutes. Lease renewals use them, so the mount lease is at risk. A single failure that a retry or read-back settles does not page. First check: SELECT event_time, status, reason, attempts, error FROM system.cas_log WHERE event_type = 'MountLeaseRenew' ORDER BY event_time DESC LIMIT 20, then state, last_lease_renewal_error and lease_renewal_attempts in system.cas_disks, and Write time left on the overview dashboard. The store can answer its own health check while compare-and-swap on the server root fails, so its status page does not settle it."
           runbook_url: "docs/en/antalya/cas/operations/monitoring.md#reading-cas-requests-total"
       - alert: CasOtherGetErrors
         expr: sum by (instance) (ClickHouseDimensionalMetrics_cas_requests_total{object="other",request="get",outcome="error"} - (ClickHouseDimensionalMetrics_cas_requests_total{object="other",request="get",outcome="error"} offset 1m or 0 * ClickHouseDimensionalMetrics_cas_requests_total{object="other",request="get",outcome="error"})) >= 5 and on (instance) (up offset 1m == 1)
@@ -77,7 +87,7 @@ groups:
           severity: page
         annotations:
           summary: "A CAS write gave up without a proven outcome on {{ $labels.instance }}"
-          description: "A write to the object store ended without a proven outcome: its deadline passed, the mount fence was lost, the attempt limit was reached, or it was refused before sending because the mount lease or the request window had too little time left. Callers are asked to retry later, so a query or background task can fail. The usual cause is a store outage or lease trouble; a heavy insert burst can also trigger it. The alert stays true for 5 minutes after the last event. First check: errors in system.cas_log and the store's status."
+          description: "A write to the object store ended without a proven outcome: its deadline passed, the mount fence was lost, the attempt limit was reached, or it was refused before sending because the mount lease or the request window had too little time left. Callers are asked to retry later, so a query or background task can fail. The usual cause is a store outage or lease trouble; a heavy insert burst can also trigger it. The alert stays true for 5 minutes after the last event. First check: SELECT event_time, query_id, exception_code, exception FROM system.query_log WHERE exception_code = 210 AND event_time > now() - INTERVAL 10 MINUTE ORDER BY event_time DESC, and SELECT event_time, status, reason, attempts, error FROM system.cas_log WHERE event_type = 'MountLeaseRenew' ORDER BY event_time DESC LIMIT 20. A give-up at a manifest or blob upload writes no cas_log row, and renewal retries are Ok rows with reason AttemptRetried: filter on event_type, not on status. Then the mount lease columns of system.cas_disks (state, last_lease_renewal_error, lease_renewal_attempts) and the error cells of cas_requests_total by object and request."
           runbook_url: "docs/en/antalya/cas/operations/monitoring.md#key-metrics"
       - alert: CasBlobPublishGaveUp
         expr: sum by (instance) (increase(ClickHouseProfileEvents_CASBlobPublishGaveUp[5m])) > 0

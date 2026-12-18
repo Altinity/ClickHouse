@@ -894,7 +894,7 @@ tests:
           - exp_labels: {severity: page, instance: server-1}
             exp_annotations:
               summary: "CAS compare-and-swap on server roots fails on server-1"
-              description: "Two or more compare-and-swap calls on the server root failed within 2 minutes. Lease renewals use them, so the mount lease is at risk. A single failure that a retry or read-back settles does not page. First check: object-store status; then Write time left on the overview dashboard."
+              description: "Two or more compare-and-swap calls on the server root failed within 2 minutes. Lease renewals use them, so the mount lease is at risk. A single failure that a retry or read-back settles does not page. First check: SELECT event_time, status, reason, attempts, error FROM system.cas_log WHERE event_type = 'MountLeaseRenew' ORDER BY event_time DESC LIMIT 20, then state, last_lease_renewal_error and lease_renewal_attempts in system.cas_disks, and Write time left on the overview dashboard. The store can answer its own health check while compare-and-swap on the server root fails, so its status page does not settle it."
               runbook_url: "docs/en/antalya/cas/operations/monitoring.md#reading-cas-requests-total"
   - interval: 15s
     # two errors 3 minutes apart: does not fire
@@ -924,7 +924,7 @@ tests:
           - exp_labels: {severity: page, instance: server-1}
             exp_annotations:
               summary: "CAS compare-and-swap on server roots fails on server-1"
-              description: "Two or more compare-and-swap calls on the server root failed within 2 minutes. Lease renewals use them, so the mount lease is at risk. A single failure that a retry or read-back settles does not page. First check: object-store status; then Write time left on the overview dashboard."
+              description: "Two or more compare-and-swap calls on the server root failed within 2 minutes. Lease renewals use them, so the mount lease is at risk. A single failure that a retry or read-back settles does not page. First check: SELECT event_time, status, reason, attempts, error FROM system.cas_log WHERE event_type = 'MountLeaseRenew' ORDER BY event_time DESC LIMIT 20, then state, last_lease_renewal_error and lease_renewal_attempts in system.cas_disks, and Write time left on the overview dashboard. The store can answer its own health check while compare-and-swap on the server root fails, so its status page does not settle it."
               runbook_url: "docs/en/antalya/cas/operations/monitoring.md#reading-cas-requests-total"
       - eval_time: 6m
         alertname: CasServerRootCasErrors
@@ -954,7 +954,7 @@ tests:
           - exp_labels: {severity: page, instance: server-1}
             exp_annotations:
               summary: "CAS compare-and-swap on server roots fails on server-1"
-              description: "Two or more compare-and-swap calls on the server root failed within 2 minutes. Lease renewals use them, so the mount lease is at risk. A single failure that a retry or read-back settles does not page. First check: object-store status; then Write time left on the overview dashboard."
+              description: "Two or more compare-and-swap calls on the server root failed within 2 minutes. Lease renewals use them, so the mount lease is at risk. A single failure that a retry or read-back settles does not page. First check: SELECT event_time, status, reason, attempts, error FROM system.cas_log WHERE event_type = 'MountLeaseRenew' ORDER BY event_time DESC LIMIT 20, then state, last_lease_renewal_error and lease_renewal_attempts in system.cas_disks, and Write time left on the overview dashboard. The store can answer its own health check while compare-and-swap on the server root fails, so its status page does not settle it."
               runbook_url: "docs/en/antalya/cas/operations/monitoring.md#reading-cas-requests-total"
   - interval: 15s
     # the target was down for 3 min and returns with an old positive value: does not fire
@@ -1605,3 +1605,29 @@ tests:
               summary: "A condemned CAS blob has waited over 120 GC rounds"
               description: "The oldest condemned blob that has no deletion intent yet has waited over 120 GC rounds (2 hours at the default 60 s interval). With cas_gc_round_intent_create_budget unset, a blob gets its intent in the round that condemns it, so a wait this long means intent creates fail or the budget caps them, and garbage is not reclaimed. Statistics freeze while GC is stopped and then the age does not grow: CasGcStopped covers that. First check: last_error in system.cas_gc, failed phases on the GC dashboard, and cas_gc_round_intent_create_budget."
               runbook_url: "docs/en/antalya/cas/operations/health.md#check-garbage"
+  - interval: 15s
+    # three pauses in 4 minutes, none lasting the 30 s of CasWritesPaused: the repeat rule fires, then clears
+    input_series:
+      - series: 'ClickHouseProfileEvents_CASMountWritePauses{instance="h1"}'
+        values: '0x8 1x8 2x8 3x120'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: CasWritesPausedRepeatedly
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: h1}
+            exp_annotations:
+              summary: "CAS writes paused repeatedly on h1"
+              description: "Writes to the CAS disk paused 3 or more times in 10 minutes, each time because the mount lease had too little time left. Each pause is shorter than the 30 s that CasWritesPaused waits, so that rule stays pending, but INSERTs into CAS tables fail with code 210 while a pause lasts. The usual cause is a slow or failing lease renewal. A pause that ends between two observations is not counted. The alert stays true for 10 minutes after the last pause. First check: SELECT event_time, status, reason, attempts, error FROM system.cas_log WHERE event_type = 'MountLeaseRenew' ORDER BY event_time DESC LIMIT 20, then state, last_lease_renewal_error and lease_renewal_attempts in system.cas_disks. Then the error cells of cas_requests_total for object server_root, request compare_and_swap."
+              runbook_url: "docs/en/antalya/cas/operations/health.md#writes-paused"
+      - eval_time: 25m
+        alertname: CasWritesPausedRepeatedly
+        exp_alerts: []
+  - interval: 15s
+    # two pauses in 10 minutes: silent
+    input_series:
+      - series: 'ClickHouseProfileEvents_CASMountWritePauses{instance="h1"}'
+        values: '0x8 1x8 2x120'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: CasWritesPausedRepeatedly
+        exp_alerts: []
