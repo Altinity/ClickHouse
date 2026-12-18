@@ -111,8 +111,8 @@ struct ScriptedAnswer
     bool stall_body = false;
 };
 
-/// Answers non-HEAD requests from a fixed script, in order. HEAD requests are not scripted: they get `head_status`, 404
-/// unless given, so a probe for an object (upstream's idempotency-id check after a `PreconditionFailed`) finds nothing.
+/// Answers non-HEAD requests from a fixed script, in order. HEAD requests get the statuses of `head_statuses` in order,
+/// then 404, so a probe for an object (upstream's idempotency-id check after a `PreconditionFailed`) finds nothing.
 /// One thread accepts and serves connections one at a time; keep-alive is off, so each carries one request.
 class ExpectedAnswersScriptServer
 {
@@ -122,7 +122,7 @@ class ExpectedAnswersScriptServer
         std::vector<ScriptedAnswer> script;
         size_t next = 0;
         size_t head_requests = 0;
-        int head_status = Poco::Net::HTTPResponse::HTTP_NOT_FOUND;
+        std::vector<int> head_statuses;
         bool overran = false;
         std::string accept_error;
         std::vector<std::string> methods;
@@ -148,8 +148,10 @@ class ExpectedAnswersScriptServer
                 state->all_methods.push_back(request.getMethod());
                 if (request.getMethod() == Poco::Net::HTTPRequest::HTTP_HEAD)
                 {
+                    answer.status = state->head_requests < state->head_statuses.size()
+                        ? state->head_statuses[state->head_requests]
+                        : Poco::Net::HTTPResponse::HTTP_NOT_FOUND;
                     ++state->head_requests;
-                    answer.status = state->head_status;
                 }
                 else
                 {
@@ -260,14 +262,14 @@ class ExpectedAnswersScriptServer
     std::thread acceptor;
 
 public:
-    explicit ExpectedAnswersScriptServer(std::vector<ScriptedAnswer> script, int head_status = Poco::Net::HTTPResponse::HTTP_NOT_FOUND)
+    explicit ExpectedAnswersScriptServer(std::vector<ScriptedAnswer> script, std::vector<int> head_statuses = {})
         : state(std::make_shared<State>())
         , socket(0)
         , params(new Poco::Net::HTTPServerParams())
         , factory(new HandlerFactory(state))
     {
         state->script = std::move(script);
-        state->head_status = head_status;
+        state->head_statuses = std::move(head_statuses);
         params->setKeepAlive(false);
         /// Bounds the wait for a stalled client, so `acceptor.join` in the destructor cannot hang the binary.
         params->setTimeout(Poco::Timespan(10, 0));
@@ -766,7 +768,7 @@ void checkHead(int status, bool declared, ReadCounts expected)
     for (bool for_disk_s3 : {false, true})
     {
         SCOPED_TRACE(for_disk_s3 ? "disk client" : "plain client");
-        ExpectedAnswersScriptServer server(std::vector<ScriptedAnswer>{}, status);
+        ExpectedAnswersScriptServer server(std::vector<ScriptedAnswer>{}, {status});
         auto client = makeExpectedAnswersClient(server.getUrl(), for_disk_s3, /*sdk_retries=*/0);
         DB::S3::HeadObjectRequest request;
         request.SetBucket(bucket);
@@ -814,6 +816,90 @@ TEST(S3ExpectedAnswers, DeclaredHeadAnswered500IsARequestError)
 TEST(S3ExpectedAnswers, DeclaredHeadAnswered503IsThrottling)
 {
     checkHead(503, /*declared=*/true, {.errors = 0, .throttling = 1});
+}
+
+/// Each SDK attempt is judged on its own: the 500 counts, the declared 404 after it does not.
+TEST(S3ExpectedAnswers, DeclaredHeadRetriedAfter500ThenAnswered404CountsOnlyThe500)
+{
+    for (bool for_disk_s3 : {false, true})
+    {
+        SCOPED_TRACE(for_disk_s3 ? "disk client" : "plain client");
+        ExpectedAnswersScriptServer server(std::vector<ScriptedAnswer>{}, {500, 404});
+        auto client = makeExpectedAnswersClient(server.getUrl(), for_disk_s3, /*sdk_retries=*/1);
+        DB::S3::HeadObjectRequest request;
+        request.SetBucket(bucket);
+        request.SetKey(key);
+        request.setExpectedAnswers({.missing_key = true});
+
+        const auto before = snapshotS3ErrorCounters();
+        auto outcome = client->HeadObject(request);
+        const auto after = snapshotS3ErrorCounters();
+
+        ASSERT_FALSE(outcome.IsSuccess());
+        EXPECT_EQ(outcome.GetError().GetResponseCode(), Aws::Http::HttpResponseCode::NOT_FOUND);
+        expectRequestErrorDeltas(before, after, for_disk_s3, /*read=*/1, /*write=*/0);
+        EXPECT_EQ(server.headRequestCount(), 2u);
+        EXPECT_TRUE(server.methods().empty());
+    }
+}
+
+/// A 301 is not a declared answer. The client then probes the bucket with its own GET, which carries no declaration,
+/// so even a `NoSuchKey` answer to it counts.
+TEST(S3ExpectedAnswers, DeclaredHeadAnswered301CountsTheRedirectAndTheUndeclaredProbe)
+{
+    for (bool for_disk_s3 : {false, true})
+    {
+        SCOPED_TRACE(for_disk_s3 ? "disk client" : "plain client");
+        ExpectedAnswersScriptServer server({{404, no_such_key_document, {}}}, {301});
+        auto client = makeExpectedAnswersClient(server.getUrl(), for_disk_s3, /*sdk_retries=*/0);
+        DB::S3::HeadObjectRequest request;
+        request.SetBucket(bucket);
+        request.SetKey(key);
+        request.setExpectedAnswers({.missing_key = true});
+
+        const auto before = snapshotS3ErrorCounters();
+        auto outcome = client->HeadObject(request);
+        const auto after = snapshotS3ErrorCounters();
+
+        ASSERT_FALSE(outcome.IsSuccess());
+        EXPECT_EQ(outcome.GetError().GetResponseCode(), Aws::Http::HttpResponseCode::NOT_FOUND);
+        expectRequestErrorDeltas(before, after, for_disk_s3, /*read=*/2, /*write=*/0);
+        EXPECT_TRUE(server.scriptConsumedExactly());
+        EXPECT_EQ(server.allMethods(), (std::vector<std::string>{"HEAD", "GET"}));
+    }
+}
+
+namespace
+{
+
+/// Sends one HEAD answered 404 outside any `Expect404ResponseScope` and returns the priorities of its status log lines.
+std::vector<Poco::Message::Priority> logPrioritiesOfAHead404(bool declared)
+{
+    ExpectedAnswersScriptServer server(std::vector<ScriptedAnswer>{});
+    auto client = makeExpectedAnswersClient(server.getUrl(), /*for_disk_s3=*/true, /*sdk_retries=*/0);
+    DB::S3::HeadObjectRequest request;
+    request.SetBucket(bucket);
+    request.SetKey(key);
+    if (declared)
+        request.setExpectedAnswers({.missing_key = true});
+
+    DB::Cas::tests::ScopedLogCapture capture("AWSClient", "trace");
+    auto outcome = client->HeadObject(request);
+    EXPECT_FALSE(outcome.IsSuccess());
+    EXPECT_EQ(server.headRequestCount(), 1u);
+    return capture.prioritiesOf("Response status: 404");
+}
+
+}
+
+TEST(S3ExpectedAnswers, UndeclaredHeadAnswered404LogsAnError)
+{
+    EXPECT_EQ(logPrioritiesOfAHead404(/*declared=*/false), std::vector<Poco::Message::Priority>{Poco::Message::PRIO_ERROR});
+}
+
+TEST(S3ExpectedAnswers, DeclaredHeadAnswered404LogsNoError)
+{
+    EXPECT_TRUE(logPrioritiesOfAHead404(/*declared=*/true).empty());
 }
 
 /// The status alone confirms a missing key only for a HEAD: a GET must still name `NoSuchKey`.
