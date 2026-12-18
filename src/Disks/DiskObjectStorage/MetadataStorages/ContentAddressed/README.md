@@ -19,7 +19,8 @@ mutable state with immutable, hash-addressed objects plus a small CAS
   (`Formats/CasBlobEnvelopeFormat`). Blobs are logically immutable and shared: equivalent
   physical incarnations may replace one another under the same hash key. The pool
   is the only index, and identity is always established by (re-)hashing the
-  bytes — there are no trust-the-checksum shortcuts. A blob may have a deletion
+  bytes — there are no trust-the-checksum shortcuts, with one opt-in exception
+  (see "Adopting parts from a plain S3 disk"). A blob may have a deletion
   intent under `blob-intents/`, written and removed only by GC. A legacy `.meta` object beside a body is
   read only by `cas-migrate-pool` and `cas-inspect`; `cas-fsck` lists the keys and reports them.
 - **Manifest** — an immutable description of one part: the full file tree with
@@ -165,6 +166,39 @@ GC sharding, hash algorithm, request budgets) is parsed in
 has no presence-cache setting: `HEAD` is mandatory. `gcs_max_conditional_put_bytes` applies to all
 conditional non-blob writes, including create-if-absent artifacts and conditional replacements, but
 not to multipart-capable blob publication.
+
+### Adopting parts from a plain S3 disk
+
+`cas_adopt_checksummed_s3_parts` (default `0`) lets `ALTER TABLE ... MOVE PART|PARTITION ... TO DISK`
+and background moves of a part from a plain `type=s3` disk to this CAS disk skip the read-and-rewrite
+of the part's blob files. Each blob is named from the `file_hash` in the part's `checksums.txt`, and
+its object is built inside S3: a multipart upload whose first part is the 256-byte envelope header plus
+the first 5 MiB of the source file, read through the server, and whose remaining parts are ranged
+`UploadPartCopy` requests. A file of at most 5 MiB is read and written whole, so a part made of many small
+files saves little. A blob already present in the pool is adopted without any copy.
+
+**This is an exception to the rule that identity is established by hashing the bytes.** The bytes moved
+inside S3 are not read, so the blob key is whatever `checksums.txt` claims. A part whose checksums are wrong
+produces blobs whose content does not match their key. `CHECK TABLE` on the moved table re-reads every
+file through the CAS read path and compares its hash with `checksums.txt`, and so is the supported
+verification after such a move; run it from a server in the same region as the bucket.
+
+A part is adopted only when all of these hold, otherwise it is streamed as before and one debug line names the reason:
+
+- the setting is on and the pool's `blob_hash` is `cityhash128`;
+- the source is an unencrypted, uncached `type=s3` disk with local metadata, in the same bucket and endpoint as the pool;
+- every `checksums.txt` of the part (including projections) parses.
+
+Within an eligible part, only the files that always become blobs (`.bin`, marks, `primary.idx`) are adopted,
+and only if `checksums.txt` has an entry for the file and it is a single storage object. Everything else
+(`columns.txt`, `count.txt`, ...) is streamed. A source whose size differs from its checksum entry fails
+the move. Once adoption has started a failure aborts the move and never falls back to streaming; the source
+part stays readable because it is removed only after the CAS part is committed.
+
+Only `clonePart` (moves) uses this path. `ATTACH PARTITION ... FROM`, `MOVE PARTITION ... TO TABLE` and
+freeze still stream. `CASAdoptedBlobs`, `CASAdoptedBytesServerSide` and `CASAdoptedBytesThroughServer`
+count the adopted blobs and the split of their bytes, and `system.cas_log` records the transport as
+`ranged_server_side_copy`.
 
 ## Operations and observability
 
