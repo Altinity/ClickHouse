@@ -51,6 +51,12 @@ public:
     /// Register a blob for background removal, committed atomically with this transaction.
     void submitBlobForRemoval(const std::string & remote_path);
 
+    std::optional<String> whyCannotAdoptFilesFrom(IDisk & source_disk) const override;
+    bool adoptsFile(const std::string & path) const override;
+    void adoptFile(
+        const std::string & path, IDisk & source_disk, const std::string & source_path,
+        const std::string & content_hash_hex, uint64_t size) override;
+
     /// The metadata transaction this disk transaction executes against.
     MetadataTransactionPtr getMetadataTransaction() const { return metadata_transaction; }
 

@@ -101,6 +101,17 @@ public:
         WriteMode mode,
         const WriteSettings & settings);
 
+    /// A source file is adopted only when the destination pool hashes blobs with `cityhash128`, the source is a plain
+    /// S3 disk with local metadata in the same bucket as the pool, and the disk setting `adopt_checksummed_s3_parts` is on.
+    std::optional<String> whyCannotAdoptFilesFrom(IDisk & source_disk) const override;
+    /// True for the part files that always become blobs; the others may be inlined into the manifest and are streamed.
+    bool adoptsFile(const std::string & path) const override;
+    /// Registers `path` as a blob named by `content_hash_hex` whose bytes are the single object behind `source_path`.
+    /// The bytes are copied inside the store at publication, and are neither read nor hashed here.
+    void adoptFile(
+        const std::string & path, IDisk & source_disk, const std::string & source_path,
+        const std::string & content_hash_hex, uint64_t size) override;
+
     /// Directory creation is a metadata no-op because object storage has no directory objects.
     void createDirectory(const std::string & path) override;
     /// Recursive directory creation is likewise a no-op; entries create their own prefixes.
@@ -153,6 +164,8 @@ private:
         String staging_path;  /// Local filesystem path or the S3 key used by IObjectStorage.
         ObjectStoragePtr remote_storage;
         String pool_staging_key;  /// Pool-relative address for reads through the request engine.
+        ObjectStoragePtr adopt_storage;  /// Set for an adopted file: the store holding `adopt_key`, which this payload never removes.
+        String adopt_key;
         ThrottlerPtr remote_throttler;  /// The original writer's bandwidth limiter follows the file through hardlinks and moves.
         bool allow_inline_by_name = false;  /// Set from the original write path, before any hardlink or rename.
         bool registered = false;  /// The local writer owns its scratch path until registration succeeds.

@@ -26,6 +26,7 @@
 
 namespace ProfileEvents
 {
+    extern const Event CASAdoptedBlobs;
     extern const Event CASBlobBodyPutAvoided;
     extern const Event CASBlobPublishAttemptFailed;
     extern const Event CASBlobPublishGaveUp;
@@ -504,6 +505,7 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
         if (first_publication && !present && source.adopt_from)
         {
             transport = BlobPublicationTransport::RangedServerSideCopy;
+            ProfileEvents::increment(ProfileEvents::CASAdoptedBlobs);
             publication = RangedCopyBlobPublication{
                 *source.adopt_from,
                 source.size,
@@ -520,7 +522,7 @@ BlobUploadResult PartWriteTxn::ensureBlobPresent(const BlobUploadRequest & req) 
         else
         {
             transport = BlobPublicationTransport::Streaming;
-            if (!source.open && source.adopt_from && last_failure)
+            if (source.adopt_from && last_failure && !present)
                 std::rethrow_exception(last_failure);
             if (!source.open)
                 throw Exception(

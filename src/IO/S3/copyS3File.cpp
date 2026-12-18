@@ -39,6 +39,8 @@ namespace ProfileEvents
     extern const Event S3CopyObject;
     extern const Event S3UploadPart;
     extern const Event S3UploadPartCopy;
+    extern const Event CASAdoptedBytesServerSide;
+    extern const Event CASAdoptedBytesThroughServer;
 
     extern const Event DiskS3CreateMultipartUpload;
     extern const Event DiskS3CompleteMultipartUpload;
@@ -958,6 +960,10 @@ namespace
                 performSinglepartUpload();
             else
                 performMultipartPrefixUpload();
+
+            const size_t through_server = prefix.size() + (src_size <= MIN_SOURCE_SIZE_FOR_RANGE_COPY ? src_size : head_source_bytes);
+            ProfileEvents::increment(ProfileEvents::CASAdoptedBytesThroughServer, through_server);
+            ProfileEvents::increment(ProfileEvents::CASAdoptedBytesServerSide, prefix.size() + src_size - through_server);
 
             if (request_settings[S3RequestSetting::check_objects_after_upload])
                 checkObjectAfterUpload();

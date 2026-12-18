@@ -31,10 +31,12 @@
 #include <Common/ThreadStatus.h>
 #include <Common/formatReadable.h>
 #include <Common/logger_useful.h>
+#include <base/hex.h>
 
 #include <fmt/ranges.h>
 
 #include <set>
+#include <unordered_map>
 #include <vector>
 
 namespace DB
@@ -724,6 +726,55 @@ namespace
 /// map is not mutex-guarded. Its callers are a background move and a user-issued cross-disk attach,
 /// so parallelizing this remains a deferred optimization whose cost is now visible to a waiting
 /// statement rather than only to a background operation.
+using AdoptableFiles = std::unordered_map<String, MergeTreeDataPartChecksum>;
+
+struct AdoptionStats
+{
+    size_t adopted_files = 0;
+    uint64_t adopted_bytes = 0;
+    size_t streamed_files = 0;
+    uint64_t streamed_bytes = 0;
+};
+
+bool collectAdoptableFiles(
+    IDisk & src_disk, const String & directory, const ReadSettings & read_settings, AdoptableFiles & adoptable, String & reason)
+{
+    const auto checksums_path = (fs::path(directory) / "checksums.txt").string();
+    if (!src_disk.existsFile(checksums_path))
+    {
+        reason = fmt::format("{} does not exist", checksums_path);
+        return false;
+    }
+
+    MergeTreeDataPartChecksums checksums;
+    try
+    {
+        auto in = src_disk.readFile(checksums_path, read_settings);
+        if (!checksums.read(*in))
+        {
+            reason = fmt::format("{} is in an unsupported format", checksums_path);
+            return false;
+        }
+    }
+    catch (const Exception & e)
+    {
+        reason = fmt::format("{} cannot be read: {}", checksums_path, e.message());
+        return false;
+    }
+
+    for (const auto & [name, checksum] : checksums.files)
+        adoptable.emplace((fs::path(directory) / name).string(), checksum);
+
+    for (auto it = src_disk.iterateDirectory(directory); it->isValid(); it->next())
+        if (src_disk.existsDirectory(it->path()) && !collectAdoptableFiles(src_disk, it->path(), read_settings, adoptable, reason))
+            return false;
+
+    return true;
+}
+
+/// Recursively copy every file under `source_path` on `src_disk` into `destination_path` through
+/// `dst_transaction`'s NON-autocommit `writeFile`. A file named in `adoptable` that the transaction adopts is
+/// registered by its checksum instead and its bytes are not read here. With a null `adoptable` every file is streamed.
 void copyDirectoryContentIntoTransaction(
     IDisk & src_disk,
     const String & source_path,
@@ -731,7 +782,9 @@ void copyDirectoryContentIntoTransaction(
     const String & destination_path,
     const ReadSettings & read_settings,
     const WriteSettings & write_settings,
-    const std::function<void()> & cancellation_hook)
+    const std::function<void()> & cancellation_hook,
+    const AdoptableFiles * adoptable = nullptr,
+    AdoptionStats * stats = nullptr)
 {
     dst_transaction.createDirectories(destination_path);
     for (auto it = src_disk.iterateDirectory(source_path); it->isValid(); it->next())
@@ -742,14 +795,38 @@ void copyDirectoryContentIntoTransaction(
         if (src_disk.existsDirectory(source))
         {
             copyDirectoryContentIntoTransaction(
-                src_disk, source, dst_transaction, destination, read_settings, write_settings, cancellation_hook);
+                src_disk, source, dst_transaction, destination, read_settings, write_settings, cancellation_hook, adoptable, stats);
             continue;
+        }
+
+        if (cancellation_hook)
+            cancellation_hook();
+
+        if (adoptable && dst_transaction.adoptsFile(destination))
+        {
+            const auto found = adoptable->find(source);
+            if (found != adoptable->end() && src_disk.getStorageObjects(source).size() == 1)
+            {
+                dst_transaction.adoptFile(
+                    destination, src_disk, source, getHexUIntLowercase(found->second.file_hash), found->second.file_size);
+                if (stats)
+                {
+                    ++stats->adopted_files;
+                    stats->adopted_bytes += found->second.file_size;
+                }
+                continue;
+            }
         }
 
         auto in = src_disk.readFile(source, read_settings);
         auto out = dst_transaction.writeFile(destination, DBMS_DEFAULT_BUFFER_SIZE, WriteMode::Rewrite, write_settings);
         copyData(*in, *out, cancellation_hook);
         out->finalize();
+        if (stats)
+        {
+            ++stats->streamed_files;
+            stats->streamed_bytes += src_disk.getFileSize(source);
+        }
     }
 }
 
@@ -901,9 +978,27 @@ MutableDataPartStoragePtr DataPartStorageOnDiskBase::clonePart(
         auto clone_transaction = dst_disk->createTransaction();
         try
         {
+            AdoptableFiles adoptable;
+            AdoptionStats stats;
+            bool adopting = false;
+            if (const auto why_not = clone_transaction->whyCannotAdoptFilesFrom(*src_disk))
+                LOG_DEBUG(log, "Moving part {} to {} by streaming: {}", dir_path, dst_disk->getName(), *why_not);
+            else
+            {
+                String reason;
+                adopting = collectAdoptableFiles(*src_disk, getRelativePath(), read_settings, adoptable, reason);
+                if (!adopting)
+                    LOG_DEBUG(log, "Moving part {} to {} by streaming: {}", dir_path, dst_disk->getName(), reason);
+            }
+
             copyDirectoryContentIntoTransaction(
                 *src_disk, getRelativePath(), *clone_transaction, path_to_clone,
-                read_settings, write_settings, cancellation_hook);
+                read_settings, write_settings, cancellation_hook, adopting ? &adoptable : nullptr, &stats);
+
+            if (adopting)
+                LOG_INFO(log, "Moving part {} to {}: adopted {} files ({}) without reading them, streamed {} files ({})",
+                    dir_path, dst_disk->getName(), stats.adopted_files, ReadableSize(stats.adopted_bytes),
+                    stats.streamed_files, ReadableSize(stats.streamed_bytes));
             clone_transaction->commit();
         }
         catch (...)

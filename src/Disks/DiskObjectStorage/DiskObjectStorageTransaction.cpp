@@ -265,6 +265,23 @@ void DiskObjectStorageTransaction::removeSharedFiles(const RemoveBatchRequest & 
     }
 }
 
+std::optional<String> DiskObjectStorageTransaction::whyCannotAdoptFilesFrom(IDisk & source_disk) const
+{
+    return metadata_transaction->whyCannotAdoptFilesFrom(source_disk);
+}
+
+bool DiskObjectStorageTransaction::adoptsFile(const std::string & path) const
+{
+    return metadata_transaction->adoptsFile(path);
+}
+
+void DiskObjectStorageTransaction::adoptFile(
+    const std::string & path, IDisk & source_disk, const std::string & source_path,
+    const std::string & content_hash_hex, uint64_t size)
+{
+    metadata_transaction->adoptFile(path, source_disk, source_path, content_hash_hex, size);
+}
+
 std::unique_ptr<WriteBufferFromFileBase> DiskObjectStorageTransaction::writeFileWithAutoCommit(
     const std::string & path,
     size_t buf_size,

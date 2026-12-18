@@ -85,6 +85,26 @@ public:
         WriteMode mode,
         const WriteSettings & settings) = 0;
 
+    /// Adoption registers a file of a part that already lives in another disk's object storage, naming its blob
+    /// from a content hash the caller vouches for, so the bytes need not be read. `nullopt` means this transaction
+    /// can adopt files of `source_disk`; otherwise the reason it cannot.
+    virtual std::optional<String> whyCannotAdoptFilesFrom(IDisk & /*source_disk*/) const
+    {
+        return "the disk does not adopt files from another disk";
+    }
+
+    /// Whether `adoptFile` would take the file at `path` instead of the caller streaming it.
+    virtual bool adoptsFile(const std::string & /*path*/) const { return false; }
+
+    /// `content_hash_hex` is the hash of the file bytes that a `HashingWriteBuffer` over them reports, as 32 lowercase hex
+    /// digits, and `size` the file size. Throws if the stored source differs in size.
+    virtual void adoptFile(
+        const std::string & /*path*/, IDisk & /*source_disk*/, const std::string & /*source_path*/,
+        const std::string & /*content_hash_hex*/, uint64_t /*size*/)
+    {
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "The disk transaction does not adopt files");
+    }
+
     using WriteBlobFunction = std::function<size_t(const Strings & blob_path, WriteMode mode, const std::optional<ObjectAttributes> & object_attributes)>;
 
     /// Write a file using a custom function to write an object to the disk's object storage.

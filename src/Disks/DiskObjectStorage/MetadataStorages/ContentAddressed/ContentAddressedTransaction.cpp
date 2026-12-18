@@ -1,4 +1,10 @@
+#include "config.h"
+
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/ContentAddressedTransaction.h>
+#if USE_AWS_S3
+#include <Disks/DiskObjectStorage/ObjectStorages/S3/S3ObjectStorage.h>
+#endif
+#include <Disks/IDisk.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasOwner.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasBackend.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasUploadGuard.h>
@@ -248,7 +254,7 @@ void tryRemoveStagingObject(const ObjectStoragePtr & storage, const String & sta
 
 ContentAddressedTransaction::StagedPartFilePayload::~StagedPartFilePayload()
 {
-    if (!registered || in_memory_payload)
+    if (!registered || in_memory_payload || adopt_storage)
         return;
     if (remote_storage)
         tryRemoveStagingObject(remote_storage, staging_path);
@@ -600,6 +606,8 @@ std::unique_ptr<ReadBuffer> ContentAddressedTransaction::openStagedPayload(const
 {
     if (staged_payload->in_memory_payload)
         return std::make_unique<ReaderWithStagedPayload<ReadBufferFromMemory>>(staged_payload, staged_payload->in_memory_payload->view());
+    if (staged_payload->adopt_storage)
+        return staged_payload->adopt_storage->readObject(StoredObject(staged_payload->adopt_key, "", size), ReadSettings{});
     if (!staged_payload->remote_storage)
         return Cas::openLocalStagedBlobPayload(staged_payload->staging_path, size);
 
@@ -624,7 +632,7 @@ Cas::BlobSource ContentAddressedTransaction::stagedUploadSource(const StagedPart
         .size = size,
         .open = [pool = metadata_storage.store(), staged_payload, size] { return openStagedPayload(staged_payload, size, pool); },
         .server_side_copy_from = staged_payload->remote_storage ? std::optional(staged_payload->staging_path) : std::nullopt,
-        .adopt_from = std::nullopt,
+        .adopt_from = staged_payload->adopt_storage ? std::optional(staged_payload->adopt_key) : std::nullopt,
         .publication_attempted = std::shared_ptr<std::atomic<bool>>(staged_payload, &staged_payload->publication_attempted),
         .remote_throttler = staged_payload->remote_throttler,
     };
@@ -988,6 +996,8 @@ std::unique_ptr<ReadBufferFromFileBase> ContentAddressedTransaction::tryReadFile
                 if (staged_payload->in_memory_payload)
                     return std::make_unique<ReaderWithStagedPayload<ReadBufferFromMemoryFileBase>>(
                         staged_payload, /*owns_memory=*/false, path, staged_payload->in_memory_payload->view());
+                if (staged_payload->adopt_storage)
+                    return staged_payload->adopt_storage->readObject(StoredObject(staged_payload->adopt_key, path, entry->blob_size), settings);
                 if (staged_payload->remote_storage)
                 {
                     const auto offset = metadata_storage.store()->poolMeta().blob_header_len;
@@ -1099,6 +1109,76 @@ void ContentAddressedTransaction::registerFinalizedPartFile(
 
     staged_payload->registered = true;
     part_staging.has_finalized_file_write = true;
+}
+
+std::optional<String> ContentAddressedTransaction::whyCannotAdoptFilesFrom(IDisk & source_disk) const
+{
+    if (!metadata_storage.adoptsChecksummedS3Parts())
+        return "the setting cas_adopt_checksummed_s3_parts is off";
+
+    if (metadata_storage.store()->writeAlgo() != Cas::BlobHashAlgo::CityHash128)
+        return "the pool blob hash is not cityhash128";
+
+    const auto description = source_disk.getDataSourceDescription();
+    if (description.type != DataSourceType::ObjectStorage || description.object_storage_type != ObjectStorageType::S3
+        || description.metadata_type != MetadataStorageType::Local || description.is_encrypted || description.is_cached)
+        return "the source is not a plain S3 disk with local metadata";
+
+#if USE_AWS_S3
+    const auto source_storage = std::dynamic_pointer_cast<S3ObjectStorage>(source_disk.getObjectStorage());
+    const auto pool_storage = std::dynamic_pointer_cast<S3ObjectStorage>(metadata_storage.objectStorage());
+    if (!source_storage || !pool_storage)
+        return "the source or the pool is not on an S3 object storage";
+
+    if (source_storage->getURI().bucket != pool_storage->getURI().bucket || source_storage->getURI().endpoint != pool_storage->getURI().endpoint)
+        return "the source and the pool are in different buckets";
+
+    if (!pool_storage->supportsCopyWithPrefix())
+        return "the pool object storage cannot copy with a prefix";
+
+    return std::nullopt;
+#else
+    return "this build has no S3 support";
+#endif
+}
+
+bool ContentAddressedTransaction::adoptsFile(const std::string & path) const
+{
+    const auto parsed = Cas::parsePartFilePath(path);
+    return parsed && !parsed->file.empty() && Cas::partFileMustStayBlob(parsed->file);
+}
+
+void ContentAddressedTransaction::adoptFile(
+    const std::string & path, IDisk & source_disk, const std::string & source_path,
+    const std::string & content_hash_hex, uint64_t size)
+{
+    metadata_storage.checkOpAdmitted(CasOpClass::Write);
+
+    const auto parsed = Cas::parsePartFilePath(path);
+    const auto route = parsed ? metadata_storage.route(*parsed) : std::nullopt;
+    if (!route || route->file.empty() || !Cas::partFileMustStayBlob(route->file))
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "ContentAddressedTransaction::adoptFile: {} is not a blob part file", path);
+
+    const auto pool = metadata_storage.store();
+    if (pool->writeAlgo() != Cas::BlobHashAlgo::CityHash128)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "ContentAddressedTransaction::adoptFile: the pool blob hash is not cityhash128");
+
+    const auto objects = source_disk.getStorageObjects(source_path);
+    if (objects.size() != 1)
+        throw Exception(
+            ErrorCodes::LOGICAL_ERROR, "ContentAddressedTransaction::adoptFile: {} has {} storage objects, expected one", source_path, objects.size());
+    if (objects.front().bytes_size != size)
+        throw Exception(
+            ErrorCodes::CORRUPTED_DATA,
+            "Cannot adopt {}: its object holds {} bytes but its checksum names {}",
+            source_path, objects.front().bytes_size, size);
+
+    const Cas::BlobRef ref{pool->writeAlgo(), Cas::codecFor(pool->writeAlgo()).fromHex(content_hash_hex)};
+
+    auto staged_payload = std::make_shared<StagedPartFilePayload>();
+    staged_payload->adopt_storage = metadata_storage.objectStorage();
+    staged_payload->adopt_key = objects.front().remote_path;
+    registerFinalizedPartFile(*route, ref, size, staged_payload);
 }
 
 void ContentAddressedTransaction::stageBlobPartFile(

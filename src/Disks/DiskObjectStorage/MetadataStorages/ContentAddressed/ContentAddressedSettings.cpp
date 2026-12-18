@@ -86,6 +86,7 @@ constexpr std::string_view CAS_KEY_PREFIX = "cas_";
     DECLARE(UInt64, part_folder_cache_max_entries, 10000, "Part-folder view cache entry cap", 0) \
     DECLARE(UInt64, part_folder_cache_max_entry_bytes, 16ULL << 20, "Oversized part-folder views bypass retention above this size", 0) \
     DECLARE(Bool,   allow_packed_parts, false, "Allow new MergeTree parts on this disk to use the Packed format", 0) \
+    DECLARE(Bool,   adopt_checksummed_s3_parts, false, "When a MergeTree part moves from a plain S3 disk in the same bucket, name each blob from the file hash in the part's checksums.txt and build it inside S3 by server-side copy instead of reading and rewriting it. The hashes are trusted, not recomputed: verify with CHECK TABLE. Needs blob_hash = cityhash128", 0) \
     DECLARE(UInt64, manifest_decode_cache_bytes, 128ULL << 20, "Manifest DECODE cache byte budget (0 disables)", 0) \
     DECLARE(UInt64, gc_meta_pool_size, 16, "Ignored: GC writes no per-blob metadata objects", SettingsTierType::OBSOLETE) \
     DECLARE(UInt64, gc_io_concurrency, 48, "Maximum number of threads in the GC I/O pool. Used for fold and rebuild read-ahead, deletion-intent creates, orphan-manifest sweep planning reads, pending_deletes HEAD plus conditional DELETE, and namespace janitor batch deletes. Other GC requests run on the round thread. 1 disables parallel GC I/O", 0) \

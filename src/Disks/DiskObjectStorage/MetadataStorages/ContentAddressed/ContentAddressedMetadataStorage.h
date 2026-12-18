@@ -257,6 +257,7 @@ public:
     bool isRemote() const override { return object_storage->isRemote(); }
     bool isContentAddressed() const override { return true; }
     bool allowsPackedParts() const override { return allow_packed_parts; }
+    bool adoptsChecksummedS3Parts() const { return adopt_checksummed_s3_parts; }
 
     /// Fail-close gate shared by every mutating entry point (transactions, GC round, GC rebuild,
     /// pool-member decommission): an observe-only (`<readonly>`) disk must reject them all.
@@ -680,6 +681,7 @@ private:
     const uint64_t cas_part_folder_cache_max_entries;
     const uint64_t cas_part_folder_cache_max_entry_bytes;
     const bool allow_packed_parts;
+    const bool adopt_checksummed_s3_parts;
     /// Byte bound for the manifest decode cache in `Cas::Pool`. Zero disables decode caching.
     const uint64_t manifest_decode_cache_bytes;
     /// Maximum number of threads in the GC I/O pool; 1 disables parallel GC I/O.

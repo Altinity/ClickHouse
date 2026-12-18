@@ -28,6 +28,7 @@ namespace ErrorCodes
 }
 
 struct IDiskTransaction;
+class IDisk;
 
 /// Tries to provide some "transactions" interface, which allow
 /// to execute (commit) operations simultaneously. We don't provide
@@ -126,6 +127,19 @@ public:
         const std::shared_ptr<IDiskTransaction> & /*owner*/,
         const std::string & /*path*/, size_t /*buf_size*/, WriteMode /*mode*/,
         const WriteSettings & /*settings*/, bool /*autocommit*/) { return nullptr; }
+
+    /// See `IDiskTransaction::whyCannotAdoptFilesFrom`, `adoptsFile` and `adoptFile`.
+    virtual std::optional<String> whyCannotAdoptFilesFrom(IDisk & /*source_disk*/) const
+    {
+        return "the metadata storage does not adopt files from another disk";
+    }
+    virtual bool adoptsFile(const std::string & /*path*/) const { return false; }
+    virtual void adoptFile(
+        const std::string & /*path*/, IDisk & /*source_disk*/, const std::string & /*source_path*/,
+        const std::string & /*content_hash_hex*/, uint64_t /*size*/)
+    {
+        throwNotImplemented();
+    }
 
     /// Metadata related methods
 
