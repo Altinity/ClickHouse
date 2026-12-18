@@ -415,20 +415,10 @@ def test_fsck_reports_no_dangling_ref_and_no_marker(upgraded_new_server, migrate
     fsck = new.query("SYSTEM CAS FSCK '{}'".format(DISK), parse="dict")
     assert len(fsck) == 1, fsck
     report = fsck[0]
-    # The hard findings of `cas-fsck` (`kFsckHardFindings`), and the markers the tool removed.
-    for finding in (
-        "dangling",
-        "corrupted_runs",
-        "stale_edge",
-        "chain_broken",
-        "lifeless_keys",
-        "intent_malformed",
-        "intent_unread",
-        "pending_without_intent",
-        "legacy_marker",
-    ):
-        assert report[finding] == 0, (finding, report)
-    assert report["reachable"] > 0, report
+    # No hard finding of `cas-fsck`, and the markers the tool removed.
+    assert report["status"] == "Ok", report
+    assert report["legacy_markers"] == 0, report
+    assert report["blobs_reachable"] > 0, report
     assert new.query("SELECT count(), sum(a) FROM t_keep").strip() == "1000\t499500"
 
 

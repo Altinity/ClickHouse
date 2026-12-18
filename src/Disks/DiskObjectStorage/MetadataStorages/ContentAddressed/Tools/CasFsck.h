@@ -1,6 +1,8 @@
 #pragma once
 
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasEvent.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasReportFields.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Primitives/CasTypes.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Formats/CasBlobEnvelopeFormat.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Tools/CasToolDeadline.h>
@@ -10,6 +12,7 @@
 #include <chrono>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -34,6 +37,11 @@ using FsckProgress = std::function<void(FsckProgressStep step, std::string_view 
 /// The stderr line for one progress call, without a trailing newline.
 String formatFsckProgress(FsckProgressStep step, std::string_view phase, std::string_view unit, uint64_t done, double seconds);
 
+/// A progress sink that passes `formatFsckProgress` lines to `write`, at most one per `min_interval_seconds` of
+/// `now_seconds` time. The first call always passes; calls inside the interval are dropped.
+FsckProgress makeRateLimitedFsckProgress(
+    double min_interval_seconds, std::function<double()> now_seconds, std::function<void(const String &)> write);
+
 /// Classification assigned to each object examined by `runFsck`.
 ///
 /// The reachability classes are derived only from authoritative refs and the physical object listing.
@@ -43,7 +51,7 @@ String formatFsckProgress(FsckProgressStep step, std::string_view phase, std::st
 enum class FsckClass : uint8_t
 {
     Reachable,     /// reachable from a live ref AND present in the object store
-    Dangling,      /// reachable from a live ref but the object is MISSING — INV-NO-LOSS violation
+    Dangling,      /// reachable from a live ref but the object is MISSING
     Unreachable,   /// pre-precommit manifest debris (labeled reclaimable / in-flight)
     /// The GC pipeline deletes present-but-unreferenced blobs in explicit stages, so these classes
     /// distinguish expected in-flight work from an object outside the GC view. They are labels only,
@@ -52,8 +60,7 @@ enum class FsckClass : uint8_t
                    /// `pending` row is counted here only after its deletion intent was read and found.
     AwaitingGc,    /// edges still in the GC snapshot (drop/reclaim not folded yet) or GC never ran — EXPECTED
     Unaccounted,   /// absent from the whole GC view — transient for a fast create+drop between rounds;
-                   /// PERSISTENT occurrences should be impossible (INV-2 reachability-before-content).
-                   /// Also a key under `blobs/` that is not a blob key of this pool
+                   /// PERSISTENT occurrences should be impossible.
     StaleEdge,     /// every source edge the GC snapshot still holds on this blob names a manifest that no
                    /// longer exists anywhere in the pool, so the matching `-1` can never fold: the blob's
                    /// in-degree can never reach zero and the incremental GC can never reclaim it. Only a
@@ -67,12 +74,13 @@ enum class FsckClass : uint8_t
     ChainBroken,   /// the chain ends below a listed log, or its snapshot base, a record or a link on it is
                    /// corrupt while `_ckpt` is unchanged. ERROR
     Unchecked,     /// the walk could not prove this namespace's stream EITHER WAY (an unprovable epoch
-                   /// crossing, an undecodable body, or unstable authority/transport). Not a finding and
-                   /// not a clean bill of health: the honest third answer, reported so nobody reads a
-                   /// silence as a proof. Also an unreferenced blob of a GC shard whose snapshot rows were not
+                   /// crossing, an undecodable body, or unstable authority/transport). Not a finding, but
+                   /// the scan did not cover the namespace, so it is not clean. Also an unreferenced blob of a
+                   /// GC shard whose snapshot rows were not
                    /// read: the refusal or the unread snapshot is the finding, and the blob is not examined.
     LifelessKey,   /// a namespace-tree key the `Layout` parsers refuse (a malformed/non-canonical shape,
-                   /// including the un-incarnated layout), OR a catalog incarnation that is
+                   /// including the un-incarnated layout), a key under `blobs/` that is no blob key of this
+                   /// pool, OR a catalog incarnation that is
                    /// ambiguous or otherwise unreadable. Neither a current writer nor the catalog's own
                    /// reverse life index can produce this key's meaning, so it belongs to no namespace
                    /// and no per-namespace verdict can carry it. ERROR
@@ -101,7 +109,7 @@ enum class FsckClass : uint8_t
                            /// to become `standing` or to move; nothing is at risk
     PendingTokenRejected,  /// a `pending` row whose token has no canonical identity: no intent key exists for it
     StandingPresent,       /// a `standing` row, the body present with the row's token: GC records it and deletes
-                           /// nothing; the intent is present, so a writer publishes fresh
+                           /// nothing; the scan does not read its intent
     /// A `.meta` object left from the marker protocol. Nothing reads it; `cas-migrate-pool` removes it
     /// and `--fix legacy-markers` can.
     LegacyMarker,
@@ -134,33 +142,56 @@ struct FsckObject
 
 /// Aggregate result of a read-only `runFsck` scan.
 ///
-/// Reachability and byte counters describe the scan's authoritative-ref view. `unreachable` is the
-/// total of all present-but-unreferenced objects, including the GC pipeline classes and manifest debris,
-/// and is intentionally retained as one monotone number for residual-settling monitoring. The detailed
-/// `objects` list is populated according to the scan's `detail` mode. In partial mode all counters are
-/// lower bounds over the portion walked before the deadline, and `clean` is false.
+/// The phases a scan reached. A field a phase measures is `NULL` until the phase starts, or until a listing finishes,
+/// so a scan stopped by its deadline or scoped to namespaces reports what it did not measure as unknown, not as 0.
+/// Every flag starts unset: a report nobody filled in claims no measurement.
+struct FsckCoverage
+{
+    bool namespaces_listed = false;         /// the namespace tree was listed in full: a scan of the whole pool only
+    bool refs_walked = false;               /// the ref walk started
+    bool reachable_checked = false;         /// the presence check of the referenced blobs started
+    bool blobs_listed = false;              /// `blobs/` was listed in full: a scan of the whole pool only
+    bool gc_snapshot_read = false;          /// the read of the GC snapshot runs started
+    bool gc_snapshot_rows_read = false;     /// every snapshot row was read (no shard unread), or no snapshot exists: the classes below it can be told
+    bool unreferenced_classified = false;   /// the classification of the unreferenced blobs started
+    bool intents_listed = false;            /// the intent classification started
+    bool manifests_listed = false;          /// the manifest bodies of every namespace in scope were listed
+    bool legacy_markers_fixed = false;      /// `--fix legacy-markers` started
+};
+
+/// Reachability and byte counters describe the scan's authoritative-ref view. The detailed `objects` list is populated
+/// according to the scan's `detail` mode. In partial mode all counters are lower bounds over the portion walked before
+/// the deadline, and `clean` is false. `coverage` says which counters were measured at all.
 struct FsckReport
 {
     uint64_t reachable = 0;
-    uint64_t dangling = 0;
-    /// TOTAL of everything present-but-unreferenced (blob pipeline classes below + manifest debris).
-    /// Kept as the sum so residual-settling loops (soak) keep one monotone number to watch.
-    uint64_t unreachable = 0;
+    /// Reachable blobs with no body, after the recheck by `HEAD`. Hard finding.
+    uint64_t blobs_missing = 0;
+    /// Committed refs whose manifest body is absent, or present with a ref or namespace that is not its owner's. Hard finding.
+    uint64_t manifests_missing = 0;
+    /// Present blobs no ref names: the total of the blob pipeline classes below.
+    uint64_t blobs_unreferenced = 0;
+    /// Manifest bodies no committed ref owns: pre-precommit debris, reclaimable or in flight.
+    uint64_t manifests_unreferenced = 0;
     uint64_t pending_gc = 0;     /// blobs in the retired set — deletion scheduled (expected)
     uint64_t awaiting_gc = 0;    /// blobs whose drop is not folded yet / GC never ran (expected)
-    uint64_t unaccounted = 0;    /// blobs outside the GC view (transient or anomaly), and keys under `blobs/` that are no blob key
+    uint64_t unaccounted = 0;    /// blobs outside the GC view (transient or anomaly)
     /// Blobs whose every remaining source edge names a manifest that no longer exists — permanently
     /// stuck at a nonzero in-degree, unreclaimable by the incremental GC. A hard ERROR (see
     /// `FsckClass::StaleEdge`). Populated only in `detail` mode: naming the live sources costs one GET
     /// per manifest body, which the summary path does not pay.
     uint64_t stale_edge = 0;
+    /// The scan ran the stale-edge cross-check to its end: `detail` mode over the whole pool, a GC snapshot read in full,
+    /// every manifest body decoded, and every candidate confirmed or refuted by the second snapshot read. Without it
+    /// `stale_edge` and `stale_edge_superseded` are zero because nothing was measured, not because nothing is stale.
+    bool stale_edge_measured = false;
     /// Stale-edge candidates that a later read of the GC snapshot no longer shows: a GC round committed after the
     /// scan's first read and folded all their edges. Counted apart and not a finding, so the report stays clean.
     uint64_t stale_edge_superseded = 0;
 
     /// Deletion intents under `blob-intents/` (see the `Intent*` classes of `FsckClass`). `intent_malformed`
     /// and `intent_unread` are hard findings; the others are informational. A scan with a namespace scope
-    /// lists no intents and leaves them all at zero.
+    /// lists no intents.
     uint64_t intents_listed = 0;      /// intents whose key parses (a plain scan counts them and reads none)
     uint64_t intent_current = 0;     /// the next three only in a verifying scan
     uint64_t intent_replaced = 0;
@@ -199,9 +230,8 @@ struct FsckReport
     ///
     /// `chain_broken` counts namespaces with a proven hole (see `FsckClass::ChainBroken`) and is a HARD
     /// ERROR: part of `clean`, and the command exits nonzero on it. `unchecked` counts namespaces the
-    /// walk could not prove either way; it is COVERAGE, not a finding, so it
-    /// is reported and printed but does not make a report unclean. A pool with
-    /// nothing wrong reads `chain_broken=0 unchecked=0`, so `unchecked` is never a resting state.
+    /// walk could not prove either way. It is no finding but a gap in coverage, so it makes the scan
+    /// `incomplete` and the report unclean.
     ///
     /// `ref_records_walked` is how many ref-log records the walk actually read and proved, summed over
     /// namespaces. It is what makes "the tail above the checkpoint was walked" observable rather than
@@ -210,8 +240,8 @@ struct FsckReport
     uint64_t unchecked = 0;
     uint64_t ref_records_walked = 0;
 
-    /// Keys the namespace enumeration could not attribute to any namespace, OR a catalog incarnation
-    /// that is ambiguous or unreadable (see `FsckClass::LifelessKey` and `Cas::NamespaceListing`). Does
+    /// Keys the namespace enumeration could not attribute to any namespace, keys under `blobs/` that are no blob key,
+    /// OR a catalog incarnation that is ambiguous or unreadable (see `FsckClass::LifelessKey` and `Cas::NamespaceListing`). Does
     /// NOT include a complete, canonical namespace-life key whose life is simply absent from the catalog
     /// -- that is `namespace_janitor_pending`, counted separately and not a hard finding. Counted
     /// DISTINCT by key: the scan enumerates namespaces several times and every sweep sees the same
@@ -238,7 +268,14 @@ struct FsckReport
     /// no namespace to walk and deletes nothing.
     bool catalog_has_no_walkable_row = false;
 
-    uint64_t physical_bytes = 0;
+    /// Stored bytes of the blob bodies the scan found: by listing, or by `HEAD` when the listing lagged. A scan scoped
+    /// to a namespace lists no blob.
+    uint64_t blobs_listed_stored_bytes = 0;
+    /// Stored bytes of every deletion intent listed. A scan scoped to a namespace lists none.
+    uint64_t intents_stored_bytes = 0;
+    /// Stored bytes of the reachable blobs that exist, each blob once however many refs name it; the size the
+    /// existence check already reads.
+    uint64_t reachable_stored_bytes = 0;
     uint64_t referenced_logical_bytes = 0;
     uint64_t total_blob_refs = 0;
     uint64_t distinct_blobs = 0;
@@ -248,33 +285,55 @@ struct FsckReport
     bool partial = false;
     String partial_reason;
 
+    FsckCoverage coverage;
+
     std::vector<FsckObject> objects;
 
-    /// Return logical blob references per distinct reachable blob, or zero when no distinct blob was seen.
-    double dedupRatio() const { return distinct_blobs ? double(total_blob_refs) / double(distinct_blobs) : 0.0; }
+    /// The missing blobs and manifests together.
+    uint64_t dangling() const { return blobs_missing + manifests_missing; }
+
+    /// The scan did not cover the pool: it stopped at its deadline, or left a namespace unchecked.
+    bool incomplete() const { return partial || unchecked > 0; }
 
     /// Return whether the scan found no missing reachable object or hard integrity violation. Expected
     /// GC backlog classes do not make a report unclean, and neither do the informational intent classes
-    /// or `legacy_marker`. A partial report is never clean: it covers only the visited subset. `stale_edge` is a
-    /// hard finding, but it is only ever nonzero in `detail` mode — a clean summary report says nothing about
+    /// or `legacy_marker`. An `incomplete` report is never clean: it covers only the visited subset. `stale_edge`
+    /// is a hard finding, but it is only ever nonzero in `detail` mode — a clean summary report says nothing about
     /// stale edges.
-    /// `chain_broken` is a hard finding in every mode. `unchecked` deliberately is NOT one: it says the
-    /// walk proved nothing about those namespaces, which is a statement about COVERAGE, and folding it
-    /// in here would make "cannot prove" indistinguishable from "found broken".
     /// Defined out-of-line below, over `kFsckHardFindings`, so that "a term of `clean`" and "a row of
     /// that list" are the same thing rather than two lists that can drift.
     bool clean() const;
 };
 
-/// ONE hard finding: the name every surface renders it under, and the counter it reads.
+/// The `first_failure_reason` of a report: the first hard finding in the order `cas-fsck` fails on them, then a
+/// partial scan. Several findings can apply at once; this names the first one only.
+enum class FsckReason : int8_t
+{
+    None,
+    BlobMissing,
+    ManifestMissingOrMismatched,
+    ChainBroken,
+    GCRunCorrupted,
+    KeyUnparsable,
+    IntentMalformed,
+    CheckFailed,
+    PendingWithoutIntent,
+    StaleReferences,
+    ScanPartial,
+};
+
+/// ONE hard finding: the name every surface renders it under, the counter it reads and the `first_failure_reason` it sets.
 struct FsckHardFinding
 {
     std::string_view name;
     uint64_t FsckReport::* value;
+    FsckReason reason;
 };
 
-/// THE HARD FINDINGS, and the single authority on what they are. `FsckReport::clean` is computed from
-/// this list and from `partial`, so adding a finding means adding a row here.
+/// THE HARD FINDINGS, and the single authority on what they are. `FsckReport::clean` and `fsckReason` are computed
+/// from this list and from `partial`, so adding a finding means adding a row here. The rows are in the order
+/// `cas-fsck` throws on them, which is the order that picks the `first_failure_reason`; `stale_edge` is last because the
+/// tool reports it as a note and never throws on it.
 ///
 /// The name is the one the text summary line and the SQL result column both use, which is what lets a
 /// test check a rendering surface by iterating this list instead of restating its contents.
@@ -284,22 +343,19 @@ struct FsckHardFinding
 /// diagnostic uses depends on the brace form, so it is not quoted here.) Deduced, an added row compiles
 /// and the assert is what speaks.
 inline constexpr std::array kFsckHardFindings{
-    FsckHardFinding{"dangling", &FsckReport::dangling},
-    FsckHardFinding{"corrupted_runs", &FsckReport::corrupted_runs},
-    FsckHardFinding{"stale_edge", &FsckReport::stale_edge},
-    FsckHardFinding{"chain_broken", &FsckReport::chain_broken},
-    FsckHardFinding{"lifeless_keys", &FsckReport::lifeless_keys},
-    FsckHardFinding{"intent_malformed", &FsckReport::intent_malformed},
-    FsckHardFinding{"intent_unread", &FsckReport::intent_unread},
-    FsckHardFinding{"pending_without_intent", &FsckReport::pending_without_intent},
+    FsckHardFinding{"blobs_missing", &FsckReport::blobs_missing, FsckReason::BlobMissing},
+    FsckHardFinding{"manifests_missing_or_mismatched", &FsckReport::manifests_missing, FsckReason::ManifestMissingOrMismatched},
+    FsckHardFinding{"namespaces_chain_broken", &FsckReport::chain_broken, FsckReason::ChainBroken},
+    FsckHardFinding{"gc_runs_corrupted", &FsckReport::corrupted_runs, FsckReason::GCRunCorrupted},
+    FsckHardFinding{"keys_unparsable", &FsckReport::lifeless_keys, FsckReason::KeyUnparsable},
+    FsckHardFinding{"intents_malformed", &FsckReport::intent_malformed, FsckReason::IntentMalformed},
+    FsckHardFinding{"checks_failed", &FsckReport::intent_unread, FsckReason::CheckFailed},
+    FsckHardFinding{"blobs_pending_without_intent", &FsckReport::pending_without_intent, FsckReason::PendingWithoutIntent},
+    FsckHardFinding{"blobs_with_stale_references", &FsckReport::stale_edge, FsckReason::StaleReferences},
 };
 
-/// TRIPWIRE. A hard finding has to reach three CODE surfaces, and each has been forgotten at least once:
-/// the text summary line (`formatFsckSummary`), `CommandFsck::executeImpl`'s nonzero-exit set, and the
-/// SQL result row (`contentAddressedFsckColumns` + `appendContentAddressedFsckRow`). It has happened
-/// repeatedly, on more than one occasion and to more than one term, each time with the rule written down
-/// in prose and each time the prose not holding. (No count is given: the records that document those
-/// episodes do not support one number, and a tally nobody can reconstruct is the same defect as the rest.)
+/// TRIPWIRE. A hard finding has to reach three CODE surfaces: the text summary line (`formatFsckSummary`),
+/// `CommandFsck::executeImpl`'s nonzero-exit set, and the SQL result row (`fsckReportFields`).
 ///
 /// ONE ROW OF THIS LIST IS DELIBERATELY NOT IN THE EXIT SET, so the "three surfaces" rule has a named
 /// exception rather than a silent violation: `stale_edge` is nonzero only under `--detail`, and
@@ -325,22 +381,37 @@ inline constexpr std::array kFsckHardFindings{
 /// than once, about the exit set -- and nothing here can break a build over them. (No count is given,
 /// for the same reason the paragraph above gives none: nobody keeping a tally of restatements can
 /// promise its own count will not go stale next.) They are a fourth surface, unfenced by construction.
-static_assert(kFsckHardFindings.size() == 8,
+static_assert(kFsckHardFindings.size() == 9,
     "A hard finding was added to or removed from `kFsckHardFindings`, which is `FsckReport::clean`. "
     "Before updating this count, render it in ALL THREE code surfaces: `formatFsckSummary`'s line, "
-    "`CommandFsck::executeImpl`'s nonzero-exit set, and `contentAddressedFsckColumns` + "
-    "`appendContentAddressedFsckRow`. Two of the three have no test that can fail for you -- the "
+    "`CommandFsck::executeImpl`'s nonzero-exit set, and `fsckReportFields`. Two of the three have no test that can fail for you -- the "
     "comment above this assert says which. A finding may be left out of the exit set only the way "
     "`stale_edge` is: with a documented reason AND a compensating soak assert.");
 
 inline bool FsckReport::clean() const
 {
-    if (partial)
+    if (incomplete())
         return false;
     for (const FsckHardFinding & finding : kFsckHardFindings)
         if (this->*finding.value != 0)
             return false;
     return true;
+}
+
+/// `Failed` exactly when `report.clean()` is false.
+inline CasEventStatus fsckStatus(const FsckReport & report)
+{
+    return report.clean() ? CasEventStatus::Ok : CasEventStatus::Failed;
+}
+
+/// The first hard finding of `kFsckHardFindings` that is nonzero, else `ScanPartial` for an `incomplete` scan, else
+/// `None`.
+inline FsckReason fsckReason(const FsckReport & report)
+{
+    for (const FsckHardFinding & finding : kFsckHardFindings)
+        if (report.*finding.value != 0)
+            return finding.reason;
+    return report.incomplete() ? FsckReason::ScanPartial : FsckReason::None;
 }
 
 /// Independently recompute reachability from authoritative refs (never from GC state or snapshots) and
@@ -381,18 +452,13 @@ String formatFsckPipelineNote(const FsckReport & report);
 /// The note on one `Creating` row: its creator, the slot status and what GC does about it. No trailing newline.
 String formatFsckCreatingRow(const FsckCreatingRow & row);
 
-/// A count of `FsckReport` as both report surfaces render it: its key on the summary line, and its column of
-/// `SYSTEM CAS FSCK`, when it has one, with the column's position after the `disk` column.
-struct FsckField
-{
-    std::string_view summary_key;
-    std::string_view sql_column;   /// empty: not a column
-    size_t sql_position = 0;
-    uint64_t (*value)(const FsckReport &) = nullptr;
-};
+/// Every field of the report, in the order of the `cas-fsck` summary line: the line is these fields as `name=value`.
+std::span<const ReportField<FsckReport>> fsckReportFields();
 
-/// The `SYSTEM CAS FSCK` columns after `disk`, in column order.
-std::vector<FsckField> fsckSqlColumns();
+/// The columns of `SYSTEM CAS FSCK` after `disk_name`: the fields of `fsckReportFields` that every scan measures,
+/// in the same order, and `blobs_with_stale_references`, which is `NULL` where the scan did not run the cross-check. What only a
+/// verifying, `detail`, slot-reading or fixing scan counts stays on the summary line alone.
+std::span<const ReportField<FsckReport>> fsckSqlFields();
 
 struct LegacyMarkerRemoval
 {
@@ -405,10 +471,10 @@ struct LegacyMarkerRemoval
 /// only those `Layout::parseLegacyMarkerKey` accepts, each by a `HEAD` and a delete conditional on the token that `HEAD`
 /// saw, as many at a time as `io_pool` has threads; a marker replaced in between is left and counted. No server of generation 4
 /// reads a marker, so servers may run meanwhile. A refused or unanswered delete, or a `deadline` that expired before a
-/// `HEAD` or a delete, throws with the count deleted so far; a rerun continues. `on_progress` gets the running count
+/// `HEAD` or a delete, throws with the count deleted so far; a rerun continues. `on_progress` gets the running totals
 /// after each batch and before a throw.
 LegacyMarkerRemoval removeLegacyMarkers(Pool & pool, const std::vector<String> & keys, ThreadPool & io_pool,
                                         const ToolDeadline & deadline = {},
-                                        const std::function<void(uint64_t)> & on_progress = {});
+                                        const std::function<void(const LegacyMarkerRemoval &)> & on_progress = {});
 
 }

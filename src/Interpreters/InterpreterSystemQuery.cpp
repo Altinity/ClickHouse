@@ -23,10 +23,10 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/IMetadataStorage.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/ContentAddressedMetadataStorage.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Tools/CasDecommission.h>
-/// Direct, though `ContentAddressedMetadataStorage.h` above would also pull it in: this TU renders
-/// `FsckReport`'s hard findings into the SQL row, and `CasFsck.h`'s `kFsckHardFindings` tripwire is what
-/// breaks THIS build when a finding is added. Depending on another header's include list for that would
-/// make the coverage silently removable.
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasOwner.h>
+/// Direct, though `ContentAddressedMetadataStorage.h` above would also pull it in: this TU renders the
+/// `FsckReport` row, and `CasFsck.h`'s `kFsckHardFindings` tripwire is what breaks THIS build when a finding
+/// is added. Depending on another header's include list for that would make the coverage silently removable.
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Tools/CasFsck.h>
 #include <Interpreters/ContentAddressedCommandResult.h>
 #include <Disks/IDisk.h>
@@ -2506,27 +2506,6 @@ void InterpreterSystemQuery::syncMerges()
     throw DB::Exception(DB::ErrorCodes::TIMEOUT_EXCEEDED, "SYNC MERGES {}: command timed out. See the 'max_execution_time' setting", table_id.getNameForLogs());
 }
 
-namespace
-{
-
-ColumnsDescription contentAddressedFsckColumns()
-{
-    NamesAndTypesList columns{{"disk", std::make_shared<DataTypeString>()}};
-    for (const Cas::FsckField & column : Cas::fsckSqlColumns())
-        columns.emplace_back(String(column.sql_column), std::make_shared<DataTypeUInt64>());
-    return ColumnsDescription{columns};
-}
-
-void appendContentAddressedFsckRow(MutableColumns & res_columns, const String & disk_name, const Cas::FsckReport & rep)
-{
-    size_t i = 0;
-    res_columns[i++]->insert(disk_name);
-    for (const Cas::FsckField & column : Cas::fsckSqlColumns())
-        res_columns[i++]->insert(column.value(rep));
-}
-
-}
-
 BlockIO InterpreterSystemQuery::runContentAddressedGcRun(const String & disk_name)
 {
     const auto fields = Cas::roundReportFields();
@@ -2613,14 +2592,18 @@ BlockIO InterpreterSystemQuery::runContentAddressedFsck(const String & disk_name
     if (!ca)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Disk '{}' is not a content-addressed disk", disk_name);
 
-    const Cas::FsckReport rep = ca->runFsckNow(/* detail= */ false);   /// summary only (no DETAIL keyword yet)
+    /// No pipeline runs during the scan, so nothing else enforces `KILL QUERY` or `max_execution_time` on it.
+    const Cas::FsckReport rep = ca->runFsckNow(
+        /* detail= */ false,   /// summary only (no DETAIL keyword yet)
+        Cas::makeQueryInterruptCheck(getContext()->getProcessListElementSafe()));
 
-    ColumnsDescription columns = contentAddressedFsckColumns();
+    const auto fields = Cas::fsckSqlFields();
+    ColumnsDescription columns = casReportColumns<Cas::FsckReport>(fields);
     Block sample_block;
     for (const auto & column : columns)
         sample_block.insert({column.type->createColumn(), column.type, column.name});
     MutableColumns res_columns = sample_block.cloneEmptyColumns();
-    appendContentAddressedFsckRow(res_columns, disk_name, rep);
+    appendCasReportRow<Cas::FsckReport>(res_columns, disk_name, fields, rep);
 
     size_t num_rows = res_columns[0]->size();
     auto source = std::make_shared<SourceFromSingleChunk>(std::make_shared<const Block>(std::move(sample_block)), Chunk(std::move(res_columns), num_rows));

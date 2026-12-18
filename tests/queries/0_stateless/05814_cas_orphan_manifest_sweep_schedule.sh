@@ -50,5 +50,6 @@ do
     done
     ${CLICKHOUSE_CLIENT} --query "SELECT '${suffix}_data', count(), sum(x) FROM sweep_${suffix}"
     ${CLICKHOUSE_CLIENT} --query "SYSTEM CAS FSCK '${schedule_disk}'" --format TSVWithNames \
-        | awk -F'\t' -v label="${suffix}_fsck" 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == "dangling") field = i; next } { print label "\t" $field }'
+        | awk -F'\t' -v label="${suffix}_fsck" 'function total(a, b) { return ($col[a] == "\\N" || $col[b] == "\\N") ? "NULL" : $col[a] + $col[b] }
+                                                NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; next } { print label "\t" total("blobs_missing", "manifests_missing_or_mismatched") }'
 done

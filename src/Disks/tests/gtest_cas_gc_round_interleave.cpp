@@ -388,7 +388,7 @@ public:
     void check(const String & where)
     {
         const FsckReport report = runFsck(*store, /*detail=*/true);
-        EXPECT_EQ(report.dangling, 0u) << where << ": " << formatFsckSummary(report);
+        EXPECT_EQ(report.dangling(), 0u) << where << ": " << formatFsckSummary(report);
         if (!holders.empty())
             EXPECT_TRUE(bodyStored()) << where << ": the body is gone while " << holders.size() << " part(s) name it";
     }

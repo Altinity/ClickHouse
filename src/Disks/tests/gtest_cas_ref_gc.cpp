@@ -1812,7 +1812,7 @@ TEST(CASRefGc, RefSnaplogLifecycleE2E)
     /// while cas-gc-dryrun has no pending content deletes. Covered LIST debris is not diagnostic authority.
     const FsckReport rep = runFsck(*store, /*detail*/true);
     EXPECT_TRUE(rep.clean());
-    EXPECT_EQ(rep.dangling, 0u);
+    EXPECT_EQ(rep.dangling(), 0u);
     const Gc::DeletePreview dry_run = gc.previewDeletes();
     EXPECT_EQ(dry_run.snapshot, Gc::SnapshotVerdict::Adopted);
     EXPECT_TRUE(dry_run.deletes.empty()) << "cas-gc-dryrun equivalent: no pending content deletes";

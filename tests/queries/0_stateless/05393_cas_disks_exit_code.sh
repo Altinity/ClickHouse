@@ -44,7 +44,7 @@ function disks()
     echo "$label $rc $(grep -c -E "$pattern" "$OUT")"
 }
 
-disks clean_fsck cas_ro_05393 "cas-fsck" 'dangling=0 unreachable=0'
+disks clean_fsck cas_ro_05393 "cas-fsck" 'blobs_missing=0 manifests_missing_or_mismatched=0 .* blobs_unreferenced=0 .*manifests_unreferenced=0 '
 
 # A canonical blob key nothing references is a soft finding (the GC pipeline and in-flight builds look the
 # same from outside), reported but not an error.
@@ -53,7 +53,7 @@ stray_name=$(basename "$blob" | tr '0-9a-f' '1-9a-f0')
 stray="$(dirname "$(dirname "$blob")")/${stray_name:0:2}/${stray_name}"
 mkdir -p "$(dirname "$stray")"
 cp "$blob" "$stray"
-disks unreachable_fsck cas_ro_05393 "cas-fsck" 'dangling=0 unreachable=1'
+disks unreachable_fsck cas_ro_05393 "cas-fsck" 'blobs_missing=0 manifests_missing_or_mismatched=0 .* blobs_unreferenced=1 .*manifests_unreferenced=0 '
 
 # A blob a committed manifest names is gone: a hard finding.
 rm -f "$blob"

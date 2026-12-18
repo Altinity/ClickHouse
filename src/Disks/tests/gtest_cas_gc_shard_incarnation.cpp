@@ -549,9 +549,9 @@ TEST(CASGCShardIncarnation, NewbornPrecommitProtectsDedupBlobAgainstConcurrentDr
         /// spare the entry. A regression that let the delete pipeline race a live durable edge would
         /// produce dangling=1 here.
         const FsckReport rep = runFsck(*store, /*detail=*/false);
-        EXPECT_EQ(rep.dangling, 0u)
+        EXPECT_EQ(rep.dangling(), 0u)
             << "gc_shards=" << gc_shards << ": INV-NO-DANGLE violated — a committed ref names a "
-               "missing blob (dangling=" << rep.dangling << ", reachable=" << rep.reachable << ")";
+               "missing blob (dangling=" << rep.dangling() << ", reachable=" << rep.reachable << ")";
     }
 }
 

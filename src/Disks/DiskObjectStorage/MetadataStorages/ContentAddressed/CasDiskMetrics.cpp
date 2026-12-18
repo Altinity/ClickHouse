@@ -1,7 +1,85 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/CasDiskMetrics.h>
 
+#include <fmt/format.h>
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <map>
+
 namespace DB::Cas
 {
+
+namespace
+{
+
+/// One description per metric field of the `SYSTEM CAS FSCK` result, kept for the life of the process.
+const char * fsckFieldDescription(std::string_view field)
+{
+    static const std::map<std::string_view, String> descriptions = []
+    {
+        static constexpr std::array<std::pair<std::string_view, const char *>, 9> texts{{
+            {"status", "Result of the last `SYSTEM CAS FSCK` that this server ran on the disk: `Ok` when no hard finding is nonzero and the scan covered every namespace, else `Failed`; no other label occurs. Stale references are checked only by `cas-fsck --detail`, never by this statement."},
+            {"is_partial", "1 if the last `SYSTEM CAS FSCK` that this server ran on the disk did not cover the pool: it left namespaces unchecked."},
+            {"blobs_missing", "Hard finding of the last `SYSTEM CAS FSCK`: blobs that a live ref names and the pool does not hold, after a recheck by `HEAD`."},
+            {"manifests_missing_or_mismatched", "Hard finding of the last `SYSTEM CAS FSCK`: committed refs whose manifest body is absent or is not that ref's own."},
+            {"namespaces_chain_broken", "Hard finding of the last `SYSTEM CAS FSCK`: namespaces whose ref-log chain has a proven hole."},
+            {"gc_runs_corrupted", "Hard finding of the last `SYSTEM CAS FSCK`: GC source-edge runs and fold seals that a GC round refuses as corrupt."},
+            {"blobs_unaccounted", "Blobs outside the GC view in the last `SYSTEM CAS FSCK`."},
+            {"blobs_unreferenced", "Present blobs that no ref names in the last `SYSTEM CAS FSCK`. Includes blobs that normal GC rounds are about to delete."},
+            {"blobs_listed_stored_bytes", "Stored bytes of the blob bodies that the last `SYSTEM CAS FSCK` found, by listing or by `HEAD`. Includes unreferenced bodies."},
+        }};
+        std::map<std::string_view, String> result;
+        for (const auto & [name, text] : texts)
+        {
+            String description = text;
+            if (name == "status")
+            {
+                const auto labels = reportEnumLabels<CasEventStatus>();
+                description += " Its number:";
+                for (size_t i = 0; i < labels.size(); ++i)
+                    description += fmt::format("{} `{}` = {}", i == 0 ? "" : ",", labels[i].label, labels[i].number);
+                description += ".";
+            }
+            result.emplace(name, std::move(description));
+        }
+        return result;
+    }();
+    const auto it = descriptions.find(field);
+    return it == descriptions.end() ? "" : it->second.c_str();
+}
+
+/// The fields of the `SYSTEM CAS FSCK` result that are also metrics. The rest stays in SQL.
+constexpr std::array<std::string_view, 9> kFsckMetricFields{
+    "status", "is_partial", "blobs_missing", "manifests_missing_or_mismatched", "namespaces_chain_broken", "gc_runs_corrupted",
+    "blobs_unaccounted", "blobs_unreferenced", "blobs_listed_stored_bytes"};
+
+double secondsBetween(uint64_t earlier_ms, uint64_t later_ms)
+{
+    return later_ms > earlier_ms ? static_cast<double>((later_ms - earlier_ms) / 1000) : 0;
+}
+
+}
+
+String pascalCase(std::string_view snake_case)
+{
+    String result;
+    size_t word_start = 0;
+    while (word_start <= snake_case.size())
+    {
+        const size_t word_end = std::min(snake_case.find('_', word_start), snake_case.size());
+        const std::string_view word = snake_case.substr(word_start, word_end - word_start);
+        if (word == "gc")
+            result += "GC";
+        else if (!word.empty())
+        {
+            result += static_cast<char>(std::toupper(static_cast<unsigned char>(word.front())));
+            result += word.substr(1);
+        }
+        word_start = word_end + 1;
+    }
+    return result;
+}
 
 std::vector<DiskMetric> lastSuccessfulRoundDurationMetrics(const std::optional<uint64_t> & duration_microseconds)
 {
@@ -55,6 +133,39 @@ std::vector<DiskMetric> gcSchedulerMetrics(const GcLiveState & live, std::chrono
         metrics.push_back({"CASGCStoppedSeconds", std::chrono::duration<double>(now - *live.stopped_since).count(),
             "Seconds since GC of the disk stopped on this server. Absent while it is not stopped. "
             "`gc_stopped_since` in `system.cas_gc` has the wall-clock time."});
+    return metrics;
+}
+
+FsckMetricsSample makeFsckMetricsSample(const FsckReport & report, uint64_t finished_at_ms)
+{
+    FsckMetricsSample sample;
+    sample.finished_at_ms = finished_at_ms;
+    for (const ReportField<FsckReport> & field : fsckSqlFields())
+    {
+        if (std::find(kFsckMetricFields.begin(), kFsckMetricFields.end(), field.name) == kFsckMetricFields.end())
+            continue;
+        if (field.name == "status")
+        {
+            sample.fields.emplace_back(String(field.name), static_cast<double>(fsckStatus(report)));
+            continue;
+        }
+        const ReportCell cell = field.value(report);
+        if (const auto * value = std::get_if<uint64_t>(&cell))
+            sample.fields.emplace_back(String(field.name), static_cast<double>(*value));
+    }
+    return sample;
+}
+
+std::vector<DiskMetric> fsckMetrics(const std::optional<FsckMetricsSample> & sample, uint64_t now_ms)
+{
+    std::vector<DiskMetric> metrics;
+    if (!sample)
+        return metrics;
+
+    for (const auto & [field, value] : sample->fields)
+        metrics.push_back({"CASFsck" + pascalCase(field), value, fsckFieldDescription(field)});
+    metrics.push_back({"CASFsckAgeSeconds", secondsBetween(sample->finished_at_ms, now_ms),
+        "Seconds since the last `SYSTEM CAS FSCK` that this server ran on the disk finished."});
     return metrics;
 }
 

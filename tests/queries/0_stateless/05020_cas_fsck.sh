@@ -49,7 +49,7 @@ ${CLICKHOUSE_CLIENT} --format TSVWithNames --query "SYSTEM CAS GC RUN '${DISK_NA
                          print "status=" $col["status"] " blobs_pending_delete=" pending " blobs_in_pipeline=" pipeline }'
 
 # --- FSCK on the RUNNING, healthy pool (T13: FSCK runs on a mounted disk): a clean one-row summary,
-#     no dangling/unreachable ---
+#     no missing or unreferenced objects, `Ok` verdict ---
 ${CLICKHOUSE_CLIENT} --format TSVWithNames --query "SYSTEM CAS FSCK '${DISK_NAME}'" \
     | sed "s/${DISK_NAME}/<disk>/"
 

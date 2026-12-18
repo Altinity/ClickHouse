@@ -43,14 +43,14 @@ SQL
 
 cp -r "${POOL_DIR}/." "${COPY_DIR}/" || { echo "pool copy failed: leaving the pool directory in place"; exit 1; }
 
-# Prints "<label> <exit code> <summary lines> <summary lines with partial=1> <stderr lines with TIMEOUT_EXCEEDED>".
+# Prints "<label> <exit code> <summary lines> <summary lines with is_partial=1> <stderr lines with TIMEOUT_EXCEEDED>".
 function fsck()
 {
     local label="$1"
     shift
     clickhouse-disks -C "$config" --disk cas_ro_05488 --query "cas-fsck $*" > "$OUT" 2> "$ERR"
     local rc=$?
-    echo "$label $rc $(grep -c 'reachable=' "$OUT") $(grep -c 'partial=1' "$OUT") $(grep -c 'TIMEOUT_EXCEEDED' "$ERR")"
+    echo "$label $rc $(grep -c '^status=' "$OUT") $(grep -c 'is_partial=1' "$OUT") $(grep -c 'TIMEOUT_EXCEEDED' "$ERR")"
 }
 
 fsck complete

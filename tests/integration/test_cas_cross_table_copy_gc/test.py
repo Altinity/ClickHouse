@@ -60,18 +60,6 @@ GC_WORK_FIELDS = (
     "blobs_in_pipeline",
 )
 
-# The hard findings of `SYSTEM CAS FSCK`: every term of the report's `clean` that the row carries.
-FSCK_HARD_FINDINGS = (
-    "dangling",
-    "stale_edge",
-    "corrupted_runs",
-    "chain_broken",
-    "lifeless_keys",
-    "intent_malformed",
-    "intent_unread",
-    "pending_without_intent",
-)
-
 BAD_LOG_PATTERN = r"LOGICAL_ERROR|Logical error|CORRUPTED_DATA|[Bb]lob.* is missing|is missing.*[Bb]lob"
 
 _seed_counter = [1000]
@@ -259,8 +247,7 @@ def pool_check(nodes, offsets):
     """The pool-level oracle: fsck through SQL and through the offline tool, and the server logs since `offsets`."""
     for node in nodes:
         row = json.loads(node.query("SYSTEM CAS FSCK {}".format(DISK), settings={"default_format": "JSONEachRow"}).strip())
-        bad = {k: row[k] for k in FSCK_HARD_FINDINGS if int(row[k]) != 0}
-        assert not bad, "SYSTEM CAS FSCK on {} has hard findings: {}".format(node.name, bad)
+        assert row["status"] == "Ok", "SYSTEM CAS FSCK on {} is {}: {}".format(node.name, row["status"], row)
 
         offline = node.exec_in_container(
             [
@@ -270,9 +257,7 @@ def pool_check(nodes, offsets):
                 "--disk {} --save-logs --query {}".format(RO_DISK, shlex.quote("cas-fsck")),
             ]
         )
-        dangling = re.search(r"dangling=(\d+)", offline)
-        assert dangling, "no `dangling=` in the offline cas-fsck output: {}".format(offline)
-        assert int(dangling.group(1)) == 0, offline
+        assert "status=Ok " in offline, "no `status=Ok` in the offline cas-fsck output: {}".format(offline)
 
         size = int(node.exec_in_container(["bash", "-c", "stat -c %s {}".format(SERVER_LOG)]).strip())
         assert size >= offsets[node.name], "the server log of {} was rotated during the test".format(node.name)
