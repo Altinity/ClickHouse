@@ -567,12 +567,12 @@
   {
    "type": "stat",
    "title": "Last good GC",
-   "description": "Time since the last good GC round, minimum over servers. Orange at 120 s, red at 600 s. 4294967295 means no server of the disk has led a good round since start. The worst disk is in the table below.",
+   "description": "Time since the last good GC round, minimum over servers. Orange at 120 s, red at 600 s. Shows \"no value\" until a server of the disk has led a good round since start. The worst disk is in the table below.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT min(if(last_success_time IS NULL, 4294967295, dateDiff('second', last_success_time, now()))) AS age_s\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND state != 'Disabled'",
-     "rawQuery": "SELECT min(if(last_success_time IS NULL, 4294967295, dateDiff('second', last_success_time, now()))) AS age_s\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND state != 'Disabled'",
+     "query": "SELECT min(dateDiff('second', last_success_time, now())) AS age_s\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND state != 'Disabled'",
+     "rawQuery": "SELECT min(dateDiff('second', last_success_time, now())) AS age_s\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND state != 'Disabled'",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -613,7 +613,8 @@
         "value": 600
        }
       ]
-     }
+     },
+     "noValue": "no value"
     },
     "overrides": []
    },
@@ -871,7 +872,7 @@
   {
    "type": "stat",
    "title": "Missing objects",
-   "description": "Manifest reads that found the object absent or invalid, and GC folds held because a manifest is missing, in the range. A held fold (`HeldManifestMissing`) can clear by itself. The rows are in the `Missing manifest or blob reads` table of the incident dashboard.",
+   "description": "Manifest reads that found the object absent or invalid, and GC folds held because a manifest is missing, in the range. A held fold (`HeldManifestMissing`) can clear by itself. The rows are in the `Manifest read failures and missing-manifest holds` table of the incident dashboard.",
    "targets": [
     {
      "refId": "A",
@@ -1188,7 +1189,7 @@
   {
    "type": "stat",
    "title": "Fsck partial",
-   "description": "`Partial` when the newest fsck scan did not cover the pool: it hit its deadline under `--partial` or left namespaces unchecked. No data means no scan ran.",
+   "description": "`Partial` when the newest stored fsck scan did not cover the pool: it left namespaces unchecked. No data means no scan ran.",
    "targets": [
     {
      "refId": "A",
@@ -1663,12 +1664,12 @@
   {
    "type": "stat",
    "title": "Store error rate",
-   "description": "Share of object-store requests that failed in the range, read and write, all servers selected. Throttling (429, 503) is counted separately. Orange at 3 %, red at 10 %. A small steady share is normal: a test pool under load shows about 0.6 %. The panel subtracts the expected 404 answers of the HEAD that precedes each new CAS blob, approximated as blobs written minus blobs written over a deletion intent: it can read a little low, never below 0.",
+   "description": "Share of object-store requests that failed in the range, read and write, all servers selected. Throttling (429, 503) is counted separately. Orange at 3 %, red at 10 %. A small steady share is normal: a test pool under load shows about 0.6 %.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT greatest(0, toInt64(sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3WriteRequestsErrors)) - sum(toInt64(ProfileEvent_CASBlobsWritten) - toInt64(ProfileEvent_CASBlobsWrittenOverIntent))) / nullIf(sum(ProfileEvent_S3ReadRequestsCount + ProfileEvent_S3WriteRequestsCount), 0) AS error_share FROM clusterAllReplicas('$cluster', system.metric_log) WHERE $timeFilter AND hostname IN ($host)",
-     "rawQuery": "SELECT greatest(0, toInt64(sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3WriteRequestsErrors)) - sum(toInt64(ProfileEvent_CASBlobsWritten) - toInt64(ProfileEvent_CASBlobsWrittenOverIntent))) / nullIf(sum(ProfileEvent_S3ReadRequestsCount + ProfileEvent_S3WriteRequestsCount), 0) AS error_share FROM clusterAllReplicas('$cluster', system.metric_log) WHERE $timeFilter AND hostname IN ($host)",
+     "query": "SELECT sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3WriteRequestsErrors) / nullIf(sum(ProfileEvent_S3ReadRequestsCount + ProfileEvent_S3WriteRequestsCount), 0) AS error_share FROM clusterAllReplicas('$cluster', system.metric_log) WHERE $timeFilter AND hostname IN ($host)",
+     "rawQuery": "SELECT sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3WriteRequestsErrors) / nullIf(sum(ProfileEvent_S3ReadRequestsCount + ProfileEvent_S3WriteRequestsCount), 0) AS error_share FROM clusterAllReplicas('$cluster', system.metric_log) WHERE $timeFilter AND hostname IN ($host)",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -1900,8 +1901,8 @@
   },
   {
    "type": "stat",
-   "title": "Oldest garbage",
-   "description": "How many GC rounds the oldest condemned blob has waited for deletion, from the newest statistics of each disk. Grows when GC cannot delete. Empty when no candidate exists. Covers only candidates without a deletion intent: a blob whose body is already deleted does not count.",
+   "title": "Oldest garbage (GC rounds)",
+   "description": "How many GC rounds the oldest condemned blob has waited for deletion, from the newest statistics of each disk. Grows when GC cannot delete. Empty when no candidate exists. Covers only candidates without a deletion intent: a blob whose body is already deleted does not count. Orange at 5 rounds, red at 120 rounds, where the rule `CasOldestGarbageAgeHigh` fires.",
    "targets": [
     {
      "refId": "A",
@@ -1934,7 +1935,7 @@
    },
    "fieldConfig": {
     "defaults": {
-     "unit": "short",
+     "unit": "suffix: rounds",
      "thresholds": {
       "mode": "absolute",
       "steps": [
@@ -1948,7 +1949,7 @@
        },
        {
         "color": "red",
-        "value": 20
+        "value": 120
        }
       ]
      }
@@ -2706,7 +2707,7 @@
   {
    "type": "timeseries",
    "title": "Throttling and object-store errors per second",
-   "description": "S3 events are server-wide, not CAS-only. S3ReadRequestsErrors/S3WriteRequestsErrors exclude throttling, and a 404 to a GET that declares the key may be absent; a 404 to a HEAD always counts. CASRequestRefused covers 403-class denials. The error count includes the expected 404 answers of the HEAD that precedes each new CAS blob, so a healthy writing server reads above zero; the alert rules subtract them.",
+   "description": "S3 events are server-wide, not CAS-only. S3ReadRequestsErrors/S3WriteRequestsErrors exclude throttling, and a 404 to a GET that declares the key may be absent. CASRequestRefused covers 403-class denials. Read errors include the 404 answers to the blob `HEAD` before each new CAS blob on a server that counts them as errors: see `utils/cas-monitoring/README.md`.",
    "targets": [
     {
      "refId": "A",
@@ -3190,12 +3191,12 @@
   {
    "type": "timeseries",
    "title": "Failed or throttled share of S3 requests (5 min)",
-   "description": "Share of S3 requests in the last 5 minutes that failed or were throttled (429, 503), reads and writes together, server-wide (not CAS only). Above 5 % means the object store is hurting this server: check the store status, then the object-store panels on the incident dashboard. Points with fewer than 100 requests in the window are not drawn. The alert also needs at least 10 such requests in the last minute (see the one-minute panel). The panel subtracts the expected 404 answers of the HEAD that precedes each new CAS blob, approximated as blobs written minus blobs written over a deletion intent: it can read a little low, never below 0.",
+   "description": "Share of S3 requests in the last 5 minutes that failed or were throttled (429, 503), reads and writes together, server-wide (not CAS only). Above 5 % means the object store is hurting this server: check the store status, then the object-store panels on the incident dashboard. Points with fewer than 100 requests in the window are not drawn. The alert also needs at least 10 such requests in the last minute (see the one-minute panel).",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT t, groupArray((hostname, sum_num / nullIf(sum_den, 0))) AS v\nFROM (\n  SELECT t, hostname,\n         sum(num) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_num,\n         sum(den) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_den\n  FROM (\n    SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, hostname, greatest(0, toInt64(sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3ReadRequestsThrottling + ProfileEvent_S3WriteRequestsErrors + ProfileEvent_S3WriteRequestsThrottling)) - sum(toInt64(ProfileEvent_CASBlobsWritten) - toInt64(ProfileEvent_CASBlobsWrittenOverIntent))) AS num, sum(ProfileEvent_S3ReadRequestsCount + ProfileEvent_S3WriteRequestsCount) AS den\n    FROM clusterAllReplicas('$cluster', system.metric_log)\n    WHERE $timeFilter AND hostname IN ($host)\n    GROUP BY t, hostname\n  )\n) WHERE sum_den >= 100\nGROUP BY t ORDER BY t",
-     "rawQuery": "SELECT t, groupArray((hostname, sum_num / nullIf(sum_den, 0))) AS v\nFROM (\n  SELECT t, hostname,\n         sum(num) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_num,\n         sum(den) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_den\n  FROM (\n    SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, hostname, greatest(0, toInt64(sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3ReadRequestsThrottling + ProfileEvent_S3WriteRequestsErrors + ProfileEvent_S3WriteRequestsThrottling)) - sum(toInt64(ProfileEvent_CASBlobsWritten) - toInt64(ProfileEvent_CASBlobsWrittenOverIntent))) AS num, sum(ProfileEvent_S3ReadRequestsCount + ProfileEvent_S3WriteRequestsCount) AS den\n    FROM clusterAllReplicas('$cluster', system.metric_log)\n    WHERE $timeFilter AND hostname IN ($host)\n    GROUP BY t, hostname\n  )\n) WHERE sum_den >= 100\nGROUP BY t ORDER BY t",
+     "query": "SELECT t, groupArray((hostname, sum_num / nullIf(sum_den, 0))) AS v\nFROM (\n  SELECT t, hostname,\n         sum(num) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_num,\n         sum(den) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_den\n  FROM (\n    SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, hostname, sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3ReadRequestsThrottling + ProfileEvent_S3WriteRequestsErrors + ProfileEvent_S3WriteRequestsThrottling) AS num, sum(ProfileEvent_S3ReadRequestsCount + ProfileEvent_S3WriteRequestsCount) AS den\n    FROM clusterAllReplicas('$cluster', system.metric_log)\n    WHERE $timeFilter AND hostname IN ($host)\n    GROUP BY t, hostname\n  )\n) WHERE sum_den >= 100\nGROUP BY t ORDER BY t",
+     "rawQuery": "SELECT t, groupArray((hostname, sum_num / nullIf(sum_den, 0))) AS v\nFROM (\n  SELECT t, hostname,\n         sum(num) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_num,\n         sum(den) OVER (PARTITION BY hostname ORDER BY t RANGE BETWEEN 240000 PRECEDING AND CURRENT ROW) AS sum_den\n  FROM (\n    SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, hostname, sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3ReadRequestsThrottling + ProfileEvent_S3WriteRequestsErrors + ProfileEvent_S3WriteRequestsThrottling) AS num, sum(ProfileEvent_S3ReadRequestsCount + ProfileEvent_S3WriteRequestsCount) AS den\n    FROM clusterAllReplicas('$cluster', system.metric_log)\n    WHERE $timeFilter AND hostname IN ($host)\n    GROUP BY t, hostname\n  )\n) WHERE sum_den >= 100\nGROUP BY t ORDER BY t",
      "format": "time_series",
      "intervalFactor": 1,
      "interval": "",
@@ -3356,12 +3357,12 @@
   {
    "type": "timeseries",
    "title": "Failed or throttled S3 requests in the last minute",
-   "description": "Requests that failed or were throttled (429, 503) in the last minute, reads and writes together, server-wide (not CAS only). The alert on the 5-minute share also needs this to be at least 10: after a burst of traffic ends, the share can stay above 5 % for minutes although the store has recovered. The panel subtracts the expected 404 answers of the HEAD that precedes each new CAS blob, approximated as blobs written minus blobs written over a deletion intent: it can read a little low, never below 0.",
+   "description": "Requests that failed or were throttled (429, 503) in the last minute, reads and writes together, server-wide (not CAS only). The alert on the 5-minute share also needs this to be at least 10: after a burst of traffic ends, the share can stay above 5 % for minutes although the store has recovered.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT t, groupArray((hostname, num)) AS v\nFROM (\n  SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, hostname, greatest(0, toInt64(sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3ReadRequestsThrottling + ProfileEvent_S3WriteRequestsErrors + ProfileEvent_S3WriteRequestsThrottling)) - sum(toInt64(ProfileEvent_CASBlobsWritten) - toInt64(ProfileEvent_CASBlobsWrittenOverIntent))) AS num\n  FROM clusterAllReplicas('$cluster', system.metric_log)\n  WHERE $timeFilter AND hostname IN ($host)\n  GROUP BY t, hostname\n)\nGROUP BY t ORDER BY t",
-     "rawQuery": "SELECT t, groupArray((hostname, num)) AS v\nFROM (\n  SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, hostname, greatest(0, toInt64(sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3ReadRequestsThrottling + ProfileEvent_S3WriteRequestsErrors + ProfileEvent_S3WriteRequestsThrottling)) - sum(toInt64(ProfileEvent_CASBlobsWritten) - toInt64(ProfileEvent_CASBlobsWrittenOverIntent))) AS num\n  FROM clusterAllReplicas('$cluster', system.metric_log)\n  WHERE $timeFilter AND hostname IN ($host)\n  GROUP BY t, hostname\n)\nGROUP BY t ORDER BY t",
+     "query": "SELECT t, groupArray((hostname, num)) AS v\nFROM (\n  SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, hostname, sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3ReadRequestsThrottling + ProfileEvent_S3WriteRequestsErrors + ProfileEvent_S3WriteRequestsThrottling) AS num\n  FROM clusterAllReplicas('$cluster', system.metric_log)\n  WHERE $timeFilter AND hostname IN ($host)\n  GROUP BY t, hostname\n)\nGROUP BY t ORDER BY t",
+     "rawQuery": "SELECT t, groupArray((hostname, num)) AS v\nFROM (\n  SELECT (intDiv(toUInt32(event_time), 60) * 60) * 1000 AS t, hostname, sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3ReadRequestsThrottling + ProfileEvent_S3WriteRequestsErrors + ProfileEvent_S3WriteRequestsThrottling) AS num\n  FROM clusterAllReplicas('$cluster', system.metric_log)\n  WHERE $timeFilter AND hostname IN ($host)\n  GROUP BY t, hostname\n)\nGROUP BY t ORDER BY t",
      "format": "time_series",
      "intervalFactor": 1,
      "interval": "",
@@ -3452,7 +3453,7 @@
   {
    "type": "stat",
    "title": "Live data (stored)",
-   "description": "Bytes the pool holds for blobs that at least one part references: payload bytes plus one blob header per blob. Approximate: the header size is the variable header_len (256 unless the pool was created with another value). It counts a referenced blob whose body is missing from the bucket, and leaves out garbage and manifests. It counts everything a manifest references, including outdated parts that are not yet removed (compare with system.parts where active = 0). Frequent full-table mutations or merges keep the old parts for `old_parts_lifetime` (8 minutes by default) and remove them in batches, so the figure can stay several times the active size for 8 to 13 minutes: see docs/en/antalya/cas/operations/troubleshooting.md#outdated-parts-hold-bytes. Shows \"no value\", never 0, when the pool shows no statistics or the blob sums are unknown. Disks that mount one pool show the same figures and are added up here: select one disk per pool. The figure is as old as the newest GC fold: see statistics_age_s in the table Garbage now.",
+   "description": "Bytes the pool holds for blobs that at least one part references: payload bytes plus one blob header per blob. Approximate: the header size is the variable header_len (256 unless the pool was created with another value). It counts a referenced blob whose body is missing from the bucket, and leaves out garbage and manifests. It counts everything a manifest references, including outdated parts that are not yet removed (compare with system.parts where active = 0). Frequent full-table mutations or merges keep the old parts for `old_parts_lifetime` (8 minutes by default) and remove them in batches, so the figure can stay several times the active size until they are removed: see docs/en/antalya/cas/operations/troubleshooting.md#outdated-parts-hold-bytes. Shows \"no value\", never 0, when the pool shows no statistics or the blob sums are unknown. Disks that mount one pool show the same figures and are added up here: select one disk per pool. The figure is as old as the newest GC fold: see statistics_age_s in the table Garbage now.",
    "targets": [
     {
      "refId": "A",
@@ -3852,12 +3853,12 @@
   {
    "type": "stat",
    "title": "Live data growth per day (range of 6 h or more)",
-   "description": "Change of Live data (stored) between the first and the last known point of the dashboard time range, scaled to one day. Shows \"no value\" when those points are under 6 hours apart or the figure is unknown: a pool younger than the range has no history to scale. A pool that filled recently still shows its fill if the range includes it: pick a range that starts after the pool filled. Approximate: it uses header_len, and a GC rebuild writes absolute sums, so the series can step at a rebuild. Negative when data was dropped. Select one disk per pool.",
+   "description": "Change of Live data (stored) between the first and the last known point of the dashboard time range, scaled to one day. Shows \"no value\" when those points are under 6 hours apart or the figure is unknown: a pool younger than the range has no history to scale. A pool that filled recently still shows its fill if the range includes it: pick a range that starts after the pool filled. Approximate: it uses header_len, and a GC rebuild writes absolute sums, so the series can step at a rebuild. Negative when data was dropped. Select one disk per pool. Each point uses the servers that show the newest statistics generation of the disk in that interval.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT if(max(t) - min(t) < 21600000, NULL, (argMax(live, t) - argMin(live, t)) / nullIf(max(t) - min(t), 0) * 86400 * 1000) AS growth_bytes_per_day\nFROM\n(\n  SELECT t, if(countIf(isNull(live)) > 0, NULL, sum(live)) AS live\n  FROM\n  (\n    SELECT $timeSeries AS t, substring(metric, position(metric, '_') + 1) AS disk,\n           if(countIf(startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_')) = 0 OR countIf(startsWith(metric, 'CASPoolBlobsReferenced_')) = 0, NULL, maxIf(value, startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_')) + $header_len * maxIf(value, startsWith(metric, 'CASPoolBlobsReferenced_'))) AS live\n    FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n    WHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_') OR startsWith(metric, 'CASPoolBlobsReferenced_'))\n    GROUP BY t, disk\n  )\n  GROUP BY t\n)\nWHERE live IS NOT NULL",
-     "rawQuery": "SELECT if(max(t) - min(t) < 21600000, NULL, (argMax(live, t) - argMin(live, t)) / nullIf(max(t) - min(t), 0) * 86400 * 1000) AS growth_bytes_per_day\nFROM\n(\n  SELECT t, if(countIf(isNull(live)) > 0, NULL, sum(live)) AS live\n  FROM\n  (\n    SELECT $timeSeries AS t, substring(metric, position(metric, '_') + 1) AS disk,\n           if(countIf(startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_')) = 0 OR countIf(startsWith(metric, 'CASPoolBlobsReferenced_')) = 0, NULL, maxIf(value, startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_')) + $header_len * maxIf(value, startsWith(metric, 'CASPoolBlobsReferenced_'))) AS live\n    FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n    WHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_') OR startsWith(metric, 'CASPoolBlobsReferenced_'))\n    GROUP BY t, disk\n  )\n  GROUP BY t\n)\nWHERE live IS NOT NULL",
+     "query": "SELECT if(max(t) - min(t) < 21600000, NULL, (argMax(live, t) - argMin(live, t)) / nullIf(max(t) - min(t), 0) * 86400 * 1000) AS growth_bytes_per_day\nFROM\n(\n  SELECT t, if(countIf(isNull(live)) > 0, NULL, sum(live)) AS live\n  FROM\n  (\n    SELECT $timeSeries AS t, substring(metric, position(metric, '_') + 1) AS disk,\n           if(countIf(startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_')) = 0 OR countIf(startsWith(metric, 'CASPoolBlobsReferenced_')) = 0, NULL, maxIf(value, startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_')) + $header_len * maxIf(value, startsWith(metric, 'CASPoolBlobsReferenced_'))) AS live\n    FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n    WHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_') OR startsWith(metric, 'CASPoolBlobsReferenced_')) AND (hostname, event_time, substring(metric, position(metric, '_') + 1)) IN (SELECT hostname, event_time, disk FROM (SELECT hostname, event_time, substring(metric, position(metric, '_') + 1) AS disk, value, max(value) OVER (PARTITION BY $timeSeries, disk) AS newest FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log) WHERE $timeFilter AND hostname IN ($host) AND startsWith(metric, 'CASPoolStatisticsGeneration_') AND substring(metric, position(metric, '_') + 1) IN ($disk)) WHERE value = newest)\n    GROUP BY t, disk\n  )\n  GROUP BY t\n)\nWHERE live IS NOT NULL",
+     "rawQuery": "SELECT if(max(t) - min(t) < 21600000, NULL, (argMax(live, t) - argMin(live, t)) / nullIf(max(t) - min(t), 0) * 86400 * 1000) AS growth_bytes_per_day\nFROM\n(\n  SELECT t, if(countIf(isNull(live)) > 0, NULL, sum(live)) AS live\n  FROM\n  (\n    SELECT $timeSeries AS t, substring(metric, position(metric, '_') + 1) AS disk,\n           if(countIf(startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_')) = 0 OR countIf(startsWith(metric, 'CASPoolBlobsReferenced_')) = 0, NULL, maxIf(value, startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_')) + $header_len * maxIf(value, startsWith(metric, 'CASPoolBlobsReferenced_'))) AS live\n    FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log)\n    WHERE $timeFilter AND hostname IN ($host) AND substring(metric, position(metric, '_') + 1) IN ($disk) AND (startsWith(metric, 'CASPoolBlobsReferencedPayloadBytes_') OR startsWith(metric, 'CASPoolBlobsReferenced_')) AND (hostname, event_time, substring(metric, position(metric, '_') + 1)) IN (SELECT hostname, event_time, disk FROM (SELECT hostname, event_time, substring(metric, position(metric, '_') + 1) AS disk, value, max(value) OVER (PARTITION BY $timeSeries, disk) AS newest FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log) WHERE $timeFilter AND hostname IN ($host) AND startsWith(metric, 'CASPoolStatisticsGeneration_') AND substring(metric, position(metric, '_') + 1) IN ($disk)) WHERE value = newest)\n    GROUP BY t, disk\n  )\n  GROUP BY t\n)\nWHERE live IS NOT NULL",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -3996,12 +3997,12 @@
   {
    "type": "stat",
    "title": "Dropped tables waiting, oldest (about s)",
-   "description": "Oldest dropped table age in seconds, estimated as rounds x (length of the leader's last finished round + `gc_interval_sec`). The rounds are exact and the length is the last one, so the figure is approximate. Shows \"no value\" when none waits or the pool shows no statistics.",
+   "description": "Oldest dropped table age in seconds, estimated as rounds x (length of the leader's last finished round, when it was good, + `gc_interval_sec`). The rounds are exact and the length is the last one, so the figure is approximate. Shows \"no value\" when none waits, the pool shows no statistics, or the last round of the leader failed.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT (SELECT max(r) FROM (\nSELECT disk_name, argMax(tuple(namespaces_removing_oldest_age_rounds), statistics_generation).1 AS r\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\nGROUP BY disk_name\n)) * ((SELECT max(last_round_duration_microseconds) / 1000000\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND is_leader = 1) + $gc_interval_sec) AS oldest_removing_about_s",
-     "rawQuery": "SELECT (SELECT max(r) FROM (\nSELECT disk_name, argMax(tuple(namespaces_removing_oldest_age_rounds), statistics_generation).1 AS r\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\nGROUP BY disk_name\n)) * ((SELECT max(last_round_duration_microseconds) / 1000000\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND is_leader = 1) + $gc_interval_sec) AS oldest_removing_about_s",
+     "query": "SELECT (SELECT max(r) FROM (\nSELECT disk_name, argMax(tuple(namespaces_removing_oldest_age_rounds), statistics_generation).1 AS r\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\nGROUP BY disk_name\n)) * ((SELECT max(last_round_duration_microseconds) / 1000000\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND is_leader = 1 AND last_round_status IN ('Ok', 'TooFewChanges')) + $gc_interval_sec) AS oldest_removing_about_s",
+     "rawQuery": "SELECT (SELECT max(r) FROM (\nSELECT disk_name, argMax(tuple(namespaces_removing_oldest_age_rounds), statistics_generation).1 AS r\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND statistics_generation IS NOT NULL\nGROUP BY disk_name\n)) * ((SELECT max(last_round_duration_microseconds) / 1000000\nFROM clusterAllReplicas('$cluster', system.cas_gc)\nWHERE disk_name IN ($disk) AND is_leader = 1 AND last_round_status IN ('Ok', 'TooFewChanges')) + $gc_interval_sec) AS oldest_removing_about_s",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -4072,8 +4073,8 @@
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT (SELECT count() FROM system.clusters WHERE cluster = '$cluster') - (SELECT uniqExact(hostName()) FROM clusterAllReplicas('$cluster', system.one)) AS not_answering",
-     "rawQuery": "SELECT (SELECT count() FROM system.clusters WHERE cluster = '$cluster') - (SELECT uniqExact(hostName()) FROM clusterAllReplicas('$cluster', system.one)) AS not_answering",
+     "query": "SELECT (SELECT count() FROM system.clusters WHERE cluster = '$cluster') - (SELECT count() FROM clusterAllReplicas('$cluster', system.one)) AS not_answering",
+     "rawQuery": "SELECT (SELECT count() FROM system.clusters WHERE cluster = '$cluster') - (SELECT count() FROM clusterAllReplicas('$cluster', system.one)) AS not_answering",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -4264,7 +4265,7 @@
   {
    "type": "timeseries",
    "title": "Delayed and rejected INSERTs per second",
-   "description": "Blocks that a MergeTree table delayed (`DelayedInserts`, the first sign) or rejected with `TOO_MANY_PARTS`, code 252 (`RejectedInserts`, the client sees an error), because a partition has too many active parts. Server-wide, all MergeTree tables. Many very small INSERTs on a CAS disk make one part and one manifest each: see docs/en/antalya/cas/operations/troubleshooting.md#inserts-too-many-parts.",
+   "description": "Blocks that a MergeTree table delayed (`DelayedInserts`) or rejected with `TOO_MANY_PARTS`, code 252 (`RejectedInserts`, the client sees an error). A rejection names its limit: active parts in a partition, parts in all partitions, inactive parts, dead blobs, or partitions in one INSERT block. Summed over the selected servers, all MergeTree tables. Many very small INSERTs on a CAS disk make one part and one manifest each: see docs/en/antalya/cas/operations/troubleshooting.md#inserts-too-many-parts. Alert: `CasInsertsRejected`.",
    "targets": [
     {
      "refId": "A",
@@ -4293,7 +4294,7 @@
    ],
    "fieldConfig": {
     "defaults": {
-     "unit": "reqps",
+     "unit": "ops",
      "thresholds": {
       "mode": "absolute",
       "steps": [

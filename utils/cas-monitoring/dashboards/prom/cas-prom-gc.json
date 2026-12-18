@@ -89,7 +89,8 @@
     },
     "options": [],
     "regex": "",
-    "hide": 0
+    "hide": 0,
+    "allValue": ".*"
    },
    {
     "name": "chi",
@@ -119,7 +120,8 @@
     },
     "options": [],
     "regex": "",
-    "hide": 0
+    "hide": 0,
+    "allValue": ".*"
    },
    {
     "name": "hostname",
@@ -149,7 +151,8 @@
     },
     "options": [],
     "regex": "",
-    "hide": 0
+    "hide": 0,
+    "allValue": ".*"
    },
    {
     "name": "disk",
@@ -301,7 +304,7 @@
   {
    "type": "timeseries",
    "title": "Time since last good round, per host",
-   "description": "A former leader's age grows without bound; judge the minimum over the disk (overview).",
+   "description": "A former leader's age grows without bound; judge the minimum over the disk (overview). Red line at 120 s, where the rule `CasGcSuccessStale` fires on the minimum.",
    "targets": [
     {
      "refId": "A",
@@ -328,7 +331,7 @@
        },
        {
         "color": "red",
-        "value": 2400
+        "value": 120
        }
       ]
      },
@@ -588,7 +591,7 @@
     {
      "refId": "A",
      "expr": "avg_over_time((max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASGCRoundRunningSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) > bool 0)[1h:15s])",
-     "legendFormat": "{{hostname}}",
+     "legendFormat": "{{namespace}}/{{chi}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -1582,7 +1585,7 @@
   },
   {
    "type": "stat",
-   "title": "Reused share",
+   "title": "Reused share (1 h)",
    "description": "Share of blob bytes reused instead of uploaded, last hour. Shows \"no inserts in the window\" when nothing was uploaded or reused in that hour. One tile per pool (`namespace`, `chi`).",
    "targets": [
     {
@@ -1642,7 +1645,7 @@
   },
   {
    "type": "stat",
-   "title": "Inline share of written bytes",
+   "title": "Inline share of written bytes (1 h)",
    "description": "Share of written bytes stored inline, last hour. A write rate, not a stock: the share of bytes held inline now is the tile Inline share of stored file bytes. Shows \"no inserts in the window\" when nothing was written in that hour. One tile per pool (`namespace`, `chi`).",
    "targets": [
     {
@@ -1838,7 +1841,20 @@
       }
      }
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": "/^status /"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "none"
+       }
+      ]
+     }
+    ]
    },
    "options": {
     "legend": {
@@ -2658,7 +2674,7 @@
   {
    "type": "timeseries",
    "title": "Reclaimed bytes per second",
-   "description": "Payload bytes of blob bodies that GC deleted, per second, summed over the selected servers (event CASBlobsDeletedBytes, header not counted, from the size GC recorded when it condemned the blob). Compare with Garbage bytes: reclaim should follow garbage.",
+   "description": "Payload bytes of the blob deletes GC accounted, per second, summed over the selected servers (event CASBlobsDeletedBytes, header not counted, from the size GC recorded when it condemned the blob). Compare with Garbage bytes: reclaim should follow garbage. It also counts a body that was already gone, so it can exceed what the bucket lost.",
    "targets": [
     {
      "refId": "A",
@@ -2970,8 +2986,8 @@
     "overrides": [
      {
       "matcher": {
-       "id": "byName",
-       "options": "dedup ratio"
+       "id": "byRegexp",
+       "options": "/dedup ratio$/"
       },
       "properties": [
        {
@@ -3071,8 +3087,8 @@
     "overrides": [
      {
       "matcher": {
-       "id": "byName",
-       "options": "inline files"
+       "id": "byRegexp",
+       "options": "/inline files$/"
       },
       "properties": [
        {
@@ -3232,8 +3248,8 @@
     "overrides": [
      {
       "matcher": {
-       "id": "byName",
-       "options": "manifests"
+       "id": "byRegexp",
+       "options": "/ manifests$/"
       },
       "properties": [
        {

@@ -89,7 +89,8 @@
     },
     "options": [],
     "regex": "",
-    "hide": 0
+    "hide": 0,
+    "allValue": ".*"
    },
    {
     "name": "chi",
@@ -119,7 +120,8 @@
     },
     "options": [],
     "regex": "",
-    "hide": 0
+    "hide": 0,
+    "allValue": ".*"
    },
    {
     "name": "hostname",
@@ -149,7 +151,8 @@
     },
     "options": [],
     "regex": "",
-    "hide": 0
+    "hide": 0,
+    "allValue": ".*"
    },
    {
     "name": "disk",
@@ -1283,7 +1286,7 @@
   {
    "type": "stat",
    "title": "Fsck partial",
-   "description": "`Partial` when the newest fsck scan did not cover the pool: it hit its deadline under `--partial` or left namespaces unchecked. No data means no scan ran. With several CAS disks select one: the metric names carry the disk and cannot be matched per disk. One tile per pool (`namespace`, `chi`).",
+   "description": "`Partial` when the newest stored fsck scan did not cover the pool: it left namespaces unchecked. No data means no scan ran. With several CAS disks select one: the metric names carry the disk and cannot be matched per disk. One tile per pool (`namespace`, `chi`).",
    "targets": [
     {
      "refId": "A",
@@ -1489,7 +1492,7 @@
   {
    "type": "stat",
    "title": "GC round time",
-   "description": "Length of the last good GC round of the current leader of each selected disk, in seconds. Servers that no longer lead are ignored. Orange at 300 s, red at 900 s.",
+   "description": "Length of the last good GC round of the current leader of each selected disk, in seconds. Servers that no longer lead are ignored. Orange at 60 s, where the rule `CasGcRoundSlow` fires, red at 900 s.",
    "targets": [
     {
      "refId": "A",
@@ -1516,7 +1519,7 @@
        },
        {
         "color": "orange",
-        "value": 300
+        "value": 60
        },
        {
         "color": "red",
@@ -1841,24 +1844,12 @@
   {
    "type": "timeseries",
    "title": "Object-store error ratio (5 min)",
-   "description": "Non-throttling errors over all S3 requests, server-wide, over the same 5 minutes as the rule `CasStoreErrorRatioHigh`, which also needs at least 100 requests and 10 failures in the last minute. Above 5 % for 5 min needs a look. No split into 4xx, 5xx and timeouts. The solid line subtracts the expected 404 answers of the HEAD that precedes each new CAS blob. The exporter has no such counter, so they are approximated as blobs written minus blobs written over a deletion intent: the line can read a little low, never below 0. The dashed `raw` line counts every error, expected 404s included: the gap between the lines is that correction. A burst that ended a few minutes ago still shows here; the last-minute count is in the panel `Failed or throttled S3 requests in the last minute`.",
+   "description": "Non-throttling errors over all S3 requests, server-wide, over 5 minutes. Above 5 % for 5 min needs a look. No split into 4xx, 5xx and timeouts. Throttling (429, 503) is not counted here: the panel `Failed or throttled share of S3 requests (5 min)` counts both, as the rule `CasStoreErrorRatioHigh` does.",
    "targets": [
     {
      "refId": "A",
-     "expr": "clamp_min(sum by (namespace, chi, hostname) (label_replace(rate(chi_clickhouse_event_S3ReadRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[5m]), \"event\", \"S3ReadRequestsErrors\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_S3WriteRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[5m]), \"event\", \"S3WriteRequestsErrors\", \"__name__\", \".*\")) - ((sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASBlobsWritten{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[5m])) or on (namespace, chi, hostname) 0 * sum by (namespace, chi, hostname) (label_replace(rate(chi_clickhouse_event_S3ReadRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[5m]), \"event\", \"S3ReadRequestsErrors\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_S3WriteRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[5m]), \"event\", \"S3WriteRequestsErrors\", \"__name__\", \".*\"))) - (sum by (namespace, chi, hostname) (rate(chi_clickhouse_event_CASBlobsWrittenOverIntent{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[5m])) or on (namespace, chi, hostname) 0 * sum by (namespace, chi, hostname) (label_replace(rate(chi_clickhouse_event_S3ReadRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[5m]), \"event\", \"S3ReadRequestsErrors\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_S3WriteRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[5m]), \"event\", \"S3WriteRequestsErrors\", \"__name__\", \".*\")))), 0) / sum by (namespace, chi, hostname) (label_replace(rate(chi_clickhouse_event_S3ReadRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[5m]), \"event\", \"S3ReadRequestsCount\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_S3WriteRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[5m]), \"event\", \"S3WriteRequestsCount\", \"__name__\", \".*\"))",
-     "legendFormat": "{{hostname}}",
-     "instant": false,
-     "range": true,
-     "editorMode": "code",
-     "datasource": {
-      "type": "prometheus",
-      "uid": "${datasource}"
-     }
-    },
-    {
-     "refId": "B",
      "expr": "sum by (namespace, chi, hostname) (label_replace(rate(chi_clickhouse_event_S3ReadRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[5m]), \"event\", \"S3ReadRequestsErrors\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_S3WriteRequestsErrors{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[5m]), \"event\", \"S3WriteRequestsErrors\", \"__name__\", \".*\")) / sum by (namespace, chi, hostname) (label_replace(rate(chi_clickhouse_event_S3ReadRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[5m]), \"event\", \"S3ReadRequestsCount\", \"__name__\", \".*\") or label_replace(rate(chi_clickhouse_event_S3WriteRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}[5m]), \"event\", \"S3WriteRequestsCount\", \"__name__\", \".*\"))",
-     "legendFormat": "raw {{hostname}}",
+     "legendFormat": "{{hostname}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -1900,30 +1891,7 @@
       }
      }
     },
-    "overrides": [
-     {
-      "matcher": {
-       "id": "byRegexp",
-       "options": "^raw .*"
-      },
-      "properties": [
-       {
-        "id": "custom.lineStyle",
-        "value": {
-         "fill": "dash",
-         "dash": [
-          6,
-          6
-         ]
-        }
-       },
-       {
-        "id": "custom.lineWidth",
-        "value": 1
-       }
-      ]
-     }
-    ]
+    "overrides": []
    },
    "options": {
     "legend": {
@@ -2450,11 +2418,11 @@
   {
    "type": "timeseries",
    "title": "Failed or throttled share of S3 requests (5 min)",
-   "description": "Share of S3 requests in the last 5 minutes that failed or were throttled (429, 503), reads and writes together, server-wide (not CAS only). Above 5 % means the object store is hurting this server: check the store status, then the object-store panels on the incident dashboard. Points with fewer than 100 requests in the window are not drawn. The alert also needs at least 10 such requests in the last minute (see the one-minute panel). The panel subtracts the expected 404 answers of the HEAD that precedes each new CAS blob. The exporter has no such counter, so they are approximated as blobs written minus blobs written over a deletion intent: the panel can read a little low, never below 0.",
+   "description": "Share of S3 requests in the last 5 minutes that failed or were throttled (429, 503), reads and writes together, server-wide (not CAS only). Above 5 % means the object store is hurting this server: check the store status, then the object-store panels on the incident dashboard. Points with fewer than 100 requests in the window are not drawn. The alert also needs at least 10 such requests in the last minute (see the one-minute panel).",
    "targets": [
     {
      "refId": "A",
-     "expr": "clamp_min((increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)Requests(Errors|Throttling)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) or 0 * increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)RequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s])) - (increase((sum by (namespace, chi, hostname) (chi_clickhouse_event_CASBlobsWritten{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) or on (namespace, chi, hostname) 0 * sum by (namespace, chi, hostname) (chi_clickhouse_event_S3ReadRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))[5m:15s]) - increase((sum by (namespace, chi, hostname) (chi_clickhouse_event_CASBlobsWrittenOverIntent{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) or on (namespace, chi, hostname) 0 * sum by (namespace, chi, hostname) (chi_clickhouse_event_S3ReadRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))[5m:15s])), 0) / (increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)RequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) >= 100)",
+     "expr": "(increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)Requests(Errors|Throttling)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) or 0 * increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)RequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s])) / (increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)RequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) >= 100)",
      "legendFormat": "{{hostname}}",
      "instant": false,
      "range": true,
@@ -2608,11 +2576,11 @@
   {
    "type": "timeseries",
    "title": "Failed or throttled S3 requests in the last minute",
-   "description": "Requests that failed or were throttled (429, 503) in the last minute, reads and writes together, server-wide (not CAS only). The alert on the 5-minute share also needs this to be at least 10: after a burst of traffic ends, the share can stay above 5 % for minutes although the store has recovered. The panel subtracts the expected 404 answers of the HEAD that precedes each new CAS blob. The exporter has no such counter, so they are approximated as blobs written minus blobs written over a deletion intent: the panel can read a little low, never below 0.",
+   "description": "Requests that failed or were throttled (429, 503) in the last minute, reads and writes together, server-wide (not CAS only). The alert on the 5-minute share also needs this to be at least 10: after a burst of traffic ends, the share can stay above 5 % for minutes although the store has recovered.",
    "targets": [
     {
      "refId": "A",
-     "expr": "clamp_min((increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)Requests(Errors|Throttling)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[1m:15s]) or 0 * increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)RequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[1m:15s])) - (increase((sum by (namespace, chi, hostname) (chi_clickhouse_event_CASBlobsWritten{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) or on (namespace, chi, hostname) 0 * sum by (namespace, chi, hostname) (chi_clickhouse_event_S3ReadRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))[1m:15s]) - increase((sum by (namespace, chi, hostname) (chi_clickhouse_event_CASBlobsWrittenOverIntent{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) or on (namespace, chi, hostname) 0 * sum by (namespace, chi, hostname) (chi_clickhouse_event_S3ReadRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))[1m:15s])), 0)",
+     "expr": "increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)Requests(Errors|Throttling)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[1m:15s]) or 0 * increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3(Read|Write)RequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[1m:15s])",
      "legendFormat": "{{hostname}}",
      "instant": false,
      "range": true,
@@ -2700,7 +2668,7 @@
   {
    "type": "stat",
    "title": "Live data (stored)",
-   "description": "Bytes the pool holds for blobs that at least one part references: payload bytes plus one blob header per blob. Approximate: the header size is the variable header_len (256 unless the pool was created with another value). It counts a referenced blob whose body is missing from the bucket, and leaves out garbage and manifests. It counts everything a manifest references, including outdated parts that are not yet removed (compare with system.parts where active = 0). Frequent full-table mutations or merges keep the old parts for `old_parts_lifetime` (8 minutes by default) and remove them in batches, so the figure can stay several times the active size for 8 to 13 minutes: see docs/en/antalya/cas/operations/troubleshooting.md#outdated-parts-hold-bytes. Shows \"no value\", never 0, when the pool shows no statistics or the blob sums are unknown. Disks that mount one pool show the same figures and are added up here: select one disk per pool. The figure is as old as the newest GC fold: see the Statistics age tile. One tile per pool (`namespace`, `chi`).",
+   "description": "Bytes the pool holds for blobs that at least one part references: payload bytes plus one blob header per blob. Approximate: the header size is the variable header_len (256 unless the pool was created with another value). It counts a referenced blob whose body is missing from the bucket, and leaves out garbage and manifests. It counts everything a manifest references, including outdated parts that are not yet removed (compare with system.parts where active = 0). Frequent full-table mutations or merges keep the old parts for `old_parts_lifetime` (8 minutes by default) and remove them in batches, so the figure can stay several times the active size until they are removed: see docs/en/antalya/cas/operations/troubleshooting.md#outdated-parts-hold-bytes. Shows \"no value\", never 0, when the pool shows no statistics or the blob sums are unknown. Disks that mount one pool show the same figures and are added up here: select one disk per pool. The figure is as old as the newest GC fold: see the Statistics age tile. One tile per pool (`namespace`, `chi`).",
    "targets": [
     {
      "refId": "A",
@@ -2948,8 +2916,8 @@
   },
   {
    "type": "stat",
-   "title": "Oldest garbage",
-   "description": "How many GC rounds the oldest condemned blob has waited, from the newest statistics. Covers only candidates without a deletion intent: a blob whose body is already deleted does not count. Grows when GC cannot delete. Shows \"no value\" when no such blob exists or the pool shows no statistics. Rounds are not seconds: multiply by cas_gc_interval_sec (60 s by default). One tile per pool (`namespace`, `chi`).",
+   "title": "Oldest garbage (GC rounds)",
+   "description": "How many GC rounds the oldest condemned blob has waited, from the newest statistics. Covers only candidates without a deletion intent: a blob whose body is already deleted does not count. Grows when GC cannot delete. Shows \"no value\" when no such blob exists or the pool shows no statistics. Rounds are not seconds: multiply by cas_gc_interval_sec (60 s by default). One tile per pool (`namespace`, `chi`). Orange at 5 rounds, red at 120 rounds, where the rule `CasOldestGarbageAgeHigh` fires.",
    "targets": [
     {
      "refId": "A",
@@ -2970,7 +2938,7 @@
    },
    "fieldConfig": {
     "defaults": {
-     "unit": "short",
+     "unit": "suffix: rounds",
      "thresholds": {
       "mode": "absolute",
       "steps": [
@@ -2984,7 +2952,7 @@
        },
        {
         "color": "red",
-        "value": 20
+        "value": 120
        }
       ]
      },
@@ -3364,7 +3332,7 @@
   {
    "type": "timeseries",
    "title": "Delayed and rejected INSERTs per second",
-   "description": "Blocks that a MergeTree table delayed (`DelayedInserts`, the first sign) or rejected with `TOO_MANY_PARTS`, code 252 (`RejectedInserts`, the client sees an error), because a partition has too many active parts. Server-wide, all MergeTree tables. Many very small INSERTs on a CAS disk make one part and one manifest each: see docs/en/antalya/cas/operations/troubleshooting.md#inserts-too-many-parts. Alert: `CasInsertsRejected`.",
+   "description": "Blocks that a MergeTree table delayed (`DelayedInserts`) or rejected with `TOO_MANY_PARTS`, code 252 (`RejectedInserts`, the client sees an error). A rejection names its limit: active parts in a partition, parts in all partitions, inactive parts, dead blobs, or partitions in one INSERT block. Server-wide, all MergeTree tables. Many very small INSERTs on a CAS disk make one part and one manifest each: see docs/en/antalya/cas/operations/troubleshooting.md#inserts-too-many-parts. Alert: `CasInsertsRejected`.",
    "targets": [
     {
      "refId": "A",

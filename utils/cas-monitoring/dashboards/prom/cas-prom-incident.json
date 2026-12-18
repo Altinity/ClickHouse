@@ -89,7 +89,8 @@
     },
     "options": [],
     "regex": "",
-    "hide": 0
+    "hide": 0,
+    "allValue": ".*"
    },
    {
     "name": "chi",
@@ -119,7 +120,8 @@
     },
     "options": [],
     "regex": "",
-    "hide": 0
+    "hide": 0,
+    "allValue": ".*"
    },
    {
     "name": "hostname",
@@ -149,7 +151,8 @@
     },
     "options": [],
     "regex": "",
-    "hide": 0
+    "hide": 0,
+    "allValue": ".*"
    },
    {
     "name": "disk",
@@ -632,7 +635,7 @@
   {
    "type": "timeseries",
    "title": "S3 requests, errors and throttling per second",
-   "description": "Server-wide. The error count includes the expected 404 answers of the HEAD that precedes each new CAS blob, so a healthy writing server reads above zero; the alert rules subtract them.",
+   "description": "Server-wide. Read errors include the 404 answers to the blob `HEAD` before each new CAS blob on a server that counts them as errors: see `utils/cas-monitoring/README.md`.",
    "targets": [
     {
      "refId": "A",
@@ -1221,11 +1224,11 @@
   {
    "type": "timeseries",
    "title": "Failed or throttled share of S3 requests, read and write (5 min)",
-   "description": "The 5-minute failed-or-throttled share, split by direction, line at 5 %. Timeouts and refused connections count as errors on reads and writes; HTTP 429 and 503 count as throttling. Points with fewer than 100 requests in the window are not drawn. The alert also needs at least 10 failed or throttled requests in the last minute. The panel subtracts the expected 404 answers of the HEAD that precedes each new CAS blob. The exporter has no such counter, so they are approximated as blobs written minus blobs written over a deletion intent: the panel can read a little low, never below 0. Only the read side is corrected, because the HEAD is a read.",
+   "description": "The 5-minute failed-or-throttled share, split by direction, line at 5 %. Timeouts and refused connections count as errors on reads and writes; HTTP 429 and 503 count as throttling. Points with fewer than 100 requests in the window are not drawn. The alert also needs at least 10 failed or throttled requests in the last minute.",
    "targets": [
     {
      "refId": "A",
-     "expr": "clamp_min((increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3ReadRequests(Errors|Throttling)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) or 0 * increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3ReadRequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s])) - (increase((sum by (namespace, chi, hostname) (chi_clickhouse_event_CASBlobsWritten{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) or on (namespace, chi, hostname) 0 * sum by (namespace, chi, hostname) (chi_clickhouse_event_S3ReadRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))[5m:15s]) - increase((sum by (namespace, chi, hostname) (chi_clickhouse_event_CASBlobsWrittenOverIntent{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) or on (namespace, chi, hostname) 0 * sum by (namespace, chi, hostname) (chi_clickhouse_event_S3ReadRequestsCount{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}))[5m:15s])), 0) / (increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3ReadRequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) >= 100)",
+     "expr": "(increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3ReadRequests(Errors|Throttling)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) or 0 * increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3ReadRequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s])) / (increase(sum by (namespace, chi, hostname) ({__name__=~\"chi_clickhouse_event_S3ReadRequestsCount\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})[5m:15s]) >= 100)",
      "legendFormat": "read {{hostname}}",
      "instant": false,
      "range": true,
