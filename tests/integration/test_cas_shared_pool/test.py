@@ -69,14 +69,14 @@ def _gc_bookkeeping(*nodes):
         rounds += int(
             n.query(
                 "SELECT count() FROM system.cas_gc_log "
-                "WHERE event_type = 'Finish' AND outcome = 'Success'"
+                "WHERE event_type = 'RoundFinish' AND status = 'Ok'"
             ).strip()
             or 0
         )
         deleted += int(
             n.query(
-                "SELECT sum(objects_deleted + manifests_deleted + entries_bodies_deleted) "
-                "FROM system.cas_gc_log WHERE event_type = 'Finish'"
+                "SELECT sum(blobs_deleted + manifests_deleted + blob_deletes_answered) "
+                "FROM system.cas_gc_log WHERE event_type = 'RoundFinish'"
             ).strip()
             or 0
         )

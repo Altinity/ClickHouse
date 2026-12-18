@@ -5,6 +5,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasServerRoot.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasInMemoryBackend.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Backend/CasOwner.h>
 #include <Disks/tests/cas_test_helpers.h>
 #include <Interpreters/ContentAddressedLog.h>
 #include <DataTypes/DataTypeLowCardinality.h>
@@ -16,13 +17,17 @@
 #include <mutex>
 #include <utility>
 #include <vector>
+#include "cas_log_triples.h"
 using namespace DB::Cas;
 using DB::Cas::tests::idOf;
 using DB::Cas::tests::u128Of;
+using DB::Cas::tests::isTypedEvent;
 
 namespace DB::ErrorCodes
 {
+extern const int ABORTED;
 extern const int BAD_ARGUMENTS;
+extern const int FILE_DOESNT_EXIST;
 extern const int NETWORK_ERROR;
 }
 
@@ -41,7 +46,11 @@ class RenewalEventBackend final : public InMemoryBackend
 public:
     bool throw_before_next_write = false;
     bool throw_nonretryable_next_write = false;
+    /// The write lands, and its answer is lost.
+    bool throw_after_next_write = false;
     bool vanish_on_next_write = false;
+    /// Runs inside the write that `vanish_on_next_write` armed, once the key is gone.
+    std::function<void()> on_vanish;
     /// Runs just before an armed fault throws. The engine draws its inter-attempt backoff randomly and
     /// admits the reissue against that drawn duration, so a test that needs the ambiguity refused
     /// rather than reissued has to move the injected clock here -- from inside the attempt, the only
@@ -103,6 +112,8 @@ public:
         if (std::exchange(vanish_on_next_write, false))
         {
             (void)InMemoryBackend::remove(key, *expected_value, access);
+            if (auto hook = std::exchange(on_vanish, nullptr))
+                hook();
             return std::unexpected(RawConflict{});
         }
         if (std::exchange(throw_nonretryable_next_write, false))
@@ -112,6 +123,11 @@ public:
             if (before_throw)
                 before_throw();
             throw Poco::TimeoutException("injected renewal timeout before commit");
+        }
+        if (std::exchange(throw_after_next_write, false))
+        {
+            (void)InMemoryBackend::write(key, bytes, expected_value, access);
+            throw Poco::TimeoutException("injected renewal timeout after commit");
         }
         return InMemoryBackend::write(key, bytes, expected_value, access);
     }
@@ -161,7 +177,7 @@ std::vector<CasEvent> watermarkRenewEvents(const std::vector<CasEvent> & events)
     std::vector<CasEvent> result;
     std::copy_if(events.begin(), events.end(), std::back_inserter(result), [](const CasEvent & event)
     {
-        return event.type == CasEventType::WatermarkRenew;
+        return isTypedEvent(event, CasLogEventType::MountLeaseRenew);
     });
     return result;
 }
@@ -178,26 +194,6 @@ TEST(CASContentAddressedLog, ReasonColumnIsLowCardinality)
     EXPECT_TRUE(typeid_cast<const DB::DataTypeLowCardinality *>(reason_col.type.get()))
         << "reason column must be LowCardinality(String) (Round-B opt §6)";
 }
-TEST(CASEvent, ConstructAndCopyAndName)
-{
-    CasEvent e;
-    e.type = CasEventType::BlobDelete;
-    e.object_kind = CasEventObjectKind::Blob;
-    e.object_hash = "abcd";
-    e.token = "tok";
-    e.round = 7; e.gen = 3;
-    e.reason = "in-degree 0 after strip";
-    e.detail["freed"] = "10";
-    CasEvent c = e;
-    EXPECT_EQ(c.type, CasEventType::BlobDelete);
-    EXPECT_EQ(c.object_hash, "abcd");
-    EXPECT_EQ(c.detail.at("freed"), "10");
-    EXPECT_EQ(toString(CasEventType::BlobDelete), "blob_delete");
-    EXPECT_EQ(toString(CasEventType::IndegZero), "indegree_zero");
-    EXPECT_EQ(toString(CasEventType::GcRecheckVerdict), "gc_recheck_verdict");
-    EXPECT_EQ(toString(CasEventObjectKind::Manifest), "manifest");
-}
-
 TEST(CASEvent, PoolEmitsToSink)
 {
     auto b = std::make_shared<InMemoryBackend>();
@@ -211,15 +207,15 @@ TEST(CASEvent, PoolEmitsToSink)
         seen->push(e);
     });
     CasEvent e;
-    e.type = CasEventType::BlobPut;
-    e.object_hash = "h";
+    classifyEvent(e, CasLogEventType::BlobWrite, CasEventStatus::Ok);
+    e.blob_hash = "h";
     s->emitEvent(std::move(e));
     ASSERT_EQ(seen->snapshot().size(), 1u);
-    EXPECT_EQ(seen->snapshot()[0].type, CasEventType::BlobPut);
+    EXPECT_EQ(seen->snapshot()[0].event_type, CasLogEventType::BlobWrite);
     /// null sink => no-op (no crash, no row); a fresh event, not the one already moved above.
     s->setEventSink(nullptr);
     CasEvent e2;
-    e2.type = CasEventType::BlobPut;
+    classifyEvent(e2, CasLogEventType::BlobWrite, CasEventStatus::Ok);
     s->emitEvent(std::move(e2));
     EXPECT_EQ(seen->snapshot().size(), 1u);
 }
@@ -261,29 +257,21 @@ TEST(CASEvent, WatermarkRenewEventsAreBoundedAndComplete)
     /// ONE event per logical renewal, whatever the physical attempts cost: the engine owns its own
     /// reissues, and the terminal event carries their count rather than announcing each one.
     ASSERT_EQ(renewals.size(), 1u);
-    EXPECT_EQ(renewals[0].outcome, "recovered");
-    EXPECT_EQ(renewals[0].detail.at("attempts_sent"), "2");
-    EXPECT_EQ(renewals[0].detail.at("classification"), "committed_after_retry");
-    EXPECT_EQ(renewals[0].detail.at("server_root_id"), "test");
-    EXPECT_EQ(renewals[0].detail.at("writer_epoch"), std::to_string(store->writerEpoch()));
-    EXPECT_EQ(renewals[0].detail.at("seq"), "2");
-    EXPECT_FALSE(renewals[0].detail.at("write_attempt_id").empty());
-    EXPECT_LT(renewals[0].detail.at("write_attempt_id").size(), 32u);
+    EXPECT_EQ(renewals[0].status, CasEventStatus::Ok);
+    EXPECT_EQ(renewals[0].reason, CasReasonCode::AttemptRetried);
+    EXPECT_EQ(renewals[0].attempts, 2u);
+    EXPECT_EQ(renewals[0].writer_epoch, store->writerEpoch());
+    EXPECT_EQ(renewals[0].lease_renewal_number, 2u);
+    EXPECT_TRUE(renewals[0].duration_microseconds.has_value());
+    EXPECT_EQ(renewals[0].remount_number, 0u);
+    EXPECT_EQ(renewals[0].old_writer_epoch, 0u);
+    EXPECT_EQ(renewals[0].error_code, 0);
+    EXPECT_TRUE(renewals[0].error.empty()) << renewals[0].error;
+    EXPECT_LT(renewals[0].lease_write_id.size(), 32u);
     /// Both attempts sent the same body, so the event names the id the lease actually landed with --
     /// a reissue that minted a fresh id would leave the two disagreeing.
     const MountLease landed = decodeMountLease(backend->readForTest(store->layout().mountKey("test"))->bytes);
-    EXPECT_EQ(renewals[0].detail.at("write_attempt_id"), u128ToHex(landed.write_attempt_id).substr(0, 12));
-
-    for (const String & key : {
-             "server_root_id",
-             "writer_epoch",
-             "seq",
-             "write_attempt_id",
-             "attempts_sent",
-             "elapsed_ms",
-             "remaining_confirmed_budget_ms",
-             "classification"})
-        EXPECT_TRUE(renewals[0].detail.contains(key)) << "missing detail key " << key;
+    EXPECT_EQ(renewals[0].lease_write_id, u128ToHex(landed.write_attempt_id).substr(0, 12));
 }
 
 /// An attempt that spends the lease it was admitted under must not START the resolving read. That read
@@ -318,12 +306,14 @@ TEST(CASEvent, AnAmbiguityPastTheLeaseBoundNeverStartsTheResolvingRead)
         << "an attempt that consumed the lease must not start the resolving read";
     const std::vector<CasEvent> renewals = watermarkRenewEvents(events->snapshot());
     ASSERT_EQ(renewals.size(), 1u);
-    EXPECT_EQ(renewals[0].outcome, "failed");
-    EXPECT_EQ(renewals[0].detail.at("attempts_sent"), "1");
-    EXPECT_EQ(renewals[0].detail.at("classification"), "external_lease_deadline");
+    EXPECT_EQ(renewals[0].status, CasEventStatus::Failed);
+    EXPECT_EQ(renewals[0].reason, CasReasonCode::LeaseDeadlineExceeded);
+    EXPECT_EQ(renewals[0].attempts, 1u);
+    EXPECT_EQ(renewals[0].error_code, DB::ErrorCodes::NETWORK_ERROR);
+    EXPECT_NE(renewals[0].error.find("did not retain the lease"), String::npos) << renewals[0].error;
 }
 
-/// Ten renewals nested through each other's conflict sinks, against an eight-slot observation stack.
+/// Ten renewals nested through each other's first write attempt, against an eight-slot observation stack.
 /// The two calls beyond the stack get no rich event -- and must still report their own physical attempt
 /// count, which rides the write result rather than the suppressed observation.
 TEST(CASEvent, DeepReentrancyPreservesDeterministicPhysicalAttemptTruth)
@@ -345,7 +335,16 @@ TEST(CASEvent, DeepReentrancyPreservesDeterministicPhysicalAttemptTruth)
     renew_at = [&](size_t index)
     {
         configureMountRenewObservability(&server_root_ids[index], &sinks[index], /*deferred=*/false);
-        MountRenewResult result = renewers[index]->renew(MountRenewOperationEnvironment{});
+        MountRenewOperationEnvironment environment;
+        environment.requests.on_write_attempt = [&, index](uint32_t attempts_sent)
+        {
+            if (attempts_sent != 1 || index + 1 >= depth)
+                return;
+            MountRenewResult child_result = renew_at(index + 1);
+            if (index + 2 == depth)
+                deepest_result = std::move(child_result);
+        };
+        MountRenewResult result = renewers[index]->renew(environment);
         reportMountRenewCompletion(result);
         return result;
     };
@@ -357,14 +356,8 @@ TEST(CASEvent, DeepReentrancyPreservesDeterministicPhysicalAttemptTruth)
         server_root_ids[index] = fmt::format("deep-{}", index);
         sinks[index] = [&, index](CasEvent event)
         {
-            if (event.type == CasEventType::WatermarkRenew)
+            if (isTypedEvent(event, CasLogEventType::MountLeaseRenew))
                 ++renew_events[index];
-            if (event.type == CasEventType::MountConflict && index + 1 < depth)
-            {
-                MountRenewResult child_result = renew_at(index + 1);
-                if (index + 2 == depth)
-                    deepest_result = std::move(child_result);
-            }
         };
         /// One open-fence plane per renewer, on the same injected clock the renewer anchors its lease
         /// against, and with a sleep that advances it: the deepest renewal reissues, and no unit test
@@ -413,6 +406,162 @@ TEST(CASEvent, DeepReentrancyPreservesDeterministicPhysicalAttemptTruth)
             << " the observation stack";
 }
 
+namespace
+{
+
+/// One started renewer on its own open-fence plane and injected clocks; `renew` reports through the
+/// observation stack the way the mount runtime does.
+struct DirectRenewal
+{
+    uint64_t request_window_ms;
+    std::shared_ptr<RenewalEventBackend> backend = std::make_shared<RenewalEventBackend>();
+    Layout layout{"direct-renewal"};
+    String srid = "direct";
+    uint64_t wall_ms = 100;
+    uint64_t boot_ms = 100;
+    std::vector<CasEvent> events;
+    CasEventSink sink = [this](CasEvent event) { events.push_back(std::move(event)); };
+    CasRequests plane{backend, Fence::open(), [this] { return boot_ms; }, [this](uint64_t ms) { boot_ms += ms; }, nullptr,
+                      request_window_ms};
+    MountLeaseRenewer renewer{plane, plane, layout, srid, UInt128(1), /*writer_epoch_=*/7, /*last_unclean_epoch_=*/0,
+                              std::chrono::milliseconds(1000), [this] { return wall_ms; }, [] { return uint64_t{0}; }, sink,
+                              std::chrono::milliseconds(0), [this] { return boot_ms; }};
+
+    explicit DirectRenewal(uint64_t request_window_ms_ = DB::Cas::kDefaultRequestWindowMs) : request_window_ms(request_window_ms_)
+    {
+        renewer.start();
+        events.clear();
+    }
+
+    MountRenewResult renew(const MountRenewOperationEnvironment & environment = {})
+    {
+        configureMountRenewObservability(&srid, &sink, /*deferred=*/false);
+        MountRenewResult result = renewer.renew(environment);
+        reportMountRenewCompletion(result);
+        return result;
+    }
+
+    /// Replaces the slot body out of band.
+    void rewriteSlot(const std::function<void(MountLease &)> & change)
+    {
+        const String key = layout.mountKey(srid);
+        const auto current = backend->readForTest(key);
+        ASSERT_TRUE(current.has_value());
+        MountLease body = decodeMountLease(current->bytes);
+        change(body);
+        ASSERT_TRUE(backend->replaceForTest(key, encodeMountLease(body), current->etag));
+    }
+
+    CasEvent onlyRow() const
+    {
+        const std::vector<CasEvent> renewals = watermarkRenewEvents(events);
+        if (renewals.size() != 1)
+            throw std::runtime_error(fmt::format("expected one renewal row, got {}", renewals.size()));
+        return renewals[0];
+    }
+};
+
+}
+
+/// The renewal endings the other tests here do not reach, each with its own reason code.
+TEST(CASEvent, RenewalEndingsWriteTheirTypedRows)
+{
+    {
+        SCOPED_TRACE("our pair advanced under us");
+        DirectRenewal renewal;
+        renewal.rewriteSlot([](MountLease & body) { body.seq += 5; });
+        EXPECT_EQ(renewal.renew().outcome, MountRenewOutcome::Terminal);
+        const CasEvent row = renewal.onlyRow();
+        EXPECT_EQ(row.status, CasEventStatus::Conflict);
+        EXPECT_EQ(row.reason, CasReasonCode::SlotStateUncertain);
+        EXPECT_EQ(row.old_writer_epoch, 7u);
+        EXPECT_EQ(row.error_code, DB::ErrorCodes::ABORTED);
+        EXPECT_EQ(row.attempts, 1u);
+    }
+    {
+        SCOPED_TRACE("a newer epoch of ours holds the slot");
+        DirectRenewal renewal;
+        renewal.rewriteSlot([](MountLease & body) { body.writer_epoch = 10; });
+        EXPECT_EQ(renewal.renew().outcome, MountRenewOutcome::Terminal);
+        const CasEvent row = renewal.onlyRow();
+        EXPECT_EQ(row.status, CasEventStatus::Conflict);
+        EXPECT_EQ(row.reason, CasReasonCode::HolderEpochNewer);
+        EXPECT_EQ(row.writer_epoch, 7u);
+        EXPECT_EQ(row.old_writer_epoch, 10u);
+        EXPECT_EQ(row.error_code, DB::ErrorCodes::ABORTED);
+    }
+    {
+        SCOPED_TRACE("the fence was lost before the renewal");
+        DirectRenewal renewal;
+        MountRenewOperationEnvironment environment;
+        environment.live = [] { return false; };
+        EXPECT_EQ(renewal.renew(environment).outcome, MountRenewOutcome::Terminal);
+        const CasEvent row = renewal.onlyRow();
+        EXPECT_EQ(row.status, CasEventStatus::Failed);
+        EXPECT_EQ(row.reason, CasReasonCode::FenceLost);
+        EXPECT_EQ(row.attempts, 0u);
+        EXPECT_EQ(row.error_code, DB::ErrorCodes::NETWORK_ERROR);
+    }
+    {
+        SCOPED_TRACE("the server stops after an unclear attempt");
+        DirectRenewal renewal;
+        bool stopping = false;
+        renewal.backend->before_throw = [&stopping] { stopping = true; };
+        renewal.backend->throw_before_next_write = true;
+        MountRenewOperationEnvironment environment;
+        environment.live = [&stopping] { return !stopping; };
+        environment.cancelled = [&stopping] { return stopping; };
+        EXPECT_EQ(renewal.renew(environment).outcome, MountRenewOutcome::Terminal);
+        const CasEvent row = renewal.onlyRow();
+        EXPECT_EQ(row.status, CasEventStatus::Failed);
+        EXPECT_EQ(row.reason, CasReasonCode::ServerStopping);
+        EXPECT_EQ(row.attempts, 1u);
+        EXPECT_EQ(row.error_code, DB::ErrorCodes::NETWORK_ERROR);
+    }
+    {
+        SCOPED_TRACE("the request window ends before the lease");
+        DirectRenewal renewal(/*request_window_ms=*/200);
+        renewal.backend->before_throw = [&renewal] { renewal.boot_ms += 300; };
+        renewal.backend->throw_before_next_write = true;
+        EXPECT_EQ(renewal.renew().outcome, MountRenewOutcome::Terminal);
+        const CasEvent row = renewal.onlyRow();
+        EXPECT_EQ(row.status, CasEventStatus::Failed);
+        EXPECT_EQ(row.reason, CasReasonCode::RequestDeadlineExceeded);
+        EXPECT_EQ(row.attempts, 1u);
+        EXPECT_EQ(row.error_code, DB::ErrorCodes::NETWORK_ERROR);
+    }
+    {
+        SCOPED_TRACE("an owner stops the renewal after an unclear attempt");
+        DirectRenewal renewal;
+        auto stopped = std::make_shared<bool>(false);
+        renewal.backend->before_throw = [stopped] { *stopped = true; };
+        renewal.backend->throw_before_next_write = true;
+        const auto scope = DB::Cas::OwnerScope::background([stopped]
+        {
+            if (*stopped)
+                throw DB::Exception(DB::ErrorCodes::NETWORK_ERROR, "injected owner stop");
+        });
+        EXPECT_EQ(renewal.renew().outcome, MountRenewOutcome::Terminal);
+        const CasEvent row = renewal.onlyRow();
+        EXPECT_EQ(row.status, CasEventStatus::Failed);
+        EXPECT_EQ(row.reason, CasReasonCode::OutcomeUnresolved);
+        EXPECT_EQ(row.attempts, 1u);
+        EXPECT_EQ(row.error_code, DB::ErrorCodes::NETWORK_ERROR);
+    }
+    {
+        SCOPED_TRACE("the answer was lost and a read proved the commit");
+        DirectRenewal renewal;
+        renewal.backend->throw_after_next_write = true;
+        EXPECT_EQ(renewal.renew().outcome, MountRenewOutcome::Committed);
+        const CasEvent row = renewal.onlyRow();
+        EXPECT_EQ(row.status, CasEventStatus::Ok);
+        EXPECT_EQ(row.reason, CasReasonCode::OutcomeReadBack);
+        EXPECT_EQ(row.attempts, 1u);
+        EXPECT_EQ(row.lease_renewal_number, 2u);
+        EXPECT_EQ(row.error_code, 0);
+    }
+}
+
 TEST(CASEvent, WatermarkRenewSinkFailureCannotChangeOutcome)
 {
     auto backend = std::make_shared<RenewalEventBackend>();
@@ -422,7 +571,7 @@ TEST(CASEvent, WatermarkRenewSinkFailureCannotChangeOutcome)
     const uint64_t seq_before = decodeMountLease(backend->readForTest(mount_key)->bytes).seq;
     store->setEventSink([](const CasEvent & event)
     {
-        if (event.type == CasEventType::WatermarkRenew)
+        if (isTypedEvent(event, CasLogEventType::MountLeaseRenew))
             throw DB::Exception(DB::ErrorCodes::NETWORK_ERROR, "injected renewal event sink failure");
     });
 
@@ -443,7 +592,7 @@ TEST(CASEvent, TerminalRenewalDetailsPreservePhysicalTruthAndClassification)
         const std::vector<CasEvent> renewals = watermarkRenewEvents(events);
         const auto failed = std::find_if(renewals.begin(), renewals.end(), [](const CasEvent & event)
         {
-            return event.outcome == "failed";
+            return event.status != CasEventStatus::Ok;
         });
         if (failed == renewals.end())
             return std::nullopt;
@@ -468,7 +617,9 @@ TEST(CASEvent, TerminalRenewalDetailsPreservePhysicalTruthAndClassification)
         ASSERT_TRUE(failed.has_value()) << "the store's refusal must reach the event log";
         /// A deterministic failure reaches the renewer as the exception the engine refuses to reissue,
         /// and an exception carries no attempt count -- so the classification is all this ending states.
-        EXPECT_EQ(failed->detail.at("classification"), "deterministic_failure");
+        EXPECT_EQ(failed->status, CasEventStatus::Failed);
+        EXPECT_EQ(failed->reason, CasReasonCode::ErrorPermanent);
+        EXPECT_EQ(failed->error_code, DB::ErrorCodes::BAD_ARGUMENTS) << failed->error;
     }
 
     {
@@ -489,8 +640,9 @@ TEST(CASEvent, TerminalRenewalDetailsPreservePhysicalTruthAndClassification)
         EXPECT_THROW(store->renewWatermarkOnce(), DB::Exception);
         const std::optional<CasEvent> failed = one_failed_event(events->snapshot());
         ASSERT_TRUE(failed.has_value()) << "the refused admission must reach the event log";
-        EXPECT_EQ(failed->detail.at("attempts_sent"), "0");
-        EXPECT_EQ(failed->detail.at("classification"), "external_lease_deadline");
+        EXPECT_EQ(failed->status, CasEventStatus::Failed);
+        EXPECT_EQ(failed->reason, CasReasonCode::LeaseDeadlineExceeded);
+        EXPECT_EQ(failed->attempts, 0u);
     }
 }
 
@@ -512,10 +664,10 @@ TEST(CASEvent, ReentrantRenewalSinkPreservesOuterObservationIdentity)
     Pool * const store_ptr = store.get();
     store->setEventSink([events, reentered, store_ptr](CasEvent event)
     {
-        if (event.type != CasEventType::WatermarkRenew)
+        if (!isTypedEvent(event, CasLogEventType::MountLeaseRenew))
             return;
         events->push(event);
-        if (event.outcome == "recovered" && !reentered->exchange(true))
+        if (event.status == CasEventStatus::Ok && !reentered->exchange(true))
             store_ptr->renewWatermarkOnce();
     });
 
@@ -528,9 +680,9 @@ TEST(CASEvent, ReentrantRenewalSinkPreservesOuterObservationIdentity)
     /// moved past it. An observation the nested call reused would report seq 3 here.
     const std::vector<CasEvent> observed_events = events->snapshot();
     ASSERT_EQ(observed_events.size(), 1u);
-    EXPECT_EQ(observed_events[0].outcome, "recovered");
-    EXPECT_EQ(observed_events[0].detail.at("attempts_sent"), "2");
-    EXPECT_EQ(observed_events[0].detail.at("seq"), "2");
+    EXPECT_EQ(observed_events[0].reason, CasReasonCode::AttemptRetried);
+    EXPECT_EQ(observed_events[0].attempts, 2u);
+    EXPECT_EQ(observed_events[0].lease_renewal_number, 2u);
     EXPECT_EQ(decodeMountLease(backend->readForTest(store->layout().mountKey("test"))->bytes).seq, 3u)
         << "the nested first-attempt success must run without replacing the outer observation";
 }
@@ -552,12 +704,16 @@ TEST(CASEvent, PreCompletionConflictReentrancyPreservesOuterTerminalObservation)
     /// copy here is not a self-reference cycle, unlike capturing `outer` into its own sink would be.
     auto outer_events = std::make_shared<DB::Cas::tests::SharedEventLog>();
     auto reentered = std::make_shared<std::atomic<bool>>(false);
-    outer->setEventSink([outer_events, reentered, inner](CasEvent event)
+    outer->setEventSink([outer_events](CasEvent event)
     {
-        outer_events->push(event);
-        if (event.type == CasEventType::MountConflict && !reentered->exchange(true))
-            inner->renewWatermarkOnce();
+        outer_events->push(std::move(event));
     });
+    /// The inner renewal runs inside the outer renewal's write, before the outer one has decided.
+    outer_backend->on_vanish = [reentered, inner]
+    {
+        reentered->store(true);
+        inner->renewWatermarkOnce();
+    };
 
     /// The inner renewal loses its first attempt's answer and recovers on a reissue, so it has its own
     /// identity and its own classification to report. Both must stay off the outer observation.
@@ -568,9 +724,13 @@ TEST(CASEvent, PreCompletionConflictReentrancyPreservesOuterTerminalObservation)
     ASSERT_TRUE(reentered->load());
     const std::vector<CasEvent> renewals = watermarkRenewEvents(outer_events->snapshot());
     ASSERT_EQ(renewals.size(), 1u);
-    EXPECT_EQ(renewals[0].outcome, "failed");
-    EXPECT_EQ(renewals[0].detail.at("server_root_id"), "outer");
-    EXPECT_EQ(renewals[0].detail.at("classification"), "vanished");
+    EXPECT_EQ(renewals[0].status, CasEventStatus::Conflict);
+    EXPECT_EQ(renewals[0].reason, CasReasonCode::ObjectAbsent);
+    EXPECT_EQ(renewals[0].writer_epoch, outer->writerEpoch());
+    EXPECT_EQ(renewals[0].attempts, 1u);
+    EXPECT_EQ(renewals[0].old_writer_epoch, 0u);
+    EXPECT_EQ(renewals[0].error_code, DB::ErrorCodes::FILE_DOESNT_EXIST) << renewals[0].error;
+    EXPECT_NE(renewals[0].error.find("vanished while renewing"), String::npos) << renewals[0].error;
 }
 
 /// Round-B opt §6: `emitEvent` takes the event BY VALUE (moved-through, not `const &`), so a
@@ -586,31 +746,26 @@ TEST(CASEvent, EmitEventMovesSourceIntoSink)
     struct Captured
     {
         std::mutex mutex;
-        String reason;
-        std::map<String, String> detail;
+        String blob_hash;
     };
     auto captured = std::make_shared<Captured>();
     auto s = Pool::open(b, PoolConfig{.pool_prefix = "p", .server_root_id = "test"});
     s->setEventSink([captured](CasEvent ev)
     {
         std::lock_guard lock(captured->mutex);
-        captured->reason = std::move(ev.reason);
-        captured->detail = std::move(ev.detail);
+        captured->blob_hash = std::move(ev.blob_hash);
     });
     CasEvent e;
-    e.type = CasEventType::BlobPut;
-    e.reason = "sentinel-reason";
-    e.detail["k"] = "v";
+    classifyEvent(e, CasLogEventType::BlobWrite, CasEventStatus::Ok);
+    e.blob_hash = "sentinel-hash";
     s->emitEvent(std::move(e));
     {
         std::lock_guard lock(captured->mutex);
-        EXPECT_EQ(captured->reason, "sentinel-reason");
-        EXPECT_EQ(captured->detail.at("k"), "v");
+        EXPECT_EQ(captured->blob_hash, "sentinel-hash");
     }
     /// the source event must be MOVED-FROM after emit, not merely aliased/copied through -- reading
     /// `e` here is the whole point of the test, not an oversight.
-    EXPECT_TRUE(e.reason.empty()); // NOLINT(bugprone-use-after-move, hicpp-invalid-access-moved)
-    EXPECT_TRUE(e.detail.empty()); // NOLINT(bugprone-use-after-move, hicpp-invalid-access-moved)
+    EXPECT_TRUE(e.blob_hash.empty()); // NOLINT(bugprone-use-after-move, hicpp-invalid-access-moved)
 }
 
 namespace
@@ -665,19 +820,11 @@ void runGcToFixpoint(const PoolPtr & s, Gc & gc, size_t max_rounds = 64)
     }
 }
 
-bool hasType(const std::vector<CasEvent> & events, CasEventType t)
-{
-    for (const auto & e : events)
-        if (e.type == t)
-            return true;
-    return false;
-}
-
 }
 
 /// B170 Task 4 acceptance: drive a full publish -> drop -> GC-to-delete lifecycle through a capturing
 /// sink and assert (a) the taxonomy of events is emitted, (b) EVERY event carries a non-empty reason,
-/// (c) filtering by a deleted blob's object_hash reconstructs its edge/retire/delete chain in order.
+/// (c) the deleted blob's rows reconstruct its activate/release/condemn/delete chain in order.
 TEST(CASEvent, LifecycleReconstructionFromRows)
 {
     auto b = std::make_shared<InMemoryBackend>();
@@ -718,49 +865,45 @@ TEST(CASEvent, LifecycleReconstructionFromRows)
 
     /// (a) the expected taxonomy was emitted across the lifecycle (manifest model: no standalone trees).
     const std::vector<CasEvent> observed_events = events->snapshot();
-    EXPECT_TRUE(hasType(observed_events, CasEventType::BlobPut));
-    EXPECT_TRUE(hasType(observed_events, CasEventType::RootAdd))
-        << "a fold must have recorded the manifest owner's blob edge (+1)";
-    EXPECT_TRUE(hasType(observed_events, CasEventType::RefDrop));
-    EXPECT_TRUE(hasType(observed_events, CasEventType::IndegZero));
-    EXPECT_TRUE(hasType(observed_events, CasEventType::GcRetireObserve)
-        || hasType(observed_events, CasEventType::GcRetireDecision)
-        || hasType(observed_events, CasEventType::GcRecheckVerdict))
-        << "a GC retire/recheck transition must be recorded";
-    EXPECT_TRUE(hasType(observed_events, CasEventType::BlobDelete) || hasType(observed_events, CasEventType::ManifestDelete))
-        << "the single content-delete site must emit a delete row";
+    EXPECT_FALSE(events->typed(CasLogEventType::BlobWrite).empty());
+    const auto drops = events->typed(CasLogEventType::RefDrop);
+    ASSERT_EQ(drops.size(), 1u);
+    EXPECT_EQ(drops[0].status, CasEventStatus::Ok);
+    EXPECT_EQ(drops[0].reason, CasReasonCode::None);
+    EXPECT_EQ(drops[0].namespace_, ns.string());
+    EXPECT_EQ(drops[0].ref_name, ref);
+    EXPECT_FALSE(drops[0].manifest_id.empty());
+    EXPECT_EQ(drops[0].attempts, std::optional<UInt64>(1));
+    EXPECT_TRUE(parseRefTxnId(drops[0].ref_log_id).has_value()) << drops[0].ref_log_id;
 
-    /// (b) completeness mandate: every emitted event has a non-empty reason (the human WHY).
+    /// (b) completeness mandate: every emitted event is a known triple, which the documentation explains.
     for (const auto & e : observed_events)
-        EXPECT_FALSE(e.reason.empty())
-            << "event " << toString(e.type) << " (" << e.object_hash << ") has an empty reason";
-
-    /// (c) lifecycle reconstruction: filtering by the deleted blob's object_hash yields, in time
-    /// order, at least its in-degree-zero -> retire-observe -> delete chain — its whole story.
-    std::vector<CasEventType> chain;
-    for (const auto & e : observed_events)
-        if (e.object_hash == blob_hash)
-            chain.push_back(e.type);
-
-    ASSERT_FALSE(chain.empty()) << "no rows reference the deleted blob " << blob_hash;
-
-    /// The decisive ordering: the blob's in-degree hit 0 BEFORE GC observed/condemned it, which was
-    /// BEFORE it was deleted. Find the first index of each and assert the order.
-    auto firstIndexOf = [&](CasEventType t) -> int
     {
-        for (size_t i = 0; i < chain.size(); ++i)
-            if (chain[i] == t)
-                return static_cast<int>(i);
-        return -1;
+        EXPECT_TRUE(DB::Cas::tests::isKnownCasLogTriple(e.event_type, e.status, e.reason))
+            << "event " << static_cast<int>(e.event_type) << " is not a known triple";
+    }
+
+    /// (c) lifecycle reconstruction: the dropped manifest's activate and release rows name the blob, and the
+    /// blob's own rows, in time order, are its condemnation and then its delete.
+    const auto names_blob = [&](const CasEvent & e)
+    {
+        return std::ranges::any_of(e.files, [&](const CasLogFile & file) { return file.blob_hash == blob_hash; });
     };
-    const int i_indeg = firstIndexOf(CasEventType::IndegZero);
-    const int i_observe = firstIndexOf(CasEventType::GcRetireObserve);
-    const int i_delete = firstIndexOf(CasEventType::BlobDelete);
-    ASSERT_GE(i_indeg, 0) << "the blob's indegree_zero must be in its chain";
-    ASSERT_GE(i_observe, 0) << "the blob's gc_retire_observe must be in its chain";
-    ASSERT_GE(i_delete, 0) << "the blob's blob_delete must be in its chain";
-    EXPECT_LT(i_indeg, i_observe) << "in-degree hit 0 before GC observed it";
-    EXPECT_LT(i_observe, i_delete) << "GC observed it before deleting it";
+    std::vector<CasLogEventType> chain;
+    for (const auto & e : observed_events)
+    {
+        if (e.status != CasEventStatus::Ok)
+            continue;
+        const bool manifest_row = (e.event_type == CasLogEventType::ManifestActivate || e.event_type == CasLogEventType::ManifestRelease)
+            && e.manifest_id == drops[0].manifest_id && names_blob(e);
+        const bool blob_row = (e.event_type == CasLogEventType::BlobCondemn || e.event_type == CasLogEventType::BlobDelete)
+            && e.blob_hash == blob_hash;
+        if (manifest_row || blob_row)
+            chain.push_back(e.event_type);
+    }
+    EXPECT_EQ(chain, (std::vector<CasLogEventType>{
+        CasLogEventType::ManifestActivate, CasLogEventType::ManifestRelease, CasLogEventType::BlobCondemn, CasLogEventType::BlobDelete}))
+        << "the blob " << blob_hash << " must be activated, released, condemned and deleted, once each and in that order";
 }
 
 namespace
@@ -823,7 +966,7 @@ TEST(CASEvent, DisabledLogDeliversNothingOnPartWriteGcOrMountAndEnablingLaterDel
     Gc gc(s, u128Of("gc-disabled-log"));
     runGcToFixpoint(s, gc);
     EXPECT_EQ(sink.delivered->load(), 0u) << "events reached a sink whose log is disabled, first: "
-        << (sink.seen->snapshot().empty() ? String{} : toString(sink.seen->snapshot().front().type));
+        << (sink.seen->snapshot().empty() ? 0 : static_cast<int>(sink.seen->snapshot().front().event_type));
 
     /// The log appears after the pool was opened: the same pool starts delivering.
     *sink.enabled = true;

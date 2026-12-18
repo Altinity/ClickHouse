@@ -118,16 +118,4 @@ inline uint64_t payloadOffset(const EnvelopeHeader & header)
     return static_cast<uint64_t>(header.header_len);
 }
 
-/// Map an internal `ObjectKind` to the audit-log `CasEventObjectKind`. Single source for the mapping
-/// previously open-coded as a ternary at each emission site. Lives here (Formats) rather than in
-/// CasEvent.h (Primitives) so the include direction Formats -> Primitives is respected and
-/// `CasEvent` stays dependency-free.
-inline CasEventObjectKind toEventKind(ObjectKind kind)
-{
-    switch (kind)
-    {
-        case ObjectKind::Blob: return CasEventObjectKind::Blob;
-    }
-}
-
 }

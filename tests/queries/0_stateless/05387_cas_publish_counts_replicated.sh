@@ -16,8 +16,8 @@ counts() {
     ${CLICKHOUSE_CLIENT} -q "SYSTEM FLUSH LOGS cas_log"
     ${CLICKHOUSE_CLIENT} -q "SELECT '$2', event_type, count() FROM system.cas_log
         WHERE disk_name = '${CLICKHOUSE_DATABASE}_$1'
-          AND event_type IN ('build_publish', 'manifest_put', 'ref_move')
-        GROUP BY event_type ORDER BY event_type"
+          AND event_type IN ('RefPublish', 'ManifestWrite', 'RefMove')
+        GROUP BY event_type ORDER BY toString(event_type)"
 }
 
 ${CLICKHOUSE_CLIENT} -q "DROP TABLE IF EXISTS r1 SYNC"
@@ -42,9 +42,9 @@ ${CLICKHOUSE_CLIENT} -q "SYSTEM FLUSH LOGS cas_log"
 # The block numbers are not always consecutive (a retried insert skips one), so take the merged part's name.
 MERGED=$(${CLICKHOUSE_CLIENT} -q "SELECT name FROM system.parts WHERE database = currentDatabase() AND table = 'r1' AND active AND level > 0")
 ${CLICKHOUSE_CLIENT} -q "SELECT 'replicated_merge',
-        countIf(event_type = 'build_publish' AND ref_name = '${MERGED}') AS published_under_final_name,
-        countIf(event_type = 'ref_move' AND (ref_name = '${MERGED}' OR detail['dst_ref'] = '${MERGED}')) AS moves,
-        countIf(event_type = 'manifest_put') AS manifests_on_disk
+        countIf(event_type = 'RefPublish' AND ref_name = '${MERGED}') AS published_under_final_name,
+        countIf(event_type = 'RefMove' AND (ref_name = '${MERGED}' OR old_ref_name = '${MERGED}')) AS moves,
+        countIf(event_type = 'ManifestWrite') AS manifests_on_disk
     FROM system.cas_log WHERE disk_name = '${CLICKHOUSE_DATABASE}_pc3a'"
 ${CLICKHOUSE_CLIENT} -q "DROP TABLE r1 SYNC"
 ${CLICKHOUSE_CLIENT} -q "DROP TABLE r2 SYNC"

@@ -96,6 +96,17 @@ inline String renderObservation(const Observation & seen)
 
 }
 
+/// Write attempts the call sent; 0 for `Declined`, which sent nothing.
+inline uint32_t attemptsSent(const WriteResult & result)
+{
+    return std::visit(detail::Overload{
+        [](const Committed & c) -> uint32_t { return c.attempts_sent; },
+        [](const Declined &) -> uint32_t { return 0; },
+        [](const Conflict & c) -> uint32_t { return c.attempts_sent; },
+        [](const Refused & r) -> uint32_t { return r.attempts_sent; },
+        [](const GaveUp & g) -> uint32_t { return g.attempts_sent; }}, result);
+}
+
 /// Collapse a `WriteResult` into the incarnation a caller can act on: `nullopt` for a declined write
 /// (nothing changed, nothing to report), the committed incarnation otherwise -- or throw, mapping
 /// every non-success alternative to the error class its meaning already implies. `what` names the
