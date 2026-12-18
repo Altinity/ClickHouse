@@ -235,8 +235,8 @@ private:
     void removeObjectImpl(const StoredObject & object, bool if_exists);
     void removeObjectsImpl(const StoredObjects & objects, bool if_exists);
 
-    /// Shared by tryGetObjectMetadata/tryGetObjectMetadataWithNativeToken: the only difference between
-    /// the two public overrides is which ObjectStorageRequestMode the HEAD wrapper carries.
+    /// Shared by `tryGetObjectMetadata` and the `tryGetObjectMetadataWithNativeToken` overloads. They differ in the
+    /// request mode of the HEAD and in what the control request adds: client, attempt seed, expected missing object.
     std::optional<ObjectMetadata> tryGetObjectMetadataImpl(
         const std::string & path,
         bool with_tags,
