@@ -1370,3 +1370,157 @@ tests:
       - eval_time: 9m
         alertname: CasWritesPausedRepeatedly
         exp_alerts: []
+  - interval: 15s
+    # CasNamespaceBacklogGrowing: 60 dropped tables, +1 per 15 s: no history before 30 min, pending until 40 min, then fires
+    input_series:
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="s1"}'
+        values: '10x400'
+      - series: 'chi_clickhouse_metric_CASPoolNamespacesRemoving_cas{hostname="s1"}'
+        values: '60+1x400'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: CasNamespaceBacklogGrowing
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: CasNamespaceBacklogGrowing
+        exp_alerts: []
+      - eval_time: 41m
+        alertname: CasNamespaceBacklogGrowing
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "Dropped CAS tables wait faster than GC erases them"
+              description: "The number of dropped tables that GC has not erased yet is above 50 and higher than 30 minutes ago, for 10 minutes. GC erases a dropped table in the round after the one that sealed its cleanup evidence, so the backlog is about the drops of the last two rounds: it grows when drops arrive faster than rounds finish or rounds get longer. The age of the oldest dropped table stays small meanwhile, so the age tile does not show it. The 50 and the 30 minutes are chosen, not measured on a real pool: tune them. First check: the length of recent rounds and removing_rows_erased of the ReconcileNamespaceCatalog phase in system.cas_gc_log, against the tables dropped per minute; the queries are in the runbook."
+              runbook_url: "docs/en/antalya/cas/operations/troubleshooting.md#dropped-tables-growing"
+  - interval: 15s
+    # CasNamespaceBacklogGrowing: a high count that does not grow stays silent
+    input_series:
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="s1"}'
+        values: '10x400'
+      - series: 'chi_clickhouse_metric_CASPoolNamespacesRemoving_cas{hostname="s1"}'
+        values: '100x400'
+    alert_rule_test:
+      - eval_time: 41m
+        alertname: CasNamespaceBacklogGrowing
+        exp_alerts: []
+  - interval: 15s
+    # CasNamespaceBacklogGrowing: a bulk drop that GC works off (above 50, falling) stays silent
+    input_series:
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="s1"}'
+        values: '10x400'
+      - series: 'chi_clickhouse_metric_CASPoolNamespacesRemoving_cas{hostname="s1"}'
+        values: '300-1x400'
+    alert_rule_test:
+      - eval_time: 41m
+        alertname: CasNamespaceBacklogGrowing
+        exp_alerts: []
+  - interval: 15s
+    # CasNamespaceBacklogGrowing: growing below 50 stays silent
+    input_series:
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="s1"}'
+        values: '10x400'
+      - series: 'chi_clickhouse_metric_CASPoolNamespacesRemoving_cas{hostname="s1"}'
+        values: '20+0.1x400'
+    alert_rule_test:
+      - eval_time: 41m
+        alertname: CasNamespaceBacklogGrowing
+        exp_alerts: []
+  - interval: 15s
+    # CasNamespaceBacklogGrowing: only the newest statistics generation counts. A stale reporter shows a growing count, the newest shows 5: silent
+    input_series:
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="s1"}'
+        values: '10x400'
+      - series: 'chi_clickhouse_metric_CASPoolNamespacesRemoving_cas{hostname="s1"}'
+        values: '5x400'
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="s2"}'
+        values: '9x400'
+      - series: 'chi_clickhouse_metric_CASPoolNamespacesRemoving_cas{hostname="s2"}'
+        values: '60+1x400'
+    alert_rule_test:
+      - eval_time: 41m
+        alertname: CasNamespaceBacklogGrowing
+        exp_alerts: []
+  - interval: 15s
+    # CasNamespaceBacklogGrowing: the newest generation shows the growth, a stale reporter shows 0: fires
+    input_series:
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="s1"}'
+        values: '10x400'
+      - series: 'chi_clickhouse_metric_CASPoolNamespacesRemoving_cas{hostname="s1"}'
+        values: '60+1x400'
+      - series: 'chi_clickhouse_metric_CASPoolStatisticsGeneration_cas{hostname="s2"}'
+        values: '9x400'
+      - series: 'chi_clickhouse_metric_CASPoolNamespacesRemoving_cas{hostname="s2"}'
+        values: '0x400'
+    alert_rule_test:
+      - eval_time: 41m
+        alertname: CasNamespaceBacklogGrowing
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "Dropped CAS tables wait faster than GC erases them"
+              description: "The number of dropped tables that GC has not erased yet is above 50 and higher than 30 minutes ago, for 10 minutes. GC erases a dropped table in the round after the one that sealed its cleanup evidence, so the backlog is about the drops of the last two rounds: it grows when drops arrive faster than rounds finish or rounds get longer. The age of the oldest dropped table stays small meanwhile, so the age tile does not show it. The 50 and the 30 minutes are chosen, not measured on a real pool: tune them. First check: the length of recent rounds and removing_rows_erased of the ReconcileNamespaceCatalog phase in system.cas_gc_log, against the tables dropped per minute; the queries are in the runbook."
+              runbook_url: "docs/en/antalya/cas/operations/troubleshooting.md#dropped-tables-growing"
+  - interval: 15s
+    # CasInsertsRejected: rejected INSERTs fire the rule, which clears 10 minutes after the last one
+    input_series:
+      - series: 'chi_clickhouse_event_RejectedInserts{hostname="s1"}'
+        values: '0x8 1+1x20 21x100'
+      - series: 'chi_clickhouse_event_RejectedInserts{hostname="s2"}'
+        values: '0x120'
+      - series: 'chi_clickhouse_metric_fetch_errors{hostname="s1",fetch_type="system_metrics"}'
+        values: '0x120'
+      - series: 'chi_clickhouse_metric_fetch_errors{hostname="s2",fetch_type="system_metrics"}'
+        values: '0x120'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: CasInsertsRejected
+        exp_alerts:
+          - exp_labels: {severity: warning, hostname: s1}
+            exp_annotations:
+              summary: "INSERTs rejected with TOO_MANY_PARTS on s1"
+              description: "A MergeTree table rejected INSERT blocks with TOO_MANY_PARTS (code 252) because a partition has too many active parts, so clients got an error. DelayedInserts rises before this. Many very small INSERTs are the usual cause; on a CAS disk each one writes a part manifest, and merges cannot keep up. The alert stays true for 10 minutes after the last event. First check: SELECT database, table, partition, count() AS parts FROM system.parts WHERE active GROUP BY database, table, partition ORDER BY parts DESC LIMIT 10, then the INSERT rate and block size of the writers and parts_to_throw_insert of the table."
+              runbook_url: "docs/en/antalya/cas/operations/troubleshooting.md#inserts-too-many-parts"
+      - eval_time: 20m
+        alertname: CasInsertsRejected
+        exp_alerts: []
+  - interval: 15s
+    # CasInsertsRejected: the counter series first appears at 1 on a host exported 10 minutes earlier: fires, then ends once the series is 10 minutes old
+    input_series:
+      - series: 'chi_clickhouse_event_RejectedInserts{hostname="s1"}'
+        values: '_x8 1+0x80'
+      - series: 'chi_clickhouse_metric_fetch_errors{hostname="s1",fetch_type="system_metrics"}'
+        values: '0x80'
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: CasInsertsRejected
+        exp_alerts:
+          - exp_labels: {severity: warning, hostname: s1}
+            exp_annotations:
+              summary: "INSERTs rejected with TOO_MANY_PARTS on s1"
+              description: "A MergeTree table rejected INSERT blocks with TOO_MANY_PARTS (code 252) because a partition has too many active parts, so clients got an error. DelayedInserts rises before this. Many very small INSERTs are the usual cause; on a CAS disk each one writes a part manifest, and merges cannot keep up. The alert stays true for 10 minutes after the last event. First check: SELECT database, table, partition, count() AS parts FROM system.parts WHERE active GROUP BY database, table, partition ORDER BY parts DESC LIMIT 10, then the INSERT rate and block size of the writers and parts_to_throw_insert of the table."
+              runbook_url: "docs/en/antalya/cas/operations/troubleshooting.md#inserts-too-many-parts"
+      - eval_time: 14m
+        alertname: CasInsertsRejected
+        exp_alerts: []
+  - interval: 15s
+    # CasInsertsRejected: the host itself is new (not exported 10 minutes ago): the first appearance is not an event, stays silent
+    input_series:
+      - series: 'chi_clickhouse_event_RejectedInserts{hostname="s1"}'
+        values: '_x8 1+0x80'
+      - series: 'chi_clickhouse_metric_fetch_errors{hostname="s1",fetch_type="system_metrics"}'
+        values: '_x30 0x80'
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: CasInsertsRejected
+        exp_alerts: []
+  - interval: 15s
+    # CasInsertsRejected: no rejected INSERT, no alert
+    input_series:
+      - series: 'chi_clickhouse_event_RejectedInserts{hostname="s1"}'
+        values: '0x120'
+      - series: 'chi_clickhouse_metric_fetch_errors{hostname="s1",fetch_type="system_metrics"}'
+        values: '0x120'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: CasInsertsRejected
+        exp_alerts: []

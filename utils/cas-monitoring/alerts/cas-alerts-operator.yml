@@ -13,6 +13,7 @@
 #     metric name ends in the disk name, and rename the copies. Rules on events or `up` are per server: keep one copy.
 #   * Pool size: `CasPoolMemberMissing` uses 3. Set it to the number of writable servers in the pool.
 #   * Blob header: `CasGarbageShareHigh` uses 256, the default `blob_header_len` of a pool.
+#   * Backlog: `CasNamespaceBacklogGrowing` uses 50 dropped tables and a 30 minute comparison. Set both for the drop rate of your pool.
 #   * Selectors: add `chi="..."` or `namespace="..."` to the selectors if several installations share one Prometheus.
 #   * `runbook_url`: docs paths from the repository root. Replace them with your docs URL.
 #   * Thresholds assume a 15 s scrape interval, the default 60 s GC interval (`cas_gc_interval_sec`)
@@ -46,6 +47,16 @@ groups:
           summary: "CAS writes paused repeatedly on {{ $labels.hostname }}"
           description: "Writes to the CAS disk paused 3 or more times in 10 minutes, each time because the mount lease had too little time left. Each pause is shorter than the 30 s that CasWritesPaused waits, so that rule stays pending, but INSERTs into CAS tables fail with code 210 while a pause lasts. The usual cause is a slow or failing lease renewal. A pause that ends between two observations is not counted. The alert stays true for 10 minutes after the last pause. First check: SELECT event_time, status, reason, attempts, error FROM system.cas_log WHERE event_type = 'MountLeaseRenew' ORDER BY event_time DESC LIMIT 20, then state, last_lease_renewal_error and lease_renewal_attempts in system.cas_disks."
           runbook_url: "docs/en/antalya/cas/operations/health.md#writes-paused"
+      # A rejected INSERT is a client error, the first sign of too many small parts. DelayedInserts rises earlier: see the INSERT pressure panels.
+      - alert: CasInsertsRejected
+        expr: sum by (hostname) (increase(chi_clickhouse_event_RejectedInserts[10m])) > 0 or ((max by (hostname) (chi_clickhouse_event_RejectedInserts) > 0 and on (hostname) (max by (hostname) (chi_clickhouse_metric_fetch_errors{fetch_type="system_metrics"} offset 10m) == 0)) unless on (hostname) max by (hostname) (chi_clickhouse_event_RejectedInserts offset 10m))
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "INSERTs rejected with TOO_MANY_PARTS on {{ $labels.hostname }}"
+          description: "A MergeTree table rejected INSERT blocks with TOO_MANY_PARTS (code 252) because a partition has too many active parts, so clients got an error. DelayedInserts rises before this. Many very small INSERTs are the usual cause; on a CAS disk each one writes a part manifest, and merges cannot keep up. The alert stays true for 10 minutes after the last event. First check: SELECT database, table, partition, count() AS parts FROM system.parts WHERE active GROUP BY database, table, partition ORDER BY parts DESC LIMIT 10, then the INSERT rate and block size of the writers and parts_to_throw_insert of the table."
+          runbook_url: "docs/en/antalya/cas/operations/troubleshooting.md#inserts-too-many-parts"
   - name: cas-store
     rules:
       - alert: CasConnectFailures
@@ -192,7 +203,7 @@ groups:
           severity: page
         annotations:
           summary: "The exporter cannot read metrics from {{ $labels.hostname }}"
-          description: "The operator's exporter failed to query system.metrics on this host: it is down, restarting or unreachable. First check: is the pod running."
+          description: "The operator's exporter failed to query system.metrics on this host: it is down, restarting or unreachable. First check: is the pod running. A server that runs but waits for its old mount lease after a hard kill fails the exporter's query until the wait ends: its log says `Attempting to mount content-addressed server root`, and after it returns `system.cas_log` has `MountClaim` rows with status `Deferred` and reason `HolderMaybeAlive`. The wait is described under bad state C."
           runbook_url: "docs/en/antalya/cas/operations/health.md#member-gone"
       - alert: CasPoolMemberMissing
         expr: min(chi_clickhouse_metric_CASPoolServerRootsLive_cas and on (hostname) (chi_clickhouse_metric_CASPoolStatisticsGeneration_cas == scalar(max(chi_clickhouse_metric_CASPoolStatisticsGeneration_cas)))) < 3
@@ -210,7 +221,7 @@ groups:
           severity: page
         annotations:
           summary: "GC fenced a pool member whose lease expired"
-          description: "GC found a member that missed its lease and fenced it. That server cannot write until it remounts. First check: MountFence rows in system.cas_log (reason tells who was fenced and why) and the state of that server. The alert stays true for 5 minutes after the last event."
+          description: "GC found a member that missed its lease and fenced it. If the member is one of your servers, it cannot write until it remounts. A member that is not a current server (an autoscaled or throw-away replica, a renamed server) needs no repair, but a pool that collects such members slows GC: see docs/en/antalya/cas/operations/troubleshooting.md#many-departed-members. First check: MountFence rows in system.cas_log (reason tells who was fenced and why) and the state of that server. The alert stays true for 5 minutes after the last event."
           runbook_url: "docs/en/antalya/cas/operations/health.md#member-gone"
   - name: cas-guards
     rules:
@@ -283,6 +294,17 @@ groups:
           summary: "CAS pool manifest statistics are unknown"
           description: "The newest GC statistics show no value for at least one manifest figure (manifests owned, their stored bytes, inline files or inline bytes), so the manifest and inline panels are empty. It is normal after an upgrade until SYSTEM CAS GC REBUILD FORCE has run once on the GC leader. It also follows a sweep that deleted a manifest the fold still counted (cause matched_retirement). Drain deletion candidates before the rebuild: it drops every condemned row. First check: SELECT disk_name, statistics_generation, manifests_owned FROM system.cas_gc, then is_manifest_sums_known in phase_metrics of the WritePoolStatistics row of system.cas_gc_log and the GC leader WARNING."
           runbook_url: "docs/en/antalya/cas/operations/monitoring.md#pool-statistics-unknown-sums"
+      # Count of dropped tables, newest statistics generation. Above 50 and above its value 30 minutes ago, for 10 minutes.
+      # A bulk drop that GC works off stays silent: the count falls. Both numbers are chosen, not measured on a real pool.
+      - alert: CasNamespaceBacklogGrowing
+        expr: max(chi_clickhouse_metric_CASPoolNamespacesRemoving_cas and on (hostname) (chi_clickhouse_metric_CASPoolStatisticsGeneration_cas == scalar(max(chi_clickhouse_metric_CASPoolStatisticsGeneration_cas)))) > 50 and max(chi_clickhouse_metric_CASPoolNamespacesRemoving_cas and on (hostname) (chi_clickhouse_metric_CASPoolStatisticsGeneration_cas == scalar(max(chi_clickhouse_metric_CASPoolStatisticsGeneration_cas)))) > max(chi_clickhouse_metric_CASPoolNamespacesRemoving_cas offset 30m and on (hostname) (chi_clickhouse_metric_CASPoolStatisticsGeneration_cas offset 30m == scalar(max(chi_clickhouse_metric_CASPoolStatisticsGeneration_cas offset 30m))))
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Dropped CAS tables wait faster than GC erases them"
+          description: "The number of dropped tables that GC has not erased yet is above 50 and higher than 30 minutes ago, for 10 minutes. GC erases a dropped table in the round after the one that sealed its cleanup evidence, so the backlog is about the drops of the last two rounds: it grows when drops arrive faster than rounds finish or rounds get longer. The age of the oldest dropped table stays small meanwhile, so the age tile does not show it. The 50 and the 30 minutes are chosen, not measured on a real pool: tune them. First check: the length of recent rounds and removing_rows_erased of the ReconcileNamespaceCatalog phase in system.cas_gc_log, against the tables dropped per minute; the queries are in the runbook."
+          runbook_url: "docs/en/antalya/cas/operations/troubleshooting.md#dropped-tables-growing"
       # garbage / (garbage + live), per server at the newest generation. Live data = referenced payload bytes + 256 x referenced
       # blobs (blob_header_len, a pool constant: change 256 if the pool uses another value). The 1 GiB floor keeps small pools
       # quiet. One half and 6 hours are not measured on a real pool: dropping a large table raises the share until GC has
