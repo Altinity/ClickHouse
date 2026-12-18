@@ -37,6 +37,10 @@ tests:
       - eval_time: 1m
         alertname: CasGcRoundRunningTooLong
         exp_alerts: []
+      # above 900 s from 2m, so pending until 4m: `for: 2m`
+      - eval_time: 3m45s
+        alertname: CasGcRoundRunningTooLong
+        exp_alerts: []
       - eval_time: 5m
         alertname: CasMountLeaseTrouble
         exp_alerts:
