@@ -307,6 +307,12 @@ namespace
 
         return false;
     }
+
+    bool isErrorCountedAfterParsing(const Aws::Http::HttpRequest & request)
+    {
+        const auto * extended_request = dynamic_cast<const ExtendedHttpRequest *>(&request);
+        return extended_request && extended_request->isErrorCountedAfterParsing();
+    }
 }
 
 PocoHTTPClient::S3MetricKind PocoHTTPClient::getMetricKind(const Aws::Http::HttpRequest & request)
@@ -330,6 +336,15 @@ PocoHTTPClient::S3MetricKind PocoHTTPClient::getMetricKind(const Aws::Http::Http
 
 void PocoHTTPClient::addMetric(const Aws::Http::HttpRequest & request, S3MetricType type, ProfileEvents::Count amount) const
 {
+    const auto [event, disk_event] = getMetricEvents(request, type);
+    ProfileEvents::increment(event, amount);
+    if (disk_event)
+        ProfileEvents::increment(*disk_event, amount);
+}
+
+std::pair<ProfileEvents::Event, std::optional<ProfileEvents::Event>> PocoHTTPClient::getMetricEvents(
+    const Aws::Http::HttpRequest & request, S3MetricType type) const
+{
     static const ProfileEvents::Event events_map[static_cast<size_t>(S3MetricType::EnumSize)][static_cast<size_t>(S3MetricKind::EnumSize)] =
     {
         {ProfileEvents::S3ReadMicroseconds, ProfileEvents::S3WriteMicroseconds},
@@ -350,9 +365,10 @@ void PocoHTTPClient::addMetric(const Aws::Http::HttpRequest & request, S3MetricT
 
     S3MetricKind kind = getMetricKind(request);
 
-    ProfileEvents::increment(events_map[static_cast<unsigned int>(type)][static_cast<unsigned int>(kind)], amount);
-    if (for_disk_s3)
-        ProfileEvents::increment(disk_s3_events_map[static_cast<unsigned int>(type)][static_cast<unsigned int>(kind)], amount);
+    const auto event = events_map[static_cast<unsigned int>(type)][static_cast<unsigned int>(kind)];
+    if (!for_disk_s3)
+        return {event, std::nullopt};
+    return {event, disk_s3_events_map[static_cast<unsigned int>(type)][static_cast<unsigned int>(kind)]};
 }
 
 void PocoHTTPClient::observeLatency(const Aws::Http::HttpRequest & request, S3LatencyType type, HistogramMetrics::Value latency) const
@@ -646,11 +662,11 @@ void PocoHTTPClient::makeRequestInternalImpl(
             /// so the scope is exactly CAS-owned conditional writes. `x-goog-if-generation-match` is what a
             /// native-conditional GCS request carries instead: the GCS-mode clients translate If-None-Match /
             /// If-Match before delegating here, so all three forms are visible at this point.
-            const auto conditional_put = method == Poco::Net::HTTPRequest::HTTP_PUT
+            bool conditional_write = false;
+            if (expect_continue_min_bytes > 0
+                && method == Poco::Net::HTTPRequest::HTTP_PUT
                 && (poco_request.has("if-none-match") || poco_request.has("if-match")
-                    || poco_request.has("x-goog-if-generation-match"));
-            auto conditional_write = false;
-            if (expect_continue_min_bytes > 0 && conditional_put)
+                    || poco_request.has("x-goog-if-generation-match")))
             {
                 size_t content_body_size = 0;
                 if (const auto & content_body = request.GetContentBody())
@@ -737,12 +753,10 @@ void PocoHTTPClient::makeRequestInternalImpl(
                 if (enable_s3_requests_logging)
                     LOG_TEST(log, "Response status: {}, {}", status_code, poco_response.getReason());
             }
-            else if (Poco::Net::HTTPResponse::HTTP_PRECONDITION_FAILED == status_code
-                || (Poco::Net::HTTPResponse::HTTP_CONFLICT == status_code && conditional_put))
+            else if (Poco::Net::HTTPResponse::HTTP_PRECONDITION_FAILED == status_code)
             {
-                /// PreconditionFailed (412), and Conflict (409) on a conditional PUT (a concurrent conditional
-                /// write on the same key), are expected responses for conditional writes
-                /// (e.g. If-None-Match: *), not genuine errors.
+                /// PreconditionFailed (412) is an expected response for conditional writes
+                /// (e.g. If-None-Match: *), not a genuine error.
                 LOG_INFO(log, "Response status: {}, {}", status_code, poco_response.getReason());
             }
             else if (isS3WrongSigningRegionBadRequest(status_code, poco_response))
@@ -799,6 +813,7 @@ void PocoHTTPClient::makeRequestInternalImpl(
                 apply_gcs_native_response_adaptation();
             }
 
+            bool is_error_answer = false;
             /// Request is successful but for some special requests we can have actual error message in body
             if (status_code >= SUCCESS_RESPONSE_MIN && status_code <= SUCCESS_RESPONSE_MAX && checkRequestCanReturn2xxAndErrorInBody(request))
             {
@@ -814,7 +829,7 @@ void PocoHTTPClient::makeRequestInternalImpl(
                     LOG_WARNING(log, "Response for the request contains an <Error> tag in the body, will treat it as an internal server error (code 500)");
                     response->SetResponseCode(Aws::Http::HttpResponseCode::INTERNAL_SERVER_ERROR);
 
-                    addMetric(request, S3MetricType::Errors);
+                    is_error_answer = true;
                     if (error_report)
                         error_report(proxy_configuration);
                 }
@@ -831,13 +846,26 @@ void PocoHTTPClient::makeRequestInternalImpl(
                 }
                 else if (status_code >= 300)
                 {
-                    addMetric(request, S3MetricType::Errors);
+                    is_error_answer = true;
                     if (status_code >= 500 && error_report)
                         error_report(proxy_configuration);
                 }
 
                 /// expose stream, after that client reads data from that stream without built-in retries
                 response->SetResponseBody(response_body_stream, session);
+            }
+
+            /// Counted after the last statement that can throw: an exception above is counted by the handlers below.
+            if (is_error_answer)
+            {
+                /// Whether the answer is one the request declared is known only after its error document is parsed.
+                if (isErrorCountedAfterParsing(request))
+                {
+                    const auto [event, disk_event] = getMetricEvents(request, S3MetricType::Errors);
+                    response->getDeferredRequestError().arm(event, disk_event);
+                }
+                else
+                    addMetric(request, S3MetricType::Errors);
             }
 
             return;

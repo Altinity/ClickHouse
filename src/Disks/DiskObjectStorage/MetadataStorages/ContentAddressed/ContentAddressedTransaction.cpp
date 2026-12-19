@@ -25,7 +25,6 @@
 #include <Common/HashTable/Hash.h>
 #include <Common/getRandomASCIIString.h>
 #include <Common/logger_useful.h>
-#include <Common/ProfileEvents.h>
 #include <Common/ThreadPool.h>
 #include <Common/setThreadName.h>
 #include <Common/threadPoolCallbackRunner.h>
@@ -38,13 +37,6 @@
 #include <optional>
 #include <span>
 #include <vector>
-
-namespace ProfileEvents
-{
-    extern const Event CASBlobUploadFanoutBatches;
-    extern const Event CASBlobUploadFanoutTasks;
-    extern const Event CASManifestInlineEntriesSelectedForBlob;
-}
 
 namespace CurrentMetrics
 {
@@ -561,14 +553,12 @@ std::vector<Cas::BlobUploadRequest> ContentAddressedTransaction::applyManifestIn
         });
 
     std::vector<Cas::BlobUploadRequest> blob_upload_requests;
-    size_t entries_selected_for_blob = 0;
 
     for (auto * inline_candidate_entry : inline_placement_candidates)
     {
         if (inline_bytes_with_candidates > Cas::kMaxManifestInlineBytesTotal)
         {
             inline_bytes_with_candidates -= inline_candidate_entry->size();
-            ++entries_selected_for_blob;
             if (inline_candidate_entry->placement == Cas::EntryPlacement::Inline)
                 convertInlineEntryToBlob(*inline_candidate_entry, pool->writeAlgo(), blob_upload_requests);
         }
@@ -576,8 +566,6 @@ std::vector<Cas::BlobUploadRequest> ContentAddressedTransaction::applyManifestIn
             convertBlobEntryToInline(*inline_candidate_entry, part_staging, pool);
     }
 
-    if (entries_selected_for_blob)
-        ProfileEvents::increment(ProfileEvents::CASManifestInlineEntriesSelectedForBlob, entries_selected_for_blob);
     return blob_upload_requests;
 }
 
@@ -2149,7 +2137,6 @@ void fanOutBlobUploads(
     if (grouped.empty())
         return;
 
-    ProfileEvents::increment(ProfileEvents::CASBlobUploadFanoutBatches);
 
     /// One result slot per unique ref, pre-sized so element addresses are STABLE: each task writes ONLY
     /// its own slot (no data race on the vector) and the vector never reallocates. Declared BEFORE the
@@ -2213,7 +2200,6 @@ void fanOutBlobUploads(
             }));
             if (task_hooks && task_hooks->after_enqueue)
                 task_hooks->after_enqueue(ref);   /// task already tracked ⇒ the drain guard joins it too
-            ProfileEvents::increment(ProfileEvents::CASBlobUploadFanoutTasks);
         }
         /// Drain ALL tasks, then rethrow the FIRST (ascending-ref dispatch order) that failed. A rethrow
         /// bypasses the merge below, so NOTHING is merged: `build` stays at its pre-fan-out pending-dep

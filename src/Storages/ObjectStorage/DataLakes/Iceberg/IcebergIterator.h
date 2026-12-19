@@ -84,6 +84,8 @@ private:
     /// unguarded once it has gone through `ensureDeletesReady`.
     std::vector<Iceberg::ProcessedManifestFileEntryPtr> deletion_vector_files;
     std::vector<Iceberg::ProcessedManifestFileEntryPtr> parquet_position_deletes_files;
+    /// `parquet_position_deletes_files` grouped by the data file path both bounds name.
+    Iceberg::PositionDeletesByDataFile parquet_position_deletes_by_data_file;
     std::vector<Iceberg::ProcessedManifestFileEntryPtr> equality_deletes_files;
     std::mutex deletes_mutex;
     std::condition_variable delete_manifest_parsed;

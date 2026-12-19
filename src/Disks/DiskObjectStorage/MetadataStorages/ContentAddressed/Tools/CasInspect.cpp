@@ -317,11 +317,24 @@ String renderRunRef(const RunRef & r)
         .str();
 }
 
-String renderRefCoverage(const RefCoverage & c)
+String renderRefHold(const RefHold & h)
 {
     return JsonObj()
+        .add("reason", jsonEscape(holdReasonToWord(h.reason)))
+        .add("offending_position", renderRefTxnIdObj(h.offending_position))
+        .add("retry_count", jsonUInt(h.retry_count))
+        .add("next_retry_round", jsonUInt(h.next_retry_round))
+        .str();
+}
+
+String renderRefCoverage(const RefCoverage & c)
+{
+    const bool never_folded = c.last_folded_ref_id == RefTxnId{};
+    return JsonObj()
         .add("classification", jsonEscape(coverageClassToWord(c.classification)))
-        .add("last_folded_ref_id", renderRefTxnIdObj(c.last_folded_ref_id))
+        .add("last_folded_ref_id", never_folded ? "null" : renderRefTxnIdObj(c.last_folded_ref_id))
+        .add("never_folded", jsonBool(never_folded))
+        .add("hold", c.hold ? renderRefHold(*c.hold) : "null")
         .str();
 }
 

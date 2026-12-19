@@ -473,10 +473,15 @@ struct HeartbeatFloor
     std::vector<String> fenced_srids;
 };
 
+/// `throw_if_stopped` runs before each page of the slot listing after the first, with the slots counted and fenced so
+/// far; it throws to end the walk. `on_fenced` runs with the srid right after each fence is written, so a fence is
+/// reported even when a later slot read throws and no `HeartbeatFloor` is returned.
 HeartbeatFloor computeHeartbeatFloor(CasOperation & op, const Layout & l, uint64_t now_ms,
                                      const std::function<uint64_t()> & mono_ms_fn,
                                      uint64_t observer_lease_ms, uint64_t cadence_ms, MountObservationMap & obs,
-                                     std::set<String> & lease_mismatch_warned);
+                                     std::set<String> & lease_mismatch_warned,
+                                     const std::function<void(const HeartbeatFloor & so_far)> & throw_if_stopped = {},
+                                     const std::function<void(const String & srid)> & on_fenced = {});
 
 /// One `gc/server-roots/<srid>/mount` slot whose holder is not provably finished with the prefix.
 struct NonTerminalMountSlot
@@ -504,23 +509,36 @@ struct NonTerminalMountSlot
 /// writer appending its old-format transactions into the new pool. Writes nothing.
 std::vector<NonTerminalMountSlot> probeNonTerminalMountSlots(CasOperation & op, const Layout & l);
 
-/// A read-only snapshot of one server's mount slot, for introspection (`system.cas_mounts`).
-/// state: `live` (lease within TTL+skew), `expired` (lease ran out; the next GC round's heartbeat floor
-/// will fence it), `terminated` (clean farewell: `min_active_build_sequence == UINT64_MAX`), `fenced` (`gc_fenced`),
-/// `retired` (terminated or fenced, owner tombstoned; one more `GET` per terminated or fenced row),
-/// `corrupt` (body failed to decode — surfaced as a row, never an exception).
+/// State of a mount slot as `listMounts` classifies it. The numbers are those of `system.cas_pool_members.state`.
+///   Live        lease within TTL plus skew margin.
+///   Expired     the lease ran out; the next GC round's heartbeat floor fences it.
+///   Terminated  clean farewell: `min_active_build_sequence == UINT64_MAX`.
+///   Fenced      `gc_fenced`.
+///   Retired     terminated or fenced, owner tombstoned; one more `GET` per such row.
+///   Corrupt     the body failed to decode. Surfaced as a row, never an exception.
+enum class MountSlotState : int8_t
+{
+    Live = 1,
+    Expired = 2,
+    Terminated = 3,
+    Fenced = 4,
+    Retired = 5,
+    Corrupt = 6,
+};
+
+/// A read-only snapshot of one server's mount slot, for introspection (`system.cas_pool_members`).
 struct MountInfo
 {
     String srid;
     MountLease lease;
-    String state;
-    /// For a `retired` row: whether a decommission verified the retirement. A rerun is for an unverified one only.
+    MountSlotState state = MountSlotState::Corrupt;
+    /// For a `Retired` row: whether a decommission verified the retirement. A rerun is for an unverified one only.
     bool retirement_verified = false;
 };
 
 /// Enumerate every mount slot under `gc/server-roots/`, decoded and classified — the read-only sibling
 /// of `computeHeartbeatFloor`: ZERO writes (no fence-out); an undecodable mount body, or an undecodable owner of a
-/// terminal row, is a `corrupt` row. One LIST, one GET per slot, and one more per terminated or fenced slot.
+/// terminal row, is a `Corrupt` row. One LIST, one GET per slot, and one more per terminated or fenced slot.
 std::vector<MountInfo> listMounts(CasOperation & op, const Layout & layout, uint64_t now_ms, uint64_t skew_margin_ms);
 
 /// Whether the mounted writer identified by `(server_root_id, writer_epoch)` (the two fields of a
@@ -592,8 +610,11 @@ enum class CreatorSlotStatus : uint8_t
 };
 
 /// The one read behind `isCreatorFenceTerminal`, which is true exactly for `Terminal`. A store failure throws.
+/// When `observed_slot_epoch` is non-null it is reset on entry and set to the slot's writer epoch once the
+/// slot decodes; `Absent` and `Undecodable` leave it empty.
 CreatorSlotStatus probeCreatorSlot(CasOperation & op, const Layout & layout, const String & server_root_id,
-                                   uint64_t writer_epoch, const Retry & policy = Retry::standard());
+                                   uint64_t writer_epoch, const Retry & policy = Retry::standard(),
+                                   std::optional<uint64_t> * observed_slot_epoch = nullptr);
 
 /// Which mount-slot body this renewer owns: the last one it landed, and the one it is writing.
 /// A takeover or fence writes a new body, so the slot read is either one we wrote or one `holds`

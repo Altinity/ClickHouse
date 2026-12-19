@@ -1,0 +1,5 @@
+fsck_past_time_limit: TIMEOUT_EXCEEDED
+metrics_after_interrupted_scan: 0
+interrupted_run_counted_as_failed: 0
+fsck_without_limit_rows: 1
+metrics_after_finished_scan: 1

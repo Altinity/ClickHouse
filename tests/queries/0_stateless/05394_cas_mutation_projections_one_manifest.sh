@@ -15,7 +15,7 @@ DISK="disk(type = object_storage, object_storage_type = local, metadata_type = c
 # Event totals for the disk so far; a step's cost is the delta.
 totals() {
     ${CLICKHOUSE_CLIENT} -q "SYSTEM FLUSH LOGS cas_log"
-    ${CLICKHOUSE_CLIENT} -q "SELECT countIf(event_type = 'manifest_put'), countIf(event_type = 'ref_repoint'), countIf(event_type = 'build_abort')
+    ${CLICKHOUSE_CLIENT} -q "SELECT countIf(event_type = 'ManifestWrite'), countIf(event_type = 'RefRepoint'), countIf(event_type = 'BuildAbort')
         FROM system.cas_log WHERE disk_name = '${D}'" | tr '\t' ' '
 }
 step() {

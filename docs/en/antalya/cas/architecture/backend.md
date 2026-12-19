@@ -55,6 +55,10 @@ its token dialect from `IObjectStorage::conditionalOpsUseGenerationTokens`:
 | `AWS` (default) | `ETag` | `If-None-Match: *` / `If-Match: <etag>` sent as-is |
 | `GCS` | `Generation` | The backend rewrites conditional headers before the request goes out: `If-None-Match: *` becomes `x-goog-if-generation-match: 0`, and `If-Match: <etag>` becomes `x-goog-if-generation-match: <generation>` (`applyGcsConditionalDialectToRequest`, `IO/S3/GCSConditionalDialect.cpp`) |
 
+Do not set `If-Match`, `If-None-Match` or `x-goog-if-generation-match` with `<header>` on a CAS disk.
+The header goes on every request, so the store can evaluate it instead of the request's own
+condition: CAS can misread the outcome, and the S3 error counters can be wrong.
+
 The GCS dialect is opted into by client configuration (`http_client = gcs_hmac` or `gcp_oauth`), not
 auto-detected from the endpoint host. Within such a disk it applies only to `CAS`'s own requests;
 ordinary reads, writes, copies, and all blob-body publications through the same disk keep standard
@@ -115,7 +119,7 @@ fails the mount only on a delete marker, an access or credentials error on its b
 (`LOGICAL_ERROR`) or an exception that is neither a `DB::Exception` nor a `Poco::Exception`, and any other
 failure leaves GC on one-key deletes. Two further gates run as the battery's opening steps, and one
 sits genuinely alongside it. The distinction matters: because the versioning check runs *inside* the
-battery, skipping the battery used to skip it too, which is exactly why the third gate exists.
+battery, skipping the battery would skip it too, which is exactly why the third gate exists.
 
 - `checkPoolPreconditions` — inside the battery. On the `GCS`-dialect combination only, checks that
   bucket versioning is off. A confirmed `Enabled` throws: what `CAS` would do on a versioned bucket is

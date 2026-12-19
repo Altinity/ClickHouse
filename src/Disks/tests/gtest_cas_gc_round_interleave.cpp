@@ -265,7 +265,9 @@ public:
         body_key = store->layout().blobKey(blob);
         store->setEventSink([this](CasEvent e)
         {
-            if (e.type == CasEventType::BlobDelete && e.object_hash == blobIdOf(blob))
+            /// A `Skipped` row found the body absent and sent no delete.
+            if (e.event_type == CasLogEventType::BlobDelete && e.status != CasEventStatus::Skipped
+                && e.blob_hash == blobIdOf(blob))
             {
                 ++body_deletes;
                 if (named.load())
@@ -386,7 +388,7 @@ public:
     void check(const String & where)
     {
         const FsckReport report = runFsck(*store, /*detail=*/true);
-        EXPECT_EQ(report.dangling, 0u) << where << ": " << formatFsckSummary(report);
+        EXPECT_EQ(report.dangling(), 0u) << where << ": " << formatFsckSummary(report);
         if (!holders.empty())
             EXPECT_TRUE(bodyStored()) << where << ": the body is gone while " << holders.size() << " part(s) name it";
     }

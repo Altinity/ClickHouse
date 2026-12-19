@@ -10,20 +10,20 @@ doc_type: 'reference'
 # CAS architecture — overview {#overview}
 
 `CAS` ("content-addressed storage") is a `MetadataStorage` back-end for object-storage disks
-(`metadata_type = cas`) that stores every `MergeTree` part file once, addressed by the hash of
-its content. Many servers share one object-storage pool with no byte duplication, no zero-copy
+(`metadata_type = cas`) that stores each data and mark file of a `MergeTree` part, and every other large part
+file, once, addressed by the hash of its content. Many servers share one object-storage pool with no byte duplication, no zero-copy
 bookkeeping in `Keeper`, no per-replica local-disk reference state that grows with data volume,
 and no mutable per-blob refcount.
 
-It is still experimental — that is deliberate, not a caveat to apologize for. Pre-release means
-the format can still change cheaply, with zero compatibility scaffolding, and the design can
-still be iterated on invariants rather than migrations. The bet: all you need underneath is a
+It is still experimental: settings and the SQL surface can change between releases. Starting with
+26.8 a later release reads a pool written by an earlier one (see the
+[compatibility position](/antalya/cas#status)). The bet: all you need underneath is a
 good S3 bucket. No external coordinator, no metadata service, no Keeper state proportional to
 data — the pool is self-describing, and everything CAS needs to agree on (refs, leases, GC
 leadership, fencing tokens) is an object in the bucket.
 
-This page is the entry point of a 4-page set: it gives the mental model. Deeper detail on
-storage layout, the write/read protocols, and GC lives in the other three pages.
+This page is the entry point of this section: it gives the mental model. Deeper detail on
+storage layout, the write/read protocols, and GC lives in the other pages.
 
 ## The Git analogy {#git-analogy}
 
@@ -66,14 +66,13 @@ computes exactly this and nothing else.
 
 ## Safety invariants {#safety-invariants}
 
-The full numbered list lives in the CAS agent guide; this is the reader-facing summary of the
-substance:
+The invariants, in summary:
 
 | Invariant | What it means |
 |---|---|
 | No silent data loss | No path may delete an object a committed reference still names |
 | Revival is re-upload only | A condemned blob is never revived by copying it — only by re-uploading the original bytes under a fresh identity |
-| Exact-token deletes | Every delete names the exact object incarnation it removes, never "the object at this key" |
+| Exact-token deletes | Every delete of a blob body or a mutable object names the exact object incarnation it removes, never "the object at this key"; write-once metadata is deleted by key |
 | `TOKEN ⟹ CONTENT` | A repeated write token implies unchanged bytes — the backend must never let a token be reused over different content |
 | Fail closed on ambiguity | An operation that may have landed is never treated as one that did not |
 | One content-delete site | Exactly one place in the whole codebase ever deletes a blob body, gated on a previously published `GC` round |
@@ -87,7 +86,8 @@ Each server owns the catalog rows under its own identity and writes only its own
 — that part is shared-nothing, same as `ReplicatedMergeTree` today. What CAS adds is a single
 **shared** resource: the blob content space, addressed purely by content hash, which is
 write-once and conflict-free by construction — two servers writing the same content write the
-same key with the same bytes, so there is nothing to reconcile. The only mutual exclusion CAS
+same key; the stored bytes can differ in the header (build, provenance, intended ref and incarnation tag), and a suitable existing body is reused after a
+`HEAD` when no matching deletion intent exists, so there is nothing to reconcile. The only mutual exclusion CAS
 needs anywhere is a conditional write (create-if-absent, or compare-and-swap on a token) against
 a single object.
 
