@@ -34,7 +34,7 @@
  },
  "links": [
   {
-   "asDropdown": false,
+   "asDropdown": true,
    "icon": "external link",
    "includeVars": true,
    "keepTime": true,
@@ -45,6 +45,18 @@
    "targetBlank": false,
    "title": "CAS dashboards",
    "type": "dashboards"
+  },
+  {
+   "asDropdown": false,
+   "icon": "dashboard",
+   "includeVars": false,
+   "keepTime": true,
+   "tags": [],
+   "targetBlank": false,
+   "title": "SQL version",
+   "tooltip": "The counterpart of this dashboard on the other data source",
+   "type": "link",
+   "url": "/d/cas-sql-incident"
   }
  ],
  "templating": {
@@ -156,7 +168,7 @@
    },
    {
     "name": "disk",
-    "label": "CAS disk (sanitized name)",
+    "label": "Disk",
     "type": "query",
     "datasource": {
      "type": "prometheus",
@@ -182,7 +194,8 @@
     },
     "options": [],
     "regex": "/chi_clickhouse_metric_CASDiskIsLive_(.*)/",
-    "hide": 0
+    "hide": 0,
+    "description": "CAS disk name as it appears in the metric names."
    }
   ]
  },

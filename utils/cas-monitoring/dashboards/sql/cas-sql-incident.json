@@ -34,7 +34,7 @@
  },
  "links": [
   {
-   "asDropdown": false,
+   "asDropdown": true,
    "icon": "external link",
    "includeVars": true,
    "keepTime": true,
@@ -45,6 +45,18 @@
    "targetBlank": false,
    "title": "CAS dashboards",
    "type": "dashboards"
+  },
+  {
+   "asDropdown": false,
+   "icon": "dashboard",
+   "includeVars": false,
+   "keepTime": true,
+   "tags": [],
+   "targetBlank": false,
+   "title": "Prometheus version",
+   "tooltip": "The counterpart of this dashboard on the other data source",
+   "type": "link",
+   "url": "/d/cas-prom-incident"
   }
  ],
  "templating": {
@@ -81,7 +93,7 @@
    },
    {
     "name": "disk",
-    "label": "CAS disk",
+    "label": "Disk",
     "type": "query",
     "datasource": {
      "type": "vertamedia-clickhouse-datasource",
@@ -133,7 +145,7 @@
    },
    {
     "name": "ns",
-    "label": "Namespace / table UUID contains",
+    "label": "Namespace",
     "type": "textbox",
     "query": "",
     "current": {
@@ -141,11 +153,12 @@
      "value": ""
     },
     "options": [],
-    "hide": 0
+    "hide": 0,
+    "description": "Part of the namespace or of the table UUID."
    },
    {
     "name": "part",
-    "label": "Part name (ref_name or old_ref_name)",
+    "label": "Part",
     "type": "textbox",
     "query": "",
     "current": {
@@ -153,11 +166,12 @@
      "value": ""
     },
     "options": [],
-    "hide": 0
+    "hide": 0,
+    "description": "Part name, matched against `ref_name` and `old_ref_name`."
    },
    {
     "name": "blob",
-    "label": "Blob hash contains",
+    "label": "Blob",
     "type": "textbox",
     "query": "",
     "current": {
@@ -165,11 +179,12 @@
      "value": ""
     },
     "options": [],
-    "hide": 0
+    "hide": 0,
+    "description": "Part of the blob hash."
    },
    {
     "name": "qid",
-    "label": "query_id",
+    "label": "Query id",
     "type": "textbox",
     "query": "",
     "current": {
@@ -181,7 +196,7 @@
    },
    {
     "name": "etype",
-    "label": "cas_log event_type",
+    "label": "Event type",
     "type": "query",
     "datasource": {
      "type": "vertamedia-clickhouse-datasource",
@@ -203,11 +218,12 @@
     },
     "options": [],
     "regex": "",
-    "hide": 0
+    "hide": 0,
+    "description": "`event_type` of `system.cas_log`."
    },
    {
     "name": "cstatus",
-    "label": "cas_log status",
+    "label": "Status",
     "type": "query",
     "datasource": {
      "type": "vertamedia-clickhouse-datasource",
@@ -229,7 +245,8 @@
     },
     "options": [],
     "regex": "",
-    "hide": 0
+    "hide": 0,
+    "description": "`status` of `system.cas_log`."
    }
   ]
  },

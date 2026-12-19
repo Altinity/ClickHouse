@@ -34,7 +34,7 @@
  },
  "links": [
   {
-   "asDropdown": false,
+   "asDropdown": true,
    "icon": "external link",
    "includeVars": true,
    "keepTime": true,
@@ -45,6 +45,18 @@
    "targetBlank": false,
    "title": "CAS dashboards",
    "type": "dashboards"
+  },
+  {
+   "asDropdown": false,
+   "icon": "dashboard",
+   "includeVars": false,
+   "keepTime": true,
+   "tags": [],
+   "targetBlank": false,
+   "title": "Prometheus version",
+   "tooltip": "The counterpart of this dashboard on the other data source",
+   "type": "link",
+   "url": "/d/cas-prom-overview"
   }
  ],
  "templating": {
@@ -81,7 +93,7 @@
    },
    {
     "name": "disk",
-    "label": "CAS disk",
+    "label": "Disk",
     "type": "query",
     "datasource": {
      "type": "vertamedia-clickhouse-datasource",
@@ -148,11 +160,11 @@
       "value": "256"
      }
     ],
-    "hide": 0
+    "hide": 2
    },
    {
     "name": "gc_interval_sec",
-    "label": "GC interval, s (cas_gc_interval_sec)",
+    "label": "GC interval, s",
     "type": "textbox",
     "query": "60",
     "current": {
@@ -167,7 +179,8 @@
       "value": "60"
      }
     ],
-    "hide": 0
+    "hide": 0,
+    "description": "The `cas_gc_interval_sec` setting of the disk."
    }
   ]
  },
@@ -187,7 +200,7 @@
   },
   {
    "type": "stat",
-   "title": "Disks not live",
+   "title": "Not live",
    "description": "Servers whose CAS disk does not accept writes: writes paused, lost pool identity, startup or shutdown (asynchronous metric `CASDiskIsLive`, 0 means not live). `state` in `system.cas_disks` tells which. Red above 0. A server that is down drops out of this count: see `Servers not answering`.",
    "targets": [
     {
@@ -262,7 +275,7 @@
   },
   {
    "type": "stat",
-   "title": "Writes paused",
+   "title": "Paused",
    "description": "Servers that refuse writes because the mount lease has too little time left or was lost (`CASDiskWritesPaused` is 1). A pause for too little lease time ends after a lease renewal that leaves enough time (more than the write reserve, 16 s with the defaults on S3). A pause after a lost lease ends only after a remount. Short pauses after a store blip are normal. Counts 0 for a disk that holds no lease: use `Disks not live` for that case.",
    "targets": [
     {
@@ -337,7 +350,7 @@
   },
   {
    "type": "stat",
-   "title": "Write time left",
+   "title": "Write left",
    "description": "Lowest number of seconds any server can still admit writes without a successful lease renewal. The value falls and jumps back after each renewal. Stays low or reaches 0 when renewals fail (store outage, slow store). Empty when no server holds a lease.",
    "targets": [
     {
@@ -416,7 +429,7 @@
   },
   {
    "type": "stat",
-   "title": "Disks without exactly one GC leader",
+   "title": "Not 1 leader",
    "description": "Disks that do not have exactly one GC leader. is_leader is the value at each server's last round, so a handover can show 0 or 2 for a few ticks. Page when it persists for more than 5 min.",
    "targets": [
     {
@@ -566,7 +579,7 @@
   },
   {
    "type": "stat",
-   "title": "Last good GC",
+   "title": "Last GC",
    "description": "Time since the last good GC round, minimum over servers. Orange at 120 s, red at 600 s. Shows \"no value\" until a server of the disk has led a good round since start. The worst disk is in the table below.",
    "targets": [
     {
@@ -646,7 +659,7 @@
   },
   {
    "type": "stat",
-   "title": "GC round running now",
+   "title": "GC running",
    "description": "Time the GC round that is running now has taken, in seconds; the longest over all servers. 0 between rounds: this is not the longest round of the range (see the GC dashboard). A value that keeps growing is a round stuck in a request or phase: open the GC dashboard.",
    "targets": [
     {
@@ -725,7 +738,7 @@
   },
   {
    "type": "stat",
-   "title": "Wedged tables",
+   "title": "Wedged",
    "description": "Ref appends stopped until an uncertain write resolves.",
    "targets": [
     {
@@ -800,7 +813,7 @@
   },
   {
    "type": "stat",
-   "title": "Servers with CAS",
+   "title": "Servers",
    "description": "Number of servers that have a CAS disk. Compare with the expected server count. An unreachable server fails the query, unless the datasource user sets `skip_unavailable_shards = 1`; then the server drops out.",
    "targets": [
     {
@@ -871,7 +884,7 @@
   },
   {
    "type": "stat",
-   "title": "Missing objects",
+   "title": "Missing",
    "description": "Manifest reads that found the object absent or invalid, and GC folds held because a manifest is missing, in the last hour. A held fold (`HeldManifestMissing`) can clear by itself. The rows are in the `Manifest read failures and missing-manifest holds` table of the incident dashboard.",
    "targets": [
     {
@@ -946,7 +959,7 @@
   },
   {
    "type": "stat",
-   "title": "Fsck findings",
+   "title": "Fsck finds",
    "description": "Hard findings of the newest fsck scan per disk: missing blobs, missing or mismatched manifests, broken ref chains, corrupted GC runs. Each server keeps only its own last scan, so the server with the newest scan decides. No data means no scan ran since the servers started (`SYSTEM CAS FSCK`). A failed or partial scan with no findings is shown by `Fsck status` and `Fsck partial`, not here.",
    "targets": [
     {
@@ -1021,7 +1034,7 @@
   },
   {
    "type": "stat",
-   "title": "Last fsck",
+   "title": "Fsck age",
    "description": "Time since the newest fsck scan on any server finished. No data means no scan ran since the servers started.",
    "targets": [
     {
@@ -1100,7 +1113,7 @@
   },
   {
    "type": "stat",
-   "title": "Fsck status",
+   "title": "Fsck",
    "description": "Result of the newest fsck scan: `Ok` when no hard finding is nonzero and the scan is complete, else `Failed`. Failed with `Fsck partial` clear and no findings above means a hard finding that has no metric: read the `SYSTEM CAS FSCK` result. No data means no scan ran.",
    "targets": [
     {
@@ -1276,7 +1289,7 @@
   },
   {
    "type": "stat",
-   "title": "Last GC failed",
+   "title": "GC failed",
    "description": "Servers whose last GC round failed. Round outcomes per server over the last hour: check 4 in docs/en/antalya/cas/operations/health.md#check-gc-rounds.",
    "targets": [
     {
@@ -1355,7 +1368,7 @@
   },
   {
    "type": "stat",
-   "title": "GC back to back",
+   "title": "Back to back",
    "description": "Leader rounds in the last hour after which the next round started at once: the round took at least 90 percent of the time to the next round start. A growing count means GC does not keep up with its period. Needs at least two rounds in the last hour.",
    "targets": [
     {
@@ -1434,7 +1447,7 @@
   },
   {
    "type": "stat",
-   "title": "GC safety events",
+   "title": "Safety",
    "description": "GC safety counter events in the last hour. Standing-row anomaly, unapplied folded transactions, undecodable body, digest mismatch. Not proof of a wrongly deleted object: run SYSTEM CAS FSCK.",
    "targets": [
     {
@@ -1509,7 +1522,7 @@
   },
   {
    "type": "stat",
-   "title": "Mount trouble",
+   "title": "Mount faults",
    "description": "Fences and failed remounts in the last hour: `MountFence` rows and failed `MountRemount` rows.",
    "targets": [
     {
@@ -1588,7 +1601,7 @@
   },
   {
    "type": "stat",
-   "title": "Refused requests",
+   "title": "Refused",
    "description": "Refused or given-up CAS requests in the last hour. Writes that ended without a proven outcome, or that the store refused.",
    "targets": [
     {
@@ -1663,7 +1676,7 @@
   },
   {
    "type": "stat",
-   "title": "Store error rate",
+   "title": "Store errors",
    "description": "Share of object-store requests that failed in the last hour, read and write, all servers selected. Throttling (429, 503) is counted separately. Orange at 3 %, red at 10 %. A small steady share is normal: a test pool under load shows about 0.6 %.",
    "targets": [
     {
@@ -1822,7 +1835,7 @@
   },
   {
    "type": "stat",
-   "title": "Failed part commits",
+   "title": "Failed parts",
    "description": "`NewPart` rows of `system.part_log` with an error other than deduplication (error 389), on the selected disks, in the last hour. A non-replicated `INSERT` that fails to commit leaves no row, so 0 does not rule out a failed commit: check `system.query_log` for exceptions. With a cache disk over the CAS disk, rows name the cache disk and are not counted.",
    "targets": [
     {
@@ -1901,7 +1914,7 @@
   },
   {
    "type": "stat",
-   "title": "Oldest garbage (GC rounds)",
+   "title": "Garbage age",
    "description": "How many GC rounds the oldest condemned blob has waited for deletion, from the newest statistics of each disk. Grows when GC cannot confirm intents (`CASGCIntentCreatesUnconfirmed`) or folds are suppressed (`CASGCFoldsSuppressed`), which holds the intent creates of older candidates. Empty when no candidate exists. Covers only candidates without a confirmed deletion intent: a blob whose intent GC confirmed, or whose body is already deleted, does not count. Orange at 5 rounds, red at 120 rounds. The rule `CasOldestGarbageAgeHigh` fires above 120 for 15 minutes.",
    "targets": [
     {
@@ -3453,7 +3466,7 @@
   },
   {
    "type": "stat",
-   "title": "Live data (stored)",
+   "title": "Live data",
    "description": "Bytes the pool holds for blobs that at least one part references: payload bytes plus one blob header per blob. Approximate: the header size is the variable header_len (256 unless the pool was created with another value). It counts a referenced blob whose body is missing from the bucket, and leaves out garbage and manifests. It counts everything a manifest references, including outdated parts that are not yet removed (compare with system.parts where active = 0). Frequent full-table mutations or merges keep the old parts for `old_parts_lifetime` (8 minutes by default) and remove them in batches, so the figure can stay several times the active size until they are removed: see docs/en/antalya/cas/operations/troubleshooting.md#outdated-parts-hold-bytes. Shows \"no value\", never 0, when the pool shows no statistics or the blob sums are unknown. Disks that mount one pool show the same figures and are added up here: select one disk per pool. The figure is as old as the newest GC fold: see statistics_age_s in the table Garbage now.",
    "targets": [
     {
@@ -3525,7 +3538,7 @@
   },
   {
    "type": "stat",
-   "title": "Garbage share",
+   "title": "Garbage %",
    "description": "Garbage divided by garbage plus live data. Garbage is the stored bytes of the blobs in the deletion pipeline (condemned); live data is as in Live data (stored), so header_len applies. Approximate, and a lower bound: blobs that no part references but GC has not yet condemned, and blobs GC never accounted for, are not counted as garbage. It rises when a large table is dropped and falls as GC deletes. For the bucket itself run SYSTEM CAS FSCK. Shows \"no value\", never 0, when the pool shows no statistics or the figure is unknown (the sums are unknown after an upgrade until SYSTEM CAS GC REBUILD FORCE). Disks that mount one pool show the same figures and are added up here: select one disk per pool. The figure is as old as the newest GC fold: see statistics_age_s in the table Garbage now.",
    "targets": [
     {
@@ -3605,7 +3618,7 @@
   },
   {
    "type": "stat",
-   "title": "References per stored byte (replicas included)",
+   "title": "Refs/byte",
    "description": "Payload bytes summed over all references divided by payload bytes of the distinct referenced blobs. 1 means no sharing; 2 means a stored byte is referenced twice on average, weighted by bytes. Exact for the adopted fold. It includes sharing between replicas of one table on the pool, so it is not the saving of content deduplication alone. Example: three replicas whose parts reference the same blobs read 3, although no two parts hold the same content. Replicas whose merges differ, or that lag, share fewer blobs. Bytes saved = references payload bytes minus distinct payload bytes (panel Deduplication: referenced and stored bytes). Shows \"no value\", never 0, when the pool shows no statistics or the figure is unknown (the sums are unknown after an upgrade until SYSTEM CAS GC REBUILD FORCE). Disks that mount one pool show the same figures and are added up here: select one disk per pool. The figure is as old as the newest GC fold: see statistics_age_s in the table Garbage now.",
    "targets": [
     {
@@ -3678,7 +3691,7 @@
   },
   {
    "type": "stat",
-   "title": "Dropped tables waiting, oldest (GC rounds)",
+   "title": "Drop rounds",
    "description": "GC rounds since the oldest dropped table (a namespace in state Removing) was dropped. Rounds, not seconds: a table dropped seconds ago already counts one round, and a round is the round length plus `cas_gc_interval_sec`: the next tile shows seconds. A small age with a growing count means drops arrive faster or rounds got longer, not that GC stalled: see docs/en/antalya/cas/operations/troubleshooting.md#dropped-tables-growing. Shows \"no value\" when none waits, when the drop round is unknown, and when the pool shows no statistics. The figure is as old as the newest GC fold: see statistics_age_s in the table Garbage now.",
    "targets": [
     {
@@ -3750,7 +3763,7 @@
   },
   {
    "type": "stat",
-   "title": "Pool statistics: unknown sums",
+   "title": "Unknown sums",
    "description": "Whether the pool statistics have all eight byte and count sums. 0: all known. 1: a blob figure is unknown, so the panels that use it (Live data, Garbage share, Deduplication) show no value. 2: a manifest figure is unknown, so the manifest and inline panels that use it show no value. 3: both. Unknown is normal after an upgrade until SYSTEM CAS GC REBUILD FORCE has run (drain condemned candidates first); otherwise see the WARNING of the GC leader for the cause. Shows \"no value\" when the pool shows no statistics.",
    "targets": [
     {
@@ -3925,7 +3938,7 @@
   },
   {
    "type": "stat",
-   "title": "Dropped tables waiting (count)",
+   "title": "Drops",
    "description": "Number of dropped tables (namespaces in state Removing) that GC has not erased yet. About the number of tables dropped during the last two rounds when GC keeps up, so it grows when drops arrive faster than rounds finish. A count that keeps growing while the age tile stays small is the signal: ticket rule `CasNamespaceBacklogGrowing` in the Prometheus rules, docs/en/antalya/cas/operations/troubleshooting.md#dropped-tables-growing. Shows \"no value\" when the pool shows no statistics. The figure is as old as the newest GC fold: see statistics_age_s in the table Garbage now.",
    "targets": [
     {
@@ -3997,7 +4010,7 @@
   },
   {
    "type": "stat",
-   "title": "Dropped tables waiting, oldest (about s)",
+   "title": "Drop age",
    "description": "Oldest dropped table age in seconds, estimated as rounds x (length of the leader's last finished round, when it was good, + `gc_interval_sec`). The rounds are exact and the length is the last one, so the figure is approximate. Shows \"no value\" when none waits, the pool shows no statistics, or the last round of the leader failed.",
    "targets": [
     {
@@ -4069,7 +4082,7 @@
   },
   {
    "type": "stat",
-   "title": "Servers not answering",
+   "title": "No answer",
    "description": "Servers that the selected `cluster` lists but that do not answer: the cluster definition minus the servers that return a row. Needs `skip_unavailable_shards = 1` for the datasource user; without it one unreachable server fails every panel that reads all servers. Red above 0. A running server that waits for its old mount lease at start also does not answer: see docs/en/antalya/cas/operations/health.md#restart-wait.",
    "targets": [
     {

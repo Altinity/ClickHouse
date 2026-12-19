@@ -34,7 +34,7 @@
  },
  "links": [
   {
-   "asDropdown": false,
+   "asDropdown": true,
    "icon": "external link",
    "includeVars": true,
    "keepTime": true,
@@ -45,6 +45,18 @@
    "targetBlank": false,
    "title": "CAS dashboards",
    "type": "dashboards"
+  },
+  {
+   "asDropdown": false,
+   "icon": "dashboard",
+   "includeVars": false,
+   "keepTime": true,
+   "tags": [],
+   "targetBlank": false,
+   "title": "Prometheus version",
+   "tooltip": "The counterpart of this dashboard on the other data source",
+   "type": "link",
+   "url": "/d/cas-prom-gc"
   }
  ],
  "templating": {
@@ -81,7 +93,7 @@
    },
    {
     "name": "disk",
-    "label": "CAS disk",
+    "label": "Disk",
     "type": "query",
     "datasource": {
      "type": "vertamedia-clickhouse-datasource",
@@ -148,7 +160,7 @@
       "value": "256"
      }
     ],
-    "hide": 0
+    "hide": 2
    }
   ]
  },
