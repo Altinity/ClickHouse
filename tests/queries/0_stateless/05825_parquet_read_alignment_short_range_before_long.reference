@@ -1,0 +1,6 @@
+-- the minimum is 1: the pair is cut, the short chunk is a separate task
+20000	799980000
+ok
+-- the minimum is 32768: the cut would leave only the short chunk, it is skipped
+20000	799980000
+ok
