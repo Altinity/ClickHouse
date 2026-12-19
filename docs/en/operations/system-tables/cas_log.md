@@ -198,7 +198,7 @@ writes the same rows again; `gc_round_attempt_id` tells the attempts apart.
 | `PoolStateUnknown` | the pool state could not be established |
 | `PoolUnreachable` | the pool identity could not be read |
 | `PoolVanished` | the pool is gone for good |
-| `PrecommitManifestPending` | an unfinished part's manifest is not uploaded yet |
+| `PrecommitManifestPending` | the manifest of an unfinished part is missing. Despite the name, it is not still being written: it was written and then lost |
 | `RefLogGap` | a ref-log record is missing below a witness |
 | `RefLogInvalid` | a ref-log record cannot be decoded |
 | `RefLogSealUnconsumed` | an older incarnation's records end without a closing record |
@@ -378,7 +378,7 @@ One sentence for each (`event_type`, `status`, `reason`) the server writes.
 | `MountRemount` | `Skipped` | `ForgetInProgress` | The server did not remount because the disk is being forgotten. |
 | `MountRemount` | `Skipped` | `PoolVanished` | The server did not try to remount because the pool is gone for good. |
 | `NamespaceFoldHold` | `Deferred` | `HeldManifestMissing` | GC still holds the reference changes of a namespace at a record whose manifest body was missing in an earlier round. |
-| `NamespaceFoldHold` | `Deferred` | `PrecommitManifestPending` | GC stopped reading the reference changes of a namespace until an unfinished part's manifest is uploaded. |
+| `NamespaceFoldHold` | `Deferred` | `PrecommitManifestPending` | GC stopped reading the reference changes of a namespace because the manifest of an unfinished part is missing; see [when the hold ends](/antalya/cas/architecture/garbage-collection#gc-anomalies). |
 | `NamespaceFoldHold` | `Deferred` | `RefLogGap` | GC stopped reading the reference changes of a namespace at a missing record; it deletes nothing of the pool until the record is readable. |
 | `NamespaceFoldHold` | `Deferred` | `RefLogSealUnconsumed` | GC stopped reading the reference changes of a namespace where an older incarnation's records end without a closing record. |
 | `NamespaceFoldHold` | `Failed` | `CheckpointInvalid` | GC stopped reading the reference changes of a namespace because its checkpoint cannot be decoded. |

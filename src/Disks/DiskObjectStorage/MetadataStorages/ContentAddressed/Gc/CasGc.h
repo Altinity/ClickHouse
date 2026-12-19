@@ -110,7 +110,7 @@ bool shouldDeferRound(size_t changed_shards, bool row_decision_due, uint64_t rou
                       uint64_t fold_threshold, uint64_t fold_max_defer_rounds);
 
 /// One anomaly the fold surfaced (a clamped cursor — a missing committed/removal body, or the fold
-/// barrier on a live missing-body precommit). Surfaced to fsck/logs; recording an anomaly never throws:
+/// barrier on a live precommit whose manifest body is missing). Counted in the round's `anomalies` column; recording one never throws:
 /// the round records the problem and continues, while the affected shard remains conservatively clamped.
 struct RoundAnomaly
 {

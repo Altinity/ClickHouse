@@ -933,6 +933,11 @@ from an earlier round. A manifest found missing in the fold itself is reported a
 | `manifest_body_missing` | a folded owner edge's manifest body is absent | held below that record; re-read next round |
 | `checkpoint_undecodable` | a live/removing life's `_ckpt` is undecodable, absent, or lacks `life_epoch` | folds nothing; held at `cursor + 1` when the life has a sealed cursor |
 
+A `PrecommitManifestPending` hold ends in a later round once the manifest is readable again, or once the durable floor
+of the writing server passes the part's build: the write has ended and no older build of that server is still in
+flight. `SYSTEM CAS DROP POOL MEMBER` also ends it but drops every table of that member; see the
+[decommission preconditions](/antalya/cas/operations/migration#decommission).
+
 **Per-round suppression signals** — not persisted; they force `suppress_destructive` for the
 round. The checkpoint, slice and discovery states are counted only in the suppression log line's frontier-deficit breakdown; a stop request is
 named in that line:

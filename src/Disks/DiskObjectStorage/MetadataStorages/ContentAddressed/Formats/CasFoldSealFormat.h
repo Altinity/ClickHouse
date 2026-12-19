@@ -105,12 +105,11 @@ struct RefHold
     RefTxnId offending_position{};
 
     /// How many rounds have retried `offending_position` without resolving it. Purely observational:
-    /// it is what distinguishes a transient barrier (a writer still uploading a manifest body) from a
-    /// namespace that has been stuck for hours.
+    /// it tells a namespace held for one round from one held for hours.
     uint32_t retry_count = 0;
 
     /// The first round that retries `offending_position`. The fold retries every round today (a hold
-    /// costs one exact `GET`, and a transient barrier must clear the moment its body lands), so this is
+    /// costs one exact `GET`, and a hold must clear the round its cause is resolved), so this is
     /// always `current_round + 1`; it exists so a future backoff policy needs no format change.
     uint64_t next_retry_round = 0;
 

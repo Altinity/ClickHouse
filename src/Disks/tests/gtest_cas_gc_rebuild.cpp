@@ -984,7 +984,7 @@ TEST(CASGCClampSuppression, LandedEdgeBehindClampNeverDeleted)
     EXPECT_EQ(first.ref_log_id, observed_events.back().ref_log_id);
     store->setEventSink(nullptr);
 
-    /// Release the clamp: the precommit's body lands (the build finished staging). The next rounds
+    /// Release the clamp: the precommit's lost body is restored. The next rounds
     /// fold through the barrier, m2's +1 lands, and X is SPARED (entry dropped, blob intact).
     writeManifestRaw(*backend, store->layout(), ns, pre, {blobEntryFor("p", DB::UInt128(1))});
     for (int i = 0; i < 4; ++i)
@@ -1201,8 +1201,9 @@ namespace
 const RootNamespace kWriterNs{"00/aa@cas@"};
 const UInt128 kReusedBody{7};
 
-/// Writer X has a durable precommit of `part_x` whose manifest is still uploading, and it reused body
-/// `kReusedBody`, which no committed part names.
+/// Writer X has a durable precommit of `part_x` whose manifest body is missing, and it reused body `kReusedBody`, which
+/// no committed part names. No writer appends a precommit before its manifest, so the test appends the record directly
+/// to model a body the store lost.
 ManifestRef seedBodilessPrecommitOverReusedBody(Backend & backend, const Layout & layout)
 {
     writeBlobBody(backend, layout, kReusedBody);
@@ -1258,8 +1259,8 @@ TEST(CASGCRebuild, RefusesABaselineThatCannotCountALivePrecommit)
               std::vector<String>{layout.gcStateKey()}) << "the only write after the refusal is the lease give-back";
 }
 
-/// The loss sequence behind the refusal: the precommit's manifest lands, X promotes, and another part
-/// adds and drops the reused body. The body must survive every round that follows.
+/// The loss sequence behind the refusal: the lost manifest is restored, X promotes, and another part adds and drops the
+/// reused body. The body must survive every round that follows.
 TEST(CASGCRebuild, LivePrecommitWithoutAManifestKeepsItsBodyThroughARebuild)
 {
     auto backend = std::make_shared<InMemoryBackend>();
