@@ -336,7 +336,7 @@
    "options": {
     "legend": {
      "displayMode": "table",
-     "placement": "bottom",
+     "placement": "right",
      "calcs": [
       "lastNotNull",
       "max"
@@ -455,7 +455,7 @@
    "options": {
     "legend": {
      "displayMode": "table",
-     "placement": "bottom",
+     "placement": "right",
      "calcs": [
       "lastNotNull",
       "max"
@@ -562,7 +562,7 @@
    "options": {
     "legend": {
      "displayMode": "table",
-     "placement": "bottom",
+     "placement": "right",
      "calcs": [
       "lastNotNull",
       "max"
@@ -653,7 +653,7 @@
    "options": {
     "legend": {
      "displayMode": "table",
-     "placement": "bottom",
+     "placement": "right",
      "calcs": [
       "lastNotNull",
       "max"
@@ -737,7 +737,7 @@
    "options": {
     "legend": {
      "displayMode": "table",
-     "placement": "bottom",
+     "placement": "right",
      "calcs": [
       "lastNotNull",
       "max"
@@ -881,7 +881,7 @@
    "options": {
     "legend": {
      "displayMode": "table",
-     "placement": "bottom",
+     "placement": "right",
      "calcs": [
       "lastNotNull",
       "max"
@@ -1024,7 +1024,7 @@
    "options": {
     "legend": {
      "displayMode": "table",
-     "placement": "bottom",
+     "placement": "right",
      "calcs": [
       "lastNotNull",
       "max"
@@ -1107,7 +1107,7 @@
    "options": {
     "legend": {
      "displayMode": "table",
-     "placement": "bottom",
+     "placement": "right",
      "calcs": [
       "lastNotNull",
       "max"

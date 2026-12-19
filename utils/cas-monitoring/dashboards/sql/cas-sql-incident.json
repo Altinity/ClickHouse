@@ -311,7 +311,8 @@
       "align": "auto",
       "cellOptions": {
        "type": "auto"
-      }
+      },
+      "minWidth": 90
      },
      "noValue": "none"
     },
@@ -516,7 +517,7 @@
    "options": {
     "legend": {
      "displayMode": "table",
-     "placement": "bottom",
+     "placement": "right",
      "calcs": [
       "lastNotNull",
       "max"
@@ -672,7 +673,7 @@
    "options": {
     "legend": {
      "displayMode": "table",
-     "placement": "bottom",
+     "placement": "right",
      "calcs": [
       "lastNotNull",
       "max"
@@ -740,6 +741,9 @@
         "value": null
        }
       ]
+     },
+     "custom": {
+      "minWidth": 90
      }
     },
     "overrides": []
@@ -921,7 +925,8 @@
       "align": "auto",
       "cellOptions": {
        "type": "auto"
-      }
+      },
+      "minWidth": 90
      },
      "noValue": "none: request-level store faults show under Object-store requests"
     },
@@ -955,6 +960,58 @@
           }
          }
         ]
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "event_type"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "event type"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "error_code"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "error code"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "last_seen"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "last seen"
+       },
+       {
+        "id": "custom.width",
+        "value": 190
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "last_error"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "last error"
        }
       ]
      }
@@ -1013,10 +1070,40 @@
       "align": "auto",
       "cellOptions": {
        "type": "auto"
-      }
+      },
+      "minWidth": 90
      }
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "last_error_time"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "last error time"
+       },
+       {
+        "id": "custom.width",
+        "value": 190
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "last_error_message"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "last error message"
+       }
+      ]
+     }
+    ]
    },
    "options": {
     "showHeader": true,
@@ -1071,11 +1158,53 @@
       "align": "auto",
       "cellOptions": {
        "type": "auto"
-      }
+      },
+      "minWidth": 90
      },
      "noValue": "none"
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "event_time"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "event time"
+       },
+       {
+        "id": "custom.width",
+        "value": 190
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "exception_code"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "exception code"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "query_id"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "query id"
+       }
+      ]
+     }
+    ]
    },
    "options": {
     "showHeader": true,
@@ -1139,9 +1268,53 @@
        }
       ]
      },
-     "noValue": "none"
+     "noValue": "none",
+     "custom": {
+      "minWidth": 90
+     }
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "event_time"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "event time"
+       },
+       {
+        "id": "custom.width",
+        "value": 190
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "event_type"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "event type"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "object_key"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "object key"
+       }
+      ]
+     }
+    ]
    },
    "gridPos": {
     "h": 5,
@@ -1201,9 +1374,113 @@
        }
       ]
      },
-     "noValue": "none"
+     "noValue": "none",
+     "custom": {
+      "minWidth": 90
+     }
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "event_time"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "event time"
+       },
+       {
+        "id": "custom.width",
+        "value": 190
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "event_type"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "event type"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "namespace"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 320
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "ref_name"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "ref name"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "manifest_id"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "manifest id"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "blob_hash"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "blob hash"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "object_key"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "object key"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "query_id"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "query id"
+       }
+      ]
+     }
+    ]
    },
    "gridPos": {
     "h": 5,
@@ -1386,7 +1663,7 @@
    "options": {
     "legend": {
      "displayMode": "table",
-     "placement": "bottom",
+     "placement": "right",
      "calcs": [
       "lastNotNull",
       "max"
@@ -1459,7 +1736,8 @@
       "align": "auto",
       "cellOptions": {
        "type": "auto"
-      }
+      },
+      "minWidth": 90
      }
     },
     "overrides": [
@@ -1500,6 +1778,102 @@
           }
          }
         ]
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "time"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 230
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "event_type"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "event type"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "server_root_id"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "server root id"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "writer_epoch"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "writer epoch"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "old_writer_epoch"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "old writer epoch"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "remount_number"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "remount number"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "lease_renewal_number"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "lease renewal number"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "duration_ms"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "duration, ms"
        }
       ]
      }
@@ -1558,11 +1932,37 @@
       "align": "auto",
       "cellOptions": {
        "type": "auto"
-      }
+      },
+      "minWidth": 90
      },
      "noValue": "none"
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "hour"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 190
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "remounts_failed"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "remounts failed"
+       }
+      ]
+     }
+    ]
    },
    "options": {
     "showHeader": true,
@@ -1652,8 +2052,8 @@
    },
    "options": {
     "legend": {
-     "displayMode": "table",
-     "placement": "bottom",
+     "displayMode": "list",
+     "placement": "right",
      "calcs": [
       "lastNotNull",
       "max"
@@ -1713,7 +2113,8 @@
       "align": "auto",
       "cellOptions": {
        "type": "auto"
-      }
+      },
+      "minWidth": 90
      }
     },
     "overrides": [
@@ -1758,6 +2159,162 @@
           }
          }
         ]
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "time"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 230
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "event_type"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "event type"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "error_code"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "error code"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "ref_name"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "ref name"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "old_ref_name"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "old ref name"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "namespace"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 320
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "manifest_id"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "manifest id"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "blob_hash"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "blob hash"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "payload_bytes"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "payload bytes"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "stored_bytes"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "stored bytes"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "duration_ms"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "duration, ms"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "gc_round_number"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "round"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "query_id"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "query id"
        }
       ]
      }
@@ -1816,7 +2373,8 @@
       "align": "auto",
       "cellOptions": {
        "type": "auto"
-      }
+      },
+      "minWidth": 90
      }
     },
     "overrides": [
@@ -1859,6 +2417,190 @@
         ]
        }
       ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "event_time"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "event time"
+       },
+       {
+        "id": "custom.width",
+        "value": 190
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "disk_name"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "disk"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "gc_round_number"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "round"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "query_id"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "query id"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "error_code"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "error code"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "duration_s"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "duration, s"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "blobs_newly_condemned"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "blobs newly condemned"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "blobs_deleted"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "blobs deleted"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "blobs_spared"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "blobs spared"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "blob_delete_failures"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "blob delete failures"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "mounts_fenced"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "mounts fenced"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "is_deletion_suppressed"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "is deletion suppressed"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "namespaces_held"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "namespaces held"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "blobs_pending_delete"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "blobs pending delete"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "gc_generation"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "GC generation"
+       }
+      ]
      }
     ]
    },
@@ -1881,12 +2623,12 @@
   {
    "type": "table",
    "title": "Logs behind these dashboards: how far back they go",
-   "description": "Oldest row in each log table on the datasource's server only. These dashboards cannot answer about anything older.",
+   "description": "Oldest row in each log table on every server of the cluster. These dashboards cannot answer about anything older.",
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT server, log, oldest, dateDiff('day', oldest, now()) AS days FROM (\n  SELECT hostName() AS server, 'cas_log' AS log, min(event_time) AS oldest FROM system.cas_log GROUP BY server\n  UNION ALL SELECT hostName(), 'cas_gc_log', min(event_time) FROM system.cas_gc_log GROUP BY 1\n  UNION ALL SELECT hostName(), 'metric_log', min(event_time) FROM system.metric_log GROUP BY 1\n  UNION ALL SELECT hostName(), 'asynchronous_metric_log', min(event_time) FROM system.asynchronous_metric_log GROUP BY 1\n  UNION ALL SELECT hostName(), 'part_log', min(event_time) FROM system.part_log GROUP BY 1\n) ORDER BY server, log",
-     "rawQuery": "SELECT server, log, oldest, dateDiff('day', oldest, now()) AS days FROM (\n  SELECT hostName() AS server, 'cas_log' AS log, min(event_time) AS oldest FROM system.cas_log GROUP BY server\n  UNION ALL SELECT hostName(), 'cas_gc_log', min(event_time) FROM system.cas_gc_log GROUP BY 1\n  UNION ALL SELECT hostName(), 'metric_log', min(event_time) FROM system.metric_log GROUP BY 1\n  UNION ALL SELECT hostName(), 'asynchronous_metric_log', min(event_time) FROM system.asynchronous_metric_log GROUP BY 1\n  UNION ALL SELECT hostName(), 'part_log', min(event_time) FROM system.part_log GROUP BY 1\n) ORDER BY server, log",
+     "query": "SELECT server, log, oldest, dateDiff('day', oldest, now()) AS days FROM (\n  SELECT hostname AS server, 'cas_log' AS log, min(event_time) AS oldest FROM clusterAllReplicas('$cluster', system.cas_log) GROUP BY server\n  UNION ALL SELECT hostname, 'cas_gc_log', min(event_time) FROM clusterAllReplicas('$cluster', system.cas_gc_log) GROUP BY 1\n  UNION ALL SELECT hostname, 'metric_log', min(event_time) FROM clusterAllReplicas('$cluster', system.metric_log) GROUP BY 1\n  UNION ALL SELECT hostname, 'asynchronous_metric_log', min(event_time) FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log) GROUP BY 1\n  UNION ALL SELECT hostname, 'part_log', min(event_time) FROM clusterAllReplicas('$cluster', system.part_log) GROUP BY 1\n) ORDER BY server, log",
+     "rawQuery": "SELECT server, log, oldest, dateDiff('day', oldest, now()) AS days FROM (\n  SELECT hostname AS server, 'cas_log' AS log, min(event_time) AS oldest FROM clusterAllReplicas('$cluster', system.cas_log) GROUP BY server\n  UNION ALL SELECT hostname, 'cas_gc_log', min(event_time) FROM clusterAllReplicas('$cluster', system.cas_gc_log) GROUP BY 1\n  UNION ALL SELECT hostname, 'metric_log', min(event_time) FROM clusterAllReplicas('$cluster', system.metric_log) GROUP BY 1\n  UNION ALL SELECT hostname, 'asynchronous_metric_log', min(event_time) FROM clusterAllReplicas('$cluster', system.asynchronous_metric_log) GROUP BY 1\n  UNION ALL SELECT hostname, 'part_log', min(event_time) FROM clusterAllReplicas('$cluster', system.part_log) GROUP BY 1\n) ORDER BY server, log",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -1923,9 +2665,25 @@
         "value": null
        }
       ]
+     },
+     "custom": {
+      "minWidth": 90
      }
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "oldest"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 190
+       }
+      ]
+     }
+    ]
    },
    "gridPos": {
     "h": 6,

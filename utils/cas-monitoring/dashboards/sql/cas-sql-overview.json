@@ -2756,7 +2756,8 @@
       "align": "auto",
       "cellOptions": {
        "type": "auto"
-      }
+      },
+      "minWidth": 90
      }
     },
     "overrides": [
@@ -2841,12 +2842,16 @@
        {
         "id": "custom.cellOptions",
         "value": {
-         "type": "color-background"
+         "type": "color-text"
         }
        },
        {
         "id": "unit",
         "value": "ms"
+       },
+       {
+        "id": "displayName",
+        "value": "write admission"
        }
       ]
      },
@@ -2862,7 +2867,7 @@
          "mode": "absolute",
          "steps": [
           {
-           "color": "green",
+           "color": "text",
            "value": null
           },
           {
@@ -2875,8 +2880,112 @@
        {
         "id": "custom.cellOptions",
         "value": {
-         "type": "color-background"
+         "type": "color-text"
         }
+       },
+       {
+        "id": "displayName",
+        "value": "namespaces wedged"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "disk_name"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "disk"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "state_detail"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "state detail"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "non_live_start_time"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "not live since"
+       },
+       {
+        "id": "custom.width",
+        "value": 190
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "is_read_only"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "is read only"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "writer_epoch"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "writer epoch"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "lease_renewal_state"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "lease renewal state"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "lease_renewal_attempts"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "lease renewal attempts"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "last_lease_renewal_error"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "last lease renewal error"
        }
       ]
      }
@@ -2935,7 +3044,8 @@
       "align": "auto",
       "cellOptions": {
        "type": "auto"
-      }
+      },
+      "minWidth": 90
      }
     },
     "overrides": [
@@ -2968,7 +3078,7 @@
        {
         "id": "custom.cellOptions",
         "value": {
-         "type": "color-background"
+         "type": "color-text"
         }
        }
       ]
@@ -2985,7 +3095,7 @@
          "mode": "absolute",
          "steps": [
           {
-           "color": "green",
+           "color": "text",
            "value": null
           },
           {
@@ -3002,12 +3112,16 @@
        {
         "id": "custom.cellOptions",
         "value": {
-         "type": "color-background"
+         "type": "color-text"
         }
        },
        {
         "id": "unit",
         "value": "s"
+       },
+       {
+        "id": "displayName",
+        "value": "last success age"
        }
       ]
      },
@@ -3023,7 +3137,7 @@
          "mode": "absolute",
          "steps": [
           {
-           "color": "green",
+           "color": "text",
            "value": null
           },
           {
@@ -3040,8 +3154,60 @@
        {
         "id": "custom.cellOptions",
         "value": {
-         "type": "color-background"
+         "type": "color-text"
         }
+       },
+       {
+        "id": "displayName",
+        "value": "too few changes rounds"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "disk_name"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "disk"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "running_now"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "running now"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "leader_host"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "leader host"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "leader_last_status"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "leader last status"
        }
       ]
      }
@@ -3100,7 +3266,8 @@
       "align": "auto",
       "cellOptions": {
        "type": "auto"
-      }
+      },
+      "minWidth": 90
      },
      "noValue": "none"
     },
@@ -3146,6 +3313,82 @@
           }
          }
         ]
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "disk_name"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "disk"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "server_root_id"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "server root id"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "writer_epoch"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "writer epoch"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "lease_expiration_time"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "lease expiration time"
+       },
+       {
+        "id": "custom.width",
+        "value": 210
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "is_fenced"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "is fenced"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "is_retirement_verified"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "is retirement verified"
        }
       ]
      }
@@ -3204,7 +3447,8 @@
       "align": "auto",
       "cellOptions": {
        "type": "auto"
-      }
+      },
+      "minWidth": 90
      }
     },
     "overrides": [
@@ -3217,6 +3461,22 @@
        {
         "id": "unit",
         "value": "s"
+       },
+       {
+        "id": "displayName",
+        "value": "uptime"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "version"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 220
        }
       ]
      }
@@ -3275,7 +3535,8 @@
       "align": "auto",
       "cellOptions": {
        "type": "auto"
-      }
+      },
+      "minWidth": 90
      }
     },
     "overrides": [
@@ -3288,6 +3549,10 @@
        {
         "id": "unit",
         "value": "bytes"
+       },
+       {
+        "id": "displayName",
+        "value": "garbage bytes"
        }
       ]
      },
@@ -3303,7 +3568,7 @@
          "mode": "absolute",
          "steps": [
           {
-           "color": "green",
+           "color": "text",
            "value": null
           },
           {
@@ -3320,8 +3585,12 @@
        {
         "id": "custom.cellOptions",
         "value": {
-         "type": "color-background"
+         "type": "color-text"
         }
+       },
+       {
+        "id": "displayName",
+        "value": "oldest candidate, rounds"
        }
       ]
      },
@@ -3337,7 +3606,7 @@
          "mode": "absolute",
          "steps": [
           {
-           "color": "green",
+           "color": "text",
            "value": null
           },
           {
@@ -3354,12 +3623,16 @@
        {
         "id": "custom.cellOptions",
         "value": {
-         "type": "color-background"
+         "type": "color-text"
         }
        },
        {
         "id": "unit",
         "value": "s"
+       },
+       {
+        "id": "displayName",
+        "value": "stats age"
        }
       ]
      },
@@ -3375,7 +3648,7 @@
          "mode": "absolute",
          "steps": [
           {
-           "color": "green",
+           "color": "text",
            "value": null
           },
           {
@@ -3392,12 +3665,52 @@
        {
         "id": "custom.cellOptions",
         "value": {
-         "type": "color-background"
+         "type": "color-text"
         }
        },
        {
         "id": "unit",
         "value": "s"
+       },
+       {
+        "id": "displayName",
+        "value": "oldest server age"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "disk_name"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "disk"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "garbage_blobs"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "garbage blobs"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "oldest_server"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "oldest server"
        }
       ]
      }
@@ -3456,7 +3769,8 @@
       "align": "auto",
       "cellOptions": {
        "type": "auto"
-      }
+      },
+      "minWidth": 90
      },
      "noValue": "none"
     },
@@ -3506,6 +3820,50 @@
           }
          }
         ]
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "disk_name"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "disk"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "oldest_lease_expiration"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "oldest lease expiration"
+       },
+       {
+        "id": "custom.width",
+        "value": 210
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "newest_lease_expiration"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "newest lease expiration"
+       },
+       {
+        "id": "custom.width",
+        "value": 210
        }
       ]
      }
@@ -3673,7 +4031,7 @@
    "options": {
     "legend": {
      "displayMode": "table",
-     "placement": "bottom",
+     "placement": "right",
      "calcs": [
       "lastNotNull",
       "max"
@@ -3917,7 +4275,7 @@
    "options": {
     "legend": {
      "displayMode": "table",
-     "placement": "bottom",
+     "placement": "right",
      "calcs": [
       "lastNotNull",
       "max"

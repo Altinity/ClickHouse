@@ -215,7 +215,8 @@
       "align": "auto",
       "cellOptions": {
        "type": "auto"
-      }
+      },
+      "minWidth": 90
      }
     },
     "overrides": [
@@ -260,6 +261,10 @@
           }
          }
         ]
+       },
+       {
+        "id": "displayName",
+        "value": "last round status"
        }
       ]
      },
@@ -275,7 +280,7 @@
          "mode": "absolute",
          "steps": [
           {
-           "color": "green",
+           "color": "text",
            "value": null
           },
           {
@@ -292,8 +297,164 @@
        {
         "id": "custom.cellOptions",
         "value": {
-         "type": "color-background"
+         "type": "color-text"
         }
+       },
+       {
+        "id": "displayName",
+        "value": "too few changes rounds"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "disk_name"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "disk"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "is_leader"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "is leader"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "last_tick_time"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "last tick time"
+       },
+       {
+        "id": "custom.width",
+        "value": 190
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "next_tick_time"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "next tick time"
+       },
+       {
+        "id": "custom.width",
+        "value": 190
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "leader_server_root_id"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "leader server root id"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "leader_last_progress_time"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "leader last progress time"
+       },
+       {
+        "id": "custom.width",
+        "value": 190
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "last_round_end_time"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "last round end time"
+       },
+       {
+        "id": "custom.width",
+        "value": 190
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "last_round_s"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "last round, s"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "last_success_time"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "last success time"
+       },
+       {
+        "id": "custom.width",
+        "value": 190
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "last_error_code"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "last error code"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "last_error"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "last error"
        }
       ]
      }
@@ -352,7 +513,8 @@
       "align": "auto",
       "cellOptions": {
        "type": "auto"
-      }
+      },
+      "minWidth": 90
      },
      "noValue": "none"
     },
@@ -369,7 +531,7 @@
          "mode": "absolute",
          "steps": [
           {
-           "color": "green",
+           "color": "text",
            "value": null
           },
           {
@@ -386,12 +548,136 @@
        {
         "id": "custom.cellOptions",
         "value": {
-         "type": "color-background"
+         "type": "color-text"
         }
        },
        {
         "id": "unit",
         "value": "s"
+       },
+       {
+        "id": "displayName",
+        "value": "phase time"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "disk_name"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "disk"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "gc_round_number"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "round"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "round_s"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "round, s"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "phase"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 230
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "phase_number"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "phase number"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "phases_in_round"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "phases in round"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "phase_work_done"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "phase work done"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "phase_work_total"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "phase work total"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "phase_pct"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "phase, %"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "query_id"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "query id"
        }
       ]
      }
@@ -486,7 +772,7 @@
    },
    "id": 4,
    "gridPos": {
-    "h": 8,
+    "h": 10,
     "w": 8,
     "x": 0,
     "y": 7
@@ -552,7 +838,7 @@
     "overrides": []
    },
    "gridPos": {
-    "h": 8,
+    "h": 10,
     "w": 8,
     "x": 8,
     "y": 7
@@ -651,7 +937,7 @@
     ]
    },
    "gridPos": {
-    "h": 8,
+    "h": 10,
     "w": 8,
     "x": 16,
     "y": 7
@@ -744,7 +1030,7 @@
    "options": {
     "legend": {
      "displayMode": "table",
-     "placement": "bottom",
+     "placement": "right",
      "calcs": [
       "lastNotNull",
       "max"
@@ -760,7 +1046,7 @@
     "h": 8,
     "w": 12,
     "x": 0,
-    "y": 15
+    "y": 17
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -804,7 +1090,8 @@
       "align": "auto",
       "cellOptions": {
        "type": "auto"
-      }
+      },
+      "minWidth": 90
      },
      "noValue": "none"
     },
@@ -840,6 +1127,82 @@
         ]
        }
       ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "event_time"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "event time"
+       },
+       {
+        "id": "custom.width",
+        "value": 190
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "disk_name"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "disk"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "gc_round_number"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "round"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "error_code"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "error code"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "duration_s"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "duration, s"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "gc_round_attempt_id"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "round attempt"
+       }
+      ]
      }
     ]
    },
@@ -852,7 +1215,7 @@
     "h": 8,
     "w": 12,
     "x": 12,
-    "y": 15
+    "y": 17
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -918,10 +1281,10 @@
     "overrides": []
    },
    "gridPos": {
-    "h": 8,
+    "h": 10,
     "w": 8,
     "x": 0,
-    "y": 23
+    "y": 25
    },
    "options": {
     "legend": {
@@ -992,10 +1355,10 @@
     "overrides": []
    },
    "gridPos": {
-    "h": 8,
+    "h": 10,
     "w": 8,
     "x": 8,
-    "y": 23
+    "y": 25
    },
    "options": {
     "legend": {
@@ -1193,10 +1556,10 @@
    },
    "id": 23,
    "gridPos": {
-    "h": 8,
+    "h": 10,
     "w": 8,
     "x": 16,
-    "y": 23
+    "y": 25
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -1248,15 +1611,71 @@
         "value": null
        }
       ]
+     },
+     "custom": {
+      "minWidth": 90
      }
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "time"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 190
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "round_s"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "round, s"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "slowest_phase"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "slowest phase"
+       },
+       {
+        "id": "custom.width",
+        "value": 230
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "slowest_phase_s"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "slowest phase, s"
+       }
+      ]
+     }
+    ]
    },
    "gridPos": {
     "h": 8,
     "w": 24,
     "x": 0,
-    "y": 31
+    "y": 35
    },
    "options": {
     "showHeader": true,
@@ -1273,7 +1692,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 39
+    "y": 43
    },
    "id": 12
   },
@@ -1337,7 +1756,7 @@
    "options": {
     "legend": {
      "displayMode": "table",
-     "placement": "bottom",
+     "placement": "right",
      "calcs": [
       "lastNotNull",
       "max"
@@ -1353,7 +1772,7 @@
     "h": 8,
     "w": 12,
     "x": 0,
-    "y": 40
+    "y": 44
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -1397,7 +1816,8 @@
       "align": "auto",
       "cellOptions": {
        "type": "auto"
-      }
+      },
+      "minWidth": 90
      }
     },
     "overrides": [
@@ -1410,6 +1830,10 @@
        {
         "id": "unit",
         "value": "s"
+       },
+       {
+        "id": "displayName",
+        "value": "p50"
        }
       ]
      },
@@ -1422,6 +1846,10 @@
        {
         "id": "unit",
         "value": "s"
+       },
+       {
+        "id": "displayName",
+        "value": "p99"
        }
       ]
      },
@@ -1434,6 +1862,22 @@
        {
         "id": "unit",
         "value": "s"
+       },
+       {
+        "id": "displayName",
+        "value": "max"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "phase"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 230
        }
       ]
      }
@@ -1448,7 +1892,7 @@
     "h": 8,
     "w": 12,
     "x": 12,
-    "y": 40
+    "y": 44
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -1500,15 +1944,103 @@
         "value": null
        }
       ]
+     },
+     "custom": {
+      "minWidth": 90
      }
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "phase"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 230
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "total_ms"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "total, ms"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "ms_per_item"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "ms per item"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "s3_requests"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "S3 requests"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "requests_per_item"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "requests per item"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "store_ms_summed"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "store ms summed"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "cpu_ms_summed"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "CPU ms summed"
+       }
+      ]
+     }
+    ]
    },
    "gridPos": {
     "h": 9,
     "w": 24,
     "x": 0,
-    "y": 48
+    "y": 52
    },
    "options": {
     "showHeader": true,
@@ -1553,11 +2085,49 @@
       "align": "auto",
       "cellOptions": {
        "type": "auto"
-      }
+      },
+      "minWidth": 90
      },
      "noValue": "none"
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "phase"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 230
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "last"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 190
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "last_error"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "last error"
+       }
+      ]
+     }
+    ]
    },
    "options": {
     "showHeader": true,
@@ -1568,7 +2138,7 @@
     "h": 5,
     "w": 12,
     "x": 0,
-    "y": 57
+    "y": 61
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -1612,10 +2182,64 @@
       "align": "auto",
       "cellOptions": {
        "type": "auto"
-      }
+      },
+      "minWidth": 90
      }
     },
-    "overrides": []
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "event_time"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "event time"
+       },
+       {
+        "id": "custom.width",
+        "value": 190
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "disk_name"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "disk"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "gc_round_number"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "round"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "already_fenced"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "already fenced"
+       }
+      ]
+     }
+    ]
    },
    "options": {
     "showHeader": true,
@@ -1626,7 +2250,7 @@
     "h": 5,
     "w": 12,
     "x": 12,
-    "y": 57
+    "y": 61
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -1642,7 +2266,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 62
+    "y": 66
    },
    "id": 18
   },
@@ -1743,7 +2367,7 @@
    "options": {
     "legend": {
      "displayMode": "table",
-     "placement": "bottom",
+     "placement": "right",
      "calcs": [
       "lastNotNull",
       "max"
@@ -1759,7 +2383,7 @@
     "h": 8,
     "w": 12,
     "x": 0,
-    "y": 63
+    "y": 67
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -1887,7 +2511,7 @@
    "options": {
     "legend": {
      "displayMode": "table",
-     "placement": "bottom",
+     "placement": "right",
      "calcs": [
       "lastNotNull",
       "max"
@@ -1903,7 +2527,7 @@
     "h": 8,
     "w": 12,
     "x": 12,
-    "y": 63
+    "y": 67
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -1986,7 +2610,7 @@
     "h": 8,
     "w": 12,
     "x": 0,
-    "y": 71
+    "y": 75
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -2069,7 +2693,7 @@
     "h": 8,
     "w": 12,
     "x": 12,
-    "y": 71
+    "y": 75
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -2170,7 +2794,7 @@
     "h": 8,
     "w": 12,
     "x": 0,
-    "y": 79
+    "y": 83
    }
   },
   {
@@ -2267,7 +2891,7 @@
     "h": 8,
     "w": 12,
     "x": 12,
-    "y": 79
+    "y": 83
    }
   },
   {
@@ -2279,7 +2903,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 87
+    "y": 91
    },
    "id": 24
   },
@@ -2320,7 +2944,8 @@
       "align": "auto",
       "cellOptions": {
        "type": "auto"
-      }
+      },
+      "minWidth": 90
      },
      "noValue": "no value"
     },
@@ -2334,6 +2959,10 @@
        {
         "id": "unit",
         "value": "bytes"
+       },
+       {
+        "id": "displayName",
+        "value": "condemned bytes"
        }
       ]
      },
@@ -2346,6 +2975,10 @@
        {
         "id": "unit",
         "value": "s"
+       },
+       {
+        "id": "displayName",
+        "value": "stats age"
        }
       ]
      },
@@ -2361,7 +2994,7 @@
          "mode": "absolute",
          "steps": [
           {
-           "color": "green",
+           "color": "text",
            "value": null
           },
           {
@@ -2374,8 +3007,12 @@
        {
         "id": "custom.cellOptions",
         "value": {
-         "type": "color-background"
+         "type": "color-text"
         }
+       },
+       {
+        "id": "displayName",
+        "value": "tables stuck removing"
        }
       ]
      },
@@ -2391,7 +3028,7 @@
          "mode": "absolute",
          "steps": [
           {
-           "color": "green",
+           "color": "text",
            "value": null
           },
           {
@@ -2404,8 +3041,12 @@
        {
         "id": "custom.cellOptions",
         "value": {
-         "type": "color-background"
+         "type": "color-text"
         }
+       },
+       {
+        "id": "displayName",
+        "value": "tables held"
        }
       ]
      },
@@ -2418,6 +3059,10 @@
        {
         "id": "unit",
         "value": "bytes"
+       },
+       {
+        "id": "displayName",
+        "value": "live stored"
        }
       ]
      },
@@ -2430,6 +3075,10 @@
        {
         "id": "unit",
         "value": "bytes"
+       },
+       {
+        "id": "displayName",
+        "value": "manifest bytes"
        }
       ]
      },
@@ -2442,6 +3091,10 @@
        {
         "id": "unit",
         "value": "bytes"
+       },
+       {
+        "id": "displayName",
+        "value": "inline bytes"
        }
       ]
      },
@@ -2454,6 +3107,10 @@
        {
         "id": "unit",
         "value": "percentunit"
+       },
+       {
+        "id": "displayName",
+        "value": "garbage share"
        }
       ]
      },
@@ -2466,6 +3123,190 @@
        {
         "id": "decimals",
         "value": 2
+       },
+       {
+        "id": "displayName",
+        "value": "dedup by bytes"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "disk_name"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "disk"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "ns_live"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "tables live"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "ns_creating"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "tables creating"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "ns_removing"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "tables removing"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "roots_live"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "roots live"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "roots_fenced"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "roots fenced"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "ref_log_objects"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "ref log objects"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "blobs_referenced"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "blobs referenced"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "blob_references"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "blob references"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "dedup_by_count"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "dedup by count"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "blobs_condemned"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "blobs condemned"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "referenced_payload_bytes"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "referenced payload bytes"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "reference_payload_bytes"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "reference payload bytes"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "inline_files"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "inline files"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "oldest_removing_age_rounds"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "oldest removing, rounds"
        }
       ]
      }
@@ -2480,7 +3321,7 @@
     "h": 7,
     "w": 24,
     "x": 0,
-    "y": 88
+    "y": 92
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -2552,7 +3393,7 @@
     "h": 4,
     "w": 8,
     "x": 0,
-    "y": 95
+    "y": 99
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -2624,7 +3465,7 @@
     "h": 4,
     "w": 8,
     "x": 8,
-    "y": 95
+    "y": 99
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -2700,7 +3541,7 @@
     "h": 4,
     "w": 8,
     "x": 16,
-    "y": 95
+    "y": 99
    }
   },
   {
@@ -2776,10 +3617,10 @@
    },
    "id": 26,
    "gridPos": {
-    "h": 7,
+    "h": 10,
     "w": 8,
     "x": 0,
-    "y": 99
+    "y": 103
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -2859,10 +3700,10 @@
    },
    "id": 27,
    "gridPos": {
-    "h": 7,
+    "h": 10,
     "w": 8,
     "x": 8,
-    "y": 99
+    "y": 103
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -2942,10 +3783,10 @@
    },
    "id": 28,
    "gridPos": {
-    "h": 7,
+    "h": 10,
     "w": 8,
     "x": 16,
-    "y": 99
+    "y": 103
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -3036,7 +3877,7 @@
     "h": 8,
     "w": 12,
     "x": 0,
-    "y": 106
+    "y": 113
    },
    "options": {
     "legend": {
@@ -3144,7 +3985,7 @@
     "h": 8,
     "w": 12,
     "x": 12,
-    "y": 106
+    "y": 113
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -3188,7 +4029,8 @@
       "align": "auto",
       "cellOptions": {
        "type": "auto"
-      }
+      },
+      "minWidth": 90
      }
     },
     "overrides": [
@@ -3201,6 +4043,22 @@
        {
         "id": "unit",
         "value": "bytes"
+       },
+       {
+        "id": "displayName",
+        "value": "manifest bytes"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "namespace"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 320
        }
       ]
      }
@@ -3215,7 +4073,7 @@
     "h": 7,
     "w": 24,
     "x": 0,
-    "y": 114
+    "y": 121
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -3303,7 +4161,7 @@
     "h": 8,
     "w": 12,
     "x": 0,
-    "y": 121
+    "y": 128
    }
   },
   {
@@ -3404,7 +4262,7 @@
     "h": 8,
     "w": 12,
     "x": 12,
-    "y": 121
+    "y": 128
    }
   },
   {
@@ -3505,7 +4363,7 @@
     "h": 8,
     "w": 12,
     "x": 0,
-    "y": 129
+    "y": 136
    }
   },
   {
@@ -3606,7 +4464,7 @@
     "h": 8,
     "w": 12,
     "x": 12,
-    "y": 129
+    "y": 136
    }
   },
   {
@@ -3618,7 +4476,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 137
+    "y": 144
    },
    "id": 34
   },
@@ -3695,10 +4553,10 @@
    },
    "id": 35,
    "gridPos": {
-    "h": 7,
+    "h": 10,
     "w": 8,
     "x": 0,
-    "y": 138
+    "y": 145
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -3827,10 +4685,10 @@
    },
    "id": 36,
    "gridPos": {
-    "h": 7,
+    "h": 10,
     "w": 8,
     "x": 8,
-    "y": 138
+    "y": 145
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -3971,10 +4829,10 @@
    },
    "id": 37,
    "gridPos": {
-    "h": 7,
+    "h": 10,
     "w": 8,
     "x": 16,
-    "y": 138
+    "y": 145
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -3990,7 +4848,7 @@
     "h": 1,
     "w": 24,
     "x": 0,
-    "y": 145
+    "y": 155
    },
    "id": 38,
    "description": ""
@@ -4071,7 +4929,7 @@
     "h": 7,
     "w": 12,
     "x": 0,
-    "y": 146
+    "y": 156
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -4168,7 +5026,7 @@
     "h": 7,
     "w": 12,
     "x": 12,
-    "y": 146
+    "y": 156
    },
    "datasource": {
     "type": "vertamedia-clickhouse-datasource",
@@ -4220,6 +5078,9 @@
         "value": null
        }
       ]
+     },
+     "custom": {
+      "minWidth": 90
      }
     },
     "overrides": [
@@ -4236,6 +5097,46 @@
        {
         "id": "decimals",
         "value": 1
+       },
+       {
+        "id": "displayName",
+        "value": "used share"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "reads_ahead"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "reads ahead"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "reads_ahead_used"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "reads ahead used"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "reads_inline"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "reads inline"
        }
       ]
      }
@@ -4245,7 +5146,7 @@
     "h": 7,
     "w": 24,
     "x": 0,
-    "y": 153
+    "y": 163
    },
    "options": {
     "showHeader": true,
