@@ -228,7 +228,7 @@ The full table of messages, and what a retry does in each case, is in [troublesh
 - `last_success_time` gets older. `CASGCLastSuccessAgeSeconds_cas` grows or is absent.
 - The pool numbers of check 5 do not change. Space in the bucket keeps growing.
 
-**Why:** someone ran `SYSTEM CAS GC STOP`, or the scheduler stopped by itself because the pool is forgotten or unusable, or the disk has no `GC` scheduler.
+**Why:** someone ran `SYSTEM CAS GC STOP`, or the scheduler stopped by itself because the pool was replaced, lost its identity or is being forgotten, or the disk has no `GC` scheduler.
 
 To see since when `GC` is stopped, read `gc_stopped_since` in `system.cas_gc` or the gauge `CASGCStoppedSeconds_cas`. To see who ran `SYSTEM CAS GC STOP`, search `system.query_log` on that server.
 

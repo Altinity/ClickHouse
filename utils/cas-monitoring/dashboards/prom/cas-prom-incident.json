@@ -778,7 +778,7 @@
   {
    "type": "timeseries",
    "title": "Lease, write pause and remount events per minute",
-   "description": "`write paused` (`CASMountWritePauses`): the server paused writes because its lease had too little time left. A pause that ends in a renewal is not a lease loss, so `lease lost` stays flat. All lines are flat zero when healthy. Lines appear only while a counter moves. Also empty when no server of the selection is scraped: see `Down` on the Prometheus overview.",
+   "description": "`write paused` (`CASMountWritePauses`): the server paused writes because its lease had too little time left. A pause that ends in a renewal is not a lease loss, so `lease lost` stays flat. No line shows when healthy: a line appears only while a counter moves. Also empty when no server of the selection is scraped: see `Down` on the Prometheus overview.",
    "targets": [
     {
      "refId": "A",

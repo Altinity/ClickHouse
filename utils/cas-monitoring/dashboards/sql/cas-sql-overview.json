@@ -2604,7 +2604,7 @@
   {
    "type": "stat",
    "title": "Drop rounds",
-   "description": "GC rounds since the oldest dropped table (a namespace in state Removing) was dropped. Rounds, not seconds: a table dropped seconds ago already counts one round, and a round is the round length plus `cas_gc_interval_sec`: the next tile shows seconds. More in `utils/cas-monitoring/README.md`, section Panel notes. Shows `none waiting` when `Drops` is 0, and `unknown` when the drop round is unknown or a selected disk shows no statistics.",
+   "description": "GC rounds since the oldest dropped table (a namespace in state Removing) was dropped. Rounds, not seconds: a table dropped seconds ago already counts one round, and a round is the round length plus `cas_gc_interval_sec`: `Drop age` shows seconds. More in `utils/cas-monitoring/README.md`, section Panel notes. Shows `none waiting` when `Drops` is 0, and `unknown` when the drop round is unknown or a selected disk shows no statistics.",
    "targets": [
     {
      "datasource": {
@@ -3549,7 +3549,7 @@
   {
    "type": "table",
    "title": "Pool members that can hold GC back",
-   "description": "Runs on the server the datasource points to. Each run reads the store, a `LIST` and a `GET` per slot: do not refresh faster than 1 min and do not wrap it in clusterAllReplicas. Slots in state `Expired` or `Corrupt`: they can hold GC back. `Terminated`, `Fenced` and `Retired` slots are terminal and are not listed. Empty when healthy. Reads the object store, so it fails during an outage. One unreachable pool fails the panel for every selected disk: select one disk to read the others.",
+   "description": "Runs on the server the datasource points to. Each run reads the store, a paginated `LIST`, one `GET` per slot and one more for a `Terminated` or `Fenced` slot: do not refresh faster than 1 min and do not wrap it in clusterAllReplicas. Slots in state `Expired` or `Corrupt`: they can hold GC back. `Terminated`, `Fenced` and `Retired` slots are terminal and are not listed. Empty when healthy. Reads the object store, so it fails during an outage. One unreachable pool fails the panel for every selected disk: select one disk to read the others.",
    "targets": [
     {
      "refId": "A",
@@ -4052,7 +4052,7 @@
   {
    "type": "table",
    "title": "Pool members by state",
-   "description": "Every mount slot of the pool by state, `Terminated` and `Fenced` included. Each run reads the store: a `LIST` and a `GET` per slot. `Pool members that can hold GC back` lists only the slots that can hold GC back, and the Prometheus panels carry `Live` and `Fenced` only. More in `utils/cas-monitoring/README.md`, section Panel notes.",
+   "description": "Every mount slot of the pool by state, `Terminated` and `Fenced` included. Each run reads the store: a paginated `LIST`, one `GET` per slot and one more for a `Terminated` or `Fenced` slot. `Pool members that can hold GC back` lists only the slots that can hold GC back, and the Prometheus panels carry `Live` and `Fenced` only. More in `utils/cas-monitoring/README.md`, section Panel notes.",
    "targets": [
     {
      "refId": "A",

@@ -2103,7 +2103,7 @@
   {
    "type": "stat",
    "title": "Stats age",
-   "description": "Age of the GC statistics on the server whose figures are the oldest. One server that stopped adopting folds shows here even when the others are fresh. The age also grows on a quiet pool, where GC has nothing to fold. The newest age over all servers is the `statistics_age_s` column of the SQL overview. One tile per pool (`namespace`, `chi`). Shows `unknown` when no server shows statistics.",
+   "description": "Age of the GC statistics on the server whose figures are the oldest. One server that stopped adopting folds shows here even when the others are fresh. The age also grows on a quiet pool, where GC has nothing to fold. The newest age over all servers is the `stats age` column of the SQL overview table `Garbage now: bytes, blobs, age`. One tile per pool (`namespace`, `chi`). Shows `unknown` when no server shows statistics.",
    "targets": [
     {
      "refId": "A",
@@ -2514,7 +2514,7 @@
   {
    "type": "stat",
    "title": "Drop rounds",
-   "description": "GC rounds since the oldest dropped table (a namespace in state Removing) was dropped. Rounds, not seconds: a table dropped seconds ago already counts one round, and a round is the round length plus `cas_gc_interval_sec`: the next tile shows seconds. More in `utils/cas-monitoring/README.md`, section Panel notes. Shows `none waiting` when `Drops` is 0, and `unknown` when the drop round is unknown or the pool shows no statistics.",
+   "description": "GC rounds since the oldest dropped table (a namespace in state Removing) was dropped. Rounds, not seconds: a table dropped seconds ago already counts one round, and a round is the round length plus `cas_gc_interval_sec`: `Drop age` shows seconds. More in `utils/cas-monitoring/README.md`, section Panel notes. Shows `none waiting` when `Drops` is 0, and `unknown` when the drop round is unknown or the pool shows no statistics.",
    "targets": [
     {
      "refId": "A",

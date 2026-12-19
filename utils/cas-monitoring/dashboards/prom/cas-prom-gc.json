@@ -1574,7 +1574,7 @@
   {
    "type": "timeseries",
    "title": "Reclaimed bytes per second",
-   "description": "Payload bytes of the blob deletes GC accounted, per second, summed over the selected servers (event CASBlobsDeletedBytes, header not counted, from the size GC recorded when it condemned the blob). Compare with Garbage bytes: reclaim should follow garbage. It also counts a body that was already gone, so it can exceed what the bucket lost.",
+   "description": "Payload bytes of the blob deletes GC accounted, per second, summed over the selected servers (event CASBlobsDeletedBytes, header not counted, from the size GC recorded when it condemned the blob). Compare with `Condemned stored bytes`: reclaim should follow garbage. It also counts a body that was already gone, so it can exceed what the bucket lost.",
    "targets": [
     {
      "refId": "A",
@@ -1731,7 +1731,7 @@
   {
    "type": "stat",
    "title": "Refs per blob",
-   "description": "Deduplication by count: references per blob. Dedup by bytes is in the panel Deduplication: referenced and stored payload bytes. Shows the newest statistics generation, not the highest value over servers. One tile per disk of each pool (`namespace`, `chi`, disk). Shows `unknown` when the pool shows no statistics or a count is unknown.",
+   "description": "Deduplication by count: references per blob. Dedup by bytes is in the panel `Deduplication: referenced and stored payload bytes`. Shows the newest statistics generation, not the highest value over servers. One tile per disk of each pool (`namespace`, `chi`, disk). Shows `unknown` when the pool shows no statistics or a count is unknown.",
    "targets": [
     {
      "refId": "A",
@@ -1962,7 +1962,7 @@
   {
    "type": "stat",
    "title": "Inline share of stored file bytes",
-   "description": "Inline payload bytes divided by inline payload bytes plus payload bytes of all blob references. Exact for the adopted fold, as a stock, not a write rate; both terms count once per reference or manifest. Shows `unknown` when a sum is unknown or the pool shows no statistics. The figure is as old as the newest GC fold: see the Statistics age tile. One tile per disk of each pool (`namespace`, `chi`, disk).",
+   "description": "Inline payload bytes divided by inline payload bytes plus payload bytes of all blob references. Exact for the adopted fold, as a stock, not a write rate; both terms count once per reference or manifest. Shows `unknown` when a sum is unknown or the pool shows no statistics. The figure is as old as the newest GC fold; the overview tile `Stats age` shows how old the statistics are on the server that lags most. One tile per disk of each pool (`namespace`, `chi`, disk).",
    "targets": [
     {
      "refId": "A",

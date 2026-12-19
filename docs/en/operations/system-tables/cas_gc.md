@@ -27,7 +27,7 @@ Zero counts and false flags are valid measured values. NULL means no value is av
 - `state` ([Enum8](/sql-reference/data-types/enum)) — The first value that applies:
   - `Disabled` — the disk has no GC scheduler: GC is disabled, the disk is read-only, its pool is not mounted, or `SYSTEM CAS FORGET` ran on this server.
   - `Running` — a round runs on this server now, scheduled or started by `SYSTEM CAS GC RUN`.
-  - `Stopped` — the scheduler is stopped by `SYSTEM CAS GC STOP`, or it stopped by itself because the pool was replaced or lost its identity.
+  - `Stopped` — the scheduler is stopped by `SYSTEM CAS GC STOP`, or it stopped by itself because the pool was replaced, lost its identity or is being forgotten.
   - `Idle` — this server leads GC on the pool and waits for its next round.
   - `Follower` — another server leads GC, or this server has not run a round yet.
 - `gc_stopped_since` ([Nullable(DateTime)](/sql-reference/data-types/nullable)) — When the scheduler of this server stopped: `SYSTEM CAS GC STOP`, or the loop exiting by itself. A second stop keeps the first time. `NULL` unless `state` is `Stopped`, and for a scheduler that was never started. Kept in memory only, so a server restart clears it.
@@ -82,7 +82,7 @@ A row is a copy of the scheduler's state at the time of the query.
 | `Running` | A round attempt runs on this server: a scheduler tick, `SYSTEM CAS GC RUN`, or the rebuild `SYSTEM CAS GC REBUILD` queued. | set | `NULL` |
 | `Idle` | This server leads GC and waits for its next tick. | empty | set |
 | `Follower` | Another server leads GC, or this server has not led a round yet. | empty | set |
-| `Stopped` | `SYSTEM CAS GC STOP`, or the scheduler stopped by itself because the pool was replaced or lost its identity. | empty | `NULL` |
+| `Stopped` | `SYSTEM CAS GC STOP`, or the scheduler stopped by itself because the pool was replaced, lost its identity or is being forgotten. | empty | `NULL` |
 | `Disabled` | The disk has no GC scheduler, also after `SYSTEM CAS FORGET` on this server. | empty | `NULL` |
 
 A round started by `SYSTEM CAS GC RUN` on a stopped scheduler shows `Running` while it runs, then `Stopped`.
