@@ -238,6 +238,8 @@ private:
         PartStaging & part_staging, Cas::ManifestEntry && entry, std::shared_ptr<Cas::CopySource> borrowed_blob_source, StagedPartFilePayloadPtr staged_payload);
 
     static void eraseEntry(PartStaging & st, const std::string & path);
+    /// Erases every staged entry whose path starts with `dir_prefix`, which ends with `/`. The committed base is untouched.
+    static void eraseStagedEntriesUnder(PartStaging & st, const std::string & dir_prefix);
     /// Renames `entry`, an element of `st.entries`, in place; `new_path` must not be staged.
     static void rekeyEntry(PartStaging & st, Cas::ManifestEntry & entry, std::string new_path);
     static void clearEntries(PartStaging & st);

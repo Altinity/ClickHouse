@@ -251,3 +251,29 @@ If the stop lands after a metadata write whose outcome is unknown, the error is 
 A stop does not mean that no further request is sent. It ends the retries of a failed request and the scans listed above at their next check. Other work in progress can still send requests up to its own limits, for example another recovery walk up to the limit on walks. When a stop comes together with a lost mount lease or a refused credential, the error can name the less specific of the two causes.
 
 There is no bound on how long the call takes to return after a stop.
+
+## Attach a detached part whose name has a prefix {#attach-prefixed-detached-part}
+
+The server detaches a part it does not trust under a prefixed name such as `broken_all_0_0_0_2` or `covered-by-broken_all_0_0_0`.
+`ALTER TABLE ... ATTACH PART ... FROM` attaches a part from such a directory while the server runs:
+
+```sql
+ALTER TABLE db.t ATTACH PART '<part name>' FROM '<directory in detached>';
+```
+
+The first argument is the part name without the prefix, the second is the directory under `detached/`.
+
+This section covers one cause: `CHECK TABLE` reported `file <projection>_<n>.tmp_proj not in manifest` (code 107) for a part whose projection was rebuilt, and on a `ReplicatedMergeTree` table detached it. The rows of such a part are intact. For any other reason a `broken_` part may hold damaged data: do not attach it by this recipe.
+
+Before you attach:
+
+- With several replicas, wait: the replica fetches the part again by itself. Check `system.replication_queue`. Attaching by hand next to a pending fetch duplicates rows.
+- List the candidates: `SELECT name, reason FROM system.detached_parts WHERE database = 'db' AND table = 't'`, and the active parts in `system.parts`.
+- Attach the `broken_` part. It is the newest version of its block range. A `covered-by-broken_` part is an older version of the same range, or of a part of it: it lacks later mutations, so rows deleted or updated since then come back.
+- Do not attach two parts whose block ranges overlap, or a part whose range overlaps an active part: the rows are duplicated.
+
+Then, in this order:
+
+1. Attach the part and check that it is active in `system.parts` and gone from `system.detached_parts`. On a `ReplicatedMergeTree` table a part that duplicates existing data is not attached and stays in `detached/`.
+2. Rewrite the part: `OPTIMIZE TABLE db.t FINAL SETTINGS alter_sync = 2`. Attaching does not change the part's manifest, so the attached part still fails the check. Check that the active part has a new name.
+3. Only now run `CHECK TABLE`. On a `ReplicatedMergeTree` table an earlier `CHECK TABLE` detaches the part again; with a single replica the lost range is then replaced by an empty part. On a `MergeTree` table `CHECK TABLE` only reports the error.

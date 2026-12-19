@@ -225,6 +225,18 @@ ContentAddressedTransaction::PartStaging * ContentAddressedTransaction::findStag
 
 namespace
 {
+constexpr std::string_view kTemporaryProjectionSuffix = ".tmp_proj";
+
+/// `file` without trailing slashes when it is one path component ending in the suffix, else empty.
+std::string_view temporaryProjectionDirectory(std::string_view file)
+{
+    while (file.ends_with('/'))
+        file.remove_suffix(1);
+    if (file.ends_with(kTemporaryProjectionSuffix) && !file.contains('/'))
+        return file;
+    return {};
+}
+
 void tryRemoveStagingObject(const ObjectStoragePtr & storage, const String & staging_object_key) noexcept
 {
     try
@@ -357,6 +369,18 @@ void ContentAddressedTransaction::eraseEntry(PartStaging & st, const std::string
     std::erase_if(st.entries, [&](const Cas::ManifestEntry & e) { return e.path == path; });
     st.borrowed_blob_sources_by_path.erase(path);
     st.staged_payloads_by_path.erase(path);
+}
+
+void ContentAddressedTransaction::eraseStagedEntriesUnder(PartStaging & st, const std::string & dir_prefix)
+{
+    std::erase_if(st.entries, [&](const Cas::ManifestEntry & e)
+    {
+        if (!e.path.starts_with(dir_prefix))
+            return false;
+        st.borrowed_blob_sources_by_path.erase(e.path);
+        st.staged_payloads_by_path.erase(e.path);
+        return true;
+    });
 }
 
 void ContentAddressedTransaction::rekeyEntry(PartStaging & st, Cas::ManifestEntry & entry, std::string new_path)
@@ -1420,6 +1444,25 @@ void ContentAddressedTransaction::removeRecursive(const std::string & path, cons
     /// Removal = pointer-unlink + deferred GC: only refs and verbatim files go; the shared
     /// blobs/trees are reclaimed by Cas::Gc once unreachable. The predicate gates backing-object
     /// deletion, which CA always defers, so it is intentionally ignored here.
+
+    /// A merge removes its temporary projection parts through this transaction because the part destructor removes through
+    /// the disk in another one, which has none of these staged files. Only staging changes, so this runs before the gate;
+    /// a private staging payload is removed best effort once its last owner is gone.
+    if (!committed && !failed)
+    {
+        if (auto r = routeOf(path); r && !r->ref.empty())
+        {
+            const std::string_view directory = temporaryProjectionDirectory(r->file);
+            if (!directory.empty())
+            {
+                if (auto * st = findStaging(*r))
+                {
+                    eraseStagedEntriesUnder(*st, std::string(directory) + "/");
+                    return;
+                }
+            }
+        }
+    }
 
     /// Remove gate (rev.7 §1): a Vanished disk answers no-op success (nothing to remove), so a
     /// vanished-disk table's DROP -- which reaches here via `removeSharedRecursive` -- completes; a
