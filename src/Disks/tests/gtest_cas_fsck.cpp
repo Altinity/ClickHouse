@@ -2282,7 +2282,22 @@ public:
             (void)CountingBackend::remove(key, expected_value + "#refused", access);
             throw DB::Exception(DB::ErrorCodes::NOT_IMPLEMENTED, "injected refusal of the delete of {}", key);
         }
-        return CountingBackend::remove(key, expected_value, access);
+        const RawRemoval removal = CountingBackend::remove(key, expected_value, access);
+        bool lose_answer = false;
+        {
+            std::lock_guard lock(hook_mutex);
+            lose_answer = lost_delete_answers.erase(key) > 0;
+        }
+        if (lose_answer)
+            throw DB::Exception(DB::ErrorCodes::NETWORK_ERROR, "injected loss of the answer of the delete of {}", key);
+        return removal;
+    }
+
+    /// The next delete of `key` is applied and its answer is lost, so the retry finds the key gone.
+    void loseTheAnswerOfTheNextDelete(const String & key)
+    {
+        std::lock_guard lock(hook_mutex);
+        lost_delete_answers.insert(key);
     }
 
     /// Runs `hook` before each stream of a key that contains `fragment`, except the streams the hook itself opens.
@@ -2319,6 +2334,7 @@ private:
     std::mutex hook_mutex;
     std::map<String, std::pair<size_t, std::function<void()>>> read_hooks;
     std::map<String, std::function<void()>> head_hooks;
+    std::set<String> lost_delete_answers;
     String stream_fragment;
     std::function<void(const String &)> stream_hook;
     bool in_stream_hook = false;
@@ -2837,6 +2853,26 @@ TEST(CASFsck, FixLoopChecksTheDeadlineBeforeEachRequest)
         EXPECT_EQ(objectPresent(*f.backend, keys[0]), slow == 0);
         EXPECT_TRUE(objectPresent(*f.backend, keys[1]));
     }
+}
+
+/// A delete whose answer was lost landed: its retry finds the marker gone, and the marker counts as deleted.
+TEST(CASFsck, AMarkerDeleteWhoseAnswerWasLostCountsAsDeleted)
+{
+    FsckIntentFixture f;
+    f.marker(1);
+    f.marker(2);
+    const std::vector<String> keys{f.markerKey(1), f.markerKey(2)};
+    f.backend->loseTheAnswerOfTheNextDelete(keys[0]);
+    f.backend->clearJournal();
+
+    const LegacyMarkerRemoval removal = removeLegacyMarkers(*f.store, keys, *makeBoundedPool(1),
+        fsckDeadlineIn(*f.store, std::chrono::hours(1)), {});
+
+    EXPECT_EQ(countKeyRequests(f.backend->journal(), JournalVerb::Remove, keys[0]), 2u) << "positive control: the delete was retried";
+    EXPECT_EQ(removal.deleted, 2u);
+    EXPECT_EQ(removal.absent, 0u);
+    EXPECT_FALSE(objectPresent(*f.backend, keys[0]));
+    EXPECT_FALSE(objectPresent(*f.backend, keys[1]));
 }
 
 namespace

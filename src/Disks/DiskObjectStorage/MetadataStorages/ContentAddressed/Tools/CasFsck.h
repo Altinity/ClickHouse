@@ -478,9 +478,9 @@ std::span<const ReportField<FsckReport>> fsckSqlFields();
 
 struct LegacyMarkerRemoval
 {
-    uint64_t deleted = 0;
+    uint64_t deleted = 0;   /// a delete answered "gone" after an earlier attempt of it failed included
     uint64_t changed = 0;   /// replaced between its `HEAD` and the delete, and left
-    uint64_t absent = 0;    /// no marker at `HEAD`, or gone at the delete
+    uint64_t absent = 0;    /// no marker at `HEAD`, or removed by another remover before the delete
 };
 
 /// The one removal of legacy markers, for `cas-migrate-pool` and `cas-fsck --fix legacy-markers`. Of `keys` it deletes

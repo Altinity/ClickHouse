@@ -2259,9 +2259,12 @@ LegacyMarkerRemoval removeLegacyMarkers(Pool & pool, const std::vector<String> &
                     return;
                 }
                 const Removal removal = job.remove(key, seen->etag, deadline.bound(job, "removing legacy markers"));
-                deleted += removal == Removal::Removed;
+                /// "Gone" after a failed attempt of this delete counts as that attempt having landed with its answer lost,
+                /// though another remover's delete looks the same; on the first attempt it is another remover's delete.
+                const bool deleted_here = removal == Removal::Removed || (removal == Removal::Gone && job.lastReadAttempts() > 1);
+                deleted += deleted_here;
                 changed += removal == Removal::Mismatch;
-                absent += removal == Removal::Gone;
+                absent += removal == Removal::Gone && !deleted_here;
             });
             if (on_progress)
                 on_progress({deleted.load(), changed.load(), absent.load()});
