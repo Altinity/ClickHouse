@@ -262,6 +262,21 @@ Downgrade to a binary without CAS Packed support is not supported in the current
 procedure. Such an older binary also rejects the unknown `cas_allow_packed_parts` key even when its
 value is `false`.
 
+### Tables with another storage policy {#orphaned-parts-search}
+
+With sanity checks enabled and no explicit `disk` setting, a `MergeTree` table using a non-default storage policy checks eligible disks outside its policy when loading parts. With the default [`search_orphaned_parts_disks`](/reference/settings/merge-tree-settings/other#search_orphaned_parts_disks) = `'any'`, this can include an extra `CAS` disk. The check raises `UNKNOWN_DISK` if it finds an entry with a valid part name on an extra disk.
+
+An error from the directory probe can fail the table load. During transient mount unavailability, the extra `CAS` disk can raise `NETWORK_ERROR` with a message containing `mount lease not held`.
+
+`local` skips eligible extra remote disks, which include `CAS` disks backed by remote object storage. A `CAS` disk backed by local object storage counts as a local disk, so `local` still checks it, as it checks every eligible extra local disk; for such a disk use `none`. Parts left on extra remote disks after a policy change no longer trigger `UNKNOWN_DISK` in this check. `none` skips the extra-disk check entirely: it also skips the extra local disks, so a part left on one of them is no longer reported. Both values leave the loading of parts from policy disks in place. Final drop cleanup skips extra remote disks when the `MergeTree` storage object is available and this setting is `local`.
+
+```sql
+CREATE TABLE t (...) ENGINE = MergeTree ORDER BY ...
+SETTINGS storage_policy = '<policy>', search_orphaned_parts_disks = 'local';
+```
+
+If startup loading already failed, restart ClickHouse after the extra disk is available again; see [troubleshooting](/antalya/cas/operations/troubleshooting#troubleshooting).
+
 ## Recommended keep-alive settings {#recommended-keep-alive-settings}
 
 On a `CAS` disk, set `http_keep_alive_timeout` to `30` and `http_keep_alive_max_requests` to `10000`,
