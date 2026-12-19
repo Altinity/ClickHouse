@@ -235,11 +235,11 @@
   {
    "type": "timeseries",
    "title": "GC leaders per disk (should be 1)",
-   "description": "Servers that lead GC, per disk. Exactly 1 expected.",
+   "description": "Servers that lead GC, per disk. Exactly 1 expected. Pool-wide: ignores the `hostname` filter, because leadership is a property of the pool, and a follower filter would show a healthy pool as 0 leaders.",
    "targets": [
     {
      "refId": "A",
-     "expr": "sum by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASGCIsLeader_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASGCIsLeader_(.*)\"))",
+     "expr": "sum by (namespace, chi, disk) (label_replace({__name__=~\"chi_clickhouse_metric_CASGCIsLeader_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASGCIsLeader_(.*)\"))",
      "legendFormat": "{{namespace}}/{{chi}} {{disk}}",
      "instant": false,
      "range": true,
@@ -2151,8 +2151,8 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "{__name__=~\"chi_clickhouse_metric_CASFsckBlobsListedStoredBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}",
-     "legendFormat": "listed bytes {{hostname}}",
+     "expr": "label_replace({__name__=~\"chi_clickhouse_metric_CASFsckBlobsListedStoredBytes_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASFsckBlobsListedStoredBytes_(.*)\")",
+     "legendFormat": "listed bytes {{hostname}} {{disk}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -2163,8 +2163,8 @@
     },
     {
      "refId": "B",
-     "expr": "{__name__=~\"chi_clickhouse_metric_CASFsckBlobsUnreferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}",
-     "legendFormat": "unreferenced blobs {{hostname}}",
+     "expr": "label_replace({__name__=~\"chi_clickhouse_metric_CASFsckBlobsUnreferenced_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASFsckBlobsUnreferenced_(.*)\")",
+     "legendFormat": "unreferenced blobs {{hostname}} {{disk}}",
      "instant": false,
      "range": true,
      "editorMode": "code",
@@ -2175,8 +2175,8 @@
     },
     {
      "refId": "C",
-     "expr": "{__name__=~\"chi_clickhouse_metric_CASFsckBlobsUnaccounted_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}",
-     "legendFormat": "unaccounted blobs {{hostname}}",
+     "expr": "label_replace({__name__=~\"chi_clickhouse_metric_CASFsckBlobsUnaccounted_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}, \"disk\", \"$1\", \"__name__\", \"chi_clickhouse_metric_CASFsckBlobsUnaccounted_(.*)\")",
+     "legendFormat": "unaccounted blobs {{hostname}} {{disk}}",
      "instant": false,
      "range": true,
      "editorMode": "code",

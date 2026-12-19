@@ -4927,7 +4927,7 @@
   {
    "type": "timeseries",
    "title": "GC read-ahead: used share",
-   "description": "Used over used plus inline, from 0 to 1. Low means most reads wait on the store one by one: check cas_gc_io_concurrency. No line in an interval without GC reads. Across all disks on the selected hosts. The disk filter does not apply.",
+   "description": "Used over used plus inline, from 0 to 1. Low means most reads wait on the store one by one: check cas_gc_io_concurrency. An interval without GC reads has no point; the line joins the points on both sides. Across all disks on the selected hosts. The disk filter does not apply.",
    "targets": [
     {
      "refId": "A",
