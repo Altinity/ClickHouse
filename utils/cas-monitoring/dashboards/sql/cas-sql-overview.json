@@ -1463,8 +1463,8 @@
    "targets": [
     {
      "refId": "A",
-     "query": "SELECT sum(ProfileEvent_CASGCIntentStandingAnomaly + ProfileEvent_CASGCUnappliedFoldedTransactions + ProfileEvent_CASGCUndecodableBlobBody + ProfileEvent_CASBlobPublishDigestMismatch) AS n\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR AND hostname IN ($host)",
-     "rawQuery": "SELECT sum(ProfileEvent_CASGCIntentStandingAnomaly + ProfileEvent_CASGCUnappliedFoldedTransactions + ProfileEvent_CASGCUndecodableBlobBody + ProfileEvent_CASBlobPublishDigestMismatch) AS n\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR AND hostname IN ($host)",
+     "query": "SELECT sum(ProfileEvent_CASGCIntentStandingAnomaly + ProfileEvent_CASGCUnappliedFoldedTransactions + ProfileEvent_CASGCUndecodableBlobBody + ProfileEvent_CASBlobPublishDigestMismatch) AS safety,\n       sum(ProfileEvent_CASRequestGaveUp + ProfileEvent_CASRequestRefused) AS refused,\n       sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3WriteRequestsErrors) / nullIf(sum(ProfileEvent_S3ReadRequestsCount + ProfileEvent_S3WriteRequestsCount), 0) AS error_share,\n       sum(ProfileEvent_S3ReadRequestsThrottling + ProfileEvent_S3WriteRequestsThrottling) AS throttled\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR AND hostname IN ($host)",
+     "rawQuery": "SELECT sum(ProfileEvent_CASGCIntentStandingAnomaly + ProfileEvent_CASGCUnappliedFoldedTransactions + ProfileEvent_CASGCUndecodableBlobBody + ProfileEvent_CASBlobPublishDigestMismatch) AS safety,\n       sum(ProfileEvent_CASRequestGaveUp + ProfileEvent_CASRequestRefused) AS refused,\n       sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3WriteRequestsErrors) / nullIf(sum(ProfileEvent_S3ReadRequestsCount + ProfileEvent_S3WriteRequestsCount), 0) AS error_share,\n       sum(ProfileEvent_S3ReadRequestsThrottling + ProfileEvent_S3WriteRequestsThrottling) AS throttled\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR AND hostname IN ($host)",
      "format": "table",
      "intervalFactor": 1,
      "interval": "",
@@ -1515,7 +1515,7 @@
      "calcs": [
       "lastNotNull"
      ],
-     "fields": "",
+     "fields": "/^safety$/",
      "values": false
     }
    },
@@ -1616,28 +1616,13 @@
    "description": "Refused or given-up CAS requests in the last hour. Writes that ended without a proven outcome, or that the store refused.",
    "targets": [
     {
-     "refId": "A",
-     "query": "SELECT sum(ProfileEvent_CASRequestGaveUp + ProfileEvent_CASRequestRefused) AS n\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR AND hostname IN ($host)",
-     "rawQuery": "SELECT sum(ProfileEvent_CASRequestGaveUp + ProfileEvent_CASRequestRefused) AS n\nFROM clusterAllReplicas('$cluster', system.metric_log)\nWHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR AND hostname IN ($host)",
-     "format": "table",
-     "intervalFactor": 1,
-     "interval": "",
-     "round": "0s",
-     "extrapolate": true,
-     "skip_comments": true,
-     "add_metadata": false,
-     "contextWindowSize": "10",
-     "editorMode": "sql",
-     "database": "system",
-     "table": "",
-     "dateTimeColDataType": "event_time",
-     "dateColDataType": "event_date",
-     "dateTimeType": "DATETIME",
-     "useWindowFuncForTimeSeries": false,
      "datasource": {
-      "type": "vertamedia-clickhouse-datasource",
-      "uid": "${ds}"
-     }
+      "type": "datasource",
+      "uid": "-- Dashboard --"
+     },
+     "panelId": 18,
+     "refId": "A",
+     "withTransforms": false
     }
    ],
    "fieldConfig": {
@@ -1669,7 +1654,7 @@
      "calcs": [
       "lastNotNull"
      ],
-     "fields": "",
+     "fields": "/^refused$/",
      "values": false
     }
    },
@@ -1681,8 +1666,8 @@
     "y": 13
    },
    "datasource": {
-    "type": "vertamedia-clickhouse-datasource",
-    "uid": "${ds}"
+    "type": "datasource",
+    "uid": "-- Dashboard --"
    }
   },
   {
@@ -1691,33 +1676,18 @@
    "description": "Share of object-store requests that failed in the last hour, read and write, all servers selected. Throttling (429, 503) is counted separately. Orange at 3 %, red at 10 %. A small steady share is normal: a test pool under load shows about 0.6 %.",
    "targets": [
     {
-     "refId": "A",
-     "query": "SELECT sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3WriteRequestsErrors) / nullIf(sum(ProfileEvent_S3ReadRequestsCount + ProfileEvent_S3WriteRequestsCount), 0) AS error_share FROM clusterAllReplicas('$cluster', system.metric_log) WHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR AND hostname IN ($host)",
-     "rawQuery": "SELECT sum(ProfileEvent_S3ReadRequestsErrors + ProfileEvent_S3WriteRequestsErrors) / nullIf(sum(ProfileEvent_S3ReadRequestsCount + ProfileEvent_S3WriteRequestsCount), 0) AS error_share FROM clusterAllReplicas('$cluster', system.metric_log) WHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR AND hostname IN ($host)",
-     "format": "table",
-     "intervalFactor": 1,
-     "interval": "",
-     "round": "0s",
-     "extrapolate": true,
-     "skip_comments": true,
-     "add_metadata": false,
-     "contextWindowSize": "10",
-     "editorMode": "sql",
-     "database": "system",
-     "table": "",
-     "dateTimeColDataType": "event_time",
-     "dateColDataType": "event_date",
-     "dateTimeType": "DATETIME",
-     "useWindowFuncForTimeSeries": false,
      "datasource": {
-      "type": "vertamedia-clickhouse-datasource",
-      "uid": "${ds}"
-     }
+      "type": "datasource",
+      "uid": "-- Dashboard --"
+     },
+     "panelId": 18,
+     "refId": "A",
+     "withTransforms": false
     }
    ],
    "datasource": {
-    "type": "vertamedia-clickhouse-datasource",
-    "uid": "${ds}"
+    "type": "datasource",
+    "uid": "-- Dashboard --"
    },
    "fieldConfig": {
     "defaults": {
@@ -1759,7 +1729,7 @@
      "calcs": [
       "lastNotNull"
      ],
-     "fields": "",
+     "fields": "/^error_share$/",
      "values": false
     }
    },
@@ -1771,33 +1741,18 @@
    "description": "Throttled object-store requests in the last hour. S3 requests answered with 429 or 503 (SlowDown), summed over the selected servers.",
    "targets": [
     {
-     "refId": "A",
-     "query": "SELECT sum(ProfileEvent_S3ReadRequestsThrottling + ProfileEvent_S3WriteRequestsThrottling) AS throttled FROM clusterAllReplicas('$cluster', system.metric_log) WHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR AND hostname IN ($host)",
-     "rawQuery": "SELECT sum(ProfileEvent_S3ReadRequestsThrottling + ProfileEvent_S3WriteRequestsThrottling) AS throttled FROM clusterAllReplicas('$cluster', system.metric_log) WHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time > now() - INTERVAL 1 HOUR AND hostname IN ($host)",
-     "format": "table",
-     "intervalFactor": 1,
-     "interval": "",
-     "round": "0s",
-     "extrapolate": true,
-     "skip_comments": true,
-     "add_metadata": false,
-     "contextWindowSize": "10",
-     "editorMode": "sql",
-     "database": "system",
-     "table": "",
-     "dateTimeColDataType": "event_time",
-     "dateColDataType": "event_date",
-     "dateTimeType": "DATETIME",
-     "useWindowFuncForTimeSeries": false,
      "datasource": {
-      "type": "vertamedia-clickhouse-datasource",
-      "uid": "${ds}"
-     }
+      "type": "datasource",
+      "uid": "-- Dashboard --"
+     },
+     "panelId": 18,
+     "refId": "A",
+     "withTransforms": false
     }
    ],
    "datasource": {
-    "type": "vertamedia-clickhouse-datasource",
-    "uid": "${ds}"
+    "type": "datasource",
+    "uid": "-- Dashboard --"
    },
    "fieldConfig": {
     "defaults": {
@@ -1838,7 +1793,7 @@
      "calcs": [
       "lastNotNull"
      ],
-     "fields": "",
+     "fields": "/^throttled$/",
      "values": false
     }
    },
