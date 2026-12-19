@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tags: no-fasttest, no-random-settings, no-random-merge-tree-settings
+# Tags: zookeeper, no-fasttest, no-random-settings, no-random-merge-tree-settings
 # A projection rebuilt from several temporary parts on a content-addressed disk: the published manifests carry no
 # `.tmp_proj` entry and `CHECK TABLE` passes. Each case also asserts that the rebuild did merge several temporary parts,
 # otherwise it would prove nothing.
@@ -8,11 +8,9 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
-# Fresh pools: no earlier run may leave manifests for the scan below to read.
-rm -rf "${CLICKHOUSE_DISKS_FILES:?}/${CLICKHOUSE_DATABASE:?}_"*_pool
-
-# Each key `b` holds two rows, so the aggregating projection is half the table and a query prefers it. Both projections
-# still get more rows than one block of the rebuild, so it writes at least two temporary projection parts.
+# Each key `b` holds two rows, so the aggregating projection is half the table and a query prefers it. The rebuild writes one
+# temporary projection part per block of `min_insert_block_size_rows` rows (1048449 unless a setting changes it, which the tags
+# rule out), so ROWS is more than twice that block and each projection gets at least two temporary parts.
 ROWS=2400000
 
 disk_of()
@@ -33,15 +31,21 @@ create_table()
         SETTINGS min_insert_block_size_rows = ${ROWS}, max_insert_block_size = ${ROWS}, min_insert_block_size_bytes = 0"
 }
 
-# Prints, for the table `name`: the `.tmp_proj` entries in every manifest of its own pool, and whether the same scan saw
-# a `p.proj/` entry (an empty read would otherwise print 0 leftovers), whether a query through the
-# projection matches the same query without projections, `CHECK TABLE`, and whether the rebuild merged more than one
-# temporary part. A background task logs under the query id `<table uuid>::<part>`.
+# Prints, for the table `name`: the `.tmp_proj` entries in every manifest of its pool; whether the newest manifest, which
+# belongs to the rebuilt part, lists a `p.proj/` entry (without it an unread manifest would print 0 leftovers); whether a
+# query through the projection matches the same query without projections; `CHECK TABLE`; and whether the rebuild merged
+# more than one temporary part. A background task logs under the query id `<table uuid>::<part>`. Then drops the table
+# and its pool.
 report()
 {
     local name=$1 query=$2
     local pool="${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_${name}_pool"
-    echo "${name} $(${CLICKHOUSE_LOCAL} -q "SELECT 'leftovers', countIf(position(line, '.tmp_proj/') > 0), 'final_projection_entries', countIf(position(line, 'p.proj/') > 0) > 0 FROM file('${pool}/ca/cas/manifests/**/*.zst', 'LineAsString')" --format TSV | tr '\t' ' ')"
+    local manifests="${pool}/ca/cas/manifests/**/*.zst"
+    echo "${name} $(${CLICKHOUSE_LOCAL} -q "
+        WITH lines AS (SELECT line, replaceRegexpOne(_path, '/[^/]+\$', '') AS manifest_dir FROM file('${manifests}', 'LineAsString'))
+        SELECT 'leftovers', countIf(position(line, '.tmp_proj/') > 0),
+            'newest_manifest_has_projection', countIf(manifest_dir = (SELECT max(manifest_dir) FROM lines) AND position(line, 'p.proj/') > 0) > 0
+        FROM lines" --format TSV | tr '\t' ' ')"
     local through_projection without_projection
     through_projection=$(${CLICKHOUSE_CLIENT} -q "${query} SETTINGS force_optimize_projection = 1")
     without_projection=$(${CLICKHOUSE_CLIENT} -q "${query} SETTINGS optimize_use_projections = 0")
@@ -53,6 +57,8 @@ report()
         WHERE event_date >= yesterday() AND logger_name = 'MergeProjectionPartsTask'
             AND startsWith(query_id, toString((SELECT uuid FROM system.tables WHERE database = currentDatabase() AND name = '${name}')) || '::')")"
     ${CLICKHOUSE_CLIENT} -q "DROP TABLE ${name} SYNC"
+    ${CLICKHOUSE_CLIENT} --allow_repeated_settings --send_logs_level=fatal -q "SYSTEM CAS FORGET '${CLICKHOUSE_DATABASE}_${name}'"
+    rm -rf "${CLICKHOUSE_DISKS_FILES:?}/${CLICKHOUSE_DATABASE:?}_${name}_pool"
 }
 
 AGGREGATING="SELECT b, sum(a) GROUP BY b"

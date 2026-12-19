@@ -120,8 +120,8 @@ bool MergeProjectionPartsTask::executeStep()
 
         next_level_parts.push_back(executeHere(tmp_part_merge_task));
 
-        /// On a content-addressed disk the temporary parts share the parent's transaction, so their staged files
-        /// must leave it here: the part destructor cannot report a failure.
+        /// Content-addressed disk: the part destructor removes through the disk in another transaction, which has none of
+        /// this transaction's staged files and cannot report a failure, so remove them here.
         if (new_data_part->getDataPartStorage().isContentAddressed())
             for (const auto & part : selected_parts)
                 part->getDataPartStorage().removeRecursive();

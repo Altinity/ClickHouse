@@ -2232,7 +2232,7 @@ TEST(CASTransactionStagedCopiesDeathTest, ABlobEntryWithNoUploadAndNoSourceAbort
 }
 #endif
 
-/// ---- Removing a nested directory of a part drops what this transaction staged under it ----
+/// ---- Removing a temporary projection directory of a part drops what this transaction staged under it ----
 
 namespace
 {
@@ -2290,19 +2290,19 @@ TEST(CASTransactionNestedRemove, DropsBorrowedEntry)
     EXPECT_EQ(committedPaths(*storage, "all_122_122_0_2"), (std::set<std::string>{"a.bin"}));
 }
 
-/// Entries of the committed base under the removed directory stay: only staged entries are this transaction's to drop.
+/// A temporary projection directory that exists only in the committed base is left alone: the discard touches staged entries only.
 TEST(CASTransactionNestedRemove, KeepsCommittedBaseEntries)
 {
     auto storage = openTxStorage();
     const std::string table = kLivenessTable + "/";
-    commitPartTx(*storage, table, "all_123_123_0", {{"a.bin", "a"}, {"p.proj/x.bin", "x"}});
+    commitPartTx(*storage, table, "all_123_123_0", {{"a.bin", "a"}, {"p_1.tmp_proj/x.bin", "x"}});
 
     auto tx = storage->createTransaction();
     writeFileTx(*tx, table + "all_123_123_0/b.bin", "b");
-    tx->removeRecursive(table + "all_123_123_0/p.proj/", {});
+    tx->removeRecursive(table + "all_123_123_0/p_1.tmp_proj/", {});
     tx->commit(DB::NoCommitOptions{});
 
-    EXPECT_EQ(committedPaths(*storage, "all_123_123_0"), (std::set<std::string>{"a.bin", "b.bin", "p.proj/x.bin"}));
+    EXPECT_EQ(committedPaths(*storage, "all_123_123_0"), (std::set<std::string>{"a.bin", "b.bin", "p_1.tmp_proj/x.bin"}));
 }
 
 /// A temporary projection directory holding both base and staged entries loses only the staged ones.
@@ -2340,7 +2340,8 @@ TEST(CASTransactionNestedRemove, LeavesOtherNestedDirectories)
     EXPECT_EQ(committedPaths(*storage, "all_130_130_0_2"), (std::set<std::string>{"a.bin", "d/y.bin", "p.proj/x.bin"}));
 }
 
-/// The discard needs no store access, so it proceeds while the mount refuses every operation that does.
+/// The discard is not gated by admission: it proceeds while the mount refuses every gated operation. The staged payloads here
+/// are local files; removing a staging object in the store is best effort.
 TEST(CASTransactionNestedRemove, WorksWhileAdmissionRefuses)
 {
     auto storage = openTxStorage();
@@ -2385,6 +2386,24 @@ TEST(CASTransactionNestedRemove, NoOpOnFinishedTransaction)
         EXPECT_NO_THROW(tx->removeRecursive(table + "tmp_clone_all_128_128_0/p_1.tmp_proj", {}));
         EXPECT_FALSE(storage->existsDirectory(table + "tmp_clone_all_128_128_0"));
     }
+}
+
+/// Only a directory whose own name ends in the suffix is discarded: a temporary projection directory nested in another
+/// directory keeps its staged entries.
+TEST(CASTransactionNestedRemove, LeavesTemporaryProjectionNestedInAnotherDirectory)
+{
+    auto storage = openTxStorage();
+    const std::string table = kLivenessTable + "/";
+    const std::string part = table + "tmp_mut_all_131_131_0_2/";
+
+    auto tx = storage->createTransaction();
+    writeFileTx(*tx, part + "a.bin", "a");
+    writeFileTx(*tx, part + "p.proj/other.tmp_proj/x.bin", "x");
+    tx->removeRecursive(part + "p.proj/other.tmp_proj", {});
+    tx->moveDirectory(table + "tmp_mut_all_131_131_0_2", table + "all_131_131_0_2");
+    tx->commit(DB::NoCommitOptions{});
+
+    EXPECT_EQ(committedPaths(*storage, "all_131_131_0_2"), (std::set<std::string>{"a.bin", "p.proj/other.tmp_proj/x.bin"}));
 }
 
 /// Staging is private to its transaction: removing the same directory through another transaction leaves it published.

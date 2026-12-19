@@ -1,16 +1,13 @@
 #!/usr/bin/env bash
 # Tags: no-fasttest, no-random-settings, no-random-merge-tree-settings
 # The other routes that rebuild a projection from several temporary parts on a content-addressed disk: a lightweight
-# `DELETE`, `OPTIMIZE ... DEDUPLICATE`, a plain merge, a packed part and a rebuild with two merge levels. Each case checks
+# `DELETE`, `OPTIMIZE ... DEDUPLICATE`, a packed part and a rebuild with two merge levels. Each case checks
 # that no manifest carries a `.tmp_proj` entry and that `CHECK TABLE` passes. It also asserts that the rebuild merged
 # several temporary parts, otherwise the case would prove nothing.
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
-
-# Fresh pools: no earlier run may leave manifests for the scan below to read.
-rm -rf "${CLICKHOUSE_DISKS_FILES:?}/${CLICKHOUSE_DATABASE:?}_"*_pool
 
 disk_of()
 {
@@ -38,14 +35,20 @@ insert()
         SETTINGS min_insert_block_size_rows = $3, max_insert_block_size = $3, min_insert_block_size_bytes = 0"
 }
 
-# Prints the leftover count, whether the same scan of the pool's manifests saw a `p.proj/` entry (an empty read would
-# print 0 leftovers), whether the projection query matches the one without projections, `CHECK TABLE`, and the
-# longest rebuild seen in `text_log` (`Merged N parts in level L`): the most parts merged at once and the deepest level.
+# Prints the `.tmp_proj` entries in every manifest of the pool; whether the newest manifest, which belongs to the rebuilt
+# part, lists a `p.proj/` entry (without it an unread manifest would print 0 leftovers); whether the projection query
+# matches the one without projections; `CHECK TABLE`; and the longest rebuild seen in `text_log`
+# (`Merged N parts in level L`): the most parts merged at once and the deepest level. Then drops the table and its pool.
 report()
 {
     local name=$1 query=$2
     local pool="${CLICKHOUSE_DISKS_FILES}/${CLICKHOUSE_DATABASE}_${name}_pool"
-    echo "${name} $(${CLICKHOUSE_LOCAL} -q "SELECT 'leftovers', countIf(position(line, '.tmp_proj/') > 0), 'final_projection_entries', countIf(position(line, 'p.proj/') > 0) > 0 FROM file('${pool}/ca/cas/manifests/**/*.zst', 'LineAsString')" --format TSV | tr '\t' ' ')"
+    local manifests="${pool}/ca/cas/manifests/**/*.zst"
+    echo "${name} $(${CLICKHOUSE_LOCAL} -q "
+        WITH lines AS (SELECT line, replaceRegexpOne(_path, '/[^/]+\$', '') AS manifest_dir FROM file('${manifests}', 'LineAsString'))
+        SELECT 'leftovers', countIf(position(line, '.tmp_proj/') > 0),
+            'newest_manifest_has_projection', countIf(manifest_dir = (SELECT max(manifest_dir) FROM lines) AND position(line, 'p.proj/') > 0) > 0
+        FROM lines" --format TSV | tr '\t' ' ')"
     local through_projection without_projection
     through_projection=$(${CLICKHOUSE_CLIENT} -q "${query} SETTINGS force_optimize_projection = 1")
     without_projection=$(${CLICKHOUSE_CLIENT} -q "${query} SETTINGS optimize_use_projections = 0")
@@ -58,6 +61,8 @@ report()
         WHERE event_date >= yesterday() AND logger_name = 'MergeProjectionPartsTask' AND message LIKE 'Merged % parts in level %'
             AND startsWith(query_id, toString((SELECT uuid FROM system.tables WHERE database = currentDatabase() AND name = '${name}')) || '::')")"
     ${CLICKHOUSE_CLIENT} -q "DROP TABLE ${name} SYNC"
+    ${CLICKHOUSE_CLIENT} --allow_repeated_settings --send_logs_level=fatal -q "SYSTEM CAS FORGET '${CLICKHOUSE_DATABASE}_${name}'"
+    rm -rf "${CLICKHOUSE_DISKS_FILES:?}/${CLICKHOUSE_DATABASE:?}_${name}_pool"
 }
 
 # A lightweight `DELETE` rebuilds the projection of the part it rewrites.
@@ -82,12 +87,13 @@ ${CLICKHOUSE_CLIENT} -q "ALTER TABLE t_packed MATERIALIZE PROJECTION p SETTINGS 
 ${CLICKHOUSE_CLIENT} -q "SELECT 't_packed storage', groupUniqArray(part_storage_type) FROM system.parts WHERE database = currentDatabase() AND table = 't_packed' AND active"
 report t_packed "${AGGREGATING_QUERY//__TABLE__/t_packed}"
 
-# More than ten temporary parts: the rebuild block is a million rows, so a part of this size needs a second merge level.
+# More than ten temporary parts need a second merge level. The rebuild block is `min_insert_block_size_rows` rows (1048449 by
+# default, which the tags keep), so 16 million rows are 1.5 times the ten blocks that already force it.
 ${CLICKHOUSE_CLIENT} -q "DROP TABLE IF EXISTS t_levels SYNC"
 ${CLICKHOUSE_CLIENT} -q "CREATE TABLE t_levels (a UInt32, b UInt8) ENGINE = MergeTree ORDER BY a
     SETTINGS disk = $(disk_of t_levels 0), min_bytes_for_wide_part = 0"
-${CLICKHOUSE_CLIENT} -q "INSERT INTO t_levels SELECT number, number % 16 FROM numbers(12000000)
-    SETTINGS min_insert_block_size_rows = 12000000, max_insert_block_size = 12000000, min_insert_block_size_bytes = 0"
+${CLICKHOUSE_CLIENT} -q "INSERT INTO t_levels SELECT number, number % 16 FROM numbers(16000000)
+    SETTINGS min_insert_block_size_rows = 16000000, max_insert_block_size = 16000000, min_insert_block_size_bytes = 0"
 ${CLICKHOUSE_CLIENT} -q "ALTER TABLE t_levels ADD PROJECTION p (SELECT a, b ORDER BY b)"
 ${CLICKHOUSE_CLIENT} -q "ALTER TABLE t_levels MATERIALIZE PROJECTION p SETTINGS mutations_sync = 2"
 report t_levels "SELECT sum(a), count() FROM t_levels WHERE b = 3"

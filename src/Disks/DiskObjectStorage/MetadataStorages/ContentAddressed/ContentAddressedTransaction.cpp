@@ -227,6 +227,16 @@ namespace
 {
 constexpr std::string_view kTemporaryProjectionSuffix = ".tmp_proj";
 
+/// `file` without trailing slashes when it is one path component ending in the suffix, else empty.
+std::string_view temporaryProjectionDirectory(std::string_view file)
+{
+    while (file.ends_with('/'))
+        file.remove_suffix(1);
+    if (file.ends_with(kTemporaryProjectionSuffix) && !file.contains('/'))
+        return file;
+    return {};
+}
+
 void tryRemoveStagingObject(const ObjectStoragePtr & storage, const String & staging_object_key) noexcept
 {
     try
@@ -1435,22 +1445,19 @@ void ContentAddressedTransaction::removeRecursive(const std::string & path, cons
     /// blobs/trees are reclaimed by Cas::Gc once unreachable. The predicate gates backing-object
     /// deletion, which CA always defers, so it is intentionally ignored here.
 
-    /// Only temporary projection parts are staged and then removed inside one transaction; a part never consists of them alone.
-    /// The step needs no admission: it changes only this transaction's staging. Releasing the last owner of a staged payload
-    /// removes its private staging file or object, best effort, as the destructor of the transaction does.
-    /// The part's `has_finalized_file_write` stays set: the transaction did finalize a write for it.
+    /// A merge removes its temporary projection parts through this transaction because the part destructor removes through
+    /// the disk in another one, which has none of these staged files. Only staging changes, so this runs before the gate;
+    /// a private staging payload is removed best effort once its last owner is gone.
     if (!committed && !failed)
     {
-        if (auto r = routeOf(path); r && !r->ref.empty() && !r->file.empty())
+        if (auto r = routeOf(path); r && !r->ref.empty())
         {
-            if (auto * st = findStaging(*r))
+            const std::string_view directory = temporaryProjectionDirectory(r->file);
+            if (!directory.empty())
             {
-                std::string dir_prefix = r->file;
-                while (!dir_prefix.empty() && dir_prefix.back() == '/')
-                    dir_prefix.pop_back();
-                if (dir_prefix.ends_with(kTemporaryProjectionSuffix))
+                if (auto * st = findStaging(*r))
                 {
-                    eraseStagedEntriesUnder(*st, dir_prefix + "/");
+                    eraseStagedEntriesUnder(*st, std::string(directory) + "/");
                     return;
                 }
             }

@@ -173,6 +173,8 @@ ContextPtr gcSchedulerGlobalContext(const std::optional<ContextWeakPtr> & contex
 ///         createDirectoryRecursive, createHardLink, moveDirectory, moveFile, replaceFile,
 ///         setLastModified, setReadOnly.
 /// Remove: removeDirectory, removeRecursive, unlinkFile.
+///         Exception, not gated: `removeRecursive` of a temporary projection directory of a part only drops the
+///         entries this transaction staged under it; removing their private staging payload is best effort.
 /// commit/tryCommit: Remove when there is nothing to publish (parts empty -- the DROP/rename path, which
 ///         applied its ref mutations immediately), Write when it must publish staged parts. This is what
 ///         lets a vanished-disk table's DROP finish (Remove -> no-op success) while a publishing commit

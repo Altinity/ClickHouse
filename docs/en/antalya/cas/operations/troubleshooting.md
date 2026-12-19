@@ -255,32 +255,24 @@ There is no bound on how long the call takes to return after a stop.
 ## Attach a detached part whose name has a prefix {#attach-prefixed-detached-part}
 
 The server detaches a part it does not trust under a prefixed name such as `broken_all_0_0_0_2` or `covered-by-broken_all_0_0_0`.
-`ALTER TABLE ... ATTACH PART` accepts only a plain part name. A CAS disk has no directories to rename, so rename the part with `clickhouse-disks`:
+A CAS disk holds no directories to rename, so attach the part from its prefixed directory with `ATTACH PART ... FROM`. The server keeps running and no tool is needed:
 
-1. Find the detached part and the table's path on the disk:
+```sql
+SELECT name, reason FROM system.detached_parts WHERE database = 'db' AND table = 't';
 
-   ```sql
-   SELECT name, reason FROM system.detached_parts WHERE database = 'db' AND table = 't';
-   SELECT data_paths FROM system.tables WHERE database = 'db' AND name = 't';
-   ```
+ALTER TABLE db.t ATTACH PART 'all_0_0_0' FROM 'covered-by-broken_all_0_0_0';
+```
 
-2. Stop the server. `clickhouse-disks` mounts the pool as this server. While the server runs, the command waits for the mount lease (40 s by default), then fails with `server_root_id ... is actively mounted by another LIVE server`.
+The first argument is the part name without the prefix, the second is the directory under `detached/`. The part gets a new block number, and its directory leaves `detached/`.
 
-3. Rename the part. `<table path>` is the path from step 1 relative to the disk, for example `store/397/397759b4-c618-40f6-b80b-913ebebdf4ff`. The command prints nothing on success.
+Choose the part before you attach:
 
-   ```bash
-   clickhouse-disks -C config.xml --disk cas --query \
-     'move <table path>/detached/covered-by-broken_all_0_0_0 <table path>/detached/all_0_0_0'
-   ```
+- A `covered-by-broken_` part holds the rows of its own block range only, which the name shows (`all_<min block>_<max block>_<level>`). Compare it with `system.parts` (active parts) and with the other detached parts first.
+- Attach one part per block range. Attaching parts whose ranges overlap, or overlap an active part, duplicates their rows.
+- A `broken_` part is the one whose check failed. It can fail `CHECK TABLE` again and be detached again.
 
-4. Start the server and attach the part:
+`CHECK TABLE` can report missing `*.tmp_proj` files on a part that an earlier `MATERIALIZE PROJECTION` produced. Such a part keeps those manifest entries after you attach it. Loading or attaching does not remove them. A rewrite of the part does: `OPTIMIZE TABLE db.t FINAL`, `ALTER TABLE db.t MATERIALIZE PROJECTION <name>`, or a mutation.
 
-   ```sql
-   ALTER TABLE db.t ATTACH PART 'all_0_0_0';
-   ```
-
-The part gets a new block number. Attach a `covered-by-broken_` part or the `broken_` part that covered it, not both: they hold the same rows, and attaching both duplicates them. A `broken_` part can fail `CHECK TABLE` again and be detached again.
+`CHECK TABLE` on a `ReplicatedMergeTree` table detaches a part it finds broken and queues a fetch. With a single replica there is nothing to fetch, so the table is left with an empty part and no rows. Do not run `CHECK TABLE` on such a table until a rewrite has replaced the attached part. On a `MergeTree` table `CHECK TABLE` only reports the error and leaves the part in place.
 
 A part attached from before a projection was added has no projection. Run `ALTER TABLE db.t MATERIALIZE PROJECTION <name>` to build it.
-
-`CHECK TABLE` on a `ReplicatedMergeTree` table detaches a part it finds broken and fetches it from another replica. With a single replica there is nothing to fetch, and the table loses the rows of that part until you attach it again.
