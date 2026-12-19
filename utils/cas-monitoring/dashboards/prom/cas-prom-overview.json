@@ -271,11 +271,11 @@
   {
    "type": "stat",
    "title": "Not live",
-   "description": "Servers whose CAS disk does not accept writes: writes paused, lost pool identity, startup or shutdown (`CASDiskIsLive` is 0), plus servers that are not scraped (see `Down`): a server that is down reports no disk metric, so without that term it would not count. Red above 0. The state name is in `system.cas_disks`. One tile per pool (`namespace`, `chi`). Shows `no value` when no server of the selection is scraped.",
+   "description": "Servers whose CAS disk does not accept writes: writes paused, lost pool identity, startup or shutdown (`CASDiskIsLive` is 0), plus servers that are not scraped (see `Down`): a server that is down reports no disk metric, so without that term it would not count. Red above 0. The state name is in `system.cas_disks`. One tile per pool (`namespace`, `chi`). Shows `no value` when no selected server reports the disk metric and no scrape fails.",
    "targets": [
     {
      "refId": "A",
-     "expr": "(sum by (namespace, chi) (label_replace(count by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASDiskIsLive_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == 0), \"src\", \"disk\", \"\", \"\") or label_replace(count by (namespace, chi) (up{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == 0), \"src\", \"up\", \"\", \"\") or label_replace(count by (namespace, chi) (chi_clickhouse_metric_fetch_errors{fetch_type=\"system_metrics\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == 1), \"src\", \"fetch\", \"\", \"\")) or on (namespace, chi) max by (namespace, chi) (chi_clickhouse_metric_Uptime{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) * 0)",
+     "expr": "sum by (namespace, chi) (label_replace(sum by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASDiskIsLive_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == bool 0), \"src\", \"disk\", \"\", \"\") or label_replace(count by (namespace, chi) (up{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == 0), \"src\", \"up\", \"\", \"\") or label_replace(count by (namespace, chi) (chi_clickhouse_metric_fetch_errors{fetch_type=\"system_metrics\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"} == 1), \"src\", \"fetch\", \"\", \"\"))",
      "legendFormat": "{{namespace}}/{{chi}}",
      "instant": true,
      "range": false,
@@ -352,11 +352,11 @@
   {
    "type": "stat",
    "title": "Paused",
-   "description": "Servers that refuse writes because the mount lease has too little time left or was lost (`CASDiskWritesPaused` is 1). A pause for too little lease time ends after a lease renewal that leaves enough time (more than the write reserve, 16 s with the defaults on S3). A pause after a lost lease ends only after a remount. Counts 0 for a disk that holds no lease: see `Not live`. One tile per pool (`namespace`, `chi`). Shows `no value` when no server of the selection is scraped.",
+   "description": "Servers that refuse writes because the mount lease has too little time left or was lost (`CASDiskWritesPaused` is 1). A pause for too little lease time ends after a lease renewal that leaves enough time (more than the write reserve, 16 s with the defaults on S3). A pause after a lost lease ends only after a remount. Absent outside the `Live` and `WritesPaused` states: see `Not live`. One tile per pool (`namespace`, `chi`). Shows `no value` when no selected server reports it.",
    "targets": [
     {
      "refId": "A",
-     "expr": "sum by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASDiskWritesPaused_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) or on (namespace, chi) max by (namespace, chi) (chi_clickhouse_metric_Uptime{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) * 0",
+     "expr": "sum by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASDiskWritesPaused_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
      "legendFormat": "{{namespace}}/{{chi}}",
      "instant": true,
      "range": false,
@@ -599,11 +599,11 @@
   {
    "type": "stat",
    "title": "GC off",
-   "description": "Disks whose GC is stopped by `SYSTEM CAS GC STOP`, or whose GC scheduler exited (`CASGCIsStopped` is 1). The tile sums the per-disk gauge, so a server with two stopped disks counts twice. Find out why it stopped before you start it again with `SYSTEM CAS GC START <disk>`: a stop can hold an integrity incident. See bad state B in docs/en/antalya/cas/operations/health.md#gc-not-running. One tile per pool (`namespace`, `chi`). Shows `no value` when no server of the selection is scraped.",
+   "description": "Disks whose GC is stopped by `SYSTEM CAS GC STOP`, or whose GC scheduler exited (`CASGCIsStopped` is 1). The tile sums the per-disk gauge, so a server with two stopped disks counts twice. Find out why it stopped before you start it again with `SYSTEM CAS GC START <disk>`: a stop can hold an integrity incident. See bad state B in docs/en/antalya/cas/operations/health.md#gc-not-running. One tile per pool (`namespace`, `chi`). Shows `no value` when no selected server reports GC for the disk.",
    "targets": [
     {
      "refId": "A",
-     "expr": "sum by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASGCIsStopped_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) or on (namespace, chi) max by (namespace, chi) (chi_clickhouse_metric_Uptime{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) * 0",
+     "expr": "sum by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASGCIsStopped_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
      "legendFormat": "{{namespace}}/{{chi}}",
      "instant": true,
      "range": false,
@@ -765,11 +765,11 @@
   {
    "type": "stat",
    "title": "GC running",
-   "description": "Time the GC round that is running now has taken, in seconds; the longest over all servers. 0 between rounds: this is not the longest round of the range (see the GC dashboard). A value that keeps growing is a stuck round: see the GC dashboard. One tile per pool (`namespace`, `chi`). Shows `no value` when no server of the selection is scraped.",
+   "description": "Time the GC round that is running now has taken, in seconds; the longest over all servers. 0 between rounds: this is not the longest round of the range (see the GC dashboard). A value that keeps growing is a stuck round: see the GC dashboard. One tile per pool (`namespace`, `chi`). Shows `no value` when no selected server reports GC for the disk.",
    "targets": [
     {
      "refId": "A",
-     "expr": "max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASGCRoundRunningSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) or on (namespace, chi) max by (namespace, chi) (chi_clickhouse_metric_Uptime{namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"}) * 0",
+     "expr": "max by (namespace, chi) ({__name__=~\"chi_clickhouse_metric_CASGCRoundRunningSeconds_($disk)\",namespace=~\"$namespace\",chi=~\"$chi\",hostname=~\"$hostname\"})",
      "legendFormat": "{{namespace}}/{{chi}}",
      "instant": true,
      "range": false,
